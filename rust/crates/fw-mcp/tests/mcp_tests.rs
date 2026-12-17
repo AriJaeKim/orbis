@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const DEFAULT_TOOL_COUNT: usize = 39;
+const DEFAULT_TOOL_COUNT: usize = 40;
 static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 struct TempDir {
@@ -401,7 +401,7 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
     let tools = responses[2]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
-        &names[..18],
+        &names[..19],
         &[
             "usage_status",
             "queue_status",
@@ -417,6 +417,7 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
             "task_cancel",
             "project_rules",
             "dispatch_evaluate",
+            "environment_link",
             "dispatch_t3",
             "project_memory_list",
             "project_memory_upsert",

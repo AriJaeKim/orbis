@@ -73,8 +73,9 @@ fn shared_projects(
 enum Change {
     Link {
         url: String,
-        username: String,
-        password: String,
+        username: Option<String>,
+        password: Option<String>,
+        pairing_code: Option<String>,
     },
     Unlink {
         node_id: String,
@@ -87,8 +88,16 @@ pub(super) fn change(body: &[u8], b: &WorkloadBalancer) -> Result<Response, Resp
             url,
             username,
             password,
+            pairing_code,
         } => {
-            b.connect(&url, &username, &password)?;
+            let credentials = match (username, password, pairing_code) {
+                (Some(user), Some(password), None) =>
+                    json!({"scope":"peer","username":user,"password":password}),
+                (None, None, Some(code)) if code.len() == 32 && code.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                    json!({"scope":"peer","pairing_code":code}),
+                _ => return Err(error(400, "invalid_peer_credentials")),
+            };
+            b.connect(&url, &credentials)?;
             None
         }
         Change::Unlink { node_id } => Some(b.unlink(&node_id)?),

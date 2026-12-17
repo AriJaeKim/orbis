@@ -84,6 +84,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/live", Ui, "Read live fleet state", true),
     route("GET", "/v1/fleet/peers", Ui, "Read fleet peers", true),
     route("GET", "/v1/peers", Ui, "Read linked computers and workers", true),
+    route("POST", "/v1/peers/pairing-code", Ui, "Generate a one-time peer pairing code", true),
     route("POST", "/v1/peers", Ui, "Manage peer links and submit scoped work", true),
     route("GET", "/v1/delegation/balance", Ui, "Read node capacity and balance policy", true),
     route("PUT", "/v1/delegation/balance/policy", Ui, "Update the balance policy", true),

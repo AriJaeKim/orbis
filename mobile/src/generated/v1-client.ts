@@ -68,6 +68,7 @@ export const V1_ROUTES = Object.freeze({
   getPacing: "/v1/pacing",
   getPeers: "/v1/peers",
   postPeers: "/v1/peers",
+  postPeersPairingCode: "/v1/peers/pairing-code",
   getProjects: "/v1/projects",
   getProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
   postProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
@@ -144,8 +145,7 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getApprovals);
   },
   async postApprovalsIdDecide<T>(request: Request<"POST", string, T>, id: string) {
-    return request("POST", bind(V1_ROUTES.postApprovalsIdDecide, id));
-  },
+    return request("POST", bind(V1_ROUTES.postApprovalsIdDecide, id)); },
   async postAttachments<T>(request: Request<"POST", typeof V1_ROUTES.postAttachments, T>) {
     return request("POST", V1_ROUTES.postAttachments);
   },
@@ -335,21 +335,20 @@ export const V1_CLIENT = Object.freeze({
   async postPeers<T>(request: Request<"POST", typeof V1_ROUTES.postPeers, T>) {
     return request("POST", V1_ROUTES.postPeers);
   },
+  async postPeersPairingCode<T>(request: Request<"POST", typeof V1_ROUTES.postPeersPairingCode, T>) {
+    return request("POST", V1_ROUTES.postPeersPairingCode);
+  },
   async getProjects<T>(request: Request<"GET", typeof V1_ROUTES.getProjects, T>) {
     return request("GET", V1_ROUTES.getProjects);
   },
   async getProjectsProjectIdMemory<T>(request: Request<"GET", string, T>, projectId: string) {
-    return request("GET", bind(V1_ROUTES.getProjectsProjectIdMemory, projectId, true));
-  },
+    return request("GET", bind(V1_ROUTES.getProjectsProjectIdMemory, projectId, true)); },
   async postProjectsProjectIdMemory<T>(request: Request<"POST", string, T>, projectId: string) {
-    return request("POST", bind(V1_ROUTES.postProjectsProjectIdMemory, projectId, true));
-  },
+    return request("POST", bind(V1_ROUTES.postProjectsProjectIdMemory, projectId, true)); },
   async deleteProjectsProjectIdMemoryId<T>(request: Request<"DELETE", string, T>, projectId: string, id: string) {
-    return request("DELETE", bind(bind(V1_ROUTES.deleteProjectsProjectIdMemoryId, projectId, true), id));
-  },
+    return request("DELETE", bind(bind(V1_ROUTES.deleteProjectsProjectIdMemoryId, projectId, true), id)); },
   async patchProjectsProjectIdMemoryId<T>(request: Request<"PATCH", string, T>, projectId: string, id: string) {
-    return request("PATCH", bind(bind(V1_ROUTES.patchProjectsProjectIdMemoryId, projectId, true), id));
-  },
+    return request("PATCH", bind(bind(V1_ROUTES.patchProjectsProjectIdMemoryId, projectId, true), id)); },
   async getProviders<T>(request: Request<"GET", typeof V1_ROUTES.getProviders, T>) {
     return request("GET", V1_ROUTES.getProviders);
   },
@@ -369,14 +368,11 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postPrsWatch);
   },
   async deletePrsWatchId<T>(request: Request<"DELETE", string, T>, id: string) {
-    return request("DELETE", bind(V1_ROUTES.deletePrsWatchId, id));
-  },
+    return request("DELETE", bind(V1_ROUTES.deletePrsWatchId, id)); },
   async getPrsIdCiLogs<T>(request: Request<"GET", string, T>, id: string) {
-    return request("GET", bind(V1_ROUTES.getPrsIdCiLogs, id));
-  },
+    return request("GET", bind(V1_ROUTES.getPrsIdCiLogs, id)); },
   async postPrsIdCiRerun<T>(request: Request<"POST", string, T>, id: string) {
-    return request("POST", bind(V1_ROUTES.postPrsIdCiRerun, id));
-  },
+    return request("POST", bind(V1_ROUTES.postPrsIdCiRerun, id)); },
   async getRagContents<T>(request: Request<"GET", typeof V1_ROUTES.getRagContents, T>) {
     return request("GET", V1_ROUTES.getRagContents);
   },
@@ -423,11 +419,9 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getSecretsPending);
   },
   async postSecretsIdCancel<T>(request: Request<"POST", string, T>, id: string) {
-    return request("POST", bind(V1_ROUTES.postSecretsIdCancel, id));
-  },
+    return request("POST", bind(V1_ROUTES.postSecretsIdCancel, id)); },
   async postSecretsIdSubmit<T>(request: Request<"POST", string, T>, id: string) {
-    return request("POST", bind(V1_ROUTES.postSecretsIdSubmit, id));
-  },
+    return request("POST", bind(V1_ROUTES.postSecretsIdSubmit, id)); },
   async getSkills<T>(request: Request<"GET", typeof V1_ROUTES.getSkills, T>) {
     return request("GET", V1_ROUTES.getSkills);
   },

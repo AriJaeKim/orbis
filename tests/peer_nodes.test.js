@@ -4,9 +4,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function mount() {
+function mount(hasBackdrop = true) {
   const calls = [];
-  const controls = {url: {value: "https://peer.test:8444"}, username: {value: "worker"}, password: {value: "test-only"}};
+  const controls = {pairing_code:{value:""}, url: {value: "https://peer.test:8444"}, username: {value: "worker"}, password: {value: "test-only"}};
   const form = {elements: controls};
   const status = {};
   const boxes = [{value:"codex", checked:false}, {value:"agy", checked:false}];
@@ -16,35 +16,70 @@ function mount() {
     replaceChildren(...nodes) { this.children = nodes; },
   });
   const panel = make();
+  const settings = make();
+  const button = {}, output = {};
+  const backdrop = {classList:{contains:()=>false}};
+  class MutationObserver { constructor(fn) { backdrop.close = fn; } observe() {} }
   const list = make();
-  const output = {};
   const options = make();
   const projectForm = {querySelector: key => key === "button" ? {} : options};
   const selectors = {"[data-options]":options, "[data-projects]":projectForm, "[data-output]":output, "form":form, "[role=status]":status, "[data-share]":share, "[data-linked]":list};
   const section = {querySelector: key => selectors[key], open:true};
   const document = {
-    getElementById: id => id === "overviewParallelLanesPanel" ? panel : null,
-    createElement: tag => tag === "details" ? section : make()
+    getElementById: id => ({overviewParallelLanesPanel:panel,settingsPageGeneral:settings,settingsBackdrop:hasBackdrop ? backdrop : null})[id],
+    createElement: tag => tag === "details" ? section : {...make(),querySelector:key=>({button,output})[key]}
   };
-  const window = { __fwActiveChatThreadId:"source", crypto:{randomUUID:() => "uuid"}, setInterval(fn) { this.poll = fn; } };
+  const window = {
+    __fwActiveChatThreadId:"source", crypto:{randomUUID:() => "uuid"},
+    addEventListener(){}, clearTimeout(){},
+    setTimeout(fn,ms){this.expire=fn;this.ttl=ms;}, setInterval(fn) { this.poll = fn; }
+  };
   let peers = [];
   const fetch = async (url, opts) => {
     calls.push({url,opts});
     return {ok:true, json:async () => ({
+      pairing_code:"a".repeat(32), expires_in_s:300,
       projects:[{id:"one",name:"One"},{id:"two",name:"Two"},{id:"old",archived:true}],
       toggles:{fleet_sharing:{shared_project_ids:["one"]}},
       delegate:{id:"office.test:worker",state:"completed",summary:"<img>",peer_receipt:{summary:"verified"},transcript:"done"},
       peers, revoked:false, policy:{local_capabilities:["os:linux","provider:codex"], max_heavy_jobs:2}})};
   };
   const filename = path.resolve(__dirname, "../web/assets/peer_nodes.js");
-  vm.runInNewContext(fs.readFileSync(filename, "utf8"), {window, document, fetch}, {
+  vm.runInNewContext(fs.readFileSync(filename, "utf8"), {window, document, fetch, MutationObserver}, {
     filename, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
   });
   assert.equal(panel.children[0],section);
-  return {calls, output, options, projectForm, status, form, share, boxes, window, section, list, set: rows => {peers = rows;}};
+  return {button, output, backdrop, calls, options, projectForm, status, form, share, boxes, window, section, list, set: rows => {peers = rows;}};
 }
+test("settings without a backdrop skip the close observer", () => {
+  assert.equal(mount(false).backdrop.close, undefined);
+});
 const event = {preventDefault() {}};
 
+test("receiver generates locally and clears on expiry or settings close", async () => {
+  const {button,output,window,calls,backdrop} = mount();
+  await button.onclick();
+  assert.equal(calls[0].url, "/v1/peers/pairing-code");
+  assert.equal(calls[0].opts.method, "POST");
+  assert.equal(output.textContent, "a".repeat(32));
+  assert.equal(window.ttl, 300000);
+  window.expire();
+  assert.equal(output.textContent, "");
+  const pending = button.onclick();
+  backdrop.close();
+  await pending;
+  assert.equal(output.textContent, "");
+});
+test("sender clears the code immediately and omits password credentials", async () => {
+  const {form,calls} = mount();
+  form.elements.pairing_code.value = "b".repeat(32);
+  const pending = form.onsubmit(event);
+  assert.equal(form.elements.pairing_code.value, "");
+  await pending;
+  assert.deepEqual(JSON.parse(calls[0].opts.body), {
+    action:"link", url:"https://peer.test:8444", pairing_code:"b".repeat(32)
+  });
+});
 test("peer login stays on the local API and clears the password immediately", async () => {
   const {form,calls} = mount();
   const pending = form.onsubmit(event);

@@ -108,6 +108,11 @@ fn main() {
                 object([(STAGING_SESSION, Value::Array(vec![]))]),
                 object([]),
             ]
+        } else if route.path == "/v1/peers/pairing-code" {
+            vec![
+                object([(SESSION, Value::Array(vec![]))]),
+                object([(STAGING_SESSION, Value::Array(vec![]))]),
+            ]
         } else if route.requires_auth {
             vec![object([("bearerAuth", Value::Array(vec![]))])]
         } else {

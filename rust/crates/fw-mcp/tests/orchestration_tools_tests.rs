@@ -179,6 +179,18 @@ fn dispatch_t3_forwards_prepare_and_replay_without_launching_a_second_task() {
 }
 
 #[test]
+fn environment_link_posts_only_to_local_peers_and_drops_response_details() {
+    let args = json!({"url":"https://worker.test","pairing_code":"a".repeat(32)});
+    let mut body = args.clone();
+    body["action"] = json!("link");
+    let (skill, worker) = spawn_daemon(vec![
+        exchange("POST /v1/peers", body, 200, json!({"peers":["private"]})),
+    ]);
+    assert_eq!(assert_ok(skill.call("environment_link", args)), json!({"linked":true}));
+    worker.join().unwrap();
+}
+
+#[test]
 fn dispatch_preview_forwards_the_task_and_returns_the_daemon_plan() {
     let task = json!({"task_kind":"blind_review", "author_provider":"codex", "risk_level":"medium", "touched_paths":["src/read.rs"]});
     let plan = json!({"action":"delegate","model_family":"gemini","model_id":"gemini-4-neon","effort":"medium","eligible_fallbacks":[]});

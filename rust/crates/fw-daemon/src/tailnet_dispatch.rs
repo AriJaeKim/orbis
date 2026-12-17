@@ -184,11 +184,10 @@ fn request<T: serde::Serialize>(
 }
 
 pub(crate) fn login(
-    store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, user: &str, password: &str,
+    store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, payload: &Value,
 ) -> Result<BearerToken, Response> {
-    let payload = json!({"username":user, "password":password, "scope":"peer"});
     let unavailable = || crate::http::error(502, "peer_login_unavailable");
-    let (status, body) = exchange(store, endpoint, "/v1/auth/login", Some(&payload), || Some(()), None)
+    let (status, body) = exchange(store, endpoint, "/v1/auth/login", Some(payload), || Some(()), None)
         .ok_or_else(unavailable)?;
     match status {
         200 => {
