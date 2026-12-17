@@ -2,6 +2,10 @@
 
 use super::*;
 
+#[path = "child_links.rs"]
+mod child_links;
+use child_links::{ThreadEntry, ThreadPage, child_links};
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn respond_session(
     live: Option<&crate::live_routes::LiveServices>,
@@ -107,22 +111,24 @@ pub(super) fn respond_session(
                 Ok(parsed) => parsed,
                 Err(code) => return error(400, code),
             };
-            #[derive(serde::Serialize)]
-            struct Page<'a> {
-                schema_version: u8,
-                threads: &'a [crate::threads::ThreadRecord],
-            }
-            let listed = svc.list_thread_page(project.as_deref(), archived, limit);
-            match listed {
-                Ok(threads) => tagged_json(
-                    head,
-                    serde_json::to_vec(&Page {
-                        schema_version: SCHEMA_VERSION,
-                        threads: &threads,
-                    })
-                    .expect("serializable thread list"),
-                    "private, no-cache",
-                ),
+            match svc.list_thread_page(project.as_deref(), archived, limit) {
+                Ok(threads) => {
+                    let mut page: Vec<_> = threads.iter().map(ThreadEntry::Native).collect();
+                    // The paged native drawer reads T3 and delegates independently.
+                    // Preserve its native budget and project/archive semantics.
+                    if project.is_none() && archived != Some(true) && limit.is_none() {
+                        page.extend(child_links(live, svc).into_iter().map(ThreadEntry::Child));
+                    }
+                    tagged_json(
+                        head,
+                        serde_json::to_vec(&ThreadPage {
+                            schema_version: SCHEMA_VERSION,
+                            threads: page,
+                        })
+                        .expect("serializable thread list"),
+                        "private, no-cache",
+                    )
+                }
                 Err(e) => map_service_error(e),
             }
         }

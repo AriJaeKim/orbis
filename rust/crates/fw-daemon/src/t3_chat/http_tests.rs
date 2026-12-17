@@ -94,6 +94,24 @@ mod t3_chat_pagination {
     }
 
     #[test]
+    fn completed_child_round_trips_through_encoded_chat_route() {
+        let f = Fixture::new();
+        let id = "thread:delegated-task:command%3A1";
+        f.db.execute("INSERT INTO orchestration_v2_projection_threads VALUES(
+            ?1,'Review','p',2,json_object('lineage',json_object('parentThreadId','t:1',
+            'relationshipToParent','subagent')),NULL,NULL)", [id]).unwrap();
+        f.db.execute("INSERT INTO orchestration_v2_projection_subagents VALUES(
+            'agent','t:1','completed',2,'{}',?1,2)", [id]).unwrap();
+        f.insert(id, "message", STAMP, "Review finished");
+        let list = f.json("/v1/integrations/t3/threads");
+        assert_eq!(list["threads"][0]["parent_thread_id"], "t:1");
+        assert_eq!(f.json(THREAD)["subagents"][0]["child_thread_id"], id);
+        let child = f.json("/v1/integrations/t3/threads/thread%3Adelegated-task%3Acommand%253A1");
+        assert_eq!(child["parent_thread_id"], "t:1");
+        assert_eq!(child["messages"][0]["content"], "Review finished");
+    }
+
+    #[test]
     fn list_previews_redact_tokens_split_at_display_limits() {
         let f = Fixture::new();
         let token = ["sk-", &"x".repeat(32)].concat();

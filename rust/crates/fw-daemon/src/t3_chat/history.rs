@@ -6,7 +6,8 @@ use rusqlite::OptionalExtension;
 
 const DEFAULT_MESSAGE_ROWS: usize = 50;
 const DEFAULT_TRACE_ROWS: usize = 30;
-const TRACE_SUMMARY_CHARS: i64 = 240;
+#[path = "trace.rs"]
+mod trace;
 const MESSAGE_CHARS: usize = 16_384;
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_HISTORY_ID_BYTES: usize = 1024;
@@ -368,73 +369,35 @@ pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result
     messages.truncate(limit);
     messages.reverse();
     let next_id = more.then(|| messages[0]["message_id"].clone());
+    let parent: Option<String> = db.query_row(
+        "SELECT json_extract(payload_json,'$.lineage.parentThreadId')
+         FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+        [id], |row| row.get(0),
+    ).optional()?.flatten();
     let mut agents = rows(
         db,
         "SELECT json_object('id',subagent_id,'title',substr(json_extract(payload_json,'$.title'),1,?3),\
          'status',status,'child_thread_id',child_thread_id) \
          FROM orchestration_v2_projection_subagents \
-         WHERE thread_id=?1 AND completed_at IS NULL ORDER BY updated_at DESC LIMIT ?2",
+         WHERE thread_id=?1 AND (completed_at IS NULL OR child_thread_id IS NOT NULL) ORDER BY completed_at IS NULL DESC,updated_at DESC LIMIT ?2",
         params![id, PAGE as i64, MAX_TITLE_CHARS + REDACTION_LOOKAHEAD],
     )?;
     for agent in &mut agents {
         redact_field(&mut agent["title"], MAX_TITLE_CHARS);
     }
-    let trace_sql = "SELECT json_object('id',turn_item_id,'seq',ordinal,'type',type,'status',status,\
-        'updated_at',updated_at,'summary',substr(\
-        CASE type \
-        WHEN 'command_execution' THEN coalesce(\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.input')='text' \
-            THEN json_extract(payload_json,'$.input') END,char(9,10,13,32)),''),\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.title')='text' \
-            THEN json_extract(payload_json,'$.title') END,char(9,10,13,32)),''),type) \
-        WHEN 'dynamic_tool' THEN coalesce(\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.title')='text' \
-            THEN json_extract(payload_json,'$.title') END,char(9,10,13,32)),''),\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.toolName')='text' \
-            THEN json_extract(payload_json,'$.toolName') END,char(9,10,13,32)),''),type) \
-        WHEN 'file_change' THEN coalesce(\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.fileName')='text' \
-            THEN json_extract(payload_json,'$.fileName') END,char(9,10,13,32)),''),\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.title')='text' \
-            THEN json_extract(payload_json,'$.title') END,char(9,10,13,32)),''),type) \
-        ELSE coalesce(\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.summary')='text' \
-            THEN json_extract(payload_json,'$.summary') END,char(9,10,13,32)),''),\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.text')='text' \
-            THEN json_extract(payload_json,'$.text') END,char(9,10,13,32)),''),\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.title')='text' \
-            THEN json_extract(payload_json,'$.title') END,char(9,10,13,32)),''),type) \
-        END,1,?2)) \
-        FROM orchestration_v2_projection_turn_items \
-        WHERE thread_id=?1 AND type IN \
-          ('reasoning','command_execution','dynamic_tool','file_change','file_search','web_search') \
-        AND (?4 IS NULL OR (ordinal,turn_item_id)<(?4,coalesce(?5,''))) \
-        ORDER BY ordinal DESC,turn_item_id DESC LIMIT ?3";
     let limit = page.limit.unwrap_or(DEFAULT_TRACE_ROWS);
-    let mut traces = Vec::new();
-    if (page.before_seq.is_some() || page.before_id.is_none())
+    let mut traces = if (page.before_seq.is_some() || page.before_id.is_none())
         && db.table_exists(None, "orchestration_v2_projection_turn_items")?
     {
-        traces = rows(
-            db,
-            trace_sql,
-            params![
-                id,
-                TRACE_SUMMARY_CHARS + REDACTION_LOOKAHEAD,
-                limit as i64 + 1,
-                page.before_seq,
-                page.before_trace_id
-            ],
-        )?;
-    }
+        trace::read(db, id, page, limit)?
+    } else {
+        Vec::new()
+    };
     let more = traces.len() > limit;
     traces.truncate(limit);
     traces.reverse();
-    for trace in &mut traces {
-        redact_field(&mut trace["summary"], TRACE_SUMMARY_CHARS);
-    }
     Ok(
-        json!({"source":"t3","id":id,"messages":messages,"subagents":agents,"traces":traces,
+        json!({"source":"t3","id":id,"parent_thread_id":parent.filter(|p| valid(p)),"messages":messages,"subagents":agents,"traces":traces,
         "next_before_id":next_id,"next_before_seq":more.then(||&traces[0]["seq"]),
         "next_before_trace_id":more.then(||&traces[0]["id"])}),
     )

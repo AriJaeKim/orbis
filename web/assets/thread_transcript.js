@@ -17,6 +17,37 @@
     return Number.isFinite(n) ? new Date(n < 1e11 ? n * 1000 : n).getTime() : Date.parse(value);
   }
 
+  function preview(value, limit = 240) {
+    const text = value.trim().replace(/\s+/gu, " ");
+    if (text.length <= limit) return text;
+    const boundary = text.lastIndexOf(" ", limit);
+    return (boundary < 0 ? "" : text.slice(0, boundary)) + "…";
+  }
+
+  // Keep siblings ordered, including orphans across pages and cyclic input.
+  function nested(items) {
+    const ids = new Set(items.map(item => item.thread_id || item.id));
+    const children = new Map(), result = [], seen = new Set();
+    for (const item of items) {
+      if (!children.has(item.parent_thread_id)) children.set(item.parent_thread_id, []);
+      children.get(item.parent_thread_id).push(item);
+    }
+    function visit(root) {
+      const stack = [root];
+      while (stack.length) {
+        const item = stack.pop();
+        if (seen.has(item)) continue;
+        seen.add(item);
+        result.push(item);
+        const kids = children.get(item.thread_id || item.id) || [];
+        for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+      }
+    }
+    for (const item of items) if (!ids.has(item.parent_thread_id)) visit(item);
+    items.forEach(visit);
+    return result;
+  }
+
   function event(item, type, detail, id) {
     const value = String(item.status || "").toLowerCase();
     const status = /^[a-z_]{1,32}$/.test(value) ? value : "unknown";
@@ -26,12 +57,22 @@
     const label = labels.get(type) || type.replaceAll("_", " ");
     const summary = ["dynamic_tool", "file_change", "file_search", "web_search"].includes(type)
       ? String(detail ?? "").split("\n", 1)[0].trim() : "";
-    const title = String(item.toolName || item.name || summary || label);
+    const target = [item.provider, item.model].filter(Boolean).join(" / ");
+    const delegate = type === "dynamic_tool" && (item.task_title || item.child_thread_id || target);
+    const title = delegate ? [item.task_title || "Delegate", target].filter(Boolean).join(" · ")
+      : String(item.toolName || item.name || summary || label);
+    const diagnostics = ["failed", "error"].includes(status) ? [
+      item.exit_code != null ? "Exit code " + item.exit_code : "",
+      item.stderr && "stderr\n" + item.stderr, item.output && "Output\n" + item.output,
+    ].filter(Boolean) : [];
+    const body = delegate ? title : summary ? label + " · " + detail : String(detail ?? "");
     return {
       id: String(item.id ?? item.message_id ?? id),
       kind,
-      title: title.length > 80 ? title.slice(0, 79) + "…" : title,
-      detail: summary ? label + " · " + detail : String(detail ?? ""),
+      title: preview(title, delegate ? 240 : 80),
+      preview: !delegate && body.length > 240 ? preview(body) : "",
+      childThreadId: delegate && item.child_thread_id,
+      detail: [body, ...diagnostics].filter(Boolean).join("\n"),
       status: ["failed", "error"].includes(status) ? "error"
         : ["running", "working", "in_progress", "streaming"].includes(status) ? "running"
         : status === "completed" ? "done" : status,
@@ -115,5 +156,5 @@
     return card;
   }
 
-  root.fwThreadTranscript = { project, time, captureOpen, subagentCard };
+  root.fwThreadTranscript = { project, time, captureOpen, subagentCard, nested };
 })(globalThis);
