@@ -4,7 +4,6 @@ use crate::dispatch_eval::{ProviderKind, TaskKind};
 use crate::model_registry::{ModelRegistry, WorkerOutcome};
 
 pub(crate) const SCOPE: &str = "dispatch-t3";
-const RECOVERY_PROBE_TIMEOUT_MS: i64 = Duration::from_secs(300).as_millis() as i64;
 
 pub(crate) fn valid_worker_id(id: &str) -> bool {
     const MAX_WORKER_ID_BYTES: usize = 256;
@@ -37,14 +36,8 @@ pub(crate) struct Binding {
     pub worktree: bool,
 }
 
-fn active_assignment(row: &Receipt, now: i64) -> Option<&Assignment> {
-    row.worker.as_deref().filter(|worker| {
-        row.phase == Phase::Submitted
-            && (worker.worker_id.is_some() || !worker.probe
-                || row.submitted_ms.is_some_and(|submitted| {
-                    now.saturating_sub(submitted) < RECOVERY_PROBE_TIMEOUT_MS
-                }))
-    })
+fn active_assignment(row: &Receipt) -> Option<&Assignment> {
+    row.worker.as_deref().filter(|_| row.phase == Phase::Submitted)
 }
 
 // Serialize a definitive negative launch acknowledgement with started and
@@ -74,9 +67,9 @@ pub(crate) fn not_started(dir: &Path, id: &str, run: &str) -> io::Result<Option<
 }
 
 pub(crate) fn active_count(dir: &Path) -> io::Result<usize> {
-    mutate(dir, |rows, now| {
+    mutate(dir, |rows, _| {
         Ok((
-            rows.iter().filter(|row| active_assignment(row, now).is_some()).count(),
+            rows.iter().filter_map(active_assignment).count(),
             false,
         ))
     })
@@ -85,10 +78,10 @@ pub(crate) fn active_count(dir: &Path) -> io::Result<usize> {
 impl Ticket {
     /// Persist the selected plan before revealing launch authority to the caller.
     pub(crate) fn assign(&self, assignment: Assignment) -> io::Result<bool> {
-        mutate(&self.dir, |rows, now| {
+        mutate(&self.dir, |rows, _| {
             if assignment.probe
                 && rows.iter().any(|row| {
-                    active_assignment(row, now)
+                    active_assignment(row)
                         .is_some_and(|w| w.provider == assignment.provider && w.probe)
                 })
             {

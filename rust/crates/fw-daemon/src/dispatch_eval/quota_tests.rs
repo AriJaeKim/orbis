@@ -1,5 +1,5 @@
 use super::*;
-use super::tests::{healthy_meters, now};
+use super::tests::{codex_from_app_server, healthy_meters, now};
 use serde_json::json;
 
 #[test]
@@ -109,6 +109,9 @@ fn reported_limit_requires_an_unambiguous_reset_and_only_holds_schedules() {
     status["meters"]["codex"]["primary"]["window_min"] = json!(30);
     assert_eq!(schedule_quota_reset_ms(&status, "codex", now), None);
     status["meters"]["codex"]["primary"]["window_min"] = json!(300);
+    status["meters"]["codex"]["primary"]["resets_at_epoch"] = json!(now.timestamp() + 18001);
+    assert_eq!(schedule_quota_reset_ms(&status, "codex", now), None);
+    status["meters"]["codex"]["primary"]["resets_at_epoch"] = json!(reset);
     status["meters"]["codex"]["secondary"] = json!({"pct": 10, "resets_at_epoch": reset + 60});
     assert_eq!(schedule_quota_reset_ms(&status, "codex", now), None);
     status["meters"]["codex"]["secondary"] = Value::Null;

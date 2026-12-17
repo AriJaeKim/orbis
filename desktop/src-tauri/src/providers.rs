@@ -1004,7 +1004,18 @@ pub fn pacing_view(registry: ProviderRegistryEnvelopeV1, persisted: &BTreeMap<St
             .values()
             .map(|p| {
                 let configured = configured_mode(p);
-                let mode = persisted.get(&p.id).copied().unwrap_or(configured);
+                // The daemon checks every alias, including keys absent from the registry.
+                let aliases: &[&str] = match p.id.as_str() {
+                    "claude" | "anthropic" => &["claude", "anthropic"],
+                    "codex" | "openai" => &["codex", "openai"],
+                    "gemini" | "agy" | "antigravity" => &["gemini", "agy", "antigravity"],
+                    _ => &[],
+                };
+                let mode = if aliases.iter().any(|&id| persisted.get(id) == Some(&PacingMode::Hold)) {
+                    PacingMode::Hold
+                } else {
+                    persisted.get(&p.id).copied().unwrap_or(configured)
+                };
                 ProviderPacing {
                     provider_id: p.id.clone(),
                     configured_mode: configured,
@@ -1313,6 +1324,16 @@ mod tests {
         assert_eq!(parse_strict_config(b"[]").unwrap_err().code, ShellErrorCode::ConfigUnreadable);
         assert_eq!(parse_strict_config(b"{\"x\": NaN}").unwrap_err().code, ShellErrorCode::ConfigUnreadable);
         assert_eq!(parse_strict_config(b"{bad").unwrap_err().code, ShellErrorCode::ConfigUnreadable);
+    }
+
+    #[test]
+    fn unregistered_alias_hold_wins_over_registered_auto() {
+        let registry = validate_providers(&doc_example(), &no_env, Some(SOURCE_PRESENT));
+        assert!(!registry.providers.contains_key("claude"));
+        let modes = modes_from_config(&json!({"provider_pacing_modes": {"claude": "hold", "anthropic": "auto"}}));
+        let view = pacing_view(registry, &modes);
+        let row = view.pacing.iter().find(|p| p.provider_id == "anthropic").unwrap();
+        assert_eq!(row.mode, PacingMode::Hold);
     }
 
     #[test]

@@ -534,20 +534,20 @@ fn quota_window_reset_ms(
             let window = &meter[key];
             // Unlabelled rate-limit resets are permitted, but a labelled
             // generic slot must describe a window this provider actually uses.
-            if matches!(key, "primary" | "secondary") && window.get("window_min").is_some() {
-                let expected = if key == "secondary" || selected.weekly_only_codex {
-                    WEEKLY_WINDOW_MINS
-                } else {
-                    SESSION_WINDOW_MINS
-                };
-                if window["window_min"].as_u64() != Some(expected) {
-                    return None;
-                }
+            let expected = match key {
+                "five_hour" => SESSION_WINDOW_MINS,
+                "primary" if !selected.weekly_only_codex => SESSION_WINDOW_MINS,
+                _ => WEEKLY_WINDOW_MINS,
+            };
+            if matches!(key, "primary" | "secondary") && window.get("window_min").is_some()
+                && window["window_min"].as_u64() != Some(expected)
+            {
+                return None;
             }
             if !matches!(read_window(window, None, now_s), WindowReading::Valid(_)) {
                 return None;
             }
-            reset_ms(window_reset_s(window))
+            reset_ms(reset_countdown_s(window, now_s, expected).map(|s| now_s + s))
         });
     let first = resets.next()?;
     resets.all(|reset| reset == first).then_some(first)
@@ -2242,7 +2242,7 @@ mod tests {
         assert_eq!(agy.reason, "unknown_telemetry");
     }
 
-    fn codex_from_app_server(reply: Value) -> Value {
+    pub(super) fn codex_from_app_server(reply: Value) -> Value {
         let zone = crate::clock::Zone::utc();
         let now_s = now().timestamp() as f64 - 120.0;
         crate::meters::codex_meter(&Ok(reply), &zone, now_s)
