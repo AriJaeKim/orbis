@@ -10,28 +10,46 @@ function section(start, end) {
   return html.slice(i, j);
 }
 
-function dom() {
-  const element = tag => ({
-    tag, children: [], setAttribute() {}, showModal() {}, scrollIntoView() { this.scrolled = true; },
-    append(...nodes) { this.children.push(...nodes); },
-    appendChild(node) { this.children.push(node); },
-    addEventListener(type, callback) { this[type] = callback; },
-    set innerHTML(_) { assert.fail("Document previews must use text nodes"); }
-  });
+function dom(fetchImpl) {
+  let scrollCalls = 0;
+  const element = tag => {
+    const listeners = {};
+    return {
+      tag, children: [], setAttribute() {}, showModal() {},
+      remove() { this.removed = true; },
+      focus() { this.focused = true; },
+      close() { listeners.close?.(); },
+      click() { return listeners.click?.(); },
+      scrollIntoView() { this.scrolled = true; scrollCalls += 1; },
+      append(...nodes) { this.children.push(...nodes); },
+      appendChild(node) { this.children.push(node); },
+      addEventListener(type, callback) { listeners[type] = callback; },
+      set innerHTML(_) { assert.fail("Document previews must use text nodes"); }
+    };
+  };
   const document = { createElement: element, createTextNode: String, body: element("body") };
   const calls = [];
-  const context = vm.createContext({ document, window: {}, fwPrivateFetch: async url => {
+  const fetchOptions = [];
+  const context = vm.createContext({ AbortController, document, window: {}, fwPrivateFetch: async (url, options) => {
     calls.push(url);
+    fetchOptions.push(options);
+    if (fetchImpl) return fetchImpl(url, options);
     return { ok: true, json: async () => ({ ok: true, content: "first\n<script>alert(1)</script>\nlast" }) };
   } });
   vm.runInContext(section("window.fwFetchWorkspaceFile =", "// Keep the connected private bearer") +
     read("assets/thread_media.js") + "\n" +
     section("function appendInlineRich(", "window.fwRenderRichText ="), context);
-  return { ...context, calls };
+  return { ...context, calls, fetchOptions, getScrollCalls: () => scrollCalls };
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
 }
 
 test("chat document click requests the scoped preview and jumps to literal text", async () => {
-  const { document, appendInlineRich, calls } = dom();
+  const { document, appendInlineRich, calls, fetchOptions, getScrollCalls } = dom();
   const root = document.createElement("div");
   appendInlineRich(root, "[map](file:///C:/my%20repo/.fleet-watch/ARCHITECTURE_MAP.md:2)");
   assert.equal(calls.length, 0);
@@ -39,9 +57,92 @@ test("chat document click requests the scoped preview and jumps to literal text"
   assert.equal(button.tag, "button");
   await button.click();
   assert.deepEqual(calls, ["/v1/workspace/file?path=C%3A%2Fmy%20repo%2F.fleet-watch%2FARCHITECTURE_MAP.md"]);
+  assert.equal(fetchOptions[0].cache, "no-store");
+  assert.equal(fetchOptions[0].signal.aborted, false);
   const mark = document.body.children[0].children[2].children[1];
   assert.equal(mark.textContent, "<script>alert(1)</script>");
   assert.equal(mark.scrolled, true);
+  assert.equal(getScrollCalls(), 1);
+});
+
+test("closing a document preview before fetch resolves aborts with zero post-close work", async () => {
+  const pendingFetch = deferred();
+  let jsonCalls = 0;
+  const { document, appendInlineRich, fetchOptions, getScrollCalls } = dom(() => pendingFetch.promise);
+  const root = document.createElement("div");
+  appendInlineRich(root, "[map](file:///C:/repo/notes.md:2)");
+  const button = root.children[0];
+  const pending = button.click();
+  const dialog = document.body.children[0];
+  const [closeBtn, , body] = dialog.children;
+  assert.equal(fetchOptions[0].signal.aborted, false);
+  closeBtn.click();
+  assert.equal(fetchOptions[0].signal.aborted, true);
+  assert.equal(dialog.removed, true);
+  assert.equal(button.focused, true);
+  pendingFetch.resolve({
+    ok: true,
+    json: async () => { jsonCalls += 1; return { ok: true, content: "one\ntwo\nthree" }; }
+  });
+  await pending;
+  assert.equal(jsonCalls, 0);
+  assert.equal(body.textContent, "Loading…");
+  assert.equal(body.children.length, 0);
+  assert.equal(getScrollCalls(), 0);
+});
+
+test("closing a document preview during json parse skips detached writes and scroll", async () => {
+  const pendingJson = deferred();
+  const jsonEntered = deferred();
+  let jsonStarted = 0;
+  const { document, appendInlineRich, fetchOptions, getScrollCalls } = dom(async () => ({
+    ok: true,
+    json: () => { jsonStarted += 1; jsonEntered.resolve(); return pendingJson.promise; }
+  }));
+  const root = document.createElement("div");
+  appendInlineRich(root, "[map](file:///C:/repo/notes.md:2)");
+  const button = root.children[0];
+  const pending = button.click();
+  await jsonEntered.promise;
+  assert.equal(jsonStarted, 1);
+  const dialog = document.body.children[0];
+  const [closeBtn, , body] = dialog.children;
+  closeBtn.click();
+  assert.equal(fetchOptions[0].signal.aborted, true);
+  pendingJson.resolve({ ok: true, content: "one\ntwo\nthree", truncated: true });
+  await pending;
+  assert.equal(body.textContent, "Loading…");
+  assert.equal(body.children.length, 0);
+  assert.equal(getScrollCalls(), 0);
+});
+
+test("closing a document preview before fetch error does not write to detached body", async () => {
+  const pendingFetch = deferred();
+  const { document, appendInlineRich, fetchOptions, getScrollCalls } = dom(() => pendingFetch.promise);
+  const root = document.createElement("div");
+  appendInlineRich(root, "[map](file:///C:/repo/notes.md:2)");
+  const button = root.children[0];
+  const pending = button.click();
+  const dialog = document.body.children[0];
+  const [closeBtn, , body] = dialog.children;
+  closeBtn.click();
+  assert.equal(fetchOptions[0].signal.aborted, true);
+  pendingFetch.reject(new Error("aborted"));
+  await pending;
+  assert.equal(body.textContent, "Loading…");
+  assert.equal(body.children.length, 0);
+  assert.equal(getScrollCalls(), 0);
+});
+
+test("fwFetchWorkspaceFile omits signal when not provided and preserves error text while open", async () => {
+  const { window, document, appendInlineRich, fetchOptions } = dom(async () => { throw new Error("denied"); });
+  await assert.rejects(() => window.fwFetchWorkspaceFile("a.md", "root-1"));
+  assert.equal(fetchOptions[0].cache, "no-store");
+  assert.equal("signal" in fetchOptions[0], false);
+  const root = document.createElement("div");
+  appendInlineRich(root, "[map](file:///C:/repo/notes.md:2)");
+  await root.children[0].click();
+  assert.equal(document.body.children[0].children[2].textContent, "Document unavailable or blocked by file policy.");
 });
 
 test("unsafe paths never create document buttons", () => {
