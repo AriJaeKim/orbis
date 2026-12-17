@@ -1,3 +1,4 @@
+import { pacingAliases } from "../pacingPersistence";
 import { api } from "../api";
 import { count, object } from "./panelFeedModels";
 import { toggles, type Setting } from "./panelFeeds";
@@ -7,12 +8,6 @@ import {
 
 type Json = Record<string, unknown>;
 type PacingRegistry = Awaited<ReturnType<typeof api.providersPacing>>;
-const pacingAliases: Record<string, readonly string[]> = {
-  claude: ["claude", "anthropic"],
-  codex: ["codex", "openai"],
-  gemini: ["gemini", "antigravity", "agy"],
-};
-
 export const loadPacing = () => readPacing(null);
 
 async function readPacing(previous: PacingRegistry | null): Promise<Setting<ProviderPacingConfig>> {
@@ -25,14 +20,28 @@ function pacingSetting(state: Json, registry: PacingRegistry | null): Setting<Pr
   const pacing = object(state.provider_pacing);
   if (state.provider_pacing !== pacing) throw new Error("Invalid provider pacing");
   const value = createDefaultProviderPacing();
-  const ids = new Map<string, string>();
+  const ids = new Map<string, Record<string, string>>();
   for (const id of providerIds) {
-    const aliases = pacingAliases[id] ?? [id];
+    const aliases = pacingAliases(id);
     const rows = registry?.pacing.filter(p => aliases.includes(p.provider_id)) ?? [];
     const row = rows.find(p => p.provider_id === id) ?? rows[0];
-    const key = row?.provider_id ?? aliases.find(alias => pacing[alias] != null) ?? id;
-    ids.set(id, key);
-    const saved = object(pacing[key] ?? pacing[id]);
+    // Preserve field ownership when registry and toggle IDs differ. Refill uses
+    // the tightest cap and largest reserve across all aliases.
+    const owners: Record<string, string> = {};
+    const saved: Json = {};
+    for (const field of ["mode", "hard_cap_pct", "reserve_5h_pct", "max_streams"]) {
+      owners[field] = row?.provider_id ?? id;
+      for (const alias of aliases) {
+        const candidate = object(pacing[alias])[field];
+        const prior = saved[field];
+        if (candidate == null) continue;
+        if (prior != null && !(typeof prior === "number" && typeof candidate === "number" &&
+          (field === "reserve_5h_pct" ? candidate > prior : candidate < prior))) continue;
+        owners[field] = alias;
+        saved[field] = candidate;
+      }
+    }
+    ids.set(id, owners);
     const held = rows.some(p => p.mode === "hold") ||
       aliases.some(alias => object(pacing[alias]).mode === "hold");
     const mode = held ? "hold" : saved.mode ?? row?.mode ?? "auto";
@@ -51,15 +60,20 @@ function pacingSetting(state: Json, registry: PacingRegistry | null): Setting<Pr
       ? "Effective pacing could not be verified. Separate holds may still apply." : undefined,
     async save(next) {
       const changes: Json = {};
+      const edits = new Map<string, Json>();
       for (const id of providerIds) {
-        const key = ids.get(id) ?? id;
+        const owners = ids.get(id)!;
         const before = value[id], after = next[id];
         const patch: Json = {};
         if (before.reserve5hPct !== after.reserve5hPct) patch.reserve_5h_pct = after.reserve5hPct;
         if (before.hardCapPct !== after.hardCapPct) patch.hard_cap_pct = after.hardCapPct;
         if (before.maxParallelStreams !== after.maxParallelStreams) patch.max_streams = after.maxParallelStreams;
         if (before.mode !== after.mode) patch.mode = after.mode === "auto" ? "normal" : after.mode;
-        if (Object.keys(patch).length) changes[key] = patch;
+        edits.set(id, patch);
+        for (const [field, setting] of Object.entries(patch)) {
+          const key = owners[field];
+          changes[key] = { ...object(changes[key]), [field]: setting };
+        }
       }
       // ToggleStore validates and commits the entire map in one revision. A separate
       // pacing-mode POST would also overwrite independent config.json holds.
@@ -81,7 +95,7 @@ function pacingSetting(state: Json, registry: PacingRegistry | null): Setting<Pr
       }
       const notes = current.note ? [`Pacing settings saved. ${current.note}`] : [];
       for (const id of providerIds) {
-        const patch = object(changes[ids.get(id) ?? id]);
+        const patch = edits.get(id)!;
         const actual = current.value[id];
         if (patch.mode && actual.mode !== (patch.mode === "normal" ? "auto" : patch.mode)) {
           const status = current.note ? "was last seen in" : "is still in";
