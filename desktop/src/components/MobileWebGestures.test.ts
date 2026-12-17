@@ -3,15 +3,15 @@ import { fireEvent } from "@testing-library/react";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 
 let html: string;
-let polish: string;
+let settingsSections: string;
 let page: Document;
 beforeAll(async () => {
   const moduleName = "node:fs";
   const fs = await import(/* @vite-ignore */ moduleName);
   html = fs.readFileSync("../web/index.html", "utf8");
   page = new DOMParser().parseFromString(html, "text/html");
-  const script = page.getElementById("fwEightItemPolish20261210Script")!;
-  polish = fs.readFileSync("../web/" + script.getAttribute("src"), "utf8");
+  const script = page.getElementById("fwSettingsSectionsScript")!;
+  settingsSections = fs.readFileSync("../web/" + script.getAttribute("src"), "utf8");
 });
 afterEach(() => {
   document.body.replaceChildren();
@@ -146,9 +146,9 @@ it("opens Configure on Engine and highlights Auto-Delegate after layout", () => 
     section('$("fleetOpenDelegateSettings").addEventListener', "// Maximize Token Mode controls"),
   ].join("\n"));
   run([
-    'const localStorage = { getItem: () => JSON.stringify(["settingsDelegationGroup"]), setItem() {} };',
-    section('const COLLAPSED_KEY = "fw.settingsCollapsed.v1"', "function enhanceAllSettingsGroups()", polish),
-    'enhanceSettingGroup($("settingsDelegationGroup"));',
+    'document.defaultView.localStorage.setItem("fw.settingsCollapsed.v1", JSON.stringify(["settingsDelegationGroup"]));',
+    "window.document = document;",
+    settingsSections,
   ].join("\n"));
   const toggle = group.querySelector(".fw-sg-chevron-btn")!;
   expect(toggle.getAttribute("aria-expanded")).toBe("false");
