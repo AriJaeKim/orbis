@@ -497,10 +497,15 @@ fn expired_core_and_durable_schedules_do_not_dispatch_or_mark_journal_unknown() 
     receipts::settle(ticket, &expired, ExecutionMode::Direct).unwrap();
     let jtext = std::fs::read_to_string(&journal_file).unwrap_or_default();
     assert!(
-        !jtext.contains("outcome_unknown")
-            && !jtext.contains("OutcomeUnknown")
-            && !jtext.contains("occ-expire-after-reserve"),
-        "ticket should be released on admission timeout, got: {jtext}"
+        !jtext.contains("outcome_unknown") && !jtext.contains("OutcomeUnknown"),
+        "unexpected OutcomeUnknown in execution-journal.json: {jtext}"
     );
+    // Re-reserving the same occurrence must succeed with a fresh ticket, proving release.
+    let re_reserved = svc
+        .store()
+        .reserve_execution(&run2)
+        .expect("re-reserve must not fail with Backlogged/Conflict")
+        .expect("released ticket must allow a fresh reservation");
+    re_reserved.release().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
