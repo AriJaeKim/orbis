@@ -36,7 +36,7 @@ Line counts include inline tests.
 | Crate | Targets | Module files | Entry points and largest sources (lines) |
 | --- | --- | --- | --- |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 22 | `lib.rs (1137)`, `main.rs (15)`, `doctor.rs (2047)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
-| fw-contract | `lib fw_contract` | 7 | `lib.rs (219)`, `work.rs (589)`, `delegation_contract.rs (545)`, `settings.rs (274)` |
+| fw-contract | `lib fw_contract` | 7 | `lib.rs (219)`, `work.rs (615)`, `delegation_contract.rs (545)`, `settings.rs (274)` |
 | fw-core | `lib fw_core` | 63 | `lib.rs (58)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (1933)` |
 | fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 687 | `lib.rs (164)`, `main.rs (433)`, `web_host_routes.rs (10551)`, `http.rs (10395)`, `sse.rs (2928)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 24 | `lib.rs (27)`, `main.rs (96)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2231)`, `core_compat/storage.rs (1585)` |
@@ -557,6 +557,8 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 5. The shared packet builder in context_packet.rs reserves mandatory rules first. The daemon reads excluded_paths from rag-policy.json before source access.
 6. project_memory/routine.rs saves explicit browser preferences at dispatch. Task completion archives them. The project memory API returns audit rows and accepts restore requests.
 7. http/peer_export.rs checks the original task before tailnet serialization. Only sanitized learning deltas up to 4 KiB may accompany a peer receipt.
+8. http/peers.rs binds workers to a peer session and rechecks the receiver's project allowlist on handoff.
+   workload_balancer/linked.rs filters results and limits each summary and log excerpt to 8 KiB.
 
 ## Test Suites & CI Verification Gates
 

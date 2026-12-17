@@ -213,8 +213,9 @@ impl ThreadStore {
     pub(crate) fn latest_peer_delegates(
         &self,
         limit: usize,
+        owner: &str,
     ) -> Result<Vec<DelegateRun>, StoreError> {
-        self.latest_matching_delegates(limit, |run| run.parent_thread_id.starts_with("peer_"))
+        self.latest_matching_delegates(limit, |run| crate::workload_balancer::linked::owned(owner, run))
     }
 
     fn latest_matching_delegates(

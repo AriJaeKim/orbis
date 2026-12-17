@@ -10,7 +10,7 @@
    on the sender to let its local node compete for those jobs.
 3. On the sender, enter the receiving computer's HTTPS URL and its Orbis username and password.
    Use a trusted computer only. The receiving daemon can see the original prompt and supplied task
-   metadata. A peer can see IDs, providers, models, states and update times for peer workers.
+   metadata. A peer can see IDs, providers, models, states and update times for its own workers.
    Repeat on the other computer for two-way placement. Existing Tailscale discovery remains
    separate. LAN pairing uses an explicit address and does not scan the subnet.
 4. Check the peer's RAM, active jobs, provider capabilities and workers. A fresh link may
@@ -23,18 +23,31 @@
 
 The sender exchanges the password once over verified TLS for a scoped session. It retains
 only the session in memory. There is no fallback to a local API token. A peer session can
-read the receiving node's own report, submit a local-only read-only delegate and sign out.
-It cannot manage links, relay work, request worktrees or read transcripts. Remote work
-runs under a dedicated parent on the receiver. Inspect logs or cancel there.
+read the local report, fetch its own worker results, list shared projects, submit read-only
+work and sign out. It cannot manage links, relay work, request worktrees or browse threads.
+Each worker has a dedicated parent on the receiver. Signing in again starts a new session
+without access to previous results. Cancel work on the receiver.
 
-For linked placement, send `POST /v1/delegates` with `target_node: "auto"`,
-`permission_mode: "read_only"` and a portable task kind such as `research`.
-Use a parent without a project and keep a stable client request ID. When using
-`provider: "auto"`, enable Full Fleet and choose an eligible peer role. Provider selection
-alone never opts into linked placement. Remote status includes metadata only. Read the
-result on the receiving computer.
-The daemon compares eligible workers using its balance policy after admission checks.
-Unknown, stale and saturated samples cannot win. Existing local safety holds still apply.
-Remote rows in `GET /v1/delegates` carry `target_node` and `remote_id`. They consume slots
-on the host that runs them. The peer report includes up to 128 recent delegates under `peer_*` parents.
-A failed delivery is reconciled on that host only. No automatic retry runs a second copy.
+## Send work
+
+For automatic placement, use a project-free parent, a portable task such as research,
+an explicit read-only permission and a stable client request ID. Set the target node to
+auto to compare eligible computers. With Full Fleet, an eligible peer role and mesh
+preference enabled, an auto provider can also use a healthy linked worker without an
+explicit target. Unknown, stale and saturated samples cannot win.
+
+For project handoff, choose **Allow incoming read-only work** on the receiver. Select
+the projects to share and save. The list starts empty. All authenticated peer sessions
+can see the selected active projects and submit tasks to them. On the sender, choose a
+worker model on the peer card, enter a task and click **Hand off** beside the project.
+The current thread supplies the parent ID. Its history stays local. The sender posts to
+`/v1/delegates` with a named target node and `remote_project_id`. An unavailable target
+fails the request. The daemon never retries the work on a different computer.
+
+## Check results
+
+Choose **View result** for a worker on its peer card or use
+`GET /v1/delegates/{node}:{remote_id}`. The report lists up to 128 workers for this
+session. Direct lookup also works for older workers. Each summary, receipt summary and
+optional delegate log is filtered and limited to 8 KiB. Logs require capture on the
+receiver. Numeric exit codes are unknown when the runner only records terminal state.

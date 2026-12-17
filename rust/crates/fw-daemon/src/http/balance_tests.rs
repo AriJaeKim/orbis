@@ -206,7 +206,60 @@ fn peer_link_requires_explicit_read_only_and_matches_agy_catalog() {
 }
 
 #[test]
-fn peer_auto_provider_needs_target_opt_in_even_with_mesh_preference() {
+fn peer_handoff_pins_the_exact_link_and_never_falls_back_to_local() {
+    let (root, svc, stub) = session_harness();
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
+    balancer.simulated_link();
+    let mut body = json!({
+        "id":"handoff_id","provider":"codex","model":"gpt-6.2-sol",
+        "parent_thread_id":"main-console","permission_mode":"read_only","task_kind":"research",
+        "prompt":"Summarize", "target_node":"linked.example.org","remote_project_id":"shared"
+    });
+    let place = |input: &Value| {
+        place_delegate(
+            input.to_string().as_bytes(),
+            &svc,
+            &Snapshot {
+                status: &status(),
+                providers: &providers(),
+            },
+            None,
+            None,
+            BalanceContext {
+                authenticated: true,
+                balancer: Some(&balancer),
+                ..Default::default()
+            },
+            at(NOW),
+        )
+    };
+    for (key, value) in [
+        ("remote_project_id", "other"),
+        ("target_node", "unlinked.example.org"),
+        ("target_node", "local"),
+        ("target_node", "auto"),
+        ("permission_mode", "supervised"),
+    ] {
+        let mut bad = body.clone();
+        bad[key] = json!(value);
+        assert!(place(&bad).is_err(), "{key}={value}");
+    }
+    body["prompt_context"] = json!("private context");
+    let DelegatePlacement::Remote {
+        endpoint, input, ..
+    } = place(&body).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(endpoint.name, "linked.example.org");
+    assert_eq!(input.remote_project_id.as_deref(), Some("shared"));
+    assert_eq!(input.target_node.as_deref(), Some("local"));
+    assert!(input.prompt_context.is_none());
+    assert!(stub.recorded_runs().is_empty());
+}
+
+#[test]
+fn peer_auto_provider_uses_implicit_link_only_with_mesh_preference() {
     let (root, svc, stub) = session_harness();
     let policy = AutoPolicyStore::new(&root);
     let toggles = ToggleStore::new(&root);
@@ -257,11 +310,11 @@ fn peer_auto_provider_needs_target_opt_in_even_with_mesh_preference() {
             .unwrap_or_else(|err| panic!("{id}: {}", body(&err)));
             match placement {
                 DelegatePlacement::Local(response) => {
-                    assert!(!explicit, "{id}: {}", body(&response));
+                    assert!(!prefer && !explicit, "{id}: {}", body(&response));
                     stub.finish_success(&id, "done").unwrap();
                 }
                 DelegatePlacement::Remote { input, .. } => {
-                    assert!(explicit, "{id}");
+                    assert!(prefer || explicit, "{id}");
                     assert_eq!(input.provider, "codex");
                 }
             }
@@ -271,7 +324,7 @@ fn peer_auto_provider_needs_target_opt_in_even_with_mesh_preference() {
 
 #[test]
 fn peer_http_routes_accept_scoped_work_but_reject_relay_and_arbitrary_projects() {
-    let (root, svc, _) = session_harness();
+    let (root, svc, stub) = session_harness();
     let svc = Arc::new(svc);
     crate::auth_store::init(&root, "owner", "test").unwrap();
     let mut server = LoopbackServer::bind(0, Some(bearer()))
@@ -336,7 +389,100 @@ fn peer_http_routes_accept_scoped_work_but_reject_relay_and_arbitrary_projects()
     assert_eq!(report["agents"].as_array().unwrap().len(), 1);
     assert_eq!(report["agents"][0]["id"], "del_peer");
     assert!(!report.to_string().contains("Summarize"));
+    let result_path = "/v1/peers?scope=result&id=del_peer";
+    assert_eq!(send(&get(result_path, &header)).0, 403);
+    assert_eq!(
+        send(&get("/v1/peers?scope=result&id=private", &peer)).0,
+        404
+    );
+    let (_, login) = send(&post(
+        "/v1/auth/login",
+        "",
+        br#"{"username":"owner","password":"test","scope":"peer"}"#,
+    ));
+    let other = auth(&format!("Peer {}", login["peer_session"].as_str().unwrap()));
+    assert_eq!(send(&get(result_path, &other)).0, 404);
+    assert_eq!(
+        send(&get("/v1/peers?scope=local", &other)).1["agents"],
+        json!([])
+    );
+    stub.finish_success("del_peer", "Answer from worker")
+        .unwrap();
+    let (status, result) = send(&get(result_path, &peer));
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["delegate"]["state"], "completed");
+    assert_eq!(result["summary"], "Answer from worker");
+    assert!(result["exit_code"].is_null());
+    assert!(!result.to_string().contains("Summarize"));
+    assert_eq!(send(&get("/v1/peers?scope=projects", &peer)).0, 403);
+    let handoff = |body: &Value| {
+        send(&post(
+            "/v1/peers?scope=handoff",
+            &peer,
+            body.to_string().as_bytes(),
+        ))
+    };
+    input["id"] = json!("transferred");
+    input["remote_project_id"] = json!("shared");
+    assert_eq!(handoff(&input).0, 403);
+    let projects = json!([
+        {"id":"shared","name":"Library","repoTag":"books","workspace":"C:\\private","goal":"personal"},
+        {"id":"hidden","name":"Private"},
+        {"id":"bad","name":"C:\\private"},
+        {"id":"old","name":"Old","archived":true}
+    ]);
+    std::fs::write(root.join("projects.json"), projects.to_string()).unwrap();
+    let patch = br#"{"fleet_sharing":{"shared_project_ids":["shared","bad","old"]}}"#;
+    assert_eq!(
+        send(&json_request("PATCH", "/v1/toggles", &header, patch)).0,
+        200
+    );
+    let (code, data) = send(&get("/v1/peers?scope=projects", &peer));
+    assert_eq!(code, 200, "{data}");
+    assert_eq!(
+        data["projects"],
+        json!([{"id":"shared","name":"Library","repoTag":"books"}])
+    );
+    assert_eq!(
+        send(&get("/v1/peers?scope=local", &peer)).1["projects"],
+        data["projects"]
+    );
+    assert_eq!(submit(&input).0, 403);
+    for (field, bad) in [
+        ("remote_project_id", json!("hidden")),
+        ("permission_mode", json!("supervised")),
+        ("capability_grant", json!({"delegate":true})),
+        ("target_node", json!("auto")),
+        ("capability_grant", json!({"edit":true})),
+    ] {
+        let mut invalid = input.clone();
+        invalid[field] = bad;
+        assert_eq!(handoff(&invalid).0, 403, "{field}");
+    }
+    let mut unsafe_task = input.clone();
+    unsafe_task["prompt"] = json!("read C:\\private\\file");
+    assert_eq!(handoff(&unsafe_task).0, 409);
+    let (status, receipt) = handoff(&input);
+    assert_eq!(status, 201, "{receipt}");
+    let run = svc.get_delegate("transferred").unwrap();
+    assert_eq!(
+        svc.get_thread(&run.parent_thread_id)
+            .unwrap()
+            .project_id
+            .as_deref(),
+        Some("shared")
+    );
+    assert_eq!(
+        run.capability_grant,
+        fw_contract::delegation_contract::CapabilityGrant::NONE
+    );
+    stub.finish_failure("transferred", "C:\\private\\key")
+        .unwrap();
+    let (_, failed) = send(&get("/v1/peers?scope=result&id=transferred", &peer));
+    assert_eq!(failed["error"], "failed");
+    assert!(!failed.to_string().contains("private"));
     assert_eq!(send(&post("/v1/auth/logout", &peer, b"")).0, 200);
+    assert_eq!(send(&get(result_path, &peer)).0, 401);
     assert_eq!(send(&get("/v1/peers?scope=local", &peer)).0, 401);
     let _ = std::fs::remove_dir_all(root);
 }

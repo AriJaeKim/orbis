@@ -59,7 +59,11 @@ pub(crate) fn dispatch(
     before_send: impl FnOnce() -> Result<(), Response>,
 ) -> Response {
     let mut admission = None;
-    let result = request(store, endpoint, "/v1/delegates", Some(input), || {
+    let path = if input.handoff() {
+        if endpoint.session.is_none() { return dispatch_error(403, "peer_session_required", endpoint, id); }
+        "/v1/peers?scope=handoff"
+    } else { "/v1/delegates" };
+    let result = request(store, endpoint, path, Some(input), || {
         admission = Some(before_send());
         admission.as_ref()?.as_ref().ok().copied()
     });
@@ -202,6 +206,12 @@ pub(crate) fn login(
 
 pub(crate) fn logout(store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint) -> bool {
     matches!(request(store, endpoint, "/v1/auth/logout", Some(&json!({})), || Some(())), Some((200, _)))
+}
+
+pub(crate) fn result(store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, id: &str) -> Option<(u16, Vec<u8>)> {
+    endpoint.session.as_ref()?;
+    crate::threads::validate_id(id).ok()?;
+    request::<()>(store, endpoint, &format!("/v1/peers?scope=result&id={id}"), None, || Some(()))
 }
 
 pub(crate) fn report(store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint) -> Option<(u16, Vec<u8>)> {

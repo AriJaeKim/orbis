@@ -520,8 +520,9 @@ impl SessionService {
     pub(crate) fn list_peer_delegates(
         &self,
         limit: usize,
+        owner: &str,
     ) -> Result<Vec<DelegateRun>, ServiceError> {
-        let runs = self.read_store()?.latest_peer_delegates(limit)?;
+        let runs = self.read_store()?.latest_peer_delegates(limit, owner)?;
         Ok(Self::redact_delegates(runs))
     }
 

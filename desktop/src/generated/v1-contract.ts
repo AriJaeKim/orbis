@@ -229,6 +229,7 @@ export type PaceModel = {
   tier: string;
 };
 export type PatchProjectMemory = Memory.PatchProjectMemory;
+export type PeerReceipt = Delegation.PeerReceipt;
 export type PendingApproval = {
   category: string;
   id: string;

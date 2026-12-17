@@ -12,29 +12,36 @@ function mount() {
   const boxes = [{value:"codex", checked:false}, {value:"agy", checked:false}];
   const share = {querySelectorAll: () => boxes, querySelector: () => ({})};
   const make = () => ({
-    children: [], append(...nodes) { this.children.push(...nodes); },
+    selectedIndex: 0, setAttribute(k,v) { this[k] = v; }, children: [], append(...nodes) { this.children.push(...nodes); },
     replaceChildren(...nodes) { this.children = nodes; },
   });
   const panel = make();
   const list = make();
-  const selectors = {"form":form, "[role=status]":status, "[data-share]":share, "[data-linked]":list};
+  const output = {};
+  const options = make();
+  const projectForm = {querySelector: key => key === "button" ? {} : options};
+  const selectors = {"[data-options]":options, "[data-projects]":projectForm, "[data-output]":output, "form":form, "[role=status]":status, "[data-share]":share, "[data-linked]":list};
   const section = {querySelector: key => selectors[key], open:true};
   const document = {
     getElementById: id => id === "overviewParallelLanesPanel" ? panel : null,
     createElement: tag => tag === "details" ? section : make()
   };
-  const window = { setInterval(fn) { this.poll = fn; } };
+  const window = { __fwActiveChatThreadId:"source", crypto:{randomUUID:() => "uuid"}, setInterval(fn) { this.poll = fn; } };
   let peers = [];
   const fetch = async (url, opts) => {
     calls.push({url,opts});
-    return {ok:true, json:async () => ({peers, revoked:false, policy:{local_capabilities:["os:linux","provider:codex"], max_heavy_jobs:2}})};
+    return {ok:true, json:async () => ({
+      projects:[{id:"one",name:"One"},{id:"two",name:"Two"},{id:"old",archived:true}],
+      toggles:{fleet_sharing:{shared_project_ids:["one"]}},
+      delegate:{id:"office.test:worker",state:"completed",summary:"<img>",peer_receipt:{summary:"verified"},transcript:"done"},
+      peers, revoked:false, policy:{local_capabilities:["os:linux","provider:codex"], max_heavy_jobs:2}})};
   };
   const filename = path.resolve(__dirname, "../web/assets/peer_nodes.js");
   vm.runInNewContext(fs.readFileSync(filename, "utf8"), {window, document, fetch}, {
     filename, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
   });
   assert.equal(panel.children[0],section);
-  return {calls, status, form, share, boxes, window, section, list, set: rows => {peers = rows;}};
+  return {calls, output, options, projectForm, status, form, share, boxes, window, section, list, set: rows => {peers = rows;}};
 }
 const event = {preventDefault() {}};
 
@@ -72,4 +79,40 @@ test("sharing preserves unrelated balance policy and capabilities", async () => 
   await share.onsubmit(event);
   assert.equal(calls.at(-1).url, "/v1/delegation/balance/policy");
   assert.deepEqual(JSON.parse(calls.at(-1).opts.body),{local_capabilities:["os:linux","provider:codex","provider:agy"],max_heavy_jobs:2});
+});
+
+test("read-only handoff and results stay on the local daemon", async () => {
+  const {set, window, list, output, calls} = mount();
+  set([{node_id:"office.test", status:"online", results:true, models:{codex:["model-a"]},
+    capacity:{capabilities:["provider:codex"]},projects:[{id:"one",name:"Library",repoTag:"books"}],
+    agents:[{id:"worker",model:"model-a",state:"completed"}]}]);
+  await window.poll();
+  const nodes = list.children[0].children;
+  assert.ok(nodes.some(el => el.textContent === "Library · books"));
+  await nodes.find(el => el.textContent === "View result").onclick();
+  assert.equal(calls.at(-1).url, "/v1/delegates/office.test:worker");
+  assert.match(output.textContent, /<img>/);
+  assert.match(output.textContent, /done/);
+  assert.match(output.textContent, /verified/);
+  assert.equal(output.innerHTML, undefined);
+  nodes.find(el => el.placeholder).value = "Summarize";
+  await nodes.find(el => el.textContent === "Hand off to Library").onclick();
+  assert.equal(calls.at(-1).url, "/v1/delegates");
+  assert.deepEqual(JSON.parse(calls.at(-1).opts.body), {
+    id:"del_uuid", parent_thread_id:"source", prompt:"Summarize", provider:"codex",
+    model:"model-a", target_node:"office.test", remote_project_id:"one",
+    task_kind:"research",permission_mode:"read_only"
+  });
+});
+
+test("receiver explicitly selects active projects and can revoke all", async () => {
+  const {section, projectForm, options, calls} = mount();
+  await section.ontoggle();
+  const boxes = options.children.map(label => label.children[0]);
+  assert.deepEqual(boxes.map(b => b.checked), [true, false]);
+  boxes[0].checked = false;
+  await projectForm.onsubmit(event);
+  assert.equal(calls.at(-1).url, "/v1/toggles");
+  assert.equal(calls.at(-1).opts.method, "PATCH");
+  assert.deepEqual(JSON.parse(calls.at(-1).opts.body), {fleet_sharing:{shared_project_ids:[]}});
 });

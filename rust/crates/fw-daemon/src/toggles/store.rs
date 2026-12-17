@@ -180,6 +180,9 @@ impl ToggleStore {
             if let Some(v) = fs_patch.rag {
                 next.fleet_sharing.rag = v;
             }
+            if let Some(ids) = &fs_patch.shared_project_ids {
+                next.fleet_sharing.shared_project_ids.clone_from(ids);
+            }
             if let Some(v) = fs_patch.skills {
                 next.fleet_sharing.skills = v;
             }
