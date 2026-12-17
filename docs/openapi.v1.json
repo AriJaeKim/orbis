@@ -4351,6 +4351,25 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/peers/pairing-code": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Generate a one-time peer pairing code",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/projects": {
       "get": {
         "responses": {

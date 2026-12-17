@@ -102,6 +102,7 @@ fn write_json_object(path: &std::path::Path, object: &Map<String, Value>) -> io:
 }
 
 const AUTH_STATUS: &str = "/v1/auth/status";
+const AUTH_PAIRING: &str = "/v1/peers/pairing-code";
 const AUTH_LOGIN: &str = "/v1/auth/login";
 const AUTH_LOGOUT: &str = "/v1/auth/logout";
 const AUTH_RESET: &str = "/v1/auth/reset";

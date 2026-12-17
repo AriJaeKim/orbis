@@ -68,6 +68,7 @@ export const V1_ROUTES = Object.freeze({
   getPacing: "/v1/pacing",
   getPeers: "/v1/peers",
   postPeers: "/v1/peers",
+  postPeersPairingCode: "/v1/peers/pairing-code",
   getProjects: "/v1/projects",
   getProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
   postProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",

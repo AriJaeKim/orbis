@@ -8,7 +8,13 @@
 2. Keep fleet service sharing enabled. In Parallel Work Lanes → Peer computers → Allow incoming read-only work, select the
    installed providers you want this machine to offer and save. Configure the same capabilities
    on the sender to let its local node compete for those jobs.
-3. On the sender, enter the receiving computer's HTTPS URL and its Orbis username and password.
+3. On the signed-in receiver, open Settings > General > Peer Nodes and select Generate pairing code.
+   On the sender, open Parallel Work Lanes > Peer computers, enter the receiver's private HTTPS URL
+   and paste the code. Select Link computer. The username and password remain an alternative.
+   Each code works once for five minutes. Regenerating it or signing out invalidates the unused code.
+   The receiver uses POST /v1/peers/pairing-code. The sender uses POST /v1/peers with action
+   `link`, `url` and `pairing_code`. The MCP tool `environment_link` accepts those last two fields.
+   Use a client that keeps tool inputs private. Never paste the code into chat or logs.
    Use a trusted computer only. The receiving daemon can see the original prompt and supplied task
    metadata. A peer can see IDs, providers, models, states and update times for its own workers.
    Repeat on the other computer for two-way placement. Existing Tailscale discovery remains

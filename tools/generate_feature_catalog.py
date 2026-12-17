@@ -133,8 +133,11 @@ def evidence(settings, tools):
         ("web/assets/peer_nodes.js", "V1_ROUTES.postPeers"),
         ("web/assets/peer_nodes.js", "V1_ROUTES.postDelegates"),
         ("web/assets/peer_nodes.js", "V1_ROUTES.getDelegates"),
+        ("web/assets/peer_nodes.js", "V1_ROUTES.postPeersPairingCode"),
         ("rust/crates/fw-daemon/src/http/peers.rs", "shared_projects("),
         ("rust/crates/fw-daemon/src/workload_balancer/linked.rs", "tailnet_dispatch::result("),
+        ("rust/crates/fw-daemon/src/http/auth.rs", "auth_store::redeem_pairing("),
+        ("rust/crates/fw-mcp/src/tools/mod.rs", "environment_link::handle_call("),
         ("rust/crates/fw-daemon/src/http.rs", "peers::respond("),
         ("rust/crates/fw-daemon/src/delegate_placement.rs", "filtered_snapshot("),
         ("rust/crates/fw-daemon/src/http/session_routes.rs", "extend_delegates("),
@@ -144,8 +147,8 @@ def evidence(settings, tools):
     ) else "Partially Wired / Drifted"
     details[ROUTING].append(
         f"**Peer computers** \u00b7 {peer_status}. Open Parallel Work Lanes, then Peer computers. "
-        "Choose providers on the receiving computer. Enter its private HTTPS address and Orbis login "
-        "on the sender. Link in both directions for reciprocal work. Links last for the daemon session. "
+        "Choose providers and generate a single-use code under Settings > Peer Nodes. Enter the private HTTPS address and code or Orbis login "
+        "on the sender or use environment_link with a code. Link in both directions for reciprocal work. Links last for the daemon session. "
         "GET /v1/peers reports capacity and worker metadata. POST /v1/delegates with target_node "
         "set to auto and permission_mode set to read_only can place portable tasks from project-free threads. "
         "Full Fleet with mesh preference also supports implicit auto placement. "

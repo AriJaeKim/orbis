@@ -136,6 +136,8 @@ struct State {
     recovery: Vec<(Salt, Hash)>,
     sessions: Vec<Session>,
     failures: Vec<Failure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pairing: Option<PairingGrant>,
 }
 fn digest(value: &str) -> Hash {
     Sha256::digest(value.as_bytes()).into()
@@ -173,6 +175,7 @@ impl State {
             .checked_add(1)
             .ok_or_else(|| invalid("epoch overflow"))?;
         self.sessions.clear();
+        self.pairing = None;
         self.failures.clear();
         self.recovery.clear();
         let mut codes = Vec::with_capacity(CODE_COUNT);
@@ -387,6 +390,7 @@ pub fn init(root: &Path, username: &str, password: &str) -> io::Result<Vec<Strin
             verifier: vec![],
             recovery: vec![],
             sessions: vec![],
+            pairing: None,
             failures: vec![],
         },
     };
@@ -409,6 +413,52 @@ pub fn reset_password(root: &Path, password: &str) -> io::Result<Vec<String>> {
     let codes = tx.state.rotate(password)?;
     tx.save()?;
     Ok(codes)
+}
+
+pub(crate) const PAIRING_TTL_SECS: u64 = 300;
+
+#[derive(Serialize, Deserialize)]
+struct PairingGrant {
+    digest: Hash,
+    issuer: Hash,
+    created: u64,
+}
+
+pub(crate) fn pairing_code(
+    root: &Path, environment: RuntimeEnvironment, now: u64, owner: &str,
+) -> io::Result<Option<String>> {
+    let mut tx = Transaction::load(root)?;
+    let issuer = digest(owner);
+    if tx.state.session_index(environment, &issuer, Some(now), false).is_none() {
+        return Ok(None);
+    }
+    let code = hex::encode(random::<16>()?);
+    tx.state.pairing = Some(PairingGrant { digest: digest(&code), issuer, created: now });
+    tx.save()?;
+    Ok(Some(code))
+}
+
+pub(crate) fn redeem_pairing(
+    root: &Path, environment: RuntimeEnvironment, source: &str, now: u64, code: &str,
+) -> io::Result<AuthResult<String>> {
+    // Validate, consume and issue under the same auth-store lock and atomic save.
+    let mut tx = Transaction::load(root)?;
+    let s = &mut tx.state;
+    let source = digest(source);
+    if s.remaining(source, now) > 0 {
+        return Ok(AuthResult::Locked);
+    }
+    if !s.pairing.as_ref().is_some_and(|grant| {
+        now.checked_sub(grant.created).is_some_and(|age| age < PAIRING_TTL_SECS)
+            && equal(&grant.digest, &digest(code)).is_ok()
+            && s.session_index(environment, &grant.issuer, Some(now), false).is_some()
+    }) {
+        let result = s.fail(source, now);
+        tx.save()?;
+        return Ok(result);
+    }
+    s.pairing = None;
+    grant_session(tx, environment, source, now, None)
 }
 
 pub(crate) enum AuthResult<T> {
@@ -453,6 +503,12 @@ pub(crate) fn issue(
         tx.save()?;
         return Ok(result);
     }
+    grant_session(tx, environment, source, now, browser)
+}
+
+fn grant_session(mut tx: Transaction, environment: RuntimeEnvironment, source: Hash, now: u64,
+    browser: Option<bool>) -> io::Result<AuthResult<String>> {
+    let s = &mut tx.state;
     s.failures.retain(|f| f.source != source);
     let id = hex::encode(random::<SESSION_BYTES>()?);
     if s.sessions.len() >= MAX_SESSIONS {
@@ -540,6 +596,27 @@ mod tests {
     use RuntimeEnvironment::{Production, Staging};
     const USER: &str = "owner";
     const PASS: &str = "first test password";
+    #[test]
+    fn pairing_code_expires_rotates_and_respects_lockout_and_logout() {
+        let (root, _) = fixture();
+        let owner = issue(&root);
+        let mint = || pairing_code(&root, Production, 1, &owner).unwrap().unwrap();
+        let redeem = |code: &str, now, source: &str| redeem_pairing(
+            &root, Production, source, now, code,
+        ).unwrap();
+        let old = mint();
+        let code = mint();
+        assert!(matches!(redeem(&old, 1, "a"), AuthResult::Denied));
+        assert!(matches!(redeem(&code, 1 + PAIRING_TTL_SECS, "b"), AuthResult::Denied));
+        assert!(matches!(redeem_pairing(&root, Staging, "c", 1, &code).unwrap(), AuthResult::Denied));
+        for _ in 0..LOCKOUT_THRESHOLD {
+            let _ = redeem("bad", 1, "d");
+        }
+        assert!(matches!(redeem(&code, 1, "d"), AuthResult::Locked));
+        session(&root, Production, "local", 1, Some(&owner), true).unwrap();
+        assert!(matches!(redeem(&code, 1, "e"), AuthResult::Denied));
+    }
+
     #[test]
     fn auth_lock_unlocks_on_drop_even_with_duplicated_handle() {
         let root = crate::storage::tests::temp_root("fw-auth-lock");

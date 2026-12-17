@@ -68,6 +68,7 @@ export const V1_ROUTES = Object.freeze({
   getPacing: "/v1/pacing",
   getPeers: "/v1/peers",
   postPeers: "/v1/peers",
+  postPeersPairingCode: "/v1/peers/pairing-code",
   getProjects: "/v1/projects",
   getProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
   postProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
@@ -334,6 +335,9 @@ export const V1_CLIENT = Object.freeze({
   },
   async postPeers<T>(request: Request<"POST", typeof V1_ROUTES.postPeers, T>) {
     return request("POST", V1_ROUTES.postPeers);
+  },
+  async postPeersPairingCode<T>(request: Request<"POST", typeof V1_ROUTES.postPeersPairingCode, T>) {
+    return request("POST", V1_ROUTES.postPeersPairingCode);
   },
   async getProjects<T>(request: Request<"GET", typeof V1_ROUTES.getProjects, T>) {
     return request("GET", V1_ROUTES.getProjects);

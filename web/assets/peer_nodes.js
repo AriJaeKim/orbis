@@ -1,6 +1,45 @@
 ﻿// Peer sessions live on the daemon. The browser only talks to its own daemon.
 (() => {
   "use strict";
+  const settings = document.getElementById("settingsPageGeneral");
+  if (settings && !document.getElementById("peerPairing")) {
+    const group = document.createElement("div");
+    group.className = "setting-group";
+    group.id = "peerPairing";
+    group.innerHTML = `<div class="setting-group-label">Peer Nodes</div>
+      <p>Share only with a trusted sender. Each code works once for five minutes and replaces the previous code.</p>
+      <button class="mini-btn" type="button">Generate pairing code</button>
+      <output class="mono" style="overflow-wrap:anywhere"></output>`;
+    settings.append(group);
+    const button = group.querySelector("button");
+    const output = group.querySelector("output");
+    const backdrop = document.getElementById("settingsBackdrop");
+    let timer;
+    let version = 0;
+    function clearCode() {
+      version++;
+      window.clearTimeout(timer);
+      output.textContent = "";
+    }
+    button.onclick = async () => {
+      clearCode();
+      const current = version;
+      button.disabled = true;
+      try {
+        const { V1_ROUTES } = await import("./generated/v1-routes.js");
+        const result = await request(V1_ROUTES.postPeersPairingCode, {});
+        if (current !== version) return;
+        output.textContent = result.pairing_code;
+        timer = window.setTimeout(clearCode, result.expires_in_s * 1000);
+      } catch {
+        if (current === version) output.textContent = "Sign in to Orbis and try again.";
+      } finally { button.disabled = false; }
+    };
+    new MutationObserver(() => {
+      if (!backdrop.classList.contains("is-open")) clearCode();
+    }).observe(backdrop, {attributes:true, attributeFilter:["class"]});
+    window.addEventListener("pagehide", clearCode);
+  }
   const panel = document.getElementById("overviewParallelLanesPanel");
   if (!panel || document.getElementById("peerNodes")) return;
   const section = document.createElement("details");
@@ -8,12 +47,13 @@
   section.className = "stack";
   section.innerHTML = `
     <summary class="panel-title">Peer computers</summary>
-    <p>Use the other computer’s Orbis login. Link from both computers for two-way access.
+    <p>Use a code from the other computer’s Settings → Peer Nodes or its Orbis login. Link from both computers for two-way access.
     Links last until sign-out, expiry or daemon restart. Only share work with trusted computers.</p>
     <form class="stack" autocomplete="off">
       <label>Peer HTTPS address <input name="url" type="url" placeholder="https://worker.example.net:8444" required></label>
-      <label>Orbis username <input name="username" required autocomplete="off"></label>
-      <label>Orbis password <input name="password" type="password" autocomplete="new-password" required></label>
+      <label>Pairing code <input name="pairing_code" type="password" autocomplete="off" maxlength="32"></label>
+      <label>Orbis username <input name="username" autocomplete="off"></label>
+      <label>Orbis password <input name="password" type="password" autocomplete="new-password"></label>
       <div><button class="mini-btn is-accent" type="submit">Link computer</button></div>
     </form>
     <p role="status"></p>
@@ -178,20 +218,23 @@
     if (output) { output.hidden = true; output.textContent = ""; }
     status.textContent = "Connecting…";
     try {
-      const { V1_ROUTES } = await routes();
+      const { V1_ROUTES } = await import("./generated/v1-routes.js");
       const result = await request(V1_ROUTES.postPeers, body);
       render(result.peers);
       status.textContent = result.revoked === false ? "Unlinked locally. Remote sign-out unconfirmed." :
         body.action === "link" ? "Computer linked." : "Unlinked.";
       window.refreshParallelWorkLanes?.();
     } catch {
-      status.textContent = "Could not update peer. Check the private HTTPS address, certificate and Orbis login.";
+      status.textContent = "Could not update peer. Check the private HTTPS address, certificate and code or login.";
     } finally { busy = false; }
   }
   form.onsubmit = event => {
     event.preventDefault();
-    const {url, username, password} = form.elements;
-    const body = {action: "link", url: url.value.trim(), username: username.value, password: password.value};
+    const {url, username, password, pairing_code} = form.elements;
+    const code = pairing_code.value.trim();
+    const body = {action: "link", url: url.value.trim(), ...(code
+      ? {pairing_code: code} : {username: username.value, password: password.value})};
+    pairing_code.value = "";
     password.value = "";
     return change(body);
   };
@@ -200,7 +243,7 @@
         || Array.from(list.querySelectorAll?.("textarea") || []).some(t => t.value)) return;
     const current = ++generation;
     try {
-      const { V1_ROUTES } = await routes();
+      const { V1_ROUTES } = await import("./generated/v1-routes.js");
       const result = await request(V1_ROUTES.getPeers);
       if (current === generation) render(result.peers);
     } catch {
@@ -210,7 +253,7 @@
   share.onsubmit = async event => {
     event.preventDefault();
     try {
-      const { V1_ROUTES } = await routes();
+      const { V1_ROUTES } = await import("./generated/v1-routes.js");
       const {policy} = await request(V1_ROUTES.getDelegationBalance);
       const managed = boxes.map(box => "provider:" + box.value);
       const caps = policy.local_capabilities.filter(key => !managed.includes(key));
@@ -252,7 +295,7 @@
   }
   section.ontoggle = async () => {
     if (!section.open) {
-      form.elements.password.value = "";
+      form.elements.password.value = form.elements.pairing_code.value = "";
       viewing++;
       if (output) { output.hidden = true; output.textContent = ""; }
       return;
@@ -261,7 +304,7 @@
     const save = share.querySelector("button");
     save.disabled = true;
     try {
-      const { V1_ROUTES } = await routes();
+      const { V1_ROUTES } = await import("./generated/v1-routes.js");
       const {policy} = await request(V1_ROUTES.getDelegationBalance);
       if (projectForm) await loadProjects(V1_ROUTES);
       for (const box of boxes) box.checked = policy.local_capabilities.includes("provider:" + box.value);

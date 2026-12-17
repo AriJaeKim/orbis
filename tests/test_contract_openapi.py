@@ -48,6 +48,8 @@ class ContractTests(unittest.TestCase):
                 with self.subTest(path=path, verb=verb):
                     self.assertIn(operation["x-audience"], {"Ui", "Operator", "Internal"})
                     security = [] if path in ("/v1/health", "/v1/auth/status", "/v1/auth/login") else [{"bearerAuth": []}]
+                    if path == "/v1/peers/pairing-code":
+                        security = [{name: []} for name in SESSION_SCHEMES]
                     if path == LOGOUT:
                         security = [{name: []} for name in SESSION_SCHEMES] + [{}]
                     self.assertEqual(operation["security"], security)

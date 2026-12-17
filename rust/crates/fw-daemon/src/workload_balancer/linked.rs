@@ -332,8 +332,7 @@ impl WorkloadBalancer {
     pub(crate) fn connect(
         &self,
         url: &str,
-        username: &str,
-        password: &str,
+        credentials: &serde_json::Value,
     ) -> Result<(), Response> {
         let mut endpoint = resolve(url).ok_or_else(|| error(400, "private_https_peer_required"))?;
         let store = crate::toggles::ToggleStore::new(&self.state_dir);
@@ -343,7 +342,7 @@ impl WorkloadBalancer {
             return Err(error(403, "service_sharing_disabled"));
         }
         endpoint.session = Some(Arc::new(tailnet_dispatch::login(
-            &store, &endpoint, username, password,
+            &store, &endpoint, credentials,
         )?));
         let old = {
             let mut cache = self.cache();
