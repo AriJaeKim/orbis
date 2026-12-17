@@ -513,11 +513,23 @@ impl SessionService {
     }
 
     pub fn list_delegates(&self, limit: usize) -> Result<Vec<DelegateRun>, ServiceError> {
-        let mut runs = self.read_store()?.latest_delegates(limit)?;
+        let runs = self.read_store()?.latest_delegates(limit)?;
+        Ok(Self::redact_delegates(runs))
+    }
+
+    pub(crate) fn list_peer_delegates(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<DelegateRun>, ServiceError> {
+        let runs = self.read_store()?.latest_peer_delegates(limit)?;
+        Ok(Self::redact_delegates(runs))
+    }
+
+    fn redact_delegates(mut runs: Vec<DelegateRun>) -> Vec<DelegateRun> {
         for run in &mut runs {
             run.summary = run.summary.as_deref().map(crate::harness_api::redact_text);
         }
-        Ok(runs)
+        runs
     }
 }
 

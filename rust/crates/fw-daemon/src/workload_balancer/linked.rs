@@ -40,9 +40,11 @@ pub(crate) struct Report {
 
 impl Report {
     pub(crate) fn supports(&self, provider: &str, model: &str) -> bool {
-        self.models
-            .get(provider)
-            .is_none_or(|models| models.iter().any(|id| id == model))
+        model.is_empty()
+            || self
+                .models
+                .get(provider)
+                .is_some_and(|models| models.iter().any(|id| id == model))
     }
 }
 
@@ -338,6 +340,16 @@ pub(crate) fn remote_parent(parent: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn requested_model_requires_explicit_discovery() {
+        let mut report: Report = serde_json::from_slice(&sample(12.0).unwrap().1).unwrap();
+        assert!(report.supports("codex", "model-a"));
+        assert!(!report.supports("codex", "model-b"));
+        report.models.clear();
+        assert!(!report.supports("codex", "model-a"));
+        assert!(report.supports("codex", ""));
+    }
+
     fn link(name: &str) -> PeerEndpoint {
         PeerEndpoint {
             name: name.into(),
@@ -366,7 +378,10 @@ mod tests {
             let (_, bytes) = sample(12.0).unwrap();
             let mut report = decode(&bytes).unwrap();
             report.capacity.capabilities.push("provider:agy".into());
-            report.models = BTreeMap::from([("agy".into(), vec!["gemini-4-neon".into()])]);
+            report.models = BTreeMap::from([
+                ("agy".into(), vec!["gemini-4-neon".into()]),
+                ("codex".into(), vec!["gpt-6.2-sol".into(), "gpt-6.3-astra".into()]),
+            ]);
             cache.observe(e, Some((200, serde_json::to_vec(&report).unwrap())));
         }
     }

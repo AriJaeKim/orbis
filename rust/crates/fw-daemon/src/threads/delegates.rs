@@ -207,10 +207,28 @@ impl ThreadStore {
     }
 
     pub(crate) fn latest_delegates(&self, limit: usize) -> Result<Vec<DelegateRun>, StoreError> {
+        self.latest_matching_delegates(limit, |_| true)
+    }
+
+    pub(crate) fn latest_peer_delegates(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<DelegateRun>, StoreError> {
+        self.latest_matching_delegates(limit, |run| run.parent_thread_id.starts_with("peer_"))
+    }
+
+    fn latest_matching_delegates(
+        &self,
+        limit: usize,
+        matches: impl Fn(&DelegateRun) -> bool,
+    ) -> Result<Vec<DelegateRun>, StoreError> {
         let mut runs = std::collections::BTreeMap::new();
         self.all_delegates(
             || true,
             |run| {
+                if !matches(&run) {
+                    return true;
+                }
                 runs.insert(
                     (std::cmp::Reverse(run.updated_at.clone()), run.id.clone()),
                     run,

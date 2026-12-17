@@ -113,10 +113,9 @@ fn report(
         }
     }
     let agents = svc
-        .list_delegates(MAX_AGENTS)
+        .list_peer_delegates(MAX_AGENTS)
         .map_err(map_service_error)?
         .into_iter()
-        .filter(|run| run.parent_thread_id.starts_with("peer_"))
         .map(metadata)
         .collect();
     Ok(json_response(
