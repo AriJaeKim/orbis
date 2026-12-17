@@ -170,8 +170,8 @@ pub fn plan_refills(
     if !policy.enabled || !policy.allows_ram(snapshot.current_ram_pct) {
         return plan;
     }
-    if let (Some(open), Some(limit)) = (snapshot.open_prs_count, policy.max_open_prs)
-        && open >= limit
+    if let Some(limit) = policy.max_open_prs
+        && snapshot.open_prs_count.is_none_or(|open| open >= limit)
     {
         return plan;
     }
@@ -562,5 +562,20 @@ mod tests {
         policy.max_open_prs = None;
         snapshot.open_prs_count = Some(100);
         assert_eq!(task_ids(&plan_refills(&policy, &snapshot, &queue)), ["ready"]);
+    }
+
+    #[test]
+    fn open_prs_cap_fails_closed_when_count_is_unknown() {
+        let mut policy = policy();
+        policy.max_open_prs = Some(30);
+        let queue = [candidate("ready", 1)];
+        let mut snapshot = snapshot();
+        snapshot.open_prs_count = None;
+        assert!(
+            plan_refills(&policy, &snapshot, &queue)
+                .assignments
+                .is_empty(),
+            "expected refill blocked when max_open_prs is set and open_prs_count is unknown"
+        );
     }
 }

@@ -25,7 +25,9 @@ fn effective_policy(t: &ToggleState, config: &Value) -> Option<SlotRefillPolicy>
     let mut policy = fw_hooks::auto_refill::policy(config)?;
     if let Some(engine) = &t.engine_settings {
         engine.slot_refill.apply_to(&mut policy);
-        policy.max_open_prs = engine.limits.max_open_prs.map(std::num::NonZeroU32::get);
+        if let Some(limit) = engine.limits.max_open_prs.map(std::num::NonZeroU32::get) {
+            policy.max_open_prs = Some(policy.max_open_prs.map_or(limit, |max| max.min(limit)));
+        }
     }
     Some(policy)
 }
