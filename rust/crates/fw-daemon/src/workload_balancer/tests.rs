@@ -105,7 +105,7 @@ fn policy_patch_preserves_disabled_peer_sharing_on_ram_edit() {
         local_capabilities: vec!["os:linux".into(), "provider:codex".into()],
         ..BalancePolicy::default()
     };
-    balancer.replace_policy(&initial).unwrap();
+    balancer.replace_policy_for_test(&initial).unwrap();
 
     // Disable provider:codex sharing via partial patch.
     let after_disable = balancer

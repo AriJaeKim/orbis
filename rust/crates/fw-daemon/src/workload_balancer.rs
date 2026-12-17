@@ -398,28 +398,34 @@ impl WorkloadBalancer {
         Ok(policy)
     }
 
-    #[cfg(test)]
-    fn replace_policy(&self, policy: &BalancePolicy) -> io::Result<()> {
-        let _write = self
-            .policy_write
-            .lock()
-            .map_err(|_| io::Error::other("balance policy lock poisoned"))?;
+    fn replace_policy(
+        &self,
+        _write: &std::sync::MutexGuard<'_, ()>,
+        policy: &BalancePolicy,
+    ) -> io::Result<()> {
         verify_dir_no_reparse(&self.state_dir)?;
         let bytes = serde_json::to_vec(policy).map_err(io::Error::other)?;
         atomic(&self.state_dir.join(POLICY_FILE), &bytes, None)
     }
 
+    #[cfg(test)]
+    fn replace_policy_for_test(&self, policy: &BalancePolicy) -> io::Result<()> {
+        let write = self
+            .policy_write
+            .lock()
+            .map_err(|_| io::Error::other("balance policy lock poisoned"))?;
+        self.replace_policy(&write, policy)
+    }
+
     pub(crate) fn patch_policy(&self, patch: BalancePolicyPatch) -> Result<BalancePolicy, Response> {
         let unavailable = || error(503, "balance_policy_unavailable");
-        let _write = self.policy_write.lock().map_err(|_| unavailable())?;
+        let write = self.policy_write.lock().map_err(|_| unavailable())?;
         let mut policy = self.policy().map_err(|_| unavailable())?;
         policy.apply_patch(patch);
         if !policy.valid() {
             return Err(error(400, "invalid_balance_policy"));
         }
-        verify_dir_no_reparse(&self.state_dir).map_err(|_| unavailable())?;
-        let bytes = serde_json::to_vec(&policy).map_err(|_| unavailable())?;
-        atomic(&self.state_dir.join(POLICY_FILE), &bytes, None).map_err(|_| unavailable())?;
+        self.replace_policy(&write, &policy).map_err(|_| unavailable())?;
         Ok(policy)
     }
 
