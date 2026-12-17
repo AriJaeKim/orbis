@@ -232,4 +232,43 @@ describe("text-first conversation layout", () => {
     });
     expect(onDensity).toHaveBeenCalledWith("custom");
   });
+
+  it("applies customLayout to child rows and keeps card age/unread visible when showMeta is false", () => {
+    const parentAndChild = [
+      ...threads,
+      {
+        id: "t-child",
+        title: "Child worker",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        runState: "working" as const,
+        createdAtEpochS: NOW - 300,
+        updatedAtEpochS: NOW - 120,
+        messageCount: 4,
+        unreadCount: 2,
+        parentThreadId: threads[0].id,
+      },
+    ];
+    render(
+      <ThreadsWorkspaceDrawer
+        threads={parentAndChild}
+        selectedThreadId={null}
+        nowEpochS={NOW}
+        density="custom"
+        customLayout={{ name: "Clean Cards", base: "cards", showAge: true, showUnread: true, showMeta: false }}
+        onDensityChange={() => undefined}
+        onCustomLayoutChange={() => undefined}
+        onSelectThread={() => undefined}
+        onCreateThread={() => undefined}
+      />,
+    );
+    const childBtn = document.querySelector<HTMLElement>('button[data-thread-id="t-child"]');
+    expect(childBtn).not.toBeNull();
+    // Child row uses card layout (not threads-row) and hides meta while keeping age & unread
+    expect(childBtn?.classList.contains("threads-row")).toBe(false);
+    expect(childBtn?.querySelector(".thread-provider-model")).toBeNull();
+    expect(childBtn?.querySelector("[data-message-count]")).toBeNull();
+    expect(childBtn?.querySelector("[data-relative-age]")?.textContent).toBe("2m");
+    expect(childBtn?.querySelector(".thread-unread-pill")?.getAttribute("data-unread-count")).toBe("2");
+  });
 });

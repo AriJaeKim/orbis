@@ -155,6 +155,8 @@ function ThreadCardRow({ thread, selected, isChild, nowEpochS, onSelect, hasActi
   const messageLabel = messageLabelOf(messageCount);
   const unread = unreadOf(thread);
   const rowOpts = resolveThreadRowOptions(density, customLayout);
+  const showUnreadPill = rowOpts.showUnread && unread > 0;
+  const showFooterRow = rowOpts.showMeta || rowOpts.showAge || showUnreadPill;
 
   return (
     <button
@@ -193,30 +195,34 @@ function ThreadCardRow({ thread, selected, isChild, nowEpochS, onSelect, hasActi
           <span>{status.label}</span>
         </span>
       </div>
-      {rowOpts.showMeta && (
+      {showFooterRow && (
         <div style={META_ROW_STYLE}>
-          <span style={PILL_GROUP_STYLE}>
-            <span
-              className="chip thread-provider-model"
-              data-provider-model={`${thread.provider}/${thread.model}`}
-              style={{ ...BADGE_PILL_STYLE, borderColor: "var(--line, currentColor)", fontWeight: 500 }}
-            >
-              {thread.provider} / {thread.model}
-            </span>
-            {thread.category && (
+          {rowOpts.showMeta && (
+            <span style={PILL_GROUP_STYLE}>
               <span
-                className="chip thread-category"
+                className="chip thread-provider-model"
+                data-provider-model={`${thread.provider}/${thread.model}`}
                 style={{ ...BADGE_PILL_STYLE, borderColor: "var(--line, currentColor)", fontWeight: 500 }}
               >
-                {thread.category}
+                {thread.provider} / {thread.model}
               </span>
-            )}
-          </span>
+              {thread.category && (
+                <span
+                  className="chip thread-category"
+                  style={{ ...BADGE_PILL_STYLE, borderColor: "var(--line, currentColor)", fontWeight: 500 }}
+                >
+                  {thread.category}
+                </span>
+              )}
+            </span>
+          )}
           <span style={PILL_GROUP_STYLE}>
-            <span data-message-count={messageCount === null ? "unknown" : messageCount}>{messageLabel}</span>
-            {rowOpts.showAge && <span aria-hidden="true">·</span>}
+            {rowOpts.showMeta && (
+              <span data-message-count={messageCount === null ? "unknown" : messageCount}>{messageLabel}</span>
+            )}
+            {rowOpts.showMeta && rowOpts.showAge && <span aria-hidden="true">·</span>}
             {rowOpts.showAge && <span data-relative-age={age}>{age}</span>}
-            {rowOpts.showUnread && unread > 0 && (
+            {showUnreadPill && (
               <span
                 className="badge thread-unread-pill"
                 data-unread-count={unread}

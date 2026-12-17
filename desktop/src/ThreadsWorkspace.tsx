@@ -247,6 +247,7 @@ export function ThreadsWorkspaceDrawer({
                               onSelect={onSelectThread}
                               hasActions={Boolean(onChangeThread)}
                               density={density}
+                              customLayout={customLayout}
                             />
                           </div>
                           {cancellable && (

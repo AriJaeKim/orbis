@@ -490,6 +490,24 @@ describe("live workbench writes", () => {
     }]);
   });
 
+  it("aliases antigravity to gemini so Desktop does not render a duplicate antigravity card", async () => {
+    daemon({
+      provider_pacing: {
+        gemini: { reserve_5h_pct: 72 },
+        antigravity: { reserve_5h_pct: 60 },
+      },
+    });
+    vi.spyOn(api, "providersPacing").mockResolvedValue({
+      pacing: [
+        { provider_id: "antigravity", mode: "slow" } as Awaited<ReturnType<typeof api.providersPacing>>["pacing"][number],
+      ],
+    } as Awaited<ReturnType<typeof api.providersPacing>>);
+    const setting = await loadPacing();
+    expect(setting.value.gemini).toBeDefined();
+    expect(setting.value.antigravity).toBeUndefined();
+    expect(setting.value.gemini.mode).toBe("slow");
+  });
+
   it("writes RAG policy without replaying personal paths or overwriting other profiles", async () => {
     const profile = { default_engine: "hybrid", auto_select: true, allow_custom_sources: false,
       max_tokens: 1500, max_inject_bytes: 6144 };

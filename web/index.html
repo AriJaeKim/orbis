@@ -46229,7 +46229,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             r.error = "Server did not confirm these values";
           }
           if (r.ok) {
-            base[id] = saved;
+            base[id] = { ...base[id], ...saved };
             for (const k of Object.keys(fields)) if (c.edits.get(k) <= revision) c.edits.delete(k);
           }
           if (revision !== c.revision) return;
