@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const DEFAULT_TOOL_COUNT: usize = 37;
+const DEFAULT_TOOL_COUNT: usize = 39;
 static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 struct TempDir {
@@ -437,7 +437,13 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
             assert_eq!(t["annotations"]["destructiveHint"], false);
         }
     }
-    let action_tools = ["device_screenshot", "device_action", "preview_open", "preview_screenshot"];
+    let action_tools = [
+        "device_screenshot",
+        "device_action",
+        "preview_open",
+        "preview_screenshot",
+        "html_render",
+    ];
     let devices = names.iter().position(|&name| name == "device_list").unwrap();
     for t in &tools[devices..] {
         let name = t["name"].as_str().unwrap();

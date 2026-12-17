@@ -7,6 +7,7 @@ pub mod delegate_tools;
 mod dispatch_evaluate;
 mod dispatch_t3;
 pub mod device_tools;
+pub mod html_render_tools;
 pub mod lesson_tools;
 pub mod mcp_manager_tools;
 mod orchestrator_tools;
@@ -200,6 +201,7 @@ pub fn list_tools(skill_dir: &Path) -> Vec<Value> {
     tools.extend(worktree_tools::NAMES.iter().map(|name| worktree_tools::tool(name)));
     tools.extend(device_tools::descriptors());
     tools.extend(preview_tools::descriptors());
+    tools.extend(html_render_tools::descriptors());
     if pr_tools::enabled(skill_dir) {
         tools.extend(pr_tools::descriptors());
     }
@@ -241,6 +243,9 @@ pub fn call_tool(
         }
         name if preview_tools::is_preview_tool(name) => {
             preview_tools::handle_call(name, args, skill_dir)
+        }
+        name if html_render_tools::is_html_render_tool(name) => {
+            html_render_tools::handle_call(name, args, skill_dir)
         }
         name if pr_tools::is_pr_tool(name) => pr_tools::handle_call(name, args, skill_dir),
         _ => Err(BadArguments("unknown tool".to_owned())),
