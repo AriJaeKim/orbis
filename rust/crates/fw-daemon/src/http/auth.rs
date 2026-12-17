@@ -306,11 +306,8 @@ fn handle(
     environment: RuntimeEnvironment,
     token: Option<&BearerToken>,
 ) -> io::Result<Response> {
-    match head.path {
-        INIT => {
-            return handle_init(head, head_bytes, root, source, now, secure, environment, token);
-        }
-        _ => {}
+    if head.path == INIT {
+        return handle_init(head, head_bytes, root, source, now, secure, environment, token);
     }
     let Some(root) = root.filter(|p| !matches!(auth_store::enabled(p), Ok(false))) else {
         return Ok(if head.path == STATUS {
