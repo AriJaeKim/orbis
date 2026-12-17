@@ -499,7 +499,7 @@ export function App(
 
   const live = prompterLive(source, connStatus);
   useEffect(() => { if (live) void rehydrateSavedLists(); }, [live, rehydrateSavedLists]);
-  const defaultProvider = providers?.data?.providers[0]?.meter_source || DEFAULT_THREAD_PROVIDER;
+  const defaultProvider = DEFAULT_THREAD_PROVIDER;
   const defaultModel = DEFAULT_THREAD_MODEL;
 
   const threadChangeEpoch = useRef(0);
@@ -1177,6 +1177,7 @@ export function App(
                 <Suspense fallback={null}>
                   <OrchestratorPage
                     syncDelegation={live}
+                    routeThread={live && activeThread?.role !== "project_feed" ? activeThread ?? undefined : undefined}
                     state={prompterStateFromThread(snap?.data ?? null, live, activeThread, workspace.promptInFlight)}
                     entries={activeEntries}
                     onSendPrompt={effectiveSendHandler}

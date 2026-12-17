@@ -118,3 +118,46 @@ test("custom draft is preserved during refresh and only valid trimmed IDs persis
   assert.equal(restored.group("Saved")[0].value, "org/model:v2");
   assert.equal(restored.select.value, "org/model:v2");
 });
+
+test("authoritative refresh removes unavailable and disappeared providers, models and effort choices", () => {
+  const { ctx, window } = setup();
+  ctx.mergeModelCatalog({providers: [
+    { provider: "extra", available: true, models: ["old"] },
+    { provider: "gone", available: true, models: ["stale"] },
+    { provider: "codex", available: true, models: ["obsolete"] }
+  ]});
+  assert.ok(window.FW_MODEL_CATALOG.extra.includes("old"));
+  ctx.mergeModelCatalog({catalog: [{provider:"extra",id:"old"}], providers: [
+    { provider: "extra", available: false, models: ["old"] },
+    { provider: "codex", available: false, models: ["obsolete"] }
+  ]});
+  assert.equal(window.FW_MODEL_CATALOG.extra, undefined);
+  assert.equal(window.FW_MODEL_CATALOG.gone, undefined);
+  assert.deepEqual([...window.FW_MODEL_CATALOG.Codex], ["Auto"]);
+  assert.equal(vm.runInContext("instanceIds.size", ctx), 0);
+  assert.equal(window.FW_T3_MODEL_CATALOG.some(m => ["old","obsolete","stale"].includes(m.id)), false);
+  vm.runInContext(section("  function formatEffortLabel(", "  const modelAliases ="), ctx);
+  assert.deepEqual([...window.fwPromptEfforts(["auto","high","max","persistent","ultrathink","ultra"])], ["auto","high","max"]);
+  assert.ok(!window.fwModelEfforts("Claude", "claude-opus-5-5").includes("Ultrathink"));
+});
+
+test("Auto omits preview fields and preserves explicit and custom intent", () => {
+  const route = {source:"auto", model:"preview", effort:"Low"};
+  const auto = {provider:"Auto", model:"Auto", effort:"Auto", routed:route};
+  const serialize = sel => vm.runInNewContext(section("      // Auto previews", "      // Claude-only permission mode: omitted")
+    + "JSON.stringify(promptPayload)", {sel, promptPayload:{provider:"auto",model:"preview",resolved_model:"preview",effort:"Low"}});
+  assert.deepEqual(JSON.parse(serialize(auto)), {provider:"auto"});
+  assert.equal(JSON.parse(serialize({...auto, model:"preview"})).model, "preview");
+  assert.equal(JSON.parse(serialize({...auto, routed:{...route,source:"custom"}})).effort, "Low");
+  const fields = vm.runInNewContext(section("  function requestFields(route)", "  async function run(taskId") + "requestFields");
+  assert.deepEqual({...fields(route)}, {provider:"auto"});
+});
+
+test("classifier feedback includes a zero confidence and the fallback reason", async () => {
+  const messages = [];
+  await vm.runInNewContext(section("    async function testAutoClassify()", "    const headerRow =") + "testAutoClassify()", {
+    window:{prompt:() => "test"}, showToast:m => messages.push(m),
+    fetch:async () => ({ok:true,json:async () => ({suggested_category:"docs",backend:"rules",confidence:0,fallback_reason:"low_confidence"})})
+  });
+  assert.match(messages[0], /docs .*rules.*confidence 0.*fallback: low_confidence/);
+});

@@ -21499,7 +21499,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
   function requestFields(route) {
     if (!route || route.source !== "custom") {
-      return { provider: "auto", effort: (route && route.effort) || "Low" };
+      return { provider: "auto" };
     }
     const body = { provider: route.family, effort: route.effort };
     if (route.model && route.model !== CFG.noModelValue) body.model = route.model;
@@ -21864,6 +21864,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     Local: ["qwen4-35b-abliterated-ud-iq4_xs"],
     Colab: ["qwen4-35b-abliterated-ud-iq2-xs", "qwen4-35b-abliterated-ud-iq4-xs"]
   };
+  const builtinModels = { ...MODEL_CATALOG };
   let discovered = {};
   function formatEffortLabel(raw) {
     const k = String(raw || "").trim().toLowerCase();
@@ -21885,17 +21886,22 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     if (hit) return hit.label;
     return MODEL_DISPLAY_LABELS[s] || (s === "Auto" ? "Auto" : s);
   };
+  // Match the /v1/prompt CLI runner, including catalogs supplied by other hosts.
+  window.fwPromptEfforts = levels => {
+    const allowed = levels.filter(e => /^(auto|low|medium|high|xhigh|max)$/i.test(e));
+    return allowed.length ? allowed : ["auto"];
+  };
   window.fwModelEfforts = (family, model) => {
     const fam = String(family || "Auto").trim();
     const mod = String(model || "Auto").trim();
     const hit = (window.FW_T3_MODEL_CATALOG || []).find((m) => m.id === mod && (m.provider === fam || (fam === "Gemini" && m.provider === "Antigravity") || (fam === "Codex API Key" && m.provider === "Codex")));
     if (hit && Array.isArray(hit.efforts) && hit.efforts.length) {
-      return hit.efforts.map(formatEffortLabel);
+      return window.fwPromptEfforts(hit.efforts).map(formatEffortLabel);
     }
     const disc = discovered[fam]?.[mod];
     if (Array.isArray(disc) && disc.length > 0) {
       const out = [];
-      disc.forEach((e) => {
+      window.fwPromptEfforts(disc).forEach((e) => {
         const lbl = formatEffortLabel(e);
         if (!out.includes(lbl)) out.push(lbl);
       });
@@ -21903,8 +21909,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
     const lowFam = fam.toLowerCase();
     if (lowFam.includes("bonsai")) return ["Auto"];
-    if (lowFam.includes("claude")) return ["Auto", "Low", "Medium", "High", "XHigh", "Max", "Ultrathink"];
-    if (lowFam.includes("codex")) return ["Auto", "Low", "Medium", "High", "XHigh", "Max", "Ultra"];
+    if (lowFam.includes("claude")) return ["Auto", "Low", "Medium", "High", "XHigh", "Max"];
+    if (lowFam.includes("codex")) return ["Auto", "Low", "Medium", "High", "XHigh", "Max"];
     return ["Auto", "Low", "Medium", "High", "XHigh"];
   };
   const modelAliases = new Map(Object.entries({
@@ -21915,6 +21921,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
   function collectModelRows(data, registry, capabilities, custom, instanceIds, includeUnavailable = false) {
     const aliases = modelAliases;
+    const blocked = new Set((Array.isArray(data.providers) ? data.providers : [])
+      .filter(p => p.available === false).map(p => p.provider));
     const rows = new Map();
     const enabled = new Set();
     const names = new Map();
@@ -21922,7 +21930,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (p?.id && p.display_name && !aliases.has(p.id)) names.set(p.id, p.display_name);
     }
     function add(key, model) {
-      if (typeof key !== "string" || !key || !model) return;
+      if (typeof key !== "string" || !key || !model || blocked.has(key) || model.available === false) return;
       let family = aliases.get(key) || names.get(key) || key;
       if (!aliases.has(key) && (BUILTIN_COMPOSER_PROVIDERS.includes(family)
           || (instanceIds.has(family) && instanceIds.get(family) !== key))) family += " (" + key + ")";
@@ -21970,10 +21978,18 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
   let fallbackSources;
   function mergeModelCatalog(data, registry = {}, capabilities = {}, custom = {}) {
+    instanceIds.clear();
+    discovered = {};
+    for (const key of Object.keys(MODEL_CATALOG)) delete MODEL_CATALOG[key];
+    Object.assign(MODEL_CATALOG, builtinModels);
     const rows = collectModelRows(data, registry, capabilities, custom, instanceIds);
+    for (const p of Array.isArray(data.providers) ? data.providers : []) {
+      const family = modelAliases.get(p.provider);
+      if (family && !rows.has(family)) rows.set(family, new Map());
+    }
     fallbackSources = {data, registry, capabilities, custom};
     if (typeof refreshFallbackCatalog === "function") refreshFallbackCatalog();
-    const catalog = window.FW_T3_MODEL_CATALOG.filter(m => !rows.has(m.provider));
+    const catalog = DEFAULT_T3_MODEL_CATALOG.filter(m => !rows.has(m.provider));
     for (const [family, models] of rows) {
       catalog.push(...models.values());
       discovered[family] = Object.fromEntries([...models].map(([id, m]) => [id, m.efforts]));
@@ -21982,7 +21998,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
     window.FW_T3_MODEL_CATALOG = catalog;
     for (const profile of apiProfiles.values()) {
-      profile.models = [...new Set([...profile.models, ...MODEL_CATALOG.Codex, ...(rows.get("Codex API Key")?.keys() || [])])];
+      profile.models = [...new Set([...profile.ownModels, ...MODEL_CATALOG.Codex, ...(rows.get("Codex API Key")?.keys() || [])])];
     }
   }
   window.__fwReloadModelCatalog = window.FWModelPanel?.mount(document.getElementById("modelCatalogPanel"), snapshot => {
@@ -22427,7 +22443,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     for (const p of profiles) {
       if (p.enabled && p.auth_ready && p.installed) {
         const models = [...new Set([...(p.models || []), ...MODEL_CATALOG.Codex, ...(MODEL_CATALOG["Codex API Key"] || [])])];
-        apiProfiles.set(p.display_name, { id: p.id, models, defaultModel: p.models?.[0] });
+        apiProfiles.set(p.display_name, { id: p.id, models, ownModels: p.models || [], defaultModel: p.models?.[0] });
       }
     }
     syncComposerModelCascade(state.composer.provider, state.composer.model, state.composer.effort, { skipSave: true });
@@ -22510,8 +22526,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     let cleaned = raw.trim();
     if (cleaned.indexOf("Effort: ") === 0) cleaned = cleaned.slice(8).trim();
     const formatted = formatEffortLabel(cleaned);
-    if (["Auto", "Low", "Medium", "High", "XHigh", "Max", "Ultra", "Ultrathink"].includes(formatted)) return formatted;
-    return Object.values(discovered).some(models => Object.values(models).some(levels => levels.includes(cleaned.toLowerCase()))) ? formatted : "Auto";
+    return formatEffortLabel(window.fwPromptEfforts([formatted])[0]);
   }
 
   function findFamilyForModel(modelId) {
@@ -38125,6 +38140,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           ...(submitOpts?.sideChat ? { ad_hoc: false, save_to_backlog: false } : {}),
           attachments: attachmentsPayload,
         };
+      // Auto previews are informational. Only a saved custom route pins the preview.
+      if (sel.provider === "Auto" && sel.model === "Auto" && sel.effort === "Auto" && sel.routed?.source !== "custom") {
+        delete promptPayload.model;
+        delete promptPayload.resolved_model;
+        delete promptPayload.effort;
+      }
       // Claude-only permission mode: omitted for ad-hoc, backlog and explicit non-Claude sends.
       const promptBody = JSON.stringify({
         ...promptPayload,
@@ -75133,7 +75154,9 @@ function openServerOrigin(raw) {
         if (typeof showToast === "function") {
           const category = data?.suggested_category;
           const backend = data?.backend;
-          const summary = category && backend ? category + " (" + backend + ")" : category || backend || "ok";
+          const summary = [category && backend ? category + " (" + backend + ")" : category || backend || "ok",
+            Number.isFinite(data?.confidence) ? "confidence " + data.confidence : "",
+            data?.fallback_reason ? "fallback: " + data.fallback_reason : ""].filter(Boolean).join(" / ");
           showToast(res.ok ? ("Classified: " + summary) : ("Classify failed (HTTP " + res.status + ")"));
         }
       } catch (_) {

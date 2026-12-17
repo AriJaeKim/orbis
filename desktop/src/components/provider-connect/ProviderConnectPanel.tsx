@@ -303,7 +303,7 @@ export function ProviderConnectPanel({
 
                 <div className="pc-card-meta">
                   <span className="pc-chip">{CONNECT_AUTH_METHOD_LABELS[row.config.authMethod]}</span>
-                  {row.config.defaultModel && <span className="pc-chip mono">{row.config.defaultModel}</span>}
+                  {!syncStreams && row.config.defaultModel && <span className="pc-chip mono">{row.config.defaultModel}</span>}
                   {row.config.baseUrl && <span className="pc-chip mono wrap">{row.config.baseUrl}</span>}
                   {row.config.authMethod === "api_key_env" && row.config.apiKeyEnv && (
                     <span className="pc-chip mono">env: {row.config.apiKeyEnv}</span>

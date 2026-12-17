@@ -102,6 +102,7 @@ export function useDelegateSettings(live: boolean) {
 type Limits = Record<string, number | "unlimited">;
 export function useProviderLimits(live: boolean) {
   const [values, setValues] = useState<Limits>();
+  const [providers, setProviders] = useState<Record<string, unknown>>({});
   const [error, setError] = useState<string>();
   const pending = useRef(Promise.resolve());
   // eslint-disable-next-line no-restricted-syntax -- refresh daemon limits when the Advanced tab opens.
@@ -120,6 +121,7 @@ export function useProviderLimits(live: boolean) {
         const n = object(row).stream_limit;
         if (typeof n === "number" && Number.isSafeInteger(n) && n > 0) limits[id] = n;
       }
+      setProviders(providers);
       setValues(limits);
       setError(undefined);
     }).catch(() => { if (active) setError("Could not load provider stream limits."); });
@@ -138,5 +140,5 @@ export function useProviderLimits(live: boolean) {
       setError(undefined);
     }).catch(() => setError("Could not confirm the provider stream limit."));
   }
-  return { values, error, save };
+  return { values, error, save, providers };
 }

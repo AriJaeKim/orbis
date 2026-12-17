@@ -109,6 +109,8 @@ export interface DelegateSetting {
 export const DELEGATE_STREAM_OPTIONS: readonly DelegateStreams[] = ["auto", 2, 4, 6, 8, "unlimited"] as const;
 
 export interface PromptRequest {
+  model?: string;
+  effort?: string;
   text: string;
   clarify: boolean;
   delegate: DelegateSetting;

@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { OrchestratorPage } from "./orchestrator-page/OrchestratorPage";
+import { ProviderConnectPanel } from "./provider-connect/ProviderConnectPanel";
 import { StreamInput, saveDelegation, useProviderLimits } from "./streamSettings";
 
 afterEach(() => {
@@ -112,4 +114,32 @@ it("persists always-delegate independently of stream and agent limits", async ()
   expect((await saveDelegation({ always: true })).always).toBe(true);
   expect((await saveDelegation({ always: false })).always).toBeFalsy();
   expect(patches).toEqual([true, false].map(always_delegate => ({ auto_delegation: { always_delegate } })));
+});
+
+it("loads and confirms only model and effort through the live provider panel", async () => {
+  const patches = daemon({ provider_granularity: { codex: { model: "gpt-6-luna", effort: "low", stream_limit: 7 } } });
+  render(<ProviderConnectPanel syncStreams initialTab="advanced" storage={null} />);
+  const field = await screen.findByDisplayValue("gpt-6-luna");
+  const group = field.closest("fieldset")!;
+  expect(group.querySelector("select")!.value).toBe("low");
+  fireEvent.change(field, { target: { value: "gpt-6.2-sol" } });
+  fireEvent.change(group.querySelector("select")!, { target: { value: "high" } });
+  fireEvent.click(group.querySelector("button")!);
+  await screen.findByText("Defaults saved.");
+  expect(patches).toEqual([{ provider_granularity: { codex: { model: "gpt-6.2-sol", effort: "high" } } }]);
+});
+
+it("keeps live composer overrides scoped to their thread", async () => {
+  const send = vi.fn().mockResolvedValue({ accepted: true });
+  const page = (id: string) => <OrchestratorPage state={{ status: "running", model: "auto" }} entries={[]}
+    routeThread={{ id, provider: "auto", model: "auto" }} onSendPrompt={send} />;
+  const view = render(page("one"));
+  fireEvent.change(screen.getByLabelText("Thread model"), { target: { value: "gpt-6-luna" } });
+  fireEvent.change(screen.getByLabelText("Thread effort"), { target: { value: "high" } });
+  view.rerender(page("two"));
+  expect((screen.getByLabelText("Thread model") as HTMLInputElement).value).toBe("");
+  view.rerender(page("one"));
+  fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "review" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(send).toHaveBeenCalledWith(expect.objectContaining({ model: "gpt-6-luna", effort: "high" })));
 });

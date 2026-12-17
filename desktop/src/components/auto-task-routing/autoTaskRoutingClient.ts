@@ -22,17 +22,19 @@ export interface RoutingRule {
   enabled: boolean;
 }
 
+export type StoredRule = RoutingRule | { id: string; task_match: string; [key: string]: unknown };
+
 export interface RoutingSettings {
-  toggles: { auto_routing_rules: RoutingRule[] };
+  toggles: { auto_routing_rules: StoredRule[] };
   auto_routing_models: Record<TaskTier, string[]>;
 }
 
 export interface RoutingClient {
   load: () => Promise<RoutingSettings>;
-  save: (rules: RoutingRule[]) => Promise<RoutingSettings>;
+  save: (rules: StoredRule[]) => Promise<RoutingSettings>;
 }
 
-async function request(rules?: RoutingRule[]): Promise<RoutingSettings> {
+async function request(rules?: StoredRule[]): Promise<RoutingSettings> {
   const payload = rules && { auto_routing_rules: rules };
   const response = isLiveTauri()
     ? await (payload

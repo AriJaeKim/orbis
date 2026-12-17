@@ -311,7 +311,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             args.find(|arg| *arg == "--effort")
                 .and_then(|_| normalize_agy_effort(args.next()?.to_str()))
         } else if matches!(request.provider.as_str(), "codex" | "claude") || api_key.is_some() {
-            request.effort.as_deref().and_then(EffortLevel::parse).map(EffortLevel::as_str)
+            request.effort.as_deref().filter(|s| valid_effort(s) && *s != "auto")
         } else {
             None
         };

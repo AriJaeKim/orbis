@@ -189,10 +189,7 @@ pub(super) fn select_provider(
     } else {
         (None, None)
     };
-    let effort = configured_route
-        .as_ref()
-        .map(|route| route.effort.as_str().to_owned())
-        .or(effort);
+    let effort = effort.or_else(|| configured_route.as_ref().map(|route| route.effort.as_str().to_owned()));
     let (provider, resolved_model) = match raw_provider {
         None | Some("auto") if has_image => {
             match select_vision_candidate_from_map(

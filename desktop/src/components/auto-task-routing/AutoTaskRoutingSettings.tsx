@@ -11,7 +11,7 @@ type DraftRule = Omit<RoutingRule, "match_keywords"> & { keywords: string };
 const tierLabel: Record<TaskTier, string> = { light: "Light", standard: "Standard", complex: "Complex" };
 
 function toDraft(settings: RoutingSettings): DraftRule[] {
-  return settings.toggles.auto_routing_rules.map(({ match_keywords, ...rule }) => ({
+  return settings.toggles.auto_routing_rules.filter((r): r is RoutingRule => !("task_match" in r) && Array.isArray(r.match_keywords)).map(({ match_keywords, ...rule }) => ({
     ...rule, keywords: match_keywords.join("\n"),
   }));
 }
@@ -71,7 +71,8 @@ export function AutoTaskRoutingSettings({ client = autoTaskRoutingClient }: { cl
         ...rule, label: rule.label.trim(),
         match_keywords: keywords.split("\n").map((keyword) => keyword.trim()).filter(Boolean),
       }));
-      const settings = await client.save(rules);
+      const pro = saved!.toggles.auto_routing_rules.filter(r => "task_match" in r);
+      const settings = await client.save([...rules, ...pro]);
       setSaved(settings);
       setDraft(toDraft(settings));
       setNotice("Routing rules saved.");

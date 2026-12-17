@@ -1,3 +1,4 @@
+import { ProviderDefaults } from "./ProviderDefaults";
 import { StreamInput, type useProviderLimits } from "../streamSettings";
 import {
   CONNECT_AUTH_METHODS,
@@ -200,6 +201,8 @@ export function renderAdvancedPanel({
                   )}
                 </div>
 
+                {limits ? <ProviderDefaults key={row.id} row={row} saved={limits.providers[row.id]}
+                  loaded={Boolean(limits.values)} /> : <>
                 <div className={`field${modelInvalid ? " field-error" : ""}`}>
                   <label htmlFor={`${fieldBase}-model`}>Default Model</label>
                   <input
@@ -261,6 +264,7 @@ export function renderAdvancedPanel({
                   <p className="muted small">Default reasoning depth: low, medium, high, or xhigh.</p>
                 </div>
 
+                </>}
                 <div className="field">
                   {limits ? <StreamInput label="Max Parallel Streams Cap" allowUnlimited
                     value={limits.values?.[row.id] ?? "unlimited"} disabled={!limits.values}

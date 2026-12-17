@@ -53,6 +53,7 @@ export interface DaemonThreadRecord {
   title: string;
   provider: string;
   model: string;
+  effort?: string;
   created_at: string;
   updated_at: string;
   messages: DaemonThreadMessage[];
