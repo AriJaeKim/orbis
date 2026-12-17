@@ -18244,9 +18244,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
           <!-- Overview Visibility Blocks (synced 2-way with Customize FW) -->
           <div class="setting-group" id="settingsLoginAccessGroup" data-settings-open data-settings-subtitle="Login status and what remote (Tailscale) access needs.">
-            <div class="setting-row"><div class="setting-group-label" style="margin:0;">Login &amp; Remote Access</div><span class="tag mono" id="fwLoginAccessTag" role="status" aria-live="polite">Checking…</span></div>
+            <div class="setting-row"><div class="setting-group-label" style="margin:0;">Login &amp; Remote Access</div>
+              <span class="tag mono" id="fwLoginAccessTag" role="status" aria-live="polite">Checking…</span></div>
             <div class="setting-desc" id="fwLoginAccessDetail">Reading /v1/auth/status…</div>
-            <div class="setting-desc" id="fwLoginAccessHelp" hidden>On the host machine, run <code class="mono">fleet-watch auth init</code> and enter one password line. Then sign in from this device.</div>
+            <div class="setting-desc" id="fwLoginAccessHelp" hidden>On the host machine, run <code class="mono">fleet-watch auth init</code>
+              and enter one password line. Then sign in from this device.</div>
             <div class="setting-row"><span class="setting-desc mono" id="fwLoginAccessOrigin"></span><button class="mini-btn" id="fwLoginAccessRefreshBtn" type="button">Check again</button></div>
           </div>
           <div class="setting-group is-fold-card" id="settingsOverviewBlocksGroup" data-settings-subtitle="Which cards show on Overview, and in what order.">
@@ -19602,12 +19604,11 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </details>
           </div>
 
-          <div class="setting-group" id="settingsAutomationGroup" data-settings-subtitle="Hook timers and custom scripts.">
+          <div class="setting-group is-fold-card" id="settingsAutomationGroup" data-settings-subtitle="Hook timers and custom scripts.">
             <details class="settings-fold">
-              <summary>Hook Timers &amp; Custom Scripts</summary>
+              <summary><span class="setting-group-label">Hook Timers &amp; Custom Scripts</span></summary>
               <div class="settings-fold-body">
             <section id="automationPanel" style="display:grid;gap:10px;margin:16px 0">
-              <div class="setting-group-label">Hook Timers &amp; Custom Scripts</div>
               <div class="setting-desc">Dashboard session · Run only trusted files. Settings and arguments use plain text. Network and read-only flags are advisory. Output is capped and redacted.</div>
               <div><button class="mini-btn" type="button" id="automationRefresh">Refresh</button></div>
               <div id="scriptRows"></div>

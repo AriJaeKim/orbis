@@ -57,6 +57,11 @@ test("each Settings page opens with at least one section expanded; the rest star
 });
 
 test("fold cards name their section once (summary only) and carry a 1-line subtitle", () => {
+  for (const group of settingsDoc.querySelectorAll(".setting-group")) {
+    if (group.querySelector(":scope > details.settings-fold:first-child")) {
+      assert.ok(group.classList.contains("is-fold-card"), `fold card missing is-fold-card: ${group.id}`);
+    }
+  }
   for (const fold of settingsDoc.querySelectorAll(".setting-group.is-fold-card > details.settings-fold")) {
     const summary = fold.querySelector(":scope > summary").textContent.trim().toLowerCase();
     const first = fold.querySelector(":scope > .settings-fold-body > :first-child");
@@ -99,7 +104,10 @@ function sectionsDom(stored) {
     <div class="setting-group" id="gOpen" data-settings-open data-settings-subtitle="Shown first.">
       <div class="setting-group-label">Presets</div><button id="presetBtn">Go</button></div>
     <div class="setting-group" id="gClosed"><div class="setting-row"><div class="setting-group-label">Usage</div><span class="tag">x</span></div><input id="capInput"></div>
-    <div class="setting-group is-fold-card" id="gFold" data-settings-subtitle="Raw JSON."><details class="settings-fold"><summary>JSON</summary><div class="settings-fold-body"><div class="setting-group" id="gNested"><div class="setting-group-label">Inner</div></div></div></details></div>
+    <div class="setting-group is-fold-card" id="gFold" data-settings-subtitle="Raw JSON.">
+      <details class="settings-fold"><summary>JSON</summary><div class="settings-fold-body">
+        <div class="setting-group" id="gNested"><div class="setting-group-label">Inner</div></div>
+      </div></details></div>
     <div class="setting-group" id="modelCatalogPanel"></div>
   </div></div>`, { url: "http://settings.test/", pretendToBeVisual: true });
   if (stored) dom.window.localStorage.setItem(sections.STATE_KEY, JSON.stringify(stored));
@@ -201,6 +209,25 @@ test("remote 401 with Login off shows the login banner, then clears on reconnect
   assert.equal($("fwLoginAccessOrigin").textContent, "http://remote-host.example:9000");
   dom.window.dispatchEvent(new dom.window.Event("fw:live-connected"));
   assert.equal($("fwTailscaleReconnectText").textContent, "Reconnecting to Tailscale…");
+  assert.equal($("fwTailscaleReconnectPill").dataset.fwState, undefined);
+  assert.equal(remote.pillText(), "");
+});
+
+test("stale in-flight checkLiveFailure does not re-set login-required after fw:live-connected", async () => {
+  const { dom, $ } = remoteDom("http://remote-host.example:9000/", { enabled: false, authenticated: false });
+  let resolveFetch;
+  let notifyFetch;
+  const fetchStarted = new Promise((r) => { notifyFetch = r; });
+  dom.window.fetch = () => {
+    notifyFetch();
+    return new Promise((r) => { resolveFetch = () => r({ ok: true, json: async () => ({ enabled: false }) }); });
+  };
+  remote.mount(dom.window);
+  const pending = remote.checkLiveFailure("HTTP 401");
+  await fetchStarted;
+  dom.window.dispatchEvent(new dom.window.Event("fw:live-connected"));
+  resolveFetch();
+  assert.equal(await pending, null);
   assert.equal($("fwTailscaleReconnectPill").dataset.fwState, undefined);
   assert.equal(remote.pillText(), "");
 });

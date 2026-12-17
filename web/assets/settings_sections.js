@@ -144,6 +144,11 @@
         host = makeEl("div", "fw-sec-titles");
         headRow.insertBefore(host, labelEl || headRow.firstChild);
         if (labelEl) host.appendChild(labelEl);
+      } else if (!host.classList.contains("fw-sec-titles") && host.parentElement === headRow) {
+        const titles = makeEl("div", "fw-sec-titles");
+        headRow.insertBefore(titles, host);
+        titles.appendChild(host);
+        host = titles;
       }
       host.appendChild(makeEl("div", "fw-sec-sub", text));
     }

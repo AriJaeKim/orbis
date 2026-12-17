@@ -16,8 +16,6 @@
 })(typeof window !== "undefined" ? window : globalThis, function (host) {
   "use strict";
 
-  const V1 = (host && host.V1_ROUTES) || {};
-  const AUTH_STATUS_PATH = V1.getAuthStatus || "/v1/auth/status";
   const HTTP_UNAUTHORIZED = 401;
   const AUTH_INIT_COMMAND = "fleet-watch auth init";
   const LOGIN_REQUIRED_TEXT = "Remote access requires Login to be enabled on the host (run " + AUTH_INIT_COMMAND + ")";
@@ -62,7 +60,7 @@
     const local = isLoopbackHost(hostname);
     const where = local ? "Opened on this machine (loopback)." : "Opened remotely from " + String(hostname || "an unknown host") + ".";
     if (!data || typeof data.enabled !== "boolean") {
-      return { state: "unknown", tag: "Unknown", tone: "amber", detail: "Could not read /v1/auth/status. " + where, showHelp: false };
+      return { state: "unknown", tag: "Unknown", tone: "amber", detail: "Could not read login status. " + where, showHelp: false };
     }
     if (data.enabled) {
       const signedIn = data.authenticated === true;
@@ -88,17 +86,24 @@
   function mount(win) {
     const doc = win.document;
     const $ = (id) => doc.getElementById(id);
-    const state = { loginRequired: false, inFlight: null, last: null };
+    const state = { loginRequired: false, inFlight: null, last: null, gen: 0 };
 
     function hostname() {
       try { return win.location.hostname; } catch (_) { return ""; }
+    }
+
+    async function authStatusPath() {
+      const routes = win.V1_ROUTES || (await import("./generated/v1-routes.js")).V1_ROUTES;
+      return routes && routes.getAuthStatus;
     }
 
     async function readStatus() {
       if (state.inFlight) return state.inFlight;
       state.inFlight = (async () => {
         try {
-          const res = await win.fetch(AUTH_STATUS_PATH, { credentials: "same-origin", cache: "no-store" });
+          const url = await authStatusPath();
+          if (!url) return null;
+          const res = await win.fetch(url, { credentials: "same-origin", cache: "no-store" });
           return res && res.ok ? await res.json() : null;
         } catch (_) {
           return null;
@@ -157,7 +162,9 @@
     /* Called from the /v1/live poll error handler with the thrown error. */
     async function checkLiveFailure(err) {
       if (httpStatusFromError(err) !== HTTP_UNAUTHORIZED) return null;
+      const gen = state.gen;
       const data = await refresh();
+      if (state.gen !== gen) return null;
       const verdict = classifyLiveAuthFailure({
         httpStatus: HTTP_UNAUTHORIZED,
         authEnabled: data && typeof data.enabled === "boolean" ? data.enabled : undefined,
@@ -172,6 +179,7 @@
     }
 
     function clear() {
+      state.gen += 1;
       if (!state.loginRequired) return;
       state.loginRequired = false;
       applyPill();
@@ -195,7 +203,6 @@
 
   let mounted = null;
   return {
-    AUTH_STATUS_PATH,
     AUTH_INIT_COMMAND,
     LOGIN_REQUIRED_TEXT,
     isLoopbackHost,
