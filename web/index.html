@@ -16123,10 +16123,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <div class="panel-title">
               <span class="led amber" id="backlogLed"></span>
               <span>Backlog</span>
-              <span class="fw-min-summary" id="backlogMinSummary">0 staged</span>
+              <span class="fw-min-summary" id="backlogMinSummary">Loading…</span>
             </div>
             <div class="fw-head-right">
-              <span class="tag mono" id="backlogCountTag">0 staged</span>
+              <span class="tag mono" id="backlogCountTag">Loading…</span>
               <button class="fw-min-btn" type="button" data-min-target="overview-backlog" aria-expanded="true" aria-label="Minimize Backlog" title="Minimize / Expand">&minus;</button>
             </div>
           </div>
@@ -16135,10 +16135,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <span class="rag-query-text" id="backlogSummaryText">Loading staged local branches &amp; queued To-Do items…</span>
           </div>
 
-          <div class="backlog-section-label" id="backlogBranchesLabel">Staged Local Branches (0)</div>
+          <div class="backlog-section-label" id="backlogBranchesLabel">Staged Local Branches (Unknown)</div>
           <div class="backlog-list" id="backlogBranchesList"></div>
 
-          <div class="backlog-section-label" id="backlogQueueLabel" style="margin-top:8px;">Queued To-Do Items (0)</div>
+          <div class="backlog-section-label" id="backlogQueueLabel" style="margin-top:8px;">Queued To-Do Items (Unknown)</div>
           <div class="backlog-list" id="backlogQueueList"></div>
         </div>
 
@@ -42784,13 +42784,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
 
   function renderLiveOverviewStream(data) {
-    const { visible: prs, conflicts, label, conflictLabel, summary } = openPrView(data?.open_prs);
-    const prOk = !!data?.open_prs?.ok;
+    const snapshot = data?.open_prs;
+    const { visible: prs, conflicts, label, conflictLabel, summary: activity } = openPrView(snapshot);
+    const prOk = snapshot?.ok === true && Array.isArray(snapshot.items) &&
+      (snapshot.count === undefined || snapshot.count === snapshot.items.length);
+    const summary = prOk ? snapshot.items.length + (snapshot.items.length === 1 ? " open PR · " : " open PRs · ") + activity : "Unknown";
     const gq = data?.gate_queue || {}, hw = data?.hardware || {};
     const running = Array.isArray(gq.running) ? gq.running : [];
     const queued = Array.isArray(gq.queued) ? gq.queued : [];
-    const count = conflicts.length;
-    if ($("openPrsMinSummary")) $("openPrsMinSummary").textContent = prOk ? summary : "Loading…";
+    const count = prOk ? conflicts.length : 0;
+    if ($("openPrsMinSummary")) $("openPrsMinSummary").textContent = summary;
     if ($("openPrsLed")) $("openPrsLed").className = "led " + (count ? "danger" : (prOk ? "ok" : "amber"));
     if ($("ragQueryText")) $("ragQueryText").textContent = prOk ? "Connected Repo · " + summary : "Open PRs unavailable";
     if ($("ragLatencyTag")) {
@@ -42884,35 +42887,27 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const bl = (data && data.backlog && typeof data.backlog === "object") ? data.backlog : {};
     const stagedBranches = Array.isArray(bl.staged_branches) ? bl.staged_branches : [];
     const queueItems = Array.isArray(bl.queue_items) ? bl.queue_items : [];
-    const totalCount = typeof bl.count === "number" ? bl.count : (stagedBranches.length + queueItems.length);
-
+    // /v1/live caps the item preview and sends null for unmeasured staged branches.
+    const countOf = (value, rows) => Number.isSafeInteger(value) && value >= rows.length
+      ? value : rows.length || "Unknown";
+    const staged = countOf(bl.staged_count, stagedBranches);
+    const queuedItems = countOf(bl.queue_count, queueItems);
+    const backlogSummary = staged + " staged · " + queuedItems + " queued";
     if ($("backlogCountTag")) {
-      $("backlogCountTag").textContent = stagedBranches.length + " staged";
-      $("backlogCountTag").className = "tag mono " + (stagedBranches.length > 0 ? "amber" : "ok");
+      $("backlogCountTag").textContent = queuedItems + " queued";
+      $("backlogCountTag").className = "tag mono " + (queuedItems === 0 ? "ok" : "amber");
     }
-    if ($("backlogMinSummary")) {
-      $("backlogMinSummary").textContent = stagedBranches.length + " staged · " + queueItems.length + " queued";
-    }
-    if ($("backlogLed")) {
-      $("backlogLed").className = "led " + (totalCount > 0 ? "amber" : "ok");
-    }
-    if ($("backlogSummaryText")) {
-      $("backlogSummaryText").textContent = totalCount > 0
-        ? ("Backlog · " + stagedBranches.length + " staged branches · " + queueItems.length + " queued To-Do items")
-        : "Backlog clear · 0 staged local branches, 0 queued To-Do items";
-    }
-    if ($("backlogBranchesLabel")) {
-      $("backlogBranchesLabel").textContent = "Staged Local Branches (" + stagedBranches.length + ")";
-    }
-    if ($("backlogQueueLabel")) {
-      $("backlogQueueLabel").textContent = "Queued To-Do Items (" + queueItems.length + ")";
-    }
+    if ($("backlogMinSummary")) $("backlogMinSummary").textContent = backlogSummary;
+    if ($("backlogLed")) $("backlogLed").className = "led " + (staged === 0 && queuedItems === 0 ? "ok" : "amber");
+    if ($("backlogSummaryText")) $("backlogSummaryText").textContent = "Backlog · " + backlogSummary;
+    if ($("backlogBranchesLabel")) $("backlogBranchesLabel").textContent = "Staged Local Branches (" + staged + ")";
+    if ($("backlogQueueLabel")) $("backlogQueueLabel").textContent = "Queued To-Do Items (" + queuedItems + ")";
 
     const brHost = $("backlogBranchesList");
     if (brHost) {
       brHost.innerHTML = "";
       if (stagedBranches.length === 0) {
-        brHost.innerHTML = '<div class="live-empty-note">0 staged local branches ahead of origin/main without an open PR.</div>';
+        brHost.innerHTML = '<div class="live-empty-note">' + (staged === 0 ? "No staged local branches." : "Branch details unavailable.") + '</div>';
       } else {
         stagedBranches.slice(0, 8).forEach((br) => {
           const row = document.createElement("div");
@@ -42935,7 +42930,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     if (blQHost) {
       blQHost.innerHTML = "";
       if (queueItems.length === 0) {
-        blQHost.innerHTML = '<div class="live-empty-note">0 active To-Do items in local work queue.</div>';
+        blQHost.innerHTML = '<div class="live-empty-note">' + (queuedItems === 0 ? "No queued items." : "Queue details unavailable.") + '</div>';
       } else {
         queueItems.slice(0, 8).forEach((item) => {
           const row = document.createElement("div");
