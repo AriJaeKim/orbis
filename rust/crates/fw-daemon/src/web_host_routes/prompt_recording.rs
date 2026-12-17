@@ -28,6 +28,18 @@ pub(super) fn record_prompt<'a>(
         }
         Ok(())
     };
+    // Only staged attachments have a daemon-issued saved_path. Persist a
+    // portable reference, never the local directory, data URL or supplied name.
+    let mut display = raw_prompt.to_owned();
+    for attachment in &resolved.attachments {
+        if let Some(path) = attachment["saved_path"].as_str()
+            && let Some(id) = Path::new(path).file_name().and_then(|s| s.to_str())
+            && id.starts_with(UPLOAD_ID_PREFIX)
+            && matches!(id.rsplit('.').next(), Some("png" | "jpg" | "jpeg" | "gif" | "webp"))
+        {
+            display.push_str(&format!("\n\n![Attached image](/v1/uploads/{id})"));
+        }
+    }
     let user_message = match admission.recording {
         Some((_, id)) => {
             let active = turn
@@ -35,7 +47,7 @@ pub(super) fn record_prompt<'a>(
                 .as_ref()
                 .expect("recording requires an active thread prompt");
             Some(
-                active.record_run(raw_prompt, now, &mut turn.mutated, |store| {
+                active.record_run(&display, now, &mut turn.mutated, |store| {
                     let Ok(thread) = store.get_thread(id) else {
                         return Err(error(500, "thread_read_failed"));
                     };
@@ -67,7 +79,7 @@ pub(super) fn record_prompt<'a>(
             prepare(resolved, String::new())?;
             if admission.log_in_thread {
                 turn.log =
-                    passive_thread_log::PassiveThreadLog::begin(thread_id, raw_prompt, config, now);
+                    passive_thread_log::PassiveThreadLog::begin(thread_id, &display, config, now);
                 turn.mutated = turn.log.is_some();
             }
             None

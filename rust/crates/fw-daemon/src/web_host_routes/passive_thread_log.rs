@@ -92,6 +92,11 @@ impl<'a> PassiveThreadLog<'a> {
     pub(super) fn finish(self, response: &Response) {
         let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
         let code = body["error"]["code"].as_str().unwrap_or_default();
+        // A confirmation is still the same user turn. Leaving the prompt last
+        // lets begin() reuse it when the user chooses to continue inline.
+        if response.status == 409 && code == "auto_delegate_requires_confirmation" {
+            return;
+        }
         let (role, content) = if (200..300).contains(&response.status) {
             match body["reply"].as_str().filter(|r| !r.trim().is_empty()) {
                 Some(reply) => ("assistant", reply.to_owned()),
@@ -245,6 +250,40 @@ mod tests {
         let saved = thread(&store);
         assert!(saved.messages[0].metadata.is_none());
         assert_eq!(saved.messages[1].metadata.as_ref().unwrap()["provider"], "claude");
+    }
+
+    #[test]
+    fn confirmed_inline_retry_records_one_user_turn_and_no_failure_note() {
+        let (store, config) = setup("confirm", Reply::Ok("done"));
+        let text = "Send email";
+        let log = PassiveThreadLog::begin(Some("thr_chat"), text, Some(&config), now()).unwrap();
+        log.finish(&crate::http::error(409, "auto_delegate_requires_confirmation"));
+        let mut request = logged(text);
+        request["delegate_mode"] = json!("off");
+        assert_eq!(send(&config, request).status, 200);
+        assert_eq!(turns(&thread(&store)), vec![pair("user", text), pair("assistant", "done")]);
+    }
+
+    #[test]
+    fn inline_photos_persist_daemon_ids_without_local_paths_or_image_bytes() {
+        let (store, config) = setup("photos", Reply::Ok("seen"));
+        let uploads = store.lock().unwrap().state_dir().join("uploads");
+        std::fs::create_dir_all(&uploads).unwrap();
+        let id = "att-one.png";
+        std::fs::write(uploads.join(id), b"fixture").unwrap();
+        let mut body = logged("look");
+        body["attachments"] = json!([
+            {"upload_id":id,"name":"untrusted)](/escape.png"},
+            {"saved_path":"att-forged.png"},
+            {"data_url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}
+        ]);
+        let result = send(&config.with_uploads_dir(uploads), body);
+        assert_eq!(result.status, 200, "{}", String::from_utf8_lossy(&result.body));
+        let saved = thread(&store);
+        let text = &saved.messages[0].content;
+        assert!(text.starts_with("look\n\n![Attached image](/v1/uploads/att-one.png)"));
+        assert_eq!(text.matches("![Attached image](/v1/uploads/att-").count(), 2);
+        assert!(!text.contains("base64") && !text.contains("forged") && !text.contains("escape"));
     }
 
     #[test]

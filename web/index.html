@@ -36782,7 +36782,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           if (!inline.value && !draft.value) updateGoalClarity();
         });
       }
-      const userEntry = opts?.existingEntry || addEntry("user", "You", promptText, { sending: true });
+      const displayText = window.fwThreadMedia?.withUploads(promptText, attachments) ?? promptText;
+      const userEntry = opts?.existingEntry || addEntry("user", "You", displayText, { sending: true });
+      if (!opts?.existingEntry && attachments.length) {
+        window.fwThreadMedia?.appendInlineUploads(userEntry.row.querySelector(".fw-md"), attachments);
+      }
       const receipt = userEntry.row.querySelector(".orch-send-state") || document.createElement("div");
       receipt.className = "orch-send-state";
       receipt.setAttribute("role", "status");
@@ -36811,7 +36815,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       let stayTargetId = opts?.targetThreadId || "";
       if (!createdProject && !opts?.skipEnsureThread) {
         try {
-          const target = await window.__fwEnsureConversationThread?.(promptText, userEntry.row, afterSendPaint, attachments.length > 0);
+          const target = await window.__fwEnsureConversationThread?.(promptText, userEntry.row, afterSendPaint, attachments.length > 0, displayText);
           if (target?.routedToSideChat) {
             if (detachedAttachments.length) {
               restoreOrStashDetachedAttachments(detachedAttachments, "");
@@ -36841,7 +36845,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const originThreadId = String(stayTargetId || window.__fwActiveChatThreadId || "");
       const startClearMarker = String(window.__fwThreadClearEpoch?.get(originThreadId) || "");
       if (originThreadId && !userEntry.recorded) {
-        window.__fwRecordLocalThreadMessage?.(originThreadId, "user", promptText);
+        window.__fwRecordLocalThreadMessage?.(originThreadId, "user", displayText);
         userEntry.recorded = true;
       }
       window.__fwActivePromptId = promptId;
@@ -38092,7 +38096,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             if (!txt) continue;
             turns.push({ role: k, content: txt.slice(0, 1400) });
           }
-          if (turns.length && turns[turns.length - 1].role === "user" && turns[turns.length - 1].content === String(prompt || "").trim().slice(0, 1400)) {
+          const current = String(prompt || "").trim();
+          const shown = window.fwThreadMedia?.withUploads(current, sentAttachments) ?? current;
+          const last = turns.at(-1);
+          if (last?.role === "user" && last.content === shown.slice(0, 1400)) {
             turns.pop();
           }
           return turns.slice(-10);
@@ -38212,7 +38219,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (sel.effort === "Auto") delete promptPayload.effort;
       }
       // Claude-only permission mode: omitted for ad-hoc, backlog and explicit non-Claude sends.
-      const promptBody = JSON.stringify({
+      let promptBody = JSON.stringify({
         ...promptPayload,
         ...(window.fwClaudePermissionMode ? window.fwClaudePermissionMode.promptFields({
           provider: promptPayload.provider,
@@ -38240,7 +38247,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           if (ac.signal.aborted) throw ac.signal.reason;
           return { ok: recovered.ok, json: async () => recovered };
         });
-      }, submitOpts?.receipt || $("composerOutputBody"), ac);
+      }, submitOpts?.receipt || $("composerOutputBody"), ac, () => {
+        // Explicit consent is scoped to this request. Do not approve a worker
+        // exception, change the user's default or re-read the current composer.
+        promptBody = inlinePromptBody(promptBody);
+      });
       if (!resp.ok || !data.ok) {
         const rawErr = data && data.error;
         const errMsg = (rawErr && typeof rawErr === "object")
@@ -38335,13 +38346,47 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   const THREAD_BUSY_RETRY_MS = 5000;
   // Keep the original serialized request (including thread, prompt ID and attachments).
   // Only a definite rejection before execution is safe to retry automatically.
-  async function sendThreadPrompt(send, receipt, controller) {
+  function inlinePromptBody(body) {
+    return JSON.stringify({ ...JSON.parse(body), delegate_mode: "off" });
+  }
+  async function sendThreadPrompt(send, receipt, controller, confirmInline) {
     const { signal } = controller;
     for (;;) {
       if (signal?.aborted) { const err = new Error("Aborted"); err.name = "AbortError"; throw err; }
       const resp = await send();
       const data = await resp.json().catch(() => ({ ok: false, error: resp.ok ? "invalid_response" : ("HTTP " + resp.status) }));
-      if (resp.status !== 409 || (data.error?.code ?? data.error) !== "thread_prompt_already_running") {
+      const code = data.error?.code ?? data.error;
+      if (resp.status === 409 && code === "auto_delegate_requires_confirmation" && confirmInline) {
+        await new Promise(resolve => {
+          receipt.textContent = "Automatic delegation was blocked. Send in this chat without starting a worker? ";
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener("abort", finish);
+            receipt.textContent = signal.aborted ? "Stopped" : "Working\u2026";
+            resolve();
+          };
+          signal.addEventListener("abort", finish, { once: true });
+          for (const label of ["Confirm", "Cancel"]) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "mini-btn";
+            button.textContent = label;
+            button.addEventListener("click", () => {
+              if (settled) return;
+              if (label === "Cancel") controller.abort();
+              else finish();
+            }, { once: true });
+            receipt.append(button);
+          }
+          if (signal.aborted) finish();
+        });
+        if (!signal.aborted) confirmInline();
+        confirmInline = null;
+        continue;
+      }
+      if (resp.status !== 409 || code !== "thread_prompt_already_running") {
         return { resp, data };
       }
       await new Promise(resolve => {
@@ -57594,7 +57639,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           if (window.fwRichMarkdown?.createPathChipEl) {
             parent.appendChild(window.fwRichMarkdown.createPathChipEl(document, label, href));
           } else {
-            const path = document.createElement("span");
+            const path = document.createElement("code");
             path.className = "fw-md-path-chip";
             path.textContent = label; path.title = href;
             parent.appendChild(path);
@@ -57715,7 +57760,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const p = document.createElement("p");
       paraLines.forEach((pl, idx) => {
         if (idx > 0) p.appendChild(document.createElement("br"));
-        appendInlineRich(p, pl);
+        if (!window.fwThreadMedia?.standalone(p, pl)) appendInlineRich(p, pl);
       });
       container.appendChild(p);
     }
@@ -58579,13 +58624,9 @@ function subsCardPreview(item) {
         entry.dataset.replyId = m.id ?? m.message_id ?? "";
         entry.dataset.rawMessage = txt;
         entry.dataset.streaming = String(Boolean(m.streaming || m.status === "streaming" || m.status === "running"));
-        if (typeof window.renderFwMarkdown === "function") {
-          try {
-            bodyDiv.innerHTML = window.renderFwMarkdown(txt);
-            if (typeof window.__fwLoadSandboxedVisual === "function") {
-              for (const card of bodyDiv.querySelectorAll(".fw-visual-card")) window.__fwLoadSandboxedVisual(card);
-            }
-          } catch (_) { bodyDiv.textContent = txt; }
+        if (typeof window.fwRenderRichText === "function") {
+          try { window.fwRenderRichText(bodyDiv, txt); }
+          catch (_) { bodyDiv.textContent = txt; }
         } else {
           bodyDiv.style.whiteSpace = "pre-wrap";
           bodyDiv.textContent = txt;
@@ -67508,7 +67549,7 @@ function fwRecentWork(host, work) {
     if (thr && content) thr.snippet = String(content).slice(0, 120);
   };
 
-  async function ensureConversationThread(promptText, pendingRow, afterPaint, hasAttachments) {
+  async function ensureConversationThread(promptText, pendingRow, afterPaint, hasAttachments, displayText) {
     if (pendingRow && window.innerWidth < 1024) setDrawerOpen(false);
     const cur = String(activeThreadId || window.__fwActiveChatThreadId || "");
     const routing = window.__fwPromptRouting;
@@ -67584,7 +67625,7 @@ function fwRecentWork(host, work) {
     const createBody = { title: autoTitle, provider: threadProvider, model: threadModel };
     if (project_id) createBody.project_id = project_id;
     // Saved with the thread, so a send that fails next cannot leave it empty.
-    const initialMessage = String(promptText || "").trim();
+    const initialMessage = String(displayText ?? promptText ?? "").trim();
     if (initialMessage) createBody.initial_message = initialMessage;
     let createdThread = null;
     // An explicit choice needs a confirmed project thread before the prompt can run.

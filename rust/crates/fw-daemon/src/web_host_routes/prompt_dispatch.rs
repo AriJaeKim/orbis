@@ -96,10 +96,29 @@ pub(super) fn automatic_delegate(
             .resolved_model
             .as_deref()
             .is_some_and(|m| !m.is_empty() && m != "auto")
-        || services.auto_policy?.load().ok()?.auto_delegate_mode
-            == crate::auto_policy::AutoDelegateMode::Off
     {
         return None;
+    }
+    let store = services.auto_policy?;
+    let policy = store.load().ok()?;
+    if policy.auto_delegate_mode == crate::auto_policy::AutoDelegateMode::Off {
+        return None;
+    }
+    // Placement checks the whole outbound packet. If only older conversation
+    // triggers a guard, keep this chat inline instead of asking to delegate it.
+    // Never strip history or weaken a worker's launch checks.
+    if req.read_only != Some(true) && req.task_packet.is_none() && req.touched_paths.is_empty()
+        && let Some(history) = req.history.as_ref()
+    {
+        let protected = |text: &str| {
+            policy.classify_prompt(text, &[]).risk_level == crate::auto_policy::RiskLevel::High
+                || store.frozen_security_flags().requires_confirmation(text, &[]).unwrap_or(true)
+        };
+        if !protected(&req.prompt) && history.iter()
+            .filter_map(|item| item["content"].as_str()).any(protected)
+        {
+            return None;
+        }
     }
     Some(json!({
         "id":turn.delegate_id, "parent_thread_id":parent, "provider":"auto", "touched_paths":req.touched_paths,
