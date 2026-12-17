@@ -101,7 +101,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::LocalLlmConfig => "PUT",
         Resource::McpConfigs => "GET",
         Resource::McpServers => "POST",
-        Resource::McpServer(_) => "DELETE",
+        Resource::McpServer(_) => "PATCH, DELETE",
         Resource::DispatchLedger => DISPATCH_LEDGER_ALLOW,
         Resource::FilePolicy => "GET, POST",
         Resource::FileSession => "GET",
@@ -241,7 +241,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::T3Threads | Resource::T3Send(_) => crate::t3_chat::MAX_BODY,
         Resource::ThreadHandoff(_) => MAX_HANDOFF_EXPORT_BODY_BYTES,
         Resource::ImportHandoff => crate::handoff_budget::HANDOFF_BYTE_CAP as usize,
-        Resource::McpServers => crate::mcp_manager::MAX_BODY_BYTES,
+        Resource::McpServers | Resource::McpServer(_) => crate::mcp_manager::MAX_BODY_BYTES,
         Resource::LocalLlmConfig => crate::local_llm::MAX_CONFIG_BYTES,
         Resource::LocalLlmStatus | Resource::LocalLlmStart | Resource::LocalLlmStop => 0,
         Resource::WebPrompt => {

@@ -58,6 +58,8 @@ export const V1_ROUTES = Object.freeze({
   postLoopsToggle: "/v1/loops/toggle",
   getMcp: "/v1/mcp",
   postMcpServers: "/v1/mcp/servers",
+  deleteMcpServersId: "/v1/mcp/servers/{id}",
+  patchMcpServersId: "/v1/mcp/servers/{id}",
   getMemoryFiles: "/v1/memory-files",
   getModelsCatalog: "/v1/models/catalog",
   getModelsDrift: "/v1/models/drift",

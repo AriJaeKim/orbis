@@ -102,7 +102,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::LocalLlmConfig => method == "PUT",
         Resource::McpConfigs => method == "GET",
         Resource::McpServers => method == "POST",
-        Resource::McpServer(_) => method == "DELETE",
+        Resource::McpServer(_) => matches!(method, "PATCH" | "DELETE"),
         Resource::DispatchLedger => matches!(method, "GET" | "HEAD" | "POST" | "PATCH"),
         Resource::FilePolicy => matches!(method, "GET" | "POST"),
         Resource::FileSession => method == "GET",

@@ -18778,6 +18778,56 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </section>
               </div>
             </details>
+            <details class="settings-fold" id="settingsMcpServersFold" style="margin-top:8px;">
+              <summary>MCP Servers</summary>
+              <div class="settings-fold-body">
+            <section id="mcpServersPanel" style="display:grid;gap:10px;margin:4px 0">
+              <div class="setting-row">
+                <div class="setting-group-label">MCP Servers</div>
+                <span style="display:inline-flex;gap:6px;">
+                  <button type="button" class="mini-btn" id="mcpLoad">Load</button>
+                  <button type="button" class="mini-btn is-accent" id="mcpAdd" disabled>+ Add MCP Server</button>
+                </span>
+              </div>
+              <div class="setting-desc">Register your own stdio, HTTP, or SSE MCP servers into local CLI configs (Claude, Codex, Antigravity). Secrets are stored locally and masked in responses.</div>
+              <div class="setting-row">
+                <input id="mcpBearer" type="password" autocomplete="off" aria-label="Private daemon bearer for MCP servers" placeholder="Private daemon bearer">
+                <button class="mini-btn" type="button" id="mcpConnect">Connect &amp; load</button>
+              </div>
+              <div id="mcpStatus" class="setting-desc" role="status"></div>
+              <div id="mcpList" style="display:grid;gap:6px"></div>
+              <form id="mcpForm" hidden>
+                <div style="display:grid;gap:8px">
+                  <label>Server name <input name="serverName" required placeholder="my-mcp-server" pattern="[A-Za-z0-9._-]{1,64}" maxlength="64"></label>
+                  <label>Transport <select name="transport">
+                    <option value="stdio">stdio (local command)</option>
+                    <option value="http">http (Streamable HTTP URL)</option>
+                    <option value="sse">sse (Server-Sent Events URL)</option>
+                  </select></label>
+                  <div id="mcpStdioFields" style="display:grid;gap:8px">
+                    <label>Executable <input name="command" placeholder="npx, node, python, or absolute path"></label>
+                    <label>Arguments, one per line <textarea name="args" rows="3" placeholder="-y&#10;@example/mcp-server"></textarea></label>
+                  </div>
+                  <div id="mcpRemoteFields" style="display:grid;gap:8px" hidden>
+                    <label>Endpoint URL <input name="url" placeholder="https://mcp.example.com/v1 or http://127.0.0.1:8787/sse"></label>
+                    <label>Headers (Header: value, one per line; keep *** to preserve secret) <textarea name="headers" rows="3" placeholder="Authorization: Bearer ..."></textarea></label>
+                  </div>
+                  <label>Environment variables (KEY=value, one per line; keep *** to preserve secret) <textarea name="env" rows="3" placeholder="API_KEY=..."></textarea></label>
+                  <fieldset style="border:0;padding:0;margin:0;display:flex;flex-wrap:wrap;gap:10px">
+                    <legend class="setting-desc">Target CLI configs</legend>
+                    <label><input type="checkbox" name="mcpTarget" value="claude" checked> Claude</label>
+                    <label><input type="checkbox" name="mcpTarget" value="claude-settings"> Claude Settings</label>
+                    <label><input type="checkbox" name="mcpTarget" value="codex" checked> Codex</label>
+                    <label><input type="checkbox" name="mcpTarget" value="antigravity"> Antigravity</label>
+                  </fieldset>
+                  <label><input name="enabled" type="checkbox" checked> Enabled</label>
+                  <div><button class="mini-btn is-accent" type="submit">Save MCP Server</button>
+                  <button class="mini-btn" type="button" id="mcpCancel">Cancel</button></div>
+                </div>
+              </form>
+            </section>
+              </div>
+            </details>
             <details class="settings-fold" id="settingsPolymathPacksFold" style="margin-top:8px;">
               <summary>Polymath Packs</summary>
               <div class="settings-fold-body">
@@ -21814,6 +21864,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="assets/model_drift_panel.js"></script>
 <script src="assets/pr_watch_panel.js"></script>
 <script id="fwReviewProcessScript" src="assets/review_process_ui.js"></script>
+<script id="fwMcpServersScript" src="assets/mcp_servers_panel.js"></script>
 <script>
 const COPY_FEEDBACK_DURATION_MS = 1400;
 (function () {
@@ -22096,7 +22147,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   // Keep the connected private bearer inside this closure. Never follow redirects.
   window.fwPrivateFetch = (path, options = {}) => {
     const url = new URL(path, location.origin);
-    const controlRoute = /^\/v1\/(?:wake\/(?:status|inbox|poll|delivery)|harnesses|experiments(?:\/[^/]+)?|reviews(?:\/[^/]+)?|media\/local|workspace\/file)$/.test(url.pathname);
+    const controlRoute = /^\/v1\/(?:wake\/(?:status|inbox|poll|delivery)|harnesses|mcp(?:\/servers(?:\/[A-Za-z0-9._-]{1,64})?)?|experiments(?:\/[^/]+)?|reviews(?:\/[^/]+)?|media\/local|workspace\/file)$/.test(url.pathname);
     const panelRoute = /^\/v1\/capabilities$/.test(url.pathname)
       || /^\/v1\/prs(?:\/(?:settings|watch(?:\/pr_[a-zA-Z0-9_-]+)?|pr_[a-zA-Z0-9_-]+\/ci-(?:logs|rerun)))?$/.test(url.pathname)
       || /^\/v1\/projects\/[a-z0-9][a-z0-9_-]{0,63}\/memory(?:\/[a-zA-Z0-9_-]+)?$/.test(url.pathname);
@@ -22446,6 +22497,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     $("harnessConnect").onclick = () => {
       harnessBearer = $("harnessBearer").value.trim();
       window.fwOpsPanels?.refreshPrivate();
+      mcpPanelController?.refresh();
       $("harnessBearer").value = "";
       add.disabled = true;
       form.hidden = true;
@@ -23737,6 +23789,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   const $ = (id) => document.getElementById(id);
   setupPolymathPacks();
   window.fwReviewProcess?.setup({ headers: harnessHeaders });
+  const mcpPanelController = window.fwMcpServers?.setup({
+    headers: harnessHeaders,
+    setBearer: (token) => { harnessBearer = token; window.fwOpsPanels?.refreshPrivate(); }
+  });
   setupAutomation();
   setupHarnesses();
   let toastTimer = null;
