@@ -4,6 +4,8 @@ use super::*;
 pub(crate) mod admission;
 #[path = "schedule_compute.rs"]
 mod compute;
+#[path = "bounded_text/mod.rs"]
+pub(crate) mod bounded_text;
 
 impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
     fn durable_claim(&self) -> bool {
@@ -48,6 +50,10 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
     }
 
     fn dispatch(&self, run: &crate::schedules::DueScheduleRun) -> Result<String, String> {
+        // Resolve device-only work before defaults, compute, Auto or console routing.
+        if let Some(result) = bounded_text::dispatch(self, run) {
+            return result;
+        }
         let calibration = run.category == crate::schedules::ScheduleCategory::ModelCalibration;
         if calibration {
             crate::calibration::check_memory((self.memory_fn)())?;
@@ -133,6 +139,19 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             permission_mode: None,
         };
         let is_auto = req.provider == "auto";
+        // A schedule pinned to an ML-capable provider (e.g. `codex` or `agy`) without
+        // an explicit ML model must promote to that provider's ML model (`gpt-6.3-astra`
+        // / `gemini-4-neon`) rather than failing with `ml_provider_excluded`.
+        if !is_auto
+            && crate::runner::targets::ml_work(&req.prompt, &[])
+            && let Some(ml_m) = crate::runner::targets::ml_model(&req.provider)
+            && !crate::runner::targets::ml_target(
+                &req.provider,
+                req.model.as_deref().unwrap_or_default(),
+            )
+        {
+            req.model = Some(ml_m.to_owned());
+        }
         if calibration
             && !is_auto
             && !SCHEDULE_TOOL_CAPABLE_PROVIDERS

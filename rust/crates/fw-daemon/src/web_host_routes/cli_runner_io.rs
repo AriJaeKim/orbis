@@ -4,7 +4,7 @@ use super::*;
 use fw_core::repetition_guard::RepetitionGuard;
 
 mod exit;
-pub(crate) use exit::{CliExit, cli_exit_failure};
+pub(crate) use exit::{CliExit, cli_exit_failure, stderr_indicates_auth_prompt};
 
 pub(super) const SCHEDULED_CLAUDE_ARGS: [&str; 2] = ["--permission-mode", "dontAsk"];
 
@@ -170,6 +170,7 @@ pub(super) fn drain_cli_pipe(
     }
 }
 
+#[cfg(test)]
 pub(super) fn read_bounded_pipe_with_activity(
     reader: impl Read,
     limit: usize,

@@ -20,6 +20,9 @@ name = "fw-golden-worker"
 path = "src/bin/fw-golden-worker.rs"
 
 [features]
+# Standard builds support local Auto classification. Loading a model still
+# requires FW_DECISION_MODEL_DIR and ORT_DYLIB_PATH at runtime.
+default = ["onnx-decision"]
 onnx-decision = ["dep:ort", "dep:tokenizers"]
 
 [dependencies]

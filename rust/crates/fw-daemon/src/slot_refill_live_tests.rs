@@ -13,6 +13,8 @@ fn tick(
 
 #[path = "slot_refill_admission_tests.rs"]
 mod admission;
+#[path = "slot_refill_worktree_tests.rs"]
+mod worktree;
 fn normal() -> Value {
     json!({"provider_pacing_modes":{"codex":"normal"}, "meters":{"codex":{
         "as_of":chrono::Utc::now().to_rfc3339(), "ok":true,"stale":false,

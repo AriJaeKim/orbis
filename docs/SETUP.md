@@ -251,6 +251,16 @@ has no host registration or invocation evidence.
   unknown RAM or RAM usage at or above 90% blocks automatic launches.
   Engine settings take precedence over legacy `slot_refill` configuration.
   Only advisory mode accepts a fresh `daemon/slot_refill_input.json` override.
+  Automatic mode imports actionable `todo` items from
+  `~/.fleet-watch/backlog-queue.json`. Queue IDs are mapped to local ledger
+  IDs. Withdrawing an item pauses pending work and preserves its history.
+  To provision missing checkouts, enable `daemon_worktrees` with a root
+  outside Documents. The repository must match one allowed path or its
+  GitHub origin. Refill uses the local origin/dev ref, then the remote
+  default or a local default branch. A confirmed launch failure rolls back
+  the new clean checkout. Retries wait one minute, then five minutes, and
+  stop after three failures. Parallel Work Lanes omits failed refill runs
+  without a checkout. Their records remain available in delegate history.
 * Review profiles preview scope selection only. Saving a profile never starts
   reviewers or gates a run. Authenticated worktree review receipts are separate.
 

@@ -206,6 +206,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/thread_media.js"),
     ),
     (
+        "rich_text_markdown.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/rich_text_markdown.js"),
+    ),
+    (
         "styles/thread_media.css",
         WEB_UI_CONTENT_TYPE_CSS,
         include_bytes!("../../../../../../web/assets/styles/thread_media.css"),
@@ -476,3 +481,18 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/t3_text_threads.js"),
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_assets_include_rich_text_markdown_js() {
+        let entry = EMBEDDED_WEB_UI_ASSETS
+            .iter()
+            .find(|(path, _, _)| *path == "rich_text_markdown.js")
+            .expect("rich_text_markdown.js must be registered in EMBEDDED_WEB_UI_ASSETS");
+        assert_eq!(entry.1, WEB_UI_CONTENT_TYPE_JS);
+        assert!(!entry.2.is_empty());
+    }
+}

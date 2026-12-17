@@ -118,3 +118,21 @@ test("surfaces registered vs active worktree counts and never turns unknown into
   await idle();
   assert.equal(unknownShape.parallelLanesWtTag.textContent, "Worktrees: ?");
 });
+
+test("obsolete no-checkout refill failures never displace active or useful recent lanes", async () => {
+  const delegates = [
+    ...Array.from({ length: 8 }, (_, i) => ({ id: "refill-BL-0001-" + i, state: "failed", worktree: null })),
+    { id: "refill-BL-0002", state: "failed", worktree: " " },
+    { id: "refill-BL-0003", state: "running" },
+    { id: "refill-BL-0004", state: "failed", worktree: "/wt/docs" },
+    { id: "manual", state: "failed" },
+  ];
+  const { ids } = mount(async url => json(url === "/v1/delegates" ? { delegates } : {}));
+  await idle();
+  assert.equal(ids.parallelLanesSummary.textContent, "1 active \u00b7 3 recent");
+  const titles = [];
+  walk(ids.parallelLanesList, node => {
+    if (node.className.includes("lane-title")) titles.push(node.textContent.split(" ")[0]);
+  });
+  assert.deepEqual(titles, ["refill-BL-0003", "refill-BL-0004", "manual"]);
+});

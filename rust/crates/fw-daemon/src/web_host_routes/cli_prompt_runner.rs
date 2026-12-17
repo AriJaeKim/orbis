@@ -359,8 +359,11 @@ impl CliPromptRunner for StdCliPromptRunner {
         let last_activity_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
         // Detached reader threads report over channels so a descendant that keeps the pipes
         // open can never stall the caller past the deadline (no unbounded `join`).
+        let saw_stdout_non_ws = Arc::new(AtomicBool::new(false));
+        let saw_stderr_auth = Arc::new(AtomicBool::new(false));
         let (out_tx, out_rx) = mpsc::channel::<StdoutMsg>();
         let out_activity = Arc::clone(&last_activity_ms);
+        let out_non_ws = Arc::clone(&saw_stdout_non_ws);
         thread::spawn(move || {
             let mut send_line = |line: &[u8]| {
                 let _ = out_tx.send(StdoutMsg::Line(line.to_vec()));
@@ -371,19 +374,28 @@ impl CliPromptRunner for StdCliPromptRunner {
                 let _ = out_tx.send(StdoutMsg::Repetition);
             };
             let capture = read_and_stream_stdout(
-                stdout, max_out, stream_json, on_line, report_repetition, started, &out_activity,
+                NonWsTracker { inner: stdout, flag: out_non_ws },
+                max_out,
+                stream_json,
+                on_line,
+                report_repetition,
+                started,
+                &out_activity,
             );
             let _ = out_tx.send(StdoutMsg::Done(capture));
         });
         let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
         let err_activity = Arc::clone(&last_activity_ms);
+        let err_auth = Arc::clone(&saw_stderr_auth);
         thread::spawn(move || {
-            let _ = err_tx.send(read_bounded_pipe_with_activity(
-                stderr,
-                MAX_CLI_STDERR_BYTES,
-                started,
-                &err_activity,
-            ));
+            let mut out = Vec::with_capacity(MAX_CLI_STDERR_BYTES);
+            drain_cli_pipe(stderr, started, &err_activity, |bytes| {
+                out.extend_from_slice(&bytes[..bytes.len().min(MAX_CLI_STDERR_BYTES - out.len())]);
+                if is_agy_json && !err_auth.load(Ordering::Relaxed) && stderr_indicates_auth_prompt(&out) {
+                    err_auth.store(true, Ordering::Release);
+                }
+            });
+            let _ = err_tx.send(out);
         });
         let emit_line = |line: &[u8]| {
             if let (Some(pid), Some(store)) = (trace_prompt_id.as_deref(), effective_trace) {
@@ -414,6 +426,7 @@ impl CliPromptRunner for StdCliPromptRunner {
         };
         let (out_bytes, images) = (|| -> Result<CliCapture, PromptError> {
             let mut stdout_done: Option<CliCapture> = None;
+            let mut auth_detected_at: Option<Instant> = None;
             let status = loop {
                 if thread_prompt_interrupted() {
                     return Err(PromptError::InvalidInput("prompt_interrupted".into()));
@@ -428,9 +441,20 @@ impl CliPromptRunner for StdCliPromptRunner {
                 match child.try_wait_exited() {
                     Ok(Some(status)) => {
                         child.kill_and_wait();
-                        break status;
+                        break Some(status);
                     }
                     Ok(None) => {
+                        // Never hang 60s if non-interactive `agy` blocks on an OAuth prompt.
+                        if is_agy_json
+                            && saw_stderr_auth.load(Ordering::Acquire)
+                            && !saw_stdout_non_ws.load(Ordering::Acquire)
+                        {
+                            let first = *auth_detected_at.get_or_insert_with(Instant::now);
+                            if first.elapsed() >= Duration::from_millis(250) {
+                                child.kill_and_wait();
+                                break None;
+                            }
+                        }
                         let now_ms = elapsed_millis_u64(started);
                         let idle_ms = now_ms.saturating_sub(last_activity_ms.load(Ordering::Acquire));
                         if idle_ms >= idle_timeout_ms {
@@ -500,9 +524,9 @@ impl CliPromptRunner for StdCliPromptRunner {
                 }
             };
 
-            if !status.success() {
+            if !status.is_some_and(|s| s.success()) {
                 let error = cli_exit_failure(
-                    program, status.code(), &err_bytes, &out_bytes,
+                    program, status.and_then(|s| s.code()), &err_bytes, &out_bytes,
                 );
                 push_trace(PromptTraceEvent::new(
                     "error",
@@ -656,6 +680,21 @@ fn confirm_input(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+    }
+}
+
+struct NonWsTracker<R> {
+    inner: R,
+    flag: Arc<AtomicBool>,
+}
+
+impl<R: Read> Read for NonWsTracker<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 && !self.flag.load(Ordering::Relaxed) && buf[..n].iter().any(|b| !b.is_ascii_whitespace()) {
+            self.flag.store(true, Ordering::Release);
+        }
+        Ok(n)
     }
 }
 
