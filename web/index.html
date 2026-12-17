@@ -50295,10 +50295,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     let registeredIds = [];
     if (!FWX_W4_DEMO) {
       try {
+        const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
         const [settings, pacing, providersRes] = await Promise.all([
           fetch("/v1/toggles", { cache: "no-store" }),
           fetch("/v1/pacing", { cache: "no-store" }),
-          fetch("/v1/providers", { cache: "no-store" }).catch(() => null)
+          fetch(V1_ROUTES.getProviders, { cache: "no-store" }).catch(() => null)
         ]);
         const data = settings.ok && await settings.json();
         initial = data?.provider_pacing || data?.toggles?.provider_pacing;

@@ -12,13 +12,7 @@ import {
 import { SideChatsStrip, type SideChatItem } from "./SideChatsStrip";
 import { DelegateActivityRow } from "./DelegateActivityRow";
 import { ThreadDensityToggle } from "../../ThreadDensityToggle";
-import {
-  resolveThreadDensityPreset,
-  useCustomThreadLayout,
-  useThreadDensity,
-  type CustomThreadLayout,
-  type ThreadDensity,
-} from "../../threadDensity";
+import { resolveThreadDensityPreset, useCustomThreadLayout, useThreadDensity, type CustomThreadLayout, type ThreadDensity } from "../../threadDensity";
 import {
   canSend,
   capStream,
