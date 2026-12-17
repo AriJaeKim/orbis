@@ -33,7 +33,7 @@ function mount() {
     return {ok:true, json:async () => ({
       projects:[{id:"one",name:"One"},{id:"two",name:"Two"},{id:"old",archived:true}],
       toggles:{fleet_sharing:{shared_project_ids:["one"]}},
-      delegate:{id:"office.test:worker",state:"completed",summary:"<img>",transcript:"done"},
+      delegate:{id:"office.test:worker",state:"completed",summary:"<img>",peer_receipt:{summary:"verified"},transcript:"done"},
       peers, revoked:false, policy:{local_capabilities:["os:linux","provider:codex"], max_heavy_jobs:2}})};
   };
   const filename = path.resolve(__dirname, "../web/assets/peer_nodes.js");
@@ -93,6 +93,7 @@ test("read-only handoff and results stay on the local daemon", async () => {
   assert.equal(calls.at(-1).url, "/v1/delegates/office.test:worker");
   assert.match(output.textContent, /<img>/);
   assert.match(output.textContent, /done/);
+  assert.match(output.textContent, /verified/);
   assert.equal(output.innerHTML, undefined);
   nodes.find(el => el.placeholder).value = "Summarize";
   await nodes.find(el => el.textContent === "Hand off to Library").onclick();

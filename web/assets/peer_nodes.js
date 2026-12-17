@@ -71,7 +71,7 @@
       if (current !== viewing) return;
       if (delegate.id !== id) throw Error();
       output.textContent = [...new Set([
-        id + " · " + delegate.state, delegate.summary, delegate.result_receipt?.summary,
+        id + " · " + delegate.state, delegate.summary, delegate.peer_receipt?.summary,
         delegate.transcript, delegate.truncated && "Output truncated."
       ].filter(Boolean))].join("\n\n");
     } catch {

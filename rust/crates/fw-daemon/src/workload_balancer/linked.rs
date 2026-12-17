@@ -9,7 +9,7 @@ mod results {
     use super::*;
     use crate::http::peer_export::portable;
     use crate::threads::{DelegateRun, DelegateState};
-    use fw_contract::delegation_contract::ReceiptStatus;
+    use fw_contract::work::PeerReceipt;
 
     const MAX_OUTPUT_BYTES: usize = 8192;
 
@@ -35,19 +35,11 @@ mod results {
 
     #[derive(Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    struct Receipt {
-        status: ReceiptStatus,
-        summary: String,
-        duration_ms: Option<u64>,
-    }
-
-    #[derive(Deserialize, Serialize)]
-    #[serde(deny_unknown_fields)]
     pub(crate) struct WorkerResult {
         schema_version: u8,
         delegate: Agent,
         summary: Option<String>,
-        result_receipt: Option<Receipt>,
+        result_receipt: Option<PeerReceipt>,
         transcript: Option<String>,
         truncated: bool,
         error: Option<DelegateState>,
@@ -87,7 +79,7 @@ mod results {
                 exit_code: None,
                 delegate,
                 summary: run.summary.as_deref().map(output),
-                result_receipt: run.result_receipt.as_ref().map(|r| Receipt {
+                result_receipt: run.result_receipt.as_ref().map(|r| PeerReceipt {
                     status: r.status,
                     summary: output(&r.summary),
                     duration_ms: r.duration_ms,
@@ -111,7 +103,7 @@ mod results {
         pub(super) fn project(self, name: &str) -> Value {
             let mut row = project(name, &self.delegate);
             row["summary"] = json!(self.summary);
-            row["result_receipt"] = json!(self.result_receipt);
+            row["peer_receipt"] = json!(self.result_receipt);
             // The runner persists terminal state, but no numeric process exit code.
             row["exit_code"] = json!(self.exit_code);
             row["transcript"] = json!(self.transcript);
@@ -148,6 +140,7 @@ mod results {
             "id":"worker","parent_thread_id":"peer_123","provider":"codex","model":"example",
             "state":"failed","updated_at":"2026-12-17T10:00:00Z"
         },"summary":"answer","transcript":"password=hunter22","truncated":false,"error":"failed"});
+            wire["result_receipt"] = json!({"status":"failed","summary":"worker receipt","duration_ms":4});
             let bytes = serde_json::to_vec(&wire).unwrap();
             assert!(WorkerResult::decode(&bytes, "other").is_none());
             let result = WorkerResult::decode(&bytes, "worker")
@@ -156,6 +149,8 @@ mod results {
             assert_eq!(result["id"], "office.test:worker");
             assert_eq!(result["summary"], "answer");
             assert_eq!(result["error"], "failed");
+            assert_eq!(result["peer_receipt"]["summary"], "worker receipt");
+            assert!(result.get("result_receipt").is_none());
             assert!(!result.to_string().contains("hunter22"));
             wire["command_plan"] = json!({});
             assert!(WorkerResult::decode(&serde_json::to_vec(&wire).unwrap(), "worker").is_none());

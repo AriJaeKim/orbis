@@ -643,9 +643,22 @@
               "null"
             ]
           },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "execution_role": {
             "$ref": "#/components/schemas/ExecutionRole",
             "default": "worker"
+          },
+          "exit_code": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "id": {
             "type": "string"
@@ -662,8 +675,24 @@
           "parent_thread_id": {
             "type": "string"
           },
+          "peer_receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PeerReceipt"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "provider": {
             "type": "string"
+          },
+          "remote_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "restart_continuation": true,
           "result_receipt": {
@@ -697,6 +726,12 @@
               "null"
             ]
           },
+          "target_node": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "task_packet": {
             "anyOf": [
               {
@@ -705,6 +740,18 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "transcript": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "truncated": {
+            "type": [
+              "boolean",
+              "null"
             ]
           },
           "updated_at": {
@@ -827,6 +874,13 @@
           "provider": {
             "description": "Auto, a verified CLI (claude, codex, agy or gemini), qwen4, bonsai, colab or a registered loopback text endpoint.",
             "type": "string"
+          },
+          "remote_project_id": {
+            "description": "Shared receiver project. Requires a named linked node and read-only permission.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "repo_path": {
             "type": [
@@ -1534,6 +1588,31 @@
             "type": "boolean"
           }
         },
+        "type": "object"
+      },
+      "PeerReceipt": {
+        "additionalProperties": false,
+        "description": "Projection for linked workers. Local evidence and paths stay on the receiver.",
+        "properties": {
+          "duration_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/ReceiptStatus"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "summary"
+        ],
         "type": "object"
       },
       "PendingApproval": {
