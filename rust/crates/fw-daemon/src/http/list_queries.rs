@@ -196,10 +196,10 @@ pub(super) fn thread_page_from_tail(
         .last()
         .map(|event| event.handoff_message_id.as_str())
         .unwrap_or("");
-    if let Some(cursor) = cursor {
-        if cursor.clear_generation != generation {
-            return Err(error(409, "cursor_expired"));
-        }
+    if let Some(cursor) = cursor
+        && cursor.clear_generation != generation
+    {
+        return Err(error(409, "cursor_expired"));
     }
     let older_cursor = if page.has_more {
         page.oldest_message_id.as_ref().map(|before_id| {
