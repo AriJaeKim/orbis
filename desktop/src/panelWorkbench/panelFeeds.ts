@@ -280,6 +280,11 @@ function routingSetting(state: Json): Setting<ProRoutingConfig> {
 export const loadRouting = async () => routingSetting(await toggles());
 
 type PacingRegistry = Awaited<ReturnType<typeof api.providersPacing>>;
+const pacingAliases: Record<string, readonly string[]> = {
+  claude: ["claude", "anthropic"],
+  codex: ["codex", "openai"],
+  gemini: ["gemini", "antigravity", "agy"],
+};
 
 export const loadPacing = () => readPacing(null);
 
@@ -295,12 +300,15 @@ function pacingSetting(state: Json, registry: PacingRegistry | null): Setting<Pr
   const value = createDefaultProviderPacing();
   const ids = new Map<string, string>();
   for (const id of providerIds) {
-    const row = registry?.pacing.find(p => p.provider_id === id) ??
-      registry?.pacing.find(p => id === "claude" && p.provider_id === "anthropic");
-    const key = row?.provider_id ?? (id === "claude" && pacing.anthropic ? "anthropic" : id);
+    const aliases = pacingAliases[id] ?? [id];
+    const rows = registry?.pacing.filter(p => aliases.includes(p.provider_id)) ?? [];
+    const row = rows.find(p => p.provider_id === id) ?? rows[0];
+    const key = row?.provider_id ?? aliases.find(alias => pacing[alias] != null) ?? id;
     ids.set(id, key);
     const saved = object(pacing[key] ?? pacing[id]);
-    const mode = row?.mode === "hold" ? "hold" : saved.mode ?? row?.mode ?? "auto";
+    const held = rows.some(p => p.mode === "hold") ||
+      aliases.some(alias => object(pacing[alias]).mode === "hold");
+    const mode = held ? "hold" : saved.mode ?? row?.mode ?? "auto";
     if (mode !== "normal" && (typeof mode !== "string" || !Object.prototype.hasOwnProperty.call(paceModes, mode))) {
       throw new Error("Unsupported provider mode");
     }

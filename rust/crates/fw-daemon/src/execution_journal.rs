@@ -203,9 +203,6 @@ fn mutate<T>(
         }
     }
     let now = Utc::now().timestamp_millis();
-    for row in rows.iter_mut() {
-        normalized |= worker::expire_unbound(row, now);
-    }
     let (result, changed) = f(rows, now)?;
     if changed || normalized {
         let bytes = serde_json::to_vec(&journal)?;
@@ -232,9 +229,9 @@ pub(crate) fn reconcile(dir: &Path) -> io::Result<()> {
             if r.finished_ms.is_some() {
                 return true;
             }
-            // The external host can still acknowledge a reservation after
-            // daemon restart. Its persisted deadline fences the first start.
-            if r.worker.as_ref().is_some_and(|w| w.worker_id.is_none()) {
+            // T3 runs outside this daemon. Only its host can attest whether a
+            // prepared transport was used or whether the worker has finished.
+            if r.worker.is_some() {
                 return true;
             }
             if r.owner.gone() {

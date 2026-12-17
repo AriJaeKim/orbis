@@ -19,6 +19,10 @@ enum Request {
         recovery_probe: bool,
         evaluation: Evaluation,
     },
+    NotStarted {
+        client_request_id: String,
+        run_id: String,
+    },
     Started {
         client_request_id: String,
         binding: Binding,
@@ -40,6 +44,7 @@ fn receipt(row: &Receipt) -> Response {
         200,
         &json!({
             "schema_version": SCHEMA_VERSION, "launch": false, "run_id":row.root,
+            "not_started":worker.is_none() && row.status == Some(204),
             "phase":row.phase, "status":row.status, "worker_id":worker.and_then(|w| w.worker_id.as_ref()),
             "provider":worker.map(|w| w.provider), "model":worker.map(|w| &w.model),
             "worktree":worker.map(|w| w.worktree)
@@ -130,14 +135,14 @@ pub(super) fn respond(
                     outcome: None,
                     projected: false,
                 };
-                let deadline = match reserve(provider.as_str()) {
+                let assigned = match reserve(provider.as_str()) {
                     Ok(_reservation) => ticket.assign(assignment).map_err(unavailable)?,
                     Err(denial) => {
                         plan.hold_for(&denial);
-                        None
+                        false
                     }
                 };
-                if let Some(start_deadline_ms) = deadline {
+                if assigned {
                     let (driver, option) = match provider {
                         ProviderKind::Claude => ("claudeAgent", "effort"),
                         ProviderKind::Codex => ("codex", "reasoningEffort"),
@@ -155,7 +160,6 @@ pub(super) fn respond(
                         200,
                         &json!({
                             "schema_version":SCHEMA_VERSION, "run_id": run_id, "launch":true,
-                            "start_deadline_ms":start_deadline_ms,
                             "provider":provider, "model":model, "worktree":worktree, "recovery_probe":recovery_probe,
                             "transport":{"clientRequestId":run_id,"role":role,
                                 "isolation":if worktree {"worktree"} else {"shared"},
@@ -173,6 +177,15 @@ pub(super) fn respond(
                 200,
                 &json!({"schema_version":SCHEMA_VERSION,"launch":false,"plan":plan}),
             ));
+        }
+        Request::NotStarted { client_request_id, run_id } => {
+            if !valid_key(&client_request_id) || crate::threads::validate_id(&run_id).is_err() {
+                return Err(error(400, "invalid_request"));
+            }
+            let row = worker::not_started(dir, &client_request_id, &run_id)
+                .map_err(unavailable)?
+                .ok_or_else(|| error(409, "worker_receipt_conflict"))?;
+            return Ok(receipt(&row));
         }
         Request::Started {
             client_request_id,
