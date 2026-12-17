@@ -3,7 +3,7 @@
 //! to regenerate docs/openapi.v1.json. Pass -- --stdout for drift checks.
 
 use fw_contract::{
-    AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, Route, payload::*,
+    AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, Route, payload::*,
     project_memory::*, settings::*, work::*,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
@@ -53,6 +53,10 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         ("GET", "/v1/ready") => read(content::<ReadyResponse>(schemas)),
         ("GET", "/v1/status") => read(content::<StatusResponse>(schemas)),
         ("GET", AUTH_STATUS) => read(content::<AuthStatus>(schemas)),
+        ("POST", AUTH_INIT) => write(
+            content::<AuthInitRequest>(schemas),
+            content::<AuthInitResponse>(schemas),
+        ),
         ("POST", AUTH_LOGIN) => write(
             content::<LoginRequest>(schemas),
             content::<SessionResponse>(schemas),

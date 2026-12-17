@@ -8,8 +8,8 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | --- | --- |
 | Workspace crates | 7 |
 | API route families | 64 |
-| API paths | 234 |
-| API operations (excluding HEAD) | 305 |
+| API paths | 235 |
+| API operations (excluding HEAD) | 306 |
 | MCP tools | 60 |
 | CLI commands | 15 |
 | Web tabs | 5 |
@@ -26,7 +26,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **200 of 208** distinct literals or dynamic prefixes across the full API. **31 of 31** desktop panels have reachable mounts before behavioral overrides. The scorecard uses registered, called successors for /api/(root). The legacy URLs have no callers. Static checks determine **305** entries. Manifest overrides determine **9** entries.
+Found client requests for **201 of 209** distinct literals or dynamic prefixes across the full API. **31 of 31** desktop panels have reachable mounts before behavioral overrides. The scorecard uses registered, called successors for /api/(root). The legacy URLs have no callers. Static checks determine **305** entries. Manifest overrides determine **9** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | Capability | API entry points |
 | --- | --- |
 | Attachments & transcription | `/v1/attachments`, `/v1/transcribe` |
-| Authentication & sessions | `/v1/auth/login`, `/v1/auth/logout`, `/v1/auth/reset`, `/v1/auth/status`, `/v1/devices`, `/v1/devices/{id}/action`, `/v1/devices/{id}/screenshot` |
+| Authentication & sessions | `/v1/auth/init`, `/v1/auth/login`, `/v1/auth/logout`, `/v1/auth/reset`, `/v1/auth/status`, `/v1/devices`, `/v1/devices/{id}/action`, `/v1/devices/{id}/screenshot` |
 | Diagnostics & health | `/v1/diagnostics/export`, `/v1/health`, `/v1/ready`, `/v1/status`, `/v1/telemetry/resources` |
 | Feature requests & backlog | `/v1/backlog`, `/v1/backlog/bookmarks`, `/v1/backlog/status-summary`, `/v1/backlog/{id}/close`, `/v1/feature-requests`, `/v1/feature-requests/{id}` |
 | Fleet & dashboard | `/v1/dashboard`, `/v1/dashboard/snapshot`, `/v1/fleet/peers`, `/v1/live` |

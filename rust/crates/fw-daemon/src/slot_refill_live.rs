@@ -25,8 +25,24 @@ fn effective_policy(t: &ToggleState, config: &Value) -> Option<SlotRefillPolicy>
     let mut policy = fw_hooks::auto_refill::policy(config)?;
     if let Some(engine) = &t.engine_settings {
         engine.slot_refill.apply_to(&mut policy);
+        if let Some(limit) = engine.limits.max_open_prs.map(std::num::NonZeroU32::get) {
+            policy.max_open_prs = Some(policy.max_open_prs.map_or(limit, |max| max.min(limit)));
+        }
     }
     Some(policy)
+}
+
+fn live_open_prs_count(
+    pr_snapshot: Option<&std::sync::Arc<dyn crate::live_routes::PrSnapshotBackend>>,
+    dir: &Path,
+) -> Option<u32> {
+    let prs = pr_snapshot?.pr_snapshot(Some(dir), chrono::Utc::now(), false).open_prs;
+    let fetched = chrono::DateTime::parse_from_rfc3339(prs.fetched_at.as_deref()?).ok()?;
+    let age = chrono::Utc::now().signed_duration_since(fetched).to_std().ok()?;
+    if !prs.ok || age >= crate::live_routes::PR_CACHE_TTL || prs.count? != prs.items.len() {
+        return None;
+    }
+    u32::try_from(prs.count?).ok()
 }
 
 pub(crate) fn enabled(dir: &Path) -> bool {
@@ -356,6 +372,7 @@ fn pacing_modes(status: &Value, config: &Value, t: &ToggleState) -> Value {
     modes
 }
 
+#[allow(clippy::too_many_arguments)]
 fn local(
     dir: &Path,
     t: &ToggleState,
@@ -363,6 +380,7 @@ fn local(
     status: &Value,
     active: Option<usize>,
     ram: Option<f64>,
+    open_prs: Option<u32>,
     routes: &mut Routes,
 ) -> Option<Input> {
     let modes = pacing_modes(status, config, t);
@@ -390,6 +408,7 @@ fn local(
                 .map(|(k, _)| k.clone())
                 .collect(),
             active_conflict_keys: Default::default(),
+            open_prs_count: open_prs,
         },
         candidates: vec![],
     };
@@ -440,6 +459,7 @@ impl HeldCursor {
 pub(crate) struct SlotRefillRuntime {
     pub queue: crate::backlog::QueueSync,
     pub worktrees: Option<std::sync::Arc<crate::worktrees::WorktreeService>>,
+    pub pr_snapshot: Option<std::sync::Arc<dyn crate::live_routes::PrSnapshotBackend>>,
     repos: crate::worktrees::RefillRepos,
     providers: Value,
     store: crate::auto_policy::AutoPolicyStore,
@@ -453,7 +473,7 @@ impl SlotRefillRuntime {
     }
 
     pub(crate) fn with_providers(store: crate::auto_policy::AutoPolicyStore, providers: Value) -> Self {
-        Self { store, providers, cursor: None, queue: Default::default(), worktrees: None, repos: Default::default() }
+        Self { store, providers, cursor: None, queue: Default::default(), worktrees: None, pr_snapshot: None, repos: Default::default() }
     }
 }
 
@@ -496,6 +516,7 @@ pub(crate) fn tick(
         routes.checks.repos = runtime.repos.clone();
     }
     routes.cursor = runtime.cursor.take();
+    let open_prs = live_open_prs_count(runtime.pr_snapshot.as_ref(), dir);
     let sample = (!automatic)
         .then(|| fresh_input(dir, now))
         .flatten()
@@ -506,7 +527,7 @@ pub(crate) fn tick(
                 return None;
             }
             Some((
-                sanitize(local(dir, &t, &config, status, active, ram, &mut routes)?)?,
+                sanitize(local(dir, &t, &config, status, active, ram, open_prs, &mut routes)?)?,
                 at,
                 "daemon_live",
             ))
@@ -648,7 +669,7 @@ pub(crate) fn tick(
     // Re-read the queue after claims so the hook sees the new occupancy and
     // conflict keys, and only work that is still queued.
     let (snapshot, candidates) = if refresh {
-        let Some(updated) = local(dir, &t, &config, status, active, ram, &mut routes).and_then(sanitize) else {
+        let Some(updated) = local(dir, &t, &config, status, active, ram, open_prs, &mut routes).and_then(sanitize) else {
             clear(dir)?;
             return Ok(Outcome::Cleared);
         };

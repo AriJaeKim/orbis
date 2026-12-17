@@ -169,13 +169,15 @@ export const V1_CLIENT = Object.freeze({
             if "{id}" in path:
                 target = f"bind({target}, id)"
                 parameters += ", id: string"
-            client += f'''  async {name}<T>(request: Request<"{verb}", string, T>{parameters}) {{
-    return request("{verb}", {target}); }},
-'''
+            client += (
+                f'  async {name}<T>(request: Request<"{verb}", string, T>{parameters}) {{\n'
+                f'    return request("{verb}", {target}); }},\n'
+            )
             continue
-        client += f'''  async {name}<T>(request: Request<"{verb}", typeof V1_ROUTES.{name}, T>) {{
-    return request("{verb}", V1_ROUTES.{name}); }},
-'''
+        client += (
+            f'  async {name}<T>(request: Request<"{verb}", typeof V1_ROUTES.{name}, T>) {{\n'
+            f'    return request("{verb}", V1_ROUTES.{name}); }},\n'
+        )
     client += "});\n"
     for target, content in (
         ("desktop/src/generated/v1-delegation.ts", delegation),

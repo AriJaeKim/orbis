@@ -22,7 +22,15 @@ pub(super) fn route_full(
     let seconds = now.timestamp().max(0) as u64;
     let environment = services.environment;
     if auth::is_route(head.path) {
-        return auth::respond(raw, root, "loopback", seconds, false, environment);
+        return auth::respond(
+            raw,
+            root,
+            if head.path == AUTH_INIT { "unverified" } else { "loopback" },
+            seconds,
+            false,
+            environment,
+            token,
+        );
     }
     let env_token = token.filter(|t| t.environment != environment).map(|t| BearerToken {
         environment,

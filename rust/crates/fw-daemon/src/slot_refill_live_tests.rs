@@ -15,6 +15,8 @@ fn tick(
 mod admission;
 #[path = "slot_refill_worktree_tests.rs"]
 mod worktree;
+#[path = "slot_refill_live_open_prs_tests.rs"]
+mod open_prs_tests;
 fn normal() -> Value {
     json!({"provider_pacing_modes":{"codex":"normal"}, "meters":{"codex":{
         "as_of":chrono::Utc::now().to_rfc3339(), "ok":true,"stale":false,
@@ -58,7 +60,7 @@ fn slot_refill_evaluates_pinned_model_with_its_own_effort() {
     ] {
         t.default_schedule_model = Some(model.into());
         let mut routes = Routes::new(&dir, &t, &status, None);
-        let snapshot = local(&dir, &t, &json!({}), &status, Some(0), Some(40.), &mut routes).unwrap().snapshot;
+        let snapshot = local(&dir, &t, &json!({}), &status, Some(0), Some(40.), None, &mut routes).unwrap().snapshot;
         let provider = routes.select("id", "Improve documentation", String::new(), Default::default(), &snapshot);
         assert_eq!(provider.as_deref(), expected.map(|_| "codex"));
         assert_eq!(routes.selected.get("id").map(|r| (r.model.as_str(), r.effort)), expected.map(|e| (model, Some(e))));
@@ -113,7 +115,7 @@ fn set(dir: &Path, enabled: bool) {
         "disk_free_gb":50,"tailscale_enabled":false,"tailscale_hosts":"",
         "phone_https_bridge":false,"parallel_streams":null,
         "slot_refill":{"enabled":enabled,"min_active_streams":2},
-        "limits":{"max_concurrent_agents":null,"max_open_prs":5,"max_backlog_items":null}
+        "limits":{"max_concurrent_agents":null,"max_open_prs":null,"max_backlog_items":null}
     }}))
     .unwrap();
     ToggleStore::new(dir).apply_patch(&patch, 123).unwrap();
@@ -246,7 +248,7 @@ fn slot_refill_skips_nested_workspace_conflict_for_last_slot() {
     let t = ToggleStore::new(&dir).load().unwrap();
     let status = normal();
     let mut routes = Routes::new(&dir, &t, &status, None);
-    let input = local(&dir, &t, &json!({}), &status, Some(1), Some(40.), &mut routes).unwrap();
+    let input = local(&dir, &t, &json!({}), &status, Some(1), Some(40.), None, &mut routes).unwrap();
     assert_eq!(input.candidates.len(), 1);
     assert_eq!(input.candidates[0].task_id, free);
     let runner = Arc::new(StubAgentRunner::new());
@@ -848,7 +850,7 @@ fn scan_past_limit(invalid_checkout: bool) {
     let t = ToggleStore::new(&dir).load().unwrap();
     let status = normal();
     let mut routes = Routes::new(&dir, &t, &status, None);
-    let input = local(&dir, &t, &json!({}), &status, Some(0), Some(40.), &mut routes).unwrap();
+    let input = local(&dir, &t, &json!({}), &status, Some(0), Some(40.), None, &mut routes).unwrap();
     assert_eq!(input.candidates.len(), 1);
     assert_eq!(input.candidates[0].task_id, eligible);
 }
