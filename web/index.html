@@ -14968,10 +14968,19 @@ html[data-mode="complex"] #chatContext { display: inline-block; }
 html body:not(.fw-full-edit) .fw-resize-edge,html body:not(.fw-full-edit) .fw-grid-drag-handle,html body:not(.fw-full-edit) .fw5-tile-handle{display:none!important;pointer-events:none!important}
 body.fw-full-edit .fw5-tile-handle{display:inline-flex}
 @media(min-width:1024px){
-html body.fw-full-edit button.fw-resize-edge{position:absolute!important;display:block;box-sizing:border-box!important;min-width:0!important;min-height:0!important;padding:0!important;margin:0!important;border:0!important;border-radius:0!important;background:transparent!important;box-shadow:none!important;transform:none!important;appearance:none;touch-action:none;z-index:5}
+html body.fw-full-edit button.fw-resize-edge{
+  position:absolute!important;display:block;box-sizing:border-box!important;
+  min-width:0!important;min-height:0!important;padding:0!important;margin:0!important;
+  border:0!important;border-radius:0!important;background:transparent!important;
+  box-shadow:none!important;transform:none!important;appearance:none;touch-action:none;z-index:5
+}
 html body.fw-full-edit .fw-resize-edge[data-axis=x]{inset:10px -2px 24px auto!important;width:8px!important;max-width:8px!important;height:auto!important;cursor:ew-resize}
 html body.fw-full-edit .fw-resize-edge[data-axis=y]{inset:auto 24px -2px 10px!important;height:8px!important;max-height:8px!important;width:auto!important;cursor:ns-resize}
-html body.fw-full-edit .fw-resize-edge[data-axis=xy]{inset:auto 2px 2px auto!important;width:22px!important;height:22px!important;cursor:nwse-resize;z-index:7;display:inline-flex!important;align-items:flex-end;justify-content:flex-end;padding:3px!important;color:var(--u-ink-2,var(--ink-2,#9aa7bd))}
+html body.fw-full-edit .fw-resize-edge[data-axis=xy]{
+  inset:auto 2px 2px auto!important;width:22px!important;height:22px!important;
+  cursor:nwse-resize;z-index:7;display:inline-flex!important;align-items:flex-end;
+  justify-content:flex-end;padding:3px!important;color:var(--u-ink-2,var(--ink-2,#9aa7bd))
+}
 .fw-resize-edge::after{content:"";position:absolute;pointer-events:none;opacity:0;transition:opacity 140ms ease}
 .fw-resize-edge:is(:hover,:active,:focus-visible)::after{opacity:1}
 .fw-resize-edge[data-axis=x]::after{inset:0 2px 0 auto;border-right:2px solid var(--u-accent,var(--accent,#60a5fa))}
@@ -17191,7 +17200,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <p class="section-sub">Autopilot loops, RAG stores, schedules, services, and safety guardrails.</p>
           </div>
           <div id="fleetTopActionsBar" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;touch-action:none;">
-            <button class="mini-btn is-accent" id="fleetAddAnyProviderBtn" type="button" draggable="false" data-fleet-top-btn="add-provider" title="Drag to reorder · Add any OpenAI, Anthropic, Ollama, vLLM, OpenRouter, HTTP, or CLI provider">+ Add Any Provider</button>
+            <button class="mini-btn is-accent" id="fleetAddAnyProviderBtn" type="button"
+              draggable="false" data-fleet-top-btn="add-provider"
+              title="Drag to reorder · Add any OpenAI, Anthropic, Ollama, vLLM, OpenRouter, HTTP, or CLI provider">+ Add Any Provider</button>
             <button class="mini-btn fw-view-json-pill" id="fleetViewJsonBtn" type="button" draggable="false"
               data-fleet-top-btn="view-json" data-json-subsystem="hooks" title="Drag to reorder · Inspect live subsystem JSON">{ } View JSON</button>
             <button class="mini-btn" id="fleetMoveTopBtnsBtn" type="button" title="Move these buttons between top and bottom of Fleet" aria-label="Move top buttons" style="padding:4px 8px;opacity:0.78;">⇅</button>
