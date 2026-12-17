@@ -57430,29 +57430,47 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     return btn;
   }
 
+  const PREVIEW_MIN_HEIGHT_PX = 160;
+  const PREVIEW_MAX_HEIGHT_PX = 720;
+
+  function clampVisualHeight(raw) {
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return null;
+    return Math.max(PREVIEW_MIN_HEIGHT_PX, Math.min(PREVIEW_MAX_HEIGHT_PX, Math.round(n)));
+  }
+
   function extractVisualSpec(lang, bodyText) {
     const low = String(lang || "").trim().toLowerCase();
     const raw = String(bodyText || "");
-    if (low === "html-preview" || low === "orbis-visual" || low === "orbis_html_preview") {
-      return { html: raw, title: low === "orbis-visual" ? "Orbis Visual" : "HTML Preview" };
+    if (
+      low === "html-preview" ||
+      low === "html-render" ||
+      low === "orbis-visual" ||
+      low === "orbis_html_preview" ||
+      low === "orbis_html_render"
+    ) {
+      return { html: raw, title: low === "orbis-visual" ? "Orbis Visual" : "HTML Preview", height: null };
     }
-    if (low === "html" && /<!--\s*orbis_html_preview\s*-->/i.test(raw)) {
-      return { html: raw, title: "HTML Preview" };
+    if (low === "html" && /<!--\s*orbis_html_(?:preview|render)\s*-->/i.test(raw)) {
+      return { html: raw, title: "HTML Preview", height: null };
     }
-    if ((low === "json" || low === "") && raw.includes("orbis_html_preview")) {
+    if ((low === "json" || low === "") && (raw.includes("orbis_html_preview") || raw.includes("orbis_html_render"))) {
       try {
         const parsed = JSON.parse(raw.trim());
         if (
           parsed &&
           typeof parsed === "object" &&
-          (parsed.orbis_html_preview === true || parsed.type === "orbis_html_preview") &&
+          (parsed.orbis_html_preview === true ||
+            parsed.type === "orbis_html_preview" ||
+            parsed.type === "orbis_html_render") &&
           typeof parsed.html === "string"
         ) {
           return {
             html: parsed.html,
             title: typeof parsed.title === "string" && parsed.title.trim()
               ? parsed.title.trim().slice(0, 80)
-              : "HTML Preview"
+              : "HTML Preview",
+            height: clampVisualHeight(parsed.height)
           };
         }
       } catch (_) {}
@@ -57461,9 +57479,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
 
   const PREVIEW_HTTP_PAYLOAD_TOO_LARGE = 413;
-  const PREVIEW_MARKER_PREFIX_RE = /^\s*(?:\uFEFF)?(?:<!--\s*orbis_html_preview\s*-->\s*)+/i;
+  const PREVIEW_MAX_INLINE_BYTES = 512 * 1024;
+  const PREVIEW_MARKER_PREFIX_RE = /^\s*(?:\uFEFF)?(?:<!--\s*orbis_html_(?:preview|render)\s*-->\s*)+/i;
   const PREVIEW_FULL_DOC_RE = /^\s*(?:\uFEFF)?(?:<!doctype\s+html\b|<html\b)/i;
   const PREVIEW_FRAGMENT_TAG_RE = /^<[a-z][a-z0-9-]*(?:[\s/>]|$)/i;
+  const PREVIEW_CSP_META_RE = /<meta\b[^>]*http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi;
 
   function buildSandboxedSrcdoc(rawHtml) {
     const sandboxCsp =
@@ -57484,6 +57504,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
       return "<!doctype html><html><head>" + cspMeta + "</head><body></body></html>";
     }
+    const safeFragment = cleaned.replace(PREVIEW_CSP_META_RE, "");
     return (
       "<!doctype html><html><head><meta charset=\"utf-8\">" +
       cspMeta +
@@ -57492,7 +57513,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       "background:#0b1020;color:#e2e8f0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:13.5px;line-height:1.45;}" +
       "*{box-sizing:border-box;max-width:100%;}" +
       "</style></head><body>" +
-      cleaned +
+      safeFragment +
       "</body></html>"
     );
   }
@@ -57513,6 +57534,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const source = card.querySelector(".fw-visual-source code");
     const status = card.querySelector(".fw-visual-status");
     const rawHtml = source.textContent;
+    const rawBytes = typeof TextEncoder === "function" ? new TextEncoder().encode(rawHtml).length : rawHtml.length;
+    if (rawBytes > PREVIEW_MAX_INLINE_BYTES) {
+      status.textContent = "HTML preview exceeds the size limit.";
+      return;
+    }
     const candidateHtml = preparePreviewHtmlForValidation(rawHtml);
     try {
       const response = await fetch("/v1/preview/html/validate", {
@@ -57563,6 +57589,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     iframe.setAttribute("referrerpolicy", "no-referrer");
     iframe.setAttribute("loading", "lazy");
     iframe.setAttribute("title", spec.title || "Sandboxed HTML Visual");
+    const boundedHeight = clampVisualHeight(spec.height);
+    if (boundedHeight !== null) {
+      iframe.style.height = boundedHeight + "px";
+    }
     iframe.hidden = true;
 
     const status = document.createElement("p");
@@ -57585,6 +57615,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   window.__fwIsSafeMediaUrl = isSafeMediaUrl;
   window.__fwIsValidThreadLinkId = isValidThreadLinkId;
   window.__fwExtractVisualSpec = extractVisualSpec;
+  window.__fwBuildSandboxedSrcdoc = buildSandboxedSrcdoc;
+  window.__fwCreateSandboxedVisualCardEl = createSandboxedVisualCardEl;
   window.__fwLoadSandboxedVisual = loadSandboxedVisual;
 
   function appendInlineRich(parent, text) {
@@ -57674,7 +57706,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     if (!container) return;
     container.replaceChildren();
     const trimmedRaw = String(rawText || "").trim();
-    if (trimmedRaw.startsWith("{") && trimmedRaw.endsWith("}") && trimmedRaw.includes("orbis_html_preview")) {
+    if (trimmedRaw.startsWith("{") && trimmedRaw.endsWith("}") && (trimmedRaw.includes("orbis_html_preview") || trimmedRaw.includes("orbis_html_render"))) {
       const topSpec = extractVisualSpec("json", trimmedRaw);
       if (topSpec) {
         container.appendChild(createSandboxedVisualCardEl(topSpec));
@@ -63915,6 +63947,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
   function renderVisualCardHtml(spec) {
     const title = escHtml(spec.title || "HTML Preview");
+    const heightNum = Number(spec.height);
+    const heightAttr = Number.isFinite(heightNum)
+      ? ' style="height:' + Math.max(160, Math.min(720, Math.round(heightNum))) + 'px"'
+      : "";
     return (
       '<div class="fw-visual-card">' +
       '<div class="fw-visual-header">' +
@@ -63922,7 +63958,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       '<button type="button" class="fw-visual-toggle-btn" aria-pressed="false">View source</button>' +
       '</div>' +
       '<p class="fw-visual-status" role="status">Checking HTML preview...</p>' +
-      '<iframe class="fw-visual-iframe" sandbox="allow-scripts" referrerpolicy="no-referrer" loading="lazy" title="' + title + '" hidden></iframe>' +
+      '<iframe class="fw-visual-iframe" sandbox="allow-scripts" referrerpolicy="no-referrer" loading="lazy" title="' + title + '"' + heightAttr + ' hidden></iframe>' +
       '<pre class="fw-visual-source" hidden><code>' + escHtml(spec.html || "") + '</code></pre>' +
       '</div>'
     );
@@ -63931,7 +63967,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   function renderFwMarkdown(text) {
     const src = String(text == null ? "" : text).replace(/\r\n/g, "\n");
     const trimmed = src.trim();
-    if (trimmed.startsWith("{") && trimmed.endsWith("}") && trimmed.includes("orbis_html_preview") && typeof window.__fwExtractVisualSpec === "function") {
+    if (trimmed.startsWith("{") && trimmed.endsWith("}") && (trimmed.includes("orbis_html_preview") || trimmed.includes("orbis_html_render")) && typeof window.__fwExtractVisualSpec === "function") {
       const topSpec = window.__fwExtractVisualSpec("json", trimmed);
       if (topSpec) return renderVisualCardHtml(topSpec);
     }
