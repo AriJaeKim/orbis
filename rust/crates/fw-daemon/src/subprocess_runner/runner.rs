@@ -419,11 +419,13 @@ impl AgentRunner for SubprocessAgentRunner {
         // Keep a second reference until monitor startup succeeds or abort reaps the child.
         let workspace = Arc::new((workspace, private_home));
         let monitor_workspace = Arc::clone(&workspace);
+        let live = Arc::new(live);
+        let monitor_live = Arc::clone(&live);
         let monitor_entry = Arc::clone(&entry);
         let monitor_spawn = thread::Builder::new()
             .name(format!("fw-subproc-mon-{}", truncate_utf8_str(&run_id, 16)))
             .spawn(move || {
-                let _live = live;
+                let _live = monitor_live;
                 let _completion_guard = MonitorCompletionGuard {
                     run_id: run_id.clone(),
                     seq,

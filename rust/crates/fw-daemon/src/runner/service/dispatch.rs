@@ -647,30 +647,22 @@ impl SessionService {
             reasons.insert(id.to_owned(), summary.clone());
         }
 
-        // Ask runner to stop the live process/handle. Even if no runner is configured or
-        // the runner reports NotFound (e.g. after a daemon restart), we still transition
-        // the persisted record and emit a wakeup event so the run cannot stay orphaned in
-        // `working`.
-        if let Some(runner) = self.runner.as_ref() {
-            match runner.cancel(id) {
-                Ok(CancelOutcome::Cancelled | CancelOutcome::NotFound) => {}
-                Ok(CancelOutcome::AlreadyTerminal(DelegateState::Cancelled)) => {}
-                Ok(CancelOutcome::AlreadyTerminal(other)) => {
-                    if let Ok(mut reasons) = self.cancel_reasons.lock() {
-                        reasons.remove(id);
-                    }
-                    return Err(ServiceError::Conflict(format!(
-                        "delegate {id} is already {other}"
-                    )));
-                }
-                Err(err) => {
-                    if let Ok(mut reasons) = self.cancel_reasons.lock() {
-                        reasons.remove(id);
-                    }
-                    return Err(ServiceError::Runner(err));
-                }
+        // Fence a concurrent launch through terminal persistence when no local
+        // handle exists. A peer holding the lease must cancel its own child.
+        let outcome = self.runner.as_ref().map_or(Ok(CancelOutcome::NotFound), |r| r.cancel(id));
+        let reservation = match outcome {
+            Ok(CancelOutcome::NotFound) => self.reserve_orphan_cancel(id).map(Some),
+            Ok(CancelOutcome::Cancelled | CancelOutcome::AlreadyTerminal(DelegateState::Cancelled)) => Ok(None),
+            Ok(CancelOutcome::AlreadyTerminal(other)) => Err(ServiceError::Conflict(format!(
+                "delegate {id} is already {other}"
+            ))),
+            Err(err) => Err(ServiceError::Runner(err)),
+        };
+        let _live = reservation.inspect_err(|_| {
+            if let Ok(mut reasons) = self.cancel_reasons.lock() {
+                reasons.remove(id);
             }
-        }
+        })?;
 
         if let Some(cancelled) = self.loopback_cancels.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner).remove(id)
@@ -696,6 +688,13 @@ impl SessionService {
             reasons.remove(id);
         }
         Ok(persisted)
+    }
+
+    fn reserve_orphan_cancel(&self, id: &str) -> Result<crate::storage::FileLock, ServiceError> {
+        let store = self.store.lock().map_err(|_| ServiceError::Internal("store poisoned".into()))?;
+        crate::storage::lock(&store.delegate_live_path(id)?)
+            .map_err(crate::threads::StoreError::Io)?
+            .ok_or_else(|| ServiceError::Conflict(format!("delegate {id} has a live owner")))
     }
 }
 

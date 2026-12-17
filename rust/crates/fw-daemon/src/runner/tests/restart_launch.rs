@@ -118,3 +118,27 @@ fn cancelled_delivery_keeps_launch_fenced_until_persistence() {
     assert_eq!(run.summary.as_deref(), Some("stop"));
     assert_eq!(svc.wakeup_events().len(), 1);
 }
+
+#[test]
+fn peer_cancel_refuses_live_lease_then_recovers_orphan() {
+    let root = temp_root("peer-cancel");
+    let store = ThreadStore::open(&root).unwrap();
+    let peer = SessionService::new(ThreadStore::open(&root).unwrap(), Arc::new(StubAgentRunner::new()));
+    parent_thread(&peer, "parent");
+    store.create_delegate(crate::threads::NewDelegate {
+        id: Some("child".into()), parent_thread_id: "parent".into(),
+        provider: "codex".into(), model: "test".into(), worktree: None,
+    }, Utc::now()).unwrap();
+    let lease = crate::storage::lock(&store.delegate_live_path("child").unwrap()).unwrap().unwrap();
+    for state in [DelegateState::Starting, DelegateState::Working] {
+        if state == DelegateState::Working {
+            store.transition_delegate("child", state, None, Utc::now()).unwrap();
+        }
+        assert!(matches!(peer.cancel_delegate("child", None, Utc::now()), Err(ServiceError::Conflict(_))));
+        assert_eq!(store.get_delegate("child").unwrap().state, state);
+        assert!(peer.wakeup_events().is_empty());
+    }
+    drop(lease);
+    assert_eq!(peer.cancel_delegate("child", None, Utc::now()).unwrap().state, DelegateState::Cancelled);
+    assert_eq!(peer.wakeup_events().len(), 1);
+}

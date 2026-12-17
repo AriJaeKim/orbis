@@ -528,6 +528,17 @@ fn redact_title(mut input: NewThread) -> NewThread {
 }
 
 #[cfg(test)]
+impl SessionService {
+    pub(crate) fn test_launch_sink(&self) -> Arc<dyn CompletionSink> {
+        self.coordinated_sink()
+    }
+
+    pub(crate) fn mark_cancelling(&self, id: &str) {
+        self.cancel_reasons.lock().unwrap().insert(id.into(), "stop".into());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -584,16 +595,5 @@ mod tests {
             assert!(!stored.title.contains(&secret), "{}", stored.title);
         }
         let _ = std::fs::remove_dir_all(root);
-    }
-}
-
-#[cfg(test)]
-impl SessionService {
-    pub(crate) fn test_launch_sink(&self) -> Arc<dyn CompletionSink> {
-        self.coordinated_sink()
-    }
-
-    pub(crate) fn mark_cancelling(&self, id: &str) {
-        self.cancel_reasons.lock().unwrap().insert(id.into(), "stop".into());
     }
 }
