@@ -36,15 +36,21 @@ fn target_threads(
     let mut thread_ids = Vec::new();
     // A delegate references its parent, but never starts a turn on it.
     if records_turn && route != RunRoute::Backlog {
+        let work_thread = crate::threads::scheduled_work_thread_id(schedule_id);
         if route == RunRoute::WorkThread {
-            thread_ids.push(crate::threads::scheduled_work_thread_id(schedule_id));
+            thread_ids.push(work_thread);
         } else {
-            let target = target
-                .filter(|t| !t.is_empty())
-                .unwrap_or(crate::threads::MAIN_CONSOLE_THREAD_ID);
-            thread_ids.push(target.to_owned());
-            if legacy_target && target != crate::threads::MAIN_CONSOLE_THREAD_ID {
-                thread_ids.push(crate::threads::MAIN_CONSOLE_THREAD_ID.to_owned());
+            let explicit = target
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && !crate::threads::is_main_console_id(t));
+            match explicit {
+                Some(target) => {
+                    thread_ids.push(target.to_owned());
+                    if legacy_target && target != work_thread {
+                        thread_ids.push(work_thread);
+                    }
+                }
+                None => thread_ids.push(work_thread),
             }
         }
     }
@@ -462,4 +468,38 @@ fn visit_markers(
         }
     }
     complete
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedule_claim_main_console_target_maps_to_work_thread() {
+        let expected = crate::threads::scheduled_work_thread_id("daily-check");
+        assert_eq!(
+            target_threads(
+                "daily-check",
+                true,
+                RunRoute::Thread,
+                Some(crate::threads::MAIN_CONSOLE_THREAD_ID),
+                false,
+            ),
+            vec![expected.clone()]
+        );
+        assert_eq!(
+            target_threads("daily-check", true, RunRoute::Thread, Some("  "), false),
+            vec![expected.clone()]
+        );
+        assert_eq!(
+            target_threads(
+                "daily-check",
+                true,
+                RunRoute::Thread,
+                Some("custom-thread"),
+                true,
+            ),
+            vec!["custom-thread".to_owned(), expected]
+        );
+    }
 }

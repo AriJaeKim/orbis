@@ -271,33 +271,44 @@ fn scheduled_prompt(run: &DueScheduleRun, prompt: &str) -> String {
 }
 
 impl ScheduleRoutes {
+    fn ensure_work_thread(&self, run: &DueScheduleRun) -> Result<String, String> {
+        let threads = self.sessions.thread_store();
+        let store = threads.lock().map_err(|_| "work_thread_unavailable")?;
+        crate::threads::ensure_scheduled_work_thread(
+            &store,
+            &run.schedule_id,
+            &run.name,
+            run.provider.as_deref(),
+            run.model.as_deref(),
+            chrono::Utc::now(),
+        )
+        .map_err(|_| "work_thread_unavailable".to_owned())
+    }
+
     fn target_thread(&self, run: &DueScheduleRun) -> Result<String, String> {
+        // Scheduled runs never target main-console so they cannot inject into
+        // Main Console's timeline or block interactive user prompts.
         if run.routing.route == crate::schedules::RunRoute::WorkThread {
-            // A work-thread schedule owns its thread; it never borrows main-console.
-            let threads = self.sessions.thread_store();
-            let store = threads.lock().map_err(|_| "work_thread_unavailable")?;
-            return crate::threads::ensure_scheduled_work_thread(
-                &store,
-                &run.schedule_id,
-                &run.name,
-                run.provider.as_deref(),
-                run.model.as_deref(),
-                chrono::Utc::now(),
-            )
-            .map_err(|_| "work_thread_unavailable".to_owned());
+            return self.ensure_work_thread(run);
         }
-        let mut thread = run
+        let Some(thread) = run
             .target_thread_id
             .as_deref()
+            .map(str::trim)
             .filter(|t| !t.is_empty())
-            .unwrap_or(crate::threads::MAIN_CONSOLE_THREAD_ID);
+        else {
+            return self.ensure_work_thread(run);
+        };
+        if crate::threads::is_main_console_id(thread) {
+            return self.ensure_work_thread(run);
+        }
         if run.legacy_target
             && matches!(
                 self.sessions.get_thread(thread),
                 Err(ServiceError::NotFound(_))
             )
         {
-            thread = crate::threads::MAIN_CONSOLE_THREAD_ID;
+            return self.ensure_work_thread(run);
         }
         crate::threads::validate_id(thread).map_err(|_| "invalid_target_thread")?;
         Ok(thread.to_owned())
