@@ -21888,7 +21888,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
   window.fwFormatEffortLabel = formatEffortLabel;
   function isCarbonModelId(raw) {
-    const tail = String(raw || "").trim().split("/").pop().split(":")[0].toLowerCase();
+    const tail = String(raw || "").trim().split("/").pop().split(":")[0].toLowerCase().replace(/-(?:low|medium|high|xhigh|max)$/, "");
     return tail === "gemini-4-carbon";
   }
   window.fwModelDisplayLabel = (prov, slug) => {

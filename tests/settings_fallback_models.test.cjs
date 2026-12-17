@@ -71,8 +71,16 @@ test("Carbon quick switch, schedule presets and stale discovery use the same mod
       {id: "gemini-4-carbon", supported_effort_levels: ["xhigh"]},
       {id: "google/gemini-4-carbon:latest", supported_effort_levels: ["xhigh"]},
       {id: "models/Gemini-4-Carbon", supported_effort_levels: ["xhigh"]},
+      {id: "google/GEMINI-4-CARBON-XHIGH:latest", supported_effort_levels: ["xhigh"]},
+      {id: "gemini-4-carbon-low", supported_effort_levels: ["xhigh"]},
     ]}]});
-  for (const id of ["gemini-4-carbon", "google/gemini-4-carbon:latest", "models/Gemini-4-Carbon"]) {
+  for (const id of [
+    "gemini-4-carbon",
+    "google/gemini-4-carbon:latest",
+    "models/Gemini-4-Carbon",
+    "google/GEMINI-4-CARBON-XHIGH:latest",
+    "gemini-4-carbon-low",
+  ]) {
     assert.deepEqual([...window.fwModelEfforts("Gemini", id)], ["Auto", "Low", "Medium", "High"]);
     const row = window.FW_T3_MODEL_CATALOG.find(m => m.id === id);
     assert.deepEqual([...row.efforts], ["auto", "low", "medium", "high"]);

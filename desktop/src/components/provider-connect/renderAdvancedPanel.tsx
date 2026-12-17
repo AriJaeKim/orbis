@@ -247,7 +247,7 @@ export function renderAdvancedPanel({
                   <label htmlFor={`${fieldBase}-effort`}>Reasoning Effort</label>
                   <select
                     id={`${fieldBase}-effort`}
-                    value={row.config.reasoningEffort}
+                    value={modelEffort(row.config.defaultModel, row.config.reasoningEffort)}
                     onChange={(e) =>
                       applyAction({
                         type: "set_reasoning_effort",

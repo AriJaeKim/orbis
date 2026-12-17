@@ -8,6 +8,8 @@ describe("carbon model normalization and effort clamp", () => {
       "google/gemini-4-carbon:latest",
       "models/Gemini-4-Carbon",
       "  antigravity/GEMINI-4-CARBON:v1  ",
+      "google/GEMINI-4-CARBON-XHIGH:latest",
+      "gemini-4-carbon-low",
     ]) {
       expect(isCarbon(id)).toBe(true);
       expect(modelEffort(id, "xhigh")).toBe("high");

@@ -151,21 +151,36 @@ fn json_string(text: &str) -> String {
 pub const CARBON_EFFORTS: [&str; 3] = ["low", "medium", "high"];
 pub const CARBON_DEFAULT: &str = "high";
 
-pub fn is_carbon(model: &str) -> bool {
+fn split_effort_suffix(id: &str) -> (&str, Option<&'static str>) {
+    id.rsplit_once('-')
+        .and_then(|(base, level)| {
+            EFFORTS
+                .iter()
+                .copied()
+                .find(|e| level.eq_ignore_ascii_case(e))
+                .map(|canonical| (base, Some(canonical)))
+        })
+        .unwrap_or((id, None))
+}
+
+fn carbon_parts(model: &str) -> (&str, Option<&'static str>) {
     let tail = model.trim().rsplit('/').next().unwrap_or_default();
-    let Some(id) = tail.split(':').next() else {
-        return false;
-    };
-    let base = id
-        .rsplit_once('-')
-        .filter(|(_, level)| EFFORTS.iter().any(|e| level.eq_ignore_ascii_case(e)))
-        .map_or(id, |(base, _)| base);
-    base.eq_ignore_ascii_case("gemini-4-carbon")
+    split_effort_suffix(tail.split(':').next().unwrap_or_default())
+}
+
+pub fn is_carbon(model: &str) -> bool {
+    carbon_parts(model).0.eq_ignore_ascii_case("gemini-4-carbon")
 }
 
 pub fn agy_effort<'a>(model: &str, effort: Option<&'a str>) -> Option<&'a str> {
-    if is_carbon(model) {
-        Some(effort.filter(|e| CARBON_EFFORTS.contains(e)).unwrap_or(CARBON_DEFAULT))
+    let (base, suffix) = carbon_parts(model);
+    if base.eq_ignore_ascii_case("gemini-4-carbon") {
+        let candidate = effort.or(suffix);
+        Some(
+            candidate
+                .and_then(|e| CARBON_EFFORTS.iter().copied().find(|c| e.eq_ignore_ascii_case(c)))
+                .unwrap_or(CARBON_DEFAULT),
+        )
     } else {
         effort
     }
@@ -328,10 +343,9 @@ fn build_request_with_env(
             });
         }
     };
-    let suffix = model.rsplit_once('-').filter(|(_, level)| EFFORTS.contains(level));
-    let base = suffix.map_or(model, |(base, _)| base);
+    let (base, suffix_effort) = split_effort_suffix(model);
     let effort = if matches!(provider, Provider::Agy) {
-        agy_effort(base, effort.or(suffix.map(|(_, level)| level)))
+        agy_effort(base, effort.or(suffix_effort))
     } else {
         effort
     };
@@ -664,17 +678,27 @@ mod tests {
 
     #[test]
     fn carbon_thought_levels() {
-        let DirectRequest::Cli { command, .. } =
-            build_request(Provider::Agy, "gemini-4-carbon-xhigh", None, PROMPT).unwrap()
-        else {
-            panic!("expected CLI")
-        };
-        assert_eq!(command.get_args().skip(5).take(3).collect::<Vec<_>>(),
-            ["gemini-4-carbon", "--effort", "high"]);
+        for (model, expected_base, expected_effort) in [
+            ("gemini-4-carbon-xhigh", "gemini-4-carbon", "high"),
+            ("GEMINI-4-CARBON-XHIGH", "GEMINI-4-CARBON", "high"),
+            ("gemini-4-carbon-low", "gemini-4-carbon", "low"),
+            ("gemini-4-carbon-medium", "gemini-4-carbon", "medium"),
+        ] {
+            let DirectRequest::Cli { command, .. } =
+                build_request(Provider::Agy, model, None, PROMPT).unwrap()
+            else {
+                panic!("expected CLI")
+            };
+            assert_eq!(command.get_args().skip(5).take(3).collect::<Vec<_>>(),
+                [expected_base, "--effort", expected_effort]);
+        }
         for level in CARBON_EFFORTS {
             assert_eq!(agy_effort("gemini-4-carbon", Some(level)), Some(level));
         }
         assert_eq!(agy_effort("gemini-4-carbon", None), Some("high"));
+        assert_eq!(agy_effort("gemini-4-carbon-low", None), Some("low"));
+        assert_eq!(agy_effort("gemini-4-carbon-medium", None), Some("medium"));
+        assert_eq!(agy_effort("GEMINI-4-CARBON-XHIGH", None), Some("high"));
         assert_eq!(agy_effort("antigravity/GEMINI-4-CARBON", Some("xhigh")), Some("high"));
         assert_eq!(agy_effort("gemini-4-carbon-xhigh", Some("xhigh")), Some("high"));
         assert_eq!(agy_effort("gemini-4-carbon-xhigh", None), Some("high"));
