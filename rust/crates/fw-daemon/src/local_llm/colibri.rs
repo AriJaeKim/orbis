@@ -108,12 +108,12 @@ impl Profile {
             .args([
                 "-I",
                 "-B",
+                "-S",
                 "-X",
                 "utf8",
                 "-c",
                 include_str!("colibri_foreground.py"),
             ])
-            .arg(&self.manager)
             .arg(MODEL)
             .env("QWEN4_BACKEND", "colibri")
             .current_dir(home)
