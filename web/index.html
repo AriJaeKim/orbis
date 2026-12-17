@@ -14964,12 +14964,23 @@ html[data-mode="complex"] #chatContext { display: inline-block; }
 </style>
 <style>
 #orb-stage-wrap{zoom:calc(1 / var(--fw-font-scale,1))}
-#fwFullEdit,.fw-size-tools,.fw-resize-edge{display:none}
+#fwFullEdit,.fw-size-tools,.fw-resize-edge,.fw-grid-drag-handle,.fw5-tile-handle{display:none}
+html body:not(.fw-full-edit) .fw-resize-edge,html body:not(.fw-full-edit) .fw-grid-drag-handle,html body:not(.fw-full-edit) .fw5-tile-handle{display:none!important;pointer-events:none!important}
+body.fw-full-edit .fw5-tile-handle{display:inline-flex}
 @media(min-width:1024px){
-html body button.fw-resize-edge{position:absolute!important;display:block;box-sizing:border-box!important;min-width:0!important;min-height:0!important;padding:0!important;margin:0!important;border:0!important;border-radius:0!important;background:transparent!important;box-shadow:none!important;transform:none!important;appearance:none;touch-action:none;z-index:5}
-html body .fw-resize-edge[data-axis=x]{inset:10px -2px 24px auto!important;width:8px!important;max-width:8px!important;height:auto!important;cursor:ew-resize}
-html body .fw-resize-edge[data-axis=y]{inset:auto 24px -2px 10px!important;height:8px!important;max-height:8px!important;width:auto!important;cursor:ns-resize}
-html body .fw-resize-edge[data-axis=xy]{inset:auto 2px 2px auto!important;width:22px!important;height:22px!important;cursor:nwse-resize;z-index:7;display:inline-flex!important;align-items:flex-end;justify-content:flex-end;padding:3px!important;color:var(--u-ink-2,var(--ink-2,#9aa7bd))}
+html body.fw-full-edit button.fw-resize-edge{
+  position:absolute!important;display:block;box-sizing:border-box!important;
+  min-width:0!important;min-height:0!important;padding:0!important;margin:0!important;
+  border:0!important;border-radius:0!important;background:transparent!important;
+  box-shadow:none!important;transform:none!important;appearance:none;touch-action:none;z-index:5
+}
+html body.fw-full-edit .fw-resize-edge[data-axis=x]{inset:10px -2px 24px auto!important;width:8px!important;max-width:8px!important;height:auto!important;cursor:ew-resize}
+html body.fw-full-edit .fw-resize-edge[data-axis=y]{inset:auto 24px -2px 10px!important;height:8px!important;max-height:8px!important;width:auto!important;cursor:ns-resize}
+html body.fw-full-edit .fw-resize-edge[data-axis=xy]{
+  inset:auto 2px 2px auto!important;width:22px!important;height:22px!important;
+  cursor:nwse-resize;z-index:7;display:inline-flex!important;align-items:flex-end;
+  justify-content:flex-end;padding:3px!important;color:var(--u-ink-2,var(--ink-2,#9aa7bd))
+}
 .fw-resize-edge::after{content:"";position:absolute;pointer-events:none;opacity:0;transition:opacity 140ms ease}
 .fw-resize-edge:is(:hover,:active,:focus-visible)::after{opacity:1}
 .fw-resize-edge[data-axis=x]::after{inset:0 2px 0 auto;border-right:2px solid var(--u-accent,var(--accent,#60a5fa))}
@@ -17189,8 +17200,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <p class="section-sub">Autopilot loops, RAG stores, schedules, services, and safety guardrails.</p>
           </div>
           <div id="fleetTopActionsBar" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;touch-action:none;">
-            <button class="mini-btn is-accent" id="fleetAddAnyProviderBtn" type="button" draggable="true" data-fleet-top-btn="add-provider" title="Drag to reorder · Add any OpenAI, Anthropic, Ollama, vLLM, OpenRouter, HTTP, or CLI provider">+ Add Any Provider</button>
-            <button class="mini-btn fw-view-json-pill" id="fleetViewJsonBtn" type="button" draggable="true"
+            <button class="mini-btn is-accent" id="fleetAddAnyProviderBtn" type="button"
+              draggable="false" data-fleet-top-btn="add-provider"
+              title="Drag to reorder · Add any OpenAI, Anthropic, Ollama, vLLM, OpenRouter, HTTP, or CLI provider">+ Add Any Provider</button>
+            <button class="mini-btn fw-view-json-pill" id="fleetViewJsonBtn" type="button" draggable="false"
               data-fleet-top-btn="view-json" data-json-subsystem="hooks" title="Drag to reorder · Inspect live subsystem JSON">{ } View JSON</button>
             <button class="mini-btn" id="fleetMoveTopBtnsBtn" type="button" title="Move these buttons between top and bottom of Fleet" aria-label="Move top buttons" style="padding:4px 8px;opacity:0.78;">⇅</button>
           </div>
@@ -48085,7 +48098,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     dragHandle.setAttribute("aria-label", "Drag detached element on 2D grid");
     dragHandle.title = "Drag to move element anywhere on the 2D grid";
     dragHandle.innerHTML = '<svg width="14" height="8" viewBox="0 0 14 8" fill="currentColor" aria-hidden="true"><circle cx="2" cy="2" r="1.15"/><circle cx="7" cy="2" r="1.15"/><circle cx="12" cy="2" r="1.15"/><circle cx="2" cy="6" r="1.15"/><circle cx="7" cy="6" r="1.15"/><circle cx="12" cy="6" r="1.15"/></svg>';
-    dragHandle.addEventListener("pointerdown", (ev) => startCardDrag2d(ev, el, gridEl));
+    dragHandle.addEventListener("pointerdown", (ev) => {
+      if (!fullEdit) return;
+      ev.stopPropagation();
+      startCardDrag2d(ev, el, gridEl);
+    });
     el.append(dragHandle);
 
     const minRows = 3;
@@ -48101,6 +48118,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         edge.innerHTML = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M10.5 4.5L4.5 10.5"/><path d="M10.5 8.2L8.2 10.5"/></svg>';
       }
       edge.onpointerdown = (e) => {
+        if (!fullEdit || !desktop.matches || e.button !== 0) return;
         e.stopPropagation(); e.preventDefault(); edge.setPointerCapture(e.pointerId);
         el.classList.add("is-resizing");
         const x = e.clientX, y = e.clientY;
@@ -48285,7 +48303,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       n.dataset.fwInnerToken = token;
       innerItemRegistry.set(token, { el: n, originKey: groupKey, originIndex: idx });
       n.addEventListener("dragstart", e => {
-        if (!fullEdit || !n.draggable) return;
+        if (!fullEdit || !n.draggable) {
+          if (e.target === n) e.preventDefault();
+          return;
+        }
         e.stopPropagation();
         activeInnerDragToken = token;
         n.classList.add("is-inner-dragging");
@@ -48506,6 +48527,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         dragHandle.title = "Drag to move card anywhere on the 2D grid";
         dragHandle.innerHTML = '<svg width="14" height="8" viewBox="0 0 14 8" fill="currentColor" aria-hidden="true"><circle cx="2" cy="2" r="1.15"/><circle cx="7" cy="2" r="1.15"/><circle cx="12" cy="2" r="1.15"/><circle cx="2" cy="6" r="1.15"/><circle cx="7" cy="6" r="1.15"/><circle cx="12" cy="6" r="1.15"/></svg>';
         dragHandle.addEventListener("pointerdown", (ev) => {
+          if (!fullEdit) return;
           ev.stopPropagation();
           startCardDrag2d(ev, el, c);
         });
@@ -48534,6 +48556,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             edge.innerHTML = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M10.5 4.5L4.5 10.5"/><path d="M10.5 8.2L8.2 10.5"/></svg>';
           }
           edge.onpointerdown=e=>{
+            if (!fullEdit || !desktop.matches || e.button !== 0) return;
             e.stopPropagation();e.preventDefault();edge.setPointerCapture(e.pointerId);
             el.classList.add("is-resizing");
             const x=e.clientX,y=e.clientY;
@@ -48664,6 +48687,15 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       edit.textContent=fullEdit?"Full Edit: ON":"Full Edit";
       document.body.classList.toggle("fw-full-edit",fullEdit);
       originalInner.forEach(entry=>entry.children.forEach(n=>n.draggable=fullEdit));
+      document.querySelectorAll("[data-fleet-top-btn], .fw5-tile-handle").forEach(n=>{ n.draggable = fullEdit; });
+      if (!fullEdit) {
+        cancelResize?.();
+        cancelDrag2d?.();
+        activeInnerDragToken = null;
+        clearInnerDropHighlights();
+        window.dispatchEvent(new CustomEvent("fw-full-edit-off"));
+      }
+      window.dispatchEvent(new CustomEvent("fw-full-edit-change", { detail: { enabled: fullEdit } }));
       requestAnimationFrame(installResizeGrid);
     };
     document.addEventListener("click",e=>{
@@ -48764,7 +48796,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const swallow = (ev) => { ev.stopPropagation(); ev.preventDefault(); };
       window.addEventListener("click", swallow, { capture: true, once: true });
       setTimeout(() => window.removeEventListener("click", swallow, { capture: true }), 0);
-      if (commit && d.drop) {
+      if (commit && fullEdit && d.drop) {
         if (d.drop.after) d.drop.el.after(d.card); else d.drop.el.before(d.card);
         const key = gridSection.get(d.container) || "overview";
         lastDrop = { card: cardId(d.card), target: cardId(d.drop.el), after: d.drop.after, section: key };
@@ -48774,7 +48806,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
     }
     document.addEventListener("pointerdown", (ev) => {
-      if (ev.button !== 0 || drag) return;
+      if (!fullEdit || ev.button !== 0 || drag) return;
       const hit = cardFor(ev.target);
       if (!hit) return;
       if (fullEdit && desktop.matches && hit.card.hasAttribute("data-size-card")) return;
@@ -48808,6 +48840,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }, { passive: false });
     window.addEventListener("pointerup", (ev) => { cancelHold(); if (drag && ev.pointerId === drag.pointerId) endDrag(true); });
     const abortLayout=()=>{cancelHold();endDrag(false);cancelResize?.();cancelDrag2d?.();};
+    window.addEventListener("fw-full-edit-off",abortLayout);
     window.addEventListener("blur",abortLayout);
     window.addEventListener("pointercancel",abortLayout);
     window.addEventListener("keydown", (ev) => { if (ev.key === "Escape") abortLayout(); });
@@ -55455,9 +55488,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const card = el("section", "fw5-tile");
     card.setAttribute("aria-label", "Visualizer tile");
     const header = el("header", "fw5-tile-head");
+    const isFullEdit = () => !!(document.body && document.body.classList.contains("fw-full-edit"));
     const handle = el("button", "fw5-tile-handle", "⠿");
     handle.type = "button";
-    handle.draggable = true;
+    handle.draggable = isFullEdit();
     handle.title = "Drag to move this Visualizer, or use the arrow keys";
     handle.setAttribute("aria-label", "Move Visualizer");
     const caption = el("strong", "fw5-tile-title", "Visualizer");
@@ -55489,16 +55523,20 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       (next ? next.select : primary.select || document.body).focus();
     });
     handle.addEventListener("keydown", (ev) => {
+      if (!isFullEdit()) return;
       const off = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[ev.key];
       if (!off) return;
       ev.preventDefault();
       moveTile(tile, tiles.indexOf(tile) + off);
       handle.focus();
     });
-    handle.addEventListener("dragstart", (ev) => { dragging = tile; ev.dataTransfer.setData("text/plain", "Visualizer"); ev.dataTransfer.effectAllowed = "move"; });
+    handle.addEventListener("dragstart", (ev) => {
+      if (!isFullEdit()) { ev.preventDefault(); dragging = null; return; }
+      dragging = tile; ev.dataTransfer.setData("text/plain", "Visualizer"); ev.dataTransfer.effectAllowed = "move";
+    });
     handle.addEventListener("dragend", () => { dragging = null; });
-    card.addEventListener("dragover", (ev) => { if (dragging && dragging !== tile) ev.preventDefault(); });
-    card.addEventListener("drop", (ev) => { if (!dragging) return; ev.preventDefault(); moveTile(dragging, tiles.indexOf(tile)); dragging = null; });
+    card.addEventListener("dragover", (ev) => { if (isFullEdit() && dragging && dragging !== tile) ev.preventDefault(); });
+    card.addEventListener("drop", (ev) => { if (!isFullEdit() || !dragging) { dragging = null; return; } ev.preventDefault(); moveTile(dragging, tiles.indexOf(tile)); dragging = null; });
     tiles.push(tile);
     grid.append(card);
     relabel();
@@ -74117,11 +74155,20 @@ function openServerOrigin(raw) {
     applyOrder();
     applyDock();
 
+    const isFullEdit = () => !!(document.body && document.body.classList.contains("fw-full-edit"));
     let dragEl = null;
     bar.querySelectorAll("[data-fleet-top-btn]").forEach((btn) => {
-      btn.addEventListener("dragstart", () => { dragEl = btn; });
-      btn.addEventListener("dragover", (e) => { e.preventDefault(); });
+      btn.draggable = isFullEdit();
+      btn.addEventListener("dragstart", (e) => {
+        if (!isFullEdit()) { e.preventDefault(); dragEl = null; return; }
+        dragEl = btn;
+      });
+      btn.addEventListener("dragover", (e) => {
+        if (!isFullEdit()) return;
+        e.preventDefault();
+      });
       btn.addEventListener("drop", (e) => {
+        if (!isFullEdit()) { dragEl = null; return; }
         e.preventDefault();
         if (!dragEl || dragEl === btn) return;
         const nodes = Array.from(bar.querySelectorAll("[data-fleet-top-btn]"));
@@ -74137,9 +74184,9 @@ function openServerOrigin(raw) {
       holdMs: 420,
       slopPx: 10,
       pointerTypes: ["touch", "pen"],
-      find: (target) => (target && typeof target.closest === "function" ? target.closest("[data-fleet-top-btn]") : null),
+      find: (target) => (isFullEdit() && target && typeof target.closest === "function" ? target.closest("[data-fleet-top-btn]") : null),
       onHold: (btn) => {
-        if (!bar.contains(btn)) return;
+        if (!isFullEdit() || !bar.contains(btn)) return;
         const others = Array.from(bar.querySelectorAll("[data-fleet-top-btn]")).filter((x) => x !== btn);
         if (!others.length) return;
         const first = bar.querySelector("[data-fleet-top-btn]");
