@@ -649,7 +649,14 @@ impl SessionService {
 
         // Fence a concurrent launch through terminal persistence when no local
         // handle exists. A peer holding the lease must cancel its own child.
-        let outcome = self.runner.as_ref().map_or(Ok(CancelOutcome::NotFound), |r| r.cancel(id));
+        let outcome = if let Some(cancelled) = self.loopback_cancels.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).remove(id)
+        {
+            cancelled.store(true, std::sync::atomic::Ordering::Release);
+            Ok(CancelOutcome::Cancelled)
+        } else {
+            self.runner.as_ref().map_or(Ok(CancelOutcome::NotFound), |r| r.cancel(id))
+        };
         let reservation = match outcome {
             Ok(CancelOutcome::NotFound) => self.reserve_orphan_cancel(id).map(Some),
             Ok(CancelOutcome::Cancelled | CancelOutcome::AlreadyTerminal(DelegateState::Cancelled)) => Ok(None),
@@ -664,11 +671,6 @@ impl SessionService {
             }
         })?;
 
-        if let Some(cancelled) = self.loopback_cancels.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner).remove(id)
-        {
-            cancelled.store(true, std::sync::atomic::Ordering::Release);
-        }
         let sink = self.coordinated_sink();
         sink.emit(CompletionEvent {
             run_id: current.id.clone(),
