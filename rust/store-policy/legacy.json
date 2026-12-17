@@ -628,13 +628,6 @@
     "353b1374e0a301439fd5",
     "964bc38f235171b4ce49"
   ],
-  "crates/fw-daemon/src/mcp_manager.rs": [
-    "618ac06be0472bef2401",
-    "febaf7021a9b0b1c2904",
-    "d0ddb2d472a2f069d016",
-    "09983dc204e35ce9360a",
-    "269465d9ea512ed5229d"
-  ],
   "crates/fw-daemon/src/memory_files.rs": [
     "bc1b98d86242100aeca0",
     "93d4eb11d1fa109f97bc"
