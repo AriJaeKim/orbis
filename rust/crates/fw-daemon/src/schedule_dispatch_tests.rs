@@ -252,3 +252,18 @@ fn pinned_console_model_only_forwards_compatible_promoted_models() {
         None
     );
 }
+
+#[test]
+fn schedule_quota_auto_fallback_guard_checks_status_code_and_blind_review() {
+    let quota_exhausted = br#"{"error":{"code":"quota_exhausted"}}"#;
+    let unrelated = br#"{"error":{"code":"endpoint_unavailable"}}"#;
+    let malformed = b"{not-json";
+
+    assert!(should_fallback_quota_auto(false, true, false, 503, quota_exhausted));
+    assert!(!should_fallback_quota_auto(false, true, true, 503, quota_exhausted));
+    assert!(!should_fallback_quota_auto(true, true, false, 503, quota_exhausted));
+    assert!(!should_fallback_quota_auto(false, false, false, 503, quota_exhausted));
+    assert!(!should_fallback_quota_auto(false, true, false, 503, unrelated));
+    assert!(!should_fallback_quota_auto(false, true, false, 503, malformed));
+    assert!(!should_fallback_quota_auto(false, true, false, 409, quota_exhausted));
+}

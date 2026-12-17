@@ -174,6 +174,8 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             None
         };
         let mut fallback_auto = requested_auto;
+        let mut quota_fallback_from: Option<String> = None;
+        let blind_review = run.compute.is_some_and(|c| c.blind_review);
         let pin = !is_auto && !direct_auto
             && (direct || run.use_schedule_provider || run.execution_mode == crate::schedules::ExecutionMode::Delegate);
         if pin {
@@ -193,10 +195,21 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
                 admitted.as_ref(),
                 Err(code) if matches!(code.as_str(), "claude_ml_context_excluded" | "ml_provider_excluded")
             );
-            let blind_review = run.compute.is_some_and(|c| c.blind_review);
+            let quota_exhausted = matches!(
+                admitted.as_ref(),
+                Err(code) if matches!(code.as_str(), "hard_cap" | "quota_exhausted" | "session_review_reserve")
+            );
             if (requested_auto && admitted.is_err())
                 || (!direct && !blind_review && run.use_schedule_provider && ml_excluded)
+                || (!blind_review && quota_exhausted)
             {
+                if quota_exhausted && !requested_auto {
+                    eprintln!(
+                        "[schedule_runner] schedule {} pinned provider '{}' quota-exhausted; falling back to auto",
+                        run.schedule_id, req.provider
+                    );
+                    quota_fallback_from = Some(req.provider.clone());
+                }
                 req.provider = "auto".into();
                 req.model = None;
                 fallback_auto = true;
@@ -207,7 +220,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
         if !direct {
             let (status, providers) = snapshot.ok_or("schedule_snapshot_unavailable")?;
             let route = self.routes.get().ok_or("schedule_routes_unavailable")?;
-            return route.dispatch(
+            let dispatched = route.dispatch(
                 run,
                 &req,
                 fallback_auto,
@@ -218,11 +231,59 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
                     providers: &providers,
                 },
             );
+            return match dispatched {
+                Err(err)
+                    if quota_fallback_from.is_some()
+                        && (err.contains(NO_TOOL_CAPABLE_PROVIDER)
+                            || err.contains("no_eligible_provider")) =>
+                {
+                    Err("quota_exhausted".into())
+                }
+                other => other,
+            };
         }
-        let result = if direct_auto {
-            self.execute_auto_on_tool_capable_cli(&req, is_orchestrator)
+        let result = if direct_auto || quota_fallback_from.is_some() {
+            self.execute_auto_on_tool_capable_cli(
+                &req,
+                is_orchestrator,
+                quota_fallback_from.as_deref(),
+            )
+            .map_err(|err| {
+                if quota_fallback_from.is_some()
+                    && matches!(&err, PromptError::Unavailable(code) if code == NO_TOOL_CAPABLE_PROVIDER)
+                {
+                    PromptError::QuotaExhausted("quota_exhausted".into())
+                } else {
+                    err
+                }
+            })
         } else {
-            self.executor.execute(&req)
+            let pinned_provider = req.provider.clone();
+            match self.executor.execute(&req) {
+                Err(err @ PromptError::QuotaExhausted(_))
+                    if !blind_review && schedule_can_fail_over(&err) =>
+                {
+                    eprintln!(
+                        "[schedule_runner] schedule {} pinned provider '{}' returned quota_exhausted; falling back to auto",
+                        run.schedule_id, pinned_provider
+                    );
+                    req.provider = "auto".into();
+                    req.model = None;
+                    self.execute_auto_on_tool_capable_cli(
+                        &req,
+                        is_orchestrator,
+                        Some(&pinned_provider),
+                    )
+                    .map_err(|fallback_err| {
+                        if matches!(&fallback_err, PromptError::Unavailable(code) if code == NO_TOOL_CAPABLE_PROVIDER) {
+                            err
+                        } else {
+                            fallback_err
+                        }
+                    })
+                }
+                other => other,
+            }
         };
         match result {
             Ok(out) if calibration => {
@@ -238,5 +299,188 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
                 .provider_reply(&out.provider, &out.model, &out.reply)),
             Err(err) => Err(err.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schedules::{ExecutionMode, ScheduleDispatcher};
+
+    fn test_now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-04-20T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn test_snapshot() -> (Value, Value) {
+        let as_of = "2026-04-20T12:00:00Z";
+        let reset = "2026-04-20T18:00:00Z";
+        let status = json!({
+            "ok": true,
+            "stale": false,
+            "snapshot_at": as_of,
+            "ram_used_pct": 40.0,
+            "provider_pacing_modes": {},
+            "meters": {
+                "codex": {
+                    "ok": true,
+                    "as_of": as_of,
+                    "five_hour": { "pct": 10.0, "resets_at": reset },
+                    "weekly": { "pct": 20.0, "window_min": 10080, "resets_at": reset }
+                },
+                "claude": {
+                    "ok": true,
+                    "as_of": as_of,
+                    "five_hour": { "pct": 10.0, "resets_at": reset },
+                    "weekly": { "pct": 20.0, "window_min": 10080, "resets_at": reset }
+                },
+                "antigravity": {
+                    "ok": true,
+                    "as_of": as_of,
+                    "five_hour": { "pct": 10.0, "resets_at": reset },
+                    "weekly": { "pct": 20.0, "window_min": 10080, "resets_at": reset }
+                }
+            }
+        });
+        let providers = json!({
+            "codex": { "enabled": true, "available": true, "installed": true, "authenticated": true },
+            "openai": { "enabled": true, "available": true, "installed": true, "authenticated": true },
+            "claude": { "enabled": true, "available": true, "installed": true, "authenticated": true },
+            "agy": { "enabled": true, "available": true, "installed": true, "authenticated": true },
+            "antigravity": { "enabled": true, "available": true, "installed": true, "authenticated": true }
+        });
+        (status, providers)
+    }
+
+    fn test_run(provider: &str, prompt: &str) -> crate::schedules::DueScheduleRun {
+        crate::schedules::DueScheduleRun {
+            schedule_id: "sched-quota-fallback".into(),
+            name: "Quota Fallback Test".into(),
+            occurrence_id: "occ-1".into(),
+            run_number: 1,
+            scheduled_for_ms: 0,
+            prompt: prompt.into(),
+            provider: Some(provider.into()),
+            model: None,
+            reasoning_effort: None,
+            category: crate::schedules::ScheduleCategory::default(),
+            execution_mode: ExecutionMode::Direct,
+            target_thread_id: None,
+            legacy_target: false,
+            use_schedule_provider: true,
+            compute: None,
+            core_id: None,
+            routing: Default::default(),
+        }
+    }
+
+    struct QuotaFallbackExecutor {
+        fail_provider: Option<&'static str>,
+        recorded: Mutex<Vec<ResolvedPromptRequest>>,
+    }
+
+    impl PromptExecutor for QuotaFallbackExecutor {
+        fn execute(&self, request: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+            self.recorded.lock().unwrap().push(request.clone());
+            if self.fail_provider == Some(request.provider.as_str()) {
+                return Err(PromptError::QuotaExhausted("quota_exhausted".into()));
+            }
+            Ok(PromptExecutionOutput {
+                provider: request.provider.clone(),
+                model: request
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| "test-model".to_owned()),
+                reply: format!("ok-from-{}", request.provider),
+                latency_ms: Some(1),
+            })
+        }
+    }
+
+    #[test]
+    fn pinned_codex_exhausted_pre_dispatch_falls_back_to_auto() {
+        let exec = Arc::new(QuotaFallbackExecutor {
+            fail_provider: None,
+            recorded: Mutex::new(Vec::new()),
+        });
+        let (mut status, providers) = test_snapshot();
+        status["meters"]["codex"]["weekly"]["pct"] = json!(100.0);
+        let dispatcher = PromptExecutorScheduleDispatcher::new(exec.clone())
+            .with_schedule_test_memory()
+            .with_now_fn(test_now)
+            .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), providers.clone()))));
+        let run = test_run("codex", "Summarize today's commits");
+
+        let reply = dispatcher.dispatch(&run).expect("should fall back to auto");
+        assert!(reply.contains("ok-from-"));
+        let calls = exec.recorded.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_ne!(calls[0].provider, "codex");
+    }
+
+    #[test]
+    fn pinned_codex_exhausted_on_dispatch_falls_back_to_auto() {
+        let exec = Arc::new(QuotaFallbackExecutor {
+            fail_provider: Some("codex"),
+            recorded: Mutex::new(Vec::new()),
+        });
+        let (status, providers) = test_snapshot();
+        let dispatcher = PromptExecutorScheduleDispatcher::new(exec.clone())
+            .with_schedule_test_memory()
+            .with_now_fn(test_now)
+            .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), providers.clone()))));
+        let run = test_run("codex", "Summarize today's commits");
+
+        let reply = dispatcher.dispatch(&run).expect("should fall back to auto");
+        assert!(reply.contains("ok-from-"));
+        let calls = exec.recorded.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].provider, "codex");
+        assert_ne!(calls[1].provider, "codex");
+    }
+
+    #[test]
+    fn pinned_codex_exhausted_all_providers_exhausted_fails_with_quota_exhausted() {
+        let exec = Arc::new(QuotaFallbackExecutor {
+            fail_provider: None,
+            recorded: Mutex::new(Vec::new()),
+        });
+        let (mut status, providers) = test_snapshot();
+        status["meters"]["codex"]["weekly"]["pct"] = json!(100.0);
+        status["meters"]["claude"]["weekly"]["pct"] = json!(100.0);
+        status["meters"]["antigravity"]["weekly"]["pct"] = json!(100.0);
+        let dispatcher = PromptExecutorScheduleDispatcher::new(exec.clone())
+            .with_schedule_test_memory()
+            .with_now_fn(test_now)
+            .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), providers.clone()))));
+        let run = test_run("codex", "Summarize today's commits");
+
+        let err = dispatcher.dispatch(&run).expect_err("all providers exhausted");
+        assert!(
+            err.contains("quota_exhausted"),
+            "expected quota_exhausted, got: {err}"
+        );
+        assert!(exec.recorded.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pinned_codex_exhausted_ml_prompt_preserves_claude_ml_exclusion() {
+        let exec = Arc::new(QuotaFallbackExecutor {
+            fail_provider: None,
+            recorded: Mutex::new(Vec::new()),
+        });
+        let (mut status, providers) = test_snapshot();
+        status["meters"]["codex"]["weekly"]["pct"] = json!(100.0);
+        let dispatcher = PromptExecutorScheduleDispatcher::new(exec.clone())
+            .with_schedule_test_memory()
+            .with_now_fn(test_now)
+            .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), providers.clone()))));
+        let run = test_run("codex", "Tune Qwen RAG embeddings");
+
+        dispatcher.dispatch(&run).expect("should fall back to antigravity");
+        let calls = exec.recorded.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].provider, "antigravity");
     }
 }
