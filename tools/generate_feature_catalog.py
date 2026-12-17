@@ -122,9 +122,11 @@ def declarations():
 
 def evidence(settings, tools):
     details = defaultdict(list)
-    if {"ci_logs", "ci_rerun"} <= tools:
+    if {"watch_pull_request", "unwatch_pull_request", "ci_logs", "ci_rerun"} <= tools:
         details[PLATFORM].append(
-            "The MCP server registers `ci_logs` and `ci_rerun`. The [PR Watch panel](../web/assets/pr_watch_panel.js) "
+            "With PR watching enabled, call `watch_pull_request` with `url` and `thread_id`. The daemon persists the watch "
+            "and wakes that thread on check pass or failure, a merge conflict, a new review, merge or closure. "
+            "Use the returned `id` for `ci_logs`, `ci_rerun` or `unwatch_pull_request`. The [PR Watch panel](../web/assets/pr_watch_panel.js) "
             "shows polling status and failure logs. Enable or disable polling in Settings → PR Watch & CI Logs. "
             "The primary daemon saves `pr_watch.enabled` and applies it immediately."
         )

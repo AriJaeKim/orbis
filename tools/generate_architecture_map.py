@@ -125,6 +125,7 @@ def tool_groups():
         constants = dict(re.findall(r'const (\w+):\s*&str\s*=\s*"([a-z_0-9]+)"', source))
         names = set(re.findall(r'(?:"name":\s*|descriptor\(\s*)"([a-z_0-9]+)"', source))
         names.update(constants[k] for k in re.findall(r'"name":\s*(\w+)', source) if k in constants)
+        names.update(constants[k] for k in re.findall(r"\b(?:watch|unwatch)\(([A-Z_]+)", source) if k in constants)
         for block in re.findall(r"const NAMES:.*?=\s*&\[(.*?)\]", source, re.S):
             names.update(re.findall(r'"([a-z_0-9]+)"', block))
         if names:

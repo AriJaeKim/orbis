@@ -694,9 +694,6 @@
     "fa409034d148a1eefd60",
     "e68909add6aeaf7fc4cc"
   ],
-  "crates/fw-daemon/src/pr_watch.rs": [
-    "7d0f796d1f09a71955fd"
-  ],
   "crates/fw-daemon/src/preview_routes.rs": [
     "f2fb2b0fa27872363a16"
   ],

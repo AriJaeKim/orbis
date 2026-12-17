@@ -283,7 +283,7 @@ def mcp(modules):
                 selected = re.search(rf'"{name}"[^=]*=>\s*\{{?\s*{module}::', registry)
             else:
                 keys = [f'"{name}"', *(k for k, v in constants if v == name)]
-                selected = any(re.search(rf"(?<!\w){key}\s*=>|\bname == {key}", handler) for key in keys)
+                selected = any(re.search(rf'(?<!\w){key}(?:\s*\|\s*(?:\w+|"\w+"))*\s*=>|\bname == {key}', handler) for key in keys)
                 # Worktree removal is the validated third branch after list and create.
                 if name == "worktree_remove":
                     selected = 'client.request("DELETE", &format!("/v1/worktrees/' in handler

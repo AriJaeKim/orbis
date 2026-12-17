@@ -106,3 +106,52 @@ fn engine_limit_counts_distinct_pull_requests() {
         "open_pr_limit_reached"
     );
 }
+
+#[test]
+fn conflict_and_repeat_review_wake_only_the_owner_across_restart() {
+    let root = temp_root("pr-conflict");
+    let gh = Arc::new(FakeGh::default());
+    let mut current = view("OPEN", "a", pending(), "");
+    current["latestReviews"] = json!([{
+        "author":{"login":"octo"}, "state":"COMMENTED", "id":"R1"
+    }]);
+    gh.push_view(URL, Ok(current.clone()));
+    current["mergeStateStatus"] = json!("DIRTY");
+    current["latestReviews"][0]["id"] = json!("R2");
+    gh.push_view(URL, Ok(current));
+    let inbox = Arc::new(WakeInbox::new());
+    let first = PrWatcher::new(gh.clone(), inbox.clone(), Some(&root)).unwrap();
+    first.watch(URL, Some("thr_parent"), now()).unwrap();
+    drop(first);
+    let resumed = PrWatcher::new(gh, inbox.clone(), Some(&root)).unwrap();
+    assert_eq!(resumed.tick(now()).wakes, 2);
+    assert_eq!(resumed.tick(now()).wakes, 0);
+    let events = inbox.events_for("thr_parent");
+    assert_eq!(events[0].payload["event"], "conflict");
+    assert_eq!(events[0].payload["merge_state"], "DIRTY");
+    assert_eq!(events[1].payload["event"], "review_changed");
+    assert!(inbox.events_for("thr_other").is_empty());
+    drop(resumed);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn watches_persist_across_restarts() {
+    let root = temp_root("pr-watch");
+    let gh = Arc::new(FakeGh::default());
+    gh.push_view(URL, Ok(view("OPEN", "a", pending(), "")));
+    let inbox = Arc::new(WakeInbox::new());
+    let first = PrWatcher::new(gh.clone(), inbox.clone(), Some(&root)).unwrap();
+    let id = first.watch(URL, Some("thr_parent"), now()).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reopened = PrWatcher::new(gh.clone(), inbox.clone(), Some(&root)).unwrap();
+    assert_eq!(reopened.len(), 1);
+    assert_eq!(reopened.list()["watches"][0]["id"], id.as_str());
+    reopened.unwatch(&id).unwrap();
+    assert!(PrWatcher::new(gh, inbox, Some(&root)).unwrap().is_empty());
+    std::fs::write(root.join(STATE_FILE), b"{not json").unwrap();
+    assert!(PrWatcher::new(Arc::new(FakeGh::default()), Arc::new(WakeInbox::new()), Some(&root)).is_err());
+    let _ = std::fs::remove_dir_all(root);
+}
