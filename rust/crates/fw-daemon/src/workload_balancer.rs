@@ -1,6 +1,7 @@
 //! Capacity-aware delegation placement and editable daemon policy.
 #![forbid(unsafe_code)]
 
+pub(crate) mod linked;
 use crate::{
     http::{Head, Response, SCHEMA_VERSION, error, json_response, parse_json_body_with_limit},
     live_routes::LiveServices,
@@ -222,7 +223,7 @@ pub(crate) struct Capacity {
 }
 
 impl Capacity {
-    fn local(
+    pub(crate) fn local(
         policy: &BalancePolicy,
         sessions: Option<&SessionService>,
         telemetry: Option<&ResourceTelemetry>,
@@ -246,6 +247,7 @@ impl Capacity {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PeerEndpoint {
+    pub session: Option<crate::http::BearerToken>,
     pub name: String,
     pub ip: String,
     pub config: PeerConfig,
@@ -266,6 +268,8 @@ struct PeerObservation {
 
 #[derive(Default)]
 struct PeerCache {
+    links: BTreeMap<String, PeerEndpoint>,
+    reports: BTreeMap<String, linked::Report>,
     observations: BTreeMap<String, PeerObservation>,
     last_refresh: Option<Instant>,
     refreshing: bool,
@@ -316,7 +320,7 @@ impl WorkloadBalancer {
         let mut cache = self.peers.lock().unwrap();
         cache.refreshing = true; // Never contact the synthetic host.
         cache.observations.insert(name.clone(), PeerObservation {
-            endpoint: PeerEndpoint { name, ip: "100.64.0.10".into(), config },
+            endpoint: PeerEndpoint { session: None, name, ip: "100.64.0.10".into(), config },
             capacity: Capacity {
                 ram_pct: Some(20.0), cpu_pct: Some(20.0), active_heavy_jobs: Some(0),
                 capabilities: vec!["provider:codex".into()],
@@ -378,7 +382,7 @@ impl WorkloadBalancer {
         if claims.len() > MAX_PLACEMENT_CLAIMS
             || claims.iter().any(|(id, claim)| {
                 crate::threads::validate_id(id).is_err()
-                    || !tailnet_name(&claim.target_node)
+                    || !linked::valid_host(&claim.target_node)
                     || claim.claimed_at_secs < 0
             })
         {
@@ -460,6 +464,12 @@ impl WorkloadBalancer {
             .spawn(move || {
                 let _reset = RefreshResetGuard(Arc::clone(&shared_cache));
                 for endpoint in endpoints {
+                    if endpoint.session.is_some() {
+                        let reply = crate::tailnet_dispatch::report(&store, &endpoint);
+                        shared_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .observe(endpoint, reply);
+                        continue;
+                    }
                     let capacity = crate::tailnet_dispatch::probe(&store, &endpoint);
                     let mut cache = shared_cache
                         .lock()
@@ -494,9 +504,15 @@ impl WorkloadBalancer {
         scope: PlacementScope,
         requirements: &[String],
     ) -> Result<Placement, Response> {
-        let policy = self
-            .policy()
-            .map_err(|_| error(503, "balance_policy_unavailable"))?;
+        self.filtered_snapshot(live, sessions, telemetry, scope, requirements, |_, _| true)
+    }
+
+    pub(crate) fn filtered_snapshot(
+        &self, live: Option<&LiveServices>, sessions: Option<&SessionService>,
+        telemetry: Option<&ResourceTelemetry>, scope: PlacementScope, requirements: &[String],
+        allow: impl Fn(&str, &linked::Report) -> bool,
+    ) -> Result<Placement, Response> {
+        let policy = self.policy().map_err(|_| error(503, "balance_policy_unavailable"))?;
         let local = Capacity::local(&policy, sessions, telemetry);
         let mut nodes = Vec::new();
         let mut views = Vec::new();
@@ -526,6 +542,7 @@ impl WorkloadBalancer {
                                         |ip| crate::live_routes::is_tailscale_cgnat_ipv4(ip),
                                     )?;
                                     Some(PeerEndpoint {
+                                        session: None,
                                         name: name.clone(),
                                         ip: ip.clone(),
                                         config: config.clone(),
@@ -541,6 +558,7 @@ impl WorkloadBalancer {
             for name in policy.peers.keys() {
                 observed_peers.entry(name.clone()).or_insert(false);
             }
+            self.add_links(&mut endpoints, &mut observed_peers);
             self.refresh(endpoints.values().cloned().collect());
         }
         let mut recent = self
@@ -597,7 +615,8 @@ impl WorkloadBalancer {
                 .observations
                 .get(&id)
                 .filter(|sample| {
-                    endpoints.get(&id) == Some(&sample.endpoint)
+                    (sample.endpoint.session.is_none() || cache.reports.get(&id).is_some_and(|r| allow(&id, r)))
+                        && endpoints.get(&id) == Some(&sample.endpoint)
                         && sample.at.elapsed() < MAX_PEER_SAMPLE_AGE
                 })
                 .map(|sample| &sample.capacity);
@@ -626,7 +645,7 @@ pub(crate) struct Placement {
     pub decision: BalanceDecision,
     pub endpoints: BTreeMap<String, PeerEndpoint>,
     policy: BalancePolicy,
-    local: Capacity,
+    pub(crate) local: Capacity,
     views: Vec<serde_json::Value>,
 }
 
@@ -684,102 +703,4 @@ pub(crate) fn respond(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn node(id: &str) -> NodeCapacitySample {
-        NodeCapacitySample {
-            node_id: id.into(),
-            reachable: true,
-            ram_pct: Some(20.0),
-            cpu_pct: Some(20.0),
-            active_heavy_jobs: 0,
-            capabilities: vec!["provider:codex".into()],
-            weight: 1.0,
-            recent_dispatches: 0,
-        }
-    }
-
-    #[test]
-    fn spreads_consecutive_dispatches_across_equal_nodes() {
-        let policy = BalancePolicy::default();
-        let mut nodes = [node("a"), node("b"), node("c")];
-        for expected in ["a", "b", "c", "a"] {
-            let BalanceDecision::Selected { node_id, .. } =
-                select_balanced_node(&policy, &nodes, &[])
-            else {
-                panic!("expected an eligible node");
-            };
-            assert_eq!(node_id, expected);
-            nodes
-                .iter_mut()
-                .find(|node| node.node_id == node_id)
-                .unwrap()
-                .recent_dispatches += 1;
-        }
-    }
-
-    #[test]
-    fn rejects_saturated_unreachable_incompatible_and_unknown_nodes() {
-        let policy = BalancePolicy::default();
-        let mut nodes = [
-            NodeCapacitySample {
-                ram_pct: Some(policy.max_ram_pct),
-                ..node("ram")
-            },
-            NodeCapacitySample {
-                cpu_pct: Some(policy.max_cpu_pct),
-                ..node("cpu")
-            },
-            NodeCapacitySample {
-                active_heavy_jobs: policy.max_heavy_jobs,
-                ..node("jobs")
-            },
-            NodeCapacitySample {
-                reachable: false,
-                ..node("offline")
-            },
-            NodeCapacitySample {
-                capabilities: vec!["provider:claude".into()],
-                ..node("other")
-            },
-            NodeCapacitySample {
-                ram_pct: None,
-                ..node("unknown-ram")
-            },
-            NodeCapacitySample {
-                cpu_pct: None,
-                ..node("unknown-cpu")
-            },
-            NodeCapacitySample {
-                cpu_pct: Some(f64::NAN),
-                ..node("invalid-cpu")
-            },
-            node("healthy"),
-        ];
-        let required = ["provider:codex".into()];
-        assert!(matches!(select_balanced_node(&policy, &nodes, &required),
-            BalanceDecision::Selected { node_id, .. } if node_id == "healthy"));
-        nodes.last_mut().unwrap().reachable = false;
-        assert!(matches!(select_balanced_node(&policy, &nodes, &required),
-            BalanceDecision::Saturated { candidates_checked, .. } if candidates_checked == nodes.len()));
-    }
-
-    #[test]
-    fn recent_claim_survives_restart_and_refuses_a_different_target() {
-        let root = crate::storage::tests::temp_root("fw-balance-claims");
-        let now = Utc::now();
-        let first = WorkloadBalancer::new(root.clone());
-        first
-            .check_remote_claim("delegate-1", Some("first.net.ts.net"), now)
-            .unwrap();
-        let restarted = WorkloadBalancer::new(root.clone());
-        let duplicate = restarted
-            .check_remote_claim("delegate-1", Some("second.net.ts.net"), now)
-            .unwrap_err();
-        assert_eq!(duplicate.status, 409);
-        let body: serde_json::Value = serde_json::from_slice(&duplicate.body).unwrap();
-        assert_eq!(body["target_node"], "first.net.ts.net");
-        let _ = std::fs::remove_dir_all(root);
-    }
-}
+mod tests;

@@ -66,6 +66,7 @@ DOMAINS = {
         "Usage meters & token economics": "token-economics",
         "Pacing modes": "pacing providers/pacing-mode",
         "Delegation balance policy": "delegation/balance",
+        "Authenticated peer computers": "peers",
         "Colab pacing": "colab/pacing",
         "Colab probe & runtime": "colab",
     },
@@ -127,6 +128,24 @@ def evidence(settings, tools):
             "shows polling status and failure logs. Enable or disable polling in Settings → PR Watch & CI Logs. "
             "The primary daemon saves `pr_watch.enabled` and applies it immediately."
         )
+    peer_wiring = (
+        ("web/index.html", "/assets/peer_nodes.js"),
+        ("web/assets/peer_nodes.js", 'const path = "/v1/peers"'),
+        ("rust/crates/fw-daemon/src/http.rs", "peers::respond("),
+        ("rust/crates/fw-daemon/src/delegate_placement.rs", "filtered_snapshot("),
+        ("rust/crates/fw-daemon/src/http/session_routes.rs", "extend_delegates("),
+    )
+    peer_status = "Live & Wired" if all(
+        token in atlas.read(ROOT / path) for path, token in peer_wiring
+    ) else "Partially Wired / Drifted"
+    details[ROUTING].append(
+        f"**Peer computers** \u00b7 {peer_status}. Open Parallel Work Lanes, then Peer computers. "
+        "Choose providers on the receiving computer. Enter its private HTTPS address and Orbis login "
+        "on the sender. Link in both directions for reciprocal work. Links last for the daemon session. "
+        "GET /v1/peers reports capacity and worker metadata. POST /v1/delegates with target_node "
+        "set to auto balances portable work. Full Fleet applies peer roles to automatic requests. "
+        "Linked workers run read-only. See [peer setup](PEER_NODES.md)."
+    )
     delegation_wiring = (
         ("web/index.html", "persistDelegationToDaemon({ always_delegate:"),
         ("desktop/src/components/streamSettings.tsx", "always_delegate: change.always"),

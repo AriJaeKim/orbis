@@ -104,6 +104,7 @@ pub(super) fn representation_for(
         | Resource::ColabSettings
         | Resource::TokenEconomics
         | Resource::TelemetryResources
+        | Resource::Peers
         | Resource::DelegationBalance
         | Resource::DelegationBalancePolicy
         | Resource::TailscaleStatus

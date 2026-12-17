@@ -134,6 +134,9 @@ impl LoopbackServer {
                     })
                 };
                 drop(pending);
+                if response.status == 401 {
+                    balancer.reject_session(&endpoint);
+                }
                 if let Some(ticket) = ticket && !(lookup_only && response.status == 502) {
                     let result = if response.status == 502 {
                         ticket.unknown()

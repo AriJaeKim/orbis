@@ -152,6 +152,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         UPDATER_RESTORE_PATH => Some(Resource::UpdaterRestore),
         "/v1/token-economics" => Some(Resource::TokenEconomics),
         "/v1/telemetry/resources" => Some(Resource::TelemetryResources),
+        "/v1/peers" => Some(Resource::Peers),
         "/v1/delegation/balance" => Some(Resource::DelegationBalance),
         "/v1/delegation/balance/policy" => Some(Resource::DelegationBalancePolicy),
         crate::tailscale::TAILSCALE_STATUS_PATH => Some(Resource::TailscaleStatus),

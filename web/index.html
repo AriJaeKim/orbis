@@ -16029,7 +16029,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       <!-- LIVE WORK PANELS: INDEPENDENT OPEN PRs, CORE GATE QUEUE, AND BACKLOG -->
       <div class="stack overview-live-work-stack" id="overviewLiveWorkStack">
 
-        <!-- LIVE PARALLEL WORK LANES (/v1/delegates + /v1/worktrees + /v1/delegation/balance) -->
+        <script defer src="/assets/peer_nodes.js"></script>
         <div class="panel" id="overviewParallelLanesPanel" data-overview-block="parallelLanes" data-min-id="overview-parallel-lanes">
           <div class="panel-head">
             <div class="panel-title">
@@ -85148,7 +85148,7 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
       const actions = el("div", "lane-actions");
       const activeLane = isActiveState(d.state);
       actions.append(el("span", "tag mono" + (activeLane ? " ok" : ""), String(d.state || "unknown")));
-      if (activeLane && d.id) {
+      if (activeLane && d.id && !d.target_node) {
         const cancelBtn = el("button", "mini-btn", "Cancel");
         cancelBtn.type = "button";
         cancelBtn.addEventListener("click", () => cancelLane(d.id, cancelBtn));

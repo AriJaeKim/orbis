@@ -37,6 +37,7 @@ pub(super) enum Resource<'a> {
     RegressionSummary,
     TokenEconomics,
     TelemetryResources,
+    Peers,
     DelegationBalance,
     DelegationBalancePolicy,
     TailscaleStatus,

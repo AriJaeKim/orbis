@@ -923,7 +923,7 @@ pub struct AutoDelegateDecision {
     pub requires_action_confirmation: bool,
 }
 
-fn is_verification_category(category: &str) -> bool {
+pub(crate) fn is_verification_category(category: &str) -> bool {
     let lower = category.trim().to_ascii_lowercase();
     lower == CATEGORY_TESTING_VERIFICATION || lower == "testing"
 }

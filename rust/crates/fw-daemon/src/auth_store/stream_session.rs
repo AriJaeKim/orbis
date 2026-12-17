@@ -36,7 +36,7 @@ impl StreamSession {
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         self.next_check = Instant::now() + Self::CHECK_INTERVAL;
         tx.state
-            .session_index(self.environment, &self.hash, Some(now))
+            .session_index(self.environment, &self.hash, Some(now), false)
             .is_none()
     }
 }

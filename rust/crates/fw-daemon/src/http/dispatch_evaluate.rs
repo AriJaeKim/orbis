@@ -42,6 +42,8 @@ struct DispatchPlan {
     #[serde(skip_serializing_if = "Option::is_none")]
     loopback_endpoint: Option<&'static str>,
     review_panel: Vec<ModelFamily>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    placement: Option<crate::workload_balancer::BalanceDecision>,
     reason_codes: Vec<String>,
     policy_revision: i64,
     #[serde(flatten)]
@@ -107,6 +109,7 @@ impl DispatchPlan {
             model_id: decision.model.clone(),
             isolation: if writes { "worktree" } else { "none" },
             review_panel,
+            placement: None,
             reason_codes,
             policy_revision: policy.revision,
             decision,
@@ -192,6 +195,8 @@ pub(super) fn respond_dispatch_evaluate(
     toggles: Option<&ToggleStore>,
     sessions: Option<&SessionService>,
     live: Option<&crate::live_routes::LiveServices>,
+    balancer: Option<&crate::workload_balancer::WorkloadBalancer>,
+    telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
 ) -> Response {
     if head.method != "POST" {
         return error_with_allow(
@@ -325,6 +330,19 @@ pub(super) fn respond_dispatch_evaluate(
             plan.model_id = None;
             plan.decision.fallback = None;
             plan.decision.eligible_fallbacks.clear();
+        }
+        if head.path == "/v1/dispatch/evaluate" && matches!(plan.action, Action::Delegate)
+            && endpoint.is_none() && plan.isolation == "none"
+            && admitted.auto_delegate_mode == AutoDelegateMode::FullFleet
+            && let Some(b) = balancer.filter(|b| b.linked())
+            && let (Some(provider), Some(model)) = (plan.decision.provider, plan.model_id.as_deref())
+        {
+            use crate::workload_balancer::{linked, PlacementScope};
+            let provider = provider.as_str();
+            let requirements = delegate_requirements(&[], provider)?;
+            plan.placement = Some(b.filtered_snapshot(None, sessions, telemetry, PlacementScope::Fleet,
+                &requirements, |name, report| linked::permitted(&admitted, &classification.suggested_category, name)
+                    && report.supports(provider, model))?.decision);
         }
         Ok(plan)
     };

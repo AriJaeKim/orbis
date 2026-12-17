@@ -258,6 +258,7 @@ fn place_admitted_delegate(
     let guarded;
     let mut ram_pct = None;
     let mut live = balance.live;
+    let mut link_policy = None;
     let mut local_limit = None;
     let routing = if input.provider == "auto" || balance.inherited_auto {
         if input.provider == "auto" && !matches!(input.model.as_deref(), None | Some("auto")) {
@@ -297,6 +298,7 @@ fn place_admitted_delegate(
         route_policy.managed = fw_core::managed_policy::read_system_managed_policy()
             .map_err(|_| error(503, crate::managed::UNAVAILABLE))?;
         let (services, ram) = delegate_guards::admit(&admitted, &classification, svc, live, now)?;
+        link_policy = Some((admitted, classification.suggested_category));
         guarded = services;
         ram_pct = Some(ram);
         live = Some(&guarded);
@@ -325,6 +327,11 @@ fn place_admitted_delegate(
         }
         &Snapshot { status: snap.status, providers: &restricted }
     };
+    let can_link = isolation.is_none() && input.worktree.is_none() && input.repo_path.is_none()
+        && batch.is_none() && input.parent_run_id.is_none() && balance.caller_run_id.is_none()
+        && input.text_only != Some(true) && input.base_branch.is_none();
+    let link_allowed = |name: &str| can_link && link_policy.as_ref().is_none_or(|(p,c)|
+        crate::workload_balancer::linked::permitted(p, c, name));
     let mut preferred_peer = None;
     let mut prefer = false;
     let mut loopback = built_in_text(&input.provider);
@@ -360,8 +367,9 @@ fn place_admitted_delegate(
             && let Ok(route) = &cloud
         {
             let requirements = delegate_requirements(&input.required_capabilities, &route.provider)?;
-            let peers = balancer.snapshot(
+            let peers = balancer.filtered_snapshot(
                 live, Some(svc), balance.telemetry, PlacementScope::Peers, &requirements,
+                |name, report| link_allowed(name) && report.supports(&route.provider, &route.model),
             )?;
             if matches!(peers.decision, BalanceDecision::Selected { .. }) {
                 preferred_peer = Some(peers);
@@ -436,6 +444,21 @@ fn place_admitted_delegate(
         "antigravity" | "gemini" => "agy",
         other => other,
     };
+    // Full Fleet can spread portable tasks even with the mesh-preference toggle off.
+    // An offline link must not turn an otherwise valid implicit local launch into a hold.
+    if can_link && !prefer && balance.authenticated && input.target_node.is_none()
+        && input.provider == "auto" && loopback.is_none() && custom.is_none()
+        && let Some(b) = balance.balancer.filter(|b| b.linked())
+    {
+        let requirements = delegate_requirements(&[], &provider)?;
+        let placement = b.filtered_snapshot(None, Some(svc), balance.telemetry,
+            PlacementScope::Fleet, &requirements,
+            |name, report| link_allowed(name) && report.supports(&provider, &model))?;
+        if matches!(&placement.decision, BalanceDecision::Selected { node_id, .. } if node_id != "local") {
+            preferred_peer = Some(placement);
+            input.target_node = Some("auto".into());
+        }
+    }
     // A retry must not run locally if the previous peer has gone offline.
     if (prefer || input.target_node.is_some()) && let Some(balancer) = balance.balancer
         && let Some(id) = &input.id
@@ -455,8 +478,9 @@ fn place_admitted_delegate(
         let scope = if local_only || prefer { PlacementScope::Local } else { PlacementScope::Fleet };
         let placement = match preferred_peer {
             Some(placement) => placement,
-            None => balancer.snapshot(
+            None => balancer.filtered_snapshot(
                 live, Some(svc), balance.telemetry, scope, &requirements,
+                |name, report| link_allowed(name) && report.supports(&provider, &model),
             )?,
         };
         match placement.decision {
@@ -486,6 +510,12 @@ fn place_admitted_delegate(
                 let id = input.id.take().ok_or_else(|| error(400, "peer_request_id_required"))?;
                 input.id = Some(id.clone());
                 input.target_node = Some("local".into());
+                if endpoint.session.is_some() {
+                    input.provider = provider.clone();
+                    input.model = Some(model.clone());
+                    input.permission_mode = Some(PermissionMode::ReadOnly);
+                    input.prompt = packet_prompt;
+                }
                 if input.provider == "auto" {
                     input.required_capabilities = requirements;
                 }

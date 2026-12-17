@@ -376,6 +376,7 @@ fn dispatch_eval_shadow_routing_is_task_specific_and_preserves_pins() {
         Some(&toggles),
         Some(&svc),
         Some(&delegate_guards::healthy()),
+        None, None,
     ));
     assert_eq!(denied["plan"]["reason"], "provider_pacing_denied", "{denied}");
     toggles.apply_patch(&pacing("catch_up"), now.timestamp_millis()).unwrap();
