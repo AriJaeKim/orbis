@@ -38,7 +38,7 @@
       "Pacing · " + (budget?.pace_level || "unknown") + " · " +
         (report?.coverage_complete === false ? "incomplete ledger" : report?.recommended_action || ""),
       status?.last_error,
-      "Local LLM · " + (local?.status || "unknown") + " · " + (local?.model_name || "model unknown") +
+      "Local LLM · " + (local?.status || "unknown") + " · " + (local?.model_label || local?.model_name || "model unknown") +
         (local?.port ? " · port " + local.port : ""), local?.message
     ].filter(Boolean).join("\n");
   }

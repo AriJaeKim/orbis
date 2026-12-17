@@ -176,12 +176,13 @@ test("local runtime sends the scoped bearer only for managed actions", async () 
     return controls.get(id);
   }
   let managed = false;
+  let profile = {model_name:"qwen4-35b-a3b-colibri", model_label:"Qwen4 35B A3B · Colibri", port:8096};
   const fetch = async (url, options) => {
     calls.push([url, options.method, options.headers?.Authorization]);
     if (url.endsWith("/start")) managed = true;
     if (url.endsWith("/stop")) managed = false;
     return {ok:true, headers:{get:() => "scoped"}, json:async () => ({
-      status:managed ? "running" : "stopped", managed_pid:managed ? 1 : null
+      ...profile, status:managed ? "running" : "stopped", managed_pid:managed ? 1 : null
     })};
   };
   const form = byId("localLlmForm");
@@ -191,13 +192,21 @@ test("local runtime sends the scoped bearer only for managed actions", async () 
   });
   const settle = () => new Promise(resolve => setImmediate(resolve));
   await settle();
+  const summary = byId("localLlmSummary");
+  assert.equal(summary.textContent, "Qwen4 35B A3B · Colibri · Port 8096");
+  assert.equal(summary.title, profile.model_name);
+  assert.match(panel.summary({}, {}, profile), /Qwen4 35B A3B · Colibri/);
   for (const action of ["start", "stop"]) {
     await byId("localLlmToggle").click();
     await settle();
     assert.deepEqual(calls.at(-2), ["/api/local-llm/" + action, "POST", "Bearer scoped"]);
   }
+  profile = {can_start:false, message:"Incomplete Colibri installation."};
   form.submit({preventDefault() {}});
   await settle();
+  assert.equal(byId("localLlmToggle").disabled, true);
+  assert.equal(summary.textContent, profile.message);
+  assert.equal(summary.title, "");
   assert.deepEqual(calls.at(-2), ["/api/local-llm/config", "PUT", "Bearer scoped"]);
   assert.deepEqual(calls.at(-1), ["/api/local-llm/status", undefined, undefined]);
 });

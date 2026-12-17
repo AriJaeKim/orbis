@@ -1,4 +1,4 @@
-//! Local llama-server configuration and ownership through an OS child handle.
+//! Local inference configuration and ownership through an OS child handle.
 #![forbid(unsafe_code)]
 
 use crate::{
@@ -22,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod colibri;
 mod dflash2;
 
 const CONFIG_FILE: &str = "local-llm.json";
@@ -392,6 +393,7 @@ struct Managed {
     endpoint: Endpoint,
     started_at: DateTime<Utc>,
     model_name: String,
+    runtime: &'static str,
 }
 
 #[derive(Default)]
@@ -597,27 +599,55 @@ fn status(
             (Probe::Closed | Probe::Loading, true) => ("starting", None),
             (Probe::Closed, false) => (
                 "stopped",
-                state.unexpected_exit.then_some("llama-server exited with an error. Check the model and launch arguments before retrying."),
+                state.unexpected_exit.then_some("The local server exited with an error. Check the selected runtime and model before retrying."),
             ),
             (Probe::Loading, false) => ("unknown", Some("A server started outside Orbis is loading a model.")),
-            (Probe::Unverified, _) => ("unknown", Some("Could not verify llama-server health on the configured port.")),
+            (Probe::Unverified, _) => ("unknown", Some("Could not verify local server health on the configured port.")),
         }
     };
-    let files = Files::resolve(root, &config);
-    let model_name = managed
-        .map(|process| process.model_name.as_str())
-        .or_else(|| {
-            // The configured model is a launch setting, not evidence of the model
-            // being served by a process started outside Orbis.
-            (probe == Probe::Closed)
-                .then(|| {
-                    config
-                        .alias
-                        .as_deref()
-                        .or_else(|| files.model.as_deref()?.file_stem()?.to_str())
-                })
-                .flatten()
-        });
+    let selected = colibri::profile(root, &config);
+    let (files, binary_configured, model_configured) = match &selected {
+        Ok(Some(profile)) => (profile.files(), true, true),
+        Ok(None) => {
+            let files = Files::resolve(root, &config);
+            let binary = files
+                .binary
+                .as_deref()
+                .is_some_and(|p| FileKind::Binary.valid_path(p));
+            let model = files
+                .model
+                .as_deref()
+                .is_some_and(|p| FileKind::Model.valid_path(p));
+            (files, binary, model)
+        }
+        Err(_) => (
+            Files {
+                binary: None,
+                model: None,
+            },
+            false,
+            false,
+        ),
+    };
+    let stopped = status == "stopped";
+    let message = if stopped && let Err(ApiError(_, _, reason)) = &selected {
+        Some(*reason)
+    } else {
+        message
+    };
+    let runtime = managed
+        .map(|process| process.runtime)
+        .or_else(|| (stopped && matches!(selected, Ok(Some(_)))).then_some(colibri::RUNTIME));
+    // A launch setting cannot identify a server started outside Orbis.
+    let model_name = match managed {
+        Some(process) => Some(process.model_name.as_str()),
+        None if !stopped => None,
+        None if runtime == Some(colibri::RUNTIME) => Some(colibri::MODEL),
+        None => config
+            .alias
+            .as_deref()
+            .or_else(|| files.model.as_deref()?.file_stem()?.to_str()),
+    };
     json!({
         "status": status,
         "external": managed.is_none() && matches!(probe, Probe::Healthy | Probe::Loading),
@@ -626,8 +656,11 @@ fn status(
         "started_at": managed.map(|process| process.started_at),
         "port": config.port,
         "model_name": model_name,
-        "binary_configured": files.binary.as_deref().is_some_and(|path| FileKind::Binary.valid_path(path)),
-        "model_configured": files.model.as_deref().is_some_and(|path| FileKind::Model.valid_path(path)),
+        "runtime": runtime,
+        "model_label": (runtime == Some(colibri::RUNTIME)).then_some("Qwen4 35B A3B · Colibri"),
+        "can_start": stopped && selected.is_ok(),
+        "binary_configured": binary_configured,
+        "model_configured": model_configured,
         "resolved_binary_path": files.binary,
         "resolved_model_path": files.model,
         "config": config,
@@ -679,43 +712,66 @@ fn start(
         if probe != Probe::Closed {
             return Err(unmanaged_port_error(probe));
         }
-        let files = Files::resolve(root, &config);
-        let binary = files
-            .binary
-            .as_deref()
-            .filter(|path| FileKind::Binary.valid_path(path))
-            .ok_or(ApiError(
-                409,
-                "binary_missing",
-                FileKind::Binary.path_error(),
-            ))?;
-        let model = files
-            .model
-            .as_deref()
-            .filter(|path| FileKind::Model.valid_path(path))
-            .ok_or(ApiError(409, "model_missing", FileKind::Model.path_error()))?;
-        let mut command = build_command(binary, model, &config, endpoint);
-        dflash2::configure(&mut command, &config, || dflash2::probe(binary))?;
-        let mut child = ChildGuard::spawn_in_tree(&mut command)
-            .map_err(|_| ApiError(503, "launch_failed", "Could not start llama-server. Check that the configured binary can run on this machine."))?;
+        let (mut command, runtime, model_name) = match colibri::profile(root, &config)? {
+            Some(profile) => (
+                profile.command()?,
+                colibri::RUNTIME,
+                colibri::MODEL.to_owned(),
+            ),
+            None => llama_launch(root, &config, endpoint)?,
+        };
+        let mut child = ChildGuard::spawn_in_tree(&mut command).map_err(|_| {
+            ApiError(
+                503,
+                "launch_failed",
+                "Could not start the configured local server.",
+            )
+        })?;
         state.managed = Some(Managed {
             pid: child.child_mut().id(),
             child,
             endpoint,
             started_at: Utc::now(),
-            model_name: config.alias.clone().unwrap_or_else(|| {
-                model
-                    .file_stem()
-                    .unwrap_or(model.as_os_str())
-                    .to_string_lossy()
-                    .into_owned()
-            }),
+            model_name,
+            runtime,
         });
         state.unexpected_exit = false;
     }
     let mut result = status(root, state, config, Some(probe), false);
     result["already_running"] = json!(already_running);
     Ok(result)
+}
+
+fn llama_launch(
+    root: &Path,
+    config: &Config,
+    endpoint: Endpoint,
+) -> Result<(Command, &'static str, String), ApiError> {
+    let files = Files::resolve(root, config);
+    let binary = files
+        .binary
+        .as_deref()
+        .filter(|path| FileKind::Binary.valid_path(path))
+        .ok_or(ApiError(
+            409,
+            "binary_missing",
+            FileKind::Binary.path_error(),
+        ))?;
+    let model = files
+        .model
+        .as_deref()
+        .filter(|path| FileKind::Model.valid_path(path))
+        .ok_or(ApiError(409, "model_missing", FileKind::Model.path_error()))?;
+    let mut command = build_command(binary, model, config, endpoint);
+    dflash2::configure(&mut command, config, || dflash2::probe(binary))?;
+    let name = config.alias.clone().unwrap_or_else(|| {
+        model
+            .file_stem()
+            .unwrap_or(model.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    });
+    Ok((command, "llama.cpp", name))
 }
 
 fn build_command(binary: &Path, model: &Path, config: &Config, endpoint: Endpoint) -> Command {
@@ -760,7 +816,7 @@ fn stop_managed(state: &mut State) -> Result<Endpoint, ApiError> {
         ApiError(
             503,
             "stop_failed",
-            "Could not stop the managed llama-server. Try again.",
+            "Could not stop the managed local server. Try again.",
         )
     };
     managed.child.terminate_tree();
@@ -1122,6 +1178,7 @@ mod tests {
             endpoint: Endpoint::from_config(&config),
             started_at: Utc::now(),
             model_name: "synthetic".into(),
+            runtime: "llama.cpp",
         });
         let deadline = Instant::now() + Duration::from_millis(LOCAL_LLM_STOP_TIMEOUT_MS);
         while !marker.exists() && Instant::now() < deadline {

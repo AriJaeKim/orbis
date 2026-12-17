@@ -17806,6 +17806,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <details>
               <summary>Configuration</summary>
               <form class="local-llm-form" id="localLlmForm">
+                <span class="section-sub local-llm-wide">Custom settings use llama.cpp. Clear overrides and restore 127.0.0.1 on port 8096 for automatic selection.</span>
                 <label class="local-llm-wide">Binary path
                   <input class="settings-input mono" name="binary_path" placeholder="Auto-discover llama-server">
                 </label>
@@ -43942,13 +43943,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const managed = snapshot?.managed_pid != null;
       const external = !managed && (snapshot?.external || state === "running" || state === "starting");
       toggle.textContent = managed || external ? "Stop" : "Start";
-      toggle.disabled = busy || !bearer || (!managed && state !== "stopped");
+      toggle.disabled = busy || !bearer || (!managed && (state !== "stopped" || snapshot?.can_start === false));
       toggle.title = external ? "Started outside Orbis. Stop it in the app that started it." : "";
       externalHelp.textContent = toggle.title;
       externalHelp.hidden = !external;
       save.disabled = busy || !bearer || managed;
       const details = [];
-      if (snapshot?.model_name) details.push(snapshot.model_name);
+      if (snapshot?.model_name) details.push(snapshot.model_label || snapshot.model_name);
+      summary.title = snapshot?.model_name || "";
       if (snapshot?.port != null) details.push("Port " + snapshot.port);
       if (snapshot?.message) details.push(snapshot.message);
       if (snapshot?.managed_pid != null && form.closest("details").open) {
@@ -43961,8 +43963,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         for (const name of ["binary_path", "model_path", "host", "port", "alias"]) {
           fields[name].value = config[name] ?? "";
         }
-        fields.binary_path.placeholder = snapshot.resolved_binary_path || "Auto-discover llama-server";
-        fields.model_path.placeholder = snapshot.resolved_model_path || "Auto-discover GGUF model";
+        const colibri = snapshot.runtime === "Colibri";
+        fields.binary_path.placeholder = colibri ? "Managed by Colibri" : snapshot.resolved_binary_path || "Auto-discover llama-server";
+        fields.model_path.placeholder = colibri ? snapshot.model_name : snapshot.resolved_model_path || "Auto-discover GGUF model";
         fields.extra_args.value = config.extra_args.join("\n");
       }
     }
@@ -44029,6 +44032,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     form.addEventListener("submit", event => {
       event.preventDefault();
       change("config", {
+        ...(snapshot?.config?.dflash2 ? {dflash2: snapshot.config.dflash2} : {}),
         binary_path: fields.binary_path.value.trim() || null,
         model_path: fields.model_path.value.trim() || null,
         host: fields.host.value,
