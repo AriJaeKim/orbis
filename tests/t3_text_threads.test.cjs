@@ -149,3 +149,77 @@ test("index.html emits data-chat-updated on thread rows and loads the T3 module 
   const rs = readFileSync(join(ROOT, "rust", "crates", "fw-daemon", "src", "web_host_routes", "web_ui", "embedded_assets.rs"), "utf8");
   assert.ok(rs.includes('"t3_text_threads.js"'), "JS registered for embedded installs");
 });
+
+test("remote storage events and age refresh ticks are render-only and never echo localStorage writes", () => {
+  const now = Date.now();
+  const dom = makeDom({ now, storage: { [t3.SEEN_KEY + ".baseline"]: String(now - 3_600_000) } });
+  const { document, window: win } = dom.window;
+  let ageTick = null;
+  win.fwVisibleInterval = (fn) => { ageTick = fn; };
+  const ctl = t3.createController(document, win);
+  ctl.init();
+
+  const writes = [];
+  const origSetItem = win.localStorage.setItem.bind(win.localStorage);
+  win.localStorage.setItem = (k, v) => { writes.push([k, v]); return origSetItem(k, v); };
+
+  // Simulate another tab updating SEEN_KEY and DENSITY_KEY and CUSTOM_LAYOUT_KEY
+  win.dispatchEvent(new win.StorageEvent("storage", {
+    key: t3.SEEN_KEY,
+    newValue: JSON.stringify({ a: now - 10_000, b: now + 5_000 }),
+  }));
+  assert.equal(writes.length, 0, "remote SEEN_KEY storage event must not re-write localStorage");
+  assert.equal(document.querySelector('[data-chat-tid="b"]').classList.contains("is-unread"), false);
+
+  win.dispatchEvent(new win.StorageEvent("storage", {
+    key: t3.CUSTOM_LAYOUT_KEY,
+    newValue: JSON.stringify({ name: "Focus", base: "cards", showAge: false, showUnread: false, showMeta: false }),
+  }));
+  assert.equal(writes.length, 0, "remote CUSTOM_LAYOUT_KEY storage event must not re-write localStorage");
+
+  assert.equal(typeof ageTick, "function", "age refresh interval registered");
+  ageTick();
+  assert.equal(writes.length, 0, "age refresh tick must not write localStorage");
+  dom.window.close();
+});
+
+test("named editable custom thread layout persists, applies base density and row options", () => {
+  const now = Date.now();
+  const dom = makeDom({ now, storage: { [t3.SEEN_KEY + ".baseline"]: String(now - 3_600_000) } });
+  const { document, localStorage } = dom.window;
+  const ctl = t3.createController(document, dom.window);
+  ctl.init();
+
+  const editBtn = document.getElementById("chatsLayoutEditBtn");
+  assert.ok(editBtn, "layout editor trigger mounted");
+  editBtn.click();
+
+  const form = document.getElementById("chatsLayoutEditor");
+  assert.ok(form, "layout editor form opened");
+  form.querySelector('[data-layout-field="name"]').value = "Focus Mode";
+  form.querySelector('[data-layout-field="base"]').value = "cards";
+  form.querySelector('[data-layout-field="showAge"]').checked = false;
+  form.querySelector('[data-layout-field="showUnread"]').checked = false;
+  form.querySelector('[data-layout-field="showMeta"]').checked = false;
+  form.dispatchEvent(new dom.window.Event("submit", { cancelable: true }));
+
+  assert.equal(ctl.density, "custom");
+  assert.equal(localStorage.getItem(t3.DENSITY_KEY), "custom");
+  assert.deepEqual(JSON.parse(localStorage.getItem(t3.CUSTOM_LAYOUT_KEY)), {
+    name: "Focus Mode",
+    base: "cards",
+    showAge: false,
+    showUnread: false,
+    showMeta: false,
+  });
+  assert.ok(document.body.classList.contains("fw-thread-density-cards"));
+  assert.ok(document.body.classList.contains("fw-thread-density-custom"));
+  assert.ok(document.body.classList.contains("fw-thread-hide-meta"));
+  assert.equal(document.body.getAttribute("data-thread-layout-name"), "Focus Mode");
+
+  const rowB = document.querySelector('[data-chat-tid="b"]');
+  assert.equal(rowB.querySelector(".fw-t3-row-age"), null, "age hidden by custom layout");
+  assert.equal(rowB.querySelector(".fw-t3-row-unread"), null, "unread dot hidden by custom layout");
+  assert.equal(rowB.classList.contains("is-unread"), false);
+  dom.window.close();
+});

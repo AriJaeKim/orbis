@@ -95,6 +95,43 @@ describe("provider pacing panel SSR", () => {
     expect(html).toContain('<button type="button" disabled="">Apply</button>');
     expect(html).toContain("Hard cap must be at least the 5h reserve.");
   });
+
+  it("allows unrelated pacing edits when a saved stream cap exceeds 64, while blocking edits to the cap itself", () => {
+    const saved = createDefaultProviderPacing();
+    saved.codex.maxParallelStreams = 65;
+
+    const unrelatedDraft = createDefaultProviderPacing();
+    unrelatedDraft.codex.maxParallelStreams = 65;
+    unrelatedDraft.codex.mode = "burn";
+    expect(validateProviderPacing(unrelatedDraft.codex, saved.codex)).toEqual([]);
+    const okHtml = renderToStaticMarkup(<ProviderPacingAndInstallPanel value={saved} draft={unrelatedDraft} />);
+    expect(okHtml).toContain('<button type="button">Apply</button>');
+    expect(okHtml).not.toContain("Max parallel streams must be a whole number from 1 to 64");
+
+    const badCapDraft = createDefaultProviderPacing();
+    badCapDraft.codex.maxParallelStreams = 66;
+    expect(validateProviderPacing(badCapDraft.codex, saved.codex))
+      .toContain("Max parallel streams must be a whole number from 1 to 64 or unlimited.");
+    const badHtml = renderToStaticMarkup(<ProviderPacingAndInstallPanel value={saved} draft={badCapDraft} />);
+    expect(badHtml).toContain('<button type="button" disabled="">Apply</button>');
+  });
+
+  it("renders saved custom provider keys alongside defaults without built-in install chrome", () => {
+    const saved = {
+      ...createDefaultProviderPacing(),
+      openrouter: { mode: "slow" as const, reserve5hPct: 70, hardCapPct: 90, maxParallelStreams: 4 },
+    };
+    const draft = {
+      ...saved,
+      openrouter: { ...saved.openrouter, mode: "burn" as const },
+    };
+    expect(isProviderPacingDirty(saved, draft)).toBe(true);
+    const html = renderToStaticMarkup(<ProviderPacingAndInstallPanel value={saved} draft={draft} />);
+    expect(html).toContain('data-provider-id="openrouter"');
+    expect(html).toContain("<legend>openrouter</legend>");
+    expect(html.match(/Run as Script/g)).toHaveLength(providerIds.length);
+    expect(html).toContain('<button type="button">Apply</button>');
+  });
 });
 
 describe("provider setup scripts", () => {

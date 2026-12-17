@@ -15,7 +15,12 @@ import {
   type ThreadSummaryView,
 } from "./threadsWorkspaceModel";
 
-import type { ThreadDensity } from "./threadDensity";
+import {
+  THREAD_DENSITY_LABEL,
+  resolveThreadDensityPreset,
+  type CustomThreadLayout,
+  type ThreadDensity,
+} from "./threadDensity";
 import { ThreadDensityToggle } from "./ThreadDensityToggle";
 import { ThreadRow, handleThreadListKeyDown } from "./ThreadsWorkspaceRows";
 import "./threadTextLayout.css";
@@ -136,9 +141,11 @@ export interface ThreadsWorkspaceDrawerProps extends DelegatePickerProps {
   delegateBusy?: boolean;
   statusText?: string | null;
   errorText?: string | null;
-  /** Row density: "text" (default) = compact T3 rows, "cards" = the earlier card rows. */
+  /** Row density: "text" (default) = compact T3 rows, "cards" = card rows, "custom" = editable named layout. */
   density?: ThreadDensity;
   onDensityChange?: (density: ThreadDensity) => void;
+  customLayout?: CustomThreadLayout;
+  onCustomLayoutChange?: (layout: CustomThreadLayout) => void;
 }
 
 /** Collapsible T3-style Threads Workspace Drawer. */
@@ -165,6 +172,8 @@ export function ThreadsWorkspaceDrawer({
   errorText = null,
   density = "text",
   onDensityChange,
+  customLayout,
+  onCustomLayoutChange,
 }: ThreadsWorkspaceDrawerProps) {
   if (!open) {
     return null;
@@ -184,7 +193,9 @@ export function ThreadsWorkspaceDrawer({
     delegateDraft.trim().length > 0 &&
     !delegateBusy;
 
-  const text = density !== "cards";
+  const preset = resolveThreadDensityPreset(density, customLayout);
+  const text = preset === "text";
+  const layoutName = density === "custom" ? (customLayout?.name ?? "Custom") : THREAD_DENSITY_LABEL[density];
   const list = (
     <>
       {groups.length === 0 ? (
@@ -210,6 +221,7 @@ export function ThreadsWorkspaceDrawer({
                 onSelect={onSelectThread}
                 hasActions={Boolean(onChangeThread)}
                 density={density}
+                customLayout={customLayout}
               />
               {group.children.length > 0 && (
                 <ul
@@ -268,15 +280,23 @@ export function ThreadsWorkspaceDrawer({
       id={id}
       role="region"
       aria-label="Threads workspace"
-      className={`threads-workspace-drawer threads-density-${text ? "text" : "cards"}`}
-      data-density={text ? "text" : "cards"}
+      className={`threads-workspace-drawer threads-density-${preset}`}
+      data-density={density}
+      data-layout-name={layoutName}
       style={text ? undefined : DRAWER_STYLE}
     >
       <header className="threads-head" style={text ? undefined : HEADER_ROW_STYLE}>
         <div>
           <h2 style={{ margin: 0, fontSize: "15px" }}>Threads</h2>
         </div>
-        {onDensityChange && <ThreadDensityToggle density={text ? "text" : "cards"} onChange={onDensityChange} />}
+        {onDensityChange && (
+          <ThreadDensityToggle
+            density={density}
+            onChange={onDensityChange}
+            customLayout={customLayout}
+            onCustomLayoutChange={onCustomLayoutChange}
+          />
+        )}
         <button
           type="button"
           className="btn primary threads-new-btn"

@@ -8,20 +8,57 @@
   "use strict";
 
   const DENSITY_KEY = "fw.threadDensity.v1";
+  const CUSTOM_LAYOUT_KEY = "fw.threadLayoutCustom.v1";
   const SEEN_KEY = "fw.threadSeen.v1";
-  const DENSITIES = ["text", "cards"];
+  const DENSITIES = ["text", "cards", "custom"];
   const DEFAULT_DENSITY = "text";
-  const DENSITY_LABEL = { text: "Text", cards: "Cards" };
+  const DENSITY_LABEL = { text: "Text", cards: "Cards", custom: "Custom" };
+  const CUSTOM_LAYOUT_NAME_MAX_CHARS = 40;
+  const DEFAULT_CUSTOM_LAYOUT = Object.freeze({
+    name: "Custom",
+    base: "text",
+    showAge: true,
+    showUnread: true,
+    showMeta: true,
+  });
   const SEEN_MAX_ENTRIES = 500;
   const AGE_REFRESH_MS = 30000;
   const ROW_SELECTOR = "[data-chat-tid], .fw-chats-thread-item";
 
   function parseDensity(raw) {
-    return raw === "cards" ? "cards" : DEFAULT_DENSITY;
+    return raw === "cards" || raw === "custom" ? raw : DEFAULT_DENSITY;
   }
 
   function otherDensity(density) {
-    return density === "cards" ? "text" : "cards";
+    return density === "text" ? "cards" : "text";
+  }
+
+  function parseCustomLayout(raw) {
+    let data = raw;
+    if (typeof raw === "string") {
+      try { data = JSON.parse(raw); } catch (_) { data = null; }
+    }
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      return Object.assign({}, DEFAULT_CUSTOM_LAYOUT);
+    }
+    const trimmed = typeof data.name === "string" ? data.name.trim().slice(0, CUSTOM_LAYOUT_NAME_MAX_CHARS) : "";
+    return {
+      name: trimmed || DEFAULT_CUSTOM_LAYOUT.name,
+      base: data.base === "cards" ? "cards" : "text",
+      showAge: typeof data.showAge === "boolean" ? data.showAge : DEFAULT_CUSTOM_LAYOUT.showAge,
+      showUnread: typeof data.showUnread === "boolean" ? data.showUnread : DEFAULT_CUSTOM_LAYOUT.showUnread,
+      showMeta: typeof data.showMeta === "boolean" ? data.showMeta : DEFAULT_CUSTOM_LAYOUT.showMeta,
+    };
+  }
+
+  function effectiveDensity(density, customLayout) {
+    return density === "custom" ? parseCustomLayout(customLayout).base : parseDensity(density);
+  }
+
+  function effectiveRowOptions(density, customLayout) {
+    if (density !== "custom") return { showAge: true, showUnread: true, showMeta: true };
+    const cfg = parseCustomLayout(customLayout);
+    return { showAge: cfg.showAge, showUnread: cfg.showUnread, showMeta: cfg.showMeta };
   }
 
   function safeGet(storage, key) {
@@ -34,6 +71,10 @@
 
   function loadDensity(storage) {
     return parseDensity(safeGet(storage, DENSITY_KEY));
+  }
+
+  function loadCustomLayout(storage) {
+    return parseCustomLayout(safeGet(storage, CUSTOM_LAYOUT_KEY));
   }
 
   /** "12s" / "5m" / "3h" / "2d"; "" when the timestamp is missing, invalid or in the future. */
@@ -110,6 +151,7 @@
   function createController(doc, win) {
     const storage = (() => { try { return win.localStorage; } catch (_) { return null; } })();
     let density = loadDensity(storage);
+    let customLayout = loadCustomLayout(storage);
     let seen = parseSeen(safeGet(storage, SEEN_KEY));
     // First run: everything already listed counts as seen, so nothing floods as unread.
     let baselineMs = Number(safeGet(storage, SEEN_KEY + ".baseline"));
@@ -120,16 +162,30 @@
 
     function applyDensity() {
       const body = doc.body;
+      const resolvedBase = effectiveDensity(density, customLayout);
+      const rowOpts = effectiveRowOptions(density, customLayout);
+      const activeName = density === "custom" ? customLayout.name : DENSITY_LABEL[density];
       if (body && body.classList) {
-        DENSITIES.forEach((d) => body.classList.toggle("fw-thread-density-" + d, d === density));
+        body.classList.toggle("fw-thread-density-text", resolvedBase === "text");
+        body.classList.toggle("fw-thread-density-cards", resolvedBase === "cards");
+        body.classList.toggle("fw-thread-density-custom", density === "custom");
+        body.classList.toggle("fw-thread-hide-meta", !rowOpts.showMeta);
+        body.classList.toggle("fw-thread-hide-age", !rowOpts.showAge);
+        body.classList.toggle("fw-thread-hide-unread", !rowOpts.showUnread);
+        body.setAttribute("data-thread-layout-name", activeName);
       }
       const btn = doc.getElementById("chatsDensityToggleBtn");
       if (btn) {
         const next = otherDensity(density);
         btn.textContent = DENSITY_LABEL[next];
         btn.setAttribute("aria-label", "Switch to " + DENSITY_LABEL[next] + " layout");
-        btn.setAttribute("title", "Layout: " + DENSITY_LABEL[density]);
+        btn.setAttribute("title", "Layout: " + activeName);
         btn.setAttribute("data-density", density);
+      }
+      const editBtn = doc.getElementById("chatsLayoutEditBtn");
+      if (editBtn) {
+        editBtn.setAttribute("data-custom-active", density === "custom" ? "true" : "false");
+        editBtn.setAttribute("title", "Edit custom layout (" + customLayout.name + ")");
       }
     }
 
@@ -137,6 +193,18 @@
       density = parseDensity(next);
       safeSet(storage, DENSITY_KEY, density);
       applyDensity();
+      decorate({ renderOnly: true });
+    }
+
+    function setCustomLayout(next, activate) {
+      customLayout = parseCustomLayout(Object.assign({}, customLayout, next || {}));
+      safeSet(storage, CUSTOM_LAYOUT_KEY, JSON.stringify(customLayout));
+      if (activate !== false) {
+        setDensity("custom");
+      } else {
+        applyDensity();
+        decorate({ renderOnly: true });
+      }
     }
 
     function saveSeen() {
@@ -161,9 +229,10 @@
       const updatedMs = parseTimestampMs(row.getAttribute("data-chat-updated"));
       const line = row.querySelector(".fw-chats-thread-row1");
       if (!line) return;
+      const rowOpts = effectiveRowOptions(density, customLayout);
       let age = line.querySelector(".fw-t3-row-age");
       let dot = line.querySelector(".fw-t3-row-unread");
-      const unread = isUnread(seen, tid, updatedMs, openTid, baselineMs);
+      const unread = rowOpts.showUnread && isUnread(seen, tid, updatedMs, openTid, baselineMs);
       if (unread && !dot) {
         dot = doc.createElement("span");
         dot.className = "fw-t3-row-unread";
@@ -174,7 +243,7 @@
         dot.remove();
       }
       row.classList.toggle("is-unread", unread);
-      const label = formatRelativeAge(nowMs, updatedMs);
+      const label = rowOpts.showAge ? formatRelativeAge(nowMs, updatedMs) : "";
       if (!label) { if (age) age.remove(); return; }
       if (!age) {
         age = doc.createElement("span");
@@ -187,12 +256,12 @@
       age.setAttribute("data-relative-age", label);
     }
 
-    function decorate() {
+    function decorate(options) {
       const list = doc.getElementById("chatsThreadList");
       if (!list) return;
       const nowMs = Date.now();
       const openTid = activeTid();
-      if (openTid) markSeen(openTid, nowMs);
+      if (!(options && options.renderOnly) && openTid) markSeen(openTid, nowMs);
       list.querySelectorAll(ROW_SELECTOR).forEach((row) => decorateRow(row, nowMs, openTid));
     }
 
@@ -220,16 +289,86 @@
       decorateRow(row, Date.now(), row.getAttribute("data-chat-tid"));
     }
 
+    function toggleLayoutEditor(anchor) {
+      const existing = doc.getElementById("chatsLayoutEditor");
+      if (existing) { existing.remove(); return; }
+      const panel = doc.createElement("form");
+      panel.id = "chatsLayoutEditor";
+      panel.className = "fw-t3-layout-editor";
+      panel.setAttribute("aria-label", "Custom thread layout");
+      const nameInput = doc.createElement("input");
+      nameInput.type = "text";
+      nameInput.maxLength = CUSTOM_LAYOUT_NAME_MAX_CHARS;
+      nameInput.value = customLayout.name;
+      nameInput.setAttribute("data-layout-field", "name");
+      nameInput.setAttribute("aria-label", "Layout name");
+      const baseSelect = doc.createElement("select");
+      baseSelect.setAttribute("data-layout-field", "base");
+      baseSelect.setAttribute("aria-label", "Base density");
+      ["text", "cards"].forEach((val) => {
+        const opt = doc.createElement("option");
+        opt.value = val;
+        opt.textContent = DENSITY_LABEL[val];
+        baseSelect.appendChild(opt);
+      });
+      baseSelect.value = customLayout.base;
+      function makeCheck(field, labelText, checked) {
+        const lbl = doc.createElement("label");
+        const cb = doc.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = checked;
+        cb.setAttribute("data-layout-field", field);
+        lbl.appendChild(cb);
+        lbl.appendChild(doc.createTextNode(" " + labelText));
+        return { lbl, cb };
+      }
+      const ageOpt = makeCheck("showAge", "Show age", customLayout.showAge);
+      const unreadOpt = makeCheck("showUnread", "Show unread", customLayout.showUnread);
+      const metaOpt = makeCheck("showMeta", "Show meta", customLayout.showMeta);
+      const saveBtn = doc.createElement("button");
+      saveBtn.type = "submit";
+      saveBtn.className = "mini-btn";
+      saveBtn.textContent = "Save layout";
+      saveBtn.setAttribute("data-action", "save-custom-layout");
+      const cancelBtn = doc.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "mini-btn";
+      cancelBtn.textContent = "Cancel";
+      cancelBtn.addEventListener("click", () => panel.remove());
+      panel.addEventListener("submit", (event) => {
+        event.preventDefault();
+        setCustomLayout({
+          name: nameInput.value,
+          base: baseSelect.value,
+          showAge: ageOpt.cb.checked,
+          showUnread: unreadOpt.cb.checked,
+          showMeta: metaOpt.cb.checked,
+        }, true);
+        panel.remove();
+      });
+      panel.append(nameInput, baseSelect, ageOpt.lbl, unreadOpt.lbl, metaOpt.lbl, saveBtn, cancelBtn);
+      if (anchor && anchor.parentNode) anchor.parentNode.appendChild(panel);
+    }
+
     function mountToggle() {
       if (doc.getElementById("chatsDensityToggleBtn")) return;
       const newBtn = doc.getElementById("chatsNewThreadBtn");
       if (!newBtn || !newBtn.parentNode) return;
+      const editBtn = doc.createElement("button");
+      editBtn.type = "button";
+      editBtn.id = "chatsLayoutEditBtn";
+      editBtn.className = "mini-btn fw-t3-layout-edit";
+      editBtn.textContent = "Layout";
+      editBtn.setAttribute("data-action", "edit-thread-layout");
+      editBtn.setAttribute("aria-label", "Edit custom thread layout");
+      editBtn.addEventListener("click", () => toggleLayoutEditor(editBtn));
       const btn = doc.createElement("button");
       btn.type = "button";
       btn.id = "chatsDensityToggleBtn";
       btn.className = "mini-btn fw-t3-density-toggle";
       btn.setAttribute("data-action", "toggle-density");
       btn.addEventListener("click", () => setDensity(otherDensity(density)));
+      newBtn.parentNode.insertBefore(editBtn, newBtn);
       newBtn.parentNode.insertBefore(btn, newBtn);
     }
 
@@ -251,24 +390,27 @@
       }
       decorate();
       win.addEventListener("storage", (event) => {
-        if (event.key === DENSITY_KEY) { density = parseDensity(event.newValue); applyDensity(); }
-        if (event.key === SEEN_KEY) { seen = parseSeen(event.newValue); decorate(); }
+        if (event.key === DENSITY_KEY) { density = parseDensity(event.newValue); applyDensity(); decorate({ renderOnly: true }); }
+        if (event.key === CUSTOM_LAYOUT_KEY) { customLayout = parseCustomLayout(event.newValue); applyDensity(); decorate({ renderOnly: true }); }
+        if (event.key === SEEN_KEY) { seen = parseSeen(event.newValue); decorate({ renderOnly: true }); }
       });
       const interval = typeof win.fwVisibleInterval === "function" ? win.fwVisibleInterval
         : (typeof fwVisibleInterval === "function" ? fwVisibleInterval : null); // eslint-disable-line no-undef
-      if (interval) interval(decorate, AGE_REFRESH_MS);
+      if (interval) interval(() => decorate({ renderOnly: true }), AGE_REFRESH_MS);
     }
 
     return {
-      init, decorate, setDensity, markSeen,
+      init, decorate, setDensity, setCustomLayout, markSeen,
       get density() { return density; },
+      get customLayout() { return Object.assign({}, customLayout); },
       get seen() { return Object.assign({}, seen); },
     };
   }
 
   const exported = {
-    DENSITY_KEY, SEEN_KEY, DEFAULT_DENSITY, SEEN_MAX_ENTRIES,
-    parseDensity, otherDensity, loadDensity, formatRelativeAge, parseTimestampMs,
+    DENSITY_KEY, CUSTOM_LAYOUT_KEY, SEEN_KEY, DENSITIES, DEFAULT_DENSITY, DEFAULT_CUSTOM_LAYOUT, SEEN_MAX_ENTRIES,
+    parseDensity, otherDensity, parseCustomLayout, effectiveDensity, effectiveRowOptions,
+    loadDensity, loadCustomLayout, formatRelativeAge, parseTimestampMs,
     parseSeen, pruneSeen, isUnread, nextFocusIndex, createController,
   };
 

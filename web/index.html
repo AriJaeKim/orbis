@@ -36577,6 +36577,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const sendThreadKey = String(window.__fwActiveChatThreadId || "");
       const isSameComposerThread = () => String(window.__fwActiveChatThreadId || "") === sendThreadKey;
       const MAX_COMPOSER_ATTACHMENTS = 8;
+      const MAX_FAILED_ATTACHMENT_RECOVERIES = 8;
       const failedRecoveries = window.__fwFailedAttachmentRecoveries
         || (window.__fwFailedAttachmentRecoveries = new Map());
       if (!window.__fwFailedAttachmentRecoveryBound && typeof document !== "undefined" && typeof document.addEventListener === "function") {
@@ -36591,6 +36592,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           const pair = row?.querySelectorAll?.(`[data-fw-failed-attach-id="${id}"]`) || [btn];
           if (!rec) {
             pair.forEach((el) => { el.disabled = true; });
+            if (action === "restore") btn.textContent = "Expired";
             return;
           }
           if (action === "restore") {
@@ -36636,13 +36638,30 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
         const saved = items.slice();
         const recoveryId = "fa_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
-        while (failedRecoveries.size >= 8) {
+        const markRecoveryControlsExpired = (key, record) => {
+          const seenEls = new Set();
+          const expireEl = (el) => {
+            if (!el || seenEls.has(el)) return;
+            seenEls.add(el);
+            el.disabled = true;
+            if (el === record?.restoreBtn || el.getAttribute?.("data-fw-failed-attach-action") === "restore") {
+              el.textContent = "Expired";
+            }
+          };
+          if (Array.isArray(record?.controls)) record.controls.forEach(expireEl);
+          if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+            document.querySelectorAll(`[data-fw-failed-attach-id="${key}"]`).forEach(expireEl);
+          }
+        };
+        while (failedRecoveries.size >= MAX_FAILED_ATTACHMENT_RECOVERIES) {
           const oldestKey = failedRecoveries.keys().next().value;
           const oldest = failedRecoveries.get(oldestKey);
           failedRecoveries.delete(oldestKey);
           if (oldest?.items?.length) window.__fwReleaseAttachments?.(oldest.items);
+          markRecoveryControlsExpired(oldestKey, oldest);
         }
-        failedRecoveries.set(recoveryId, { items: saved, promptText: failedPromptText || "" });
+        const rec = { items: saved, promptText: failedPromptText || "", controls: [], restoreBtn: null };
+        failedRecoveries.set(recoveryId, rec);
         const names = saved.map((a) => String(a?.name || "file")).join(", ");
         const entry = typeof addEntry === "function"
           ? addEntry("system", saved.length ? "Attachments" : "Prompt",
@@ -36661,6 +36680,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           dismissBtn.textContent = "Discard";
           dismissBtn.setAttribute("data-fw-failed-attach-id", recoveryId);
           dismissBtn.setAttribute("data-fw-failed-attach-action", "discard");
+          rec.controls = [restoreBtn, dismissBtn];
+          rec.restoreBtn = restoreBtn;
           entry.row.append(restoreBtn, " ", dismissBtn);
         }
         if (saved.length) window.showToast?.("Previous send failed; its attachments were kept separate from your current draft");
@@ -46071,30 +46092,48 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     };
     return out;
   }
-  function validatePacing(f) {
+  function validatePacing(f, saved) {
     var errs = [];
     for (const field of ["reserve_5h_pct", "hard_cap_pct"]) {
       if (!Number.isFinite(f[field]) || f[field] < 0 || f[field] > 100) errs.push("Percentages must be between 0 and 100.");
     }
-    if (f.max_streams !== null && (!isInt(f.max_streams) || f.max_streams < 1 || f.max_streams > STREAMS_MAX)) errs.push("Max Parallel Streams must be a whole number from 1 to " + STREAMS_MAX + ", or Unlimited.");
+    var checkStreams = !saved || !Object.is(f.max_streams, saved.max_streams);
+    if (checkStreams && f.max_streams !== null && (!isInt(f.max_streams) || f.max_streams < 1 || f.max_streams > STREAMS_MAX)) {
+      errs.push("Max Parallel Streams must be a whole number from 1 to " + STREAMS_MAX + ", or Unlimited.");
+    }
     return errs;
   }
 
-  function mountProviderPacing(container, initialPacing, onSave, resetBurn) {
+  function buildPacingProviders(savedMap, registeredIds) {
+    var list = PACING_PROVIDERS.map(function (p) { return [p[0], p[1]]; });
+    var seen = new Set(list.map(function (p) { return p[0]; }));
+    function addId(raw) {
+      var id = typeof raw === "string" ? raw.trim() : "";
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      list.push([id, id]);
+    }
+    if (Array.isArray(registeredIds)) registeredIds.forEach(addId);
+    if (isObj(savedMap)) Object.keys(savedMap).forEach(addId);
+    return list;
+  }
+
+  function mountProviderPacing(container, initialPacing, onSave, resetBurn, registeredIds) {
     ensureStyle();
-    var base = isObj(initialPacing) ? initialPacing : {};
+    var base = isObj(initialPacing) ? Object.assign({}, initialPacing) : {};
     if (isDemo()) {
       var stored = lsGet("provider_pacing", null);
       if (isObj(stored)) base = Object.assign({}, base, stored);
     }
+    var providers = buildPacingProviders(base, registeredIds);
     var state = {};
-    PACING_PROVIDERS.forEach(function (p) { state[p[0]] = coercePacing(base[p[0]]); });
+    providers.forEach(function (p) { state[p[0]] = coercePacing(base[p[0]]); });
     var timers = {};
     var cards = {};
 
     function updateResetBurn(report) {
       resetBurn = report;
-      PACING_PROVIDERS.forEach(function (p) {
+      providers.forEach(function (p) {
         var card = cards[p[0]];
         if (!card || !card.resetBurnState) return;
         var row = report && report.providers?.[p[0] === "gemini" ? "antigravity" : p[0]];
@@ -46157,7 +46196,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       c.edits.set(field, revision);
       c.streams.disabled = c.unlimited.checked;
       var draft = readInputs(id);
-      var errs = validatePacing(draft);
+      var savedPacing = coercePacing(base[id]);
+      if (field === "max_streams" && Object.is(draft.max_streams, savedPacing.max_streams)) {
+        c.edits.delete("max_streams");
+      }
+      var errs = validatePacing(draft, savedPacing);
       clear(c.errors);
       if (errs.length) {
         errs.forEach(function (e) { c.errors.appendChild(h("div", { text: "✗ " + e })); });
@@ -46166,6 +46209,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         return;
       }
       state[id] = draft;
+      if (c.edits.size === 0) {
+        c.status.className = "fw4-status fw4-label";
+        c.status.textContent = "";
+        return;
+      }
       c.status.className = "fw4-status fw4-label";
       c.status.textContent = "Saving…";
       timers[id] = setTimeout(() => {
@@ -46240,7 +46288,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       return c.el;
     }
 
-    var grid = h("div", { class: "fw4 fw4-grid" }, PACING_PROVIDERS.map(function (p) { return buildCard(p[0], p[1]); }));
+    var grid = h("div", { class: "fw4 fw4-grid" }, providers.map(function (p) { return buildCard(p[0], p[1]); }));
     clear(container);
     container.appendChild(grid);
     updateResetBurn(resetBurn);
@@ -46248,11 +46296,18 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     return {
       el: grid,
       updateResetBurn: updateResetBurn,
-      getValue: function () { var o = {}; PACING_PROVIDERS.forEach(function (p) { o[p[0]] = Object.assign({}, state[p[0]]); }); return o; },
+      getValue: function () { var o = {}; providers.forEach(function (p) { o[p[0]] = Object.assign({}, state[p[0]]); }); return o; },
       setValue: function (next) {
         next = isObj(next) ? next : {};
-        PACING_PROVIDERS.forEach(function (p) {
-          var id = p[0]; var st = coercePacing(next[id]); state[id] = st; var c = cards[id];
+        Object.keys(next).forEach(function (key) {
+          var id = typeof key === "string" ? key.trim() : "";
+          if (!id || cards[id]) return;
+          providers.push([id, id]);
+          state[id] = coercePacing(next[id]);
+          grid.appendChild(buildCard(id, id));
+        });
+        providers.forEach(function (p) {
+          var id = p[0]; var st = coercePacing(next[id]); state[id] = st; base[id] = Object.assign({}, next[id]); var c = cards[id];
           c.reserve.value = String(st.reserve_5h_pct); c.cap.value = String(st.hard_cap_pct);
           c.unlimited.checked = st.max_streams === null; c.streams.disabled = st.max_streams === null;
           c.streams.value = st.max_streams === null ? "" : String(st.max_streams);
@@ -50237,16 +50292,25 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     if (!W4 || typeof W4.mountProviderPacing !== "function") { host.appendChild(el("p", "section-sub", "Pace controls unavailable.")); return; }
     let initial = {};
     let resetBurn = null;
+    let registeredIds = [];
     if (!FWX_W4_DEMO) {
       try {
-        const [settings, pacing] = await Promise.all([
+        const [settings, pacing, providersRes] = await Promise.all([
           fetch("/v1/toggles", { cache: "no-store" }),
-          fetch("/v1/pacing", { cache: "no-store" })
+          fetch("/v1/pacing", { cache: "no-store" }),
+          fetch("/v1/providers", { cache: "no-store" }).catch(() => null)
         ]);
         const data = settings.ok && await settings.json();
         initial = data?.provider_pacing || data?.toggles?.provider_pacing;
         if (!data || data.ok === false || !initial || typeof initial !== "object" || Array.isArray(initial)) throw Error();
         if (pacing.ok) resetBurn = (await pacing.json()).pacing?.pre_reset_burn;
+        if (providersRes && providersRes.ok) {
+          const provJson = await providersRes.json().catch(() => null);
+          const rows = Array.isArray(provJson?.providers) ? provJson.providers : [];
+          registeredIds = rows
+            .map((p) => (typeof p?.id === "string" ? p.id : typeof p?.provider_id === "string" ? p.provider_id : ""))
+            .filter((id) => id && id !== "antigravity");
+        }
       } catch {
         const retry = el("button", "mini-btn", "Pace controls unavailable · Retry");
         retry.addEventListener("click", () => { sec.remove(); initPacing(); });
@@ -50254,7 +50318,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         return;
       }
     }
-    const pacingControls = W4.mountProviderPacing(host, initial, null, resetBurn);
+    const pacingControls = W4.mountProviderPacing(host, initial, null, resetBurn, registeredIds);
     window.addEventListener("fw:live-connected", (event) => {
       pacingControls.updateResetBurn(event.detail?.pre_reset_burn);
     });
