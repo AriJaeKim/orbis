@@ -81,7 +81,7 @@ struct Snapshot {
 }
 
 pub(crate) struct Store {
-    source: project_rules::Source,
+    pub(crate) source: project_rules::Source,
     memory: MemoryFileStore,
     snapshots: Mutex<VecDeque<Snapshot>>,
 }
@@ -188,6 +188,8 @@ impl Core {
             prompt.push_str(&self.rules);
         }
     }
+
+    pub(crate) fn text(&self)->&str { &self.text }
 
     pub(crate) fn len(&self) -> usize {
         self.text.len()

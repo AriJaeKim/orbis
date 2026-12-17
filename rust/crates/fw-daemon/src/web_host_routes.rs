@@ -422,6 +422,7 @@ pub struct WebHostConfig {
     pub prompt_steer_queue: Arc<PromptSteerQueue>,
     active_thread_prompts: Arc<Mutex<BTreeMap<String, ThreadPromptState>>>,
     active_prompt_count: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) authenticated_user: bool,
     scheduled_turn: bool,
     pub(crate) schedule_orchestrator: bool,
     pub(crate) schedule_auto: bool,
@@ -518,31 +519,11 @@ struct PromptTurn<'a> {
     prompt_fingerprint: Option<String>,
     dispatched: bool,
     mutated: bool,
+    preference: Option<crate::project_memory::routine::Capture>,
+    worker: Option<String>,
 }
 
-impl PromptTurn<'_> {
-    /// Saves the logged turn's outcome while the thread's prompt slot is
-    /// still held, then releases the slot.
-    fn finish(self, response: &Response) {
-        let Self { active, log, receipt, dispatched, mutated, .. } = self;
-        if let Some(ticket) = receipt {
-            let saved = match response.status {
-                400..=599 if !dispatched && !mutated => ticket.release(),
-                500.. => ticket.unknown(),
-                status => ticket.confirm(status),
-            };
-            if let Err(e) = saved {
-                eprintln!("prompt receipt persistence failed: {e}");
-            }
-        }
-        if let Some(log) = log {
-            log.finish(response);
-        }
-        drop(active);
-    }
-}
-
-
+pub(crate) mod routine;
 mod prompt_thread_admission;
 mod prompt_context;
 mod prompt_recording;
@@ -620,6 +601,9 @@ fn respond_api_prompt_inner<'a>(
         Ok(policy) => policy,
         Err(_) => return error(503, crate::managed::UNAVAILABLE),
     };
+    // Snapshot just the submitted field before thread history, attachments or retrieval.
+    let submitted = config.filter(|c|c.authenticated_user && !c.scheduled_turn && !c.demo_mode && recovery.is_none())
+        .map(|_|req.prompt.clone());
     let admission = match prompt_thread_admission::admit_thread(
         &mut req, thread_id.as_deref(), snap, services, recovery, managed.as_ref(),
     ) {
@@ -636,6 +620,7 @@ fn respond_api_prompt_inner<'a>(
     let toggle_unavailable = toggles.is_err();
     let toggle_state = toggles.ok().flatten();
 
+    turn.capture(config, submitted.as_deref(), req.project.as_deref(), &options);
     // Decide before applying inline context, selecting an inline provider or requiring
     // an inline executor. Thread admission has already restored persisted pins.
     let is_auto = req.provider.as_deref().is_none_or(|p| p.trim().eq_ignore_ascii_case("auto"));

@@ -1,5 +1,6 @@
 //! Private project rows in the RAG documents database. These are never projected
 //! into unscoped document chunks or vector collections.
+pub(crate) mod routine;
 use crate::{rag_sqlite, storage};
 use fw_contract::project_memory::{CreateProjectMemory, PatchProjectMemory, ProjectMemory};
 use fw_core::project_memory::*;
@@ -148,7 +149,7 @@ impl Store {
         now: i64,
     ) -> Result<ProjectMemory> {
         scope(project)?;
-        let m = ProjectMemory {
+        let mut m = ProjectMemory {
             id: crate::threads::generate_id("mem").map_err(|_| Error::Unavailable)?,
             project_id: project.to_owned(),
             key: input.key,
@@ -161,6 +162,7 @@ impl Store {
             updated_at_ms: now,
         };
         validate(&m)?;
+        routine::scrub(&mut m);
         let mut db = self.open(Access::Create)?.ok_or(Error::Unavailable)?;
         // Serialize the quota check with insertion, including across daemon processes.
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -211,6 +213,7 @@ impl Store {
         // A rapid edit or clock rollback must still advance the compare-and-set token.
         m.updated_at_ms = now.max(m.updated_at_ms.checked_add(1).ok_or(Error::Unavailable)?);
         validate(&m)?;
+        routine::scrub(&mut m);
         tx.execute(
             "UPDATE project_memories SET key=?, category=?, content=?, evidence_ref=?,
             commit_sha=?, pinned=?, updated_at_ms=? WHERE project_id COLLATE BINARY=? AND id=?",
@@ -273,8 +276,9 @@ impl Store {
             terms.push(query.trim().to_lowercase());
         }
         for result in stmt.query_map(params![project, MAX_ENTRIES as i64], row)? {
-            let m = result?;
+            let mut m = result?;
             validate(&m)?;
+            routine::scrub(&mut m);
             let score = relevance(&m, &terms);
             if query.is_empty() || score > 0 {
                 ranked.push((Reverse((m.pinned, score)), m));
@@ -319,6 +323,7 @@ impl Store {
 pub(crate) fn delete_project_memories(state_dir: &Path, project_id: &str) -> Result<()> {
     scope(project_id)?;
     if let Some(db) = Store::new(state_dir).open(Access::WriteExisting)? {
+        routine::purge_project(&db,project_id)?;
         db.execute(
             "DELETE FROM project_memories WHERE project_id COLLATE BINARY=?",
             [project_id],

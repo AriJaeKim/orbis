@@ -613,8 +613,8 @@ impl AdHocStore {
         now: DateTime<Utc>,
         mutated: &mut bool,
     ) -> Result<AdHocThreadRecord, AdHocError> {
-        let mut prompt = req.prompt.trim().to_owned();
-        if prompt.is_empty() {
+        let mut prompt = req.prompt;
+        if prompt.trim().is_empty() {
             return Err(AdHocError::InvalidInput("empty_prompt"));
         }
         if prompt.len() > MAX_ADHOC_PROMPT_BYTES {
@@ -748,6 +748,10 @@ impl AdHocStore {
         let core = crate::frozen_context::Core::load(frozen, project.as_deref())
             .map_err(AdHocError::InvalidInput)?;
         let original_len = prompt.len();
+        let memory = config.filter(|cfg|cfg.authenticated_user && !cfg.demo_mode)
+            .and(frozen).and_then(|store|crate::project_memory::routine::Capture::parse(
+                Some(&store.source.0),&prompt,project.as_deref(),None));
+        let packet_store=frozen.cloned();
         if frozen.is_some() {
             core.classify(&mut prompt);
         } else {
@@ -963,7 +967,7 @@ impl AdHocStore {
         if frozen.is_some() {
             prompt.truncate(original_len);
         }
-        let mut resolved_req = ResolvedPromptRequest {
+        let resolved_req = ResolvedPromptRequest {
             prompt,
             provider,
             model: resolved_model,
@@ -974,7 +978,7 @@ impl AdHocStore {
             prompt_id: Some(prompt_id),
             permission_mode: None,
         };
-        core.attach(&mut resolved_req, Some(&thread_id), String::new(), false);
+
         let store_clone = self.clone();
         let spawn_result = thread::Builder::new()
             .name(ADHOC_WORKER_THREAD_NAME.to_owned())
@@ -997,7 +1001,13 @@ impl AdHocStore {
                     let mut prompt = worker_req.prompt.clone();
                     append_workspace_grounding(&mut prompt, worker_req.project.as_deref());
                     let rag_result = stage.execute(&rag_input, &prompt);
-                    worker_req.prompt = rag_result.prompt;
+                    let raw=std::mem::replace(&mut worker_req.prompt,rag_result.prompt);
+                    if let Some(store)=packet_store {
+                        crate::web_host_routes::routine::assemble(
+                            &store, &core, &mut worker_req, &raw, Some(&thread_id),
+                        ).map_err(|_|PromptError::InvalidInput("protected_context_too_large".into()))?;
+                    }
+                    core.attach(&mut worker_req, Some(&thread_id), String::new(), false);
                     if let (Some(pid), Some(store)) =
                         (worker_req.prompt_id.as_deref(), trace_store.as_deref())
                     {
@@ -1008,9 +1018,17 @@ impl AdHocStore {
                         &worker_req,
                         trace_store.as_deref(),
                         route,
-                        &mut || uploads.commit(),
+                        &mut || {
+                            if let Some(pref)=memory.as_ref() && pref.save(now_ms,None).is_err() {
+                                eprintln!("routine memory unavailable");
+                            }
+                            uploads.commit();
+                        },
                     )
                 }));
+                if let Some(pref)=memory.as_ref() && pref.complete().is_err() {
+                    eprintln!("routine archive unavailable");
+                }
                 drop(uploads);
                 let elapsed_ms =
                     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);

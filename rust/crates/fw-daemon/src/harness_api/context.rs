@@ -82,6 +82,15 @@ pub(super) fn thread_system(
         }
         system.insert_str(0, &prefix);
     }
+    if let Some(store)=service.frozen_context.as_ref() {
+        use crate::context_packet::{Packet,Audience};
+        let project=thread.project_id.as_deref();
+        let prefs=crate::project_memory::Store::new(&store.source.0).preferences(project,Some(&thread.id));
+        let block=Packet::new(Audience::Orchestrator,project,Some(&store.source),None)
+            .build(&system,0,&[("routine",&prefs)]).map_err(|code|error(413,code))?;
+        if system.len()+block.len()+input.prompt.len()>budget{return Err(error(413,"protected_context_too_large"))}
+        system.push_str(&block);
+    }
     Ok((!system.is_empty()).then_some(system))
 }
 

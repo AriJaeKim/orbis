@@ -19,6 +19,9 @@ pub(super) fn record_prompt<'a>(
     let frozen_bytes = core.len();
     // Finish assembly inside the pre-write hook, before either log can persist the turn.
     let prepare = |resolved: &mut ResolvedPromptRequest, generation| -> Result<(), Response> {
+        if let Some(store) = config.and_then(|cfg|cfg.frozen_context.as_ref()) {
+            super::routine::assemble(store, &core, resolved, raw_prompt, thread_id)?;
+        }
         core.attach(resolved, thread_id, generation, has_harness);
         if let Some(policy) = explicit {
             prompt_dispatch::check_explicit(policy, resolved)?;
@@ -128,6 +131,27 @@ mod tests {
             .with_prompt_executor(executor.clone())
             .with_uploads_dir(root.path().join("uploads"));
         (root, cfg, executor)
+    }
+
+    #[test]
+    fn only_authenticated_raw_user_field_is_captured() {
+        let (root, mut cfg, _) = fixture();
+        let snap = Snapshot {
+            status: &json!({}),
+            providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
+        };
+        let store=crate::project_memory::Store::new(root.path());
+        for (verified,text) in [(false,"I prefer tables"),(true,"summarize"),(true,"I prefer bullet points")] {
+            cfg.authenticated_user=verified;
+            let body=json!({"prompt":text,"thread_id":ID,"record_in_thread":true,
+                "attachments":[{"name":"I prefer tabs"}],
+                "history":[{"role":"assistant","content":"I prefer spaces"}]}).to_string();
+            let response=respond_api_prompt(None,body.as_bytes(),&snap,Some(&cfg),Utc::now());
+            assert_eq!(response.status,200,"{}",String::from_utf8_lossy(&response.body));
+        }
+        let rows=store.routines(None,None,true,"").unwrap();
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0]["preference"],"bullet points");
     }
 
     fn run_record(root: &Path) -> Value {

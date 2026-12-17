@@ -122,7 +122,9 @@ impl CompositeLocalRagRetriever {
             self.store.get_or_init(|| opened)
         };
         let scope = project.map(str::trim).filter(|p| !p.is_empty());
-        let threads = store.list_page(scope, None, None)?;
+        let mut threads = store.list_page(scope, None, None)?;
+        // An unscoped prompt may only see unscoped conversations.
+        threads.retain(|thread|thread.project_id.as_deref()==scope);
         // An empty project is available (the unfiltered store always includes Main Console).
         let delegates = if threads.is_empty() {
             Vec::new()
@@ -613,6 +615,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
+        assert!(retriever.query_threads("turboprobe", None, 10, false).unwrap().unwrap().is_empty());
         let hits = query("alpha", false);
         assert!(!hits.is_empty());
         assert!(hits.iter().all(|h| h.path_or_id == "thread:alpha"));

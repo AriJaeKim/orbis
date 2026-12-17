@@ -223,18 +223,18 @@ fn place_admitted_delegate(
     }
     // Do not append project files or scoped memories to a text-only packet.
     let packet_prompt = input.prompt.clone();
+    let mut local_rules = balance.prepared_project.is_some();
     if balance.prepared_project.is_none() && !explicit_text && input.text_only != Some(true) {
+        local_rules = svc.packet(&input.parent_thread_id, isolation.as_ref(), input.worktree.as_deref(),
+            &mut input.prompt, false).map_err(map_service_error)?;
         if !balance.prompt_history.is_empty() {
-            input.prompt = crate::web_host_routes::format_cli_prompt_with_history(
+            let grounded = crate::web_host_routes::format_cli_prompt_with_history(
                 &input.prompt, balance.prompt_history,
             );
+            if grounded.len() <= packet_prompt.len() + crate::context_packet::Audience::Delegate.bytes() {
+                input.prompt = grounded;
+            }
         }
-        svc.prepare_delegate_prompt(
-            &input.parent_thread_id,
-            isolation.as_ref(),
-            input.worktree.as_deref(),
-            &mut input.prompt,
-        ).map_err(map_service_error)?;
     }
     if input.prompt.len() > crate::runner::MAX_PROMPT_BYTES {
         return Err(error(400, "invalid_prompt"));
@@ -479,6 +479,9 @@ fn place_admitted_delegate(
                     Ok(mode) => input.permission_mode = Some(mode),
                     Err(err) => return Err(map_service_error(err)),
                 }
+                if local_rules {return Err(error(409,"peer_requires_local_policy"));}
+                input.prompt.clone_from(&packet_prompt);
+                peer_export::filter(&mut input)?;
                 // An automatic peer retry must have the same durable identity.
                 let id = input.id.take().ok_or_else(|| error(400, "peer_request_id_required"))?;
                 input.id = Some(id.clone());
@@ -504,6 +507,9 @@ fn place_admitted_delegate(
     if loopback.is_some() || custom.is_some() {
         lineage.capability_grant = fw_contract::delegation_contract::CapabilityGrant::NONE;
         use fw_core::family_adapter::{ModelFamily, WorkerPacket};
+        let mut packet_prompt = packet_prompt;
+        let raw_bytes = packet_prompt.len();
+        svc.packet(&input.parent_thread_id,None,None,&mut packet_prompt,true).map_err(map_service_error)?;
         let packet = WorkerPacket {
             task: &packet_prompt,
             owned_paths: input.touched_paths.as_deref().unwrap_or_default(),
@@ -511,7 +517,8 @@ fn place_admitted_delegate(
         };
         let family = if provider == "bonsai" { ModelFamily::LocalBonsai } else { ModelFamily::LocalQwen };
         let dispatch = family.render(&packet, effort, "read_only");
-        if !dispatch.text_only || dispatch.prompt.len() > crate::runner::MAX_PROMPT_BYTES {
+        if dispatch.prompt.len() > raw_bytes + crate::context_packet::Audience::Local.bytes()
+            || !dispatch.text_only || dispatch.prompt.len() > crate::runner::MAX_PROMPT_BYTES {
             return Err(error(400, "invalid_prompt"));
         }
         let delegate = svc.create_loopback_delegate(crate::threads::NewDelegate {
@@ -536,6 +543,9 @@ fn place_admitted_delegate(
     if let Some(paths) = input.touched_paths.as_deref().filter(|paths| !paths.is_empty()) {
         input.prompt.push_str("\nFile ownership (only these paths): ");
         input.prompt.push_str(&json!(paths).to_string());
+    }
+    if input.prompt.len() > packet_prompt.len() + crate::context_packet::Audience::Delegate.bytes() {
+        return Err(error(413,"protected_context_too_large"));
     }
     match svc.create_prepared_delegate(
         StartDelegateRequest {

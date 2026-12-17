@@ -72,6 +72,9 @@ fn project_memory_before_document_import_survives_sync_and_stays_out_of_general_
     }))
     .unwrap();
     store.create(PROJECT, input, 1).unwrap();
+    crate::project_memory::routine::Capture::parse(
+        Some(&fx.fw_dir), "I prefer tables", Some(PROJECT), None
+    ).unwrap().save(1,None).unwrap();
     assert!(!fx.path.with_file_name("docs.sqlite3").exists());
     let index = fx.fw_dir.join("index");
     let docs = index.join("docs.sqlite3");
@@ -84,6 +87,7 @@ fn project_memory_before_document_import_survives_sync_and_stays_out_of_general_
     let hits = crate::rag_sqlite::query_terms_native(&fx.path, Some(&docs), &[TERM.to_owned()], 1)
         .unwrap();
     assert!(hits.is_empty());
+    assert!(store.preferences(Some(PROJECT),None).contains("tables"));
     assert_eq!(
         store.query_project_memory(PROJECT, TERM, 1).unwrap()[0].content,
         TERM

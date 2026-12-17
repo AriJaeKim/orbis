@@ -409,7 +409,7 @@ pub(crate) fn search(
         if start.elapsed() >= timeout {
             break;
         }
-        if verify_dir_no_reparse(&dir).is_err() {
+        if blocked(&dir,&excluded) || verify_dir_no_reparse(&dir).is_err() {
             continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {

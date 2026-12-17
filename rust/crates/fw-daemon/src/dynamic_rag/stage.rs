@@ -202,7 +202,11 @@ impl DynamicRagStage {
                 }
             }
         };
-        let decision = router.route_with_selection(input, selection);
+        let mut decision = router.route_with_selection(input, selection);
+        if crate::context_packet::private_query(&router.config().excluded_paths,input.prompt,input.touched_paths) {
+            decision.engine=RagEngineKind::None;
+            decision.reason="excluded_path".into();
+        }
 
         if !decision.engine.is_active() {
             let status = if decision.reason == "rag_auto_inject_disabled" {
@@ -256,7 +260,7 @@ impl DynamicRagStage {
 
         let timeout = Duration::from_millis(decision.timeout_ms.min(RAG_STAGE_TIMEOUT_MS));
         let engine = decision.engine;
-        let query = input.prompt.to_owned();
+        let query = fw_core::secrets::redact_rule(input.prompt);
         let project = input.project.map(str::to_owned);
         let max_hits = decision.max_hits;
         let metadata_only = decision.metadata_only;

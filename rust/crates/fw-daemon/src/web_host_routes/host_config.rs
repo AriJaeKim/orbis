@@ -246,6 +246,7 @@ impl WebHostConfig {
             prompt_steer_queue: Arc::new(PromptSteerQueue::new()),
             active_thread_prompts: Arc::default(),
             active_prompt_count: Arc::default(),
+            authenticated_user: false,
             scheduled_turn: false,
             schedule_orchestrator: false,
             schedule_auto: false,

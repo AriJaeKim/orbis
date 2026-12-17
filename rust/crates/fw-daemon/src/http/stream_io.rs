@@ -118,7 +118,12 @@ impl LoopbackServer {
                 let response = if lookup_only {
                     crate::tailnet_dispatch::lookup(&store, &endpoint, &id, &input.parent_thread_id)
                 } else {
-                    crate::tailnet_dispatch::dispatch(&store, &endpoint, &id, &input.parent_thread_id, &input, || {
+                    let parent=input.parent_thread_id.clone();
+                    let input=match peer_export::Export::checked(input) {
+                        Ok(input)=>input,
+                        Err(response)=>{write_response(&mut reply_stream,response);return;}
+                    };
+                    crate::tailnet_dispatch::dispatch(&store, &endpoint, &id, &parent, &input, || {
                         let claim = pending.claim.as_ref().ok_or_else(|| error(503, "missing_peer_claim"))?;
                         claim.bind_peer(&node, endpoint.config.port)
                             .map_err(|_| error(503, "execution_journal_unavailable"))?;

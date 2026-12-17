@@ -34,6 +34,7 @@ use authority::loopback_host;
 
 mod bearer;
 mod bodies;
+pub(crate) mod peer_export;
 mod connection;
 mod head;
 mod hook_timer_routes;

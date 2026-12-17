@@ -76,7 +76,13 @@ pub(super) fn respond(
             let memories = store
                 .query_project_memory(project, &q, limit)
                 .map_err(failure)?;
-            json_response(200, &json!({"memories":memories}))
+            let routines = store
+                .routines(Some(project), None, true, &q)
+                .map_err(failure)?;
+            json_response(
+                200,
+                &json!({"memories":memories,"routine_memory":routines.into_iter().take(limit).collect::<Vec<_>>() }),
+            )
         }
         ("POST", None) => {
             let input = parse_json_body_with_limit(head.body, MEMORY_BODY_BYTES)?;
@@ -84,6 +90,14 @@ pub(super) fn respond(
             json_response(201, &json!({"memory":memory}))
         }
         ("PATCH", Some(id)) => {
+            if id.starts_with("pref") {
+                let change: Value = parse_json_body_with_limit(head.body, MEMORY_BODY_BYTES)?;
+                if change != json!({"restore":true}) {
+                    return Err(failure(Error::Invalid));
+                }
+                store.restore(project, id, now).map_err(failure)?;
+                return Ok(json_response(200, &json!({"status":"active"})));
+            }
             let patch = parse_json_body_with_limit(head.body, MEMORY_BODY_BYTES)?;
             let memory = store.patch(project, id, patch, now).map_err(failure)?;
             json_response(200, &json!({"memory":memory}))

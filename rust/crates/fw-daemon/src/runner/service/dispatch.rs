@@ -383,31 +383,6 @@ impl SessionService {
         self.create_prepared_delegate(input, None, isolation, effort, batch, refill, now)
     }
 
-    /// Apply rules and scoped memory once, before admission or route selection. Direct
-    /// runner callers and HTTP placement share this preparation step.
-    pub(crate) fn prepare_delegate_prompt(
-        &self,
-        parent: &str,
-        isolation: Option<&WorktreeIsolation>,
-        worktree: Option<&str>,
-        prompt: &mut String,
-    ) -> Result<(), ServiceError> {
-        let id = self.get_thread(parent)?.project_id;
-        let task_end = truncate_at_char_boundary(prompt, fw_core::project_memory::MAX_QUERY_BYTES).0.len();
-        if let Some(source) = &self.project_rules {
-            let repo = match (id.as_ref(), isolation, &self.worktrees) {
-                (None, Some(options), Some(manager)) => manager.repository(options.repo_path.as_deref())?,
-                _ => worktree.map(PathBuf::from),
-            };
-            source.append(id.as_deref(), repo.as_deref(), prompt);
-        }
-        // Never infer a memory scope from a path, repository name or task text.
-        if let Some(project) = id {
-            self.project_memory.append_to_prompt(&project, task_end, prompt);
-        }
-        Ok(())
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_prepared_delegate(
         &self,

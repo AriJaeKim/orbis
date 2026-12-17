@@ -1,0 +1,112 @@
+use super::*;
+use crate::project_memory::routine::Capture;
+
+impl PromptTurn<'_> {
+    pub(super) fn capture(
+        &mut self,
+        cfg: Option<&WebHostConfig>,
+        submitted: Option<&str>,
+        project: Option<&str>,
+        options: &PromptOptions,
+    ) {
+        let Some((cfg, raw)) = cfg.zip(submitted) else {
+            return;
+        };
+        let dir = cfg
+            .prompt_threads
+            .as_ref()
+            .and_then(|s| s.lock().ok().map(|s| s.state_dir().to_owned()));
+        self.preference =
+            Capture::parse(dir.as_deref(), raw, project, options.thread_id.as_deref());
+    }
+}
+impl PromptTurn<'_> {
+    pub(super) fn handoff_memory(&self) {
+        if let Some(pref) = &self.preference
+            && pref
+                .save(
+                    chrono::Utc::now().timestamp_millis(),
+                    self.worker.as_deref(),
+                )
+                .is_err()
+        {
+            eprintln!("routine memory unavailable");
+        }
+    }
+
+    /// Saves the logged turn's outcome while the thread's prompt slot is
+    /// still held, then releases the slot.
+    pub(super) fn finish(self, response: &Response) {
+        if self.dispatched
+            && self.worker.is_none()
+            && let Some(pref) = self.preference
+            && pref.complete().is_err()
+        {
+            eprintln!("routine archive unavailable");
+        }
+        let Self {
+            active,
+            log,
+            receipt,
+            dispatched,
+            mutated,
+            ..
+        } = self;
+        if let Some(ticket) = receipt {
+            let saved = match response.status {
+                400..=599 if !dispatched && !mutated => ticket.release(),
+                500.. => ticket.unknown(),
+                status => ticket.confirm(status),
+            };
+            if let Err(e) = saved {
+                eprintln!("prompt receipt persistence failed: {e}");
+            }
+        }
+        if let Some(log) = log {
+            log.finish(response);
+        }
+        drop(active);
+    }
+}
+
+pub(crate) fn assemble(
+    store: &crate::frozen_context::Store,
+    core: &crate::frozen_context::Core,
+    request: &mut ResolvedPromptRequest,
+    raw: &str,
+    thread: Option<&str>,
+) -> Result<(), Response> {
+    use crate::context_packet::{Audience, Packet};
+    let project = request.project.as_deref();
+    let prefs = crate::project_memory::Store::new(&store.source.0).preferences(project, thread);
+    let packet = Packet::new(Audience::Orchestrator, project, Some(&store.source), None)
+        .supplemental(&request.prompt, raw);
+    let spent = request.prompt.len().saturating_sub(raw.len());
+    let block = packet
+        .build(core.text(), spent, &[("routine", &prefs)])
+        .map_err(|e| error(413, e))?;
+    let mut remaining = Audience::Orchestrator.bytes() - spent - core.len() - block.len();
+    // Keep protected system messages. Select only complete turns, newest first.
+    for item in &request.history {
+        if item.role == crate::native_harness::ChatRole::System {
+            remaining = remaining
+                .checked_sub(item.content.len())
+                .ok_or_else(|| error(413, "protected_context_too_large"))?;
+        }
+    }
+    request.history.reverse();
+    request.history.retain(|item| {
+        if item.role == crate::native_harness::ChatRole::System {
+            return true;
+        }
+        if item.content.len() > remaining {
+            remaining = 0;
+            return false;
+        }
+        remaining -= item.content.len();
+        true
+    });
+    request.history.reverse();
+    request.prompt.insert_str(0, &block);
+    Ok(())
+}

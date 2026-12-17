@@ -307,6 +307,9 @@ impl ThreadStore {
         }
         run.updated_at = now.to_rfc3339();
         self.write_delegate(&run, next.is_terminal())?;
+        if next.is_terminal() && crate::project_memory::Store::new(self.state_dir()).archive_task(id).is_err() {
+            eprintln!("task archive unavailable");
+        }
         Ok(run)
     }
 }
