@@ -115,7 +115,7 @@ impl LocalProbe {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".t3")),
             codex_home: std::env::var_os("CODEX_HOME")
-                .map(PathBuf::from)
+                .filter(|v| !v.is_empty()).map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".codex")),
         })
     }
@@ -257,7 +257,7 @@ fn refresh_codex(quota: &T3QuotaConfig, fallback: &Path) -> Option<ProviderDisco
         command.args(ARGS);
         command
     };
-    let private = crate::t3_provider::configure(&mut cmd, "codex", quota).ok()?;
+    let private = crate::t3_provider::configure(&mut cmd, "codex", Some(quota)).ok()?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -266,21 +266,30 @@ fn refresh_codex(quota: &T3QuotaConfig, fallback: &Path) -> Option<ProviderDisco
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut guard = fw_meters::ChildGuard::spawn_in_tree(&mut cmd).ok()?;
-    let child = guard.child_mut();
-    let deadline = Instant::now() + REFRESH_PROBE_TIMEOUT;
-    while Instant::now() < deadline {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                let path = private.as_ref().map(|home| home.path().join("models_cache.json"));
-                return codex_catalog(path.as_deref().unwrap_or(fallback));
-            }
-            Ok(Some(_)) => return None,
-            Ok(None) => std::thread::sleep(REFRESH_POLL_INTERVAL),
-            Err(_) => break,
-        }
+    if !refresh_succeeded(&mut cmd, REFRESH_PROBE_TIMEOUT) {
+        return None;
     }
-    None
+    let path = private.as_ref().map(|home| home.path().join("models_cache.json"));
+    codex_catalog(path.as_deref().unwrap_or(fallback))
+}
+
+fn refresh_succeeded(cmd: &mut Command, timeout: Duration) -> bool {
+    let Ok(mut guard) = fw_meters::ChildGuard::spawn_in_tree(cmd) else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    let success = loop {
+        if Instant::now() >= deadline {
+            break false;
+        }
+        match guard.try_wait_exited() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => std::thread::sleep(REFRESH_POLL_INTERVAL),
+            Err(_) => break false,
+        }
+    };
+    guard.kill_and_wait();
+    success
 }
 
 fn codex_catalog(path: &Path) -> Option<ProviderDiscovery> {

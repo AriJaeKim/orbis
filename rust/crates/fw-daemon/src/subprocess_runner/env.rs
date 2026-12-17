@@ -118,7 +118,7 @@ pub(super) fn sanitize_path_env(raw: &OsStr) -> Option<OsString> {
     }
 }
 
-pub(super) fn build_child_env(
+pub(crate) fn build_child_env(
     provider: AgentProvider,
     plan_env: &BTreeMap<String, String>,
     lookup: impl Fn(&str) -> Option<OsString>,

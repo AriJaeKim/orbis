@@ -3,13 +3,14 @@
 use super::*;
 
 impl StdCliPromptRunner {
-    fn provider_auth(&self, program: &str) -> Option<crate::t3_provider::Auth> {
-        if self.path_override.is_some() {
-            return None;
-        }
-        let quota = self.codex_api_dir.as_deref()
-            .map(crate::t3_quota::T3QuotaConfig::load).transpose().ok()?.unwrap_or_default();
-        crate::t3_provider::discover(program, &quota)
+    fn provider_auth(&self, program: &str) -> Result<Option<crate::t3_provider::Auth>, PromptError> {
+        let quota = match (&self.path_override, self.codex_api_dir.as_deref()) {
+            (Some(_), _) => None,
+            (_, Some(dir)) => crate::t3_quota::T3QuotaConfig::load(dir).ok(),
+            _ => Some(Default::default()),
+        };
+        crate::t3_provider::discover(program, quota.as_ref())
+            .map_err(|_| PromptError::Unavailable("provider_home_unavailable".into()))
     }
 }
 
@@ -21,7 +22,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             "codex" => "codex",
             "gemini" | "antigravity" | "agy" => {
                 if self.path_override.is_none()
-                    && self.provider_auth("agy").is_some()
+                    && self.provider_auth("agy").is_ok_and(|a| a.is_some())
                     && find_agy_executable(path.as_deref(), true).is_some()
                 {
                     return true;
@@ -124,7 +125,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             request.provider.as_str(),
             "gemini" | "antigravity" | "agy"
         ) {
-            let agy_home = self.provider_auth("agy");
+            let agy_home = self.provider_auth("agy")?;
             let agy_exe = agy_home
                 .as_ref()
                 .and_then(|_| find_agy_executable(path_var.as_deref(), self.path_override.is_none()));
@@ -170,7 +171,7 @@ impl CliPromptRunner for StdCliPromptRunner {
         } else {
             let (provider_program, mut direct_args) = build_cli_command_spec_for_mode(request, stream_json)?;
             program = provider_program;
-            auth = self.provider_auth(program);
+            auth = self.provider_auth(program)?;
             let scheduled_claude = self.scheduled && program == "claude";
             if scheduled_claude {
                 // Check once before selecting direct, Node, or Windows stdin shim arguments.

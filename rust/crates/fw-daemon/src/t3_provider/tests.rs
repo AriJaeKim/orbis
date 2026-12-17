@@ -46,6 +46,14 @@ fn legacy_usage_home_yields_to_standalone_then_agy_and_explicit_settings() {
     let legacy = home.join(".t3/userdata/providers/antigravity/acct1/usage-home");
     let source = legacy.join(AGY_DIR).join(AGY_TOKEN);
     put(&source, b"legacy");
+    assert!(find(home, "agy").is_none());
+    cache(home, "acct1", "wrong", "oauth", true);
+    assert!(find(home, "agy").is_none());
+    cache(home, "acct1", "acct1", "oauth", false);
+    assert!(find(home, "agy").is_none());
+    cache(home, "acct1", "acct1", "apiKey", true);
+    assert!(find(home, "agy").is_none());
+    cache(home, "acct1", "acct1", "oauth", true);
     assert!(matches!(find(home,"agy"), Some(Auth::T3 {source: s,..}) if s == source));
     put(&home.join(AGY_DIR).join(AGY_TOKEN), b"user");
     let agy = home.join(".agy");
@@ -145,7 +153,19 @@ fn codex_and_claude_stage_only_the_selected_subscription() {
         ),
     ] {
         let dir = home.join(".t3/userdata/providers").join(family).join("one");
-        put(&dir.join(file), bytes);
+        cache(home, "one", "one", "subscription", true);
+        let mut original: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        let section = if program == "codex" {
+            "tokens"
+        } else {
+            "claudeAiOauth"
+        };
+        original[section]["id_token"] = json!("identity");
+        original[section]["refresh_token"] = json!("single-use");
+        original[section]["refreshToken"] = json!("single-use");
+        original["refresh_token"] = json!("single-use");
+        let original = serde_json::to_vec(&original).unwrap();
+        put(&dir.join(file), &original);
         put(&dir.join("config.toml"), b"ignored");
         let mut cmd = Command::new(program);
         let guard = find(home, program)
@@ -155,7 +175,18 @@ fn codex_and_claude_stage_only_the_selected_subscription() {
             .unwrap();
         assert_eq!(setting(&cmd, key).as_deref(), Some(guard.path()));
         assert_eq!(cmd.get_envs().count(), 1);
-        assert_eq!(fs::read(guard.path().join(file)).unwrap(), bytes);
+        let staged = fs::read_to_string(guard.path().join(file)).unwrap();
+        for forbidden in [
+            "refresh_token",
+            "refreshToken",
+            "single-use",
+            "id_token",
+            "identity",
+        ] {
+            assert!(!staged.contains(forbidden));
+        }
+        assert_eq!(staged.as_bytes(), bytes);
+        assert_eq!(fs::read(dir.join(file)).unwrap(), original);
         assert!(!guard.path().join("config.toml").exists());
         assert!(resolve(home, program, &Default::default(), |k| k == key).is_none());
         let standalone = home.join(format!(".{program}")).join(file);
@@ -307,10 +338,220 @@ fn synthetic_child_receives_only_the_private_home() {
         .unwrap()
         .unwrap();
     let mut child = fw_meters::ChildGuard::spawn_in_tree(&mut cmd).unwrap();
-    assert!(child.child_mut().wait().unwrap().success());
+    loop {
+        if let Some(status) = child.try_wait_exited().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    child.kill_and_wait();
     assert_eq!(
         fs::read(guard.path().join(AGY_DIR).join(AGY_TOKEN)).unwrap(),
         b"changed"
     );
     assert_eq!(fs::read(source).unwrap(), b"synthetic");
+}
+
+fn cache(home: &Path, name: &str, id: &str, kind: &str, enabled: bool) {
+    put(
+        &home.join(".t3/caches").join(format!("{name}.json")),
+        json!({"instanceId":id,"enabled":enabled,"installed":true,
+            "status":"ready","auth":{"status":"authenticated","type":kind}})
+        .to_string()
+        .as_bytes(),
+    );
+}
+
+#[test]
+fn only_subscriptions_are_ready_for_probes_and_staging() {
+    let tmp = TempDir::new("t3-eligibility");
+    let home = tmp.path();
+    let file = home.join(".t3/userdata/providers/codex/codex/auth.json");
+    put(&file, CODEX);
+    for kind in ["apiKey", "customEndpoint", "unknown"] {
+        cache(home, "codex", "codex", kind, true);
+        assert!(find(home, "codex").is_none());
+    }
+    cache(home, "codex", "codex", "oauth", true);
+    let auth = find(home, "codex").unwrap();
+    assert!(auth.oauth_ready());
+    for bytes in [
+        br#"{"auth_mode":"apikey","tokens":{"access_token":"a"}}"#.as_slice(),
+        br#"{"OPENAI_API_KEY":"a","tokens":{"access_token":"a"}}"#,
+        br#"{"tokens":{"access_token":""}}"#,
+        b"invalid",
+    ] {
+        put(&file, bytes);
+        assert!(!auth.oauth_ready());
+        assert!(auth.stage().is_err());
+    }
+}
+
+#[test]
+fn explicit_homes_cannot_target_t3_even_when_bridging_is_disabled() {
+    let tmp = TempDir::new("t3-env");
+    let home = tmp.path();
+    let protected = home.join(".t3").join("userdata");
+    fs::create_dir_all(&protected).unwrap();
+    let link = home.join("alias");
+    let _redirect = RedirectGuard::new(link.clone(), &protected);
+    for (program, key) in [
+        ("codex", "CODEX_HOME"),
+        ("claude", "CLAUDE_CONFIG_DIR"),
+        ("agy", "GEMINI_HOME"),
+        ("agy", "AGY_HOME"),
+        ("agy", "AGY_CONFIG_DIR"),
+        ("gemini", "ANTIGRAVITY_APP_DATA_DIR"),
+    ] {
+        let check = |dir: &Path| {
+            environment::checked(Some(home), program, None, |name| {
+                (name == key).then(|| dir.as_os_str().to_owned())
+            })
+        };
+        for dir in [
+            &protected,
+            &protected.join("providers/new"),
+            &link.join("missing"),
+            &home.join(".t3/../.t3/userdata"),
+            &home.join(".T3/USERDATA/sub"),
+        ] {
+            assert!(check(dir).is_err(), "{key}");
+        }
+        assert!(check(&home.join(".t3/userdata-backup")).is_ok());
+        assert!(check(&home.join("own-profile")).is_ok());
+    }
+}
+
+#[test]
+fn empty_settings_and_filtered_credentials_do_not_suppress_staging() {
+    use crate::{runner::AgentProvider, subprocess_runner::build_child_env};
+    let tmp = TempDir::new("t3-filter");
+    let home = tmp.path();
+    for (provider, program, file, stripped) in [
+        (
+            AgentProvider::Codex,
+            "codex",
+            "codex/codex/auth.json",
+            "CODEX_API_KEY",
+        ),
+        (
+            AgentProvider::Claude,
+            "claude",
+            "claudeAgent/claudeAgent/.credentials.json",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ),
+        (
+            AgentProvider::Agy,
+            "agy",
+            "antigravity/antigravity/antigravity-acp/antigravity-oauth-token",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ),
+    ] {
+        put(&home.join(".t3/userdata/providers").join(file), CODEX);
+        let quota = Default::default();
+        let check = |lookup: fn(&str) -> Option<std::ffi::OsString>| {
+            environment::checked(Some(home), program, Some(&quota), lookup).unwrap()
+        };
+        assert!(matches!(
+            check(|_| Some(Default::default())),
+            Some(Auth::T3 { .. })
+        ));
+        let parent = |k: &str| (k == stripped).then(|| "fixture".into());
+        assert!(
+            environment::checked(Some(home), program, Some(&quota), parent)
+                .unwrap()
+                .is_none()
+        );
+        let mut cmd = Command::new(program);
+        cmd.env_clear()
+            .envs(build_child_env(provider, &Default::default(), parent));
+        assert!(matches!(
+            environment::delegate_auth(Some(home), &cmd, program, Some(&quota)).unwrap(),
+            Some(Auth::T3 { .. })
+        ));
+        assert!(
+            environment::delegate_auth(Some(home), &cmd, program, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn startup_sweep_preserves_active_unrelated_and_redirected_directories() {
+    let tmp = TempDir::new("t3-sweep");
+    let home = tmp.path();
+    let active = PrivateHome::create(home, "codex").unwrap();
+    put(&active.path().join("auth.json"), CODEX);
+    let parent = active.path().parent().unwrap();
+    let stale = parent.join(format!(".orbis-cli-{}", storage::nonce().unwrap()));
+    put(&stale.join("auth.json"), CODEX);
+    let other = parent.join(".orbis-cli-unrelated");
+    put(&other.join("keep"), b"unrelated");
+    let _link = RedirectGuard::new(
+        parent.join(format!(".orbis-cli-{}", storage::nonce().unwrap())),
+        &other,
+    );
+    sweep_stale(home);
+    assert!(active.path().join("auth.json").exists());
+    assert!(!stale.exists());
+    assert!(other.join("keep").exists());
+    let root = active.path().to_owned();
+    drop(active);
+    assert!(!root.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_log_does_not_keep_tokens_and_startup_can_retry_cleanup() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = TempDir::new("t3-lock");
+    let guard = PrivateHome::create(tmp.path(), "codex").unwrap();
+    let root = guard.path().to_owned();
+    put(&root.join("auth.json"), CODEX);
+    let log = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(0)
+        .open(root.join("log"))
+        .unwrap();
+    drop(guard);
+    assert!(root.exists());
+    assert!(!root.join("auth.json").exists());
+    drop(log);
+    sweep_stale(tmp.path());
+    assert!(!root.exists());
+}
+
+#[test]
+fn malformed_mapping_keeps_standalone_delegate_available() {
+    let parsed = crate::runtime::DelegateRunnerConfig::from_config(&json!({
+        "delegate_runner":{"enabled":true}, "t3_provider_instance_ids":{"codex":""}
+    }))
+    .unwrap();
+    assert!(parsed.enabled);
+    assert!(parsed.runner.t3_quota.is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn drop_retries_a_transient_token_lock() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = TempDir::new("t3-token-lock");
+    let guard = PrivateHome::create(tmp.path(), "codex").unwrap();
+    let root = guard.path().to_owned();
+    let token = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(0)
+        .open(root.join("auth.json"))
+        .unwrap();
+    let unlock = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        drop(token);
+    });
+    drop(guard);
+    unlock.join().unwrap();
+    assert!(!root.exists());
 }

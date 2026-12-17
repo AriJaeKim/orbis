@@ -46,7 +46,7 @@ impl DelegateRunnerConfig {
             return Ok(Self::default());
         }
         let mut runner = SubprocessRunnerConfig {
-            t3_quota: crate::t3_quota::T3QuotaConfig::from_config(config)?,
+            t3_quota: crate::t3_quota::T3QuotaConfig::from_config(config).ok(),
             ..Default::default()
         };
 

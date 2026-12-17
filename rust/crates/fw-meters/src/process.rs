@@ -19,7 +19,7 @@ pub(crate) fn codex(
 ) -> Result<(Vec<u8>, Duration), MeterError> {
     let start = Instant::now();
     let deadline = deadline(start, timeout)?;
-    let mut child = ChildGuard::new(spawn(executable, &["app-server"], Stdio::piped(), codex_home)?);
+    let mut child = spawn(executable, &["app-server"], Stdio::piped(), codex_home)?;
     let mut input = child.child.stdin.take().ok_or(MeterError::Unavailable)?;
     let stdout = child.child.stdout.take().ok_or(MeterError::Unavailable)?;
     let (sender, receiver) = sync_channel(4);
@@ -140,7 +140,7 @@ pub(crate) fn antigravity(
             "json",
         ]
     };
-    let mut child = ChildGuard::new(spawn(executable, args, Stdio::null(), None)?);
+    let mut child = spawn(executable, args, Stdio::null(), None)?;
     let stdout = child.child.stdout.take().ok_or(MeterError::Unavailable)?;
     let (sender, receiver) = sync_channel(1);
     thread::Builder::new()
@@ -152,8 +152,7 @@ pub(crate) fn antigravity(
     let bytes = receive(&receiver, deadline)?;
     let status = loop {
         if let Some(status) = child
-            .child
-            .try_wait()
+            .try_wait_exited()
             .map_err(|_| MeterError::Unavailable)?
         {
             break status;
@@ -192,7 +191,7 @@ fn deadline(start: Instant, timeout: Duration) -> Result<Instant, MeterError> {
     start.checked_add(timeout).ok_or(MeterError::InvalidClock)
 }
 
-fn spawn(executable: &Path, args: &[&str], stdin: Stdio, codex_home: Option<&Path>) -> Result<Child, MeterError> {
+fn spawn(executable: &Path, args: &[&str], stdin: Stdio, codex_home: Option<&Path>) -> Result<ChildGuard, MeterError> {
     // Use explicit native binaries. A Windows batch wrapper would require a shell.
     if !executable.is_absolute()
         || (cfg!(windows)
@@ -211,12 +210,7 @@ fn spawn(executable: &Path, args: &[&str], stdin: Stdio, codex_home: Option<&Pat
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    cmd.spawn().map_err(|_| MeterError::Unavailable)
+    ChildGuard::spawn_in_tree(&mut cmd).map_err(|_| MeterError::Unavailable)
 }
 
 #[cfg(windows)]
@@ -460,6 +454,18 @@ impl Drop for ChildGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meter_spawn_requires_tree_containment() {
+        let exe = std::env::current_exe().unwrap();
+        let mut guard = spawn(&exe, &["--list"], Stdio::null(), None).unwrap();
+        #[cfg(windows)]
+        assert!(guard.job.is_some());
+        #[cfg(unix)]
+        assert!(guard.kill_process_group);
+        guard.kill_and_wait();
+        assert!(guard.try_wait_exited().unwrap().is_some());
+    }
 
     #[test]
     fn codex_rpc_ignores_notifications_requests_and_other_replies() {

@@ -319,8 +319,8 @@ pub(crate) fn find_codex() -> Option<PathBuf> {
 
 pub(crate) fn read_codex(quota: Option<&crate::t3_quota::T3QuotaConfig>) -> Result<Value, MeterError> {
     let executable = find_codex().ok_or(MeterError::Unavailable)?;
-    let home = quota.map(crate::t3_provider::codex_home).transpose()
-        .map_err(|_| MeterError::Unavailable)?.flatten();
+    let home = crate::t3_provider::codex_home(quota)
+        .map_err(|_| MeterError::Unavailable)?;
     fw_meters::read_codex_rate_limits_with_home(&executable, CODEX_TIMEOUT, home.as_ref().map(|h| h.path()))
 }
 

@@ -116,11 +116,15 @@ impl OwnerOnly {
 
     #[cfg(windows)]
     pub(crate) fn new() -> io::Result<Self> {
+        Self::from_sddl(&owner_only_sddl()?)
+    }
+
+    #[cfg(windows)]
+    fn from_sddl(sddl_text: &str) -> io::Result<Self> {
         use windows_sys::Win32::Security::Authorization::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
         };
         use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-        let sddl_text = owner_only_sddl()?;
         let sddl: Vec<u16> = sddl_text.encode_utf16().chain(Some(0)).collect();
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: `sddl` is NUL-terminated and outlives the call. On success the
@@ -262,6 +266,47 @@ impl Drop for OwnerOnly {
     }
 }
 
+/// Create atomically with an inheritable owner-only policy. Only the shared
+/// staging parent may already exist, in which case restore its policy.
+pub(crate) fn private_dir(path: &Path, reuse: bool) -> io::Result<()> {
+    super::verify_parent_no_reparse(path)?;
+    #[cfg(windows)]
+    let policy = OwnerOnly::from_sddl(&format!("D:P(A;OICI;FA;;;{})", current_user_sid_string()?))?;
+    #[cfg(windows)]
+    let result = {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: The path and security descriptor remain valid until return.
+        if unsafe { CreateDirectoryW(wide.as_ptr(), &*policy.attributes) } == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    };
+    #[cfg(unix)]
+    let result = {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let result = Err(super::invalid("unsupported filesystem"));
+    match result {
+        Err(e) if reuse && e.kind() == io::ErrorKind::AlreadyExists => {
+            super::verify_dir_no_reparse(path)?;
+            #[cfg(windows)]
+            policy.repair_existing(path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{atomic, atomic_private, tests::temp_root};
@@ -312,6 +357,33 @@ mod tests {
     }
 
     #[test]
+    fn t3_provider_directory_is_private_at_creation_and_on_reuse() {
+        let tmp = super::super::tests::TempDir::new("private-directory");
+        let dir = tmp.path().join("private");
+        for reuse in [false, true] {
+            super::private_dir(&dir, reuse).unwrap();
+            #[cfg(windows)]
+            {
+                let expected = format!(
+                    "D:P(A;OICI;FA;;;{})",
+                    super::current_user_sid_string().unwrap()
+                );
+                let acl = dacl_sddl(&dir);
+                assert!(acl == expected || acl == expected.replace("D:P(", "D:PAI("));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
+        }
+        assert!(super::private_dir(&dir, false).is_err());
+    }
+
+    #[test]
     fn private_files_replace_looser_existing_files_with_owner_only_access() {
         let dir = temp_root("fw-private-file");
         let path = dir.join("local-api.json");
@@ -327,11 +399,7 @@ mod tests {
         #[cfg(windows)]
         let expected_sddl = super::owner_only_sddl().unwrap();
         #[cfg(windows)]
-        assert_ne!(
-            dacl_sddl(&path),
-            expected_sddl,
-            "fixture already private"
-        );
+        assert_ne!(dacl_sddl(&path), expected_sddl, "fixture already private");
 
         atomic_private(&path, b"{\"token\":\"t\"}").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"{\"token\":\"t\"}");

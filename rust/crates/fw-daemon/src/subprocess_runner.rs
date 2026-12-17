@@ -14,6 +14,8 @@ use std::{
 mod capture;
 mod config;
 mod env;
+#[cfg(test)]
+pub(crate) use env::build_child_env;
 mod lifecycle;
 mod redaction;
 mod runner;

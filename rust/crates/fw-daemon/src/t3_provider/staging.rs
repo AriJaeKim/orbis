@@ -1,0 +1,153 @@
+//! Private CLI homes shared by daemon instances. A per-home OS lock survives
+//! until cleanup and is released by the OS if the daemon crashes.
+use super::*;
+
+const PARENT: &str = ".orbis-provider-homes";
+const PREFIX: &str = ".orbis-cli-";
+const ACTIVE: &str = ".active.lock";
+const CREDENTIALS: &[&str] = &[
+    "auth.json",
+    ".credentials.json",
+    ".gemini/antigravity-cli/antigravity-oauth-token",
+    ".gemini/antigravity-cli/antigravity-oauth-token-unified",
+];
+
+/// Kept by the caller until the entire child tree has been reaped.
+pub(crate) struct PrivateHome {
+    root: PathBuf,
+    provider: &'static str,
+    _active: storage::FileLock,
+}
+
+impl PrivateHome {
+    pub(crate) fn path(&self) -> &Path {
+        &self.root
+    }
+
+    pub(super) fn configure(&self, cmd: &mut Command) {
+        let root = self.path();
+        match self.provider {
+            "gemini" => {
+                cmd.env("HOME", root)
+                    .env("USERPROFILE", root)
+                    .env("GEMINI_HOME", root.join(".gemini"))
+                    .env("ANTIGRAVITY_APP_DATA_DIR", root.join(AGY_DIR))
+                    .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+                    .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
+                    .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+            }
+            "codex" => {
+                cmd.env("CODEX_HOME", root);
+            }
+            "claude" => {
+                cmd.env("CLAUDE_CONFIG_DIR", root);
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl PrivateHome {
+    pub(super) fn create(home: &Path, provider: &'static str) -> io::Result<Self> {
+        storage::verify_local_path(home, false)?;
+        let parent = home.join(PARENT);
+        storage::private_dir(&parent, true)?;
+        let root = parent.join(format!("{PREFIX}{}", storage::nonce()?));
+        storage::private_dir(&root, false)?;
+        let active = storage::lock(&root.join(ACTIVE))?
+            .ok_or_else(|| storage::invalid("provider home busy"))?;
+        Ok(Self {
+            root,
+            provider,
+            _active: active,
+        })
+    }
+}
+
+impl Drop for PrivateHome {
+    fn drop(&mut self) {
+        cleanup(&self.root);
+    }
+}
+
+fn warn(err: io::Error) {
+    eprintln!("provider home cleanup failed ({:?})", err.kind());
+}
+
+fn remove_home(root: &Path) -> io::Result<()> {
+    storage::verify_dir_no_reparse(root)?;
+    // Remove bearer material first, even if a log or session file is locked.
+    for name in CREDENTIALS {
+        let file = root.join(name);
+        if storage::verify_parent_no_reparse(&file).is_ok()
+            && storage::regular_exists_no_follow(&file).unwrap_or(false)
+        {
+            let _ = fs::remove_file(file);
+        }
+    }
+    fs::remove_dir_all(root)
+}
+
+fn cleanup(root: &Path) {
+    #[cfg(windows)]
+    for delay_ms in [25, 50, 100, 200] {
+        match remove_home(root) {
+            Err(e)
+                if storage::is_windows_rename_lock(&e)
+                    || e.kind() == io::ErrorKind::DirectoryNotEmpty =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            result => return report(result),
+        }
+    }
+    report(remove_home(root))
+}
+
+fn report(result: io::Result<()>) {
+    if let Err(err) = result
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        warn(err);
+    }
+}
+
+pub(crate) fn sweep_stale(home: &Path) {
+    let parent = home.join(PARENT);
+    let scan = || {
+        storage::verify_local_path(&parent, false)?;
+        storage::verify_dir_no_reparse(&parent)?;
+        fs::read_dir(&parent)
+    };
+    let entries = match scan() {
+        Ok(entries) => entries,
+        Err(e) => return report(Err(e)),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                warn(e);
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|s| s.strip_prefix(PREFIX)) else {
+            continue;
+        };
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let root = entry.path();
+        if let Err(e) = storage::verify_dir_no_reparse(&root) {
+            warn(e);
+            continue;
+        }
+        // Take the lock even if a partial cleanup removed the lock file.
+        match storage::lock(&root.join(ACTIVE)) {
+            Ok(Some(_exclusive)) => cleanup(&root),
+            Ok(None) => (),
+            Err(e) => warn(e),
+        }
+    }
+}

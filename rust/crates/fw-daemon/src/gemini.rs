@@ -222,6 +222,7 @@ impl Cli for SystemCli {
             return Err("cli_unavailable");
         }
         let mut command = Command::new(exe);
+        crate::t3_provider::discover("agy", None).map_err(|_| "cli_unavailable")?;
         command.arg("--help");
         let (ok, output) = command_output(command, HELP_TIMEOUT, true, HELP_MAX_BYTES)?;
         Ok((ok, String::from_utf8_lossy(&output).into_owned()))
@@ -236,8 +237,8 @@ impl Cli for SystemCli {
         }
         let mut command = Command::new(exe);
         command.args(["usage", "--output-format", "json"]);
-        let _home = self.0.as_ref().map(|q| crate::t3_provider::configure(&mut command, "agy", q))
-            .transpose().map_err(|_| MeterError::Unavailable)?;
+        let _home = crate::t3_provider::configure(&mut command, "agy", self.0.as_ref())
+            .map_err(|_| MeterError::Unavailable)?;
         run_usage(command, now)
     }
 }
@@ -333,7 +334,7 @@ fn command_output(
     let poll_interval = Duration::from_millis(20);
     loop {
         if status.is_none() {
-            status = child.try_wait().map_err(|_| "cli_failed")?;
+            status = guard.try_wait_exited().map_err(|_| "cli_failed")?;
         }
 
         let remaining = deadline.saturating_duration_since(Instant::now());

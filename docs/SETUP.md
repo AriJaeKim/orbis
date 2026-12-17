@@ -216,11 +216,15 @@ for an Antigravity, Codex subscription or Claude file-based sign-in. Use
 `t3_provider_instance_ids` in Orbis to select a specific T3 instance.
 The model list comes from T3's local discovery cache. The provider CLI still needs to be installed.
 
-For each CLI call, Orbis stages only the credential in a private temporary home
-outside T3 and removes that home when the call ends. Changes made by the CLI,
-including refreshed credentials, do not sync back to T3. A forced daemon exit
-can leave a `.orbis-cli-*` directory in your home folder. Keychain-only sign-ins
-and Codex API profiles use their existing setup.
+CLI home overrides must use local absolute paths outside `~/.t3/userdata`.
+Orbis rejects redirected paths and parent traversal. Legacy named profiles
+need a matching authenticated, enabled and ready T3 discovery cache.
+
+Orbis creates a private directory under `~/.orbis-provider-homes` for each
+bridged call. Codex and Claude receive no refresh token. If the access token
+expires, refresh the sign-in in T3. Orbis removes the temporary home after
+the CLI exits and retries abandoned homes at daemon startup. Keychain-only
+sign-ins and Codex API profiles use their existing setup.
 
 ## Hook and review settings
 

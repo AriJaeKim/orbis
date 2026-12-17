@@ -228,15 +228,14 @@ impl AgentRunner for SubprocessAgentRunner {
             request.permission_mode,
         );
         // Never hand subscription state to an alternate allowlisted program.
-        let private_home = if plan.program == request.provider.as_str() && plan.provider == request.provider {
-            crate::t3_provider::configure(&mut cmd, &plan.program, &self.config.t3_quota)
-                .map_err(|_| {
-                    abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
-                    RunnerError::ExecutionFailed("provider home unavailable".into())
-                })?
-        } else {
-            None
-        };
+        let quota = self.config.t3_quota.as_ref().filter(|_| {
+            plan.program == request.provider.as_str() && plan.provider == request.provider
+        });
+        let private_home = crate::t3_provider::configure_delegate(&mut cmd, plan.provider.as_str(), quota)
+            .map_err(|_| {
+                abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
+                RunnerError::ExecutionFailed("provider home unavailable".into())
+            })?;
         if let Err(e) = sink.worker_launching(&request.run_id) {
             abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
             return Err(RunnerError::ExecutionFailed(format!("worker launch: {e}")));

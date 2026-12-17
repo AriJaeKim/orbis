@@ -85,6 +85,9 @@ pub fn run_configured(
     args: RunOverrides,
 ) -> io::Result<RunOutcome> {
     let options = Options::for_run(dir, &args)?;
+    if !options.demo_mode && let Some(home) = std::env::home_dir() {
+        crate::t3_provider::sweep_stale(&home);
+    }
     let runner = if options.http.enabled && !options.demo_mode {
         options.delegate_runner.build_runner()?
     } else {

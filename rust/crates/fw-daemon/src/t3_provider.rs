@@ -77,6 +77,7 @@ fn instance_source(
     api: &str,
     family: &str,
     allow_legacy: bool,
+    caches: &Path,
 ) -> Option<PathBuf> {
     let dir = root.join(family);
     storage::verify_dir_no_reparse(&dir).ok()?;
@@ -110,6 +111,9 @@ fn instance_source(
         {
             continue;
         }
+        if !eligible_cache(&caches.join(format!("{name}.json")), &name) {
+            return None;
+        }
         if single.replace(path).is_some() {
             return None;
         }
@@ -117,10 +121,22 @@ fn instance_source(
     single
 }
 
-pub(crate) fn discover(program: &str, quota: &T3QuotaConfig) -> Option<Auth> {
-    let home = env::home_dir()?;
-    resolve(&home, program, quota, |key| env::var_os(key).is_some())
+fn eligible_cache(path: &Path, id: &str) -> bool {
+    crate::model_catalog_routes::read_json(path).is_some_and(|record| {
+        let auth = &record["auth"];
+        record["instanceId"] == id
+            && auth["status"] == "authenticated"
+            && (auth["type"].is_null()
+                || matches!(
+                    auth["type"].as_str(),
+                    Some("oauth" | "subscription" | "chatgpt")
+                ))
+            && crate::model_catalog_routes::ready(&record)
+    })
 }
+
+mod environment;
+pub(crate) use environment::{configure_delegate, discover};
 
 fn resolve(
     home: &Path,
@@ -210,19 +226,13 @@ fn resolve(
     let cache = t3.join("caches").join(format!("{id}.json"));
     storage::verify_parent_no_reparse(&cache).ok()?;
     let has_cache = storage::regular_exists_no_follow(&cache).ok()?;
-    if has_cache {
-        let record = crate::model_catalog_routes::read_json(&cache)?;
-        if record["instanceId"] != id
-            || record["auth"]["status"] != "authenticated"
-            || !crate::model_catalog_routes::ready(&record)
-        {
-            return None;
-        }
+    if has_cache && !eligible_cache(&cache, id) {
+        return None;
     }
     let legacy = !has_cache && id == T3QuotaConfig::default().provider_instance_id(provider);
-    let source = families
-        .iter()
-        .find_map(|family| instance_source(&root, provider, id, api, family, legacy))?;
+    let source = families.iter().find_map(|family| {
+        instance_source(&root, provider, id, api, family, legacy, &t3.join("caches"))
+    })?;
     open_source(&source).ok()?;
     Some(Auth::T3 {
         home: home.to_path_buf(),
@@ -231,44 +241,8 @@ fn resolve(
     })
 }
 
-/// Kept by the caller until the entire child tree has been reaped.
-pub(crate) struct PrivateHome(PathBuf, &'static str);
-
-impl PrivateHome {
-    pub(crate) fn path(&self) -> &Path {
-        &self.0
-    }
-
-    fn configure(&self, cmd: &mut Command) {
-        let root = self.path();
-        match self.1 {
-            "gemini" => {
-                cmd.env("HOME", root)
-                    .env("USERPROFILE", root)
-                    .env("GEMINI_HOME", root.join(".gemini"))
-                    .env("ANTIGRAVITY_APP_DATA_DIR", root.join(AGY_DIR))
-                    .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
-                    .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
-                    .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
-            }
-            "codex" => {
-                cmd.env("CODEX_HOME", root);
-            }
-            "claude" => {
-                cmd.env("CLAUDE_CONFIG_DIR", root);
-            }
-            _ => unreachable!(),
-        }
-    }
-}
-
-impl Drop for PrivateHome {
-    fn drop(&mut self) {
-        if storage::verify_dir_no_reparse(&self.0).is_ok() {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-}
+mod staging;
+pub(crate) use staging::{PrivateHome, sweep_stale};
 
 impl Auth {
     pub(crate) fn configure(&self, cmd: &mut Command) -> io::Result<Option<PrivateHome>> {
@@ -286,6 +260,25 @@ impl Auth {
         }
     }
 
+    pub(crate) fn oauth_ready(&self) -> bool {
+        self.credential().is_ok()
+    }
+
+    fn credential(&self) -> io::Result<Vec<u8>> {
+        let Self::T3 {
+            source, provider, ..
+        } = self
+        else {
+            return Err(storage::invalid("missing provider profile"));
+        };
+        let bytes = storage::read_bounded(open_source(source)?, MAX_AUTH_BYTES)?;
+        if *provider == "gemini" && !bytes.is_empty() {
+            return Ok(bytes);
+        }
+        subscription(provider, &bytes)
+            .ok_or_else(|| storage::invalid("unavailable provider subscription"))
+    }
+
     fn stage(&self) -> io::Result<PrivateHome> {
         let Self::T3 {
             home,
@@ -295,22 +288,8 @@ impl Auth {
         else {
             return Err(storage::invalid("missing provider profile"));
         };
-        let bytes = storage::read_bounded(open_source(source)?, MAX_AUTH_BYTES)?;
-        if bytes.is_empty() || (*provider == "codex" && !subscription(&bytes)) {
-            return Err(storage::invalid("unavailable provider subscription"));
-        }
-        let root = home.join(format!(".orbis-cli-{}", storage::nonce()?));
-        storage::verify_dir_no_reparse(home)?;
-        let builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        let builder = {
-            let mut builder = builder;
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-            builder
-        };
-        builder.create(&root)?;
-        let guard = PrivateHome(root, provider);
+        let bytes = self.credential()?;
+        let guard = PrivateHome::create(home, provider)?;
         let root = guard.path();
         let file = source
             .file_name()
@@ -335,29 +314,64 @@ impl Auth {
     }
 }
 
-pub(crate) fn codex_home(quota: &T3QuotaConfig) -> io::Result<Option<PrivateHome>> {
-    discover("codex", quota)
+pub(crate) fn codex_home(quota: Option<&T3QuotaConfig>) -> io::Result<Option<PrivateHome>> {
+    discover("codex", quota)?
         .map(|auth| auth.stage())
         .transpose()
 }
 
-fn subscription(bytes: &[u8]) -> bool {
-    let Ok(auth) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return false;
+/// Project only the fields used to authenticate a subscription. Never give a
+/// child T3's single-use refresh token, including camelCase and nested copies.
+fn subscription(provider: &str, bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut auth: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let (section, access, fields, metadata): (&str, &str, &[&str], &[&str]) = match provider {
+        "codex"
+            if auth["OPENAI_API_KEY"].is_null()
+                && (auth["auth_mode"].is_null() || auth["auth_mode"] == "chatgpt") =>
+        {
+            (
+                "tokens",
+                "access_token",
+                &["access_token", "account_id"],
+                &["auth_mode", "last_refresh"],
+            )
+        }
+        "claude" => (
+            "claudeAiOauth",
+            "accessToken",
+            &[
+                "accessToken",
+                "expiresAt",
+                "scopes",
+                "subscriptionType",
+                "rateLimitTier",
+            ],
+            &[],
+        ),
+        _ => return None,
     };
-    auth["OPENAI_API_KEY"].is_null()
-        && (auth["auth_mode"].is_null() || auth["auth_mode"] == "chatgpt")
-        && auth["tokens"]["access_token"]
-            .as_str()
-            .is_some_and(|token| !token.is_empty())
+    if auth[section][access].as_str()?.trim().is_empty() {
+        return None;
+    }
+    auth.as_object_mut()?
+        .retain(|k, v| k == section || (metadata.contains(&k.as_str()) && v.is_string()));
+    auth[section].as_object_mut()?.retain(|k, v| {
+        fields.contains(&k.as_str())
+            && (v.is_string()
+                || v.is_number()
+                || (k == "scopes"
+                    && v.as_array()
+                        .is_some_and(|a| a.iter().all(serde_json::Value::is_string))))
+    });
+    serde_json::to_vec(&auth).ok()
 }
 
 pub(crate) fn configure(
     cmd: &mut Command,
     program: &str,
-    quota: &T3QuotaConfig,
+    quota: Option<&T3QuotaConfig>,
 ) -> io::Result<Option<PrivateHome>> {
-    match discover(program, quota) {
+    match discover(program, quota)? {
         Some(auth) => auth.configure(cmd),
         None => Ok(None),
     }
