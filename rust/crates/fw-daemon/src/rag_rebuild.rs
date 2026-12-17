@@ -3,11 +3,13 @@ use crate::{
     http::{Head, Response, error, json_response},
     live_routes::LiveServices,
     rag_sqlite::{SQLITE_BUSY_TIMEOUT_MS, SQLITE_PROGRESS_VM_STEPS, validate_sidecars_no_reparse},
+    storage::regular_exists_no_follow,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
 use std::{
-    path::Path,
+    ffi::OsStr,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -77,9 +79,52 @@ pub(crate) fn respond(head: &Head<'_>, live: Option<&LiveServices>) -> Response 
     )
 }
 
+fn sibling_docs_path(path: &Path) -> Option<PathBuf> {
+    if path.file_name() == Some(OsStr::new("docs.sqlite3")) {
+        return None;
+    }
+    let candidate = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|parent| parent.join("docs.sqlite3"))
+        .filter(|p| p != path)?;
+    match regular_exists_no_follow(&candidate) {
+        Ok(true) if validate_sidecars_no_reparse(&candidate) => Some(candidate),
+        _ => None,
+    }
+}
+
+fn rebuild_docs(path: &Path, deadline: Instant) -> Result<usize, &'static str> {
+    write_immediate(path, deadline, "rebuild_timeout", false, |tx| {
+        let supported: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='chunks_fts'
+             AND replace(lower(sql),' ','')='createvirtualtablechunks_ftsusingfts5(heading,body,path)')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !supported {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        tx.execute("DELETE FROM chunks_fts", [])?;
+        let rows = tx.execute(
+            "INSERT INTO chunks_fts(rowid,heading,body,path)
+             SELECT id,heading,text,file FROM chunks",
+            [],
+        )?;
+        if rows == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        tx.execute(
+            "INSERT INTO chunks_fts(chunks_fts) VALUES('integrity-check')",
+            [],
+        )?;
+        Ok(rows)
+    })
+}
+
 fn rebuild(path: &Path) -> Result<usize, &'static str> {
     let deadline = Instant::now() + REBUILD_TIMEOUT;
-    write_immediate(path, deadline, "rebuild_timeout", true, |tx| {
+    let sym_result = write_immediate(path, deadline, "rebuild_timeout", true, |tx| {
         // Keep the same rowids and token fields used by the symbol producer.
         tx.execute("DELETE FROM symbols_fts", [])?;
         let rows = tx.execute("INSERT INTO symbols_fts(rowid,name,signature,doc_summary,path)
@@ -92,7 +137,17 @@ fn rebuild(path: &Path) -> Result<usize, &'static str> {
             [],
         )?;
         Ok(rows)
-    })
+    });
+    match sym_result {
+        Err("empty_symbol_inventory") => {
+            if let Some(docs_path) = sibling_docs_path(path) {
+                rebuild_docs(&docs_path, deadline)
+            } else {
+                Err("empty_symbol_inventory")
+            }
+        }
+        other => other,
+    }
 }
 
 pub(crate) fn write_immediate<T>(
@@ -428,5 +483,45 @@ mod tests {
             sqlite_db_and_wal_bytes(&dir.join("other.sqlite3")),
             (Some(3), None)
         );
+    }
+
+    #[test]
+    fn rebuild_falls_back_to_sibling_docs_when_symbols_empty() {
+        let dir = temp_root("rag-rebuild-docs-fallback");
+        let sym_path = seeded_index(&dir);
+        let sym_db = Connection::open(&sym_path).unwrap();
+        sym_db.execute("DELETE FROM symbols", []).unwrap();
+
+        let docs_path = dir.join("docs.sqlite3");
+        let docs_db = Connection::open(&docs_path).unwrap();
+        docs_db
+            .execute_batch(
+                "CREATE TABLE chunks(id INTEGER PRIMARY KEY, root TEXT, file TEXT, heading TEXT, text TEXT);
+                 CREATE VIRTUAL TABLE chunks_fts USING fts5(heading, body, path);
+                 INSERT INTO chunks VALUES (1, 'docs', 'guide.md', 'Intro', 'hello world');
+                 INSERT INTO chunks VALUES (2, 'docs', 'notes.txt', 'Notes', 'second chunk');
+                 INSERT INTO chunks_fts(heading, body, path) VALUES ('stale', 'obsolete', 'old.md');",
+            )
+            .unwrap();
+
+        let rebuilt = rebuild(&sym_path).expect("sibling docs.sqlite3 fallback should succeed");
+        assert_eq!(rebuilt, 2);
+
+        let hits: i64 = docs_db
+            .query_row(
+                "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH 'hello'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1);
+        let stale: i64 = docs_db
+            .query_row(
+                "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH 'obsolete'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale, 0);
     }
 }
