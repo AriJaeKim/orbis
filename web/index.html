@@ -10653,6 +10653,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
   }
 
   .fw-settings-tier-head {
+    grid-column: 1 / -1;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -47930,10 +47931,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     return { col, row, w, h, customH: el.dataset.fwCustomH === "1" };
   }
   function writeCardRect(el, rect, save) {
+    // Keep headings in collision calculations, but ignore saved card sizes.
+    const heading = el.classList.contains("fw-settings-tier-head");
+    if (heading) rect = { row: rect.row, col: 1, w: GRID_COLS, h: 1 };
     const minCols = cardMinCols(el);
     const w = clampInt(rect.w, minCols, GRID_COLS);
     const col = clampInt(rect.col || 1, 1, GRID_COLS + 1 - w);
-    const h = Math.max(el.hasAttribute("data-fw-collapsed") ? 1 : 3, Math.round(rect.h || 3));
+    const h = Math.max(heading || el.hasAttribute("data-fw-collapsed") ? 1 : 3, Math.round(rect.h || 3));
     const row = Math.max(1, Math.round(rect.row || 1));
     el.style.setProperty("--fw-col", String(col));
     el.style.setProperty("--fw-row", String(row));
@@ -47945,7 +47949,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     el.dataset.fwSizeLabel = label;
     const badge = el.querySelector(":scope > .fw-size-readout");
     if (badge) badge.textContent = label;
-    if (save && el.dataset.sizeCard) {
+    if (save && !heading && el.dataset.sizeCard) {
       sizes[el.dataset.sizeCard] = { col, row, w, h, customH: !!rect.customH };
     }
     return { col, row, w, h, customH: !!rect.customH };
@@ -48423,7 +48427,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const { col, w } = base;
       const customH = base.customH && !collapsed;
       const rows = Math.ceil((el.offsetHeight + rowGap) / (GRID_ROW_H + rowGap));
-      const h = customH ? base.h : Math.max(collapsed ? 1 : 3, rows);
+      const h = el.classList.contains("fw-settings-tier-head") ? 1 : customH ? base.h : Math.max(collapsed ? 1 : 3, rows);
       const floor = Math.max(...nextRow.slice(col, col + w));
       const movesUp = affected.slice(col, col + w).some(Boolean);
       const row = movesUp ? floor : Math.max(floor, base.row);
@@ -48481,6 +48485,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         const startW = clampInt(endCol - startCol, minCols, GRID_COLS);
         const startH = Math.max(minRows, Math.ceil((r.height + m.rowGap * m.scale) / pitchY));
         const startRow = Math.max(1, Math.round((r.top - cRect.top) / pitchY) + 1);
+        if (el.classList.contains("fw-settings-tier-head")) {
+          writeCardRect(el, { row: startRow }, false);
+          return;
+        }
         const saved = sizes[id];
         const initRect = {
           col: (saved && Number.isFinite(Number(saved.col))) ? Number(saved.col) : startCol,
