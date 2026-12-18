@@ -13,6 +13,7 @@ pub(crate) struct ThreadMetadata {
     pub title: String,
     pub project_id: Option<String>,
     pub archived: bool,
+    pub updated_at: String,
 }
 
 impl ThreadMetadata {
@@ -22,6 +23,7 @@ impl ThreadMetadata {
             title: row.title,
             project_id: row.project_id,
             archived: row.archived,
+            updated_at: row.updated_at,
         }
     }
 }

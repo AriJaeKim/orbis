@@ -354,7 +354,7 @@ impl SessionService {
         self.list_thread_page(None, None, None)
     }
 
-    fn read_store(&self) -> Result<ThreadStore, ServiceError> {
+    pub(crate) fn read_store(&self) -> Result<ThreadStore, ServiceError> {
         self.store
             .lock()
             .map(|store| store.clone())

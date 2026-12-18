@@ -288,10 +288,6 @@ impl DynamicRagStage {
                             timeout,
                         );
                         *times = measured;
-                        if engine == RagEngineKind::SymbolAst {
-                            times.retrieval.indexed_present =
-                                matches!(&result, RagRetrievalOutcome::Hits(h) if !h.is_empty());
-                        }
                         result
                     });
             let supplement = || {

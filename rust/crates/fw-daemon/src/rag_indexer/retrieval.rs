@@ -12,6 +12,10 @@ const MATCHES: usize = 2;
 const PROMPT: &str = "Refactor verify_session_guard callers in src/guard.rs";
 
 fn query(fx: &AutoFixture, project: Option<&str>) -> RagStageResult {
+    query_prompt(fx, project, PROMPT)
+}
+
+fn query_prompt(fx: &AutoFixture, project: Option<&str>, prompt: &str) -> RagStageResult {
     let backend = Arc::new(LocalRagBackend::new(&fx.path));
     let retriever = CompositeLocalRagRetriever::new().with_rag_backend(backend);
     let stage = DynamicRagStage::with_policy_store(fx.store.clone(), Some(Arc::new(retriever)));
@@ -19,9 +23,9 @@ fn query(fx: &AutoFixture, project: Option<&str>) -> RagStageResult {
         &RagRouteInput {
             project,
             rag_auto_inject_override: Some(true),
-            ..RagRouteInput::for_prompt(PROMPT)
+            ..RagRouteInput::for_prompt(prompt)
         },
-        PROMPT,
+        prompt,
     )
 }
 
@@ -149,4 +153,14 @@ fn same_symbol_is_scoped_before_ranking() {
     let miss = query(&fx, Some("absent"));
     assert_eq!(miss.prompt, PROMPT);
     assert!(!miss.trace.retrieval_receipt.indexed_present);
+}
+
+#[test]
+fn dynamic_rag_unmatched_symbol_keeps_scoped_index_present() {
+    let fx = indexed();
+    let prompt = "Refactor zxqv_nonexistent_xyz in zzz/qqq.zzz";
+    let result = query_prompt(&fx, Some("demo"), prompt);
+    assert_eq!(result.prompt, prompt);
+    assert!(result.trace.rag_sources.is_empty());
+    assert!(result.trace.retrieval_receipt.indexed_present, "{:?}", result.trace);
 }
