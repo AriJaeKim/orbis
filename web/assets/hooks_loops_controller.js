@@ -46,6 +46,7 @@
   const CRON_BOUNDS = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
   const PROVIDER_RE = /^[a-z0-9_-]{1,32}$/;
   const DEFAULT_PROVIDER = "auto";
+  const scheduleProvider = provider => ({ provider, use_schedule_provider: provider !== DEFAULT_PROVIDER });
   const ONE_SHOT_RUNS = 1;
   const RUN_NOW_NAME_PREFIX = "[run-now] ";
   const CUSTOM_CATEGORY = "custom";
@@ -329,7 +330,7 @@
     function toCustomLoop(rec) {
       const known = rec.status === STATUS_ACTIVE || rec.status === STATUS_PAUSED;
       return { id: rec.id, name: rec.name, prompt: rec.prompt, cadence: cadenceToText(rec.cadence), provider: rec.provider || DEFAULT_PROVIDER,
-        active: known ? rec.status === STATUS_ACTIVE : null, status: known ? rec.status : STATUS_UNKNOWN, isCustom: true };
+        active: known ? rec.status === STATUS_ACTIVE : null, status: known ? rec.status : STATUS_UNKNOWN, isCustom: true, useScheduleProvider: rec.use_schedule_provider === true };
     }
     async function loadSchedules() {
       const routes = await getV1Routes();
@@ -348,7 +349,7 @@
       if (errors.length) return Object.assign(fail("invalid_input"), { errors });
       const routes = await getV1Routes();
       const res = await call("POST", routes.postSchedules || SCHEDULES_PATH, {
-        name: f.name.trim(), prompt: f.prompt, cadence: parseCadence(f.cadence).cadence, provider: f.provider,
+        name: f.name.trim(), prompt: f.prompt, cadence: parseCadence(f.cadence).cadence, ...scheduleProvider(f.provider),
         category: CUSTOM_CATEGORY, status: statusFor(f.active !== false),
       });
       const rec = res.ok && res.data && res.data.schedule;
@@ -376,37 +377,43 @@
       return res;
     }
 
-    // Run Now: custom loops run their own schedule; catalog loops reuse or create one paused,
-    // single-iteration schedule so recurrence stays only in the catalog.
+    // Run Now: custom loops run their own schedule; catalog loops reuse or create one paused one-shot schedule.
     const runSchedule = async id =>
       call("POST", (await routeFor("getSchedules", SCHEDULES_PATH)) + "/" + encodeURIComponent(id) + RUN_SUFFIX, {});
-    function oneShotCategory(entry) {
-      if (entry.id === CALIBRATION_LOOP_ID) return "model_calibration";
-      return entry.category === "autopilot" ? "autopilot" : CUSTOM_CATEGORY;
-    }
+    const oneShotCategory = entry => entry.id === CALIBRATION_LOOP_ID ? "model_calibration"
+      : (entry.category === "autopilot" ? "autopilot" : CUSTOM_CATEGORY);
     async function runLoopNow(id) {
-      if (state.customLoops.has(id)) return runSchedule(id);
+      const custom = state.customLoops.get(id);
+      if (custom) {
+        if (custom.provider !== DEFAULT_PROVIDER && !custom.useScheduleProvider) {
+          const res = await call("PATCH", (await routeFor("getSchedules", SCHEDULES_PATH)) + "/" + encodeURIComponent(id),
+            { use_schedule_provider: true });
+          if (!res.ok) return res;
+          const rec = res.data && res.data.schedule;
+          if (!rec || rec.id !== id || rec.use_schedule_provider !== true) return fail("missing_schedule_record", res.status);
+          state.customLoops.set(id, toCustomLoop(rec));
+        }
+        return runSchedule(id);
+      }
       const entry = state.loops.get(id);
       if (!entry) return fail("unknown_loop_id");
       const errors = validateLoopFields({ prompt: entry.prompt, cadence: entry.cadence });
       if (errors.length) return Object.assign(fail("invalid_input"), { errors });
-      const name = RUN_NOW_NAME_PREFIX + id;
-      const provider = entry.provider || DEFAULT_PROVIDER, category = oneShotCategory(entry);
-      // Reuse only a record that still matches the catalog's prompt, provider and category.
+      const name = RUN_NOW_NAME_PREFIX + id, provider = entry.provider || DEFAULT_PROVIDER, category = oneShotCategory(entry);
       let rec = state.schedules.find(s => s.name === name && s.status === STATUS_PAUSED && s.max_iterations === ONE_SHOT_RUNS &&
-        s.prompt === entry.prompt && (s.provider || DEFAULT_PROVIDER) === provider && s.category === category);
+        s.prompt === entry.prompt && (s.provider || DEFAULT_PROVIDER) === provider && s.category === category &&
+        Boolean(s.use_schedule_provider) === (provider !== DEFAULT_PROVIDER));
       if (!rec) {
         const routes = await getV1Routes();
         const created = await call("POST", routes.postSchedules || SCHEDULES_PATH, {
           name, prompt: entry.prompt, cadence: parseCadence(entry.cadence).cadence,
-          provider, category, status: STATUS_PAUSED, max_iterations: ONE_SHOT_RUNS, auto_retire: true,
+          ...scheduleProvider(provider), category, status: STATUS_PAUSED, max_iterations: ONE_SHOT_RUNS, auto_retire: true,
         });
         rec = created.ok && created.data && created.data.schedule;
         if (!isObj(rec) || !rec.id) return created.ok ? fail("missing_schedule_record", created.status) : created;
         state.schedules.push(rec);
       }
       const result = await runSchedule(rec.id);
-      // A manual run consumes the only iteration, even while its outcome is pending.
       if (result.ok) state.schedules = state.schedules.filter(item => item.id !== rec.id);
       return Object.assign(result, { scheduleId: rec.id });
     }

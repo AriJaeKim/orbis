@@ -138,6 +138,15 @@ impl ToggleStore {
         patch: &TogglePatch,
         now_ms: i64,
     ) -> Result<ToggleState, ToggleError> {
+        self.apply_patch_with_mirror(patch, now_ms, |_| Ok(()))
+    }
+
+    pub(crate) fn apply_patch_with_mirror(
+        &self,
+        patch: &TogglePatch,
+        now_ms: i64,
+        mirror: impl FnOnce(&ToggleState) -> Result<(), ToggleError>,
+    ) -> Result<ToggleState, ToggleError> {
         patch.validate()?;
         let _guard = WRITE_LOCK
             .lock()
@@ -436,6 +445,7 @@ impl ToggleStore {
         if bytes.len() > MAX_TOGGLES_FILE_BYTES {
             return Err(ToggleError::StoreUnavailable);
         }
+        mirror(&next)?;
         atomic(&path, &bytes, None).map_err(|_| ToggleError::StoreUnavailable)?;
         Ok(next)
     }

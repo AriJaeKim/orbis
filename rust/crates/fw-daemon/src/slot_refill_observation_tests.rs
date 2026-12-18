@@ -107,3 +107,18 @@ fn slot_refill_busy_cycle_counts_once_and_excludes_descendants() {
     rows.insert(5, (None, true));
     assert_eq!(jobs::roots(&rows), Some(2));
 }
+
+#[test]
+fn refill_resolves_snapshot_alias_holds_before_admission() {
+    let status = json!({"provider_pacing_modes":{"antigravity":"hold"},
+        "meters":{"gemini":{"ok":true,"primary":{"pct":1}}}});
+    let gate = |t: &ToggleState| {
+        pacing_gate_with_toggles(&status, &pacing_modes(&status, &Value::Null, t), Some(t), "gemini")
+    };
+    let mut t = ToggleState::default();
+    assert_eq!(gate(&t), ProviderGateDecision::Hold);
+    t.provider_pacing.entry("gemini".into()).or_default().mode = Some("normal".into());
+    assert_eq!(gate(&t), ProviderGateDecision::Allow);
+    t.provider_pacing.entry("antigravity".into()).or_default().mode = Some("hold".into());
+    assert_eq!(gate(&t), ProviderGateDecision::Hold);
+}

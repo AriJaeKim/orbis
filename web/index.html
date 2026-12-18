@@ -58865,10 +58865,10 @@ function subsCardPreview(item) {
   }
 
   function isScheduledNode(node) {
-    if (node.scheduled) return true;
-    const t = String(node.title || "").trim().toLowerCase();
+    if (node.scheduled || node.schedule_id || node.cron) return true;
+    const t = String(node.title || node.name || "").trim().toLowerCase();
     if (!t || t === "main orchestrator") return false;
-    return /^(hourly |daily |weekly |6h |12h |30m |online research|clean old merged worktrees|notify once at )/.test(t);
+    return /^(\[sched\]|hourly |daily |weekly |6h |12h |30m |online research|clean old merged worktrees|notify once at )/.test(t);
   }
 
   function renderSubNode(sub, depth, onOpen = loadDetail) {

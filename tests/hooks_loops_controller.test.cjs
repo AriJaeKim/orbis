@@ -540,3 +540,37 @@ test("status constants are exported and drive request bodies", async () => {
   assert.equal(srv.calls.at(-1).body.status, mod.STATUS_PAUSED);
   assert.equal((await c.setHookMode("nope", true)).status, mod.NO_HTTP_STATUS);
 });
+
+test("custom and Run Now schedules pin explicit providers only", async () => {
+  const srv = createServer(), id = "design_cohesiveness_auditor";
+  srv.loops.get(id).provider = "gemini";
+  const c = mod.createController({ fetch: srv.fetch });
+  await c.loadCatalog();
+  for (const provider of ["auto", "codex"]) {
+    const { item } = await c.createCustomLoop({ name: "Check", prompt: "Review", cadence: "1h", provider });
+    assert.equal(srv.schedules.get(item.id).use_schedule_provider, provider !== "auto");
+  }
+  const first = await c.runLoopNow(id);
+  const rec = srv.schedules.get(first.scheduleId);
+  assert.equal(rec.use_schedule_provider, true);
+  rec.use_schedule_provider = false;
+  await c.loadSchedules();
+  const next = await c.runLoopNow(id);
+  assert.notEqual(next.scheduleId, first.scheduleId);
+  assert.equal(srv.schedules.get(next.scheduleId).use_schedule_provider, true);
+});
+
+test("Run Now upgrades legacy custom providers and stops on failed upgrade", async () => {
+  const srv = createServer();
+  const c = mod.createController({ fetch: srv.fetch });
+  const { item } = await c.createCustomLoop({ name: "Legacy", prompt: "Check fleet", cadence: "1d", provider: "gemini" });
+  const rec = srv.schedules.get(item.id);
+  rec.use_schedule_provider = false;
+  await c.loadSchedules();
+  srv.failNext.set("PATCH /v1/schedules/" + item.id, 503);
+  assert.equal((await c.runLoopNow(item.id)).ok, false);
+  assert.equal(rec.runs, 0);
+  assert.equal((await c.runLoopNow(item.id)).ok, true);
+  assert.equal(rec.use_schedule_provider, true);
+  assert.equal(rec.runs, 1);
+});
