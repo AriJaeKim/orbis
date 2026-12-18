@@ -519,7 +519,9 @@ test("failed async send preserves detached attachments with recovery buttons acr
     }
   });
   vm.runInContext(
-    finishSrc + "\nconst initialThread = window.__fwActiveChatThreadId, createdProject = null;\n" + helperSrc + "\nasync function runAdhoc() {\n" + adhocSrc + "\n}\nthis.runAdhoc = runAdhoc;\nthis.restoreOrStashDetachedAttachments = restoreOrStashDetachedAttachments;",
+    [finishSrc, "const initialThread = window.__fwActiveChatThreadId, createdProject = null;", helperSrc,
+      "async function runAdhoc() {", adhocSrc, "}", "this.runAdhoc = runAdhoc;",
+      "this.restoreOrStashDetachedAttachments = restoreOrStashDetachedAttachments;"].join("\n"),
     ctx
   );
 
