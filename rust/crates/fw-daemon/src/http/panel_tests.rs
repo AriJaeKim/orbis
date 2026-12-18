@@ -171,8 +171,11 @@ fn panel_engine_limits_block_growth_and_allow_updates() {
         .apply_patch(&patch, Utc::now().timestamp_millis())
         .unwrap();
     let requests = FeatureRequestStore::new(&dir);
+    let mut usage = dispatch_status(10., 10., 10.);
+    usage["meters"]["codex"]["as_of"] = json!(Utc::now());
+    usage["snapshot_at"] = usage["meters"]["codex"]["as_of"].clone();
     let snapshot = Snapshot {
-        status: &status(),
+        status: &usage,
         providers: &providers(),
     };
     let hdr = auth(&format!("Bearer {TOKEN}"));

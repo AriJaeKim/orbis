@@ -1026,7 +1026,14 @@ pub(crate) mod tests {
     fn context_policy_recorded_turn_clears_before_dispatch_and_restores_on_followup() {
         let root = temp_dir("recorded-lifecycle");
         let store = ThreadStore::open(&root).unwrap();
-        let id = crate::threads::MAIN_CONSOLE_THREAD_ID;
+        let id = "recorded-lifecycle";
+        store.create_thread(crate::threads::NewThread {
+            id: Some(id.into()),
+            title: "Context lifecycle".into(),
+            provider: "codex".into(),
+            model: crate::dispatch_eval::ASTRA_MODEL.into(),
+            project_id: None,
+        }, fixed_now()).unwrap();
         store.set_context_policy(crate::context_policy::ContextPolicy {
             auto_clear_enabled: true,
             auto_clear_threshold_tokens: Some(4000),
@@ -1038,7 +1045,7 @@ pub(crate) mod tests {
         let cfg = WebHostConfig::new()
             .with_prompt_threads(Arc::new(Mutex::new(store.clone())))
             .with_prompt_executor(executor.clone());
-        let providers = json!({"bonsai":{"enabled":true,"models":[crate::native_harness::DEFAULT_BONSAI_MODEL]}});
+        let providers = json!({"codex":{"enabled":true,"models":[crate::dispatch_eval::ASTRA_MODEL]}});
         let snap = Snapshot { status: &json!({}), providers: &providers };
         for prompt in ["next", "again"] {
             let body = json!({"prompt":prompt,"thread_id":id,"record_in_thread":true});
@@ -8729,7 +8736,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
 
         // 1. Category allowed_tiers: "research_analysis" allows ["colab", "cloud"] (skips local).
         let research_body = serde_json::to_vec(&json!({
-            "prompt": "Research and compare vector database architectures",
+            "prompt": "Research and compare relational database architectures",
             "provider": "auto"
         }))
         .unwrap();
@@ -9560,7 +9567,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
                 status: &status_t2,
                 providers: &providers_t2,
             };
-            let body = serde_json::to_vec(&json!({"prompt": "auto to colab", "provider": "auto"})).unwrap();
+            let body = serde_json::to_vec(&json!({"prompt": "Summarize this note", "provider": "auto"})).unwrap();
             route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg_t2, None, fixed_now())
         });
         colab_entered.recv_timeout(Duration::from_secs(3)).expect("t2 should skip busy local and enter colab");
@@ -9574,7 +9581,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         assert_eq!(status_both_json["provider_slots"]["colab_in_flight"], 1);
 
         //    - Concurrent explicit "colab" fails fast with 429 provider_busy + Retry-After.
-        let colab_body = serde_json::to_vec(&json!({"prompt": "second colab", "provider": "colab"})).unwrap();
+        let colab_body = serde_json::to_vec(&json!({"prompt": "Summarize another note", "provider": "colab"})).unwrap();
         let r_colab_busy = route_with_web_host(&http_post("/v1/prompt", &colab_body, ""), &cloud_snap, &cfg, None, fixed_now());
         assert_eq!(r_colab_busy.status, 429);
         assert_eq!(
@@ -9892,7 +9899,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
                 providers: &providers_t2,
             };
             let body = serde_json::to_vec(&json!({
-                "prompt": "auto with local hint to colab",
+                "prompt": "Summarize the meeting notes",
                 "provider": "auto",
                 "model": DEFAULT_QWEN4_LOCAL_MODEL
             }))

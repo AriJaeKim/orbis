@@ -17,6 +17,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn delegate_status(pct: f64) -> Value {
+    let now = chrono::Utc::now();
+    let meter = json!({
+        "ok": true, "as_of": now,
+        "five_hour": {"pct": pct}, "seven_day": {"pct": pct}
+    });
+    json!({
+        "snapshot_at": now, "weekly_pct": pct,
+        "meters": {"claude": meter, "codex": meter, "antigravity": meter}
+    })
+}
+
 struct TempState(PathBuf);
 impl TempState {
     fn new() -> Self {
@@ -214,7 +226,7 @@ fn loopback_http_threads_and_delegates_persist_across_daemon_restart() {
             &dir,
             Duration::from_millis(50),
             &flag,
-            || Ok(json!({"weekly_pct": 12.0})),
+            || Ok(delegate_status(12.0)),
             &opts,
             runner_arg,
         )
@@ -312,7 +324,7 @@ fn loopback_http_threads_and_delegates_persist_across_daemon_restart() {
             &dir2,
             Duration::from_millis(50),
             &flag2,
-            || Ok(json!({"weekly_pct": 13.0})),
+            || Ok(delegate_status(13.0)),
             &options,
             Arc::new(StubAgentRunner::new()),
         )
@@ -471,7 +483,7 @@ fn loopback_http_dispatches_supported_providers_and_rejects_unverified_permissio
             &dir,
             Duration::from_millis(50),
             &flag,
-            || Ok(json!({"weekly_pct": 5.0})),
+            || Ok(delegate_status(5.0)),
             &opts,
             runner_arg,
         )
@@ -604,7 +616,7 @@ fn default_runtime_fails_closed_on_delegates_with_501_and_no_phantom_run() {
             &dir,
             Duration::from_millis(50),
             &flag,
-            || Ok(json!({"weekly_pct": 8.0})),
+            || Ok(delegate_status(8.0)),
             &opts,
         )
     });
