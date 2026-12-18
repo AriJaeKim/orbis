@@ -38231,7 +38231,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       return window.__fwOrchDispatchPrompt?.(prompt, { overview: true, skipNlRoute: true, promptId: activePromptId, attachments: sentAttachments });
     }
     let project = submitOpts?.project;
-    let stayTargetId = String(submitOpts?.targetThreadId || "");
+    let stayTargetId = String(submitOpts?.targetThreadId || project?.mainThreadId || "");
     if (!submitOpts?.skipEnsureThread) {
       try { project = await window.FW_PROJECT_CREATE?.preparePrompt?.(prompt); }
       catch (err) { return { ok: false, error: err.message }; }

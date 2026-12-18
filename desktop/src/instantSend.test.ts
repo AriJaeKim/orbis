@@ -77,7 +77,7 @@ function setup(width: number, overview: boolean, initialPrompt = "hello", initia
     section("function setActiveChatThread(", "mainConsoleBtn.addEventListener("),
     section("async function ensureConversationThread(", "window.__fwEnsureConversationThread = ensureConversationThread;"),
     "window.__fwEnsureConversationThread = ensureConversationThread;",
-    section("async function submitComposer(", "const onboardingDraft ="),
+    section("function stopActivePrompt(", "const onboardingDraft ="),
     section("function removeAttachments(", "function renderAttachments("),
     section('$("composerSendBtn").addEventListener("click"', '$("composerTextarea").addEventListener("input"'),
   ].join("\n"))(win, $, fetch);
