@@ -23,8 +23,8 @@ mod runner;
 /// Hard per-stream capture limit (256 KiB each for stdout and stderr).
 pub const MAX_CAPTURE_BYTES: usize = 256 * 1024;
 
-/// Default wall-clock timeout for a delegated subprocess run (15 minutes).
-pub const DEFAULT_TIMEOUT_MS: u64 = 15 * 60 * 1000;
+/// Default wall-clock timeout for a delegated subprocess run (`0` = unlimited / no timeout).
+pub const DEFAULT_TIMEOUT_MS: u64 = 0;
 
 /// Default cap on retained finished runs in memory (oldest finished runs are evicted).
 pub const MAX_RETAINED_FINISHED_RUNS: usize = 64;
@@ -515,9 +515,37 @@ mod tests {
     }
 
     #[test]
-    fn default_delegate_timeout_is_fifteen_minutes() {
-        assert_eq!(DEFAULT_TIMEOUT_MS, 900_000);
-        assert_eq!(SubprocessRunnerConfig::default().timeout_ms, 900_000);
+    fn default_delegate_timeout_is_unlimited_and_positive_override_enforces_timeout() {
+        assert_eq!(DEFAULT_TIMEOUT_MS, 0);
+        assert_eq!(SubprocessRunnerConfig::default().timeout_ms, 0);
+
+        // (a) Default timeout_ms == 0 (unlimited) runs cleanly without timing out.
+        let unlimited_runner = SubprocessAgentRunner::with_config(
+            SubprocessRunnerConfig::default().allow_program(helper_exe()),
+        );
+        let (tx, rx) = mpsc::channel();
+        let sink = Arc::new(ChannelSink::new(tx));
+        let req = sample_request("run-unlimited-1", "hello unlimited");
+        let plan = helper_plan("echo", "hello unlimited");
+        unlimited_runner.start(&req, &plan, sink).unwrap();
+        let ev = rx.recv_timeout(Duration::from_secs(5)).expect("unlimited completion");
+        assert_eq!(ev.state, DelegateState::Completed);
+        let out = unlimited_runner.output("run-unlimited-1").expect("recorded output");
+        assert!(!out.timed_out);
+        assert!(out.stdout.contains("ECHO:hello unlimited"));
+
+        // (b) Explicit positive timeout_ms still enforces the wall-clock timeout cleanly.
+        let bounded_runner = runner_for_helper(200);
+        let (tx, rx) = mpsc::channel();
+        let sink = Arc::new(ChannelSink::new(tx));
+        let req = sample_request("run-bounded-1", "hang until timeout");
+        let plan = helper_plan("hang", "hang until timeout");
+        bounded_runner.start(&req, &plan, sink).unwrap();
+        let ev = rx.recv_timeout(Duration::from_secs(5)).expect("timeout failure event");
+        assert_eq!(ev.state, DelegateState::Failed);
+        assert!(ev.summary.as_deref().unwrap_or("").contains("timed out after 200ms"));
+        let out = bounded_runner.output("run-bounded-1").expect("recorded output");
+        assert!(out.timed_out);
     }
 
     #[test]

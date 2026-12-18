@@ -253,7 +253,7 @@ pub(super) fn record_and_prune_finished(
     }
 }
 
-pub(super) fn monitor_child(entry: &ActiveRun, deadline: Instant) -> ExitReason {
+pub(super) fn monitor_child(entry: &ActiveRun, deadline: Option<Instant>) -> ExitReason {
     loop {
         if entry
             .control
@@ -294,7 +294,7 @@ pub(super) fn monitor_child(entry: &ActiveRun, deadline: Instant) -> ExitReason 
         }
 
         let now = Instant::now();
-        if now >= deadline {
+        if deadline.is_some_and(|d| now >= d) {
             kill_and_reap(&entry.child);
             return ExitReason::TimedOut;
         }
@@ -310,9 +310,14 @@ pub(super) fn monitor_child(entry: &ActiveRun, deadline: Instant) -> ExitReason 
             return ExitReason::IdleReaped(idle_timeout_secs);
         }
 
-        let remaining = deadline.saturating_duration_since(now);
         let idle_remaining = Duration::from_secs(idle_timeout_secs).saturating_sub(idle_for);
-        let sleep_for = remaining.min(idle_remaining).min(POLL_INTERVAL);
+        let sleep_for = match deadline {
+            Some(d) => d
+                .saturating_duration_since(now)
+                .min(idle_remaining)
+                .min(POLL_INTERVAL),
+            None => idle_remaining.min(POLL_INTERVAL),
+        };
         if let Ok(ctrl) = entry.control.lock() {
             if ctrl.cancel_requested {
                 drop(ctrl);

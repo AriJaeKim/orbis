@@ -45,6 +45,12 @@ fn delegate_runner_config_defaults_off_and_validates_strictly() {
     assert_eq!(valid.runner.allowed_programs, vec!["claude", "freehand"]);
     assert!(valid.build_runner().unwrap().is_some());
 
+    let unlimited = DelegateRunnerConfig::from_config(&json!({
+        "delegate_runner": {"enabled": true, "timeout_ms": 0}
+    }))
+    .unwrap();
+    assert_eq!(unlimited.runner.timeout_ms, 0);
+
     // Fail closed on invalid bounds, unlisted shells, relative paths, and .cmd/.bat scripts.
     let batch_path = if cfg!(windows) {
         r"C:\tools\claude.cmd"
@@ -52,7 +58,7 @@ fn delegate_runner_config_defaults_off_and_validates_strictly() {
         "/usr/local/bin/claude.bat"
     };
     for bad in [
-        json!({"delegate_runner": {"enabled": true, "timeout_ms": 0}}),
+        json!({"delegate_runner": {"enabled": true, "timeout_ms": 86_400_001}}),
         json!({"delegate_runner": {"enabled": true, "max_concurrent_runs": 0}}),
         json!({"delegate_runner": {"enabled": true, "max_concurrent_runs": 65}}),
         json!({"delegate_runner": {"enabled": true, "max_capture_bytes": 0}}),
