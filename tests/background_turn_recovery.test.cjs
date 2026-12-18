@@ -34,7 +34,7 @@ function harness({ trace = { found: false }, thread = () => saved, hidden = fals
     }
   });
   return {
-    requests, document, controller,
+    requests, document, controller, turn,
     recover: async () => ({ ...await turn.recoverReply("Hello", controller.signal) }),
     visibility(hidden, elapsed = 0) {
       now += elapsed;
@@ -110,3 +110,24 @@ test("stale, unrelated and superseded replies cannot satisfy the prompt", async 
     assert.match((await h.recover()).error, /Lost connection/);
   }
 });
+for (const stage of ["before trace", "after headers"]) {
+  test("disconnect " + stage + " recovers by GET without a second POST", async () => {
+    let posts = 0, reads = 0;
+    const h = harness({ thread: () => ++reads === 1 ? { messages: [] } : saved });
+    h.turn.accepted = false;
+    const ctx = { ac: h.controller, liveTurn: Object.assign(h.turn, { threadId: "a/b", promptId: "p" }),
+      activePromptId: "p", replyThreadId: "a/b", prompt: "Hello", submitOpts: { receipt: {} },
+      post: async () => {
+        posts++;
+        if (stage === "before trace") throw new TypeError("offline");
+        return { ok: true, json: async () => { throw new TypeError("body interrupted"); } };
+      } };
+    const begin = html.indexOf("const recover = async err =>");
+    const send = html.slice(begin, html.indexOf("}, recover);", begin) + "}, recover);".length);
+    const helpers = html.slice(html.indexOf("const THREAD_BUSY_RETRY_MS"), html.indexOf("const onboardingDraft ="));
+    const result = await vm.runInNewContext(helpers + "(async () => {" + send + "return data; })()", ctx);
+    assert.deepEqual({ ...result }, expected);
+    assert.equal(posts, 1);
+    assert.ok(h.requests.every(([, method]) => method === "GET"));
+  });
+}

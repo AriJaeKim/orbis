@@ -74,7 +74,7 @@
   function append(parent, raw, alt) {
     const path = localPath(raw);
     if (!path) return false;
-    return thumbnail(parent, path, alt, true);
+    return thumbnail(parent, path, alt, !path.startsWith(UPLOADS));
   }
 
   function thumbnail(parent, path, alt, privateMedia) {
