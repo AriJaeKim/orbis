@@ -54,7 +54,14 @@
     clear.type = "button";
     clear.className = "mini-btn";
     clear.textContent = "Clear compute context";
-    details.append(clear);
+    const previewBtn = doc.createElement("button");
+    previewBtn.type = "button";
+    previewBtn.className = "mini-btn";
+    previewBtn.textContent = "Preview route";
+    const previewOut = doc.createElement("div");
+    previewOut.className = "mono";
+    previewOut.textContent = "";
+    details.append(clear, previewBtn, previewOut);
     element.append(details);
     let original;
     let unknownAuthor = false;
@@ -124,7 +131,29 @@
     stalls.addEventListener("change", sync);
     author.addEventListener("change", sync);
     for (const input of Object.values(flags)) input.addEventListener("change", sync);
-    clear.addEventListener("click", () => fill(null));
+    clear.addEventListener("click", () => {
+      previewOut.textContent = "";
+      fill(null);
+    });
+    previewBtn.addEventListener("click", async () => {
+      previewBtn.disabled = true;
+      try {
+        const ctx = read();
+        if (!ctx) { previewOut.textContent = "Choose a phase first."; return; }
+        const helper = root.FWDispatchPreview;
+        if (!helper || typeof helper.evaluateDispatch !== "function") {
+          previewOut.textContent = "Dispatch preview helper unavailable.";
+          return;
+        }
+        previewOut.textContent = "Evaluating route…";
+        const { decision } = await helper.evaluateDispatch(ctx);
+        previewOut.textContent = helper.formatDecision(decision);
+      } catch (err) {
+        previewOut.textContent = "Preview failed: " + (err?.message || "request failed");
+      } finally {
+        previewBtn.disabled = false;
+      }
+    });
     load(null);
     return { element, load, valid, read, apply };
   }

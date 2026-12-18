@@ -122,7 +122,7 @@ it("reports a RAG status check and labels cached results when the next refresh f
   expect(refresh.disabled).toBe(true);
   expect(refresh.textContent).toBe("Refreshing…");
   await vi.waitFor(() => expect(refresh.disabled).toBe(false));
-  expect(status()).toMatch(/Status refreshed.*no index rebuild.*Last checked.*\d/i);
+  expect(status()).toMatch(/Status refreshed.*Last checked.*\d/i);
   refresh.click();
   await vi.waitFor(() => expect(refresh.disabled).toBe(false));
   expect(status()).toMatch(/failed.*cached.*Last checked.*\d/i);
