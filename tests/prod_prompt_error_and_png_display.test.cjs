@@ -57,7 +57,7 @@ test("isSafeMediaUrl allows /v1/uploads/ and /v1/media/local? while blocking uns
 
   assert.equal(isSafeMediaUrl("/api/uploads/att-1.png"), true);
   assert.equal(isSafeMediaUrl("/v1/uploads/att-1.png"), true);
-  assert.equal(isSafeMediaUrl("/v1/media/local?path=C%3A%2FUsers%2Ffoo%2Fbar.png"), true);
+  assert.equal(isSafeMediaUrl("/v1/media/local?path=C%3A%2Fwork%2Fdemo%2Fbar.png"), true);
   assert.equal(isSafeMediaUrl("/v1/media/local?path=output%2Fchart.webp"), true);
 
   assert.equal(isSafeMediaUrl("/v1/uploads/../etc/passwd"), false);
@@ -81,11 +81,11 @@ test("backticked PNG paths render as images in standalone lines and inline code"
   );
 
   const root1 = document.createElement("div");
-  ctx.window.fwRenderRichText(root1, "`C:/Users/rockw/output/foo.png`");
+  ctx.window.fwRenderRichText(root1, "`C:/work/demo/output/foo.png`");
   const thumb1 = root1.children[0].children[0];
   assert.equal(thumb1.tag, "button");
   assert.equal(thumb1.className, "fw-media-thumb");
-  assert.equal(thumb1.children[0].src, "/v1/media/local?path=C%3A%2FUsers%2Frockw%2Foutput%2Ffoo.png");
+  assert.equal(thumb1.children[0].src, "/v1/media/local?path=C%3A%2Fwork%2Fdemo%2Foutput%2Ffoo.png");
 
   const root2 = document.createElement("div");
   ctx.window.fwRenderRichText(root2, "`output/bar.png`");
