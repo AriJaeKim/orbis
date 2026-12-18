@@ -114,7 +114,7 @@ pub fn canonical_agent_family(raw: &str) -> Option<&'static str> {
         } else if token.starts_with("codex")
             || token.starts_with("openai")
             || token.starts_with("gpt")
-            || matches!(token, "o1" | "o3" | "o4")
+            || matches!(token, "o1" | "o3" | "o4" | "astra" | "sol" | "terra" | "luna")
         {
             Some("codex")
         } else if token.starts_with("gemini")
@@ -182,27 +182,32 @@ pub fn evaluate_multi_family_approval(
     }
 
     let mut families: BTreeSet<&'static str> = BTreeSet::new();
+    let mut accepted = BTreeSet::new();
+    let mut revised = BTreeSet::new();
     let mut has_unresolved_blocking = false;
     for signoff in signoffs {
         if signoff.head_sha.trim() != target {
             continue;
         }
-        if cfg.require_flaws_fixed && signoff.unresolved_blocking_flaws > 0 {
+        if signoff.unresolved_blocking_flaws > 0 {
             has_unresolved_blocking = true;
             continue;
         }
+        let Some(family) = canonical_agent_family(&signoff.reviewer_family) else {
+            continue;
+        };
         if !signoff.verdict_accept {
+            revised.insert(family);
             continue;
         }
+        accepted.insert(family);
         if cfg.require_adversarial && !signoff.adversarial {
             continue;
         }
         if cfg.require_flaws_fixed && signoff.flaws_fixed < signoff.flaws_found {
             continue;
         }
-        if let Some(family) = canonical_agent_family(&signoff.reviewer_family) {
-            families.insert(family);
-        }
+        families.insert(family);
     }
 
     let distinct_families: Vec<String> = families.into_iter().map(str::to_owned).collect();
@@ -211,6 +216,13 @@ pub fn evaluate_multi_family_approval(
             approved: false,
             distinct_families,
             reason: "unresolved_blocking_flaws",
+        };
+    }
+    if !accepted.is_disjoint(&revised) {
+        return MultiFamilyApprovalDecision {
+            approved: false,
+            distinct_families,
+            reason: "conflicting_family_verdicts",
         };
     }
     if distinct_families.len() < usize::from(cfg.min_distinct_families) {

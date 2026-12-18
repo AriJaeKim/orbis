@@ -86,14 +86,14 @@ pub(crate) fn never_hold_slow(status: &Value, toggles: Option<&ToggleState>, pro
 }
 
 fn pacing_override(status: &Value, toggles: Option<&ToggleState>, provider: &str, modes: &[&str]) -> bool {
-    std::iter::once(provider)
-        .chain(provider_name_aliases(provider).iter().copied())
-        .any(|key| {
-            toggles
-                .and_then(|t| t.provider_pacing.get(key)?.mode.as_deref())
-                .or_else(|| status["provider_pacing_modes"][key].as_str())
-                .is_some_and(|mode| modes.contains(&mode))
-        })
+    let mut keys = std::iter::once(provider).chain(provider_name_aliases(provider).iter().copied());
+    if let Some(state) = toggles {
+        let mut explicit = keys.clone().filter_map(|key| state.provider_pacing.get(key)?.mode.as_deref()).peekable();
+        if explicit.peek().is_some() {
+            return explicit.all(|mode| modes.contains(&mode));
+        }
+    }
+    keys.any(|key| status["provider_pacing_modes"][key].as_str().is_some_and(|mode| modes.contains(&mode)))
 }
 
 pub(crate) fn endpoint_is_held(

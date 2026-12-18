@@ -297,3 +297,23 @@ fn toggle_patch_distinguishes_missing_and_explicitly_cleared_cap() {
     patch.daily_cu_cap = Some(None);
     assert_eq!(json!(patch), json!({"burn_mode": false, "daily_cu_cap": null}));
 }
+
+#[test]
+fn provider_holds_clear_sibling_bypasses_and_override_snapshot() {
+    let dir = crate::storage::tests::temp_root("pacing-alias-clear");
+    let store = ToggleStore::new(&dir);
+    let apply = |value: serde_json::Value| {
+        let patch = parse_toggle_patch(value.to_string().as_bytes()).unwrap();
+        store.apply_patch(&patch, 1).unwrap();
+        store.load().unwrap()
+    };
+    for clear in [json!(null), json!({"mode":null})] {
+        apply(json!({"provider_pacing":{"openai":{"mode":"never_hold_slow"}}}));
+        let state = apply(json!({"provider_pacing":{"codex":clear}}));
+        assert!(state.provider_pacing.get("openai").and_then(|p| p.mode.as_ref()).is_none());
+    }
+    let state = apply(json!({"provider_pacing":{"codex":{"mode":"normal"}}}));
+    let status = json!({"provider_pacing_modes":{"openai":"never_hold"}});
+    assert!(crate::web_host_routes::never_hold(&status, None, "openai"));
+    assert!(!crate::web_host_routes::never_hold(&status, Some(&state), "openai"));
+}

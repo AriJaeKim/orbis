@@ -228,3 +228,25 @@ fn multi_family_approval_toggles_http_round_trip_and_validation() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn blocking_flaws_and_conflicting_verdicts_always_veto() {
+    let cfg = MultiFamilyApprovalConfig {
+        enabled: true,
+        require_flaws_fixed: false,
+        ..Default::default()
+    };
+    let mut reviews = vec![sample_signoff("codex", "a"), sample_signoff("neon", "a")];
+    let approved = |rows: &[AdversarialReviewSignOff]| evaluate_multi_family_approval(&cfg, "a", rows).approved;
+    assert!(approved(&reviews));
+    reviews.push(sample_signoff("claude", "a"));
+    reviews[2].unresolved_blocking_flaws = 1;
+    assert!(!approved(&reviews));
+    for alias in ["astra", "sol", "terra", "luna"] {
+        reviews[2] = sample_signoff(alias, "a");
+        reviews[2].verdict_accept = false;
+        assert!(!approved(&reviews));
+        reviews[2].head_sha = "b".into();
+        assert!(approved(&reviews));
+    }
+}
