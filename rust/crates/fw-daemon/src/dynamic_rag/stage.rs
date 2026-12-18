@@ -330,15 +330,13 @@ impl DynamicRagStage {
                     return existing;
                 };
                 match existing {
-                    RagRetrievalOutcome::Hits(mut hits) if !personal.is_empty() => {
-                        // Deduplicate before applying hit limits so duplicate snippets do not waste slots.
-                        dedup_hits(&mut hits, metadata_only);
-                        // Reserve a slot for the best personal match when other sources fill the result.
-                        hits.truncate(max_hits.saturating_sub(1));
-                        hits.extend(personal);
-                        dedup_hits(&mut hits, metadata_only);
-                        hits.truncate(max_hits);
-                        RagRetrievalOutcome::Hits(hits)
+                    RagRetrievalOutcome::Hits(hits) if !personal.is_empty() => {
+                        RagRetrievalOutcome::Hits(merge_personal_hits(
+                            hits,
+                            personal,
+                            max_hits,
+                            metadata_only,
+                        ))
                     }
                     RagRetrievalOutcome::Unavailable | RagRetrievalOutcome::Timeout
                         if !personal.is_empty() =>
@@ -454,6 +452,34 @@ impl DynamicRagStage {
     }
 }
 
+fn merge_personal_hits(
+    mut hits: Vec<super::RagHitItem>,
+    personal: Vec<super::RagHitItem>,
+    max_hits: usize,
+    metadata_only: bool,
+) -> Vec<super::RagHitItem> {
+    if personal.is_empty() || max_hits == 0 {
+        dedup_hits(&mut hits, metadata_only);
+        hits.truncate(max_hits);
+        return hits;
+    }
+    // Deduplicate before applying hit limits so duplicate snippets do not waste slots.
+    dedup_hits(&mut hits, metadata_only);
+    // Reserve a slot for the best personal match when other sources fill the result,
+    // preserving displaced distinct hits to backfill if personal only adds duplicates.
+    let keep = max_hits.saturating_sub(1);
+    let displaced = if hits.len() > keep {
+        hits.split_off(keep)
+    } else {
+        Vec::new()
+    };
+    hits.extend(personal);
+    hits.extend(displaced);
+    dedup_hits(&mut hits, metadata_only);
+    hits.truncate(max_hits);
+    hits
+}
+
 fn run_retriever_with_timeout(
     timeout: Duration,
     retrieve: impl FnOnce(&mut RagStageTimings) -> RagRetrievalOutcome + Send + 'static,
@@ -557,5 +583,51 @@ mod tests {
             "thread:uniq-{}",
             super::super::MAX_RAG_HITS_PER_STAGE - 1
         )));
+    }
+
+    #[test]
+    fn merge_personal_hits_backfills_displaced_hit_when_personal_only_duplicates() {
+        let hit = |source: &str, path: &str, snippet: &str, score: f64| RagHitItem {
+            source: source.into(),
+            path_or_id: path.into(),
+            kind: "chunk".into(),
+            score,
+            snippet: snippet.into(),
+        };
+
+        let existing = vec![
+            hit("thread_rag", "thread:1", "Alpha  shared  snippet", 0.99),
+            hit("thread_rag", "thread:2", "Beta distinct snippet", 0.95),
+            hit("thread_rag", "thread:3", "Gamma displaced distinct snippet", 0.90),
+            hit("thread_rag", "thread:4", "Delta fourth snippet", 0.85),
+        ];
+
+        // 1. Personal only contains duplicates of already-retained hits -> backfill thread:3.
+        let personal_dups = vec![
+            hit("personal", "notes/dup-a.md", "alpha shared snippet", 0.98),
+            hit("personal", "notes/dup-b.md", "  BETA DISTINCT SNIPPET ", 0.94),
+        ];
+        let merged = merge_personal_hits(existing.clone(), personal_dups, 3, false);
+        assert_eq!(
+            merged
+                .iter()
+                .map(|h| h.path_or_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["thread:1", "thread:2", "thread:3"]
+        );
+
+        // 2. Personal contains a distinct hit -> it takes the reserved 3rd slot.
+        let personal_fresh = vec![
+            hit("personal", "notes/dup-a.md", "alpha shared snippet", 0.98),
+            hit("personal", "notes/fresh.md", "Personal unique finding", 0.92),
+        ];
+        let merged_fresh = merge_personal_hits(existing, personal_fresh, 3, false);
+        assert_eq!(
+            merged_fresh
+                .iter()
+                .map(|h| h.path_or_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["thread:1", "thread:2", "notes/fresh.md"]
+        );
     }
 }

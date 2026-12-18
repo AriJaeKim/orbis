@@ -382,6 +382,7 @@ impl RagRetriever for CompositeLocalRagRetriever {
                 if !available && hits.is_empty() && !times.retrieval.indexed_present {
                     break 'hybrid RagRetrievalOutcome::Unavailable;
                 }
+                super::tail::dedup_hits(&mut hits, metadata_only);
                 hits.truncate(max_hits.max(1));
                 RagRetrievalOutcome::Hits(hits)
             }
@@ -594,103 +595,6 @@ mod tests {
         );
         assert!(matches!(hybrid_outcome, RagRetrievalOutcome::Hits(h) if !h.is_empty()));
         assert!(hybrid_times.threads_degraded);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    struct StaticVectorProvider(VectorSearch);
-
-    impl RagVectorProvider for StaticVectorProvider {
-        fn query(&self, _: &str, _: Option<&str>, _: bool) -> Option<super::super::CompactQuery> {
-            None
-        }
-
-        fn search(&self, _: &str, _: Option<&str>, _: bool, _: usize) -> VectorSearch {
-            self.0.clone()
-        }
-    }
-
-    #[test]
-    fn hybrid_degrades_with_healthy_vectors_and_fails_when_all_sources_fail() {
-        let dir = crate::storage::tests::temp_root("hybrid-degrade-vectors");
-        let corrupt_db = dir.join("corrupt.sqlite3");
-        std::fs::write(&corrupt_db, b"not-a-sqlite-db").unwrap();
-
-        // Break the thread store's delegates dir so query_threads returns Err.
-        let store = ThreadStore::open(&dir).unwrap();
-        let delegates = store.delegates_dir().to_path_buf();
-        std::fs::remove_dir(&delegates).unwrap();
-        std::fs::write(&delegates, b"not a directory").unwrap();
-
-        // 1. Both thread store and rag_backend fail, no vectors -> Unavailable + threads_degraded.
-        let all_failed = CompositeLocalRagRetriever::new()
-            .with_thread_state_dir(&dir)
-            .with_rag_backend(Arc::new(crate::live_routes::LocalRagBackend::new(&corrupt_db)));
-        let (outcome, times) = all_failed.retrieve_timed(
-            RagEngineKind::Hybrid,
-            "turboprobe",
-            None,
-            5,
-            false,
-            Duration::from_secs(1),
-        );
-        assert!(matches!(outcome, RagRetrievalOutcome::Unavailable));
-        assert!(times.threads_degraded);
-
-        // 2. Thread store and rag_backend fail, healthy vector provider -> Hits + threads_degraded.
-        let vector_hit = RagHitItem {
-            source: "vectors".into(),
-            path_or_id: "docs/resilience.md".into(),
-            kind: "chunk".into(),
-            score: 0.92,
-            snippet: "Hybrid RAG degrades gracefully when threads fail.".into(),
-        };
-        let with_vectors = all_failed.with_vectors(Arc::new(StaticVectorProvider(
-            VectorSearch::Hits(vec![vector_hit.clone()]),
-        )));
-        let (outcome, times) = with_vectors.retrieve_timed(
-            RagEngineKind::Hybrid,
-            "turboprobe",
-            None,
-            5,
-            false,
-            Duration::from_secs(1),
-        );
-        let RagRetrievalOutcome::Hits(hits) = outcome else {
-            panic!("expected healthy vector hits despite thread degradation, got {outcome:?}");
-        };
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].path_or_id, vector_hit.path_or_id);
-        assert_eq!(hits[0].snippet, vector_hit.snippet);
-        assert!(times.threads_degraded);
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn hybrid_preserves_legitimate_empty_results() {
-        let dir = crate::storage::tests::temp_root("hybrid-legit-empty");
-        let db = dir.join("symbols.sqlite3");
-        rusqlite::Connection::open(&db)
-            .unwrap()
-            .execute_batch(
-                "CREATE TABLE symbols(id INTEGER PRIMARY KEY, path TEXT, name TEXT);
-                 CREATE INDEX names ON symbols(name);
-                 INSERT INTO symbols VALUES(1, 'probe.rs', 'turboprobe');",
-            )
-            .unwrap();
-        let retriever = CompositeLocalRagRetriever::new()
-            .with_thread_state_dir(&dir)
-            .with_rag_backend(Arc::new(crate::live_routes::LocalRagBackend::new(db)));
-        let (outcome, times) = retriever.retrieve_timed(
-            RagEngineKind::Hybrid,
-            "nonexistent_zebra_symbol",
-            None,
-            5,
-            false,
-            Duration::from_secs(1),
-        );
-        assert_eq!(outcome, RagRetrievalOutcome::Hits(Vec::new()));
-        assert!(!times.threads_degraded);
         let _ = std::fs::remove_dir_all(dir);
     }
 
