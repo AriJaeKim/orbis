@@ -44308,23 +44308,26 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
     }
 
-    async function request(path, options, retryBusy = true) {
-      const response = await fetch("/api/local-llm/" + path, { ...buildAuxFetchInit(), ...options });
+    async function request(url, options, retryBusy = true) {
+      const response = await fetch(url, { ...buildAuxFetchInit(), ...options });
       const data = await response.json().catch(() => ({}));
       if (retryBusy && response.status === 503 && (data.error?.code ?? data.error) === "local_llm_busy") {
         await new Promise(resolve => setTimeout(resolve, 400));
-        return request(path, options, false);
+        return request(url, options, false);
       }
       if (!response.ok) throw new Error(data.message || "Local LLM request failed (HTTP " + response.status + ").");
-      if (path === "status") bearer = response.headers.get("X-Orbis-Local-LLM-Bearer");
+      if (!options?.method || options.method === "GET") {
+        bearer = response.headers.get("X-Orbis-Local-LLM-Bearer");
+      }
       return data;
     }
 
     function poll() {
       if (!busy && !pending && !document.hidden && card.getClientRects().length) {
-        pending = request("status").then(data => {
-          snapshot = data;
-        }).catch(() => {
+        pending = (async () => {
+          const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
+          snapshot = await request(V1_ROUTES.getLocalLlmStatus);
+        })().catch(() => {
           bearer = null;
           snapshot = { status: "unknown", message: "Local LLM status is unavailable." };
         }).finally(() => {
@@ -44342,12 +44345,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       try {
         await pending;
         if (!bearer) throw new Error("Local LLM authorization is unavailable. Retry when status reconnects.");
+        const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
         const headers = { Authorization: "Bearer " + bearer };
         if (config) headers["Content-Type"] = "application/json";
         const options = {method: "POST", headers};
-        if (config) snapshot = await request("config", {method: "PUT", headers, body: JSON.stringify(config)});
-        else if (action === "start") snapshot = await request("start", options);
-        else if (action === "stop") snapshot = await request("stop", options);
+        if (config) snapshot = await request(V1_ROUTES.putLocalLlmConfig, {method: "PUT", headers, body: JSON.stringify(config)});
+        else if (action === "start") snapshot = await request(V1_ROUTES.postLocalLlmStart, options);
+        else if (action === "stop") snapshot = await request(V1_ROUTES.postLocalLlmStop, options);
         else throw new Error("Unknown Local LLM action.");
         if (config) {
           dirty = false;
