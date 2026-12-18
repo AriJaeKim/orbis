@@ -366,6 +366,9 @@ pub(crate) fn build_agy_command_args_for_mode(
         "--model".to_owned(),
         model.clone(),
     ];
+    // A daemon prompt must not attach to a desktop server running in another Windows session.
+    #[cfg(windows)]
+    args.push("--no-server".to_owned());
     if let Some(eff) = effort {
         args.push("--effort".to_owned());
         args.push(eff.to_owned());

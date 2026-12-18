@@ -284,7 +284,7 @@ pub(super) fn respond_dispatch_evaluate(
             .ok_or_else(|| error(503, "auto_policy_unavailable"))
             .and_then(|_| sessions.ok_or_else(|| error(503, "sessions_unavailable")))
             .and_then(|svc| {
-                delegate_guards::admit(&admitted, &classification, svc, live, now)
+                delegate_guards::admit(&admitted, &classification, svc, live, now, false)
                     .map(|(_, ram)| (svc, ram))
             });
         let mut endpoint = None;

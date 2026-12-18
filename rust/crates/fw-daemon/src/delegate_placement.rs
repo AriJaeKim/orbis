@@ -328,7 +328,7 @@ fn place_admitted_delegate(
         route_policy.task = Some(task);
         route_policy.managed = fw_core::managed_policy::read_system_managed_policy()
             .map_err(|_| error(503, crate::managed::UNAVAILABLE))?;
-        let (services, ram) = delegate_guards::admit(&admitted, &classification, svc, live, now)?;
+        let (services, ram) = delegate_guards::admit(&admitted, &classification, svc, live, now, mode == PermissionMode::ReadOnly)?;
         link_policy = Some((admitted, classification.suggested_category));
         guarded = services;
         ram_pct = Some(ram);
@@ -486,7 +486,9 @@ fn place_admitted_delegate(
             (route.provider, route.model, Some(route.effort))
         }
     } else {
-        let Some(model) = input.model.clone() else {
+        let Some(model) = input.model.clone().or_else(|| {
+            (input.provider == "codex").then(|| crate::dispatch_eval::ASTRA_MODEL.to_owned())
+        }) else {
             return Err(error(400, "invalid_request"));
         };
         (input.provider.clone(), model, balance.schedule_effort.or(input.effort))
@@ -519,7 +521,7 @@ fn place_admitted_delegate(
         live,
         snap.status,
         &provider,
-        false,
+        mode == PermissionMode::ReadOnly,
         now,
     )?;
     let runner_provider = peers::provider_key(&provider);

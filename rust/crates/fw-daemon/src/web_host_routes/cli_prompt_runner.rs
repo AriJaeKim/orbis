@@ -248,6 +248,10 @@ impl CliPromptRunner for StdCliPromptRunner {
         #[cfg(windows)]
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
+            // Node and agy expect a readable handle even with an argv prompt.
+            if matches!(program, "agy" | "gemini") && stdin_prompt.is_none() {
+                cmd.stdin(Stdio::piped());
+            }
         }
 
         let push_trace = |ev: PromptTraceEvent| {
@@ -299,6 +303,8 @@ impl CliPromptRunner for StdCliPromptRunner {
         // An argv prompt is delivered by spawn. A piped prompt remains
         // recoverable until a writer can start sending it.
         if stdin_prompt.is_none() {
+            // Deliver EOF immediately, before waiting for provider output.
+            drop(child.child_mut().stdin.take());
             handoff();
         }
 
@@ -369,7 +375,13 @@ impl CliPromptRunner for StdCliPromptRunner {
             let _ = out_tx.send(StdoutMsg::Done(capture));
         });
         let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
-        let err_activity = Arc::clone(&last_activity_ms);
+        // Background server diagnostics do not constitute interactive Gemini progress.
+        let interactive_gemini = !self.scheduled && matches!(program, "agy" | "gemini");
+        let err_activity = if interactive_gemini {
+            Arc::default()
+        } else {
+            Arc::clone(&last_activity_ms)
+        };
         let err_auth = Arc::clone(&saw_stderr_auth);
         thread::spawn(move || {
             let mut out = Vec::with_capacity(MAX_CLI_STDERR_BYTES);
@@ -396,7 +408,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             ));
         };
         let idle_timeout = if is_agy_json { self.agy_timeout } else { self.timeout };
-        let idle_timeout_ms = u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX);
+        let idle_timeout_ms = u64::try_from(output_timeout(idle_timeout, interactive_gemini).as_millis()).unwrap_or(u64::MAX);
         let hard_deadline = started + cli_activity_hard_ceiling(idle_timeout);
         let timeout_err = |code: &'static str| {
             push_trace(PromptTraceEvent::new(
@@ -682,9 +694,21 @@ impl<R: Read> Read for NonWsTracker<R> {
     }
 }
 
+fn output_timeout(configured: Duration, interactive_gemini: bool) -> Duration {
+    const GEMINI_OUTPUT_TIMEOUT: Duration = Duration::from_secs(120);
+    if interactive_gemini { configured.min(GEMINI_OUTPUT_TIMEOUT) } else { configured }
+}
+
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[test]
+    fn interactive_gemini_bounds_silence_without_extending_shorter_deadlines() {
+        assert_eq!(output_timeout(AGY_IDLE_TIMEOUT, true), Duration::from_secs(120));
+        assert_eq!(output_timeout(Duration::from_secs(3), true), Duration::from_secs(3));
+        assert_eq!(output_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT, false), SCHEDULED_CLI_PROMPT_TIMEOUT);
+    }
 
     fn timeout(code: &'static str) -> PromptError {
         PromptError::Timeout(code.into())

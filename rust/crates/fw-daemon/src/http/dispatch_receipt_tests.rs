@@ -424,3 +424,24 @@ fn dispatch_eval_shadow_routing_is_task_specific_and_preserves_pins() {
     assert_eq!(pinned["provider"], "codex", "{pinned}");
     assert!(pinned.get("shadow").is_none());
 }
+
+#[test]
+fn read_only_reservation_skips_only_the_pr_limit() {
+    let (dir, svc, _) = session_harness();
+    let toggles = ToggleStore::new(&dir);
+    let now = Utc::now();
+    let patch = serde_json::from_value(json!({"engine_settings":{
+        "disk_free_gb":50,"tailscale_enabled":false,"tailscale_hosts":"","phone_https_bridge":false,
+        "parallel_streams":null,"slot_refill":{"enabled":false,"min_active_streams":1},
+        "limits":{"max_open_prs":1}
+    }})).unwrap();
+    toggles.apply_patch(&patch, now.timestamp_millis()).unwrap();
+    let live = delegate_guards::sample(Some(20.), Some(100.), Some(1));
+    let allowed = |read_only, mode| {
+        let status = json!({"provider_pacing_modes":{"codex":mode}});
+        delegate_guards::reserve(Some(&toggles), &svc, Some(&live), &status, "codex", read_only, now).is_ok()
+    };
+    assert!(allowed(true, "normal"));
+    assert!(!allowed(false, "normal"));
+    assert!(!allowed(true, "hold"));
+}
