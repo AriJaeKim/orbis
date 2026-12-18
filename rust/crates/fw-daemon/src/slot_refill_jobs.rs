@@ -36,8 +36,10 @@ pub(super) fn heavy(name: &str, args: &[String]) -> bool {
             let mut args = args.iter().map(String::as_str);
             let target = loop {
                 match args.next() {
-                    Some("-c") | None => return false,
+                    None => return false,
                     Some("-m" | "--") => break args.next(),
+                    Some(flag) if flag.starts_with("-m") => break flag.strip_prefix("-m"),
+                    Some(flag) if flag.starts_with("-c") => return false,
                     Some("-W" | "-X" | "--check-hash-based-pycs") => {
                         args.next();
                     }
@@ -61,8 +63,14 @@ pub(super) fn roots(rows: &HashMap<u32, (Option<u32>, bool)>) -> Option<usize> {
             continue;
         }
         let mut seen = HashSet::from([pid]);
-        count += 1;
+        let mut lowest_busy = pid;
+        let mut has_busy_parent = false;
         while let Some(id) = parent {
+            if id == pid {
+                // Only cycle members return to themselves. Keep the lowest busy PID.
+                has_busy_parent = lowest_busy != pid;
+                break;
+            }
             if !seen.insert(id) {
                 break;
             }
@@ -70,11 +78,12 @@ pub(super) fn roots(rows: &HashMap<u32, (Option<u32>, bool)>) -> Option<usize> {
                 break;
             };
             if ancestor_busy {
-                count -= 1;
-                break;
+                has_busy_parent = true;
+                lowest_busy = lowest_busy.min(id);
             }
             parent = next;
         }
+        count += usize::from(!has_busy_parent);
     }
     Some(count)
 }
@@ -101,11 +110,14 @@ pub(super) fn sample() -> Option<usize> {
     if !launchers.is_empty() {
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&launchers),
-            false,
+            true,
             kind.with_cmd(UpdateKind::Always),
         );
         for pid in launchers {
-            let p = system.process(pid)?;
+            let Some(p) = system.process(pid) else {
+                rows.remove(&pid.as_u32());
+                continue;
+            };
             let name = p.name().to_string_lossy().to_ascii_lowercase();
             rows.get_mut(&pid.as_u32())?.1 =
                 launcher_busy(name.strip_suffix(".exe").unwrap_or(&name), p.cmd())?;

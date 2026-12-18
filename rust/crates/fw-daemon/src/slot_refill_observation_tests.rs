@@ -77,6 +77,8 @@ fn slot_refill_python_distinguishes_interpreter_and_tool_flags() {
         )
     };
     assert!(busy(&["-m", "pytest", "-c", "pytest.ini"]));
+    assert!(busy(&["-mpytest", "-c", "pytest.ini"]));
+    assert!(!busy(&["-cpass", "train.py"]));
     assert!(busy(&["-I", "tools/verify.py", "-c"]));
     assert!(!busy(&["-I", "-c", "pytest"]));
 }
@@ -90,4 +92,18 @@ fn slot_refill_non_busy_parent_cycle_keeps_job_root() {
         (4, (Some(1), true)),
     ]);
     assert_eq!(jobs::roots(&rows), Some(1));
+}
+
+#[test]
+fn slot_refill_busy_cycle_counts_once_and_excludes_descendants() {
+    let mut rows = std::collections::HashMap::from([
+        (1, (Some(2), true)),
+        (2, (Some(3), true)),
+        (3, (Some(2), true)),
+    ]);
+    assert_eq!(jobs::roots(&rows), Some(1));
+    rows.insert(3, (Some(4), true));
+    rows.insert(4, (Some(2), false));
+    rows.insert(5, (None, true));
+    assert_eq!(jobs::roots(&rows), Some(2));
 }
