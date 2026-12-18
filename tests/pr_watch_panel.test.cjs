@@ -98,3 +98,15 @@ test("enable and disable PR Watch live using the primary daemon setting", async 
   assert.equal(root.querySelector("article"), null);
   assert.deepEqual(calls.filter(c => c[1] === "PUT").map(c => c[2]), [{enabled:true}, {enabled:false}]);
 });
+
+test("omit synthetic and placeholder chat IDs from watch requests", async t => {
+  const {root, calls, click, win} = await open(t, path =>
+    path === "/v1/capabilities" ? active : {watches: []});
+  const url = "https://github.com/owner/repo/pull/7";
+  for (const id of ["schedule:123", "subs-console", "-invalid", "a".repeat(65)]) {
+    win.__fwActiveChatThreadId = id;
+    root.querySelector("input").value = url;
+    await click("Watch PR");
+    assert.deepEqual(calls.filter(([path]) => path === "/v1/prs/watch").at(-1)[2], {url});
+  }
+});

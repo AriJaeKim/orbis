@@ -100,6 +100,7 @@ function mountPanels(handler) {
     };
   };
   const win = {__fwActiveChatThreadId: "thr_ops"};
+  vm.runInNewContext(readFileSync(path.join(rootDir, "web/assets/operator_panel.js"), "utf8"), {window: win});
   vm.runInNewContext(source, {
     window: win,
     document: doc,
@@ -115,7 +116,7 @@ function mountPanels(handler) {
     encodeURIComponent
   });
   const api = win.fwOpsPanels.mount(monitor);
-  return { monitor, api, calls, doc };
+  return { monitor, api, calls, doc, win };
 }
 
 test("module hygiene: under 450 lines, zero innerHTML, registered in web_ui/embedded_assets.rs and index.html", () => {
@@ -129,7 +130,7 @@ test("module hygiene: under 450 lines, zero innerHTML, registered in web_ui/embe
 });
 
 test("renders live telemetry, wake, prs, delegates, experiments, reviews, and diagnostics", async () => {
-  const { monitor, api, calls } = mountPanels((url, method) => {
+  const { monitor, api, calls, win } = mountPanels((url, method) => {
     if (url === "/v1/telemetry/resources") {
       return { status: 200, body: { samples: [{ sampled_at_ms: 1700000000000, pid: 4242, cpu_percent: 12.5, resident_bytes: 104857600 }] } };
     }
@@ -256,6 +257,12 @@ test("renders live telemetry, wake, prs, delegates, experiments, reviews, and di
   findNode(findNode(monitor, n => n.id === "fwOpsPrs"), n => n.tagName === "INPUT").value = url;
   await findNode(monitor, n => n.textContent === "Watch PR").click();
   assert.deepEqual(calls.find(c => c.url === "/v1/prs/watch").body, {url, thread_id: "thr_ops"});
+  for (const id of ["schedule:123", "subs-console"]) {
+    win.__fwActiveChatThreadId = id;
+    findNode(findNode(monitor, n => n.id === "fwOpsPrs"), n => n.tagName === "INPUT").value = url;
+    await findNode(monitor, n => n.textContent === "Watch PR").click();
+    assert.deepEqual(calls.filter(c => c.url === "/v1/prs/watch").at(-1).body, {url});
+  }
   await findNode(monitor, n => n.textContent === "Poll now").click();
   await findNode(monitor, n => n.textContent === "Clear hold").click();
   await findNode(monitor, n => n.textContent === "CI logs").click();
