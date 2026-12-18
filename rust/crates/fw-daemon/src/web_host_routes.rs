@@ -1001,10 +1001,9 @@ pub(crate) mod tests {
         let cfg = WebHostConfig::new()
             .with_prompt_threads(Arc::new(Mutex::new(store.clone())))
             .with_prompt_executor(executor.clone());
-        let providers =
-            json!({"bonsai":{"enabled":true,"models":[crate::native_harness::DEFAULT_BONSAI_MODEL]}});
+        let (status, providers) = cloud_snapshot_for_test()().unwrap();
         let snap = Snapshot {
-            status: &json!({}),
+            status: &status,
             providers: &providers,
         };
         for prompt in ["next", "again"] {
