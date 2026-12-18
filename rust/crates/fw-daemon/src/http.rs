@@ -7025,7 +7025,7 @@ mod tests {
 
         let config_json = br#"{"existing":7,"provider_pacing_modes":{"old":"hold"},"credential_note":"sk-test-secret-value","providers":{"anthropic":{"auth_mode":"subscription","protocol":"anthropic"}}}"#;
         std::fs::write(skill.join("config.json"), config_json).unwrap();
-        for mode in ["auto", "normal", "catch_up", "slow", "burn", "hold", "never_hold"] {
+        for mode in ["auto", "normal", "catch_up", "slow", "burn", "hold", "never_hold", "never_hold_slow"] {
             let body = json!({"provider_id":"anthropic","mode":mode}).to_string();
             let req = format!("POST /v1/providers/pacing-mode HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\nContent-Length: {}\r\n\r\n{body}", body.len());
             assert!(exchange(req.into_bytes()).starts_with(b"HTTP/1.1 200"), "{mode}");

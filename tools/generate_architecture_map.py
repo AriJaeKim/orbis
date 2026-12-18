@@ -232,6 +232,7 @@ flowchart TD
     Delegates --> Router
     RAG --> Router
     Meters --> Router
+    Router --> Pacing["Never hold / Never hold (slow) - slow admits one worker on an idle host"]
     Router --> Providers["External / local providers · Claude / Codex / Gemini (AGY) / Qwen4 / Bonsai / Colab"]
     Bridge --> ClientCLI["T3 Code"]
 ```

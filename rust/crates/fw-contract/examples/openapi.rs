@@ -92,6 +92,10 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         ("POST", AUTH_LOGOUT) => read(content::<SessionResponse>(schemas)),
         ("GET", "/v1/providers") => read(content::<ProvidersResponse>(schemas)),
         ("GET", "/v1/providers/auth") => read(content::<ProviderAuthResponse>(schemas)),
+        ("POST", "/v1/providers/pacing-mode") => write(
+            content::<ProviderPacingRequest>(schemas),
+            content::<ProviderPacingResponse>(schemas),
+        ),
         ("GET", "/v1/toggles") => read(content::<TogglesResponse>(schemas)),
         ("POST" | "PATCH", "/v1/toggles") => write(
             content::<TogglePatch>(schemas),

@@ -5,7 +5,13 @@ use std::sync::Arc;
 
 #[test]
 fn never_hold_skips_only_meter_pacing_across_aliases() {
-    let bypass = json!({"provider_pacing_modes":{"openai":"never_hold"}});
+    for mode in ["never_hold", "never_hold_slow"] {
+        check_meter_bypass(mode);
+    }
+}
+
+fn check_meter_bypass(mode: &str) {
+    let bypass = json!({"provider_pacing_modes":{"openai":mode}});
     let mut paced = normal();
     paced["meters"]["codex"]["pacing_mode"] = json!("slow");
     assert_eq!(pacing_gate(&paced, &json!({}), "codex"), ProviderGateDecision::StepDown);
@@ -372,7 +378,7 @@ fn slot_refill_reloads_policy_before_approving_prepared_prompt() {
 
 #[test]
 fn slot_refill_rechecks_locked_concurrency_and_ram_limits() {
-    for expected in ["stream_limit", "ram_guard"] {
+    for (expected, slow) in [("stream_limit", false), ("ram_guard", false), ("stream_limit", true)] {
         let root = crate::storage::tests::TempDir::new("refill-tighten");
         let dir = root.path().join("daemon");
         let (_ledger, _, _, _) = queued(&dir);
@@ -391,7 +397,13 @@ fn slot_refill_rechecks_locked_concurrency_and_ram_limits() {
         tick(&dir, &normal(), Some(epoch_now()), || {
             samples += 1;
             if samples == 2 {
-                if expected == "stream_limit" {
+                if slow {
+                    let patch = serde_json::from_value(json!({"provider_pacing":{
+                        "codex":{"mode":"never_hold_slow"}, "claude":{"mode":"never_hold_slow"},
+                        "gemini":{"mode":"never_hold_slow"}
+                    }})).unwrap();
+                    store.apply_patch(&patch, 456).unwrap();
+                } else if expected == "stream_limit" {
                     engine["limits"]["max_concurrent_agents"] = json!(1);
                 } else {
                     engine["slot_refill"]["max_ram_pct"] = json!(35);

@@ -138,7 +138,7 @@ The [Model Drift panel](../web/assets/model_drift_panel.js) reads health, saves 
 
 Delegate targets include Claude, Codex and Gemini (Agy). Qwen4/Colibri, Bonsai, Colab and registered loopback HTTP providers receive bounded text only. Text-only requests never fall back to a CLI. Custom CLIs need a loopback text bridge. Add endpoints under Providers and select a worker in Web delegation settings or Desktop Threads.
 
-**Never hold (Live & Wired).** Select Never hold per provider in pacing settings (`never_hold` via `POST /v1/providers/pacing-mode` or `provider_pacing` in `POST /v1/toggles`). It skips meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. Select Auto to return to automatic pacing.
+**Never hold (Live & Wired).** Select Never hold per provider in pacing settings (`never_hold` via `POST /v1/providers/pacing-mode` or `provider_pacing` in `POST /v1/toggles`). Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. Both skip meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. Select Auto to return to automatic pacing.
 
 **Worker routing (Live & Wired).** Workers stop at 85% session or weekly usage. Blind reviews require `author_provider` and `reviewer_family`. ML work is restricted to Astra 6.3 and Neon. Auto delegates check ranked alternatives before launch. The `routing` receipt records the selected provider, model, effort, node, mode, reason and failed candidates.
 
@@ -171,7 +171,7 @@ Source · [http/delegate_guards](../rust/crates/fw-daemon/src/http/delegate_guar
 | Pacing modes | `/v1/pacing`, `/v1/providers/pacing-mode` |
 | Usage meters & token economics | `/v1/token-economics` |
 
-Provider pacing modes accepted by Desktop and the daemon write route · `auto`, `normal`, `catch_up`, `slow`, `burn`, `hold`, `never_hold`
+Provider pacing modes accepted by Desktop and the daemon write route · `auto`, `normal`, `catch_up`, `slow`, `burn`, `hold`, `never_hold`, `never_hold_slow`
 
 Source · [http/rw_options](../rust/crates/fw-daemon/src/http/rw_options.rs), [meters](../rust/crates/fw-daemon/src/meters.rs), [token_economics](../rust/crates/fw-daemon/src/token_economics.rs), [balance_input](../rust/crates/fw-daemon/src/balance_input.rs), [colab_pacing](../rust/crates/fw-daemon/src/colab_pacing.rs)
 

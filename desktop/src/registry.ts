@@ -17,7 +17,7 @@ import {
   type ValidationErrorV1,
 } from "./types";
 
-export const PACING_MODES: PacingMode[] = ["auto", "normal", "catch_up", "slow", "burn", "hold", "never_hold"];
+export const PACING_MODES: PacingMode[] = ["auto", "normal", "catch_up", "slow", "burn", "hold", "never_hold", "never_hold_slow"];
 const aliasGroups = [["claude", "anthropic"], ["codex", "openai"], ["gemini", "antigravity", "agy"]];
 export function pacingAliases(id: string): readonly string[] {
   return aliasGroups.find(group => group.includes(id)) ?? [id];

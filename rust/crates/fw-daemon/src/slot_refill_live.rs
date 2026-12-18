@@ -619,6 +619,13 @@ pub(crate) fn tick(
                                     let cap = crate::engine_limits_gate::refill_capacity(
                                         settings, &fresh, live_burn,
                                     );
+                                    let cap = if crate::web_host_routes::never_hold_slow(
+                                        &modes, Some(settings), &candidate.provider,
+                                    ) {
+                                        cap.min(1)
+                                    } else {
+                                        cap
+                                    };
                                     (&fresh, cap)
                                 } else {
                                     ram = sample_ram();

@@ -222,7 +222,7 @@ fn post_toggles_accepts_ui_provider_pacing_with_burn_mode_aliases() {
     let now = at_now();
     let hdr = auth_hdr();
 
-    let payload = br#"{"provider_pacing":{"claude":{"mode":"burn"},"gemini":{"mode":"slow"},"codex":{"mode":"never_hold"}},"burn_mode":{"anthropic":true,"gemini":false}}"#;
+    let payload = br#"{"provider_pacing":{"claude":{"mode":"burn"},"gemini":{"mode":"never_hold_slow"},"codex":{"mode":"never_hold"}},"burn_mode":{"anthropic":true,"gemini":false}}"#;
     let h = format!("{hdr}Content-Length: {}\r\n", payload.len());
     let resp = route_with_toggles(
         &req_bytes("POST", "/v1/toggles", &h, payload),
@@ -235,7 +235,8 @@ fn post_toggles_accepts_ui_provider_pacing_with_burn_mode_aliases() {
     let body = parsed_body(&resp);
     assert_eq!(body["ok"], true);
     assert_eq!(body["provider_pacing"]["claude"]["mode"], "burn");
-    assert_eq!(body["provider_pacing"]["gemini"]["mode"], "slow");
+    assert_eq!(body["provider_pacing"]["gemini"]["mode"], "never_hold_slow");
+    assert_eq!(store.load().unwrap().provider_pacing["gemini"].mode.as_deref(), Some("never_hold_slow"));
     assert_eq!(body["provider_pacing"]["codex"]["mode"], "never_hold");
     assert_eq!(store.load().unwrap().provider_pacing["codex"].mode.as_deref(), Some("never_hold"));
     assert_eq!(body["toggles"]["providers"]["claude"]["burn_mode"], true);

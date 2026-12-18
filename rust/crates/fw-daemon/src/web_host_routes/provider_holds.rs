@@ -78,13 +78,21 @@ pub(crate) fn provider_name_aliases(provider: &str) -> &'static [&'static str] {
 
 /// Only an operator mode may override a meter's pacing recommendation.
 pub(crate) fn never_hold(status: &Value, toggles: Option<&ToggleState>, provider: &str) -> bool {
+    pacing_override(status, toggles, provider, &["never_hold", "never_hold_slow"])
+}
+
+pub(crate) fn never_hold_slow(status: &Value, toggles: Option<&ToggleState>, provider: &str) -> bool {
+    pacing_override(status, toggles, provider, &["never_hold_slow"])
+}
+
+fn pacing_override(status: &Value, toggles: Option<&ToggleState>, provider: &str, modes: &[&str]) -> bool {
     std::iter::once(provider)
         .chain(provider_name_aliases(provider).iter().copied())
         .any(|key| {
             toggles
                 .and_then(|t| t.provider_pacing.get(key)?.mode.as_deref())
                 .or_else(|| status["provider_pacing_modes"][key].as_str())
-                == Some("never_hold")
+                .is_some_and(|mode| modes.contains(&mode))
         })
 }
 

@@ -35,6 +35,7 @@ export const PACING_LABEL: Record<PacingMode, string> = {
   burn: "Burn",
   hold: "Hold",
   never_hold: "Never hold",
+  never_hold_slow: "Never hold (slow)",
 };
 
 export const PACING_HINT: Record<PacingMode, string> = {
@@ -44,6 +45,7 @@ export const PACING_HINT: Record<PacingMode, string> = {
   catch_up: "Spend faster until usage is back on pace.",
   burn: "Ignore over-pace holds under the hard cap.",
   hold: "Hold new work on this provider.",
+  never_hold_slow: "Skip pacing delays. Start one worker when the host is idle. Hard limits still apply.",
   never_hold: "Skip pacing delays. Explicit holds and hard limits still apply.",
 };
 

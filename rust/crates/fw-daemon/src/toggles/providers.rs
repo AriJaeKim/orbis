@@ -3,7 +3,7 @@ use super::*;
 pub(crate) fn validate_pacing_mode(mode: &str) -> bool {
     matches!(
         mode,
-        "auto" | "normal" | "catch_up" | "slow" | "burn" | "hold" | "never_hold"
+        "auto" | "normal" | "catch_up" | "slow" | "burn" | "hold" | "never_hold" | "never_hold_slow"
     )
 }
 

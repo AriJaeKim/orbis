@@ -128,7 +128,7 @@ export interface ProviderRegistryEnvelopeV1 {
 
 /// normal: follow even pace · catch_up: spend faster to get back to pace · burn: bypass over-pace holds (hard cap
 /// still applies) · hold: start no new work.
-export type PacingMode = "auto" | "normal" | "catch_up" | "slow" | "burn" | "hold" | "never_hold";
+export type PacingMode = "auto" | "normal" | "catch_up" | "slow" | "burn" | "hold" | "never_hold" | "never_hold_slow";
 
 export interface ProviderPacing {
   provider_id: string;

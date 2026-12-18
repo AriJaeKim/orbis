@@ -212,12 +212,28 @@ fn dispatch_eval_t3_journal_replay_and_verified_profile() {
 
 #[test]
 fn dispatch_eval_t3_concurrent_prepares_share_engine_limit() {
+    concurrent_prepares(false);
+}
+
+#[test]
+fn never_hold_slow_serializes_concurrent_prepares_until_completion() {
+    concurrent_prepares(true);
+}
+
+fn concurrent_prepares(slow: bool) {
     let (dir, svc, _) = session_harness();
     let toggles = ToggleStore::new(&dir);
+    if slow {
+        let patch = serde_json::from_value(json!({"provider_pacing":{
+            "codex":{"mode":"never_hold_slow"}, "claude":{"mode":"never_hold_slow"},
+            "gemini":{"mode":"never_hold_slow"}
+        }})).unwrap();
+        toggles.apply_patch(&patch, Utc::now().timestamp_millis()).unwrap();
+    }
     let patch = serde_json::from_value(json!({"engine_settings":{
         "disk_free_gb":50,"tailscale_enabled":false,"tailscale_hosts":"","phone_https_bridge":false,
         "parallel_streams":null,"slot_refill":{"enabled":false,"min_active_streams":1},
-        "limits":{"max_concurrent_agents":1}
+        "limits":{"max_concurrent_agents":if slow { 4 } else { 1 }}
     }})).unwrap();
     toggles.apply_patch(&patch, Utc::now().timestamp_millis()).unwrap();
     let policy = AutoPolicyStore::new(&dir);
