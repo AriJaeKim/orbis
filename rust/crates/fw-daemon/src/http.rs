@@ -7036,7 +7036,7 @@ mod tests {
         assert!(!skill.join("config.json").exists());
 
         let config_json = br#"{
-            "existing":7,"provider_pacing_modes":{"old":"hold"},
+            "existing":7,"provider_pacing_modes":{"old":"hold","antigravity":"hold"},
             "credential_note":"sk-test-secret-value",
             "providers":{
                 "antigravity":{"auth_mode":"subscription","protocol":"gemini"},
@@ -7052,6 +7052,8 @@ mod tests {
             let req = format!("{method} /v1/{route} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\nContent-Length: {}\r\n\r\n{payload}", payload.len());
             assert!(exchange(req.into_bytes()).starts_with(b"HTTP/1.1 200"), "{method} {route}");
             let saved: Value = serde_json::from_slice(&std::fs::read(skill.join("config.json")).unwrap()).unwrap();
+            assert!(saved["provider_pacing_modes"].get("antigravity").is_none());
+            assert_eq!(saved["provider_pacing_modes"]["old"], "hold");
             assert_eq!(saved["provider_pacing_modes"]["gemini"], expected);
             assert_eq!(ToggleStore::new(&daemon).load().unwrap().provider_pacing["gemini"].mode.as_deref(), Some(expected));
         }

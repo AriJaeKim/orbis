@@ -92,14 +92,17 @@ pub(crate) fn overlay_persisted_pacing_modes(
     // Dispatch checks every cloud alias. Drop stale snapshot/config aliases first,
     // then restore every explicit toggle, including independent operator holds.
     for (key, _) in &persisted {
-        if matches!(key.as_str(), "gemini" | "antigravity" | "agy" | "claude" | "anthropic" | "openai" | "codex") {
-            for alias in crate::web_host_routes::provider_name_aliases(key) {
-                modes.remove(*alias);
-            }
-        }
+        clear_cloud_aliases(modes, key);
     }
     for (k, m) in persisted {
         modes.insert(k, Value::String(m));
+    }
+}
+
+pub(crate) fn clear_cloud_aliases(modes: &mut serde_json::Map<String, Value>, key: &str) {
+    if matches!(key, "gemini" | "antigravity" | "agy" | "claude" | "anthropic" | "openai" | "codex") {
+        let aliases = crate::web_host_routes::provider_name_aliases(key);
+        modes.retain(|id, _| !aliases.iter().any(|alias| id.eq_ignore_ascii_case(alias)));
     }
 }
 

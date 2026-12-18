@@ -113,9 +113,13 @@ pub(crate) fn held_with_modes(
     effective_modes: &Value,
 ) -> bool {
     let aliases = provider_name_aliases(provider);
+    let has_toggle = toggles.is_some_and(|t| {
+        std::iter::once(provider).chain(aliases.iter().copied())
+            .any(|key| t.provider_pacing.get(key).is_some_and(|p| p.mode.is_some()))
+    });
     let check_name = |k: &str| {
-        if let Some(modes) = status.get("provider_pacing_modes").and_then(Value::as_object)
-            && modes.get(k).is_some_and(value_is_hold_mode)
+        if value_is_hold_mode(&effective_modes["provider_pacing_modes"][k])
+            || (!has_toggle && value_is_hold_mode(&status["provider_pacing_modes"][k]))
         {
             return true;
         }

@@ -292,10 +292,9 @@ fn pacing_gate_with_toggles(
     toggles: Option<&ToggleState>,
     provider: &str,
 ) -> ProviderGateDecision {
-    use crate::web_host_routes::{endpoint_is_held, provider_name_aliases};
+    use crate::web_host_routes::provider_name_aliases;
     let never_hold = crate::web_host_routes::never_hold(modes, toggles, provider);
     if crate::web_host_routes::held_with_modes(status, &Value::Null, toggles, provider, modes)
-        || endpoint_is_held(modes, &Value::Null, toggles, provider)
     {
         return ProviderGateDecision::Hold;
     }

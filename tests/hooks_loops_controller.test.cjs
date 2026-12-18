@@ -559,3 +559,18 @@ test("custom and Run Now schedules pin explicit providers only", async () => {
   assert.notEqual(next.scheduleId, first.scheduleId);
   assert.equal(srv.schedules.get(next.scheduleId).use_schedule_provider, true);
 });
+
+test("Run Now upgrades legacy custom providers and stops on failed upgrade", async () => {
+  const srv = createServer();
+  const c = mod.createController({ fetch: srv.fetch });
+  const { item } = await c.createCustomLoop({ name: "Legacy", prompt: "Check fleet", cadence: "1d", provider: "gemini" });
+  const rec = srv.schedules.get(item.id);
+  rec.use_schedule_provider = false;
+  await c.loadSchedules();
+  srv.failNext.set("PATCH /v1/schedules/" + item.id, 503);
+  assert.equal((await c.runLoopNow(item.id)).ok, false);
+  assert.equal(rec.runs, 0);
+  assert.equal((await c.runLoopNow(item.id)).ok, true);
+  assert.equal(rec.use_schedule_provider, true);
+  assert.equal(rec.runs, 1);
+});

@@ -403,7 +403,7 @@ fn dispatch_eval_shadow_routing_is_task_specific_and_preserves_pins() {
     assert!(!reserve("never_hold"), "a saved hold wins across aliases");
     toggles.apply_patch(&pacing("never_hold"), now.timestamp_millis()).unwrap();
     assert!(reserve("step_down"));
-    assert!(!reserve("hold"));
+    assert!(reserve("hold"), "an explicit mode supersedes a stale alias snapshot");
     toggles.apply_patch(&pacing("catch_up"), now.timestamp_millis()).unwrap();
     let mut rules = crate::auto_task_routing::default_rules();
     let standard = rules

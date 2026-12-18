@@ -330,7 +330,7 @@
     function toCustomLoop(rec) {
       const known = rec.status === STATUS_ACTIVE || rec.status === STATUS_PAUSED;
       return { id: rec.id, name: rec.name, prompt: rec.prompt, cadence: cadenceToText(rec.cadence), provider: rec.provider || DEFAULT_PROVIDER,
-        active: known ? rec.status === STATUS_ACTIVE : null, status: known ? rec.status : STATUS_UNKNOWN, isCustom: true };
+        active: known ? rec.status === STATUS_ACTIVE : null, status: known ? rec.status : STATUS_UNKNOWN, isCustom: true, useScheduleProvider: rec.use_schedule_provider === true };
     }
     async function loadSchedules() {
       const routes = await getV1Routes();
@@ -386,7 +386,18 @@
       return entry.category === "autopilot" ? "autopilot" : CUSTOM_CATEGORY;
     }
     async function runLoopNow(id) {
-      if (state.customLoops.has(id)) return runSchedule(id);
+      const custom = state.customLoops.get(id);
+      if (custom) {
+        if (custom.provider !== DEFAULT_PROVIDER && !custom.useScheduleProvider) {
+          const path = (await routeFor("getSchedules", SCHEDULES_PATH)) + "/" + encodeURIComponent(id);
+          const res = await call("PATCH", path, { use_schedule_provider: true });
+          if (!res.ok) return res;
+          const rec = res.data && res.data.schedule;
+          if (!rec || rec.id !== id || rec.use_schedule_provider !== true) return fail("missing_schedule_record", res.status);
+          state.customLoops.set(id, toCustomLoop(rec));
+        }
+        return runSchedule(id);
+      }
       const entry = state.loops.get(id);
       if (!entry) return fail("unknown_loop_id");
       const errors = validateLoopFields({ prompt: entry.prompt, cadence: entry.cadence });

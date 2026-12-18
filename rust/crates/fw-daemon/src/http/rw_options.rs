@@ -298,6 +298,7 @@ pub(crate) fn save_pacing_patch(
     let result = store.apply_patch_with_mirror(patch, now_ms, |state| {
         for (id, entry) in patch.provider_pacing.iter().flatten() {
             if entry.as_ref().is_none_or(|p| p.mode.is_some()) {
+                crate::runtime::clear_cloud_aliases(&mut modes, id);
                 modes.remove(id);
             }
         }
