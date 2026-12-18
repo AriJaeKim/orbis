@@ -58,3 +58,36 @@ test("unknown phases, authors and invalid counts are rejected", () => {
   for (const raw of [{ phase: "fast" }, { author_provider: "auto" }, { stall_count: -1 },
     { stall_count: 1.5 }, { stall_count: 2 ** 32 }]) assert.throws(() => context(raw));
 });
+
+test("all contract author providers including gemini, agy and qwen4 are accepted", () => {
+  for (const author_provider of ["claude", "codex", "antigravity", "gemini", "agy", "bonsai", "qwen4"]) {
+    const parsed = context({ phase: "audit", blind_review: true, author_provider });
+    assert.equal(parsed.author_provider, author_provider);
+    const { ui, author } = fixture();
+    ui.load({ phase: "audit", blind_review: true, author_provider });
+    assert.equal(author.value, author_provider);
+    assert.equal(ui.read().author_provider, author_provider);
+  }
+});
+
+test("load handles unknown compute values gracefully without aborting edit dialogs", () => {
+  const { ui, phase, stalls, author, blind } = fixture();
+  assert.doesNotThrow(() => ui.load({ phase: "triage", stall_count: 1, author_provider: "future_ai", blind_review: false }));
+  assert.equal(phase.value, "triage");
+  assert.equal(stalls.value, "1");
+  assert.equal(author.value, "");
+  assert.equal(blind.checked, false);
+  const untouched = {};
+  ui.apply(untouched, true);
+  assert.deepEqual(untouched, {}, "untouched edit omits compute to preserve server state");
+
+  assert.doesNotThrow(() => ui.load({ phase: "future_phase", stall_count: -5, author_provider: "future_ai" }));
+  assert.equal(phase.value, "");
+  assert.equal(ui.read(), null);
+  const untouchedUnknownPhase = {};
+  ui.apply(untouchedUnknownPhase, true);
+  assert.deepEqual(untouchedUnknownPhase, {});
+
+  assert.doesNotThrow(() => ui.load("not-an-object"));
+  assert.equal(ui.read(), null);
+});

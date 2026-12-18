@@ -71,6 +71,12 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let explicit_effort = run
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
         let requested_auto = explicit_provider.is_none();
         let compute = run
             .compute
@@ -131,7 +137,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             },
             provider,
             model,
-            effort: run.reasoning_effort.clone(),
+            effort: explicit_effort,
             project: None,
             attachments: Vec::new(),
             history: Vec::new(),
