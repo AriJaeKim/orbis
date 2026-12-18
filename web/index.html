@@ -35707,6 +35707,33 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         return snap;
       }
 
+      async function readTurnMessages(signal = AbortSignal.timeout(TRACE_TIMEOUT_MS)) {
+        const res = await fetch("/v1/threads/" + encodeURIComponent(threadId),
+          { cache: "no-store", signal });
+        if (!res.ok) return null;
+        const data = await res.json();
+        const msgs = data?.messages || data?.thread?.messages;
+        if (!Array.isArray(msgs) || !current()) return null;
+        return msgs;
+      }
+      turn.snapshotHistory = async (signal) => {
+        const SNAPSHOT_TIMEOUT_MS = 300;
+        const snapshot = new AbortController();
+        const abort = () => snapshot.abort();
+        if (signal?.aborted) abort();
+        signal?.addEventListener("abort", abort, { once: true });
+        const timer = setTimeout(abort, SNAPSHOT_TIMEOUT_MS);
+        try {
+          turn.priorMessageCount = (await readTurnMessages(snapshot.signal))?.length;
+        } catch (_) {
+          // Still send, but never infer success from an unknown history.
+          turn.priorMessageCount = undefined;
+        } finally {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", abort);
+        }
+      };
+
       // A dropped POST does not cancel a daemon turn. Never enqueue a confirmed run again.
       turn.recoverReply = async (prompt, signal) => {
         const RETRY_MS = 1000;
@@ -35716,14 +35743,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         let finished = 0;
         async function findSavedReply() {
           try {
-            const res = await fetch("/v1/threads/" + encodeURIComponent(threadId),
-              { cache: "no-store", signal: AbortSignal.timeout(TRACE_TIMEOUT_MS) });
-            if (!res.ok) return null;
-            const data = await res.json();
-            const msgs = data?.messages || data?.thread?.messages;
-            if (!Array.isArray(msgs) || signal.aborted || !current()) return null;
+            if (!Number.isInteger(turn.priorMessageCount)) return null;
+            const msgs = await readTurnMessages();
+            if (!msgs || signal.aborted || !current()) return null;
             const index = msgs.findLastIndex(msg => msg?.role === "user" && msg.content === prompt);
-            const reply = index >= 0 && msgs[index + 1];
+            const reply = index >= turn.priorMessageCount && msgs[index + 1];
             // Allow for clock skew and second-resolution daemon timestamps.
             if (reply?.role === "assistant" && Date.parse(reply.created_at) >= turn.startedAt - 15_000) {
               return { ok: true, reply: reply.content, message_id: reply.id, thread_id: threadId };
@@ -35776,7 +35800,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
               if (!current() || signal.aborted) break;
               if (page?.hidden || resumed) continue;
             }
-            if (expired || (snap && !snap.found) || (finished && lastSeen - finished >= SAVE_GRACE_MS)) {
+            if (expired || (turn.accepted && snap && !snap.found) || (finished && lastSeen - finished >= SAVE_GRACE_MS)) {
               const saved = await findSavedReply();
               if (saved) return saved;
               if (page?.hidden || resumed) continue;
@@ -37154,9 +37178,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const text = String(message || "").trim();
       if (!text) return false;
       const steerTime = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-      const turn = window.__fwWorkingTurn;
+      const active = window.__fwActiveChatThreadId;
+      const mapped = window.__fwWorkingTurns?.get(_fwViewedTurnKey());
+      const fallback = mapped ? null : window.__fwWorkingTurn;
+      const threadKey = String(active === undefined ? fallback?.threadId || "" : active || "");
+      const turn = mapped || (String(fallback?.threadId || "") === threadKey ? fallback : null);
       const promptId = turn?.promptId || "";
-      const threadKey = String(turn?.threadId || window.__fwActiveChatThreadId || "");
       if (queuedId && !promptId && !demo) return false;
       const steerEntry = addEntry("user", "You", text, {
         isSteer: true,
@@ -37462,6 +37489,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (!host) return;
       host.innerHTML = "";
       state.attachments.forEach((item) => {
+        if (!item) return;
         const name = typeof item === "string" ? item : String(item?.name || "file");
         const sizeLabel = typeof item === "object" && item?.size ? (" (" + formatAttachSize(item.size) + ")") : "";
         const chip = document.createElement("span");
@@ -38428,20 +38456,22 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const post = () => window.fwClaudePermissionMode
         ? window.fwClaudePermissionMode.postWithFallback(postBody, promptBody, (hint) => showToast(hint))
         : postBody(promptBody);
-      const { resp, data } = await sendThreadPrompt(async () => {
-        return post().catch(async err => {
-          const turn = liveTurn;
-          if (ac.signal.aborted || !replyThreadId || turn?.threadId !== replyThreadId
-              || turn.promptId !== activePromptId || !turn.accepted) throw err;
-          const recovered = await turn.recoverReply(prompt, ac.signal);
-          if (ac.signal.aborted) throw ac.signal.reason;
-          return { ok: recovered.ok, json: async () => recovered };
-        });
-      }, submitOpts?.receipt || $("composerOutputBody"), ac, () => {
+      const recover = async err => {
+        if (ac.signal.aborted || !replyThreadId || liveTurn?.threadId !== replyThreadId
+            || liveTurn.promptId !== activePromptId || !liveTurn.recoverReply) throw err;
+        const data = await liveTurn.recoverReply(prompt, ac.signal);
+        if (ac.signal.aborted) throw ac.signal.reason;
+        return { resp: { ok: data.ok }, data };
+      };
+      if (replyThreadId && liveTurn?.threadId === replyThreadId && liveTurn.promptId === activePromptId) {
+        await liveTurn.snapshotHistory?.(ac.signal);
+        if (ac.signal.aborted) throw ac.signal.reason;
+      }
+      const { resp, data } = await sendThreadPrompt(post, submitOpts?.receipt || $("composerOutputBody"), ac, () => {
         // Explicit consent is scoped to this request. Do not approve a worker
         // exception, change the user's default or re-read the current composer.
         promptBody = inlinePromptBody(promptBody);
-      });
+      }, recover);
       if (!resp.ok || !data.ok) {
         const rawErr = data && data.error;
         const errMsg = (rawErr && typeof rawErr === "object")
@@ -38539,12 +38569,21 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   function inlinePromptBody(body) {
     return JSON.stringify({ ...JSON.parse(body), delegate_mode: "off" });
   }
-  async function sendThreadPrompt(send, receipt, controller, confirmInline) {
+  async function sendThreadPrompt(send, receipt, controller, confirmInline, recover) {
     const { signal } = controller;
     for (;;) {
       if (signal?.aborted) { const err = new Error("Aborted"); err.name = "AbortError"; throw err; }
-      const resp = await send();
-      const data = await resp.json().catch(() => ({ ok: false, error: resp.ok ? "invalid_response" : ("HTTP " + resp.status) }));
+      let resp, data;
+      try {
+        resp = await send();
+        data = await resp.json();
+      } catch (err) {
+        // An interrupted POST or success body may already have executed. Only read back.
+        if (signal?.aborted) throw signal.reason || err;
+        if (recover && (!resp || resp.ok)) return recover(err);
+        if (!resp) throw err;
+        data = { ok: false, error: resp.ok ? "invalid_response" : ("HTTP " + resp.status) };
+      }
       const code = data.error?.code ?? data.error;
       if (resp.status === 409 && code === "auto_delegate_requires_confirmation" && confirmInline) {
         await new Promise(resolve => {
@@ -66293,6 +66332,16 @@ function fwRecentWork(host, work) {
     } catch (_) {}
   }
 
+  function clearThreadLoad() {
+    nativeT3 = null;
+    if (typeof loadThread !== 'undefined' && loadThread && loadThread._abort) {
+      try { loadThread._abort.abort("superseded"); } catch (_) {}
+      loadThread._abort = null;
+    }
+    const target = (isDockedOrch && orchStream) ? orchStream : streamEl;
+    if (target) target._fwDelegate = null;
+  }
+
   mainConsoleBtn.addEventListener("click", () => loadThread(MAIN_CONSOLE_ID));
 
   function isMainConsoleThread(t) {
@@ -66752,6 +66801,7 @@ function fwRecentWork(host, work) {
   }
 
   function resetToNewChat() {
+    if (typeof clearThreadLoad === 'function') clearThreadLoad();
     setActiveChatThread(null);
     window.__fwSyncComposerButtons?.();
     window.chatContext?.select();
@@ -69205,11 +69255,7 @@ function fwRecentWork(host, work) {
     if (tid !== MAIN_CONSOLE_ID && (prevTid === MAIN_CONSOLE_ID || !prevTid)) {
       saveMainConsoleSnapshot();
     }
-    nativeT3 = null;
-    if (loadThread._abort) {
-      try { loadThread._abort.abort("superseded"); } catch (_) {}
-      loadThread._abort = null;
-    }
+    clearThreadLoad();
     setActiveChatThread(tid);
     window.__fwSyncComposerButtons?.();
     window.chatContext?.select(known);
@@ -69237,7 +69283,6 @@ function fwRecentWork(host, work) {
     }
     if (String(tid).startsWith("schedule:")) return openScheduleAsThread(tid.slice(9), opts?.schedule);
     const tsDirect = (isDockedOrch && orchStream) ? orchStream : streamEl;
-    if (tsDirect) tsDirect._fwDelegate = null;
     if (t3Thread) {
       const title = t3Thread.title || t3Thread.id;
       nativeT3 = { tid, id: t3Thread.id, work: t3Thread, thread: { title, source: "T3", model: t3Thread.model },
@@ -83752,7 +83797,7 @@ html.fw-pip-mode body { font-size: 13px; }
     const orchPage = document.getElementById("orchPage");
     const orchStream = document.getElementById("orchStream");
     if (orchPage && orchPage.classList.contains("is-docked-main") && orchStream) return orchStream;
-    return orchStream || document.getElementById("chatsMessageStream");
+    return document.getElementById("chatsMessageStream");
   }
 
   const SUBS_TOP_THRESHOLD_PX = 48;
@@ -83764,7 +83809,7 @@ html.fw-pip-mode body { font-size: 13px; }
     const dist = stream.scrollHeight - stream.clientHeight - stream.scrollTop;
     btn.hidden = dist <= BOTTOM_THRESHOLD_PX;
     const top = document.getElementById("fwSubsScrollTopBtn");
-    top.hidden = window.__fwActiveChatThreadId !== "subs-console" || stream.scrollTop <= SUBS_TOP_THRESHOLD_PX;
+    if (top) top.hidden = window.__fwActiveChatThreadId !== "subs-console" || stream.scrollTop <= SUBS_TOP_THRESHOLD_PX;
   }
   window.__fwSyncScrollBottomBtn = syncScrollBottomBtn;
 
@@ -83774,7 +83819,7 @@ html.fw-pip-mode body { font-size: 13px; }
     const chatStream = document.getElementById("chatsMessageStream");
     if (!btn) return;
 
-    document.getElementById("fwSubsScrollTopBtn").addEventListener("click", () => {
+    document.getElementById("fwSubsScrollTopBtn")?.addEventListener("click", () => {
       const stream = getActiveStream();
       if (!stream || window.__fwActiveChatThreadId !== "subs-console") return;
       try { stream.scrollTo({ top: 0, behavior: "smooth" }); }

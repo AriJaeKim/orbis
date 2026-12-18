@@ -174,7 +174,7 @@ test("sent photos use portable IDs and inline fallback bytes stay out of saved m
   appendInlineRich(root, message.split("\n\n")[1]);
   window.fwThreadMedia.appendInlineUploads(root, attachments);
   assert.deepEqual(root.children.map(b => b.children[0].src), [
-    "/v1/media/local?path=%2Fv1%2Fuploads%2Fatt-one.png", attachments[3].data_url
+    "/v1/uploads/att-one.png", attachments[3].data_url
   ]);
 });
 
@@ -277,5 +277,13 @@ test("edited dashboard scripts compile in their original scopes", () => {
     "function fwNormalizeRagTrace(", "const ragStatusRaw ="];
   for (const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
     if (markers.some(marker => match[1].includes(marker))) new vm.Script(match[1]);
+  }
+});
+test("both upload URL forms use the canonical endpoint directly", () => {
+  const { document, window } = dom();
+  for (const prefix of ["api", "v1"]) {
+    const root = document.createElement("div");
+    window.fwThreadMedia.append(root, "/" + prefix + "/uploads/att-a.png", "photo");
+    assert.equal(root.children[0].children[0].src, "/v1/uploads/att-a.png");
   }
 });
