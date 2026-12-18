@@ -21,7 +21,12 @@ BACKUP_FILES = ROLLBACK_FILES | {"index-dev.html", "index-prod.html"}
 TRANSIENT = {"tmp", "temp", "lock", "partial", "part", "pending", "inprogress", "running", "active", "new"}
 
 
-USE_DIR_FD = (os.name == "posix" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
+try:
+    DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+except AttributeError:
+    DIRECTORY_FLAGS = None
+
+USE_DIR_FD = (os.name == "posix" and DIRECTORY_FLAGS is not None
               and {os.open, os.stat, os.unlink, os.rmdir} <= os.supports_dir_fd
               and os.listdir in os.supports_fd and os.stat in os.supports_follow_symlinks)
 
@@ -32,11 +37,10 @@ def _directory_fd(path):
     if not USE_DIR_FD:
         yield None
         return
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open(path.anchor, flags)
+    fd = os.open(path.anchor, DIRECTORY_FLAGS)
     try:
         for part in path.parts[1:]:
-            previous, fd = fd, os.open(part, flags, dir_fd=fd)
+            previous, fd = fd, os.open(part, DIRECTORY_FLAGS, dir_fd=fd)
             os.close(previous)
         yield fd
     finally:
