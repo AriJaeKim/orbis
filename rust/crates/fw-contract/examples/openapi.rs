@@ -202,7 +202,15 @@ fn main() {
                 operation.insert("description", "Supply q or its alias query.".into());
             }
             ("GET", "/v1/threads/{id}") => {
-                operation.insert("description", "A cursor requires max_bytes.".into());
+                operation.insert(
+                    "description",
+                    concat!(
+                        "Returns up to 20 messages by default. Use cursor for older messages ",
+                        "with or without max_bytes. Setting max_bytes replaces the row limit. ",
+                        "Use full=1 alone for a full export or preview=1 for a single truncated ",
+                        "message preview. Preview accepts cursor but excludes max_bytes."
+                    ).into(),
+                );
             }
             _ => {}
         }
@@ -227,7 +235,12 @@ fn main() {
         if route.method == "GET" {
             let query: &[(&str, &str)] = match route.path {
                 "/v1/projects/{project_id}/memory" => &[("q", "string"), ("limit", "integer")],
-                "/v1/threads/{id}" => &[("max_bytes", "integer"), ("cursor", "string")],
+                "/v1/threads/{id}" => &[
+                    ("max_bytes", "integer"),
+                    ("cursor", "string"),
+                    ("full", "integer"),
+                    ("preview", "integer"),
+                ],
                 "/v1/rag/threads/search" => &[
                     ("q", "string"),
                     ("query", "string"),
@@ -242,6 +255,8 @@ fn main() {
             for &(name, kind) in query {
                 let schema = if name == "max_bytes" {
                     json!({"type": kind, "minimum": 1, "maximum": 768 * 1024})
+                } else if matches!(name, "full" | "preview") {
+                    json!({"type": kind, "enum": [1]})
                 } else {
                     json!({"type": kind})
                 };

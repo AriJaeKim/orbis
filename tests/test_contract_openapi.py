@@ -109,7 +109,7 @@ class ContractTests(unittest.TestCase):
     def test_search_and_paging_parameters(self):
         for path, names in (
             ("rag/threads/search", {"q", "query", "project_id", "thread_id", "role", "limit", "include_delegates"}),
-            ("threads/{id}", {"max_bytes", "cursor"}),
+            ("threads/{id}", {"max_bytes", "cursor", "full", "preview"}),
         ):
             params = self.paths["/v1/" + path]["get"]["parameters"]
             self.assertEqual({p["name"] for p in params if p["in"] == "query"}, names)
