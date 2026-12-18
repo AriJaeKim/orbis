@@ -110,7 +110,11 @@ it("waits for a steer receipt, retries rejection and targets the running prompt"
   el("#sideNotes button").click();
   await vi.advanceTimersByTimeAsync(0);
   expect(chip()).toBe("Steered");
-  expect(JSON.parse(post.mock.calls[1][1].body)).toEqual({ prompt_id: "p1", message: "follow up" });
+  expect(JSON.parse(post.mock.calls[1][1].body)).toEqual({
+    prompt_id: "p1",
+    message: "follow up",
+    requestId: expect.stringMatching(/^side_/)
+  });
 });
 
 it("addresses a detached Ad-Hoc thread even while another prompt runs", async () => {
@@ -121,6 +125,10 @@ it("addresses a detached Ad-Hoc thread even while another prompt runs", async ()
   post.mockResolvedValueOnce(accepted);
   steer();
   await vi.advanceTimersByTimeAsync(0);
-  expect(JSON.parse(post.mock.calls[0][1].body)).toEqual({ thread_id: "adhoc_one", message: "follow up" });
+  expect(JSON.parse(post.mock.calls[0][1].body)).toEqual({
+    thread_id: "adhoc_one",
+    message: "follow up",
+    requestId: expect.stringMatching(/^side_/)
+  });
   expect(chip()).toBe("Steered");
 });

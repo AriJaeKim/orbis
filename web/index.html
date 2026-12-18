@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#07080A">
+<link rel="manifest" href="/app/manifest.webmanifest">
 <title>Orbis</title>
 <link rel="preload" as="script" href="assets/pace_goal.js">
 <link rel="preload" as="script" href="assets/chat_execution.js">
@@ -13388,7 +13390,6 @@ window.__fwCreatePressHold = fwCreatePressHold;
     padding: 0;
   }
   .orch-threads-min-btn:hover { border-color: var(--accent-line); color: var(--ink); }
-  .orch-side-chats-bar { display: none !important; }
   .orch-floating-bar {
     display: flex;
     align-items: center;
@@ -16815,7 +16816,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <div class="timeline-quota-summary-left">
               <div class="timeline-quota-summary-title">
                 <span>Quota &amp; Maximize Token Mode</span>
-                <span class="tag ok mono" id="timelineMaxUsageBadge">Maximize Token: ON</span>
+                <span class="tag amber mono" id="timelineMaxUsageBadge">Maximize Token: Unknown</span>
                 <span class="tag ok mono" id="timelineQuotaSummaryPill">Loading live quotas…</span>
               </div>
               <div class="timeline-quota-summary-sub" id="timelineQuotaSummarySub">Live provider meters, Team Gate pools &amp; Maximize Token Mode</div>
@@ -16855,20 +16856,19 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <div class="maxu-readout" id="maxuReadout">
                   <div class="maxu-readout-top">
                     <span class="maxu-readout-kicker">Projected Known-Provider Utilization</span>
-                    <span class="tag ok" id="maxuStatusBadge">Peak Value · 0 Mid-Day Walls</span>
+                    <span class="tag amber" id="maxuStatusBadge">Awaiting Live Telemetry</span>
                   </div>
                   <div class="maxu-readout-val-row">
-                    <span class="maxu-big-val" id="maxuProjectedVal">~96%</span>
-                    <span class="tag mono" id="maxuDeltaBadge">+56% vs ~40% avg</span>
+                    <span class="maxu-big-val is-unknown" id="maxuProjectedVal">Unknown</span>
+                    <span class="tag mono" id="maxuDeltaBadge">No live reading</span>
                   </div>
                   <div class="maxu-track" aria-label="Projected subscription utilization meter">
                     <div class="maxu-target-zone" title="Target 90–98% value zone"></div>
                     <div class="maxu-baseline-tick" title="Typical ~40% unoptimized baseline"></div>
-                    <div class="maxu-fill" id="maxuProgressFill" style="width:96%"></div>
+                    <div class="maxu-fill is-unknown" id="maxuProgressFill" style="width:0%"></div>
                   </div>
                   <div class="maxu-readout-foot">
-                    <span id="maxuReadoutSummary">5 / 5 levers ON · target 90–98% · Unknown ≠ 0% fail-closed per provider</span>
-                    <button class="mini-btn" id="maxuTelemetryToggle" type="button" aria-pressed="false" title="Simulate all cloud readings unknown to verify global Unknown ≠ 0% lockout">Sim All-Unknown: OFF</button>
+                    <span id="maxuReadoutSummary">Awaiting live provider telemetry · Unknown ≠ 0% fail-closed per provider</span>
                   </div>
                 </div>
 
@@ -17774,7 +17774,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <div class="panel-head maxtoken-head" style="margin-bottom:0;">
             <div class="maxtoken-head-row1">
               <div class="panel-title maxtoken-title">
-                <span class="led ok" id="ovMaxTokenLed"></span>
+                <span class="led amber" id="ovMaxTokenLed"></span>
                 <span class="maxtoken-title-text">Maximize Usage Mode</span>
               </div>
               <button class="fw-min-btn maxtoken-min-btn" type="button" data-min-target="overview-max-token" aria-expanded="true" aria-label="Minimize Maximize Usage Mode" title="Minimize / Expand">&minus;</button>
@@ -17783,7 +17783,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <span class="fw-backing-file-info mono" data-backing-subsystem="token_mode">path unavailable</span>
               <button class="mini-btn fw-json-mini-btn" type="button" data-json-subsystem="token_mode" title="View Token Mode JSON">JSON</button>
               <button class="mini-btn is-accent fw-cfg-add-btn" type="button" data-custom-config-add="pace" title="Create a custom Pace / Token Mode profile">+ New Custom Pace Profile</button>
-              <span class="tag ok mono" id="ovMaxTokenStateTag">ON</span>
+              <span class="tag amber mono" id="ovMaxTokenStateTag">UNKNOWN</span>
               <button class="hw-toggle" id="ovMaxTokenToggle" type="button" role="switch" aria-checked="true" aria-label="Toggle Maximize Token Mode"></button>
               <button class="mini-btn" id="ovMaxTokenOpenTimelineBtn" type="button" title="Open Maximize Token Mode levers in Timeline">Levers</button>
             </div>
@@ -20561,10 +20561,6 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <label class="mono" data-core-label="chat">Core <select class="tool-select" data-user-core="chat" aria-label="chat Core"><option value="">Automatic</option></select></label>
         <label class="mono fw-claude-perm" data-claude-perm-label><span class="fw-perm-label">Permission Mode</span> <select class="tool-select" data-claude-perm aria-label="Permission Mode"><option value="default">Default</option><option value="acceptEdits">Accept Edits</option><option value="dontAsk">Don't Ask</option><option value="bypassPermissions">Bypass Permissions</option></select><span class="fw-claude-perm-hint" data-claude-perm-hint role="note"></span></label>
         <button class="orch-starter-chip" id="orchDelegate" type="button" aria-expanded="false" aria-controls="orchDelegateSheet"></button>
-      </div>
-      <div class="orch-side-chats-bar" id="orchSideChatsBar" hidden aria-hidden="true" aria-label="Side chats">
-        <span class="orch-side-chats-label" style="display:inline-flex;align-items:center;gap:5px;"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>Side chats</span></span>
-        <div class="orch-side-chats-pills" id="orchSideChatsPills" role="list"></div>
       </div>
       <section class="orch-pipeline-card" id="orchPipelineCard" hidden aria-label="Live Pipeline Tracker">
         <div class="orch-pipeline-head">
@@ -23773,8 +23769,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     encryptionMode: "keychain", // keychain | passphrase | hardware | none
     maximizeUsage: {
       enabled: true,         // Master ON/OFF switch
-      telemetryUnknown: false,
-      manualUnknownSim: false,
+      telemetryUnknown: true,
       modules: {
         kickoff: true,
         glidePath: true,
@@ -23786,7 +23781,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     licensed: false,
     ribbonDismissed: false,
     defaultModel: "claude-sonnet-5-5",
-    voiceListening: false,
     attachments: [],
     attachmentUploads: 0,
     ragEnabled: true,
@@ -25403,7 +25397,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   // Use the displayed meters for both the quota pill and the pacing decision.
   function cloudQuota(id) {
     const meter = state.providers.find(p => p.id === id && !p.custom);
-    if (!meter || meter.unknown || state.maximizeUsage.manualUnknownSim) return null;
+    if (!meter || meter.unknown) return null;
     const pct = id === "claude" ? meter.win5h : meter.win7d;
     if (Number.isFinite(pct)) return pct;
     return id === "gemini" && Number.isFinite(meter.win5h) ? meter.win5h : null;
@@ -25411,7 +25405,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
   function getMaximizeProviderStates(data) {
     const mu = state.maximizeUsage;
-    const simAllUnknown = !!mu.manualUnknownSim;
     const provs = (data && data.providers) || {};
     const svcs = (data && data.services) || {};
     const claudeMeter = state.providers.find(p => p.id === "claude");
@@ -25424,10 +25417,19 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     // 1. Codex
     const xUnknown = codex.weekly_pct == null;
     let codexEntry;
-    if (!data && !simAllUnknown && xUnknown) {
-      codexEntry = { id: "codex", name: "Codex", stateLabel: "Loading…", detail: "Reading 7d quota", tone: "muted", led: "", unknown: false, eligible: false, shortSummary: "Codex loading" };
-    } else if (xUnknown) {
-      codexEntry = { id: "codex", name: "Codex", stateLabel: "HOLD (Unknown ≠ 0%)", detail: simAllUnknown ? "Simulated unknown" : (codex.error || "unverified"), tone: "amber", led: "amber", unknown: true, eligible: false, shortSummary: "Codex HOLD (Unknown ≠ 0%)" };
+    if (xUnknown) {
+      const xDetail = !data ? "Awaiting live telemetry" : (codex.error || "unverified");
+      codexEntry = {
+        id: "codex",
+        name: "Codex",
+        stateLabel: "HOLD (Unknown ≠ 0%)",
+        detail: xDetail,
+        tone: "amber",
+        led: "amber",
+        unknown: true,
+        eligible: false,
+        shortSummary: "Codex HOLD (Unknown ≠ 0%)"
+      };
     } else if (Number(codex.weekly_pct) >= 95) {
       codexEntry = { id: "codex", name: "Codex", stateLabel: "Waiting reset (" + fmtPctOrUnknown(codex.weekly_pct) + ")", detail: "Resets " + fmtDateTimeShort(codex.weekly_resets_at), tone: "danger", led: "danger", unknown: false, eligible: false, shortSummary: "Codex waiting reset (" + fmtPctOrUnknown(codex.weekly_pct) + ")" };
     } else {
@@ -25450,10 +25452,19 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const cLevel = claudeMeter?.liveLevel;
     const cUnknown = claude.session_pct == null;
     let claudeEntry;
-    if (!data && !simAllUnknown && cUnknown) {
-      claudeEntry = { id: "claude", name: "Claude", stateLabel: "Loading…", detail: "Reading 5h/7d", tone: "muted", led: "", unknown: false, eligible: false, shortSummary: "Claude loading" };
-    } else if (cUnknown) {
-      claudeEntry = { id: "claude", name: "Claude", stateLabel: "HOLD (Unknown ≠ 0%)", detail: simAllUnknown ? "Simulated unknown" : (claude.error || "unverified"), tone: "amber", led: "amber", unknown: true, eligible: false, shortSummary: "Claude HOLD (Unknown ≠ 0%)" };
+    if (cUnknown) {
+      const cDetail = !data ? "Awaiting live telemetry" : (claude.error || "unverified");
+      claudeEntry = {
+        id: "claude",
+        name: "Claude",
+        stateLabel: "HOLD (Unknown ≠ 0%)",
+        detail: cDetail,
+        tone: "amber",
+        led: "amber",
+        unknown: true,
+        eligible: false,
+        shortSummary: "Claude HOLD (Unknown ≠ 0%)"
+      };
     } else if (cLevel === "STOP" || Number(claude.session_pct) >= 95) {
       const resetAt = fmtClockAmPm(claude.session_resets_at);
       claudeEntry = {
@@ -25486,14 +25497,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     // 3. Gemini (strictly fail-closed when unknown)
     const gUnknown = gPct == null;
     let geminiEntry;
-    if (!data && !simAllUnknown && gUnknown) {
-      geminiEntry = { id: "gemini", name: "Gemini", stateLabel: "Loading…", detail: "Checking agy_cli", tone: "muted", led: "", unknown: false, eligible: false, shortSummary: "Gemini loading" };
-    } else if (gUnknown) {
+    if (gUnknown) {
       geminiEntry = {
         id: "gemini",
         name: "Gemini",
         stateLabel: "HOLD (Unknown ≠ 0%)",
-        detail: simAllUnknown ? "Simulated unknown" : (gemini.error || "account_unverified"),
+        detail: !data ? "Awaiting live telemetry" : (gemini.error || "account_unverified"),
         tone: "amber",
         led: "amber",
         unknown: true,
@@ -25630,7 +25639,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const unknownProviders = providers.filter((p) => p.unknown);
     const knownCloudProviders = providers.filter((p) => p.id !== "bonsai" && !p.unknown);
     const eligibleProviders = providers.filter((p) => p.eligible);
-    const allUnknown = !!mu.manualUnknownSim || (!!liveData && knownCloudProviders.length === 0);
+    const allUnknown = knownCloudProviders.length === 0;
     const partialUnknown = !allUnknown && unknownProviders.length > 0;
     const baseline = 40;
     const projected = mu.enabled ? Math.min(98, baseline + gain) : baseline;
@@ -25658,10 +25667,18 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     renderOverviewStatus();
     if (!silent) {
       const proj = computeMaxUsageProjection();
-      const holdNote = proj.partialUnknown ? (" · " + proj.unknownProviders.map((p) => p.name).join("/") + " stays HOLD (Unknown ≠ 0%)") : "";
-      showToast(state.maximizeUsage.enabled
-        ? ("Maximize Token Mode: ON (~" + proj.projected + "%)" + holdNote)
-        : ("Maximize Token Mode: OFF (~40% baseline)" + holdNote));
+      if (proj.telemetryUnknown) {
+        showToast(state.maximizeUsage.enabled
+          ? "Maximize Token Mode: ON (HOLD · UNKNOWN)"
+          : "Maximize Token Mode: OFF (HOLD · UNKNOWN)");
+      } else {
+        const holdNote = proj.partialUnknown
+          ? (" · " + proj.unknownProviders.map((p) => p.name).join("/") + " stays HOLD (Unknown ≠ 0%)")
+          : "";
+        showToast(state.maximizeUsage.enabled
+          ? ("Maximize Token Mode: ON (~" + proj.projected + "%)" + holdNote)
+          : ("Maximize Token Mode: OFF (~40% baseline)" + holdNote));
+      }
     }
   }
 
@@ -25679,18 +25696,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (lv) {
         showToast(lv.label + (state.maximizeUsage.modules[modKey] ? " ON" : " OFF"));
       }
-    }
-  }
-
-  function setMaxUsageTelemetryUnknown(isUnknown, silent) {
-    state.maximizeUsage.manualUnknownSim = !!isUnknown;
-    state.maximizeUsage.telemetryUnknown = computeMaxUsageProjection().telemetryUnknown;
-    renderMaximizeUsage();
-    renderOverviewStatus();
-    if (!silent) {
-      showToast(state.maximizeUsage.manualUnknownSim
-        ? "Simulated All-Unknown (≠ 0%) — global escalation held"
-        : "Restored live per-provider telemetry (Unknown ≠ 0% still enforced per provider)");
     }
   }
 
@@ -25761,16 +25766,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const statusBadge = $("maxuStatusBadge");
     const fill = $("maxuProgressFill");
     const summary = $("maxuReadoutSummary");
-    const telBtn = $("maxuTelemetryToggle");
     const modList = $("maxuModulesList");
 
     if (modList) modList.classList.toggle("is-muted", !mu.enabled);
-
-    if (telBtn) {
-      telBtn.textContent = mu.manualUnknownSim ? "Sim All-Unknown: ON" : "Sim All-Unknown: OFF";
-      telBtn.classList.toggle("is-active", !!mu.manualUnknownSim);
-      telBtn.setAttribute("aria-pressed", String(!!mu.manualUnknownSim));
-    }
 
     if (readout) readout.classList.toggle("is-unknown", proj.telemetryUnknown);
 
@@ -28277,6 +28275,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       return cStr + " · " + xStr + " · " + gStr + ".";
     }
     if (/queue|core|gate|pr|test|build/.test(low)) {
+      const gqAvail = Boolean(d.gate_queue) && gq.available !== false;
+      if (!gqAvail) return "CORE gate unavailable · FW PRs · " + summary + ".";
       const run = Array.isArray(gq.running) ? gq.running : [];
       const q = Array.isArray(gq.queued) ? gq.queued : [];
       const runTxt = run.length ? ("Running PR #" + run[0].pr) : "CORE idle";
@@ -28527,10 +28527,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const gemini = provs.gemini || {};
     const hw = liveData.hardware || {};
     const gq = liveData.gate_queue || {};
+    const gqAvailable = Boolean(liveData.gate_queue) && gq.available !== false;
     const svcs = liveData.services || {};
     const conflicts = prView.conflicts.length;
     const drafts = prView.recent.filter((p) => !!p.isDraft).length;
     const level = String(provs.level || "unknown").toUpperCase();
+    const gqText = gqAvailable
+      ? ((gq.running || []).length + " running / " + (gq.queued || []).length + " queued")
+      : "unavailable";
 
     let sentence = "";
     let badge = "Live";
@@ -28542,15 +28546,23 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     } else if (!claude.ok) {
       badge = "Check Meter";
       ledClass = "led amber";
-      sentence = "Claude meter unavailable (Unknown ≠ 0%). Codex 7d: " + fmtPctOrUnknown(codex.weekly_pct) + " · CORE gate: " + (gq.running || []).length + " running / " + (gq.queued || []).length + " queued.";
+      sentence = "Claude meter unavailable (Unknown ≠ 0%). Codex 7d: " + fmtPctOrUnknown(codex.weekly_pct) + " · CORE gate: " + gqText + ".";
     } else if (state.mode === "default") {
       badge = "Live & Ready";
       ledClass = "led ok";
-      sentence = "Claude is at " + fmtPctOrUnknown(claude.session_pct) + " (5h) and Codex at " + fmtPctOrUnknown(codex.weekly_pct) + " (7d). " + (gq.running || []).length + " gate running, " + prView.label + " PRs.";
+      const gatePart = gqAvailable
+        ? ((gq.running || []).length + " gate running")
+        : "CORE gate unavailable";
+      sentence = "Claude is at " + fmtPctOrUnknown(claude.session_pct)
+        + " (5h) and Codex at " + fmtPctOrUnknown(codex.weekly_pct)
+        + " (7d). " + gatePart + ", " + prView.label + " PRs.";
     } else {
       badge = level === "OK" ? "Live · Healthy" : ("Live · " + level);
       ledClass = level === "WARN" ? "led amber" : "led ok";
-      sentence = "Claude 5h " + fmtPctOrUnknown(claude.session_pct) + " (resets " + fmtClockShort(claude.session_resets_at) + ") · Codex 7d " + fmtPctOrUnknown(codex.weekly_pct) + " · CORE " + (gq.running || []).length + " run / " + (gq.queued || []).length + " queued.";
+      sentence = "Claude 5h " + fmtPctOrUnknown(claude.session_pct)
+        + " (resets " + fmtClockShort(claude.session_resets_at)
+        + ") · Codex 7d " + fmtPctOrUnknown(codex.weekly_pct)
+        + " · CORE " + gqText + ".";
     }
 
     if ($("simpleStatusSentence")) $("simpleStatusSentence").textContent = sentence;
@@ -28611,20 +28623,26 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       $("kpiRamLed").className = "led " + (rp >= 90 ? "danger" : (rp >= 78 ? "amber" : "ok"));
     }
 
-    const runArr = gq.running || [];
-    const qArr = gq.queued || [];
+    const runArr = gqAvailable && Array.isArray(gq.running) ? gq.running : [];
+    const qArr = gqAvailable && Array.isArray(gq.queued) ? gq.queued : [];
     if ($("kpiStreamsVal")) {
-      $("kpiStreamsVal").textContent = runArr.length + " run · " + qArr.length + " q";
+      $("kpiStreamsVal").textContent = gqAvailable ? (runArr.length + " run · " + qArr.length + " q") : "Unknown";
     }
     if ($("kpiStreamsSub")) {
       const teRun = (liveData && liveData.timeline_estimates && Array.isArray(liveData.timeline_estimates.running))
         ? liveData.timeline_estimates.running[0]
         : null;
-      $("kpiStreamsSub").textContent = runArr.length > 0
-        ? ("PR #" + runArr[0].pr + " · " + fmtEtaMins(runArr[0].elapsed_s) + (teRun ? (" · " + fmtEtaRange(teRun.rem_p50_s, teRun.rem_p80_s) + " left") : ""))
-        : ("Idle · " + (gq.counts ? (gq.counts.passed + " passed") : "ready"));
+      if (!gqAvailable) {
+        $("kpiStreamsSub").textContent = "CORE gate queue unavailable";
+      } else {
+        $("kpiStreamsSub").textContent = runArr.length > 0
+          ? ("PR #" + runArr[0].pr + " · " + fmtEtaMins(runArr[0].elapsed_s) + (teRun ? (" · " + fmtEtaRange(teRun.rem_p50_s, teRun.rem_p80_s) + " left") : ""))
+          : ("Idle · " + (gq.counts ? (gq.counts.passed + " passed") : "ready"));
+      }
     }
-    if ($("kpiStreamsLed")) $("kpiStreamsLed").className = "led " + (runArr.length > 0 ? "accent" : "ok");
+    if ($("kpiStreamsLed")) {
+      $("kpiStreamsLed").className = "led " + (!gqAvailable ? "amber" : (runArr.length > 0 ? "accent" : "ok"));
+    }
 
     const prOk = !!(liveData.open_prs && liveData.open_prs.ok);
     if ($("kpiPrsVal")) $("kpiPrsVal").textContent = prOk ? prView.label : "Unknown";
@@ -28647,7 +28665,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         "Claude " + (claude.ok ? fmtPctOrUnknown(claude.session_pct) : "Unknown") +
         " · Codex " + (codex.ok ? fmtPctOrUnknown(codex.weekly_pct) : "Unknown") +
         " · RAM " + fmtPctOrUnknown(hw.ram && hw.ram.used_pct) +
-        " · CORE " + runArr.length + "r/" + qArr.length + "q";
+        " · CORE " + (gqAvailable ? (runArr.length + "r/" + qArr.length + "q") : "Unknown");
     }
 
     renderOverviewProviders();
@@ -28781,11 +28799,17 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
 
     const gq = (liveData && liveData.gate_queue) || {};
+    const gqAvail = Boolean(liveData && liveData.gate_queue) && gq.available !== false;
     if ($("pipelineGateTag")) {
-      const rLen = (gq.running || []).length;
-      const qLen = (gq.queued || []).length;
-      $("pipelineGateTag").textContent = rLen > 0 ? ("RUNNING · " + qLen + " Q") : ("IDLE · " + qLen + " Q");
-      $("pipelineGateTag").className = "tag " + (rLen > 0 ? "accent" : "ok");
+      if (!gqAvail) {
+        $("pipelineGateTag").textContent = "UNAVAILABLE";
+        $("pipelineGateTag").className = "tag amber";
+      } else {
+        const rLen = (gq.running || []).length;
+        const qLen = (gq.queued || []).length;
+        $("pipelineGateTag").textContent = rLen > 0 ? ("RUNNING · " + qLen + " Q") : ("IDLE · " + qLen + " Q");
+        $("pipelineGateTag").className = "tag " + (rLen > 0 ? "accent" : "ok");
+      }
     }
     const prHost = $("fleetOpenPrsList");
     const { visible: prs, summary } = openPrView(liveData?.open_prs);
@@ -35298,9 +35322,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (typeof window.__fwRefreshOrchPipeline === "function") {
         try { window.__fwRefreshOrchPipeline(); } catch (_) {}
       }
-      if (typeof window.__fwRefreshSideChats === "function") {
-        try { window.__fwRefreshSideChats(); } catch (_) {}
-      }
       if (typeof window.__fwRefreshChatThreadsList === "function") {
         try { window.__fwRefreshChatThreadsList(); } catch (_) {}
       }
@@ -37109,7 +37130,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const STEER_STATE_UNSENT = "not delivered · kept in queue";
     // Steer the running turn via POST /v1/prompt/steer. The CLI reads steers between turns,
     // so any steer the turn could not read is returned to the follow-up queue, never dropped.
-    function steerActiveTurn(message, queuedId) {
+    function steerActiveTurn(message, queuedId, opts) {
       const requestId = queuedId || ("steer_" + Date.now() + "_" + Math.random().toString(36).slice(2));
       const text = String(message || "").trim();
       if (!text) return false;
@@ -37150,7 +37171,20 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }).then(async (resp) => {
         const data = resp && resp.ok ? await resp.json().catch(() => null) : null;
         if (!data || !data.ok || !data.steer) {
-          if ([400, 403, 404, 422, 429].includes(resp?.status)) {
+          if (resp?.status === 409 || resp?.status === 413) {
+            const retainedInComposer = typeof opts?.onRetainDraft === "function" || !queuedId;
+            setSteerState(resp.status === 413
+              ? (retainedInComposer ? "not delivered · message too large · kept in composer" : "Not sent · message too large")
+              : (retainedInComposer ? "not delivered · kept in composer" : STEER_STATE_UNSENT));
+            if (typeof opts?.onRetainDraft === "function") {
+              opts.onRetainDraft(resp.status);
+            } else if (!queuedId) {
+              if (typeof draft !== "undefined" && draft && !draft.value.trim()) draft.value = text;
+              if (typeof inline !== "undefined" && inline && !inline.value.trim()) inline.value = text;
+              if (typeof updateGoalClarity === "function") updateGoalClarity();
+              if (typeof syncRunningComposerButtons === "function") syncRunningComposerButtons();
+            }
+          } else if ([400, 403, 404, 422, 429].includes(resp?.status)) {
             if (queuedId) setSteerState(STEER_STATE_UNSENT);
             else keepAsFollowUp(STEER_STATE_UNSENT, "");
           } else uncertain();
@@ -37190,6 +37224,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           return;
         }
         if (!message) return;
+        const submittedDraft = message;
         if (typeof window.__fwHandleNlModelRoute === "function") {
           const rActive = window.__fwHandleNlModelRoute(message);
           if (rActive && rActive.matched) {
@@ -37204,11 +37239,17 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             message = rActive.trailingPrompt;
           }
         }
-        draft.value = "";
-        inline.value = "";
-        updateGoalClarity();
-        syncRunningComposerButtons();
-        steerActiveTurn(message);
+        let retainDraft = false;
+        await steerActiveTurn(message, undefined, {
+          onRetainDraft: () => { retainDraft = true; }
+        });
+        const currentDraft = draft.value.trim();
+        if (!retainDraft && currentDraft === submittedDraft) {
+          draft.value = "";
+          inline.value = "";
+          updateGoalClarity();
+          syncRunningComposerButtons();
+        }
         return;
       }
       if (!message && (demo || !state.attachments.length)) return;
@@ -37362,7 +37403,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
   async function sendT3Draft(chat, message) {
     const sent = state.attachments.slice();
-    const ok = await window.__fwReplyT3(chat, message, sent);
+    let ok = false;
+    try { ok = Boolean(await window.__fwReplyT3(chat, message, sent)); }
+    catch (_) { return false; }
     if (ok && sent.length) removeAttachments(sent);
     return ok;
   }
@@ -39453,21 +39496,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       $("composerOutput").classList.remove("is-open");
     });
 
-    $("composerVoiceBtn").addEventListener("click", () => {
-      state.voiceListening = !state.voiceListening;
-      const btn = $("composerVoiceBtn");
-      btn.classList.toggle("is-listening", state.voiceListening);
-      btn.setAttribute("aria-pressed", String(state.voiceListening));
-      $("voiceBtnLabel").textContent = state.voiceListening ? "Listening…" : "Voice";
-      if (!state.voiceListening) {
-        $("composerTextarea").value = "Check auth token rotation tests and keep changes in a worktree";
-        updateGoalClarity();
-        showToast("Voice transcript captured");
-      } else {
-        showToast("Listening (click again to finish)");
-      }
-    });
-
     async function ingestAttachedFiles(fileList) {
       const files = Array.from(fileList || []);
       if (!files.length) return 0;
@@ -40285,9 +40313,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       btn.addEventListener("click", () => {
         toggleMaxUsageModule(btn.getAttribute("data-maxu-mod"));
       });
-    });
-    $("maxuTelemetryToggle").addEventListener("click", () => {
-      setMaxUsageTelemetryUnknown(!state.maximizeUsage.manualUnknownSim);
     });
     $("settingsOpenQuotasBtn").addEventListener("click", () => {
       $("settingsBackdrop").classList.remove("is-open");
@@ -43014,6 +43039,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const nodes = (data && data.fleet && Array.isArray(data.fleet.nodes)) ? data.fleet.nodes : [];
     const hw = (data && data.hardware) || {};
     const gq = (data && data.gate_queue) || {};
+    const gqAvailable = Boolean(data && data.gate_queue) && gq.available !== false;
     const svcs = (data && data.services) || {};
 
     return nodes.map((n, idx) => {
@@ -43031,9 +43057,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           "T3 Code " + (svcs.t3_code && svcs.t3_code.up ? ("UP " + svcs.t3_code.latency_ms + "ms") : "OFF"),
           "Bonsai " + (svcs.bonsai && svcs.bonsai.up ? ("UP " + svcs.bonsai.latency_ms + "ms") : "OFF")
         ].join(" · ");
-        const jobStr = (gq.running || []).length > 0
-          ? ("CORE Gate PR #" + gq.running[0].pr + " (" + fmtDurShort(gq.running[0].elapsed_s) + ") + " + (gq.queued || []).length + " queued")
-          : ("CORE Gate idle · " + (gq.queued || []).length + " queued");
+        const jobStr = !gqAvailable
+          ? "CORE Gate unavailable (Unknown)"
+          : ((gq.running || []).length > 0
+            ? ("CORE Gate PR #" + gq.running[0].pr + " (" + fmtDurShort(gq.running[0].elapsed_s) + ") + " + (gq.queued || []).length + " queued")
+            : ("CORE Gate idle · " + (gq.queued || []).length + " queued"));
         return {
           id: "ts-self-" + idx,
           name: n.host || "Local Host",
@@ -43146,30 +43174,37 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
     }
     // 2. CORE Gate Queue panel (independent from Open PRs)
-    const queueActive = running.length > 0 || queued.length > 0;
+    const gqAvailable = Boolean(data?.gate_queue) && gq.available !== false;
+    const queueActive = gqAvailable && (running.length > 0 || queued.length > 0);
     if ($("gateQueueLed")) {
-      $("gateQueueLed").className = "led " + (running.length > 0 ? "accent" : (queued.length > 0 ? "amber" : "ok"));
+      $("gateQueueLed").className = "led " + (!gqAvailable ? "amber" : (running.length > 0 ? "accent" : (queued.length > 0 ? "amber" : "ok")));
     }
     if ($("gateQueueMinSummary")) {
-      $("gateQueueMinSummary").textContent = running.length + " running · " + queued.length + " queued";
+      $("gateQueueMinSummary").textContent = gqAvailable ? (running.length + " running · " + queued.length + " queued") : "Unavailable";
     }
     if ($("overviewQueueTag")) {
-      $("overviewQueueTag").textContent = running.length > 0 ? ("RUNNING (" + running.length + ")") : (queued.length > 0 ? ("QUEUED (" + queued.length + ")") : "IDLE");
-      $("overviewQueueTag").className = "tag mono " + (running.length > 0 ? "accent" : (queued.length > 0 ? "amber" : "ok"));
+      $("overviewQueueTag").textContent = !gqAvailable
+        ? "UNAVAILABLE"
+        : (running.length > 0 ? ("RUNNING (" + running.length + ")") : (queued.length > 0 ? ("QUEUED (" + queued.length + ")") : "IDLE"));
+      $("overviewQueueTag").className = "tag mono " + (!gqAvailable ? "amber" : (running.length > 0 ? "accent" : (queued.length > 0 ? "amber" : "ok")));
     }
     if ($("ragStage3Stat")) {
-      $("ragStage3Stat").textContent = running.length + " run · " + queued.length + " q";
+      $("ragStage3Stat").textContent = gqAvailable ? (running.length + " run · " + queued.length + " q") : "Unknown";
     }
     if ($("overviewQueueSummaryText")) {
-      $("overviewQueueSummaryText").textContent = queueActive
-        ? ("CORE runner active · " + running.length + " running, " + queued.length + " queued")
-        : "CORE gate queue is idle (0 running, 0 queued)";
+      $("overviewQueueSummaryText").textContent = !gqAvailable
+        ? "CORE gate queue unavailable (Unknown ≠ 0)"
+        : (queueActive
+          ? ("CORE runner active · " + running.length + " running, " + queued.length + " queued")
+          : "CORE gate queue is idle (0 running, 0 queued)");
     }
 
     const qHost = $("overviewQueueList");
     if (qHost) {
       qHost.innerHTML = "";
-      if (!queueActive) {
+      if (!gqAvailable) {
+        qHost.innerHTML = '<div class="live-empty-note">CORE gate queue unavailable.</div>';
+      } else if (!queueActive) {
         qHost.innerHTML = '<div class="live-empty-note">CORE gate queue is idle (0 running, 0 queued).</div>';
       } else {
         running.forEach((r) => {
@@ -59645,9 +59680,6 @@ function subsCardPreview(item) {
       } else if (typeof window.__fwSyncFloatingAgentPill === "function") {
         try { window.__fwSyncFloatingAgentPill(); } catch (_) {}
       }
-      if (typeof window.__fwRefreshSideChats === "function") {
-        try { window.__fwRefreshSideChats(); } catch (_) {}
-      }
       if (typeof window.__fwRefreshChatThreadsList === "function") {
         try { window.__fwRefreshChatThreadsList(); } catch (_) {}
       }
@@ -65318,6 +65350,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   async function deliver(key, note, action) {
     if (key !== queue.currentKey()) return sync();
     note.action = action;
+    if (!note.requestId) {
+      const cleanId = String(note.id || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
+      note.requestId = "side_" + (cleanId || Date.now().toString(36));
+    }
     update(key, note.id, "Sending");
     try {
       if (action === "Queue") {
@@ -65331,7 +65367,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const response = await fetch("/v1/prompt/steer", {
         method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...target, message: note.text })
+        body: JSON.stringify({ ...target, message: note.text, requestId: note.requestId })
       });
       const data = response.ok && await response.json();
       if (data?.ok !== true || !data.steer?.id) throw Error();
@@ -66354,7 +66390,6 @@ function fwRecentWork(host, work) {
       }
     }
     renderThreadList(allThreads, false);
-    renderSideChatsBar();
     void fetchThreads(true);
   }
 
@@ -66566,9 +66601,6 @@ function fwRecentWork(host, work) {
     if (titleEl) titleEl.textContent = "New Chat";
     if (orchTitleEl) orchTitleEl.textContent = MAIN_CONSOLE_TITLE;
     if (srcTagEl) srcTagEl.textContent = "Native";
-    if (typeof window.__fwRefreshSideChats === "function") {
-      try { window.__fwRefreshSideChats(); } catch (_) {}
-    }
     if (isDockedOrch && orchStream) {
       orchStream.innerHTML = "";
       renderGeminiEmptyState();
@@ -68161,7 +68193,6 @@ function fwRecentWork(host, work) {
       window.__fwRegisterOptimisticSideChat?.({ threadId: newId, title: autoTitle, prompt: initialMessage, startedMs: createdThread.startedMs });
       const refreshStay = () => {
         renderThreadList(allThreads, false);
-        renderSideChatsBar();
         if (typeof renderMainConsoleLiveFeed === "function") renderMainConsoleLiveFeed();
       };
       if (afterPaint) afterPaint(refreshStay);
@@ -68185,7 +68216,6 @@ function fwRecentWork(host, work) {
     }
     const refreshLists = () => {
       renderThreadList(allThreads, false);
-      renderSideChatsBar();
     };
     if (afterPaint) afterPaint(refreshLists);
     else refreshLists();
@@ -68266,7 +68296,6 @@ function fwRecentWork(host, work) {
     allThreads = withMainConsole([threadEntry].concat((allThreads || []).filter((t) => String(t && (t.thread_id || t.id) || "") !== ahId)));
     window.__fwAllThreads = allThreads;
     renderThreadList(allThreads, false);
-    renderSideChatsBar();
     if (typeof window.__fwRefreshSidebarWorkers === "function") {
       try { window.__fwRefreshSidebarWorkers(); } catch (_) {}
     }
@@ -68480,7 +68509,6 @@ function fwRecentWork(host, work) {
     };
     optimisticSideChats.set(threadId, entry);
     upsertSideChatBubble({ threadId, title, prompt, status: "running" });
-    try { renderSideChatsBar(); } catch (_) {}
     try { renderMainConsoleLiveFeed(); } catch (_) {}
     return entry;
   }
@@ -69024,12 +69052,10 @@ function fwRecentWork(host, work) {
         renderSubsConsoleStream(target);
         window.__fwFetchSubs?.();
         renderThreadList(allThreads, false);
-        window.__fwRefreshSideChats?.();
       });
       return;
     }
     renderThreadList(allThreads);
-    try { window.__fwRefreshSideChats?.(); } catch (_) {}
     if (tid === MAIN_CONSOLE_ID) {
       restoreMainConsoleView();
       showBubble(bubbleReplies);
@@ -69332,131 +69358,22 @@ function fwRecentWork(host, work) {
 
   window.__fwLoadChatThread = loadThread;
 
-  function renderSideChatsBar() {
-    const bar = document.getElementById("orchSideChatsBar");
-    const pillsHost = document.getElementById("orchSideChatsPills");
-    if (!bar || !pillsHost) return;
-    if (!bar.__fwTouchGuarded) {
-      bar.__fwTouchGuarded = true;
-      bar.addEventListener("touchstart", (ev) => { ev.stopPropagation(); }, { passive: true });
-    }
-    const curTid = String(window.__fwActiveChatThreadId || activeThreadId || "");
-    const items = [];
-    const seenIds = new Set();
-
-    const subSnap = window.__fwOrchSubagents;
-    const subs = subSnap && Array.isArray(subSnap.subs) ? subSnap.subs : [];
-    subs.slice().sort((a, b) => {
-      const ar = String(a && a.status || "").toLowerCase() === "running" ? 0 : 1;
-      const br = String(b && b.status || "").toLowerCase() === "running" ? 0 : 1;
-      return ar - br;
-    }).forEach((s) => {
-      const sid = String((s && (s.thread_id || s.subagent_id)) || "");
-      if (!sid || sid === curTid || seenIds.has("sub:" + sid)) return;
-      seenIds.add("sub:" + sid);
-      seenIds.add("thr:" + bareSubagentId(sid));
-      const st = String((s && s.status) || "completed").toLowerCase();
-      items.push({
-        kind: "subagent",
-        id: sid,
-        title: String((s && (s.title || s.role || sid)) || sid),
-        running: st === "running" || st === "working" || st === "active",
-        failed: st === "failed" || st === "error",
-        meta: [s.provider, s.model].filter(Boolean).join(" · ") || "subagent"
-      });
-    });
-
-    (allThreads || []).slice().sort((a, b) => {
-      const ast = String((a && (a.status || a.state)) || "").toLowerCase();
-      const bst = String((b && (b.status || b.state)) || "").toLowerCase();
-      const ar = (ast === "running" || ast === "active" || ast === "working") ? 0 : 1;
-      const br = (bst === "running" || bst === "active" || bst === "working") ? 0 : 1;
-      return ar - br;
-    }).forEach((t) => {
-      const tid = String((t && (t.thread_id || t.id)) || "");
-      const key = "thr:" + bareSubagentId(tid);
-      if (!tid || tid === curTid || seenIds.has(key)) return;
-      seenIds.add(key);
-      const st = String((t && (t.status || t.state)) || "idle").toLowerCase();
-      items.push({
-        kind: "thread",
-        id: tid,
-        title: String((t && (t.title || t.name || tid)) || tid),
-        running: st === "running" || st === "active" || st === "working",
-        failed: st === "failed" || st === "error",
-        meta: String((t && (t.source || t.connector)) || "")
-      });
-    });
-
-    const visible = items.slice(0, 12);
-    const version = JSON.stringify(visible);
-    if (pillsHost.childElementCount === visible.length && pillsHost._fwVersion === version) return;
-    pillsHost._fwVersion = version;
-    if (!visible.length) {
-      bar.hidden = true;
-      pillsHost.replaceChildren();
-      return;
-    }
-
-    function compactThreadLabel(rawTitle, rawId, kind) {
-      const MAX_PILL_CHARS = 18;
-      const SHORT_HEX_CHARS = 4;
-      const raw = String(rawTitle || rawId || "").trim();
-      if (!raw) return kind === "subagent" ? "Subagent" : "Thread";
-      const t3Match = raw.match(/^(?:t3)?del_([a-f0-9]{4,})$/i);
-      if (t3Match) return "Sub · " + t3Match[1].slice(0, SHORT_HEX_CHARS);
-      const mcpMatch = raw.match(/^mcp:launch:([a-f0-9]{4,})$/i);
-      if (mcpMatch) return "Main · " + mcpMatch[1].slice(0, SHORT_HEX_CHARS);
-      const hexMatch = raw.match(/^(?:thread|thr|sub|run)[_-]?([a-f0-9]{4,})$/i);
-      if (hexMatch) return (kind === "subagent" ? "Sub · " : "Chat · ") + hexMatch[1].slice(0, SHORT_HEX_CHARS);
-      if (/^[a-f0-9-]{12,}$/i.test(raw)) return (kind === "subagent" ? "Sub · " : "Chat · ") + raw.replace(/-/g, "").slice(0, SHORT_HEX_CHARS);
-      if (raw.length > MAX_PILL_CHARS) return raw.slice(0, MAX_PILL_CHARS - 1).trimEnd() + "…";
-      return raw;
-    }
-    window.__fwCompactThreadLabel = compactThreadLabel;
-
-    bar.hidden = false;
-    pillsHost.replaceChildren();
-    visible.forEach((item) => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "orch-side-chat-pill"
-        + (item.kind === "subagent" ? " is-subagent" : "")
-        + (item.running ? " is-working" : "");
-      btn.setAttribute("role", "listitem");
-      btn.title = item.title + (item.meta ? " (" + item.meta + ")" : "");
-
-      const dot = document.createElement("span");
-      dot.className = "fw-gem-dot " + (item.running ? "is-working" : (item.failed ? "is-warn" : "is-idle"));
-      dot.setAttribute("aria-hidden", "true");
-
-      const lbl = document.createElement("span");
-      lbl.className = "orch-side-chat-pill-title";
-      lbl.textContent = compactThreadLabel(item.title, item.id, item.kind);
-
-      btn.append(dot, lbl);
-      if (item.kind === "subagent") {
-        const tag = document.createElement("span");
-        tag.className = "orch-side-chat-pill-tag mono";
-        tag.textContent = "sub";
-        btn.appendChild(tag);
-      }
-
-      btn.addEventListener("click", () => {
-        if (item.kind === "subagent") {
-          if (typeof window.__fwOpenSubagentInspector === "function") {
-            window.__fwOpenSubagentInspector(item.id);
-          } else {
-            openInspector();
-          }
-        } else {
-          loadThread(item.id);
-        }
-      });
-      pillsHost.appendChild(btn);
-    });
+  function compactThreadLabel(rawTitle, rawId, kind) {
+    const MAX_PILL_CHARS = 18;
+    const SHORT_HEX_CHARS = 4;
+    const raw = String(rawTitle || rawId || "").trim();
+    if (!raw) return kind === "subagent" ? "Subagent" : "Thread";
+    const t3Match = raw.match(/^(?:t3)?del_([a-f0-9]{4,})$/i);
+    if (t3Match) return "Sub · " + t3Match[1].slice(0, SHORT_HEX_CHARS);
+    const mcpMatch = raw.match(/^mcp:launch:([a-f0-9]{4,})$/i);
+    if (mcpMatch) return "Main · " + mcpMatch[1].slice(0, SHORT_HEX_CHARS);
+    const hexMatch = raw.match(/^(?:thread|thr|sub|run)[_-]?([a-f0-9]{4,})$/i);
+    if (hexMatch) return (kind === "subagent" ? "Sub · " : "Chat · ") + hexMatch[1].slice(0, SHORT_HEX_CHARS);
+    if (/^[a-f0-9-]{12,}$/i.test(raw)) return (kind === "subagent" ? "Sub · " : "Chat · ") + raw.replace(/-/g, "").slice(0, SHORT_HEX_CHARS);
+    if (raw.length > MAX_PILL_CHARS) return raw.slice(0, MAX_PILL_CHARS - 1).trimEnd() + "…";
+    return raw;
   }
-  window.__fwRefreshSideChats = renderSideChatsBar;
+  window.__fwCompactThreadLabel = compactThreadLabel;
   async function fetchSchedulesForChats(force) {
     const generation = ++scheduleGeneration;
     const reqEpoch = Number(window.__fwLivePollEpoch || 0);
@@ -69529,7 +69446,6 @@ function fwRecentWork(host, work) {
     try {
       if (!searchInput?.value.trim()) renderThreadList(allThreads, false);
       updateFloatingPill();
-      renderSideChatsBar();
       window.__fwRefreshOrchPipeline?.();
     } finally {
       if (uiSnap) window.__fwRestorePollUiState?.(uiSnap);
