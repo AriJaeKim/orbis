@@ -5408,6 +5408,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         assert_eq!(model, "gemini-4-hydrogen");
         assert!(args.contains(&"--output-format".to_owned()));
         assert!(args.contains(&"json".to_owned()));
+        assert_eq!(args.iter().any(|arg| arg == "--no-server"), cfg!(windows));
         assert!(args.contains(&"--disable-slash-commands".to_owned()));
         assert!(args.contains(&"4792s".to_owned()));
         assert!(args.contains(&"gemini-4-hydrogen".to_owned()));

@@ -3871,6 +3871,18 @@ mod tests {
     }
 
     #[test]
+    fn codex_delegate_without_model_uses_catalog_default() {
+        let (_root, svc, _stub) = session_harness();
+        let hdr = auth(&format!("Bearer {TOKEN}"));
+        svc.thread_store().lock().unwrap()
+            .ensure_project_thread_at("proj-fleet-watch", None, at(NOW)).unwrap();
+        let input = br#"{"parent_thread_id":"proj_proj-fleet-watch","provider":"codex","prompt":"Review tests"}"#;
+        let response = send_session(Some(&svc), &post("/v1/delegates", &hdr, input));
+        assert_eq!(response.status, 201, "{:?}", body(&response));
+        assert_eq!(body(&response)["delegate"]["model"], crate::dispatch_eval::ASTRA_MODEL);
+    }
+
+    #[test]
     fn delegate_permission_mode_is_strict_and_capped_before_spawn() {
         let (root, svc, stub) = session_harness();
         let hdr = auth(&format!("Bearer {TOKEN}"));

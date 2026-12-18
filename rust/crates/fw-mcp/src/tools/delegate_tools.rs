@@ -313,7 +313,7 @@ fn delegate_task_descriptor() -> Value {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": MAX_MODEL_BYTES,
-                    "description": "Optional model id."
+                    "description": "Optional model id. Codex defaults to the Orbis Astra model."
                 },
                 "batch_group_id": {
                     "type": "string",

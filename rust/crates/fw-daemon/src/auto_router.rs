@@ -938,6 +938,16 @@ pub fn evaluate_auto_delegate(
     classification: &ClassifyPromptResponse,
     online_peers: &[AutoDelegatePeer],
 ) -> AutoDelegateDecision {
+    evaluate_delegate_resources(policy, resources, classification, online_peers, false)
+}
+
+pub(crate) fn evaluate_delegate_resources(
+    policy: &AutoPolicy,
+    resources: &AutoDelegateResources,
+    classification: &ClassifyPromptResponse,
+    online_peers: &[AutoDelegatePeer],
+    read_only: bool,
+) -> AutoDelegateDecision {
     let is_high_risk = classification.risk_level == PolicyRiskLevel::High
         || classification.requires_action_confirmation;
 
@@ -1026,7 +1036,7 @@ pub fn evaluate_auto_delegate(
             requires_action_confirmation: false,
         };
     };
-    if open_prs >= policy.resource_guards.max_open_prs_per_repo {
+    if !read_only && open_prs >= policy.resource_guards.max_open_prs_per_repo {
         return AutoDelegateDecision {
             allow_delegate: false,
             mode: policy.auto_delegate_mode,
@@ -1540,6 +1550,8 @@ mod tests {
         let d_pr = evaluate_auto_delegate(&policy, &pr_cap, &normal_code, &peers);
         assert!(!d_pr.allow_delegate);
         assert_eq!(d_pr.reason, "open_prs_limit_reached");
+        assert!(evaluate_delegate_resources(&policy, &pr_cap, &normal_code, &peers, true).allow_delegate);
+        assert!(!evaluate_delegate_resources(&policy, &ram_high, &normal_code, &peers, true).allow_delegate);
 
         for unknown_ram in [None, Some(f64::NAN), Some(f64::INFINITY)] {
             let res = AutoDelegateResources {

@@ -1,7 +1,7 @@
 use super::{Response, error};
 use crate::{
     auto_policy::{AutoDelegateMode, AutoPolicy},
-    auto_router::{AutoDelegatePeer, AutoDelegateResources, evaluate_auto_delegate},
+    auto_router::{AutoDelegatePeer, AutoDelegateResources, evaluate_delegate_resources},
     live_routes::*,
     runner::SessionService,
     web_host_routes::PromptExecutor,
@@ -38,14 +38,14 @@ pub(super) fn reserve(
     live: Option<&LiveServices>,
     status: &serde_json::Value,
     provider: &str,
-    is_orchestrator: bool,
+    read_only: bool,
     now: DateTime<Utc>,
 ) -> Result<Option<std::sync::MutexGuard<'static, ()>>, Response> {
     use crate::engine_limits_gate::{Denial, admit_agent};
     use fw_core::{policy_eval::CallerRole, slot_refill::ProviderGateDecision};
     static PLACEMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let Some(store) = store else { return Ok(None) };
-    let state = store
+    let mut state = store
         .load()
         .map_err(|_| error(503, "engine_settings_unavailable"))?;
     let mut modes = serde_json::json!({"provider_pacing_modes":status["provider_pacing_modes"]});
@@ -76,6 +76,10 @@ pub(super) fn reserve(
     {
         pacing = ProviderGateDecision::Allow;
     }
+    // Only alter the request-local snapshot. Worker pacing and slot limits still apply.
+    if read_only && let Some(settings) = state.engine_settings.as_mut() {
+        settings.limits.max_open_prs = None;
+    }
     let limits = state.engine_settings.as_ref().map(|s| &s.limits);
     let prs = limits
         .and_then(|l| l.max_open_prs)
@@ -94,12 +98,7 @@ pub(super) fn reserve(
         let t3 = crate::execution_journal::worker::active_count(store.state_dir()).ok()?;
         svc.active_delegate_count()?.checked_add(local)?.checked_add(t3)
     });
-    let role = if is_orchestrator {
-        CallerRole::Orchestrator
-    } else {
-        CallerRole::Worker
-    };
-    admit_agent(&state, active, prs, role, pacing).map_err(
+    admit_agent(&state, active, prs, CallerRole::Worker, pacing).map_err(
         |reason| match reason {
             Denial::LimitReached { .. } => error(409, "engine_limit_reached"),
             Denial::CountUnavailable { .. } => error(503, "engine_count_unavailable"),
@@ -122,6 +121,7 @@ pub(super) fn admit(
     svc: &SessionService,
     live: Option<&LiveServices>,
     now: DateTime<Utc>,
+    read_only: bool,
 ) -> Result<(LiveServices, f64), Response> {
     let mut services = live.cloned().unwrap_or_default();
     let hw = services
@@ -140,11 +140,12 @@ pub(super) fn admit(
         _ => Vec::new(),
     };
     let observed: Vec<_> = peers.iter().map(AutoDelegatePeer::from).collect();
-    let decision = evaluate_auto_delegate(
+    let decision = evaluate_delegate_resources(
         policy,
         &resources,
         classification,
         &observed,
+        read_only,
     );
     if !decision.allow_delegate {
         return Err(error(503, &decision.reason));
@@ -266,6 +267,7 @@ fn admission_denied_during_merged_fetch_after_open_pr_failure() {
             &svc,
             Some(&live),
             Utc::now(),
+            false,
         )
     };
 
