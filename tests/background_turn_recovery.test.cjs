@@ -21,7 +21,7 @@ function harness({ trace = { found: false }, thread = () => saved, hidden = fals
   const turn = { startedAt, accepted: true, priorMessageCount: 0 };
   const requests = [];
   script.runInNewContext({
-    turn, document, AbortSignal, promptId: "p", threadId: "a/b", current: () => true,
+    turn, document, AbortController, AbortSignal, promptId: "p", threadId: "a/b", current: () => true,
     Date: class extends Date { static now() { return now; } },
     setTimeout(fn, ms) { return setImmediate(() => { now += ms; fn(); }); },
     clearTimeout: clearImmediate,
@@ -30,11 +30,11 @@ function harness({ trace = { found: false }, thread = () => saved, hidden = fals
       if (url === "/v1/prompt/trace?id=p&after=0") {
         return { ok: !!trace, json: async () => ({ prompt_id: "p", ...(trace?.found && { events: [], next_index: 0 }), ...trace }) };
       }
-      return { ok: true, json: async () => thread() };
+      return { ok: true, json: async () => thread(options.signal) };
     }
   });
   return {
-    requests, document, controller, turn,
+    requests, document, controller, turn, elapsed: () => now - startedAt,
     recover: async () => ({ ...await turn.recoverReply("Hello", controller.signal) }),
     visibility(hidden, elapsed = 0) {
       now += elapsed;
@@ -141,3 +141,32 @@ test("an unaccepted repeat cannot claim the reply from five seconds ago", async 
   messages.push(user, { ...answer(), id: "new" });
   assert.equal((await h.recover()).message_id, "new");
 });
+
+for (const cancel of [false, true]) {
+  test(cancel ? "cancel aborts the snapshot immediately" : "stalled history delays POST by at most 300 ms", async () => {
+    const h = harness({ thread: signal => new Promise((_, reject) => {
+      signal.throwIfAborted();
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    }) });
+    const begin = html.indexOf("if (replyThreadId && liveTurn?.threadId === replyThreadId && liveTurn.promptId === activePromptId) {", html.indexOf("turn.snapshotHistory ="));
+    const end = html.indexOf("const { resp, data } = await sendThreadPrompt", begin);
+    assert.ok(begin > 0 && end > begin);
+    let posted = false;
+    const submit = vm.runInNewContext('(async () => {' + html.slice(begin, end) + 'sendThreadPrompt(); })()', {
+      replyThreadId: "a/b", activePromptId: "p", ac: h.controller,
+      liveTurn: Object.assign(h.turn, { threadId: "a/b", promptId: "p" }),
+      sendThreadPrompt() { posted = true; }
+    });
+    if (cancel) {
+      h.controller.abort();
+      await assert.rejects(submit, { name: "AbortError" });
+      assert.equal(h.elapsed(), 0);
+    } else {
+      await submit;
+      assert.equal(h.elapsed(), 300);
+    }
+    assert.equal(posted, !cancel);
+    assert.equal(h.turn.priorMessageCount, undefined);
+    assert.equal(getEventListeners(h.controller.signal, "abort").length, 0);
+  });
+}
