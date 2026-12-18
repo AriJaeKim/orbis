@@ -21917,6 +21917,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="assets/chat_execution.js"></script>
 <script src="assets/thread_transcript.js"></script>
 <script src="assets/schedule-compute.js"></script>
+<script src="assets/dispatch_preview.js"></script>
 <script src="assets/schedule-run.js"></script>
 <link rel="stylesheet" href="assets/styles/thread_media.css">
 <script src="assets/thread_media.js"></script>
@@ -36193,7 +36194,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     // `threadId` names the thread whose turn starts or ends; the demo has no turn and uses the viewed thread.
     function setOrchSendRunning(running, promptId, threadId = window.__fwActiveChatThreadId) {
       const key = fwTurnKey(threadId);
-      if (running) fwBeginTurn(threadId, promptId, new AbortController());
+      if (running) {
+        fwBeginTurn(threadId, promptId, new AbortController());
+        try {
+          window.dispatchEvent(new CustomEvent("fw:orch-turn-started", {
+            detail: { promptId, threadKey: String(threadId || "") }
+          }));
+        } catch (_) {}
+      }
       syncRunningComposerButtons();
       if (running) {
         afterSendPaint(() => {
@@ -42371,14 +42379,31 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             });
           }; window.__fwColabWatchTimer = window.setTimeout(tick, window.__fwColabWatchEveryMs);
         }; window.__fwRenderColabControlsHtml = function() {
-          const rt = window.__fwColabRuntime || { status: "unknown", gpu_tier: null, busy: false }, st = colabStatusOf(rt);
-          const activeTier = rt.gpu_tier ? String(rt.gpu_tier).toLowerCase() : null, selTier = window.__fwColabSelectedTier || activeTier || "t4";
-          const isRunning = st === "running", isStopping = rt.busy === "stopping" || st === "stopping", isStarting = st === "starting" || rt.busy === "starting";
-          // last_error is fw-daemon's reason; action_error a request this page could not complete; both survive refreshes.
-          const lastError = [rt.last_error, rt.action_error].filter(Boolean).join(" · "), statusError = String(rt.status_error || "");
-          const lockHeld = !isStarting && !isStopping && /admission|teardown|unverified|lock/i.test(lastError); // a stale lock the daemon can clear
-          const isFailed = !isRunning && !isStarting && !isStopping && Boolean(lastError), shownTier = (activeTier || selTier).toUpperCase();
-          const badgeColor = isRunning ? "var(--ok, #34d399)" : (isStarting ? "var(--amber, #fbbf24)" : (isFailed ? "#f87171" : "var(--ink-3, #94a3b8)"));
+          const rt = window.__fwColabRuntime || { status: "unknown", gpu_tier: null, busy: false };
+          const fleet = rt.fleet;
+          const rows = Array.isArray(fleet?.runtimes) ? fleet.runtimes : [];
+          const isRuntimeActive = (r) => {
+            const s = colabStatusOf(r);
+            return s === "running" || s === "starting" || s === "stopping";
+          };
+          const active = rows.filter(isRuntimeActive);
+          const allUnknown = Boolean(fleet && rows.length > 0 && active.length === 0 &&
+            rows.every(r => colabStatusOf(r) === "unknown"));
+          const st = allUnknown ? "unknown" : colabStatusOf(rt);
+          const activeTier = rt.gpu_tier ? String(rt.gpu_tier).toLowerCase() : null;
+          const selTier = window.__fwColabSelectedTier || activeTier || "t4";
+          const isRunning = st === "running";
+          const isStopping = !allUnknown && (rt.busy === "stopping" || st === "stopping");
+          const isStarting = !allUnknown && (st === "starting" || rt.busy === "starting");
+          // last_error is fw-daemon's reason; action_error a request this page could not complete.
+          const lastError = [rt.last_error, rt.action_error].filter(Boolean).join(" · ");
+          const statusError = String(rt.status_error || "");
+          const lockHeld = !isStarting && !isStopping &&
+            /admission|teardown|unverified|lock/i.test(lastError);
+          const isFailed = !isRunning && !isStarting && !isStopping && Boolean(lastError);
+          const shownTier = (activeTier || selTier).toUpperCase();
+          const badgeColor = isRunning ? "var(--ok, #34d399)"
+            : (isStarting ? "var(--amber, #fbbf24)" : (isFailed ? "#f87171" : "var(--ink-3, #94a3b8)"));
           const idleText = st === "stopped" ? "Stopped" : (st === "unknown" ? "Status unknown" : "Idle");
           const badgeText = isStopping ? "Stopping…" : (isStarting ? "Starting " + shownTier + "…"
             : (isRunning ? "Running · " + shownTier : (isFailed ? "Start failed" : idleText)));
@@ -42386,9 +42411,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             '<option value="' + t + '"' + (selTier === t ? ' selected' : '') + '>' + t.toUpperCase() + '</option>').join("");
           const startLabel = isStarting ? "Starting…" : (isRunning && activeTier && activeTier !== selTier
             ? ("▶ Start " + selTier.toUpperCase()) : (isFailed ? "▶ Retry Colab" : "▶ Start Colab"));
-          const fleet = rt.fleet;
-          const rows = Array.isArray(fleet?.runtimes) ? fleet.runtimes : [];
-          const active = rows.filter(r => r.status !== "stopped");
           const showStart = fleet
             ? active.length < fleet.max_concurrent_runtimes &&
               !active.some(r => r.tier === selTier)
@@ -42410,7 +42432,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
                 ? cu(r.committed_cu) + " CU reserved" : null
             ];
             const summary = escapeHtml(fields.filter(Boolean).join(" \u00b7 "));
-            const stop = r.lease_id && !r.pinned && r.status !== "stopped"
+            const stop = r.lease_id && !r.pinned && isRuntimeActive(r)
               ? ' <button type="button" class="mini-btn" data-colab-action="worker"' +
                 ' data-worker="' + i + '">Stop worker</button>'
               : '';
@@ -42444,7 +42466,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
                 '</select>' +
                 (showStart ? '<button type="button" class="mini-btn is-accent" data-colab-action="start"' +
                   (isStarting || isStopping ? ' disabled aria-busy="true"' : '') + ' style="' + btnStyle + '">' + escapeHtml(startLabel) + '</button>' : '') +
-                (isRunning && !active.some(r => r.pinned || r.lease_id) ? '<button type="button" class="mini-btn" data-colab-action="stop"' + (isStopping ? ' disabled aria-busy="true"' : '') +
+                (isRunning && !active.some(r => r.lease_id) ? '<button type="button" class="mini-btn" data-colab-action="stop"' + (isStopping ? ' disabled aria-busy="true"' : '') +
                   ' style="' + btnStyle + 'border-color:rgba(248,113,113,0.45);color:#fca5a5;">' + (isStopping ? "Stopping…" : "■ Stop Colab") + '</button>' : '') +
                 (lockHeld ? '<button type="button" class="mini-btn" data-colab-action="clear-lock" style="' + btnStyle +
                   '" title="Remove a stale Colab admission/teardown lock (refused while a local runner is active)">Clear Lock</button>' : '') +
@@ -53560,7 +53582,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const result = contents.error
         ? contents.error + (data ? " · Showing cached data" : " · Try again")
         : (data && data.available ? "Status refreshed" : "Index unavailable");
-      status.textContent = result + (rebuild.disabled ? "" : " · No index rebuild") + " · Last checked " + new Date(contents.checkedAt).toLocaleTimeString();
+      status.textContent = result + " · Last checked " + new Date(contents.checkedAt).toLocaleTimeString();
       renderTop(); renderSelect(); renderSources(); renderCollections(); renderFiles();
     }
     search.addEventListener("input", () => { shown = CFG.fleetPageSize; renderFiles(); });
@@ -65178,17 +65200,61 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     Promise.resolve(d.promptId ? sweep(d.promptId, key, d.drainedSteers, d.ackRequired) : null).finally(scheduleDrain);
   });
 
-  window.__fwSteerQueueMode = () => effectiveMode();
-  window.__fwSteerQueuePref = () => sendMode;
-  window.__fwSteerQueue = { addFollowUp, addLateSteer, trackSteer, sweep, currentKey, isRunHere, render, tryDrain };
-
-  // Run state and the active thread change outside this script; re-render and drain on change.
-  fwVisibleInterval(() => {
+  function hasQueuedItems() {
+    if (pendingSweeps.size > 0) return true;
+    for (const t of Object.values(store.threads)) {
+      if (t && Array.isArray(t.items) && t.items.length > 0) return true;
+    }
+    return false;
+  }
+  function needsActivePoll() {
+    return isRunActive() || hasQueuedItems();
+  }
+  let runPollTimer = null;
+  function stopRunPoll() {
+    if (runPollTimer !== null) {
+      if (typeof window.clearTimeout === "function") window.clearTimeout(runPollTimer);
+      runPollTimer = null;
+    }
+  }
+  function scheduleRunPoll() {
+    if (runPollTimer !== null || document.hidden || !needsActivePoll()) return;
+    if (typeof window.setTimeout !== "function") return;
+    runPollTimer = window.setTimeout(() => {
+      runPollTimer = null;
+      if (document.hidden) return;
+      window.__fwSideChat?.sync();
+      render();
+      tryDrain();
+      if (needsActivePoll()) scheduleRunPoll();
+    }, RUN_STATE_POLL_MS);
+  }
+  function onStateChange() {
     window.__fwSideChat?.sync();
     render();
     tryDrain();
-  }, RUN_STATE_POLL_MS);
-  render();
+    if (needsActivePoll()) scheduleRunPoll();
+    else stopRunPoll();
+  }
+  window.addEventListener("fw:orch-turn-started", onStateChange);
+  window.addEventListener("fw:active-thread-changed", onStateChange);
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) stopRunPoll();
+      else onStateChange();
+    });
+  }
+
+  window.__fwSteerQueueMode = () => effectiveMode();
+  window.__fwSteerQueuePref = () => sendMode;
+  window.__fwSteerQueue = {
+    addFollowUp, addLateSteer, trackSteer, sweep, currentKey, isRunHere,
+    render: () => { render(); if (needsActivePoll()) scheduleRunPoll(); else stopRunPoll(); },
+    tryDrain, onStateChange, isPolling: () => runPollTimer !== null
+  };
+
+  // Event-driven when idle; polls at RUN_STATE_POLL_MS only while a run or queued work is active.
+  onStateChange();
 })();
 </script>
 <style>
@@ -66133,6 +66199,11 @@ function fwRecentWork(host, work) {
     mainConsoleBtn.classList.toggle("is-active", isMain);
     if (isMain) mainConsoleBtn.setAttribute("aria-current", "page");
     else mainConsoleBtn.removeAttribute("aria-current");
+    try {
+      window.dispatchEvent(new CustomEvent("fw:active-thread-changed", {
+        detail: { threadKey: String(tid || "") }
+      }));
+    } catch (_) {}
   }
 
   mainConsoleBtn.addEventListener("click", () => loadThread(MAIN_CONSOLE_ID));
@@ -75850,10 +75921,16 @@ function openServerOrigin(raw) {
 /* Long #orchStream message cards — isolate layout & style recalculation per bubble */
 #orchStream > .orch-entry,
 #orchStream > .orch-msg,
-#orchStream > .fw-working-bubble,
 #orchStream > .fw-gem-activity-card,
 .fw-chats-stream > .fw-chats-msg {
   contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+#orchStream > .orch-entry[data-streaming="1"],
+#orchStream > .fw-working-bubble {
+  contain: layout style;
+  content-visibility: visible;
 }
 
 /* GPU-composited drawer & sheet transitions (transform/opacity only) */
@@ -83616,7 +83693,7 @@ html.fw-pip-mode body { font-size: 13px; }
         new ResizeObserver(scheduleScrollButtons).observe(el);
       }
       if (typeof MutationObserver === "function") {
-        new MutationObserver(scheduleScrollButtons).observe(el, { childList: true, subtree: true });
+        new MutationObserver(scheduleScrollButtons).observe(el, { childList: true });
       }
     });
     window.addEventListener("resize", scheduleScrollButtons, { passive: true });
@@ -85122,15 +85199,25 @@ html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
     replies.forEach(reply => reply.setCollapsed(hide));
     syncToolbar();
   });
+  let liveFeedObserved = null;
+  const childObserver = new MutationObserver(() => {
+    syncRows();
+    bindLiveFeedObserver();
+  });
+  function bindLiveFeedObserver() {
+    const feed = stream.querySelector(":scope > #fwMainConsoleLiveFeed");
+    if (feed && feed !== liveFeedObserved) {
+      liveFeedObserved = feed;
+      childObserver.observe(feed, { childList: true });
+    }
+  }
+  childObserver.observe(stream, { childList: true });
+  bindLiveFeedObserver();
   new MutationObserver(records => {
     const changes = records.filter(record => record.attributeName === "data-streaming");
     for (const record of changes) controls.get(record.target)?.render();
-    const rowsChanged = records.some(record =>
-      record.target === stream || record.target.id === "fwMainConsoleLiveFeed"
-    );
-    if (rowsChanged) syncRows();
-    else if (changes.length || records.some(record => record.target.id === "fwOrchOutputs")) syncToolbar();
-  }).observe(stream, { childList: true, attributes: true, subtree: true, attributeFilter: ["data-streaming", "hidden"] });
+    if (changes.length || records.some(record => record.target.id === "fwOrchOutputs")) syncToolbar();
+  }).observe(stream, { attributes: true, subtree: true, attributeFilter: ["data-streaming", "hidden"] });
   syncRows();
 })();
 </script>
