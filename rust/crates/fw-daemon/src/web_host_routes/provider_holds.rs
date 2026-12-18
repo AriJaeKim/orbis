@@ -76,11 +76,41 @@ pub(crate) fn provider_name_aliases(provider: &str) -> &'static [&'static str] {
     }
 }
 
+/// Only an operator mode may override a meter's pacing recommendation.
+pub(crate) fn never_hold(status: &Value, toggles: Option<&ToggleState>, provider: &str) -> bool {
+    pacing_override(status, toggles, provider, &["never_hold", "never_hold_slow"])
+}
+
+pub(crate) fn never_hold_slow(status: &Value, toggles: Option<&ToggleState>, provider: &str) -> bool {
+    pacing_override(status, toggles, provider, &["never_hold_slow"])
+}
+
+fn pacing_override(status: &Value, toggles: Option<&ToggleState>, provider: &str, modes: &[&str]) -> bool {
+    std::iter::once(provider)
+        .chain(provider_name_aliases(provider).iter().copied())
+        .any(|key| {
+            toggles
+                .and_then(|t| t.provider_pacing.get(key)?.mode.as_deref())
+                .or_else(|| status["provider_pacing_modes"][key].as_str())
+                .is_some_and(|mode| modes.contains(&mode))
+        })
+}
+
 pub(crate) fn endpoint_is_held(
     status: &Value,
     providers: &Value,
     toggles: Option<&ToggleState>,
     provider: &str,
+) -> bool {
+    held_with_modes(status, providers, toggles, provider, status)
+}
+
+pub(crate) fn held_with_modes(
+    status: &Value,
+    providers: &Value,
+    toggles: Option<&ToggleState>,
+    provider: &str,
+    effective_modes: &Value,
 ) -> bool {
     let aliases = provider_name_aliases(provider);
     let check_name = |k: &str| {
@@ -92,7 +122,8 @@ pub(crate) fn endpoint_is_held(
         if let Some(meters) = status.get("meters").and_then(Value::as_object)
             && meters.get(k).is_some_and(|m| {
                 m.get("hold") == Some(&Value::Bool(true))
-                    || m.get("pacing_mode").is_some_and(value_is_hold_mode)
+                    || (m.get("pacing_mode").is_some_and(value_is_hold_mode)
+                        && !never_hold(effective_modes, toggles, provider))
             })
         {
             return true;

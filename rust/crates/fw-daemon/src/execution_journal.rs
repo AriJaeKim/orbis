@@ -17,7 +17,7 @@ use std::{
 };
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub(crate) mod worker;
 
 const JOURNAL: &str = "execution-journal.json";

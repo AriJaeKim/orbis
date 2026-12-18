@@ -2511,6 +2511,49 @@
         ],
         "type": "object"
       },
+      "ProviderPacingMode": {
+        "enum": [
+          "auto",
+          "normal",
+          "catch_up",
+          "slow",
+          "burn",
+          "hold",
+          "never_hold",
+          "never_hold_slow"
+        ],
+        "type": "string"
+      },
+      "ProviderPacingRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/ProviderPacingMode"
+          },
+          "provider_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider_id",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "ProviderPacingResponse": {
+        "properties": {
+          "provider_pacing_modes": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "provider_pacing_modes"
+        ],
+        "type": "object"
+      },
       "ProviderRegistry": {
         "additionalProperties": true,
         "properties": {
@@ -6221,6 +6264,49 @@
         ],
         "summary": "Read provider authentication readiness",
         "x-audience": "Ui"
+      }
+    },
+    "/v1/providers/pacing-mode": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProviderPacingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderPacingResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Set provider pacing mode",
+        "x-audience": "Operator"
       }
     },
     "/v1/providers/test": {

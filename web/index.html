@@ -21933,7 +21933,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 (function () {
   "use strict";
 
-  const PACE_MODES = ["Auto", "Burn", "Catch-Up", "Slow", "Hold"];
+  const PACE_MODES = ["Auto", "Burn", "Catch-Up", "Slow", "Hold",
+    "Never hold", "Never hold (slow)"];
 
   const BUILTIN_COMPOSER_PROVIDERS = [
     "Claude",
@@ -26761,7 +26762,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         prov.pace = nextPace;
         prov.paceIsAuto = nextPace === "Auto";
         e.target.classList.toggle("is-auto-mode", prov.paceIsAuto);
-        const modeMap = { Auto: "auto", Burn: "burn", "Catch-Up": "catch_up", "Catch Up": "catch_up", Slow: "slow", Hold: "hold" };
+        const modeMap = {
+          Auto: "auto", Burn: "burn", "Catch-Up": "catch_up", "Catch Up": "catch_up", Slow: "slow", Hold: "hold",
+          "Never hold": "never_hold", "Never hold (slow)": "never_hold_slow"
+        };
         const burnKeyMap = { claude: "anthropic", codex: "openai", gemini: "gemini" };
         const apiMode = modeMap[nextPace] || "auto";
         const body = {};
@@ -42895,7 +42899,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const savedPacing = (data && data.toggles && data.toggles.provider_pacing && typeof data.toggles.provider_pacing === "object")
       ? data.toggles.provider_pacing
       : {};
-    const paceOverrideLabel = { burn: "Burn", hold: "Hold", catch_up: "Catch-Up", slow: "Slow" };
+    const paceOverrideLabel = {
+      burn: "Burn", hold: "Hold",
+      never_hold: "Never hold", never_hold_slow: "Never hold (slow)", catch_up: "Catch-Up", slow: "Slow"
+    };
     // Preserve user visibility & ordering from state.providers
     const prevById = {};
     state.providers.forEach((p, idx) => { prevById[p.id] = { enabled: p.enabledOnOverview, order: idx }; });
@@ -46484,7 +46491,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   /* ═════════════════════════ 3. Provider quotas & pace ═════════════════════════ */
 
   var PACING_PROVIDERS = [["claude", "Claude"], ["codex", "Codex"], ["gemini", "Gemini"], ["bonsai", "Bonsai"], ["ollama", "Ollama"]];
-  var PACING_MODES = [["auto", "Auto"], ["normal", "Normal"], ["slow", "Slow"], ["burn", "Burn"], ["hold", "Hold"], ["catch_up", "Catch-up"]];
+  var PACING_MODES = [["auto", "Auto"],
+    ["normal", "Normal"],
+    ["slow", "Slow"],
+    ["burn", "Burn"],
+    ["hold", "Hold"],
+    ["never_hold", "Never hold"],
+    ["never_hold_slow", "Never hold (slow)"],
+    ["catch_up", "Catch-up"]];
   var PACING_DEFAULT = { mode: "auto", reserve_5h_pct: 90, hard_cap_pct: 99, max_streams: null };
   var RESET_BURN_DISABLED_MINS = 0;
   var DEMO_RESET_BURN_MAX_MINS = 180;
@@ -49715,7 +49729,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   };
   const METHOD_LABEL = { cli_oauth: "CLI OAuth", api_key_env: "API key env var", api_key_file: "API key file", none: "No credentials found" };
   const EFFORTS = ["low", "medium", "high", "xhigh"];
-  const PACING = ["auto", "catch_up", "burn", "hold"];
+  const PACING = ["auto", "catch_up", "burn", "hold",
+    "never_hold", "never_hold_slow"];
   const MAX_PARALLEL_STREAMS = 64;
   let authState = null;
   let authErr = null;
@@ -49964,7 +49979,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         '<input class="settings-input mono" type="number" min="1" max="' + MAX_PARALLEL_STREAMS + '" step="1" inputmode="numeric" ' +
         'placeholder="∞ Unlimited" data-fwx-adv="streams" value="' +
         esc(a.streams === "unlimited" || a.streams == null ? "" : a.streams) + '"></label>' +
-        '<div class="fwx-field"><span>Pacing override</span>' + seg("pacing", PACING, a.pacing, ["Auto", "Catch up", "Burn", "Hold"]) + "</div>" +
+        '<div class="fwx-field"><span>Pacing override</span>' + seg("pacing", PACING, a.pacing, ["Auto", "Catch up", "Burn", "Hold",
+          "Never hold", "Never hold (slow)"]) + "</div>" +
         "</div></div>";
     }).join("");
     list.querySelectorAll('[data-fwx-seg="pacing"]').forEach((group, index) => {
@@ -49972,8 +49988,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (typeof providerHelp === "function") group.previousElementSibling.append(providerHelp("Auto pacing", "pace" + index, auto));
     });
   }
-  const PACING_TO_DAEMON = { auto: "normal", catch_up: "catch_up", burn: "burn", hold: "hold" };
-  const DAEMON_TO_PACING = { normal: "auto", catch_up: "catch_up", burn: "burn", hold: "hold" }, PACING_DEMO = "Demo only (not saved to daemon)";
+  const PACING_TO_DAEMON = {
+    auto: "normal", catch_up: "catch_up", burn: "burn", hold: "hold",
+    never_hold: "never_hold", never_hold_slow: "never_hold_slow"
+  };
+  const DAEMON_TO_PACING = {
+    normal: "auto", catch_up: "catch_up", burn: "burn", hold: "hold",
+    never_hold: "never_hold", never_hold_slow: "never_hold_slow" },
+    PACING_DEMO = "Demo only (not saved to daemon)";
   async function postPacing(id, value) {
     if (FWX_DEMO) return { ok: false, demo: true, msg: PACING_DEMO };
     try {
@@ -61717,7 +61739,13 @@ function subsCardPreview(item) {
     statusTone: { connected: "ok", auth_required: "warn", offline: "warn", not_installed: "bad" },
     statusText: { connected: "Connected", auth_required: "Sign-in needed", offline: "Not running", not_installed: "Not installed" },
     pacingProviders: [["claude", "Claude"], ["codex", "OpenAI (Codex)"], ["gemini", "Gemini"], ["colab", "Colab"], ["bonsai", "Bonsai (local)"], ["ollama", "Ollama (local)"]],
-    pacingModes: [["auto", "Auto"], ["burn", "Burn (use it up)"], ["hold", "Hold (pause)"], ["catch_up", "Catch up"], ["slow", "Slow"]],
+    pacingModes: [["auto", "Auto"],
+      ["burn", "Burn (use it up)"],
+      ["hold", "Hold (pause)"],
+      ["never_hold", "Never hold"],
+      ["never_hold_slow", "Never hold (slow)"],
+      ["catch_up", "Catch up"],
+      ["slow", "Slow"]],
     expertPageSize: 6,
     swipeMinPx: 48,
     msPerSecond: 1000

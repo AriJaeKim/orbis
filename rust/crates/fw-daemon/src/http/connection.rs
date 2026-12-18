@@ -619,7 +619,7 @@ impl LoopbackServer {
                 None
             };
             let mut response = if matches!(res, Resource::CodexApiSettings | Resource::ProviderPacingMode | Resource::ProviderAuth) {
-                rw_options_response(res, &head, self.rw_options.as_ref())
+                rw_options_response(res, &head, self.rw_options.as_ref(), self.toggles.as_ref())
             } else if matches!(
                 res,
                 Resource::WakeStatus | Resource::WakePoll | Resource::WakeDelivery

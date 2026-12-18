@@ -658,6 +658,7 @@ fn slot_refill_allows_live_healthy_meter_and_enforces_caps_and_staleness() {
         ProviderGateDecision::Allow
     );
 
+    let bypass = json!({"provider_pacing_modes":{"openai":"never_hold"}});
     // Stale, failed, or over-cap live meters must fail closed to Hold.
     for blocked in [
         json!({"meters": {"codex": {"ok": true, "stale": true, "weekly": {"pct": 10.0}}}}),
@@ -665,6 +666,7 @@ fn slot_refill_allows_live_healthy_meter_and_enforces_caps_and_staleness() {
         json!({"meters": {"codex": {"ok": true, "stale": false, "weekly": {"pct": 85.0}}}}),
         json!({"meters": {"codex": {"ok": true, "stale": false, "five_hour": {"pct": 90.0}}}}),
     ] {
+        assert_eq!(pacing_gate(&blocked, &bypass, "codex"), ProviderGateDecision::Hold);
         assert_eq!(
             pacing_gate(&blocked, &json!({}), "codex"),
             ProviderGateDecision::Hold,

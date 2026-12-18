@@ -311,7 +311,7 @@ fn peer_unknown_survives_restart_and_ttl_without_another_write() {
     assert_eq!(writes.get(),1);
     assert!(matches!(claim(),Admission::Replay(row) if row.phase == Phase::Confirmed));
 }
-fn t3_assignment(probe: bool) -> worker::Assignment {
+pub(crate) fn t3_assignment(probe: bool) -> worker::Assignment {
     worker::Assignment {
         provider: crate::dispatch_eval::ProviderKind::Codex,
         model: "gpt-6.2-sol".into(),

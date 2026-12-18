@@ -197,6 +197,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", "/v1/projects/{project_id}/memory", Ui, "Create a project memory", true),
     route("PATCH", "/v1/projects/{project_id}/memory/{id}", Ui, "Edit a project memory", true),
     route("DELETE", "/v1/projects/{project_id}/memory/{id}", Ui, "Delete a project memory", true),
+    route("POST", "/v1/providers/pacing-mode", Operator, "Set provider pacing mode", true),
     route("POST", "/v1/providers/test", Operator, "Run a provider readiness probe", true),
     route("POST", "/v1/diagnostics/export", Operator, "Export a redacted diagnostics archive", true),
     route("POST", "/v1/hook-modules/toggle", Operator, "Toggle a hook guard module", true),

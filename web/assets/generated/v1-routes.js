@@ -81,6 +81,7 @@ export const V1_ROUTES = Object.freeze({
   postPrompt: "/v1/prompt",
   getProviders: "/v1/providers",
   getProvidersAuth: "/v1/providers/auth",
+  postProvidersPacingMode: "/v1/providers/pacing-mode",
   postProvidersTest: "/v1/providers/test",
   getPrs: "/v1/prs",
   putPrsSettings: "/v1/prs/settings",

@@ -218,6 +218,14 @@ export type ProviderAuthResponse = {
   providers: Record<string, ProviderAuth>;
   schema_version: number;
 };
+export type ProviderPacingMode = "auto" | "normal" | "catch_up" | "slow" | "burn" | "hold" | "never_hold" | "never_hold_slow";
+export type ProviderPacingRequest = {
+  mode: ProviderPacingMode;
+  provider_id: string;
+};
+export type ProviderPacingResponse = {
+  provider_pacing_modes: Record<string, string>;
+};
 export type ProviderRegistry = {
   anthropic?: Provider | null;
   antigravity?: Provider | null;
@@ -381,6 +389,7 @@ export type V1Requests = {
   postProjectsProjectIdMemory: CreateProjectMemory;
   patchProjectsProjectIdMemoryId: PatchProjectMemory;
   postPrompt: PromptRequest;
+  postProvidersPacingMode: ProviderPacingRequest;
   postRagEngine: RagEngineUpdate;
   postRagThreadsSearch: ThreadRagQuery;
   postSchedules: CreateScheduleRequest;
@@ -412,6 +421,7 @@ export type V1Responses = {
   postPrompt: PromptResponse;
   getProviders: ProvidersResponse;
   getProvidersAuth: ProviderAuthResponse;
+  postProvidersPacingMode: ProviderPacingResponse;
   getRagEngine: RagEngineResponse;
   postRagEngine: RagEngineUpdated;
   getRagThreadsSearch: ThreadRagSearchResult;

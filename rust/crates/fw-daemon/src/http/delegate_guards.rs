@@ -71,14 +71,21 @@ pub(super) fn reserve(
             _ => {}
         }
     }
+    if pacing == ProviderGateDecision::StepDown
+        && crate::web_host_routes::never_hold(&modes, None, provider)
+    {
+        pacing = ProviderGateDecision::Allow;
+    }
     let limits = state.engine_settings.as_ref().map(|s| &s.limits);
     let prs = limits
         .and_then(|l| l.max_open_prs)
         .and_then(|_| open_count(live?, now))
         .map(|n| n as usize);
+    let slow = crate::web_host_routes::never_hold_slow(&modes, None, provider);
     let guard = limits
         .and_then(|l| l.max_concurrent_agents)
-        .map(|_| PLACEMENT.lock().unwrap_or_else(|p| p.into_inner()));
+        .is_some() || slow;
+    let guard = guard.then(|| PLACEMENT.lock().unwrap_or_else(|p| p.into_inner()));
     let active = guard.as_ref().and_then(|_| {
         let local = match &svc.loopback_executor {
             Some(exec) => exec.provider_slot_snapshot()?.local_in_flight,
@@ -99,6 +106,13 @@ pub(super) fn reserve(
             Denial::ProviderPacing { .. } => error(503, "provider_pacing_denied"),
         },
     )?;
+    if slow {
+        match active {
+            Some(0) => {}
+            Some(_) => return Err(error(409, "engine_limit_reached")),
+            None => return Err(error(503, "engine_count_unavailable")),
+        }
+    }
     Ok(guard)
 }
 

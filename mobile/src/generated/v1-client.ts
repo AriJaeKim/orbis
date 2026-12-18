@@ -81,6 +81,7 @@ export const V1_ROUTES = Object.freeze({
   postPrompt: "/v1/prompt",
   getProviders: "/v1/providers",
   getProvidersAuth: "/v1/providers/auth",
+  postProvidersPacingMode: "/v1/providers/pacing-mode",
   postProvidersTest: "/v1/providers/test",
   getPrs: "/v1/prs",
   putPrsSettings: "/v1/prs/settings",
@@ -310,6 +311,8 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getProviders); },
   async getProvidersAuth<T>(request: Request<"GET", typeof V1_ROUTES.getProvidersAuth, T>) {
     return request("GET", V1_ROUTES.getProvidersAuth); },
+  async postProvidersPacingMode<T>(request: Request<"POST", typeof V1_ROUTES.postProvidersPacingMode, T>) {
+    return request("POST", V1_ROUTES.postProvidersPacingMode); },
   async postProvidersTest<T>(request: Request<"POST", typeof V1_ROUTES.postProvidersTest, T>) {
     return request("POST", V1_ROUTES.postProvidersTest); },
   async getPrs<T>(request: Request<"GET", typeof V1_ROUTES.getPrs, T>) {

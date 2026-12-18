@@ -293,7 +293,8 @@ fn pacing_gate_with_toggles(
     provider: &str,
 ) -> ProviderGateDecision {
     use crate::web_host_routes::{endpoint_is_held, provider_name_aliases};
-    if endpoint_is_held(status, &Value::Null, toggles, provider)
+    let never_hold = crate::web_host_routes::never_hold(modes, toggles, provider);
+    if crate::web_host_routes::held_with_modes(status, &Value::Null, toggles, provider, modes)
         || endpoint_is_held(modes, &Value::Null, toggles, provider)
     {
         return ProviderGateDecision::Hold;
@@ -351,7 +352,7 @@ fn pacing_gate_with_toggles(
         .iter()
         .any(|m| matches!(m.as_str(), Some("slow" | "step_down")));
     }
-    if step_down {
+    if step_down && !never_hold {
         return ProviderGateDecision::StepDown;
     }
     if live {
@@ -599,7 +600,7 @@ pub(crate) fn tick(
                             &candidate.task_id,
                             |delegates, locked_settings| {
                                 let fresh;
-                                let (limits, cap) = if let Some(settings) = locked_settings {
+                                let (limits, cap, slow) = if let Some(settings) = locked_settings {
                                     if !automatic_refill(settings)
                                         || settings.auto_delegation.as_ref().is_some_and(|d| !d.enabled)
                                     {
@@ -618,12 +619,21 @@ pub(crate) fn tick(
                                     let cap = crate::engine_limits_gate::refill_capacity(
                                         settings, &fresh, live_burn,
                                     );
-                                    (&fresh, cap)
+                                    let slow = crate::web_host_routes::never_hold_slow(
+                                        &modes, Some(settings), &candidate.provider,
+                                    );
+                                    (&fresh, if slow { cap.min(1) } else { cap }, slow)
                                 } else {
                                     ram = sample_ram();
-                                    (&policy, candidate_cap)
+                                    (&policy, candidate_cap, false)
                                 };
                                 current = sample_prompts().and_then(|n| n.checked_add(delegates));
+                                if slow {
+                                    current = current.and_then(|n| {
+                                        let workers = crate::execution_journal::worker::active_count(dir).ok()?;
+                                        n.checked_add(workers)
+                                    });
+                                }
                                 crate::engine_limits_gate::admit_refill(limits, cap, current, ram)
                             },
                             svc,

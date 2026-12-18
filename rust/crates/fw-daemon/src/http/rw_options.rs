@@ -71,7 +71,9 @@ pub(super) fn provider_cli_oauth_ready_with(
     })
 }
 
-pub(super) fn rw_options_response(res: Resource<'_>, head: &Head<'_>, rw: Option<&RwOptions>) -> Response {
+pub(super) fn rw_options_response(
+    res: Resource<'_>, head: &Head<'_>, rw: Option<&RwOptions>, toggles: Option<&ToggleStore>,
+) -> Response {
     let Some(rw) = rw else {
         return error(503, "endpoint_unavailable");
     };
@@ -121,15 +123,30 @@ pub(super) fn rw_options_response(res: Resource<'_>, head: &Head<'_>, rw: Option
             if !registry.ok || !registry.providers.contains_key(&body.provider_id) {
                 return error(400, "unknown_provider");
             }
+            let previous = config.clone();
             let mut modes = match config.remove("provider_pacing_modes") {
                 None => Map::new(),
                 Some(Value::Object(v)) => v,
                 Some(_) => return error(500, "config_unavailable"),
             };
+            // Both selectors patch the same toggle. Keep the config mirror for legacy readers.
+            let Some(store) = toggles else { return error(503, "endpoint_unavailable") };
+            let Ok(patch) = serde_json::from_value(json!({
+                "provider_pacing": { (body.provider_id.clone()): { "mode": body.mode } }
+            })) else { return error(400, "invalid_pacing_mode") };
             modes.insert(body.provider_id, Value::String(body.mode));
             config.insert("provider_pacing_modes".into(), Value::Object(modes.clone()));
             match write_json_object(&path, &config) {
-                Ok(()) => json_response(200, &json!({"provider_pacing_modes":modes})),
+                Ok(()) => match store.apply_patch(&patch, chrono::Utc::now().timestamp_millis()) {
+                    Ok(_) => json_response(200, &json!({"provider_pacing_modes":modes})),
+                    Err(_) => {
+                        // The config lock is still held. Undo the mirror on a failed toggle save.
+                        if write_json_object(&path, &previous).is_err() {
+                            return error(500, "config_unavailable");
+                        }
+                        error(500, "config_write_failed")
+                    }
+                },
                 Err(_) => error(500, "config_write_failed"),
             }
         }
