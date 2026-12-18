@@ -27,7 +27,9 @@ pub(crate) fn apply_live_runtime_probes(
                         live_health = Some((health, runtime.tier));
                     }
                 }
-            } else if probe_runtime && runtime.status == ColabRuntimeState::Running {
+            } else if (probe_runtime || health != "unknown")
+                && runtime.status == ColabRuntimeState::Running
+            {
                 runtime.endpoint_health = health.into();
             }
         }
