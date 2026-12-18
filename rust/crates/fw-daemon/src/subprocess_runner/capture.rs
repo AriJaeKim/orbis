@@ -337,18 +337,60 @@ pub(super) fn sanitize_summary_detail(text: &str) -> String {
     sanitize_stream_text(text)
 }
 
+pub(super) fn extract_codex_jsonl_summary(stdout: &str) -> Option<String> {
+    let mut saw_codex_event = false;
+    let mut last_agent_message: Option<String> = None;
+    for line in stdout.lines() {
+        let line = line.trim();
+        if line.is_empty() || !line.starts_with('{') {
+            continue;
+        }
+        let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(line)
+        else {
+            continue;
+        };
+        let Some(kind) = obj.get("type").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if matches!(
+            kind,
+            "thread.started" | "turn.started" | "turn.completed" | "item.started" | "item.completed"
+        ) {
+            saw_codex_event = true;
+        }
+        if kind == "item.completed"
+            && let Some(item) = obj.get("item").and_then(serde_json::Value::as_object)
+            && item.get("type").and_then(serde_json::Value::as_str) == Some("agent_message")
+            && let Some(text) = item
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            last_agent_message = Some(text.to_owned());
+        }
+    }
+    if saw_codex_event {
+        last_agent_message
+    } else {
+        None
+    }
+}
+
 pub(super) fn format_success_summary(stdout: &str, truncated: bool) -> String {
     let stdout = sanitize_summary_detail(stdout);
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return "completed".to_owned();
     }
+    let extracted = extract_codex_jsonl_summary(trimmed);
+    let body = extracted.as_deref().unwrap_or(trimmed);
     if !truncated {
-        return truncate_summary(trimmed);
+        return truncate_summary(body);
     }
     const SUFFIX: &str = "\n[truncated]";
     let budget = MAX_SUMMARY_BYTES.saturating_sub(SUFFIX.len());
-    let mut out = truncate_utf8_str(trimmed, budget).to_owned();
+    let mut out = truncate_utf8_str(body, budget).to_owned();
     out.push_str(SUFFIX);
     out
 }

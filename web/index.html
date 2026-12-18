@@ -58930,6 +58930,32 @@ function subsCardPreview(item) {
     return "waiting";
   }
 
+  function deriveDelegateTitle(delegate, thread) {
+    const explicit = delegate && (delegate.title || delegate.role || delegate.name)
+      || (thread && thread.title);
+    if (explicit && String(explicit).trim()) return String(explicit).trim();
+    const packet = delegate && delegate.task_packet;
+    const raw = (delegate && delegate.prompt)
+      || (packet && (packet.title || packet.goal || packet.prompt))
+      || (thread && thread.prompt)
+      || (delegate && delegate.summary)
+      || "";
+    const firstLine = String(raw)
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^[\s#>*\-]+/, "").replace(/\s+/g, " ").trim())
+      .find(Boolean);
+    if (firstLine) {
+      return firstLine.length > 64 ? firstLine.slice(0, 63).trimEnd() + "…" : firstLine;
+    }
+    return (delegate && delegate.id) || "Subagent";
+  }
+
+  function deriveDelegateEffort(node) {
+    return String(
+      (node && (node.effort || node.reasoning_effort || (node.task_packet && node.task_packet.effort))) || ""
+    ).trim();
+  }
+
   function collectAgentRows(threads, delegates) {
     const rows = new Map();
     function collect(node, parentId) {
@@ -58952,7 +58978,7 @@ function subsCardPreview(item) {
         thread_id: id,
         parent_thread_id: delegate.parent_thread_id || delegate.thread_id || thread.parent_thread_id,
         delegate_id: id,
-        title: delegate.title || thread.title || delegate.role || "Subagent",
+        title: deriveDelegateTitle(delegate, thread),
         status,
         started_at: start
       }));
@@ -59019,10 +59045,12 @@ function subsCardPreview(item) {
     const model = String(node.model || "Unknown model")
       .replace(/^gpt-(\d+)\.(\d+)-([a-z]+)$/i, (_, major, minor, name) => major + "." + minor + " " + titleCase(name))
       .replace(/^claude-([a-z]+)-(\d+)-(\d+)$/i, (_, name, major, minor) => titleCase(name) + " " + major + "." + minor);
-    const effort = String(node.effort || node.reasoning_effort || "");
+    const effort = deriveDelegateEffort(node);
     const badge = span("fw-agent-provider", provider ? provider[1] : "—");
     badge.setAttribute("aria-hidden", "true");
-    const label = [provider ? provider[2] : node.provider || "Unknown provider", model, effort ? titleCase(effort) : "Unknown effort"].join(" · ");
+    const labelParts = [provider ? provider[2] : node.provider || "Unknown provider", model];
+    if (effort) labelParts.push(titleCase(effort));
+    const label = labelParts.join(" · ");
     const metadata = span("fw-agent-metadata", label);
     metadata.title = label;
     const metaRow = span("fw-agent-meta");
@@ -59496,7 +59524,7 @@ function subsCardPreview(item) {
         (byParent.get(id) || []).forEach((d) => {
           children.set(d.id, Object.assign({}, children.get(d.id), d, {
             thread_id: d.id,
-            title: d.title || (children.get(d.id) || {}).title || d.role || "Subagent",
+            title: deriveDelegateTitle(d, children.get(d.id)),
             status: agentStatus(d)
           }));
         });

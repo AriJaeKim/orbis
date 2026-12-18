@@ -53,9 +53,11 @@ impl DelegateRunnerConfig {
         if !section["timeout_ms"].is_null() {
             let timeout_ms = section["timeout_ms"]
                 .as_u64()
-                .filter(|&n| (1..=MAX_CONFIGURED_TIMEOUT_MS).contains(&n))
+                .filter(|&n| n <= MAX_CONFIGURED_TIMEOUT_MS)
                 .ok_or_else(|| {
-                    invalid("delegate_runner.timeout_ms must be an integer in 1..=86400000")
+                    invalid(
+                        "delegate_runner.timeout_ms must be an integer in 0..=86400000 (0 = unlimited)",
+                    )
                 })?;
             runner.timeout_ms = timeout_ms;
         }
