@@ -18,6 +18,8 @@ function createMockDocument() {
       this.childNodes.push(child);
       return child;
     }
+    append(...nodes) { this.childNodes.push(...nodes); }
+    addEventListener() {}
     replaceChildren(...nodes) {
       this.childNodes = [...nodes];
     }
@@ -75,7 +77,7 @@ function createMockDocument() {
   };
 }
 
-function loadWebRenderRichText(doc) {
+function loadWebRenderRichText(doc, media = false) {
   const html = fs.readFileSync(path.resolve("web/index.html"), "utf8");
   const start = html.indexOf("  function appendInlineRich(parent, text) {");
   const end = html.indexOf("  // 1. Compact Auto pill:", start);
@@ -100,6 +102,7 @@ function loadWebRenderRichText(doc) {
     extractVisualSpec: () => null,
     createSandboxedVisualCardEl: () => doc.createElement("div"),
   });
+  if (media) vm.runInContext(fs.readFileSync("web/assets/thread_media.js", "utf8"), ctx);
   vm.runInContext(snippet, ctx);
   assert.equal(typeof windowObj.fwRenderRichText, "function");
   return windowObj.fwRenderRichText;
@@ -261,4 +264,31 @@ test("caps markdown table columns and total rendered cells to prevent DOM amplif
   assert.equal(notes.length, 1);
   assert.match(notes[0].textContent, /151 more rows omitted/);
   assert.ok(tallContainer.textContent.includes("Trailing paragraph."));
+});
+
+test("chat lists and backticked host paths preview through local media", () => {
+  const doc = createMockDocument();
+  const render = loadWebRenderRichText(doc, true);
+  const container = doc.createElement("div");
+  render(container, [
+    "Host images:",
+    "- uploads/att-example.jpg",
+    "- `output/chart.png`",
+    "- media/frame.webp",
+    "- uploads/notes.txt",
+    "",
+    "1. C:/workspace/frame 01.png",
+    "2. output/../private.png",
+    "",
+    "Inline path `artifacts/render.png` in text.",
+  ].join("\n"));
+  assert.deepEqual(container.querySelectorAll("img").map(img => img.src), [
+    "/v1/media/local?path=%2Fv1%2Fuploads%2Fatt-example.jpg",
+    "/v1/media/local?path=output%2Fchart.png",
+    "/v1/media/local?path=media%2Fframe.webp",
+    "/v1/media/local?path=C%3A%2Fworkspace%2Fframe%2001.png",
+    "/v1/media/local?path=artifacts%2Frender.png",
+  ]);
+  assert.match(container.textContent, /notes\.txt/);
+  assert.match(container.textContent, /private\.png/);
 });

@@ -42,10 +42,12 @@
 
   function standalone(parent, line) {
     let path = String(line || "").trim();
-    if (path.length >= 2 && path.startsWith("`") && path.endsWith("`") && !path.slice(1, -1).includes("`")) {
+    if (path.length >= 2 && ((path.startsWith("`") && path.endsWith("`") && !path.slice(1, -1).includes("`"))
+        || (path.startsWith("\"") && path.endsWith("\"") && !path.slice(1, -1).includes("\""))
+        || (path.startsWith("'") && path.endsWith("'") && !path.slice(1, -1).includes("'")))) {
       path = path.slice(1, -1).trim();
     }
-    return /^(?:file:\/\/\/|workspace:\/\/|[a-z]:[\\/]|\/(?![\\/])|uploads\/|output\/|\.\/)/i.test(path)
+    return /^(?:file:\/\/\/|workspace:\/\/|[a-z]:[\\/]|\/(?![\\/])|(?:uploads|output|media|artifacts|reports|scratch)\/|\.\/)/i.test(path)
       && append(parent, path, "Local image");
   }
 

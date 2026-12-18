@@ -52,13 +52,25 @@ pub(super) fn respond(
         resolved = base.join(rel);
         resolved.as_path()
     } else if safe_relative(&raw) {
-        // A bare relative path is ambiguous in a multi-root workspace.
-        let mut projects = roots.project_paths();
-        let (Some(base), None) = (projects.next(), projects.next()) else {
-            return error(403, "media_denied");
-        };
-        resolved = base.join(&raw);
-        resolved.as_path()
+        let daemon_candidate = daemon.and_then(|dir| {
+            let first = raw.split('/').next()?;
+            MEDIA_DIRS
+                .contains(&first)
+                .then(|| dir.join(&raw))
+                .filter(|candidate| candidate.is_file())
+        });
+        if let Some(candidate) = daemon_candidate {
+            resolved = candidate;
+            resolved.as_path()
+        } else {
+            // A bare relative path is ambiguous in a multi-root workspace.
+            let mut projects = roots.project_paths();
+            let (Some(base), None) = (projects.next(), projects.next()) else {
+                return error(403, "media_denied");
+            };
+            resolved = base.join(&raw);
+            resolved.as_path()
+        }
     } else {
         Path::new(&raw)
     };
@@ -296,6 +308,27 @@ mod tests {
         ] {
             assert_eq!(get(path, &roots, &auth).status, 403, "{path}");
         }
+    }
+
+    #[test]
+    fn daemon_media_dir_relative_paths_resolve_even_with_multiple_workspace_roots() {
+        let dir = TempDir::new("fw-daemon-media");
+        let daemon = dir.path().join("daemon");
+        let output = daemon.join("output");
+        let repo_a = dir.path().join("repo-a");
+        let repo_b = dir.path().join("repo-b");
+        fs::create_dir_all(&output).unwrap();
+        fs::create_dir(&repo_a).unwrap();
+        fs::create_dir(&repo_b).unwrap();
+        fs::write(output.join("chart.png"), PNG).unwrap();
+        let mut roots = WorkspaceRoots::new();
+        roots.insert("a", repo_a);
+        roots.insert("b", repo_b);
+        let raw = "GET /v1/media/local?path=output%2Fchart.png HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let head = super::super::head::parse_head(raw.as_bytes()).unwrap();
+        let resp = respond(&head, Some(&roots), None, Some(&daemon), None);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, PNG);
     }
 
     #[test]
