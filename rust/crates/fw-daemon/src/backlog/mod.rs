@@ -223,6 +223,23 @@ impl Ledger {
         let path = validate_ledger_dir(dir)?;
         Self::open_validated(&path)
     }
+    fn open_readonly(dir: &Path, busy_timeout_ms: u64) -> Result<Connection> {
+        crate::storage::verify_dir_no_reparse(dir).map_err(|_| Error::Unavailable)?;
+        let path = dir.join("backlog.sqlite3");
+        if !crate::storage::regular_exists_no_follow(&path).map_err(|_| Error::Unavailable)? {
+            return Err(Error::Missing);
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            crate::storage::regular_exists_no_follow(&dir.join(format!("backlog.sqlite3{suffix}")))
+                .map_err(|_| Error::Unavailable)?;
+        }
+        let conn = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
+        Ok(conn)
+    }
     pub fn shared(dir: &Path) -> Result<Arc<Mutex<Self>>> {
         Self::shared_in(
             dir,
