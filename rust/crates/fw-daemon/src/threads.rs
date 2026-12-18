@@ -35,6 +35,7 @@ pub use dedup::{
 };
 pub(crate) use auto_clear::PendingClear;
 pub(crate) use handoff::redact_portable;
+pub(crate) use listing::ThreadMetadata;
 pub use model::{
     CreateThreadRequest, DelegateLineage, DelegateRun, DelegateState, MAIN_CONSOLE_MODEL, MAIN_CONSOLE_PROVIDER,
     MAIN_CONSOLE_ROLE, MAIN_CONSOLE_THREAD_ID, MAIN_CONSOLE_THREAD_TITLE,
