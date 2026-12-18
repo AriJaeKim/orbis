@@ -15,6 +15,8 @@ struct Evaluation {
     prompt: String,
     #[serde(default)]
     text_only: bool,
+    #[serde(default)]
+    stall_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task_packet: Option<fw_contract::delegation_contract::TaskPacket>,
     #[serde(flatten)]
@@ -318,8 +320,12 @@ pub(super) fn respond_dispatch_evaluate(
         if matches!(plan.action, Action::Delegate) && let Err(denial) = admission {
             plan.hold_for(&denial);
         }
-        if input.text_only && endpoint.is_none() {
-            if matches!(plan.action, Action::Delegate) {
+        let replan = input.stall_count >= fw_core::policy_eval::compute::REPLAN_STALL_COUNT;
+        if replan || (input.text_only && endpoint.is_none()) {
+            if replan {
+                plan.hold("replan_required");
+                plan.loopback_endpoint = None;
+            } else if matches!(plan.action, Action::Delegate) {
                 plan.hold("invalid_text_only");
             }
             plan.decision.shadow = None;
@@ -380,7 +386,7 @@ pub(super) fn respond_dispatch_evaluate(
 
 #[cfg(test)]
 #[test]
-fn ml_isolation_http_uses_persisted_switch_and_both_prompt_fields() {
+fn dispatch_evaluate_http_enforces_stall_limit_and_ml_isolation() {
     use crate::storage::tests::temp_root;
     use chrono::TimeZone;
     let dir = temp_root("dispatch-ml");
@@ -401,8 +407,14 @@ fn ml_isolation_http_uses_persisted_switch_and_both_prompt_fields() {
         );
         let resp = route_with_toggles(req.as_bytes(), &snap, Some(&store), Some(&bearer), now);
         assert_eq!(resp.status, 200);
-        let value: Value = serde_json::from_slice(&resp.body).unwrap();
-        value["considered_providers"]
+        serde_json::from_slice::<Value>(&resp.body).unwrap()
+    };
+    let stalled = evaluate(r#""stall_count":2"#);
+    assert_eq!(stalled["reason"], "replan_required");
+    assert_eq!(stalled["allowed"], false);
+    assert_ne!(evaluate(r#""stall_count":1"#)["reason"], "replan_required");
+    let evaluate = |extra: &str| {
+        evaluate(extra)["considered_providers"]
             .as_array()
             .unwrap()
             .iter()

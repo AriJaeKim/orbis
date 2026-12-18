@@ -450,6 +450,7 @@ fn slot_refill_configured_disable_overrides_healthy_meter() {
             crate::auto_policy::AutoPolicyStore::new(&dir),
             json!({"codex":{"enabled":enabled}}),
         );
+        runtime.sample_heavy = || Some(0);
         super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(0),
             Some(&svc), || Some(40.)).unwrap();
         assert_eq!(runner.recorded_runs().len(), usize::from(enabled));

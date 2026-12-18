@@ -211,6 +211,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/schedule-run.js"),
     ),
     (
+        "dispatch_preview.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/dispatch_preview.js"),
+    ),
+    (
         "schedule-compute.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/schedule-compute.js"),
@@ -510,6 +515,13 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_assets_include_dispatch_preview() {
+        assert!(EMBEDDED_WEB_UI_ASSETS.iter().any(|(path, mime, bytes)|
+            *path == "dispatch_preview.js" && *mime == WEB_UI_CONTENT_TYPE_JS && !bytes.is_empty()
+        ));
+    }
 
     #[test]
     fn embedded_assets_include_rich_text_markdown_js() {

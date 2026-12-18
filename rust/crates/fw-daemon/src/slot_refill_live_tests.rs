@@ -251,6 +251,13 @@ fn slot_refill_skips_nested_workspace_conflict_for_last_slot() {
     let input = local(&dir, &t, &json!({}), &status, Some(1), Some(40.), None, &mut routes).unwrap();
     assert_eq!(input.candidates.len(), 1);
     assert_eq!(input.candidates[0].task_id, free);
+    assert!(input.candidates[0].is_heavy_local);
+    let mut full = input.snapshot.clone();
+    let policy = SlotRefillPolicy { enabled: true, target_slots_per_pool: 2, ..Default::default() };
+    full.active_heavy_local = 0;
+    assert_eq!(plan_refills(&policy, &full, &input.candidates).assignments.len(), 1);
+    full.active_heavy_local = policy.max_heavy_local;
+    assert!(plan_refills(&policy, &full, &input.candidates).assignments.is_empty());
     let runner = Arc::new(StubAgentRunner::new());
     let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
     tick(

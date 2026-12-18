@@ -20,6 +20,7 @@ pub(super) struct Routes<'a> {
     toggles: &'a ToggleState,
     status: &'a Value,
     providers: &'a Value,
+    pub sample_heavy: fn() -> Option<usize>,
     pub rows_left: usize,
     sessions: Option<&'a SessionService>,
     pub checks: crate::worktrees::RefillChecks,
@@ -34,7 +35,10 @@ impl<'a> Routes<'a> {
         status: &'a Value,
         sessions: Option<&'a SessionService>,
     ) -> Self {
-        Self::with_store(AutoPolicyStore::new(dir), toggles, status, &status["providers"], sessions)
+        Self {
+            sample_heavy: || Some(0),
+            ..Self::with_store(AutoPolicyStore::new(dir), toggles, status, &status["providers"], sessions)
+        }
     }
 
     pub fn with_store(
@@ -52,6 +56,7 @@ impl<'a> Routes<'a> {
             toggles,
             status,
             providers,
+            sample_heavy: jobs::sample,
             rows_left: MAX_SCAN_ROWS,
             sessions,
             checks: Default::default(),

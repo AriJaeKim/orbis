@@ -520,7 +520,7 @@ fn place_admitted_delegate(
         now,
     )?;
     let runner_provider = peers::provider_key(&provider);
-    if crate::dispatch_eval::worker_capped(snap.status, runner_provider, now) {
+    if crate::dispatch_eval::worker_capped(snap.status, snap.providers, runner_provider, now) {
         return Err(error(503, "hard_cap"));
     }
     let automatic = input.provider == "auto" || balance.inherited_auto;
