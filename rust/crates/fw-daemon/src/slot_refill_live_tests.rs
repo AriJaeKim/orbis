@@ -399,6 +399,7 @@ fn slot_refill_dispatch_rechecks_normal_capacity_after_claim_sample() {
             n
         }, Some(&svc), || Some(40.)).unwrap();
         assert_eq!(summary(&dir)["dispatch_status"], expected);
+        assert_eq!(summary(&dir)["planned_refills"].is_null(), last.is_none());
         assert!(runner.recorded_runs().is_empty());
         assert_eq!(svc.list_threads().unwrap().iter().filter(|t| t.title == format!("Backlog {id}")).count(), 0);
     }
@@ -559,6 +560,7 @@ fn slot_refill_idle_daemon_claims_once_and_recovers_failed_start() {
     )
     .unwrap();
     assert_eq!(summary(&dir)["dispatch_status"], "occupancy_unavailable");
+    assert!(summary(&dir)["planned_refills"].is_null());
     run(prompt_count(None), 40.);
     assert_eq!(summary(&dir)["launched"], 0);
     assert!(runner.recorded_runs().is_empty());
@@ -981,3 +983,6 @@ fn slot_refill_cleans_only_proven_pre_persistence_failures() {
         }
     }
 }
+
+#[path = "slot_refill_observation_tests.rs"]
+mod observations;

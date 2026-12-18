@@ -4,6 +4,9 @@ use crate::toggles::{ToggleState, ToggleStore};
 use fw_core::slot_refill::{ProviderGateDecision, SlotRefillPolicy, plan_refills};
 use rusqlite::{Connection, OpenFlags};
 
+#[path = "slot_refill_jobs.rs"]
+mod jobs;
+
 const MAX_SCAN_ROWS: usize = 256;
 const LOCAL_POOL: &str = "local";
 
@@ -399,7 +402,7 @@ fn local(
             active_slots_per_pool: active.map(|n| (LOCAL_POOL.into(), n)).into_iter().collect(),
             active_slots_per_host: active.map(|n| (LOCAL_POOL.into(), n)).into_iter().collect(),
             current_ram_pct: ram,
-            active_heavy_local: active.unwrap_or_default(),
+            active_heavy_local: jobs::sample()?,
             provider_gates: gates,
             burn_mode_providers: t
                 .providers
@@ -494,6 +497,7 @@ pub(crate) fn tick(
         }
     }
     let now = epoch_now();
+    // Both states invalidate the hook file. summary() distinguishes config errors.
     let Some((t, policy, config)) = settings(dir).filter(|(_, p, _)| p.enabled) else {
         clear(dir)?;
         return Ok(Outcome::Cleared);
@@ -545,15 +549,15 @@ pub(crate) fn tick(
 
     let burn_mode = candidates.iter().any(|c| snapshot.burn_mode_providers.contains(&c.provider));
     let cap = crate::engine_limits_gate::refill_capacity(&t, &policy, automatic && burn_mode);
-    let planned = active.map_or(0, |n| assignments.len().min(cap.saturating_sub(n)));
+    let planned = active.map(|n| assignments.len().min(cap.saturating_sub(n)));
     let mut current = active;
     let mut launched = 0;
-    let dispatch_status = match (automatic, sessions, active) {
-        (false, _, _) => "advisory",
-        (_, _, None) => "occupancy_unavailable",
-        (_, None, _) => "executor_unavailable",
+    let dispatch_status = match (automatic, sessions, active, planned) {
+        (false, _, _, _) => "advisory",
+        (_, _, _, None) => "occupancy_unavailable",
+        (_, None, _, _) => "executor_unavailable",
         _ if !policy.allows_ram(ram) => "ram_guard",
-        (_, Some(svc), Some(n)) if n < cap && planned > 0 => {
+        (_, Some(svc), Some(n), Some(planned)) if n < cap && planned > 0 => {
             let mut outcome = "idle";
             if let Ok(mut db) = crate::backlog::Ledger::open(dir) {
                 // A ledger conflict must not spend a slot. Check policy independently
@@ -679,14 +683,18 @@ pub(crate) fn tick(
     };
     let summary = json!({"dispatch_status":dispatch_status,"launched":launched,"enabled":true,"min_active_streams":target,"active_slots":active,
         "max_active_streams":policy.max_active_streams,"max_ram_pct":policy.max_ram_pct,
-        "open_slots":active.map(|n|cap.saturating_sub(n)),"planned_refills":planned,"source":source});
+        "open_slots":active.map(|n|cap.saturating_sub(n)),"planned_refills":active.and(planned),"source":source});
     let doc = json!({"observed_at":at.floor() as u64,"snapshot":snapshot,"candidates":candidates,"summary":summary});
     atomic(&dir.join(OUTPUT_FILE), &serde_json::to_vec(&doc)?, None)?;
     Ok(Outcome::Published)
 }
 
 pub(crate) fn summary(dir: &Path) -> Value {
-    let policy = settings(dir).map(|(_, p, _)| p).unwrap_or_default();
+    let Some((_, policy, _)) = settings(dir) else {
+        return json!({"enabled":null,"source":"config_error","dispatch_status":"config_error",
+            "min_active_streams":null,"max_active_streams":null,"max_ram_pct":null,
+            "active_slots":null,"open_slots":null,"planned_refills":null,"launched":null});
+    };
     let target = policy.target_slots_per_pool;
     if policy.enabled
         && let Ok(bytes) = read(&dir.join(OUTPUT_FILE), MAX_INPUT_BYTES * 2)
