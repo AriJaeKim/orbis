@@ -528,8 +528,10 @@ mod tests {
 
     #[test]
     fn stage_deduplicates_normalized_snippets_before_applying_hit_limit() {
-        let mut config = RagPolicyConfig::default();
-        config.rag_auto_inject = true;
+        let config = RagPolicyConfig {
+            rag_auto_inject: true,
+            ..Default::default()
+        };
 
         let mut hits = vec![
             RagHitItem {
