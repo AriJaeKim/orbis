@@ -178,7 +178,15 @@ impl SessionService {
 
     /// Create a [`SessionService`] with an optional [`AgentRunner`].
     pub fn with_optional_runner(store: ThreadStore, runner: Option<Arc<dyn AgentRunner>>) -> Self {
-        let inbox = WakeInbox::open(store.state_dir()).unwrap_or_else(|e| {
+        Self::for_daemon(store, runner, false)
+    }
+
+    pub(crate) fn for_daemon(
+        store: ThreadStore,
+        runner: Option<Arc<dyn AgentRunner>>,
+        shared_state: bool,
+    ) -> Self {
+        let inbox = WakeInbox::open_for_role(store.state_dir(), shared_state).unwrap_or_else(|e| {
             eprintln!("completion outbox unavailable: {e}");
             WakeInbox::unavailable()
         });

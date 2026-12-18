@@ -770,6 +770,7 @@ pub struct PrWatcher {
     gh: Arc<dyn GhBackend>,
     inbox: Arc<WakeInbox>,
     dir: Option<VerifiedDir>,
+    lock_path: Option<std::path::PathBuf>,
     toggles: Option<crate::toggles::ToggleStore>,
     watches: Mutex<Vec<PrWatch>>,
     running: AtomicBool,
@@ -798,18 +799,7 @@ impl PrWatcher {
         let (dir, watches) = match state_dir {
             Some(path) => {
                 let dir = VerifiedDir::strict(&std::path::absolute(path)?)?;
-                let watches = match dir.bounded_read(STATE_FILE, MAX_STATE_BYTES) {
-                    Ok(data) => {
-                        let state: PersistedState = serde_json::from_slice(&data)
-                            .map_err(|_| io::Error::other("invalid pr watch state"))?;
-                        if state.version != STATE_VERSION || state.watches.len() > MAX_WATCHES {
-                            return Err(io::Error::other("invalid pr watch state"));
-                        }
-                        state.watches
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-                    Err(e) => return Err(e),
-                };
+                let watches = Self::read(&dir)?.unwrap_or_default();
                 (Some(dir), watches)
             }
             None => (None, Vec::new()),
@@ -818,11 +808,49 @@ impl PrWatcher {
             gh,
             inbox,
             dir,
+            lock_path: state_dir.map(|p| p.join("pr_watches.lock")),
             toggles: state_dir.map(crate::toggles::ToggleStore::new),
             watches: Mutex::new(watches),
             running: AtomicBool::new(false),
             last_tick: Mutex::new(None),
         })
+    }
+
+    fn read(dir: &VerifiedDir) -> io::Result<Option<Vec<PrWatch>>> {
+        Ok(match dir.bounded_read(STATE_FILE, MAX_STATE_BYTES) {
+            Ok(data) => {
+                let state: PersistedState = serde_json::from_slice(&data)
+                    .map_err(|_| io::Error::other("invalid pr watch state"))?;
+                if state.version != STATE_VERSION || state.watches.len() > MAX_WATCHES {
+                    return Err(io::Error::other("invalid pr watch state"));
+                }
+                Some(state.watches)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        })
+    }
+
+    // Hold the local mutex first, then the sidecar through atomic replacement.
+    // Never retain either guard across a GitHub request.
+    fn refresh(&self, live: &mut Vec<PrWatch>) -> Result<Option<fw_core::storage::SidecarLock>, PrWatchError> {
+        let failure = |_| PrWatchError::new(503, "pr_watch_persistence_failed");
+        if let (Some(dir), Some(path)) = (&self.dir, &self.lock_path) {
+            let guard = crate::storage::store_lock(path).map_err(failure)?;
+            // A peer removing the last watch persists an explicit empty list.
+            // Keep the last good snapshot if a failed replacement left no file.
+            if let Some(rows) = Self::read(dir).map_err(failure)? {
+                *live = rows;
+            }
+            return Ok(Some(guard));
+        }
+        Ok(None)
+    }
+
+    fn snapshot(&self) -> Result<Vec<PrWatch>, PrWatchError> {
+        let mut live = lock(&self.watches);
+        let _guard = self.refresh(&mut live)?;
+        Ok(live.clone())
     }
 
     fn commit(&self, live: &mut Vec<PrWatch>, watches: Vec<PrWatch>) -> Result<(), PrWatchError> {
@@ -843,7 +871,7 @@ impl PrWatcher {
 
     /// Number of active watches.
     pub fn len(&self) -> usize {
-        lock(&self.watches).len()
+        self.snapshot().map_or_else(|_| lock(&self.watches).len(), |rows| rows.len())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -852,7 +880,7 @@ impl PrWatcher {
 
     /// `GET /v1/prs`.
     pub fn list(&self) -> Value {
-        let watches = lock(&self.watches);
+        let watches = self.snapshot().unwrap_or_else(|_| lock(&self.watches).clone());
         json!({
             "watches": watches.iter().map(PrWatch::to_json).collect::<Vec<_>>(),
             "count": watches.len(),
@@ -875,7 +903,7 @@ impl PrWatcher {
         }
         let id = watch_id(&pr, thread_id);
         {
-            let watches = lock(&self.watches);
+            let watches = self.snapshot()?;
             if let Some(existing) = watches.iter().find(|w| w.id == id) {
                 let mut body = existing.to_json();
                 body["watching"] = json!(true);
@@ -905,6 +933,7 @@ impl PrWatcher {
             return Ok(body);
         }
         let mut watches = lock(&self.watches);
+        let _guard = self.refresh(&mut watches)?;
         if let Some(existing) = watches.iter().find(|w| w.id == id) {
             let mut body = existing.to_json();
             body["watching"] = json!(true);
@@ -935,6 +964,7 @@ impl PrWatcher {
     /// `DELETE /v1/prs/watch/{id}`.
     pub fn unwatch(&self, id: &str) -> Result<Value, PrWatchError> {
         let mut watches = lock(&self.watches);
+        let _guard = self.refresh(&mut watches)?;
         let index = watches
             .iter()
             .position(|w| w.id == id)
@@ -948,7 +978,7 @@ impl PrWatcher {
     }
 
     fn watched_pr(&self, id: &str) -> Result<PrRef, PrWatchError> {
-        lock(&self.watches)
+        self.snapshot()?
             .iter()
             .find(|w| w.id == id)
             .map(|w| w.pr.clone())
@@ -1059,21 +1089,17 @@ impl PrWatcher {
     /// `pr_update` wake per transition, and drop merged or closed PRs. `gh` runs outside
     /// the watch lock so HTTP requests never wait on it.
     pub fn tick(&self, now: DateTime<Utc>) -> TickReport {
-        let mut due: Vec<(String, PrRef, Option<String>)> = {
-            let watches = lock(&self.watches);
-            let mut order: Vec<&PrWatch> = watches.iter().collect();
-            order.sort_by(|a, b| a.last_polled_at.cmp(&b.last_polled_at));
-            order
-                .into_iter()
-                .take(MAX_POLLS_PER_TICK)
-                .map(|w| (w.id.clone(), w.pr.clone(), w.last_polled_at.clone()))
-                .collect()
+        let failed = || TickReport { errors: 1, ..TickReport::default() };
+        let Ok(mut due) = self.snapshot() else {
+            return failed();
         };
+        due.sort_by(|a, b| a.last_polled_at.cmp(&b.last_polled_at));
+        due.truncate(MAX_POLLS_PER_TICK);
         let mut results = Vec::with_capacity(due.len());
-        for (id, pr, _) in due.drain(..) {
-            let result = self.gh.pr_view(&pr).and_then(|v| snapshot_from_view(&v));
+        for original in due {
+            let result = self.gh.pr_view(&original.pr).and_then(|v| snapshot_from_view(&v));
             let gh_missing = matches!(result, Err(GhError::Unavailable));
-            results.push((id, result));
+            results.push((original, result));
             if gh_missing {
                 break;
             }
@@ -1084,10 +1110,14 @@ impl PrWatcher {
         };
         let stamp = now.to_rfc3339();
         let mut live = lock(&self.watches);
+        let Ok(_guard) = self.refresh(&mut live) else {
+            report.errors += 1;
+            return report;
+        };
         let mut watches = live.clone();
-        'watch: for (id, result) in results {
-            let Some(index) = watches.iter().position(|w| w.id == id) else {
-                continue; // unwatched while polling
+        'watch: for (original, result) in results {
+            let Some(index) = watches.iter().position(|w| w == &original) else {
+                continue; // removed or changed by a peer while polling
             };
             let watch = &mut watches[index];
             watch.last_polled_at = Some(stamp.clone());

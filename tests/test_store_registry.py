@@ -139,7 +139,13 @@ class StoreRegistry(unittest.TestCase):
         paths = {path for _, path, authority, _ in stores() if authority not in {"BootstrapOnly", "ExternalJson"}}
         # The isolated seam run never creates projects, blind receipts, external rules or images.
         # Require explicit owners without permitting these files in a blank profile.
+        self.assertIn(("backlog_queue", "<fw>/backlog-queue.json", "ExternalJson", "backlog::queue"), stores())
         for entry in (
+            ("execution_unknown", "execution-unknown-*.json", "CanonicalJson", "execution_journal"),
+            ("delegates", "sessions/delegates/*", "CanonicalJson", "threads::store"),
+            ("restart_runs", "sessions/restart-runs/*", "CanonicalJson", "threads::store"),
+            ("clear_events", "sessions/clear-events/*", "CanonicalJson", "threads::store"),
+            ("context_policy", "sessions/context-policy.json", "CanonicalJson", "threads::store"),
             ("projects", "projects.json", "CanonicalJson", "http::projects"),
             ("projects_lock", "projects.json.lock", "LockOrLog", "http::projects"),
             ("project_delete_intent", "projects.json.deleting", "LockOrLog", "http::projects"),

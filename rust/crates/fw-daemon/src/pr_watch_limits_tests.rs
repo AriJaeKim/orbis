@@ -160,13 +160,13 @@ fn watches_persist_across_restarts() {
 fn failed_state_replace_preserves_live_watches() {
     let root = temp_root("watch-write-failure");
     let gh = Arc::new(FakeGh::default());
-    gh.push_view(URL, Ok(view("OPEN", "a", pending(), "")));
     let watcher = PrWatcher::new(gh.clone(), Arc::new(WakeInbox::new()), Some(&root)).unwrap();
     gh.push_view(URL, Ok(view("OPEN", "a", pending(), "")));
     gh.push_view(URL, Ok(view("MERGED", "a", passing(), "")));
     let path = root.join(STATE_FILE);
     std::fs::create_dir(&path).unwrap();
     assert_eq!(watcher.watch(URL, None, now()).unwrap_err().status, 503);
+    assert_eq!(*lock(&gh.view_calls), 0);
     assert!(watcher.is_empty());
     std::fs::remove_dir(&path).unwrap();
     let created = watcher.watch(URL, None, now()).unwrap();
@@ -181,4 +181,22 @@ fn failed_state_replace_preserves_live_watches() {
     assert_eq!(watcher.tick(now()).unwatched, 1);
     assert!(watcher.is_empty());
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn concurrent_persistent_watchers_keep_both_updates() {
+    let root = crate::storage::tests::temp_root("pr-peer");
+    std::fs::create_dir_all(&root).unwrap();
+    let create = || {
+        let gh = Arc::new(FakeGh::default());
+        gh.push_view(URL, Ok(view("OPEN", "a", passing(), "")));
+        PrWatcher::new(gh, Arc::new(WakeInbox::new()), Some(&root)).unwrap()
+    };
+    let (a, b) = (create(), create());
+    std::thread::scope(|scope| {
+        scope.spawn(|| a.watch(URL, Some("first"), now()).unwrap());
+        b.watch(URL, Some("second"), now()).unwrap();
+    });
+    assert_eq!(create().len(), 2);
+    assert_eq!(a.list()["count"], 2);
 }

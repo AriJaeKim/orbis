@@ -10,11 +10,7 @@ use chrono::{DateTime, SecondsFormat};
 use fw_core::json::{Limits, parse_strict};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::HashSet,
-    path::PathBuf,
-    sync::{Mutex, MutexGuard, PoisonError},
-};
+use std::{collections::HashSet, path::PathBuf};
 
 /// File name inside `<state_dir>` where the inbox is persisted.
 pub const APPROVAL_INBOX_FILE_NAME: &str = "approval_inbox.json";
@@ -48,9 +44,6 @@ const DECIDE_METHODS: &str = "POST";
 
 mod routes;
 pub use routes::{respond_approval_decide, respond_approval_list};
-
-// One daemon process per state directory; serializes read-modify-write.
-static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Categories only a human may decide (mirrors `APPROVAL_CATEGORIES`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,10 +160,6 @@ fn limits(max_bytes: usize) -> Limits {
     }
 }
 
-fn write_lock() -> MutexGuard<'static, ()> {
-    WRITE_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 fn has_control(s: &str) -> bool {
     s.chars().any(char::is_control)
 }
@@ -235,6 +224,11 @@ impl ApprovalInboxStore {
     #[must_use]
     pub fn path(&self) -> PathBuf {
         self.state_dir.join(APPROVAL_INBOX_FILE_NAME)
+    }
+
+    fn write_lock(&self) -> Result<fw_core::storage::SidecarLock, ApprovalError> {
+        ensure_dir_no_reparse(&self.state_dir).map_err(unavailable)?;
+        crate::storage::store_lock(&self.path().with_extension("lock")).map_err(unavailable)
     }
 
     // Corrupt, oversized, duplicate-id, or redirected stores are unavailable, never repaired.
@@ -363,7 +357,7 @@ impl ApprovalInboxStore {
         if now_ms < 0 {
             return Err(ApprovalError::InvalidInput("invalid_timestamp"));
         }
-        let _guard = write_lock();
+        let _guard = self.write_lock()?;
         let mut items = self.load()?;
         if deduplicate
             && let Some(existing) = items.iter().find(|r| {
@@ -402,7 +396,7 @@ impl ApprovalInboxStore {
         now_ms: i64,
     ) -> Result<ApprovalRecord, ApprovalError> {
         validate_decision(input)?;
-        let _guard = write_lock();
+        let _guard = self.write_lock()?;
         let mut items = self.load()?;
         let index = items
             .iter()
