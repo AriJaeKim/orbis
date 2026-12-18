@@ -237,8 +237,25 @@ pub(crate) struct ActiveBacklogRow {
 }
 
 impl Ledger {
-    pub(crate) fn active_rows(&self) -> Result<Vec<ActiveBacklogRow>> {
-        let mut stmt = self.0.prepare(
+    pub(crate) fn active_rows_readonly(
+        dir: &std::path::Path,
+        busy_timeout_ms: u64,
+    ) -> Result<Vec<ActiveBacklogRow>> {
+        crate::storage::verify_dir_no_reparse(dir).map_err(|_| Error::Unavailable)?;
+        let path = dir.join("backlog.sqlite3");
+        if !crate::storage::regular_exists_no_follow(&path).map_err(|_| Error::Unavailable)? {
+            return Err(Error::Missing);
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            crate::storage::regular_exists_no_follow(&dir.join(format!("backlog.sqlite3{suffix}")))
+                .map_err(|_| Error::Unavailable)?;
+        }
+        let conn = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_millis(busy_timeout_ms))?;
+        let mut stmt = conn.prepare(
             "SELECT id, title, repo, worktree FROM backlog_items
              WHERE terminal_receipt_json IS NULL
                AND LOWER(COALESCE(status, 'todo')) NOT IN ('done', 'dropped', 'cancelled', 'completed')",
@@ -251,7 +268,7 @@ impl Ledger {
                 worktree: row.get(3)?,
             })
         })?;
-        Ok(rows.flatten().collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 }
 pub fn backlog_documents(ledger: &Ledger) -> Result<Vec<Document>> {
