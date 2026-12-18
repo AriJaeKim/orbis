@@ -403,6 +403,9 @@ fn place_admitted_delegate(
         let probe_peers = input.text_only != Some(true) && balance.authenticated && batch.is_none()
             && input.worktree.is_none() && input.repo_path.is_none()
             && (input.target_node.as_deref() == Some("auto") || (prefer && implicit_link));
+        let implicit_allowed = |name: &str| balance.balancer.is_none_or(|balancer| {
+            balancer.allows_implicit_local(name, svc, balance.telemetry, ram_pct).unwrap_or(false)
+        });
         let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), false, now)
             .and_then(|route| route.first_available(&mut attempted, |name, model| {
                 let key = peers::provider_key(name);
@@ -427,6 +430,9 @@ fn place_admitted_delegate(
                 }
                 if !local {
                     return false;
+                }
+                if implicit_link {
+                    return implicit_allowed(key);
                 }
                 let Some(balancer) = balance.balancer else { return true };
                 let Ok(requirements) = delegate_requirements(&input.required_capabilities, key) else {
@@ -461,6 +467,7 @@ fn place_admitted_delegate(
                 svc, snap, &route_policy, &rule, ram_pct, now, false, |name| {
                 let capability = format!("provider:{name}");
                 permitted(name)
+                    && (!implicit_link || implicit_allowed(name))
                     && local.as_ref().is_none_or(|caps| caps.contains(&capability))
                     && input.required_capabilities.iter()
                         .all(|cap| !cap.starts_with("provider:") || cap == &capability)

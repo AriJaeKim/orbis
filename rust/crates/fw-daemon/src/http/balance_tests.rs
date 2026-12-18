@@ -271,17 +271,26 @@ fn peer_handoff_pins_the_exact_link_and_never_falls_back_to_local() {
 #[test]
 fn delegate_placement_fails_over_and_replays_the_selected_route() {
     for target in [Some("local"), None] {
-        assert_ranked_replay(target);
+        assert_ranked_replay(target, true, true);
     }
 }
 
-fn assert_ranked_replay(target: Option<&str>) {
+#[test]
+fn delegate_placement_default_balancer_allows_implicit_auto() {
+    for sampled in [true, false] {
+        assert_ranked_replay(None, false, sampled);
+    }
+}
+
+fn assert_ranked_replay(target: Option<&str>, configured: bool, sampled: bool) {
     let (root, svc, stub) = session_harness();
     let policy = AutoPolicyStore::new(&root);
     let toggles = ToggleStore::new(&root);
     let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
-    let patch = serde_json::from_value(json!({"local_capabilities":["provider:claude"]})).unwrap();
-    balancer.patch_policy(patch).unwrap();
+    if configured {
+        let patch = serde_json::from_value(json!({"local_capabilities":["provider:claude"]})).unwrap();
+        balancer.patch_policy(patch).unwrap();
+    }
     let fleet = crate::auto_policy::AutoPolicy {
         auto_delegate_mode: crate::auto_policy::AutoDelegateMode::FullFleet,
         ..Default::default()
@@ -300,12 +309,17 @@ fn assert_ranked_replay(target: Option<&str>) {
             &Snapshot { status: &dispatch_status(45., 20., 60.), providers: &json!({}) },
             Some(&toggles), Some(&policy), BalanceContext {
                 authenticated: true, balancer: Some(&balancer), live: Some(&live),
-                telemetry: Some(&telemetry), ..Default::default()
+                telemetry: sampled.then_some(&telemetry), ..Default::default()
             }, at(NOW)).unwrap_or_else(|err| panic!("{}", body(&err)));
         let DelegatePlacement::Local(response) = result else { panic!() };
         (response.status, body(&response))
     };
     let route = send(&input).1["routing"].clone();
+    if !configured {
+        assert_eq!(route["provider"], "codex");
+        assert_eq!(stub.recorded_runs().len(), 1);
+        return;
+    }
     assert_eq!(route["provider"], "claude");
     assert_eq!(route["reason"], "prelaunch_failover");
     assert_eq!(route["fallbacks_attempted"][0], "codex");
