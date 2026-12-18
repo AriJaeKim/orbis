@@ -377,20 +377,17 @@
       return res;
     }
 
-    // Run Now: custom loops run their own schedule; catalog loops reuse or create one paused,
-    // single-iteration schedule so recurrence stays only in the catalog.
+    // Run Now: custom loops run their own schedule; catalog loops reuse or create one paused one-shot schedule.
     const runSchedule = async id =>
       call("POST", (await routeFor("getSchedules", SCHEDULES_PATH)) + "/" + encodeURIComponent(id) + RUN_SUFFIX, {});
-    function oneShotCategory(entry) {
-      if (entry.id === CALIBRATION_LOOP_ID) return "model_calibration";
-      return entry.category === "autopilot" ? "autopilot" : CUSTOM_CATEGORY;
-    }
+    const oneShotCategory = entry => entry.id === CALIBRATION_LOOP_ID ? "model_calibration"
+      : (entry.category === "autopilot" ? "autopilot" : CUSTOM_CATEGORY);
     async function runLoopNow(id) {
       const custom = state.customLoops.get(id);
       if (custom) {
         if (custom.provider !== DEFAULT_PROVIDER && !custom.useScheduleProvider) {
-          const path = (await routeFor("getSchedules", SCHEDULES_PATH)) + "/" + encodeURIComponent(id);
-          const res = await call("PATCH", path, { use_schedule_provider: true });
+          const res = await call("PATCH", (await routeFor("getSchedules", SCHEDULES_PATH)) + "/" + encodeURIComponent(id),
+            { use_schedule_provider: true });
           if (!res.ok) return res;
           const rec = res.data && res.data.schedule;
           if (!rec || rec.id !== id || rec.use_schedule_provider !== true) return fail("missing_schedule_record", res.status);
@@ -402,9 +399,7 @@
       if (!entry) return fail("unknown_loop_id");
       const errors = validateLoopFields({ prompt: entry.prompt, cadence: entry.cadence });
       if (errors.length) return Object.assign(fail("invalid_input"), { errors });
-      const name = RUN_NOW_NAME_PREFIX + id;
-      const provider = entry.provider || DEFAULT_PROVIDER, category = oneShotCategory(entry);
-      // Reuse only a record that still matches the catalog's prompt, provider and category.
+      const name = RUN_NOW_NAME_PREFIX + id, provider = entry.provider || DEFAULT_PROVIDER, category = oneShotCategory(entry);
       let rec = state.schedules.find(s => s.name === name && s.status === STATUS_PAUSED && s.max_iterations === ONE_SHOT_RUNS &&
         s.prompt === entry.prompt && (s.provider || DEFAULT_PROVIDER) === provider && s.category === category &&
         Boolean(s.use_schedule_provider) === (provider !== DEFAULT_PROVIDER));
@@ -419,7 +414,6 @@
         state.schedules.push(rec);
       }
       const result = await runSchedule(rec.id);
-      // A manual run consumes the only iteration, even while its outcome is pending.
       if (result.ok) state.schedules = state.schedules.filter(item => item.id !== rec.id);
       return Object.assign(result, { scheduleId: rec.id });
     }
