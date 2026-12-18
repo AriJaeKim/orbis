@@ -290,7 +290,10 @@ Choose `headless` for small VPS/container hosts running only the daemon, CLI, an
 ## Offline storage retention
 
 From the repository root, run `python -B -m tools.storage_retention --dry-run` to review the JSON plan.
-The command checks the current user's default paths. It selects whole scratch entries older than
+For custom state or a junctioned usage-ledger install, pass `--state-dir PATH` pointing directly
+to the real daemon state directory. This overrides only the `gates/receipts` location.
+Scratch entries containing `*.sha256`, `SHA256SUMS` or `*-receipt.json` are preserved.
+The command checks the current user's default paths unless overridden. It selects whole scratch entries older than
 7 days, completed rollback tags beyond the newest three by directory modification time and name,
 and gate receipt JSON files older than 30 days. It leaves unrecognized backup layouts alone.
 

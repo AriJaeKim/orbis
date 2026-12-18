@@ -147,6 +147,91 @@ class StorageRetention(unittest.TestCase):
             self.assertTrue(self.prune()["errors"])
         self.assertEqual(path.read_bytes(), b"fresh data")
 
+    def test_evidence_vetoes_whole_entry(self):
+        for index, name in enumerate(("verification.sha256", "SHA256SUMS", "build-receipt.json")):
+            with self.subTest(name=name):
+                standalone = self.file(SCRATCH / name)
+                nested = self.file(SCRATCH / f"tree-{index}" / "nested" / name)
+                sibling = self.file(nested.parent.parent / "data")
+                self.age(nested.parent, 40)
+                self.age(sibling.parent, 40)
+                self.assertEqual(self.prune()["planned"], [])
+                self.assertTrue(all(p.exists() for p in (standalone, nested, sibling)))
+
+    @unittest.skipUnless(os.name == "nt", "Windows junction")
+    def test_junction_inside_old_tree(self):
+        target = self.file("outside/data")
+        item = self.file(SCRATCH / "tree" / "file")
+        link = item.parent / "alias"
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target.parent)],
+                       stdout=subprocess.PIPE, check=True)
+        self.addCleanup(link.rmdir)
+        self.age(target.parent, 40)
+        self.age(item.parent, 40)
+        report = self.prune()
+        self.assertEqual(report["skipped"], 1)
+        self.assertFalse(report["planned"])
+        self.assertTrue(item.exists() and target.exists())
+
+    def test_parent_segments_rejected_before_apply(self):
+        item = self.file(SCRATCH / "old")
+        unsafe = self.home / "sub" / ".."
+        for home, state in ((unsafe, None), (self.home, unsafe)):
+            with self.assertRaises(ValueError):
+                retention.prune(home, state_dir=state, apply=True, now_ns=NOW)
+        self.assertTrue(item.exists())
+
+    def cli(self, *args):
+        with patch.object(Path, "home", return_value=self.home), patch.object(retention.time, "time_ns", return_value=NOW):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                code = retention.main(args)
+        return code, json.loads(out.getvalue())
+
+    def test_cli_apply_state_dir(self):
+        default = self.file(RECEIPTS / "default.json")
+        scratch = self.file(SCRATCH / "old")
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp).resolve()
+            receipt = self.file(state / "gates/receipts/job.json")
+            code, report = self.cli("--state-dir", str(state), "--apply")
+            self.assertEqual(code, 0)
+            self.assertIn(receipt.as_posix(), report["removed"])
+            self.assertTrue(default.exists())
+            self.assertFalse(receipt.exists() or scratch.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows junction")
+    def test_real_state_bypasses_junction_without_allowing_link(self):
+        state = self.home / "real-state"
+        receipt = self.file(state / "gates/receipts/job.json")
+        link = self.home / RECEIPTS.parent.parent
+        link.parent.mkdir(parents=True)
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(state)],
+                       stdout=subprocess.PIPE, check=True)
+        self.addCleanup(link.rmdir)
+        self.assertTrue(self.prune()["errors"])
+        self.assertEqual(self.cli("--apply", "--state-dir", str(link))[0], 1)
+        self.assertTrue(receipt.exists())
+        self.assertEqual(self.cli("--apply", "--state-dir", str(state))[0], 0)
+        self.assertFalse(receipt.exists())
+
+    def test_cli_error(self):
+        state = self.file("invalid-state")
+        code, report = self.cli("--apply", "--state-dir", str(state))
+        self.assertEqual(code, 1)
+        self.assertTrue(report["errors"])
+
+    @unittest.skipUnless(retention.USE_DIR_FD, "requires descriptor-relative deletion")
+    def test_parent_link_swap_before_remove(self):
+        item = self.file(SCRATCH / "tree" / "file")
+        self.age(item.parent, 40)
+        files = retention._snapshot(self.home, item.parent)
+        moved = self.home / "outside"
+        item.parent.rename(moved)
+        item.parent.symlink_to(moved, target_is_directory=True)
+        with self.assertRaises(OSError):
+            retention._remove(self.home, files)
+        self.assertTrue((moved / "file").exists())
+
     def test_cli_default(self):
         item = self.file(SCRATCH / "old", 3000)
         with patch.object(Path, "home", return_value=self.home), contextlib.redirect_stdout(io.StringIO()) as out:
