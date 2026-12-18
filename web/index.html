@@ -58231,6 +58231,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     if (last < src.length) parent.appendChild(document.createTextNode(src.slice(last)));
   }
 
+  function appendChatLine(parent, line) {
+    if (!window.fwThreadMedia?.standalone(parent, line)) appendInlineRich(parent, line);
+  }
+
   window.fwRenderRichText = function fwRenderRichText(container, rawText) {
     if (!container) return;
     container.replaceChildren();
@@ -58287,7 +58291,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         const ul = document.createElement("ul");
         while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
           const li = document.createElement("li");
-          appendInlineRich(li, lines[i].replace(/^\s*[-*•]\s+/, ""));
+          appendChatLine(li, lines[i].replace(/^\s*[-*•]\s+/, ""));
           ul.appendChild(li);
           i++;
         }
@@ -58298,7 +58302,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         const ol = document.createElement("ol");
         while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
           const li = document.createElement("li");
-          appendInlineRich(li, lines[i].replace(/^\s*\d+\.\s+/, ""));
+          appendChatLine(li, lines[i].replace(/^\s*\d+\.\s+/, ""));
           ol.appendChild(li);
           i++;
         }
@@ -58321,7 +58325,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const p = document.createElement("p");
       paraLines.forEach((pl, idx) => {
         if (idx > 0) p.appendChild(document.createElement("br"));
-        if (!window.fwThreadMedia?.standalone(p, pl)) appendInlineRich(p, pl);
+        appendChatLine(p, pl);
       });
       container.appendChild(p);
     }
@@ -64379,7 +64383,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const unescUrl = url.replace(/&amp;/g, "&");
       const ok = typeof window.__fwIsSafeMediaUrl === "function"
         ? window.__fwIsSafeMediaUrl(unescUrl)
-        : (/^\/api\/uploads\/(?!.*\.\.)/.test(unescUrl) || /^https:\/\//i.test(unescUrl) || /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp);base64,[A-Za-z0-9+/=]+$/i.test(unescUrl));
+        : (/^\/(?:v1|api)\/uploads\/(?!.*\.\.)/.test(unescUrl)
+          || /^\/v1\/media\/local\?path=/.test(unescUrl)
+          || /^https:\/\//i.test(unescUrl)
+          || /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp);base64,[A-Za-z0-9+/=]+$/i.test(unescUrl));
       if (!ok) return alt ? ('[image: ' + alt + ']') : '';
       return '<span class="fw-md-media"><img class="fw-md-img" src="' + escHtml(unescUrl) + '" alt="' + alt + '" loading="lazy" referrerpolicy="no-referrer"></span>';
     });
