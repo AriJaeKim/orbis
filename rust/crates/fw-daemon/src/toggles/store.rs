@@ -311,6 +311,18 @@ impl ToggleStore {
                         next.provider_pacing.remove(key);
                     }
                     Some(pacing_patch) => {
+                        // A registry selector and a Web selector may name the same provider
+                        // differently. Retire stale bypasses without clearing explicit holds.
+                        if let Some(Some(mode)) = &pacing_patch.mode {
+                            for &alias in crate::web_host_routes::provider_name_aliases(key) {
+                                if !pacing.contains_key(alias)
+                                    && let Some(saved) = next.provider_pacing.get_mut(alias)
+                                    && matches!(saved.mode.as_deref(), Some("never_hold" | "never_hold_slow"))
+                                {
+                                    saved.mode = Some(mode.clone());
+                                }
+                            }
+                        }
                         let entry = next.provider_pacing.entry(key.clone()).or_default();
                         if let Some(ref mode) = pacing_patch.mode {
                             entry.mode = mode.clone();

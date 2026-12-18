@@ -7025,7 +7025,12 @@ mod tests {
 
         let config_json = br#"{"existing":7,"provider_pacing_modes":{"old":"hold"},"credential_note":"sk-test-secret-value","providers":{"anthropic":{"auth_mode":"subscription","protocol":"anthropic"}}}"#;
         std::fs::write(skill.join("config.json"), config_json).unwrap();
-        for mode in ["auto", "normal", "catch_up", "slow", "burn", "hold", "never_hold", "never_hold_slow"] {
+        for mode in ["auto", "catch_up", "slow", "burn", "hold", "never_hold", "never_hold_slow", "normal"] {
+            if mode == "normal" {
+                let payload = r#"{"provider_pacing":{"anthropic":{"mode":"never_hold","max_streams":1},"claude":{"mode":"never_hold_slow"}}}"#;
+                let req = format!("POST /v1/toggles HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\nContent-Length: {}\r\n\r\n{payload}", payload.len());
+                assert!(exchange(req.into_bytes()).starts_with(b"HTTP/1.1 200"));
+            }
             let body = json!({"provider_id":"anthropic","mode":mode}).to_string();
             let req = format!("POST /v1/providers/pacing-mode HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\nContent-Length: {}\r\n\r\n{body}", body.len());
             assert!(exchange(req.into_bytes()).starts_with(b"HTTP/1.1 200"), "{mode}");
@@ -7033,6 +7038,15 @@ mod tests {
             assert_eq!(saved["existing"], 7);
             assert_eq!(saved["credential_note"], "sk-test-secret-value");
             assert_eq!(saved["provider_pacing_modes"]["anthropic"], mode);
+            let toggles = ToggleStore::new(&daemon).load().unwrap();
+            assert_eq!(toggles.provider_pacing["anthropic"].mode.as_deref(), Some(mode));
+            if mode == "normal" {
+                assert_eq!(toggles.provider_pacing["anthropic"].max_streams, Some(1));
+                assert_eq!(toggles.provider_pacing["claude"].mode.as_deref(), Some("normal"));
+            }
+            let mut effective = json!({});
+            crate::runtime::overlay_persisted_pacing_modes(&mut effective, &saved, Some(&toggles));
+            assert_eq!(effective["provider_pacing_modes"]["anthropic"], mode);
         }
 
         let auth_req = b"GET /v1/providers/auth HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n\r\n".to_vec();

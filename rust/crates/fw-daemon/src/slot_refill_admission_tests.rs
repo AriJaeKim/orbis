@@ -378,7 +378,12 @@ fn slot_refill_reloads_policy_before_approving_prepared_prompt() {
 
 #[test]
 fn slot_refill_rechecks_locked_concurrency_and_ram_limits() {
-    for (expected, slow) in [("stream_limit", false), ("ram_guard", false), ("stream_limit", true)] {
+    use crate::execution_journal::{Admission, Ticket, tests::t3_assignment, worker};
+    for (expected, slow, journal) in [
+        ("stream_limit", false, false), ("ram_guard", false, false),
+        ("stream_limit", true, false), ("stream_limit", true, true),
+        ("occupancy_unavailable", true, true),
+    ] {
         let root = crate::storage::tests::TempDir::new("refill-tighten");
         let dir = root.path().join("daemon");
         let (_ledger, _, _, _) = queued(&dir);
@@ -409,8 +414,18 @@ fn slot_refill_rechecks_locked_concurrency_and_ram_limits() {
                     engine["slot_refill"]["max_ram_pct"] = json!(35);
                 }
                 apply(&engine);
+                if journal {
+                    if expected == "stream_limit" {
+                        let Admission::New(ticket) = Ticket::begin_submitted(
+                            &dir, worker::SCOPE, "busy", &"review", "busy", None,
+                        ).unwrap() else { panic!("expected new worker") };
+                        assert!(ticket.assign(t3_assignment(false)).unwrap());
+                    } else {
+                        fs::write(dir.join("execution-journal.json"), b"{").unwrap();
+                    }
+                }
             }
-            Some(1)
+            Some(usize::from(!journal))
         }, Some(&svc), || Some(40.)).unwrap();
         let doc: Value = serde_json::from_slice(&fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
         assert_eq!(doc["summary"]["dispatch_status"], expected);
