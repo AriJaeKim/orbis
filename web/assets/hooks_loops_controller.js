@@ -19,6 +19,7 @@
     cachedV1Routes = V1_ROUTES;
     return V1_ROUTES;
   }
+  const routeFor = async (key, fallback) => (await getV1Routes())[key] || fallback;
   const V1_ROOT = "/v1";
   const HOOK_TOGGLE_PATH = (cachedV1Routes && cachedV1Routes.postHookModulesToggle) || (V1_ROOT + "/hook-modules/toggle");
   const HOOK_TIMERS_PATH = (cachedV1Routes && cachedV1Routes.getHookTimers) || (V1_ROOT + "/hook-timers");
@@ -261,9 +262,7 @@
       if (errors.length) return Object.assign(fail("invalid_input"), { errors });
       const prev = state.customHooks.get(id);
       if (patch.active !== undefined) state.customHooks.set(id, Object.assign({}, prev, { status: statusFor(patch.active) }));
-      const routes = await getV1Routes();
-      const base = routes.getHookTimers || HOOK_TIMERS_PATH;
-      const res = await call("PATCH", base + "/" + encodeURIComponent(id), hookBody(patch));
+      const res = await call("PATCH", (await routeFor("getHookTimers", HOOK_TIMERS_PATH)) + "/" + encodeURIComponent(id), hookBody(patch));
       const rec = res.ok ? hookRecord(res) : null;
       if (!rec) { state.customHooks.set(id, prev); return res.ok ? fail("missing_hook_timer_record", res.status) : res; }
       return Object.assign(res, { item: keepHook(rec) });
@@ -272,17 +271,12 @@
       const prev = state.customHooks.get(id);
       if (!prev) return fail("unknown_custom_hook");
       state.customHooks.delete(id);
-      const routes = await getV1Routes();
-      const base = routes.getHookTimers || HOOK_TIMERS_PATH;
-      const res = await call("DELETE", base + "/" + encodeURIComponent(id));
+      const res = await call("DELETE", (await routeFor("getHookTimers", HOOK_TIMERS_PATH)) + "/" + encodeURIComponent(id));
       if (!res.ok) state.customHooks.set(id, prev);
       return res;
     }
-    const runCustomHook = async id => {
-      const routes = await getV1Routes();
-      const base = routes.getHookTimers || HOOK_TIMERS_PATH;
-      return call("POST", base + "/" + encodeURIComponent(id) + RUN_SUFFIX, {});
-    };
+    const runCustomHook = async id =>
+      call("POST", (await routeFor("getHookTimers", HOOK_TIMERS_PATH)) + "/" + encodeURIComponent(id) + RUN_SUFFIX, {});
 
     // Curated catalog loops: server is the only source of truth.
     function loopsFrom(data) {
@@ -367,9 +361,7 @@
       const prev = state.customLoops.get(id);
       if (!prev) return fail("unknown_custom_loop");
       state.customLoops.set(id, Object.assign({}, prev, { active: Boolean(on) }));
-      const routes = await getV1Routes();
-      const base = routes.getSchedules || SCHEDULES_PATH;
-      const res = await call("PATCH", base + "/" + encodeURIComponent(id), { status: statusFor(on) });
+      const res = await call("PATCH", (await routeFor("getSchedules", SCHEDULES_PATH)) + "/" + encodeURIComponent(id), { status: statusFor(on) });
       const rec = res.ok && res.data && res.data.schedule;
       if (!isObj(rec) || !rec.id) { state.customLoops.set(id, prev); return res.ok ? fail("missing_schedule_record", res.status) : res; }
       state.customLoops.set(id, toCustomLoop(rec));
@@ -379,20 +371,15 @@
       const prev = state.customLoops.get(id);
       if (!prev) return fail("unknown_custom_loop");
       state.customLoops.delete(id);
-      const routes = await getV1Routes();
-      const base = routes.getSchedules || SCHEDULES_PATH;
-      const res = await call("DELETE", base + "/" + encodeURIComponent(id));
+      const res = await call("DELETE", (await routeFor("getSchedules", SCHEDULES_PATH)) + "/" + encodeURIComponent(id));
       if (!res.ok) state.customLoops.set(id, prev);
       return res;
     }
 
     // Run Now: custom loops run their own schedule; catalog loops reuse or create one paused,
     // single-iteration schedule so recurrence stays only in the catalog.
-    const runSchedule = async id => {
-      const routes = await getV1Routes();
-      const base = routes.getSchedules || SCHEDULES_PATH;
-      return call("POST", base + "/" + encodeURIComponent(id) + RUN_SUFFIX, {});
-    };
+    const runSchedule = async id =>
+      call("POST", (await routeFor("getSchedules", SCHEDULES_PATH)) + "/" + encodeURIComponent(id) + RUN_SUFFIX, {});
     function oneShotCategory(entry) {
       if (entry.id === CALIBRATION_LOOP_ID) return "model_calibration";
       return entry.category === "autopilot" ? "autopilot" : CUSTOM_CATEGORY;

@@ -39763,7 +39763,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     // Complex Mode: optional "Create technical spec first" toggle persisted in local preferences.
     (function initComplexTechSpecFirst() {
       const STORAGE_KEY = "fw_complex_tech_spec_first_v1";
-      const PREFIX = "[Complex Mode — Create technical spec first] Before implementing any code changes, first draft a concise technical specification covering scope, interfaces, edge cases, and verification plan.\n\n";
+      const PREFIX =
+        "[Complex Mode — Create technical spec first] Before implementing any code changes, " +
+        "first draft a concise technical specification covering scope, interfaces, edge cases, " +
+        "and verification plan.\n\n";
       const getPreference = () => {
         try { return localStorage.getItem(STORAGE_KEY) === "1"; } catch (_) { return false; }
       };
@@ -59817,7 +59820,7 @@ function subsCardPreview(item) {
         addPill("lessons_store: unknown", "");
       } else {
         const modeVal = typeof cl.mode === "string" && cl.mode.trim() ? cl.mode.trim() : "unknown";
-        addPill("mode: " + modeVal, cl.enabled === true && modeVal !== "off" ? "ok" : "");
+        addPill("mode: " + modeVal, cl.enabled === true && modeVal !== "off" && modeVal !== "unknown" ? "ok" : "");
         addPill(
           "auto_tick: " + (cl.tick_enabled === true ? "on" : cl.tick_enabled === false ? "off" : "unknown"),
           cl.tick_enabled === true ? "ok" : ""

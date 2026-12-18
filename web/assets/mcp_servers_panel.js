@@ -164,7 +164,10 @@
       for (const box of targetChecks) box.checked = selected.has(box.value);
       if (editNotice) {
         if (editing) {
-          editNotice.textContent = "Editing " + entry.name + " (" + (entry.target || "selected target") + "): re-enter the executable/args or endpoint URL if omitted from the redacted listing; keep *** in env or header lines to preserve existing secrets.";
+          editNotice.textContent =
+            "Editing " + entry.name + " (" + (entry.target || "selected target") + "): " +
+            "re-enter the executable/args or endpoint URL if omitted from the redacted listing; " +
+            "keep *** in env or header lines to preserve existing secrets.";
           editNotice.hidden = false;
         } else {
           editNotice.textContent = "";
