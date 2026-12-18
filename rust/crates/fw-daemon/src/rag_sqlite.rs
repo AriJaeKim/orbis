@@ -190,7 +190,7 @@ impl RagSqliteProbeRunner for NativeSqliteRagProber {
 
 pub(crate) mod documents;
 pub(crate) mod memory_profile;
-mod project_scope;
+pub(crate) mod project_scope;
 pub(crate) mod read_cache;
 use project_scope::ProjectScope;
 

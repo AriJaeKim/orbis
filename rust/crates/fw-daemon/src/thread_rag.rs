@@ -923,6 +923,31 @@ fn parse_query_params(query_str: &str) -> Result<ThreadRagQuery, &'static str> {
     })
 }
 
+// Bound broad searches to recent records. Explicit thread IDs bypass the page.
+const THREAD_CANDIDATES: usize = 32;
+const DELEGATE_CANDIDATES: usize = 64;
+
+// list_page may read discarded logs to reconcile timestamps. Rank the metadata
+// snapshot first, then recheck scope when opening each selected conversation.
+fn recent_threads(
+    svc: &SessionService,
+    project: Option<&str>,
+) -> Result<Vec<ThreadRecord>, crate::runner::ServiceError> {
+    let store = svc.read_store()?;
+    let mut rows = store.list_metadata()?;
+    rows.retain(|row| project.is_none_or(|id| row.project_id.as_deref() == Some(id)));
+    rows.sort_unstable_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+    let mut threads = Vec::new();
+    for row in rows.into_iter().take(THREAD_CANDIDATES) {
+        match store.get_thread(&row.id) {
+            Ok(thread) if thread.project_id == row.project_id => threads.push(thread),
+            Ok(_) | Err(crate::threads::StoreError::NotFound(_)) => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(threads)
+}
+
 /// Handle `GET` / `HEAD` / `POST` `/v1/rag/threads/search`.
 pub(crate) fn respond_thread_rag_search(
     head: &Head<'_>,
@@ -971,7 +996,7 @@ pub(crate) fn respond_thread_rag_search(
             Err(crate::runner::ServiceError::NotFound(_) | crate::runner::ServiceError::InvalidInput(_)) => Vec::new(),
             Err(_) => return error(500, "thread_store_error"),
         },
-        None => match svc.list_thread_page(project, None, None) {
+        None => match recent_threads(svc, project) {
             Ok(threads) => threads,
             Err(_) => return error(500, "thread_store_error"),
         },
@@ -983,7 +1008,7 @@ pub(crate) fn respond_thread_rag_search(
             .as_deref()
             .is_none_or(|r| r.trim().is_empty() || r.trim().eq_ignore_ascii_case("delegate"))
     {
-        svc.list_delegates(500).unwrap_or_default()
+        svc.list_delegates(DELEGATE_CANDIDATES).unwrap_or_default()
     } else {
         Vec::new()
     };

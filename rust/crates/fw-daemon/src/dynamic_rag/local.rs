@@ -205,6 +205,14 @@ impl CompositeLocalRagRetriever {
         )
     }
 
+    // A successful probe can be empty even when the project is indexed.
+    fn index_present(&self, project: Option<&str>, engine: RagEngineKind) -> bool {
+        let Some(db) = self.index_path() else {
+            return project.is_none();
+        };
+        crate::rag_sqlite::project_scope::has_rows(db, project, engine)
+    }
+
     fn query_index_probe(
         &self,
         query: &str,
@@ -287,13 +295,18 @@ impl RagRetriever for CompositeLocalRagRetriever {
             RagEngineKind::TreeIndex => {
                 let hits = self.query_tree(query, project, max_hits, metadata_only);
                 times.lexical_ms = Some(elapsed_ms(started));
-                times.retrieval.indexed_present = hits.as_ref().is_some_and(|h| !h.is_empty());
+                times.retrieval.indexed_present = hits.as_ref().is_some_and(|rows| {
+                    !rows.is_empty() || self.index_present(project, engine)
+                });
                 hits.map_or(RagRetrievalOutcome::Unavailable, RagRetrievalOutcome::Hits)
             }
             RagEngineKind::None => RagRetrievalOutcome::Hits(Vec::new()),
             RagEngineKind::SymbolAst => {
                 match self.query_index_probe(query, max_hits, true, project) {
-                    Some(hits) => RagRetrievalOutcome::Hits(hits),
+                    Some(hits) => {
+                        times.retrieval.indexed_present = !hits.is_empty() || self.index_present(project, engine);
+                        RagRetrievalOutcome::Hits(hits)
+                    }
                     None => RagRetrievalOutcome::Unavailable,
                 }
             }
@@ -316,6 +329,7 @@ impl RagRetriever for CompositeLocalRagRetriever {
                 let probe = self.query_index_probe(query, max_hits, false, project);
                 let tree = self.query_tree(query, project, max_hits, metadata_only);
                 let mut available = probe.is_some() || threads.is_some() || tree.is_some();
+                let lexical_available = tree.is_some() || probe.is_some();
                 let mut hits = tree.unwrap_or_default();
                 for hit in probe.unwrap_or_default() {
                     if !hits.iter().any(|h| {
@@ -326,7 +340,8 @@ impl RagRetriever for CompositeLocalRagRetriever {
                         hits.push(hit);
                     }
                 }
-                times.retrieval.indexed_present = !hits.is_empty();
+                times.retrieval.indexed_present = !hits.is_empty()
+                    || (lexical_available && self.index_present(project, engine));
                 hits.extend(threads.unwrap_or_default());
                 rank_hits(&mut hits);
                 if self.rag_backend.is_some() || self.thread_state_dir.is_some() {
