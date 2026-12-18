@@ -3885,6 +3885,9 @@
           "snippet": {
             "type": "string"
           },
+          "source": {
+            "type": "string"
+          },
           "starred": {
             "default": false,
             "type": "boolean"
@@ -3897,6 +3900,7 @@
           }
         },
         "required": [
+          "source",
           "kind",
           "thread_id",
           "thread_title",
@@ -3938,6 +3942,13 @@
             "type": "string"
           },
           "role": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
             "default": null,
             "type": [
               "string",

@@ -330,6 +330,7 @@ export type ThreadRagHit = {
   role: string;
   score: number;
   snippet: string;
+  source: string;
   starred?: boolean;
   thread_id: string;
   thread_title: string;
@@ -340,6 +341,7 @@ export type ThreadRagQuery = {
   project_id?: string | null;
   query: string;
   role?: string | null;
+  source?: string | null;
   thread_id?: string | null;
 };
 export type ThreadRagSearchResult = {
