@@ -41,6 +41,7 @@ pub(super) fn scoped(
     token: &BearerToken,
     root: Option<&Path>,
     head: &Head<'_>,
+    raw: &[u8],
     source: &str,
     now: u64,
 ) -> Option<BearerToken> {
@@ -49,7 +50,9 @@ pub(super) fn scoped(
         Some(r) => matches!(auth_store::enabled(r), Ok(false)),
     };
     if auth_disabled {
-        if !super::is_strict_loopback_host(head.host) {
+        if !super::is_strict_loopback_host(head.host)
+            || has_forwarded_or_tailscale_header(&raw[..head.body_start])
+        {
             let mut scoped = token.clone();
             scoped.browser = Browser::Denied;
             return Some(scoped);
@@ -358,8 +361,12 @@ fn handle(
                 let result = match (c.username, c.password, c.pairing_code) {
                     (Some(user), Some(password), None) =>
                         auth_store::issue(root, environment, source, now, &user, &password, None)?,
-                    (None, None, Some(code)) =>
-                        auth_store::redeem_pairing(root, environment, source, || chrono::Utc::now().timestamp() as u64, &code)?,
+                    (None, None, Some(code)) => {
+                        // Include time waiting for the store lock in the pairing TTL.
+                        let started = std::time::Instant::now();
+                        auth_store::redeem_pairing(root, environment, source,
+                            || now.saturating_add(started.elapsed().as_secs()), &code)?
+                    },
                     _ => return Ok(error(400, "invalid_login")),
                 };
                 return Ok(match result {
@@ -479,8 +486,22 @@ mod tests {
     }
 
     #[test]
+    fn disabled_auth_rejects_forwarded_legacy_requests() {
+        let token = BearerToken::new(&"b".repeat(64)).unwrap();
+        let scope = |extra: &str| {
+            let raw = format!("GET / HTTP/1.1\r\nHost: localhost\r\n{extra}\r\n");
+            let head = parse(raw.as_bytes()).unwrap();
+            scoped(&token, None, &head, raw.as_bytes(), "loopback", START)
+        };
+        assert!(scope("").is_none());
+        for extra in ["Forwarded: for=example\r\n", "X-Forwarded-For: 127.0.0.1\r\n", "Tailscale-User-Login: a\r\n"] {
+            assert!(scope(extra).is_some_and(|t| t.browser == Browser::Denied));
+        }
+    }
+
+    #[test]
     fn pairing_code_requires_owner_and_issues_only_one_revocable_peer() {
-        let start = chrono::Utc::now().timestamp() as u64;
+        let start = START; // Synthetic request time, independent of the wall clock.
         let root = crate::storage::tests::temp_root("pairing-http");
         auth_store::init(&root, "owner", "test").unwrap();
         assert_eq!(post(&root, PAIRING, "{}", "", true, start).status, 401);
@@ -500,11 +521,11 @@ mod tests {
         let result: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
         let peer = result["peer_session"].as_str();
         let check = |logout, scoped| auth_store::check_session(
-            &root, Production, "other", chrono::Utc::now().timestamp() as u64, peer, logout, scoped,
+            &root, Production, "other", START, peer, logout, scoped,
         ).unwrap().0;
         assert!(check(false, true));
         assert!(!auth_store::check_session(
-            &root, Production, "different-source", chrono::Utc::now().timestamp() as u64,
+            &root, Production, "different-source", START,
             peer, false, true,
         ).unwrap().0);
         assert!(!check(false, false));
@@ -532,7 +553,7 @@ mod tests {
         let allowed=|method:&str,path:&str| {
             let raw=format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Peer {id}\r\nContent-Length: 0\r\n\r\n");
             let head=parse(raw.as_bytes()).unwrap();
-            let scoped=scoped(&token,Some(&root),&head,"a",START).unwrap();
+            let scoped=scoped(&token,Some(&root),&head,raw.as_bytes(),"a",START).unwrap();
             super::super::preflight_head(&head,Some(&scoped),false,false,true,false).is_ok()
         };
         assert!(allowed("GET","/v1/peers?scope=local"));

@@ -18,7 +18,6 @@ impl LoopbackServer {
         let root = self.rw_options.as_ref().map(|rw| rw.daemon_dir.as_path())
             .or(self.web_host.core_dir.as_deref());
         let source = peer.ip().to_string();
-        let seconds = Utc::now().timestamp().max(0) as u64;
         let mut parsed = parse_head(&raw);
         if let Ok(head) = &mut parsed {
             head.secure_cookie |= secure;
@@ -46,6 +45,7 @@ impl LoopbackServer {
                         return;
                     }
                 };
+                let seconds = Utc::now().timestamp().max(0) as u64;
                 let response = auth::respond(
                     &raw, root, &source, seconds, secure, self.environment, self.token.as_ref(),
                 );
@@ -65,8 +65,9 @@ impl LoopbackServer {
             }
             _ => source,
         };
+        let seconds = Utc::now().timestamp().max(0) as u64;
         let scoped = self.token.as_ref().and_then(|token| {
-            auth::scoped(token, root, parsed.as_ref().ok()?, &source, seconds)
+            auth::scoped(token, root, parsed.as_ref().ok()?, &raw, &source, seconds)
         });
         let request_token = scoped.as_ref().or(self.token.as_ref());
         let (need_body, body_start, is_head) = match parsed {

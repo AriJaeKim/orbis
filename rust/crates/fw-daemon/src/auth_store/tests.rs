@@ -269,8 +269,8 @@ fn old_session_records_keep_the_idle_timeout() {
     let mut record = serde_json::to_value(&tx.state.sessions[0]).unwrap();
     record.as_object_mut().unwrap().remove("stay_logged_in");
     let legacy: Session = serde_json::from_value(record).unwrap();
-    assert!(tx.state.active(&legacy, legacy.last + IDLE_SECS - 1));
-    assert!(!tx.state.active(&legacy, legacy.last + IDLE_SECS));
+    assert!(State::active(&legacy, tx.state.session_epoch, legacy.last + IDLE_SECS - 1));
+    assert!(!State::active(&legacy, tx.state.session_epoch, legacy.last + IDLE_SECS));
 }
 #[test]
 fn logout_removes_persistent_session_even_during_clock_rollback() {
@@ -297,5 +297,30 @@ fn idle_and_absolute_expiry() {
     );
     let mut tx = Transaction::load(&root).unwrap();
     tx.state.sessions[0].last = ABSOLUTE_SECS;
-    assert!(!tx.state.active(&tx.state.sessions[0], 1 + ABSOLUTE_SECS));
+    assert!(!State::active(&tx.state.sessions[0], tx.state.session_epoch, 1 + ABSOLUTE_SECS));
+}
+
+#[test]
+fn expired_sessions_are_pruned_before_evicting_live_sessions() {
+    let (root, _) = fixture();
+    let now = 1 + IDLE_SECS;
+    let grant = |at, browser| {
+        let tx = Transaction::load(&root).unwrap();
+        let AuthResult::Granted(id) = grant_session(tx, Production, digest("a"), at, browser).unwrap()
+        else { panic!("session grant failed") };
+        id
+    };
+    let persistent = grant(1, Some(true));
+    let peer = grant(1, None);
+    for _ in 2..MAX_SESSIONS {
+        grant(1, Some(false));
+    }
+    // Refresh the peer while the ordinary browser sessions sit idle.
+    assert!(check_session(&root, Production, "a", now - 1, Some(&peer), false, true).unwrap().0);
+    grant(now, Some(false));
+    let tx = Transaction::load(&root).unwrap();
+    assert_eq!(tx.state.sessions.len(), 3);
+    for (id, is_peer) in [(persistent, false), (peer, true)] {
+        assert!(tx.state.session_index(Production, &digest(&id), Some(now), is_peer).is_some());
+    }
 }
