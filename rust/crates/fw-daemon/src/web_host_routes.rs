@@ -252,11 +252,11 @@ pub const MAX_CLI_PROMPT_TIMEOUT_SECS: u64 = 1800;
 /// Environment variable overriding the default cloud CLI prompt timeout (in seconds, clamped to
 /// `[MIN_CLI_PROMPT_TIMEOUT_SECS, MAX_CLI_PROMPT_TIMEOUT_SECS]`).
 pub const CLI_PROMPT_TIMEOUT_ENV: &str = "FW_CLI_PROMPT_TIMEOUT_SECS";
-/// Bounded inactivity (idle) timeout for interactive cloud CLI prompt execution (`claude`, `codex`, `gemini`, `agy`).
+/// Bounded inactivity (idle) timeout for interactive cloud CLI prompt execution (`claude`, `codex`).
 /// Resets whenever stdout or stderr emits output/traces; active runs may continue up to [`cli_activity_hard_ceiling`].
 pub const CLI_PROMPT_TIMEOUT: Duration = Duration::from_secs(180);
-/// Interactive agy may stay silent during long reasoning and tool calls.
-const AGY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Bound pipe draining after an unlimited Gemini process exits.
+const GEMINI_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(300);
 /// Extended bounded inactivity timeout for scheduled autopilot cloud CLI prompt runs.
 pub const SCHEDULED_CLI_PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
 /// Multiplier mapping an idle timeout to its activity-extended hard safety ceiling.
@@ -5623,6 +5623,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             prompt_id: None,
             permission_mode: None,
         };
+        let (unlimited, _) = build_agy_command_args(&req, Duration::ZERO).unwrap();
+        assert!(unlimited.windows(2).any(|pair| pair == ["--print-timeout", "0s"]));
         let (interactive_args, _) = build_agy_command_args(&req, CLI_PROMPT_TIMEOUT).unwrap();
         assert!(interactive_args.contains(&"14392s".to_owned()));
         let (scheduled_args, _) =
@@ -5669,7 +5671,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
 
         // 4. Scheduled runner and schedule dispatcher wire SCHEDULED_CLI_PROMPT_TIMEOUT.
         let expected_interactive = effective_cli_prompt_timeout(CLI_PROMPT_TIMEOUT);
-        assert_eq!(StdCliPromptRunner::new().agy_timeout, effective_cli_prompt_timeout(AGY_IDLE_TIMEOUT));
+        assert_eq!(StdCliPromptRunner::new().agy_timeout, effective_cli_prompt_timeout(Duration::ZERO));
         assert_eq!(StdCliPromptRunner::new().with_timeout(MIN_CLI_RUNNER_TIMEOUT).agy_timeout, MIN_CLI_RUNNER_TIMEOUT);
         let expected_scheduled = effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT);
         assert_eq!(StdCliPromptRunner::new().timeout(), expected_interactive);

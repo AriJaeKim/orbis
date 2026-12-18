@@ -407,9 +407,9 @@ impl CliPromptRunner for StdCliPromptRunner {
                 elapsed_millis_u64(started),
             ));
         };
-        let idle_timeout = if is_agy_json { self.agy_timeout } else { self.timeout };
-        let idle_timeout_ms = u64::try_from(output_timeout(idle_timeout, interactive_gemini).as_millis()).unwrap_or(u64::MAX);
-        let hard_deadline = started + cli_activity_hard_ceiling(idle_timeout);
+        let idle_timeout = self.output_timeout(program);
+        let idle_timeout_ms = u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX);
+        let hard_deadline = activity_deadline(started, idle_timeout);
         let timeout_err = |code: &'static str| {
             push_trace(PromptTraceEvent::new(
                 "error",
@@ -453,10 +453,10 @@ impl CliPromptRunner for StdCliPromptRunner {
                         }
                         let now_ms = elapsed_millis_u64(started);
                         let idle_ms = now_ms.saturating_sub(last_activity_ms.load(Ordering::Acquire));
-                        if idle_ms >= idle_timeout_ms {
+                        if hard_deadline.is_some() && idle_ms >= idle_timeout_ms {
                             return Err(timeout_err("cli_idle_timeout"));
                         }
-                        if Instant::now() >= hard_deadline {
+                        if hard_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                             return Err(timeout_err("cli_timeout"));
                         }
                         thread::sleep(Duration::from_millis(20));
@@ -474,7 +474,11 @@ impl CliPromptRunner for StdCliPromptRunner {
                 }
             };
 
+            // Bound pipe cleanup after process exit even for unlimited turns.
             let remaining_wait = || -> Option<(&'static str, Duration)> {
+                let Some(hard_deadline) = hard_deadline else {
+                    return Some(("cli_timeout", GEMINI_PIPE_DRAIN_TIMEOUT));
+                };
                 let now_ms = elapsed_millis_u64(started);
                 let idle_ms = now_ms.saturating_sub(last_activity_ms.load(Ordering::Acquire));
                 if idle_ms >= idle_timeout_ms {
@@ -694,9 +698,8 @@ impl<R: Read> Read for NonWsTracker<R> {
     }
 }
 
-fn output_timeout(configured: Duration, interactive_gemini: bool) -> Duration {
-    const GEMINI_OUTPUT_TIMEOUT: Duration = Duration::from_secs(120);
-    if interactive_gemini { configured.min(GEMINI_OUTPUT_TIMEOUT) } else { configured }
+fn activity_deadline(started: Instant, idle: Duration) -> Option<Instant> {
+    (!idle.is_zero()).then(|| started + cli_activity_hard_ceiling(idle))
 }
 
 #[cfg(test)]
@@ -704,10 +707,20 @@ mod input_tests {
     use super::*;
 
     #[test]
-    fn interactive_gemini_bounds_silence_without_extending_shorter_deadlines() {
-        assert_eq!(output_timeout(AGY_IDLE_TIMEOUT, true), Duration::from_secs(120));
-        assert_eq!(output_timeout(Duration::from_secs(3), true), Duration::from_secs(3));
-        assert_eq!(output_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT, false), SCHEDULED_CLI_PROMPT_TIMEOUT);
+    fn interactive_gemini_has_no_default_silence_or_activity_deadline() {
+        let started = Instant::now();
+        let runner = StdCliPromptRunner {
+            agy_timeout: resolve_cli_prompt_timeout(Duration::ZERO, None),
+            ..StdCliPromptRunner::new()
+        };
+        let default = runner.output_timeout("gemini");
+        assert_eq!(runner.output_timeout("agy"), default);
+        assert!(!runner.output_timeout("codex").is_zero());
+        assert_eq!(activity_deadline(started, default), None);
+        let explicit = StdCliPromptRunner::new().with_timeout(Duration::from_secs(180));
+        assert_eq!(explicit.output_timeout("agy"), Duration::from_secs(180));
+        assert!(activity_deadline(started, explicit.output_timeout("agy")).is_some());
+        assert!(activity_deadline(started, StdCliPromptRunner::for_scheduled().agy_timeout).is_some());
     }
 
     fn timeout(code: &'static str) -> PromptError {
