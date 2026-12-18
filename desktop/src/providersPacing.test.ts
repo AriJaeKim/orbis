@@ -157,7 +157,7 @@ describe("pacing rules", () => {
   });
 
   it("lists all six daemon modes", () => {
-    expect(PACING_MODES).toEqual(["auto", "normal", "catch_up", "slow", "burn", "hold"]);
+    expect(PACING_MODES).toEqual(["auto", "normal", "catch_up", "slow", "burn", "hold", "never_hold"]);
   });
 });
 

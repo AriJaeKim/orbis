@@ -379,6 +379,15 @@ fn dispatch_eval_shadow_routing_is_task_specific_and_preserves_pins() {
         None, None,
     ));
     assert_eq!(denied["plan"]["reason"], "provider_pacing_denied", "{denied}");
+    let reserve = |alias_mode| {
+        let snapshot = json!({"provider_pacing_modes":{"openai":alias_mode}});
+        delegate_guards::reserve(Some(&toggles), &svc, None, &snapshot, "codex", false, now)
+            .is_ok()
+    };
+    assert!(!reserve("never_hold"), "a saved hold wins across aliases");
+    toggles.apply_patch(&pacing("never_hold"), now.timestamp_millis()).unwrap();
+    assert!(reserve("step_down"));
+    assert!(!reserve("hold"));
     toggles.apply_patch(&pacing("catch_up"), now.timestamp_millis()).unwrap();
     let mut rules = crate::auto_task_routing::default_rules();
     let standard = rules

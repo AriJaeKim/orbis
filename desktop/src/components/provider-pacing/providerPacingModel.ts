@@ -17,6 +17,7 @@ export const paceModes = {
   slow: "Slow",
   burn: "Burn",
   hold: "Hold",
+  never_hold: "Never hold",
   catch_up: "Catch up",
 } as const;
 

@@ -71,6 +71,11 @@ pub(super) fn reserve(
             _ => {}
         }
     }
+    if pacing == ProviderGateDecision::StepDown
+        && crate::web_host_routes::never_hold(&modes, None, provider)
+    {
+        pacing = ProviderGateDecision::Allow;
+    }
     let limits = state.engine_settings.as_ref().map(|s| &s.limits);
     let prs = limits
         .and_then(|l| l.max_open_prs)

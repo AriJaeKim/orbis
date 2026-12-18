@@ -293,7 +293,8 @@ fn pacing_gate_with_toggles(
     provider: &str,
 ) -> ProviderGateDecision {
     use crate::web_host_routes::{endpoint_is_held, provider_name_aliases};
-    if endpoint_is_held(status, &Value::Null, toggles, provider)
+    let never_hold = crate::web_host_routes::never_hold(modes, toggles, provider);
+    if crate::web_host_routes::held_with_modes(status, &Value::Null, toggles, provider, modes)
         || endpoint_is_held(modes, &Value::Null, toggles, provider)
     {
         return ProviderGateDecision::Hold;
@@ -351,7 +352,7 @@ fn pacing_gate_with_toggles(
         .iter()
         .any(|m| matches!(m.as_str(), Some("slow" | "step_down")));
     }
-    if step_down {
+    if step_down && !never_hold {
         return ProviderGateDecision::StepDown;
     }
     if live {

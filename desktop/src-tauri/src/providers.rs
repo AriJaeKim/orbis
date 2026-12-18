@@ -936,6 +936,7 @@ pub enum PacingMode {
     Slow,
     Burn,
     Hold,
+    NeverHold,
 }
 
 /// The mode config.json implies under schema v1: a disabled provider holds, `burn_mode: true` burns, anything else
@@ -1384,9 +1385,9 @@ mod tests {
 
     #[test]
     fn pacing_modes_serialize_snake_case() {
-        let modes = [PacingMode::Auto, PacingMode::Normal, PacingMode::CatchUp, PacingMode::Slow, PacingMode::Burn, PacingMode::Hold];
-        assert_eq!(serde_json::to_value(modes).unwrap(), json!(["auto", "normal", "catch_up", "slow", "burn", "hold"]));
-        assert_eq!(serde_json::from_value::<[PacingMode; 6]>(json!(["auto", "normal", "catch_up", "slow", "burn", "hold"])).unwrap(), modes);
+        let modes = [PacingMode::Auto, PacingMode::Normal, PacingMode::CatchUp, PacingMode::Slow, PacingMode::Burn, PacingMode::Hold, PacingMode::NeverHold];
+        assert_eq!(serde_json::to_value(modes).unwrap(), json!(["auto", "normal", "catch_up", "slow", "burn", "hold", "never_hold"]));
+        assert_eq!(serde_json::from_value::<[PacingMode; 7]>(json!(["auto", "normal", "catch_up", "slow", "burn", "hold", "never_hold"])).unwrap(), modes);
         assert!(serde_json::from_value::<PacingMode>(json!("turbo")).is_err());
     }
 

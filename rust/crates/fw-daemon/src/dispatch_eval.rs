@@ -1363,6 +1363,26 @@ mod tests {
     }
 
     #[test]
+    fn never_hold_only_skips_meter_pacing() {
+        let request = req(TaskKind::Implementation, RiskLevel::Medium);
+        let reason = |snapshot: &Value| {
+            evaluate_at(&request, snapshot, &json!({}), None, now())
+                .considered_providers.into_iter()
+                .find(|row| row.provider == ProviderKind::Claude).unwrap().reason
+        };
+        let mut snapshot = healthy_meters(20.0, 10.0, 10.0);
+        snapshot["meters"]["claude"]["pacing_mode"] = json!("hold");
+        assert_eq!(reason(&snapshot), "provider_pacing_hold");
+        snapshot["provider_pacing_modes"] = json!({"anthropic":"never_hold"});
+        assert_eq!(reason(&snapshot), "eligible");
+        snapshot["meters"]["claude"]["hold"] = json!(true);
+        assert_eq!(reason(&snapshot), "provider_pacing_hold");
+        let mut capped = healthy_meters(85.0, 10.0, 10.0);
+        capped["provider_pacing_modes"] = json!({"claude":"never_hold"});
+        assert_eq!(reason(&capped), "hard_cap");
+    }
+
+    #[test]
     fn pre_reset_burn_changes_dispatch_only_with_known_remaining_quota() {
         let request = req(TaskKind::Implementation, RiskLevel::Medium);
         let providers = json!({});
