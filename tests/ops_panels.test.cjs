@@ -99,7 +99,7 @@ function mountPanels(handler) {
       json: async () => res.body
     };
   };
-  const win = {};
+  const win = {__fwActiveChatThreadId: "thr_ops"};
   vm.runInNewContext(source, {
     window: win,
     document: doc,
@@ -252,6 +252,10 @@ test("renders live telemetry, wake, prs, delegates, experiments, reviews, and di
   assert.match(allText(findNode(monitor, n => n.id === "fwOpsExperiments")), /thread-rag-ranking.*\$0\.25/);
 
   // Interactive actions
+  const url = "https://github.com/AriJaeKim/orbis/pull/77";
+  findNode(findNode(monitor, n => n.id === "fwOpsPrs"), n => n.tagName === "INPUT").value = url;
+  await findNode(monitor, n => n.textContent === "Watch PR").click();
+  assert.deepEqual(calls.find(c => c.url === "/v1/prs/watch").body, {url, thread_id: "thr_ops"});
   await findNode(monitor, n => n.textContent === "Poll now").click();
   await findNode(monitor, n => n.textContent === "Clear hold").click();
   await findNode(monitor, n => n.textContent === "CI logs").click();

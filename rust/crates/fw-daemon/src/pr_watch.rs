@@ -825,19 +825,20 @@ impl PrWatcher {
         })
     }
 
-    fn persist(&self, watches: &[PrWatch]) {
-        let Some(dir) = self.dir.as_ref() else {
-            return;
-        };
-        let state = PersistedState {
-            version: STATE_VERSION,
-            watches: watches.to_vec(),
-        };
-        if let Ok(bytes) = serde_json::to_vec(&state)
-            && bytes.len() <= MAX_STATE_BYTES
-        {
-            let _ = dir.atomic_replace(STATE_FILE, &bytes);
+    fn commit(&self, live: &mut Vec<PrWatch>, watches: Vec<PrWatch>) -> Result<(), PrWatchError> {
+        if let Some(dir) = &self.dir {
+            let state = PersistedState { version: STATE_VERSION, watches };
+            let failure = || PrWatchError::new(503, "pr_watch_persistence_failed");
+            let bytes = serde_json::to_vec(&state).map_err(|_| failure())?;
+            if bytes.len() > MAX_STATE_BYTES {
+                return Err(failure());
+            }
+            dir.atomic_replace(STATE_FILE, &bytes).map_err(|_| failure())?;
+            *live = state.watches;
+        } else {
+            *live = watches;
         }
+        Ok(())
     }
 
     /// Number of active watches.
@@ -923,8 +924,9 @@ impl PrWatcher {
             }
         }
         let mut body = watch.to_json();
-        watches.push(watch);
-        self.persist(&watches);
+        let mut next = watches.clone();
+        next.push(watch);
+        self.commit(&mut watches, next)?;
         body["watching"] = json!(true);
         body["created"] = json!(true);
         Ok(body)
@@ -937,8 +939,9 @@ impl PrWatcher {
             .iter()
             .position(|w| w.id == id)
             .ok_or(PrWatchError::new(404, "not_found"))?;
-        let removed = watches.remove(index);
-        self.persist(&watches);
+        let mut next = watches.clone();
+        let removed = next.remove(index);
+        self.commit(&mut watches, next)?;
         let mut body = removed.to_json();
         body["watching"] = json!(false);
         Ok(body)
@@ -1080,7 +1083,8 @@ impl PrWatcher {
             ..TickReport::default()
         };
         let stamp = now.to_rfc3339();
-        let mut watches = lock(&self.watches);
+        let mut live = lock(&self.watches);
+        let mut watches = live.clone();
         'watch: for (id, result) in results {
             let Some(index) = watches.iter().position(|w| w.id == id) else {
                 continue; // unwatched while polling
@@ -1119,7 +1123,12 @@ impl PrWatcher {
                 report.unwatched += 1;
             }
         }
-        self.persist(&watches);
+        // Inbox delivery precedes removal. A failed commit may replay a wake,
+        // but cannot silently retire a watch without delivering it.
+        if self.commit(&mut live, watches).is_err() {
+            report.errors += 1;
+            report.unwatched = 0;
+        }
         report
     }
 

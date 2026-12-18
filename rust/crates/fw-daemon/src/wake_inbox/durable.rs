@@ -68,12 +68,7 @@ impl Disk {
                     let event = &row.event;
                     if event.sequence <= previous
                         || event.sequence > snapshot.sequence
-                        || !matches!(
-                            event.kind.as_str(),
-                            KIND_DELEGATE_COMPLETION | KIND_DELEGATE_COMPLETION_BATCH
-                        )
                         || crate::threads::validate_id(&event.thread_id).is_err()
-                        || row.completed_batch_runs.is_empty()
                         || row.completed_batch_runs.len() > MAX_DELEGATE_BATCH_SIZE
                         || !matches_payload(row)
                         || row.completed_batch_runs.iter().any(|id| {
@@ -114,7 +109,7 @@ impl Disk {
 
 impl InboxState {
     // Disk owns all issued cursors, acknowledgements, and completed runs.
-    // PR payloads and not-yet-completed batch registrations are process local.
+    // Nonterminal PR payloads and not-yet-completed batch registrations are process local.
     fn merge_local(&mut self, local: &Self) -> io::Result<()> {
         if self.sequence < local.sequence || self.discarded_through < local.discarded_through {
             return Err(storage::invalid("outbox cursor regressed"));
@@ -124,7 +119,7 @@ impl InboxState {
                 .events
                 .iter()
                 .filter(|row| {
-                    row.completed_batch_runs.is_empty()
+                    !is_durable(row)
                         && row.event.sequence > self.discarded_through
                 })
                 .cloned(),
@@ -227,16 +222,27 @@ impl WakeInbox {
     }
 }
 
+fn terminal_pr(row: &RetainedEvent) -> bool {
+    row.event.kind == KIND_PR_UPDATE
+        && row.event.payload["unwatched"] == true
+        && matches!(row.event.payload["event"].as_str(), Some("merged" | "closed"))
+}
+
+fn is_durable(row: &RetainedEvent) -> bool {
+    !row.completed_batch_runs.is_empty() || terminal_pr(row)
+}
+
 fn matches_payload(row: &RetainedEvent) -> bool {
     let payload = &row.event.payload;
     match row.event.kind.as_str() {
+        KIND_PR_UPDATE => row.completed_batch_runs.is_empty() && terminal_pr(row),
         KIND_DELEGATE_COMPLETION => {
             row.completed_batch_runs.len() == 1
                 && payload["run_id"] == row.completed_batch_runs[0]
                 && payload["parent_thread_id"] == row.event.thread_id
         }
         KIND_DELEGATE_COMPLETION_BATCH => payload["completed"].as_array().is_some_and(|runs| {
-            runs.len() == row.completed_batch_runs.len()
+            !runs.is_empty() && runs.len() == row.completed_batch_runs.len()
                 && runs.iter().zip(&row.completed_batch_runs).all(|(run, id)| {
                     run["run_id"] == *id && run["parent_thread_id"] == row.event.thread_id
                 })
@@ -253,7 +259,7 @@ fn encode(state: &InboxState) -> io::Result<Vec<u8>> {
         events: state
             .events
             .iter()
-            .filter(|r| !r.completed_batch_runs.is_empty())
+            .filter(|r| is_durable(r))
             .cloned()
             .collect(),
         batches: state
@@ -282,6 +288,26 @@ mod tests {
             json!({"run_id":id,"parent_thread_id":"parent"}),
             "now".into(),
         )
+    }
+
+    #[test]
+    fn terminal_pr_survives_restart_and_shared_ack() {
+        let dir = temp_root("terminal-pr");
+        let first = WakeInbox::open(&dir).unwrap();
+        for event in ["merged", "closed"] {
+            let payload = json!({"event":event, "unwatched":true});
+            assert_ne!(first.push("owner", KIND_PR_UPDATE, payload, "now"), 0);
+        }
+        let second = WakeInbox::open(&dir).unwrap();
+        assert_eq!(second.pending_for_prompt("owner").len(), 2);
+        assert!(second.pending_for_prompt("other").is_empty());
+        second.mark_applied_to_prompt(&HashSet::from([1]));
+        complete(&first, "other-run").unwrap();
+        let restarted = WakeInbox::open(&dir).unwrap();
+        let pending = restarted.pending_for_prompt("owner");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].payload["event"], "closed");
+        assert_eq!(restarted.events_for("owner").len(), 2);
     }
 
     #[test]
