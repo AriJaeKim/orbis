@@ -66334,7 +66334,7 @@ function fwRecentWork(host, work) {
 
   function clearThreadLoad() {
     nativeT3 = null;
-    if (loadThread._abort) {
+    if (typeof loadThread !== 'undefined' && loadThread && loadThread._abort) {
       try { loadThread._abort.abort("superseded"); } catch (_) {}
       loadThread._abort = null;
     }
