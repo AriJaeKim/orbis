@@ -286,3 +286,18 @@ Measured pure-Rust v0.1.0 footprints on Windows x64 across the four release prof
 | **Full** (`full`) | Headless binaries + `fw-hook-shim` (2.37 MB) | Essential add-ons + Desktop Tauri app (3.45 MB) + Orbis topology + 2D grid + Theme Studio + all 24/7 loops + sanitized presets (zero secrets or personal paths) | 16.6 MB uncompressed (16.58 MB; ~6.4 MB zip) | 23.5 MB (23.49 MB) + local SQLite repo RAG index | ~45-80 MB daemon RSS + ~120-220 MB while Desktop WebView2 window is open | 512 MB (optional local LLMs like Bonsai/Qwen separate) |
 
 Choose `headless` for small VPS/container hosts running only the daemon, CLI, and MCP server; `barebones` to add hook integration, Main Console Web UI, pacing/burn gates, and Auto routing; `essential` for mobile remote control, safety/guard hooks, local SQLite repo RAG index, Coach Loop, and starter 24/7 loops; and `full` when you also want the Desktop Tauri app, Orbis topology, 2D customizable grid, Theme Studio, all 24/7 improvement loops, and sanitized presets.
+
+## Offline storage retention
+
+From the repository root, run `python -B -m tools.storage_retention --dry-run` to review the JSON plan.
+For custom state or a junctioned usage-ledger install, pass `--state-dir PATH` pointing directly
+to the real daemon state directory. This overrides only the `gates/receipts` location.
+Scratch entries containing `*.sha256`, `SHA256SUMS` or `*-receipt.json` are preserved.
+The command checks the current user's default paths unless overridden. It selects whole scratch entries older than
+7 days, completed rollback tags beyond the newest three by directory modification time and name,
+and gate receipt JSON files older than 30 days. It leaves unrecognized backup layouts alone.
+
+For authorized cleanup, stop writers and deployments first and keep them stopped throughout the run.
+Use `python -B -m tools.storage_retention --apply` for a single pass or as the command for a scheduled
+offline maintenance window. No schedule is installed. The command recomputes the plan on each run.
+Deletion is permanent. Check `errors` on a nonzero exit because some files may already be gone.
