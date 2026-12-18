@@ -33,13 +33,22 @@ pub(super) fn heavy(name: &str, args: &[String]) -> bool {
             }) || (args.iter().any(|a| a.ends_with("npm-cli.js")) && has(&["build", "test"]))
         }
         n if n.starts_with("python") => {
-            !has(&["-c"])
-                && args.iter().any(|a| {
-                    matches!(
-                        a.rsplit(['/', '\\']).next(),
-                        Some("verify.py" | "pytest" | "unittest" | "train.py" | "torchrun")
-                    )
-                })
+            let mut args = args.iter().map(String::as_str);
+            let target = loop {
+                match args.next() {
+                    Some("-c") | None => return false,
+                    Some("-m" | "--") => break args.next(),
+                    Some("-W" | "-X" | "--check-hash-based-pycs") => {
+                        args.next();
+                    }
+                    Some(flag) if flag.starts_with('-') && flag != "-" => continue,
+                    script => break script,
+                }
+            };
+            matches!(
+                target.and_then(|a| a.rsplit(['/', '\\']).next()),
+                Some("verify.py" | "pytest" | "unittest" | "train.py" | "torchrun")
+            )
         }
         _ => false,
     }
@@ -55,7 +64,7 @@ pub(super) fn roots(rows: &HashMap<u32, (Option<u32>, bool)>) -> Option<usize> {
         count += 1;
         while let Some(id) = parent {
             if !seen.insert(id) {
-                return None;
+                break;
             }
             let Some(&(next, ancestor_busy)) = rows.get(&id) else {
                 break;
@@ -96,19 +105,21 @@ pub(super) fn sample() -> Option<usize> {
             kind.with_cmd(UpdateKind::Always),
         );
         for pid in launchers {
-            let Some(p) = system.process(pid) else {
-                continue;
-            };
+            let p = system.process(pid)?;
             let name = p.name().to_string_lossy().to_ascii_lowercase();
-            let args: Vec<_> = p
-                .cmd()
-                .iter()
-                .skip(1)
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect();
             rows.get_mut(&pid.as_u32())?.1 =
-                heavy(name.strip_suffix(".exe").unwrap_or(&name), &args);
+                launcher_busy(name.strip_suffix(".exe").unwrap_or(&name), p.cmd())?;
         }
     }
     roots(&rows)
+}
+
+pub(super) fn launcher_busy(name: &str, cmd: &[std::ffi::OsString]) -> Option<bool> {
+    // An unreadable command line is distinct from a launcher with no arguments.
+    let (_, args) = cmd.split_first()?;
+    let args: Vec<_> = args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    Some(heavy(name, &args))
 }

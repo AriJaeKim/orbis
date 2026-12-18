@@ -59,3 +59,35 @@ fn slot_refill_counts_local_job_roots_independently_of_cloud_streams() {
     );
     assert_eq!(jobs::roots(&rows), Some(2));
 }
+
+#[test]
+fn slot_refill_unreadable_launcher_pressure_is_unknown() {
+    for name in ["cargo", "python"] {
+        assert_eq!(jobs::launcher_busy(name, &[]), None);
+        assert_eq!(jobs::launcher_busy(name, &[name.into()]), Some(false));
+    }
+}
+
+#[test]
+fn slot_refill_python_distinguishes_interpreter_and_tool_flags() {
+    let busy = |args: &[&str]| {
+        jobs::heavy(
+            "python",
+            &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        )
+    };
+    assert!(busy(&["-m", "pytest", "-c", "pytest.ini"]));
+    assert!(busy(&["-I", "tools/verify.py", "-c"]));
+    assert!(!busy(&["-I", "-c", "pytest"]));
+}
+
+#[test]
+fn slot_refill_non_busy_parent_cycle_keeps_job_root() {
+    let rows = std::collections::HashMap::from([
+        (1, (Some(2), true)),
+        (2, (Some(3), false)),
+        (3, (Some(2), false)),
+        (4, (Some(1), true)),
+    ]);
+    assert_eq!(jobs::roots(&rows), Some(1));
+}
