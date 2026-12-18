@@ -3087,7 +3087,7 @@ mod tests {
     }
 
     fn send_session(svc: Option<&SessionService>, raw: &[u8]) -> Response {
-        let (s, p) = (status(), providers());
+        let (s, p) = (dispatch_status(30., 30., 30.), providers());
         route_with_sessions(
             raw,
             &Snapshot {

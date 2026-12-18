@@ -91,6 +91,8 @@ pub(crate) struct Receipt {
     delegate: bool,
     orphaned_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<fw_contract::work::DelegateRouting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer: Option<(String, u16)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<Box<worker::Assignment>>,
@@ -386,18 +388,20 @@ impl Ticket {
                 delegate,
                 orphaned_ms: None,
                 peer: None,
+                routing: None,
                 worker: None,
             });
             Ok((Admission::New(ticket), true))
         })
     }
 
-    pub fn bind_peer(&self, name: &str, port: u16) -> io::Result<()> {
+    pub fn bind_peer(&self, name: &str, port: u16, routing: Option<fw_contract::work::DelegateRouting>) -> io::Result<()> {
         mutate(&self.dir, |rows, _| {
             let row = self.owned(rows)?;
             if row.phase != Phase::Submitted || row.peer.is_some() || !row.delegate {
                 return Err(storage::invalid("invalid peer claim"));
             }
+            row.routing = routing;
             row.peer = Some((name.into(), port));
             Ok(((), true))
         })
@@ -428,7 +432,7 @@ impl Ticket {
         })
     }
 
-    fn update(&self, next: Option<Phase>, status: Option<u16>) -> io::Result<()> {
+    fn update(&self, next: Option<Phase>, status: Option<u16>, routing: Option<fw_contract::work::DelegateRouting>) -> io::Result<()> {
         mutate(&self.dir, |rows, now| {
             let i = rows
                 .iter()
@@ -450,6 +454,7 @@ impl Ticket {
             r.finished_ms = Some(time);
             r.phase = next;
             r.status = status;
+            if routing.is_some() { r.routing = routing; }
             r.owner.heartbeat_ms = time;
             if !r.valid() {
                 return Err(storage::invalid("invalid execution receipt"));
@@ -458,13 +463,16 @@ impl Ticket {
         })
     }
     pub fn confirm(self, status: u16) -> io::Result<()> {
-        self.update(Some(Phase::Confirmed), Some(status))
+        self.confirm_routed(status, None)
+    }
+    pub fn confirm_routed(self, status: u16, routing: Option<fw_contract::work::DelegateRouting>) -> io::Result<()> {
+        self.update(Some(Phase::Confirmed), Some(status), routing)
     }
     pub fn unknown(self) -> io::Result<()> {
-        self.update(Some(Phase::OutcomeUnknown), None)
+        self.update(Some(Phase::OutcomeUnknown), None, None)
     }
     // Only when admission proves no effect was submitted.
     pub fn release(self) -> io::Result<()> {
-        self.update(None, None)
+        self.update(None, None, None)
     }
 }

@@ -62,6 +62,7 @@ fn place_delegate(
             }
             Admission::Busy => return Err(error(503, "execution_journal_full")),
             Admission::Replay(receipt) => {
+                input.routing = receipt.routing.clone();
                 if let Some((name, port)) = &receipt.peer {
                     if balance.authenticated
                         && receipt.phase == crate::execution_journal::Phase::Confirmed
@@ -82,12 +83,12 @@ fn place_delegate(
                     }
                     return Ok(DelegatePlacement::Local(json_response(202, &json!({
                         "schema_version":SCHEMA_VERSION,"run_id":receipt.root,"phase":receipt.phase,
-                        "target_node":name,"replayed":true
+                        "target_node":name,"replayed":true,"routing":receipt.routing
                     }))));
                 }
                 let response = match svc.get_delegate(&receipt.root) {
                     Ok(run) if run.parent_thread_id == input.parent_thread_id =>
-                        json_response(200, &json!({"schema_version": SCHEMA_VERSION, "delegate": run, "replayed": true})),
+                        json_response(200, &json!({"schema_version": SCHEMA_VERSION, "delegate": run, "replayed": true, "routing": receipt.routing})),
                     Ok(_) => return Err(error(409, "delegate_id_already_exists")),
                     Err(ServiceError::NotFound(_)) => json_response(202, &json!({
                         "schema_version":SCHEMA_VERSION,"run_id":receipt.root,"phase":receipt.phase,"replayed":true
@@ -109,11 +110,12 @@ fn place_delegate(
             }
         }
     }
-    let mut result = place_admitted_delegate(input, svc, snap, toggles, auto_policy, balance, now);
+    let mut local_route = None;
+    let mut result = place_admitted_delegate(input, svc, snap, toggles, auto_policy, balance, now, &mut local_route);
     if let Some((t, root)) = ticket {
         let write = match &mut result {
             Ok(DelegatePlacement::Local(_)) if !is_keyed => t.release(),
-            Ok(DelegatePlacement::Local(response)) => t.confirm(response.status),
+            Ok(DelegatePlacement::Local(response)) => t.confirm_routed(response.status, local_route),
             Ok(DelegatePlacement::Remote { pending, .. }) => {
                 pending.claim = Some(t);
                 Ok(())
@@ -126,6 +128,7 @@ fn place_delegate(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn place_admitted_delegate(
     mut input: CreateDelegateBody,
     svc: &SessionService,
@@ -134,6 +137,7 @@ fn place_admitted_delegate(
     auto_policy: Option<&AutoPolicyStore>,
     balance: BalanceContext<'_>,
     now: DateTime<Utc>,
+    local_route: &mut Option<fw_contract::work::DelegateRouting>,
 ) -> Result<DelegatePlacement, Response> {
     if let Ok(provider) = crate::runner::AgentProvider::parse(&input.provider) {
         input.provider = provider.as_str().into();
@@ -368,6 +372,7 @@ fn place_admitted_delegate(
         crate::workload_balancer::linked::permitted(p, c, name));
     let mut attempted = Vec::new();
     let mut preferred_peer = None;
+    let mut ranked_placement = None;
     let mut prefer = false;
     let mut loopback = built_in_text(&input.provider);
     let (provider, model, effort) = if let Some(record) = &custom {
@@ -419,7 +424,26 @@ fn place_admitted_delegate(
                         return true;
                     }
                 }
-                local
+                if !local {
+                    return false;
+                }
+                let (Some(_), Some(balancer)) = (input.target_node.as_deref(), balance.balancer)
+                    else { return true };
+                let Ok(requirements) = delegate_requirements(&input.required_capabilities, key) else {
+                    return false;
+                };
+                // Explicit handoffs cannot use auto. Reuse the selected snapshot below
+                // so a second balance decision cannot invalidate this ranking.
+                let scope = if probe_peers && !prefer { PlacementScope::Fleet } else { PlacementScope::Local };
+                let Ok(candidate) = balancer.filtered_snapshot(
+                    live, Some(svc), balance.telemetry, scope, &requirements,
+                    |node, report| link_allowed(node) && report.supports(key, model),
+                ) else { return false };
+                if !matches!(candidate.decision, BalanceDecision::Selected { .. }) {
+                    return false;
+                }
+                ranked_placement = Some(candidate);
+                true
             }));
         if preferred_peer.is_some() {
             input.target_node = Some("auto".into());
@@ -521,7 +545,7 @@ fn place_admitted_delegate(
             || batch.is_some();
         let requirements = delegate_requirements(&input.required_capabilities, runner_provider)?;
         let scope = if handoff { PlacementScope::Peers } else if local_only || prefer { PlacementScope::Local } else { PlacementScope::Fleet };
-        let placement = match preferred_peer {
+        let placement = match preferred_peer.or(ranked_placement.filter(|_| loopback.is_none())) {
             Some(placement) => placement,
             None => balancer.filtered_snapshot(
                 if handoff { None } else { live }, Some(svc), balance.telemetry, scope, &requirements,
@@ -609,6 +633,7 @@ fn place_admitted_delegate(
         receipt.reason = match loopback {
             Some("colab") => "prefer_colab", Some(_) => "prefer_local_llm", None => "custom_text_only",
         }.into();
+        *local_route = Some(receipt.clone());
         let delegate = svc.create_loopback_delegate(crate::threads::NewDelegate {
             id: input.id,
             parent_thread_id: input.parent_thread_id,
@@ -655,6 +680,7 @@ fn place_admitted_delegate(
         now,
     ) {
         Ok((delegate, command_plan, provisioned)) => {
+            *local_route = Some(receipt.clone());
             if let Some(balancer) = balance.balancer {
                 balancer.record_dispatch("local");
             }

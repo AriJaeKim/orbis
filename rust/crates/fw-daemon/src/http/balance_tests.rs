@@ -1,3 +1,13 @@
+fn live_delegate_status() -> Value {
+    let mut status = dispatch_status(30., 30., 30.);
+    let now = json!(Utc::now());
+    status["snapshot_at"] = now.clone();
+    for meter in status["meters"].as_object_mut().unwrap().values_mut() {
+        meter["as_of"] = now.clone();
+    }
+    status
+}
+
 fn balance_request(server: &LoopbackServer, svc: &Arc<SessionService>, raw: &[u8]) -> (u16, Value) {
     let mut socket = TcpStream::connect(server.local_addr().unwrap()).unwrap();
     socket
@@ -5,7 +15,7 @@ fn balance_request(server: &LoopbackServer, svc: &Arc<SessionService>, raw: &[u8
         .unwrap();
     socket.write_all(raw).unwrap();
     let snap = Snapshot {
-        status: &status(),
+        status: &live_delegate_status(),
         providers: &providers(),
     };
     assert!(server.serve_one_with_sessions(&snap, Some(svc)).unwrap());
@@ -220,7 +230,7 @@ fn peer_handoff_pins_the_exact_link_and_never_falls_back_to_local() {
             input.to_string().as_bytes(),
             &svc,
             &Snapshot {
-                status: &status(),
+                status: &dispatch_status(30., 30., 30.),
                 providers: &providers(),
             },
             None,
@@ -259,6 +269,42 @@ fn peer_handoff_pins_the_exact_link_and_never_falls_back_to_local() {
 }
 
 #[test]
+fn delegate_placement_fails_over_and_replays_the_selected_route() {
+    let (root, svc, stub) = session_harness();
+    let policy = AutoPolicyStore::new(&root);
+    let toggles = ToggleStore::new(&root);
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
+    let patch = serde_json::from_value(json!({"local_capabilities":["provider:claude"]})).unwrap();
+    balancer.patch_policy(patch).unwrap();
+    let fleet = crate::auto_policy::AutoPolicy {
+        auto_delegate_mode: crate::auto_policy::AutoDelegateMode::FullFleet,
+        ..Default::default()
+    };
+    std::fs::write(policy.policy_path(), serde_json::to_vec(&fleet).unwrap()).unwrap();
+    let live = delegate_guards::healthy();
+    let telemetry = crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(32., 17.);
+    let input = json!({"id":"ranked","client_request_id":"ranked","parent_thread_id":"main-console",
+        "provider":"auto","permission_mode":"read_only","task_kind":"research",
+        "prompt":"Summarize this text","target_node":"local"});
+    let send = || {
+        let result = place_delegate(input.to_string().as_bytes(), &svc,
+            &Snapshot { status: &dispatch_status(45., 20., 60.), providers: &json!({}) },
+            Some(&toggles), Some(&policy), BalanceContext {
+                authenticated: true, balancer: Some(&balancer), live: Some(&live),
+                telemetry: Some(&telemetry), ..Default::default()
+            }, at(NOW)).unwrap_or_else(|err| panic!("{}", body(&err)));
+        let DelegatePlacement::Local(response) = result else { panic!() };
+        body(&response)
+    };
+    let route = send()["routing"].clone();
+    assert_eq!(route["provider"], "claude");
+    assert_eq!(route["reason"], "prelaunch_failover");
+    assert_eq!(route["fallbacks_attempted"][0], "codex");
+    assert_eq!(send()["routing"], route);
+    assert_eq!(stub.recorded_runs().len(), 1);
+}
+
+#[test]
 fn peer_auto_provider_uses_implicit_link_only_with_mesh_preference() {
     let (root, svc, stub) = session_harness();
     let policy = AutoPolicyStore::new(&root);
@@ -290,7 +336,7 @@ fn peer_auto_provider_uses_implicit_link_only_with_mesh_preference() {
             let input = json!({"id":id, "parent_thread_id":"main-console","provider":"auto",
                 "permission_mode":"read_only","task_kind":"research","prompt":"Summarize this text",
                 "target_node":explicit.then_some("auto")});
-            let placement = place_delegate(
+            let place = || place_delegate(
                 input.to_string().as_bytes(),
                 &svc,
                 &Snapshot {
@@ -308,12 +354,12 @@ fn peer_auto_provider_uses_implicit_link_only_with_mesh_preference() {
                 at(NOW),
             )
             .unwrap_or_else(|err| panic!("{id}: {}", body(&err)));
-            match placement {
+            match place() {
                 DelegatePlacement::Local(response) => {
                     assert!(!prefer && !explicit, "{id}: {}", body(&response));
                     stub.finish_success(&id, "done").unwrap();
                 }
-                DelegatePlacement::Remote { input, .. } => {
+                DelegatePlacement::Remote { input, endpoint, mut pending, .. } => {
                     assert!(prefer || explicit, "{id}");
                     assert_eq!(input.provider, "codex");
                     assert!(input.effort.is_some());
@@ -329,6 +375,12 @@ fn peer_auto_provider_uses_implicit_link_only_with_mesh_preference() {
                     assert_eq!(route["mode"], "auto");
                     assert_eq!(route["effort"], json!(input.effort));
                     assert_ne!(route["target_node"], "local");
+                    let ticket = pending.start().unwrap();
+                    ticket.bind_peer(&endpoint.name, endpoint.config.port, input.routing.clone()).unwrap();
+                    ticket.resolve_peer(201).unwrap();
+                    let DelegatePlacement::Remote { input, pending, .. } = place() else { panic!() };
+                    assert!(pending.lookup.is_some());
+                    assert_eq!(json!(input.routing), route);
                 }
             }
         }

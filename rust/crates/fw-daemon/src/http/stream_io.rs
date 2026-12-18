@@ -174,7 +174,7 @@ impl LoopbackServer {
                     };
                     crate::tailnet_dispatch::dispatch(&store, &endpoint, &id, &parent, &input, || {
                         let claim = pending.claim.as_ref().ok_or_else(|| error(503, "missing_peer_claim"))?;
-                        claim.bind_peer(&node, endpoint.config.port)
+                        claim.bind_peer(&node, endpoint.config.port, routing.clone())
                             .map_err(|_| error(503, "execution_journal_unavailable"))?;
                         balancer.check_remote_claim(&id, Some(&node), Utc::now())?;
                         ticket = pending.start();

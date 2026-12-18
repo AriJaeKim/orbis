@@ -693,7 +693,7 @@ fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) 
         return MeterReading::Unusable("unknown_telemetry");
     }
 
-    let limit_reached = meter
+    let limit_reached = meter["limit_reached"] == true || meter
         .get("limit_reached")
         .and_then(Value::as_str)
         .map(str::trim)
@@ -709,9 +709,11 @@ fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) 
 pub(crate) fn worker_capped(status: &Value, name: &str, now: DateTime<Utc>) -> bool {
     ProviderKind::ALL.into_iter().filter(|p| p.has_weekly_quota())
         .find(|p| crate::web_host_routes::provider_name_aliases(p.as_str()).contains(&name))
-        .is_some_and(|kind| matches!(read_cloud_meter(status, kind, now),
+        .is_some_and(|kind| is_demo_object(status) || match read_cloud_meter(status, kind, now) {
+            MeterReading::Unusable(_) => true,
             MeterReading::Known { session, weekly, limit_reached }
-                if limit_reached || [session, weekly].into_iter().flatten().any(|w| w.pct >= WORKER_CAP_PCT)))
+                => limit_reached || [session, weekly].into_iter().flatten().any(|w| w.pct >= WORKER_CAP_PCT),
+        })
 }
 
 pub(crate) fn known_quota_exhausted(

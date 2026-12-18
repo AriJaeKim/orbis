@@ -137,6 +137,19 @@ mod schedule_admission_tests {
     }
 
     #[test]
+    fn blind_pin_uses_the_selected_reviewer_family() {
+        let (status, providers) = cloud_snapshot_for_test()().unwrap();
+        let admit = |author| schedule_runner::admission::admit_pin(
+            &Snapshot { status: &status, providers: &providers },
+            "claude", None, &AutoRoutePolicy::default(),
+            ComputeContext { blind_review: true, author_provider: Some(author), ..Default::default() },
+            false, None, fixed_now(),
+        );
+        admit(ProviderKind::Codex).unwrap();
+        assert!(admit(ProviderKind::Claude).is_err());
+    }
+
+    #[test]
     fn pin_never_overrides_blind_review_or_forbidden_models() {
         let exec = Arc::new(StubPromptExecutor::new("unexpected"));
         let dispatcher = PromptExecutorScheduleDispatcher::new(exec.clone())
