@@ -59,7 +59,7 @@ fn post_index_revocation_and_redacted_receipt() {
         visible.prompt[PROMPT.len()..]
             .matches("src/guard.rs")
             .count(),
-        MATCHES,
+        1,
         "{:?}",
         visible.trace
     );
@@ -67,7 +67,7 @@ fn post_index_revocation_and_redacted_receipt() {
         serde_json::to_value(visible.trace.retrieval_receipt).unwrap(),
         json!({
             "indexed_present":true, "embedding_fresh":null, "visibility_filtered_count":0,
-            "injected_count":MATCHES, "stale_excluded_count":0, "project_scope":"project"
+            "injected_count":1, "stale_excluded_count":0, "project_scope":"project"
         })
     );
     fs::write(
