@@ -17,11 +17,20 @@
   const EXPERIENCE_STORAGE_KEY = "fw.settings.experienceLevel";
   const QUICK_CONNECT_STORAGE_KEY = "fw.settings.quickConnect";
   const CUSTOM_CORE_STORAGE_KEY = "fw.settings.customCore";
-  const V1 = (typeof globalThis !== "undefined" && globalThis.V1_ROUTES) || {};
+  let cachedV1Routes = (typeof globalThis !== "undefined" && globalThis.V1_ROUTES) || null;
+  if (!cachedV1Routes && typeof require === "function") {
+    try { cachedV1Routes = require("./generated/v1-routes.js").V1_ROUTES; } catch (_) {}
+  }
+  async function getV1Routes() {
+    if (cachedV1Routes) return cachedV1Routes;
+    const { V1_ROUTES } = await import("./generated/v1-routes.js");
+    cachedV1Routes = V1_ROUTES;
+    return V1_ROUTES;
+  }
   const V1_ROOT = "/v1";
-  const ENVELOPE_ENDPOINT = V1.getOperatorEnvelope || (V1_ROOT + "/operator-envelope");
-  const LICENSE_ENDPOINT = V1.getLicense || (V1_ROOT + "/license");
-  const LICENSE_IMPORT_ENDPOINT = V1.postLicenseImport || (V1_ROOT + "/license/import");
+  const ENVELOPE_ENDPOINT = (cachedV1Routes && cachedV1Routes.getOperatorEnvelope) || (V1_ROOT + "/operator-envelope");
+  const LICENSE_ENDPOINT = (cachedV1Routes && cachedV1Routes.getLicense) || (V1_ROOT + "/license");
+  const LICENSE_IMPORT_ENDPOINT = (cachedV1Routes && cachedV1Routes.postLicenseImport) || (V1_ROOT + "/license/import");
   const LICENSE_PHASE = Object.freeze({ LOADING: "loading", READY: "ready", ERROR: "error" });
   const LICENSE_STATUS_UNKNOWN = "unknown";
   const LICENSE_STATUS_VALID = "valid";
@@ -220,7 +229,8 @@
     let state = { phase: LICENSE_PHASE.LOADING, status: LICENSE_STATUS_UNKNOWN, ok: false, label: "Checking license…" };
     function set(next) { state = next; onState(Object.assign({}, state)); return Object.assign({}, state); }
     async function readLicense() {
-      const res = await fetchFn(LICENSE_ENDPOINT, { cache: "no-store", credentials: "same-origin" });
+      const routes = await getV1Routes();
+      const res = await fetchFn(routes.getLicense || LICENSE_ENDPOINT, { cache: "no-store", credentials: "same-origin" });
       return res.ok ? res.json().catch(() => null) : null;
     }
     async function refresh() {
@@ -233,7 +243,8 @@
       if (!clean) return fail(ERR.INVALID, { verified: false, state: Object.assign({}, state) });
       let accepted = false, why = "";
       try {
-        const res = await fetchFn(LICENSE_IMPORT_ENDPOINT, { method: "POST", cache: "no-store", credentials: "same-origin", headers: JSON_HEADERS, body: clean });
+        const routes = await getV1Routes();
+        const res = await fetchFn(routes.postLicenseImport || LICENSE_IMPORT_ENDPOINT, { method: "POST", cache: "no-store", credentials: "same-origin", headers: JSON_HEADERS, body: clean });
         const body = await res.json().catch(() => null);
         accepted = res.ok && !!body && body.valid === true && body.status === LICENSE_STATUS_VALID;
         if (!accepted) why = res.ok && body ? "license " + body.status : (body && body.error && (body.error.code || body.error)) || ERR.HTTP + " " + res.status;

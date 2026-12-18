@@ -3,6 +3,8 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 
 const mod = require(path.join(__dirname, "../web/assets/hooks_loops_controller.js"));
+const { V1_ROUTES } = require(path.join(__dirname, "../web/assets/generated/v1-routes.js"));
+const HOOK_TOGGLE_ROUTE = V1_ROUTES.postHookModulesToggle;
 const GUARD_KEYS = ["guard_protected_branches", "guard_paths", "guard_commands", "prompt_cache_guard", "surgical_read_guard"];
 const CALIBRATION_PROMPT = "Calibrate Auto Mode using read-only local evidence.";
 
@@ -34,7 +36,7 @@ function createServer(opts) {
   const json = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
   const route = (method, url, body) => {
     const [p] = url.split("?");
-    if (p === "/api/hooks/toggle" && method === "POST") {
+    if (p === HOOK_TOGGLE_ROUTE && method === "POST") {
       if (!GUARD_KEYS.includes(body.hook)) return json(400, { error: "invalid_hook" });
       s.toggles[body.hook] = body.enabled;
       return json(200, { ok: true, hook: body.hook, enabled: body.enabled, hooks: hooksReport() });
@@ -169,12 +171,12 @@ test("failed hook mode write rolls back the optimistic switch", async () => {
   const srv = createServer();
   const c = mod.createController({ fetch: srv.fetch });
   c.loadHookModes({ available: true, modules: [{ key: "guard_commands", enabled: false }] });
-  srv.failNext.set("POST /api/hooks/toggle", 503);
+  srv.failNext.set("POST " + HOOK_TOGGLE_ROUTE, 503);
   const res = await c.setHookMode("guard_commands", true);
   assert.equal(res.ok, false);
   assert.equal(res.error, "store_unavailable: try later");
   assert.equal(c.state.hookRows.find(r => r.key === "guard_commands").enabled, false);
-  srv.failNext.set("POST /api/hooks/toggle", 0);
+  srv.failNext.set("POST " + HOOK_TOGGLE_ROUTE, 0);
   assert.equal((await c.setHookMode("guard_commands", true)).error, "offline");
   assert.equal(c.state.hookRows.find(r => r.key === "guard_commands").enabled, false);
 });
@@ -438,7 +440,7 @@ const overriding = (srv, method, prefix, body) => async (u, i) =>
 test("P1: 2xx replies without an authoritative record or state are failures that roll back", async () => {
   for (const body of [{}, null, { ok: true }]) {
     const srv = createServer();
-    const hooks = mod.createController({ fetch: overriding(srv, "POST", "/api/hooks/toggle", body) });
+    const hooks = mod.createController({ fetch: overriding(srv, "POST", HOOK_TOGGLE_ROUTE, body) });
     hooks.loadHookModes({ available: true, modules: [{ key: "guard_paths", enabled: false }] });
     const toggled = await hooks.setHookMode("guard_paths", true);
     assert.equal(toggled.ok, false);

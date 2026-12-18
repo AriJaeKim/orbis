@@ -93,8 +93,8 @@
     }
 
     async function authStatusPath() {
-      const routes = win.V1_ROUTES || (await import("./generated/v1-routes.js")).V1_ROUTES;
-      return routes && routes.getAuthStatus;
+      const { V1_ROUTES } = win.V1_ROUTES ? { V1_ROUTES: win.V1_ROUTES } : await import("./generated/v1-routes.js");
+      return V1_ROUTES && V1_ROUTES.getAuthStatus;
     }
 
     async function readStatus() {

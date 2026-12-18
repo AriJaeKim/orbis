@@ -220,9 +220,11 @@
           recoveryPre.textContent = currentCodesText;
           recoveryBox.style.display = "block";
           status.textContent = "Login enabled. Save your single-use recovery codes below.";
+          window.fwRemoteAccess?.refresh();
         } else if (res.status === 409) {
           renderEnabled();
           status.textContent = "Login is already enabled on this daemon.";
+          window.fwRemoteAccess?.refresh();
         } else if (res.status === 403) {
           status.textContent =
             "First-time login setup is only allowed from local loopback (127.0.0.1 / localhost).";

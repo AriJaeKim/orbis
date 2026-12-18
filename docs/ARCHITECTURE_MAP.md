@@ -351,7 +351,7 @@ clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use 
 
 `web/index.html` uses one-based line numbers below. Search by ID after local edits.
 
-Tab IDs (first button, Orbis uses the constellation ID) · `chats L15213`, `project L15214`, `constellation L15215`, `monitor L15224`, `fleet L15225`
+Tab IDs (first button, Orbis uses the constellation ID) · `chats L15214`, `project L15215`, `constellation L15216`, `monitor L15225`, `fleet L15226`
 
 ### Dashboard assets in document order
 
@@ -364,139 +364,139 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L15213`, `proj
 | fwNetwork | 24–191 | `__fwSessionAutoRefreshInstalled` |
 | fwVisibleTimers | 193–239 | — |
 | fwPressHold | 247–334 | `__fwCreatePressHold` |
-| fwScaleBoot | 14898–14947 | — |
-| providerHelpScript | 15135–15177 | — |
-| chatContextScript | 15391–15433 | — |
-| paceGoalScript | 21469–21469 | — |
-| fwAiRoutingScript | 21470–21883 | `__fwAiRoutingNotify` |
-| fwReviewProcessScript | 21925–21925 | — |
-| fwMcpServersScript | 21926–21926 | — |
-| fwW4ControlsSuite | 45491–46954 | — |
-| fwTokenEconChartsScript | 47023–47545 | — |
-| fwUxW2Script | 47546–49511 | `__fwResetSection`, `__fwResetSectionKeys` |
-| fwUx5Script | 49512–50148 | — |
-| fwUxW3Script | 50255–50255 | — |
-| fwUxW4Script | 50258–51746 | `__fwRunNativeSchedule`, `__fwW4` |
-| fwRagVisualScript | 52383–53574 | `__fwLastLiveRag` |
-| fwW5Script | 53575–55850 | `__fw5PulseOn` |
-| fwNotifyBubblePrefs | 55852–55852 | — |
-| fwProjectsOverhaulScript | 55856–57715 | `__fwHasOpenOverlay`, `__fwPullToRefreshInstalled` |
-| fwUxPolishWaveScript | 57718–58195 | `__fwBuildSandboxedSrcdoc`, `__fwCreateSandboxedVisualCardEl`, `__fwExtractVisualSpec`, `__fwIsSafeMediaUrl`, `__fwIsValidThreadLinkId`, `__fwLoadSandboxedVisual`, `__fwSyncGuideDismissState` |
-| fwSubThreadStatus | 58240–58368 | — |
-| fwThreadInspectorScript | 58369–60710 | `__fwAdhocFetchEpoch`, `__fwAllAdhocThreads`, `__fwAllDelegates`, `__fwColabRuntime`, `__fwFetchSubs`, `__fwHandleMenuBack`, `__fwLastCoachLoop`, `__fwOpenSubagentInspector`, `__fwOrchSubagents`, `__fwProviderCardHold`, `__fwSetOrchThreadsMinimized` |
-| fwImportExportScript | 60846–61452 | — |
-| fwTourScript | 61532–62516 | — |
-| fwScaleControls | 62517–62600 | — |
-| fwModelSheetScript | 62733–62733 | `__fwExplicitComposerTarget`, `__fwRefreshModelSheet` |
-| fwVizGuideAndPmFlowScript | 62738–63245 | — |
-| fwPinnedBlocksScript | 63248–63248 | — |
-| fwMainChatT3DrawersScript | 63251–63703 | `__fwLoadRightFiles`, `__fwLoadRightGit` |
-| fwClarifyFlowScript | 63706–63706 | — |
-| fwProjectCreateScript | 63734–63734 | `__fwPromptRouting` |
-| fwDefaultOverviewSpecScript | 63810–63810 | — |
-| fwOrbisUxFixesScript | 63928–63928 | — |
-| fwSafeAttachMenuScript | 64127–64127 | — |
-| fwModeTailoredComposerScript | 64128–64204 | — |
-| fwT3MarkdownRendererScript | 64207–64365 | — |
-| fwSteerQueueScript | 64367–65087 | `__fwSteerQueue`, `__fwSteerQueueMode`, `__fwSteerQueuePref` |
-| mainConsoleRouteScript | 65117–65193 | `__fwMainConsoleRoute` |
-| sideChatScript | 65195–65353 | `__fwSideChat` |
-| fwFleetMeshScript | 65358–65957 | — |
-| fwWebviewQuickWinsScript | 70997–70997 | `__fwLayerOccluded`, `__fwRenderDrawerButton`, `__fwSetDesktopSidebarCollapsed` |
-| fwOrchThinkingPipelineScript | 71002–71002 | `__fwRefreshOrchPipeline`, `__fwSyncFloatingAgentPill` |
-| fwServerOrigins | 71033–71053 | — |
-| fwWaveDEControlsScript | 71054–71550 | — |
-| fwWaveABCLogoScript | 71632–74886 | `__fwRefreshVectorCatalog` |
-| fwCustomConfigScript | 74926–75815 | `__fwOpenCustomConfigModal`, `__fwRenderCustomConfigs` |
-| fwAutoModePr4UiScript | 75897–76349 | `__fwAutoModePr4Wired`, `__fwRenderAdhocChips` |
-| fwUiPolishPass2Script | 77395–77472 | `__fwUiPolishPass2Wired` |
-| fwOrbisTraceOrbitScript | 77475–81091 | — |
-| fwPass3OrbitTimelineScript | 81094–82570 | `__fwFlushOfflinePrompts`, `__fwIsConnectionOffline`, `__fwPass3OrbitTimelineWired`, `__fwPendingOfflinePrompts`, `__fwQueueOfflinePrompt`, `__fwTailscaleOffline` |
-| fwPass4PhonePolishScript | 82572–82690 | — |
-| fwFinalBootRevealScript | 82691–82715 | — |
-| fwToolsMicAttach20261210Script | 82874–82874 | `__fwSaveBacklogOn` |
-| fwMessageBubbles | 83034–83168 | `__fwMessageBubblePoll` |
-| pqTlsSettings | 83169–83209 | — |
-| fwPhoneSettings20261210 | 83210–83327 | — |
-| fwDesktopDrawersResizerScript | 83386–83574 | `__fwResetDrawerWidths` |
-| fwPolishBatch10Items20261210Script | 83577–83652 | `__fwSyncScrollBottomBtn` |
-| fwHeaderAndGesturesPolish20261210Script | 83655–83655 | — |
-| fwFourItemMicropass20261210Script | 83764–83847 | — |
-| fwOrbisKpiCompactObserver20261210 | 83850–83870 | — |
-| fwEightItemPolish20261210Script | 83873–83873 | `__fwSyncCompactChatsBubble` |
-| fwSettingsSectionsScript | 83874–83874 | — |
-| studioWallpaperControls | 84106–84130 | — |
-| fwLiveWallpaper20261210Script | 84131–84876 | — |
-| fwAutoReloadWatcher | 84877–84948 | — |
-| fwT3VisualsAndSecretsScript | 84949–84949 | `__fwPollPendingSecrets` |
-| orchReplyDisclosure | 85020–85145 | — |
-| userCoreEditor | 85146–85271 | — |
-| environmentProfiles | 85498–85617 | — |
-| fwSettingsSearchScript | 85619–85667 | — |
-| fwParallelLanesScript | 85669–85823 | — |
-| fwAgentRulesEditorScript | 85832–85832 | — |
-| fwRemoteAccessStatusScript | 85837–85837 | — |
+| fwScaleBoot | 14899–14948 | — |
+| providerHelpScript | 15136–15178 | — |
+| chatContextScript | 15392–15434 | — |
+| paceGoalScript | 21476–21476 | — |
+| fwAiRoutingScript | 21477–21890 | `__fwAiRoutingNotify` |
+| fwReviewProcessScript | 21932–21932 | — |
+| fwMcpServersScript | 21933–21933 | — |
+| fwW4ControlsSuite | 45556–47019 | — |
+| fwTokenEconChartsScript | 47088–47610 | — |
+| fwUxW2Script | 47611–49576 | `__fwResetSection`, `__fwResetSectionKeys` |
+| fwUx5Script | 49577–50213 | — |
+| fwUxW3Script | 50320–50320 | — |
+| fwUxW4Script | 50323–51811 | `__fwRunNativeSchedule`, `__fwW4` |
+| fwRagVisualScript | 52448–53639 | `__fwLastLiveRag` |
+| fwW5Script | 53640–55915 | `__fw5PulseOn` |
+| fwNotifyBubblePrefs | 55917–55917 | — |
+| fwProjectsOverhaulScript | 55921–57848 | `__fwHasOpenOverlay`, `__fwPullToRefreshInstalled` |
+| fwUxPolishWaveScript | 57851–58328 | `__fwBuildSandboxedSrcdoc`, `__fwCreateSandboxedVisualCardEl`, `__fwExtractVisualSpec`, `__fwIsSafeMediaUrl`, `__fwIsValidThreadLinkId`, `__fwLoadSandboxedVisual`, `__fwSyncGuideDismissState` |
+| fwSubThreadStatus | 58373–58501 | — |
+| fwThreadInspectorScript | 58502–60783 | `__fwAdhocFetchEpoch`, `__fwAllAdhocThreads`, `__fwAllDelegates`, `__fwColabRuntime`, `__fwFetchSubs`, `__fwHandleMenuBack`, `__fwLastCoachLoop`, `__fwOpenSubagentInspector`, `__fwOrchSubagents`, `__fwProviderCardHold`, `__fwSetOrchThreadsMinimized` |
+| fwImportExportScript | 60919–61525 | — |
+| fwTourScript | 61605–62590 | — |
+| fwScaleControls | 62591–62674 | — |
+| fwModelSheetScript | 62807–62807 | `__fwExplicitComposerTarget`, `__fwRefreshModelSheet` |
+| fwVizGuideAndPmFlowScript | 62812–63319 | — |
+| fwPinnedBlocksScript | 63322–63322 | — |
+| fwMainChatT3DrawersScript | 63325–63777 | `__fwLoadRightFiles`, `__fwLoadRightGit` |
+| fwClarifyFlowScript | 63780–63780 | — |
+| fwProjectCreateScript | 63808–63808 | `__fwPromptRouting` |
+| fwDefaultOverviewSpecScript | 63884–63884 | — |
+| fwOrbisUxFixesScript | 64002–64002 | — |
+| fwSafeAttachMenuScript | 64201–64201 | — |
+| fwModeTailoredComposerScript | 64202–64278 | — |
+| fwT3MarkdownRendererScript | 64281–64439 | — |
+| fwSteerQueueScript | 64441–65161 | `__fwSteerQueue`, `__fwSteerQueueMode`, `__fwSteerQueuePref` |
+| mainConsoleRouteScript | 65191–65267 | `__fwMainConsoleRoute` |
+| sideChatScript | 65269–65427 | `__fwSideChat` |
+| fwFleetMeshScript | 65432–66031 | — |
+| fwWebviewQuickWinsScript | 71071–71071 | `__fwLayerOccluded`, `__fwRenderDrawerButton`, `__fwSetDesktopSidebarCollapsed` |
+| fwOrchThinkingPipelineScript | 71076–71076 | `__fwRefreshOrchPipeline`, `__fwSyncFloatingAgentPill` |
+| fwServerOrigins | 71107–71127 | — |
+| fwWaveDEControlsScript | 71128–71625 | — |
+| fwWaveABCLogoScript | 71707–74961 | `__fwRefreshVectorCatalog` |
+| fwCustomConfigScript | 75001–75890 | `__fwOpenCustomConfigModal`, `__fwRenderCustomConfigs` |
+| fwAutoModePr4UiScript | 75972–76424 | `__fwAutoModePr4Wired`, `__fwRenderAdhocChips` |
+| fwUiPolishPass2Script | 77470–77547 | `__fwUiPolishPass2Wired` |
+| fwOrbisTraceOrbitScript | 77550–81166 | — |
+| fwPass3OrbitTimelineScript | 81169–82645 | `__fwFlushOfflinePrompts`, `__fwIsConnectionOffline`, `__fwPass3OrbitTimelineWired`, `__fwPendingOfflinePrompts`, `__fwQueueOfflinePrompt`, `__fwTailscaleOffline` |
+| fwPass4PhonePolishScript | 82647–82765 | — |
+| fwFinalBootRevealScript | 82766–82790 | — |
+| fwToolsMicAttach20261210Script | 82949–82949 | `__fwSaveBacklogOn` |
+| fwMessageBubbles | 83109–83243 | `__fwMessageBubblePoll` |
+| pqTlsSettings | 83244–83284 | — |
+| fwPhoneSettings20261210 | 83285–83402 | — |
+| fwDesktopDrawersResizerScript | 83461–83649 | `__fwResetDrawerWidths` |
+| fwPolishBatch10Items20261210Script | 83652–83727 | `__fwSyncScrollBottomBtn` |
+| fwHeaderAndGesturesPolish20261210Script | 83730–83730 | — |
+| fwFourItemMicropass20261210Script | 83839–83922 | — |
+| fwOrbisKpiCompactObserver20261210 | 83925–83945 | — |
+| fwEightItemPolish20261210Script | 83948–83948 | `__fwSyncCompactChatsBubble` |
+| fwSettingsSectionsScript | 83949–83949 | — |
+| studioWallpaperControls | 84181–84205 | — |
+| fwLiveWallpaper20261210Script | 84206–84951 | — |
+| fwAutoReloadWatcher | 84952–85023 | — |
+| fwT3VisualsAndSecretsScript | 85024–85024 | `__fwPollPendingSecrets` |
+| orchReplyDisclosure | 85095–85220 | — |
+| userCoreEditor | 85221–85346 | — |
+| environmentProfiles | 85573–85692 | — |
+| fwSettingsSearchScript | 85694–85742 | — |
+| fwParallelLanesScript | 85744–85898 | — |
+| fwAgentRulesEditorScript | 85907–85907 | — |
+| fwRemoteAccessStatusScript | 85912–85912 | — |
 
 ### Settings groups
 
 | Label | First line |
 | --- | --- |
-| Experience Presets | 18041 |
-| Reply defaults | 18134 |
-| Subscription Optimization | 18156 |
-| App & Connection | 18187 |
-| Login & Remote Access | 18253 |
-| Overview Blocks | 18269 |
-| File Visibility & Access | 18284 |
-| Phone Settings | 18333 |
-| Interface Style | 18402 |
-| Theme Presets | 18426 |
-| Font Size | 18491 |
-| Menu Size | 18508 |
-| Backgrounds & Local Wallpaper | 18524 |
-| Built-in SVG Avatars (Zero External URLs) | 18568 |
-| Theme Studio | 18599 |
-| Vibe a Theme | 18632 |
-| Custom Color Pickers | 18667 |
-| Saved Themes | 18688 |
-| Live Background & Wallpaper | 18706 |
-| T3 Code | 18753 |
-| Providers & Models | 18774 |
-| Custom Harnesses | 18789 |
-| MCP Servers | 18824 |
-| Polymath Packs | 18874 |
-| FW Review Process | 18897 |
-| Main Console | 18940 |
-| Model Drift | 18970 |
-| PR Watch & CI Logs | 18971 |
-| Default Text-Gen / Local Model | 18974 |
-| Universal Providers (+ Add Any Provider) | 18996 |
-| Orbis Display & Nodes | 19284 |
-| Orbis Ring Order | 19316 |
-| Auto Task Delegation | 19387 |
-| Improvement & 24/7 Autopilot Loops | 19459 |
-| RAG Engine Type | 19480 |
-| Customizability Prompt | 19504 |
-| User Cores | 19565 |
-| Safety & Hooks | 19588 |
-| Hook Timers & Custom Scripts | 19661 |
-| Pro Operator Envelope | 19703 |
-| Live Subsystem JSON Inspector | 19867 |
-| Diagnostics & Reset | 19892 |
-| Guide & Help | 19910 |
-| License & Build | 19929 |
-| Provider & Compute Blocks | 19986 |
-| Install / Connect Your Own Core | 20048 |
-| Quick Jump & Live Commands | 20095 |
-| Model + Effort Routing | 21740 |
-| Engine Limits & Refill | 49339 |
-| Pro Routing Rules | 49363 |
-| Quick Connect | 49934 |
-| Per-Provider Granularity | 49939 |
-| Import & Export | 61429 |
-| Reset Layout (Per Page) | 70462 |
-| Drawer Swipes | 70601 |
-| Auto Mode Policy & Routing Matrix | 76023 |
+| Experience Presets | 18047 |
+| Reply defaults | 18140 |
+| Subscription Optimization | 18162 |
+| App & Connection | 18193 |
+| Login & Remote Access | 18259 |
+| Overview Blocks | 18275 |
+| File Visibility & Access | 18290 |
+| Phone Settings | 18339 |
+| Interface Style | 18408 |
+| Theme Presets | 18432 |
+| Font Size | 18497 |
+| Menu Size | 18514 |
+| Backgrounds & Local Wallpaper | 18530 |
+| Built-in SVG Avatars (Zero External URLs) | 18574 |
+| Theme Studio | 18605 |
+| Vibe a Theme | 18638 |
+| Custom Color Pickers | 18673 |
+| Saved Themes | 18694 |
+| Live Background & Wallpaper | 18712 |
+| T3 Code | 18759 |
+| Providers & Models | 18780 |
+| Custom Harnesses | 18795 |
+| MCP Servers | 18830 |
+| Polymath Packs | 18881 |
+| FW Review Process | 18904 |
+| Main Console | 18947 |
+| Model Drift | 18977 |
+| PR Watch & CI Logs | 18978 |
+| Default Text-Gen / Local Model | 18981 |
+| Universal Providers (+ Add Any Provider) | 19003 |
+| Orbis Display & Nodes | 19291 |
+| Orbis Ring Order | 19323 |
+| Auto Task Delegation | 19394 |
+| Improvement & 24/7 Autopilot Loops | 19466 |
+| RAG Engine Type | 19487 |
+| Customizability Prompt | 19511 |
+| User Cores | 19572 |
+| Safety & Hooks | 19595 |
+| Hook Timers & Custom Scripts | 19668 |
+| Pro Operator Envelope | 19710 |
+| Live Subsystem JSON Inspector | 19874 |
+| Diagnostics & Reset | 19899 |
+| Guide & Help | 19917 |
+| License & Build | 19936 |
+| Provider & Compute Blocks | 19993 |
+| Install / Connect Your Own Core | 20055 |
+| Quick Jump & Live Commands | 20102 |
+| Model + Effort Routing | 21747 |
+| Engine Limits & Refill | 49404 |
+| Pro Routing Rules | 49428 |
+| Quick Connect | 49999 |
+| Per-Provider Granularity | 50004 |
+| Import & Export | 61502 |
+| Reset Layout (Per Page) | 70536 |
+| Drawer Swipes | 70675 |
+| Auto Mode Policy & Routing Matrix | 76098 |
 
 ### Global contracts
 
@@ -578,7 +578,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 | Scope | Discovery or command |
 | --- | --- |
 | Rust workspace | `cargo test --manifest-path rust/Cargo.toml --workspace --locked` |
-| Web | 99 files matching `tests/*.test.*` |
+| Web | 100 files matching `tests/*.test.*` |
 | Android web settings | `tests/fw_android/phone_settings.test.js` is counted separately from Web. |
 | Live daemon E2E | `tests/test_live_daemon_regression.py` starts a built `fw-daemon` on a loopback port with a temporary state directory and checks the HTTP and dashboard contract |
 | Desktop | 172 files matching `desktop/src/**/*.test.*` |

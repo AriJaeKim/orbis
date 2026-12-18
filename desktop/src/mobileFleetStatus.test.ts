@@ -32,7 +32,7 @@ function mountCoach() {
   const fetch = vi.fn();
   const initial = vi.fn();
   new Function("fwPanelRead", "window", "setTimeout", "setInterval", "fwVisibleInterval", "fwStopInterval",
-    between("(function initFleetCoachLoopCard()", "// Project Milestones widget")
+    between("(function initFleetCoachLoopCard()", "(function initUsageEffLevers()")
   )(async (url: string) => ({ data: await (await fetch(url)).json() }), {}, initial, vi.fn(), vi.fn(), vi.fn());
   const poll = initial.mock.calls[0][0] as () => Promise<void>;
   return { fetch, poll };
