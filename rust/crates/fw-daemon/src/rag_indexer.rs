@@ -908,6 +908,10 @@ mod tests {
             }
         }
 
+        pub(super) fn symbols_db(&self) -> rusqlite::Connection {
+            rusqlite::Connection::open(&self.path).unwrap()
+        }
+
         pub(super) fn sync(&self) -> Result<Progress, &'static str> {
             sync(&self.path, &self.store, &self.state, Some(&self.fw_dir))
         }

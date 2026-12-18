@@ -19,7 +19,7 @@ pub(crate) fn register_projects(root: &Path, projects: &BTreeSet<String>) -> Res
         }
     }
     if initial != catalog.entries.len() {
-        catalog.save(root)?;
+        catalog.configure(root)?;
     }
     Ok(())
 }
@@ -33,7 +33,7 @@ fn registration_preserves_disabled_collection() {
     let mut entry = catalog.entries[0].clone();
     entry.enabled = false;
     let count = catalog.entries.len();
-    catalog.configure(&root, entry.clone()).unwrap();
+    catalog.upsert(&root, entry.clone()).unwrap();
     register_projects(&root, &projects).unwrap();
     let saved = Catalog::load(&root).unwrap();
     assert_eq!(saved.entries.len(), count);

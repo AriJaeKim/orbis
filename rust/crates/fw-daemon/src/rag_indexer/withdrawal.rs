@@ -492,7 +492,7 @@ fn nocase_inventory_and_projection_deletes_use_exact_source_and_filename() {
 #[test]
 fn missing_registered_root_preserves_symbols_documents_and_vectors() {
     let fx = indexed();
-    let db = Connection::open(&fx.path).unwrap();
+    let db = fx.symbols_db();
     db.execute("UPDATE repos SET root=?", [fx.root.join("offline").to_str().unwrap()])
         .unwrap();
     fx.sync().unwrap();
