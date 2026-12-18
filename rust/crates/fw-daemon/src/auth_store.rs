@@ -582,7 +582,7 @@ pub(crate) fn check_session(
         let hash = digest(id);
         if let Some(index) = s.session_index(environment, &hash, (!logout).then_some(now), peer) {
             // Legacy peer credentials must pair again. Never bind on first use.
-            if peer && !logout && s.sessions[index].peer_source != Some(digest(source)) {
+            if peer && s.sessions[index].peer_source != Some(digest(source)) {
                 return Ok((false, remaining));
             }
             if logout {

@@ -24,6 +24,7 @@
 mod api_sunset;
 mod auth;
 mod peers;
+mod peer_source;
 mod authority;
 mod dispatch_pool;
 pub(crate) mod project_counts;
@@ -3102,65 +3103,7 @@ mod tests {
 
     include!("http/balance_tests.rs");
 
-    #[test]
-    fn route_pipeline_peers_and_balance_use_configured_services() {
-        let (root, svc, _) = session_harness();
-        let balancer = crate::workload_balancer::WorkloadBalancer::new(root.clone());
-        let telemetry = crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(24.0, 8.0);
-        let snap = Snapshot { status: &status(), providers: &providers() };
-        let token = bearer();
-        let request = |path: &str, configured: bool| {
-            let raw = get(path, &auth(&format!("Bearer {TOKEN}")));
-            route_full(&raw, &snap, RouteServices {
-                sessions: Some(&svc),
-                workload_balancer: configured.then_some(&balancer),
-                resource_telemetry: Some(&telemetry),
-                ..Default::default()
-            }, Some(&token), &T3QuotaConfig::default(), Utc::now())
-        };
-        for path in ["/v1/peers", "/v1/delegation/balance"] {
-            let missing = request(path, false);
-            assert_eq!(missing.status, 503);
-            assert!(String::from_utf8_lossy(&missing.body).contains("balance_unavailable"));
-            let response = request(path, true);
-            assert_eq!(response.status, 200);
-            let body: Value = serde_json::from_slice(&response.body).unwrap();
-            if path == "/v1/peers" {
-                assert_eq!(body["peers"], json!([]));
-            } else {
-                assert_eq!(body["nodes"][0]["ram_pct"], 24.0);
-            }
-        }
-    }
-
-    #[test]
-    fn route_pipeline_peers_enforce_policy_on_authenticated_source() {
-        let (root, svc, _) = session_harness();
-        crate::auth_store::init(&root, "owner", "test").unwrap();
-        let policy = RagPolicyStore::new(&root);
-        let toggles = ToggleStore::new(&root);
-        let balancer = crate::workload_balancer::WorkloadBalancer::new(root.clone());
-        let snap = Snapshot { status: &status(), providers: &providers() };
-        let token = bearer();
-        let send = |raw: &[u8]| route_full(raw, &snap, RouteServices {
-            sessions: Some(&svc),
-            workload_balancer: Some(&balancer),
-            rag_policy: Some(&policy),
-            toggles: Some(&toggles),
-            ..Default::default()
-        }, Some(&token), &T3QuotaConfig::default(), Utc::now());
-        let login = send(&post("/v1/auth/login", "",
-            br#"{"username":"owner","password":"test","scope":"peer"}"#));
-        assert_eq!(login.status, 200);
-        let body: Value = serde_json::from_slice(&login.body).unwrap();
-        let peer = auth(&format!("Peer {}", body["peer_session"].as_str().unwrap()));
-        let raw = get("/v1/peers?scope=local", &peer);
-        assert_eq!(send(&raw).status, 200);
-        let patch = br#"{"fleet_sharing":{"services":true,"peers":{"localhost":{"services":false}}}}"#;
-        assert_eq!(send(&json_request("PATCH", "/v1/toggles",
-            &auth(&format!("Bearer {TOKEN}")), patch)).status, 200);
-        assert_eq!(send(&raw).status, 403);
-    }
+    include!("http/route_pipeline_tests.rs");
 
     #[test]
     fn context_policy_http_validates_and_persists_across_restart() {
@@ -9162,7 +9105,7 @@ mod tests {
     #[test]
     fn wake_router_loopback_accepts_poll_and_serves_persisted_event() {
         let dir = crate::storage::tests::temp_root("fw-wake-http");
-        std::fs::write(dir.join("channel.md"), "### [author] 2026-01-01 00:00 +0000 · READY — fixture\n\n@review\n").unwrap();
+        std::fs::write(dir.join("channel.md"), "### [author] 2026-01-01 00:00 +0000 Â· READY â€” fixture\n\n@review\n").unwrap();
         let config = crate::wake_router::WakeConfig::from_config(&json!({"daemon_wake_router": {
             "enabled": true, "channels": {"team": "channel.md"}, "subscribers": {"review": {}}
         }}), &dir).unwrap();

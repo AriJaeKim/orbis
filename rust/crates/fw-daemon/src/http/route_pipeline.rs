@@ -21,11 +21,15 @@ pub(super) fn route_full(
         .or_else(|| services.web_host?.core_dir.as_deref());
     let seconds = now.timestamp().max(0) as u64;
     let environment = services.environment;
+    let source = match peer_source::request(&head, raw, "loopback", services.live_services) {
+        Ok(source) => source,
+        Err(response) => return response,
+    };
     if auth::is_route(head.path) {
         return auth::respond(
             raw,
             root,
-            if head.path == AUTH_INIT { "unverified" } else { "loopback" },
+            if head.path == AUTH_INIT { "unverified" } else { &source },
             seconds,
             false,
             environment,
@@ -37,7 +41,7 @@ pub(super) fn route_full(
         ..t.clone()
     });
     let token = env_token.as_ref().or(token);
-    let scoped = token.and_then(|t| auth::scoped(t, root, &head, "loopback", seconds));
+    let scoped = token.and_then(|t| auth::scoped(t, root, &head, &source, seconds));
     let token = scoped.as_ref().or(token);
     let web_host_uploads = services
         .web_host

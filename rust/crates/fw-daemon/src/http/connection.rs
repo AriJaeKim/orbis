@@ -39,6 +39,13 @@ impl LoopbackServer {
             let start = head.body_start;
             let until = Instant::now() + IO_DEADLINE;
             if read_request_body(&mut stream, &mut raw, start, length, until).is_ok() {
+                let source = match peer_source::resolve(&raw, &source, self.live_services.as_ref()) {
+                    Ok(source) => source,
+                    Err(response) => {
+                        write_response(&mut stream, response);
+                        return;
+                    }
+                };
                 let response = auth::respond(
                     &raw, root, &source, seconds, secure, self.environment, self.token.as_ref(),
                 );
@@ -46,6 +53,18 @@ impl LoopbackServer {
             }
             return;
         }
+        let source = match parsed.as_ref() {
+            Ok(head) if auth::peer_id(head).is_some() => {
+                match peer_source::from_headers(&raw[..head.body_start], &source, self.live_services.as_ref()) {
+                    Ok(source) => source,
+                    Err(response) => {
+                        reject_from_head(&mut stream, &response);
+                        return;
+                    }
+                }
+            }
+            _ => source,
+        };
         let scoped = self.token.as_ref().and_then(|token| {
             auth::scoped(token, root, parsed.as_ref().ok()?, &source, seconds)
         });

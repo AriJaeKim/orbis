@@ -15,7 +15,7 @@ use super::{
     AUTH_INIT as INIT, AUTH_PAIRING as PAIRING, AUTH_LOGIN as LOGIN, AUTH_LOGOUT as LOGOUT,
     AUTH_RESET as RESET, AUTH_STATUS as STATUS,
 };
-const MAX_BODY: u64 = 8 * 1024;
+pub(super) const MAX_BODY: u64 = 8 * 1024;
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Browser {
     Peer([u8; auth_store::DIGEST_BYTES], Option<std::net::IpAddr>),
@@ -139,7 +139,7 @@ fn is_loopback_source(source: &str) -> bool {
     source.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-fn has_forwarded_or_tailscale_header(head_bytes: &[u8]) -> bool {
+pub(super) fn has_forwarded_or_tailscale_header(head_bytes: &[u8]) -> bool {
     head_bytes.split(|&b| b == b'\n').skip(1).any(|line| {
         let Ok(line) = std::str::from_utf8(line) else {
             return false;
