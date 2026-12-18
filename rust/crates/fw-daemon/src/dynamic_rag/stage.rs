@@ -2,7 +2,8 @@ use super::{
     DeviceTier, DynamicRagRouter, ProjectScope, RAG_STAGE_TIMEOUT_MS, RAG_STAGE_WORKER_THREAD_NAME,
     RagEngineKind, RagPolicyConfig, RagPolicyError, RagPolicyStore, RagRetrievalOutcome,
     RagRetriever, RagRouteDecision, RagRouteInput, RagStageTimings, RagUiMode, RetrievalReceipt,
-    attach_rag_context_to_user_tail, elapsed_ms, tail::format_hits_for_tail,
+    attach_rag_context_to_user_tail, elapsed_ms,
+    tail::{dedup_hits, format_hits_for_tail},
 };
 use crate::personal_rag;
 use serde::{Deserialize, Serialize};
@@ -330,9 +331,12 @@ impl DynamicRagStage {
                 };
                 match existing {
                     RagRetrievalOutcome::Hits(mut hits) if !personal.is_empty() => {
+                        // Deduplicate before applying hit limits so duplicate snippets do not waste slots.
+                        dedup_hits(&mut hits, metadata_only);
                         // Reserve a slot for the best personal match when other sources fill the result.
                         hits.truncate(max_hits.saturating_sub(1));
                         hits.extend(personal);
+                        dedup_hits(&mut hits, metadata_only);
                         hits.truncate(max_hits);
                         RagRetrievalOutcome::Hits(hits)
                     }
@@ -355,6 +359,7 @@ impl DynamicRagStage {
                 {
                     return RagRetrievalOutcome::Unavailable;
                 }
+                dedup_hits(hits, metadata_only);
             }
             outcome
         });
@@ -471,5 +476,86 @@ fn run_retriever_with_timeout(
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             (RagRetrievalOutcome::Unavailable, RagStageTimings::default())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::RagHitItem;
+    use super::*;
+
+    struct DuplicateSnippetRetriever(Vec<RagHitItem>);
+
+    impl RagRetriever for DuplicateSnippetRetriever {
+        fn retrieve(
+            &self,
+            _: RagEngineKind,
+            _: &str,
+            _: Option<&str>,
+            _: usize,
+            _: bool,
+            _: Duration,
+        ) -> RagRetrievalOutcome {
+            RagRetrievalOutcome::Hits(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn stage_deduplicates_normalized_snippets_before_applying_hit_limit() {
+        let mut config = RagPolicyConfig::default();
+        config.rag_auto_inject = true;
+
+        let mut hits = vec![
+            RagHitItem {
+                source: "thread_rag".into(),
+                path_or_id: "thread:dup-1".into(),
+                kind: "message".into(),
+                score: 0.99,
+                snippet: "Verify   Session\nGuard".into(),
+            },
+            RagHitItem {
+                source: "thread_rag".into(),
+                path_or_id: "thread:dup-2".into(),
+                kind: "message".into(),
+                score: 0.98,
+                snippet: "verify session guard".into(),
+            },
+            RagHitItem {
+                source: "thread_rag".into(),
+                path_or_id: "thread:dup-3".into(),
+                kind: "message".into(),
+                score: 0.97,
+                snippet: "  VERIFY\tSESSION  GUARD  ".into(),
+            },
+        ];
+        for idx in 1..super::super::MAX_RAG_HITS_PER_STAGE {
+            hits.push(RagHitItem {
+                source: "thread_rag".into(),
+                path_or_id: format!("thread:uniq-{idx}"),
+                kind: "message".into(),
+                score: 0.90 - (idx as f64) * 0.01,
+                snippet: format!("Distinct hit number {idx} survives limit"),
+            });
+        }
+
+        let stage = DynamicRagStage::with_static_policy(
+            config,
+            Some(Arc::new(DuplicateSnippetRetriever(hits))),
+        );
+        let prompt = "What did we decide about session guard resilience in earlier threads?";
+        let result = stage.execute(&RagRouteInput::for_prompt(prompt), prompt);
+        assert_eq!(result.trace.rag_status, "ok");
+        assert_eq!(result.trace.rag_hits, super::super::MAX_RAG_HITS_PER_STAGE);
+        assert_eq!(
+            result.trace.retrieval_receipt.injected_count,
+            super::super::MAX_RAG_HITS_PER_STAGE
+        );
+        assert!(result.prompt.contains("thread:dup-1"));
+        assert!(!result.prompt.contains("thread:dup-2"));
+        assert!(!result.prompt.contains("thread:dup-3"));
+        assert!(result.prompt.contains(&format!(
+            "thread:uniq-{}",
+            super::super::MAX_RAG_HITS_PER_STAGE - 1
+        )));
     }
 }

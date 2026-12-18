@@ -202,6 +202,13 @@ pub struct RagStageTimings {
     pub vector_mode: Option<VectorMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector_fallback_reason: Option<VectorFallbackReason>,
+    /// True when thread retrieval errored during a hybrid search and was omitted so other sources could still contribute.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub threads_degraded: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl RagStageTimings {
