@@ -659,7 +659,13 @@ mod tests {
             _request: &crate::native_harness::ChatTransportRequest,
         ) -> Result<crate::native_harness::ChatTransportResponse, NativeHarnessError> {
             *self.0.lock().unwrap() += 1;
-            let body = br#"{"id":"chatcmpl-1","model":"qwen4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}"#.to_vec();
+            let body = concat!(
+                r#"{"id":"chatcmpl-1","model":"qwen4","choices":[{"index":0,"#,
+                r#""message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"#,
+                r#""usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}"#
+            )
+            .as_bytes()
+            .to_vec();
             Ok(crate::native_harness::ChatTransportResponse { status: 200, body })
         }
     }
