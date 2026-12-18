@@ -24,6 +24,7 @@
 mod api_sunset;
 mod auth;
 mod peers;
+mod peer_source;
 mod authority;
 mod dispatch_pool;
 pub(crate) mod project_counts;
@@ -815,7 +816,7 @@ fn respond_preflighted(
         return response;
     }
     if res == Resource::Peers {
-        return peers::respond(head, workload_balancer, sessions, resource_telemetry, snap, toggles, auto_policy, live_services, now);
+        return peers::respond(head, token, workload_balancer, sessions, resource_telemetry, snap, toggles, auto_policy, live_services, now);
     }
     if matches!(res, Resource::DelegationBalance | Resource::DelegationBalancePolicy) {
         return crate::workload_balancer::respond(
@@ -3101,6 +3102,8 @@ mod tests {
     }
 
     include!("http/balance_tests.rs");
+
+    include!("http/route_pipeline_tests.rs");
 
     #[test]
     fn context_policy_http_validates_and_persists_across_restart() {

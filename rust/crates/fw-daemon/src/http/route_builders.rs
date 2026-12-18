@@ -48,6 +48,9 @@ pub fn route_with_environment(
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct RouteServices<'a> {
+    pub(super) host_memory: Option<MemorySnapshot>,
+    pub(super) resource_telemetry: Option<&'a crate::resource_telemetry::ResourceTelemetry>,
+    pub(super) workload_balancer: Option<&'a crate::workload_balancer::WorkloadBalancer>,
     pub(super) environment: RuntimeEnvironment,
     pub(super) sessions: Option<&'a SessionService>,
     pub(super) worktrees: Option<&'a WorktreeService>,
