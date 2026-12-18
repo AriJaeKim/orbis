@@ -546,7 +546,7 @@ impl ScheduleRoutes {
                 // Re-enter placement for each child. Classified runs can only use their
                 // admitted alternatives. An Astra-only decision has none.
                 for index in 1..=crate::web_host_routes::SCHEDULE_TOOL_CAPABLE_PROVIDERS.len() {
-                    if !requested_auto || event.state != crate::threads::DelegateState::Failed
+                    if !requested_auto || blind_review || event.state != crate::threads::DelegateState::Failed
                         || !event.summary.as_deref().is_some_and(delegate_can_fail_over)
                     {
                         break;

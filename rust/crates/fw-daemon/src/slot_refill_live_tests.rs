@@ -220,8 +220,8 @@ fn slot_refill_skips_nested_workspace_conflict_for_last_slot() {
         ledger
             .upsert(&crate::backlog::Entry {
                 repo: repo.into(),
-                title: repo.into(),
-                branch: Some("queue".into()),
+                title: format!("{repo}-{path:?}"),
+                branch: Some(format!("queue-{status}")),
                 priority: Some(priority.into()),
                 status: Some(status.into()),
                 worktree: path.map(|p| root.join(p).to_string_lossy().into_owned()),
@@ -243,7 +243,7 @@ fn slot_refill_skips_nested_workspace_conflict_for_last_slot() {
     checkout(&dir, "workspace/child");
     checkout(&dir, "other-checkout");
     checkout(&dir, "free");
-    let free = enqueue("free", "P1", "todo", Some("free"));
+    let free = enqueue("busy", "P1", "todo", Some("free"));
     set(&dir, true);
     let t = ToggleStore::new(&dir).load().unwrap();
     let status = normal();
