@@ -9,6 +9,8 @@ use serde_json::Value;
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadRagQuery {
+    #[serde(default)]
+    pub source: Option<String>,
     pub query: String,
     #[serde(default)]
     pub project_id: Option<String>,
@@ -24,6 +26,7 @@ pub struct ThreadRagQuery {
 
 #[derive(JsonSchema)]
 pub struct ThreadRagHit {
+    pub source: String,
     pub kind: String,
     pub thread_id: String,
     pub thread_title: String,

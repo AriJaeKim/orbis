@@ -142,6 +142,7 @@ impl CompositeLocalRagRetriever {
             store.latest_delegates(MAX_THREAD_RAG_DELEGATES)?
         };
         let req = ThreadRagQuery {
+            source: None,
             query: query.to_owned(),
             project_id: project.map(str::to_owned),
             thread_id: None,
