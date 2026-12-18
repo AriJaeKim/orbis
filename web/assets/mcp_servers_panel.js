@@ -160,7 +160,7 @@
       fields.headers.value = formatRedactedMap(entry?.headers, ": ");
       fields.env.value = formatRedactedMap(entry?.env, "=");
       fields.enabled.checked = entry ? entry.enabled !== false : true;
-      const selected = new Set(entry?.target ? [entry.target] : ["claude", "codex"]);
+      const selected = new Set(entry?.target ? [entry.target] : ["claude", "codex", "antigravity"]);
       for (const box of targetChecks) box.checked = selected.has(box.value);
       if (editNotice) {
         if (editing) {

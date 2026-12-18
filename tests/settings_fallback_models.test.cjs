@@ -62,10 +62,11 @@ test("Carbon quick switch, schedule presets and stale discovery use the same mod
     assert.equal(target.model, "gemini-4-carbon");
     assert.equal(target.provider, "Antigravity");
   }
-  const presets = vm.runInContext(section("    const geminiPresets =", "    const modelSel =") + "FWS_MODEL_PRESETS", ctx);
+  ctx.mergeModelCatalog({providers: [{provider:"antigravity", available:true, models:[{id:"gemini-4-carbon"}]}]});
   for (const family of ["gemini", "auto"]) {
-    assert.ok(presets[family].some(([id, label]) => id === "gemini-4-carbon" && label === "Gemini 4 Carbon"));
+    assert.equal(window.fwScheduleModels(family).get("gemini-4-carbon"), "Gemini 4 Carbon");
   }
+  assert.deepEqual([...window.fwScheduleModels("codex")].map(pair => [...pair]), [["", "Auto"]]);
   ctx.mergeModelCatalog({providers: [{provider: "antigravity", available: true,
     models: [
       {id: "gemini-4-carbon", supported_effort_levels: ["xhigh"]},
