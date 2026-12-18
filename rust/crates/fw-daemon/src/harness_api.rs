@@ -477,6 +477,8 @@ fn classify(err: &NativeHarnessError, elapsed: Duration, timeout: Duration) -> F
         NativeHarnessError::TransportIo(msg) => {
             if msg.contains("deadline exceeded") || elapsed >= timeout {
                 f(504, "upstream_timeout")
+            } else if err.connect_failed() {
+                f(502, "upstream_connect_failed")
             } else {
                 f(502, "upstream_unavailable")
             }

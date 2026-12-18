@@ -64,6 +64,13 @@ impl fmt::Display for NativeHarnessError {
 
 impl std::error::Error for NativeHarnessError {}
 
+impl NativeHarnessError {
+    /// Only connect_candidates_with_deadline emits this prefix, before any request bytes.
+    pub(crate) fn connect_failed(&self) -> bool {
+        matches!(self, Self::TransportIo(msg) if msg.starts_with("failed to connect to "))
+    }
+}
+
 const MAX_ERROR_IDENTIFIER_BYTES: usize = 64;
 
 fn is_safe_error_identifier(s: &str) -> bool {

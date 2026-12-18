@@ -474,7 +474,9 @@ impl ScheduleRoutes {
             }
             ExecutionMode::Delegate => {
                 let exec = attempts.local;
+                let selected = std::cell::RefCell::new(None);
                 let attempt = |child: &str, provider: &str, model: Option<&str>, effort, exec, providers: &Value| {
+                    selected.replace((provider != "auto").then(|| provider.to_owned()));
                     let body = json!({"id":child,"parent_thread_id":thread,"prompt":prompt,
                         "provider":provider,"model":model,"text_only": (child != id).then_some(false)});
                     self.delegate(
@@ -486,6 +488,7 @@ impl ScheduleRoutes {
                             schedule_loopback: exec,
                             schedule_effort: effort,
                             prepared_project: computed.then_some(req.project.as_deref()),
+                            scheduled_selection: Some(&selected),
                             scheduled_request_bytes: Some(run.prompt.len()),
                             inherited_auto: requested_auto && provider != "auto",
                             ..Default::default()
@@ -508,50 +511,20 @@ impl ScheduleRoutes {
                     snap.providers.clone()
                 };
                 let blind_review = run.compute.is_some_and(|c| c.blind_review);
-                let mut event = match attempt(&id, &req.provider, req.model.as_deref(), effort, exec, &remaining) {
-                    Ok(ev) => ev,
-                    Err(err)
-                        if !requested_auto
-                            && !computed
-                            && !blind_review
-                            && req.provider != "auto"
-                            && is_prelaunch_delegate_quota_exhausted(&err) =>
-                    {
-                        eprintln!(
-                            "[schedule_dispatch] schedule {} delegate pinned provider '{}' returned quota_exhausted; falling back to auto",
-                            run.schedule_id, req.provider
-                        );
+                let mut result = attempt(&id, &req.provider, req.model.as_deref(), effort, exec, &remaining);
+                let mut alternatives = attempts.alternatives.iter();
+                for index in 1..=crate::web_host_routes::SCHEDULE_TOOL_CAPABLE_PROVIDERS.len() {
+                    let Some(rejected) = delegate_retry_provider(
+                        &result, selected.take(), requested_auto, blind_review,
+                    ) else { break };
+                    if !requested_auto && index == 1 {
                         let managed = crate::managed::load(Some(&self.web))
                             .map_err(|_| crate::managed::UNAVAILABLE)?;
-                        remaining = delegate_auto_fallback_providers(
-                            snap,
-                            managed.as_ref(),
-                            &req.provider,
-                        );
-                        let fallback_id = format!("{id}-quota-auto");
-                        match attempt(&fallback_id, "auto", None, None, None, &remaining) {
-                            Ok(next) => next,
-                            Err(reason)
-                                if reason.contains("no_eligible_provider")
-                                    || reason.contains("no_tool_capable_provider") =>
-                            {
-                                return Err(err);
-                            }
-                            Err(reason) => return Err(reason),
-                        }
+                        remaining = delegate_auto_fallback_providers(snap, managed.as_ref(), &rejected);
+                    } else {
+                        crate::web_host_routes::disable_provider_in_map(&mut remaining, &rejected);
                     }
-                    Err(err) => return Err(err),
-                };
-                let mut alternatives = attempts.alternatives.iter();
-                // Re-enter placement for each child. Classified runs can only use their
-                // admitted alternatives. An Astra-only decision has none.
-                for index in 1..=crate::web_host_routes::SCHEDULE_TOOL_CAPABLE_PROVIDERS.len() {
-                    if !requested_auto || blind_review || event.state != crate::threads::DelegateState::Failed
-                        || !event.summary.as_deref().is_some_and(delegate_can_fail_over)
-                    {
-                        break;
-                    }
-                    crate::web_host_routes::disable_provider_in_map(&mut remaining, &event.provider);
+                    // Classified schedules may only use their admitted routes.
                     let (provider, model, effort) = if computed {
                         let Some(route) = alternatives.next() else { break };
                         (route.provider.as_str(), Some(route.model.as_str()), Some(route.effort))
@@ -559,14 +532,15 @@ impl ScheduleRoutes {
                         ("auto", None, None)
                     };
                     let child_id = format!("{id}-cloud-{index}");
-                    match attempt(&child_id, provider, model, effort, None, &remaining) {
-                        Ok(next) => event = next,
-                        // Preserve the last provider receipt when Auto has no route left.
-                        Err(reason) if reason.ends_with(": no_eligible_provider_for_task_tier") => break,
-                        Err(reason) => return Err(reason),
+                    let next = attempt(&child_id, provider, model, effort, None, &remaining);
+                    if matches!(&next, Err(reason) if reason.contains("no_eligible_provider")
+                        || reason.contains("no_tool_capable_provider"))
+                    {
+                        break;
                     }
+                    result = next;
                 }
-                delegate_outcome(event)
+                delegate_outcome(result?)
             }
             ExecutionMode::Direct => unreachable!("direct CLI is handled before console routing"),
         }
@@ -662,8 +636,28 @@ fn should_fallback_ml_auto(
         })
 }
 
+fn delegate_retry_provider(
+    result: &Result<CompletionEvent, String>,
+    selected: Option<String>,
+    requested_auto: bool,
+    blind_review: bool,
+) -> Option<String> {
+    if blind_review {
+        return None;
+    }
+    match result {
+        Err(err) if is_prelaunch_delegate_quota_exhausted(err) => selected,
+        Ok(event) if requested_auto && event.state == crate::threads::DelegateState::Failed
+            && event.summary.as_deref().is_some_and(delegate_can_fail_over) =>
+        {
+            Some(event.provider.clone())
+        }
+        _ => None,
+    }
+}
+
 fn is_prelaunch_delegate_quota_exhausted(err: &str) -> bool {
-    err == "schedule dispatch HTTP 503: quota_exhausted"
+    matches!(err, "schedule dispatch HTTP 503: quota_exhausted" | "schedule dispatch HTTP 503: hard_cap")
 }
 
 fn delegate_auto_fallback_providers(
