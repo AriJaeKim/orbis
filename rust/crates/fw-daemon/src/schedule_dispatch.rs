@@ -657,7 +657,12 @@ fn delegate_retry_provider(
 }
 
 fn is_prelaunch_delegate_quota_exhausted(err: &str) -> bool {
-    matches!(err, "schedule dispatch HTTP 503: quota_exhausted" | "schedule dispatch HTTP 503: hard_cap")
+    matches!(
+        err,
+        "schedule dispatch HTTP 503: quota_exhausted"
+            | "schedule dispatch HTTP 503: hard_cap"
+            | "schedule dispatch HTTP 503: provider_pacing_denied"
+    )
 }
 
 fn delegate_auto_fallback_providers(
