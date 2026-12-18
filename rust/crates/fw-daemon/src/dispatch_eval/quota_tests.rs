@@ -3,18 +3,29 @@ use super::tests::{codex_from_app_server, healthy_meters, now};
 use serde_json::json;
 
 #[test]
+fn worker_capped_respects_lower_provider_caps_per_window() {
+    for (window, cap) in [("five_hour", "five_hour_pct"), ("seven_day", "weekly_pct")] {
+        let mut status = healthy_meters(10., 10., 10.);
+        status["meters"]["claude"][window]["pct"] = json!(75);
+        assert!(!worker_capped(&status, &json!({}), "claude", now()));
+        let providers = json!({"claude":{"caps":{(cap):70}}});
+        assert!(worker_capped(&status, &providers, "claude", now()));
+    }
+}
+
+#[test]
 fn worker_capped_fails_closed_on_partial_or_missing_windows() {
     let mut status = healthy_meters(10., 10., 10.);
-    assert!(!worker_capped(&status, "claude", now()));
+    assert!(!worker_capped(&status, &json!({}), "claude", now()));
     for (session, weekly) in [(Some(90.), None), (None, Some(85.)), (Some(10.), None),
                                (None, None), (Some(85.), Some(10.)), (Some(10.), Some(85.))] {
         status["meters"]["claude"]["five_hour"]["pct"] = json!(session);
         status["meters"]["claude"]["seven_day"]["pct"] = json!(weekly);
-        assert!(worker_capped(&status, "claude", now()));
+        assert!(worker_capped(&status, &json!({}), "claude", now()));
     }
     status["meters"]["claude"]["seven_day"]["pct"] = json!(10);
     status["meters"]["claude"]["limit_reached"] = json!(true);
-    assert!(worker_capped(&status, "claude", now()));
+    assert!(worker_capped(&status, &json!({}), "claude", now()));
 }
 
 #[test]

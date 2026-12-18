@@ -706,13 +706,22 @@ fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) 
     }
 }
 
-pub(crate) fn worker_capped(status: &Value, name: &str, now: DateTime<Utc>) -> bool {
+fn worker_caps(providers: &Value, provider: ProviderKind) -> (f64, f64) {
+    let (session, weekly) = provider_caps(providers, provider);
+    let effective = |cap: Option<f64>| cap.unwrap_or(WORKER_CAP_PCT).min(WORKER_CAP_PCT);
+    (effective(session), effective(weekly))
+}
+
+pub(crate) fn worker_capped(status: &Value, providers: &Value, name: &str, now: DateTime<Utc>) -> bool {
     ProviderKind::ALL.into_iter().filter(|p| p.has_weekly_quota())
         .find(|p| crate::web_host_routes::provider_name_aliases(p.as_str()).contains(&name))
         .is_some_and(|kind| is_demo_object(status) || match read_cloud_meter(status, kind, now) {
             MeterReading::Unusable(_) => true,
-            MeterReading::Known { session, weekly, limit_reached }
-                => limit_reached || [session, weekly].into_iter().flatten().any(|w| w.pct >= WORKER_CAP_PCT),
+            MeterReading::Known { session, weekly, limit_reached } => {
+                let (five_cap, week_cap) = worker_caps(providers, kind);
+                limit_reached || session.is_some_and(|w| w.pct >= five_cap)
+                    || weekly.is_some_and(|w| w.pct >= week_cap)
+            }
         })
 }
 
@@ -1074,10 +1083,7 @@ pub(crate) fn evaluate_for_tier(
                 } => {
                     session_pct = session.map(|w| w.pct);
                     weekly_pct = weekly.map(|w| w.pct);
-                    let (cfg_five_cap, cfg_week_cap) = provider_caps(providers, provider);
-                    let ceiling = WORKER_CAP_PCT;
-                    let hard_session = cfg_five_cap.map_or(ceiling, |cap| cap.min(ceiling));
-                    let hard_week = cfg_week_cap.map_or(ceiling, |cap| cap.min(ceiling));
+                    let (hard_session, hard_week) = worker_caps(providers, provider);
 
                     if provider.has_weekly_quota() && weekly_pct.is_none() {
                         login_valid = false;

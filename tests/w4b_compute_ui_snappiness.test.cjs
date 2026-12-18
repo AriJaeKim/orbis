@@ -61,10 +61,11 @@ test("dispatch_preview uses V1_ROUTES.postDispatchEvaluate and formats decisions
   };
 
   const { payload, decision } = await preview.evaluateDispatch(
-    { phase: "audit", blind_review: true, high_risk: true, author_provider: "claude" },
+    { phase: "audit", stall_count: 2, blind_review: true, high_risk: true, author_provider: "claude" },
     fakeFetch
   );
   assert.deepEqual(payload, {
+    stall_count: 2,
     task_kind: "blind_review",
     risk_level: "high",
     author_provider: "claude"

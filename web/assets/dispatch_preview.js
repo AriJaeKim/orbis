@@ -45,6 +45,7 @@
       riskLevel = raw.high_risk === true || raw.conflict === true ? "high" : "low";
     }
     const payload = { task_kind: taskKind, risk_level: riskLevel };
+    if (Number.isInteger(raw.stall_count) && raw.stall_count >= 0) payload.stall_count = raw.stall_count;
     if (SCOPE_SIZES.includes(raw.scope_size)) payload.scope_size = raw.scope_size;
     if (AUTHORS.includes(raw.author_provider)) payload.author_provider = raw.author_provider;
     if (typeof raw.touches_ml === "boolean") payload.touches_ml = raw.touches_ml;

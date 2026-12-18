@@ -73,7 +73,7 @@ struct Snapshot {
 }
 
 impl Disk {
-    fn read(&self) -> io::Result<InboxState> {
+    fn read(&self) -> io::Result<(InboxState, bool)> {
         let mut state = InboxState::default();
         match storage::read(&self.path, MAX_BYTES) {
             Ok(bytes) => {
@@ -134,6 +134,17 @@ impl Disk {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        let pr_available = match self.read_pr(&mut state) {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("warning: PR wake outbox unavailable: {err}");
+                false
+            }
+        };
+        Ok((state, pr_available))
+    }
+
+    fn read_pr(&self, state: &mut InboxState) -> io::Result<()> {
         match storage::read(&self.pr_path(), MAX_BYTES) {
             Ok(bytes) => {
                 let value = fw_core::json::parse_strict(
@@ -148,20 +159,20 @@ impl Disk {
                 // Pinned wakes can predate discarded_through, including after rollback.
                 let mut previous = 0;
                 let delegates: HashSet<_> = state.events.iter().map(|r| r.event.sequence).collect();
-                for row in rows {
+                for row in &rows {
                     let seq = row.event.sequence;
                     if seq <= previous
                         || seq > state.sequence
                         || delegates.contains(&seq)
                         || crate::threads::validate_id(&row.event.thread_id).is_err()
-                        || !terminal_pr(&row)
+                        || !terminal_pr(row)
                         || !row.completed_batch_runs.is_empty()
                     {
                         return Err(storage::invalid("invalid PR outbox entry"));
                     }
                     previous = seq;
-                    state.events.push_back(row);
                 }
+                state.events.extend(rows);
                 state
                     .events
                     .make_contiguous()
@@ -171,7 +182,7 @@ impl Disk {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        Ok(state)
+        Ok(())
     }
 }
 
@@ -235,7 +246,7 @@ impl WakeInbox {
             path: dir.join("completion-outbox.json"),
         };
         let _lock = disk.lock()?;
-        let mut state = disk.read()?;
+        let (mut state, _) = disk.read()?;
         if !state.batches.is_empty() {
             let previous = pr_keys(&state);
             for (key, group) in std::mem::take(&mut state.batches) {
@@ -265,11 +276,15 @@ impl WakeInbox {
             return Ok(change(state));
         };
         let _lock = disk.lock()?;
-        let mut staged = disk.read()?;
+        let (mut staged, pr_available) = disk.read()?;
         let previous = pr_keys(&staged);
         staged.merge_local(state)?;
         staged.flush_expired(Instant::now());
         let result = change(&mut staged);
+        // Never overwrite a sidecar we could not read, even on a transient error.
+        if !pr_available && previous != pr_keys(&staged) {
+            return Err(storage::invalid("PR outbox unavailable"));
+        }
         disk.save(&staged, previous)?;
         *state = staged;
         Ok(result)
@@ -356,6 +371,24 @@ mod tests {
             json!({"run_id":id,"parent_thread_id":"parent"}),
             "now".into(),
         )
+    }
+
+    #[test]
+    fn corrupt_pr_sidecar_preserves_delegate_delivery_and_recovery_data() {
+        let dir = temp_root("bad-pr-sidecar");
+        let inbox = WakeInbox::open(&dir).unwrap();
+        complete(&inbox, "first").unwrap();
+        let path = dir.join("pr-wake-outbox.json");
+        std::fs::write(&path, b"{").unwrap();
+        let reopened = WakeInbox::open(&dir).unwrap();
+        complete(&reopened, "second").unwrap();
+        let payload = json!({"event":"merged", "unwatched":true});
+        assert_eq!(reopened.push("owner", KIND_PR_UPDATE, payload, "now"), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+        let pending = WakeInbox::open(&dir).unwrap().pending_for_prompt("parent");
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].payload["run_id"], "first");
+        assert_eq!(pending[1].payload["run_id"], "second");
     }
 
     #[test]

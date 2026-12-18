@@ -142,7 +142,9 @@ fn backlog(
                 },
                 required_pool: LOCAL_POOL.into(),
                 provider: String::new(),
-                is_heavy_local: false,
+                // Backlog rows have no trusted task kind or resource declaration.
+                // Every automatic local worker can launch builds or tests.
+                is_heavy_local: true,
                 remote_eligible: false,
                 conflict_key: path,
             }, provision, row.get::<_,bool>(12)?.then_some((repo, branch, head, pr)), prompt, row.get::<_,String>(3)?, (row.get(1)?, row.get(8)?)))
@@ -402,7 +404,7 @@ fn local(
             active_slots_per_pool: active.map(|n| (LOCAL_POOL.into(), n)).into_iter().collect(),
             active_slots_per_host: active.map(|n| (LOCAL_POOL.into(), n)).into_iter().collect(),
             current_ram_pct: ram,
-            active_heavy_local: jobs::sample()?,
+            active_heavy_local: (routes.sample_heavy)()?,
             provider_gates: gates,
             burn_mode_providers: t
                 .providers
@@ -460,6 +462,7 @@ impl HeldCursor {
 }
 
 pub(crate) struct SlotRefillRuntime {
+    sample_heavy: fn() -> Option<usize>,
     pub queue: crate::backlog::QueueSync,
     pub worktrees: Option<std::sync::Arc<crate::worktrees::WorktreeService>>,
     pub pr_snapshot: Option<std::sync::Arc<dyn crate::live_routes::PrSnapshotBackend>>,
@@ -472,11 +475,12 @@ pub(crate) struct SlotRefillRuntime {
 impl SlotRefillRuntime {
     #[cfg(test)]
     pub(crate) fn new(store: crate::auto_policy::AutoPolicyStore) -> Self {
-        Self::with_providers(store, Value::Null)
+        // Cargo and concurrent host builds must not occupy fixture slots.
+        Self { sample_heavy: || Some(0), ..Self::with_providers(store, Value::Null) }
     }
 
     pub(crate) fn with_providers(store: crate::auto_policy::AutoPolicyStore, providers: Value) -> Self {
-        Self { store, providers, cursor: None, queue: Default::default(), worktrees: None, pr_snapshot: None, repos: Default::default() }
+        Self { sample_heavy: jobs::sample, store, providers, cursor: None, queue: Default::default(), worktrees: None, pr_snapshot: None, repos: Default::default() }
     }
 }
 
@@ -509,6 +513,7 @@ pub(crate) fn tick(
     });
     let automatic = automatic_refill(&t);
     let mut routes = Routes::with_store(runtime.store.clone(), &t, status, &runtime.providers, sessions);
+    routes.sample_heavy = runtime.sample_heavy;
     if automatic {
         if let Some(service) = runtime.worktrees.take() {
             runtime.repos = crate::worktrees::RefillRepos::new(service);
