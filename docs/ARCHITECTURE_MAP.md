@@ -408,34 +408,34 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L15215`, `proj
 | fwWaveDEControlsScript | 71115–71612 | — |
 | fwWaveABCLogoScript | 71694–74948 | `__fwRefreshVectorCatalog` |
 | fwCustomConfigScript | 74988–75877 | `__fwOpenCustomConfigModal`, `__fwRenderCustomConfigs` |
-| fwAutoModePr4UiScript | 75965–76417 | `__fwAutoModePr4Wired`, `__fwRenderAdhocChips` |
-| fwUiPolishPass2Script | 77463–77540 | `__fwUiPolishPass2Wired` |
-| fwOrbisTraceOrbitScript | 77543–81159 | — |
-| fwPass3OrbitTimelineScript | 81162–82638 | `__fwFlushOfflinePrompts`, `__fwIsConnectionOffline`, `__fwPass3OrbitTimelineWired`, `__fwPendingOfflinePrompts`, `__fwQueueOfflinePrompt`, `__fwTailscaleOffline` |
-| fwPass4PhonePolishScript | 82640–82758 | — |
-| fwFinalBootRevealScript | 82759–82783 | — |
-| fwToolsMicAttach20261210Script | 82942–82942 | `__fwSaveBacklogOn` |
-| fwMessageBubbles | 83102–83236 | `__fwMessageBubblePoll` |
-| pqTlsSettings | 83237–83277 | — |
-| fwPhoneSettings20261210 | 83278–83395 | — |
-| fwDesktopDrawersResizerScript | 83454–83642 | `__fwResetDrawerWidths` |
-| fwPolishBatch10Items20261210Script | 83645–83720 | `__fwSyncScrollBottomBtn` |
-| fwHeaderAndGesturesPolish20261210Script | 83723–83723 | — |
-| fwFourItemMicropass20261210Script | 83832–83915 | — |
-| fwOrbisKpiCompactObserver20261210 | 83918–83938 | — |
-| fwEightItemPolish20261210Script | 83941–83941 | `__fwSyncCompactChatsBubble` |
-| fwSettingsSectionsScript | 83942–83942 | — |
-| studioWallpaperControls | 84174–84198 | — |
-| fwLiveWallpaper20261210Script | 84199–84944 | — |
-| fwAutoReloadWatcher | 84945–85016 | — |
-| fwT3VisualsAndSecretsScript | 85017–85017 | `__fwPollPendingSecrets` |
-| orchReplyDisclosure | 85088–85223 | — |
-| userCoreEditor | 85224–85349 | — |
-| environmentProfiles | 85576–85695 | — |
-| fwSettingsSearchScript | 85697–85745 | — |
-| fwParallelLanesScript | 85747–85901 | — |
-| fwAgentRulesEditorScript | 85910–85910 | — |
-| fwRemoteAccessStatusScript | 85915–85915 | — |
+| fwAutoModePr4UiScript | 75966–76418 | `__fwAutoModePr4Wired`, `__fwRenderAdhocChips` |
+| fwUiPolishPass2Script | 77464–77541 | `__fwUiPolishPass2Wired` |
+| fwOrbisTraceOrbitScript | 77544–81160 | — |
+| fwPass3OrbitTimelineScript | 81163–82639 | `__fwFlushOfflinePrompts`, `__fwIsConnectionOffline`, `__fwPass3OrbitTimelineWired`, `__fwPendingOfflinePrompts`, `__fwQueueOfflinePrompt`, `__fwTailscaleOffline` |
+| fwPass4PhonePolishScript | 82641–82759 | — |
+| fwFinalBootRevealScript | 82760–82784 | — |
+| fwToolsMicAttach20261210Script | 82943–82943 | `__fwSaveBacklogOn` |
+| fwMessageBubbles | 83103–83237 | `__fwMessageBubblePoll` |
+| pqTlsSettings | 83238–83278 | — |
+| fwPhoneSettings20261210 | 83279–83396 | — |
+| fwDesktopDrawersResizerScript | 83455–83643 | `__fwResetDrawerWidths` |
+| fwPolishBatch10Items20261210Script | 83646–83737 | `__fwSyncScrollBottomBtn` |
+| fwHeaderAndGesturesPolish20261210Script | 83740–83740 | — |
+| fwFourItemMicropass20261210Script | 83849–83932 | — |
+| fwOrbisKpiCompactObserver20261210 | 83935–83955 | — |
+| fwEightItemPolish20261210Script | 83958–83958 | `__fwSyncCompactChatsBubble` |
+| fwSettingsSectionsScript | 83959–83959 | — |
+| studioWallpaperControls | 84191–84215 | — |
+| fwLiveWallpaper20261210Script | 84216–84961 | — |
+| fwAutoReloadWatcher | 84962–85033 | — |
+| fwT3VisualsAndSecretsScript | 85034–85034 | `__fwPollPendingSecrets` |
+| orchReplyDisclosure | 85105–85240 | — |
+| userCoreEditor | 85241–85366 | — |
+| environmentProfiles | 85593–85712 | — |
+| fwSettingsSearchScript | 85714–85762 | — |
+| fwParallelLanesScript | 85764–85918 | — |
+| fwAgentRulesEditorScript | 85927–85927 | — |
+| fwRemoteAccessStatusScript | 85932–85932 | — |
 
 ### Settings groups
 
@@ -496,7 +496,7 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L15215`, `proj
 | Import & Export | 61556 |
 | Reset Layout (Per Page) | 70523 |
 | Drawer Swipes | 70662 |
-| Auto Mode Policy & Routing Matrix | 76091 |
+| Auto Mode Policy & Routing Matrix | 76092 |
 
 ### Global contracts
 

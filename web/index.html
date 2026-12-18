@@ -42387,14 +42387,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             return s === "running" || s === "starting" || s === "stopping";
           };
           const active = rows.filter(isRuntimeActive);
-          const allUnknown = Boolean(fleet && rows.length > 0 && active.length === 0 &&
-            rows.every(r => colabStatusOf(r) === "unknown"));
-          const st = allUnknown ? "unknown" : colabStatusOf(rt);
+          const anyUnknown = Boolean(fleet && rows.length > 0 && active.length === 0 &&
+            rows.some(r => colabStatusOf(r) === "unknown"));
+          const st = anyUnknown ? "unknown" : colabStatusOf(rt);
           const activeTier = rt.gpu_tier ? String(rt.gpu_tier).toLowerCase() : null;
           const selTier = window.__fwColabSelectedTier || activeTier || "t4";
           const isRunning = st === "running";
-          const isStopping = !allUnknown && (rt.busy === "stopping" || st === "stopping");
-          const isStarting = !allUnknown && (st === "starting" || rt.busy === "starting");
+          const isStopping = !anyUnknown && (rt.busy === "stopping" || st === "stopping");
+          const isStarting = !anyUnknown && (st === "starting" || rt.busy === "starting");
           // last_error is fw-daemon's reason; action_error a request this page could not complete.
           const lastError = [rt.last_error, rt.action_error].filter(Boolean).join(" · ");
           const statusError = String(rt.status_error || "");
@@ -75927,6 +75927,7 @@ function openServerOrigin(raw) {
   content-visibility: auto;
   contain-intrinsic-size: auto 120px;
 }
+#orchStream > .orch-entry[data-streaming="true"],
 #orchStream > .orch-entry[data-streaming="1"],
 #orchStream > .fw-working-bubble {
   contain: layout style;
@@ -83686,6 +83687,18 @@ html.fw-pip-mode body { font-size: 13px; }
         syncScrollBottomBtn();
       });
     }
+    let scrollLiveFeedObserved = null;
+    const scrollLiveFeedObserver = typeof MutationObserver === "function"
+      ? new MutationObserver(scheduleScrollButtons)
+      : null;
+    function bindScrollLiveFeedObserver() {
+      if (!scrollLiveFeedObserver || !orchStream) return;
+      const feed = orchStream.querySelector(":scope > #fwMainConsoleLiveFeed");
+      if (feed && feed !== scrollLiveFeedObserved) {
+        scrollLiveFeedObserved = feed;
+        scrollLiveFeedObserver.observe(feed, { childList: true });
+      }
+    }
     [orchStream, chatStream].forEach((el) => {
       if (!el) return;
       el.addEventListener("scroll", scheduleScrollButtons, { passive: true });
@@ -83693,9 +83706,13 @@ html.fw-pip-mode body { font-size: 13px; }
         new ResizeObserver(scheduleScrollButtons).observe(el);
       }
       if (typeof MutationObserver === "function") {
-        new MutationObserver(scheduleScrollButtons).observe(el, { childList: true });
+        new MutationObserver(() => {
+          if (el === orchStream) bindScrollLiveFeedObserver();
+          scheduleScrollButtons();
+        }).observe(el, { childList: true });
       }
     });
+    bindScrollLiveFeedObserver();
     window.addEventListener("resize", scheduleScrollButtons, { passive: true });
 
     btn.addEventListener("click", (e) => {

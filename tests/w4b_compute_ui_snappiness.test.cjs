@@ -137,6 +137,12 @@ test("ScheduleCompute editor Preview route button delegates to FWDispatchPreview
     const out = divs.find((d) => d.className === "mono");
     assert.ok(out && /antigravity · gemini-4-neon/.test(out.textContent), out?.textContent);
     assert.ok(ui.valid());
+
+    // Invalid stall count displays cleanly in previewOut without an unhandled rejection.
+    stalls.value = "-1";
+    await previewBtn.click();
+    assert.match(out.textContent, /^Preview failed:/);
+    assert.equal(previewBtn.disabled, false);
   } finally {
     globalThis.FWDispatchPreview = Object.assign({}, globalThis.FWDispatchPreview, {
       evaluateDispatch: origEval
@@ -190,6 +196,26 @@ test("unknown Colab runtime status reconciles cleanly and never shows fake Runni
   assert.match(html, /data-colab-action="start"/);
 });
 
+test("mixed unknown + stopped Colab runtimes reconcile to unknown instead of stale Running", () => {
+  const win = loadColabControls();
+  win.__fwColabRuntime = {
+    status: "running",
+    gpu_tier: "t4",
+    fleet: {
+      max_concurrent_runtimes: 2,
+      runtimes: [
+        { runtime_id: "t4-qwen4-abliterated", tier: "t4", status: "unknown", pinned: true, lease_id: null },
+        { runtime_id: "l4-worker", tier: "l4", status: "stopped", pinned: false, lease_id: null }
+      ]
+    }
+  };
+  const html = win.__fwRenderColabControlsHtml();
+  assert.match(html, /Status unknown/);
+  assert.doesNotMatch(html, /Running · T4/);
+  assert.doesNotMatch(html, /data-colab-action="stop"/);
+  assert.match(html, /data-colab-action="start"/);
+});
+
 test("misleading 'No index rebuild' copy is removed from RAG status UI", () => {
   assert.equal(INDEX_HTML.includes("No index rebuild"), false);
 });
@@ -213,13 +239,16 @@ test("#orchStream cards have content-visibility: auto and no streaming subtree c
   const perfCss = INDEX_HTML.slice(cssStart, cssEnd);
   assert.match(perfCss, /#orchStream > \.orch-entry[\s\S]*?content-visibility:\s*auto;/);
   assert.match(perfCss, /contain-intrinsic-size:\s*auto 120px;/);
+  assert.match(perfCss, /#orchStream > \.orch-entry\[data-streaming="true"\][\s\S]*?content-visibility:\s*visible;/);
   assert.match(perfCss, /#orchStream > \.orch-entry\[data-streaming="1"\][\s\S]*?content-visibility:\s*visible;/);
 
   const scrollStart = INDEX_HTML.indexOf("function initScrollBottom()");
   const scrollEnd = INDEX_HTML.indexOf("</script>", scrollStart);
   const scrollSrc = INDEX_HTML.slice(scrollStart, scrollEnd);
   assert.match(scrollSrc, /observe\(el,\s*\{\s*childList:\s*true\s*\}\)/);
-  assert.doesNotMatch(scrollSrc, /observe\(el,\s*\{[^}]*subtree:\s*true/);
+  assert.match(scrollSrc, /#fwMainConsoleLiveFeed/);
+  assert.match(scrollSrc, /scrollLiveFeedObserver\.observe\(feed,\s*\{\s*childList:\s*true\s*\}\)/);
+  assert.doesNotMatch(scrollSrc, /subtree:\s*true/);
 
   const toolbarStart = INDEX_HTML.indexOf("let liveFeedObserved = null;");
   assert.ok(toolbarStart > 0, "split reply toolbar observer must exist");

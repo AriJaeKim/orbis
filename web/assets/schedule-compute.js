@@ -136,16 +136,16 @@
       fill(null);
     });
     previewBtn.addEventListener("click", async () => {
-      const ctx = read();
-      if (!ctx) { previewOut.textContent = "Choose a phase first."; return; }
-      const helper = root.FWDispatchPreview;
-      if (!helper || typeof helper.evaluateDispatch !== "function") {
-        previewOut.textContent = "Dispatch preview helper unavailable.";
-        return;
-      }
       previewBtn.disabled = true;
-      previewOut.textContent = "Evaluating route…";
       try {
+        const ctx = read();
+        if (!ctx) { previewOut.textContent = "Choose a phase first."; return; }
+        const helper = root.FWDispatchPreview;
+        if (!helper || typeof helper.evaluateDispatch !== "function") {
+          previewOut.textContent = "Dispatch preview helper unavailable.";
+          return;
+        }
+        previewOut.textContent = "Evaluating route…";
         const { decision } = await helper.evaluateDispatch(ctx);
         previewOut.textContent = helper.formatDecision(decision);
       } catch (err) {
