@@ -28,6 +28,7 @@ impl Fixture {
         let stamp = Utc::now().to_rfc3339();
         ledger.write(|tx| {
             tx.execute("UPDATE backlog_items SET status='in_progress', updated_at=? WHERE id=?",params![stamp,item])?;
+            event(tx, &item, &stamp, "auto_refill_claimed")?;
             tx.execute("INSERT INTO refill_claims(item_id,run_id,claimed_at,owner_pid,owner_start,epoch,heartbeat_ms)
                 VALUES (?,?,?,?,?,?,?)",params![item,run,stamp,owner.pid,1,owner.epoch,owner.heartbeat_ms])?;
             Ok(())
@@ -170,7 +171,7 @@ fn durable_refill_terminal_receipt_never_requeues_success() {
         .transition_delegate(&f.run, DelegateState::Completed, None, Utc::now())
         .unwrap();
     reconcile_refills(&f.store).unwrap();
-    assert_eq!(f.status(), "in_progress");
+    assert_eq!(f.status(), "in_review");
     let count: i64 = f
         .ledger
         .0
@@ -235,4 +236,40 @@ fn slot_refill_missing_row_is_conflict_but_sql_errors_propagate() {
     assert_eq!(attempt(&mut f.ledger).unwrap(), "conflict");
     f.ledger.0.execute("ALTER TABLE backlog_items RENAME TO unavailable", []).unwrap();
     assert!(attempt(&mut f.ledger).is_err());
+}
+
+#[test]
+fn terminal_refill_claims_transition_and_delete_atomically() {
+    for (state, expected) in [
+        (DelegateState::Completed, "in_review"),
+        (DelegateState::NoChange, "in_review"),
+        (DelegateState::Blocked, "blocked"),
+        (DelegateState::Cancelled, "blocked"),
+    ] {
+        let f = Fixture::claim();
+        f.delegate();
+        f.store.transition_delegate(&f.run, DelegateState::Working, None, Utc::now()).unwrap();
+        f.store.transition_delegate(&f.run, state, Some("result".into()), Utc::now()).unwrap();
+        let claims = || f.ledger.0.query_row("SELECT count(*) FROM refill_claims", [], |r| r.get::<_, i64>(0)).unwrap();
+        f.ledger.0.execute_batch("CREATE TRIGGER fail_delete BEFORE DELETE ON refill_claims
+            BEGIN SELECT RAISE(ABORT,'fault'); END;").unwrap();
+        assert!(reconcile_refills(&f.store).is_err());
+        assert_eq!((f.status().as_str(), claims()), ("in_progress", 1));
+        f.ledger.0.execute_batch("DROP TRIGGER fail_delete").unwrap();
+        reconcile_refills(&f.store).unwrap();
+        assert_eq!((f.status().as_str(), claims()), (expected, 0));
+    }
+}
+
+#[test]
+fn orphaned_refill_claims_preserve_active_delegates_and_block_unknown_outcomes() {
+    for active in [true, false] {
+        let f = Fixture::claim();
+        if active {
+            f.delegate();
+        }
+        f.ledger.0.execute("DELETE FROM refill_claims", []).unwrap();
+        reconcile_refills(&f.store).unwrap();
+        assert_eq!(f.status(), if active { "in_progress" } else { "blocked" });
+    }
 }

@@ -414,6 +414,22 @@ fn delegate_quota_fallback_trigger_rejects_post_launch_cli_exit_and_loose_errors
 }
 
 #[test]
+fn scheduled_auto_fallback_excludes_actual_placement_on_quota_but_preserves_blind_pin() {
+    for code in ["quota_exhausted", "hard_cap"] {
+        let result = Err(format!("schedule dispatch HTTP 503: {code}"));
+        let retry = |blind| delegate_retry_provider(&result, Some("agy".into()), true, blind);
+        assert_eq!(retry(true), None);
+        assert_eq!(delegate_retry_provider(&result, None, true, false), None);
+        let mut providers = json!({"agy":{"enabled":true},"antigravity":{"enabled":true},
+            "codex":{"enabled":true}});
+        crate::web_host_routes::disable_provider_in_map(&mut providers, &retry(false).unwrap());
+        assert_eq!(providers["agy"]["enabled"], false);
+        assert_eq!(providers["antigravity"]["enabled"], false);
+        assert_eq!(providers["codex"]["enabled"], true);
+    }
+}
+
+#[test]
 fn delegate_auto_fallback_providers_filters_bonsai_ineligible_and_pinned() {
     let status = json!({
         "ok": true,

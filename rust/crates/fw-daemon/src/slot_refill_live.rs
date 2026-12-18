@@ -107,8 +107,7 @@ fn backlog(
             "SELECT id,priority,worktree,updated_at,repo,title,coalesce(notes,''),branch,seq,
             coalesce(queue_id,id),head_sha,pr_number IS NOT NULL,queue_id IS NOT NULL FROM backlog_items q LEFT JOIN queue_links ON item_id=id
         WHERE status='todo' AND terminal_receipt_json IS NULL
-        AND NOT EXISTS (SELECT 1 FROM backlog_items a
-            WHERE a.status='in_progress' AND a.repo=q.repo COLLATE NOCASE)
+        AND NOT EXISTS (SELECT 1 FROM refill_claims WHERE item_id=q.id)
         AND (priority,seq) > (?1,?2)
         ORDER BY priority,seq LIMIT ?3",
         )

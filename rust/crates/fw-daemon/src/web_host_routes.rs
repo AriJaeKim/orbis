@@ -7341,7 +7341,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         assert_eq!(response.status, 201);
         let failed = rx.recv_timeout(WAIT_FOR_COMPLETION).unwrap();
         assert_eq!(failed.state, DelegateState::Failed);
-        assert_eq!(failed.summary.as_deref(), Some("qwen4_unavailable"));
+        // Generic I/O failure cannot establish whether the request was submitted.
+        assert_eq!(failed.summary.as_deref(), Some("loopback_response_failed"));
         assert!(stub.recorded_runs().is_empty());
     }
 

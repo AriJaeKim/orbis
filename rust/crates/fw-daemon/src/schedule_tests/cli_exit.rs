@@ -81,6 +81,9 @@ fn schedule_auto_delegate_only_reselects_after_a_safe_failure() {
         for (summary, retry) in [
             ("cli_not_found".to_owned(), true),
             (crate::web_host_routes::cli_exit_failure("gemini", Some(41), b"", b"").to_string(), true),
+            ("cli_spawn_failed".to_owned(), true),
+            ("quota_exhausted".to_owned(), true),
+            ("cli_wait_failed".to_owned(), false),
             ("exited with code 1".to_owned(), false),
         ] {
             let (dir, svc, stub) = session_harness();

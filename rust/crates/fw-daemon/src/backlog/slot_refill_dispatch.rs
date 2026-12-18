@@ -167,8 +167,7 @@ impl Ledger {
                 "UPDATE backlog_items AS q SET status='in_progress', updated_at=?,
                  worktree=coalesce(?,worktree), branch=coalesce(?,branch)
                  WHERE id=? AND updated_at=? AND worktree IS ? AND status='todo' AND terminal_receipt_json IS NULL
-                 AND NOT EXISTS (SELECT 1 FROM backlog_items a
-                     WHERE a.status='in_progress' AND a.repo=q.repo COLLATE NOCASE)",
+                 AND NOT EXISTS (SELECT 1 FROM refill_claims WHERE item_id=q.id)",
                 params![stamp, plan.as_ref().map(|p| &p.path), plan.as_ref().map(|p| &p.branch),
                     id, revision, path],
             )?;

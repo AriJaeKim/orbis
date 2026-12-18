@@ -351,3 +351,44 @@ fn schedule_auto_stays_available_when_alternate_has_unused_canonical_quota() {
         assert!(!quota.reset_by_provider_ms.contains_key(provider), "{provider}");
     }
 }
+
+#[test]
+fn scheduled_auto_fallback_only_reselects_on_pre_execution_failure() {
+    for (error, retry) in [
+        (PromptError::QuotaExhausted("quota_exhausted".into()), true),
+        (PromptError::Backend("quota_exhausted".into()), true),
+        (PromptError::Backend("cli_spawn_failed".into()), true),
+        (PromptError::Unavailable("cli_spawn_failed: Other".into()), true),
+        (PromptError::Unavailable("unknown".into()), false),
+        (PromptError::Unavailable("loopback_unavailable".into()), false),
+        (PromptError::Backend("upstream_connect_failed".into()), true),
+        (PromptError::Backend("upstream_unavailable".into()), false),
+        (PromptError::Backend("prompt_backend_error".into()), false),
+        (PromptError::Backend("cli_wait_failed".into()), false),
+        (cli_exit_failure("claude", Some(1), b"quota exceeded", b"work started"), false),
+        (PromptError::QuotaExhausted("cli_failed malformed".into()), false),
+        (PromptError::Timeout("timeout".into()), false),
+    ] {
+        let exec = Arc::new(SequencedFallbackExecutor {
+            outcomes: Mutex::new(BTreeMap::from([
+                ("claude".into(), Err(error.clone())),
+                ("codex".into(), Ok("recovered".into())),
+            ])),
+            calls: Mutex::new(Vec::new()),
+            supports_local: false,
+            vision_providers: vec![],
+        });
+        let mut cfg = WebHostConfig::new().with_prompt_executor(exec.clone()).for_schedule();
+        cfg.schedule_auto = true;
+        let status = quota_status_with_meters(10., 10., 20., 20., 80., 80., json!({}));
+        let providers = json!({"claude":{"enabled":true},"codex":{"enabled":true},
+            "antigravity":{"enabled":false},"bonsai":{"enabled":false}});
+        let snap = Snapshot { status: &status, providers: &providers };
+        let payload = br#"{"prompt":"Summarize changes","provider":"auto"}"#;
+        let resp = route_with_web_host(&http_post("/v1/prompt", payload, ""), &snap, &cfg, None, fixed_now());
+        let calls = exec.calls.lock().unwrap();
+        let seen: Vec<_> = calls.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(seen, if retry { vec!["claude", "codex"] } else { vec!["claude"] }, "{error:?}");
+        assert_eq!(resp.status == 200, retry);
+    }
+}

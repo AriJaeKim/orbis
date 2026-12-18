@@ -573,7 +573,7 @@ mod tests {
                 }
             }
             store.push_event(id, PromptTraceEvent::new("error", "Failed", "", "error", 1));
-            Err(PromptError::Unavailable("private details".into()))
+            Err(PromptError::Unavailable("cli_spawn_failed: private details".into()))
         }
     }
 

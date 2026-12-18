@@ -263,11 +263,16 @@ mod schedule_compute_tests {
 
 /// A healthy probe with a separately observable transport for scheduled route tests.
 pub(crate) fn schedule_test_harness(
-    status: u16,
+    response: Result<u16, &str>,
     snapshot: Arc<ScheduleCloudSnapshot>,
 ) -> (PromptExecutorScheduleDispatcher, impl Fn() -> Vec<String>) {
     let transport = MockHarnessTransport::ok("local", DEFAULT_QWEN4_LOCAL_MODEL);
-    transport.reply.lock().unwrap().as_mut().unwrap().status = status;
+    match response {
+        Ok(status) => transport.reply.lock().unwrap().as_mut().unwrap().status = status,
+        Err(message) => {
+            *transport.reply.lock().unwrap() = Err(NativeHarnessError::TransportIo(message.into()));
+        }
+    }
     let harness = (*delegate_executor(true, false))
         .clone()
         .with_loopback_runner(Arc::new(NativeHarnessRunner::new(

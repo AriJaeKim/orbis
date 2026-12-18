@@ -510,6 +510,9 @@ fn place_admitted_delegate(
     ) {
         return Err(error(503, "project_provider_unavailable"));
     }
+    if let Some(selected) = balance.scheduled_selection {
+        selected.replace(Some(provider.clone()));
+    }
     let _reservation = delegate_guards::reserve(
         toggles,
         svc,

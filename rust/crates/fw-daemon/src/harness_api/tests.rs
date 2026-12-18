@@ -18,6 +18,21 @@ const SYSTEM_TEXT: &str = "SYSTEM-MARKER be brief";
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const HEAD_END: &[u8] = b"\r\n\r\n";
 
+#[test]
+fn schedule_dispatch_harness_distinguishes_connect_from_response_failure() {
+    for (message, retry) in [
+        ("failed to connect to localhost: connection refused", true),
+        ("failed to read HTTP response: connection reset", false),
+        ("failed to write HTTP request: broken pipe", false),
+    ] {
+        let err = NativeHarnessError::TransportIo(message.into());
+        let failure = classify(&err, Duration::ZERO, Duration::from_secs(1));
+        assert_eq!(failure.status, 502);
+        let prompt = crate::web_host_routes::PromptError::Backend(failure.code.into());
+        assert_eq!(crate::web_host_routes::schedule_can_fail_over(&prompt), retry);
+    }
+}
+
 /// A fake key that trips the redactor; split so the OSS privacy guard never sees a
 /// contiguous credential-shaped literal in source.
 fn fake_key() -> String {
