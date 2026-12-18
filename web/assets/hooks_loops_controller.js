@@ -8,15 +8,23 @@
 (function () {
   "use strict";
 
-  // Daemon routes. Legacy hooks toggle stays until v1/hook-modules/toggle goes live (docs/api_sunset.json).
-  const V1 = (typeof globalThis !== "undefined" && globalThis.V1_ROUTES) || {};
-  const API_ROOT = "/api";
+  // Daemon routes from generated V1_ROUTES (explicit dynamic import in browser, CJS require in Node tests).
+  let cachedV1Routes = (typeof globalThis !== "undefined" && globalThis.V1_ROUTES) || null;
+  if (!cachedV1Routes && typeof require === "function") {
+    try { cachedV1Routes = require("./generated/v1-routes.js").V1_ROUTES; } catch (_) {}
+  }
+  async function getV1Routes() {
+    if (cachedV1Routes) return cachedV1Routes;
+    const { V1_ROUTES } = await import("./generated/v1-routes.js");
+    cachedV1Routes = V1_ROUTES;
+    return V1_ROUTES;
+  }
   const V1_ROOT = "/v1";
-  const HOOK_TOGGLE_PATH = API_ROOT + "/hooks/toggle";
-  const HOOK_TIMERS_PATH = V1.getHookTimers || (V1_ROOT + "/hook-timers");
-  const LOOPS_CATALOG_PATH = V1.getLoopsCatalog || (V1_ROOT + "/loops/catalog");
-  const LOOPS_TOGGLE_PATH = V1.postLoopsToggle || (V1_ROOT + "/loops/toggle");
-  const SCHEDULES_PATH = V1.getSchedules || (V1_ROOT + "/schedules");
+  const HOOK_TOGGLE_PATH = (cachedV1Routes && cachedV1Routes.postHookModulesToggle) || (V1_ROOT + "/hook-modules/toggle");
+  const HOOK_TIMERS_PATH = (cachedV1Routes && cachedV1Routes.getHookTimers) || (V1_ROOT + "/hook-timers");
+  const LOOPS_CATALOG_PATH = (cachedV1Routes && cachedV1Routes.getLoopsCatalog) || (V1_ROOT + "/loops/catalog");
+  const LOOPS_TOGGLE_PATH = (cachedV1Routes && cachedV1Routes.postLoopsToggle) || (V1_ROOT + "/loops/toggle");
+  const SCHEDULES_PATH = (cachedV1Routes && cachedV1Routes.getSchedules) || (V1_ROOT + "/schedules");
   const RUN_SUFFIX = "/run";
 
   // Limits mirrored from fw-daemon (modular_choices.rs, schedules.rs, hook_timers.rs).
@@ -207,7 +215,8 @@
       if (!row.editable) return fail("hook_mode_not_editable");
       const prev = row.enabled;
       row.enabled = Boolean(enabled); // optimistic
-      const res = await call("POST", HOOK_TOGGLE_PATH, { hook: key, enabled: Boolean(enabled) });
+      const routes = await getV1Routes();
+      const res = await call("POST", routes.postHookModulesToggle || HOOK_TOGGLE_PATH, { hook: key, enabled: Boolean(enabled) });
       if (!res.ok) { row.enabled = prev; return res; }
       // Success must carry authoritative state: a full hooks report or the saved boolean.
       if (isObj(res.data) && isObj(res.data.hooks)) loadHookModes(res.data.hooks);
@@ -230,7 +239,8 @@
     const hookRecord = res => (isObj(res.data) && isObj(res.data.hook_timer) && res.data.hook_timer.id ? res.data.hook_timer : null);
 
     async function listCustomHooks() {
-      const res = await call("GET", HOOK_TIMERS_PATH);
+      const routes = await getV1Routes();
+      const res = await call("GET", routes.getHookTimers || HOOK_TIMERS_PATH);
       if (!res.ok) return res;
       state.customHooks.clear();
       ((res.data && res.data.hook_timers) || []).forEach(keepHook);
@@ -239,7 +249,8 @@
     async function createCustomHook(fields) {
       const errors = validateHookFields(fields, false);
       if (errors.length) return Object.assign(fail("invalid_input"), { errors });
-      const res = await call("POST", HOOK_TIMERS_PATH, hookBody(fields));
+      const routes = await getV1Routes();
+      const res = await call("POST", routes.postHookTimers || HOOK_TIMERS_PATH, hookBody(fields));
       if (!res.ok) return res;
       const rec = hookRecord(res);
       return rec ? Object.assign(res, { item: keepHook(rec) }) : fail("missing_hook_timer_record", res.status);
@@ -250,7 +261,9 @@
       if (errors.length) return Object.assign(fail("invalid_input"), { errors });
       const prev = state.customHooks.get(id);
       if (patch.active !== undefined) state.customHooks.set(id, Object.assign({}, prev, { status: statusFor(patch.active) }));
-      const res = await call("PATCH", HOOK_TIMERS_PATH + "/" + encodeURIComponent(id), hookBody(patch));
+      const routes = await getV1Routes();
+      const base = routes.getHookTimers || HOOK_TIMERS_PATH;
+      const res = await call("PATCH", base + "/" + encodeURIComponent(id), hookBody(patch));
       const rec = res.ok ? hookRecord(res) : null;
       if (!rec) { state.customHooks.set(id, prev); return res.ok ? fail("missing_hook_timer_record", res.status) : res; }
       return Object.assign(res, { item: keepHook(rec) });
@@ -259,11 +272,17 @@
       const prev = state.customHooks.get(id);
       if (!prev) return fail("unknown_custom_hook");
       state.customHooks.delete(id);
-      const res = await call("DELETE", HOOK_TIMERS_PATH + "/" + encodeURIComponent(id));
+      const routes = await getV1Routes();
+      const base = routes.getHookTimers || HOOK_TIMERS_PATH;
+      const res = await call("DELETE", base + "/" + encodeURIComponent(id));
       if (!res.ok) state.customHooks.set(id, prev);
       return res;
     }
-    const runCustomHook = id => call("POST", HOOK_TIMERS_PATH + "/" + encodeURIComponent(id) + RUN_SUFFIX, {});
+    const runCustomHook = async id => {
+      const routes = await getV1Routes();
+      const base = routes.getHookTimers || HOOK_TIMERS_PATH;
+      return call("POST", base + "/" + encodeURIComponent(id) + RUN_SUFFIX, {});
+    };
 
     // Curated catalog loops: server is the only source of truth.
     function loopsFrom(data) {
@@ -273,7 +292,8 @@
       return [].concat(g.improvement || [], g.autopilot || []);
     }
     async function loadCatalog() {
-      const res = await call("GET", LOOPS_CATALOG_PATH);
+      const routes = await getV1Routes();
+      const res = await call("GET", routes.getLoopsCatalog || LOOPS_CATALOG_PATH);
       if (!res.ok) return res;
       state.loops.clear();
       for (const entry of loopsFrom(res.data)) if (isObj(entry) && entry.id) state.loops.set(entry.id, entry);
@@ -289,7 +309,8 @@
       const prev = state.loops.get(id);
       if (!prev) return fail("unknown_loop_id");
       if (optimistic) state.loops.set(id, Object.assign({}, prev, optimistic));
-      const res = await call("POST", LOOPS_TOGGLE_PATH, Object.assign({ id }, body));
+      const routes = await getV1Routes();
+      const res = await call("POST", routes.postLoopsToggle || LOOPS_TOGGLE_PATH, Object.assign({ id }, body));
       const next = res.ok && res.data && isObj(res.data.loop) ? res.data.loop : null;
       if (!next) { state.loops.set(id, prev); return res.ok ? fail("missing_loop_record", res.status) : res; }
       state.loops.set(id, next);
@@ -317,7 +338,8 @@
         active: known ? rec.status === STATUS_ACTIVE : null, status: known ? rec.status : STATUS_UNKNOWN, isCustom: true };
     }
     async function loadSchedules() {
-      const res = await call("GET", SCHEDULES_PATH);
+      const routes = await getV1Routes();
+      const res = await call("GET", routes.getSchedules || SCHEDULES_PATH);
       if (!res.ok) return res;
       state.schedules = ((res.data && res.data.schedules) || []).filter(isObj);
       state.customLoops.clear();
@@ -330,7 +352,8 @@
       const f = Object.assign({ provider: DEFAULT_PROVIDER }, fields);
       const errors = validateLoopFields({ name: f.name, prompt: f.prompt, cadence: f.cadence, provider: f.provider });
       if (errors.length) return Object.assign(fail("invalid_input"), { errors });
-      const res = await call("POST", SCHEDULES_PATH, {
+      const routes = await getV1Routes();
+      const res = await call("POST", routes.postSchedules || SCHEDULES_PATH, {
         name: f.name.trim(), prompt: f.prompt, cadence: parseCadence(f.cadence).cadence, provider: f.provider,
         category: CUSTOM_CATEGORY, status: statusFor(f.active !== false),
       });
@@ -344,7 +367,9 @@
       const prev = state.customLoops.get(id);
       if (!prev) return fail("unknown_custom_loop");
       state.customLoops.set(id, Object.assign({}, prev, { active: Boolean(on) }));
-      const res = await call("PATCH", SCHEDULES_PATH + "/" + encodeURIComponent(id), { status: statusFor(on) });
+      const routes = await getV1Routes();
+      const base = routes.getSchedules || SCHEDULES_PATH;
+      const res = await call("PATCH", base + "/" + encodeURIComponent(id), { status: statusFor(on) });
       const rec = res.ok && res.data && res.data.schedule;
       if (!isObj(rec) || !rec.id) { state.customLoops.set(id, prev); return res.ok ? fail("missing_schedule_record", res.status) : res; }
       state.customLoops.set(id, toCustomLoop(rec));
@@ -354,14 +379,20 @@
       const prev = state.customLoops.get(id);
       if (!prev) return fail("unknown_custom_loop");
       state.customLoops.delete(id);
-      const res = await call("DELETE", SCHEDULES_PATH + "/" + encodeURIComponent(id));
+      const routes = await getV1Routes();
+      const base = routes.getSchedules || SCHEDULES_PATH;
+      const res = await call("DELETE", base + "/" + encodeURIComponent(id));
       if (!res.ok) state.customLoops.set(id, prev);
       return res;
     }
 
     // Run Now: custom loops run their own schedule; catalog loops reuse or create one paused,
     // single-iteration schedule so recurrence stays only in the catalog.
-    const runSchedule = id => call("POST", SCHEDULES_PATH + "/" + encodeURIComponent(id) + RUN_SUFFIX, {});
+    const runSchedule = async id => {
+      const routes = await getV1Routes();
+      const base = routes.getSchedules || SCHEDULES_PATH;
+      return call("POST", base + "/" + encodeURIComponent(id) + RUN_SUFFIX, {});
+    };
     function oneShotCategory(entry) {
       if (entry.id === CALIBRATION_LOOP_ID) return "model_calibration";
       return entry.category === "autopilot" ? "autopilot" : CUSTOM_CATEGORY;
@@ -378,7 +409,8 @@
       let rec = state.schedules.find(s => s.name === name && s.status === STATUS_PAUSED && s.max_iterations === ONE_SHOT_RUNS &&
         s.prompt === entry.prompt && (s.provider || DEFAULT_PROVIDER) === provider && s.category === category);
       if (!rec) {
-        const created = await call("POST", SCHEDULES_PATH, {
+        const routes = await getV1Routes();
+        const created = await call("POST", routes.postSchedules || SCHEDULES_PATH, {
           name, prompt: entry.prompt, cadence: parseCadence(entry.cadence).cadence,
           provider, category, status: STATUS_PAUSED, max_iterations: ONE_SHOT_RUNS, auto_retire: true,
         });

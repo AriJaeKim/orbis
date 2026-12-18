@@ -689,6 +689,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
   /* Mode visibility gates: 4 clean modes (default | vibe | engineer | complex) */
   [data-mode="default"] .pro-only,
   [data-mode="vibe"] .pro-only { display: none !important; }
+  :root:not([data-mode="complex"]) .complex-only { display: none !important; }
   [data-mode="engineer"] .simple-only,
   [data-mode="complex"] .simple-only { display: none !important; }
   [data-mode="vibe"] .new-only,
@@ -15574,6 +15575,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <span>Clarify</span>
                 <span class="clarify-pill-state" id="composerClarifyState">OFF</span>
               </button>
+              <label class="clarify-pill complex-only" id="composerTechSpecWrap" title="In Complex mode, ask the model to draft a concise technical spec before implementing">
+                <input type="checkbox" id="composerTechSpecToggle" aria-label="Create technical spec first" />
+                <span>Create technical spec first</span>
+              </label>
               <label class="mono" data-core-label="chat">Core <select class="tool-select" data-user-core="chat" aria-label="chat Core"><option value="">Automatic</option></select></label>
               <label class="mono fw-claude-perm" data-claude-perm-label><span class="fw-perm-label">Permission Mode</span> <select class="tool-select" data-claude-perm aria-label="Permission Mode"><option value="default">Default</option><option value="acceptEdits">Accept Edits</option><option value="dontAsk">Don't Ask</option><option value="bypassPermissions">Bypass Permissions</option></select><span class="fw-claude-perm-hint" data-claude-perm-hint role="note"></span></label>
               <div class="delegate-quick-wrap pro-only" id="composerDelegateWrap">
@@ -15904,7 +15909,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <div class="fw-proj-detail-card" data-proj-card="milestones" id="fwProjMilestonesCard">
                 <div class="fw-proj-sec-head">
                   <div class="fw-proj-sec-title"><span class="led accent"></span><span>Milestones</span></div>
-                  <span class="tag ok mono" id="fwProjMsProgressTag">0/0 Done</span>
+                  <span class="tag mono" id="fwProjMsProgressTag">0/0 Done</span>
                 </div>
                 <div style="height:6px;border-radius:999px;background:var(--line-subtle);overflow:hidden;margin:4px 0 8px;">
                   <div id="fwProjMsProgressBar" style="height:100%;width:0%;background:var(--accent);transition:width 220ms ease;"></div>
@@ -17567,9 +17572,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <span role="status" class="section-sub" id="fwCoachTickResult"></span>
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 12px;" id="fwCoachGatesRow">
-              <span class="tag ok mono">eval_gate (#1263)</span>
-              <span class="tag ok mono">secret_redactor (#1264)</span>
-              <span class="tag ok mono">crash_recovery (#1319)</span>
+              <span class="tag mono">mode: unknown</span>
+              <span class="tag mono">auto_tick: unknown</span>
+              <span class="tag mono">auto_refresh: unknown</span>
+              <span class="tag mono">lessons_store: unknown</span>
             </div>
             <div class="fw-ti-section-label" id="fwCoachPendingHdr">Pending L2 Approvals (—)</div>
             <div id="fwCoachPendingList" class="stack" style="gap:6px;margin-bottom:12px;"></div>
@@ -18836,6 +18842,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <div id="mcpList" style="display:grid;gap:6px"></div>
               <form id="mcpForm" hidden>
                 <div style="display:grid;gap:8px">
+                  <div id="mcpEditNotice" class="setting-desc" hidden></div>
                   <label>Server name <input name="serverName" required placeholder="my-mcp-server" pattern="[A-Za-z0-9._-]{1,64}" maxlength="64"></label>
                   <label>Transport <select name="transport">
                     <option value="stdio">stdio (local command)</option>
@@ -38225,10 +38232,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
       })();
       window.chatContext?.begin(activePromptId);
+      const activeMode = (document.documentElement.getAttribute("data-mode") || "default").trim();
+      const outboundPrompt = window.fwComplexTechSpecFirst
+        ? window.fwComplexTechSpecFirst.applyPrefix(prompt, activeMode)
+        : prompt;
       const promptPayload = {
           prompt_id: activePromptId,
           ...(submitOpts?.livePrompt && replyThreadId ? { thread_id: replyThreadId } : {}),
-          prompt,
+          prompt: outboundPrompt,
           history: historyPayload,
           provider: (() => {
             if (sel.provider === "Auto") return "auto";
@@ -39749,6 +39760,52 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       });
     }
 
+    // Complex Mode: optional "Create technical spec first" toggle persisted in local preferences.
+    (function initComplexTechSpecFirst() {
+      const STORAGE_KEY = "fw_complex_tech_spec_first_v1";
+      const PREFIX = "[Complex Mode — Create technical spec first] Before implementing any code changes, first draft a concise technical specification covering scope, interfaces, edge cases, and verification plan.\n\n";
+      const getPreference = () => {
+        try { return localStorage.getItem(STORAGE_KEY) === "1"; } catch (_) { return false; }
+      };
+      const syncUi = (enabled) => {
+        const box = $("composerTechSpecToggle");
+        const wrap = $("composerTechSpecWrap");
+        if (box) {
+          box.checked = Boolean(enabled);
+          box.setAttribute("aria-checked", String(Boolean(enabled)));
+        }
+        if (wrap) wrap.classList.toggle("is-on", Boolean(enabled));
+      };
+      const setPreference = (enabled) => {
+        const val = Boolean(enabled);
+        try { localStorage.setItem(STORAGE_KEY, val ? "1" : "0"); } catch (_) {}
+        syncUi(val);
+        return val;
+      };
+      const isEnabled = (mode) => {
+        const currentMode = typeof mode === "string" ? mode : (document.documentElement.getAttribute("data-mode") || "default").trim();
+        return currentMode === "complex" && getPreference();
+      };
+      const applyPrefix = (promptText, mode) => {
+        const text = String(promptText ?? "");
+        if (!text.trim() || !isEnabled(mode)) return text;
+        return text.startsWith(PREFIX) ? text : PREFIX + text;
+      };
+      const box = $("composerTechSpecToggle");
+      syncUi(getPreference());
+      if (box) {
+        box.addEventListener("change", () => setPreference(box.checked));
+      }
+      window.fwComplexTechSpecFirst = Object.freeze({
+        STORAGE_KEY,
+        PREFIX,
+        getPreference,
+        setPreference,
+        isEnabled,
+        applyPrefix,
+      });
+    })();
+
     // Pro Composer Auto-Delegate quick-switch popover (viewport-clamped on open & resize)
     const delBtn = $("composerDelegatePill");
     const delMenu = $("composerDelegateMenu");
@@ -40476,7 +40533,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       fetchLive(true);
     });
 
-    // Safety switches reflect live hooks-config.json / hooks-guard-config.json and toggle via POST /api/hooks/toggle
+    // Safety switches reflect live hooks-config.json / hooks-guard-config.json and toggle via POST /v1/hook-modules/toggle
     document.querySelectorAll("[data-safety-key]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const sKey = btn.getAttribute("data-safety-key");
@@ -42765,11 +42822,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const refillOpen = refillSummary.open_slots ?? refillState.open_slots ?? "unknown";
       const refillPlanned = refillSummary.planned_refills ?? refillState.planned_refills ?? "unknown";
       const refillDispatch = refillSummary.dispatch_status ?? refillState.dispatch_status ?? "unknown";
-      refillStatus.textContent = refillEnabled
+      const refillConfigError = refillSource === "config_error" || refillDispatch === "config_error";
+      refillStatus.textContent = refillConfigError
+        ? "Refill config_error (invalid or unreadable slot-refill config)"
+        : refillEnabled === true
         ? (refillSource === "external_input" ? "External input" : "Daemon") + " | " +
           refillActive + " active / " + refillTarget + " target | " +
           refillOpen + " open | " + refillPlanned + " planned | " + refillDispatch
-        : "Refill disabled";
+        : refillEnabled === false
+        ? "Refill disabled"
+        : "Refill status unknown";
     }
 
     // Apply explicit persisted provider_pacing overrides from /v1/toggles
@@ -57273,14 +57335,65 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       btn.classList.toggle("is-active", btn.getAttribute("data-proj-sec") === activeDetailSection);
     });
     renderQueue(p);
-    // Timeline
+    // Timeline & Milestones (both bound to authoritative p.timeline keyed by p.id)
+    const timeline = Array.isArray(p.timeline) ? p.timeline : [];
     const tList = byId("fwProjTimelineList");
-    const doneMiles = (p.timeline || []).filter((m) => m.status === "done").length;
-    const pct = (p.timeline || []).length ? Math.round((doneMiles / p.timeline.length) * 100) : 0;
+    const doneMiles = timeline.filter((m) => m.status === "done").length;
+    const pct = timeline.length ? Math.round((doneMiles / timeline.length) * 100) : 0;
     if (byId("fwProjTimelinePct")) byId("fwProjTimelinePct").textContent = pct + "% done";
+    const msCard = byId("fwProjMilestonesCard");
+    if (msCard) msCard.dataset.projectId = p.id;
+    const msTag = byId("fwProjMsProgressTag");
+    if (msTag) {
+      msTag.textContent = doneMiles + "/" + timeline.length + " Done (" + pct + "%)";
+      msTag.className = timeline.length > 0 && doneMiles === timeline.length ? "tag ok mono" : "tag mono";
+    }
+    const msBar = byId("fwProjMsProgressBar");
+    if (msBar) msBar.style.width = pct + "%";
+    const msList = byId("fwProjMsList");
+    if (msList) {
+      msList.replaceChildren();
+      if (!timeline.length) {
+        const empty = document.createElement("div");
+        empty.className = "live-empty-note";
+        empty.textContent = "No milestones yet.";
+        msList.appendChild(empty);
+      } else {
+        timeline.forEach((m) => {
+          const row = document.createElement("div");
+          row.className = "switch-row";
+          row.style.cssText = "padding:8px 10px;gap:8px;";
+          const chk = document.createElement("input");
+          chk.type = "checkbox";
+          chk.checked = m.status === "done";
+          chk.setAttribute("aria-label", "Toggle milestone " + (m.title || ""));
+          chk.addEventListener("change", () => {
+            m.status = chk.checked ? "done" : "planned";
+            saveProjects();
+            renderDetail();
+          });
+          const txt = document.createElement("span");
+          txt.style.cssText = "flex:1;font:500 12.5px/1.35 var(--font-sans);color:" + (m.status === "done" ? "var(--ink-3);text-decoration:line-through;" : "var(--ink);");
+          txt.textContent = m.title || "";
+          const del = document.createElement("button");
+          del.type = "button";
+          del.className = "mini-btn";
+          del.textContent = "×";
+          del.style.cssText = "padding:2px 7px;min-height:24px;color:var(--ink-3);";
+          del.setAttribute("aria-label", "Remove milestone");
+          del.addEventListener("click", () => {
+            p.timeline = (p.timeline || []).filter((x) => x.id !== m.id);
+            saveProjects();
+            renderDetail();
+          });
+          row.append(chk, txt, del);
+          msList.appendChild(row);
+        });
+      }
+    }
     if (tList) {
-      tList.innerHTML = (p.timeline || []).length
-        ? p.timeline.map((m) => `
+      tList.innerHTML = timeline.length
+        ? timeline.map((m) => `
           <div class="fw-proj-row">
             <div class="fw-proj-row-main">
               <div class="fw-proj-row-title">${esc(m.title)}</div>
@@ -57597,6 +57710,23 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     saveProjects();
     renderDetail();
   });
+
+  const msAddBtn = byId("fwProjMsAddBtn");
+  const msAddIn = byId("fwProjMsNewInput");
+  if (msAddBtn && msAddIn) {
+    const addProjectMilestone = () => {
+      const p = projects.find((x) => x.id === activeProjectId);
+      const title = (msAddIn.value || "").trim();
+      if (!p || !title) return;
+      p.timeline = p.timeline || [];
+      p.timeline.push({ id: "m-" + Date.now(), title, date: "TBD", status: "planned" });
+      msAddIn.value = "";
+      saveProjects();
+      renderDetail();
+    };
+    msAddBtn.addEventListener("click", addProjectMilestone);
+    msAddIn.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addProjectMilestone(); } });
+  }
 
   const dAddBtn = byId("fwProjDocAddBtn");
   if (dAddBtn) dAddBtn.addEventListener("click", () => {
@@ -59670,6 +59800,48 @@ function subsCardPreview(item) {
     const summary = document.getElementById("fwCoachSummary");
     let hasCounts = false;
     let generation = 0, lastManualMs = null;
+    function renderCoachGates(cl) {
+      const gatesRow = document.getElementById("fwCoachGatesRow");
+      if (!gatesRow) return;
+      const pills = [];
+      const addPill = (label, tone) => {
+        const span = document.createElement("span");
+        span.className = tone ? ("tag " + tone + " mono") : "tag mono";
+        span.textContent = label;
+        pills.push(span);
+      };
+      if (!cl || typeof cl !== "object") {
+        addPill("mode: unknown", "");
+        addPill("auto_tick: unknown", "");
+        addPill("auto_refresh: unknown", "");
+        addPill("lessons_store: unknown", "");
+      } else {
+        const modeVal = typeof cl.mode === "string" && cl.mode.trim() ? cl.mode.trim() : "unknown";
+        addPill("mode: " + modeVal, cl.enabled === true && modeVal !== "off" ? "ok" : "");
+        addPill(
+          "auto_tick: " + (cl.tick_enabled === true ? "on" : cl.tick_enabled === false ? "off" : "unknown"),
+          cl.tick_enabled === true ? "ok" : ""
+        );
+        addPill(
+          "auto_refresh: " + (cl.refresh_enabled === true ? "on" : cl.refresh_enabled === false ? "off" : "unknown"),
+          cl.refresh_enabled === true ? "ok" : ""
+        );
+        addPill(
+          "lessons_store: " + (cl.lessons_available === true ? "ready" : cl.lessons_available === false ? "unavailable" : "unknown"),
+          cl.lessons_available === true ? "ok" : cl.lessons_available === false ? "amber" : ""
+        );
+        if (cl.gates && typeof cl.gates === "object" && !Array.isArray(cl.gates)) {
+          for (const [k, v] of Object.entries(cl.gates)) {
+            if (v === true) addPill(k + ": ok", "ok");
+            else if (v === false) addPill(k + ": off", "amber");
+            else if (typeof v === "string" && v.trim()) addPill(k + ": " + v.trim(), v.trim() === "ok" ? "ok" : "");
+            else addPill(k + ": unknown", "");
+          }
+        }
+      }
+      gatesRow.replaceChildren();
+      pills.forEach((pill) => gatesRow.appendChild(pill));
+    }
     function reconnecting() {
       if (summary) summary.textContent = "Ticker status unavailable. Reconnecting…";
       if (led) led.className = "led amber";
@@ -59677,6 +59849,7 @@ function subsCardPreview(item) {
         tag.className = "tag mono amber";
         tag.textContent = hasCounts ? "Stale / Reconnecting" : "Reconnecting…";
       }
+      renderCoachGates(null);
     }
     function makeEmptyNote(text) {
       const note = document.createElement("div");
@@ -59789,6 +59962,7 @@ function subsCardPreview(item) {
           tag.className = "tag mono " + (active ? "ok" : "amber");
         }
         if (ltag) ltag.textContent = cl.lessons_enabled ? ("Lessons · " + liveText) : "Lessons Off";
+        renderCoachGates(cl);
         const automatic = active ? "Automatic tick & refresh active"
           : cl.mode === "off" ? "Coach mode is off"
           : cl.tick_enabled === false ? "Automatic ticks are disabled"
@@ -59910,110 +60084,6 @@ function subsCardPreview(item) {
       if (!refreshing) return pollCoach(document.getElementById("fleet-coach")?.classList?.contains("is-active") === true);
     }, COACH_POLL_INITIAL_DELAY_MS);
     fwVisibleInterval(() => pollCoach(), COACH_POLL_INTERVAL_MS);
-  })();
-
-  // Project Milestones widget (per-project persisted milestones with progress bar, toggle done, add & delete)
-  (function initProjectMilestones() {
-    const LS_KEY = "fw_project_milestones_v1";
-    const DEFAULTS = {
-      "sample-web": [
-        { id: "ms-web-1", title: "Core UI layout and glass theme tokens", done: true },
-        { id: "ms-web-2", title: "Responsive desktop and mobile verification", done: true },
-        { id: "ms-web-3", title: "End-to-end integration test coverage", done: false },
-        { id: "ms-web-4", title: "v1.0 release sign-off", done: false }
-      ],
-      "api-service": [
-        { id: "ms-api-1", title: "Local loopback HTTP daemon and auth layer", done: true },
-        { id: "ms-api-2", title: "Provider meters, pacing, and local RAG index", done: true },
-        { id: "ms-api-3", title: "Automated schedule and hook verification", done: false },
-        { id: "ms-api-4", title: "Packaging and release notes", done: false }
-      ]
-    };
-    function loadAll() {
-      try { return JSON.parse(localStorage.getItem(LS_KEY) || "{}") || {}; } catch (_) { return {}; }
-    }
-    function saveAll(d) {
-      try { localStorage.setItem(LS_KEY, JSON.stringify(d)); } catch (_) {}
-    }
-    function currentProjKey() {
-      const t = (document.getElementById("fwProjDetTitle")?.textContent || "").toLowerCase();
-      if (t.includes("sample") || t.includes("web")) return "sample-web";
-      if (t.includes("api") || t.includes("service") || t.includes("orbis")) return "api-service";
-      return t.replace(/[^a-z0-9]+/g, "-").slice(0, 32) || "default";
-    }
-    function getItems(k) {
-      const all = loadAll();
-      if (Array.isArray(all[k])) return all[k];
-      return (DEFAULTS[k] || [{ id: "ms-1", title: "Define v1 release milestone", done: false }]).map((x) => ({ ...x }));
-    }
-    function renderMs() {
-      const list = document.getElementById("fwProjMsList");
-      const tag = document.getElementById("fwProjMsProgressTag");
-      const bar = document.getElementById("fwProjMsProgressBar");
-      if (!list) return;
-      const k = currentProjKey();
-      const items = getItems(k);
-      const doneCnt = items.filter((x) => x.done).length;
-      const pct = items.length ? Math.round((doneCnt / items.length) * 100) : 0;
-      if (tag) tag.textContent = doneCnt + "/" + items.length + " Done (" + pct + "%)";
-      if (bar) bar.style.width = pct + "%";
-      list.replaceChildren();
-      items.forEach((m, idx) => {
-        const row = document.createElement("div");
-        row.className = "switch-row";
-        row.style.cssText = "padding:8px 10px;gap:8px;";
-        const chk = document.createElement("input");
-        chk.type = "checkbox";
-        chk.checked = !!m.done;
-        chk.setAttribute("aria-label", "Toggle milestone " + m.title);
-        chk.addEventListener("change", () => {
-          items[idx].done = chk.checked;
-          const all = loadAll(); all[k] = items; saveAll(all);
-          renderMs();
-        });
-        const txt = document.createElement("span");
-        txt.style.cssText = "flex:1;font:500 12.5px/1.35 var(--font-sans);color:" + (m.done ? "var(--ink-3);text-decoration:line-through;" : "var(--ink);");
-        txt.textContent = m.title;
-        const del = document.createElement("button");
-        del.type = "button"; del.className = "mini-btn"; del.textContent = "×";
-        del.style.cssText = "padding:2px 7px;min-height:24px;color:var(--ink-3);";
-        del.setAttribute("aria-label", "Remove milestone");
-        del.addEventListener("click", () => {
-          items.splice(idx, 1);
-          const all = loadAll(); all[k] = items; saveAll(all);
-          renderMs();
-        });
-        row.append(chk, txt, del);
-        list.appendChild(row);
-      });
-    }
-    const addBtn = document.getElementById("fwProjMsAddBtn");
-    const addIn = document.getElementById("fwProjMsNewInput");
-    if (addBtn && addIn) {
-      const addOne = () => {
-        const v = addIn.value.trim();
-        if (!v) return;
-        const k = currentProjKey();
-        const items = getItems(k);
-        items.push({ id: "ms-" + Date.now(), title: v, done: false });
-        const all = loadAll(); all[k] = items; saveAll(all);
-        addIn.value = "";
-        renderMs();
-      };
-      addBtn.addEventListener("click", addOne);
-      addIn.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addOne(); } });
-    }
-    const titleEl = document.getElementById("fwProjDetTitle");
-    let msRafId = 0;
-    const scheduleRenderMs = () => {
-      if (msRafId) return;
-      msRafId = requestAnimationFrame(() => {
-        msRafId = 0;
-        renderMs();
-      });
-    };
-    if (titleEl) new MutationObserver(scheduleRenderMs).observe(titleEl, { childList: true, characterData: true, subtree: true });
-    setTimeout(renderMs, 400);
   })();
 
   // TogglePatch has no per-lever fields. Keep switches read-only (never mutate),
@@ -61539,7 +61609,7 @@ function subsCardPreview(item) {
   const CFG = Object.freeze({
     enabled: true,
     disableKey: "fw_tour6_disabled_v1",
-    api: { auth: "/v1/providers/auth", toggles: "/v1/toggles", live: "/v1/live", hooksToggle: "/api/hooks/toggle" },
+    api: { auth: "/v1/providers/auth", toggles: "/v1/toggles", live: "/v1/live" },
     pageOrder: ["role", "about", "setup", "settings", "check", "tutorial"],
     settingsRoles: ["engineer", "complex"],     // page 4 is shown only to these roles
     autoCheckRoles: ["default"],                // page 5: one tap runs the check and jumps to the tutorial
@@ -62321,7 +62391,8 @@ function subsCardPreview(item) {
           const want = cb.checked;
           if (!want && !window.confirm(fill(S.offConfirm, { name }))) { cb.checked = true; return; }
           cb.disabled = true;
-          postJson(CFG.api.hooksToggle, { key: m.key, enabled: want })
+          import("./assets/generated/v1-routes.js")
+            .then(({ V1_ROUTES }) => postJson(V1_ROUTES.postHookModulesToggle, { key: m.key, enabled: want }))
             .then(() => { msg.textContent = fill(S.moduleSaved, { name, state: want ? "on" : "off" }); setTone(msg, "ok"); })
             .catch((e) => { cb.checked = !want; msg.textContent = fill(S.saveFailed, { err: errText(e) }); setTone(msg, "bad"); })
             .finally(() => { cb.disabled = false; });
@@ -71242,12 +71313,13 @@ function openServerOrigin(raw) {
       if (needLiveFetch) notes.push("/v1/live: " + (liveRes.ok ? "200" : String(liveRes.status || "err")));
       notes.push("/v1/toggles: " + (togglesRes.ok ? "200" : String(togglesRes.status || "err")));
       if (customHooks.length) notes.push("custom_hooks: " + customHooks.length);
+      const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
       return {
         payload: {
           subsystem: "hooks",
           generated_at: (liveSnap && liveSnap.generated_at) || null,
           hooks: hooksData,
-          hooks_toggle_endpoint: "POST /api/hooks/toggle",
+          hooks_toggle_endpoint: "POST " + V1_ROUTES.postHookModulesToggle,
           hooks_toggles: (togglesRes.ok && togglesRes.data && togglesRes.data.hooks_toggles) || (liveSnap && liveSnap.toggles && liveSnap.toggles.hooks_toggles) || null,
           dom_hook_switches: readSwitchGroup("[data-hook-key]", "data-hook-key"),
           custom_hooks: customHooks
@@ -74548,7 +74620,7 @@ function openServerOrigin(raw) {
       confirmRemoveBtn.disabled = true;
       if (connStatus) connStatus.textContent = "Removing auto-updater via POST /v1/updater/remove…";
       try {
-        const res = await apiJson("/v1/updater/remove", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirm: true }) });
+        const res = await apiJson("/v1/updater/remove", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
         if (res.ok) {
           applyUpdaterState(Object.assign({ removed: true }, (res.data && typeof res.data === "object") ? res.data : {}));
           if (connStatus) connStatus.textContent = "Auto-Updater completely removed — zero background network calls. Restore anytime.";

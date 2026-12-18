@@ -137,6 +137,7 @@
     const fields = form ? form.elements : null;
     const stdioBox = $("mcpStdioFields");
     const remoteBox = $("mcpRemoteFields");
+    const editNotice = $("mcpEditNotice");
     const targetChecks = Array.from(form ? form.querySelectorAll('input[name="mcpTarget"]') : []);
 
     function syncTransportFields() {
@@ -153,14 +154,23 @@
       fields.serverName.value = entry?.name || "";
       const tr = entry?.transport === "http" || entry?.transport === "sse" ? entry.transport : "stdio";
       fields.transport.value = tr;
-      fields.command.value = "";
-      fields.args.value = "";
-      fields.url.value = "";
+      fields.command.value = typeof entry?.command === "string" ? entry.command : "";
+      fields.args.value = Array.isArray(entry?.args) ? entry.args.join("\n") : "";
+      fields.url.value = typeof entry?.url === "string" ? entry.url : "";
       fields.headers.value = formatRedactedMap(entry?.headers, ": ");
       fields.env.value = formatRedactedMap(entry?.env, "=");
       fields.enabled.checked = entry ? entry.enabled !== false : true;
       const selected = new Set(entry?.target ? [entry.target] : ["claude", "codex"]);
       for (const box of targetChecks) box.checked = selected.has(box.value);
+      if (editNotice) {
+        if (editing) {
+          editNotice.textContent = "Editing " + entry.name + " (" + (entry.target || "selected target") + "): re-enter the executable/args or endpoint URL if omitted from the redacted listing; keep *** in env or header lines to preserve existing secrets.";
+          editNotice.hidden = false;
+        } else {
+          editNotice.textContent = "";
+          editNotice.hidden = true;
+        }
+      }
       syncTransportFields();
       form.hidden = false;
       (editing ? (tr === "stdio" ? fields.command : fields.url) : fields.serverName).focus();

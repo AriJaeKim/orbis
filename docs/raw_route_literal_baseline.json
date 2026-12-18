@@ -302,7 +302,6 @@
     "/v1/auth/status": 1
   },
   "web/index.html": {
-    "/api/hooks/toggle": 2,
     "/api/uploads/": 2,
     "/api/v1": 1,
     "/v1/adhoc": 3,
