@@ -91,3 +91,32 @@ test("load handles unknown compute values gracefully without aborting edit dialo
   assert.doesNotThrow(() => ui.load("not-an-object"));
   assert.equal(ui.read(), null);
 });
+
+test("unknown author with blind_review stays valid when untouched and requires a known author on edit", () => {
+  const { ui, phase, stalls, author, blind } = fixture();
+  assert.doesNotThrow(() => ui.load({ phase: "audit", stall_count: 1, blind_review: true, author_provider: "future_ai" }));
+  assert.equal(phase.value, "audit");
+  assert.equal(stalls.value, "1");
+  assert.equal(blind.checked, true);
+  assert.equal(author.value, "");
+  assert.equal(ui.valid(), true, "untouched unknown author must not block unrelated schedule edits");
+  const untouched = {};
+  ui.apply(untouched, true);
+  assert.deepEqual(untouched, {}, "untouched edit omits compute to preserve unknown server author");
+
+  // Editing any compute field requires picking a known author while blind_review is enabled.
+  stalls.value = "2";
+  assert.equal(ui.valid(), false, "edited compute with blind_review requires a known author");
+  author.value = "claude";
+  assert.equal(ui.valid(), true);
+  const edited = {};
+  ui.apply(edited, true);
+  assert.deepEqual(edited.compute, {
+    phase: "audit",
+    stall_count: 2,
+    conflict: false,
+    high_risk: false,
+    blind_review: true,
+    author_provider: "claude",
+  });
+});

@@ -57,11 +57,19 @@
     details.append(clear);
     element.append(details);
     let original;
+    let unknownAuthor = false;
+    function isUntouched() {
+      if (!original) return !phase.value;
+      return phase.value === original.phase &&
+        stalls.value === String(original.stall_count) &&
+        author.value === (original.author_provider || "") &&
+        Object.keys(FLAGS).every((key) => flags[key].checked === !!original[key]);
+    }
     function sync() {
       details.hidden = !phase.value;
       stalls.disabled = details.hidden;
       stalls.required = !details.hidden;
-      author.required = !details.hidden && flags.blind_review.checked;
+      author.required = !details.hidden && flags.blind_review.checked && !(unknownAuthor && isUntouched());
     }
     function fill(value) {
       phase.value = value?.phase || "";
@@ -71,6 +79,7 @@
       sync();
     }
     function load(value) {
+      unknownAuthor = false;
       if (!value || typeof value !== "object") {
         original = null;
         fill(null);
@@ -89,6 +98,8 @@
         for (const key of Object.keys(FLAGS)) fallback[key] = value[key] === true;
         fill(fallback);
         original = read();
+        unknownAuthor = Boolean(original && value.author_provider && !AUTHORS.includes(value.author_provider));
+        sync();
       }
     }
     function valid() {
@@ -109,7 +120,10 @@
       }
     }
     phase.addEventListener("change", sync);
-    flags.blind_review.addEventListener("change", sync);
+    stalls.addEventListener("input", sync);
+    stalls.addEventListener("change", sync);
+    author.addEventListener("change", sync);
+    for (const input of Object.values(flags)) input.addEventListener("change", sync);
     clear.addEventListener("click", () => fill(null));
     load(null);
     return { element, load, valid, read, apply };
