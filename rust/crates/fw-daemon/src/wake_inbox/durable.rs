@@ -86,12 +86,17 @@ impl Disk {
                 )
                 .map_err(|_| storage::invalid("invalid completion outbox"))?;
                 let snapshot: Snapshot = serde_json::from_value(value)?;
-                let mut previous = snapshot.discarded_through;
+                let mut previous = 0;
                 if snapshot.version != VERSION
                     || snapshot.sequence == u64::MAX
-                    || snapshot.events.len() > MAX_INBOX_EVENTS
+                    || snapshot
+                        .events
+                        .iter()
+                        .filter(|r| r.applied_to_prompt)
+                        .count()
+                        > MAX_INBOX_EVENTS
                     || snapshot.batches.len() > MAX_TRACKED_BATCH_GROUPS
-                    || previous > snapshot.sequence
+                    || snapshot.discarded_through > snapshot.sequence
                 {
                     return Err(storage::invalid("invalid outbox header"));
                 }
@@ -311,7 +316,7 @@ pub(super) fn terminal_pr(row: &RetainedEvent) -> bool {
         )
 }
 
-fn is_durable(row: &RetainedEvent) -> bool {
+pub(super) fn is_durable(row: &RetainedEvent) -> bool {
     !row.completed_batch_runs.is_empty() || terminal_pr(row)
 }
 
@@ -392,6 +397,35 @@ mod tests {
     }
 
     #[test]
+    fn unapplied_completions_survive_pressure_and_restart() {
+        let dir = temp_root("delegate-pressure");
+        let inbox = WakeInbox::open(&dir).unwrap();
+        inbox
+            .update(&mut inbox.lock_state(), |state| {
+                for n in 0..=MAX_INBOX_EVENTS {
+                    let id = format!("run-{n}");
+                    state.push(
+                        "parent",
+                        KIND_DELEGATE_COMPLETION,
+                        json!({"run_id":id,"parent_thread_id":"parent"}),
+                        "now".into(),
+                        vec![id],
+                    );
+                    state.push("other", KIND_PR_UPDATE, json!({}), "now".into(), vec![]);
+                }
+            })
+            .unwrap();
+        let reopened = WakeInbox::open(&dir).unwrap();
+        let pending = reopened.pending_for_prompt("parent");
+        assert_eq!(pending.len(), MAX_INBOX_EVENTS + 1);
+        reopened.mark_applied_to_prompt(&pending.iter().map(|e| e.sequence).collect());
+        assert_eq!(
+            WakeInbox::open(&dir).unwrap().events_for("parent").len(),
+            MAX_INBOX_EVENTS
+        );
+    }
+
+    #[test]
     fn terminal_pr_survives_history_pressure_and_rollback_format() {
         let dir = temp_root("terminal-pressure");
         let inbox = WakeInbox::open(&dir).unwrap();
@@ -451,6 +485,9 @@ mod tests {
         let restarted = WakeInbox::open(&dir).unwrap();
         assert_eq!(restarted.pending_for_prompt("owner").len(), 1);
         assert_eq!(restarted.pending_for_prompt("parent").len(), 1);
+        // Neither pending wake counts toward the applied history limit.
+        assert_eq!(restarted.poll(None, 0, 1).discarded_through, 0);
+        restarted.push("other", KIND_PR_UPDATE, json!({}), "now");
         assert_eq!(restarted.poll(None, 0, 1).discarded_through, 1);
     }
 

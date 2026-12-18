@@ -278,6 +278,7 @@ fn maximize_usage_pacing_routes_compute_glide_and_preserve_unknown() {
             "{plan}"
         );
         let rows = view["pace_models"].as_array().unwrap();
+        assert!(rows.iter().any(|r| r["provider"] == "qwen4" && r["tier"] == "light"));
         let burn = |id: &str| rows.iter().find(|r| r["model"] == id).unwrap()["burn_mode"].clone();
         assert_eq!(burn("gpt-6.2-sol"), false);
         assert_eq!(burn("gpt-6-luna"), true);

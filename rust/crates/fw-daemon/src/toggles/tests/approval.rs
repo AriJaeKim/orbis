@@ -21,6 +21,7 @@ fn canonical_agent_family_maps_known_and_rejects_unknown() {
     );
     assert_eq!(canonical_agent_family("sonnet-4"), Some("claude"));
     assert_eq!(canonical_agent_family("haiku"), Some("claude"));
+    assert_eq!(canonical_agent_family("fable"), Some("claude"));
 
     assert_eq!(canonical_agent_family("codex"), Some("codex"));
     assert_eq!(
@@ -34,7 +35,9 @@ fn canonical_agent_family_maps_known_and_rejects_unknown() {
     assert_eq!(canonical_agent_family("gemini-4-neon"), Some("gemini"));
     assert_eq!(canonical_agent_family("antigravity"), Some("gemini"));
     assert_eq!(canonical_agent_family("hydrogen"), Some("gemini"));
+    assert_eq!(canonical_agent_family("agy"), Some("gemini"));
     assert_eq!(canonical_agent_family("google"), Some("gemini"));
+    assert_eq!(canonical_agent_family("carbon"), Some("gemini"));
 
     assert_eq!(canonical_agent_family("qwen2.5-coder"), Some("local_open"));
     assert_eq!(canonical_agent_family("ollama:llama3"), Some("local_open"));

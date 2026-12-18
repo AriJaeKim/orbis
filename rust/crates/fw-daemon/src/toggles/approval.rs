@@ -108,6 +108,7 @@ pub fn canonical_agent_family(raw: &str) -> Option<&'static str> {
             || token.starts_with("opus")
             || token.starts_with("sonnet")
             || token.starts_with("haiku")
+            || token.starts_with("fable")
         {
             Some("claude")
         } else if token.starts_with("codex")
@@ -120,7 +121,9 @@ pub fn canonical_agent_family(raw: &str) -> Option<&'static str> {
             || token.starts_with("antigravity")
             || token.starts_with("neon")
             || token.starts_with("hydrogen")
+            || token.starts_with("agy")
             || token.starts_with("google")
+            || token.starts_with("carbon")
         {
             Some("gemini")
         } else if token.starts_with("qwen")

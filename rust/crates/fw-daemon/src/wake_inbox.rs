@@ -161,7 +161,7 @@ impl InboxState {
         if self.events.len() <= MAX_INBOX_EVENTS {
             return;
         }
-        let history = |row: &RetainedEvent| row.applied_to_prompt || !durable::terminal_pr(row);
+        let history = |row: &RetainedEvent| row.applied_to_prompt || !durable::is_durable(row);
         let count = self.events.iter().filter(|row| history(row)).count();
         let mut excess = count.saturating_sub(MAX_INBOX_EVENTS);
         self.events.retain(|row| {
@@ -526,6 +526,26 @@ mod tests {
 
     fn complete(inbox: &WakeInbox, thread: &str, run: &str) {
         inbox.complete_delegate(thread, run, json!({"run_id": run}), "now".into()).unwrap();
+    }
+
+    #[test]
+    fn pending_batch_survives_history_pressure_until_applied() {
+        let inbox = WakeInbox::new();
+        let group = batch("pressure", 2);
+        for id in ["one", "two"] {
+            register(&inbox, "parent", &group, id).unwrap();
+        }
+        for id in ["one", "two"] {
+            complete(&inbox, "parent", id);
+        }
+        for _ in 0..=MAX_INBOX_EVENTS {
+            inbox.push("other", KIND_PR_UPDATE, json!({}), "now");
+        }
+        let pending = inbox.pending_for_prompt("parent");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].kind, KIND_DELEGATE_COMPLETION_BATCH);
+        inbox.mark_applied_to_prompt(&HashSet::from([pending[0].sequence]));
+        assert!(inbox.events_for("parent").is_empty());
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub(crate) fn pace_models(toggles: &ToggleState) -> Vec<serde_json::Value> {
         ProviderKind::Codex,
         ProviderKind::Antigravity,
         ProviderKind::Bonsai,
+        ProviderKind::Qwen4,
     ] {
         for (tier, kind) in [
             ("light", ModelTier::Lightweight),
