@@ -295,13 +295,58 @@
       save.disabled = false;
     } catch { options.textContent = "Project sharing unavailable."; }
   }
+  const startVisibleInterval = typeof window.fwVisibleInterval === "function"
+    ? window.fwVisibleInterval
+    : (typeof fwVisibleInterval === "function" ? fwVisibleInterval : null); // eslint-disable-line no-undef
+  const stopVisibleInterval = typeof window.fwStopInterval === "function"
+    ? window.fwStopInterval
+    : (typeof fwStopInterval === "function" ? fwStopInterval : null); // eslint-disable-line no-undef
+  let polling = false;
+  let pollHandle = null;
+  let pollUsesVisible = false;
+  function stopPolling() {
+    if (!polling) return;
+    polling = false;
+    const handle = pollHandle;
+    pollHandle = null;
+    if (pollUsesVisible && stopVisibleInterval) {
+      stopVisibleInterval(handle);
+    } else if (handle != null && typeof window.clearInterval === "function") {
+      window.clearInterval(handle);
+    }
+    pollUsesVisible = false;
+  }
+  function syncPolling() {
+    if (!section.open || document.hidden) {
+      stopPolling();
+      return;
+    }
+    if (polling) return;
+    polling = true;
+    const tick = () => {
+      if (!section.open || document.hidden) {
+        stopPolling();
+        return;
+      }
+      return refresh();
+    };
+    if (startVisibleInterval) {
+      pollUsesVisible = true;
+      pollHandle = startVisibleInterval(tick, intervalMs);
+    } else {
+      pollUsesVisible = false;
+      pollHandle = window.setInterval(tick, intervalMs);
+    }
+  }
   section.ontoggle = async () => {
     if (!section.open) {
+      stopPolling();
       form.elements.password.value = form.elements.pairing_code.value = "";
       viewing++;
       if (output) { output.hidden = true; output.textContent = ""; }
       return;
     }
+    syncPolling();
     refresh();
     const save = share.querySelector("button");
     save.disabled = true;
@@ -313,5 +358,7 @@
       save.disabled = false;
     } catch { status.textContent = "Shared provider settings unavailable."; }
   };
-  window.setInterval(refresh, intervalMs);
+  document.addEventListener?.("visibilitychange", syncPolling);
+  window.addEventListener?.("pagehide", stopPolling);
+  syncPolling();
 })();

@@ -16,7 +16,6 @@ fn candidate(id: &str) -> RagHitItem {
 fn repeated_chunks_vote_once_and_keep_rich_metadata() {
     let mut sparse = candidate("b");
     sparse.kind.clear();
-    sparse.source.clear();
     let mut rich = candidate("b");
     rich.snippet = "the most useful preview".into();
     let hits = fuse(
@@ -32,6 +31,37 @@ fn repeated_chunks_vote_once_and_keep_rich_metadata() {
     assert_eq!(hits[1].source, "docs");
     assert_eq!(hits[1].snippet, "the most useful preview");
     assert_eq!(fuse(hits.clone(), vec![]), hits);
+}
+
+#[test]
+fn fusion_scopes_keys_by_source_so_identical_paths_across_repos_never_collide() {
+    let repo_a_lexical = RagHitItem {
+        source: "repo-a".into(),
+        path_or_id: "src/lib.rs".into(),
+        kind: "file".into(),
+        score: 10.0,
+        snippet: "repo-a snippet".into(),
+    };
+    let repo_b_vector = RagHitItem {
+        source: "repo-b".into(),
+        path_or_id: "src/lib.rs".into(),
+        kind: "chunk".into(),
+        score: 0.95,
+        snippet: "repo-b much longer snippet that must not overwrite repo-a".into(),
+    };
+    let hits = fuse(vec![repo_a_lexical], vec![repo_b_vector]);
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].source, "repo-a");
+    assert_eq!(hits[0].path_or_id, "src/lib.rs");
+    assert_eq!(hits[0].snippet, "repo-a snippet");
+    assert_eq!(hits[0].score, 1.0 / 61.0);
+    assert_eq!(hits[1].source, "repo-b");
+    assert_eq!(hits[1].path_or_id, "src/lib.rs");
+    assert_eq!(
+        hits[1].snippet,
+        "repo-b much longer snippet that must not overwrite repo-a"
+    );
+    assert_eq!(hits[1].score, 1.0 / 61.0);
 }
 
 struct GoldenIndex;
@@ -68,7 +98,11 @@ impl RagVectorProvider for GoldenIndex {
         if text != "empty" {
             index.push(&[0.7, 0.7]).unwrap();
             index.push(&[1.0, 0.0]).unwrap();
-            rows.extend([candidate("both"), candidate("vector")]);
+            let mut both = candidate("both");
+            both.source = "demo".into();
+            let mut vector = candidate("vector");
+            vector.source = "demo".into();
+            rows.extend([both, vector]);
         }
         Some(CompactQuery {
             embedding: QuantizedVector::quantize(&[1.0, 0.0]).unwrap(),
