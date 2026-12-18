@@ -16,15 +16,20 @@ pub(crate) fn apply_live_runtime_probes(
                 continue;
             }
             let health = probe_fn(runtime.tier);
+            let managed = runtime.lease_id.is_some();
             if matches!(health, "healthy" | "authorization required") {
-                runtime.endpoint_health = health.into();
-                if runtime.status != ColabRuntimeState::Starting {
-                    runtime.status = ColabRuntimeState::Running;
+                if !managed || runtime.status == ColabRuntimeState::Running {
+                    runtime.endpoint_health = health.into();
+                    if !managed && runtime.status != ColabRuntimeState::Starting {
+                        runtime.status = ColabRuntimeState::Running;
+                    }
+                    if live_health.is_none() {
+                        live_health = Some((health, runtime.tier));
+                    }
                 }
-                if live_health.is_none() {
-                    live_health = Some((health, runtime.tier));
-                }
-            } else if probe_runtime && runtime.status == ColabRuntimeState::Running {
+            } else if (probe_runtime || health != "unknown")
+                && runtime.status == ColabRuntimeState::Running
+            {
                 runtime.endpoint_health = health.into();
             }
         }
@@ -45,6 +50,10 @@ pub(crate) fn apply_live_runtime_probes(
             status.status,
             ColabRuntimeState::Unknown | ColabRuntimeState::Stopped
         )
+        && status
+            .fleet
+            .as_ref()
+            .is_none_or(|f| f.runtimes.iter().all(|r| r.lease_id.is_none()))
     {
         let health = probe_fn(GpuTier::T4);
         if matches!(health, "healthy" | "authorization required") {
@@ -372,5 +381,88 @@ mod tests {
         let rt = &status.fleet.as_ref().unwrap().runtimes[0];
         assert_eq!(rt.status, ColabRuntimeState::Running);
         assert_eq!(rt.endpoint_health, "healthy");
+        assert!(
+            status
+                .fleet
+                .as_ref()
+                .unwrap()
+                .can_dispatch(&status, probe::endpoint(GpuTier::T4))
+        );
+
+        let auth = apply_live_runtime_probes(&mut status, false, |_| "authorization required");
+        assert_eq!(auth, Some("authorization required"));
+        assert_eq!(
+            status.fleet.as_ref().unwrap().runtimes[0].endpoint_health,
+            "authorization required"
+        );
+        assert!(
+            !status
+                .fleet
+                .as_ref()
+                .unwrap()
+                .can_dispatch(&status, probe::endpoint(GpuTier::T4))
+        );
+    }
+
+    #[test]
+    fn live_probe_keeps_funded_managed_runtime_dispatchable_and_blocks_stale_or_unauth() {
+        let url = probe::endpoint(GpuTier::T4).to_owned();
+        let make_managed = |state, health: &str| ColabStatus {
+            status: state,
+            gpu_tier: Some(GpuTier::T4),
+            daily_settled_cu: Some(2.0),
+            daily_cu_cap: Some(20.0),
+            fleet: Some(RuntimeFleet {
+                max_concurrent_runtimes: 2,
+                runtimes: vec![RuntimeInfo {
+                    runtime_id: "t4-qwen4-abliterated".into(),
+                    tier: GpuTier::T4,
+                    status: state,
+                    endpoint_url: Some(url.clone()),
+                    endpoint_health: health.into(),
+                    pinned: true,
+                    lease_id: Some("standing".into()),
+                    job: Some("build".into()),
+                    busy: Some(false),
+                    idle_timeout_s: Some(60),
+                    settled_cu: 2.0,
+                    committed_cu: Some(6.0),
+                    cu_per_hour: Some(1.32),
+                    teardown_verified: false,
+                }],
+                cu_per_hour: Some(1.32),
+                committed_cu: Some(6.0),
+                active_workers: Some(0),
+            }),
+            ..ColabStatus::unknown()
+        };
+
+        // Running managed runtime probed healthy remains dispatchable.
+        let mut funded = make_managed(ColabRuntimeState::Running, "ready");
+        assert_eq!(
+            apply_live_runtime_probes(&mut funded, true, |_| "healthy"),
+            Some("healthy")
+        );
+        assert!(funded.fleet.as_ref().unwrap().can_dispatch(&funded, &url));
+
+        // Running managed runtime probed "authorization required" fails closed.
+        assert_eq!(
+            apply_live_runtime_probes(&mut funded, true, |_| "authorization required"),
+            Some("authorization required")
+        );
+        assert!(!funded.fleet.as_ref().unwrap().can_dispatch(&funded, &url));
+
+        // Stale managed runtime (Unknown) is not promoted to Running/healthy and fails closed.
+        let mut stale = make_managed(ColabRuntimeState::Unknown, "unknown");
+        assert_eq!(
+            apply_live_runtime_probes(&mut stale, true, |_| "healthy"),
+            None
+        );
+        assert_eq!(stale.status, ColabRuntimeState::Unknown);
+        assert_eq!(
+            stale.fleet.as_ref().unwrap().runtimes[0].status,
+            ColabRuntimeState::Unknown
+        );
+        assert!(!stale.fleet.as_ref().unwrap().can_dispatch(&stale, &url));
     }
 }

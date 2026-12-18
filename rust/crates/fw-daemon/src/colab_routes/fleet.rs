@@ -23,6 +23,10 @@ impl RuntimeInfo {
     pub(crate) fn active(&self) -> bool {
         self.status != ColabRuntimeState::Stopped
     }
+
+    pub(crate) fn is_dispatch_ready_health(&self) -> bool {
+        matches!(self.endpoint_health.as_str(), "ready" | "healthy")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -64,9 +68,15 @@ impl RuntimeFleet {
             (Some(spent), Some(reserved), Some(cap)) if spent + reserved <= cap
         );
         self.runtimes.iter().any(|r| {
+            let legacy_ready =
+                legacy && matches!(r.endpoint_health.as_str(), "ready" | "healthy" | "unknown");
+            let managed_ready = funded
+                && r.lease_id.as_deref().is_some_and(|l| !l.is_empty())
+                && r.is_dispatch_ready_health()
+                && r.committed_cu.is_some();
             r.status == ColabRuntimeState::Running
                 && (url.is_empty() || r.endpoint_url.as_deref() == Some(url))
-                && (legacy || (funded && r.endpoint_health == "ready" && r.committed_cu.is_some()))
+                && (legacy_ready || managed_ready)
         })
     }
 

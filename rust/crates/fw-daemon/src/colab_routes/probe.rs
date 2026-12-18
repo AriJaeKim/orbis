@@ -62,12 +62,12 @@ pub(super) fn runtime_health(tier: GpuTier) -> &'static str {
 }
 
 #[cfg(test)]
-pub(super) fn cached_runtime_health(_tier: GpuTier) -> &'static str {
+pub(crate) fn cached_runtime_health(_tier: GpuTier) -> &'static str {
     "unknown"
 }
 
 #[cfg(not(test))]
-pub(super) fn cached_runtime_health(tier: GpuTier) -> &'static str {
+pub(crate) fn cached_runtime_health(tier: GpuTier) -> &'static str {
     use std::collections::HashMap;
     static CACHE: Mutex<Option<HashMap<&'static str, (Instant, &'static str)>>> = Mutex::new(None);
     let Ok(mut guard) = CACHE.lock() else {
