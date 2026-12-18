@@ -408,7 +408,7 @@ pub(super) fn respond_session(
             match svc.get_delegate(id) {
                 Ok(delegate) => json_response(
                     200,
-                    &json!({"schema_version": SCHEMA_VERSION, "delegate": delegate}),
+                    &sanitize(&json!({"schema_version": SCHEMA_VERSION, "delegate": delegate})),
                 ),
                 Err(e) => map_service_error(e),
             }
@@ -428,7 +428,7 @@ pub(super) fn respond_session(
             match svc.cancel_delegate(id, reason, now) {
                 Ok(delegate) => json_response(
                     200,
-                    &json!({"schema_version": SCHEMA_VERSION, "delegate": delegate}),
+                    &sanitize(&json!({"schema_version": SCHEMA_VERSION, "delegate": delegate})),
                 ),
                 Err(e) => map_service_error(e),
             }

@@ -7,7 +7,62 @@ pub(super) enum Delivery {
     Pending(StoreError),
 }
 
+#[derive(Default)]
+pub(super) struct Retries {
+    failed: HashMap<String, (CompletionEvent, Option<String>)>,
+    notified: std::collections::HashSet<String>,
+}
+
 impl CoordinatedSink {
+    pub(super) fn attempt(
+        &self,
+        mut event: CompletionEvent,
+        reply: Option<&str>,
+    ) -> Result<(), StoreError> {
+        // Serialize the delivery decision with notification bookkeeping, never callbacks.
+        let mut retries = self
+            .retries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = event.run_id.clone();
+        let result = self.deliver(&mut event);
+        let prior = retries.failed.remove(&id);
+        let reply = prior.as_ref().and_then(|(_, r)| r.as_deref()).or(reply);
+        let (notify, outcome) = match result {
+            Ok(Delivery::Saved) => {
+                self.remember(event.clone());
+                (!retries.notified.remove(&id), Ok(()))
+            }
+            Ok(Delivery::Duplicate) => {
+                retries.notified.remove(&id);
+                return Ok(());
+            }
+            Ok(Delivery::Pending(e)) => (retries.notified.insert(id), Err(e)),
+            Err(e) => {
+                if !matches!(
+                    e,
+                    StoreError::InvalidInput(_) | StoreError::InvalidTransition { .. }
+                ) {
+                    retries.failed.insert(id, (event, reply.map(str::to_owned)));
+                }
+                return Err(e);
+            }
+        };
+        drop(retries);
+        if !notify {
+            return outcome;
+        }
+        let slots = self
+            .subscribers
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        for slot in slots {
+            slot.sink.emit_with_reply(event.clone(), reply);
+        }
+        outcome
+    }
+
     /// Persist terminal state + pending bit before either delivery. The parent
     /// and inbox each have stable identities across both crash boundaries.
     pub(super) fn deliver(&self, event: &mut CompletionEvent) -> Result<Delivery, StoreError> {
@@ -110,12 +165,22 @@ impl CoordinatedSink {
             .clone();
         // Stream rather than accumulating historical outputs in memory.
         let mut failure = None;
+        let failed: Vec<_> = self
+            .retries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .failed
+            .values()
+            .map(|(event, _)| event.clone())
+            .collect();
+        for event in failed {
+            if let Err(e) = self.attempt(event, None) {
+                failure = Some(e);
+            }
+        }
         store.pending_completions(|run| {
-            let mut event = from_run(&run);
-            match self.deliver(&mut event) {
-                Ok(Delivery::Saved) => self.remember(event),
-                Ok(Delivery::Duplicate) => {}
-                Ok(Delivery::Pending(e)) | Err(e) => failure = Some(e),
+            if let Err(e) = self.attempt(from_run(&run), None) {
+                failure = Some(e);
             }
         })?;
         failure.map_or(Ok(()), Err)
@@ -216,7 +281,7 @@ mod tests {
     use crate::storage::tests::temp_root;
     use std::fs;
 
-    fn failed_delivery(label: &str) -> (PathBuf, ThreadStore, SessionService) {
+    fn running(label: &str) -> (PathBuf, ThreadStore, SessionService, Arc<StubAgentRunner>) {
         let dir = temp_root(label);
         let store = ThreadStore::open(&dir).unwrap();
         let stub = Arc::new(StubAgentRunner::new());
@@ -244,6 +309,43 @@ mod tests {
             Utc::now(),
         )
         .unwrap();
+        (dir, store, svc, stub)
+    }
+
+    #[test]
+    fn failed_transition_replays_and_notifies_once() {
+        let (dir, store, svc, stub) = running("retry-transition");
+        let recorder = Arc::new(crate::runner::RecordingSink::new());
+        svc.subscribe(recorder.clone());
+        let path = dir.join("sessions/delegates/delivery.json");
+        let backup = dir.join("saved.json");
+        fs::rename(&path, &backup).unwrap();
+        stub.finish_success("delivery", "done").unwrap();
+        assert!(recorder.events().is_empty());
+        fs::rename(backup, path).unwrap();
+        svc.recover_completions().unwrap();
+        svc.recover_completions().unwrap();
+        assert!(store.get_delegate("delivery").unwrap().state.is_terminal());
+        assert_eq!(recorder.events().len(), 1);
+        assert_once(&svc);
+    }
+
+    #[test]
+    fn pending_delivery_notifies_only_once_across_recovery() {
+        let (dir, _, svc, stub) = running("pending-notify");
+        let recorder = Arc::new(crate::runner::RecordingSink::new());
+        svc.subscribe(recorder.clone());
+        fs::write(dir.join("completion-outbox.json"), "bad").unwrap();
+        stub.finish_success("delivery", "done").unwrap();
+        assert_eq!(recorder.events().len(), 1);
+        repair(&dir);
+        svc.recover_completions().unwrap();
+        assert_eq!(recorder.events().len(), 1);
+        assert_once(&svc);
+    }
+
+    fn failed_delivery(label: &str) -> (PathBuf, ThreadStore, SessionService) {
+        let (dir, store, svc, stub) = running(label);
         fs::write(dir.join("completion-outbox.json"), "bad").unwrap();
         stub.finish_success("delivery", "done").unwrap();
         assert!(store.delivery_pending("delivery").unwrap());

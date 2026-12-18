@@ -69,6 +69,7 @@ impl SubscriberSlot {
 pub(super) struct CoordinatedSink {
     managed_policy_path: PathBuf,
     store: Arc<Mutex<ThreadStore>>,
+    retries: Arc<Mutex<delivery::Retries>>,
     wakeups: Arc<Mutex<Vec<CompletionEvent>>>,
     subscribers: Arc<Mutex<Vec<SubscriberSlot>>>,
     cancel_reasons: Arc<Mutex<HashMap<String, String>>>,
@@ -119,27 +120,9 @@ impl CompletionSink for CoordinatedSink {
         {
             event.summary = Some(reason);
         }
-        match self.deliver(&mut event) {
-            Ok(delivery::Delivery::Saved) => self.remember(event.clone()),
-            Ok(delivery::Delivery::Duplicate) => return,
-            // A verified terminal run can still wake its live waiters.
-            Ok(delivery::Delivery::Pending(e)) => {
-                self.request_retry();
-                eprintln!("completion pending retry: {e}");
-            }
-            Err(e) => {
-                self.request_retry();
-                eprintln!("delegate completion delivery failed: {e}");
-                return;
-            }
-        }
-        let slots = self
-            .subscribers
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        for slot in slots {
-            slot.sink.emit_with_reply(event.clone(), reply);
+        if let Err(e) = self.attempt(event, reply) {
+            self.request_retry();
+            eprintln!("completion pending retry: {e}");
         }
     }
 
@@ -168,6 +151,7 @@ pub struct SessionService {
     pub(crate) verify_endpoint_enabled: bool,
     runner: Option<Arc<dyn AgentRunner>>,
     pub(super) managed_policy_path: PathBuf,
+    retries: Arc<Mutex<delivery::Retries>>,
     wakeups: Arc<Mutex<Vec<CompletionEvent>>>,
     subscribers: Arc<Mutex<Vec<SubscriberSlot>>>,
     cancel_reasons: Arc<Mutex<HashMap<String, String>>>,
@@ -209,6 +193,7 @@ impl SessionService {
             verify_endpoint_enabled: false,
             runner,
             managed_policy_path: managed_policy_path(PolicyPlatform::current()),
+            retries: Arc::default(),
             wakeups: Arc::new(Mutex::new(Vec::new())),
             subscribers: Arc::new(Mutex::new(Vec::new())),
             cancel_reasons: Arc::new(Mutex::new(HashMap::new())),
@@ -342,6 +327,7 @@ impl SessionService {
         Arc::new(CoordinatedSink {
             managed_policy_path: self.managed_policy_path.clone(),
             store: self.store.clone(),
+            retries: self.retries.clone(),
             wakeups: self.wakeups.clone(),
             subscribers: self.subscribers.clone(),
             cancel_reasons: self.cancel_reasons.clone(),

@@ -86,14 +86,14 @@ pub(crate) fn never_hold_slow(status: &Value, toggles: Option<&ToggleState>, pro
 }
 
 fn pacing_override(status: &Value, toggles: Option<&ToggleState>, provider: &str, modes: &[&str]) -> bool {
-    std::iter::once(provider)
-        .chain(provider_name_aliases(provider).iter().copied())
-        .any(|key| {
-            toggles
-                .and_then(|t| t.provider_pacing.get(key)?.mode.as_deref())
-                .or_else(|| status["provider_pacing_modes"][key].as_str())
-                .is_some_and(|mode| modes.contains(&mode))
-        })
+    let mut keys = std::iter::once(provider).chain(provider_name_aliases(provider).iter().copied());
+    if let Some(state) = toggles {
+        let mut explicit = keys.clone().filter_map(|key| state.provider_pacing.get(key)?.mode.as_deref()).peekable();
+        if explicit.peek().is_some() {
+            return explicit.all(|mode| modes.contains(&mode));
+        }
+    }
+    keys.any(|key| status["provider_pacing_modes"][key].as_str().is_some_and(|mode| modes.contains(&mode)))
 }
 
 pub(crate) fn endpoint_is_held(
@@ -164,6 +164,17 @@ pub(super) fn providers_with_hold_overlay(status: &Value, providers: &Value) -> 
     providers_with_effective_holds(status, providers, None)
 }
 
+#[test]
+fn qwen_hold_disables_all_local_aliases() {
+    let result = providers_with_effective_holds(
+        &serde_json::json!({"provider_pacing_modes":{"qwen4":"hold"}}),
+        &serde_json::json!({}), None,
+    );
+    for alias in provider_name_aliases("qwen4") {
+        assert_eq!(result[*alias]["enabled"], false);
+    }
+}
+
 pub(super) fn providers_with_effective_holds(
     status: &Value,
     providers: &Value,
@@ -175,6 +186,7 @@ pub(super) fn providers_with_effective_holds(
         ProviderKind::Codex,
         ProviderKind::Antigravity,
         ProviderKind::Bonsai,
+        ProviderKind::Qwen4,
     ] {
         if endpoint_is_held(status, providers, toggles, provider.as_str()) {
             for &alias in provider_aliases(provider) {
