@@ -66801,7 +66801,7 @@ function fwRecentWork(host, work) {
   }
 
   function resetToNewChat() {
-    clearThreadLoad();
+    if (typeof clearThreadLoad === 'function') clearThreadLoad();
     setActiveChatThread(null);
     window.__fwSyncComposerButtons?.();
     window.chatContext?.select();
