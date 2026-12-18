@@ -51103,11 +51103,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
   function fwsStatus(s) {
     const status = ScheduleRun.state(s);
-    if (["queued", "running", "pending", "skipped"].includes(status)) return ["amber", status.toUpperCase()];
-    if (status === "failed") return ["bad", "FAILED"];
-    if (status === "succeeded") return ["ok", "SUCCEEDED"];
+    if (["queued", "running", "pending"].includes(status)) return ["amber", status.toUpperCase()];
     if (s.status === "completed") return ["", "COMPLETED"];
-    return fwsEnabled(s) ? ["ok", "ACTIVE"] : ["", "PAUSED"];
+    if (status === "failed") return ["bad", "FAILED"];
+    if (!fwsEnabled(s)) return ["", "PAUSED"];
+    if (status === "skipped") return ["amber", "SKIPPED"];
+    if (status === "succeeded") return ["ok", "SUCCEEDED"];
+    return ["ok", "ACTIVE"];
+  }
+  function fwsDisplayStatus(s, idle) {
+    return (fwsEnabled(s) && idle) ? ["amber", "NOT RUNNING"] : fwsStatus(s);
   }
   async function fwsRun(id, name, btn, dlg) {
     if (!id || ScheduleRun.inFlight.has(id)) return;
@@ -51190,7 +51195,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const isFw = kind === "fw";
     const name = String(isFw ? (item.name || item.id) : (item.title || item.task_id || "task"));
     const running = isFw ? (item.running || item.last_run_status === "running") : (item.last_run_status === "running");
-    const stv = isFw ? fwsStatus(item) : (running ? ["amber", "RUNNING"] : !item.enabled ? ["", "PAUSED"] : item.last_run_status === "failed" ? ["bad", "FAILED"] : ["ok", "ACTIVE"]);
+    const stv = isFw ? fwsDisplayStatus(item, !canRun) : (running ? ["amber", "RUNNING"] : !item.enabled ? ["", "PAUSED"] : item.last_run_status === "failed" ? ["bad", "FAILED"] : ["ok", "ACTIVE"]);
 
     const wrap = el("div", "fws-form");
     const head = el("div", "fws-dlg-head");
@@ -51291,7 +51296,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const name = String(s.name || s.id);
       const isOn = fwsEnabled(s);
       const nextIso = fwsIsoFrom(s.next_run_at, s.next_run_at_ms);
-      const stv = (isOn && idle) ? ["amber", "NOT RUNNING"] : fwsStatus(s);
+      const stv = fwsDisplayStatus(s, idle);
       const row = el("div", "list-row fws-compact-row");
       row.dataset.id = s.id;
       row.setAttribute("role", "button");

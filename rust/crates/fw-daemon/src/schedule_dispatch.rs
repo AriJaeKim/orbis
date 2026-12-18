@@ -495,11 +495,12 @@ impl ScheduleRoutes {
                         },
                     )
                 };
-                let effort = req
-                    .effort
-                    .as_deref()
-                    .filter(|_| computed)
-                    .and_then(crate::dispatch_eval::EffortLevel::parse);
+                let effort = delegate_schedule_effort(
+                    computed,
+                    requested_auto,
+                    &req.provider,
+                    req.effort.as_deref(),
+                );
                 let mut remaining = if requested_auto && !computed {
                     let managed = crate::managed::load(Some(&self.web))
                         .map_err(|_| crate::managed::UNAVAILABLE)?;
@@ -678,6 +679,18 @@ fn delegate_auto_fallback_providers(
     );
     crate::web_host_routes::disable_provider_in_map(&mut remaining, pinned_provider);
     remaining
+}
+
+fn delegate_schedule_effort(
+    computed: bool,
+    requested_auto: bool,
+    provider: &str,
+    effort: Option<&str>,
+) -> Option<crate::dispatch_eval::EffortLevel> {
+    effort
+        .filter(|_| computed || (!requested_auto && provider != "auto"))
+        .map(str::trim)
+        .and_then(crate::dispatch_eval::EffortLevel::parse)
 }
 
 fn allow_pinned_console_quota_fallback(

@@ -441,3 +441,35 @@ fn delegate_auto_fallback_providers_filters_bonsai_ineligible_and_pinned() {
     assert_eq!(filtered["claude"]["enabled"], false);
     assert_eq!(filtered["antigravity"]["enabled"], true);
 }
+
+#[test]
+fn delegate_schedule_effort_preserves_pinned_and_computed_effort() {
+    use crate::dispatch_eval::EffortLevel;
+
+    // Pinned (non-computed) delegates preserve explicitly configured reasoning effort.
+    assert_eq!(
+        delegate_schedule_effort(false, false, "codex", Some("high")),
+        Some(EffortLevel::High)
+    );
+    assert_eq!(
+        delegate_schedule_effort(false, false, "claude", Some(" low ")),
+        Some(EffortLevel::Low)
+    );
+    assert_eq!(
+        delegate_schedule_effort(false, false, "agy", Some("medium")),
+        Some(EffortLevel::Medium)
+    );
+    // Computed delegates preserve their computed effort.
+    assert_eq!(
+        delegate_schedule_effort(true, true, "codex", Some("high")),
+        Some(EffortLevel::High)
+    );
+    // Non-computed auto delegates defer effort selection to delegate_placement,
+    // including when they inherit a concrete default provider.
+    assert_eq!(delegate_schedule_effort(false, true, "auto", Some("high")), None);
+    assert_eq!(delegate_schedule_effort(false, true, "codex", Some("high")), None);
+    assert_eq!(delegate_schedule_effort(false, false, "auto", Some("high")), None);
+    // Missing or unsupported effort values yield None.
+    assert_eq!(delegate_schedule_effort(false, false, "codex", None), None);
+    assert_eq!(delegate_schedule_effort(false, false, "codex", Some("turbo")), None);
+}
