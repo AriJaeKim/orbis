@@ -269,13 +269,17 @@ impl Catalog {
         Ok(catalog)
     }
 
-    fn configure(&mut self, root: &Path, entry: Entry) -> Result<()> {
+    fn upsert(&mut self, root: &Path, entry: Entry) -> Result<()> {
         entry.key.path(root)?;
         if !validate_label(&entry.name) {
             return Err(INVALID);
         }
         self.entries.retain(|e| e.key != entry.key);
         self.entries.push(entry);
+        self.configure(root)
+    }
+
+    fn configure(&self, root: &Path) -> Result<()> {
         self.inventory(root)?;
         let bytes = serde_json::to_vec(self).map_err(|_| UNAVAILABLE)?;
         if bytes.len() > MAX_CATALOG_BYTES {
@@ -960,7 +964,7 @@ fn execute(root: &Path, request: Option<Request>, personal_enabled: bool) -> Res
             Ok(json!({"collections":collections, "personal_enabled":personal_enabled}))
         }
         Some(Request::Configure { collection }) => {
-            catalog.configure(root, collection)?;
+            catalog.upsert(root, collection)?;
             Ok(json!({"ok":true}))
         }
         Some(Request::Upsert {
@@ -1063,6 +1067,8 @@ pub(crate) fn respond(
 
 #[cfg(test)]
 mod tests;
+mod registration;
+pub(crate) use registration::register_projects;
 
 #[test]
 fn expired_search_does_not_wait_for_collection_lock() {

@@ -1,5 +1,6 @@
 //! Recreate the FTS projection from the active local symbol inventory.
 use crate::{
+    dynamic_rag::RagPolicyStore,
     http::{Head, Response, error, json_response},
     live_routes::LiveServices,
     rag_sqlite::{SQLITE_BUSY_TIMEOUT_MS, SQLITE_PROGRESS_VM_STEPS, validate_sidecars_no_reparse},
@@ -27,16 +28,31 @@ pub(crate) struct Rebuild(Mutex<Job>);
 struct Job {
     id: u64,
     running: bool,
-    result: Option<Result<usize, &'static str>>,
+    result: Option<Result<(usize, usize), &'static str>>,
 }
 
-pub(crate) fn respond(head: &Head<'_>, live: Option<&LiveServices>) -> Response {
+pub(crate) fn respond(
+    head: &Head<'_>,
+    live: Option<&LiveServices>,
+    policy: Option<&RagPolicyStore>,
+) -> Response {
     let Some(live) = live else {
         return error(503, "rag_unavailable");
     };
-    if head.query.is_some()
-        || (!head.body.is_empty() && serde_json::from_slice(head.body).ok() != Some(json!({})))
-    {
+    #[derive(Default, serde::Deserialize)]
+    #[serde(deny_unknown_fields, default)]
+    struct Request {
+        reindex: bool,
+    }
+    let request = if head.body.is_empty() {
+        Request::default()
+    } else {
+        let Ok(value) = serde_json::from_slice::<Request>(head.body) else {
+            return error(400, "invalid_request");
+        };
+        value
+    };
+    if head.query.is_some() {
         return error(400, "invalid_request");
     }
     let mut job = live.rebuild.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -49,12 +65,16 @@ pub(crate) fn respond(head: &Head<'_>, live: Option<&LiveServices>) -> Response 
         else {
             return error(503, "symbol_index_unavailable");
         };
+        let policy = policy.cloned();
+        let fw_dir = live.fw_dir.clone();
         let state = Arc::clone(&live.rebuild);
         let worker = std::thread::Builder::new()
             .name("rag-rebuild".into())
             .spawn(move || {
-                let result =
-                    std::panic::catch_unwind(|| rebuild(&path)).unwrap_or(Err("worker_failed"));
+                let result = std::panic::catch_unwind(|| {
+                    rebuild(&path, policy.as_ref(), fw_dir.as_deref(), request.reindex)
+                })
+                .unwrap_or(Err("worker_failed"));
                 let mut job = state.0.lock().unwrap_or_else(|e| e.into_inner());
                 job.running = false;
                 job.result = Some(result);
@@ -75,7 +95,7 @@ pub(crate) fn respond(head: &Head<'_>, live: Option<&LiveServices>) -> Response 
     json_response(
         200,
         &json!({"id":job.id,"state":state,
-        "symbols":job.result.and_then(Result::ok),"error":job.result.and_then(Result::err)}),
+        "symbols":job.result.and_then(Result::ok).map(|r|r.0),"docs":job.result.and_then(Result::ok).map(|r|r.1),"error":job.result.and_then(Result::err)}),
     )
 }
 
@@ -122,9 +142,9 @@ fn rebuild_docs(path: &Path, deadline: Instant) -> Result<usize, &'static str> {
     })
 }
 
-fn rebuild(path: &Path) -> Result<usize, &'static str> {
+fn project_symbols(path: &Path) -> Result<usize, &'static str> {
     let deadline = Instant::now() + REBUILD_TIMEOUT;
-    let sym_result = write_immediate(path, deadline, "rebuild_timeout", true, |tx| {
+    write_immediate(path, deadline, "rebuild_timeout", true, |tx| {
         // Keep the same rowids and token fields used by the symbol producer.
         tx.execute("DELETE FROM symbols_fts", [])?;
         let rows = tx.execute("INSERT INTO symbols_fts(rowid,name,signature,doc_summary,path)
@@ -137,17 +157,32 @@ fn rebuild(path: &Path) -> Result<usize, &'static str> {
             [],
         )?;
         Ok(rows)
-    });
-    match sym_result {
-        Err("empty_symbol_inventory") => {
-            if let Some(docs_path) = sibling_docs_path(path) {
-                rebuild_docs(&docs_path, deadline)
-            } else {
-                Err("empty_symbol_inventory")
-            }
+    })
+}
+
+fn rebuild(
+    path: &Path,
+    policy: Option<&RagPolicyStore>,
+    fw_dir: Option<&Path>,
+    force: bool,
+) -> Result<(usize, usize), &'static str> {
+    if !force {
+        match project_symbols(path) {
+            Err("empty_symbol_inventory") => {}
+            result => return result.map(|n| (n, 0)),
         }
-        other => other,
     }
+    if let Some(store) = policy {
+        crate::rag_indexer::reindex(path, store, fw_dir)?;
+        match project_symbols(path) {
+            Err("empty_symbol_inventory") => {}
+            result => return result.map(|n| (n, 0)),
+        }
+    } else if force {
+        return Err("policy_unavailable");
+    }
+    let docs = sibling_docs_path(path).ok_or("empty_symbol_inventory")?;
+    rebuild_docs(&docs, Instant::now() + REBUILD_TIMEOUT).map(|n| (0, n))
 }
 
 pub(crate) fn write_immediate<T>(
@@ -486,6 +521,28 @@ mod tests {
     }
 
     #[test]
+    fn rebuild_refills_empty_inventory_even_with_unchanged_hashes() {
+        let dir = temp_root("rebuild-source");
+        let path = seeded_index(&dir);
+        let fixture = crate::rag_indexer::Fixture::new();
+        let root = fixture.0.join("src");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("lib.rs"), "pub fn recovered() {}").unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO repos VALUES('demo',?)",
+            [root.to_str().unwrap()],
+        )
+        .unwrap();
+        let store = RagPolicyStore::new(&dir);
+        for force in [true, false] {
+            db.execute("DELETE FROM symbols", []).unwrap();
+            assert_eq!(rebuild(&path, Some(&store), Some(&dir), force), Ok((1, 0)));
+            assert_eq!(fts_rows(&path), 1);
+        }
+    }
+
+    #[test]
     fn rebuild_falls_back_to_sibling_docs_when_symbols_empty() {
         let dir = temp_root("rag-rebuild-docs-fallback");
         let sym_path = seeded_index(&dir);
@@ -504,8 +561,9 @@ mod tests {
             )
             .unwrap();
 
-        let rebuilt = rebuild(&sym_path).expect("sibling docs.sqlite3 fallback should succeed");
-        assert_eq!(rebuilt, 2);
+        let rebuilt = rebuild(&sym_path, None, None, false)
+            .expect("sibling docs.sqlite3 fallback should succeed");
+        assert_eq!(rebuilt, (0, 2));
 
         let hits: i64 = docs_db
             .query_row(

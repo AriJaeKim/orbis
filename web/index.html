@@ -53490,7 +53490,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     refresh.type = "button";
     const rebuild = el("button", "frc-btn", "Rebuild Index");
     rebuild.type = "button";
-    rebuild.title = "Rebuild full-text search from stored symbols";
+    rebuild.title = "Rebuild search and scan sources if the symbol inventory is empty";
     const sync = el("button", "frc-btn", "Sync Files");
     sync.type = "button";
     sync.title = "Index changed source files in registered repositories";
@@ -53764,7 +53764,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         while (job.state === "running") {
           const elapsed = Date.now() - started;
           if (elapsed >= CFG.rebuildWaitMs) throw new Error("Timed out waiting for status");
-          progress.textContent = syncing ? fmtInt(job.files_scanned || 0) + " files scanned" : "Rebuilding search from stored symbols... " + Math.floor(elapsed / CFG.msPerSecond) + " s";
+          progress.textContent = syncing ? fmtInt(job.files_scanned || 0) + " files scanned" : "Rebuilding search... " + Math.floor(elapsed / CFG.msPerSecond) + " s";
           await new Promise(resolve => setTimeout(resolve, CFG.rebuildPollMs));
           job = await run("GET");
           if (job.id !== id) throw new Error(label + " status changed");
@@ -53779,7 +53779,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (!loaded) apply(latest);
         progress.textContent = syncing
           ? "Synced " + fmtInt(job.files_updated) + " files, " + fmtInt(job.files_skipped_unchanged) + " unchanged, " + fmtInt(job.symbols_indexed) + " symbols indexed"
-          : "Search index rebuilt - " + fmtInt(job.symbols) + " stored symbols";
+          : "Search index rebuilt - " + fmtInt(job.symbols) + " stored symbols" + (job.docs ? ", " + fmtInt(job.docs) + " document chunks" : "");
       } catch (error) {
         progress.textContent = label + " unconfirmed - " + error.message;
       } finally {

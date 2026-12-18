@@ -52,6 +52,9 @@ impl<'a> Policy<'a> {
 }
 
 pub(super) fn remove(tx: &Transaction<'_>, repo: &str, file: &str, edges: bool) -> rusqlite::Result<()> {
+    // Queue only changed files. prune_vectors rechecks shared and restored digests.
+    tx.execute("INSERT OR IGNORE INTO rag_pending_vector_purge(project,digest)
+        SELECT repo,embed_digest FROM symbols WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=? AND embed_digest<>''",params![repo,file])?;
     // An older index may lose its last Markdown file before its first native doc sync.
     if language(Path::new(file)) == Some("markdown") && tx.table_exists(None, "fw_doc_files")? {
         super::documents::remove(tx, repo, file)?;
@@ -104,7 +107,7 @@ pub(super) fn unregistered(tx: &Transaction<'_>, edges: bool) -> Result<(usize, 
     Ok((files.len(), removed))
 }
 
-fn has_column(tx: &Transaction<'_>, table: &str, col: &str) -> Result<bool> {
+pub(super) fn has_column(tx: &Transaction<'_>, table: &str, col: &str) -> Result<bool> {
     tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)",
         [table, col],
@@ -357,8 +360,9 @@ pub(super) fn documents(
             // unsafe parent isn't evidence of deletion. Only NotFound is.
             if personal_rag::try_explicitly_excluded(&target, &policy.excluded).map_err(io_error)?
                 || policy.withdrawn.contains(&target, root).map_err(io_error)?
-                || storage::verify_file_no_reparse(&target)
+                || (storage::verify_file_no_reparse(&target)
                     .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    && root.is_none_or(Path::is_dir))
             {
                 count += insert.execute([source, file])?;
             }
