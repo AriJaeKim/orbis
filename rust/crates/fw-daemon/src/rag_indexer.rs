@@ -673,235 +673,9 @@ mod document_tests;
 mod purge;
 use purge::remove;
 
-fn sync(
-    path: &Path,
-    store: &RagPolicyStore,
-    state: &SyncJob,
-    fw_dir: Option<&Path>,
-) -> Result<Progress, &'static str> {
-    let deadline = Instant::now() + SYNC_TIMEOUT;
-    let policy = purge::Policy::load(store)?;
-    let mut progress = Progress::default();
-
-    let docs = path.with_file_name("docs.sqlite3");
-    if path == docs {
-        progress.files_pruned = purge::documents(
-            &docs,
-            &Default::default(),
-            &BTreeSet::new(),
-            deadline,
-            &policy,
-            fw_dir,
-        )?;
-        return Ok(progress);
-    }
-    let (removed, pending) = crate::rag_rebuild::sync_index(path, deadline, |tx| {
-        progress = Progress::default();
-        let mut entries = 0;
-        let mut bytes = 0;
-        let mut last_report = Instant::now();
-        policy.revalidate()?;
-        projects::register(tx, store.state_dir(), &policy)?;
-        let repos = file_policy::registered_roots(tx, "repos")?;
-        let edges: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='edges')",
-            [],
-            |r| r.get(0),
-        )?;
-        if edges {
-            tx.execute_batch("CREATE INDEX IF NOT EXISTS edges_source ON edges(repo,caller_file)")?;
-        }
-        let mut document_schema_ready = false;
-        let vectors = purge::capture(tx, "symbols", "repo")?;
-        let mut insert_file = tx.prepare(
-            "INSERT INTO files(repo,file,language,sha,mtime_ns,size,is_test) VALUES(?,?,?,?,?,?,?)",
-        )?;
-        let mut insert = tx.prepare(
-            "INSERT INTO symbols(repo,file,name,qualname,kind,start_line,end_line,signature,is_private,is_test,sha,name_words)
-             VALUES(?1,?2,?3,?3,?4,?5,?6,?7,?8,?9,?10,?3)"
-        )?;
-        let mut project = tx.prepare(
-            "INSERT INTO symbols_fts(rowid,name,signature,doc_summary,path)
-             SELECT id,name_words,signature,doc_summary,file FROM symbols WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?",
-        )?;
-        for (repo, root) in &repos {
-            if storage::verify_dir_no_reparse(root).is_err() {
-                // Skip a replaced root, but retain the rollback guard for unsafe ancestors.
-                if let Some(parent) = root.parent() {
-                    storage::verify_dir_no_reparse(parent).map_err(io_error)?;
-                }
-                continue;
-            }
-            if !root.try_exists().map_err(io_error)? {
-                continue;
-            }
-            let allowed = |p: &Path| policy.allows(p, root);
-            let mut old = tx
-                .prepare("SELECT file,sha FROM files WHERE repo COLLATE BINARY=? LIMIT ?")?
-                .query_map(params![repo, (MAX_ENTRIES + 1) as i64], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?
-                .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-            if old.len() > MAX_ENTRIES {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            let mut current_docs = None;
-            let mut dirs = Vec::new();
-            if allowed(root)? {
-                dirs.push(root.to_owned());
-            }
-            while let Some(dir) = dirs.pop() {
-                if !allowed(&dir)? {continue;}
-                storage::verify_dir_no_reparse(&dir).map_err(io_error)?;
-                for entry in fs::read_dir(&dir).map_err(io_error)? {
-                    entries += 1;
-                    if entries > MAX_ENTRIES || Instant::now() >= deadline {
-                        return Err(rusqlite::Error::InvalidQuery);
-                    }
-                    let path = entry.map_err(io_error)?.path();
-                    if !allowed(&path)? {
-                        continue;
-                    }
-                    let meta = fs::symlink_metadata(&path).map_err(io_error)?;
-                    if storage::is_reparse_or_symlink(&meta) {
-                        continue;
-                    }
-                    if meta.is_dir() {
-                        dirs.push(path);
-                        continue;
-                    }
-                    let Some(lang) = language(&path) else {
-                        continue;
-                    };
-                    if !meta.is_file() || meta.len() > MAX_FILE as u64 {
-                        continue;
-                    }
-                    let file = path
-                        .strip_prefix(root)
-                        .unwrap()
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    let data = storage::read(&path, MAX_FILE).map_err(io_error)?;
-                    if !allowed(&path)? || !storage::regular_exists_no_follow(&path).map_err(io_error)?
-                    {
-                        continue;
-                    }
-                    bytes += data.len();
-                    if bytes > MAX_BYTES {
-                        return Err(rusqlite::Error::InvalidQuery);
-                    }
-                    progress.files_scanned += 1;
-                    progress.languages.insert(lang);
-                    if progress.files_scanned == 1
-                        || last_report.elapsed() >= Duration::from_millis(100)
-                    {
-                        state.0.lock().unwrap_or_else(|e| e.into_inner()).progress =
-                            progress.clone();
-                        last_report = Instant::now();
-                    }
-                    let hash = format!("blake3:{}", blake3::hash(&data).to_hex());
-                    if lang == "markdown" && !document_schema_ready {
-                        documents::ensure_schema(tx)?;
-                        document_schema_ready = true;
-                    }
-                    if lang == "markdown" && current_docs.is_none() {
-                        current_docs = Some(documents::current(tx, repo)?);
-                    }
-                    if old.get(&file) == Some(&hash)
-                        && (lang != "markdown"
-                            || current_docs.as_ref().and_then(|d| d.get(&file)) == Some(&hash))
-                    {
-                        old.remove(&file);
-                        progress.files_skipped_unchanged += 1;
-                        continue;
-                    }
-                    let Ok(text) = std::str::from_utf8(&data) else {
-                        continue;
-                    };
-                    if text.contains('\0') {
-                        continue;
-                    }
-                    if old.remove(&file).is_some() {
-                        remove(tx, repo, &file, edges)?;
-                    }
-                    let remaining = MAX_SYMBOLS - progress.symbols_indexed;
-                    let symbols = if lang == "markdown" {
-                        documents::index(tx, repo, &file, &hash, text, remaining)?
-                    } else {
-                        extract(text, lang, remaining)?
-                    };
-                    let test = file.split('/').any(|part| {
-                        matches!(part, "test" | "tests")
-                            || part.starts_with("test_")
-                            || part.contains(".test.")
-                            || part.ends_with("_test.py")
-                    });
-                    let modified = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_nanos() as i64);
-                    insert_file.execute(params![
-                        repo,
-                        file,
-                        lang,
-                        hash,
-                        modified,
-                        data.len() as i64,
-                        test
-                    ])?;
-                    progress.files_updated += 1;
-                    progress.symbols_indexed += symbols.len();
-                    for sym in symbols {
-                        insert.execute(params![
-                            repo,
-                            file,
-                            sym.name,
-                            sym.kind,
-                            sym.start as i64,
-                            sym.end as i64,
-                            sym.signature,
-                            sym.name.starts_with('_'),
-                            test,
-                            hash
-                        ])?;
-                    }
-                    project.execute(params![repo, file])?;
-                }
-            }
-            // Only prune after successfully enumerating this entire repository.
-            for file in old.keys() {
-                let target = root.join(file);
-                // A failed probe aborts enumeration above. Remaining supported
-                // files are absent or excluded, including below redirects.
-                if language(Path::new(file)).is_some()
-                    || !allowed(&target)?
-                    || (Path::new(file).components().all(|c| matches!(c, std::path::Component::Normal(_)))
-                        && storage::verify_parent_no_reparse(&target).is_ok()
-                        && !storage::regular_exists_no_follow(&target).map_err(io_error)?)
-                {
-                    remove(tx, repo, file, edges)?;
-                    progress.files_pruned += 1;
-                }
-            }
-        }
-        let (pruned, removed) = purge::unregistered(tx, edges)?;
-        progress.files_pruned += pruned;
-        let pending = vectors && purge::stage_vectors(tx, "symbols", "repo")?;
-        policy.revalidate()?;
-        #[cfg(test)]
-        if let Some(change) = document_tests::AFTER_DISCOVERY.take() {
-            change();
-        }
-        Ok((removed, pending))
-    })?;
-    let documents = purge::sync_documents(path, &docs, &removed, deadline, &policy, fw_dir);
-    if pending {
-        purge::prune_vectors(path, deadline, true, fw_dir)?;
-    }
-    progress.files_pruned += documents?;
-    Ok(progress)
-}
+mod sweep;
+use sweep::sync;
+pub(crate) use sweep::reindex;
 
 fn io_error(err: std::io::Error) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(err))
@@ -1015,7 +789,7 @@ mod tests {
         )
         .unwrap();
         let job = SyncJob::default();
-        let run = || sync(&path, &store, &job, None).unwrap();
+        let run = || sync(&path, &store, &job, Some(store.state_dir())).unwrap();
         fs::write(root.join("one.rs"), "pub fn before() {}").unwrap();
         fs::write(
             root.join("two.py"),
@@ -1075,7 +849,7 @@ mod tests {
             "CREATE UNIQUE INDEX force_failure ON symbols((1)) WHERE name='afters' OR name='safe'",
         )
         .unwrap();
-        assert!(sync(&path, &store, &job, None).is_err());
+        assert!(sync(&path, &store, &job, Some(store.state_dir())).is_err());
         assert_eq!((hits("before"), hits("afters")), (1, 0));
         db.execute_batch("DROP INDEX force_failure").unwrap();
         assert_eq!(run().files_updated, 1);
@@ -1132,6 +906,10 @@ mod tests {
                 store: RagPolicyStore::new(&dir),
                 state: Arc::default(),
             }
+        }
+
+        pub(super) fn symbols_db(&self) -> rusqlite::Connection {
+            rusqlite::Connection::open(&self.path).unwrap()
         }
 
         pub(super) fn sync(&self) -> Result<Progress, &'static str> {

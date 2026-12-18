@@ -95,6 +95,13 @@ test("Refresh only reads status, rebuild polls then loads the committed timestam
   assert.equal(button.disabled, false);
 });
 
+test("document fallback reports chunks separately", async () => {
+  const { card, byText } = setup({ id: 1, state: "complete", symbols: 0, docs: 2 });
+  await card.load();
+  await byText("Rebuild Index").click();
+  assert.ok(byText("Search index rebuilt - 0 stored symbols, 2 document chunks"));
+});
+
 test("rebuild failure reports the reason and preserves stale status", async () => {
   const { card, byText } = setup({ id: 1, state: "failed", error: "index_busy_or_unwritable" });
   await card.load();

@@ -154,7 +154,12 @@ class ContractTests(unittest.TestCase):
                 "",
                 body,
             )
-            return set(re.findall(r"(?m)^\s*(?:pub(?:\(\w+\))?\s+)?(\w+)\s*:", body))
+            declarations = re.findall(
+                r'(?m)^(?:[ \t]*#\[serde\([^)]*?\brename\s*=\s*"(\w+)"[^)]*\)\]\s*\n)?'
+                r'[ \t]*(?:pub(?:\(\w+\))?\s+)?(\w+)\s*:',
+                body,
+            )
+            return {wire or field for wire, field in declarations}
 
         # The schedule HTTP wrapper flattens its inner request beside client_request_id.
         schedules = "schedules/types.rs"

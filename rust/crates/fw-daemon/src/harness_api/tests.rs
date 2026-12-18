@@ -1612,7 +1612,7 @@ fn standalone_prompt_without_thread_id_unchanged_and_bad_thread_id_fails_closed(
 fn main_console_history_only_loads_when_named_and_default_target_accepts_it() {
     let dir = temp_sessions_dir("main-console-privacy");
     let store = crate::threads::ThreadStore::open(&dir).unwrap();
-    let main = store.ensure_main_console().unwrap();
+    assert_eq!(store.ensure_main_console().unwrap().provider, "auto");
     store
         .append_message(
             crate::threads::MAIN_CONSOLE_THREAD_ID,
@@ -1644,10 +1644,10 @@ fn main_console_history_only_loads_when_named_and_default_target_accepts_it() {
         .contains("PRIVATE_MAIN_CONSOLE_TURN")));
     assert_eq!(msgs.len(), 2);
 
-    // The Main Console's own stored target/model must be accepted by the default harness config.
+    // The native harness takes a concrete target even when the console routes automatically.
     let body = json!({
-        "target": main.provider,
-        "model": main.model,
+        "target": DEFAULT_HARNESS_TARGET,
+        "model": DEFAULT_BONSAI_MODEL,
         "prompt": "follow up",
         "thread_id": "main-console"
     })

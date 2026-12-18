@@ -259,14 +259,17 @@ pub(super) fn respond_dispatch_evaluate(
         let ml = task.has_ml_context();
         policy.apply_delegate_constraints(ml, &task);
         policy.task = Some(task.clone());
+        let mut status = snap.status.clone();
         let (rules, prefer) = match toggles.map(ToggleStore::load).transpose() {
             Ok(Some(state)) => {
+                crate::runtime::overlay_persisted_pacing_modes(&mut status, &Value::Null, Some(&state));
                 policy.claude_ml_context_isolation = state.safety_guardrails.claude_ml_context_isolation;
                 (state.auto_routing_rules, state.prefer_local_colab_mesh_delegates)
             }
             Ok(None) => (crate::auto_task_routing::default_rules(), false),
             Err(_) => return Err(error(503, "auto_routing_unavailable")),
         };
+        let snap = &Snapshot { status: &status, providers: snap.providers };
         let rule = crate::auto_task_routing::resolve_task(&rules, &input.prompt, &policy);
         let mut decision = crate::web_host_routes::evaluate_worker(
             snap,
@@ -409,6 +412,14 @@ fn dispatch_evaluate_http_enforces_stall_limit_and_ml_isolation() {
         assert_eq!(resp.status, 200);
         serde_json::from_slice::<Value>(&resp.body).unwrap()
     };
+    let codex_reason = || {
+        evaluate(r#""stall_count":0"#)["considered_providers"].as_array().unwrap()
+            .iter().find(|p| p["provider"] == "codex").unwrap()["reason"].clone()
+    };
+    assert_ne!(codex_reason(), "provider_pacing_hold");
+    let patch = serde_json::from_value(json!({"provider_pacing":{"openai":{"mode":"hold"}}})).unwrap();
+    store.apply_patch(&patch, now.timestamp_millis()).unwrap();
+    assert_eq!(codex_reason(), "provider_pacing_hold");
     let stalled = evaluate(r#""stall_count":2"#);
     assert_eq!(stalled["reason"], "replan_required");
     assert_eq!(stalled["allowed"], false);

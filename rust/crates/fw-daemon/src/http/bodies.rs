@@ -2,13 +2,36 @@
 
 use super::*;
 
+fn default_thread_provider() -> String {
+    crate::threads::MAIN_CONSOLE_PROVIDER.into()
+}
+
+fn default_thread_model() -> String {
+    crate::threads::MAIN_CONSOLE_MODEL.into()
+}
+
+#[test]
+fn new_threads_default_to_auto_and_preserve_explicit_bonsai() {
+    let default: CreateThreadBody = serde_json::from_value(json!({"title": "New"})).unwrap();
+    assert_eq!(default.provider, "auto");
+    assert_eq!(default.model, "auto");
+
+    let explicit: CreateThreadBody = serde_json::from_value(json!({
+        "title": "Local", "provider": "bonsai", "model": "bonsai-2.5-27b"
+    })).unwrap();
+    assert_eq!(explicit.provider, "bonsai");
+    assert_eq!(explicit.model, "bonsai-2.5-27b");
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CreateThreadBody {
     #[serde(default)]
     pub(super) id: Option<String>,
     pub(super) title: String,
+    #[serde(default = "default_thread_provider")]
     pub(super) provider: String,
+    #[serde(default = "default_thread_model")]
     pub(super) model: String,
     #[serde(default)]
     pub(super) project_id: Option<String>,

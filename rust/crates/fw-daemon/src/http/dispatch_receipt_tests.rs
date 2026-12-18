@@ -394,7 +394,9 @@ fn dispatch_eval_shadow_routing_is_task_specific_and_preserves_pins() {
         Some(&delegate_guards::healthy()),
         None, None,
     ));
-    assert_eq!(denied["plan"]["reason"], "provider_pacing_denied", "{denied}");
+    // The saved hold removes Codex before probe reservation.
+    assert_eq!(denied["launch"], false);
+    assert_eq!(denied["plan"]["reason"], "recovery_probe_unavailable", "{denied}");
     let reserve = |alias_mode| {
         let snapshot = json!({"provider_pacing_modes":{"openai":alias_mode}});
         delegate_guards::reserve(Some(&toggles), &svc, None, &snapshot, "codex", false, now)
@@ -426,7 +428,7 @@ fn dispatch_eval_shadow_routing_is_task_specific_and_preserves_pins() {
 }
 
 #[test]
-fn read_only_reservation_skips_only_the_pr_limit() {
+fn delegate_guards_read_only_reservation_skips_only_the_pr_limit() {
     let (dir, svc, _) = session_harness();
     let toggles = ToggleStore::new(&dir);
     let now = Utc::now();
@@ -444,4 +446,26 @@ fn read_only_reservation_skips_only_the_pr_limit() {
     assert!(allowed(true, "normal"));
     assert!(!allowed(false, "normal"));
     assert!(!allowed(true, "hold"));
+    for (provider, alias) in [("qwen4", "local"), ("local", "qwen4_local"), ("colab", "qwen4_colab")] {
+        let status = json!({"provider_pacing_modes":{(alias):"HoLd"}});
+        assert!(delegate_guards::reserve(Some(&toggles), &svc, Some(&live), &status, provider, true, now).is_err());
+    }
+}
+
+#[test]
+fn session_routes_redact_delegate_cancel_and_get() {
+    let (_root, svc, _stub) = session_harness();
+    let hdr = auth(&format!("Bearer {TOKEN}"));
+    let task = br#"{"id":"del_safe","parent_thread_id":"main-console","provider":"claude","model":"claude-opus-4-6","prompt":"Analyze logs"}"#;
+    assert_eq!(send_session(Some(&svc), &post("/v1/delegates", &hdr, task)).status, 201);
+    let reason = br#"{"reason":"https://user:fixture@example.org"}"#;
+    for request in [
+        post("/v1/delegates/del_safe/cancel", &hdr, reason),
+        get("/v1/delegates/del_safe", &hdr),
+    ] {
+        let response = send_session(Some(&svc), &request);
+        assert_eq!(response.status, 200);
+        assert_eq!(body(&response)["delegate"]["summary"], "https://<redacted>@example.org");
+        assert!(!body(&response).to_string().contains("fixture"));
+    }
 }

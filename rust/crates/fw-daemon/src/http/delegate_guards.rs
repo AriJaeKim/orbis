@@ -54,16 +54,10 @@ pub(super) fn reserve(
         &serde_json::Value::Null,
         Some(&state),
     );
-    let aliases: &[&str] = match provider {
-        "claude" | "anthropic" => &["claude", "anthropic"],
-        "codex" | "openai" => &["codex", "openai"],
-        "gemini" | "agy" | "antigravity" => &["gemini", "antigravity", "agy"],
-        _ => &[provider],
-    };
     let mut pacing = ProviderGateDecision::Allow;
-    for &key in aliases {
+    for &key in std::iter::once(&provider).chain(crate::web_host_routes::provider_name_aliases(provider)) {
         match modes["provider_pacing_modes"][key].as_str() {
-            Some("hold") => {
+            Some(mode) if mode.trim().eq_ignore_ascii_case("hold") => {
                 pacing = ProviderGateDecision::Hold;
                 break;
             }

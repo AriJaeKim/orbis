@@ -2003,6 +2003,10 @@
               "null"
             ]
           },
+          "async": {
+            "default": false,
+            "type": "boolean"
+          },
           "attachments": {
             "default": [],
             "items": true,

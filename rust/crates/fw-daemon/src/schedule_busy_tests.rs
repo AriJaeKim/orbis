@@ -18,7 +18,7 @@
         let (dir, svc, _) = session_harness();
         let svc = Arc::new(svc);
         let thread = svc.get_thread("main-console").unwrap();
-        assert_ne!(thread.provider, "codex");
+        assert_eq!(thread.provider, "auto");
         let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
         let web = WebHostConfig::default().with_prompt_executor(Arc::new(RouteReply));
         let dispatcher = schedule_fixture(Arc::new(RouteReply));
@@ -50,7 +50,7 @@
         service.request_run(id, 2).unwrap();
         assert_eq!(service.drain_pending(2).succeeded, 1);
         let second = svc.get_thread(&sched_tid).unwrap();
-        assert_eq!(second.messages[3].content, format!("{}/{}", thread.provider, thread.model));
+        assert_eq!(second.messages[3].content, "antigravity/gemini-4-neon");
         assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
     }
 
@@ -100,7 +100,9 @@
         let web = WebHostConfig::default().with_prompt_executor(reply.clone());
         let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
             .with_cloud_fallback_snapshot(Arc::new(|| {
-                Some((json!({"provider_pacing_modes":{"codex":"hold"}}), json!({})))
+                let (mut status, providers) = delegate_snapshot()?;
+                status["provider_pacing_modes"] = json!({"codex":"hold"});
+                Some((status, providers))
             }));
         server.attach_schedule_routes(&dispatcher.routes, svc.clone(), Some(web.clone()));
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
@@ -528,7 +530,7 @@
             .with_prompt_executor(Arc::new(Reply("cat-reply".into())))
             .with_prompt_threads(svc.thread_store())
             .with_prompt_wake_inbox(svc.wake_inbox());
-        let status_json = json!({});
+        let status_json = dispatch_status(15.0, 20.0, 10.0);
         let providers_json = json!({});
         let resp = crate::web_host_routes::respond_api_prompt_with_stores(
             None,

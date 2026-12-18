@@ -264,6 +264,17 @@ fn rag_contents_and_probe_routes_bound_queries_and_fail_closed() {
     assert_eq!(pbody["hits"].as_array().unwrap().len(), 1);
     assert_eq!(pbody["savings_pct_est"], 90.0);
 
+    let scoped = route_with_live_services(
+        &http_get("/v1/rag/probe?q=http&project=unrelated", &auth_hdr()),
+        &snap,
+        Some(&services),
+        Some(&token),
+        Utc::now(),
+    );
+    assert_eq!(scoped.status, 200);
+    let body: Value = serde_json::from_slice(&scoped.body).unwrap();
+    assert_eq!(body["hits"], json!([]));
+
     // Oversized query -> 400
     let long_q = format!("/v1/rag/probe?q={}", "a".repeat(MAX_RAG_QUERY_BYTES + 10));
     let too_long = route_with_live_services(

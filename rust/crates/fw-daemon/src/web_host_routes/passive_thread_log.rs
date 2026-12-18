@@ -89,19 +89,17 @@ impl<'a> PassiveThreadLog<'a> {
     }
 
     /// Saves the outcome of the prompt, stamped with the completion time.
-    pub(super) fn finish(self, response: &Response) {
+    pub(super) fn finish(self, response: &Response) -> Option<String> {
         let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
         let code = body["error"]["code"].as_str().unwrap_or_default();
         // A confirmation is still the same user turn. Leaving the prompt last
         // lets begin() reuse it when the user chooses to continue inline.
         if response.status == 409 && code == "auto_delegate_requires_confirmation" {
-            return;
+            return None;
         }
         let (role, content) = if (200..300).contains(&response.status) {
-            match body["reply"].as_str().filter(|r| !r.trim().is_empty()) {
-                Some(reply) => ("assistant", reply.to_owned()),
-                None => return,
-            }
+            let reply = body["reply"].as_str().filter(|r| !r.trim().is_empty())?;
+            ("assistant", reply.to_owned())
         } else if code == INTERRUPTED_CODE {
             (NOTE_ROLE, "Prompt stopped.".to_owned())
         } else {
@@ -116,26 +114,30 @@ impl<'a> PassiveThreadLog<'a> {
             }
             Value::Object(fields)
         });
-        self.append(role, &stored_text(&content), metadata, Utc::now());
+        self.append(role, &stored_text(&content), metadata, Utc::now())
     }
 
-    fn append(&self, role: &str, content: &str, metadata: Option<Value>, now: DateTime<Utc>) {
+    fn append(&self, role: &str, content: &str, metadata: Option<Value>, now: DateTime<Utc>) -> Option<String> {
         if content.trim().is_empty() {
-            return;
+            return None;
         }
-        let Ok(threads) = self.store.lock() else { return };
+        let Ok(threads) = self.store.lock() else { return None };
         // The thread may have been archived, deleted, replaced or cleared while the provider ran.
         match threads.get_thread(&self.thread_id) {
             Ok(thread)
                 if thread.created_at == self.created_at
                     && clear_generation(&thread) == self.clear_generation
                     && is_ordinary_chat(&thread) => {}
-            _ => return,
+            _ => return None,
         }
-        if let Err(error) = super::prompt_inputs::append_prompt_with_metadata(
+        match super::prompt_inputs::append_prompt_with_metadata(
             &threads, &self.thread_id, role, content, metadata, now,
         ) {
-            eprintln!("warning: failed to save prompt outcome in thread: {error}");
+            Ok(message) => Some(message.id),
+            Err(error) => {
+                eprintln!("warning: failed to save prompt outcome in thread: {error}");
+                None
+            }
         }
     }
 }
@@ -171,6 +173,7 @@ mod tests {
         Fail(fn() -> PromptError),
         /// The user stops the prompt while the provider is running.
         Stopped,
+        Wait(Mutex<std::sync::mpsc::Receiver<()>>),
     }
 
     impl PromptExecutor for Reply {
@@ -178,6 +181,10 @@ mod tests {
             let reply = match self {
                 Self::Ok(reply) => reply.to_string(),
                 Self::Fail(make) => return Err(make()),
+                Self::Wait(rx) => {
+                    rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                    "saved".into()
+                }
                 Self::Stopped => {
                     PROMPT_INTERRUPT.with_borrow(|signal| {
                         signal.as_ref().unwrap().store(PROMPT_INTERRUPTED, Ordering::Release);
@@ -239,6 +246,41 @@ mod tests {
 
     fn pair(role: &str, content: &str) -> (String, String) {
         (role.to_owned(), content.to_owned())
+    }
+
+    #[test]
+    fn durable_turn_accepted_before_provider_finishes() {
+        use crate::http::{BearerToken, LoopbackServer};
+        use super::super::{durable_turn::Journal, tests::send_loopback_request};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (store, mut config) = setup("async", Reply::Wait(Mutex::new(rx)));
+        let journal = Arc::new(Journal::open(store.lock().unwrap().state_dir()).unwrap());
+        config.journal = Some(journal.clone());
+        let token = "0123456789abcdef0123456789abcdef";
+        let server = LoopbackServer::bind(0, Some(BearerToken::new(token).unwrap())).unwrap().with_web_host(config);
+        let snap = Snapshot { status: &json!({}), providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}) };
+        let body = json!({"prompt":"hello","provider":"claude","thread_id":"thr_chat","prompt_id":"p1","async":true}).to_string();
+        let request = format!("POST /v1/prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+        let raw = send_loopback_request(&server,&snap,request.as_bytes());
+        assert!(raw.starts_with("HTTP/1.1 202 Accepted"), "{raw}");
+        assert_eq!(serde_json::from_str::<Value>(raw.split_once("\r\n\r\n").unwrap().1).unwrap(),
+            json!({"ok":true,"accepted":true,"thread_id":"thr_chat","prompt_id":"p1"}));
+        assert_eq!(turns(&thread(&store)),vec![pair("user","hello")]);
+        assert_eq!(journal.lookup("p1").unwrap()["status"],"running");
+        tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while journal.lookup("p1").unwrap()["status"] == "running" {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut reader = WebHostConfig::new();
+        reader.journal = Some(journal);
+        let trace = super::super::respond_prompt_trace(Some("id=p1"), Some(&reader));
+        let payload: Value = serde_json::from_slice(&trace.body).unwrap();
+        assert_eq!(payload["status"], "completed");
+        assert_eq!(payload["turn"]["reply_id"], thread(&store).messages[1].id);
+        assert_eq!(payload["done"], true);
+        assert_eq!(turns(&thread(&store)),vec![pair("user","hello"),pair("assistant","saved")]);
     }
 
     #[test]

@@ -403,6 +403,8 @@ pub(crate) use held_prompt::*;
 /// Configuration and injectable backends for the Stage-1 web host routes.
 #[derive(Clone)]
 pub struct WebHostConfig {
+    pub(crate) journal: Option<Arc<durable_turn::Journal>>,
+    pub(crate) accept_prompt: Option<Arc<dyn Fn(Response) + Send + Sync>>,
     pub(crate) demo_mode: bool,
     pub web_ui_index_path: Option<PathBuf>,
     pub ui_dir: Option<PathBuf>,
@@ -511,6 +513,8 @@ pub(crate) use auto_fallback::*;
 /// and, for `log_in_thread` sends, the turn being saved in that thread.
 #[derive(Default)]
 struct PromptTurn<'a> {
+    durable: Option<durable_turn::Running>,
+    asynchronous: bool,
     delegation: Option<crate::http::PromptDelegation<'a>>,
     unthreaded: Option<UnthreadedPrompt<'a>>,
     active: Option<ActiveThreadPrompt<'a>>,
@@ -527,6 +531,7 @@ struct PromptTurn<'a> {
 pub(crate) mod routine;
 mod prompt_thread_admission;
 mod prompt_context;
+pub(crate) mod durable_turn;
 mod prompt_recording;
 mod prompt_dispatch;
 mod prompt_request_validation;
@@ -755,6 +760,7 @@ fn respond_api_prompt_inner<'a>(
         return vision_error_response(&vision_unavailable());
     }
 
+    turn.asynchronous = req.asynchronous;
     let touched_paths = req.touched_paths.clone();
     let (mut resolved, mut augmentation) = match prepare_prompt(
         req,
@@ -783,6 +789,16 @@ fn respond_api_prompt_inner<'a>(
         Ok(message) => message,
         Err(response) => return response,
     };
+    if turn.asynchronous {
+        if user_message.is_none() && turn.log.is_none() {
+            return error(503, "thread_message_unavailable");
+        }
+        if let Some(accept) = config.and_then(|cfg| cfg.accept_prompt.as_ref()) {
+            accept(json_response(202, &json!({
+                "ok":true, "accepted":true, "prompt_id":options.prompt_id, "thread_id":thread_id
+            })));
+        }
+    }
     let dispatch = prompt_dispatch::Dispatch {
         touched_paths: &touched_paths, explicit,
         executor, snap, managed: managed.as_ref(), assignment: assignment.as_deref(),
@@ -1001,10 +1017,9 @@ pub(crate) mod tests {
         let cfg = WebHostConfig::new()
             .with_prompt_threads(Arc::new(Mutex::new(store.clone())))
             .with_prompt_executor(executor.clone());
-        let providers =
-            json!({"bonsai":{"enabled":true,"models":[crate::native_harness::DEFAULT_BONSAI_MODEL]}});
+        let (status, providers) = cloud_snapshot_for_test()().unwrap();
         let snap = Snapshot {
-            status: &json!({}),
+            status: &status,
             providers: &providers,
         };
         for prompt in ["next", "again"] {
@@ -1217,7 +1232,7 @@ pub(crate) mod tests {
         serde_json::from_slice(&resp.body).expect("valid JSON response")
     }
 
-    fn send_loopback_request(
+    pub(super) fn send_loopback_request(
         server: &LoopbackServer,
         snap: &Snapshot<'_>,
         raw_request: &[u8],

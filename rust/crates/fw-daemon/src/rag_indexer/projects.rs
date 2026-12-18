@@ -28,7 +28,8 @@ pub(super) fn register(
     tx: &rusqlite::Connection,
     dir: &Path,
     policy: &purge::Policy<'_>,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<BTreeSet<String>> {
+    let mut active = BTreeSet::new();
     let rows = crate::http::projects::read_projects(&dir.join("projects.json"))
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
     tx.execute_batch(
@@ -45,7 +46,17 @@ pub(super) fn register(
         else {
             continue;
         };
+        let id = row["ragProjectId"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| row["id"].as_str())
+            .ok_or(rusqlite::Error::InvalidQuery)?;
         let path = Path::new(raw);
+        // An offline workspace is still registered. Clearing or changing it is explicit.
+        if !path.is_dir() && previous.get(id).is_some_and(|root| Path::new(root) == path) {
+            previous.remove(id);
+            continue;
+        }
         if storage::verify_dir_no_reparse(path).is_err()
             || !path.is_dir()
             || !policy.allows(path, path)?
@@ -64,11 +75,7 @@ pub(super) fn register(
         if !personal_rag::valid_path(root) || !policy.allows(resolved, resolved)? {
             continue;
         }
-        let id = row["ragProjectId"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| row["id"].as_str())
-            .ok_or(rusqlite::Error::InvalidQuery)?;
+        active.insert(id.to_owned());
         let owned_root = previous.get(id);
         let changed = tx.execute(
             "INSERT INTO repos(name,root) VALUES(?,?) ON CONFLICT(name) DO UPDATE
@@ -91,13 +98,76 @@ pub(super) fn register(
         )?;
         tx.execute("DELETE FROM rag_project_roots WHERE name=?", [name])?;
     }
-    Ok(())
+    Ok(active)
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::tests::AutoFixture;
     use super::*;
+
+    #[test]
+    fn offline_project_keeps_inventory_and_digest() {
+        let fx = AutoFixture::new("offline-project");
+        let fixture = Fixture::new();
+        let root = fixture.0.join("workspace");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("lib.rs"), "pub fn durable() {}").unwrap();
+        fs::write(
+            fx.store.state_dir().join("projects.json"),
+            json!([{"id":"alpha","name":"Alpha","workspace":root}]).to_string(),
+        )
+        .unwrap();
+        fx.sync().unwrap();
+        let db = rusqlite::Connection::open(&fx.path).unwrap();
+        let digest = || {
+            db.query_row(
+                "SELECT embed_digest FROM symbols WHERE repo='alpha' AND name='durable'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        let before = digest();
+        assert!(!before.is_empty());
+        fs::rename(&root, root.with_extension("offline")).unwrap();
+        fx.sync().unwrap();
+        assert_eq!(before, digest());
+        assert!(fx.fw_dir.join("index/vectors/collections.json").is_file());
+    }
+
+    #[test]
+    fn failed_repository_does_not_rollback_sibling() {
+        let fx = AutoFixture::new("isolated-repo");
+        let db = rusqlite::Connection::open(&fx.path).unwrap();
+        db.execute(
+            "INSERT INTO repos VALUES('aaa',?)",
+            [fx.root.to_str().unwrap()],
+        )
+        .unwrap();
+        db.execute_batch("CREATE UNIQUE INDEX reject_second ON symbols(repo) WHERE repo='aaa'")
+            .unwrap();
+        fs::write(
+            fx.root.join("lib.rs"),
+            "pub fn first() {}\npub fn second() {}",
+        )
+        .unwrap();
+        assert!(fx.sync().is_err());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM symbols WHERE repo='demo'", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM symbols WHERE repo='aaa'", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap(),
+            0
+        );
+    }
 
     #[test]
     fn manual_name_collision_survives_workspace_set_and_clear() {
