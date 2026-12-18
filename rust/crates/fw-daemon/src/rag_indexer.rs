@@ -87,6 +87,7 @@ impl AutoStatus {
 }
 #[derive(Default)]
 struct Job {
+    projects_pending: bool,
     id: u64,
     running: bool,
     error: Option<&'static str>,
@@ -241,6 +242,9 @@ fn persist_config(skill_dir: &Path, interval: Option<Duration>) -> Result<(), &'
 }
 
 /// Starts a detached `rag-sync` worker; the caller holds the job lock and has checked `!running`.
+mod projects;
+pub(crate) use projects::projects_changed;
+
 fn launch(
     job: &mut Job,
     state: &Arc<SyncJob>,
@@ -255,6 +259,15 @@ fn launch(
             let result = std::panic::catch_unwind(|| sync(&path, &store, &state, fw_dir.as_deref()))
                 .unwrap_or(Err("worker_failed"));
             let mut job = state.0.lock().unwrap_or_else(|e| e.into_inner());
+            if job.projects_pending {
+                job.projects_pending = false;
+                if launch(&mut job, &state, path, fw_dir, store).is_ok() {
+                    return;
+                }
+                job.running = false;
+                job.error = Some("worker_unavailable");
+                return;
+            }
             job.running = false;
             match result {
                 Ok(progress) => job.progress = progress,
@@ -688,6 +701,7 @@ fn sync(
         let mut bytes = 0;
         let mut last_report = Instant::now();
         policy.revalidate()?;
+        projects::register(tx, store.state_dir(), &policy)?;
         let repos = file_policy::registered_roots(tx, "repos")?;
         let edges: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='edges')",
@@ -711,6 +725,16 @@ fn sync(
              SELECT id,name_words,signature,doc_summary,file FROM symbols WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?",
         )?;
         for (repo, root) in &repos {
+            if storage::verify_dir_no_reparse(root).is_err() {
+                // Skip a replaced root, but retain the rollback guard for unsafe ancestors.
+                if let Some(parent) = root.parent() {
+                    storage::verify_dir_no_reparse(parent).map_err(io_error)?;
+                }
+                continue;
+            }
+            if !root.try_exists().map_err(io_error)? {
+                continue;
+            }
             let allowed = |p: &Path| policy.allows(p, root);
             let mut old = tx
                 .prepare("SELECT file,sha FROM files WHERE repo COLLATE BINARY=? LIMIT ?")?
@@ -724,10 +748,7 @@ fn sync(
             let mut current_docs = None;
             let mut dirs = Vec::new();
             if allowed(root)? {
-                storage::verify_dir_no_reparse(root).map_err(io_error)?;
-                if root.try_exists().map_err(io_error)? {
-                    dirs.push(root.to_owned());
-                }
+                dirs.push(root.to_owned());
             }
             while let Some(dir) = dirs.pop() {
                 if !allowed(&dir)? {continue;}

@@ -72,7 +72,7 @@ pub(super) fn lock_writer(dir: &Path) -> Result<fw_core::storage::SidecarLock, R
     .map_err(|_| error(503, "project_lock"))
 }
 
-pub(super) fn read_projects(path: &Path) -> Result<Vec<Value>, Response> {
+pub(crate) fn read_projects(path: &Path) -> Result<Vec<Value>, Response> {
     match storage::regular_exists_no_follow(path) {
         Ok(false) => Ok(Vec::new()),
         Ok(true) => storage::read(path, STORE_LIMIT)
