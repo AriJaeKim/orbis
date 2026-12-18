@@ -78,6 +78,15 @@ export type DelegateResponse = {
   schema_version: number;
   target_node?: string | null;
 };
+export type DelegateRouting = {
+  effort?: string | null;
+  fallbacks_attempted: Array<string>;
+  mode: string;
+  model: string;
+  provider: string;
+  reason: string;
+  target_node: string;
+};
 export type DelegatesResponse = {
   delegates: Array<Delegate>;
   schema_version: number;

@@ -85,7 +85,7 @@ def ts_type(schema):
 
 DELEGATION_TYPES = {
     "AuthorProvider", "DispatchTaskKind", "RiskLevel", "ScopeSize",
-    "CapabilityGrant", "CheckStatus", "Delegate", "DelegateRequest", "DelegateResponse",
+    "CapabilityGrant", "CheckStatus", "Delegate", "DelegateRequest", "DelegateResponse", "DelegateRouting",
     "DelegatesResponse", "ExecutionRole", "PeerReceipt", "PermissionMode", "ReceiptCheck", "ReceiptStatus",
     "ResultReceipt", "TaskBudget", "TaskConstraints", "TaskIsolation", "TaskKind", "TaskPacket",
     "TaskScope",
