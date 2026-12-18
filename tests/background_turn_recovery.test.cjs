@@ -18,7 +18,7 @@ function harness({ trace = { found: false }, thread = () => saved, hidden = fals
   let now = startedAt;
   const document = Object.assign(new EventTarget(), { hidden });
   const controller = new AbortController();
-  const turn = { startedAt, accepted: true };
+  const turn = { startedAt, accepted: true, priorMessageCount: 0 };
   const requests = [];
   script.runInNewContext({
     turn, document, AbortSignal, promptId: "p", threadId: "a/b", current: () => true,
@@ -131,3 +131,13 @@ for (const stage of ["before trace", "after headers"]) {
     assert.ok(h.requests.every(([, method]) => method === "GET"));
   });
 }
+
+test("an unaccepted repeat cannot claim the reply from five seconds ago", async () => {
+  const messages = [user, answer(-5000)];
+  const h = harness({ thread: () => ({ messages }) });
+  h.turn.accepted = false;
+  await h.turn.snapshotHistory();
+  assert.match((await h.recover()).error, /Lost connection/);
+  messages.push(user, { ...answer(), id: "new" });
+  assert.equal((await h.recover()).message_id, "new");
+});
