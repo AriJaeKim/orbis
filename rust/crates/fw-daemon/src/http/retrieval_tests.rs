@@ -86,7 +86,7 @@ fn warm_thread_rag_scoped() {
             201
         );
     }
-    let broad = get("/v1/rag/threads/search?q=route_example&limit=50", &hdr);
+    let broad = get("/v1/rag/threads/search?source=orbis&q=route_example&limit=50", &hdr);
     let page = body(&send_session(Some(&svc), &broad));
     assert_eq!(page["indexed_threads"], 32);
     let hits = page["hits"].as_array().unwrap();
@@ -96,7 +96,7 @@ fn warm_thread_rag_scoped() {
         .find(|id| hits.iter().all(|hit| hit["thread_id"] != *id))
         .unwrap();
     let raw = get(
-        &format!("/v1/rag/threads/search?q=route_example&thread_id={omitted}&include_delegates=false"),
+        &format!("/v1/rag/threads/search?source=orbis&q=route_example&thread_id={omitted}&include_delegates=false"),
         &hdr,
     );
     let send = || send_session(Some(&svc), &raw);
@@ -115,7 +115,7 @@ fn warm_thread_rag_scoped() {
         send_session(Some(&svc), &get("/v1/delegates?limit=500", &conditional)).status,
         304
     );
-    let missing = get("/v1/rag/threads/search?q=handler&thread_id=absent", &hdr);
+    let missing = get("/v1/rag/threads/search?source=orbis&q=handler&thread_id=absent", &hdr);
     assert_eq!(body(&send_session(Some(&svc), &missing))["hits"], json!([]));
     drop(svc);
     let _ = std::fs::remove_dir_all(root);
