@@ -105,6 +105,7 @@ export type ExecutionMode = "console" | "delegate" | "direct";
 export type InitialScheduleStatus = "active" | "paused";
 export type PromptRequest = {
   ad_hoc?: boolean | null;
+  async?: boolean;
   attachments?: Array<unknown>;
   clarify?: boolean | null;
   client_request_id?: string;

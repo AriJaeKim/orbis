@@ -14,6 +14,7 @@ STORES = {
     "execution-journal.json", "execution-journal.lock", "completion-outbox.json", "completion-outbox.lock",
     "index/docs.sqlite3", "index/docs.sqlite3-wal", "index/docs.sqlite3-shm", "index/docs.sqlite3-journal",
     "backlog.sqlite3", "backlog.sqlite3-wal", "backlog.sqlite3-shm", "backlog.sqlite3-journal",
+    "prompt-turns.sqlite3", "prompt-turns.sqlite3-wal", "prompt-turns.sqlite3-shm", "prompt-turns.sqlite3-journal",
     "approval_inbox.json", "balance_input.json", "daemon.lock", "daemon.log", "local-api.json",
     "schedules.json", "schedule-submit.lock", "schedules.json.lock", "schedules.worker.lock",
     "status.json", "team_collab.json", "toggles.json",

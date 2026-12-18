@@ -183,6 +183,8 @@ pub struct ThreadPatch {
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PromptRequest {
+    #[serde(default, rename = "async")]
+    pub asynchronous: bool,
     #[serde(default)]
     #[schemars(with = "String", extend("pattern" = "^[A-Za-z0-9._-]{1,128}$"))]
     pub client_request_id: Option<String>,
