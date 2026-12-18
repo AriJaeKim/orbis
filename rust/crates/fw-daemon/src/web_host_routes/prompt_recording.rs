@@ -26,6 +26,16 @@ pub(super) fn record_prompt<'a>(
         if let Some(policy) = explicit {
             prompt_dispatch::check_explicit(policy, resolved)?;
         }
+        if let Some(journal) = config.and_then(|cfg| cfg.journal.as_ref()) {
+            let generated = resolved.prompt_id.is_none().then(crate::storage::nonce).and_then(Result::ok);
+            if let Some(id) = resolved.prompt_id.as_deref().or(generated.as_deref()) {
+                match journal.start(id, thread_id, resolved) {
+                    Ok(running) => turn.durable = Some(running),
+                    Err(response) if turn.asynchronous => return Err(response),
+                    Err(_) => eprintln!("prompt turn journal unavailable"),
+                }
+            }
+        }
         Ok(())
     };
     // Only staged attachments have a daemon-issued saved_path. Persist a

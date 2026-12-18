@@ -157,7 +157,7 @@ class StoreRegistry(unittest.TestCase):
                       "sessions/threads/main-console.messages.jsonl",
                       "sessions/permission-ceilings/main-console.json",
                       "schedules.json.lock", "schedules.worker.lock"})
-        for database in ("backlog.sqlite3", "index/docs.sqlite3"):
+        for database in ("backlog.sqlite3", "index/docs.sqlite3", "prompt-turns.sqlite3"):
             paths.update(database + suffix for suffix in ("-wal", "-shm", "-journal"))
         self.assertEqual(paths, expected)
 

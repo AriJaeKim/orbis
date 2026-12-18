@@ -267,6 +267,8 @@ where
     let pr_snapshot: Arc<dyn crate::live_routes::PrSnapshotBackend> = Arc::new(
         crate::live_routes::LocalPrSnapshotBackend::with_gh(),
     );
+    let journal = http.as_ref().map(|_| crate::web_host_routes::durable_turn::Journal::open(dir))
+        .transpose().map_err(io::Error::other)?.map(Arc::new);
     let mut http = http.map(|server| {
         let license = options
             .license
@@ -344,6 +346,7 @@ where
             Some(Arc::new(composite_rag)),
         ));
         let configure = |mut web_host: WebHostConfig| {
+            web_host.journal = journal.clone();
             web_host.frozen_context = Some(Arc::clone(&frozen));
             web_host.task_routing_toggles = Some(ToggleStore::new(dir));
             let web_host = if let Some(ref executor) = shared_prompt_executor {

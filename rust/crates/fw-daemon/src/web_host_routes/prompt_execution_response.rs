@@ -23,7 +23,7 @@ pub(super) fn execution_response(
     snap: &Snapshot<'_>,
     recording: Option<(&Mutex<ThreadStore>, &str)>,
     recovery: Option<&HeldPrompt>,
-    turn: &PromptTurn<'_>,
+    turn: &mut PromptTurn<'_>,
 ) -> Response {
     let PromptServices { config, now, .. } = services;
     let PromptExecution {
@@ -121,6 +121,9 @@ pub(super) fn execution_response(
                         settlement_pending = !settle_reply(active, |status| {
                             active.config.finish_recorded_prompt(id, status)
                         });
+                    }
+                    if let Some(running) = turn.durable.as_mut() {
+                        running.reply_id = Some(message.id);
                     }
                     message.partial
                 }

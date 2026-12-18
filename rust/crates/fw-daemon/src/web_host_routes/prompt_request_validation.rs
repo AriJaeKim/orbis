@@ -287,6 +287,10 @@ pub(super) fn validate_prompt(
             }
             Some(raw.to_owned())
         }
+        None if req.asynchronous => match crate::storage::nonce() {
+            Ok(id) => Some(id),
+            Err(_) => return Break(error(503, "prompt_id_unavailable")),
+        },
         None => None,
     };
 
@@ -305,6 +309,17 @@ pub(super) fn validate_prompt(
         None => None,
     };
 
+    if req.asynchronous {
+        if thread_id.is_none() {
+            return Break(error(400, "async_requires_thread"));
+        }
+        if !config.is_some_and(|cfg| cfg.journal.is_some() && cfg.accept_prompt.is_some()) {
+            return Break(error(503, "async_unavailable"));
+        }
+        if !req.record_in_thread {
+            req.log_in_thread = true;
+        }
+    }
     Continue(ValidatedPrompt {
         req,
         options: PromptOptions {

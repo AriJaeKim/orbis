@@ -31,7 +31,7 @@ test("ordinary chat sends ask the daemon to save the turn in the thread", () => 
 });
 
 test("reopening a thread prefers the server's turns over the browser copy", () => {
-  assert.match(html, /const msgs = fwPickThreadMessages\(serverMsgs, cachedMsgs, thread\);/);
+  assert.match(html, /msgs = fwPickThreadMessages\(serverMsgs, cachedMsgs, thread\);/);
   const pick = extractFunction("fwPickThreadMessages");
   const hi = { role: "user", content: "hi" };
   const hello = { role: "assistant", content: "hello" };
@@ -105,7 +105,9 @@ test("failure and stop notes are never sent back to the model as history", () =>
     row("assistant", "an answer"),
   ];
   const document = { querySelectorAll: () => rows };
-  const history = new Function("document", "prompt", "submitOpts", `${source} return historyPayload;`)(document, "next question");
+  const readHistory = new Function("document", "prompt", "submitOpts", "ownsView", `${source} return historyPayload;`);
+  const history = readHistory(document, 'next question', undefined, () => true);
+  assert.deepEqual(readHistory(document, 'next question', undefined, () => false), []);
   assert.deepEqual(history, [
     { role: "user", content: "first question" },
     { role: "user", content: "try again" },
