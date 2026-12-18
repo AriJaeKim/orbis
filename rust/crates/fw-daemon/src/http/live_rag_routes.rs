@@ -51,7 +51,7 @@ pub(super) fn respond(
         ),
         Resource::RagSync => crate::rag_indexer::respond(head, live_services, rag_policy),
         Resource::RagSyncConfig => crate::rag_indexer::respond_config(head, live_services),
-        Resource::RagRebuild => crate::rag_rebuild::respond(head, live_services),
+        Resource::RagRebuild => crate::rag_rebuild::respond(head, live_services, rag_policy),
         Resource::RagCollections => crate::rag_collections::respond(
             head,
             live_services.and_then(|s| s.fw_dir.as_deref()),

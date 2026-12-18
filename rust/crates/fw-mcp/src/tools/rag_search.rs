@@ -235,7 +235,7 @@ pub fn descriptor() -> Value {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": MAX_FILTER_BYTES,
-                    "description": "Optional project filter for thread search."
+                    "description": "Optional project filter for thread and local search."
                 },
                 "thread_id": {
                     "type": "string",
@@ -566,7 +566,7 @@ pub fn execute_search(
             })
         });
         let probe = args.scope.includes_docs().then(|| {
-            let route = format!("{RAG_PROBE_PATH}?q={}", percent_encode(&args.query));
+            let route = probe_route(args);
             timed(|| loopback_request(endpoint, "GET", &route, "", deadline))
         });
         (
@@ -739,6 +739,27 @@ fn timed<T>(request: impl FnOnce() -> T) -> (T, f64) {
     let start = Instant::now();
     let result = request();
     (result, round_latency_ms(start.elapsed()))
+}
+
+fn probe_route(args: &RagSearchArgs) -> String {
+    let mut route = format!("{RAG_PROBE_PATH}?q={}", percent_encode(&args.query));
+    if let Some(project) = &args.project_id {
+        route.push_str("&project=");
+        route.push_str(&percent_encode(project));
+    }
+    route
+}
+
+#[test]
+fn rag_search_project_scopes_local_and_thread_routes() {
+    let args = parse_args(
+        json!({"query":"code","project_id":"a&b"})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(probe_route(&args), "/v1/rag/probe?q=code&project=a%26b");
+    assert!(thread_body(&args).contains("a&b"));
 }
 
 fn thread_body(args: &RagSearchArgs) -> String {

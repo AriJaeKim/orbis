@@ -276,6 +276,10 @@ impl Catalog {
         }
         self.entries.retain(|e| e.key != entry.key);
         self.entries.push(entry);
+        self.save(root)
+    }
+
+    fn save(&self, root: &Path) -> Result<()> {
         self.inventory(root)?;
         let bytes = serde_json::to_vec(self).map_err(|_| UNAVAILABLE)?;
         if bytes.len() > MAX_CATALOG_BYTES {
@@ -1063,6 +1067,8 @@ pub(crate) fn respond(
 
 #[cfg(test)]
 mod tests;
+mod registration;
+pub(crate) use registration::register_projects;
 
 #[test]
 fn expired_search_does_not_wait_for_collection_lock() {
