@@ -7205,7 +7205,7 @@
         "x-audience": "Ui"
       },
       "get": {
-        "description": "A cursor requires max_bytes.",
+        "description": "Returns up to 20 messages by default. Use cursor for older messages with or without max_bytes. Setting max_bytes replaces the row limit. Use full=1 alone for a full export or preview=1 for a single truncated message preview. Preview accepts cursor but excludes max_bytes.",
         "parameters": [
           {
             "in": "path",
@@ -7231,6 +7231,28 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "full",
+            "required": false,
+            "schema": {
+              "enum": [
+                1
+              ],
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "preview",
+            "required": false,
+            "schema": {
+              "enum": [
+                1
+              ],
+              "type": "integer"
             }
           }
         ],
@@ -7270,7 +7292,7 @@
             "stagingSessionCookie": []
           }
         ],
-        "summary": "Read a thread, optionally paged with max_bytes and cursor",
+        "summary": "Read a thread page, preview one message or export the full thread",
         "x-audience": "Ui"
       },
       "patch": {

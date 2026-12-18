@@ -219,7 +219,7 @@ pub(super) fn respond_session(
                 Err(code) => return error(400, code),
             };
             match paging {
-                Some((max_bytes, encoded_cursor)) => {
+                Some(ThreadPageQuery { max_bytes, max_rows, cursor: encoded_cursor, preview }) => {
                     let decoded_cursor = match encoded_cursor {
                         Some(encoded) => match decode_thread_page_cursor(id, &encoded) {
                             Ok(cursor) => Some(cursor),
@@ -228,9 +228,20 @@ pub(super) fn respond_session(
                         None => None,
                     };
                     let before_id = decoded_cursor.as_ref().map(|c| c.before_id.as_str());
-                    match svc.get_thread_tail_page(id, max_bytes, before_id) {
+                    match svc.thread_history(id, max_bytes, max_rows, before_id) {
                         Ok(page) => match thread_page_from_tail(page, decoded_cursor.as_ref()) {
-                            Ok(body) => json_etag_response(&body, head),
+                            Ok(mut body) => {
+                                if preview && let Some(msg) = body["thread"]["messages"].get_mut(0) {
+                                    let text = msg["content"].as_str().unwrap_or_default();
+                                    let content: String = text.chars().take(768).collect();
+                                    let truncated = content.len() < text.len();
+                                    msg["content"] = json!(content);
+                                    msg.as_object_mut().unwrap().remove("metadata");
+                                    body["preview"] = json!(true);
+                                    body["content_truncated"] = json!(truncated);
+                                }
+                                json_etag_response(&body, head)
+                            }
                             Err(response) => response,
                         },
                         Err(ServiceError::NotFound(msg))
@@ -632,6 +643,32 @@ mod tail_and_promoted_v1_tests {
         );
         assert_eq!(too_small_res.status, 413);
 
+        let read = |suffix: &str| -> Value {
+            let response = route_with_sessions(
+                &authed_get(&format!("/v1/threads/thr_large_legacy{suffix}")),
+                &snap, Some(&svc), Some(&tok), now,
+            );
+            assert_eq!(response.status, 200);
+            serde_json::from_slice(&response.body).unwrap()
+        };
+        let preview = read("?preview=1");
+        assert_eq!(preview["content_truncated"], true);
+        assert_eq!(preview["thread"]["messages"][0]["content"].as_str().unwrap().len(), 768);
+        assert_eq!(read("")["thread"]["messages"].as_array().unwrap().len(), 7);
+        for i in 11..=32 {
+            svc.thread_store().lock().unwrap().append_message(
+                "thr_large_legacy",
+                NewMessage { id: Some(format!("msg_{i}")), role: "user".into(),
+                    content: "small".into(), finish_reason: None, partial: false },
+                now + chrono::Duration::seconds(i),
+            ).unwrap();
+        }
+        let default = read("");
+        assert_eq!(default["thread"]["messages"].as_array().unwrap().len(), 20);
+        assert_eq!(default["thread"]["messages"][0]["id"], "msg_13");
+        let prior = read(&format!("?cursor={}", default["older_cursor"].as_str().unwrap()));
+        assert_eq!(prior["thread"]["messages"].as_array().unwrap().last().unwrap()["id"], "msg_12");
+        assert_eq!(read("?full=1")["thread"]["messages"].as_array().unwrap().len(), 32);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -209,7 +209,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/rag/engine", Ui, "Read the active search engine and choices", true),
     route("POST", "/v1/rag/engine", Operator, "Select the search engine", true),
     route("POST", "/v1/prompt", Ui, "Send a prompt", true),
-    route("GET", "/v1/threads/{id}", Ui, "Read a thread, optionally paged with max_bytes and cursor", true),
+    route("GET", "/v1/threads/{id}", Ui, "Read a thread page, preview one message or export the full thread", true),
     route("PATCH", "/v1/threads/{id}", Ui, "Update thread metadata", true),
     route("DELETE", "/v1/threads/{id}", Ui, "Delete a thread", true),
     route("POST", "/v1/backlog/{id}/close", Operator, "Close a backlog item with a terminal receipt", true),
