@@ -378,10 +378,8 @@ impl WorkloadBalancer {
         LiveServices::new().with_fleet_peers(Arc::new(Peers))
     }
 
-    pub(crate) fn allows_implicit_local(
-        &self, provider: &str, sessions: &SessionService, telemetry: Option<&ResourceTelemetry>,
-        admitted_ram_pct: Option<f64>,
-    ) -> Result<bool, Response> {
+    pub(crate) fn allows_implicit_local(&self, provider: &str, sessions: &SessionService,
+        telemetry: Option<&ResourceTelemetry>, admitted_ram_pct: Option<f64>) -> Result<bool, Response> {
         let policy = self.policy().map_err(|_| error(503, "balance_policy_unavailable"))?;
         let local = Capacity::local(&policy, Some(sessions), telemetry);
         // Transport admission supplies provider support until an allowlist is configured.
@@ -393,8 +391,7 @@ impl WorkloadBalancer {
     }
 
     pub(crate) fn local_capabilities(&self) -> Result<Vec<String>, Response> {
-        self.policy().map(|policy| policy.local_capabilities)
-            .map_err(|_| error(503, "balance_policy_unavailable"))
+        self.policy().map(|p| p.local_capabilities).map_err(|_| error(503, "balance_policy_unavailable"))
     }
 
     fn policy(&self) -> io::Result<BalancePolicy> {
