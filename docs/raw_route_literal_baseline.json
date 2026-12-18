@@ -247,7 +247,6 @@
     "/v1/backlog": 1
   },
   "web/assets/model_catalog_panel.js": {
-    "/api/local-llm/status": 1,
     "/v1/colab/pacing": 1,
     "/v1/colab/probe": 1,
     "/v1/colab/settings": 1,
@@ -304,7 +303,6 @@
   },
   "web/index.html": {
     "/api/hooks/toggle": 2,
-    "/api/local-llm/": 1,
     "/api/uploads/": 2,
     "/api/v1": 1,
     "/v1/adhoc": 3,
