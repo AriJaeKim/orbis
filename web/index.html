@@ -64383,7 +64383,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const unescUrl = url.replace(/&amp;/g, "&");
       const ok = typeof window.__fwIsSafeMediaUrl === "function"
         ? window.__fwIsSafeMediaUrl(unescUrl)
-        : (/^\/(?:v1|api)\/uploads\/(?!.*\.\.)/.test(unescUrl) || /^\/v1\/media\/local\?path=/.test(unescUrl) || /^https:\/\//i.test(unescUrl) || /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp);base64,[A-Za-z0-9+/=]+$/i.test(unescUrl));
+        : (/^\/(?:v1|api)\/uploads\/(?!.*\.\.)/.test(unescUrl)
+          || /^\/v1\/media\/local\?path=/.test(unescUrl)
+          || /^https:\/\//i.test(unescUrl)
+          || /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp);base64,[A-Za-z0-9+/=]+$/i.test(unescUrl));
       if (!ok) return alt ? ('[image: ' + alt + ']') : '';
       return '<span class="fw-md-media"><img class="fw-md-img" src="' + escHtml(unescUrl) + '" alt="' + alt + '" loading="lazy" referrerpolicy="no-referrer"></span>';
     });
