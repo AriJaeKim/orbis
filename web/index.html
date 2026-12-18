@@ -57918,16 +57918,15 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   function isSafeMediaUrl(raw) {
     const u = String(raw || "").trim();
     if (!u || /[\s"'<>`\\\u0000-\u001f]/.test(u)) return false;
-    const uploadPrefix = u.startsWith("/api/uploads/")
-      ? "/api/uploads/"
-      : (u.startsWith("/v1/uploads/") ? "/v1/uploads/" : "");
-    if (uploadPrefix) {
-      const rest = u.slice(uploadPrefix.length);
+    const uploadMatch = /^\/(?:api|v1)\/uploads\/(.+)$/.exec(u);
+    if (uploadMatch) {
+      const rest = uploadMatch[1];
       return rest.length > 0 && !rest.includes("..") && !rest.includes("%")
         && !rest.includes("?") && !rest.includes("#") && /^[A-Za-z0-9._/-]+$/.test(rest);
     }
-    if (u.startsWith("/v1/media/local?")) {
-      const query = u.slice("/v1/media/local?".length);
+    const localMatch = /^\/v1\/media\/local\?(.+)$/.exec(u);
+    if (localMatch) {
+      const query = localMatch[1];
       if (!query || query.includes("#")) return false;
       const m = /(?:^|&)path=([^&]+)/.exec(query);
       if (!m) return false;
