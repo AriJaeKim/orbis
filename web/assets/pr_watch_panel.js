@@ -36,7 +36,8 @@
     form.addEventListener("submit", event => {
       event.preventDefault();
       run(async () => {
-        const result = await request(V1_ROUTES.postPrsWatch, "POST", {url: url.value.trim()});
+        const result = await request(V1_ROUTES.postPrsWatch, "POST",
+          host.FWOperatorPanel.prWatchBody(url.value.trim()));
         url.value = "";
         await refresh();
         return result.watching ? "Watching " + result.url : "PR is already closed or merged";
