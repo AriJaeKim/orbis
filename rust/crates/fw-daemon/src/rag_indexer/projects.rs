@@ -69,9 +69,14 @@ pub(super) fn register(
             .filter(|s| !s.trim().is_empty())
             .or_else(|| row["id"].as_str())
             .ok_or(rusqlite::Error::InvalidQuery)?;
-        previous.remove(id);
-        let changed = tx.execute("INSERT INTO repos(name,root) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET root=excluded.root WHERE root<>excluded.root",params![id,root])?;
+        let owned_root = previous.get(id);
+        let changed = tx.execute(
+            "INSERT INTO repos(name,root) VALUES(?,?) ON CONFLICT(name) DO UPDATE
+             SET root=excluded.root WHERE repos.root=?",
+            params![id, root, owned_root],
+        )?;
         if changed > 0 {
+            previous.remove(id);
             tx.execute(
                 "INSERT OR REPLACE INTO rag_project_roots(name,root) VALUES(?,?)",
                 params![id, root],
@@ -93,6 +98,58 @@ pub(super) fn register(
 mod tests {
     use super::super::tests::AutoFixture;
     use super::*;
+
+    #[test]
+    fn manual_name_collision_survives_workspace_set_and_clear() {
+        let fx = AutoFixture::new("manual-collision");
+        let db = rusqlite::Connection::open(&fx.path).unwrap();
+        let other = fx.root.join("other");
+        fs::create_dir(&other).unwrap();
+        for workspace in [json!(other), json!("")] {
+            fs::write(
+                fx.store.state_dir().join("projects.json"),
+                json!([{"id":"alpha","name":"Alpha","workspace":workspace,"ragProjectId":"demo"}])
+                    .to_string(),
+            )
+            .unwrap();
+            fx.sync().unwrap();
+            assert_eq!(
+                file_policy::registered_roots(&db, "repos").unwrap()["demo"],
+                fx.root
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM rag_project_roots WHERE name='demo'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn relative_root_does_not_abort_sibling_indexing() {
+        let fx = AutoFixture::new("relative-root");
+        let db = rusqlite::Connection::open(&fx.path).unwrap();
+        fs::write(fx.root.join("one.rs"), "pub fn sibling() {}").unwrap();
+        db.execute(
+            "INSERT INTO repos VALUES('bad','relative'),('blob',x'FF')",
+            [],
+        )
+        .unwrap();
+        fx.sync().unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM symbols WHERE repo='demo' AND name='sibling'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+    }
 
     #[test]
     fn file_root_does_not_abort_sibling_indexing() {
