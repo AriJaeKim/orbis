@@ -138,7 +138,7 @@
       '<span class="fw-declutter-summary-left">' +
         '<span class="led ok"></span>' +
         '<span>Dispatch Routing Preview</span>' +
-        '<span class="tag mono">/v1/dispatch/evaluate</span>' +
+        '<span class="tag mono">POST dispatch evaluate</span>' +
       '</span>' +
       '<span class="fw-declutter-chev" aria-hidden="true">&#9662;</span>';
 
