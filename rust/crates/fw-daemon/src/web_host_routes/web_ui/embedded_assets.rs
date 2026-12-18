@@ -510,6 +510,16 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/mcp_servers_panel.js"),
     ),
+    (
+        "peer_nodes.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/peer_nodes.js"),
+    ),
+    (
+        "ui_theme_sync.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/ui_theme_sync.js"),
+    ),
 ];
 
 #[cfg(test)]
@@ -531,5 +541,19 @@ mod tests {
             .expect("rich_text_markdown.js must be registered in EMBEDDED_WEB_UI_ASSETS");
         assert_eq!(entry.1, WEB_UI_CONTENT_TYPE_JS);
         assert!(!entry.2.is_empty());
+    }
+
+    #[test]
+    fn embedded_assets_include_peer_nodes_and_ui_theme_sync_js() {
+        for asset in ["peer_nodes.js", "ui_theme_sync.js"] {
+            let entry = EMBEDDED_WEB_UI_ASSETS
+                .iter()
+                .find(|(path, _, _)| *path == asset)
+                .unwrap_or_else(|| {
+                    panic!("{asset} must be registered in EMBEDDED_WEB_UI_ASSETS")
+                });
+            assert_eq!(entry.1, WEB_UI_CONTENT_TYPE_JS);
+            assert!(!entry.2.is_empty());
+        }
     }
 }

@@ -156,7 +156,7 @@ fn apply(tx: &Transaction, mut todos: BTreeMap<String, Entry>) -> Result<bool> {
         if normalize_repo(&entry.repo)? != row.get::<_, String>(6)? {
             return Err(Error::Conflict);
         }
-        tx.execute(
+        match tx.execute(
             "UPDATE backlog_items SET title=?,priority=coalesce(?,'P2'),owner=?,source=?,notes=?,
             branch=?,worktree=?,pr_number=?,head_sha=?,status='todo',updated_at=? WHERE id=?",
             params![
@@ -172,7 +172,29 @@ fn apply(tx: &Transaction, mut todos: BTreeMap<String, Entry>) -> Result<bool> {
                 now,
                 id
             ],
-        )?;
+        ) {
+            Ok(_) => {}
+            Err(err) => match Error::from(err) {
+                Error::Conflict => {
+                    eprintln!(
+                        "fw-daemon: backlog queue sync skipped conflicting update for {key} ({id})"
+                    );
+                    let last_event: Option<String> = tx
+                        .query_row(
+                            "SELECT event_kind FROM backlog_events WHERE item_id=? ORDER BY event_id DESC LIMIT 1",
+                            params![id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if last_event.as_deref() != Some("queue_update_conflict") {
+                        event(tx, &id, &now, "queue_update_conflict")?;
+                    }
+                    degraded = Some("queue_conflict_or_capacity");
+                    continue;
+                }
+                other => return Err(other),
+            },
+        }
         tx.execute(
             "UPDATE queue_links SET fingerprint=?,paused_at=NULL WHERE item_id=?",
             params![digest, id],
@@ -204,4 +226,212 @@ fn fingerprint(entry: &Entry) -> Result<String> {
             .to_hex()
             .to_string(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::tests::TempDir;
+    use serde_json::json;
+
+    fn write_queue(root: &Path, items: serde_json::Value) {
+        std::fs::write(
+            root.join(FILE),
+            json!({ "schema_version": 1, "items": items }).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn linked_update_uniqueness_conflict_skips_item_without_rolling_back_healthy_items() {
+        let dir = TempDir::new("queue-update-conflict");
+        let repos = crate::worktrees::RefillRepos::default();
+        let mut sync = QueueSync {
+            root: Some(dir.path().to_path_buf()),
+            last: None,
+        };
+
+        write_queue(
+            dir.path(),
+            json!([
+                {
+                    "id": "BL-0001",
+                    "status": "todo",
+                    "repo": "AriJaeKim/orbis",
+                    "title": "First item",
+                    "branch": "feat/first",
+                    "pr_number": 10
+                },
+                {
+                    "id": "BL-0002",
+                    "status": "todo",
+                    "repo": "AriJaeKim/orbis",
+                    "title": "Second item",
+                    "branch": "feat/second",
+                    "pr_number": 20
+                },
+                {
+                    "id": "BL-0003",
+                    "status": "todo",
+                    "repo": "AriJaeKim/orbis",
+                    "title": "Healthy item",
+                    "branch": "feat/healthy"
+                }
+            ]),
+        );
+        sync.refresh(dir.path(), &repos).unwrap();
+
+        // Update BL-0001 to collide with BL-0002's occupied branch and PR while
+        // updating BL-0003 and adding BL-0004 in the same sync pass.
+        write_queue(
+            dir.path(),
+            json!([
+                {
+                    "id": "BL-0001",
+                    "status": "todo",
+                    "repo": "AriJaeKim/orbis",
+                    "title": "Conflicting update",
+                    "branch": "feat/second",
+                    "pr_number": 20
+                },
+                {
+                    "id": "BL-0002",
+                    "status": "todo",
+                    "repo": "AriJaeKim/orbis",
+                    "title": "Second item",
+                    "branch": "feat/second",
+                    "pr_number": 20
+                },
+                {
+                    "id": "BL-0003",
+                    "status": "todo",
+                    "repo": "AriJaeKim/orbis",
+                    "title": "Healthy item updated",
+                    "branch": "feat/healthy"
+                },
+                {
+                    "id": "BL-0004",
+                    "status": "todo",
+                    "repo": "AriJaeKim/orbis",
+                    "title": "New healthy item",
+                    "branch": "feat/new"
+                }
+            ]),
+        );
+        sync.refresh(dir.path(), &repos).unwrap();
+        // Repeat refresh while conflict persists; must still succeed and not spam conflict events.
+        sync.refresh(dir.path(), &repos).unwrap();
+
+        let db = Ledger::open(dir.path()).unwrap();
+        let (first_title, first_branch, first_pr): (String, Option<String>, Option<i64>) = db
+            .0
+            .query_row(
+                "SELECT b.title, b.branch, b.pr_number FROM queue_links q
+                 JOIN backlog_items b ON q.item_id=b.id WHERE q.queue_id='BL-0001'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(first_title, "First item");
+        assert_eq!(first_branch.as_deref(), Some("feat/first"));
+        assert_eq!(first_pr, Some(10));
+
+        let healthy_title: String = db
+            .0
+            .query_row(
+                "SELECT b.title FROM queue_links q JOIN backlog_items b ON q.item_id=b.id
+                 WHERE q.queue_id='BL-0003'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(healthy_title, "Healthy item updated");
+
+        let new_count: i64 = db
+            .0
+            .query_row(
+                "SELECT count(*) FROM queue_links WHERE queue_id='BL-0004'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_count, 1);
+
+        let degraded: Option<String> = db
+            .0
+            .query_row(
+                "SELECT degraded FROM backlog_sync WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(degraded.as_deref(), Some("queue_conflict_or_capacity"));
+
+        let conflict_events: i64 = db
+            .0
+            .query_row(
+                "SELECT count(*) FROM backlog_events WHERE event_kind='queue_update_conflict'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(conflict_events, 1);
+
+        // Once the conflict is resolved, a subsequent sync applies BL-0001 and clears degraded.
+        write_queue(
+            dir.path(),
+            json!([
+                {
+                    "id": "BL-0001",
+                    "status": "todo",
+                    "repo": "AriJaeKim/orbis",
+                    "title": "Resolved update",
+                    "branch": "feat/first-v2",
+                    "pr_number": 11
+                },
+                {
+                    "id": "BL-0002",
+                    "status": "todo",
+                    "repo": "AriJaeKim/orbis",
+                    "title": "Second item",
+                    "branch": "feat/second",
+                    "pr_number": 20
+                },
+                {
+                    "id": "BL-0003",
+                    "status": "todo",
+                    "repo": "AriJaeKim/orbis",
+                    "title": "Healthy item updated",
+                    "branch": "feat/healthy"
+                },
+                {
+                    "id": "BL-0004",
+                    "status": "todo",
+                    "repo": "AriJaeKim/orbis",
+                    "title": "New healthy item",
+                    "branch": "feat/new"
+                }
+            ]),
+        );
+        sync.refresh(dir.path(), &repos).unwrap();
+        let resolved_branch: Option<String> = db
+            .0
+            .query_row(
+                "SELECT b.branch FROM queue_links q JOIN backlog_items b ON q.item_id=b.id
+                 WHERE q.queue_id='BL-0001'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(resolved_branch.as_deref(), Some("feat/first-v2"));
+        let cleared_degraded: Option<String> = db
+            .0
+            .query_row(
+                "SELECT degraded FROM backlog_sync WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cleared_degraded, None);
+    }
 }
