@@ -70,6 +70,13 @@ impl Default for StdCliPromptRunner {
 }
 
 impl StdCliPromptRunner {
+    pub(super) fn output_timeout(&self, program: &str) -> Duration {
+        match program {
+            "agy" | "gemini" => self.agy_timeout,
+            _ => self.timeout,
+        }
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self {

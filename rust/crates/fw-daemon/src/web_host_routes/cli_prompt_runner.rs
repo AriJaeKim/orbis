@@ -698,15 +698,6 @@ impl<R: Read> Read for NonWsTracker<R> {
     }
 }
 
-impl StdCliPromptRunner {
-    fn output_timeout(&self, program: &str) -> Duration {
-        match program {
-            "agy" | "gemini" => self.agy_timeout,
-            _ => self.timeout,
-        }
-    }
-}
-
 fn activity_deadline(started: Instant, idle: Duration) -> Option<Instant> {
     (!idle.is_zero()).then(|| started + cli_activity_hard_ceiling(idle))
 }
