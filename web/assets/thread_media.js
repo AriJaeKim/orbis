@@ -41,7 +41,10 @@
   }
 
   function standalone(parent, line) {
-    const path = line.trim();
+    let path = String(line || "").trim();
+    if (path.length >= 2 && path.startsWith("`") && path.endsWith("`") && !path.slice(1, -1).includes("`")) {
+      path = path.slice(1, -1).trim();
+    }
     return /^(?:file:\/\/\/|workspace:\/\/|[a-z]:[\\/]|\/(?![\\/])|uploads\/|output\/|\.\/)/i.test(path)
       && append(parent, path, "Local image");
   }
