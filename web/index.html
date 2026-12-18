@@ -25419,7 +25419,17 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     let codexEntry;
     if (xUnknown) {
       const xDetail = !data ? "Awaiting live telemetry" : (codex.error || "unverified");
-      codexEntry = { id: "codex", name: "Codex", stateLabel: "HOLD (Unknown ≠ 0%)", detail: xDetail, tone: "amber", led: "amber", unknown: true, eligible: false, shortSummary: "Codex HOLD (Unknown ≠ 0%)" };
+      codexEntry = {
+        id: "codex",
+        name: "Codex",
+        stateLabel: "HOLD (Unknown ≠ 0%)",
+        detail: xDetail,
+        tone: "amber",
+        led: "amber",
+        unknown: true,
+        eligible: false,
+        shortSummary: "Codex HOLD (Unknown ≠ 0%)"
+      };
     } else if (Number(codex.weekly_pct) >= 95) {
       codexEntry = { id: "codex", name: "Codex", stateLabel: "Waiting reset (" + fmtPctOrUnknown(codex.weekly_pct) + ")", detail: "Resets " + fmtDateTimeShort(codex.weekly_resets_at), tone: "danger", led: "danger", unknown: false, eligible: false, shortSummary: "Codex waiting reset (" + fmtPctOrUnknown(codex.weekly_pct) + ")" };
     } else {
@@ -25444,7 +25454,17 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     let claudeEntry;
     if (cUnknown) {
       const cDetail = !data ? "Awaiting live telemetry" : (claude.error || "unverified");
-      claudeEntry = { id: "claude", name: "Claude", stateLabel: "HOLD (Unknown ≠ 0%)", detail: cDetail, tone: "amber", led: "amber", unknown: true, eligible: false, shortSummary: "Claude HOLD (Unknown ≠ 0%)" };
+      claudeEntry = {
+        id: "claude",
+        name: "Claude",
+        stateLabel: "HOLD (Unknown ≠ 0%)",
+        detail: cDetail,
+        tone: "amber",
+        led: "amber",
+        unknown: true,
+        eligible: false,
+        shortSummary: "Claude HOLD (Unknown ≠ 0%)"
+      };
     } else if (cLevel === "STOP" || Number(claude.session_pct) >= 95) {
       const resetAt = fmtClockAmPm(claude.session_resets_at);
       claudeEntry = {
@@ -25647,10 +25667,18 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     renderOverviewStatus();
     if (!silent) {
       const proj = computeMaxUsageProjection();
-      const holdNote = proj.partialUnknown ? (" · " + proj.unknownProviders.map((p) => p.name).join("/") + " stays HOLD (Unknown ≠ 0%)") : "";
-      showToast(state.maximizeUsage.enabled
-        ? ("Maximize Token Mode: ON (~" + proj.projected + "%)" + holdNote)
-        : ("Maximize Token Mode: OFF (~40% baseline)" + holdNote));
+      if (proj.telemetryUnknown) {
+        showToast(state.maximizeUsage.enabled
+          ? "Maximize Token Mode: ON (HOLD · UNKNOWN)"
+          : "Maximize Token Mode: OFF (HOLD · UNKNOWN)");
+      } else {
+        const holdNote = proj.partialUnknown
+          ? (" · " + proj.unknownProviders.map((p) => p.name).join("/") + " stays HOLD (Unknown ≠ 0%)")
+          : "";
+        showToast(state.maximizeUsage.enabled
+          ? ("Maximize Token Mode: ON (~" + proj.projected + "%)" + holdNote)
+          : ("Maximize Token Mode: OFF (~40% baseline)" + holdNote));
+      }
     }
   }
 
@@ -28522,11 +28550,19 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     } else if (state.mode === "default") {
       badge = "Live & Ready";
       ledClass = "led ok";
-      sentence = "Claude is at " + fmtPctOrUnknown(claude.session_pct) + " (5h) and Codex at " + fmtPctOrUnknown(codex.weekly_pct) + " (7d). " + (gqAvailable ? ((gq.running || []).length + " gate running") : "CORE gate unavailable") + ", " + prView.label + " PRs.";
+      const gatePart = gqAvailable
+        ? ((gq.running || []).length + " gate running")
+        : "CORE gate unavailable";
+      sentence = "Claude is at " + fmtPctOrUnknown(claude.session_pct)
+        + " (5h) and Codex at " + fmtPctOrUnknown(codex.weekly_pct)
+        + " (7d). " + gatePart + ", " + prView.label + " PRs.";
     } else {
       badge = level === "OK" ? "Live · Healthy" : ("Live · " + level);
       ledClass = level === "WARN" ? "led amber" : "led ok";
-      sentence = "Claude 5h " + fmtPctOrUnknown(claude.session_pct) + " (resets " + fmtClockShort(claude.session_resets_at) + ") · Codex 7d " + fmtPctOrUnknown(codex.weekly_pct) + " · CORE " + gqText + ".";
+      sentence = "Claude 5h " + fmtPctOrUnknown(claude.session_pct)
+        + " (resets " + fmtClockShort(claude.session_resets_at)
+        + ") · Codex 7d " + fmtPctOrUnknown(codex.weekly_pct)
+        + " · CORE " + gqText + ".";
     }
 
     if ($("simpleStatusSentence")) $("simpleStatusSentence").textContent = sentence;
@@ -37136,7 +37172,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         const data = resp && resp.ok ? await resp.json().catch(() => null) : null;
         if (!data || !data.ok || !data.steer) {
           if (resp?.status === 409 || resp?.status === 413) {
-            setSteerState(resp.status === 413 ? "Not sent · message too large" : STEER_STATE_UNSENT);
+            const retainedInComposer = typeof opts?.onRetainDraft === "function" || !queuedId;
+            setSteerState(resp.status === 413
+              ? (retainedInComposer ? "not delivered · message too large · kept in composer" : "Not sent · message too large")
+              : (retainedInComposer ? "not delivered · kept in composer" : STEER_STATE_UNSENT));
             if (typeof opts?.onRetainDraft === "function") {
               opts.onRetainDraft(resp.status);
             } else if (!queuedId) {
@@ -37185,6 +37224,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           return;
         }
         if (!message) return;
+        const submittedDraft = message;
         if (typeof window.__fwHandleNlModelRoute === "function") {
           const rActive = window.__fwHandleNlModelRoute(message);
           if (rActive && rActive.matched) {
@@ -37203,7 +37243,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         await steerActiveTurn(message, undefined, {
           onRetainDraft: () => { retainDraft = true; }
         });
-        if (!retainDraft && draft.value.trim() === message) {
+        const currentDraft = draft.value.trim();
+        if (!retainDraft && (currentDraft === submittedDraft || currentDraft === message)) {
           draft.value = "";
           inline.value = "";
           updateGoalClarity();
@@ -42998,6 +43039,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const nodes = (data && data.fleet && Array.isArray(data.fleet.nodes)) ? data.fleet.nodes : [];
     const hw = (data && data.hardware) || {};
     const gq = (data && data.gate_queue) || {};
+    const gqAvailable = Boolean(data && data.gate_queue) && gq.available !== false;
     const svcs = (data && data.services) || {};
 
     return nodes.map((n, idx) => {
@@ -43015,9 +43057,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           "T3 Code " + (svcs.t3_code && svcs.t3_code.up ? ("UP " + svcs.t3_code.latency_ms + "ms") : "OFF"),
           "Bonsai " + (svcs.bonsai && svcs.bonsai.up ? ("UP " + svcs.bonsai.latency_ms + "ms") : "OFF")
         ].join(" · ");
-        const jobStr = (gq.running || []).length > 0
-          ? ("CORE Gate PR #" + gq.running[0].pr + " (" + fmtDurShort(gq.running[0].elapsed_s) + ") + " + (gq.queued || []).length + " queued")
-          : ("CORE Gate idle · " + (gq.queued || []).length + " queued");
+        const jobStr = !gqAvailable
+          ? "CORE Gate unavailable (Unknown)"
+          : ((gq.running || []).length > 0
+            ? ("CORE Gate PR #" + gq.running[0].pr + " (" + fmtDurShort(gq.running[0].elapsed_s) + ") + " + (gq.queued || []).length + " queued")
+            : ("CORE Gate idle · " + (gq.queued || []).length + " queued"));
         return {
           id: "ts-self-" + idx,
           name: n.host || "Local Host",

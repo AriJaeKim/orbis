@@ -88,8 +88,77 @@ test("steerActiveTurn retains draft on HTTP 409 and 413 without uncertain tracki
     assert.equal(inline.value, "steer payload");
     assert.equal(tracked.length, 0);
     assert.equal(followUps.length, 0);
+    assert.doesNotMatch(stateEl.textContent, /kept in queue/i);
+    assert.match(stateEl.textContent, /kept in composer/i);
+    if (status === 409) assert.equal(stateEl.textContent, "not delivered · kept in composer");
     if (status === 413) assert.match(stateEl.textContent, /too large/i);
   }
+});
+
+test("routed steer clears original draft on success, keeps new user edits, and retains on 409", async () => {
+  const submitBlock = section(
+    '    form.addEventListener("submit", async (event) => {',
+    "      if (!message && (demo || !state.attachments.length)) return;"
+  ) + "    });";
+
+  function makeHarness(steerImpl) {
+    let submitHandler = null;
+    const draft = { value: "use codex, explain this" };
+    const inline = { value: "use codex, explain this" };
+    const calls = { steer: [], cleared: 0 };
+    const ctx = vm.createContext({
+      form: { addEventListener: (ev, fn) => { if (ev === "submit") submitHandler = fn; } },
+      draft,
+      inline,
+      state: { attachmentUploads: 0, attachments: [] },
+      demo: false,
+      demoRunning: false,
+      liveRunning: () => true,
+      isAdhocRoutingActive: () => false,
+      showToast() {},
+      updateGoalClarity() { calls.cleared += 1; },
+      syncRunningComposerButtons() {},
+      addEntry() {},
+      sendT3Draft: async () => false,
+      steerActiveTurn: async (msg, qid, opts) => {
+        calls.steer.push(msg);
+        return steerImpl(msg, qid, opts, draft);
+      },
+      window: {
+        __fwCurrentT3: () => null,
+        __fwHandleNlModelRoute: (msg) => ({
+          matched: true,
+          trailingPrompt: msg.replace(/^use codex,\s*/i, ""),
+          target: { toastText: "Codex" }
+        })
+      }
+    });
+    vm.runInContext(submitBlock, ctx);
+    return { submitHandler, draft, inline, calls };
+  }
+
+  // 1. Successful routed steer clears original draft even though message was stripped
+  const okRun = makeHarness(async () => true);
+  await okRun.submitHandler({ preventDefault() {} });
+  assert.deepEqual(okRun.calls.steer, ["explain this"]);
+  assert.equal(okRun.draft.value, "");
+  assert.equal(okRun.inline.value, "");
+
+  // 2. If user edits draft while routed steer is in-flight, keep the new text
+  const editedRun = makeHarness(async (_msg, _qid, _opts, draft) => {
+    draft.value = "typed something new";
+    return true;
+  });
+  await editedRun.submitHandler({ preventDefault() {} });
+  assert.equal(editedRun.draft.value, "typed something new");
+
+  // 3. Retained draft on 409 preserves original draft
+  const retainRun = makeHarness(async (_msg, _qid, opts) => {
+    opts.onRetainDraft(409);
+    return false;
+  });
+  await retainRun.submitHandler({ preventDefault() {} });
+  assert.equal(retainRun.draft.value, "use codex, explain this");
 });
 
 test("side-chat deliver includes a stable requestId across retries", async () => {
@@ -205,6 +274,36 @@ test("Overview Maximize Token removes simulated telemetry and reports unknown wh
   assert.match(copy.liveText, /unknown/i);
 });
 
+test("setMaxUsageEnabled toast reports HOLD · UNKNOWN when all telemetry is unknown", () => {
+  const toasts = [];
+  const ctx = vm.createContext({
+    state: {
+      providers: [],
+      maximizeUsage: { enabled: false, modules: { kickoff: true } }
+    },
+    liveData: null,
+    MAX_USAGE_LEVERS: [{ key: "kickoff", gain: 16 }],
+    persistMaximizeUsage() {},
+    renderMaximizeUsage() {},
+    renderOverviewStatus() {},
+    showToast: (msg) => toasts.push(msg),
+    $: () => ({})
+  });
+  vm.runInContext(
+    section("function fmtPctOrUnknown(", "function buildLiveProviders(") +
+    section("function cloudQuota(", "function toggleMaxUsageModule("),
+    ctx
+  );
+
+  ctx.setMaxUsageEnabled(true, false);
+  ctx.setMaxUsageEnabled(false, false);
+  assert.equal(toasts.length, 2);
+  assert.match(toasts[0], /ON \(HOLD · UNKNOWN\)/);
+  assert.match(toasts[1], /OFF \(HOLD · UNKNOWN\)/);
+  assert.doesNotMatch(toasts[0], /%/);
+  assert.doesNotMatch(toasts[1], /40%|%/);
+});
+
 test("CORE Gate renders unavailable/unknown when available is false", () => {
   const els = {};
   const $ = (id) => (els[id] ??= { textContent: "", className: "", innerHTML: "", style: {} });
@@ -240,6 +339,27 @@ test("CORE Gate renders unavailable/unknown when available is false", () => {
     html,
     /\$\("kpiStreamsLed"\)\.className = "led " \+ \(!gqAvailable \? "amber"/
   );
+});
+
+test("buildLiveMachines local host card reports unavailable/unknown when gate_queue.available is false", () => {
+  const ctx = vm.createContext({
+    fmtPctOrUnknown: (v) => (v == null ? "Unknown" : `${v}%`),
+    fmtDurShort: (s) => `${s}s`,
+    fmtDateTimeShort: (s) => String(s || "")
+  });
+  vm.runInContext(
+    section("  function buildLiveMachines(data) {", "  function renderTeamGatePoolsMarkup("),
+    ctx
+  );
+  const machines = ctx.buildLiveMachines({
+    fleet: { nodes: [{ is_self: true, online: true, host: "WIN-DEV", ip: "100.64.0.1" }] },
+    hardware: {},
+    services: {},
+    gate_queue: { available: false, running: [], queued: [] }
+  });
+  assert.equal(machines.length, 1);
+  assert.match(machines[0].sys.jobs, /unavailable|unknown/i);
+  assert.doesNotMatch(machines[0].sys.jobs, /idle|0 queued/i);
 });
 
 test("Phone PWA head links the real manifest route cleanly", () => {
