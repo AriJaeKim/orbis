@@ -95,6 +95,8 @@ DELEGATION_TYPES = {
 def contract_types(spec, routes):
     output = HEADER + 'import type * as Memory from "./v1-project-memory";\n'
     output += 'import type * as Delegation from "./v1-delegation";\n'
+    output += 'import type * as Work from "./v1-work";\n'
+    work = HEADER + 'import type { TaskPacket } from "./v1-delegation";\n'
     memory = delegation = HEADER
     for name, schema in sorted(spec["components"]["schemas"].items()):
         definition = f"export type {name} = {ts_type(schema)};\n"
@@ -104,6 +106,12 @@ def contract_types(spec, routes):
         elif name in DELEGATION_TYPES:
             delegation += definition
             output += f"export type {name} = Delegation.{name};\n"
+        elif name.startswith(("AdHoc", "Backlog", "Prompt", "RagEngine", "Thread")) or "Schedule" in name or name in {
+            "ActionsMode", "CloseBacklogRequest", "CloseStatus", "ExecutionMode", "ReceiptKind",
+            "RunRoute", "TerminalReceipt",
+        }:
+            work += definition
+            output += f"export type {name} = Work.{name};\n"
         else:
             output += definition
     requests, responses = {}, {}
@@ -117,13 +125,13 @@ def contract_types(spec, routes):
         output += f"\nexport type {name} = {{\n"
         output += "".join(f"  {op}: {value};\n" for op, value in table.items())
         output += "};\n"
-    return output, memory, delegation
+    return output, memory, delegation, work
 
 
 def generate(root):
     spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
     routes = operations(spec)
-    payloads, memory, delegation = contract_types(spec, routes)
+    payloads, memory, delegation, work = contract_types(spec, routes)
     entries = "".join(f'  {name}: "{path}",\n' for name, (_, path) in routes.items())
     shared = HEADER + "export const V1_ROUTES = Object.freeze({\n" + entries
     web = shared + """});
@@ -180,6 +188,8 @@ export const V1_CLIENT = Object.freeze({
         )
     client += "});\n"
     for target, content in (
+        ("desktop/src/generated/v1-work.ts", work),
+        ("mobile/src/generated/v1-work.ts", work),
         ("desktop/src/generated/v1-delegation.ts", delegation),
         ("mobile/src/generated/v1-delegation.ts", delegation),
         ("desktop/src/generated/v1-project-memory.ts", memory),

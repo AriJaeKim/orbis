@@ -4,6 +4,7 @@
 
 pub mod delegation_contract;
 pub mod dispatch;
+pub mod operations;
 pub mod payload;
 pub mod project_memory;
 pub mod settings;
@@ -203,6 +204,16 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", "/v1/local-llm/start", Operator, "Start the local LLM runtime", true),
     route("POST", "/v1/local-llm/stop", Operator, "Stop the local LLM runtime", true),
     route("PUT", "/v1/local-llm/config", Operator, "Update local LLM runtime configuration", true),
+    route("GET", "/v1/rag/threads/search", Ui, "Search thread messages and delegates by q or query", true),
+    route("POST", "/v1/rag/threads/search", Ui, "Search thread messages and delegates", true),
+    route("GET", "/v1/rag/engine", Ui, "Read the active search engine and choices", true),
+    route("POST", "/v1/rag/engine", Operator, "Select the search engine", true),
+    route("POST", "/v1/prompt", Ui, "Send a prompt", true),
+    route("GET", "/v1/threads/{id}", Ui, "Read a thread, optionally paged with max_bytes and cursor", true),
+    route("PATCH", "/v1/threads/{id}", Ui, "Update thread metadata", true),
+    route("DELETE", "/v1/threads/{id}", Ui, "Delete a thread", true),
+    route("POST", "/v1/backlog/{id}/close", Operator, "Close a backlog item with a terminal receipt", true),
+    route("POST", "/v1/schedules/{id}/run", Operator, "Queue a manual schedule run", true),
     route("GET", "/v1/thread-output", Ui, "Read bounded redacted thread output", true),
     route("GET", "/v1/ui/theme", Ui, "Read UI theme and sidebar row preferences", true),
     route("PATCH", "/v1/ui/theme", Ui, "Update UI theme and sidebar row preferences", true),

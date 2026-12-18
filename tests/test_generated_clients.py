@@ -21,6 +21,7 @@ finally:
 CLIENTS = ("desktop/src/generated/v1-client.ts", "mobile/src/generated/v1-client.ts")
 CONTRACTS = tuple(path.replace("v1-client", "v1-contract") for path in CLIENTS)
 DELEGATION_TYPES = tuple(path.replace("v1-client", "v1-delegation") for path in CLIENTS)
+WORK_TYPES = tuple(path.replace("v1-client", "v1-work") for path in CLIENTS)
 MEMORY_TYPES = tuple(path.replace("v1-client", "v1-project-memory") for path in CLIENTS)
 WEB = "web/assets/generated/v1-routes.js"
 BASELINE = ROOT / "docs/raw_route_literal_baseline.json"
@@ -130,7 +131,7 @@ class GeneratedClients(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             subprocess.run([sys.executable, "-I", "tools/generate_v1_clients.py", "--output-root", tmp],
                            check=True, cwd=ROOT)
-            for path in (*CLIENTS, *CONTRACTS, *MEMORY_TYPES, *DELEGATION_TYPES, WEB):
+            for path in (*CLIENTS, *CONTRACTS, *WORK_TYPES, *MEMORY_TYPES, *DELEGATION_TYPES, WEB):
                 with self.subTest(path=path):
                     self.assertEqual((ROOT / path).read_bytes(), (Path(tmp) / path).read_bytes())
 
@@ -174,6 +175,19 @@ class GeneratedClients(unittest.TestCase):
                 module = (ROOT / contract).with_suffix("").as_posix()
                 examples.write_text(f'import type * as API from "{module}";\n' + """
                     const packet: API.TaskPacket = {version: 1, task_id: "test", objective: "check"};
+                    const prompt: API.V1Requests["postPrompt"] = {prompt: "check", task_packet: packet};
+                    const search: API.V1Requests["postRagThreadsSearch"] = {query: "check", limit: 5};
+                    const engine: API.V1Requests["postRagEngine"] = {engine: "tree_index"};
+                    const edit: API.V1Requests["patchThreadsId"] = {pinned: true};
+                    const queue: API.V1Requests["postSchedulesIdRun"] = {};
+                    const close: API.V1Requests["postBacklogIdClose"] = {status: "done", receipt: {
+                        kind: "merged_pr", reference: "pr", at: "2026-01-01T00:00:00Z", note: "merged"}};
+                    // @ts-expect-error only GET accepts the q alias
+                    const invalidSearch: API.ThreadRagQuery = {q: "check"};
+                    // @ts-expect-error manual runs take no options
+                    const invalidRun: API.RunScheduleRequest = {force: true};
+                    // @ts-expect-error the daemon rejects null request IDs
+                    prompt.client_request_id = null;
                     const worker: API.DelegateRequest = {parent_thread_id: "t", prompt: "check",
                         provider: "auto", task_packet: packet, execution_role: "worker",
                         task_kind: "blind_review", risk_level: "low", scope_size: "small",

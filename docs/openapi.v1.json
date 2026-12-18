@@ -9,6 +9,106 @@
         ],
         "type": "string"
       },
+      "AdHocStatus": {
+        "enum": [
+          "running",
+          "completed",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "AdHocThreadRecord": {
+        "properties": {
+          "category": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "duration_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "is_high_risk": {
+            "type": "boolean"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prompt_id": {
+            "type": "string"
+          },
+          "prompt_preview": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "reply": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/AdHocStatus"
+          },
+          "updated_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "prompt_id",
+          "prompt_preview",
+          "provider",
+          "status",
+          "is_high_risk",
+          "created_at_ms",
+          "updated_at_ms"
+        ],
+        "type": "object"
+      },
       "ApprovalDecision": {
         "description": "Terminal decision. `deny` is accepted as an alias of `reject`.",
         "enum": [
@@ -116,6 +216,21 @@
           "qwen4"
         ],
         "type": "string"
+      },
+      "BacklogClosed": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "id"
+        ],
+        "type": "object"
       },
       "BacklogCounts": {
         "properties": {
@@ -407,6 +522,31 @@
           "passed",
           "failed",
           "skipped"
+        ],
+        "type": "string"
+      },
+      "CloseBacklogRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "receipt": {
+            "$ref": "#/components/schemas/TerminalReceipt",
+            "description": "The daemon also accepts terminal_receipt and terminal_receipt_json."
+          },
+          "status": {
+            "$ref": "#/components/schemas/CloseStatus",
+            "description": "Done requires merged_pr or already_merged_history. Dropped requires\ndropped_by_owner or superseded_by."
+          }
+        },
+        "required": [
+          "status",
+          "receipt"
+        ],
+        "type": "object"
+      },
+      "CloseStatus": {
+        "enum": [
+          "done",
+          "dropped"
         ],
         "type": "string"
       },
@@ -1787,6 +1927,432 @@
         ],
         "type": "object"
       },
+      "PromptRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "ad_hoc": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "attachments": {
+            "default": [],
+            "items": true,
+            "type": "array"
+          },
+          "clarify": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "client_request_id": {
+            "default": null,
+            "pattern": "^[A-Za-z0-9._-]{1,128}$",
+            "type": "string"
+          },
+          "core_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delegate_mode": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device_tier": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "effort": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "env": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "history": {
+            "default": null,
+            "items": true,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "log_in_thread": {
+            "default": false,
+            "type": "boolean"
+          },
+          "max_agents": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "permission_mode": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "prompt_context": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prompt_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rag_auto_inject": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "read_only": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "record_in_thread": {
+            "default": false,
+            "type": "boolean"
+          },
+          "resolved_model": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "save_to_backlog": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "task_packet": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskPacket"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "thread_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "touched_paths": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "touches_ml": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "prompt"
+        ],
+        "type": "object"
+      },
+      "PromptResponse": {
+        "anyOf": [
+          {
+            "properties": {
+              "ack_required": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "applied_steers": {
+                "items": true,
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "attempts": {
+                "items": true,
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "auto_classification": true,
+              "carried_steers": {
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "drained_steers": {
+                "items": true,
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "latency_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "model": {
+                "type": "string"
+              },
+              "ok": {
+                "type": "boolean"
+              },
+              "pending_steers": {
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "prompt_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "provider": {
+                "type": "string"
+              },
+              "rag": true,
+              "rag_context_preview": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "rag_trace": true,
+              "reply": {
+                "type": "string"
+              },
+              "thread_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "thread_reply_truncated": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "thread_run_settlement_pending": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "usage": true
+            },
+            "required": [
+              "ok",
+              "reply",
+              "provider",
+              "model",
+              "latency_ms"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "backlogged": {
+                "type": "boolean"
+              },
+              "id": {
+                "type": "string"
+              },
+              "item": {
+                "$ref": "#/components/schemas/BacklogItem"
+              },
+              "ok": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "ok",
+              "backlogged",
+              "item",
+              "id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "ad_hoc": {
+                "type": "boolean"
+              },
+              "detached": {
+                "type": "boolean"
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "ok": {
+                "type": "boolean"
+              },
+              "prompt_id": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/components/schemas/AdHocStatus"
+              },
+              "thread": {
+                "$ref": "#/components/schemas/AdHocThreadRecord"
+              },
+              "thread_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ok",
+              "detached",
+              "ad_hoc",
+              "thread_id",
+              "prompt_id",
+              "status",
+              "provider",
+              "thread"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "ok": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "phase": {
+                "type": "string"
+              },
+              "prompt_id": {
+                "type": "string"
+              },
+              "replayed": {
+                "type": "boolean"
+              },
+              "reply": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "run_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "schema_version": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "schema_version",
+              "prompt_id",
+              "phase",
+              "replayed"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "A journal replay can return a phase before a reply exists."
+      },
       "Provider": {
         "additionalProperties": true,
         "properties": {
@@ -1994,6 +2560,177 @@
         ],
         "type": "object"
       },
+      "RagEngineConfig": {
+        "properties": {
+          "engine": {
+            "$ref": "#/components/schemas/RagEngineType"
+          },
+          "external_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "updated_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "engine",
+          "updated_at_ms"
+        ],
+        "type": "object"
+      },
+      "RagEngineOption": {
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "$ref": "#/components/schemas/RagEngineType"
+          },
+          "is_default": {
+            "type": "boolean"
+          },
+          "label": {
+            "type": "string"
+          },
+          "requires_url": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "description",
+          "requires_url",
+          "is_default"
+        ],
+        "type": "object"
+      },
+      "RagEngineResponse": {
+        "properties": {
+          "choices": {
+            "items": {
+              "$ref": "#/components/schemas/RagEngineOption"
+            },
+            "type": "array"
+          },
+          "config": {
+            "$ref": "#/components/schemas/RagEngineConfig"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/RagEngineType"
+          },
+          "external_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "updated_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "engine",
+          "updated_at_ms",
+          "config",
+          "choices"
+        ],
+        "type": "object"
+      },
+      "RagEngineType": {
+        "enum": [
+          "hybrid_bge_small",
+          "binary_compact_1bit",
+          "fts5_keyword_only",
+          "external_http",
+          "tree_index",
+          "hybrid",
+          "off"
+        ],
+        "type": "string"
+      },
+      "RagEngineUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "engine": {
+            "$ref": "#/components/schemas/RagEngineType"
+          },
+          "external_url": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "engine"
+        ],
+        "type": "object"
+      },
+      "RagEngineUpdated": {
+        "properties": {
+          "choices": {
+            "items": {
+              "$ref": "#/components/schemas/RagEngineOption"
+            },
+            "type": "array"
+          },
+          "config": {
+            "$ref": "#/components/schemas/RagEngineConfig"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/RagEngineType"
+          },
+          "external_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "updated_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "engine",
+          "updated_at_ms",
+          "config",
+          "choices",
+          "ok"
+        ],
+        "type": "object"
+      },
       "ReadyResponse": {
         "properties": {
           "max_snapshot_age_s": {
@@ -2049,6 +2786,15 @@
           "status"
         ],
         "type": "object"
+      },
+      "ReceiptKind": {
+        "enum": [
+          "merged_pr",
+          "already_merged_history",
+          "dropped_by_owner",
+          "superseded_by"
+        ],
+        "type": "string"
       },
       "ReceiptStatus": {
         "enum": [
@@ -2190,6 +2936,10 @@
             "type": "string"
           }
         ]
+      },
+      "RunScheduleRequest": {
+        "additionalProperties": false,
+        "type": "object"
       },
       "SafetyGuardrailsPatch": {
         "additionalProperties": false,
@@ -2371,6 +3121,38 @@
           "active",
           "paused",
           "completed"
+        ],
+        "type": "object"
+      },
+      "ScheduleQueued": {
+        "properties": {
+          "occurrence_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "queued": {
+            "type": "boolean"
+          },
+          "run_status": {
+            "type": "string"
+          },
+          "schedule": {
+            "$ref": "#/components/schemas/Schedule"
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "schedule",
+          "queued",
+          "run_status"
         ],
         "type": "object"
       },
@@ -2754,6 +3536,471 @@
             "type": "array"
           }
         },
+        "type": "object"
+      },
+      "TerminalReceipt": {
+        "additionalProperties": false,
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ReceiptKind"
+          },
+          "note": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "reference",
+          "at",
+          "note"
+        ],
+        "type": "object"
+      },
+      "ThreadClearEvent": {
+        "properties": {
+          "cleared_at": {
+            "type": "string"
+          },
+          "cleared_count": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "handoff_message_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cleared_at",
+          "cleared_count",
+          "handoff_message_id"
+        ],
+        "type": "object"
+      },
+      "ThreadDeleted": {
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "ok"
+        ],
+        "type": "object"
+      },
+      "ThreadMessage": {
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "finish_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metadata": true,
+          "partial": {
+            "type": "boolean"
+          },
+          "role": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "role",
+          "content",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "ThreadMetadata": {
+        "properties": {
+          "archived": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "pinned": {
+            "type": "boolean"
+          },
+          "settled": {
+            "type": "boolean"
+          },
+          "starred": {
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "pinned",
+          "settled",
+          "starred",
+          "archived"
+        ],
+        "type": "object"
+      },
+      "ThreadPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "archived": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "pinned": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "settled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "starred": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ThreadPatched": {
+        "properties": {
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread": {
+            "$ref": "#/components/schemas/ThreadMetadata"
+          }
+        },
+        "required": [
+          "schema_version",
+          "thread"
+        ],
+        "type": "object"
+      },
+      "ThreadRagHit": {
+        "properties": {
+          "archived": {
+            "default": false,
+            "type": "boolean"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "delegate_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "matched_terms": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pinned": {
+            "default": false,
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "type": "string"
+          },
+          "score": {
+            "format": "double",
+            "type": "number"
+          },
+          "snippet": {
+            "type": "string"
+          },
+          "starred": {
+            "default": false,
+            "type": "boolean"
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "thread_title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "thread_id",
+          "thread_title",
+          "role",
+          "created_at",
+          "score",
+          "matched_terms",
+          "snippet"
+        ],
+        "type": "object"
+      },
+      "ThreadRagQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "include_delegates": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": null,
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "project_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "query": {
+            "type": "string"
+          },
+          "role": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thread_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "ThreadRagSearchResult": {
+        "properties": {
+          "hits": {
+            "items": {
+              "$ref": "#/components/schemas/ThreadRagHit"
+            },
+            "type": "array"
+          },
+          "indexed_delegates": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "indexed_messages": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "indexed_threads": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "query": {
+            "type": "string"
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_matches": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "ok",
+          "query",
+          "indexed_threads",
+          "indexed_messages",
+          "indexed_delegates",
+          "total_matches",
+          "hits"
+        ],
+        "type": "object"
+      },
+      "ThreadRecord": {
+        "properties": {
+          "archived": {
+            "default": false,
+            "type": "boolean"
+          },
+          "clear_events": {
+            "items": {
+              "$ref": "#/components/schemas/ThreadClearEvent"
+            },
+            "type": "array"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/ThreadMessage"
+            },
+            "type": "array"
+          },
+          "model": {
+            "type": "string"
+          },
+          "pinned": {
+            "default": false,
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": "string"
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "settled": {
+            "default": false,
+            "type": "boolean"
+          },
+          "starred": {
+            "default": false,
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "provider",
+          "model",
+          "created_at",
+          "updated_at",
+          "messages"
+        ],
+        "type": "object"
+      },
+      "ThreadResponse": {
+        "properties": {
+          "has_more": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "older_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread": {
+            "$ref": "#/components/schemas/ThreadRecord"
+          }
+        },
+        "required": [
+          "schema_version",
+          "thread"
+        ],
         "type": "object"
       },
       "TlsMode": {
@@ -3463,6 +4710,65 @@
         ],
         "summary": "Summarize backlog items by status",
         "x-audience": "Ui"
+      }
+    },
+    "/v1/backlog/{id}/close": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloseBacklogRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BacklogClosed"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Close a backlog item with a terminal receipt",
+        "x-audience": "Operator"
       }
     },
     "/v1/capabilities": {
@@ -4733,6 +6039,55 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/prompt": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PromptRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PromptResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Send a prompt",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/providers": {
       "get": {
         "responses": {
@@ -4976,6 +6331,92 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/rag/engine": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RagEngineResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Read the active search engine and choices",
+        "x-audience": "Ui"
+      },
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RagEngineUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RagEngineUpdated"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Select the search engine",
+        "x-audience": "Operator"
+      }
+    },
     "/v1/rag/policy": {
       "get": {
         "responses": {
@@ -5115,6 +6556,151 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/rag/threads/search": {
+      "get": {
+        "description": "Supply q or its alias query.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "thread_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "role",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_delegates",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadRagSearchResult"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Search thread messages and delegates by q or query",
+        "x-audience": "Ui"
+      },
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThreadRagQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadRagSearchResult"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Search thread messages and delegates",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/ready": {
       "get": {
         "responses": {
@@ -5230,6 +6816,65 @@
         ],
         "summary": "Create a schedule",
         "x-audience": "Ui"
+      }
+    },
+    "/v1/schedules/{id}/run": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunScheduleRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleQueued"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Queue a manual schedule run",
+        "x-audience": "Operator"
       }
     },
     "/v1/secrets/pending": {
@@ -5508,6 +7153,181 @@
           }
         ],
         "summary": "Create a thread",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/threads/{id}": {
+      "delete": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadDeleted"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Delete a thread",
+        "x-audience": "Ui"
+      },
+      "get": {
+        "description": "A cursor requires max_bytes.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "max_bytes",
+            "required": false,
+            "schema": {
+              "maximum": 786432,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "304": {
+            "description": "Not Modified"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Read a thread, optionally paged with max_bytes and cursor",
+        "x-audience": "Ui"
+      },
+      "patch": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThreadPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadPatched"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Update thread metadata",
         "x-audience": "Ui"
       }
     },

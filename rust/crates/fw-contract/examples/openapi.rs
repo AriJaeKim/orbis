@@ -3,8 +3,8 @@
 //! to regenerate docs/openapi.v1.json. Pass -- --stdout for drift checks.
 
 use fw_contract::{
-    AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, Route, payload::*,
-    project_memory::*, settings::*, work::*,
+    AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, Route, operations::*,
+    payload::*, project_memory::*, settings::*, work::*,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::json;
@@ -37,6 +37,34 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
     let read = |response| (None, Some(response));
     let write = |request, response| (Some(request), Some(response));
     match (route.method, route.path) {
+        ("GET", "/v1/rag/threads/search") => read(content::<ThreadRagSearchResult>(schemas)),
+        ("POST", "/v1/rag/threads/search") => write(
+            content::<ThreadRagQuery>(schemas),
+            content::<ThreadRagSearchResult>(schemas),
+        ),
+        ("GET", "/v1/rag/engine") => read(content::<RagEngineResponse>(schemas)),
+        ("POST", "/v1/rag/engine") => write(
+            content::<RagEngineUpdate>(schemas),
+            content::<RagEngineUpdated>(schemas),
+        ),
+        ("POST", "/v1/prompt") => write(
+            content::<PromptRequest>(schemas),
+            content::<PromptResponse>(schemas),
+        ),
+        ("GET", "/v1/threads/{id}") => read(content::<ThreadResponse>(schemas)),
+        ("PATCH", "/v1/threads/{id}") => write(
+            content::<ThreadPatch>(schemas),
+            content::<ThreadPatched>(schemas),
+        ),
+        ("DELETE", "/v1/threads/{id}") => read(content::<ThreadDeleted>(schemas)),
+        ("POST", "/v1/backlog/{id}/close") => write(
+            content::<CloseBacklogRequest>(schemas),
+            content::<BacklogClosed>(schemas),
+        ),
+        ("POST", "/v1/schedules/{id}/run") => write(
+            content::<RunScheduleRequest>(schemas),
+            content::<ScheduleQueued>(schemas),
+        ),
         ("GET", "/v1/projects/{project_id}/memory") => read(content::<ProjectMemoryList>(schemas)),
         ("POST", "/v1/projects/{project_id}/memory") => write(
             content::<CreateProjectMemory>(schemas),
@@ -117,6 +145,21 @@ fn main() {
                 object([(SESSION, Value::Array(vec![]))]),
                 object([(STAGING_SESSION, Value::Array(vec![]))]),
             ]
+        } else if matches!(
+            route.path,
+            "/v1/rag/threads/search"
+                | "/v1/rag/engine"
+                | "/v1/prompt"
+                | "/v1/threads/{id}"
+                | "/v1/backlog/{id}/close"
+                | "/v1/schedules/{id}/run"
+        ) {
+            // Web hosts also accept session cookies, with Origin checks on mutations.
+            vec![
+                object([("bearerAuth", Value::Array(vec![]))]),
+                object([(SESSION, Value::Array(vec![]))]),
+                object([(STAGING_SESSION, Value::Array(vec![]))]),
+            ]
         } else if route.requires_auth {
             vec![object([("bearerAuth", Value::Array(vec![]))])]
         } else {
@@ -133,6 +176,7 @@ fn main() {
                     | "/v1/pacing"
                     | "/v1/capabilities"
                     | "/v1/live"
+                    | "/v1/threads/{id}"
                     | "/v1/threads"
                     | "/v1/rag/query"
             )
@@ -153,8 +197,21 @@ fn main() {
             ("security", Value::Array(security)),
             ("responses", responses),
         ]);
+        match (route.method, route.path) {
+            ("GET", "/v1/rag/threads/search") => {
+                operation.insert("description", "Supply q or its alias query.".into());
+            }
+            ("GET", "/v1/threads/{id}") => {
+                operation.insert("description", "A cursor requires max_bytes.".into());
+            }
+            _ => {}
+        }
         if let Some(request) = request {
-            operation.insert("requestBody", json!({"required": true, "content": request}));
+            let required = route.path != "/v1/schedules/{id}/run";
+            operation.insert(
+                "requestBody",
+                json!({"required": required, "content": request}),
+            );
         }
         let mut parameters = Vec::new();
         for name in ["project_id", "id"] {
@@ -167,13 +224,32 @@ fn main() {
                 ]));
             }
         }
-        if route.method == "GET" && route.path == "/v1/projects/{project_id}/memory" {
-            for (name, kind) in [("q", "string"), ("limit", "integer")] {
+        if route.method == "GET" {
+            let query: &[(&str, &str)] = match route.path {
+                "/v1/projects/{project_id}/memory" => &[("q", "string"), ("limit", "integer")],
+                "/v1/threads/{id}" => &[("max_bytes", "integer"), ("cursor", "string")],
+                "/v1/rag/threads/search" => &[
+                    ("q", "string"),
+                    ("query", "string"),
+                    ("project_id", "string"),
+                    ("thread_id", "string"),
+                    ("role", "string"),
+                    ("limit", "integer"),
+                    ("include_delegates", "boolean"),
+                ],
+                _ => &[],
+            };
+            for &(name, kind) in query {
+                let schema = if name == "max_bytes" {
+                    json!({"type": kind, "minimum": 1, "maximum": 768 * 1024})
+                } else {
+                    json!({"type": kind})
+                };
                 parameters.push(object([
                     ("name", name.into()),
                     ("in", "query".into()),
                     ("required", false.into()),
-                    ("schema", object([("type", kind.into())])),
+                    ("schema", schema),
                 ]));
             }
         }

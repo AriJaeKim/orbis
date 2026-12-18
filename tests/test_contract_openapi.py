@@ -10,6 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 try:
+    from tools.generate_v1_clients import method_name
     from tools.feature_reality import DAEMON, routing_source, rust
     from tools.daemon_routes import auth_operations, dispatched_operations, operations as daemon_operations, route_constants
     from tools.generate_architecture_map import route_groups, webhook_formats
@@ -22,6 +23,27 @@ COMMAND = ["cargo", "run", "--locked", "--quiet", "--manifest-path", "rust/Cargo
 
 LOGOUT = "/v1/auth/logout"
 SESSION_SCHEMES = {"sessionCookie": "fw_session", "stagingSessionCookie": "fw_session_staging"}
+
+
+# Pin the daemon surface independently of the generated OpenAPI and clients.
+SESSION_OR_BEARER = {
+    "/v1/rag/threads/search": {
+        "get": ("Ui", None, "ThreadRagSearchResult"),
+        "post": ("Ui", "ThreadRagQuery", "ThreadRagSearchResult"),
+    },
+    "/v1/rag/engine": {
+        "get": ("Ui", None, "RagEngineResponse"),
+        "post": ("Operator", "RagEngineUpdate", "RagEngineUpdated"),
+    },
+    "/v1/prompt": {"post": ("Ui", "PromptRequest", "PromptResponse")},
+    "/v1/threads/{id}": {
+        "get": ("Ui", None, "ThreadResponse"),
+        "patch": ("Ui", "ThreadPatch", "ThreadPatched"),
+        "delete": ("Ui", None, "ThreadDeleted"),
+    },
+    "/v1/backlog/{id}/close": {"post": ("Operator", "CloseBacklogRequest", "BacklogClosed")},
+    "/v1/schedules/{id}/run": {"post": ("Operator", "RunScheduleRequest", "ScheduleQueued")},
+}
 
 
 class ContractTests(unittest.TestCase):
@@ -50,11 +72,50 @@ class ContractTests(unittest.TestCase):
                     security = [] if path in ("/v1/health", "/v1/auth/status", "/v1/auth/login") else [{"bearerAuth": []}]
                     if path == "/v1/peers/pairing-code":
                         security = [{name: []} for name in SESSION_SCHEMES]
+                    if path in SESSION_OR_BEARER:
+                        security.extend({name: []} for name in SESSION_SCHEMES)
                     if path == LOGOUT:
                         security = [{name: []} for name in SESSION_SCHEMES] + [{}]
                     self.assertEqual(operation["security"], security)
                     self.assertTrue(operation["summary"])
                     self.assertTrue(operation["responses"])
+
+    def test_thread_search_and_work_clients(self):
+        apps = [ROOT / app / "src/generated" for app in ("desktop", "mobile")]
+        routes = [(ROOT / "web/assets/generated/v1-routes.js").read_text(encoding="utf-8")]
+        routes.extend((app / "v1-client.ts").read_text(encoding="utf-8") for app in apps)
+        contracts = [(app / "v1-contract.ts").read_text(encoding="utf-8") for app in apps]
+        for path, methods in SESSION_OR_BEARER.items():
+            self.assertEqual(set(self.paths[path]), set(methods), path)
+            for verb, (audience, request, response) in methods.items():
+                with self.subTest(path=path, verb=verb):
+                    op = self.paths[path][verb]
+                    self.assertEqual(op["x-audience"], audience)
+                    name = method_name(verb, path)
+                    for source in routes:
+                        self.assertIn(f'  {name}: "{path}",', source)
+                    self.assertEqual("requestBody" in op, request is not None)
+                    parts = [(op["responses"]["2XX"], response, "V1Responses")]
+                    if request:
+                        self.assertEqual(op["requestBody"]["required"], request != "RunScheduleRequest")
+                        parts.append((op["requestBody"], request, "V1Requests"))
+                    for part, schema, table in parts:
+                        ref = part["content"]["application/json"]["schema"]["$ref"]
+                        self.assertEqual(ref, "#/components/schemas/" + schema)
+                        for source in contracts:
+                            mapping = source.split(f"export type {table} = {{", 1)[1].split("};", 1)[0]
+                            self.assertIn(f"  {name}: {schema};", mapping)
+
+    def test_search_and_paging_parameters(self):
+        for path, names in (
+            ("rag/threads/search", {"q", "query", "project_id", "thread_id", "role", "limit", "include_delegates"}),
+            ("threads/{id}", {"max_bytes", "cursor"}),
+        ):
+            params = self.paths["/v1/" + path]["get"]["parameters"]
+            self.assertEqual({p["name"] for p in params if p["in"] == "query"}, names)
+        self.assertEqual(self.schemas["ThreadRagQuery"]["required"], ["query"])
+        self.assertEqual(self.schemas["PromptRequest"]["required"], ["prompt"])
+        self.assertFalse(self.schemas["RunScheduleRequest"]["additionalProperties"])
 
     def test_core_payload_references(self):
         # A regeneration must not silently drop a request, response or nested definition.
@@ -95,6 +156,10 @@ class ContractTests(unittest.TestCase):
         wrapper = fields(schedules, "CreateScheduleBody")
         wrapper.remove("schedule")
         for schema, expected in (
+            ("PromptRequest", fields("web_host_routes/prompt_contract.rs", "PromptRequest")),
+            ("ThreadPatch", fields("threads/model.rs", "ThreadPatch")),
+            ("ThreadRagQuery", fields("thread_rag.rs", "ThreadRagQuery")),
+            ("RagEngineUpdate", fields("modular_choices/rag.rs", "RagEngineUpdate")),
             ("TogglePatch", fields("toggles/state.rs", "TogglePatch")),
             ("EngineSettings", fields("toggles/state.rs", "EngineSettings")),
             ("ProviderSettings", fields("toggles/providers.rs", "ProviderTogglePatch")),
@@ -121,7 +186,7 @@ class ContractTests(unittest.TestCase):
 
     def test_conditional_reads_have_bodyless_not_modified_responses(self):
         for resource in ("status", "providers", "delegates", "pacing", "capabilities",
-                         "live", "threads", "rag/query"):
+                         "live", "threads", "threads/{id}", "rag/query"):
             responses = self.paths["/v1/" + resource]["get"]["responses"]
             self.assertNotIn("content", responses["304"])
             if resource in ("status", "providers", "delegates"):
