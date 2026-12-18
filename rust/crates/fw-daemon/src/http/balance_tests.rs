@@ -270,6 +270,12 @@ fn peer_handoff_pins_the_exact_link_and_never_falls_back_to_local() {
 
 #[test]
 fn delegate_placement_fails_over_and_replays_the_selected_route() {
+    for target in [Some("local"), None] {
+        assert_ranked_replay(target);
+    }
+}
+
+fn assert_ranked_replay(target: Option<&str>) {
     let (root, svc, stub) = session_harness();
     let policy = AutoPolicyStore::new(&root);
     let toggles = ToggleStore::new(&root);
@@ -283,10 +289,13 @@ fn delegate_placement_fails_over_and_replays_the_selected_route() {
     std::fs::write(policy.policy_path(), serde_json::to_vec(&fleet).unwrap()).unwrap();
     let live = delegate_guards::healthy();
     let telemetry = crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(32., 17.);
-    let input = json!({"id":"ranked","client_request_id":"ranked","parent_thread_id":"main-console",
+    let mut input = json!({"id":"ranked","client_request_id":"ranked","parent_thread_id":"main-console",
         "provider":"auto","permission_mode":"read_only","task_kind":"research",
-        "prompt":"Summarize this text","target_node":"local"});
-    let send = || {
+        "prompt":"Summarize this text"});
+    if let Some(node) = target {
+        input["target_node"] = json!(node);
+    }
+    let send = |input: &serde_json::Value| {
         let result = place_delegate(input.to_string().as_bytes(), &svc,
             &Snapshot { status: &dispatch_status(45., 20., 60.), providers: &json!({}) },
             Some(&toggles), Some(&policy), BalanceContext {
@@ -294,14 +303,38 @@ fn delegate_placement_fails_over_and_replays_the_selected_route() {
                 telemetry: Some(&telemetry), ..Default::default()
             }, at(NOW)).unwrap_or_else(|err| panic!("{}", body(&err)));
         let DelegatePlacement::Local(response) = result else { panic!() };
-        body(&response)
+        (response.status, body(&response))
     };
-    let route = send()["routing"].clone();
+    let route = send(&input).1["routing"].clone();
     assert_eq!(route["provider"], "claude");
     assert_eq!(route["reason"], "prelaunch_failover");
     assert_eq!(route["fallbacks_attempted"][0], "codex");
-    assert_eq!(send()["routing"], route);
+    assert_eq!(send(&input).1["routing"], route);
+
+    // Keep the receipt without projecting a local run.
+    use crate::execution_journal::{Admission, Ticket};
+    input["id"] = json!("missing");
+    input["client_request_id"] = json!("missing");
+    let request: CreateDelegateBody = serde_json::from_value(input.clone()).unwrap();
+    let dir = svc.thread_store().lock().unwrap().state_dir().to_owned();
+    let Admission::New(ticket) = Ticket::begin_submitted(
+        &dir, "delegate/main-console", "missing", &request, "missing", None,
+    ).unwrap() else { panic!() };
+    ticket.confirm_routed(202, Some(serde_json::from_value(route.clone()).unwrap())).unwrap();
+    let (status, replay) = send(&input);
+    assert_eq!(status, 202);
+    assert_eq!(replay["routing"], route);
     assert_eq!(stub.recorded_runs().len(), 1);
+}
+
+fn local_codex_capacity(
+    balancer: &crate::workload_balancer::WorkloadBalancer,
+) -> crate::resource_telemetry::ResourceTelemetry {
+    balancer.patch_policy(crate::workload_balancer::BalancePolicyPatch {
+        local_capabilities: Some(vec!["provider:codex".into()]),
+        ..Default::default()
+    }).unwrap();
+    crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(32., 17.)
 }
 
 #[test]
@@ -311,6 +344,7 @@ fn peer_auto_provider_uses_implicit_link_only_with_mesh_preference() {
     let toggles = ToggleStore::new(&root);
     let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
     balancer.simulated_link();
+    let telemetry = local_codex_capacity(&balancer);
     let mut fleet = crate::auto_policy::AutoPolicy {
         auto_delegate_mode: crate::auto_policy::AutoDelegateMode::FullFleet,
         ..Default::default()
@@ -349,6 +383,7 @@ fn peer_auto_provider_uses_implicit_link_only_with_mesh_preference() {
                     authenticated: true,
                     balancer: Some(&balancer),
                     live: Some(&live),
+                    telemetry: Some(&telemetry),
                     ..Default::default()
                 },
                 at(NOW),

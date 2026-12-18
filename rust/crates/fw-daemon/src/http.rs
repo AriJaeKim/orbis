@@ -3667,6 +3667,7 @@ mod tests {
         let local_live = delegate_guards::healthy();
         let mut live = delegate_guards::healthy();
         live.fleet_peers = balancer.simulated_peer().fleet_peers;
+        let telemetry = local_codex_capacity(&balancer);
         let mut fleet = crate::auto_policy::AutoPolicy {
             auto_delegate_mode: crate::auto_policy::AutoDelegateMode::FullFleet,
             ..Default::default()
@@ -3702,7 +3703,7 @@ mod tests {
                 &Snapshot { status: &dispatch_status(45.0, 20.0, 60.0), providers: &json!({}) },
                 Some(&store), Some(&policy), BalanceContext {
                     authenticated: true, balancer: Some(&balancer), live: Some(if peer { &live } else { &local_live }),
-                    telemetry: None, ..Default::default()
+                    telemetry: Some(&telemetry), ..Default::default()
                 }, at(NOW),
             ).unwrap_or_else(|err| panic!("{id}: {}", body(&err)));
             match result {

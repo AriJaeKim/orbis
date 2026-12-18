@@ -91,7 +91,8 @@ fn place_delegate(
                         json_response(200, &json!({"schema_version": SCHEMA_VERSION, "delegate": run, "replayed": true, "routing": receipt.routing})),
                     Ok(_) => return Err(error(409, "delegate_id_already_exists")),
                     Err(ServiceError::NotFound(_)) => json_response(202, &json!({
-                        "schema_version":SCHEMA_VERSION,"run_id":receipt.root,"phase":receipt.phase,"replayed":true
+                        "schema_version":SCHEMA_VERSION,"run_id":receipt.root,"phase":receipt.phase,"replayed":true,
+                        "routing":receipt.routing
                     })),
                     Err(e) => return Err(map_service_error(e)),
                 };
@@ -427,8 +428,7 @@ fn place_admitted_delegate(
                 if !local {
                     return false;
                 }
-                let (Some(_), Some(balancer)) = (input.target_node.as_deref(), balance.balancer)
-                    else { return true };
+                let Some(balancer) = balance.balancer else { return true };
                 let Ok(requirements) = delegate_requirements(&input.required_capabilities, key) else {
                     return false;
                 };

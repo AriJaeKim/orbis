@@ -267,7 +267,7 @@ pub(crate) fn reconcile(dir: &Path) -> io::Result<()> {
 #[derive(Debug)]
 pub(crate) enum Admission {
     New(Ticket),
-    Replay(Receipt),
+    Replay(Box<Receipt>),
     Conflict,
     Busy,
 }
@@ -331,7 +331,7 @@ impl Ticket {
             )? {
                 return Ok((
                     if r.fingerprint == fingerprint {
-                        Admission::Replay(r)
+                        Admission::Replay(Box::new(r))
                     } else {
                         Admission::Conflict
                     },
@@ -346,7 +346,7 @@ impl Ticket {
                         && r.fingerprint == fingerprint
                 })
             {
-                return Ok((Admission::Replay(row.clone()), false));
+                return Ok((Admission::Replay(Box::new(row.clone())), false));
             }
             // A delegate ID is global, even across parent scopes. Check under
             // the same lock as insertion, after allowing exact-key replay.
