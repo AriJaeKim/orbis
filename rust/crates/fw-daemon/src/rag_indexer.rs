@@ -725,7 +725,13 @@ fn sync(
              SELECT id,name_words,signature,doc_summary,file FROM symbols WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?",
         )?;
         for (repo, root) in &repos {
-            storage::verify_dir_no_reparse(root).map_err(io_error)?;
+            if storage::verify_dir_no_reparse(root).is_err() {
+                // Skip a replaced root, but retain the rollback guard for unsafe ancestors.
+                if let Some(parent) = root.parent() {
+                    storage::verify_dir_no_reparse(parent).map_err(io_error)?;
+                }
+                continue;
+            }
             if !root.try_exists().map_err(io_error)? {
                 continue;
             }

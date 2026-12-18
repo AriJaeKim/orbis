@@ -31,6 +31,13 @@ pub(super) fn register(
 ) -> rusqlite::Result<()> {
     let rows = crate::http::projects::read_projects(&dir.join("projects.json"))
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS rag_project_roots(name TEXT PRIMARY KEY, root TEXT NOT NULL)",
+    )?;
+    let mut previous = tx
+        .prepare("SELECT name,root FROM rag_project_roots")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
     for row in rows {
         let Some(raw) = row["workspace"]
             .as_str()
@@ -62,7 +69,22 @@ pub(super) fn register(
             .filter(|s| !s.trim().is_empty())
             .or_else(|| row["id"].as_str())
             .ok_or(rusqlite::Error::InvalidQuery)?;
-        tx.execute("INSERT INTO repos(name,root) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET root=excluded.root WHERE root<>excluded.root",params![id,root])?;
+        previous.remove(id);
+        let changed = tx.execute("INSERT INTO repos(name,root) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET root=excluded.root WHERE root<>excluded.root",params![id,root])?;
+        if changed > 0 {
+            tx.execute(
+                "INSERT OR REPLACE INTO rag_project_roots(name,root) VALUES(?,?)",
+                params![id, root],
+            )?;
+        }
+    }
+    // A manually retargeted registration no longer matches the recorded root.
+    for (name, root) in previous {
+        tx.execute(
+            "DELETE FROM repos WHERE name=? AND root=?",
+            params![name, root],
+        )?;
+        tx.execute("DELETE FROM rag_project_roots WHERE name=?", [name])?;
     }
     Ok(())
 }
@@ -71,6 +93,52 @@ pub(super) fn register(
 mod tests {
     use super::super::tests::AutoFixture;
     use super::*;
+
+    #[test]
+    fn file_root_does_not_abort_sibling_indexing() {
+        let fx = AutoFixture::new("file-root");
+        let db = rusqlite::Connection::open(&fx.path).unwrap();
+        let file = fx.root.join("one.rs");
+        fs::write(&file, "pub fn sibling() {}").unwrap();
+        db.execute(
+            "INSERT INTO repos VALUES('bad',?)",
+            [file.to_str().unwrap()],
+        )
+        .unwrap();
+        fx.sync().unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM symbols WHERE repo='demo' AND name='sibling'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn project_rename_and_clear_preserve_manual_registration() {
+        let fx = AutoFixture::new("project-clear");
+        let db = rusqlite::Connection::open(&fx.path).unwrap();
+        let update = |id: &str, workspace: Value| {
+            fs::write(
+                fx.store.state_dir().join("projects.json"),
+                json!([{"id":"alpha","name":"Alpha","workspace":workspace,"ragProjectId":id}])
+                    .to_string(),
+            )
+            .unwrap();
+            fx.sync().unwrap();
+            file_policy::registered_roots(&db, "repos").unwrap()
+        };
+        assert_eq!(update("old", json!(fx.root))["old"], fx.root);
+        let renamed = update("new", json!(fx.root));
+        assert!(!renamed.contains_key("old"));
+        assert_eq!(renamed["new"], fx.root);
+        let cleared = update("new", json!(""));
+        assert!(!cleared.contains_key("new"));
+        assert_eq!(cleared["demo"], fx.root);
+    }
 
     #[test]
     fn project_registration_skips_exclusions_and_missing_repos() {
