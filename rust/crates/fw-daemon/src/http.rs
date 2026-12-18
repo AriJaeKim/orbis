@@ -807,6 +807,11 @@ fn respond_preflighted(
     if let Some(response) = workspace_routes::respond(
         res, head, design_docs, sessions, workspace_roots, policy_dir, token, now,
     ) {
+        if matches!((res, head.method), (Resource::Projects, "POST") | (Resource::Project(_), "PATCH"))
+            && (200..300).contains(&response.status)
+        {
+            crate::rag_indexer::projects_changed(live_services, rag_policy);
+        }
         return response;
     }
     if let Some(response) = live_rag_routes::respond(
