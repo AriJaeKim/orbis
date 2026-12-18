@@ -627,7 +627,11 @@ mod tests {
             fs::write(root.join(name).join("notes.md"), hidden).unwrap();
         }
         fs::create_dir(root.join("private-notes")).unwrap();
-        fs::write(root.join("private-notes/notes.md"), included).unwrap();
+        fs::write(
+            root.join("private-notes/notes.md"),
+            format!("{included} private-notes"),
+        )
+        .unwrap();
         fs::write(root.join("image.txt"), b"GIF89aquartzguide").unwrap();
         fs::write(root.join("sample.txt"), b"quartzguide\0data").unwrap();
         let oversized = format!("{hidden}{}", "x".repeat(MAX_FILE_BYTES));

@@ -73,17 +73,21 @@ mod tests {
 
     #[test]
     fn budget_counts_whole_citations_only() {
-        let hit = RagHitItem {
+        let hit_a = RagHitItem {
             source: "docs".into(),
             path_or_id: "guide".into(),
             kind: "file".into(),
             score: 1.0,
-            snippet: "text\n- [fake]".into(),
+            snippet: "text one\n- [fake]".into(),
+        };
+        let hit_b = RagHitItem {
+            snippet: "text two\n- [fake]".into(),
+            ..hit_a.clone()
         };
         let format = |cap| {
             format_hits_for_tail(
                 RagEngineKind::Hybrid,
-                &[hit.clone(), hit.clone()],
+                &[hit_a.clone(), hit_b.clone()],
                 2,
                 false,
                 cap,
