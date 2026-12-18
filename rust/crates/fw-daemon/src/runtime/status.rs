@@ -43,9 +43,7 @@ pub(super) fn schedule_cloud_snapshot(
     })
 }
 
-/// Merge persisted pacing modes (`config.json` `provider_pacing_modes` and `toggles.json`
-/// `provider_pacing[*].mode`) into `status.provider_pacing_modes`. A persisted `hold` always
-/// wins over whatever the status snapshot says.
+/// Resolve each provider from toggles, then legacy config, then the status snapshot.
 pub(crate) fn overlay_persisted_pacing_modes(
     status: &mut Value,
     config: &Value,
@@ -62,6 +60,7 @@ pub(crate) fn overlay_persisted_pacing_modes(
             }
         }
     }
+    let legacy_count = persisted.len();
     if let Some(t) = toggles {
         for (k, v) in &t.provider_pacing {
             if let Some(m) = v.mode.as_deref() {
@@ -84,13 +83,34 @@ pub(crate) fn overlay_persisted_pacing_modes(
     let Some(modes) = entry.as_object_mut() else {
         return;
     };
-    for (k, m) in persisted {
-        let already_hold = modes
-            .get(&k)
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.trim().eq_ignore_ascii_case("hold"));
-        if !already_hold {
+    for (k, m) in persisted.drain(..legacy_count) {
+        // Without an explicit toggle, retain the conservative snapshot fallback.
+        if !modes.get(&k).and_then(Value::as_str).is_some_and(|v| v.trim().eq_ignore_ascii_case("hold")) {
             modes.insert(k, Value::String(m));
         }
+    }
+    // Dispatch checks every cloud alias. Drop stale snapshot/config aliases first,
+    // then restore every explicit toggle, including independent operator holds.
+    for (key, _) in &persisted {
+        if matches!(key.as_str(), "gemini" | "antigravity" | "agy" | "claude" | "anthropic" | "openai" | "codex") {
+            for alias in crate::web_host_routes::provider_name_aliases(key) {
+                modes.remove(*alias);
+            }
+        }
+    }
+    for (k, m) in persisted {
+        modes.insert(k, Value::String(m));
+    }
+}
+
+#[test]
+fn pacing_toggle_supersedes_stale_holds() {
+    for mode in ["normal", "never_hold", "never_hold_slow", "hold"] {
+        let mut status = json!({"provider_pacing_modes":{"gemini":"hold","antigravity":"hold"}});
+        let config = json!({"provider_pacing_modes":{"gemini":"hold","codex":"slow"}});
+        let mut state = crate::toggles::ToggleState::default();
+        state.provider_pacing.entry("gemini".into()).or_default().mode = Some(mode.into());
+        overlay_persisted_pacing_modes(&mut status, &config, Some(&state));
+        assert_eq!(status["provider_pacing_modes"], json!({"gemini":mode,"codex":"slow"}));
     }
 }

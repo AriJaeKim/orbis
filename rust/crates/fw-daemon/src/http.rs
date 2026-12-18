@@ -551,7 +551,7 @@ fn respond_preflighted(
         };
     }
     if res == Resource::Toggles {
-        return respond_toggles(head, toggles, now);
+        return respond_toggles(head, toggles, now, rw.map(|r| r.skill_dir.as_path()));
     }
     if res == Resource::DispatchLedger {
         return respond_dispatch_ledger(
@@ -7035,8 +7035,26 @@ mod tests {
         assert!(missing_resp.contains("\"code\":\"config_unavailable\""));
         assert!(!skill.join("config.json").exists());
 
-        let config_json = br#"{"existing":7,"provider_pacing_modes":{"old":"hold"},"credential_note":"sk-test-secret-value","providers":{"anthropic":{"auth_mode":"subscription","protocol":"anthropic"}}}"#;
+        let config_json = br#"{
+            "existing":7,"provider_pacing_modes":{"old":"hold"},
+            "credential_note":"sk-test-secret-value",
+            "providers":{
+                "antigravity":{"auth_mode":"subscription","protocol":"gemini"},
+                "anthropic":{"auth_mode":"subscription","protocol":"anthropic"}
+            }
+        }"#;
         std::fs::write(skill.join("config.json"), config_json).unwrap();
+        for (method, route, payload, expected) in [
+            ("POST", "providers/pacing-mode", r#"{"provider_id":"gemini","mode":"hold"}"#, "hold"),
+            ("PATCH", "toggles", r#"{"provider_pacing":{"gemini":{"mode":"normal"}}}"#, "normal"),
+            ("POST", "toggles", r#"{"provider_pacing":{"gemini":{"mode":"slow"}}}"#, "slow"),
+        ] {
+            let req = format!("{method} /v1/{route} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\nContent-Length: {}\r\n\r\n{payload}", payload.len());
+            assert!(exchange(req.into_bytes()).starts_with(b"HTTP/1.1 200"), "{method} {route}");
+            let saved: Value = serde_json::from_slice(&std::fs::read(skill.join("config.json")).unwrap()).unwrap();
+            assert_eq!(saved["provider_pacing_modes"]["gemini"], expected);
+            assert_eq!(ToggleStore::new(&daemon).load().unwrap().provider_pacing["gemini"].mode.as_deref(), Some(expected));
+        }
         for mode in ["auto", "catch_up", "slow", "burn", "hold", "never_hold", "never_hold_slow", "normal"] {
             if mode == "normal" {
                 let payload = r#"{"provider_pacing":{"anthropic":{"mode":"never_hold","max_streams":1},"claude":{"mode":"never_hold_slow"}}}"#;

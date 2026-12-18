@@ -74,3 +74,13 @@ test("replacement invalidates the old request before debounce and empty input ca
   assert.deepEqual(ui.renders, [["next","Local filter"],"tree"]);
   assert.equal(ui.timers.size, 0);
 });
+
+test("Agents Scheduled matches tagged titles, fallback names and schedule metadata", () => {
+  const start = html.indexOf("function isScheduledNode(");
+  const matches = vm.runInNewContext("(" + html.slice(start, html.indexOf("function renderSubNode(", start)) + ")");
+  for (const node of [{title: "[Sched] Review"}, {name: " [sched] Check"}, {schedule_id: "s"}, {title: "Daily review"}]) {
+    assert.equal(matches(node), true);
+  }
+  assert.equal(matches({title: "Discuss [Sched] filter"}), false);
+  assert.equal(matches({title: "Main orchestrator"}), false);
+});
