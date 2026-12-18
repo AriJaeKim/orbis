@@ -181,7 +181,7 @@ def evidence(settings, tools):
         "Custom CLIs need a loopback text bridge. "
         "Add endpoints under Providers and select a worker in Web delegation settings or Desktop Threads.",
         "**Never hold (Live & Wired).** Select Never hold per provider in pacing settings "
-        "(`never_hold` via `POST /v1/providers/pacing-mode` or `provider_pacing` in `/v1/toggles`). "
+        "(`never_hold` via `POST /v1/providers/pacing-mode` or `provider_pacing` in `POST /v1/toggles`). "
         "It skips meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. "
         "Select Auto to return to automatic pacing.",
         "**Worker routing (Live & Wired).** Workers stop at 85% session or weekly usage. "
