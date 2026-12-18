@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn delegate_runner_builds_with_unlimited_timeout() {
+    for section in [
+        json!({"enabled": true}),
+        json!({"enabled": true, "timeout_ms": 0}),
+    ] {
+        let config =
+            DelegateRunnerConfig::from_config(&json!({"delegate_runner": section})).unwrap();
+        assert_eq!(config.runner.timeout_ms, 0);
+        assert!(matches!(config.build_runner(), Ok(Some(_))));
+    }
+}
+
+#[test]
 fn delegate_runner_config_defaults_off_and_validates_strictly() {
     let default_cfg = DelegateRunnerConfig::default();
     assert!(!default_cfg.enabled);

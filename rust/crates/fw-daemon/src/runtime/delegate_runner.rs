@@ -176,14 +176,12 @@ impl DelegateRunnerConfig {
     }
 
     /// Construct a live [`SubprocessAgentRunner`] when `enabled` is `true`, or return
-    /// `Ok(None)` when disabled. Fails closed if limits are zero or any configured
+    /// `Ok(None)` when disabled. A zero timeout_ms means unlimited. Fails closed if
+    /// max_concurrent_runs is zero or any configured
     /// `program_paths` target cannot be canonicalized to a safe regular executable.
     pub fn build_runner(&self) -> io::Result<Option<Arc<dyn AgentRunner>>> {
         if !self.enabled {
             return Ok(None);
-        }
-        if self.runner.timeout_ms == 0 {
-            return Err(invalid("delegate_runner.timeout_ms must be greater than 0"));
         }
         if self.runner.max_concurrent_runs == 0 {
             return Err(invalid(
