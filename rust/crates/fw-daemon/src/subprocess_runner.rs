@@ -23,8 +23,8 @@ mod runner;
 /// Hard per-stream capture limit (256 KiB each for stdout and stderr).
 pub const MAX_CAPTURE_BYTES: usize = 256 * 1024;
 
-/// Default wall-clock timeout for a delegated subprocess run (5 minutes).
-pub const DEFAULT_TIMEOUT_MS: u64 = 5 * 60 * 1000;
+/// Default wall-clock timeout for a delegated subprocess run (15 minutes).
+pub const DEFAULT_TIMEOUT_MS: u64 = 15 * 60 * 1000;
 
 /// Default cap on retained finished runs in memory (oldest finished runs are evicted).
 pub const MAX_RETAINED_FINISHED_RUNS: usize = 64;
@@ -511,6 +511,32 @@ mod tests {
                 && !stdout.contains("sk-ant-cross-provider")
                 && !stdout.contains("sk-gemini-cross-provider"),
             "forbidden secret value appeared in child env dump"
+        );
+    }
+
+    #[test]
+    fn default_delegate_timeout_is_fifteen_minutes() {
+        assert_eq!(DEFAULT_TIMEOUT_MS, 900_000);
+        assert_eq!(SubprocessRunnerConfig::default().timeout_ms, 900_000);
+    }
+
+    #[test]
+    fn format_success_summary_extracts_final_codex_agent_message() {
+        let jsonl = concat!(
+            r#"{"type":"thread.started","thread_id":"thr_123"}"#, "\n",
+            r#"{"type":"turn.started"}"#, "\n",
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"reasoning","text":"checking files"}}"#, "\n",
+            r#"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Draft status update"}}"#, "\n",
+            r#"{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"Final verified summary: 3 checks passed."}}"#, "\n",
+            r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}"#, "\n",
+        );
+        assert_eq!(
+            format_success_summary(jsonl, false),
+            "Final verified summary: 3 checks passed."
+        );
+        assert_eq!(
+            format_success_summary("plain text output\n", false),
+            "plain text output"
         );
     }
 }
