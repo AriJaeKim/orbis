@@ -155,6 +155,7 @@ impl LoopbackServer {
             return;
         };
         let node = endpoint.name.clone();
+        let routing = input.routing.clone();
         let live = self.live_services.clone();
         let worker = std::thread::Builder::new()
             .name("fw-peer-dispatch".into())
@@ -182,6 +183,7 @@ impl LoopbackServer {
                     })
                 };
                 drop(pending);
+                let response = crate::workload_balancer::routed_response(response, routing);
                 if response.status == 401 {
                     balancer.reject_session(&endpoint);
                 }

@@ -143,6 +143,7 @@ fn place_admitted_delegate(
         risk_level: input.risk_level.unwrap_or(crate::dispatch_eval::RiskLevel::Medium),
         scope_size: input.scope_size,
         author_provider: input.author_provider,
+        reviewer_family: input.reviewer_family,
         touched_paths: input.touched_paths.clone(),
         touches_ml: input.touches_ml,
         prompt_context: input.prompt_context.clone(),
@@ -156,6 +157,17 @@ fn place_admitted_delegate(
         if crate::web_host_routes::provider_name_aliases(author.as_str()).contains(&provider.as_str())
         {
             return Err(error(409, "blind_review_same_provider"));
+        }
+    }
+    if task.task_kind == crate::dispatch_eval::TaskKind::BlindReview {
+        let author = task.author_provider.ok_or_else(|| error(400, "missing_author_provider"))?;
+        let family = input.reviewer_family.ok_or_else(|| error(400, "missing_reviewer_family"))?;
+        if author == family {
+            return Err(error(409, "blind_review_same_provider"));
+        }
+        if !family.has_weekly_quota() || (input.provider != "auto"
+            && peers::provider_key(family.as_str()) != input.provider) {
+            return Err(error(409, "reviewer_family_mismatch"));
         }
     }
     use crate::runner::{PermissionMode, targets::{built_in_text, ml_target, text_task_allowed}};
@@ -354,6 +366,7 @@ fn place_admitted_delegate(
     }
     let link_allowed = |name: &str| can_link && link_policy.as_ref().is_none_or(|(p,c)|
         crate::workload_balancer::linked::permitted(p, c, name));
+    let mut attempted = Vec::new();
     let mut preferred_peer = None;
     let mut prefer = false;
     let mut loopback = built_in_text(&input.provider);
@@ -381,24 +394,35 @@ fn place_admitted_delegate(
         let rule = crate::auto_task_routing::resolve_task(&rules, &input.prompt, &route_policy);
         // Cloud admission supplies the provider capability for peer placement. A
         // missing cloud route must not prevent an eligible text-only delegate.
-        let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), balance.is_orchestrator, now);
-        if prefer && input.text_only != Some(true) && balance.authenticated && batch.is_none()
+        let probe_peers = input.text_only != Some(true) && balance.authenticated && batch.is_none()
             && input.worktree.is_none() && input.repo_path.is_none()
-            && matches!(input.target_node.as_deref(), None | Some("auto"))
-            && let Some(balancer) = balance.balancer
-            && let Ok(route) = &cloud
-        {
-            let provider = peers::provider_key(&route.provider);
-            let requirements = delegate_requirements(&input.required_capabilities, provider)?;
-            let peers = balancer.filtered_snapshot(
-                live, Some(svc), balance.telemetry, PlacementScope::Peers, &requirements,
-                |name, report| link_allowed(name) && (!implicit_link || report.results)
-                    && report.supports(provider, &route.model),
-            )?;
-            if matches!(peers.decision, BalanceDecision::Selected { .. }) {
-                preferred_peer = Some(peers);
-                input.target_node = Some("auto".into());
-            }
+            && (input.target_node.as_deref() == Some("auto") || (prefer && implicit_link));
+        let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), false, now)
+            .and_then(|route| route.first_available(&mut attempted, |name, model| {
+                let key = peers::provider_key(name);
+                if input.required_capabilities.iter().any(|cap| cap.strip_prefix("provider:")
+                    .is_some_and(|required| peers::provider_key(required) != key)) {
+                    return false;
+                }
+                let local = svc.check_delegate_transport(key).is_ok();
+                if probe_peers && (prefer || !local) && let Some(balancer) = balance.balancer {
+                    let Ok(requirements) = delegate_requirements(&input.required_capabilities, key) else {
+                        return false;
+                    };
+                    let Ok(peers) = balancer.filtered_snapshot(
+                        live, Some(svc), balance.telemetry, PlacementScope::Peers, &requirements,
+                        |node, report| link_allowed(node) && (!implicit_link || report.results)
+                            && report.supports(key, model),
+                    ) else { return false };
+                    if matches!(peers.decision, BalanceDecision::Selected { .. }) {
+                        preferred_peer = Some(peers);
+                        return true;
+                    }
+                }
+                local
+            }));
+        if preferred_peer.is_some() {
+            input.target_node = Some("auto".into());
         }
         if prefer && preferred_peer.is_none() && text_only
             && input.text_only.unwrap_or(input.task_kind.is_none())
@@ -410,7 +434,7 @@ fn place_admitted_delegate(
                 _ => None,
             };
             if let Some((provider, executor, model)) = dispatch_evaluate::preferred_loopback(
-                svc, snap, &route_policy, &rule, ram_pct, now, balance.is_orchestrator, |name| {
+                svc, snap, &route_policy, &rule, ram_pct, now, false, |name| {
                 let capability = format!("provider:{name}");
                 permitted(name)
                     && local.as_ref().is_none_or(|caps| caps.contains(&capability))
@@ -434,7 +458,7 @@ fn place_admitted_delegate(
         let Some(model) = input.model.clone() else {
             return Err(error(400, "invalid_request"));
         };
-        (input.provider.clone(), model, balance.schedule_effort)
+        (input.provider.clone(), model, balance.schedule_effort.or(input.effort))
     };
     if input.text_only == Some(true) && custom.is_none() && loopback.is_none() {
         return Err(error(400, "invalid_text_only"));
@@ -443,7 +467,7 @@ fn place_admitted_delegate(
         return Err(error(400, "ml_provider_excluded"));
     }
     if (explicit_text || input.provider == "auto") && !crate::web_host_routes::schedule_runner::admission::available(
-        snap.status, snap.providers, &provider, balance.is_orchestrator,
+        snap.status, snap.providers, &provider, false,
     ) {
         return Err(error(503, "delegate_provider_unavailable"));
     }
@@ -451,7 +475,7 @@ fn place_admitted_delegate(
         return Err(error(403, "project_provider_not_assigned"));
     }
     if !assigned.is_empty() && !crate::web_host_routes::schedule_runner::admission::project_available(
-        snap, &provider, balance.is_orchestrator, now,
+        snap, &provider, false, now,
     ) {
         return Err(error(503, "project_provider_unavailable"));
     }
@@ -461,10 +485,25 @@ fn place_admitted_delegate(
         live,
         snap.status,
         &provider,
-        balance.is_orchestrator,
+        false,
         now,
     )?;
     let runner_provider = peers::provider_key(&provider);
+    if crate::dispatch_eval::worker_capped(snap.status, runner_provider, now) {
+        return Err(error(503, "hard_cap"));
+    }
+    let automatic = input.provider == "auto" || balance.inherited_auto;
+    let mut receipt = fw_contract::work::DelegateRouting {
+        mode: if automatic { "auto" } else { "explicit" }.into(),
+        provider: runner_provider.into(),
+        model: pinned.as_ref().map_or_else(|| model.clone(), |(_, m)| m.clone()),
+        effort: effort.map(|e| e.as_str().into()),
+        target_node: "local".into(),
+        reason: if !attempted.is_empty() { "prelaunch_failover" } else if automatic {
+            "ranked_selection"
+        } else { "explicit_provider" }.into(),
+        fallbacks_attempted: attempted,
+    };
     // A retry must not run locally if the previous peer has gone offline.
     if (prefer || input.target_node.is_some()) && let Some(balancer) = balance.balancer
         && let Some(id) = &input.id
@@ -521,15 +560,14 @@ fn place_admitted_delegate(
                 let id = input.id.take().ok_or_else(|| error(400, "peer_request_id_required"))?;
                 input.id = Some(id.clone());
                 input.target_node = Some("local".into());
-                if endpoint.session.is_some() {
-                    input.provider = runner_provider.into();
-                    input.task_kind = Some(link_kind);
-                    input.model = Some(model.clone());
-                    input.prompt = packet_prompt;
-                }
-                if input.provider == "auto" {
-                    input.required_capabilities = requirements;
-                }
+                input.provider = runner_provider.into();
+                input.task_kind = Some(link_kind);
+                input.model = Some(model.clone());
+                input.effort = effort;
+                if ml { input.touches_ml = Some(true); }
+                input.required_capabilities = requirements;
+                receipt.target_node = node_id;
+                input.routing = Some(receipt);
                 match svc.get_delegate(&id) {
                     Ok(_) => return Err(error(409, "delegate_id_already_exists")),
                     Err(ServiceError::NotFound(_)) => {}
@@ -568,6 +606,9 @@ fn place_admitted_delegate(
             || !dispatch.text_only || dispatch.prompt.len() > crate::runner::MAX_PROMPT_BYTES {
             return Err(error(400, "invalid_prompt"));
         }
+        receipt.reason = match loopback {
+            Some("colab") => "prefer_colab", Some(_) => "prefer_local_llm", None => "custom_text_only",
+        }.into();
         let delegate = svc.create_loopback_delegate(crate::threads::NewDelegate {
             id: input.id,
             parent_thread_id: input.parent_thread_id,
@@ -582,7 +623,8 @@ fn place_admitted_delegate(
             "schema_version": SCHEMA_VERSION,
             "delegate": delegate,
             "command_plan": null,
-            "routing_reason": match loopback { Some("colab") => "prefer_colab", Some(_) => "prefer_local_llm", None => "custom_text_only" },
+            "routing": receipt,
+            "routing_reason": receipt.reason,
             "isolation": {"mode": "none"},
             "target_node": "local",
         }))));
@@ -630,6 +672,7 @@ fn place_admitted_delegate(
                 "schema_version": SCHEMA_VERSION,
                 "delegate": delegate,
                 "command_plan": command_plan,
+                "routing": receipt,
                 "isolation": isolation,
             });
             if prefer {

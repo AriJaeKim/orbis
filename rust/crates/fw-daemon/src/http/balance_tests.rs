@@ -316,6 +316,19 @@ fn peer_auto_provider_uses_implicit_link_only_with_mesh_preference() {
                 DelegatePlacement::Remote { input, .. } => {
                     assert!(prefer || explicit, "{id}");
                     assert_eq!(input.provider, "codex");
+                    assert!(input.effort.is_some());
+                    let wire = serde_json::to_vec(&input).unwrap();
+                    let received: CreateDelegateBody = serde_json::from_slice(&wire).unwrap();
+                    assert_eq!(received.effort, input.effort);
+                    assert_eq!(received.task_kind, input.task_kind);
+                    assert_eq!(received.model, input.model);
+                    assert!(received.routing.is_none());
+                    let response = crate::workload_balancer::routed_response(
+                        json_response(201, &json!({"delegate":{"id":id}})), input.routing.clone());
+                    let route = body(&response)["routing"].clone();
+                    assert_eq!(route["mode"], "auto");
+                    assert_eq!(route["effort"], json!(input.effort));
+                    assert_ne!(route["target_node"], "local");
                 }
             }
         }

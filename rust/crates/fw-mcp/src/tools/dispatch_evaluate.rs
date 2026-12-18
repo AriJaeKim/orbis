@@ -14,6 +14,7 @@ pub(super) fn task_properties() -> Value {
         "risk_level": {"type":"string", "enum":["low","medium","high"]},
         "scope_size": {"type":"string", "enum":["small","medium","large"]},
         "author_provider": {"type":"string","enum":["claude","codex","gemini","antigravity","agy","qwen4","bonsai"]},
+        "reviewer_family": {"type":"string","enum":["claude","codex","gemini","antigravity","agy"]},
         "text_only": boolean(),
         "touches_ml": boolean(),
         "prompt_context": string(MAX_BODY_BYTES),
@@ -24,7 +25,7 @@ pub(super) fn task_properties() -> Value {
 pub(super) fn tool() -> Value {
     descriptor(
         "dispatch_evaluate",
-        "Preview worker, model, effort, approvals and fallbacks without spawning. Supply author_provider for blind reviews. text_only permits evidence-only local work.",
+        "Preview worker, model, effort, approvals and fallbacks without spawning. Supply author_provider and reviewer_family for blind reviews. text_only permits evidence-only local work.",
         {
             let mut props = task_properties();
             props["prompt"] = string(MAX_BODY_BYTES);

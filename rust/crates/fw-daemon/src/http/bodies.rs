@@ -106,6 +106,12 @@ pub(super) struct CreateDelegateBody {
         skip_serializing_if = "Option::is_none"
     )]
     pub(super) author_provider: Option<crate::dispatch_eval::ProviderKind>,
+    #[serde(default, alias = "reviewer_provider", skip_serializing_if = "Option::is_none")]
+    pub(super) reviewer_family: Option<crate::dispatch_eval::ProviderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) effort: Option<crate::dispatch_eval::EffortLevel>,
+    #[serde(skip)]
+    pub(super) routing: Option<fw_contract::work::DelegateRouting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) scope_size: Option<crate::dispatch_eval::ScopeSize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

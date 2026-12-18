@@ -772,3 +772,17 @@ pub(crate) fn respond(
 
 #[cfg(test)]
 mod tests;
+
+// Only the sender knows which ranked candidates failed admission. Never trust
+// a peer-supplied reason or attempt list.
+pub(crate) fn routed_response(response: Response, routing: Option<fw_contract::work::DelegateRouting>) -> Response {
+    if (200..300).contains(&response.status)
+        && let Some(route) = routing
+        && let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&response.body)
+        && body.is_object()
+    {
+        body["routing"] = serde_json::json!(route);
+        return crate::http::json_response(response.status, &body);
+    }
+    response
+}

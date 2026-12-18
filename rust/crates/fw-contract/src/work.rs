@@ -488,6 +488,10 @@ pub struct DelegateRequest {
     pub scope_size: Option<ScopeSize>,
     #[serde(alias = "author", skip_serializing_if = "Option::is_none")]
     pub author_provider: Option<AuthorProvider>,
+    #[serde(alias = "reviewer_provider", skip_serializing_if = "Option::is_none")]
+    pub reviewer_family: Option<AuthorProvider>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub touched_paths: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -612,4 +616,16 @@ pub struct DelegateResponse {
     pub isolation: Option<Value>,
     pub target_node: Option<String>,
     pub routing_reason: Option<String>,
+    pub routing: Option<DelegateRouting>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DelegateRouting {
+    pub mode: String,
+    pub provider: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub target_node: String,
+    pub reason: String,
+    pub fallbacks_attempted: Vec<String>,
 }

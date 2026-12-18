@@ -140,6 +140,7 @@ pub(super) fn request(context: ComputeContext) -> DispatchEvalRequest {
         },
         risk_level: RiskLevel::Medium,
         scope_size: Some(ScopeSize::Medium),
+        reviewer_family: context.blind_review.then_some(ProviderKind::Codex),
         author_provider: context.author_provider,
         touched_paths: None,
         touches_ml: None,

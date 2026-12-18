@@ -54,7 +54,9 @@ mod schedule_admission_tests {
         assert_eq!(calls.len(), 3);
         assert_ne!(calls[0].provider, "claude");
         assert_ne!(calls[1].provider, "claude");
-        assert_eq!(calls[2].provider, "claude");
+        for call in calls.iter() {
+            assert!(crate::runner::targets::ml_target(&call.provider, call.model.as_deref().unwrap_or_default()));
+        }
         let _ = fs::remove_dir_all(root);
     }
 
@@ -105,7 +107,7 @@ mod schedule_admission_tests {
                 _ => {}
             }
             // The orchestrator exemption skips pacing holds only.
-            let allowed = matches!(case, "hold" | "reserve" | "cap");
+            let allowed = case == "hold";
             let pin = schedule_runner::admission::admit_pin(
                 &Snapshot { status: &status, providers: &providers },
                 "codex",

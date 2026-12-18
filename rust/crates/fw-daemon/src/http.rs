@@ -298,7 +298,6 @@ struct BalanceContext<'a> {
     prompt_history: &'a [crate::native_harness::ChatMessage],
     schedule_loopback: Option<crate::web_host_routes::HarnessPromptExecutor>,
     schedule_effort: Option<crate::dispatch_eval::EffortLevel>,
-    is_orchestrator: bool,
     balancer: Option<&'a crate::workload_balancer::WorkloadBalancer>,
     live: Option<&'a crate::live_routes::LiveServices>,
     authenticated: bool,
@@ -6442,7 +6441,7 @@ mod tests {
         assert_eq!(b["effort"], "low");
         assert_ne!(b["model"], "gemini-4-blocked");
 
-        // 3. 5h 85% review reserve holds implementation while allowing blind_review.
+        // 3. All workers stop at 85% on either window.
         let st_reserve = dispatch_status(87.0, 90.0, 86.0);
         let r_impl = send_dispatch(
             &st_reserve,
@@ -6456,26 +6455,24 @@ mod tests {
         assert_eq!(r_impl.status, 200);
         let b_impl = body(&r_impl);
         assert_eq!(b_impl["allowed"], false);
-        assert_eq!(b_impl["reason"], "session_review_reserve");
+        assert_eq!(b_impl["reason"], "hard_cap");
         assert!(b_impl["provider"].is_null());
 
-        // 4. Blind review allowed in 85..99% and excludes author_provider (`antigravity`).
+        // 4. A capped blind reviewer cannot switch families.
         let r_blind = send_dispatch(
             &st_reserve,
             &prov,
             &post(
                 "/v1/dispatch/evaluate",
                 &hdr,
-                br#"{"task_kind":"blind_review","risk_level":"medium","author_provider":"antigravity"}"#,
+                br#"{"task_kind":"blind_review","risk_level":"medium","author_provider":"antigravity","reviewer_family":"claude"}"#,
             ),
         );
         assert_eq!(r_blind.status, 200);
         let b_blind = body(&r_blind);
-        assert_eq!(b_blind["allowed"], true);
-        assert_eq!(b_blind["provider"], "claude");
-        assert_eq!(b_blind["model"], "claude-sonnet-5-5");
-        assert_eq!(b_blind["effort"], "medium");
-        assert_eq!(b_blind["fallback"]["provider"], "codex");
+        assert_eq!(b_blind["allowed"], false);
+        assert_eq!(b_blind["reason"], "hard_cap");
+        assert!(b_blind["fallback"].is_null());
 
         // 5. Unknown/stale meters fail closed (never treated as 0%).
         let st_unknown = json!({
