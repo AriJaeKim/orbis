@@ -112,24 +112,12 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
     },
     fetchBacklog: (limit = BACKLOG_LIST_LIMIT) =>
       request('/v1/backlog?limit=' + limit, parseBacklog),
-    approveBacklogItem: async (item: {
-      id: string; repo: string; title: string; priority?: string | null;
-      branch?: string | null; prNumber?: number | null;
-    }) => {
-      if (item.branch == null && item.prNumber == null) {
-        throw new DaemonError(
-          'This backlog item has no branch or PR key yet; approve it via the console thread.',
-        );
-      }
-      const body: Record<string, unknown> = {
-        repo: item.repo, title: item.title, status: 'in_progress',
-      };
-      if (item.priority) body.priority = item.priority;
-      if (item.branch != null) body.branch = item.branch;
-      if (item.prNumber != null) body.pr_number = item.prNumber;
-      const result = await request(V1_ROUTES.postBacklog, parseBacklogMutation, { method: 'POST', body });
-      if (result.id !== item.id) {
-        throw new DaemonError('The daemon updated ' + result.id + ' instead of ' + item.id
+    approveBacklogItem: async (id: string) => {
+      const result = await request(V1_ROUTES.postBacklog, parseBacklogMutation, {
+        method: 'POST', body: { id, action: 'approve' },
+      });
+      if (result.id !== id) {
+        throw new DaemonError('The daemon updated ' + result.id + ' instead of ' + id
           + '. Refresh the backlog before retrying.');
       }
       return result;

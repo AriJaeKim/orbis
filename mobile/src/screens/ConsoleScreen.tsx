@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { View } from 'react-native';
-import type { BacklogItem, ThreadSummary } from '../api/contracts';
-import type { DaemonClient } from '../api/daemonClient';
+import type { ThreadSummary } from '../api/contracts';
+import { DaemonError, type DaemonClient } from '../api/daemonClient';
 import { UNKNOWN } from '../api/formatters';
 import { Button, Card, Copy, Field, Metric, Page, errorText, styles, useReading } from '../ui';
-import { approvalDraft, editDraft, type Drafts } from './consoleDrafts';
+import { editDraft, type Drafts } from './consoleDrafts';
 
 const SCHEDULER_LABELS: Record<string, string> = {
   executing: 'Executing',
@@ -24,19 +24,9 @@ export function ConsoleScreen({ client, active = true }: { client: DaemonClient;
   const [selected, setSelected] = useState<string>();
   const [sending, setSending] = useState(false);
   const [drafts, setDrafts] = useState<Drafts>(() => new Map());
-  const [approvalError, setApprovalError] = useState('');
   const activeThread = threads.data?.find(thread => thread.id === selected) ?? threads.data?.[0];
   const refreshThread = useRef<() => void>(undefined);
   const wasActive = useRef(active);
-
-  function prepareApproval(item: BacklogItem) {
-    const draft = approvalDraft(drafts, threads.data ?? [], item);
-    if (draft.target) setSelected(draft.target);
-    setApprovalError(draft.error ?? '');
-    if (draft.text) {
-      setDrafts(current => current.has(draft.target) ? current : editDraft(current, draft.target, draft.text));
-    }
-  }
 
   const refreshAll = () => {
     if (sending) return;
@@ -68,12 +58,9 @@ export function ConsoleScreen({ client, active = true }: { client: DaemonClient;
     {activeThread && <Conversation key={activeThread.id} client={client} thread={activeThread}
       refreshThread={refreshThread} sending={sending} setSending={setSending}
       prompt={drafts.get(activeThread.id) ?? ''} setPrompt={text => {
-        setApprovalError('');
         setDrafts(current => editDraft(current, activeThread.id, text));
       }} />}
-    {!!approvalError && <Copy tone="error">{approvalError}</Copy>}
-    <BacklogCard client={client} backlog={backlog} disabled={sending}
-      onApproveInConsole={prepareApproval} />
+    <BacklogCard client={client} backlog={backlog} disabled={sending} />
     <SchedulesCard client={client} schedules={schedules} />
   </Page>;
 }
@@ -133,11 +120,10 @@ function Conversation({ client, thread, refreshThread, sending, setSending, prom
   </Card>;
 }
 
-function BacklogCard({ client, backlog, disabled, onApproveInConsole }: {
+function BacklogCard({ client, backlog, disabled }: {
   client: DaemonClient;
   backlog: ReturnType<typeof useReading<Awaited<ReturnType<DaemonClient['fetchBacklog']>>>>;
   disabled: boolean;
-  onApproveInConsole: (item: BacklogItem) => void;
 }) {
   const [busyId, setBusyId] = useState<string>();
   const [notice, setNotice] = useState<{ text: string; failed: boolean }>();
@@ -151,6 +137,7 @@ function BacklogCard({ client, backlog, disabled, onApproveInConsole }: {
       await backlog.refresh();
       setNotice({ text: success, failed: false });
     } catch (failure) {
+      if (failure instanceof DaemonError && failure.status === 409) await backlog.refresh();
       setNotice({ text: errorText(failure), failed: true });
     } finally {
       setBusyId(undefined);
@@ -163,18 +150,14 @@ function BacklogCard({ client, backlog, disabled, onApproveInConsole }: {
     {notice && <Copy tone={notice.failed ? 'error' : 'muted'}>{notice.text}</Copy>}
     {backlog.data?.items.length === 0 && <Copy tone="muted">No backlog items.</Copy>}
     {backlog.data?.items.map(item => {
-      const keyed = item.branch != null || item.prNumber != null;
       const canAct = item.status === 'todo' && !busyId && !disabled;
       return <Card key={item.id} title={[item.priority ?? UNKNOWN, item.id, item.repo].join(' · ')}>
         <Copy>{item.title}</Copy>
         <Metric label="Status" value={item.status ?? UNKNOWN} />
         {item.status === 'todo' && <View style={styles.row}>
-          {keyed
-            ? <Button label={busyId === item.id ? 'Approving…' : 'Approve'} selected disabled={!canAct}
-                onPress={() => void act(item.id, () => client.approveBacklogItem(item),
-                  'Approved ' + item.id + ' (in progress).')} />
-            : <Button label="Approve in console" disabled={disabled}
-                onPress={() => onApproveInConsole(item)} />}
+          <Button label={busyId === item.id ? 'Approving…' : 'Approve'} selected disabled={!canAct}
+            onPress={() => void act(item.id, () => client.approveBacklogItem(item.id),
+              'Approved ' + item.id + ' (in progress).')} />
           <Button label={busyId === item.id ? 'Dropping…' : 'Drop'} disabled={!canAct}
             onPress={() => void act(item.id,
               () => client.closeBacklogItem(item.id, 'Dropped from mobile console'),
