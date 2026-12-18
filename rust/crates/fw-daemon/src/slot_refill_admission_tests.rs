@@ -3,6 +3,23 @@ use crate::runner::{AgentRunner, SessionService, StubAgentRunner, StubBehavior};
 use crate::threads::ThreadStore;
 use std::sync::Arc;
 
+#[test]
+fn never_hold_skips_only_meter_pacing_across_aliases() {
+    let bypass = json!({"provider_pacing_modes":{"openai":"never_hold"}});
+    let mut paced = normal();
+    paced["meters"]["codex"]["pacing_mode"] = json!("slow");
+    assert_eq!(pacing_gate(&paced, &json!({}), "codex"), ProviderGateDecision::StepDown);
+    assert_eq!(pacing_gate(&paced, &bypass, "codex"), ProviderGateDecision::Allow);
+    paced["meters"]["codex"]["pacing_mode"] = json!("hold");
+    assert_eq!(pacing_gate(&paced, &bypass, "codex"), ProviderGateDecision::Allow);
+    paced["meters"]["codex"]["hold"] = json!(true);
+    assert_eq!(pacing_gate(&paced, &bypass, "codex"), ProviderGateDecision::Hold);
+    assert_eq!(pacing_gate(&json!({}), &bypass, "codex"), ProviderGateDecision::Hold);
+    paced["meters"]["codex"]["hold"] = json!(false);
+    paced["provider_pacing_modes"]["codex"] = json!("hold");
+    assert_eq!(pacing_gate(&paced, &bypass, "codex"), ProviderGateDecision::Hold);
+}
+
 fn queued(dir: &Path) -> (crate::backlog::Ledger, Connection, String, String) {
     let mut ledger = crate::backlog::Ledger::open(dir).unwrap();
     let id = ledger
