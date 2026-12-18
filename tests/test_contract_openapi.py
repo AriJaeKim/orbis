@@ -149,6 +149,11 @@ class ContractTests(unittest.TestCase):
 
         def fields(path, name):
             body = definition(path, "struct", name)
+            body = re.sub(
+                r"(?m)^\s*#\[serde\([^)]*\bskip(?:_deserializing)?\b[^)]*\)\]\s*\n\s*(?:pub(?:\(\w+\))?\s+)?\w+\s*:[^\n]*",
+                "",
+                body,
+            )
             return set(re.findall(r"(?m)^\s*(?:pub(?:\(\w+\))?\s+)?(\w+)\s*:", body))
 
         # The schedule HTTP wrapper flattens its inner request beside client_request_id.

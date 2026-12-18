@@ -43,6 +43,7 @@ export type DelegateRequest = {
   batch_size?: number | null;
   capability_grant?: CapabilityGrant | null;
   client_request_id?: string;
+  effort?: string | null;
   execution_role?: ExecutionRole | null;
   id?: string | null;
   isolation?: string | null;
@@ -56,6 +57,7 @@ export type DelegateRequest = {
   remote_project_id?: string | null;
   repo_path?: string | null;
   required_capabilities?: Array<string>;
+  reviewer_family?: AuthorProvider | null;
   risk_level?: RiskLevel | null;
   scope_size?: ScopeSize | null;
   seat_id?: string | null;
@@ -71,6 +73,7 @@ export type DelegateResponse = {
   command_plan?: unknown;
   delegate: Delegate;
   isolation?: unknown;
+  routing?: DelegateRouting | null;
   routing_reason?: string | null;
   schema_version: number;
   target_node?: string | null;

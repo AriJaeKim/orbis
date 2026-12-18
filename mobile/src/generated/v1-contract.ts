@@ -64,6 +64,15 @@ export type DecisionResponse = {
 export type Delegate = Delegation.Delegate;
 export type DelegateRequest = Delegation.DelegateRequest;
 export type DelegateResponse = Delegation.DelegateResponse;
+export type DelegateRouting = {
+  effort?: string | null;
+  fallbacks_attempted: Array<string>;
+  mode: string;
+  model: string;
+  provider: string;
+  reason: string;
+  target_node: string;
+};
 export type DelegatesResponse = Delegation.DelegatesResponse;
 export type DispatchTaskKind = Delegation.DispatchTaskKind;
 export type EngineLimits = {
