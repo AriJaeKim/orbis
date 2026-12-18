@@ -18863,7 +18863,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                     <label><input type="checkbox" name="mcpTarget" value="claude" checked> Claude</label>
                     <label><input type="checkbox" name="mcpTarget" value="claude-settings"> Claude Settings</label>
                     <label><input type="checkbox" name="mcpTarget" value="codex" checked> Codex</label>
-                    <label><input type="checkbox" name="mcpTarget" value="antigravity"> Antigravity</label>
+                    <label><input type="checkbox" name="mcpTarget" value="antigravity" checked> Antigravity</label>
                   </fieldset>
                   <label><input name="enabled" type="checkbox" checked> Enabled</label>
                   <div><button class="mini-btn is-accent" type="submit">Save MCP Server</button>
@@ -22145,6 +22145,17 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (family === "Antigravity") MODEL_CATALOG.Gemini = MODEL_CATALOG[family];
     }
     window.FW_T3_MODEL_CATALOG = catalog;
+    // Schedules use discovered rows only, without the composer fallback models.
+    window.fwScheduleModels = provider => {
+      const family = modelAliases.get(provider) || provider;
+      const options = new Map([["", "Auto"]]);
+      for (const [name, models] of rows) {
+        if (provider !== "auto" && name !== family && !(provider === "bonsai" && name === "Local")) continue;
+        for (const {id, label} of models.values()) options.set(id, label || id);
+      }
+      return options;
+    };
+    window.__fwRefreshScheduleModels?.();
     for (const profile of apiProfiles.values()) {
       profile.models = [...new Set([...profile.ownModels, ...MODEL_CATALOG.Codex, ...(rows.get("Codex API Key")?.keys() || [])])];
     }
@@ -23015,7 +23026,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   };
 
   const autoDefaults = window.FW_COMPOSER_DEFAULTS = Object.freeze({
-    "Auto": "Bonsai 2.5 27B (Local)",
+    "Auto": "Auto",
     "Claude": "Claude Sonnet 5.5",
     "Codex": "GPT-6.2 Sol",
     "Codex API Key": "CLI default",
@@ -23033,12 +23044,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     // Auto = first connected provider (subscription / API key / local LLM), or the user's saved per-task choice.
     const routedAny = routing ? routing.pick("chat") : null;
     const routed = routedAny && (prov === "Auto" || routedAny.family === prov) ? routedAny : null;
-    const resolvedModel = mod === "Auto" ? ((routed && routed.model) || apiProfiles.get(prov)?.defaultModel || autoDefaults[prov] || getModelsForProvider(prov)[0] || "Claude Sonnet 5.5") : mod;
-    const resolvedFamily = prov === "Auto" ? (routed ? routed.family : findFamilyForModel(resolvedModel)) : prov;
+    const resolvedModel = mod === "Auto" ? ((routed && routed.model) || apiProfiles.get(prov)?.defaultModel || autoDefaults[prov] || getModelsForProvider(prov)[0] || "Auto") : mod;
+    const resolvedFamily = prov === "Auto" ? (routed ? routed.family : resolvedModel === "Auto" ? "Auto" : findFamilyForModel(resolvedModel)) : prov;
     const resolvedEffort = eff === "Auto" ? (routedAny ? routedAny.effort : "Medium") : eff;
     const isAllAuto = prov === "Auto" && mod === "Auto" && eff === "Auto";
     const label = isAllAuto
-      ? ("Auto (" + resolvedModel + " · " + resolvedEffort + ")")
+      ? resolvedModel === "Auto" ? "Auto" : ("Auto (" + resolvedModel + " · " + resolvedEffort + ")")
       : (
           (prov === "Auto" ? "Auto" : prov) + " · " +
           (mod === "Auto" ? ("Auto → " + resolvedModel) : mod) + " · " +
@@ -23784,7 +23795,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     },
     licensed: false,
     ribbonDismissed: false,
-    defaultModel: "claude-sonnet-5-5",
+    defaultModel: "auto",
     attachments: [],
     attachmentUploads: 0,
     ragEnabled: true,
@@ -51664,27 +51675,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const promptHint = el("span", "fws-hint mono", "");
     const provider = el("select", "fws-input");
     FWS.providers.forEach((p) => { const o = el("option", "", FWS.providerLabels[p] || p); o.value = p; provider.appendChild(o); });
-    const geminiPresets = [
-      ["gemini-4-hydrogen", "Gemini 4 Hydrogen (fast)"], ["gemini-4-neon", "Gemini 4 Neon"], ["gemini-4-carbon", "Gemini 4 Carbon"]
-    ];
-    const FWS_MODEL_PRESETS = {
-      auto: [["", "Auto (cheapest / local Bonsai)"], ["bonsai-27b", "Bonsai 27B (local, zero quota)"], ["qwen4-35b", "Qwen4-35B (local :8096)"],
-        ...geminiPresets, ["claude-sonnet-4-6", "Claude Sonnet 4.6"], ["gpt-5.4", "GPT-5.4"]],
-      gemini: [["", "Provider default"], ...geminiPresets],
-      claude: [["", "Provider default"], ["claude-haiku-5-5", "Claude Haiku 5.5 (fast)"], ["claude-sonnet-4-6", "Claude Sonnet 4.6"], ["claude-opus-5-5", "Claude Opus 5.5"]],
-      codex: [["", "Provider default"], ["gpt-6-luna", "GPT-6 Luna (fast)"], ["gpt-5.4", "GPT-5.4"], ["gpt-6.2-sol", "GPT-6.2 Sol"], ["gpt-6.3-astra", "GPT-6.3 Astra"]],
-      bonsai: [["", "Bonsai 27B (local :8089)"], ["bonsai-27b", "bonsai-27b"], ["qwen4-35b", "qwen4-35b (local :8096)"]],
-      ollama: [["", "Ollama default (:11434)"], ["qwen4-35b", "qwen4-35b"]]
-    };
     const modelSel = el("select", "fws-input");
     modelSel.setAttribute("aria-label", "Schedule model");
     function populateModels(prov, selectedModel) {
       modelSel.replaceChildren();
       const pinnedBonsai = mode.value === "console" && pinProvider.checked && prov.toLowerCase() === "bonsai";
       if (pinnedBonsai && /^qwen/i.test(selectedModel.trim())) selectedModel = "";
-      const list = Object.prototype.hasOwnProperty.call(FWS_MODEL_PRESETS, prov)
-        ? FWS_MODEL_PRESETS[prov] : FWS_MODEL_PRESETS.auto;
-      list.forEach(([val, lbl]) => {
+      const list = window.fwScheduleModels?.(prov) || new Map([["", "Auto"]]);
+      list.forEach((lbl, val) => {
         if (pinnedBonsai && /^qwen/i.test(val)) return;
         const o = el("option", "", lbl);
         o.value = val;
@@ -51721,6 +51719,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
       populateModels(provider.value, selectedModel);
     }
+    window.__fwRefreshScheduleModels = () => populateModels(provider.value, modelSel.value);
     mode.addEventListener("change", () => syncScheduleProviders(modelSel.value));
     pinProvider.addEventListener("change", () => syncScheduleProviders(modelSel.value));
     const targetThread = el("input", "fws-input");

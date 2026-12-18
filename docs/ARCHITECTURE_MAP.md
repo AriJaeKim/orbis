@@ -372,71 +372,71 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L15215`, `proj
 | fwAiRoutingScript | 21473–21886 | `__fwAiRoutingNotify` |
 | fwReviewProcessScript | 21929–21929 | — |
 | fwMcpServersScript | 21930–21930 | — |
-| fwW4ControlsSuite | 45732–47202 | — |
-| fwTokenEconChartsScript | 47271–47793 | — |
-| fwUxW2Script | 47794–49759 | `__fwResetSection`, `__fwResetSectionKeys` |
-| fwUx5Script | 49760–50404 | — |
-| fwUxW3Script | 50511–50511 | — |
-| fwUxW4Script | 50514–52002 | `__fwRunNativeSchedule`, `__fwW4` |
-| fwRagVisualScript | 52639–53830 | `__fwLastLiveRag` |
-| fwW5Script | 53831–56106 | `__fw5PulseOn` |
-| fwNotifyBubblePrefs | 56108–56108 | — |
-| fwProjectsOverhaulScript | 56112–58039 | `__fwHasOpenOverlay`, `__fwPullToRefreshInstalled` |
-| fwUxPolishWaveScript | 58042–58540 | `__fwBuildSandboxedSrcdoc`, `__fwCreateSandboxedVisualCardEl`, `__fwExtractVisualSpec`, `__fwIsSafeMediaUrl`, `__fwIsValidThreadLinkId`, `__fwLoadSandboxedVisual`, `__fwSyncGuideDismissState` |
-| fwSubThreadStatus | 58585–58713 | — |
-| fwThreadInspectorScript | 58714–61020 | `__fwAdhocFetchEpoch`, `__fwAllAdhocThreads`, `__fwAllDelegates`, `__fwColabRuntime`, `__fwFetchSubs`, `__fwHandleMenuBack`, `__fwLastCoachLoop`, `__fwOpenSubagentInspector`, `__fwOrchSubagents`, `__fwProviderCardHold`, `__fwSetOrchThreadsMinimized` |
-| fwImportExportScript | 61156–61762 | — |
-| fwTourScript | 61842–62833 | — |
-| fwScaleControls | 62834–62917 | — |
-| fwModelSheetScript | 63050–63050 | `__fwExplicitComposerTarget`, `__fwRefreshModelSheet` |
-| fwVizGuideAndPmFlowScript | 63055–63562 | — |
-| fwPinnedBlocksScript | 63565–63565 | — |
-| fwMainChatT3DrawersScript | 63568–64020 | `__fwLoadRightFiles`, `__fwLoadRightGit` |
-| fwClarifyFlowScript | 64023–64023 | — |
-| fwProjectCreateScript | 64051–64051 | `__fwPromptRouting` |
-| fwDefaultOverviewSpecScript | 64127–64127 | — |
-| fwOrbisUxFixesScript | 64245–64245 | — |
-| fwSafeAttachMenuScript | 64444–64444 | — |
-| fwModeTailoredComposerScript | 64445–64521 | — |
-| fwT3MarkdownRendererScript | 64524–64685 | — |
-| fwSteerQueueScript | 64687–65451 | `__fwSteerQueue`, `__fwSteerQueueMode`, `__fwSteerQueuePref` |
-| mainConsoleRouteScript | 65481–65557 | `__fwMainConsoleRoute` |
-| sideChatScript | 65559–65721 | `__fwSideChat` |
-| fwFleetMeshScript | 65726–66325 | — |
-| fwWebviewQuickWinsScript | 71285–71285 | `__fwLayerOccluded`, `__fwRenderDrawerButton`, `__fwSetDesktopSidebarCollapsed` |
-| fwOrchThinkingPipelineScript | 71290–71290 | `__fwRefreshOrchPipeline`, `__fwSyncFloatingAgentPill` |
-| fwServerOrigins | 71321–71341 | — |
-| fwWaveDEControlsScript | 71342–71839 | — |
-| fwWaveABCLogoScript | 71921–75175 | `__fwRefreshVectorCatalog` |
-| fwCustomConfigScript | 75215–76104 | `__fwOpenCustomConfigModal`, `__fwRenderCustomConfigs` |
-| fwAutoModePr4UiScript | 76193–76645 | `__fwAutoModePr4Wired`, `__fwRenderAdhocChips` |
-| fwUiPolishPass2Script | 77691–77768 | `__fwUiPolishPass2Wired` |
-| fwOrbisTraceOrbitScript | 77771–81387 | — |
-| fwPass3OrbitTimelineScript | 81390–82866 | `__fwFlushOfflinePrompts`, `__fwIsConnectionOffline`, `__fwPass3OrbitTimelineWired`, `__fwPendingOfflinePrompts`, `__fwQueueOfflinePrompt`, `__fwTailscaleOffline` |
-| fwPass4PhonePolishScript | 82868–82986 | — |
-| fwFinalBootRevealScript | 82987–83011 | — |
-| fwToolsMicAttach20261210Script | 83170–83170 | `__fwSaveBacklogOn` |
-| fwMessageBubbles | 83330–83464 | `__fwMessageBubblePoll` |
-| pqTlsSettings | 83465–83505 | — |
-| fwPhoneSettings20261210 | 83506–83623 | — |
-| fwDesktopDrawersResizerScript | 83682–83870 | `__fwResetDrawerWidths` |
-| fwPolishBatch10Items20261210Script | 83873–83964 | `__fwSyncScrollBottomBtn` |
-| fwHeaderAndGesturesPolish20261210Script | 83967–83967 | — |
-| fwFourItemMicropass20261210Script | 84076–84159 | — |
-| fwOrbisKpiCompactObserver20261210 | 84162–84182 | — |
-| fwEightItemPolish20261210Script | 84185–84185 | `__fwSyncCompactChatsBubble` |
-| fwSettingsSectionsScript | 84186–84186 | — |
-| studioWallpaperControls | 84418–84442 | — |
-| fwLiveWallpaper20261210Script | 84443–85188 | — |
-| fwAutoReloadWatcher | 85189–85260 | — |
-| fwT3VisualsAndSecretsScript | 85261–85261 | `__fwPollPendingSecrets` |
-| orchReplyDisclosure | 85332–85467 | — |
-| userCoreEditor | 85468–85593 | — |
-| environmentProfiles | 85820–85939 | — |
-| fwSettingsSearchScript | 85941–85989 | — |
-| fwParallelLanesScript | 85991–86145 | — |
-| fwAgentRulesEditorScript | 86154–86154 | — |
-| fwRemoteAccessStatusScript | 86159–86159 | — |
+| fwW4ControlsSuite | 45743–47213 | — |
+| fwTokenEconChartsScript | 47282–47804 | — |
+| fwUxW2Script | 47805–49770 | `__fwResetSection`, `__fwResetSectionKeys` |
+| fwUx5Script | 49771–50415 | — |
+| fwUxW3Script | 50522–50522 | — |
+| fwUxW4Script | 50525–52001 | `__fwRefreshScheduleModels`, `__fwRunNativeSchedule`, `__fwW4` |
+| fwRagVisualScript | 52638–53829 | `__fwLastLiveRag` |
+| fwW5Script | 53830–56105 | `__fw5PulseOn` |
+| fwNotifyBubblePrefs | 56107–56107 | — |
+| fwProjectsOverhaulScript | 56111–58038 | `__fwHasOpenOverlay`, `__fwPullToRefreshInstalled` |
+| fwUxPolishWaveScript | 58041–58539 | `__fwBuildSandboxedSrcdoc`, `__fwCreateSandboxedVisualCardEl`, `__fwExtractVisualSpec`, `__fwIsSafeMediaUrl`, `__fwIsValidThreadLinkId`, `__fwLoadSandboxedVisual`, `__fwSyncGuideDismissState` |
+| fwSubThreadStatus | 58584–58712 | — |
+| fwThreadInspectorScript | 58713–61019 | `__fwAdhocFetchEpoch`, `__fwAllAdhocThreads`, `__fwAllDelegates`, `__fwColabRuntime`, `__fwFetchSubs`, `__fwHandleMenuBack`, `__fwLastCoachLoop`, `__fwOpenSubagentInspector`, `__fwOrchSubagents`, `__fwProviderCardHold`, `__fwSetOrchThreadsMinimized` |
+| fwImportExportScript | 61155–61761 | — |
+| fwTourScript | 61841–62832 | — |
+| fwScaleControls | 62833–62916 | — |
+| fwModelSheetScript | 63049–63049 | `__fwExplicitComposerTarget`, `__fwRefreshModelSheet` |
+| fwVizGuideAndPmFlowScript | 63054–63561 | — |
+| fwPinnedBlocksScript | 63564–63564 | — |
+| fwMainChatT3DrawersScript | 63567–64019 | `__fwLoadRightFiles`, `__fwLoadRightGit` |
+| fwClarifyFlowScript | 64022–64022 | — |
+| fwProjectCreateScript | 64050–64050 | `__fwPromptRouting` |
+| fwDefaultOverviewSpecScript | 64126–64126 | — |
+| fwOrbisUxFixesScript | 64244–64244 | — |
+| fwSafeAttachMenuScript | 64443–64443 | — |
+| fwModeTailoredComposerScript | 64444–64520 | — |
+| fwT3MarkdownRendererScript | 64523–64684 | — |
+| fwSteerQueueScript | 64686–65450 | `__fwSteerQueue`, `__fwSteerQueueMode`, `__fwSteerQueuePref` |
+| mainConsoleRouteScript | 65480–65556 | `__fwMainConsoleRoute` |
+| sideChatScript | 65558–65720 | `__fwSideChat` |
+| fwFleetMeshScript | 65725–66324 | — |
+| fwWebviewQuickWinsScript | 71284–71284 | `__fwLayerOccluded`, `__fwRenderDrawerButton`, `__fwSetDesktopSidebarCollapsed` |
+| fwOrchThinkingPipelineScript | 71289–71289 | `__fwRefreshOrchPipeline`, `__fwSyncFloatingAgentPill` |
+| fwServerOrigins | 71320–71340 | — |
+| fwWaveDEControlsScript | 71341–71838 | — |
+| fwWaveABCLogoScript | 71920–75174 | `__fwRefreshVectorCatalog` |
+| fwCustomConfigScript | 75214–76103 | `__fwOpenCustomConfigModal`, `__fwRenderCustomConfigs` |
+| fwAutoModePr4UiScript | 76192–76644 | `__fwAutoModePr4Wired`, `__fwRenderAdhocChips` |
+| fwUiPolishPass2Script | 77690–77767 | `__fwUiPolishPass2Wired` |
+| fwOrbisTraceOrbitScript | 77770–81386 | — |
+| fwPass3OrbitTimelineScript | 81389–82865 | `__fwFlushOfflinePrompts`, `__fwIsConnectionOffline`, `__fwPass3OrbitTimelineWired`, `__fwPendingOfflinePrompts`, `__fwQueueOfflinePrompt`, `__fwTailscaleOffline` |
+| fwPass4PhonePolishScript | 82867–82985 | — |
+| fwFinalBootRevealScript | 82986–83010 | — |
+| fwToolsMicAttach20261210Script | 83169–83169 | `__fwSaveBacklogOn` |
+| fwMessageBubbles | 83329–83463 | `__fwMessageBubblePoll` |
+| pqTlsSettings | 83464–83504 | — |
+| fwPhoneSettings20261210 | 83505–83622 | — |
+| fwDesktopDrawersResizerScript | 83681–83869 | `__fwResetDrawerWidths` |
+| fwPolishBatch10Items20261210Script | 83872–83963 | `__fwSyncScrollBottomBtn` |
+| fwHeaderAndGesturesPolish20261210Script | 83966–83966 | — |
+| fwFourItemMicropass20261210Script | 84075–84158 | — |
+| fwOrbisKpiCompactObserver20261210 | 84161–84181 | — |
+| fwEightItemPolish20261210Script | 84184–84184 | `__fwSyncCompactChatsBubble` |
+| fwSettingsSectionsScript | 84185–84185 | — |
+| studioWallpaperControls | 84417–84441 | — |
+| fwLiveWallpaper20261210Script | 84442–85187 | — |
+| fwAutoReloadWatcher | 85188–85259 | — |
+| fwT3VisualsAndSecretsScript | 85260–85260 | `__fwPollPendingSecrets` |
+| orchReplyDisclosure | 85331–85466 | — |
+| userCoreEditor | 85467–85592 | — |
+| environmentProfiles | 85819–85938 | — |
+| fwSettingsSearchScript | 85940–85988 | — |
+| fwParallelLanesScript | 85990–86144 | — |
+| fwAgentRulesEditorScript | 86153–86153 | — |
+| fwRemoteAccessStatusScript | 86158–86158 | — |
 
 ### Settings groups
 
@@ -490,14 +490,14 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L15215`, `proj
 | Install / Connect Your Own Core | 20055 |
 | Quick Jump & Live Commands | 20102 |
 | Model + Effort Routing | 21743 |
-| Engine Limits & Refill | 49587 |
-| Pro Routing Rules | 49611 |
-| Quick Connect | 50190 |
-| Per-Provider Granularity | 50195 |
-| Import & Export | 61739 |
-| Reset Layout (Per Page) | 70750 |
-| Drawer Swipes | 70889 |
-| Auto Mode Policy & Routing Matrix | 76319 |
+| Engine Limits & Refill | 49598 |
+| Pro Routing Rules | 49622 |
+| Quick Connect | 50201 |
+| Per-Provider Granularity | 50206 |
+| Import & Export | 61738 |
+| Reset Layout (Per Page) | 70749 |
+| Drawer Swipes | 70888 |
+| Auto Mode Policy & Routing Matrix | 76318 |
 
 ### Global contracts
 
@@ -533,19 +533,19 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 
 `__fwReadT3Subs`, `__fwRecordFinishedThread`, `__fwRecordLocalThreadMessage`, `__fwRefreshAdhoc`, `__fwRefreshChatThreadsList`, `__fwRefreshColabStatus`, `__fwRefreshFallbackCatalog`, `__fwRefreshInbox`
 
-`__fwRefreshModelSheet`, `__fwRefreshOrchPipeline`, `__fwRefreshSidebarWorkers`, `__fwRefreshSubsConsole`, `__fwRefreshVectorCatalog`, `__fwRegisterAdhocThread`, `__fwRegisterOptimisticSideChat`, `__fwReleaseAttachments`
+`__fwRefreshModelSheet`, `__fwRefreshOrchPipeline`, `__fwRefreshScheduleModels`, `__fwRefreshSidebarWorkers`, `__fwRefreshSubsConsole`, `__fwRefreshVectorCatalog`, `__fwRegisterAdhocThread`, `__fwRegisterOptimisticSideChat`
 
-`__fwReloadModelCatalog`, `__fwRenderAdhocChips`, `__fwRenderColabControlsHtml`, `__fwRenderCustomConfigs`, `__fwRenderDrawerButton`, `__fwReplyT3`, `__fwResetDrawerWidths`, `__fwResetSection`
+`__fwReleaseAttachments`, `__fwReloadModelCatalog`, `__fwRenderAdhocChips`, `__fwRenderColabControlsHtml`, `__fwRenderCustomConfigs`, `__fwRenderDrawerButton`, `__fwReplyT3`, `__fwResetDrawerWidths`
 
-`__fwResetSectionKeys`, `__fwRestorePollUiState`, `__fwRestoringPollUiState`, `__fwRunNativeSchedule`, `__fwSafetyHooksPanel`, `__fwSaveBacklogOn`, `__fwSavedMainConsoleHtml`, `__fwSelectRightDrawerTab`
+`__fwResetSection`, `__fwResetSectionKeys`, `__fwRestorePollUiState`, `__fwRestoringPollUiState`, `__fwRunNativeSchedule`, `__fwSafetyHooksPanel`, `__fwSaveBacklogOn`, `__fwSavedMainConsoleHtml`
 
-`__fwSessionAutoRefreshInstalled`, `__fwSetComposerTarget`, `__fwSetDesktopSidebarCollapsed`, `__fwSetOrchThreadsMinimized`, `__fwShowOlderEphemeralThreads`, `__fwSideChat`, `__fwSteerQueue`, `__fwSteerQueueMode`
+`__fwSelectRightDrawerTab`, `__fwSessionAutoRefreshInstalled`, `__fwSetComposerTarget`, `__fwSetDesktopSidebarCollapsed`, `__fwSetOrchThreadsMinimized`, `__fwShowOlderEphemeralThreads`, `__fwSideChat`, `__fwSteerQueue`
 
-`__fwSteerQueuePref`, `__fwStopColabWatch`, `__fwSuppressToggleUntilMs`, `__fwSwipeAxisLock`, `__fwSyncAdhocThreads`, `__fwSyncCompactChatsBubble`, `__fwSyncComposerButtons`, `__fwSyncFloatingAgentPill`
+`__fwSteerQueueMode`, `__fwSteerQueuePref`, `__fwStopColabWatch`, `__fwSuppressToggleUntilMs`, `__fwSwipeAxisLock`, `__fwSyncAdhocThreads`, `__fwSyncCompactChatsBubble`, `__fwSyncComposerButtons`
 
-`__fwSyncGuideDismissState`, `__fwSyncOrchTargetFromComposer`, `__fwSyncScrollBottomBtn`, `__fwT3Agents`, `__fwTailscaleOffline`, `__fwTakeComposerAttachments`, `__fwThreadClearEpoch`, `__fwToggleRightDrawer`
+`__fwSyncFloatingAgentPill`, `__fwSyncGuideDismissState`, `__fwSyncOrchTargetFromComposer`, `__fwSyncScrollBottomBtn`, `__fwT3Agents`, `__fwTailscaleOffline`, `__fwTakeComposerAttachments`, `__fwThreadClearEpoch`
 
-`__fwUiPolishPass2Wired`, `__fwUiThemeController`, `__fwUiThemeSyncStarted`, `__fwUpsertSideChatBubble`, `__fwW4`, `__fwWatchColabStart`, `__fwWorkingTurns`
+`__fwToggleRightDrawer`, `__fwUiPolishPass2Wired`, `__fwUiThemeController`, `__fwUiThemeSyncStarted`, `__fwUpsertSideChatBubble`, `__fwW4`, `__fwWatchColabStart`, `__fwWorkingTurns`
 
 ## Desktop (Tauri) & Android/Mobile Shells
 
