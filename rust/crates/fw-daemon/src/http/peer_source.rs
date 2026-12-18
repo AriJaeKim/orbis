@@ -79,3 +79,41 @@ pub(super) fn from_headers(
     }
     Ok(address)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live_routes::{FleetPeer, FleetPeersBackend, parse_tailscale_status_json};
+
+    struct Nodes;
+    impl FleetPeersBackend for Nodes {
+        fn list_peers(&self) -> Vec<FleetPeer> {
+            parse_tailscale_status_json(br#"{
+                "Self":{"HostName":"local","TailscaleIPs":["100.64.0.2"]},
+                "Peer":{"a":{"HostName":"remote","TailscaleIPs":["100.64.0.1"]}}
+            }"#)
+        }
+    }
+
+    #[test]
+    fn only_accepts_one_remote_peer_via_local_https_proxy() {
+        let live = LiveServices::default().with_fleet_peers(std::sync::Arc::new(Nodes));
+        let resolve = |direct, proto, ip| {
+            let headers = format!(
+                "GET / HTTP/1.1\r\nX-Forwarded-Proto: {proto}\r\nX-Forwarded-For: {ip}\r\n\r\n"
+            );
+            from_headers(headers.as_bytes(), direct, Some(&live))
+        };
+        let peer = "100.64.0.1";
+        assert_eq!(resolve("loopback", "https", peer).unwrap(), peer);
+        for (direct, proto, ip) in [
+            ("loopback", "https", "100.64.0.1\r\nx-forwarded-for: 100.64.0.1"),
+            ("loopback", "https", "100.64.0.1, 100.64.0.2"),
+            ("loopback", "http", peer),
+            ("loopback", "https", "100.64.0.2"),
+            ("192.0.2.1", "https", peer),
+        ] {
+            assert_eq!(resolve(direct, proto, ip).unwrap_err().status, 403, "{direct} {proto} {ip}");
+        }
+    }
+}

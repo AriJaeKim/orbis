@@ -227,12 +227,12 @@ impl State {
         self.sessions.iter().position(|v| {
             v.peer == peer && v.environment == Some(environment)
                 && equal(&v.digest, hash).is_ok()
-                && at.is_none_or(|now| self.active(v, now))
+                && at.is_none_or(|now| Self::active(v, self.session_epoch, now))
         })
     }
 
-    fn active(&self, s: &Session, now: u64) -> bool {
-        if s.epoch != self.session_epoch || s.last < s.start || now < s.last {
+    fn active(s: &Session, epoch: u64, now: u64) -> bool {
+        if s.epoch != epoch || s.last < s.start || now < s.last {
             return false;
         }
         if s.stay_logged_in {
@@ -515,6 +515,8 @@ fn grant_session(mut tx: Transaction, environment: RuntimeEnvironment, source: H
     let s = &mut tx.state;
     s.failures.retain(|f| f.source != source);
     let id = hex::encode(random::<SESSION_BYTES>()?);
+    // A concurrent request may have touched a session after this request began.
+    s.sessions.retain(|session| now < session.last || State::active(session, s.session_epoch, now));
     if s.sessions.len() >= MAX_SESSIONS {
         s.sessions.remove(0);
     }

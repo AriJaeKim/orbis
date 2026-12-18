@@ -4097,8 +4097,9 @@ pub(crate) mod tests {
         let prod_cookie = pair(&plain);
         let cookie = format!("Set-Cookie: {prod_cookie}; HttpOnly; SameSite=Strict; Path=/");
         assert!(plain.contains(&format!("{cookie}\r\n")));
-        let https = get(&prod, "/", "X-Forwarded-Proto: https\r\n");
-        assert!(https.contains(&format!("{cookie}; Secure\r\n")));
+        // With auth disabled, only direct loopback requests receive a legacy cookie.
+        let forwarded = get(&prod, "/", "X-Forwarded-Proto: https\r\n");
+        assert!(!forwarded.contains("Set-Cookie: "));
         let reply = get(&stage, "/", "");
         let stage_cookie = pair(&reply);
         assert!(prod_cookie.starts_with("fw_session="));

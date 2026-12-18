@@ -41,7 +41,7 @@ pub(super) fn route_full(
         ..t.clone()
     });
     let token = env_token.as_ref().or(token);
-    let scoped = token.and_then(|t| auth::scoped(t, root, &head, &source, seconds));
+    let scoped = token.and_then(|t| auth::scoped(t, root, &head, raw, &source, seconds));
     let token = scoped.as_ref().or(token);
     let web_host_uploads = services
         .web_host
