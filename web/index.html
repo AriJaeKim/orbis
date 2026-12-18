@@ -21911,23 +21911,23 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     .fw-route-row { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.4fr) minmax(0, 0.6fr); }
   }
 </style>
-<script src="assets/backlog_panel.js" defer></script>
+<script src="/assets/backlog_panel.js" defer></script>
 <script src="/assets/oss_onboarding.js" defer></script>
 <script type="module" src="/assets/auth_init_card.js"></script>
-<script src="assets/chat_execution.js"></script>
-<script src="assets/thread_transcript.js"></script>
-<script src="assets/schedule-compute.js"></script>
-<script src="assets/dispatch_preview.js"></script>
-<script src="assets/schedule-run.js"></script>
-<link rel="stylesheet" href="assets/styles/thread_media.css">
-<script src="assets/thread_media.js"></script>
-<script src="assets/rich_text_markdown.js"></script>
-<script src="assets/model_catalog_panel.js"></script>
-<script src="assets/operator_panel.js"></script>
-<script src="assets/model_drift_panel.js"></script>
-<script src="assets/pr_watch_panel.js"></script>
-<script id="fwReviewProcessScript" src="assets/review_process_ui.js"></script>
-<script id="fwMcpServersScript" src="assets/mcp_servers_panel.js"></script>
+<script src="/assets/chat_execution.js"></script>
+<script src="/assets/thread_transcript.js"></script>
+<script src="/assets/schedule-compute.js"></script>
+<script src="/assets/dispatch_preview.js"></script>
+<script src="/assets/schedule-run.js"></script>
+<link rel="stylesheet" href="/assets/styles/thread_media.css">
+<script src="/assets/thread_media.js"></script>
+<script src="/assets/rich_text_markdown.js"></script>
+<script src="/assets/model_catalog_panel.js"></script>
+<script src="/assets/operator_panel.js"></script>
+<script src="/assets/model_drift_panel.js"></script>
+<script src="/assets/pr_watch_panel.js"></script>
+<script id="fwReviewProcessScript" src="/assets/review_process_ui.js"></script>
+<script id="fwMcpServersScript" src="/assets/mcp_servers_panel.js"></script>
 <script>
 const COPY_FEEDBACK_DURATION_MS = 1400;
 (function () {
@@ -36823,7 +36823,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           }
         });
       }
-      const restoreOrStashDetachedAttachments = (items, failedPromptText) => {
+      const restoreOrStashDetachedAttachments = (items, failedPromptText, reason) => {
         if (!items.length && !failedPromptText) return false;
         const composerIdle = isSameComposerThread()
           && !String(draft.value || "").trim() && !String(inline.value || "").trim()
@@ -36860,9 +36860,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         const rec = { items: saved, promptText: failedPromptText || "", controls: [], restoreBtn: null };
         failedRecoveries.set(recoveryId, rec);
         const names = saved.map((a) => String(a?.name || "file")).join(", ");
+        const cleanReason = String(reason || "").trim();
+        const attachMsg = cleanReason
+          ? ("Send failed (" + cleanReason + "); kept separate from your current draft: " + names + " ")
+          : ("Send failed; kept separate from your current draft: " + names + " ");
+        const promptMsg = cleanReason
+          ? ("Prompt was not sent (" + cleanReason + "). ")
+          : "Prompt was not sent. ";
         const entry = typeof addEntry === "function"
           ? addEntry("system", saved.length ? "Attachments" : "Prompt",
-              saved.length ? "Send failed; kept separate from your current draft: " + names + " " : "Prompt was not sent. ")
+              saved.length ? attachMsg : promptMsg)
           : null;
         if (entry?.row && typeof document !== "undefined") {
           const restoreBtn = document.createElement("button");
@@ -36911,7 +36918,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
               if (result?.ok) {
                 if (!opts?.queued) window.__fwReleaseAttachments?.(attachments);
               } else if (!opts?.queued && detachedAttachments.length) {
-                restored = restoreOrStashDetachedAttachments(detachedAttachments, promptText);
+                restored = restoreOrStashDetachedAttachments(detachedAttachments, promptText, result?.error);
                 detachedAttachments = [];
               } else if (!opts?.queued) {
                 window.__fwReleaseAttachments?.(attachments);
@@ -36980,7 +36987,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           if (opts?.queued && stayTargetId) opts.onTarget?.(stayTargetId);
         } catch (err) {
           if (!opts?.queued && !userEntry.row.isConnected) {
-            const composerIdle = restoreOrStashDetachedAttachments(detachedAttachments, promptText);
+            const composerIdle = restoreOrStashDetachedAttachments(detachedAttachments, promptText, err?.message);
             detachedAttachments = [];
             if (composerIdle) {
               inline.value = promptText;
@@ -57911,9 +57918,24 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   function isSafeMediaUrl(raw) {
     const u = String(raw || "").trim();
     if (!u || /[\s"'<>`\\\u0000-\u001f]/.test(u)) return false;
-    if (u.startsWith("/api/uploads/")) {
-      const rest = u.slice("/api/uploads/".length);
-      return rest.length > 0 && !rest.includes("..") && !rest.includes("%") && !rest.includes("?") && !rest.includes("#") && /^[A-Za-z0-9._/-]+$/.test(rest);
+    const uploadMatch = /^\/(?:api|v1)\/uploads\/(.+)$/.exec(u);
+    if (uploadMatch) {
+      const rest = uploadMatch[1];
+      return rest.length > 0 && !rest.includes("..") && !rest.includes("%")
+        && !rest.includes("?") && !rest.includes("#") && /^[A-Za-z0-9._/-]+$/.test(rest);
+    }
+    const localMatch = /^\/v1\/media\/local\?(.+)$/.exec(u);
+    if (localMatch) {
+      const query = localMatch[1];
+      if (!query || query.includes("#")) return false;
+      const m = /(?:^|&)path=([^&]+)/.exec(query);
+      if (!m) return false;
+      let mediaPath = "";
+      try { mediaPath = decodeURIComponent(m[1].replace(/\+/g, " ")); } catch (_) { return false; }
+      if (!mediaPath || /[\u0000-\u001f]/.test(mediaPath)) return false;
+      const norm = mediaPath.replace(/\\/g, "/");
+      if (norm.startsWith("//") || norm.split("/").includes("..")) return false;
+      return /\.(?:png|jpe?g|gif|webp|avif|bmp)$/i.test(norm);
     }
     if (/^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=]+$/i.test(u)) {
       return true;
@@ -58137,8 +58159,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (match.index > last) parent.appendChild(document.createTextNode(src.slice(last, match.index)));
       const token = match[0];
       if (token.startsWith("`") && token.endsWith("`")) {
+        const inner = token.slice(1, -1);
+        if (window.fwThreadMedia?.standalone(parent, inner)) { last = pattern.lastIndex; continue; }
         const code = document.createElement("code");
-        code.textContent = token.slice(1, -1);
+        code.textContent = inner;
         parent.appendChild(code);
       } else if (token.startsWith("![")) {
         const alt = match[2] || "";
@@ -68202,6 +68226,7 @@ function fwRecentWork(host, work) {
       }).then(r => { if (r.ok) fwPanelReadsInvalidate(); return r; });
     };
     let slowLocalId = "";
+    let threadCreateError = "";
     if (pendingRow && isSlowLink) {
       // On slow/cellular links, pre-generate the thread id so POST /v1/prompt fires immediately
       // and background POST /v1/threads persists under the exact same id (no orphan duplicate).
@@ -68217,19 +68242,33 @@ function fwRecentWork(host, work) {
     } else {
       try {
         const resp = await requestThreadCreate();
+        const data = resp ? await resp.json().catch(() => null) : null;
+        const errDetail = typeof data?.error === "string"
+          ? data.error
+          : (data?.error?.message || data?.error?.code || data?.message || "");
         if (resp && resp.ok) {
-          const data = await resp.json().catch(() => null);
           const t = (data && (data.thread || data)) || null;
           if (t && (t.id || t.thread_id)) {
-            createdThread = Object.assign({ title: autoTitle, project_id, status: "running", source: "Native", persisted: true, messages: [] }, t);
+            createdThread = Object.assign(
+              { title: autoTitle, project_id, status: "running", source: "Native", persisted: true, messages: [] },
+              t
+            );
+          } else {
+            threadCreateError = String(errDetail || "Invalid thread response");
           }
+        } else if (resp) {
+          threadCreateError = String(errDetail || ("HTTP " + resp.status));
         }
-      } catch (_) {}
+      } catch (err) {
+        threadCreateError = String(err?.message || "");
+      }
     }
     if ((pendingRow && !pendingRow.isConnected) || ((pendingRow || finishChoice) && String(activeThreadId || window.__fwActiveChatThreadId || "") !== cur)) {
       throw new Error("Chat changed before sending");
     }
-    if (!createdThread && (pendingRow || finishChoice) && !isSlowLink) throw new Error("Could not create thread");
+    if (!createdThread && (pendingRow || finishChoice) && !isSlowLink) {
+      throw new Error(threadCreateError || "Could not create thread");
+    }
     if (!createdThread) {
       const localId = slowLocalId || ("thr_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6));
       createdThread = {
