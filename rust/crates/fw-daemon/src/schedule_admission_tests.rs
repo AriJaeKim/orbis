@@ -54,7 +54,9 @@ mod schedule_admission_tests {
         assert_eq!(calls.len(), 3);
         assert_ne!(calls[0].provider, "claude");
         assert_ne!(calls[1].provider, "claude");
-        assert_eq!(calls[2].provider, "claude");
+        for call in calls.iter() {
+            assert!(crate::runner::targets::ml_target(&call.provider, call.model.as_deref().unwrap_or_default()));
+        }
         let _ = fs::remove_dir_all(root);
     }
 
@@ -105,7 +107,7 @@ mod schedule_admission_tests {
                 _ => {}
             }
             // The orchestrator exemption skips pacing holds only.
-            let allowed = matches!(case, "hold" | "reserve" | "cap");
+            let allowed = case == "hold";
             let pin = schedule_runner::admission::admit_pin(
                 &Snapshot { status: &status, providers: &providers },
                 "codex",
@@ -132,6 +134,19 @@ mod schedule_admission_tests {
             }
             assert!(exec.recorded.lock().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn blind_pin_uses_the_selected_reviewer_family() {
+        let (status, providers) = cloud_snapshot_for_test()().unwrap();
+        let admit = |author| schedule_runner::admission::admit_pin(
+            &Snapshot { status: &status, providers: &providers },
+            "claude", None, &AutoRoutePolicy::default(),
+            ComputeContext { blind_review: true, author_provider: Some(author), ..Default::default() },
+            false, None, fixed_now(),
+        );
+        admit(ProviderKind::Codex).unwrap();
+        assert!(admit(ProviderKind::Claude).is_err());
     }
 
     #[test]

@@ -994,6 +994,12 @@
           "client_request_id": {
             "type": "string"
           },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "execution_role": {
             "anyOf": [
               {
@@ -1068,6 +1074,16 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "reviewer_family": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AuthorProvider"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "risk_level": {
             "anyOf": [
@@ -1166,6 +1182,16 @@
             "$ref": "#/components/schemas/Delegate"
           },
           "isolation": true,
+          "routing": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DelegateRouting"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "routing_reason": {
             "type": [
               "string",
@@ -1188,6 +1214,46 @@
         "required": [
           "schema_version",
           "delegate"
+        ],
+        "type": "object"
+      },
+      "DelegateRouting": {
+        "properties": {
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fallbacks_attempted": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "target_node": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "provider",
+          "model",
+          "target_node",
+          "reason",
+          "fallbacks_attempted"
         ],
         "type": "object"
       },

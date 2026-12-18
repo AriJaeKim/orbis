@@ -155,6 +155,7 @@ impl LoopbackServer {
             return;
         };
         let node = endpoint.name.clone();
+        let routing = input.routing.clone();
         let live = self.live_services.clone();
         let worker = std::thread::Builder::new()
             .name("fw-peer-dispatch".into())
@@ -173,7 +174,7 @@ impl LoopbackServer {
                     };
                     crate::tailnet_dispatch::dispatch(&store, &endpoint, &id, &parent, &input, || {
                         let claim = pending.claim.as_ref().ok_or_else(|| error(503, "missing_peer_claim"))?;
-                        claim.bind_peer(&node, endpoint.config.port)
+                        claim.bind_peer(&node, endpoint.config.port, routing.clone())
                             .map_err(|_| error(503, "execution_journal_unavailable"))?;
                         balancer.check_remote_claim(&id, Some(&node), Utc::now())?;
                         ticket = pending.start();
@@ -182,6 +183,7 @@ impl LoopbackServer {
                     })
                 };
                 drop(pending);
+                let response = crate::workload_balancer::routed_response(response, routing);
                 if response.status == 401 {
                     balancer.reject_session(&endpoint);
                 }

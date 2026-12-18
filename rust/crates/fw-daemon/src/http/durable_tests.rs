@@ -69,7 +69,7 @@ fn durable_delegate_response_dropped_on_loopback() {
     client.write_all(&raw).unwrap();
     client.shutdown(std::net::Shutdown::Write).unwrap();
     let snap = Snapshot {
-        status: &status(),
+        status: &live_delegate_status(),
         providers: &providers(),
     };
     assert!(server.serve_one_with_sessions(&snap, Some(&svc)).unwrap());
@@ -77,6 +77,7 @@ fn durable_delegate_response_dropped_on_loopback() {
     let (status, reply) = balance_request(&server, &svc, &raw);
     assert_eq!(status, 200, "{reply}");
     assert_eq!(reply["replayed"], true);
+    assert_eq!(reply["routing"]["provider"], "codex");
     let runs = stub.recorded_runs();
     assert_eq!(runs.len(), 1);
     assert_eq!(reply["delegate"]["id"], runs[0].run_id);
@@ -153,7 +154,7 @@ fn tailnet_dispatch_confirmed_rejection_replays_without_peer_lookup() {
     ).unwrap() else {
         panic!("expected a new receipt");
     };
-    ticket.bind_peer("worker.test.ts.net", 8444).unwrap();
+    ticket.bind_peer("worker.test.ts.net", 8444, None).unwrap();
     ticket.resolve_peer(403).unwrap();
     let placement = place_delegate(
         body_bytes, &svc, &Snapshot { status: &status(), providers: &providers() },

@@ -298,7 +298,6 @@ struct BalanceContext<'a> {
     prompt_history: &'a [crate::native_harness::ChatMessage],
     schedule_loopback: Option<crate::web_host_routes::HarnessPromptExecutor>,
     schedule_effort: Option<crate::dispatch_eval::EffortLevel>,
-    is_orchestrator: bool,
     balancer: Option<&'a crate::workload_balancer::WorkloadBalancer>,
     live: Option<&'a crate::live_routes::LiveServices>,
     authenticated: bool,
@@ -3088,7 +3087,7 @@ mod tests {
     }
 
     fn send_session(svc: Option<&SessionService>, raw: &[u8]) -> Response {
-        let (s, p) = (status(), providers());
+        let (s, p) = (dispatch_status(30., 30., 30.), providers());
         route_with_sessions(
             raw,
             &Snapshot {
@@ -3668,6 +3667,7 @@ mod tests {
         let local_live = delegate_guards::healthy();
         let mut live = delegate_guards::healthy();
         live.fleet_peers = balancer.simulated_peer().fleet_peers;
+        let telemetry = crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(32., 17.);
         let mut fleet = crate::auto_policy::AutoPolicy {
             auto_delegate_mode: crate::auto_policy::AutoDelegateMode::FullFleet,
             ..Default::default()
@@ -3691,7 +3691,14 @@ mod tests {
             ("notebook", false, false, true, "read_only", "colab"),
             ("offline", false, false, false, "supervised", "codex"),
             ("write", false, true, true, "auto_accept_edits", "codex"),
+            ("restricted", false, true, true, "read_only", "codex"),
         ] {
+            if id == "restricted" {
+                balancer.patch_policy(crate::workload_balancer::BalancePolicyPatch {
+                    local_capabilities: Some(vec!["provider:codex".into()]),
+                    ..Default::default()
+                }).unwrap();
+            }
             svc.loopback_executor = Some(crate::web_host_routes::tests::delegate_executor(local, colab));
             let raw = post("/v1/delegates", &hdr, &serde_json::to_vec(&json!({
                 "id": id, "parent_thread_id": "thr_pref", "provider": "auto",
@@ -3703,7 +3710,7 @@ mod tests {
                 &Snapshot { status: &dispatch_status(45.0, 20.0, 60.0), providers: &json!({}) },
                 Some(&store), Some(&policy), BalanceContext {
                     authenticated: true, balancer: Some(&balancer), live: Some(if peer { &live } else { &local_live }),
-                    telemetry: None, ..Default::default()
+                    telemetry: Some(&telemetry), ..Default::default()
                 }, at(NOW),
             ).unwrap_or_else(|err| panic!("{id}: {}", body(&err)));
             match result {
@@ -6442,7 +6449,7 @@ mod tests {
         assert_eq!(b["effort"], "low");
         assert_ne!(b["model"], "gemini-4-blocked");
 
-        // 3. 5h 85% review reserve holds implementation while allowing blind_review.
+        // 3. All workers stop at 85% on either window.
         let st_reserve = dispatch_status(87.0, 90.0, 86.0);
         let r_impl = send_dispatch(
             &st_reserve,
@@ -6456,26 +6463,24 @@ mod tests {
         assert_eq!(r_impl.status, 200);
         let b_impl = body(&r_impl);
         assert_eq!(b_impl["allowed"], false);
-        assert_eq!(b_impl["reason"], "session_review_reserve");
+        assert_eq!(b_impl["reason"], "hard_cap");
         assert!(b_impl["provider"].is_null());
 
-        // 4. Blind review allowed in 85..99% and excludes author_provider (`antigravity`).
+        // 4. A capped blind reviewer cannot switch families.
         let r_blind = send_dispatch(
             &st_reserve,
             &prov,
             &post(
                 "/v1/dispatch/evaluate",
                 &hdr,
-                br#"{"task_kind":"blind_review","risk_level":"medium","author_provider":"antigravity"}"#,
+                br#"{"task_kind":"blind_review","risk_level":"medium","author_provider":"antigravity","reviewer_family":"claude"}"#,
             ),
         );
         assert_eq!(r_blind.status, 200);
         let b_blind = body(&r_blind);
-        assert_eq!(b_blind["allowed"], true);
-        assert_eq!(b_blind["provider"], "claude");
-        assert_eq!(b_blind["model"], "claude-sonnet-5-5");
-        assert_eq!(b_blind["effort"], "medium");
-        assert_eq!(b_blind["fallback"]["provider"], "codex");
+        assert_eq!(b_blind["allowed"], false);
+        assert_eq!(b_blind["reason"], "hard_cap");
+        assert!(b_blind["fallback"].is_null());
 
         // 5. Unknown/stale meters fail closed (never treated as 0%).
         let st_unknown = json!({

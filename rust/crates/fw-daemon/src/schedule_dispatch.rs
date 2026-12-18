@@ -488,9 +488,6 @@ impl ScheduleRoutes {
                             prepared_project: computed.then_some(req.project.as_deref()),
                             scheduled_request_bytes: Some(run.prompt.len()),
                             inherited_auto: requested_auto && provider != "auto",
-                            // The child is a new worker run: use its role, not the
-                            // requester's (see engine_limits_gate::admit_agent).
-                            is_orchestrator: false,
                             ..Default::default()
                         },
                     )

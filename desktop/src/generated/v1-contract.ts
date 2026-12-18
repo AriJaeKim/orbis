@@ -64,6 +64,7 @@ export type DecisionResponse = {
 export type Delegate = Delegation.Delegate;
 export type DelegateRequest = Delegation.DelegateRequest;
 export type DelegateResponse = Delegation.DelegateResponse;
+export type DelegateRouting = Delegation.DelegateRouting;
 export type DelegatesResponse = Delegation.DelegatesResponse;
 export type DispatchTaskKind = Delegation.DispatchTaskKind;
 export type EngineLimits = {

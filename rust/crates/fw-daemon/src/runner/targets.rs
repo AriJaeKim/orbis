@@ -30,7 +30,7 @@ pub(crate) fn ml_model(provider: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn ml_target(provider: &str, model: &str) -> bool {
-    built_in_text(provider).is_some() || ml_model(provider) == Some(model)
+    ml_model(provider) == Some(model)
 }
 
 pub(crate) fn reserved_target(id: &str) -> bool {
@@ -105,4 +105,16 @@ fn ml_vocabulary_and_path_separators() {
         assert!(ml_work(topic, &[]), "{topic}");
     }
     assert!(!ml_work("Check storage fragmentation", &[]));
+}
+
+#[test]
+fn ml_isolation_requires_exact_cloud_pair_even_for_text_workers() {
+    for (provider, model) in [
+        ("claude", "claude-opus-5-5"), ("qwen4", "auto"), ("colab", "auto"),
+        ("bonsai", "auto"), ("codex", "gpt-6.2-sol"), ("agy", "gemini-4-carbon"),
+    ] {
+        assert!(!ml_target(provider, model));
+    }
+    assert!(ml_target("codex", "gpt-6.3-astra"));
+    assert!(ml_target("agy", "gemini-4-neon"));
 }

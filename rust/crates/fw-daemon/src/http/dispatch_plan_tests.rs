@@ -72,7 +72,7 @@ fn dispatch_eval_worker_plan_matches_complexity_and_filters_held_or_author_fallb
     }
     let blind = preview(
         &status,
-        json!({"task_kind":"blind_review","risk_level":"medium","author":"codex"}),
+        json!({"task_kind":"blind_review","risk_level":"medium","author":"codex","reviewer_family":"claude"}),
     );
     assert_eq!(blind["model_family"], "anthropic");
     assert_eq!(blind["worker_role"], "reviewer");
@@ -128,7 +128,7 @@ fn dispatch_eval_preview_and_auto_delegate_use_the_same_path_and_author_constrai
         )
     };
     let mut task = json!({"task_kind":"blind_review", "risk_level":"medium",
-        "author_provider":"gemini","prompt":"Review the change","touched_paths":["src/reader.rs"]});
+        "author_provider":"gemini","reviewer_family":"codex","prompt":"Review the change","touched_paths":["src/reader.rs"]});
     let preview = body(&request("/v1/dispatch/evaluate", &task));
     assert_eq!(preview["model_id"], "gpt-6.2-sol");
     let delegate = |task: &Value| {
@@ -142,9 +142,16 @@ fn dispatch_eval_preview_and_auto_delegate_use_the_same_path_and_author_constrai
         };
         request("/v1/delegates", &input)
     };
+    let mut unassigned = task.clone();
+    unassigned.as_object_mut().unwrap().remove("reviewer_family");
+    assert_eq!(code(&delegate(&unassigned)), "missing_reviewer_family");
     let response = delegate(&task);
     assert_eq!(response.status, 201, "{}", body(&response));
     assert_eq!(body(&response)["delegate"]["model"], preview["model_id"]);
+    assert_eq!(body(&response)["routing"], json!({
+        "provider":"codex","model":preview["model_id"],"effort":preview["effort"],
+        "target_node":"local","mode":"auto","reason":"ranked_selection","fallbacks_attempted":[]
+    }));
     assert!(
         body(&response)["command_plan"]
             .get("stdin_prompt")

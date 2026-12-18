@@ -125,7 +125,7 @@ fn live_runtime_wires_subprocess_runner_from_skill_config_when_enabled() {
             &daemon_dir,
             Duration::from_millis(50),
             &stop_flag,
-            || Ok(json!({"weekly_pct": 10.0})),
+            || Ok(json!({"weekly_pct": 10.0, "session_pct": 10.0, "snapshot_at": chrono::Utc::now()})),
             &opts,
         )
     });

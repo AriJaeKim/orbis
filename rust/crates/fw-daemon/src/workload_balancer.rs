@@ -378,9 +378,20 @@ impl WorkloadBalancer {
         LiveServices::new().with_fleet_peers(Arc::new(Peers))
     }
 
+    pub(crate) fn allows_implicit_local(&self, provider: &str, sessions: &SessionService,
+        telemetry: Option<&ResourceTelemetry>, admitted_ram_pct: Option<f64>) -> Result<bool, Response> {
+        let policy = self.policy().map_err(|_| error(503, "balance_policy_unavailable"))?;
+        let local = Capacity::local(&policy, Some(sessions), telemetry);
+        // Transport admission supplies provider support until an allowlist is configured.
+        let mut providers = local.capabilities.iter().filter_map(|cap| cap.strip_prefix("provider:")).peekable();
+        Ok((providers.peek().is_none() || providers.any(|name| name == provider))
+            && local.active_heavy_jobs.is_some_and(|jobs| jobs < policy.max_heavy_jobs)
+            && local.ram_pct.or(admitted_ram_pct).is_some_and(|ram| valid_pct(ram) && ram < policy.max_ram_pct)
+            && local.cpu_pct.is_none_or(|cpu| valid_pct(cpu) && cpu < policy.max_cpu_pct))
+    }
+
     pub(crate) fn local_capabilities(&self) -> Result<Vec<String>, Response> {
-        self.policy().map(|policy| policy.local_capabilities)
-            .map_err(|_| error(503, "balance_policy_unavailable"))
+        self.policy().map(|p| p.local_capabilities).map_err(|_| error(503, "balance_policy_unavailable"))
     }
 
     fn policy(&self) -> io::Result<BalancePolicy> {
@@ -772,3 +783,17 @@ pub(crate) fn respond(
 
 #[cfg(test)]
 mod tests;
+
+// Only the sender knows which ranked candidates failed admission. Never trust
+// a peer-supplied reason or attempt list.
+pub(crate) fn routed_response(response: Response, routing: Option<fw_contract::work::DelegateRouting>) -> Response {
+    if (200..300).contains(&response.status)
+        && let Some(route) = routing
+        && let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&response.body)
+        && body.is_object()
+    {
+        body["routing"] = serde_json::json!(route);
+        return crate::http::json_response(response.status, &body);
+    }
+    response
+}

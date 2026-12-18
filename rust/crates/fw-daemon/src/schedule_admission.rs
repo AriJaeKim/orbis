@@ -131,7 +131,7 @@ pub(super) fn safe_memory(
     Ok(memory)
 }
 
-pub(super) fn request(context: ComputeContext) -> DispatchEvalRequest {
+pub(super) fn request(context: ComputeContext, reviewer: ProviderKind) -> DispatchEvalRequest {
     DispatchEvalRequest {
         task_kind: if context.blind_review {
             TaskKind::BlindReview
@@ -140,6 +140,7 @@ pub(super) fn request(context: ComputeContext) -> DispatchEvalRequest {
         },
         risk_level: RiskLevel::Medium,
         scope_size: Some(ScopeSize::Medium),
+        reviewer_family: context.blind_review.then_some(reviewer),
         author_provider: context.author_provider,
         touched_paths: None,
         touches_ml: None,
@@ -177,7 +178,7 @@ pub(crate) fn admit_pin(
     }
     if let Some(kind) = cloud_kind(name) {
         let decision = evaluate_for_tier(
-            &request(context),
+            &request(context, kind),
             snap.status,
             snap.providers,
             memory,
@@ -227,7 +228,7 @@ pub(in crate::web_host_routes) fn auto_cli(
 ) -> Option<(String, Option<String>)> {
     let memory = safe_memory(status, providers, memory).ok()?;
     let decision = evaluate_for_tier(
-        &request(ComputeContext::default()),
+        &request(ComputeContext::default(), ProviderKind::Codex),
         status,
         providers,
         memory,

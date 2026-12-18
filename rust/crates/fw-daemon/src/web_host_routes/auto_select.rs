@@ -192,6 +192,29 @@ pub(crate) struct TaskRoute {
     pub provider: String,
     pub model: String,
     pub effort: EffortLevel,
+    pub alternatives: Vec<crate::dispatch_eval::FallbackRoute>,
+}
+
+impl TaskRoute {
+    /// Probe only before launch. Never retry an ambiguous submission.
+    pub(crate) fn first_available(mut self, attempted: &mut Vec<String>,
+        mut ready: impl FnMut(&str, &str) -> bool) -> Result<Self, &'static str> {
+        if ready(&self.provider, &self.model) {
+            return Ok(self);
+        }
+        attempted.push(self.provider);
+        for next in std::mem::take(&mut self.alternatives) {
+            let name = next.provider.as_str();
+            if ready(name, &next.model) {
+                self.provider = name.into();
+                self.model = next.model;
+                self.effort = next.effort;
+                return Ok(self);
+            }
+            attempted.push(name.into());
+        }
+        Err("delegate_provider_unavailable")
+    }
 }
 
 /// Select a healthy provider within the resolved task tier. An explicit rule model
@@ -240,15 +263,16 @@ pub(crate) fn select_task_route_from_providers(
             provider: provider.as_str().into(),
             model,
             effort: rule.effort,
+            alternatives: decision.eligible_fallbacks,
         }),
         _ => Err("no_eligible_provider_for_task_tier"),
     }
 }
 
 pub(crate) fn allows_text_delegate(rule: &AutoRoutingRule, policy: &AutoRoutePolicy) -> bool {
-    rule.pinned_provider().is_none()
+    !policy.ml_isolation() && rule.pinned_provider().is_none()
         && rule.tier != TaskTier::Complex
-        && policy.task.as_ref().is_some_and(|task| task.task_kind != crate::dispatch_eval::TaskKind::BlindReview)
+        && policy.task.as_ref().is_some_and(|task| !task.has_ml_context() && task.task_kind != crate::dispatch_eval::TaskKind::BlindReview)
 }
 
 /// Preview and execution share admission, task data, ordering and explicit pins.
@@ -320,4 +344,23 @@ pub(crate) fn configured_task_route_with_rule(
         resolve_rule(&rules, prompt, touched_paths, policy.is_high_risk)
     };
     select_task_route(snap, &rule, Some(policy), orchestrator, now).map(|route| Some((route, rule)))
+}
+
+#[test]
+fn auto_select_probes_eligible_routes_in_rank_order_before_launch() {
+    let route = TaskRoute {
+        provider: "claude".into(),
+        model: "first".into(),
+        effort: EffortLevel::Medium,
+        alternatives: [ProviderKind::Codex, ProviderKind::Antigravity].into_iter()
+            .map(|provider| crate::dispatch_eval::FallbackRoute {
+                provider, model: provider.as_str().into(), effort: EffortLevel::High,
+            }).collect(),
+    };
+    let mut failed = Vec::new();
+    let selected = route.first_available(&mut failed, |name, _| name == "antigravity").unwrap();
+    assert_eq!(failed, ["claude", "codex"]);
+    assert_eq!(selected.provider, "antigravity");
+    assert_eq!(selected.effort, EffortLevel::High);
+    assert!(selected.first_available(&mut failed, |_, _| false).is_err());
 }

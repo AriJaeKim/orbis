@@ -74,7 +74,7 @@ fn matches_marker(normalized: &str) -> bool {
                 | "rag"
                 | "colab"
                 | "llm"
-                | "llms"
+                | "llms" | "localllm" | "localllms" | "modelroutingtasks"
                 | "embedding"
                 | "embeddings"
                 | "weights"

@@ -281,7 +281,7 @@ fn peer_unknown_survives_restart_and_ttl_without_another_write() {
     let dir = temp_root("peer-restart");
     let claim = || Ticket::begin_submitted(&dir, "delegate/parent", "client", &"edit", "child", None).unwrap();
     let Admission::New(ticket) = claim() else {panic!()};
-    ticket.bind_peer("worker.test.ts.net", 8444).unwrap();
+    ticket.bind_peer("worker.test.ts.net", 8444, None).unwrap();
     let writes = std::cell::Cell::new(1);
     mutate(&dir, |rows, now| {
         let row = &mut rows[0];
