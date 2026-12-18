@@ -430,11 +430,15 @@ impl SessionService {
         max_bytes: usize,
         before_id: Option<&str>,
     ) -> Result<crate::threads::ThreadTailPage, ServiceError> {
-        let store = self
-            .store
-            .lock()
+        self.thread_history(id, max_bytes, usize::MAX, before_id)
+    }
+
+    pub(crate) fn thread_history(
+        &self, id: &str, max_bytes: usize, max_rows: usize, before_id: Option<&str>,
+    ) -> Result<crate::threads::ThreadTailPage, ServiceError> {
+        let store = self.store.lock()
             .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
-        Ok(store.get_thread_tail_page(id, max_bytes, before_id)?)
+        Ok(store.get_thread_tail_limited(id, max_bytes, max_rows, before_id)?)
     }
 
     pub(crate) fn thread_store(&self) -> Arc<Mutex<ThreadStore>> {

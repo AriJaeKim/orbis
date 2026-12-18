@@ -4064,7 +4064,7 @@ mod tests {
             assert_eq!(response.status, 201);
         }
 
-        let full = send_session(Some(&svc), &get("/v1/threads/thr_long", &hdr));
+        let full = send_session(Some(&svc), &get("/v1/threads/thr_long?full=1", &hdr));
         assert_eq!(full.status, 200);
         assert_eq!(body(&full)["thread"]["messages"].as_array().unwrap().len(), 64);
 

@@ -4,10 +4,11 @@ use super::*;
 use crate::{dynamic_rag::truncate_utf8_bytes, http::decode_query_component};
 use rusqlite::OptionalExtension;
 
-const DEFAULT_MESSAGE_ROWS: usize = 50;
+const DEFAULT_MESSAGE_ROWS: usize = 10;
 const DEFAULT_TRACE_ROWS: usize = 30;
 const TRACE_SUMMARY_CHARS: i64 = 240;
-const MESSAGE_CHARS: usize = 16_384;
+const MESSAGE_CHARS: usize = 768;
+const DEFAULT_HISTORY_BYTES: usize = 12 * 1024;
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_HISTORY_ID_BYTES: usize = 1024;
 // Hex doubles the JSON bytes. Literal history IDs need no JSON escaping.
@@ -28,6 +29,8 @@ pub(crate) enum Target<'a> {
 #[derive(Default)]
 pub(super) struct Page {
     limit: Option<usize>,
+    max_chars: Option<usize>,
+    max_bytes: Option<usize>,
     cursor: Option<Cursor>,
     before_id: Option<String>,
     before_seq: Option<i64>,
@@ -123,6 +126,14 @@ impl Page {
                         return Err("invalid_limit");
                     }
                     page.limit = Some(n);
+                }
+                "max_chars" if !outputs && page.max_chars.is_none() && number() => {
+                    page.max_chars = Some(value.parse::<usize>().ok()
+                        .filter(|n| (1..=MAX_MESSAGE_BYTES).contains(n)).ok_or("invalid_max_chars")?);
+                }
+                "max_bytes" if !outputs && page.max_bytes.is_none() && number() => {
+                    page.max_bytes = Some(value.parse::<usize>().ok()
+                        .filter(|n| (1..=MAX_MESSAGE_BYTES).contains(n)).ok_or("invalid_max_bytes")?);
                 }
                 "cursor" if outputs && page.cursor.is_none() => {
                     page.cursor = Some(decode_cursor(&value).ok_or("invalid_cursor")?);
@@ -350,6 +361,13 @@ pub(super) fn outputs(
 pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result<Value> {
     let limit = page.limit.unwrap_or(DEFAULT_MESSAGE_ROWS);
     let mut messages = Vec::new();
+    let mut more = false;
+    // Budget the redacted UTF-8 content across messages, newest first.
+    let mut remaining = page.max_bytes.unwrap_or(if page.max_chars.is_some() {
+        MAX_MESSAGE_BYTES
+    } else {
+        DEFAULT_HISTORY_BYTES
+    });
     if page.before_id.is_some() || page.before_seq.is_none() {
         let sql = format!(
             "{MESSAGE_SELECT} WHERE thread_id=?1 AND
@@ -357,15 +375,29 @@ pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result
             FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND message_id=?2))
             ORDER BY created_at DESC,message_id DESC LIMIT ?3"
         );
-        messages = db
-            .prepare(&sql)?
-            .query_map(params![id, page.before_id, limit as i64 + 1], |r| {
-                message(r, Some(MESSAGE_CHARS))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut statement = db.prepare(&sql)?;
+        let mut rows = statement.query(params![id, page.before_id, limit as i64 + 1])?;
+        while let Some(row) = rows.next()? {
+            if messages.len() == limit || remaining == 0 {
+                more = true;
+                break;
+            }
+            let mut item = message(row, Some(page.max_chars.unwrap_or(MESSAGE_CHARS)))?;
+            let content = item["content"].as_str().unwrap_or_default();
+            if content.len() > remaining {
+                if !messages.is_empty() {
+                    more = true;
+                    break;
+                }
+                item["content"] = json!(truncate_utf8_bytes(content, remaining));
+                item["truncated"] = json!(true);
+                remaining = 0;
+            } else {
+                remaining -= content.len();
+            }
+            messages.push(item);
+        }
     }
-    let more = messages.len() > limit;
-    messages.truncate(limit);
     messages.reverse();
     let next_id = more.then(|| messages[0]["message_id"].clone());
     let mut agents = rows(

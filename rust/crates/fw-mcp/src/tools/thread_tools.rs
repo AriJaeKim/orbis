@@ -17,14 +17,14 @@ pub(super) const NAMES: &[&str] = &[
 ];
 
 const MAX_BATCH: usize = 20;
-const DEFAULT_PAGE_BYTES: u64 = 256 * 1024;
+const DEFAULT_PAGE_BYTES: u64 = 12 * 1024;
 const MAX_PAGE_BYTES: u64 = 768 * 1024;
 
 pub(super) fn tool(name: &str) -> Value {
     match name {
         "thread_list" => descriptor(name, "List local threads. Optionally filter by project or archive status.",
             json!({"project":string(64),"limit":integer(1,1000),"archived":boolean()}), &[], true, false),
-        "thread_read" => descriptor(name, "Read the newest page of a thread. Pass older_cursor from the result to read earlier messages.",
+        "thread_read" => descriptor(name, "Read the newest page of a thread (default 12 KiB, oversized messages previewed). Pass older_cursor from the result to read earlier messages.",
             json!({"id":id(),"max_bytes":integer(1,MAX_PAGE_BYTES),"cursor":string(4096)}), &["id"], true, false),
         "create_threads" => descriptor(name, "Launch 1-20 independent threads concurrently. Results follow input order. Check each result before retrying. Prompt replies remain in the threads.",
             json!({"threads":{"type":"array","minItems":1,"maxItems":MAX_BATCH,
@@ -80,7 +80,17 @@ pub(super) fn handle_call(
                     read_route.push_str("&cursor=");
                     read_route.push_str(cursor);
                 }
-                client.request("GET", &read_route, None)
+                match client.request("GET", &read_route, None) {
+                    Err(err) if err.payload["http_status"] == 413 && !args.contains_key("max_bytes") => {
+                        let mut retry = format!("{route}?preview=1");
+                        if let Some(cursor) = args.get("cursor").and_then(Value::as_str) {
+                            retry.push_str("&cursor=");
+                            retry.push_str(cursor);
+                        }
+                        client.request("GET", &retry, None)
+                    }
+                    result => result,
+                }
             }
             "thread_send" => run_prompt(&client, id, args),
             "thread_launch" => launch(&client, args),

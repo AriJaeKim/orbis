@@ -245,6 +245,20 @@ fn capabilities_join_provider_models_and_auth_without_returning_endpoint_or_cred
 }
 
 #[test]
+fn thread_tools_default_retries_oversized_message_as_preview() {
+    let (skill, worker) = spawn_daemon(vec![
+        exchange("GET /v1/threads/thread-1?max_bytes=12288&cursor=abcd", Value::Null,
+            413, json!({"error":"thread_message_exceeds_page_limit"})),
+        exchange("GET /v1/threads/thread-1?preview=1&cursor=abcd", Value::Null,
+            200, json!({"preview":true,"older_cursor":"ef01"})),
+    ]);
+    let result = assert_ok(skill.call("thread_read", json!({"id":"thread-1","cursor":"abcd"})));
+    assert_eq!(result["preview"], true);
+    assert_eq!(result["older_cursor"], "ef01");
+    worker.join().unwrap();
+}
+
+#[test]
 fn thread_list_passes_filters_and_thread_read_returns_a_page() {
     let (skill, worker) = spawn_daemon(vec![
         exchange(
