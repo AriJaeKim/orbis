@@ -320,6 +320,14 @@ impl LoopbackServer {
                         let _conn_slot = conn_slot;
                         let _slot = slot;
                         let _shared_slot = shared_slot;
+                        // Retain admission slots after handing the socket back early.
+                        let socket = Arc::new(std::sync::Mutex::new(Some(stream)));
+                        let early = socket.clone();
+                        web_host_owned.accept_prompt = Some(Arc::new(move |response| {
+                            if let Some(mut stream) = early.lock().unwrap().take() {
+                                write_response(&mut stream, response);
+                            }
+                        }));
                         let response = match parse_head(&raw_owned) {
                             Ok(parsed_head) => {
                                 let worker_snap = Snapshot {
@@ -342,7 +350,9 @@ impl LoopbackServer {
                             }
                             Err(err_resp) => err_resp,
                         };
-                        write_response(&mut stream, response);
+                        if let Some(mut stream) = socket.lock().unwrap().take() {
+                            write_response(&mut stream, response);
+                        }
                     })
                     .is_err()
                 {

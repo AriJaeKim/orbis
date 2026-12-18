@@ -242,6 +242,8 @@ impl WebHostConfig {
             prompt_history_path: None,
             core_dir: None,
             harness_dir: None,
+            journal: None,
+            accept_prompt: None,
             prompt_trace_store: Arc::new(PromptTraceStore::new()),
             prompt_steer_queue: Arc::new(PromptSteerQueue::new()),
             active_thread_prompts: Arc::default(),

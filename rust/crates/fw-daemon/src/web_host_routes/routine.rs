@@ -46,7 +46,7 @@ impl PromptTurn<'_> {
         }
         let Self {
             active,
-            log,
+            durable, log,
             receipt,
             dispatched,
             mutated,
@@ -62,8 +62,14 @@ impl PromptTurn<'_> {
                 eprintln!("prompt receipt persistence failed: {e}");
             }
         }
-        if let Some(log) = log {
-            log.finish(response);
+        let passive = log.is_some();
+        let saved = log.and_then(|log| log.finish(response));
+        if let Some(mut running) = durable {
+            if passive {
+                running.reply_id = saved;
+            }
+            let missing_reply = passive && running.reply_id.is_none();
+            running.finish(response, missing_reply);
         }
         drop(active);
     }

@@ -35743,11 +35743,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         const SAVE_GRACE_MS = 5000;
         let lastSeen = Date.now();
         let finished = 0;
+        let replyId;
         async function findSavedReply() {
           try {
-            if (!Number.isInteger(turn.priorMessageCount)) return null;
+            if (!replyId && !Number.isInteger(turn.priorMessageCount)) return null;
             const msgs = await readTurnMessages();
             if (!msgs || signal.aborted || !current()) return null;
+            if (replyId) {
+              const saved = msgs.find(msg => msg.id === replyId && msg.role === "assistant");
+              return saved ? { ...saved.metadata, ok: true, reply: saved.content, message_id: saved.id, thread_id: threadId } : null;
+            }
             const index = msgs.findLastIndex(msg => msg?.role === "user" && msg.content === prompt);
             const reply = index >= turn.priorMessageCount && msgs[index + 1];
             // Allow for clock skew and second-resolution daemon timestamps.
@@ -35795,6 +35800,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             if (!current() || signal.aborted) break;
             if (page?.hidden || resumed) continue;
             if (snap?.found) lastSeen = Date.now();
+            if (snap?.status === "failed" || snap?.status === "interrupted") {
+              return { ok: false, error: snap.turn?.error === "daemon_restarted"
+                ? "The daemon restarted and interrupted this turn." : snap.turn?.error || snap.status };
+            }
+            if (snap?.turn?.thread_id === threadId && snap.status === "completed") replyId = snap.turn.reply_id;
             if (snap?.found && snap.done) finished ||= lastSeen;
             if (justResumed || (snap && (!snap.found || snap.done))) {
               const saved = await findSavedReply();
@@ -38482,6 +38492,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       // Claude-only permission mode: omitted for ad-hoc, backlog and explicit non-Claude sends.
       let promptBody = JSON.stringify({
         ...promptPayload,
+        ...(liveTurn?.recoverReply && liveTurn.threadId === replyThreadId && liveTurn.promptId === activePromptId
+          && (promptPayload.log_in_thread || promptPayload.record_in_thread)
+          && !promptPayload.ad_hoc && !promptPayload.save_to_backlog ? { async: true } : {}),
         ...(window.fwClaudePermissionMode ? window.fwClaudePermissionMode.promptFields({
           provider: promptPayload.provider,
           adHoc: promptPayload.ad_hoc === true,
@@ -38499,9 +38512,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const post = () => window.fwClaudePermissionMode
         ? window.fwClaudePermissionMode.postWithFallback(postBody, promptBody, (hint) => showToast(hint))
         : postBody(promptBody);
-      const recover = async err => {
+      const recover = async (err, accepted) => {
         if (ac.signal.aborted || !replyThreadId || liveTurn?.threadId !== replyThreadId
             || liveTurn.promptId !== activePromptId || !liveTurn.recoverReply) throw err;
+        if (accepted) {
+          if (accepted.prompt_id !== activePromptId || accepted.thread_id !== replyThreadId) throw new Error("Unexpected turn receipt");
+          liveTurn.accepted = true;
+        }
         const data = await liveTurn.recoverReply(prompt, ac.signal);
         if (ac.signal.aborted) throw ac.signal.reason;
         return { resp: { ok: data.ok }, data };
@@ -38633,6 +38650,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (!resp) throw err;
         data = { ok: false, error: resp.ok ? "invalid_response" : ("HTTP " + resp.status) };
       }
+      if (resp.status === 202 && data.ok && data.accepted && recover) return recover(null, data);
       const code = data.error?.code ?? data.error;
       if (resp.status === 409 && code === "auto_delegate_requires_confirmation" && confirmInline) {
         await new Promise(resolve => {

@@ -99,6 +99,12 @@ pub fn respond_prompt_trace(query: Option<&str>, config: Option<&WebHostConfig>)
         "events": snap.events,
         "next_index": snap.next_index,
     });
+    if let Some(turn) = config.and_then(|cfg| cfg.journal.as_ref()).and_then(|j| j.lookup(parsed.id)) {
+        payload["found"] = json!(true);
+        payload["done"] = json!(turn["status"] != "running");
+        payload["status"] = turn["status"].clone();
+        payload["turn"] = turn;
+    }
     if !snap.attempts.is_empty()
         && let Some(obj) = payload.as_object_mut()
         && let Ok(attempts_val) = serde_json::to_value(&snap.attempts)

@@ -122,7 +122,7 @@ for (const stage of ["before trace", "after headers"]) {
         if (stage === "before trace") throw new TypeError("offline");
         return { ok: true, json: async () => { throw new TypeError("body interrupted"); } };
       } };
-    const begin = html.indexOf("const recover = async err =>");
+    const begin = html.indexOf("const recover = async (err, accepted) =>");
     const send = html.slice(begin, html.indexOf("}, recover);", begin) + "}, recover);".length);
     const helpers = html.slice(html.indexOf("const THREAD_BUSY_RETRY_MS"), html.indexOf("const onboardingDraft ="));
     const result = await vm.runInNewContext(helpers + "(async () => {" + send + "return data; })()", ctx);
@@ -170,3 +170,30 @@ for (const cancel of [false, true]) {
     assert.equal(getEventListeners(h.controller.signal, "abort").length, 0);
   });
 }
+
+test("202 waits for the saved reply without posting twice", async () => {
+  const h = harness({ trace: { found: true, done: true, status: "completed",
+    turn: { thread_id: "a/b", reply_id: "r" } } });
+  h.turn.priorMessageCount = undefined;
+  const source = html.slice(html.indexOf("const THREAD_BUSY_RETRY_MS"), html.indexOf("const onboardingDraft ="));
+  const send = vm.runInNewContext(source + "\nsendThreadPrompt");
+  let posts = 0;
+  const result = await send(async () => {
+    posts++;
+    return { status: 202, ok: true, json: async () => ({
+      ok: true, accepted: true, prompt_id: "p", thread_id: "a/b"
+    }) };
+  }, {}, h.controller, null, async (_, receipt) => {
+    assert.equal(receipt.prompt_id, "p");
+    return h.recover();
+  });
+  assert.equal(posts, 1);
+  assert.deepEqual(result, expected);
+  assert.equal(h.requests.length, 2);
+});
+
+test("restart interruption stops recovery immediately", async () => {
+  const h = harness({ trace: { found: true, done: true, status: "interrupted", turn: { error: "daemon_restarted" } } });
+  assert.match((await h.recover()).error, /restarted/);
+  assert.equal(h.requests.length, 1);
+});
