@@ -419,10 +419,11 @@
         if (m) qa.push({ q: m[1].trim(), a: m[2].trim() });
       });
     }
+    const origin = window.__fwActiveChatThreadId;
     const project = await createFromPrompt(origGoal, qa);
     if (!project?.mainThreadId) throw new Error("Project thread unavailable");
     window.dispatchEvent(new CustomEvent("fw:project-created", { detail: project }));
-    await window.__fwLoadChatThread?.(project.mainThreadId);
+    if (window.__fwActiveChatThreadId === origin) await window.__fwLoadChatThread?.(project.mainThreadId);
     return project;
   }
 })();

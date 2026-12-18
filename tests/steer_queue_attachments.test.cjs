@@ -436,15 +436,15 @@ test("Enter key during a running turn submits attachment-only drafts when not up
 });
 
 test("runLiveOrchPrompt detaches composer attachments before async thread creation", () => {
-  const livePromptSrc = section("if (opts?.overview) openPage(true);", "if (!createdProject && !opts?.skipEnsureThread)");
+  const livePromptSrc = section("const backgroundProject =", "if (!createdProject && !opts?.skipEnsureThread)");
   assert.match(livePromptSrc, /detachedAttachments\s*=\s*attachments\.filter/);
   assert.match(livePromptSrc, /renderAttachments\(\)/);
 });
 
 test("failed async send preserves detached attachments with recovery buttons across thread-switch DOM rebuild and guards Ad-Hoc caption", async () => {
   const finishSrc = section("function finishAdhocDispatch(result, promptText, canRestoreDraft) {", "async function runLiveOrchPrompt(message, opts) {");
-  const helperSrc = section("const sendThreadKey = String(window.__fwActiveChatThreadId || \"\");", "if (adhocSend) {");
-  const adhocSrc = section("if (adhocSend) {", "if (opts?.overview) openPage(true);");
+  const helperSrc = section("const sendThreadKey = String(createdProject?.mainThreadId || initialThread);", "if (adhocSend) {");
+  const adhocSrc = section("if (adhocSend) {", "const backgroundProject =");
   const released = [];
   const toasts = [];
   const entries = [];
@@ -519,7 +519,7 @@ test("failed async send preserves detached attachments with recovery buttons acr
     }
   });
   vm.runInContext(
-    finishSrc + "\n" + helperSrc + "\nasync function runAdhoc() {\n" + adhocSrc + "\n}\nthis.runAdhoc = runAdhoc;\nthis.restoreOrStashDetachedAttachments = restoreOrStashDetachedAttachments;",
+    finishSrc + "\nconst initialThread = window.__fwActiveChatThreadId, createdProject = null;\n" + helperSrc + "\nasync function runAdhoc() {\n" + adhocSrc + "\n}\nthis.runAdhoc = runAdhoc;\nthis.restoreOrStashDetachedAttachments = restoreOrStashDetachedAttachments;",
     ctx
   );
 

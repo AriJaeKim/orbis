@@ -371,11 +371,11 @@ test("an uncertain prompt stays out of the offline queue and retries once in its
   ctx.dispatchEvent(new Event("online"));
   ctx.dispatchEvent(new Event("fw:live-connected"));
   await tick();
-  assert.deepEqual(sent, [["same-id", undefined]]);
+  assert.deepEqual(sent, [["same-id", "one"]]);
   receipt.retry.dispatchEvent(new Event("click"));
   receipt.retry.dispatchEvent(new Event("click"));
   await tick();
-  assert.deepEqual(sent, [["same-id", undefined], ["same-id", "one"]]);
+  assert.deepEqual(sent, [["same-id", "one"], ["same-id", "one"]]);
   assert.equal(receipt.textContent, "Sent");
 });
 
