@@ -37244,7 +37244,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           onRetainDraft: () => { retainDraft = true; }
         });
         const currentDraft = draft.value.trim();
-        if (!retainDraft && (currentDraft === submittedDraft || currentDraft === message)) {
+        if (!retainDraft && currentDraft === submittedDraft) {
           draft.value = "";
           inline.value = "";
           updateGoalClarity();
