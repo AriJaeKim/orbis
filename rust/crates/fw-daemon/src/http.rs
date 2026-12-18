@@ -3667,7 +3667,7 @@ mod tests {
         let local_live = delegate_guards::healthy();
         let mut live = delegate_guards::healthy();
         live.fleet_peers = balancer.simulated_peer().fleet_peers;
-        let telemetry = local_codex_capacity(&balancer);
+        let telemetry = crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(32., 17.);
         let mut fleet = crate::auto_policy::AutoPolicy {
             auto_delegate_mode: crate::auto_policy::AutoDelegateMode::FullFleet,
             ..Default::default()
@@ -3691,7 +3691,14 @@ mod tests {
             ("notebook", false, false, true, "read_only", "colab"),
             ("offline", false, false, false, "supervised", "codex"),
             ("write", false, true, true, "auto_accept_edits", "codex"),
+            ("restricted", false, true, true, "read_only", "codex"),
         ] {
+            if id == "restricted" {
+                balancer.patch_policy(crate::workload_balancer::BalancePolicyPatch {
+                    local_capabilities: Some(vec!["provider:codex".into()]),
+                    ..Default::default()
+                }).unwrap();
+            }
             svc.loopback_executor = Some(crate::web_host_routes::tests::delegate_executor(local, colab));
             let raw = post("/v1/delegates", &hdr, &serde_json::to_vec(&json!({
                 "id": id, "parent_thread_id": "thr_pref", "provider": "auto",
