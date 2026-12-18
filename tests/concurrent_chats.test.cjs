@@ -253,3 +253,16 @@ test("the daemon still rejects a second prompt on the same thread", () => {
     require("node:path").join(__dirname, "../rust/crates/fw-daemon/src/web_host_routes.rs"), "utf8");
   assert.match(routes, /thread_prompt_already_running/);
 });
+
+test("terminal error stops the dot and a changed thread key releases only the matching prompt", () => {
+  const { start, emit, turns, ctx, sources } = harness();
+  start("a", "pa");
+  const a = turns.get("a");
+  emit("pa", 1, { kind: "error", title: "cli_empty_output" });
+  assert.equal(a.wrap.querySelector(".fw-gem-dot").className, "fw-gem-dot is-warn");
+  start("b", "pb");
+  ctx.syncOrchWorkingBubble(false, "pa", "b");
+  assert.equal(turns.has("a"), false);
+  assert.equal(sources.get("pa").readyState, 2);
+  assert.equal(turns.get("b").promptId, "pb");
+});

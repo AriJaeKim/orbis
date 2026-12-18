@@ -22320,6 +22320,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     };
   }
   function setupAutomation() {
+    const AUTOMATION_TIMEOUT_MS = 15000;
     const panel = $("automationPanel"), form = $("automationEdit"), f = form.elements;
     const output = $("automationOutput");
     const scripts = "/v1/custom-scripts", timers = "/v1/hook-timers";
@@ -22327,6 +22328,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const show = data => { output.textContent = JSON.stringify(data, null, 2); };
     async function request(path, method = "GET", body) {
       const response = await fetch(path, {
+        signal: AbortSignal.timeout(AUTOMATION_TIMEOUT_MS),
         method, credentials: "same-origin", cache: "no-store", redirect: "error",
         headers: harnessBearer ? harnessHeaders() : { "Content-Type": "application/json" },
         body: body === undefined ? undefined : JSON.stringify(body)
@@ -35314,12 +35316,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     function syncOrchWorkingBubble(active, promptId, threadId = window.__fwOrchRunningThreadId || "") {
       const key = fwTurnKey(threadId);
       let turn = fwWorkingTurns.get(key);
+      // A provisional thread ID may change before the prompt finishes.
+      if (!active && promptId && turn?.promptId !== promptId) {
+        turn = [...fwWorkingTurns.values()].find(candidate => candidate.promptId === promptId) || turn;
+      }
       // A late end for an earlier prompt must not stop the newer turn on the same thread.
       if (turn && promptId && turn.promptId && turn.promptId !== promptId) return;
       const finished = !active && turn;
       if (finished) {
         fwReleaseTurn(turn);
-        fwWorkingTurns.delete(key);
+        fwWorkingTurns.delete(turn.key);
       } else if (active && !turn) {
         turn = fwBeginTurn(threadId, promptId);
       }
@@ -35691,6 +35697,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (!current() || (seq && seq <= traceCursor)) return;
         if (seq) traceCursor = seq;
         turn.accepted = true;
+        if (String(item.kind || item.type).toLowerCase() === "error") {
+          gemDot.className = "fw-gem-dot is-warn";
+          titleText.textContent = "Failed";
+        }
         ingestTraceEvent(item);
       }
       async function pollPromptTrace(recovering = false) {
@@ -37484,9 +37494,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   });
   window.__fwHasComposerAttachments = () => Boolean(state.attachmentUploads || state.attachments.length);
 
-  async function sendT3Draft(chat, message) {
+  async function sendT3Draft(chat, message, attachments) {
     const owner = window.__fwAttachmentDraft?.() || state;
-    const sent = owner.attachments.slice();
+    const sent = (attachments ?? owner.attachments).slice();
     let ok = false;
     try { ok = Boolean(await window.__fwReplyT3(chat, message, sent)); }
     catch (_) { return false; }
@@ -38196,6 +38206,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const ta = $("composerTextarea");
     const fromOrbit = typeof promptOverride === "string";
     let prompt = (submitOpts?.livePrompt ?? submitOpts?.queuedPrompt ?? (fromOrbit ? promptOverride : ta.value)).trim();
+    if (submitOpts?.sideChat && submitOpts.attachments?.length) {
+      showToast("SideChat cannot send attachments. Send them from the main composer.");
+      return { ok: false, error: "side_chat_attachments_unsupported" };
+    }
     const sentAttachments = submitOpts?.sideChat ? [] : (submitOpts?.attachments ?? state.attachments.slice(0, 8));
     const t3 = !submitOpts?.skipEnsureThread && window.__fwCurrentT3?.();
     if (!submitOpts?.skipEnsureThread && state.attachmentUploads) {
@@ -38208,7 +38222,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
     if (t3) {
       const input = fromOrbit ? $("orbitPromptInput") : ta;
-      const ok = await sendT3Draft(t3, prompt);
+      const ok = await sendT3Draft(t3, prompt, sentAttachments);
       if (ok && window.__fwCurrentT3() === t3 && input?.value.trim() === prompt) {
         input.value = "";
         updateGoalClarity();

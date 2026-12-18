@@ -47,8 +47,9 @@
   [imgInput, fileInput].forEach((inp) => {
     inp.addEventListener("change", (ev) => {
       closePopover();
-      handlePickedFiles(ev.target.files);
+      const files = Array.from(ev.target.files || []);
       try { ev.target.value = ""; } catch (_) {}
+      handlePickedFiles(files);
     });
   });
 
