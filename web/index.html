@@ -58207,6 +58207,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     if (last < src.length) parent.appendChild(document.createTextNode(src.slice(last)));
   }
 
+  function appendChatLine(parent, line) {
+    if (!window.fwThreadMedia?.standalone(parent, line)) appendInlineRich(parent, line);
+  }
+
   window.fwRenderRichText = function fwRenderRichText(container, rawText) {
     if (!container) return;
     container.replaceChildren();
@@ -58263,7 +58267,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         const ul = document.createElement("ul");
         while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
           const li = document.createElement("li");
-          appendInlineRich(li, lines[i].replace(/^\s*[-*•]\s+/, ""));
+          appendChatLine(li, lines[i].replace(/^\s*[-*•]\s+/, ""));
           ul.appendChild(li);
           i++;
         }
@@ -58274,7 +58278,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         const ol = document.createElement("ol");
         while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
           const li = document.createElement("li");
-          appendInlineRich(li, lines[i].replace(/^\s*\d+\.\s+/, ""));
+          appendChatLine(li, lines[i].replace(/^\s*\d+\.\s+/, ""));
           ol.appendChild(li);
           i++;
         }
@@ -58297,7 +58301,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const p = document.createElement("p");
       paraLines.forEach((pl, idx) => {
         if (idx > 0) p.appendChild(document.createElement("br"));
-        if (!window.fwThreadMedia?.standalone(p, pl)) appendInlineRich(p, pl);
+        appendChatLine(p, pl);
       });
       container.appendChild(p);
     }
