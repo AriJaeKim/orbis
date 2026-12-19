@@ -69895,14 +69895,14 @@ function fwRecentWork(host, work) {
       ? () => loadThread("t3:" + d.child_thread_id, null, { id: d.child_thread_id, title: d.title, model: d.model })
       : openInspector;
   }
-  // Same running test as the tray's describe(): in progress or waiting.
+  // Same running test as the tray's describe(): only in-progress runs stay inline;
+  // idle, queued and finished runs roll up into the Subthreads tray.
   function isInlineSubagent(d) {
-    const bucket = classifySubStatus(d).bucket;
-    return bucket === "in_progress" || bucket === "waiting";
+    return classifySubStatus(d).bucket === "in_progress";
   }
   function chatSubagentCard(d, isT3) {
     const info = classifySubStatus(d);
-    return window.fwThreadTranscript.subagentCard(d, subStatusLabel(d), info.tone, subagentOpener(d, isT3), info.bucket === "in_progress" || info.bucket === "waiting");
+    return window.fwThreadTranscript.subagentCard(d, subStatusLabel(d), info.tone, subagentOpener(d, isT3), isInlineSubagent(d));
   }
   // The tray groups by the same status buckets the inline cards use.
   function subthreadTrayOptions(isT3, subMeta = {}) {
@@ -69910,7 +69910,7 @@ function fwRecentWork(host, work) {
       total: subMeta.total, truncated: subMeta.truncated === true,
       describe: (d) => {
         const info = classifySubStatus(d);
-        return { label: subStatusLabel(d), tone: info.tone, running: info.bucket === "in_progress" || info.bucket === "waiting" };
+        return { label: subStatusLabel(d), tone: info.tone, running: isInlineSubagent(d), idle: info.bucket === "waiting" };
       },
       open: (d) => subagentOpener(d, isT3),
     };

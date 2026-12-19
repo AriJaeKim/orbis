@@ -47,6 +47,20 @@ test("tray groups running and completed children, counts them and starts collaps
   assert.equal(stream.querySelectorAll(".fw-chat-subagent-card").length, 0);
 });
 
+test("idle children group under Idle and are not counted as running", t => {
+  const { win, stream } = load(t);
+  const T = win.fwSubthreadsTray;
+  const withIdle = d => d.status === "idle"
+    ? { label: "Idle", tone: "amber", running: false, idle: true } : describe(d);
+  const list = agents(3).concat({ id: "i0", title: "Waiting task", status: "idle", child_thread_id: "ci" });
+  const el = T.render(stream, "t3:p", list, { describe: withIdle, open: () => () => {} });
+  T.mount(stream, el);
+  assert.equal(el.querySelector(".fw-subthreads-count").textContent, "4");
+  assert.equal(el.querySelector(".fw-subthreads-running").textContent, "2 running");
+  const heads = [...el.querySelectorAll(".fw-subthreads-group-head")].map(h => h.textContent);
+  assert.deepEqual(heads, ["Running (2)", "Idle (1)", "Completed (1)"]);
+});
+
 test("tray filters long lists, reports truncation and is reused across refreshes", t => {
   const { win, stream } = load(t);
   const T = win.fwSubthreadsTray;
