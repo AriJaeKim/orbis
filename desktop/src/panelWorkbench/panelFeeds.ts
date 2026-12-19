@@ -27,7 +27,7 @@ import { DEFAULT_FLEET_LIMITS, sortRulesByPriority, type ProRoutingConfig } from
 /// shows its unavailable state instead of invented values.
 
 type Json = Record<string, unknown>;
-type Method = "GET" | "POST" | "PUT";
+type Method = "GET" | "POST" | "PUT" | "PATCH";
 
 /// Replies from these routes do not stamp `schema_version`.
 const UNSTAMPED = new Set<string>([V1_ROUTES.getRagContents, V1_ROUTES.getBacklog]);
