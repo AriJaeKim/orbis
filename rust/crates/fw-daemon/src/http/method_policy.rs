@@ -47,6 +47,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::Healthz
         | Resource::PromptHistory
         | Resource::PromptTrace
+        | Resource::TurnEvents
         | Resource::ThreadOutput
         | Resource::ThreadTail(_)
         | Resource::LocalLlmStatus

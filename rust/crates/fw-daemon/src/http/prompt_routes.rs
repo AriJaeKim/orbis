@@ -106,6 +106,7 @@ pub(super) fn respond(
         }
         Resource::PromptHistory => respond_prompt_history(head.query, web_host),
         Resource::PromptTrace => respond_prompt_trace(head.query, web_host),
+        Resource::TurnEvents => respond_turn_events(head.query, web_host),
         Resource::PromptSteer => {
             respond_prompt_steer(head.method, head.query, head.body, web_host, now)
         }

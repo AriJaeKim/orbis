@@ -47,6 +47,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::Healthz
         | Resource::PromptHistory
         | Resource::PromptTrace
+        | Resource::TurnEvents
         | Resource::ThreadOutput
         | Resource::ThreadTail(_)
         | Resource::LocalLlmStatus

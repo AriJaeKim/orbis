@@ -186,6 +186,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/pr_watch_panel.js"),
     ),
     (
+        "turn_events_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/turn_events_panel.js"),
+    ),
+    (
         "styles/operator-panels.css",
         WEB_UI_CONTENT_TYPE_CSS,
         include_bytes!("../../../../../../web/assets/styles/operator-panels.css"),

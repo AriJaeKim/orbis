@@ -4706,6 +4706,147 @@
           "auto_routing_models"
         ],
         "type": "object"
+      },
+      "TurnEvent": {
+        "description": "One durable event. `seq` only grows and is never reused.",
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TurnEventKind"
+          },
+          "payload": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TurnEventPayload"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "prompt_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "seq",
+          "kind",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "TurnEventKind": {
+        "description": "Lifecycle transition recorded for a prompt turn or a restart continuation.",
+        "enum": [
+          "accepted",
+          "running",
+          "completed",
+          "failed",
+          "cancelled",
+          "interrupted",
+          "continuation_scheduled",
+          "continuation_halted"
+        ],
+        "type": "string"
+      },
+      "TurnEventPayload": {
+        "description": "Event detail: codes and counters only, never prompt or reply text. A key the event kind\ndoes not use is absent or null. An unknown quota reading is null, never zero.",
+        "properties": {
+          "consecutive_restarts": {
+            "default": null,
+            "description": "Restarts in a row for this thread, counting this continuation.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "error": {
+            "default": null,
+            "description": "Terminal error code of a failed, cancelled or interrupted turn.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "default": null,
+            "description": "Provider whose quota reading or hold halted a continuation.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quota_pct": {
+            "default": null,
+            "description": "Quota use in percent when a continuation halted.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "reason": {
+            "default": null,
+            "description": "Why a continuation halted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "TurnEventsResponse": {
+        "description": "One page, oldest first. Pass `next_after_seq` as the next `after_seq`.",
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/TurnEvent"
+            },
+            "type": "array"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_after_seq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "schema_version",
+          "events",
+          "next_after_seq",
+          "has_more"
+        ],
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -8192,6 +8333,65 @@
           }
         ],
         "summary": "Transcribe prompt audio",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/turns/events": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "after_seq",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "thread_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TurnEventsResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read durable turn lifecycle events after a sequence cursor",
         "x-audience": "Ui"
       }
     },

@@ -17,7 +17,8 @@ const SCAN_OVERLAP: Duration = Duration::from_secs(5);
 pub(super) struct Scan {
     /// Start of the previous pass. `None` makes the next pass read every file.
     since: Option<SystemTime>,
-    /// Requests seen but not finished, such as a child leased by a peer.
+    /// Requests seen but not finished, such as a child leased by a peer, and
+    /// delegate files the previous pass could not read.
     retry: BTreeSet<String>,
 }
 
@@ -54,8 +55,8 @@ impl SessionService {
         let Ok(store) = self.store.lock().map(|store| store.clone()) else { return 0 };
         let Ok(mut scan) = self.cancel_scan.lock() else { return 0 };
         let started = SystemTime::now();
-        let pending = match store.pending_cancel_intents(scan.since, &scan.retry) {
-            Ok(pending) => pending,
+        let (pending, unreadable) = match store.pending_cancel_intents(scan.since, &scan.retry) {
+            Ok(found) => found,
             Err(error) => {
                 // Keep the old mark so the next pass covers the same files.
                 eprintln!("cancel intent scan failed: {error}");
@@ -63,7 +64,7 @@ impl SessionService {
             }
         };
         let mut cancelled = 0;
-        let mut retry = BTreeSet::new();
+        let mut retry = unreadable;
         for (run, intent) in pending {
             match self.cancel_delegate(&run.id, Some(intent.reason), now) {
                 Ok(run) if run.state == DelegateState::Cancelled => cancelled += 1,

@@ -38,7 +38,12 @@ pub struct ThreadStore {
     #[cfg(test)]
     pub(super) fail_metadata_write: bool,
     pub(super) clear_events_dir: PathBuf,
+    /// Legacy location, read only to import files left by older binaries.
     pub(super) restart_runs_dir: PathBuf,
+    /// Lineage rows of `prompt-turns.sqlite3`, connected on first use.
+    pub(super) lineage: std::sync::Arc<
+        std::sync::Mutex<Option<std::sync::Arc<crate::web_host_routes::durable_turn::Lineage>>>,
+    >,
     pub(super) context_policy_path: PathBuf,
 }
 
@@ -71,6 +76,7 @@ impl ThreadStore {
             fail_metadata_write: false,
             clear_events_dir,
             restart_runs_dir: sessions.join("restart-runs"),
+            lineage: Default::default(),
             context_policy_path: sessions.join("context-policy.json"),
         };
         store.ensure_main_console()?;

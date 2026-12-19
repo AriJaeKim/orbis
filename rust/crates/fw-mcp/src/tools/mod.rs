@@ -2,6 +2,7 @@
 
 pub mod collab_tools;
 mod daemon_client;
+mod delegate_batch;
 mod delegate_lineage;
 pub mod delegate_tools;
 mod dispatch_evaluate;

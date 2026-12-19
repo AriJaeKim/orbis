@@ -9,6 +9,8 @@ pub mod pairing;
 pub mod payload;
 pub mod project_memory;
 pub mod settings;
+pub mod tool_profile;
+pub mod turn_events;
 pub mod work;
 
 /// Missing fields use serde's default. A supplied field must decode as T,
@@ -225,6 +227,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", "/v1/backlog/{id}/close", Operator, "Close a backlog item with a terminal receipt", true),
     route("POST", "/v1/schedules/{id}/run", Operator, "Queue a manual schedule run", true),
     route("GET", "/v1/thread-output", Ui, "Read bounded redacted thread output", true),
+    route(GET, turn_events::TURN_EVENTS, Ui, "Read durable turn lifecycle events after a sequence cursor", true),
     route("GET", "/v1/ui/theme", Ui, "Read UI theme and sidebar row preferences", true),
     route("PATCH", "/v1/ui/theme", Ui, "Update UI theme and sidebar row preferences", true),
 ];

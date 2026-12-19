@@ -178,9 +178,8 @@ mod tests {
     }
 
     fn run_record(root: &Path) -> Value {
-        let path = root.join("sessions/restart-runs/admission.json");
-        let data: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        data["runs"][0].clone()
+        let record = ThreadStore::open(root).unwrap().recorded_run(ID).unwrap().unwrap();
+        serde_json::to_value(&record.runs[0]).unwrap()
     }
 
     #[test]
@@ -365,7 +364,7 @@ mod tests {
             409
         );
         drop(active);
-        assert!(!root.path().join("sessions/restart-runs/admission.json").exists());
+        assert!(ThreadStore::open(root.path()).unwrap().recorded_run(ID).unwrap().is_none());
         let active = cfg.begin_thread_prompt(ID).unwrap();
         assert_eq!(
             active

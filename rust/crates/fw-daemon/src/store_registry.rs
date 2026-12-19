@@ -71,6 +71,8 @@ pub const STORES: &[StoreSpec] = &[
     store!("daemon_lock", "daemon.lock", LockOrLog, "runtime::daemon_loop", None),
     store!("daemon_log", "daemon.log", LockOrLog, "runtime::daemon_loop", None),
     store!("delegates", "sessions/delegates/*", CanonicalJson, "threads::store", None),
+    // Import source only since 0.4.0. Lineage lives in prompt-turns.sqlite3. A file left by an
+    // older binary wins over the database row, is imported and then removed.
     store!("restart_runs", "sessions/restart-runs/*", CanonicalJson, "threads::store", None),
     store!("clear_events", "sessions/clear-events/*", CanonicalJson, "threads::store", None),
     store!("context_policy", "sessions/context-policy.json", CanonicalJson, "threads::store", None),
