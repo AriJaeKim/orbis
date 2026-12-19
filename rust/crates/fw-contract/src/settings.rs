@@ -122,6 +122,12 @@ pub struct TogglePatch {
     pub token_cache_economics_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_dispatch_feature_requests: Option<bool>,
+    #[serde(default, deserialize_with = "crate::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub oss_reuse_check: Option<bool>,
+    #[serde(default, deserialize_with = "crate::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<String>")]
+    pub oss_reuse_licenses: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share_tailscale_local_llms: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -243,6 +249,12 @@ pub struct ToggleSettings {
     pub air_gap_mode: bool,
     pub gate_queue_enabled: bool,
     pub token_cache_economics_enabled: bool,
+    #[serde(default, deserialize_with = "crate::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub oss_reuse_check: Option<bool>,
+    #[serde(default, deserialize_with = "crate::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<String>")]
+    pub oss_reuse_licenses: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine_settings: Option<EngineSettings>,
     pub providers: BTreeMap<String, ProviderSettings>,

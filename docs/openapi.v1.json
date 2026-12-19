@@ -4818,6 +4818,15 @@
           },
           "maximize_usage": true,
           "multi_family_approval": true,
+          "oss_reuse_check": {
+            "type": "boolean"
+          },
+          "oss_reuse_licenses": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "pace_goal": true,
           "pq_tls": {
             "$ref": "#/components/schemas/TlsMode"
@@ -4906,6 +4915,15 @@
           },
           "gate_queue_enabled": {
             "type": "boolean"
+          },
+          "oss_reuse_check": {
+            "type": "boolean"
+          },
+          "oss_reuse_licenses": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "pq_tls": {
             "type": "string"

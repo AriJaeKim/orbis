@@ -191,6 +191,22 @@ def evidence(settings, tools):
         "The model directory contains `model.onnx` and `tokenizer.json`. "
         "High-risk prompts bypass inference. Missing or incompatible models and uncertain predictions "
         "keep the policy category and report `fallback_reason` with null confidence.",
+    ])
+    reuse_wiring = (
+        ("web/index.html", 'bindDaemonSwitch($("ossReuseCheck"), "oss_reuse_check"'),
+        ("rust/crates/fw-daemon/src/toggles/store.rs", "next.oss_reuse_check = enabled"),
+        ("rust/crates/fw-daemon/src/http/dispatch_evaluate.rs", "plan.oss_reuse_check = reuse"),
+        ("rust/crates/fw-daemon/src/delegate_placement.rs", "crate::oss_reuse::append"),
+        ("rust/crates/fw-daemon/src/web_host_routes/prompt_preparation.rs", "crate::oss_reuse::append"),
+    )
+    reuse_status = wiring_status(reuse_wiring)
+    details[ROUTING].extend([
+        f"**OSS reuse check** \u00b7 {reuse_status}. Settings > General saves `oss_reuse_check` (default on) "
+        "through /v1/toggles. Implementation and fix workers receive a pre-build search directive. "
+        "Workers perform the search, locally only in air-gap mode. The daemon does not download code. "
+        "Set `oss_reuse_licenses` to a nonempty subset of MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, "
+        "ISC and Unlicense. The [attribution helper](../rust/crates/fw-daemon/src/oss_reuse.rs) "
+        "returns THANKS.md and NOTICE metadata for exact matches only.",
         "The [Model Drift panel](../web/assets/model_drift_panel.js) reads health, saves thresholds, "
         "records observed turns and probes models. Alert acknowledgments last for the browser tab.",
         f"**Always delegate while on** \u00b7 {delegation_status}. Web and Desktop save `auto_delegation.always_delegate` "

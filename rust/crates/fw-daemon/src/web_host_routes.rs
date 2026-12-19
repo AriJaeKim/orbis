@@ -804,7 +804,7 @@ fn respond_api_prompt_inner<'a>(
         &raw_prompt,
         (core.len() > 0).then_some(original_len),
         &options,
-        auto_route_policy.as_ref(),
+        auto_route_policy.as_ref(), toggle_state.as_ref(),
         target,
         history_messages,
     ) {

@@ -164,6 +164,7 @@ fn dispatch_eval_t3_journal_replay_and_verified_profile() {
     let launch = body(&send(&request));
     assert_eq!(launch["launch"], true, "{launch}");
     assert_eq!(launch["transport"]["isolation"], "worktree");
+    assert_eq!(launch["oss_reuse_check"]["step"], "oss_reuse_check");
     assert_eq!(
         launch["transport"]["target"]["options"]["reasoningEffort"],
         "medium"

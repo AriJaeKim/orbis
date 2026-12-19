@@ -39,6 +39,8 @@ fn dispatch_eval_worker_plan_matches_complexity_and_filters_held_or_author_fallb
         ),
     ] {
         let plan = preview(&status, task.clone());
+        assert_eq!(plan.get("oss_reuse_check").is_some(),
+            matches!(task["task_kind"].as_str(), Some("implementation" | "fix")));
         assert_eq!(
             plan["action"],
             if task["risk_level"] == "high" {

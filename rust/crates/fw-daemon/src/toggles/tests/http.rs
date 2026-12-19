@@ -1,6 +1,35 @@
 use super::*;
 
 #[test]
+fn oss_reuse_http_persists_and_rejects_invalid_policy() {
+    let root = temp_root("oss-reuse");
+    let store = ToggleStore::new(&root);
+    let (status, providers) = snap_values();
+    let snap = Snapshot { status: &status, providers: &providers };
+    let call = |method, payload: &[u8]| {
+        let headers = format!("{}Content-Length: {}\r\n", auth_hdr(), payload.len());
+        let raw = req_bytes(method, TOGGLES_PATH, &headers, payload);
+        route_with_toggles(&raw, &snap, Some(&store), Some(&bearer()), at_now())
+    };
+    let mut legacy = serde_json::to_value(ToggleState::default()).unwrap();
+    for field in ["oss_reuse_check", "oss_reuse_licenses"] {
+        legacy.as_object_mut().unwrap().remove(field);
+    }
+    fs::write(store.path(), legacy.to_string()).unwrap();
+    let defaults = &parsed_body(&call("GET", b""))["toggles"];
+    assert_eq!(defaults["oss_reuse_check"], true);
+    assert_eq!(defaults["oss_reuse_licenses"], json!(crate::oss_reuse::defaults()));
+    assert_eq!(call("PATCH", br#"{"oss_reuse_check":false,"oss_reuse_licenses":["MIT"]}"#).status, 200);
+    for bad in ["null", "[]", r#"["MIT","MIT"]"#, r#"["MIT","GPL-3.0"]"#, r#"["ELv2"]"#, r#"["unknown"]"#] {
+        assert_eq!(call("PATCH", format!(r#"{{"oss_reuse_licenses":{bad}}}"#).as_bytes()).status, 400);
+    }
+    assert_eq!(call("PATCH", br#"{"oss_reuse_check":null}"#).status, 400);
+    let saved = ToggleStore::new(&root).load().unwrap();
+    assert!(!saved.oss_reuse_check);
+    assert_eq!(saved.oss_reuse_licenses, ["MIT"]);
+}
+
+#[test]
 fn air_gap_mode_round_trips_and_rejects_invalid_values() {
     let root = temp_root("fw-air-gap");
     let store = ToggleStore::new(&root);
