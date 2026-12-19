@@ -77,8 +77,8 @@ pub const MIN_LIST_LIMIT: u64 = 1;
 /// Largest accepted `task_list` `limit`.
 pub const MAX_LIST_LIMIT: u64 = 100;
 /// Bounds for group membership on the fw-daemon delegate API.
-const MIN_DELEGATE_BATCH_SIZE: u64 = 2;
-const MAX_DELEGATE_BATCH_SIZE: u64 = 16;
+pub(super) const MIN_DELEGATE_BATCH_SIZE: u64 = 2;
+pub(super) const MAX_DELEGATE_BATCH_SIZE: u64 = 16;
 /// Largest accepted id (`task_id`, `parent_thread_id`, `client_request_id`) length in bytes.
 pub const MAX_ID_BYTES: usize = 128;
 /// JSON Schema regex matching safe path/idempotency identifiers (`is_safe_id`).
@@ -349,6 +349,7 @@ fn delegate_task_descriptor() -> Value {
         super::delegate_lineage::schema_properties(),
     ) {
         props.extend(extra);
+        props.insert(super::delegate_batch::ITEMS.to_owned(), super::delegate_batch::schema_property());
     }
     let mut properties = super::dispatch_evaluate::task_properties();
     properties["isolation"] = json!({"type":"string","enum":["worktree","none"]});
@@ -716,6 +717,9 @@ pub fn handle_call_in(
     args: &Map<String, Value>,
     daemon_dir: &Path,
 ) -> Result<ToolOutput, BadArguments> {
+    if name == DELEGATE_TASK && super::delegate_batch::is_batch(args) {
+        return super::delegate_batch::handle_call_in(args, daemon_dir);
+    }
     let request = parse_request(name, args)?;
     let endpoint = match load_endpoint(daemon_dir) {
         Ok(endpoint) => endpoint,

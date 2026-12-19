@@ -141,6 +141,8 @@ const MAX_HOOKS_CONFIG_FILE_BYTES: usize = 256 * 1024;
 pub const V1_PROMPT_HISTORY_PATH: &str = "/v1/prompt/history";
 /// Canonical v1 route path for live prompt trace polling and SSE streaming.
 pub const V1_PROMPT_TRACE_PATH: &str = "/v1/prompt/trace";
+/// Canonical v1 route path for the durable turn lifecycle event cursor.
+pub const V1_TURNS_EVENTS_PATH: &str = "/v1/turns/events";
 /// Canonical v1 route path for mid-turn prompt steer queueing and inspection.
 pub const V1_PROMPT_STEER_PATH: &str = "/v1/prompt/steer";
 /// Canonical v1 route path for bounded redacted thread output reads.
@@ -1187,6 +1189,8 @@ pub(crate) mod tests {
         let thread = store.lock().unwrap().get_thread("thread-1").unwrap();
         assert!(thread.messages[5].partial);
         assert_eq!(thread.messages[5].content.len(), MAX_MESSAGE_CONTENT_BYTES - 2);
+        // The store keeps its lineage database open. Windows refuses to delete an open file.
+        drop((config, store));
         fs::remove_dir_all(root).unwrap();
     }
 

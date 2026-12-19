@@ -52,6 +52,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         crate::clarify::CLARIFY_PATH => Some(Resource::Clarify),
         V1_PROMPT_HISTORY_PATH => Some(Resource::PromptHistory),
         V1_PROMPT_TRACE_PATH => Some(Resource::PromptTrace),
+        V1_TURNS_EVENTS_PATH => Some(Resource::TurnEvents),
         V1_PROMPT_STEER_PATH => Some(Resource::PromptSteer),
         V1_THREAD_OUTPUT_PATH | API_THREAD_OUTPUT_PATH => Some(Resource::ThreadOutput),
         "/v1/file-policy" => Some(Resource::FilePolicy),

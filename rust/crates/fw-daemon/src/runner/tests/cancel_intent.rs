@@ -75,6 +75,58 @@ fn peer_records_intent_and_the_owner_honors_it_on_its_next_pass() {
     drop(lease);
 }
 
+/// Make `path` fail to read with an I/O error until the guard is dropped.
+#[cfg(windows)]
+fn hold_unreadable(path: &std::path::Path) -> Box<dyn std::any::Any> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // No sharing: every other open fails the way an antivirus scan makes it fail.
+    Box::new(std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap())
+}
+
+#[cfg(unix)]
+fn hold_unreadable(path: &std::path::Path) -> Box<dyn std::any::Any> {
+    use std::os::unix::fs::PermissionsExt;
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    Box::new(Restore(path.to_path_buf()))
+}
+
+#[test]
+fn transiently_unreadable_file_is_retried_and_honored_once_readable() {
+    let root = temp_root("cancel-intent-unreadable");
+    let svc = SessionService::new(ThreadStore::open(&root).unwrap(), Arc::new(StubAgentRunner::new()));
+    parent_thread(&svc, "parent");
+    svc.create_delegate(delegate_request("locked", "parent"), Utc::now()).unwrap();
+    let store = ThreadStore::open(&root).unwrap();
+    store.request_delegate_cancel("locked", "peer stop", Utc::now()).unwrap();
+    let path = root.join("sessions/delegates/locked.json");
+    // Age the file past the scan overlap: only the retry set can bring it back.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(old).unwrap();
+
+    let held = hold_unreadable(&path);
+    let since = Some(std::time::SystemTime::now());
+    let (found, unreadable) = store.pending_cancel_intents(None, &Default::default()).unwrap();
+    // Root can read a mode-000 file, so the rest proves nothing there.
+    if !found.is_empty() {
+        return;
+    }
+    assert_eq!(unreadable.iter().map(String::as_str).collect::<Vec<_>>(), ["locked"]);
+    assert_eq!(svc.honor_cancel_intents(Utc::now()), 0);
+    drop(held);
+
+    // Control: without the retry set the aged file is not read again.
+    assert!(store.pending_cancel_intents(since, &Default::default()).unwrap().0.is_empty());
+    assert_eq!(svc.honor_cancel_intents(Utc::now()), 1);
+    assert_eq!(svc.get_delegate("locked").unwrap().state, DelegateState::Cancelled);
+    assert_eq!(svc.honor_cancel_intents(Utc::now()), 0);
+}
+
 #[test]
 fn recorded_intent_blocks_a_later_launch() {
     let root = temp_root("cancel-intent-launch");

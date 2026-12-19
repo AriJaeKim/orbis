@@ -4,7 +4,7 @@
 
 use fw_contract::{
     AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, Route, operations::*,
-    pairing::*, payload::*, project_memory::*, settings::*, work::*,
+    pairing::*, payload::*, project_memory::*, settings::*, turn_events::*, work::*,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::json;
@@ -77,6 +77,7 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         ("DELETE", "/v1/projects/{project_id}/memory/{id}") => {
             read(content::<ProjectMemoryDeleted>(schemas))
         }
+        ("GET", TURN_EVENTS) => read(content::<TurnEventsResponse>(schemas)),
         ("GET", "/v1/health") => read(content::<HealthResponse>(schemas)),
         ("GET", "/v1/ready") => read(content::<ReadyResponse>(schemas)),
         ("GET", "/v1/status") => read(content::<StatusResponse>(schemas)),
@@ -253,6 +254,11 @@ fn main() {
         if route.method == "GET" {
             let query: &[(&str, &str)] = match route.path {
                 "/v1/projects/{project_id}/memory" => &[("q", "string"), ("limit", "integer")],
+                TURN_EVENTS => &[
+                    ("after_seq", "integer"),
+                    ("limit", "integer"),
+                    ("thread_id", "string"),
+                ],
                 "/v1/threads/{id}" => &[
                     ("max_bytes", "integer"),
                     ("cursor", "string"),

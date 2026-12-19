@@ -390,6 +390,29 @@ export type TogglesResponse = {
   tls_group?: string | null;
   toggles: ToggleSettings;
 };
+export type TurnEvent = {
+  created_at: string;
+  kind: TurnEventKind;
+  payload?: TurnEventPayload | null;
+  prompt_id?: string | null;
+  seq: number;
+  thread_id?: string | null;
+};
+export type TurnEventKind = "accepted" | "running" | "completed" | "failed" | "cancelled" | "interrupted" | "continuation_scheduled" | "continuation_halted";
+export type TurnEventPayload = {
+  consecutive_restarts?: number | null;
+  error?: string | null;
+  provider?: string | null;
+  quota_pct?: number | null;
+  reason?: string | null;
+};
+export type TurnEventsResponse = {
+  events: Array<TurnEvent>;
+  has_more: boolean;
+  next_after_seq: number;
+  ok: boolean;
+  schema_version: number;
+};
 
 export type V1Requests = {
   postApprovalsIdDecide: DecisionInput;
@@ -458,4 +481,5 @@ export type V1Responses = {
   getToggles: TogglesResponse;
   patchToggles: TogglesResponse;
   postToggles: TogglesResponse;
+  getTurnsEvents: TurnEventsResponse;
 };

@@ -24,6 +24,11 @@
       "prWatchPanel",
       "mount(\"prWatchPanel\", async (content, run)",
       "/v1/prs"
+    ],
+    "Turn Events": [
+      "turnEventsPanel",
+      "mount(\"turnEventsPanel\", async (content, run)",
+      "/v1/turns/events"
     ]
   },
   "gaps": [

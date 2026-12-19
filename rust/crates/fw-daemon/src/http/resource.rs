@@ -141,6 +141,7 @@ pub(super) enum Resource<'a> {
     Clarify,
     PromptHistory,
     PromptTrace,
+    TurnEvents,
     PromptSteer,
     ThreadOutput,
     Projects,

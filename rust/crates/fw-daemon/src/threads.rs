@@ -12,6 +12,7 @@
 mod auto_clear;
 mod cancel_intent;
 mod clear;
+mod continuation_gate;
 mod dedup;
 mod delegate_lineage;
 mod delegates;
@@ -22,6 +23,7 @@ mod listing;
 mod verified_log;
 mod model;
 mod restart;
+mod restart_lineage;
 mod scheduled;
 mod store;
 mod tail;
@@ -65,11 +67,13 @@ pub use wake::{
 };
 
 // Re-exports used internally by `restart.rs` (via `use super::*;`) and test submodules.
-use crate::storage::{atomic, ensure_dir_no_reparse, read, verify_dir_no_reparse};
+use crate::storage::{atomic, read};
 use chrono::{DateTime, Utc};
 #[cfg(test)]
 use model::ThreadPreferences;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+#[cfg(test)]
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::path::PathBuf;

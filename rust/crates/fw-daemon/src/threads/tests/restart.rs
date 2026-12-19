@@ -8,6 +8,8 @@ const CHILD: &str = "recovery-child";
 
 #[path = "schedule_recovery.rs"]
 mod schedule_recovery;
+#[path = "restart_bounds.rs"]
+mod restart_bounds;
 
 struct Fixture {
     root: PathBuf,
@@ -97,11 +99,8 @@ impl Fixture {
         self.store.reconcile_interrupted_runs(self.now).unwrap();
     }
 
-    fn record(&self) -> RecordedRun {
-        self.store
-            .read_recorded_run(&self.store.restart_runs_dir.join(format!("{THREAD}.json")))
-            .unwrap()
-            .unwrap()
+    fn record(&self) -> LineageRecord {
+        self.store.recorded_run(THREAD).unwrap().unwrap()
     }
 
     fn thread(&self) -> ThreadRecord {
@@ -661,8 +660,7 @@ fn periodic_prod_orphan_recovery_reconciles_crashed_dev_delegate_and_thread_reco
     assert_eq!(fixture.store.get_thread(BUSY_THREAD).unwrap().messages.len(), 1);
     drop(live_busy_lock);
     assert_eq!(prod.tick(t0 + 21).failed, 0);
-    let path = fixture.store.restart_runs_dir.join(format!("{BUSY_THREAD}.json"));
-    let record = fixture.store.read_recorded_run(&path).unwrap().unwrap();
+    let record = fixture.store.recorded_run(BUSY_THREAD).unwrap().unwrap();
     assert_eq!(record.runs[0].status, RunStatus::Interrupted);
     assert_eq!(fixture.store.get_thread(BUSY_THREAD).unwrap().messages.len(), 2);
 }
@@ -748,8 +746,9 @@ fn periodic_recovery_retries_unreadable_record_after_settling_occurrence() {
     fixture.start();
     drop(access);
 
+    // A corrupt file left by an older binary blocks recovery until it is gone.
+    fs::create_dir_all(&fixture.store.restart_runs_dir).unwrap();
     let path = fixture.store.restart_runs_dir.join(format!("{THREAD}.json"));
-    let saved = fs::read(&path).unwrap();
     fs::write(&path, b"{").unwrap();
     assert_eq!(prod.tick(now + 2).failed, 1);
     drop(primary);
@@ -757,7 +756,7 @@ fn periodic_recovery_retries_unreadable_record_after_settling_occurrence() {
     let primary = ScheduleAccess::open(&fixture.root);
     let prod = primary.service().unwrap();
     assert_eq!(prod.tick(now + 2).failed, 0);
-    fs::write(&path, saved).unwrap();
+    fs::remove_file(&path).unwrap();
     assert_eq!(prod.tick(now + 3).failed, 0);
     assert_eq!(fixture.record().runs[0].status, RunStatus::Interrupted);
     let next_id = fixture.start();

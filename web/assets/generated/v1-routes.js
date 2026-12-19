@@ -138,6 +138,7 @@ export const V1_ROUTES = Object.freeze({
   postToggles: "/v1/toggles",
   getTokenEconomics: "/v1/token-economics",
   postTranscribe: "/v1/transcribe",
+  getTurnsEvents: "/v1/turns/events",
   getUiTheme: "/v1/ui/theme",
   patchUiTheme: "/v1/ui/theme",
   postUpdaterCheck: "/v1/updater/check",
