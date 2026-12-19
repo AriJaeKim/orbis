@@ -1,0 +1,97 @@
+/* Subthreads tray: pinned to the top of the chat stream, collapsed by default. */
+.fw-subthreads-tray {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-raised);
+  color: var(--ink);
+  font-size: 13px;
+}
+.fw-subthreads-tray[hidden] { display: none; }
+.fw-subthreads-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.fw-subthreads-toggle:hover { background: var(--bg-hover); border-radius: 10px; }
+.fw-subthreads-label { font-weight: 600; }
+.fw-subthreads-count {
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-2);
+}
+.fw-subthreads-running { font-size: 11px; color: var(--accent); }
+.fw-subthreads-running[hidden] { display: none; }
+.fw-subthreads-chevron {
+  margin-left: auto;
+  width: 7px;
+  height: 7px;
+  border-right: 1.5px solid var(--ink-3);
+  border-bottom: 1.5px solid var(--ink-3);
+  transform: rotate(-45deg);
+  transition: transform 90ms ease;
+}
+.fw-subthreads-tray.is-open .fw-subthreads-chevron { transform: rotate(45deg); }
+.fw-subthreads-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 10px 10px;
+  max-height: min(50vh, 420px);
+  overflow-y: auto;
+}
+.fw-subthreads-body[hidden] { display: none; }
+.fw-subthreads-filter {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--ink);
+  font: inherit;
+}
+.fw-subthreads-filter[hidden] { display: none; }
+.fw-subthreads-group { display: flex; flex-direction: column; gap: 4px; }
+.fw-subthreads-group-head {
+  margin-top: 4px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-3);
+}
+.fw-subthreads-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 90ms ease, background 90ms ease;
+}
+.fw-subthreads-row:hover:not(:disabled) { border-color: var(--accent-line); background: var(--bg-hover); }
+.fw-subthreads-row:disabled { cursor: default; opacity: 0.75; }
+.fw-subthreads-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fw-subthreads-meta { flex: none; font-size: 11px; color: var(--ink-3); }
+.fw-subthreads-note { font-size: 11px; color: var(--ink-3); }
+.fw-subthreads-note[hidden] { display: none; }

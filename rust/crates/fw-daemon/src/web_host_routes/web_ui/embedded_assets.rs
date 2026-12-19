@@ -136,6 +136,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/thread_transcript.js"),
     ),
     (
+        "subthreads_tray.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/subthreads_tray.js"),
+    ),
+    (
         "delegate_events.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/delegate_events.js"),
@@ -359,6 +364,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "styles/t3-markdown-subagents.css",
         WEB_UI_CONTENT_TYPE_CSS,
         include_bytes!("../../../../../../web/assets/styles/t3-markdown-subagents.css"),
+    ),
+    (
+        "styles/subthreads-tray.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/subthreads-tray.css"),
     ),
     (
         "styles/fleet-mesh.css",
