@@ -42,7 +42,11 @@ pub fn schema_property() -> Value {
         "type": "array",
         "minItems": MIN_DELEGATE_BATCH_SIZE,
         "maxItems": MAX_DELEGATE_BATCH_SIZE,
-        "description": "Start one delegate per item in one call. The top-level prompt is the shared brief; each item adds its own prompt. Other top-level arguments apply to every item unless the item overrides them. Returns one sub-receipt per item. Do not combine with batch_size or a top-level client_request_id.",
+        "description": concat!(
+            "Start one delegate per item in one call. The top-level prompt is the shared brief; each item adds its own prompt. ",
+            "Other top-level arguments apply to every item unless the item overrides them. Returns one sub-receipt per item. ",
+            "Do not combine with batch_size or a top-level client_request_id."
+        ),
         "items": {
             "type": "object",
             "additionalProperties": false,

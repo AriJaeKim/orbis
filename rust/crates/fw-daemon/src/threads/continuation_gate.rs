@@ -37,7 +37,11 @@ fn highest_quota_pct(status: &Value, provider: &str) -> Option<f64> {
 pub(super) fn evaluate(state_dir: &Path, provider: &str) -> Gate {
     let provider = provider.trim().to_ascii_lowercase();
     let status = match read(&state_dir.join("status.json"), MAX_STATUS_BYTES) {
-        Ok(raw) => serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null),
+        // Present but not JSON: the hold state cannot be established either.
+        Ok(raw) => match serde_json::from_slice::<Value>(&raw) {
+            Ok(status) => status,
+            Err(_) => return Gate { blocked: Some("hold_state_unreadable"), quota_pct: None },
+        },
         Err(error) if error.kind() == io::ErrorKind::NotFound => Value::Null,
         // Present but unreadable: the hold state cannot be established.
         Err(_) => return Gate { blocked: Some("hold_state_unreadable"), quota_pct: None },
@@ -80,6 +84,16 @@ mod tests {
     #[test]
     fn no_evidence_allows_and_reports_unknown() {
         assert_eq!(gate(None, "claude"), Gate { blocked: None, quota_pct: None });
+    }
+
+    #[test]
+    fn corrupt_status_file_blocks_instead_of_reading_as_no_hold() {
+        for corrupt in [&b"{\"meters\":"[..], b"", b"\xff\xfe"] {
+            let dir = crate::storage::tests::temp_root("continuation-gate-corrupt");
+            std::fs::write(dir.join("status.json"), corrupt).unwrap();
+            let expected = Gate { blocked: Some("hold_state_unreadable"), quota_pct: None };
+            assert_eq!(evaluate(&dir, "claude"), expected);
+        }
     }
 
     #[test]
