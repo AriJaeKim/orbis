@@ -85,6 +85,11 @@
     }
 
     const base = () => (win.fwPairing?.crossOrigin?.() ? win.fwPairing.base() : "");
+    const isCrossOriginPaired = () => Boolean(win.fwPairing?.crossOrigin?.());
+    const pairedStartNote = () =>
+      "Paired browser sessions are read-only. Open Orbis directly at "
+      + (base() || "http://127.0.0.1:39180")
+      + " to create a project.";
 
     async function getJson(send) {
       const resp = await send(base(), {
@@ -131,6 +136,9 @@
     async function loadFolders() {
       const select = doc.getElementById("fwFirstProjectFolder");
       const note = doc.getElementById("fwFirstProjectNote");
+      const start = doc.getElementById("fwFirstProjectStartBtn");
+      const readOnly = isCrossOriginPaired();
+      if (start) start.disabled = readOnly;
       if (!select) return [];
       let roots = null;
       try {
@@ -144,9 +152,10 @@
       }));
       if (roots && roots.length) select.value = roots[0];
       if (note) {
-        note.textContent = roots === null ? "Project folders: unknown. Orbis did not answer."
-          : roots.length ? "Orbis works inside the folder you pick."
-            : "No project folders are set up yet. You can start without one and add a folder later.";
+        note.textContent = readOnly ? pairedStartNote()
+          : roots === null ? "Project folders: unknown. Orbis did not answer."
+            : roots.length ? "Orbis works inside the folder you pick."
+              : "No project folders are set up yet. You can start without one and add a folder later.";
       }
       return roots || [];
     }
@@ -154,6 +163,10 @@
     async function startProject() {
       const select = doc.getElementById("fwFirstProjectFolder");
       const note = doc.getElementById("fwFirstProjectNote");
+      if (isCrossOriginPaired()) {
+        if (note) note.textContent = pairedStartNote();
+        return null;
+      }
       const projects = win.FW_PROJECTS_API;
       const workspace = String(select?.value || "");
       if (!projects?.addProject) {
@@ -186,12 +199,14 @@
       const select = el("select", null, "pro-env-input");
       select.id = "fwFirstProjectFolder";
       select.setAttribute("aria-label", "Project folder");
+      const readOnly = isCrossOriginPaired();
       const start = button("fwFirstProjectStartBtn", "Start", async () => {
         start.disabled = true;
-        try { await startProject(); } finally { start.disabled = false; }
+        try { await startProject(); } finally { start.disabled = isCrossOriginPaired(); }
       }, "keycap-btn is-accent");
+      start.disabled = readOnly;
       row.append(select, start);
-      const note = el("div", "Looking for project folders…", "setting-desc");
+      const note = el("div", readOnly ? pairedStartNote() : "Looking for project folders…", "setting-desc");
       note.id = "fwFirstProjectNote";
       note.setAttribute("role", "status");
       card.append(label, row, note);

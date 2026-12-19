@@ -37,10 +37,10 @@ async function open(respond) {
   const source = fs.readFileSync("web/assets/" + SCRIPT, "utf8")
     .replace('import("./generated/v1-routes.js")', "Promise.resolve(routes)");
   vm.runInNewContext(source, {window, URLSearchParams, Number, Array, Error, String,
-    routes: {V1_ROUTES: {getTurnsEvents: "/v1/turns/events"}}});
+    routes: {V1_ROUTES: {getTurnsEvents: "/v1/turns/events", getTurnsSettlement: "/v1/turns/settlement"}}});
   const refresh = await setup(content, run);
-  const [form, summary, rows, next] = content.children;
-  return {calls, refresh, form, summary, rows, next, input: form.children[0].children[0],
+  const [form, settlement, summary, rows, next] = content.children;
+  return {calls, refresh, form, settlement, summary, rows, next, input: form.children[0].children[0],
     status: () => status,
     text: () => rows.children.map(row => row.textContent)};
 }
@@ -83,9 +83,14 @@ test("pages forward from the cursor and shows codes without inventing a quota re
 });
 
 test("a thread filter restarts the cursor and an empty journal says so", async () => {
-  const panel = await open(path => path.includes("thread_id=thr_2")
-    ? {events: [event(7, "running", {thread_id: "thr_2"})], next_after_seq: 7, has_more: false}
-    : {events: [], next_after_seq: 0, has_more: false});
+  const panel = await open(path => {
+    if (path.startsWith("/v1/turns/settlement")) {
+      return {state: "settled", dependencies: [], waiting_runtime_requests: [], truncated: false};
+    }
+    return path.includes("thread_id=thr_2")
+      ? {events: [event(7, "running", {thread_id: "thr_2"})], next_after_seq: 7, has_more: false}
+      : {events: [], next_after_seq: 0, has_more: false};
+  });
   await panel.refresh();
   assert.equal(panel.summary.textContent, "No turn events recorded.");
   panel.input.value = " thr_2 ";
@@ -93,8 +98,31 @@ test("a thread filter restarts the cursor and an empty journal says so", async (
   panel.form.listeners.submit({preventDefault() { prevented = true; }});
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(prevented);
-  assert.equal(panel.calls[1], "/v1/turns/events?after_seq=0&limit=100&thread_id=thr_2");
+  assert.equal(panel.calls[1], "/v1/turns/settlement?thread_id=thr_2");
+  assert.equal(panel.calls[2], "/v1/turns/events?after_seq=0&limit=100&thread_id=thr_2");
+  assert.equal(panel.settlement.textContent, "Settlement: Settled · 0 open dependencies · 0 waiting requests");
   assert.deepEqual(panel.text(), ["7 · 2026-12-18T00:00:07Z · running · thr_2 · p_7"]);
+});
+
+test("truncated settlement does not present open dependency count as exact", async () => {
+  const panel = await open(path => {
+    if (path.startsWith("/v1/turns/settlement")) {
+      return {
+        state: "waiting_for_dependencies",
+        dependencies: [{status: "pending"}, {status: "delivered"}, {status: "consumed"}],
+        waiting_runtime_requests: ["req_1"],
+        truncated: true,
+      };
+    }
+    return {events: [], next_after_seq: 0, has_more: false};
+  });
+  panel.input.value = "thr_big";
+  panel.form.listeners.submit({preventDefault() {}});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(
+    panel.settlement.textContent,
+    "Settlement: Waiting for dependencies · 2+ open dependencies · 1 waiting requests · list truncated",
+  );
 });
 
 test("a malformed or backwards page is refused and keeps the cursor", async () => {

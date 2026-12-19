@@ -27,7 +27,8 @@
       throw new Error("Invalid settlement");
     }
     const open = data.dependencies.filter(dep => dep.status === "pending" || dep.status === "delivered");
-    const parts = [label, open.length + " open dependencies", data.waiting_runtime_requests.length + " waiting requests"];
+    const openCount = data.truncated ? open.length + "+" : String(open.length);
+    const parts = [label, openCount + " open dependencies", data.waiting_runtime_requests.length + " waiting requests"];
     if (data.truncated) parts.push("list truncated");
     return parts.join(" · ");
   }

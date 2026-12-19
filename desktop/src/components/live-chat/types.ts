@@ -3,7 +3,16 @@ import type { RagTraceData } from "../rag-trace";
 
 export type ProviderFamily = "auto" | "claude" | "codex" | "codex_api" | "gemini" | "antigravity" | "openrouter";
 
-export type EffortLevel = "auto" | "low" | "medium" | "high" | "xhigh";
+export type EffortLevel =
+  | "auto"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | "ultra"
+  | "persistent"
+  | "ultrathink";
 
 export type AutoDelegatePreset = 2 | 4 | 8 | 16 | "auto" | "unlimited";
 
@@ -58,6 +67,10 @@ export const EFFORT_LEVELS: readonly { value: EffortLevel; label: string }[] = [
   { value: "medium", label: "Medium" },
   { value: "high", label: "High" },
   { value: "xhigh", label: "XHigh" },
+  { value: "max", label: "Max" },
+  { value: "ultra", label: "Ultra" },
+  { value: "persistent", label: "Persistent" },
+  { value: "ultrathink", label: "Ultrathink" },
 ] as const;
 
 export type ClarifyMode = "off" | "quick" | "deep";

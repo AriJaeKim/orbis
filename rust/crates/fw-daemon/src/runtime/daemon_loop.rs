@@ -533,10 +533,13 @@ where
             journal.set_child_probe(crate::web_host_routes::durable_turn::delegate_store_probe(
                 sessions.thread_store(),
             ));
-            match journal.reconcile_dependencies() {
-                Ok(0) => {}
-                Ok(lost) => eprintln!("[web-host] {lost} child dependenc(ies) marked lost"),
-                Err(err) => eprintln!("warning: dependency reconciliation failed: {err:?}"),
+            // A second process starting does not imply that the primary's child runs ended.
+            if !options.shared_state {
+                match journal.reconcile_dependencies() {
+                    Ok(0) => {}
+                    Ok(lost) => eprintln!("[web-host] {lost} child dependenc(ies) marked lost"),
+                    Err(err) => eprintln!("warning: dependency reconciliation failed: {err:?}"),
+                }
             }
         }
         let sessions = Arc::new(sessions);
