@@ -802,7 +802,7 @@ fn respond_preflighted(
         return crate::agent_rules::respond(head, fw_dir, policy_dir);
     }
     if res == Resource::LocalMedia {
-        return local_media::respond(head, workspace_roots, web_host, effective_daemon_dir, policy_dir);
+        return local_media::respond(head, workspace_roots, web_host, effective_daemon_dir, policy_dir, live_services.and_then(|s| s.bridge_userdata.as_deref()));
     }
     if let Some(response) = workspace_routes::respond(
         res, head, design_docs, sessions, workspace_roots, policy_dir, token, now,

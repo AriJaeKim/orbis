@@ -17,6 +17,8 @@ use std::{
 };
 
 mod history;
+mod images;
+pub(crate) use images::image_file;
 pub(crate) use history::Target;
 
 pub(crate) const MAX_BODY: usize = 64 * 1024;

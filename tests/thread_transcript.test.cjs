@@ -34,6 +34,19 @@ function client(t, docked) {
   return ctx;
 }
 
+test("T3 image-only turns and assistant images survive transcript refresh", t => {
+  const ctx = client(t, false);
+  vm.runInContext(read("assets/thread_media.js"), ctx);
+  const rows = ["user", "assistant"].map((role, i) => ({
+    role, content: i ? "Done" : "", image_paths: ["t3-images/" + (i + 1) + "/pic.png"]
+  }));
+  for (let i = 0; i < 2; i++) {
+    ctx.renderConversation("t3:1", {}, rows, [], true);
+    assert.deepEqual(Array.from(ctx.stream.querySelectorAll(".fw-md img"), img => img.getAttribute("src")),
+      rows.map(row => "/v1/media/local?path=" + encodeURIComponent(row.image_paths[0])));
+  }
+});
+
 const now = "2026-12-15T10:15:00Z";
 const messages = [
   { message_id: "u", role: "user", content: "Review", created_at: Date.parse(now) },

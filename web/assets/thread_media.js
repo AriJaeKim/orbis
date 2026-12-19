@@ -7,12 +7,13 @@
   const UPLOADS = "/v1" + "/uploads/";
   function localPath(raw) {
     let path = String(raw || "").trim();
+    if (path.startsWith(MEDIA_PATH)) path = path.slice(MEDIA_PATH.length);
     if (/^file:\/\//i.test(path)) {
       if (!/^file:\/\/\//i.test(path)) return null;
       path = path.slice(7);
     }
     try { path = decodeURIComponent(path); } catch { return null; }
-    path = path.replace(/^\/(?=[a-z]:\/)/i, "").replace(/\\/g, "/").replace(/^\.\//, "");
+    path = path.replace(/\\/g, "/").replace(/^\/(?=[a-z]:\/)/i, "").replace(/^\.\//, "");
     if (!IMAGE.test(path) || /[\x00-\x1f]/.test(path) || path.startsWith("//")
         || path.split("/").includes("..")) return null;
     const upload = /^(?:\/(?:v1|api)\/uploads\/|uploads\/)([^/]+)$/.exec(path);
@@ -74,7 +75,7 @@
   function append(parent, raw, alt) {
     const path = localPath(raw);
     if (!path) return false;
-    return thumbnail(parent, path, alt, !path.startsWith(UPLOADS));
+    return thumbnail(parent, path, alt, true);
   }
 
   function thumbnail(parent, path, alt, privateMedia) {
@@ -111,6 +112,7 @@
   }
   function parseDocument(raw) {
     let path = raw;
+    if (path.startsWith(MEDIA_PATH)) path = path.slice(MEDIA_PATH.length);
     if (/^file:\/\/\//i.test(path)) {
       try { path = decodeURIComponent(path.slice(7)); } catch { return null; }
     }

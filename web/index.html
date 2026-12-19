@@ -69651,6 +69651,9 @@ function fwRecentWork(host, work) {
           rag_context_preview: m.rag_context_preview || m.metadata?.rag_context_preview,
           snapshot: m.activity?.length ? { transcript: true, traceEvents: m.activity } : null,
         }, { main: loadedIsMain, activityOnly: m.activityOnly, wake: m.wake });
+        if (isT3 && Array.isArray(m.image_paths)) {
+          for (const path of m.image_paths) window.fwThreadMedia?.append(row.querySelector(".fw-md") || row, path, "Attached image");
+        }
         row.dataset.replyThread = tid;
         row.dataset.replyId = m.id ?? m.message_id ?? "";
         row.dataset.streaming = String(Boolean(m.streaming || m.status === "streaming" || m.status === "running"));
