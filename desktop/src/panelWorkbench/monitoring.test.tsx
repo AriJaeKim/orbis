@@ -24,6 +24,20 @@ it("pages forward and back using the daemon cursor", async () => {
   await screen.findByText("#17 started");
 });
 
+it("uses the literal MCP thread ID for events and settlement", async () => {
+  const id = "mcp:launch:a.b-c_d";
+  request.mockImplementation(async (_, route) => route.startsWith(V1_ROUTES.getTurnsSettlement)
+    ? { thread_id: id, state: "settled", dependencies: [], waiting_runtime_requests: [], truncated: false }
+    : { events: [], next_after_seq: 0, has_more: false });
+  render(<TurnEvents />);
+  await screen.findByText(/No events/);
+  fireEvent.change(screen.getByLabelText("Thread ID"), { target: { value: id } });
+  fireEvent.click(screen.getByText("Apply filter"));
+  await screen.findByText(/Settled/);
+  expect(request).toHaveBeenCalledWith("GET", V1_ROUTES.getTurnsSettlement + "?thread_id=" + id);
+  expect(request).toHaveBeenCalledWith("GET", V1_ROUTES.getTurnsEvents + "?after_seq=0&limit=100&thread_id=" + id);
+});
+
 it("reports only pending and delivered dependencies and preserves truncation", () => {
   const data = { thread_id: "mcp:a", state: "waiting_for_dependencies", truncated: true,
     dependencies: ["pending", "delivered", "consumed"].map(status => ({ status })), waiting_runtime_requests: ["r"] };

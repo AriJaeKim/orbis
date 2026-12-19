@@ -43,8 +43,8 @@
     const summary = el("p"), settlement = el("p"), rows = el("ol");
     let cursor = 0, scope = "";
     async function page() {
-      const query = new URLSearchParams({after_seq: String(cursor), limit: String(PAGE_EVENTS)});
-      if (scope) query.set("thread_id", scope);
+      // The daemon reads literal ASCII IDs, including colons in MCP thread IDs.
+      const query = "after_seq=" + cursor + "&limit=" + PAGE_EVENTS + (scope ? "&thread_id=" + scope : "");
       const data = await request(V1_ROUTES.getTurnsEvents + "?" + query);
       if (!Array.isArray(data.events) || !Number.isSafeInteger(data.next_after_seq) || data.next_after_seq < cursor) {
         throw new Error("Invalid turn event page");
@@ -60,7 +60,7 @@
     async function settle() {
       settlement.textContent = "";
       if (!scope) return;
-      const query = new URLSearchParams({thread_id: scope});
+      const query = "thread_id=" + scope;
       settlement.textContent = "Settlement: " + settlementLine(await request(V1_ROUTES.getTurnsSettlement + "?" + query));
     }
     const next = button("Load next " + PAGE_EVENTS, () => run(page));
@@ -68,7 +68,9 @@
     form.addEventListener("submit", event => {
       event.preventDefault();
       run(() => {
-        scope = thread.value.trim();
+        const id = thread.value.trim();
+        if (!/^[A-Za-z0-9_.:-]{0,128}$/.test(id)) throw new Error("Invalid thread ID");
+        scope = id;
         cursor = 0;
         rows.replaceChildren();
         return settle().then(page);
