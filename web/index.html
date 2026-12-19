@@ -49799,7 +49799,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         '</summary>' +
         '<div class="fwx-routing-body">' +
           '<div class="setting-desc">Match a task, pick its primary model, the fallback chain to try next, and an optional offload target. ' +
-            'Apply saves these rules to the daemon; dispatch keeps using the Auto Routing tiers until it supports Pro rules.</div>' +
+            'Apply saves these rules to the daemon. Automatic dispatch keeps using the Auto Routing tiers until it supports Pro rules.</div>' +
           '<div id="fwxRoutingList"></div>' +
           '<button class="keycap-btn fwx-rule-add" type="button" id="fwxRoutingAdd">+ Add Rule</button>' +
         '</div>' +
@@ -72638,18 +72638,28 @@ function openServerOrigin(raw) {
   const engRagApplyBtn = document.getElementById("fwEngineRagApplyBtn");
   const engRagStatus = document.getElementById("fwEngineRagStatus");
 
+  let ragSaving = false;
+  function ragEngineUnavailable(engine) {
+    if (!engine) return false;
+    if (!Object.hasOwn(RAG_ENGINE_LABELS, engine)) return true;
+    return Array.from(engRagSelect?.options || []).some(option => option.value === engine && option.disabled);
+  }
   function syncRagEngineControls() {
+    const warn = activeRagEngine === "off" || ragEngineUnavailable(activeRagEngine);
+    const cannotApply = ragSaving || ragEngineUnavailable(selectedRagEngine);
+    if (ragApplyBtn) ragApplyBtn.disabled = cannotApply;
+    if (engRagApplyBtn) engRagApplyBtn.disabled = cannotApply;
     const activeLabel = activeRagEngine ? (RAG_ENGINE_LABELS[activeRagEngine] || activeRagEngine) : "—";
     if (ragActiveTag) {
       ragActiveTag.textContent = activeLabel;
-      ragActiveTag.className = "tag mono" + (activeRagEngine ? (activeRagEngine === "off" ? " amber" : " ok") : "");
+      ragActiveTag.className = "tag mono" + (activeRagEngine ? (warn ? " amber" : " ok") : "");
     }
     if (engRagActiveTag) {
       engRagActiveTag.textContent = activeLabel;
-      engRagActiveTag.className = "tag mono" + (activeRagEngine ? (activeRagEngine === "off" ? " amber" : " ok") : "");
+      engRagActiveTag.className = "tag mono" + (activeRagEngine ? (warn ? " amber" : " ok") : "");
     }
     if (ragEngineLed) {
-      ragEngineLed.className = "led " + (!activeRagEngine ? "" : (activeRagEngine === "off" ? "amber" : "ok"));
+      ragEngineLed.className = "led " + (!activeRagEngine ? "" : (warn ? "amber" : "ok"));
     }
     if (ragEngineGrid) {
       ragEngineGrid.querySelectorAll("[data-rag-engine]").forEach((btn) => {
@@ -72686,11 +72696,14 @@ function openServerOrigin(raw) {
         if (ragCustomUrl) ragCustomUrl.value = customUrl;
         if (engRagCustomUrl) engRagCustomUrl.value = customUrl;
       }
-      const msg = activeRagEngine
-        ? ("Active engine: " + (RAG_ENGINE_LABELS[activeRagEngine] || activeRagEngine))
-        : "Active engine: —";
-      setStatus(ragStatus, msg, activeRagEngine ? "is-ok" : "");
-      setStatus(engRagStatus, msg, activeRagEngine ? "is-ok" : "");
+      const label = RAG_ENGINE_LABELS[activeRagEngine] || activeRagEngine || "—";
+      const unavailable = ragEngineUnavailable(activeRagEngine);
+      const msg = unavailable
+        ? "Saved engine " + label + " cannot run queries. Choose an available engine."
+        : "Active engine: " + label;
+      const tone = unavailable ? "is-warn" : activeRagEngine ? "is-ok" : "";
+      setStatus(ragStatus, msg, tone);
+      setStatus(engRagStatus, msg, tone);
     } else {
       activeRagEngine = null;
       const msg = (res.status === 404 || res.status === 405 || res.status === 501)
@@ -72705,10 +72718,10 @@ function openServerOrigin(raw) {
   async function applyRagEngine(engineChoice, customEndpoint) {
     const engine = engineChoice || selectedRagEngine ||
       (engRagSelect && engRagSelect.value) || "fts5_keyword_only";
+    if (ragSaving || ragEngineUnavailable(engine)) return;
     selectedRagEngine = engine;
+    ragSaving = true;
     syncRagEngineControls();
-    if (ragApplyBtn) ragApplyBtn.disabled = true;
-    if (engRagApplyBtn) engRagApplyBtn.disabled = true;
     setStatus(ragStatus, "Applying RAG engine via POST /v1/rag/engine…", "");
     setStatus(engRagStatus, "Applying RAG engine…", "");
     try {
@@ -72717,7 +72730,7 @@ function openServerOrigin(raw) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(engine === "external_http" ? { engine, external_url: String(customEndpoint || "").trim() } : { engine })
       });
-      if (res.ok && res.data && res.data.ok === true && RAG_ENGINE_LABELS[res.data.engine]) {
+      if (res.ok && res.data && res.data.ok === true && res.data.engine === engine) {
         activeRagEngine = res.data.engine;
         const okMsg = "Active RAG engine updated: " + (RAG_ENGINE_LABELS[activeRagEngine] || activeRagEngine);
         setStatus(ragStatus, okMsg, "is-ok");
@@ -72734,8 +72747,7 @@ function openServerOrigin(raw) {
         setStatus(engRagStatus, "Apply failed: " + detail, "is-err");
       }
     } finally {
-      if (ragApplyBtn) ragApplyBtn.disabled = false;
-      if (engRagApplyBtn) engRagApplyBtn.disabled = false;
+      ragSaving = false;
       syncRagEngineControls();
     }
   }
@@ -72743,7 +72755,7 @@ function openServerOrigin(raw) {
   if (ragEngineGrid) {
     ragEngineGrid.addEventListener("click", (ev) => {
       const btn = ev.target && ev.target.closest ? ev.target.closest("[data-rag-engine]") : null;
-      if (!btn) return;
+      if (!btn || btn.disabled) return;
       selectedRagEngine = btn.getAttribute("data-rag-engine");
       syncRagEngineControls();
     });
