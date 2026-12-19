@@ -689,8 +689,10 @@ test("one delegated message Copy handler copies raw text and resets after the fe
   };
   ctx.navigator = { clipboard: { async writeText(text) { writes.push(text); } } };
   ctx.setTimeout = (reset, ms) => timers.push({ reset, ms });
-  vm.runInContext(section("const COPY_FEEDBACK_DURATION_MS =", "(function () {") +
-    section("if (!stream.__fwDelegatedCopyBound)", "const ts = document.createElement("), ctx);
+  vm.runInContext(section("const COPY_FEEDBACK_DURATION_MS =", "(function () {"), ctx);
+  const bindCopy = section("if (!stream.__fwDelegatedCopyBound)", "const stamp = history ?");
+  vm.runInContext(bindCopy, ctx);
+  vm.runInContext(bindCopy, ctx); // Rendering the next row must not add another handler.
   ctx.bindT3WakeLinks(ctx.stream);
   assert.equal(handlers.length, 2); // wake navigation and message copy
   const entry = { dataset: { rawMessage: "**raw**" } };
