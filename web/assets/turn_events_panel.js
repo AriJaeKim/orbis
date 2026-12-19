@@ -16,6 +16,21 @@
     return [event.seq, event.created_at, event.kind, event.thread_id || "no thread", event.prompt_id,
       ...detail(event.payload)].filter(part => part != null && part !== "").join(" · ");
   }
+  const SETTLEMENT_LABELS = {
+    settled: "Settled",
+    waiting_for_dependencies: "Waiting for dependencies",
+    waiting_for_input: "Waiting for input",
+  };
+  function settlementLine(data) {
+    const label = SETTLEMENT_LABELS[data.state];
+    if (!label || !Array.isArray(data.dependencies) || !Array.isArray(data.waiting_runtime_requests)) {
+      throw new Error("Invalid settlement");
+    }
+    const open = data.dependencies.filter(dep => dep.status === "pending" || dep.status === "delivered");
+    const parts = [label, open.length + " open dependencies", data.waiting_runtime_requests.length + " waiting requests"];
+    if (data.truncated) parts.push("list truncated");
+    return parts.join(" · ");
+  }
   mount("turnEventsPanel", async (content, run) => {
     const { V1_ROUTES } = await import("./generated/v1-routes.js");
     const form = el("form"), label = el("label", "Thread ID (blank for all threads)");
@@ -24,7 +39,7 @@
     thread.maxLength = 128;
     label.append(thread);
     form.append(label, el("button", "Apply filter", "tool-btn"));
-    const summary = el("p"), rows = el("ol");
+    const summary = el("p"), settlement = el("p"), rows = el("ol");
     let cursor = 0, scope = "";
     async function page() {
       const query = new URLSearchParams({after_seq: String(cursor), limit: String(PAGE_EVENTS)});
@@ -41,6 +56,12 @@
         "Read through sequence " + cursor + (next.disabled ? ". No newer events." : ". More events are stored.");
       return data.events.length + " events loaded";
     }
+    async function settle() {
+      settlement.textContent = "";
+      if (!scope) return;
+      const query = new URLSearchParams({thread_id: scope});
+      settlement.textContent = "Settlement: " + settlementLine(await request(V1_ROUTES.getTurnsSettlement + "?" + query));
+    }
     const next = button("Load next " + PAGE_EVENTS, () => run(page));
     next.disabled = true;
     form.addEventListener("submit", event => {
@@ -49,10 +70,10 @@
         scope = thread.value.trim();
         cursor = 0;
         rows.replaceChildren();
-        return page();
+        return settle().then(page);
       });
     });
-    content.append(form, summary, rows, next);
+    content.append(form, settlement, summary, rows, next);
     return page;
   });
 })(window);

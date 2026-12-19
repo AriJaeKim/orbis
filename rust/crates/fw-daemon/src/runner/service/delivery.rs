@@ -125,7 +125,14 @@ impl CoordinatedSink {
                 run.updated_at.clone(),
             )
             .map_err(StoreError::from)
-            .and_then(|()| store.acknowledge_delivery(&run));
+            .and_then(|()| {
+                // The inbox lock is released here. The hook's journal write runs
+                // under the thread store lock only: store, then journal.
+                if let Some(hook) = &self.delivered {
+                    hook(&run.id);
+                }
+                store.acknowledge_delivery(&run)
+            });
         Ok(match saved {
             Ok(()) => Delivery::Saved,
             Err(e) => Delivery::Pending(e),

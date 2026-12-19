@@ -31,7 +31,7 @@ fn run_to(journal: &Arc<Journal>, id: &str, thread: &str, terminal: &str) {
 
 fn page(journal: &Journal, query: &str) -> TurnEventsResponse {
     let mut config = WebHostConfig::new();
-    config.journal = Some(Arc::new(Journal(Mutex::new(connect_same(journal)))));
+    config.journal = Some(Arc::new(Journal(Mutex::new(connect_same(journal)), journal.1.clone(), Default::default())));
     let response = respond_turn_events(Some(query), Some(&config));
     assert_eq!(response.status, 200, "{query}");
     serde_json::from_slice(&response.body).unwrap()
@@ -73,12 +73,12 @@ fn v2_database_upgrades_additively_and_v2_statements_still_work() {
     let journal = Arc::new(Journal::open(&root).unwrap());
     {
         let db = journal.0.lock().unwrap();
-        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
         let tables: Vec<String> = db
             .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").unwrap()
             .query_map([], |row| row.get(0)).unwrap()
             .collect::<rusqlite::Result<_>>().unwrap();
-        assert_eq!(tables, ["continuation_runs", "turn_events", "turns"]);
+        assert_eq!(tables, ["continuation_runs", "dependency_deliveries", "turn_dependencies", "turn_events", "turns"]);
         // The turns table is untouched: same twelve columns, same row.
         let columns: i64 = db.query_row("SELECT count(*) FROM pragma_table_info('turns')", [], |r| r.get(0)).unwrap();
         assert_eq!(columns, 12);
@@ -109,7 +109,7 @@ fn v2_database_upgrades_additively_and_v2_statements_still_work() {
     // The v2 binary's own transitions are absent from the log, never invented.
     let journal = Arc::new(Journal::open(&root).unwrap());
     let db = journal.0.lock().unwrap();
-    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
+    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
     assert_eq!(db.query_row("SELECT count(*) FROM turns", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
     drop(db);
     assert_eq!(journal.lookup("v2").unwrap()["status"], "completed");

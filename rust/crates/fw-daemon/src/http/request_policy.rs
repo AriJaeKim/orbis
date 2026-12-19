@@ -49,6 +49,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::PromptHistory
         | Resource::PromptTrace
         | Resource::TurnEvents
+        | Resource::TurnSettlement
         | Resource::ThreadOutput
         | Resource::ThreadTail(_)
         | Resource::LocalLlmStatus

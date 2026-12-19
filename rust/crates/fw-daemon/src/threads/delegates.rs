@@ -17,6 +17,14 @@ use chrono::{DateTime, Utc};
 use std::{fs, io, path::Path};
 
 impl ThreadStore {
+    /// Mark a terminal run's completion as still owed, as a crash before
+    /// acknowledgement leaves it.
+    #[cfg(test)]
+    pub(crate) fn set_delivery_pending_for_test(&self, id: &str) {
+        let run = self.get_delegate(id).unwrap();
+        self.write_delegate(&run, true).unwrap();
+    }
+
     pub(super) fn write_delegate(
         &self,
         delegate: &DelegateRun,

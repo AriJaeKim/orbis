@@ -146,6 +146,7 @@ export const V1_ROUTES = Object.freeze({
   getTokenEconomics: "/v1/token-economics",
   postTranscribe: "/v1/transcribe",
   getTurnsEvents: "/v1/turns/events",
+  getTurnsSettlement: "/v1/turns/settlement",
   getUiTheme: "/v1/ui/theme",
   patchUiTheme: "/v1/ui/theme",
   postUpdaterCheck: "/v1/updater/check",
@@ -458,6 +459,8 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postTranscribe); },
   async getTurnsEvents<T>(request: Request<"GET", typeof V1_ROUTES.getTurnsEvents, T>) {
     return request("GET", V1_ROUTES.getTurnsEvents); },
+  async getTurnsSettlement<T>(request: Request<"GET", typeof V1_ROUTES.getTurnsSettlement, T>) {
+    return request("GET", V1_ROUTES.getTurnsSettlement); },
   async getUiTheme<T>(request: Request<"GET", typeof V1_ROUTES.getUiTheme, T>) {
     return request("GET", V1_ROUTES.getUiTheme); },
   async patchUiTheme<T>(request: Request<"PATCH", typeof V1_ROUTES.patchUiTheme, T>) {

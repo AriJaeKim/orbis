@@ -49,6 +49,8 @@ export type DelegateRequest = Delegation.DelegateRequest;
 export type DelegateResponse = Delegation.DelegateResponse;
 export type DelegateRouting = Delegation.DelegateRouting;
 export type DelegatesResponse = Delegation.DelegatesResponse;
+export type DependencyKind = "child_delegate" | "runtime_request" | "pr_watch";
+export type DependencyStatus = "pending" | "delivered" | "consumed" | "cancelled" | "lost";
 export type DispatchTaskKind = Delegation.DispatchTaskKind;
 export type DoctorCli = Onboarding.DoctorCli;
 export type DoctorDaemon = Onboarding.DoctorDaemon;
@@ -277,6 +279,7 @@ export type ScopeSize = Delegation.ScopeSize;
 export type SessionResponse = {
   authenticated: boolean;
 };
+export type SettlementState = "settled" | "waiting_for_dependencies" | "waiting_for_input";
 export type SlotRefill = {
   enabled: boolean;
   max_active_streams?: number | null;
@@ -369,6 +372,15 @@ export type TogglesResponse = {
   tls_group?: string | null;
   toggles: ToggleSettings;
 };
+export type TurnDependency = {
+  created_at: string;
+  dep_id: string;
+  dep_kind: DependencyKind;
+  parent_prompt_id: string;
+  parent_thread_id: string;
+  status: DependencyStatus;
+  updated_at: string;
+};
 export type TurnEvent = {
   created_at: string;
   kind: TurnEventKind;
@@ -391,6 +403,17 @@ export type TurnEventsResponse = {
   next_after_seq: number;
   ok: boolean;
   schema_version: number;
+};
+export type TurnSettlementResponse = {
+  can_settle: boolean;
+  dependencies: Array<TurnDependency>;
+  ok: boolean;
+  prompt_id?: string | null;
+  schema_version: number;
+  state: SettlementState;
+  thread_id: string;
+  truncated: boolean;
+  waiting_runtime_requests: Array<string>;
 };
 
 export type V1Requests = {
@@ -468,4 +491,5 @@ export type V1Responses = {
   patchToggles: TogglesResponse;
   postToggles: TogglesResponse;
   getTurnsEvents: TurnEventsResponse;
+  getTurnsSettlement: TurnSettlementResponse;
 };

@@ -504,7 +504,13 @@ where
         {
             eprintln!("warning: interrupted run recovery failed: {error}");
         }
-        let mut sessions = SessionService::for_daemon(store, runner, options.shared_state);
+        // Child dependencies are delivered when their completion reaches the inbox,
+        // including completions recovered while the service starts.
+        let delivered = journal.as_ref().map(|journal| {
+            crate::web_host_routes::durable_turn::child_delivery_recorder(Arc::clone(journal))
+        });
+        let mut sessions =
+            SessionService::for_daemon(store, runner, options.shared_state, delivered);
         sessions.project_rules = Some(rules);
         sessions.loopback_executor = shared_harness;
         sessions.delegate_logs_enabled = options.delegate_logs_enabled;
@@ -521,6 +527,17 @@ where
         if options.pr_watch_enabled {
             sessions.prepare_pr_watcher()?;
             *sessions.pr_watch_enabled.get_mut() = true;
+        }
+        if let Some(journal) = &journal {
+            // A child run that ended without delivery, or disappeared, is lost.
+            journal.set_child_probe(crate::web_host_routes::durable_turn::delegate_store_probe(
+                sessions.thread_store(),
+            ));
+            match journal.reconcile_dependencies() {
+                Ok(0) => {}
+                Ok(lost) => eprintln!("[web-host] {lost} child dependenc(ies) marked lost"),
+                Err(err) => eprintln!("warning: dependency reconciliation failed: {err:?}"),
+            }
         }
         let sessions = Arc::new(sessions);
         if let Some(service) = &worktrees {

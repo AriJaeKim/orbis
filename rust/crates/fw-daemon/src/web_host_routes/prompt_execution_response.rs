@@ -92,6 +92,14 @@ pub(super) fn execution_response(
             if let Some(cfg) = config
                 && !applied_wakes.is_empty()
             {
+                // Wake ack and dependency consumption are separate facts.
+                if let (Some(journal), Some(tid)) = (cfg.journal.as_deref(), thread_id.as_deref()) {
+                    let events = cfg.prompt_wake_inbox.events_for(tid);
+                    let children = super::durable_turn::completed_children(
+                        events.iter().filter(|e| applied_wakes.contains(&e.sequence)),
+                    );
+                    let _ = journal.consume_children(tid, &children);
+                }
                 cfg.prompt_wake_inbox.mark_applied_to_prompt(&applied_wakes);
             }
             let mut execution = trace_store.zip(prompt_id.as_deref())

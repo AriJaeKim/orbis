@@ -4,7 +4,7 @@
 
 use fw_contract::{
     AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, Route, operations::*,
-    pairing::*, payload::*, project_memory::*, settings::*, turn_events::*, work::*,
+    pairing::*, payload::*, project_memory::*, settings::*, turn_events::*, turn_settlement::*, work::*,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::json;
@@ -78,6 +78,7 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             read(content::<ProjectMemoryDeleted>(schemas))
         }
         ("GET", TURN_EVENTS) => read(content::<TurnEventsResponse>(schemas)),
+        ("GET", TURN_SETTLEMENT) => read(content::<TurnSettlementResponse>(schemas)),
         ("GET", "/v1/health") => read(content::<HealthResponse>(schemas)),
         ("GET", "/v1/ready") => read(content::<ReadyResponse>(schemas)),
         ("GET", "/v1/status") => read(content::<StatusResponse>(schemas)),
@@ -272,6 +273,7 @@ fn main() {
                     ("limit", "integer"),
                     ("thread_id", "string"),
                 ],
+                TURN_SETTLEMENT => &[("thread_id", "string"), ("prompt_id", "string")],
                 "/v1/threads/{id}" => &[
                     ("max_bytes", "integer"),
                     ("cursor", "string"),

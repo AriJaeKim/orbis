@@ -8,24 +8,36 @@
 //!
 //! The same file holds restart continuation lineage (`lineage`) and the ordered
 //! lifecycle event log (`events`). Every connection to it is opened here.
+//!
+//! v4 adds parent turn dependencies and settlement (`dependencies`).
 use super::*;
 use crate::execution_journal::Owner;
 use rusqlite::{Connection, params};
 use std::sync::Mutex;
 
+mod dependencies;
 mod events;
 mod lineage;
+#[cfg(test)]
+mod dependency_tests;
 #[cfg(test)]
 mod event_tests;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use dependencies::{
+    child_delivery_recorder, completed_children, delegate_store_probe, record_child_deliveries,
+    respond_turn_settlement,
+};
 pub(crate) use events::respond_turn_events;
 pub(crate) use lineage::{Lineage, LineageEvent, LineageRecord};
 
 /// Additive schema version. v2 adds `payload_sha256` and `launched_at`. v3 adds the
-/// `continuation_runs` and `turn_events` tables. No version removes or retypes anything.
-const TURNS_USER_VERSION: i64 = 3;
+/// `continuation_runs` and `turn_events` tables. v4 adds `turn_dependencies` and
+/// `dependency_deliveries`. No version removes or retypes anything.
+const TURNS_USER_VERSION: i64 = 4;
+/// Version that added the continuation and event tables.
+const V3_USER_VERSION: i64 = 3;
 /// Nullable columns added after v1. A v1 binary neither reads nor writes them.
 const V2_COLUMNS: [&str; 2] = ["payload_sha256", "launched_at"];
 /// Tables added by v3. A v2 binary neither reads nor writes them.
@@ -85,8 +97,11 @@ fn connect(dir: &std::path::Path) -> rusqlite::Result<Connection> {
             }
         }
     }
-    if version < TURNS_USER_VERSION {
+    if version < V3_USER_VERSION {
         db.execute_batch(V3_SCHEMA)?;
+    }
+    if version < TURNS_USER_VERSION {
+        db.execute_batch(dependencies::V4_SCHEMA)?;
         db.pragma_update(None, "user_version", TURNS_USER_VERSION)?;
     }
     db.commit()?;
@@ -114,7 +129,14 @@ pub(super) fn payload_sha256(body: &Value) -> String {
     hex::encode(Sha256::digest(sorted(body).to_string().as_bytes()))
 }
 
-pub(crate) struct Journal(Mutex<Connection>);
+/// The journal connection and the state directory it lives in. The directory also
+/// holds the runtime request store that settlement reads.
+/// The third field reads child delegate runs for dependency reconciliation.
+pub(crate) struct Journal(
+    Mutex<Connection>,
+    std::path::PathBuf,
+    std::sync::OnceLock<dependencies::ChildProbe>,
+);
 impl Journal {
     pub(crate) fn open(dir: &std::path::Path) -> rusqlite::Result<Self> {
         let mut connection = connect(dir)?;
@@ -138,8 +160,11 @@ impl Journal {
                 )?;
             }
         }
+        // Non-child dependencies waiting past the bound become `lost`. Child rows wait
+        // for `reconcile_dependencies`, after completion recovery.
+        dependencies::reconcile_all(&db, Utc::now())?;
         db.commit()?;
-        Ok(Self(Mutex::new(connection)))
+        Ok(Self(Mutex::new(connection), dir.to_path_buf(), Default::default()))
     }
     /// One bounded page of lifecycle events after `after_seq`, oldest first.
     pub(crate) fn events(&self, after_seq: i64, limit: usize, thread: Option<&str>) -> Option<Value> {
@@ -310,6 +335,9 @@ impl Running {
         }
         if !self.finished {
             eprintln!("prompt journal update failed");
+        } else if status == "cancelled" {
+            // Dependencies closed with the status change. Requests live in another store.
+            dependencies::cancel_runtime_requests(&self.journal.1, &self.id);
         }
     }
     /// The status change and its event commit together. False when another
@@ -332,6 +360,9 @@ impl Running {
         }
         let payload = code.map(|code| json!({"error": code}));
         events::record_turn(&db, &self.id, status, payload.as_ref())?;
+        if status == "cancelled" {
+            dependencies::cancel_for_parent(&db, &self.id)?;
+        }
         db.commit()?;
         Ok(true)
     }
