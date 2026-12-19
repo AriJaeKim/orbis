@@ -5165,6 +5165,32 @@
         "x-audience": "Internal"
       }
     },
+    "/v1/delegates/{id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read one delegated task",
+        "x-audience": "Internal"
+      }
+    },
     "/v1/delegation/balance": {
       "get": {
         "responses": {
@@ -5243,6 +5269,22 @@
         ],
         "summary": "Prepare or record a T3 worker dispatch",
         "x-audience": "Operator"
+      }
+    },
+    "/v1/events/stream": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Stream daemon events over SSE",
+        "x-audience": "Internal"
       }
     },
     "/v1/feature-requests": {

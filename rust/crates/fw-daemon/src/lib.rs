@@ -26,6 +26,7 @@ pub mod context_policy;
 pub mod custom_scripts;
 pub mod cutover_routes;
 pub mod db_maintenance;
+mod delegate_events;
 pub mod decision_model;
 pub mod demo;
 pub mod design_docs;
