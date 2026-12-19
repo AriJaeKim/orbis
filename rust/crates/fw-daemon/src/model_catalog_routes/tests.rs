@@ -436,6 +436,27 @@ fn model_registry_receives_only_allowed_catalog_entries() {
 }
 
 #[test]
+fn invalid_provider_reports_failure_but_keeps_other_discoveries() {
+    struct Mixed;
+    impl ModelCatalogProbe for Mixed {
+        fn providers(&self) -> Vec<String> {
+            vec!["first".into(), "invalid provider".into(), "last".into()]
+        }
+
+        fn discover(&self, _: &str, refresh: bool) -> Option<ProviderDiscovery> {
+            FakeProbe::default().discover("codex", refresh)
+        }
+    }
+    let root = crate::storage::tests::temp_root("catalog-partial");
+    let registry = crate::model_registry::ModelRegistry::new(root);
+    assert_eq!(discover(&Mixed, false, b"", Some(&registry), Utc::now()).status, 503);
+    let rows = registry.list().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| row.provider_id == "first"));
+    assert!(rows.iter().any(|row| row.provider_id == "last"));
+}
+
+#[test]
 fn refresh_reaps_on_success_failure_and_timeout() {
     let run = |arg: &str, timeout| {
         let mut cmd = Command::new(std::env::current_exe().unwrap());

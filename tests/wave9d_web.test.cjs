@@ -193,7 +193,7 @@ test("sent photos use portable IDs and inline fallback bytes stay out of saved m
   assert.equal(message, "photo\n\n![Attached image](/v1/uploads/att-one.png)");
   appendInlineRich(root, message.split("\n\n")[1]);
   window.fwThreadMedia.appendInlineUploads(root, attachments);
-  assert.deepEqual(root.children.map(b => b.children[0].src), [
+  assert.deepEqual(root.children.filter(b => b.className === "fw-media-thumb").map(b => b.children[0].src), [
     "/v1/uploads/att-one.png", attachments[3].data_url
   ]);
 });
@@ -223,7 +223,7 @@ test("agent image paths handle workspace names, relative files, and standalone p
   appendInlineRich(root, "![x](./images/photo.webp)");
   assert.ok(window.fwThreadMedia.standalone(root, "C:\\workspace\\a b.png"));
   assert.ok(window.fwThreadMedia.standalone(root, "output/imagegen/chart.png"));
-  assert.deepEqual(root.children.map(b => b.children[0].src),
+  assert.deepEqual(root.children.filter(b => b.className === "fw-media-thumb").map(b => b.children[0].src),
     ["workspace://repo/images/photo.jpg", "images/photo.webp", "C:/workspace/a b.png", "output/imagegen/chart.png"]
       .map(path => "/v1/media/local?path=" + encodeURIComponent(path)));
   for (const path of ["file://host/share.png", "//host/share.png", "/v1/uploads/../secret.png",
@@ -305,5 +305,57 @@ test("both upload URL forms use the canonical endpoint directly", () => {
     const root = document.createElement("div");
     window.fwThreadMedia.append(root, "/" + prefix + "/uploads/att-a.png", "photo");
     assert.equal(root.children[0].children[0].src, "/v1/uploads/att-a.png");
+  }
+});
+
+test("attachment lines validate mixed paths and download from the card and zoom", async () => {
+  const { document, window, calls, fwPrivateFetch } = dom(async () => ({
+    ok: true, blob: async () => ({ type: "image/jpeg" })
+  }));
+  const revoked = [];
+  vm.runInNewContext(read("assets/thread_media.js"), {
+    document, window, fwPrivateFetch, setTimeout: fn => fn(),
+    URL: { createObjectURL: () => "blob:photo", revokeObjectURL: url => revoked.push(url) }
+  });
+  const root = document.createElement("div");
+  const render = line => window.fwThreadMedia.standalone(root, line);
+  for (const path of ["a.txt", "a.pdf", "a.json", "../a.png", "https://example.org/a.png"]) {
+    assert.equal(render("Attached file: " + path), false);
+  }
+  assert.equal(root.children.length, 0);
+  assert.ok(render("  aTTached File:  C:/uploads\\my photo.JPG  "));
+  const [thumb, download] = root.children;
+  const src = "/v1/media/local?path=C%3A%2Fuploads%2Fmy%20photo.JPG";
+  assert.equal(thumb.children[0].src, src);
+  assert.equal(download.textContent, "Download");
+  await download.click();
+  thumb.click();
+  const dialog = document.body.children[1];
+  await dialog.children.find(node => node.textContent === "Download").click();
+  assert.deepEqual(calls, [src, src]);
+  for (const link of document.body.children.filter(node => node.tag === "a")) {
+    assert.equal(link.download, "my photo.jpg");
+    assert.equal(link.removed, true);
+  }
+  assert.deepEqual(revoked, ["blob:photo", "blob:photo"]);
+});
+
+test("private image fetch accepts only same-origin upload and T3 image routes", async () => {
+  const calls = [];
+  const window = {};
+  vm.runInNewContext(section("window.fwPrivateFetch =", "window.sendProjectPrompt ="), {
+    window, URL, Headers, location: { origin: "https://app.example" },
+    harnessBearer: true, harnessHeaders: () => ({ Authorization: "test" }),
+    fetch: (path, options) => calls.push({ path, options })
+  });
+  for (const path of ["/v1/uploads/att-one.png", "/v1/integrations/t3/attachments/a_1"]) {
+    await window.fwPrivateFetch(path);
+    const { options } = calls.at(-1);
+    assert.equal(options.headers.get("Authorization"), "test");
+    assert.equal(options.redirect, "error");
+  }
+  for (const path of ["https://other.example/v1/uploads/att-one.png",
+    "/v1/uploads/att-a.svg", "/v1/integrations/t3/attachments/a/b"]) {
+    assert.throws(() => window.fwPrivateFetch(path), /Unexpected private API route/);
   }
 });

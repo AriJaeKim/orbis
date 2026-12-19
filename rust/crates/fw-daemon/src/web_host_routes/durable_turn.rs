@@ -104,6 +104,9 @@ fn connect(dir: &std::path::Path) -> rusqlite::Result<Connection> {
         db.execute_batch(dependencies::V4_SCHEMA)?;
         db.pragma_update(None, "user_version", TURNS_USER_VERSION)?;
     }
+    // SQLite stores rowid after thread_id. A reverse scan yields the newest
+    // inserted turn first, including on databases already at v4.
+    db.execute_batch("CREATE INDEX IF NOT EXISTS idx_turns_thread ON turns(thread_id)")?;
     db.commit()?;
     Ok(connection)
 }
