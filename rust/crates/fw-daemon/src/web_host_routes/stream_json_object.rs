@@ -639,23 +639,10 @@ pub(super) fn parse_stream_json_object(
                                 step_state.to_ascii_uppercase().as_str(),
                                 "FAILED" | "ERROR"
                             );
-                            let dur_detail = step_obj
-                                .get("duration_seconds")
-                                .and_then(Value::as_f64)
-                                .filter(|s| s.is_finite() && *s >= 0.0)
-                                .map(|s| format!("{s:.2}s"))
-                                .unwrap_or_default();
-                            let output = ["error", "stdout", "output", "result", "stderr"]
-                                .iter()
-                                .filter_map(|key| step_obj.get(*key).or_else(|| tool_info?.get(*key)))
-                                .map(compact_json_or_str)
-                                .find(|text| !text.trim().is_empty())
-                                .unwrap_or_default();
-                            let detail = format!("{dur_detail}\n{output}");
                             let mut event = PromptTraceEvent::new(
                                 "tool_result",
                                 if is_err { "Tool error" } else { name },
-                                detail.trim(),
+                                &agy_tool_result_detail(step_obj, tool_info),
                                 if is_err { "error" } else { "ok" },
                                 elapsed_ms,
                             );
