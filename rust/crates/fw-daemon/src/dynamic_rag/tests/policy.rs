@@ -98,6 +98,7 @@ fn http_rag_policy_route_reads_validates_and_persists_fail_closed() {
         method,
         path: DYNAMIC_RAG_POLICY_PATH,
         query: None,
+        if_match: None,
         if_none_match: None,
         if_modified_since: None,
         authorization: None,
