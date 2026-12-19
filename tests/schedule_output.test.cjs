@@ -1,4 +1,4 @@
-﻿"use strict";
+"use strict";
 const test = require("node:test");
 require("../web/assets/schedule-run.js");
 const assert = require("node:assert/strict");
@@ -107,16 +107,21 @@ test("drawer schedules load full artifacts without discarding previews or trusti
   assert.equal(clipped.children[1].textContent, "start … end");
   assert.match(clipped.children[0].textContent, /clipped at 4 MiB/);
 });
-test("console and delegate labels default to the main thread",()=>{
+test("console and delegate labels use the dedicated thread unless a target is specified",()=>{
   const label=vm.runInNewContext(slice("function fwsOutputLabel(", "function openScheduleActionMenu(")+";fwsOutputLabel");
-  assert.equal(label({execution_mode:"console"}),"main-console");
-  assert.equal(label({execution_mode:"delegate",target_thread_id:""}),"Delegate \u00b7 main-console");
+  assert.equal(label({execution_mode:"console"}),"Dedicated thread");
+  assert.equal(label({execution_mode:"console",target_thread_id:"main-console"}),"Dedicated thread");
+  assert.equal(label({execution_mode:"delegate",target_thread_id:""}),"Delegate \u00b7 Dedicated thread");
+  assert.equal(label({execution_mode:"delegate",target_thread_id:"team"}),"Delegate \u00b7 team");
   assert.equal(label({route:"work_thread",execution_mode:"console"}),"Dedicated Work Thread");
   assert.equal(label({route:"backlog",backlog_repo:"owner/repo"}),"Backlog \u00b7 owner/repo");
 });
 test("native schedule editor defaults new schedules to a work thread and round-trips all modes",async()=>{
   const fields={}, calls=[];
-  const ctx={document,el,Option:function(text,value){return {...el("option","",text),value};},$:()=>null,TextEncoder,clearTimeout(){},setTimeout(){},fwsBtn:()=>el("button"),
+  const catalog = { bonsai: ["bonsai-27b", "qwen4-35b"], ollama: ["qwen4-35b"], codex: ["gpt-6.3-astra"] };
+  const window = { fwScheduleModels: provider =>
+    new Map([["", "Auto"], ...(catalog[provider] || []).map(id => [id, id])]) };
+  const ctx={document,el,window,Option:function(text,value){return {...el("option","",text),value};},$:()=>null,TextEncoder,clearTimeout(){},setTimeout(){},fwsBtn:()=>el("button"),
     fwsField:(label,input)=>fields[label]=input,fwsToast(){},fwsRefresh(){},fwsEnabled:s=>s.status==="active",
     fwsCall:(...args)=>calls.push(args),FWS:{presets:[],providers:["auto","bonsai","ollama","codex"],providerLabels:{},units:[["hours",3600]],promptMaxBytes:8192}};
   const dialog=vm.runInNewContext(slice("function fwsBuildDialog()", "function fwsOpenDialog(")+";fwsBuildDialog()",ctx);
@@ -294,7 +299,7 @@ test("orchestrator disclosure follows the thread action and toggles only the rep
   action.append(body);
   body.closest = () => null;
   row.querySelector = () => body;
-  const stream = { querySelectorAll: () => [row] };
+  const stream = { querySelector: () => null, querySelectorAll: () => [row] };
   const doc = { createElement: el, getElementById: id => id === "orchStream" ? stream : toolbar };
   vm.runInNewContext(slice('<script id="orchReplyDisclosure">', '</script>').replace(/^[^>]*>/, ""), {
     document: doc, window: {}, MutationObserver: class { observe() {} }
