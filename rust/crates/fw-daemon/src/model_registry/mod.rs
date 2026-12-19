@@ -113,7 +113,12 @@ fn family(provider: &str, id: &str) -> String {
 
 pub(crate) fn apply_model_options(id: &str, row: &mut Value) {
     use fw_core::direct_cli_runner::{CARBON_DEFAULT, CARBON_EFFORTS, is_carbon};
-    if is_carbon(id) {
+    if id == "gemini-helium" {
+        row["label"] = json!("Gemini Helium");
+        row["supported_effort_levels"] = json!(["low", "medium", "high", "xhigh"]);
+        row["default_effort"] = json!("high");
+        row["option_key"] = json!("thought_level");
+    } else if is_carbon(id) {
         row["label"] = json!("Gemini 4 Carbon");
         row["supported_effort_levels"] = json!(CARBON_EFFORTS);
         row["default_effort"] = json!(CARBON_DEFAULT);
@@ -287,6 +292,10 @@ impl ModelRegistry {
                 });
                 let m = &mut doc.models[i];
                 if !m.efficiency_profile.pinned_by_user && m.source != Source::UserCustom {
+                    if caps != Capabilities::default() {
+                        // Catalog evidence is not a usage sample.
+                        m.probe_status = Status::Observed;
+                    }
                     m.capabilities.fill(caps);
                     m.refresh();
                 }

@@ -55,7 +55,7 @@ pub(super) fn model_preferences(req: &PromptRequest) -> Result<ModelPreferences,
     {
         Some(raw) => {
             let norm = raw.to_ascii_lowercase();
-            if !valid_effort(&norm) {
+            if !super::request_validation::model_effort(requested_model.as_deref(), &norm) {
                 return Err(error(400, "invalid_effort"));
             }
             if norm == "auto" { None } else { Some(norm) }

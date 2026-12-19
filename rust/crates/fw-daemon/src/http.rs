@@ -6469,7 +6469,7 @@ mod tests {
         assert_eq!(b["allowed"], true);
         assert_eq!(b["escalated_risk"], false);
         assert_eq!(b["provider"], "antigravity");
-        assert_eq!(b["model"], "gemini-4-hydrogen");
+        assert_eq!(b["model"], "gemini-helium");
         assert_eq!(b["effort"], "low");
         assert_ne!(b["model"], "gemini-4-blocked");
 

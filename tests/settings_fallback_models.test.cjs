@@ -203,3 +203,22 @@ test("classifier feedback includes a zero confidence and the fallback reason", a
   });
   assert.match(messages[0], /docs .*rules.*confidence 0.*fallback: low_confidence/);
 });
+
+test("Helium and Astra keep provider defaults and supported effort choices", () => {
+  const { window, ctx } = setup();
+  for (const family of ["Gemini", "Antigravity"]) {
+    assert.ok(window.FW_MODEL_CATALOG[family].includes("gemini-helium"));
+    assert.deepEqual([...window.fwModelEfforts(family, "gemini-helium")], ["Auto","Low","Medium","High","XHigh"]);
+  }
+  for (const [provider, level] of [["Codex","medium"], ["Codex API Key","low"]]) {
+    assert.ok(window.FW_MODEL_CATALOG[provider].includes("gpt-6.3-astra"));
+    assert.equal(window.FW_T3_MODEL_CATALOG.find(m => m.provider === provider && m.id === "gpt-6.3-astra").default_effort, level);
+    assert.ok(window.fwModelEfforts(provider, "gpt-6.3-astra").includes("Persistent"));
+  }
+  ctx.mergeModelCatalog({providers:[{provider:"codex",available:true,models:[
+    {id:"gpt-6.3-astra",supported_effort_levels:["low","medium","persistent"]},
+    {id:"future-model",supported_effort_levels:["medium"]}
+  ]}]});
+  assert.ok(window.fwModelEfforts("Codex", "gpt-6.3-astra").includes("Persistent"));
+  assert.ok(window.FW_MODEL_CATALOG.Codex.includes("future-model"));
+});

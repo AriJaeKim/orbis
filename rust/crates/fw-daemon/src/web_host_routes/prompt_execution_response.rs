@@ -129,6 +129,15 @@ pub(super) fn execution_response(
                 }
                 None => false,
             };
+            if let Some(registry) = recording.map(|(store, _)| store)
+                .or_else(|| config.and_then(|cfg| cfg.prompt_threads.as_deref()))
+                .and_then(|store| store.lock().ok().map(|s| s.registry.clone()))
+            {
+                let _ = registry.record_completion(
+                    &out.provider, execution["model"].as_str().unwrap_or(&out.model),
+                    execution.get("usage"), now,
+                );
+            }
             let latency_ms = out.latency_ms.unwrap_or_else(|| {
                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
             });

@@ -1540,7 +1540,7 @@ mod tests {
         assert!(decision.allowed);
         assert!(!decision.escalated_risk);
         assert_eq!(decision.provider, Some(ProviderKind::Antigravity));
-        assert_eq!(decision.model.as_deref(), Some("gemini-4-hydrogen"));
+        assert_eq!(decision.model.as_deref(), Some("gemini-helium"));
         assert_eq!(decision.effort, Some(EffortLevel::Low));
         assert_eq!(
             decision.fallback,
