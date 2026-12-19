@@ -83,8 +83,8 @@ test("dispatch_preview uses V1_ROUTES.postDispatchEvaluate and formats decisions
   const blocked = preview.formatDecision({ allowed: false, reason: "quota cap reached" });
   assert.equal(blocked, "Blocked · quota cap reached");
 
-  const scheduleTag = INDEX_HTML.indexOf('<script src="assets/schedule-compute.js"></script>');
-  const previewTag = INDEX_HTML.indexOf('<script src="assets/dispatch_preview.js"></script>');
+  const scheduleTag = INDEX_HTML.indexOf('<script src="/assets/schedule-compute.js"></script>');
+  const previewTag = INDEX_HTML.indexOf('<script src="/assets/dispatch_preview.js"></script>');
   assert.ok(scheduleTag > 0 && previewTag > scheduleTag);
 });
 
