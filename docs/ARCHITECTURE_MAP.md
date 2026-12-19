@@ -37,9 +37,9 @@ Line counts include inline tests.
 | Crate | Targets | Module files | Entry points and largest sources (lines) |
 | --- | --- | --- | --- |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 22 | `lib.rs (1137)`, `main.rs (15)`, `doctor.rs (2047)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
-| fw-contract | `lib fw_contract` | 11 | `lib.rs (250)`, `work.rs (631)`, `delegation_contract.rs (545)`, `operations.rs (413)` |
+| fw-contract | `lib fw_contract` | 11 | `lib.rs (254)`, `work.rs (631)`, `delegation_contract.rs (545)`, `operations.rs (413)` |
 | fw-core | `lib fw_core` | 63 | `lib.rs (58)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (1933)` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 720 | `lib.rs (167)`, `main.rs (433)`, `web_host_routes.rs (10593)`, `http.rs (10474)`, `rag_sqlite.rs (2958)` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 726 | `lib.rs (167)`, `main.rs (433)`, `web_host_routes.rs (10594)`, `http.rs (10475)`, `rag_sqlite.rs (2958)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 24 | `lib.rs (27)`, `main.rs (96)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2231)`, `core_compat/storage.rs (1585)` |
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 59 | `lib.rs (47)`, `main.rs (293)`, `tools/team_gate.rs (1798)`, `tools/delegate_tools.rs (1545)`, `tools/usage_history.rs (1434)` |
 | fw-meters | `lib fw_meters` | 19 | `lib.rs (36)`, `process.rs (821)`, `ledger.rs (767)`, `meter.rs (647)` |
@@ -57,7 +57,7 @@ Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` uses server-sent events (SSE). WebSocket references in the web host
 concern upstream connections.
 
-**66 API families / 241 paths / 312 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**67 API families / 244 paths / 316 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
@@ -105,6 +105,7 @@ concern upstream connections.
 | /v1/(root) | `/v1/ready` | GET |
 | /v1/(root) | `/v1/review-process` | GET, PUT |
 | /v1/(root) | `/v1/reviews` | POST |
+| /v1/(root) | `/v1/runtime-requests` | GET, POST |
 | /v1/(root) | `/v1/schedules` | GET, POST |
 | /v1/(root) | `/v1/skills` | GET, PUT |
 | /v1/(root) | `/v1/status` | GET |
@@ -263,6 +264,8 @@ concern upstream connections.
 | /v1/review-process | `/v1/review-process/receipts/{id}` | GET |
 | /v1/review-process | `/v1/review-process/reveal` | POST |
 | /v1/reviews | `/v1/reviews/{id}` | GET |
+| /v1/runtime-requests | `/v1/runtime-requests/{id}/cancel` | POST |
+| /v1/runtime-requests | `/v1/runtime-requests/{id}/consume` | POST |
 | /v1/schedules | `/v1/schedules/preview` | POST |
 | /v1/schedules | `/v1/schedules/{id}` | DELETE, GET, PATCH |
 | /v1/schedules | `/v1/schedules/{id}/run` | POST |
