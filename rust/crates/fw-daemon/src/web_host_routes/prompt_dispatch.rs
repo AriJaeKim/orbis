@@ -75,7 +75,7 @@ pub(super) fn automatic_delegate(
 ) -> Option<Value> {
     let settings = state?.auto_delegation.as_ref()?;
     let parent = options.thread_id.as_deref()?;
-    turn.delegation.as_ref()?;
+    let host = turn.delegation.as_ref()?;
     if !settings.enabled
         || !settings.always_delegate
         || !is_auto
@@ -101,7 +101,10 @@ pub(super) fn automatic_delegate(
     }
     let store = services.auto_policy?;
     let policy = store.load().ok()?;
-    if policy.auto_delegate_mode == crate::auto_policy::AutoDelegateMode::Off {
+    // Keep a chat inline at capacity. The worker admission rules still apply to every launch.
+    if policy.auto_delegate_mode == crate::auto_policy::AutoDelegateMode::Off
+        || host.at_pr_limit(&policy, services.now)
+    {
         return None;
     }
     // Placement checks the whole outbound packet. If only older conversation

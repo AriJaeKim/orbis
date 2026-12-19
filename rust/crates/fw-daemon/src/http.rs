@@ -3665,7 +3665,7 @@ mod tests {
             (None, Some(100.), Some(0), "ram_telemetry_unavailable"),
             (Some(20.), Some(1.), Some(0), "disk_space_low"),
             (Some(20.), None, Some(0), "disk_telemetry_unavailable"),
-            (Some(20.), Some(100.), Some(10), "open_prs_limit_reached"),
+            (Some(20.), Some(100.), Some(30), "open_prs_limit_reached"),
             (Some(20.), Some(100.), None, "open_prs_unavailable"),
         ] {
             let response = dispatch(delegate_guards::sample(ram, disk, count));
