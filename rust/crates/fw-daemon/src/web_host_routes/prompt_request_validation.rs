@@ -71,6 +71,11 @@ pub(super) fn validate_prompt(
     let fingerprint = parsed_value
         .get("client_request_id")
         .map(|_| crate::execution_journal::digest(&parsed_value));
+    // Only a caller-chosen id can be replayed, so only it needs a payload digest.
+    turn.payload_sha256 = parsed_value
+        .get("prompt_id")
+        .is_some_and(Value::is_string)
+        .then(|| durable_turn::payload_sha256(&parsed_value));
     let mut req: PromptRequest = match serde_json::from_value(parsed_value) {
         Ok(v) => v,
         Err(_) => return Break(error(400, "invalid_request")),

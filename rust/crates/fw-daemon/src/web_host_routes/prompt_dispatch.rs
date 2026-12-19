@@ -186,6 +186,9 @@ pub(super) fn delegate_turn<'a>(
     let Some(host) = &turn.delegation else {
         return error(503, "sessions_unavailable");
     };
+    if let Some(Err(response)) = turn.durable.as_mut().map(durable_turn::Running::launch) {
+        return response;
+    }
     let started = Instant::now();
     let worker = match host.launch(
         input,
@@ -284,6 +287,10 @@ pub(super) fn dispatch(
         policy
     });
     let explicit = explicit.unwrap_or_default();
+    // The attempt is durable as `accepted`. Mark it running before any provider can start.
+    if let Some(running) = turn.durable.as_mut() {
+        running.launch()?;
+    }
     let started = Instant::now();
     let prompt_id = resolved.prompt_id.clone();
     let mut handoff = || {

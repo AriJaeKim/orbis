@@ -264,10 +264,13 @@ fn delegate_can_fail_over(summary: &str) -> bool {
 }
 
 fn scheduled_prompt(run: &DueScheduleRun, prompt: &str) -> String {
-    format!(
-        "[Scheduled: {} | {}]\n{}",
-        run.name, run.occurrence_id, prompt
-    )
+    scheduled_text(&run.name, &run.occurrence_id, prompt)
+}
+
+/// The name and prompt repeat on every run of a schedule. The occurrence does not,
+/// so it trails them and consecutive runs share their leading bytes.
+fn scheduled_text(name: &str, occurrence_id: &str, prompt: &str) -> String {
+    format!("[Scheduled: {name}]\n{prompt}\n\n[Scheduled occurrence: {occurrence_id}]")
 }
 
 impl ScheduleRoutes {

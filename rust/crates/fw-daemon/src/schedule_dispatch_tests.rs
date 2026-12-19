@@ -489,3 +489,15 @@ fn delegate_schedule_effort_preserves_pinned_and_computed_effort() {
     assert_eq!(delegate_schedule_effort(false, false, "codex", None), None);
     assert_eq!(delegate_schedule_effort(false, false, "codex", Some("turbo")), None);
 }
+
+#[test]
+fn scheduled_runs_share_a_stable_prefix_and_end_with_the_occurrence() {
+    let prompt = "Summarize open pull requests.";
+    let first = scheduled_text("Daily review", "occ-2026-12-18T09:00:00+09:00", prompt);
+    let second = scheduled_text("Daily review", "occ-2026-12-19T09:00:00+09:00", prompt);
+    let stable = format!("[Scheduled: Daily review]\n{prompt}");
+    assert!(first.starts_with(&stable) && second.starts_with(&stable));
+    assert_ne!(first, second);
+    assert!(first.ends_with("[Scheduled occurrence: occ-2026-12-18T09:00:00+09:00]"));
+    assert!(second.ends_with("[Scheduled occurrence: occ-2026-12-19T09:00:00+09:00]"));
+}

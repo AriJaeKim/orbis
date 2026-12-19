@@ -29,9 +29,10 @@ pub(super) fn record_prompt<'a>(
         if let Some(journal) = config.and_then(|cfg| cfg.journal.as_ref()) {
             let generated = resolved.prompt_id.is_none().then(crate::storage::nonce).and_then(Result::ok);
             if let Some(id) = resolved.prompt_id.as_deref().or(generated.as_deref()) {
-                match journal.start(id, thread_id, resolved) {
+                match journal.start(id, thread_id, resolved, turn.payload_sha256.as_deref()) {
                     Ok(running) => turn.durable = Some(running),
-                    Err(response) if turn.asynchronous => return Err(response),
+                    // Never launch a second attempt beside a live or completed one.
+                    Err(refused) if turn.asynchronous || refused.duplicate => return Err(refused.response),
                     Err(_) => eprintln!("prompt turn journal unavailable"),
                 }
             }

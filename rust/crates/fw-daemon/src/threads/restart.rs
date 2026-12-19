@@ -362,6 +362,10 @@ impl ThreadStore {
         if crate::storage::is_locked(&self.delegate_live_path(&run.id)?)? {
             return Ok(());
         }
+        // A cancel requested before the owner died is honored, never resumed.
+        if self.cancel_if_requested(run, now)? {
+            return Ok(());
+        }
         let parent_path = self.thread_path(&run.parent_thread_id)?;
         let (parent, _) = match self.read_thread_record(&run.parent_thread_id, &parent_path) {
             Ok(parent) => parent,

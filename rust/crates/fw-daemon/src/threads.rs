@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod auto_clear;
+mod cancel_intent;
 mod clear;
 mod dedup;
 mod delegate_lineage;
@@ -35,6 +36,7 @@ pub use dedup::{
 };
 pub(crate) use auto_clear::PendingClear;
 pub(crate) use handoff::redact_portable;
+pub(crate) use model::CancelIntent;
 pub(crate) use listing::ThreadMetadata;
 pub use model::{
     CreateThreadRequest, DelegateLineage, DelegateRun, DelegateState, MAIN_CONSOLE_MODEL, MAIN_CONSOLE_PROVIDER,

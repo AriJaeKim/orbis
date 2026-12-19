@@ -44,6 +44,8 @@ use std::{
 // The PreToolUse hook rejects observations older than 60 seconds. Heartbeats
 // can be configured up to five minutes apart, so refill needs its own deadline.
 const SLOT_REFILL_INTERVAL: Duration = Duration::from_secs(15);
+// How soon a lease owner sees a cancel that a peer daemon recorded for its child.
+const CANCEL_INTENT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Host RAM reader for the scheduler's ceiling guard; shares the RAG auto-sync source.
 fn host_ram_probe() -> crate::schedules::RamProbe {
@@ -591,6 +593,7 @@ where
     }
     let mut next = Instant::now();
     let mut next_refill = next;
+    let mut next_cancel_poll = Instant::now();
     let mut status_observed_at = None;
     while !stop.load(Ordering::Relaxed) && !regular_exists_no_follow(&stopped)? {
         if Instant::now() >= next {
@@ -682,6 +685,13 @@ where
                 eprintln!("refill tick failed: {e}");
             }
             next_refill = Instant::now() + SLOT_REFILL_INTERVAL;
+        }
+        // Every daemon, primary or peer, honors cancels recorded for children it owns.
+        if Instant::now() >= next_cancel_poll {
+            if let Some(sessions) = &sessions {
+                sessions.honor_cancel_intents(Utc::now());
+            }
+            next_cancel_poll = Instant::now() + CANCEL_INTENT_POLL_INTERVAL;
         }
         api.serve_one(&status)?;
         if !options.shared_state

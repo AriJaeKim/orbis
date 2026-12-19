@@ -514,6 +514,7 @@ pub(crate) use auto_fallback::*;
 #[derive(Default)]
 struct PromptTurn<'a> {
     durable: Option<durable_turn::Running>,
+    payload_sha256: Option<String>,
     asynchronous: bool,
     delegation: Option<crate::http::PromptDelegation<'a>>,
     unthreaded: Option<UnthreadedPrompt<'a>>,

@@ -17,6 +17,7 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
+mod cancel_intent;
 mod dispatch;
 mod delivery;
 mod packet;

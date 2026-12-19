@@ -59208,6 +59208,11 @@ function subsCardPreview(item) {
           fwPanelReadsInvalidate();
           const data = await response.json();
           if (!data.delegate || data.delegate.id !== node.delegate_id || agentStatus(data.delegate) === "working") {
+            if (data.cancel_requested_at) {
+              // Another daemon runs this agent. The request is saved and that daemon ends it.
+              agentStopError = "Stop requested. The agent ends within about 15 seconds.";
+              return;
+            }
             throw new Error("Stop was not confirmed");
           }
           inspectorVersion = null;

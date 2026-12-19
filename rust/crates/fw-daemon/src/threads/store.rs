@@ -675,4 +675,17 @@ impl ThreadStore {
         }
         Ok(())
     }
+
+    /// The one writer of a delegate envelope. Callers serialize on `thread_lock`.
+    pub(super) fn write_stored(&self, path: &Path, envelope: &super::model::StoredDelegate) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec(envelope)
+            .map_err(|e| StoreError::Io(io::Error::other(e.to_string())))?;
+        if bytes.len() > super::model::MAX_DELEGATE_FILE_BYTES {
+            return Err(StoreError::InvalidInput(
+                "delegate record exceeds maximum storage size".into(),
+            ));
+        }
+        atomic(path, &bytes, None)?;
+        Ok(())
+    }
 }

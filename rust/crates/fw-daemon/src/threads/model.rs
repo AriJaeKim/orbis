@@ -450,10 +450,20 @@ pub(super) struct StoredClearEvents {
     pub(super) clear_events: Vec<ThreadClearEvent>,
 }
 
+/// Durable request to cancel a delegate, written before any process is signalled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelIntent {
+    pub cancel_requested_at: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct StoredDelegate {
     #[serde(default, skip_serializing_if = "is_false")]
     pub(super) pending_delivery: bool,
+    // Envelope-level so binaries without the field still read the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cancel_intent: Option<CancelIntent>,
     pub(super) schema_version: u8,
     pub(super) delegate: DelegateRun,
 }

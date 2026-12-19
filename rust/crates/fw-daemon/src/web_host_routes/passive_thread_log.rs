@@ -266,10 +266,19 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(raw.split_once("\r\n\r\n").unwrap().1).unwrap(),
             json!({"ok":true,"accepted":true,"thread_id":"thr_chat","prompt_id":"p1"}));
         assert_eq!(turns(&thread(&store)),vec![pair("user","hello")]);
-        assert_eq!(journal.lookup("p1").unwrap()["status"],"running");
-        tx.send(()).unwrap();
+        // The receipt is durable before launch: `accepted`, then `running` once dispatched.
+        let open = |journal: &Journal| super::super::durable_turn::open_status(&journal.lookup("p1").unwrap()["status"]);
+        assert!(open(&journal));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while journal.lookup("p1").unwrap()["status"] == "running" {
+        while journal.lookup("p1").unwrap()["status"] != "running" {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // The same request again replays the receipt and starts nothing.
+        let raw = send_loopback_request(&server,&snap,request.as_bytes());
+        assert!(raw.starts_with("HTTP/1.1 202 Accepted") || raw.starts_with("HTTP/1.1 409"), "{raw}");
+        tx.send(()).unwrap();
+        while open(&journal) {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
