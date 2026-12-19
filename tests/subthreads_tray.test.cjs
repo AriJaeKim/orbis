@@ -84,3 +84,17 @@ test("live upsert adds a new child to the current thread's tray only", t => {
   assert.equal(el.querySelector(".fw-subthreads-count").textContent, "4");
   assert.equal(el.querySelector(".fw-subthreads-running").textContent, "2 running");
 });
+
+test("live upsert creates and mounts a tray on a stream with no tray yet", t => {
+  const { win, stream } = load(t);
+  const T = win.fwSubthreadsTray;
+  assert.equal(T.upsert(stream, "fresh", { id: "d1", title: "First", status: "running" }, { describe }), true);
+  const el = stream.querySelector(".fw-subthreads-tray");
+  assert.ok(el);
+  assert.equal(el.hidden, false);
+  assert.equal(el.dataset.threadId, "fresh");
+  assert.equal(el.querySelector(".fw-subthreads-count").textContent, "1");
+  assert.equal(el.querySelector(".fw-subthreads-running").textContent, "1 running");
+  // Subsequent mismatched thread id is still rejected.
+  assert.equal(T.upsert(stream, "other", { id: "d2", status: "running" }, { describe }), false);
+});

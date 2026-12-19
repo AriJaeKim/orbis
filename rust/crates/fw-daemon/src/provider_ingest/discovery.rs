@@ -25,6 +25,9 @@ fn normalize_effort_token(raw: &str) -> Option<&'static str> {
         "high" => Some("high"),
         "xhigh" | "extra_high" | "extra-high" | "very_high" => Some("xhigh"),
         "max" | "maximum" | "extreme" => Some("max"),
+        "ultra" => Some("ultra"),
+        "persistent" => Some("persistent"),
+        "ultrathink" => Some("ultrathink"),
         _ => None,
     }
 }
@@ -353,5 +356,43 @@ pub(super) fn map_effort_levels(
             .iter()
             .map(|s| (*s).to_owned())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{canonicalize_effort_levels, normalize_effort_token};
+
+    #[test]
+    fn normalize_effort_token_preserves_extended_tiers() {
+        assert_eq!(normalize_effort_token("ultra"), Some("ultra"));
+        assert_eq!(normalize_effort_token("  ULTRA "), Some("ultra"));
+        assert_eq!(normalize_effort_token("persistent"), Some("persistent"));
+        assert_eq!(normalize_effort_token("Persistent"), Some("persistent"));
+        assert_eq!(normalize_effort_token("ultrathink"), Some("ultrathink"));
+        assert_eq!(normalize_effort_token("ULTRATHINK"), Some("ultrathink"));
+        assert_eq!(normalize_effort_token("unknown_tier"), None);
+
+        let raw: Vec<String> = [
+            "ultrathink",
+            "persistent",
+            "ultra",
+            "high",
+            "low",
+            "ignored",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            canonicalize_effort_levels(&raw),
+            Some(vec![
+                "low".to_owned(),
+                "high".to_owned(),
+                "ultra".to_owned(),
+                "persistent".to_owned(),
+                "ultrathink".to_owned(),
+            ])
+        );
     }
 }

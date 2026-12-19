@@ -69847,6 +69847,7 @@ function fwRecentWork(host, work) {
       const targetStream = (isDockedOrch && orchStream) ? orchStream : streamEl;
       if (!msgs.length && !delegates.length) {
         if (loadedIsMain) { restoreMainConsoleView(); return; }
+        window.fwSubthreadsTray?.render(targetStream, tid, [], subthreadTrayOptions(isT3, subMeta));
         targetStream.innerHTML = '<div class="fw-gemini-empty"><div class="fw-gemini-sub">' + esc(thread.title || "Thread") + '</div><div class="live-empty-note">No messages recorded yet.</div></div>';
         return;
       }
