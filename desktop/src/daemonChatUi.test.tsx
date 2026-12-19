@@ -641,7 +641,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     expect(tauriMocks.invoke).toHaveBeenCalledWith("daemon_get_thread_page", { id: "thr-page", cursor: "older-1" });
   });
 
-  it("drops an older page that finishes after the completion refresh", async () => {
+  it.each([true, false])("releases older paging after a completion refresh (failure=%s)", async (fails) => {
     const thread = makeThread({ id: "thr-race", title: "Race Thread" });
     const latest = { id: "m-latest", role: "assistant", content: "Latest after completion", created_at: "2026-12-07T18:00:00Z" };
     const staleOlder = { id: "m-stale", role: "user", content: "Stale older page", created_at: "2026-12-07T17:00:00Z" };
@@ -662,6 +662,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
             return await new Promise((resolve) => { resolveOlder = resolve; });
           }
           latestRequests += 1;
+          if (fails && latestRequests === 2) throw new Error("refresh failed");
           return { thread: { ...thread, messages: [latest] }, older_cursor: latestRequests === 1 ? "older-1" : "newer-cursor", has_more: true };
         }
         case "daemon_poll_events": return await new Promise((resolve) => { resolvePoll = resolve; });
@@ -677,7 +678,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }));
     await waitFor(() => expect(resolveOlder).toBeTypeOf("function"));
     await waitFor(() => expect(tauriMocks.invoke.mock.calls.filter(([name, args]) => name === "daemon_get_thread_page" && (args as { cursor: string | null }).cursor === null).length).toBe(2));
-    await waitFor(() => expect(tauriMocks.invoke.mock.calls.filter(([name, args]) => name === "daemon_get_thread_page" && (args as { cursor: string | null }).cursor === null).length).toBe(2));
+    await waitFor(() => expect((screen.getByRole("button", { name: "Load older messages" }) as HTMLButtonElement).disabled).toBe(false));
     resolveOlder({ thread: { ...thread, messages: [staleOlder] }, older_cursor: null, has_more: false });
     await waitFor(() => expect(screen.queryByText("Stale older page")).toBeNull());
     expect(screen.getByText("Latest after completion")).toBeTruthy();

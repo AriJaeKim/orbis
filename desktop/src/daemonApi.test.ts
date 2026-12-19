@@ -199,6 +199,38 @@ describe("daemonApi", () => {
       expect(parseDaemonSseFrame({ id: null, event: null, data: '{"type":"unknown"}' })).toBeNull();
     });
 
+    it("backs off errors and empty EOF, resumes the cursor and resets after delivery", async () => {
+      vi.useFakeTimers();
+      const poll = vi.fn()
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockResolvedValueOnce({ frames: [], last_event_id: null, eof: true })
+        .mockResolvedValueOnce({
+          frames: [{ id: "2", event: "message", data: '{"type":"stream_reset","reason":"epoch_mismatch"}' }],
+          last_event_id: "2", eof: false,
+        })
+        .mockRejectedValue(new Error("offline"));
+      const onEvent = vi.fn();
+      const handle = startDaemonEventStream({ lastEventId: "1", poll, onEvent });
+      try {
+        await vi.advanceTimersByTimeAsync(1999);
+        expect(poll).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(4000);
+        expect(poll).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(poll.mock.calls[2][0].lastEventId).toBe("1");
+        expect(onEvent).toHaveBeenCalledOnce();
+        expect(poll).toHaveBeenCalledTimes(4);
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(poll.mock.calls[4][0].lastEventId).toBe("2");
+        handle.stop();
+        await vi.advanceTimersByTimeAsync(60000);
+        expect(poll).toHaveBeenCalledTimes(5);
+      } finally {
+        handle.stop();
+        vi.useRealTimers();
+      }
+    });
+
     it("tracks Last-Event-ID across loopback stream polls and surfaces errors", async () => {
       const received: ParsedSseEvent[] = [];
       let calls = 0;
