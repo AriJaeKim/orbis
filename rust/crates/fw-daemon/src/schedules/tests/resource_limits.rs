@@ -382,6 +382,37 @@ fn unreadable_ram_never_blocks_and_manual_runs_bypass_the_ceiling() {
 }
 
 #[test]
+fn slow_admission_delays_only_the_stale_telemetry_retry() {
+    for reason in [CONSOLE_BUSY, STALE_TELEMETRY] {
+        let dispatcher = GuardDispatcher::new(Box::new(move |index, _| {
+            if index == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                Err(reason.into())
+            } else {
+                Ok("launched".into())
+            }
+        }));
+        let service = guard_service(&dispatcher, None);
+        let mut req = interval_req("slow-admission", 3600);
+        req.execution_mode = ExecutionMode::Console;
+        req.target_thread_id = Some(crate::threads::MAIN_CONSOLE_THREAD_ID.into());
+        service.store().create(req, 0).unwrap();
+        let fire_ms = 3_600_000;
+        assert_eq!(service.tick(fire_ms).deferred_busy, 1);
+        let ready_ms = service.lock_retries().waiting[0].ready_at_ms;
+        if reason == CONSOLE_BUSY {
+            assert_eq!(ready_ms, fire_ms);
+            assert_eq!(service.tick(fire_ms + 1).succeeded, 1);
+        } else {
+            assert!(ready_ms >= fire_ms + STALE_TELEMETRY_RETRY_DELAY_MS + 10);
+            assert_eq!(service.tick(ready_ms - 1).succeeded, 0);
+            assert_eq!(service.tick(ready_ms).succeeded, 1);
+        }
+        assert_eq!(dispatcher.call_count(), 2);
+    }
+}
+
+#[test]
 fn transient_cli_failure_retries_once_after_backoff_and_then_succeeds() {
     let dispatcher = GuardDispatcher::new(Box::new(|index, _| {
         if index == 0 {

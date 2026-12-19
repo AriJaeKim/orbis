@@ -529,11 +529,14 @@ impl ScheduleService {
                                 .busy_since
                                 .entry(run.occurrence_id.clone())
                                 .or_insert(failed_at_ms);
-                            let delay = if reason == STALE_TELEMETRY { STALE_TELEMETRY_RETRY_DELAY_MS } else { 0 };
-                            state.waiting.push(RetryEntry {
-                                run: run.clone(),
-                                ready_at_ms: failed_at_ms.saturating_add(delay),
-                            });
+                            // Busy console work is eligible on the very next tick, even
+                            // when several admissions shared one logical tick time.
+                            let ready_at_ms = if reason == STALE_TELEMETRY {
+                                failed_at_ms.saturating_add(STALE_TELEMETRY_RETRY_DELAY_MS)
+                            } else {
+                                now_ms
+                            };
+                            state.waiting.push(RetryEntry { run: run.clone(), ready_at_ms });
                             report.deferred_busy += 1;
                             continue;
                         }
