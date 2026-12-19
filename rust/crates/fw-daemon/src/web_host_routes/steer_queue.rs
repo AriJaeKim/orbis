@@ -234,6 +234,10 @@ impl PromptSteerQueue {
                 None
             };
         if bucket.len() >= MAX_QUEUED_STEERS {
+            if let Some((prev_ack, prev_claimed_at)) = cleared_claim {
+                bucket.awaiting_ack = prev_ack;
+                bucket.claimed_at = prev_claimed_at;
+            }
             return Err((429, "steer_queue_full"));
         }
         let Ok(id) = crate::threads::generate_id("steer") else {

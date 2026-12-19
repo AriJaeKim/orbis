@@ -273,7 +273,15 @@ fn valid_meta_token(val: &str) -> bool {
 fn valid_effort(effort: &str) -> bool {
     matches!(
         effort,
-        "auto" | "low" | "medium" | "high" | "xhigh" | "max" | "ultrathink" | "ultra"
+        "auto"
+            | "low"
+            | "medium"
+            | "high"
+            | "xhigh"
+            | "max"
+            | "ultrathink"
+            | "ultra"
+            | "persistent"
     )
 }
 

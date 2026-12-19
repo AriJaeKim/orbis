@@ -230,6 +230,28 @@ const BASELINE_ENV_KEYS: &[&str] = &[
     "SSL_CERT_DIR",
 ];
 
+fn effort_allowed_for_model(model: &str, effort: &str) -> bool {
+    if !EFFORTS.contains(&effort) {
+        return false;
+    }
+    let lower = model.to_ascii_lowercase();
+    match effort {
+        "ultra" => matches!(
+            lower.as_str(),
+            "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-terra"
+        ),
+        "persistent" => lower == "gpt-6.3-astra",
+        "ultrathink" => matches!(
+            lower.as_str(),
+            "claude-opus-5-5"
+                | "claude-sonnet-5-5"
+                | "claude-haiku-5-5"
+                | "claude-fable-5-2"
+        ),
+        _ => true,
+    }
+}
+
 fn validate_model_and_effort(model: &str, effort: Option<&str>) -> io::Result<()> {
     if model.is_empty()
         || model.len() > MAX_MODEL_BYTES
@@ -240,7 +262,7 @@ fn validate_model_and_effort(model: &str, effort: Option<&str>) -> io::Result<()
     {
         return Err(invalid("invalid provider model identifier"));
     }
-    if effort.is_some_and(|level| !EFFORTS.contains(&level)) {
+    if effort.is_some_and(|level| !effort_allowed_for_model(model, level)) {
         return Err(invalid("unsupported reasoning effort"));
     }
     Ok(())
@@ -1041,5 +1063,57 @@ mod tests {
         assert!(is_claude_resume_args(&["-p", "-c"]));
         assert!(!is_claude_resume_args(&["-p", "--model", "opus"]));
         assert!(!is_claude_resume_args(&["-p", "--", "--resume", "abc"]));
+    }
+
+    #[test]
+    fn validate_model_and_effort_enforces_per_model_extended_tiers() {
+        for model in [
+            "gpt-6.3-astra",
+            "GPT-6.3-ASTRA",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+        ] {
+            assert!(
+                validate_model_and_effort(model, Some("ultra")).is_ok(),
+                "{model} ultra"
+            );
+        }
+        assert!(validate_model_and_effort("gpt-6-luna", Some("ultra")).is_err());
+        assert!(validate_model_and_effort("gemini-4-neon", Some("ultra")).is_err());
+
+        assert!(validate_model_and_effort("gpt-6.3-astra", Some("persistent")).is_ok());
+        assert!(validate_model_and_effort("GPT-6.3-ASTRA", Some("persistent")).is_ok());
+        assert!(validate_model_and_effort("gpt-6.2-astra", Some("persistent")).is_err());
+        assert!(validate_model_and_effort("gpt-6-luna", Some("persistent")).is_err());
+
+        for model in [
+            "claude-opus-5-5",
+            "CLAUDE-OPUS-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+        ] {
+            assert!(
+                validate_model_and_effort(model, Some("ultrathink")).is_ok(),
+                "{model} ultrathink"
+            );
+        }
+        assert!(validate_model_and_effort("gemini-4-neon", Some("ultrathink")).is_err());
+        assert!(validate_model_and_effort("gpt-6.3-astra", Some("ultrathink")).is_err());
+        assert!(
+            build_request_with_env(Provider::Codex, "gpt-6-luna", Some("ultra"), "hi", |_| None)
+                .is_err()
+        );
+        assert!(
+            build_request_with_env(
+                Provider::Agy,
+                "gemini-4-neon",
+                Some("ultrathink"),
+                "hi",
+                |_| None
+            )
+            .is_err()
+        );
     }
 }

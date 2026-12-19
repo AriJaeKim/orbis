@@ -86,9 +86,10 @@ pub(super) fn valid_provider_name(provider: &str) -> bool {
 }
 
 pub(super) fn model_effort(model: Option<&str>, effort: &str) -> bool {
+    let normalized = model.map(|m| m.trim().to_ascii_lowercase());
     valid_effort(effort)
         || matches!(
-            (model, effort),
+            (normalized.as_deref(), effort),
             (
                 Some("gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-terra"),
                 "ultra"
@@ -162,5 +163,11 @@ mod tests {
         }
         assert!(!model_effort(Some("gpt-6.3-astra"), "ultrathink"));
         assert!(!model_effort(None, "ultrathink"));
+
+        // Case-insensitive model matching.
+        assert!(model_effort(Some("GPT-6.3-ASTRA"), "ultra"));
+        assert!(model_effort(Some("GPT-6.3-ASTRA"), "persistent"));
+        assert!(!model_effort(Some("GPT-6.3-ASTRA"), "ultrathink"));
+        assert!(model_effort(Some("CLAUDE-OPUS-5-5"), "ultrathink"));
     }
 }

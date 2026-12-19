@@ -170,8 +170,15 @@
 
   // Merge one live update into the tray of the stream's current thread.
   function upsert(stream, tid, agent, opts) {
-    const state = trays.get(stream);
-    if (!state || state.tid !== String(tid ?? "") || !agentId(agent)) return false;
+    if (!stream?.ownerDocument || !agentId(agent)) return false;
+    const threadKey = String(tid ?? "");
+    let state = trays.get(stream);
+    if (!state) {
+      state = create(stream.ownerDocument, threadKey);
+      trays.set(stream, state);
+    } else if (state.tid !== threadKey) {
+      return false;
+    }
     const added = !state.agents.has(agentId(agent));
     state.agents.set(agentId(agent), agent);
     const total = (Number(state.opts.total) || 0) + (added ? 1 : 0);
