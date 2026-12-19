@@ -14,7 +14,12 @@
     try {
       const event = JSON.parse(data);
       const id = typeof event?.task_id === "string" ? event.task_id : "";
-      return id ? { task_id: id, state: typeof event.state === "string" ? event.state : "unknown" } : null;
+      if (!id) return null;
+      const change = { task_id: id, state: typeof event.state === "string" ? event.state : "unknown" };
+      for (const key of ["parent_thread_id", "thread_id"]) {
+        if (typeof event[key] === "string" && event[key].trim()) change[key] = event[key].trim();
+      }
+      return change;
     } catch (_) {
       return null;
     }

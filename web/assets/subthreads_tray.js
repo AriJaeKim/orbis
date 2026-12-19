@@ -61,6 +61,8 @@
       const open = !el.classList.contains("is-open");
       setOpen(open);
       storeOpen(open);
+      if (open) paint(state);
+      else state.list.replaceChildren();
     });
     search.addEventListener("input", () => paint(state));
     return state;
@@ -118,6 +120,7 @@
     state.count.textContent = String(total);
     state.running.textContent = runningCount ? runningCount + " running" : "";
     state.running.hidden = !runningCount;
+    if (state.body.hidden) return;
     state.search.hidden = all.length < FILTER_MIN_ROWS;
     const query = state.search.hidden ? "" : state.search.value.trim().toLowerCase();
     const shown = query

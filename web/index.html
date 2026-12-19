@@ -67703,12 +67703,27 @@ function fwRecentWork(host, work) {
       }).filter(x => x.text);
     });
   }
+  const T3_FIRST_PAGE_TTL_MS = 2500;
+  let t3FirstPending, t3FirstPage, t3FirstExpiresMs = 0;
+  function t3ListPage(offset = 0) {
+    if (offset) return t3Request(T3_THREADS + "?offset=" + offset);
+    if (t3FirstPending) return t3FirstPending;
+    if (Date.now() < t3FirstExpiresMs) return Promise.resolve(t3FirstPage);
+    t3FirstPending = t3Request(T3_THREADS + "?offset=0").then(page => {
+      if (Array.isArray(page?.threads)) {
+        t3FirstPage = page;
+        t3FirstExpiresMs = Date.now() + T3_FIRST_PAGE_TTL_MS;
+      }
+      return page;
+    }).finally(() => { t3FirstPending = null; });
+    return t3FirstPending;
+  }
   let t3Pending;
   async function t3Monitor() {
     if (t3Pending) return t3Pending;
     t3Pending = Promise.all([
       t3Request(T3_ROOT).catch(() => null),
-      t3Request(T3_THREADS + "?offset=0").catch(() => null)
+      t3ListPage().catch(() => null)
     ]).then(([data, page]) => {
       const bridge = data?.bridge;
       const state = bridge?.up === true ? "Online" : bridge?.up === false ? "Offline" : "Unknown";
@@ -67836,7 +67851,7 @@ function fwRecentWork(host, work) {
     t3Error = "";
     t3Render();
     try {
-      const page = await t3Request(T3_THREADS + "?offset=" + offset);
+      const page = await t3ListPage(offset);
       t3Page = offset ? Array.from(new Map(t3Page.concat(page.threads).map(t => [t.id, t])).values()) : page.threads;
       t3Next = page.next_offset;
     } catch (e) {
@@ -69363,7 +69378,7 @@ function fwRecentWork(host, work) {
     if (chat.loading) return;
     chat.loading = true;
     try {
-      const data = await t3Request(chat.path + "?max_chars=" + T3_MESSAGE_PAGE_CHARS);
+      const data = await t3Request(chat.path + "?max_chars=" + T3_MESSAGE_PAGE_CHARS, null, chat.signal);
       if (currentT3() !== chat) return;
       if (!Array.isArray(data.messages)) throw new Error("Missing T3 transcript");
       const messages = data.messages.map(m => t3ExpandedMessage(chat, m));
@@ -69448,7 +69463,21 @@ function fwRecentWork(host, work) {
   function onDelegateEvents(changes) {
     window.__fwRefreshOrchSubagentStrip?.();
     const chat = currentT3();
-    if (chat) { refreshNativeT3(chat); return; }
+    if (chat) {
+      // Older daemons send only task_id and state. Use the last delegate list
+      // for known parents, and refresh conservatively for newly spawned tasks.
+      let parents;
+      const relevant = changes.some(change => {
+        let ids = [change.parent_thread_id, change.thread_id].filter(Boolean);
+        if (!ids.length) {
+          parents ??= new Map(allDelegates.map(d => [d.task_id || d.id || d.delegate_id, d.parent_thread_id]));
+          ids = [parents.get(change.task_id)].filter(Boolean);
+        }
+        return !ids.length || ids.some(id => id === chat.id || id === chat.tid || id === "unknown");
+      });
+      if (relevant) refreshNativeT3(chat);
+      return;
+    }
     for (const change of changes) refreshNativeDelegateCard(change.task_id).catch(() => {});
   }
   window.__fwOnDelegateEvents = onDelegateEvents;
@@ -69589,9 +69618,11 @@ function fwRecentWork(host, work) {
     }
     if (String(tid).startsWith("schedule:")) return openScheduleAsThread(tid.slice(9), opts?.schedule);
     const tsDirect = (isDockedOrch && orchStream) ? orchStream : streamEl;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    loadThread._abort = ctrl;
     if (t3Thread) {
       const title = t3Thread.title || t3Thread.id;
-      nativeT3 = { tid, id: t3Thread.id, work: t3Thread, thread: { title, source: "T3", model: t3Thread.model },
+      nativeT3 = { tid, signal: ctrl?.signal, id: t3Thread.id, work: t3Thread, thread: { title, source: "T3", model: t3Thread.model },
         path: T3_THREADS + "/" + encodeURIComponent(t3Thread.id) };
       if (titleEl) titleEl.textContent = title;
       if (orchTitleEl) orchTitleEl.textContent = title;
@@ -69604,12 +69635,12 @@ function fwRecentWork(host, work) {
     if (String(tid).startsWith("adhoc_")) {
       let aThr = null, aErr = "";
       try {
-        const aResp = await fetch("/v1/adhoc/" + encodeURIComponent(tid), { credentials: "same-origin", cache: "no-store" });
+        const aResp = await fetch("/v1/adhoc/" + encodeURIComponent(tid), { credentials: "same-origin", cache: "no-store", signal: ctrl?.signal });
         const aData = await aResp.json().catch(() => null);
         aThr = aResp.ok && aData && aData.ok !== false ? aData.thread : null;
         if (!aThr) aErr = adhocErrText(aData, aResp.status);
       } catch (err) { aErr = (err && err.message) || "network_error"; }
-      if (activeThreadId !== tid || !tsDirect) return;
+      if (ctrl?.signal.aborted || activeThreadId !== tid || !tsDirect) return;
       if (aThr) return renderAdhocThread(tsDirect, aThr);
       tsDirect.dataset.adhocKey = "";
       const aTitle = "Ad-Hoc: " + tid;
@@ -69637,11 +69668,9 @@ function fwRecentWork(host, work) {
       tsDirect.textContent = "Loading conversation…";
     }
     reattachWorkingTurn(tsDirect, work, last);
-    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
     let timedOut = false;
     let timeoutId = null;
     if (ctrl) {
-      loadThread._abort = ctrl;
       if (typeof setTimeout === "function") {
         timeoutId = setTimeout(() => {
           timedOut = true;

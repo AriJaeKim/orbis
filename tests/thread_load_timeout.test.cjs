@@ -282,3 +282,43 @@ test("expired cursor (HTTP 409) on Load older messages refreshes latest page", a
   ]);
   assert.equal(rendered.at(-1).msgs[0].content, "Fresh");
 });
+
+test("switching T3 and ad-hoc chats aborts each previous transcript fetch", async () => {
+  const signals = [];
+  const { ctx } = createHarness((url, init) => new Promise((_, reject) => {
+    signals.push(init.signal);
+    init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+  }));
+  ctx.T3_THREADS = "/t3";
+  vm.runInContext(section("  async function t3Request(", "  function t3List(")
+    + section("  function currentT3(", "  function bindT3WakeLinks(")
+    + section("  async function refreshNativeT3(", "  function t3ExpandedMessage("), ctx);
+  const first = ctx.loadThread("t3:a", null, { id: "a" });
+  const second = ctx.loadThread("adhoc_b");
+  assert.equal(signals[0].aborted, true);
+  assert.equal(signals[1].aborted, false);
+  ctx.clearThreadLoad();
+  assert.equal(signals[1].aborted, true);
+  await Promise.all([first, second]);
+});
+
+test("T3 first page shares pending work, expires and retries after failure", async () => {
+  let now = 0, calls = 0;
+  const ctx = vm.createContext({ T3_THREADS: "/t3", Date: { now: () => now },
+    async t3Request() {
+      if (++calls === 3) throw new Error("offline");
+      return { threads: [] };
+    } });
+  vm.runInContext(section("  const T3_FIRST_PAGE_TTL_MS", "  let t3Pending;"), ctx);
+  const first = ctx.t3ListPage();
+  assert.equal(first, ctx.t3ListPage(0));
+  const page = await first;
+  now = 2000;
+  assert.equal(await ctx.t3ListPage(), page);
+  await ctx.t3ListPage(20);
+  assert.equal(calls, 2);
+  now = 3000;
+  await assert.rejects(ctx.t3ListPage(), /offline/);
+  await ctx.t3ListPage();
+  assert.equal(calls, 4);
+});

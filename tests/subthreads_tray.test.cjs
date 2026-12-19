@@ -32,11 +32,13 @@ test("tray groups running and completed children, counts them and starts collaps
   assert.equal(el.querySelector(".fw-subthreads-count").textContent, "4");
   assert.equal(el.querySelector(".fw-subthreads-running").textContent, "2 running");
   assert.equal(el.querySelector(".fw-subthreads-body").hidden, true);
+  assert.equal(el.querySelectorAll(".fw-subthreads-row").length, 0);
+  el.querySelector(".fw-subthreads-toggle").click();
+  assert.equal(el.querySelectorAll(".fw-subthreads-row").length, 4);
   const heads = [...el.querySelectorAll(".fw-subthreads-group-head")].map(h => h.textContent);
   assert.deepEqual(heads, ["Running (2)", "Completed (2)"]);
   // Few rows: no filter box.
   assert.equal(el.querySelector(".fw-subthreads-filter").hidden, true);
-  el.querySelector(".fw-subthreads-toggle").click();
   assert.equal(el.querySelector(".fw-subthreads-body").hidden, false);
   assert.equal(win.localStorage.getItem("fw_subthreads_tray_open_v1"), "1");
   el.querySelectorAll(".fw-subthreads-row")[3].click();
@@ -55,6 +57,7 @@ test("idle children group under Idle and are not counted as running", t => {
   const list = agents(3).concat({ id: "i0", title: "Waiting task", status: "idle", child_thread_id: "ci" });
   const el = T.render(stream, "t3:p", list, { describe: withIdle, open: () => () => {} });
   T.mount(stream, el);
+  el.querySelector(".fw-subthreads-toggle").click();
   assert.equal(el.querySelector(".fw-subthreads-count").textContent, "4");
   assert.equal(el.querySelector(".fw-subthreads-running").textContent, "2 running");
   const heads = [...el.querySelectorAll(".fw-subthreads-group-head")].map(h => h.textContent);
@@ -67,6 +70,7 @@ test("tray filters long lists, reports truncation and is reused across refreshes
   const list = agents(T.FILTER_MIN_ROWS + 2);
   const el = T.render(stream, "t3:p", list, { describe, open: () => () => {}, total: 140, truncated: true });
   T.mount(stream, el);
+  el.querySelector(".fw-subthreads-toggle").click();
   const search = el.querySelector(".fw-subthreads-filter");
   assert.equal(search.hidden, false);
   assert.equal(el.querySelector(".fw-subthreads-count").textContent, "140");

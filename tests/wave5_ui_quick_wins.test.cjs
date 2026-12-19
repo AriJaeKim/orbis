@@ -140,3 +140,19 @@ test("the page loads the event client and wires it to the strip, the open chat a
     "rust/crates/fw-daemon/src/web_host_routes/web_ui/embedded_assets.rs"), "utf8");
   assert.ok(assets.includes('"delegate_events.js"'));
 });
+
+test("delegate bursts refresh T3 only for matching or unknown threads", () => {
+  const { api } = eventClient();
+  let refreshes = 0;
+  const ctx = vm.createContext({ window: {}, currentT3: () => ({ id: "a", tid: "t3:a" }),
+    allDelegates: [{ id: "other", parent_thread_id: "b" }],
+    refreshNativeT3() { refreshes++; } });
+  vm.runInContext(section("  function onDelegateEvents(", "  window.__fwOnDelegateEvents"), ctx);
+  const change = fields => api.parse(JSON.stringify({ task_id: "new", ...fields }));
+  ctx.onDelegateEvents([change({ parent_thread_id: "b" }), change({ thread_id: "b" }), change({ task_id: "other" })]);
+  assert.equal(refreshes, 0);
+  ctx.onDelegateEvents([change({ thread_id: "b" }), change({ parent_thread_id: "t3:a" })]);
+  ctx.onDelegateEvents([change({ thread_id: "a" })]);
+  ctx.onDelegateEvents([change({})]);
+  assert.equal(refreshes, 3);
+});
