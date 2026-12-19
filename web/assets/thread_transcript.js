@@ -148,7 +148,7 @@
     const mounted = typeof stream.insertBefore === "function";
     const previous = new Map();
     if (mounted) {
-      for (const row of stream.children) {
+      for (let row = stream.firstChild; row; row = row.nextSibling) {
         const key = row.dataset?.replyId;
         if (key && row.dataset.replyThread === String(tid) && rowVersions.has(row)) previous.set(key, row);
       }
@@ -191,7 +191,7 @@
         for (const row of ordered) {
           // insertBefore blurs a moved subtree. Leave the focused row in place
           // and move any skipped siblings past it when their turn comes.
-          if (row === cursor || (active && row.contains(active))) cursor = row.nextSibling;
+          if (row === cursor || (active && row.parentNode === stream && row.contains(active))) cursor = row.nextSibling;
           else stream.insertBefore(row, cursor);
         }
       }

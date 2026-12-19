@@ -1,4 +1,4 @@
-// Run from any directory: node tools/bench_transcript.cjs 3
+// node tools/bench_transcript.cjs [iterations] [t3|native] [undated|dated] [full-base-sha]
 // Synchronous DOM work only. JSDOM does not load subresources, decode images or paint.
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
@@ -9,8 +9,11 @@ const vm = require("node:vm");
 const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
 
 const root = join(__dirname, "..");
-const base = "4f7ac56c6ebb283f039f0564cddf2fdb49e44b8c";
-const iterations = Number(process.argv[2] ?? 3);
+const [, , count = "3", source = "t3", timestamps = "undated", base = "4f7ac56c6ebb283f039f0564cddf2fdb49e44b8c"] = process.argv;
+const iterations = Number(count);
+assert.ok(process.argv.length <= 6 && ["t3", "native"].includes(source), "Expected t3 or native");
+assert.ok(["dated", "undated"].includes(timestamps), "Expected dated or undated");
+assert.match(base, /^[0-9a-f]{40}$/, "Expected a full base SHA");
 assert.ok(Number.isSafeInteger(iterations) && iterations > 0, "Expected a positive iteration count");
 
 function load(revision) {
@@ -46,7 +49,10 @@ function load(revision) {
 const imagePath = i => "C:/bench/frame-" + i + ".png";
 const images = Array.from({ length: 100 }, (_, i) => ({
   message_id: "frame-" + i, role: "user", content: "![Frame " + i + "](" + imagePath(i) + ")",
+  ...(timestamps === "dated" && { created_at: new Date(Date.UTC(2026, 11, 15, 10, i)).toISOString() }),
 }));
+const expected = images.map(m => m.created_at
+  ? new Date(m.created_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : undefined);
 
 function measure({ script, samples }) {
   const dom = new JSDOM("<main></main>", { runScripts: "outside-only" });
@@ -67,14 +73,15 @@ function measure({ script, samples }) {
       return create(name, ...args);
     };
     let previous = new Set();
-    function render(phase, tid, reply) {
+    function render(phase, thread, reply) {
+      const tid = source === "t3" ? "t3:" + thread : thread;
       // A new snapshot per poll rules out accidental reuse by object identity.
       const rows = images.map(row => ({ ...row }));
       if (reply) rows.push({ message_id: "answer", role: "assistant", content: reply });
       ctx.__fwActiveChatThreadId = tid;
       created = 0;
       const start = performance.now();
-      ctx.renderConversation(tid, {}, rows, [], true);
+      ctx.renderConversation(tid, {}, rows, [], source === "t3");
       const ms = performance.now() - start;
 
       const mounted = Array.from(stream.querySelectorAll("img"));
@@ -85,6 +92,7 @@ function measure({ script, samples }) {
         assert.equal(row.dataset.replyId, rows[i].message_id, phase);
         if (i < images.length) {
           assert.ok(row.contains(mounted[i]), phase);
+          assert.equal(row.querySelector(".fw-md-ts")?.textContent, expected[i], phase);
           assert.equal(mounted[i].getAttribute("src"), "/v1/media/local?path=" + encodeURIComponent(imagePath(i)), phase);
         } else {
           assert.equal(row.querySelector(".fw-md").textContent.trim(), reply, phase);
@@ -94,12 +102,12 @@ function measure({ script, samples }) {
       (samples[phase] ??= []).push({ ms, created, retained });
       previous = new Set(mounted);
     }
-    render("cold", "t3:one");
-    render("append", "t3:one", "Review started");
-    render("change", "t3:one", "Review complete");
-    render("same", "t3:one", "Review complete");
+    render("cold", "one");
+    render("append", "one", "Review started");
+    render("change", "one", "Review complete");
+    render("same", "one", "Review complete");
     // Deliberately collide IDs and image content across threads.
-    render("switch", "t3:two", "Other thread");
+    render("switch", "two", "Other thread");
   } finally {
     dom.window.close();
   }
@@ -117,5 +125,5 @@ for (const { revision, sourceSha256, samples } of versions) {
     phases[phase] = { p50Ms: percentile(0.5), p95Ms: percentile(0.95),
       createdImgs: runs.map(r => r.created), retainedImgs: runs.map(r => r.retained) };
   }
-  console.log(JSON.stringify({ revision, sourceSha256, iterations, imageRows: images.length, phases }));
+  console.log(JSON.stringify({ revision, sourceSha256, source, timestamps, iterations, imageRows: images.length, phases }));
 }

@@ -401,3 +401,59 @@ test("children follow parents and orphans and cycles remain accessible once", t 
   assert.deepEqual(Array.from(ctx.fwThreadTranscript.nested(items), x => x.id),
     ["parent", "child", "orphan", "a", "b"]);
 });
+
+test("native Markdown thumbnails and zoom survive older pages, fresh snapshots and new replies", async t => {
+  const ctx = await mediaClient(t);
+  const rows = ["user", "assistant"].map((role, i) => ({
+    role, id: "frame" + i, content: "![Photo](C:/local/frame_" + i + ".png)",
+  }));
+  const render = async (tid = "chat") => {
+    ctx.renderConversation(tid, {}, rows.map(row => ({ ...row })), []);
+    await new Promise(setImmediate);
+  };
+  await render();
+  const [first, second] = ctx.stream.querySelectorAll("img");
+  assert.ok(first && second);
+  second.closest("button").click();
+  const dialog = ctx.document.querySelector("dialog");
+  assert.equal(dialog.querySelector("img"), second);
+  rows.unshift({ role: "assistant", id: "before", content: "Earlier" });
+  rows.push({ role: "user", id: "after", content: "New" });
+  await render();
+  assert.equal(ctx.stream.querySelector("img"), first);
+  assert.equal(dialog.open, true);
+  assert.equal(dialog.querySelector("img"), second);
+  rows[2].content = "![New](C:/local/replacement.png)";
+  await render();
+  assert.equal(dialog.open, false);
+  assert.equal(ctx.stream.querySelector("img"), first);
+  assert.match(ctx.stream.querySelectorAll("img")[1].src, /replacement\.png$/);
+  await render("other");
+  assert.equal(first.isConnected, false);
+});
+
+test("timestamped pages reuse one local clock and untouched polls create none", t => {
+  const ctx = client(t, true);
+  const formatter = vm.runInContext("Intl.DateTimeFormat", ctx);
+  let count = 0;
+  vm.runInContext("Intl", ctx).DateTimeFormat = new Proxy(formatter, {
+    construct(target, args) {
+      count++;
+      return Reflect.construct(target, args);
+    }
+  });
+  const times = ["2026-12-15T10:15:00Z", 1797329700, 1797329701000, "", "invalid"];
+  const rows = times.map((created_at, id) => ({ role: "user", id: "t" + id, content: "Note", created_at }));
+  const render = () => ctx.renderConversation("t3:one", {}, rows, [], true);
+  render();
+  const label = value => new Date(value).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  assert.deepEqual([...ctx.stream.querySelectorAll(".fw-md-ts")].map(el => el.textContent),
+    [label(times[0]), label(times[1] * 1000), label(times[2])]);
+  assert.equal(count, 1);
+  render();
+  assert.equal(count, 1);
+  rows[1].created_at = "2026-12-15T12:59:00Z";
+  render();
+  assert.equal(count, 2);
+  assert.equal(ctx.stream.children[1].querySelector(".fw-md-ts").textContent, label(rows[1].created_at));
+});

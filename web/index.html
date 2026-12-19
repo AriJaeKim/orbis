@@ -36164,12 +36164,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           }).catch(() => {});
         });
       }
-      const ts = document.createElement("span");
-      ts.className = "fw-md-ts";
       const stamp = history ? window.fwThreadTranscript.time(meta.created_at ?? meta.timestamp) : Date.now();
       foot.append(copyBtn);
       if (Number.isFinite(stamp)) {
-        ts.textContent = new Date(stamp).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+        const ts = document.createElement("span");
+        ts.className = "fw-md-ts";
+        const clock = history?.clock ?? {};
+        clock.formatter ??= new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit" });
+        ts.textContent = clock.formatter.format(stamp);
         foot.append(ts);
       }
       const provModel = history ? (kind === "assistant" && window.fwChatExecution?.label(meta))
@@ -70866,14 +70868,15 @@ function fwRecentWork(host, work) {
   }
 
   function renderTranscriptRows(rows, targetStream, tid, thread, msgs, loadedIsMain, isT3, onExpand, liveById) {
+    // Build one formatter lazily for new timestamps. A later render can pick up a new locale or zone.
+    const clock = {};
     msgs.forEach((m) => {
       const kind = fwThreadMessageKind(m.role);
       const model = m.model || (isT3 && kind === "assistant" ? thread.model || "T3" : "");
       const label = kind === "user" ? "You" : kind === "system" ? "Fleet Watch" : model || m.provider || "Fleet Watch";
       // Expand controls close over this specific load. Recreate them when switching views.
-      const recordedUploads = kind === "user" && Array.isArray(m.metadata?.upload_ids) && m.metadata.upload_ids.length;
-      const version = (loadedIsMain || isT3 || recordedUploads) && !m.expandable && (m.id ?? m.message_id)
-        ? JSON.stringify([loadedIsMain, label, model, m]) : null;
+      const version = !m.expandable && (m.id ?? m.message_id)
+        ? JSON.stringify([loadedIsMain, isT3, label, model, m]) : null;
       const live = liveById?.get(historyId(m));
       if (!live && rows.retain(m, version)) return;
       const cut = m.expandable && !onExpand ? " [truncated]" : "";
@@ -70881,7 +70884,7 @@ function fwRecentWork(host, work) {
         ...m, model, rag_trace: m.rag_trace || m.metadata?.rag_trace || m.metadata?.rag || m.rag,
         rag_context_preview: m.rag_context_preview || m.metadata?.rag_context_preview,
         snapshot: m.activity?.length ? { transcript: true, traceEvents: m.activity } : null,
-      }, { main: loadedIsMain, activityOnly: m.activityOnly, wake: m.wake });
+      }, { main: loadedIsMain, activityOnly: m.activityOnly, wake: m.wake, clock });
       if (loadedIsMain) row.dataset.mainHistory = "1";
       row.dataset.replyThread = tid;
       row.dataset.replyId = m.id ?? m.message_id ?? "";
