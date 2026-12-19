@@ -71,6 +71,11 @@ impl RequestBinding {
         *self == Self::default()
     }
 
+    /// An approval names the action and the prompt or run it executes in.
+    pub(crate) fn binds_action(&self) -> bool {
+        self.action_sha256.is_some() && (self.prompt_id.is_some() || self.run_id.is_some())
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
         [&self.thread_id, &self.prompt_id, &self.run_id]
             .into_iter()
@@ -170,7 +175,9 @@ pub(crate) fn sweep_expired(items: &mut [ApprovalRecord], now_ms: i64) -> bool {
     changed
 }
 
-/// Filter for runtime request listings. `None` matches anything.
+/// Filter for runtime request listings. `None` matches anything. An unscoped
+/// listing also returns unbound approvals (legacy and policy-raised) so they
+/// stay visible and decidable in the inbox.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RuntimeFilter {
     pub thread_id: Option<String>,
@@ -184,7 +191,8 @@ impl RuntimeFilter {
     fn matches(&self, record: &ApprovalRecord, now_ms: i64) -> bool {
         let b = &record.binding;
         let eq = |want: &Option<String>, have: &Option<String>| want.is_none() || want == have;
-        !b.is_unbound()
+        let scoped = self.thread_id.is_some() || self.prompt_id.is_some() || self.run_id.is_some();
+        (!scoped || !b.is_unbound())
             && eq(&self.thread_id, &b.thread_id)
             && eq(&self.prompt_id, &b.prompt_id)
             && eq(&self.run_id, &b.run_id)
@@ -202,7 +210,7 @@ impl ApprovalInboxStore {
         binding: RequestBinding,
         now_ms: i64,
     ) -> Result<ApprovalRecord, ApprovalError> {
-        if binding.is_unbound() {
+        if binding.is_unbound() || (is_approval(&binding.kind) && !binding.binds_action()) {
             return Err(ApprovalError::InvalidInput("missing_binding"));
         }
         let _guard = self.write_lock()?;
@@ -226,7 +234,7 @@ impl ApprovalInboxStore {
         Ok(record)
     }
 
-    /// Bound requests matching `filter`, oldest first.
+    /// Requests matching `filter`, oldest first.
     pub fn list_runtime_requests(
         &self,
         filter: &RuntimeFilter,
@@ -276,6 +284,9 @@ impl ApprovalInboxStore {
             return Err(ApprovalError::InvalidInput("invalid_binding"));
         }
         self.mutate(id, now_ms, |record| {
+            if !record.binding.binds_action() {
+                return Err(ApprovalError::InvalidInput("missing_binding"));
+            }
             record.closed_error()?;
             let granted = record
                 .decided

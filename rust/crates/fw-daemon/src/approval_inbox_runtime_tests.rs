@@ -223,13 +223,75 @@ fn legacy_unbound_records_keep_their_stored_shape() {
     let stored = serde_json::to_value(&r).unwrap();
     assert!(stored.get("binding").is_none());
     assert!(stored.get("cancelled").is_none() || stored["cancelled"].is_null());
-    // Unbound records are not runtime requests.
+    // Unscoped listings keep unbound approvals visible; scoped ones exclude them.
     let all = runtime::RuntimeFilter {
         all_states: true,
         ..runtime::RuntimeFilter::default()
     };
-    assert!(s.list_runtime_requests(&all, NOW_MS).unwrap().is_empty());
+    assert_eq!(s.list_runtime_requests(&all, NOW_MS).unwrap().len(), 1);
+    let scoped = runtime::RuntimeFilter {
+        run_id: Some("run-1".to_owned()),
+        ..runtime::RuntimeFilter::default()
+    };
+    assert!(s.list_runtime_requests(&scoped, NOW_MS).unwrap().is_empty());
     assert_eq!(s.list_pending_at(NOW_MS).unwrap().len(), 1);
+}
+
+#[test]
+fn unbound_approval_is_listed_by_the_route_and_never_consumed() {
+    let s = ApprovalInboxStore::new(temp_root("fw-rt-unbound"));
+    let r = s.enqueue_approval(new_request("Policy review"), NOW_MS).unwrap();
+    let listed = respond_runtime_requests("GET", None, b"", Some(&s), NOW_MS);
+    assert_eq!(listed.status, 200);
+    let body = body_json(&listed);
+    assert_eq!(body["count"], 1);
+    assert_eq!(body["requests"][0]["id"], r.id.as_str());
+    assert_eq!(body["requests"][0]["state"], runtime::STATE_WAITING);
+    let scoped = respond_runtime_requests("GET", Some("run_id=run-1"), b"", Some(&s), NOW_MS);
+    assert_eq!(body_json(&scoped)["count"], 0);
+
+    s.decide_approval(&r.id, &decision(&r, "att-unbound", None), NOW_MS + 1)
+        .unwrap();
+    let consume = serde_json::to_vec(&json!({
+        "prompt_id": "prompt-1", "run_id": "run-1", "action_sha256": SHA_A,
+    }))
+    .unwrap();
+    let refused = respond_runtime_request_action(
+        "POST", None, &r.id, RuntimeRequestAction::Consume, &consume, Some(&s), NOW_MS + 2,
+    );
+    assert_eq!(refused.status, 400);
+    assert_eq!(body_json(&refused)["error"]["code"], "missing_binding");
+    assert!(s.get(&r.id).unwrap().consumed_at_ms.is_none());
+}
+
+#[test]
+fn approval_requests_must_bind_an_action_and_a_prompt_or_run() {
+    let s = ApprovalInboxStore::new(temp_root("fw-rt-bind"));
+    let no_sha = RequestBinding {
+        action_sha256: None,
+        ..binding(SHA_A, None)
+    };
+    let err = s.create_runtime_request(new_request("Deploy"), no_sha, NOW_MS);
+    assert!(matches!(err, Err(ApprovalError::InvalidInput("missing_binding"))));
+    let thread_only = RequestBinding {
+        prompt_id: None,
+        run_id: None,
+        ..binding(SHA_A, None)
+    };
+    let err = s.create_runtime_request(new_request("Deploy"), thread_only, NOW_MS);
+    assert!(matches!(err, Err(ApprovalError::InvalidInput("missing_binding"))));
+    let run_only = RequestBinding {
+        prompt_id: None,
+        ..binding(SHA_A, None)
+    };
+    assert!(s.create_runtime_request(new_request("Deploy"), run_only, NOW_MS).is_ok());
+    // Clarifications carry no action fingerprint.
+    let clarify = RequestBinding {
+        kind: RuntimeRequestKind::Clarification,
+        action_sha256: None,
+        ..binding(SHA_A, None)
+    };
+    assert!(s.create_runtime_request(new_request("Which env?"), clarify, NOW_MS).is_ok());
 }
 
 #[test]
