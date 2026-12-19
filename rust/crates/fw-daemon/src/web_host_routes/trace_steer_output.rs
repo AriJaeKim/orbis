@@ -340,6 +340,21 @@ pub fn respond_prompt_steer(
             {
                 return error(400, "thread_id_required_for_when_idle");
             }
+            // A finished prompt never reads its queue again. Refuse rather than strand
+            // the steer, and point the caller at the thread whose next turn would.
+            if req.thread_id.is_none()
+                && let Some(row) = cfg.journal.as_ref().and_then(|j| j.lookup(target_id))
+                && !durable_turn::open_status(&row["status"])
+            {
+                return json_response(
+                    409,
+                    &json!({
+                        "schema_version": SCHEMA_VERSION, "ok": false,
+                        "error": {"code": "run_finished"},
+                        "id": target_id, "status": row["status"], "thread_id": row["thread_id"],
+                    }),
+                );
+            }
             let enqueue = |target_active| {
                 cfg.prompt_steer_queue.enqueue_submission(
                     target_id,

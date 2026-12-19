@@ -482,7 +482,8 @@ fn respond_preflighted(
         .or_else(|| live_services.and_then(|s| s.daemon_dir.as_deref()));
     let panel_dir = || effective_daemon_dir.or_else(|| modular_choices.map(|s| s.state_dir()))
         .or_else(|| rag_policy.map(RagPolicyStore::state_dir));
-    if matches!(res, Resource::Approvals | Resource::ApprovalDecide(_) | Resource::Bookmarks | Resource::Skills
+    if matches!(res, Resource::Approvals | Resource::ApprovalDecide(_)
+        | Resource::RuntimeRequests | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::Bookmarks | Resource::Skills
         | Resource::UiTheme | Resource::RagTelemetry | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud) {
         return panels::respond(res, head, panel_dir(), now, snap, sessions, live_services, resource_telemetry);
     }

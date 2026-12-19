@@ -361,10 +361,12 @@ export function mapRagPolicy(reply: Json): Setting<DynamicRagConfig> {
 export const loadRagPolicy = async () => mapRagPolicy(await apiJson("GET", RAG_POLICY));
 
 // Approval decisions are bound to the revision shown and the controller's unique attempt.
+// The runtime-request listing returns every request waiting for input, with its kind,
+// state and thread, prompt and run binding. The inbox sorts it by risk.
 export async function loadApprovals() {
-  const reply = await apiJson("GET", V1_ROUTES.getApprovals);
-  if (reply.ok !== true || !Array.isArray(reply.pending)) throw new Error("Approval inbox unavailable");
-  return reply.pending;
+  const reply = await V1_CLIENT.getRuntimeRequests(apiJson);
+  if (reply.ok !== true || !Array.isArray(reply.requests)) throw new Error("Approval inbox unavailable");
+  return reply.requests;
 }
 
 export const decideApproval: SubmitDecisionHandler = async (id, decision, { revision, attemptId }) => {
@@ -374,6 +376,19 @@ export const decideApproval: SubmitDecisionHandler = async (id, decision, { revi
   if (result.id !== id || result.ok !== true) throw new Error("Unconfirmed decision");
   return result;
 };
+
+// An operator closes a waiting request; the daemon refuses any later decision or execution.
+export async function cancelRuntimeRequest(id: string) {
+  if (!/^apr-[a-zA-Z0-9_.-]{1,60}$/.test(id)) throw new Error("Invalid request");
+  const body = { reason: "operator_cancelled" } satisfies V1Requests["postRuntimeRequestsIdCancel"];
+  const request = (method: Method, path: string) => apiJson(method, path, body);
+  const result = await V1_CLIENT.postRuntimeRequestsIdCancel(request, id);
+  const receipt = object(result.request);
+  if (result.ok !== true || receipt.id !== id || receipt.state !== "cancelled") {
+    throw new Error("Unconfirmed cancel");
+  }
+  return result;
+}
 
 export const reconcileApproval: ReconcileDecisionHandler = async (id, { attemptId, revision, decision }) => {
   const unknown = { status: "unconfirmed", attemptId, revision };

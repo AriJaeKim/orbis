@@ -347,8 +347,17 @@ where
             crate::dynamic_rag::RagPolicyStore::new(dir),
             Some(Arc::new(composite_rag)),
         ));
+        // One durable steer queue for every web host config: they share the file.
+        let steer_queue = Arc::new(crate::web_host_routes::PromptSteerQueue::durable(dir));
+        if let Some(journal) = &journal {
+            let moved = steer_queue.reconcile_finished(journal);
+            if moved > 0 {
+                eprintln!("[web-host] carried {moved} steer(s) from finished prompts to their threads");
+            }
+        }
         let configure = |mut web_host: WebHostConfig| {
             web_host.journal = journal.clone();
+            web_host.prompt_steer_queue = Arc::clone(&steer_queue);
             web_host.frozen_context = Some(Arc::clone(&frozen));
             web_host.task_routing_toggles = Some(ToggleStore::new(dir));
             let web_host = if let Some(ref executor) = shared_prompt_executor {

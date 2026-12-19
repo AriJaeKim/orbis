@@ -47,10 +47,12 @@ export type CustomCorePatch = {
   mode: CoreMode;
 };
 export type DecisionInput = {
+  action_sha256?: string | null;
   actor: string;
   attemptId: string;
   decision: ApprovalDecision;
   note?: string | null;
+  response?: string | null;
   revision: string;
 };
 export type DecisionResponse = {
@@ -195,13 +197,20 @@ export type PairingSessions = Onboarding.PairingSessions;
 export type PatchProjectMemory = Memory.PatchProjectMemory;
 export type PeerReceipt = Delegation.PeerReceipt;
 export type PendingApproval = {
+  action_sha256?: string | null;
   category: string;
+  expires_at?: string | null;
   id: string;
+  kind?: RuntimeRequestKind | null;
+  prompt_id?: string | null;
   requested_at: string;
   requested_by: string;
   revision: string;
   risk: string;
+  run_id?: string | null;
+  state?: string | null;
   summary: string;
+  thread_id?: string | null;
   title: string;
 };
 export type PermissionMode = Delegation.PermissionMode;
@@ -278,6 +287,41 @@ export type ResultReceipt = Delegation.ResultReceipt;
 export type RiskLevel = Delegation.RiskLevel;
 export type RunRoute = Work.RunRoute;
 export type RunScheduleRequest = Work.RunScheduleRequest;
+export type RuntimeRequestCancel = {
+  reason: string;
+};
+export type RuntimeRequestConsume = {
+  action_sha256?: string | null;
+  prompt_id?: string | null;
+  run_id?: string | null;
+};
+export type RuntimeRequestInput = {
+  action_sha256?: string | null;
+  category: string;
+  kind: RuntimeRequestKind;
+  prompt_id?: string | null;
+  requested_by: string;
+  risk: string;
+  run_id?: string | null;
+  summary?: string;
+  thread_id?: string | null;
+  title: string;
+  ttl_seconds?: number | null;
+};
+export type RuntimeRequestKind = "approval" | "clarification" | "plan_decision";
+export type RuntimeRequestResponse = {
+  decision?: ApprovalDecision | null;
+  ok: boolean;
+  request: PendingApproval;
+  response?: string | null;
+  schema_version: number;
+};
+export type RuntimeRequestsResponse = {
+  count: number;
+  ok: boolean;
+  requests: Array<PendingApproval>;
+  schema_version: number;
+};
 export type SafetyGuardrailsPatch = {
   claude_ml_context_isolation?: boolean;
   commit_reveal_blind_review_receipts?: boolean;
@@ -431,6 +475,9 @@ export type V1Requests = {
   postProvidersPacingMode: ProviderPacingRequest;
   postRagEngine: RagEngineUpdate;
   postRagThreadsSearch: ThreadRagQuery;
+  postRuntimeRequests: RuntimeRequestInput;
+  postRuntimeRequestsIdCancel: RuntimeRequestCancel;
+  postRuntimeRequestsIdConsume: RuntimeRequestConsume;
   postSchedules: CreateScheduleRequest;
   postSchedulesIdRun: RunScheduleRequest;
   patchThreadsId: ThreadPatch;
@@ -471,6 +518,10 @@ export type V1Responses = {
   getRagThreadsSearch: ThreadRagSearchResult;
   postRagThreadsSearch: ThreadRagSearchResult;
   getReady: ReadyResponse;
+  getRuntimeRequests: RuntimeRequestsResponse;
+  postRuntimeRequests: RuntimeRequestResponse;
+  postRuntimeRequestsIdCancel: RuntimeRequestResponse;
+  postRuntimeRequestsIdConsume: RuntimeRequestResponse;
   getSchedules: SchedulesResponse;
   postSchedules: ScheduleResponse;
   postSchedulesIdRun: ScheduleQueued;

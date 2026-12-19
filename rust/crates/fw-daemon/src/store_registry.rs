@@ -65,6 +65,8 @@ pub const STORES: &[StoreSpec] = &[
     store!("schedules", "schedules.json", CanonicalJson, "schedules::store", None),
     store!("approval_lock", "approval_inbox.lock", LockOrLog, "approval_inbox", None),
     store!("approval_inbox", "approval_inbox.json", CanonicalJson, "approval_inbox", None),
+    store!("steer_queue_lock", "steer_queue.lock", LockOrLog, "web_host_routes::steer_journal", None),
+    store!("steer_queue", "steer_queue.json", CanonicalJson, "web_host_routes::steer_journal", None),
     store!("balance_input", "balance_input.json", ProjectionReadOnly, "balance_input", None),
     store!("local_api", "local-api.json", ProjectionReadOnly, "api", None),
     store!("status", "status.json", ProjectionReadOnly, "runtime::daemon_loop", None),

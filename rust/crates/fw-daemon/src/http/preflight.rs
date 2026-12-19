@@ -206,6 +206,9 @@ pub(super) fn preflight_head<'a>(
                 | Resource::PrCiRerun(_)
                 | Resource::Approvals
                 | Resource::ApprovalDecide(_)
+                | Resource::RuntimeRequests
+                | Resource::RuntimeRequestCancel(_)
+                | Resource::RuntimeRequestConsume(_)
                 | Resource::Bookmarks | Resource::Skills | Resource::UiTheme
                 | Resource::RagTelemetry
                 | Resource::TeamRoster

@@ -4,7 +4,8 @@ use super::*;
 
 pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
     match res {
-        Resource::ApprovalDecide(_) | Resource::TeamInvite | Resource::TeamRole => "POST",
+        Resource::ApprovalDecide(_) | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::TeamInvite | Resource::TeamRole => "POST",
+        Resource::RuntimeRequests => "GET, HEAD, POST",
         Resource::Bookmarks | Resource::Skills => "GET, HEAD, PUT",
         Resource::UiTheme => "GET, HEAD, PATCH",
         Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => ALLOW,
@@ -208,6 +209,9 @@ pub(super) fn method_carries_body(method: &str) -> bool {
 pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
     match res {
         Resource::ApprovalDecide(_) => crate::approval_inbox::MAX_APPROVAL_DECIDE_BODY_BYTES,
+        Resource::RuntimeRequests | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) => {
+            crate::approval_inbox::MAX_RUNTIME_REQUEST_BODY_BYTES
+        }
         Resource::TeamInvite | Resource::TeamRole => crate::team_collab::MAX_BODY_BYTES,
         Resource::Bookmarks => crate::backlog_bookmarks::MAX_BODY_BYTES,
         Resource::UiTheme => crate::ui_theme::MAX_BODY_BYTES,

@@ -2,13 +2,30 @@
 use super::*;
 use crate::http::{Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 
-fn map_error(err: &ApprovalError, attempt_id: &str) -> Response {
+pub(super) fn map_error(err: &ApprovalError, attempt_id: &str) -> Response {
     match err {
         ApprovalError::StoreUnavailable => error(HTTP_UNAVAILABLE, "store_unavailable"),
         ApprovalError::InvalidInput(code) => error(HTTP_BAD_REQUEST, code),
         ApprovalError::NotFound => error(HTTP_NOT_FOUND, "approval_not_found"),
         ApprovalError::AlreadyDecided => error(HTTP_CONFLICT, "already_decided"),
         ApprovalError::QueueFull => error(HTTP_TOO_MANY_REQUESTS, "approval_queue_full"),
+        ApprovalError::Expired => error(HTTP_CONFLICT, "approval_expired"),
+        ApprovalError::AlreadyConsumed => error(HTTP_CONFLICT, "approval_consumed"),
+        ApprovalError::NotGranted => error(HTTP_CONFLICT, "approval_not_granted"),
+        ApprovalError::FingerprintMismatch(field) => json_response(
+            HTTP_CONFLICT,
+            &json!({
+                "schema_version": SCHEMA_VERSION, "ok": false, "status": "stale",
+                "field": field, "error": {"code": "fingerprint_mismatch"},
+            }),
+        ),
+        ApprovalError::Cancelled { reason } => json_response(
+            HTTP_CONFLICT,
+            &json!({
+                "schema_version": SCHEMA_VERSION, "ok": false, "status": "cancelled",
+                "reason": reason, "error": {"code": "approval_cancelled"},
+            }),
+        ),
         ApprovalError::Stale { current_revision } => json_response(
             HTTP_CONFLICT,
             &json!({
@@ -21,7 +38,7 @@ fn map_error(err: &ApprovalError, attempt_id: &str) -> Response {
 }
 
 // Method and query guards shared by both handlers.
-fn preflight(method_ok: bool, allow: &'static str, query: Option<&str>) -> Option<Response> {
+pub(super) fn preflight(method_ok: bool, allow: &'static str, query: Option<&str>) -> Option<Response> {
     if !method_ok {
         return Some(error_with_allow(
             HTTP_METHOD_NOT_ALLOWED,

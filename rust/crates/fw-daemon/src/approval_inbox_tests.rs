@@ -102,6 +102,8 @@ fn deny_alias_and_expire_are_recorded() {
         attempt_id: "sweeper:1".into(),
         actor: "daemon".into(),
         note: None,
+        action_sha256: None,
+        response: None,
     };
     let expired = s.decide_approval(&b.id, &input, NOW_MS).unwrap();
     assert_eq!(expired.decided.unwrap().decision, ApprovalDecision::Expire);
@@ -170,6 +172,8 @@ fn persistence_survives_reload_from_a_new_store() {
         attempt_id: "a:1".into(),
         actor: "owner-example".into(),
         note: None,
+        action_sha256: None,
+        response: None,
     };
     first.decide_approval(&a.id, &input, NOW_MS).unwrap();
     assert_eq!(first.path(), dir.join(APPROVAL_INBOX_FILE_NAME));
@@ -289,6 +293,7 @@ fn capacity_rows(s: &ApprovalInboxStore, count: usize, pending: usize) -> Vec<Ap
                     attempt_id: format!("attempt-{i}"),
                     actor: "owner-example".into(),
                     note: Some("looks good".into()),
+                    response: None,
                     decided_at_ms: if i == pending { NOW_MS + 3 } else { NOW_MS + 2 },
                 });
             }
