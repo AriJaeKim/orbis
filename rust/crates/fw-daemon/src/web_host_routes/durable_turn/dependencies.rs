@@ -185,7 +185,7 @@ fn effective(
 }
 
 /// Newest turn status of a child thread, for child dependencies only.
-const SELECT_ROWS: &str = "SELECT d.parent_thread_id, d.parent_prompt_id, d.dep_kind, d.dep_id,
+pub(super) const SELECT_ROWS: &str = "SELECT d.parent_thread_id, d.parent_prompt_id, d.dep_kind, d.dep_id,
         d.status, d.created_at, d.updated_at,
         CASE WHEN d.dep_kind='child_delegate' THEN
             (SELECT t.status FROM turns AS t WHERE t.thread_id=d.dep_id

@@ -1245,20 +1245,14 @@ impl PrWatcher {
         report
     }
 
-    /// Start a background tick when one is due (`interval` since the last one), there is at
-    /// least one watch, and no tick is running. Never blocks the caller.
+    /// Return true when a due worker starts. Only the worker reads watch state.
     pub fn spawn_tick_if_due(self: &Arc<Self>, interval: Duration) -> bool {
         {
             let mut last = lock(&self.last_tick);
             if last.is_some_and(|at| at.elapsed() < interval) {
                 return false;
             }
-            // Stamp before the emptiness probe: it takes the watch and sidecar locks and reads
-            // the state file, so an idle daemon pays for it once per interval, not per loop pass.
             *last = Some(Instant::now());
-            if self.is_empty() {
-                return false;
-            }
             if self.running.swap(true, Ordering::AcqRel) {
                 return false;
             }
@@ -1268,7 +1262,9 @@ impl PrWatcher {
             .name("fw-pr-watch-tick".into())
             .spawn(move || {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    slot.0.tick(Utc::now());
+                    if !slot.0.is_empty() {
+                        slot.0.tick(Utc::now());
+                    }
                 }));
                 drop(slot);
             })
@@ -1608,7 +1604,19 @@ pub(crate) mod tests {
         let gh = Arc::new(FakeGh::default());
         gh.push_view(URL, Ok(view("OPEN", "a", pending(), "")));
         let (watcher, _) = watcher(gh);
-        assert!(!watcher.spawn_tick_if_due(Duration::from_secs(3600)), "no watches");
+        // Keep the worker in the empty probe while testing single-flight.
+        let guard = lock(&watcher.watches);
+        let other = Arc::clone(&watcher);
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || tx.send(other.spawn_tick_if_due(Duration::ZERO)).unwrap());
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(!watcher.spawn_tick_if_due(Duration::ZERO));
+        drop(guard);
+        let start = Instant::now();
+        while watcher.running.load(Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
         watcher.watch(URL, None, now()).unwrap();
         // The empty probe started the interval, so the next loop pass does not re-probe.
         assert!(!watcher.spawn_tick_if_due(Duration::from_secs(3600)), "empty probe throttled");
