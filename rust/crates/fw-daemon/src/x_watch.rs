@@ -9,13 +9,15 @@
 
 mod feed;
 mod fetch;
+mod outbox;
+use outbox::{Delivery, PendingWakes};
 #[cfg(test)]
 mod tests;
 
 use crate::{
     http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response},
     storage::{atomic, ensure_dir_no_reparse, lock, read, regular_exists_no_follow},
-    wake_inbox::{KIND_ACCOUNT_WATCH_ITEM, WakeInbox},
+    wake_inbox::WakeInbox,
 };
 use chrono::{DateTime, Utc};
 use feed::{FeedItem, parse_feed, parse_github_starred, parse_x_timeline, status_id};
@@ -41,7 +43,9 @@ pub(crate) const TICK_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const DEFAULT_TARGET_THREAD: &str = "link-investigation-triage";
 const CONFIG_FILE: &str = "x-watch-config.json";
 const LOCK_FILE: &str = "x-watch-config.json.lock";
-const MAX_CONFIG_BYTES: usize = 512 * 1024;
+// Up to 20 accounts with 1,000 feed keys and 1,000 status IDs each, plus
+// one pending poll of up to 6,000 clipped items. Check the actual encoding too.
+const MAX_CONFIG_BYTES: usize = 32 * 1024 * 1024;
 const MIN_INTERVAL_SECS: u64 = 900;
 const MAX_INTERVAL_SECS: u64 = 86_400;
 const DEFAULT_INTERVAL_SECS: u64 = 3_600;
@@ -81,6 +85,8 @@ struct Config {
     orbis_thread_id: Option<String>,
     #[serde(default)]
     accounts: Vec<Account>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_wakes: Option<PendingWakes>,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -262,8 +268,11 @@ fn save(fw_dir: &Path, config: &Config) -> Result<(), &'static str> {
     if regular_exists_no_follow(&path).is_err() {
         return Err("x_watch_config_unsafe");
     }
-    let mut bytes = serde_json::to_vec_pretty(config).map_err(|_| "x_watch_unavailable")?;
+    let mut bytes = serde_json::to_vec(config).map_err(|_| "x_watch_unavailable")?;
     bytes.push(b'\n');
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err("x_watch_config_too_large");
+    }
     atomic(&path, &bytes, None).map_err(|_| "x_watch_unavailable")
 }
 
@@ -538,13 +547,6 @@ fn push_bounded(list: &mut Vec<String>, key: String) {
     }
 }
 
-struct Delivery {
-    handle: String,
-    key: String,
-    status_list: bool,
-    payload: Value,
-}
-
 fn baselined(account: &Account, kind: &str, url: &str) -> bool {
     account
         .last_result
@@ -592,27 +594,17 @@ fn merge(config: &mut Config, fetched: Vec<Fetched>, now: DateTime<Utc>) -> Vec<
                     if !fresh {
                         continue;
                     }
-                    let list = if status_list {
-                        &mut *status_seen
-                    } else {
-                        &mut *feed_seen
-                    };
-                    push_bounded(list, key.clone());
                     if was_baselined {
                         new_count += 1;
                         deliveries.push(Delivery {
                             handle: f.handle.clone(),
-                            key,
-                            status_list,
-                            payload: json!({
-                                "source": "x_watch",
-                                "account": f.handle,
-                                "source_kind": f.kind,
-                                "id": item.id,
-                                "title": item.title,
-                                "url": item.link,
-                            }),
+                            kind: f.kind.to_owned(),
+                            item,
                         });
+                    } else if status_list {
+                        push_bounded(status_seen, key);
+                    } else {
+                        push_bounded(feed_seen, key);
                     }
                 }
                 result["ok"] = json!(true);
@@ -634,21 +626,6 @@ fn merge(config: &mut Config, fetched: Vec<Fetched>, now: DateTime<Utc>) -> Vec<
     deliveries
 }
 
-fn forget(config: &mut Config, failed: &[Delivery]) {
-    for d in failed {
-        if let Some(account) = config.accounts.iter_mut().find(|a| a.handle == d.handle) {
-            let list = if d.status_list {
-                &mut account.seen_status_ids
-            } else {
-                &mut account.seen_feed_ids
-            };
-            if let Some(list) = list {
-                list.retain(|k| *k != d.key);
-            }
-        }
-    }
-}
-
 /// Counts from one tick, for tests and logs.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct TickReport {
@@ -657,12 +634,12 @@ pub(crate) struct TickReport {
     pub failed: usize,
 }
 
-/// One poll over every due account. `deliver(thread, payload)` returns false on failure.
+/// One poll over every due account. A pending batch takes priority over any network I/O.
 fn run_tick(
     fw_dir: &Path,
     fetcher: &dyn Fetch,
     env: &EnvLookup,
-    deliver: &mut dyn FnMut(&str, Value) -> bool,
+    deliver: &mut dyn FnMut(&PendingWakes) -> bool,
     now: DateTime<Utc>,
 ) -> TickReport {
     let mut report = TickReport::default();
@@ -671,7 +648,8 @@ fn run_tick(
         return report;
     };
     let mut fetched = Vec::new();
-    for account in config.accounts.iter().filter(|a| is_due(&config, a, now)) {
+    let retry = config.pending_wakes.is_some();
+    for account in config.accounts.iter().filter(|a| !retry && is_due(&config, a, now)) {
         for (kind, url, bearer) in plan(account, env) {
             let items = fetch_one(fetcher, &account.handle, kind, &url, bearer.as_deref());
             fetched.push(Fetched {
@@ -682,7 +660,7 @@ fn run_tick(
             });
         }
     }
-    if fetched.is_empty() {
+    if fetched.is_empty() && !retry {
         return report;
     }
     report.fetched = fetched.len();
@@ -690,28 +668,17 @@ fn run_tick(
         return report;
     };
     // Reload under the lock so a concurrent PATCH is never overwritten.
-    let Ok(Some(mut config)) = load(fw_dir) else {
+    let Ok(Some(config)) = load(fw_dir) else {
         return report;
     };
-    let deliveries = merge(&mut config, fetched, now);
-    if save(fw_dir, &config).is_err() {
-        return report;
-    }
-    let thread = target_thread(&config);
-    let mut failed = Vec::new();
-    for d in deliveries {
-        if deliver(&thread, d.payload.clone()) {
-            report.delivered += 1;
-        } else {
-            failed.push(d);
-        }
-    }
-    if !failed.is_empty() {
-        report.failed = failed.len();
-        // Retry these on the next tick instead of marking them seen.
-        forget(&mut config, &failed);
-        let _ = save(fw_dir, &config);
-    }
+    // An in-flight response must not re-baseline a removed or replaced URL.
+    fetched.retain(|f| {
+        config.accounts.iter().any(|a| {
+            a.enabled && a.handle == f.handle && plan(a, env).iter()
+                .any(|(kind, url, _)| *kind == f.kind && *url == f.url)
+        })
+    });
+    outbox::commit(fw_dir, config, fetched, deliver, now, &mut report);
     report
 }
 
@@ -764,10 +731,7 @@ impl XWatcher {
             .spawn(move || {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let now = Utc::now();
-                    let stamp = now.to_rfc3339();
-                    let mut deliver = |thread: &str, payload: Value| {
-                        inbox.push(thread, KIND_ACCOUNT_WATCH_ITEM, payload, stamp.clone()) != 0
-                    };
+                    let mut deliver = |batch: &PendingWakes| batch.submit(&inbox);
                     run_tick(
                         &slot.0.fw_dir,
                         slot.0.fetcher.as_ref(),

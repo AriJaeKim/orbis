@@ -13,7 +13,8 @@ const MAX_LINK_BYTES: usize = 2048;
 /// X status IDs are decimal snowflakes of at most 19 digits.
 const MAX_STATUS_ID_DIGITS: usize = 20;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct FeedItem {
     pub id: String,
     pub title: String,
@@ -44,6 +45,15 @@ fn http_link(raw: &str) -> Option<String> {
     let lower = link.to_ascii_lowercase();
     (lower.starts_with("https://") || lower.starts_with("http://"))
         .then(|| clip(link.to_owned(), MAX_LINK_BYTES))
+}
+
+impl FeedItem {
+    pub(super) fn valid(&self) -> bool {
+        !self.id.is_empty()
+            && self.id.len() <= MAX_ID_BYTES
+            && self.title.len() <= MAX_TITLE_BYTES
+            && self.link.as_deref().is_none_or(|s| http_link(s).as_deref() == Some(s))
+    }
 }
 
 fn finish(id: String, title: String, link: Option<String>) -> Option<FeedItem> {

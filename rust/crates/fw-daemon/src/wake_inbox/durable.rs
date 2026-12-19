@@ -5,6 +5,7 @@
 //! terminal merged/closed wakes in `pr-wake-outbox.json` (the format older binaries read)
 //! and non-terminal check, conflict and review wakes in `pr-wake-events.json`, which older
 //! binaries ignore, so a rollback keeps reading the terminal file.
+//! Account events and the most recent batch receipt share one atomic sidecar.
 use super::*;
 use crate::storage;
 use std::{
@@ -34,11 +35,27 @@ impl Disk {
         self.path.with_file_name(PR_EVENTS_FILE)
     }
 
-    fn save(&self, state: &InboxState, previous: Vec<(u64, bool)>) -> io::Result<()> {
+    fn save(&self, state: &InboxState, previous: Sidecars) -> io::Result<()> {
         if state.sequence == u64::MAX {
             return Err(storage::invalid("outbox sequence exhausted"));
         }
-        let changed = previous != pr_keys(state);
+        let current = Sidecars::from_state(state, true, true);
+        let changed = previous.pr != current.pr;
+        if changed && !previous.pr_available {
+            return Err(storage::invalid("PR outbox unavailable"));
+        }
+        let accounts = if previous.account != current.account || previous.last_batch != current.last_batch {
+            if !previous.account_available {
+                return Err(storage::invalid("account outbox unavailable"));
+            }
+            let bytes = account::encode(state)?;
+            if bytes.len() > MAX_BYTES {
+                return Err(storage::invalid("account outbox size exceeded"));
+            }
+            Some(bytes)
+        } else {
+            None
+        };
         let encode_rows = |keep: fn(&RetainedEvent) -> bool| -> io::Result<Vec<u8>> {
             let rows: Vec<_> = state.events.iter().filter(|r| keep(r)).collect();
             let bytes = serde_json::to_vec(&rows)?;
@@ -52,25 +69,44 @@ impl Disk {
         } else {
             None
         };
-        // Reserve cursors first under the shared lock. A failed PR write can
-        // leave a gap, but rollback binaries will never reuse a PR cursor.
+        // Persist the cursor before any sidecar. A failed write leaves a gap,
+        // but rollback binaries will never reuse the reserved sequence.
         storage::atomic(&self.path, &encode(state)?, None)?;
         if let Some((terminal, events)) = wakes {
             storage::atomic(&self.pr_path(), &terminal, None)?;
             storage::atomic(&self.pr_events_path(), &events, None)?;
         }
+        if let Some(bytes) = accounts {
+            storage::atomic(&self.path.with_file_name(account::FILE), &bytes, None)?;
+        }
         Ok(())
     }
 }
 
-// Event payloads are immutable after insertion.
-fn pr_keys(state: &InboxState) -> Vec<(u64, bool)> {
-    state
-        .events
-        .iter()
-        .filter(|r| durable_pr(r))
-        .map(|r| (r.event.sequence, r.applied_to_prompt))
-        .collect()
+// Event payloads are immutable after insertion. Never replace an unreadable sidecar.
+#[derive(PartialEq)]
+struct Sidecars {
+    pr: Vec<(u64, bool)>,
+    account: Vec<(u64, bool)>,
+    last_batch: Option<String>,
+    pr_available: bool,
+    account_available: bool,
+}
+
+impl Sidecars {
+    fn from_state(state: &InboxState, pr_available: bool, account_available: bool) -> Self {
+        let keys = |keep: fn(&RetainedEvent) -> bool| {
+            state.events.iter().filter(|r| keep(r))
+                .map(|r| (r.event.sequence, r.applied_to_prompt)).collect()
+        };
+        Self {
+            pr: keys(durable_pr),
+            account: keys(account::is_account),
+            last_batch: state.last_account_batch.clone(),
+            pr_available,
+            account_available,
+        }
+    }
 }
 
 const VERSION: u8 = 1;
@@ -89,7 +125,7 @@ struct Snapshot {
 }
 
 impl Disk {
-    fn read(&self) -> io::Result<(InboxState, bool)> {
+    fn read(&self) -> io::Result<(InboxState, Sidecars)> {
         let mut state = InboxState::default();
         match storage::read(&self.path, MAX_BYTES) {
             Ok(bytes) => {
@@ -165,15 +201,18 @@ impl Disk {
                 false
             }
         };
-        Ok((state, pr_available))
+        let accounts = match self.read_accounts(&mut state) {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("warning: account wake outbox unavailable: {err}");
+                false
+            }
+        };
+        let before = Sidecars::from_state(&state, pr_available, accounts);
+        Ok((state, before))
     }
 
-    fn read_pr(
-        &self,
-        state: &mut InboxState,
-        path: &Path,
-        expected: fn(&RetainedEvent) -> bool,
-    ) -> io::Result<()> {
+    fn read_sidecar<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
         match storage::read(path, MAX_BYTES) {
             Ok(bytes) => {
                 let value = fw_core::json::parse_strict(
@@ -183,41 +222,69 @@ impl Disk {
                         ..Default::default()
                     },
                 )
-                .map_err(|_| storage::invalid("invalid PR outbox"))?;
-                let rows: Vec<RetainedEvent> = serde_json::from_value(value)?;
-                // Pinned wakes can predate discarded_through, including after rollback.
-                let mut previous = 0;
-                let delegates: HashSet<_> = state.events.iter().map(|r| r.event.sequence).collect();
-                for row in &rows {
-                    let seq = row.event.sequence;
-                    if seq <= previous
-                        || seq > state.sequence
-                        || delegates.contains(&seq)
-                        || crate::threads::validate_id(&row.event.thread_id).is_err()
-                        || !expected(row)
-                        || !row.completed_batch_runs.is_empty()
-                    {
-                        return Err(storage::invalid("invalid PR outbox entry"));
-                    }
-                    previous = seq;
-                }
-                state.events.extend(rows);
-                state
-                    .events
-                    .make_contiguous()
-                    .sort_by_key(|r| r.event.sequence);
-                state.trim_history();
+                .map_err(|_| storage::invalid("invalid wake sidecar"))?;
+                Ok(Some(serde_json::from_value(value)?))
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
+    }
+
+    fn read_pr(
+        &self,
+        state: &mut InboxState,
+        path: &Path,
+        expected: fn(&RetainedEvent) -> bool,
+    ) -> io::Result<()> {
+        if let Some(rows) = Self::read_sidecar(path)? {
+            Self::join_rows(state, rows, expected)?;
+        }
+        Ok(())
+    }
+
+    fn read_accounts(&self, state: &mut InboxState) -> io::Result<()> {
+        let path = self.path.with_file_name(account::FILE);
+        if let Some(saved) = Self::read_sidecar::<account::Saved>(&path)? {
+            if !account::valid_id(&saved.last_batch) {
+                return Err(storage::invalid("invalid account batch"));
+            }
+            Self::join_rows(state, saved.events, account::valid_row)?;
+            state.last_account_batch = Some(saved.last_batch);
+        }
+        Ok(())
+    }
+
+    fn join_rows(
+        state: &mut InboxState,
+        rows: Vec<RetainedEvent>,
+        expected: fn(&RetainedEvent) -> bool,
+    ) -> io::Result<()> {
+        // Pinned wakes can predate discarded_through, including after rollback.
+        let mut previous = 0;
+        let reserved: HashSet<_> = state.events.iter().map(|r| r.event.sequence).collect();
+        for row in &rows {
+            let seq = row.event.sequence;
+            if seq <= previous
+                || seq > state.sequence
+                || reserved.contains(&seq)
+                || crate::threads::validate_id(&row.event.thread_id).is_err()
+                || !expected(row)
+                || !row.completed_batch_runs.is_empty()
+            {
+                return Err(storage::invalid("invalid wake sidecar entry"));
+            }
+            previous = seq;
+        }
+        state.events.extend(rows);
+        state.events.make_contiguous().sort_by_key(|r| r.event.sequence);
+        state.trim_history();
         Ok(())
     }
 }
 
 impl InboxState {
     // Disk owns all issued cursors, acknowledgements, and completed runs.
-    // Nonterminal PR payloads and not-yet-completed batch registrations are process local.
+    // Transient messages and not-yet-completed batch registrations are process local.
     fn merge_local(&mut self, local: &Self) -> io::Result<()> {
         if self.sequence < local.sequence || self.discarded_through < local.discarded_through {
             return Err(storage::invalid("outbox cursor regressed"));
@@ -280,9 +347,8 @@ impl WakeInbox {
             path: dir.join("completion-outbox.json"),
         };
         let _lock = disk.lock()?;
-        let (mut state, _) = disk.read()?;
+        let (mut state, previous) = disk.read()?;
         if !shared_state && !state.batches.is_empty() {
-            let previous = pr_keys(&state);
             for (key, group) in std::mem::take(&mut state.batches) {
                 state.publish_batch(key, group, true);
             }
@@ -310,15 +376,10 @@ impl WakeInbox {
             return Ok(change(state));
         };
         let _lock = disk.lock()?;
-        let (mut staged, pr_available) = disk.read()?;
-        let previous = pr_keys(&staged);
+        let (mut staged, previous) = disk.read()?;
         staged.merge_local(state)?;
         staged.flush_expired(Instant::now());
         let result = change(&mut staged);
-        // Never overwrite a sidecar we could not read, even on a transient error.
-        if !pr_available && previous != pr_keys(&staged) {
-            return Err(storage::invalid("PR outbox unavailable"));
-        }
         disk.save(&staged, previous)?;
         *state = staged;
         Ok(result)
@@ -362,7 +423,7 @@ pub(super) fn durable_pr(row: &RetainedEvent) -> bool {
 }
 
 pub(super) fn is_durable(row: &RetainedEvent) -> bool {
-    !row.completed_batch_runs.is_empty() || durable_pr(row)
+    !row.completed_batch_runs.is_empty() || durable_pr(row) || account::is_account(row)
 }
 
 /// Sequences of the oldest unapplied non-terminal PR wakes beyond

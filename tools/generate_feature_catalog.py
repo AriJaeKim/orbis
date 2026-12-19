@@ -193,6 +193,21 @@ def evidence(settings, tools):
 
     delegation_status = wiring_status(delegation_wiring)
     daemon = "rust/crates/fw-daemon/src"
+    watch_status = wiring_status((
+        ("web/index.html", "/assets/x_watch_panel.js"),
+        ("web/assets/x_watch_panel.js", "V1_ROUTES.patchXWatch"),
+        ("web/assets/x_watch_panel.js", "V1_ROUTES.getXWatch"),
+        (f"{daemon}/http/preflighted_dispatch.rs", "x_watch::respond("),
+        (f"{daemon}/runtime/daemon_loop.rs", "x_watcher.spawn_tick_if_due("),
+        (f"{daemon}/x_watch/outbox.rs", "inbox.push_account_batch("),
+        (f"{daemon}/wake_inbox/durable.rs", "self.read_accounts("),
+        (f"{daemon}/web_host_routes.rs", "self.inbox.mark_applied_to_prompt("),
+    ))
+    details[PLATFORM].append(
+        f"**Account Watch** · {watch_status}. Use Settings > Account Watch to add accounts, edit feeds and change polling intervals. "
+        "The first poll records existing posts. New alerts wait in the saved configuration until the target thread’s inbox "
+        "accepts the batch. Restarting retries the same batch without fetching those posts again."
+    )
     classification_status = wiring_status((
         (f"{daemon}/auto_policy.rs", "store.classify_with_backend(&req)"),
         (f"{daemon}/auto_policy.rs", "policy.classify_for_auto(Some(self)"),
