@@ -92,7 +92,8 @@ describe("Pro power air-gap preference", () => {
 
   it("reads and patches only the preference without asserting dispatcher enforcement", async () => {
     const patches = daemon(true, true);
-    const getToggle = async () => await screen.findByRole("checkbox", airGap) as HTMLInputElement;
+    // First mount includes the real lazy chunk, which competes with parallel test workers on cold starts.
+    const getToggle = async () => await screen.findByRole("checkbox", airGap, { timeout: 3000 }) as HTMLInputElement;
     expect((await getToggle()).checked).toBe(true);
     fireEvent.click(await getToggle());
     expect((await getToggle()).checked).toBe(false);
@@ -105,7 +106,7 @@ describe("Pro power air-gap preference", () => {
 
   it("refuses an unconfirmed disable until the preference is reloaded", async () => {
     const patches = daemon(true, false);
-    fireEvent.click(await screen.findByRole("checkbox", airGap));
+    fireEvent.click(await screen.findByRole("checkbox", airGap, { timeout: 3000 }));
     await screen.findByText(/Could not confirm all changes/);
     expect(patches).toEqual([{ air_gap_mode: false }]);
     expect(screen.queryByRole("checkbox", airGap)).toBeNull();

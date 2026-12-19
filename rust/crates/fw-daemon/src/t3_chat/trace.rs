@@ -4,7 +4,7 @@ use super::*;
 const TRACE_CHARS: usize = 16_384;
 
 fn clipped(text: &str) -> String {
-    let safe = redact_text(text);
+    let safe = redact_secrets_only(text);
     match safe.char_indices().nth(TRACE_CHARS) {
         Some((end, _)) => format!("{}?", &safe[..end]),
         None => safe,

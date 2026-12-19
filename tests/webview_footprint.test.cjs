@@ -423,6 +423,7 @@ test("pinned threads render above recent T3 threads in All and Running views and
     allThreads,
     archivedThreads: [],
     allSchedules: [],
+    allDelegates: [],
     t3Page: [{ id: "t3-1", title: "T3 Alpha", status: "running" }, { id: "t3-2", title: "T3 Beta", status: "idle" }],
     t3RunningThreads: () => [{ id: "t3-run", title: "T3 Running", status: "running" }],
     searchInput: { value: "" },
