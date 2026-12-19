@@ -8,8 +8,8 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | --- | --- |
 | Workspace crates | 7 |
 | API route families | 67 |
-| API paths | 248 |
-| API operations (excluding HEAD) | 321 |
+| API paths | 249 |
+| API operations (excluding HEAD) | 322 |
 | MCP tools | 65 |
 | CLI commands | 15 |
 | Web tabs | 5 |
@@ -26,7 +26,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **208 of 221** distinct literals or dynamic prefixes across the full API. **31 of 31** desktop panels have reachable mounts before behavioral overrides. The scorecard uses registered, called successors for /api/(root), /api/hooks, /api/local-llm. The legacy URLs have no callers. Static checks determine **316** entries. Manifest overrides determine **9** entries.
+Found client requests for **209 of 222** distinct literals or dynamic prefixes across the full API. **31 of 31** desktop panels have reachable mounts before behavioral overrides. The scorecard uses registered, called successors for /api/(root), /api/hooks, /api/local-llm. The legacy URLs have no callers. Static checks determine **316** entries. Manifest overrides determine **9** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -246,7 +246,7 @@ Counts exclude inline Rust tests and nested integration helpers.
 | runtime-requests | `/v1/runtime-requests`, `/v1/runtime-requests/{id}/cancel`, `/v1/runtime-requests/{id}/consume` |
 | skills | `/v1/skills` |
 | team | `/v1/team/invite`, `/v1/team/role`, `/v1/team/roster` |
-| turns | `/v1/turns/events` |
+| turns | `/v1/turns/events`, `/v1/turns/settlement` |
 | ui | `/v1/ui/theme` |
 | x-watch | `/v1/x-watch` |
 
