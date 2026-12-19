@@ -111,6 +111,21 @@ fn family(provider: &str, id: &str) -> String {
     .into()
 }
 
+pub(crate) fn apply_model_options(id: &str, row: &mut Value) {
+    use fw_core::direct_cli_runner::{CARBON_DEFAULT, CARBON_EFFORTS, is_carbon};
+    if id == "gemini-helium" {
+        row["label"] = json!("Gemini Helium");
+        row["supported_effort_levels"] = json!(["low", "medium", "high", "xhigh"]);
+        row["default_effort"] = json!("high");
+        row["option_key"] = json!("thought_level");
+    } else if is_carbon(id) {
+        row["label"] = json!("Gemini 4 Carbon");
+        row["supported_effort_levels"] = json!(CARBON_EFFORTS);
+        row["default_effort"] = json!(CARBON_DEFAULT);
+        row["option_key"] = json!("thought_level");
+    }
+}
+
 impl Model {
     fn new(provider: &str, id: &str, now: DateTime<Utc>) -> Self {
         let family = family(provider, id);
@@ -148,6 +163,7 @@ impl Model {
     fn view(&self) -> Value {
         let mut v = json!(self);
         v.as_object_mut().unwrap().remove("samples");
+        apply_model_options(&self.model_id, &mut v);
         v
     }
 }
@@ -257,25 +273,40 @@ impl ModelRegistry {
         if !valid_id(provider) {
             return Err(Error::Invalid);
         }
+        self.ingest_catalog(models.into_iter().map(|(id, caps)| (provider, id, caps)), now)
+    }
+
+    pub(crate) fn ingest_catalog<'a, I: AsRef<str>>(
+        &self,
+        models: impl IntoIterator<Item = (&'a str, I, Capabilities)>,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
         self.edit(|doc| {
             let before = doc.models.len();
             let mut positions: std::collections::HashMap<_, _> = doc
                 .models
                 .iter()
                 .enumerate()
-                .filter(|(_, m)| m.provider_id == provider)
-                .map(|(i, m)| (m.model_id.clone(), i))
+                .map(|(i, m)| ((m.provider_id.clone(), m.model_id.clone()), i))
                 .collect();
-            for (id, caps) in models {
+            for (provider, id, caps) in models {
+                if !valid_id(provider) {
+                    return Err(Error::Invalid);
+                }
+                let id = id.as_ref();
                 if !valid_id(id) || !caps.valid() {
                     continue;
                 }
-                let i = *positions.entry(id.into()).or_insert_with(|| {
+                let i = *positions.entry((provider.into(), id.into())).or_insert_with(|| {
                     doc.models.push(Model::new(provider, id, now));
                     doc.models.len() - 1
                 });
                 let m = &mut doc.models[i];
                 if !m.efficiency_profile.pinned_by_user && m.source != Source::UserCustom {
+                    if caps != Capabilities::default() {
+                        // Catalog evidence is not a usage sample.
+                        m.probe_status = Status::Observed;
+                    }
                     m.capabilities.fill(caps);
                     m.refresh();
                 }

@@ -17,6 +17,8 @@ function dom(fetchImpl) {
     return {
       tag, children: [], setAttribute() {}, showModal() {},
       remove() { this.removed = true; },
+      fire(type) { return listeners[type]?.(); },
+      replaceWith(text) { this.replaced = text; },
       focus() { this.focused = true; },
       close() { listeners.close?.(); },
       click() { return listeners.click?.(); },
@@ -162,6 +164,75 @@ test("saved generated media renders through the authenticated raster route on ev
   }
 });
 
+test("real home paths and legacy %USERPROFILE% image links render through the raster route", () => {
+  const { document, window, appendInlineRich } = dom();
+  const users = ["C:", "Users", "demo"].join("/");
+  const cases = [
+    ["![shot](" + users + "/Documents/Yura/a.png)", "C%3A%2FUsers%2Fdemo%2FDocuments%2FYura%2Fa.png"],
+    ["![shot](file:///" + users + "/Documents/Yura/a.png)", "C%3A%2FUsers%2Fdemo%2FDocuments%2FYura%2Fa.png"],
+    ["![shot](%USERPROFILE%/Documents/Yura/a%20b.png)", "%25USERPROFILE%25%2FDocuments%2FYura%2Fa%20b.png"],
+    ["`%userprofile%\\Documents\\Yura\\a.png`", "%25USERPROFILE%25%2FDocuments%2FYura%2Fa.png"],
+  ];
+  for (const [text, encoded] of cases) {
+    const root = document.createElement("div");
+    appendInlineRich(root, text);
+    assert.equal(root.children[0]?.children[0]?.src, "/v1/media/local?path=" + encoded, text);
+  }
+  for (const bad of ["%USERPROFILE%/../x.png", "%USERPROFILE%/C:/x.png", "%USERPROFILE%//host/x.png",
+    "%USERPROFILE%/a.svg"]) {
+    assert.equal(window.fwThreadMedia.append(null, bad, "x"), false, bad);
+  }
+});
+
+test("sent photos use portable IDs and inline fallback bytes stay out of saved messages", () => {
+  const { document, window, appendInlineRich } = dom();
+  const root = document.createElement("div");
+  const attachments = [{ name: "x](bad)", upload_id: "att-one.png" }, { upload_id: "att-../../x.png" },
+    { upload_id: "att-file.pdf" }, { data_url: "data:image/jpeg;base64,YQ==" }, { data_url: "data:image/svg+xml;base64,YQ==" }];
+  const message = window.fwThreadMedia.withUploads("photo", attachments);
+  assert.equal(message, "photo\n\n![Attached image](/v1/uploads/att-one.png)");
+  appendInlineRich(root, message.split("\n\n")[1]);
+  window.fwThreadMedia.appendInlineUploads(root, attachments);
+  assert.deepEqual(root.children.filter(b => b.className === "fw-media-thumb").map(b => b.children[0].src), [
+    "/v1/uploads/att-one.png", attachments[3].data_url
+  ]);
+});
+
+test("private media retries with a same-origin authenticated fetch and releases its object URL", async () => {
+  const { document, window, calls, ...context } = dom(async () => ({
+    ok: true, headers: { get: () => "image/png" }, blob: async () => "bytes"
+  }));
+  const revoked = [];
+  const sandbox = vm.createContext({ document, window, fwPrivateFetch: context.fwPrivateFetch,
+    URL: { createObjectURL: bytes => "blob:" + bytes, revokeObjectURL: url => revoked.push(url) } });
+  vm.runInContext(read("assets/thread_media.js"), sandbox);
+  const root = document.createElement("div");
+  window.fwThreadMedia.append(root, "file:///C:/repo/a%20b.png", "preview");
+  const img = root.children[0].children[0];
+  await img.fire("error");
+  assert.deepEqual(calls, ["/v1/media/local?path=C%3A%2Frepo%2Fa%20b.png"]);
+  assert.equal(img.src, "blob:bytes");
+  img.fire("load");
+  assert.deepEqual(revoked, ["blob:bytes"]);
+});
+
+test("agent image paths handle workspace names, relative files, and standalone paths without remote requests", () => {
+  const { document, window, appendInlineRich } = dom();
+  const root = document.createElement("div");
+  appendInlineRich(root, "![x](workspace://repo/images/photo.jpg)");
+  appendInlineRich(root, "![x](./images/photo.webp)");
+  assert.ok(window.fwThreadMedia.standalone(root, "C:\\workspace\\a b.png"));
+  assert.ok(window.fwThreadMedia.standalone(root, "output/imagegen/chart.png"));
+  assert.deepEqual(root.children.filter(b => b.className === "fw-media-thumb").map(b => b.children[0].src),
+    ["workspace://repo/images/photo.jpg", "images/photo.webp", "C:/workspace/a b.png", "output/imagegen/chart.png"]
+      .map(path => "/v1/media/local?path=" + encodeURIComponent(path)));
+  for (const path of ["file://host/share.png", "//host/share.png", "/v1/uploads/../secret.png",
+    "workspace://repo/%2e%2e/x.png", "https://bad/a.jpg", "file:///bad%zz.png", "x.svg"]) {
+    assert.equal(window.fwThreadMedia.append(root, path, "bad"), false, path);
+  }
+  assert.match(html, /window\.fwRenderRichText\(bodyDiv, txt\)/);
+});
+
 test("decision engine off routes Auto to a selected provider and preserves explicit pins", () => {
   const code = section('const direct = $("orchDecision")?.value;', "const clarifyOn = getAskClarify()");
   const run = (provider, direct, submitOpts = { livePrompt: "prompt" }) => vm.runInNewContext("(function(){" + code + "return sel;})()", {
@@ -226,5 +297,65 @@ test("edited dashboard scripts compile in their original scopes", () => {
     "function fwNormalizeRagTrace(", "const ragStatusRaw ="];
   for (const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
     if (markers.some(marker => match[1].includes(marker))) new vm.Script(match[1]);
+  }
+});
+test("both upload URL forms use the canonical endpoint directly", () => {
+  const { document, window } = dom();
+  for (const prefix of ["api", "v1"]) {
+    const root = document.createElement("div");
+    window.fwThreadMedia.append(root, "/" + prefix + "/uploads/att-a.png", "photo");
+    assert.equal(root.children[0].children[0].src, "/v1/uploads/att-a.png");
+  }
+});
+
+test("attachment lines validate mixed paths and download from the card and zoom", async () => {
+  const { document, window, calls, fwPrivateFetch } = dom(async () => ({
+    ok: true, blob: async () => ({ type: "image/jpeg" })
+  }));
+  const revoked = [];
+  vm.runInNewContext(read("assets/thread_media.js"), {
+    document, window, fwPrivateFetch, setTimeout: fn => fn(),
+    URL: { createObjectURL: () => "blob:photo", revokeObjectURL: url => revoked.push(url) }
+  });
+  const root = document.createElement("div");
+  const render = line => window.fwThreadMedia.standalone(root, line);
+  for (const path of ["a.txt", "a.pdf", "a.json", "../a.png", "https://example.org/a.png"]) {
+    assert.equal(render("Attached file: " + path), false);
+  }
+  assert.equal(root.children.length, 0);
+  assert.ok(render("  aTTached File:  C:/uploads\\my photo.JPG  "));
+  const [thumb, download] = root.children;
+  const src = "/v1/media/local?path=C%3A%2Fuploads%2Fmy%20photo.JPG";
+  assert.equal(thumb.children[0].src, src);
+  assert.equal(download.textContent, "Download");
+  await download.click();
+  thumb.click();
+  const dialog = document.body.children[1];
+  await dialog.children.find(node => node.textContent === "Download").click();
+  assert.deepEqual(calls, [src, src]);
+  for (const link of document.body.children.filter(node => node.tag === "a")) {
+    assert.equal(link.download, "my photo.jpg");
+    assert.equal(link.removed, true);
+  }
+  assert.deepEqual(revoked, ["blob:photo", "blob:photo"]);
+});
+
+test("private image fetch accepts only same-origin upload and T3 image routes", async () => {
+  const calls = [];
+  const window = {};
+  vm.runInNewContext(section("window.fwPrivateFetch =", "window.sendProjectPrompt ="), {
+    window, URL, Headers, location: { origin: "https://app.example" },
+    harnessBearer: true, harnessHeaders: () => ({ Authorization: "test" }),
+    fetch: (path, options) => calls.push({ path, options })
+  });
+  for (const path of ["/v1/uploads/att-one.png", "/v1/integrations/t3/attachments/a_1"]) {
+    await window.fwPrivateFetch(path);
+    const { options } = calls.at(-1);
+    assert.equal(options.headers.get("Authorization"), "test");
+    assert.equal(options.redirect, "error");
+  }
+  for (const path of ["https://other.example/v1/uploads/att-one.png",
+    "/v1/uploads/att-a.svg", "/v1/integrations/t3/attachments/a/b"]) {
+    assert.throws(() => window.fwPrivateFetch(path), /Unexpected private API route/);
   }
 });

@@ -853,6 +853,7 @@ dependencies = [
  "libc",
  "memchr",
  "ort",
+ "quick-xml",
  "rcgen",
  "rusqlite",
  "rustix",
@@ -861,8 +862,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sysinfo",
  "tokenizers",
  "toml_edit",
+ "url",
  "webpki-roots",
  "windows-sys 0.61.2",
  "zstd",
@@ -1627,6 +1630,15 @@ name = "pulp-wasm-simd-flag"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d8f70e07b9c3962945a74e59ca1c511bba65b6419468acc217c457d93f3c740"
+
+[[package]]
+name = "quick-xml"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "quote"

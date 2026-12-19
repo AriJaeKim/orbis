@@ -6,6 +6,8 @@ use super::*;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromptRequest {
+    #[serde(default, rename = "async")]
+    pub asynchronous: bool,
     #[serde(default, deserialize_with = "crate::http::client_request_id")]
     pub client_request_id: Option<String>,
     #[serde(default)]
@@ -143,6 +145,11 @@ pub(super) fn retry_trace_detail(err: &PromptError) -> String {
         }
         PromptError::ForbiddenModel(_) => "forbidden_model: The provider rejected the model.".to_owned(),
         PromptError::Backend(raw) => {
+            if let Some(exit) = CliExit::parse(raw)
+                && let Some(msg) = exit.actionable_message()
+            {
+                return format!("cli_failed: {msg}");
+            }
             let f = BackendFailure::classify(raw);
             format!("{}: {}", f.reason(), f.message())
         }
@@ -293,6 +300,9 @@ pub(super) fn cli_error_response(status: u16, mut error: Value, raw: &str) -> Re
     if let Some(exit) = CliExit::parse(raw) {
         if status == 502 {
             error["detail"] = json!(exit.failure_category);
+            if let Some(msg) = exit.actionable_message() {
+                error["message"] = json!(msg);
+            }
         }
         if let (Some(fields), Value::Object(receipt)) = (error.as_object_mut(), json!(exit)) {
             fields.extend(receipt);

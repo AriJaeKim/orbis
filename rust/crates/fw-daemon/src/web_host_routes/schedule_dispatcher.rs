@@ -133,6 +133,13 @@ impl PromptExecutorScheduleDispatcher {
         }
     }
 
+    pub(crate) fn with_colab_controller(mut self, controller: Arc<dyn ColabController>) -> Self {
+        if let SchedulePromptExecutor::Harness(exec) = self.executor {
+            self.executor = SchedulePromptExecutor::Harness(exec.with_colab_controller(controller));
+        }
+        self
+    }
+
     /// Return the scheduled CLI runner timeout when constructed via [`Self::for_harness`].
     #[must_use]
     pub fn cli_timeout(&self) -> Option<Duration> {
@@ -148,6 +155,7 @@ impl PromptExecutorScheduleDispatcher {
         &self,
         req: &ResolvedPromptRequest,
         is_orchestrator: bool,
+        exclude_provider: Option<&str>,
     ) -> Result<PromptExecutionOutput, PromptError> {
         let no_provider = || PromptError::Unavailable(NO_TOOL_CAPABLE_PROVIDER.to_owned());
         let (status, mut providers) = self
@@ -155,6 +163,9 @@ impl PromptExecutorScheduleDispatcher {
             .as_ref()
             .and_then(|f| f())
             .ok_or_else(no_provider)?;
+        if let Some(excluded) = exclude_provider {
+            disable_provider_in_map(&mut providers, excluded);
+        }
         let memory = (self.memory_fn)();
         let state = self.toggles.as_ref().and_then(|store| store.load().ok());
         let policy = schedule_runner::admission::schedule_policy(req, state.as_ref());
@@ -207,9 +218,23 @@ impl PromptExecutorScheduleDispatcher {
 /// A rejected login or unavailable transport may change endpoints within Auto.
 pub(crate) fn schedule_can_fail_over(err: &PromptError) -> bool {
     match err {
-        PromptError::Unavailable(_) | PromptError::Busy(_) => true,
+        PromptError::Unavailable(code) => matches!(
+            code.as_str(),
+            "cli_not_found" | "cli_spawn_failed" | "cli_shell_unavailable"
+                | "provider_home_unavailable" | "codex_api_unavailable"
+                | "codex_api_profile_unavailable" | "harness_secret_missing"
+                | "harness service unavailable" | "upstream_connect_failed"
+                | "claude_ml_context_excluded" | "ml_provider_excluded"
+        ) || code.starts_with("cli_spawn_failed: "),
+        PromptError::Busy(_) => true,
         // A quota rejection before launch is safe. A CLI may exhaust quota mid-task.
-        PromptError::QuotaExhausted(raw) => CliExit::parse(raw).is_none(),
+        PromptError::QuotaExhausted(raw) => raw == "quota_exhausted",
+        // Harness 502 responses carry a machine code. A generic backend error,
+        // nonzero CLI exit, or write/read failure cannot prove non-execution.
+        PromptError::Backend(raw) if matches!(
+            raw.as_str(), "quota_exhausted" | "cli_not_found" | "cli_spawn_failed" | "launch_failed"
+                | "upstream_connect_failed"
+        ) => true,
         PromptError::Backend(raw) => CliExit::parse(raw).is_some_and(|exit| {
             matches!(exit.failure_category.as_str(), "auth_error" | "authentication")
         }),

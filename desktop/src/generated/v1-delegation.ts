@@ -13,19 +13,26 @@ export type CheckStatus = "passed" | "failed" | "skipped";
 export type Delegate = {
   capability_grant?: CapabilityGrant | null;
   delegation_depth?: number | null;
+  error?: string | null;
   execution_role?: ExecutionRole;
+  exit_code?: number | null;
   id: string;
   model: string;
   parent_run_id?: string | null;
   parent_thread_id: string;
+  peer_receipt?: PeerReceipt | null;
   provider: string;
+  remote_id?: string | null;
   restart_continuation?: unknown;
   result_receipt?: ResultReceipt | null;
   root_task_id?: string | null;
   seat_id?: string | null;
   state: string;
   summary?: string | null;
+  target_node?: string | null;
   task_packet?: TaskPacket | null;
+  transcript?: string | null;
+  truncated?: boolean | null;
   updated_at: string;
   worktree?: string | null;
 };
@@ -36,6 +43,7 @@ export type DelegateRequest = {
   batch_size?: number | null;
   capability_grant?: CapabilityGrant | null;
   client_request_id?: string;
+  effort?: string | null;
   execution_role?: ExecutionRole | null;
   id?: string | null;
   isolation?: string | null;
@@ -46,8 +54,10 @@ export type DelegateRequest = {
   prompt: string;
   prompt_context?: string | null;
   provider: string;
+  remote_project_id?: string | null;
   repo_path?: string | null;
   required_capabilities?: Array<string>;
+  reviewer_family?: AuthorProvider | null;
   risk_level?: RiskLevel | null;
   scope_size?: ScopeSize | null;
   seat_id?: string | null;
@@ -63,9 +73,19 @@ export type DelegateResponse = {
   command_plan?: unknown;
   delegate: Delegate;
   isolation?: unknown;
+  routing?: DelegateRouting | null;
   routing_reason?: string | null;
   schema_version: number;
   target_node?: string | null;
+};
+export type DelegateRouting = {
+  effort?: string | null;
+  fallbacks_attempted: Array<string>;
+  mode: string;
+  model: string;
+  provider: string;
+  reason: string;
+  target_node: string;
 };
 export type DelegatesResponse = {
   delegates: Array<Delegate>;
@@ -73,6 +93,11 @@ export type DelegatesResponse = {
 };
 export type DispatchTaskKind = "review" | "blind_review" | "implementation" | "fix" | "mechanical" | "research" | "verification";
 export type ExecutionRole = "orchestrator" | "worker";
+export type PeerReceipt = {
+  duration_ms?: number | null;
+  status: ReceiptStatus;
+  summary: string;
+};
 export type PermissionMode = "read_only" | "supervised" | "auto_accept_edits" | "auto" | "full_access";
 export type ReceiptCheck = {
   detail?: string | null;

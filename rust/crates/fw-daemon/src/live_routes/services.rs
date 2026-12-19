@@ -259,6 +259,7 @@ impl LiveSnapshotCacheState {
 /// Optional live/RAG/provider-test/export-import/service-probe/hardware/pr-snapshot/fleet backends wired into HTTP.
 #[derive(Clone)]
 pub struct LiveServices {
+    pub(crate) colab: Option<Arc<dyn crate::colab_routes::ColabController>>,
     pub(crate) runtime_capabilities: Option<crate::runtime_capabilities::RuntimeCapabilities>,
     pub(crate) bridge_userdata: Option<PathBuf>,
     pub provider_tester: Option<Arc<dyn ProviderTestBackend>>,
@@ -286,6 +287,7 @@ pub struct LiveServices {
 impl Default for LiveServices {
     fn default() -> Self {
         Self {
+            colab: None,
             provider_tester: None,
             rag: None,
             export_import: None,

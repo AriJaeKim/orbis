@@ -50,7 +50,7 @@ pub(crate) fn model_for(
             Some(("bonsai-2.5-27b", EffortLevel::Low))
         }
         (ModelTier::Lightweight, ProviderKind::Antigravity) => {
-            Some(("gemini-4-hydrogen", EffortLevel::Low))
+            Some(("gemini-helium", EffortLevel::Low))
         }
         (ModelTier::Lightweight, ProviderKind::Codex) => Some(("gpt-6-luna", EffortLevel::Low)),
         (ModelTier::Lightweight, ProviderKind::Claude) => {
@@ -98,7 +98,7 @@ pub(super) fn worker_model(
     } else {
         model
     };
-    let model = if ml_isolation && provider.has_weekly_quota() {
+    let model = if ml_isolation {
         let approved = crate::runner::targets::ml_model(provider.as_str())?;
         if rule
             .and_then(|r| r.pinned_model())

@@ -241,15 +241,38 @@ mod schedule_compute_tests {
         assert_ne!(calls[1].1.as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(calls[2], ("codex".into(), Some("pinned".into())));
     }
+
+    #[test]
+    fn pinned_schedule_normalizes_and_preserves_explicit_reasoning_effort() {
+        let exec = Arc::new(StubPromptExecutor::new("ok"));
+        let d = dispatcher(exec.clone());
+        let mut run = schedule_run_for_fallback_test();
+        run.provider = Some("codex".into());
+        run.compute = None;
+        run.reasoning_effort = Some("  HIGH  ".into());
+        d.dispatch(&run).unwrap();
+        run.reasoning_effort = Some("   ".into());
+        d.dispatch(&run).unwrap();
+        let calls = exec.recorded.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].provider, "codex");
+        assert_eq!(calls[0].effort.as_deref(), Some("high"));
+        assert_eq!(calls[1].effort, None);
+    }
 }
 
 /// A healthy probe with a separately observable transport for scheduled route tests.
 pub(crate) fn schedule_test_harness(
-    status: u16,
+    response: Result<u16, &str>,
     snapshot: Arc<ScheduleCloudSnapshot>,
 ) -> (PromptExecutorScheduleDispatcher, impl Fn() -> Vec<String>) {
     let transport = MockHarnessTransport::ok("local", DEFAULT_QWEN4_LOCAL_MODEL);
-    transport.reply.lock().unwrap().as_mut().unwrap().status = status;
+    match response {
+        Ok(status) => transport.reply.lock().unwrap().as_mut().unwrap().status = status,
+        Err(message) => {
+            *transport.reply.lock().unwrap() = Err(NativeHarnessError::TransportIo(message.into()));
+        }
+    }
     let harness = (*delegate_executor(true, false))
         .clone()
         .with_loopback_runner(Arc::new(NativeHarnessRunner::new(

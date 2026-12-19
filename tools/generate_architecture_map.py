@@ -125,6 +125,7 @@ def tool_groups():
         constants = dict(re.findall(r'const (\w+):\s*&str\s*=\s*"([a-z_0-9]+)"', source))
         names = set(re.findall(r'(?:"name":\s*|descriptor\(\s*)"([a-z_0-9]+)"', source))
         names.update(constants[k] for k in re.findall(r'"name":\s*(\w+)', source) if k in constants)
+        names.update(constants[k] for k in re.findall(r"\b(?:watch|unwatch)\(([A-Z_]+)", source) if k in constants)
         for block in re.findall(r"const NAMES:.*?=\s*&\[(.*?)\]", source, re.S):
             names.update(re.findall(r'"([a-z_0-9]+)"', block))
         if names:
@@ -231,6 +232,7 @@ flowchart TD
     Delegates --> Router
     RAG --> Router
     Meters --> Router
+    Router --> Pacing["Never hold / Never hold (slow) - slow admits one worker on an idle host"]
     Router --> Providers["External / local providers · Claude / Codex / Gemini (AGY) / Qwen4 / Bonsai / Colab"]
     Bridge --> ClientCLI["T3 Code"]
 ```
@@ -301,12 +303,18 @@ clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use 
 | `config.json` | The daemon_rag_sync section controls the opt-in incremental ticker. |
 | `daemon/local-api.json` | Local connection discovery. Keep its contents private. |
 | `index/symbols.sqlite3` | Registered roots, files, symbols and FTS5 search. |
-| `index/docs.sqlite3` | Document chunks and lexical lookup. Private project memories use a separate table in this database. |
+| `index/docs.sqlite3` | Document chunks and lexical lookup. Project entries and routine preferences have private tables outside general document search. |
 
-1. `rag_indexer.rs` scans registered roots. `rag_indexer/purge.rs` removes withdrawn documents and unused managed vectors. Check `GET /v1/rag/sync` for progress and skipped ticks.
+1. `rag_indexer/sweep.rs` scans each available repository in its own transaction and registers project collections. `rag_indexer/purge.rs` removes withdrawn data.
+   `POST /v1/rag/rebuild` scans sources when symbols are missing or `reindex` is true. Check `GET /v1/rag/sync` for sync progress.
 2. `rag_sqlite.rs` reads the SQLite indexes. Keep WAL and shared-memory sidecars with a live database.
 3. `rag_vector_provider.rs` handles vector retrieval. A local loopback embedder supplies query vectors for compact int8 shard search.
 4. `dynamic_rag.rs` combines ranked candidates with reciprocal rank fusion (RRF) in hybrid mode. `fw-core/src/rag_compact.rs` defines the compact format.
+5. The shared packet builder in context_packet.rs reserves mandatory rules first. The daemon reads excluded_paths from rag-policy.json before source access.
+6. project_memory/routine.rs saves explicit browser preferences at dispatch. Task completion archives them. The project memory API returns audit rows and accepts restore requests.
+7. http/peer_export.rs checks the original task before tailnet serialization. Only sanitized learning deltas up to 4 KiB may accompany a peer receipt.
+8. http/peers.rs binds workers to a peer session and rechecks the receiver's project allowlist on handoff.
+   workload_balancer/linked.rs filters results and limits each summary and log excerpt to 8 KiB.
 
 ## Test Suites & CI Verification Gates
 

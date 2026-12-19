@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! Local queue authority. Reconciliation accepts observations, never infers completion from absence.
+mod queue;
+pub(crate) use queue::QueueSync;
 mod routes;
 pub(crate) mod scheduled_actions;
 mod scheduled_work;
@@ -11,6 +13,7 @@ mod tests;
 pub(crate) use routes::{respond, save_prompt};
 pub use scheduled_work::{Backlogged, enqueue_scheduled, schedule_source};
 pub use snapshot::{Document, backlog_documents};
+pub(crate) use snapshot::ActiveBacklogRow;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -45,6 +48,7 @@ pub use fw_contract::work::BacklogEntry as Entry;
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalReceipt {
+    #[serde(deserialize_with = "schema::receipt_kind")]
     pub kind: String,
     pub reference: String,
     pub at: DateTime<Utc>,
@@ -212,12 +216,29 @@ impl Ledger {
         conn.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA recursive_triggers=ON;",
         )?;
-        conn.execute_batch(schema::SCHEMA)?;
+        schema::initialize(&conn)?;
         Ok(Self(conn))
     }
     pub fn open(dir: &Path) -> Result<Self> {
         let path = validate_ledger_dir(dir)?;
         Self::open_validated(&path)
+    }
+    fn open_readonly(dir: &Path, busy_timeout_ms: u64) -> Result<Connection> {
+        crate::storage::verify_dir_no_reparse(dir).map_err(|_| Error::Unavailable)?;
+        let path = dir.join("backlog.sqlite3");
+        if !crate::storage::regular_exists_no_follow(&path).map_err(|_| Error::Unavailable)? {
+            return Err(Error::Missing);
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            crate::storage::regular_exists_no_follow(&dir.join(format!("backlog.sqlite3{suffix}")))
+                .map_err(|_| Error::Unavailable)?;
+        }
+        let conn = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
+        Ok(conn)
     }
     pub fn shared(dir: &Path) -> Result<Arc<Mutex<Self>>> {
         Self::shared_in(
@@ -301,12 +322,7 @@ impl Ledger {
                 }
                 merge(tx, e, &now, "reconcile")?;
             }
-            tx.execute(
-                "INSERT INTO backlog_sync VALUES(1,?1,?2)
-                 ON CONFLICT(singleton) DO UPDATE SET last_reconciled_at=?1,degraded=?2",
-                params![now, degraded],
-            )?;
-            Ok(())
+            record_sync(tx, &now, degraded)
         })
     }
     fn close(&mut self, id: &str, c: Close) -> Result<()> {
@@ -314,7 +330,7 @@ impl Ledger {
         if !matches!(
             (c.status.as_str(), r.kind.as_str()),
             ("done", "merged_pr" | "already_merged_history")
-                | ("dropped", "dropped_by_ariel" | "superseded_by")
+                | ("dropped", "dropped_by_owner" | "superseded_by")
         ) || blank(&r.reference)
             || r.reference.len() > MAX_RECEIPT_REFERENCE_BYTES
             || r.note.len() > MAX_RECEIPT_NOTE_BYTES
@@ -352,6 +368,14 @@ impl Ledger {
         })
     }
 }
+fn record_sync(tx: &Transaction, now: &str, degraded: Option<&str>) -> Result<()> {
+    tx.execute(
+        "INSERT INTO backlog_sync VALUES(1,?1,?2)
+         ON CONFLICT(singleton) DO UPDATE SET last_reconciled_at=?1,degraded=?2",
+        params![now, degraded],
+    )?;
+    Ok(())
+}
 fn event(tx: &Transaction, id: &str, now: &str, kind: &str) -> Result<()> {
     let detail = serde_json::to_string(&snapshot::item(tx, id)?).map_err(|_| Error::Unavailable)?;
     tx.execute(
@@ -360,7 +384,7 @@ fn event(tx: &Transaction, id: &str, now: &str, kind: &str) -> Result<()> {
     )?;
     Ok(())
 }
-fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
+fn validate_entry(e: &Entry) -> Result<String> {
     let repo = normalize_repo(&e.repo)?;
     if blank(&e.title)
         || e.title.len() > MAX_TITLE_BYTES
@@ -383,6 +407,10 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
     {
         return Err(Error::Invalid);
     }
+    Ok(repo)
+}
+fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
+    let repo = validate_entry(e)?;
     let mut stmt = tx.prepare(
         "SELECT id,pr_number FROM backlog_items WHERE repo=?1 AND terminal_receipt_json IS NULL
          AND (pr_number=?2 OR branch=?3) ORDER BY pr_number=?2 DESC",
@@ -390,6 +418,7 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
     let mut matches = stmt.query(params![repo, e.pr_number, e.branch])?;
     let id = if let Some(row) = matches.next()? {
         let id: String = row.get(0)?;
+        if kind == "queue_added" { return Err(Error::Conflict); }
         let old: Option<i64> = row.get(1)?;
         if matches.next()?.is_some() || old.zip(e.pr_number).is_some_and(|(a, b)| a != b) {
             return Err(Error::Conflict);

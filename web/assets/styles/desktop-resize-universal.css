@@ -108,8 +108,11 @@
     outline: 1.5px dashed rgba(96, 165, 250, 0.55) !important;
     outline-offset: -1px;
   }
-  html[data-mode] body .fw-grid-drag-handle {
-    display: none;
+  html[data-mode] body:not(.fw-full-edit) .fw-grid-drag-handle,
+  html[data-mode] body:not(.fw-full-edit) .fw-resize-edge,
+  html[data-mode] body:not(.fw-full-edit) .fw5-tile-handle {
+    display: none !important;
+    pointer-events: none !important;
   }
   html[data-mode] body.fw-full-edit [data-size-card] > .fw-grid-drag-handle,
   html[data-mode] body.fw-full-edit details[data-size-card] > summary > .fw-grid-drag-handle {
@@ -184,9 +187,9 @@
     outline-offset: 1px;
     z-index: 8;
   }
-  html[data-mode] body button.fw-resize-edge[data-axis="x"] { width: 10px !important; max-width: 10px !important; }
-  html[data-mode] body button.fw-resize-edge[data-axis="y"] { height: 10px !important; max-height: 10px !important; bottom: -3px !important; }
-  html[data-mode] body button.fw-resize-edge[data-axis="xy"] { width: 22px !important; height: 22px !important; }
+  html[data-mode] body.fw-full-edit button.fw-resize-edge[data-axis="x"] { width: 10px !important; max-width: 10px !important; }
+  html[data-mode] body.fw-full-edit button.fw-resize-edge[data-axis="y"] { height: 10px !important; max-height: 10px !important; bottom: -3px !important; }
+  html[data-mode] body.fw-full-edit button.fw-resize-edge[data-axis="xy"] { width: 22px !important; height: 22px !important; }
   html[data-mode] body .fw-size-tools {
     display: none !important;
   }

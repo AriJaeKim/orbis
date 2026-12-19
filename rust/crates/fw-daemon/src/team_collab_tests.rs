@@ -39,7 +39,7 @@ fn now() -> DateTime<Utc> {
 fn seeded(dir: &TempDir) -> (TeamCollabStore, TeamEntry) {
     let store = TeamCollabStore::load(dir.path()).unwrap();
     let inv = store
-        .invite("Ariel Kim", "Owner@Team.Example", "owner", None, now())
+        .invite("Example Owner", "Owner@Team.Example", "owner", None, now())
         .unwrap();
     let owner = store.accept(&inv.id, now()).unwrap();
     (store, owner)

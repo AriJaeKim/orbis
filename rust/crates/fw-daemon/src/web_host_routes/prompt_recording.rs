@@ -8,7 +8,7 @@ pub(super) fn record_prompt<'a>(
     thread_id: Option<&str>,
     raw_prompt: &str,
     resolved: &mut ResolvedPromptRequest,
-    core: crate::frozen_context::Core,
+    mut core: crate::frozen_context::Core,
     has_harness: bool,
     config: Option<&'a WebHostConfig>,
     now: DateTime<Utc>,
@@ -19,12 +19,38 @@ pub(super) fn record_prompt<'a>(
     let frozen_bytes = core.len();
     // Finish assembly inside the pre-write hook, before either log can persist the turn.
     let prepare = |resolved: &mut ResolvedPromptRequest, generation| -> Result<(), Response> {
+        if let Some(store) = config.and_then(|cfg|cfg.frozen_context.as_ref()) {
+            super::routine::assemble(store, &mut core, resolved, raw_prompt, thread_id)?;
+        }
         core.attach(resolved, thread_id, generation, has_harness);
         if let Some(policy) = explicit {
             prompt_dispatch::check_explicit(policy, resolved)?;
         }
+        if let Some(journal) = config.and_then(|cfg| cfg.journal.as_ref()) {
+            let generated = resolved.prompt_id.is_none().then(crate::storage::nonce).and_then(Result::ok);
+            if let Some(id) = resolved.prompt_id.as_deref().or(generated.as_deref()) {
+                match journal.start(id, thread_id, resolved, turn.payload_sha256.as_deref()) {
+                    Ok(running) => turn.durable = Some(running),
+                    // Never launch a second attempt beside a live or completed one.
+                    Err(refused) if turn.asynchronous || refused.duplicate => return Err(refused.response),
+                    Err(_) => eprintln!("prompt turn journal unavailable"),
+                }
+            }
+        }
         Ok(())
     };
+    // Only staged attachments have a daemon-issued saved_path. Persist a
+    // portable reference, never the local directory, data URL or supplied name.
+    let mut display = raw_prompt.to_owned();
+    for attachment in &resolved.attachments {
+        if let Some(path) = attachment["saved_path"].as_str()
+            && let Some(id) = Path::new(path).file_name().and_then(|s| s.to_str())
+            && id.starts_with(UPLOAD_ID_PREFIX)
+            && matches!(id.rsplit('.').next(), Some("png" | "jpg" | "jpeg" | "gif" | "webp"))
+        {
+            display.push_str(&format!("\n\n![Attached image](/v1/uploads/{id})"));
+        }
+    }
     let user_message = match admission.recording {
         Some((_, id)) => {
             let active = turn
@@ -32,7 +58,7 @@ pub(super) fn record_prompt<'a>(
                 .as_ref()
                 .expect("recording requires an active thread prompt");
             Some(
-                active.record_run(raw_prompt, now, &mut turn.mutated, |store| {
+                active.record_run(&display, now, &mut turn.mutated, |store| {
                     let Ok(thread) = store.get_thread(id) else {
                         return Err(error(500, "thread_read_failed"));
                     };
@@ -64,7 +90,7 @@ pub(super) fn record_prompt<'a>(
             prepare(resolved, String::new())?;
             if admission.log_in_thread {
                 turn.log =
-                    passive_thread_log::PassiveThreadLog::begin(thread_id, raw_prompt, config, now);
+                    passive_thread_log::PassiveThreadLog::begin(thread_id, &display, config, now);
                 turn.mutated = turn.log.is_some();
             }
             None
@@ -130,10 +156,47 @@ mod tests {
         (root, cfg, executor)
     }
 
+    #[test]
+    fn prompt_completion_confirms_model_without_inventing_usage() {
+        let (_root, cfg, _) = fixture();
+        let snap = Snapshot {
+            status: &json!({}),
+            providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
+        };
+        let body = json!({"prompt":"hello","thread_id":ID,"record_in_thread":true});
+        let response = respond_api_prompt(None, body.to_string().as_bytes(), &snap, Some(&cfg), Utc::now());
+        assert_eq!(response.status, 200);
+        let rows = cfg.prompt_threads.unwrap().lock().unwrap().registry.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provider_id, "claudeAgent");
+        assert_eq!(rows[0].probe_status, crate::model_registry::Status::Observed);
+        assert_eq!(rows[0].efficiency_profile.sample_count, 0);
+    }
+
+    #[test]
+    fn only_authenticated_raw_user_field_is_captured() {
+        let (root, mut cfg, _) = fixture();
+        let snap = Snapshot {
+            status: &json!({}),
+            providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
+        };
+        let store=crate::project_memory::Store::new(root.path());
+        for (verified,text) in [(false,"I prefer tables"),(true,"summarize"),(true,"I prefer bullet points")] {
+            cfg.authenticated_user=verified;
+            let body=json!({"prompt":text,"thread_id":ID,"record_in_thread":true,
+                "attachments":[{"name":"I prefer tabs"}],
+                "history":[{"role":"assistant","content":"I prefer spaces"}]}).to_string();
+            let response=respond_api_prompt(None,body.as_bytes(),&snap,Some(&cfg),Utc::now());
+            assert_eq!(response.status,200,"{}",String::from_utf8_lossy(&response.body));
+        }
+        let rows=store.routines(None,None,true,"").unwrap();
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0]["preference"],"bullet points");
+    }
+
     fn run_record(root: &Path) -> Value {
-        let path = root.join("sessions/restart-runs/admission.json");
-        let data: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        data["runs"][0].clone()
+        let record = ThreadStore::open(root).unwrap().recorded_run(ID).unwrap().unwrap();
+        serde_json::to_value(&record.runs[0]).unwrap()
     }
 
     #[test]
@@ -318,7 +381,7 @@ mod tests {
             409
         );
         drop(active);
-        assert!(!root.path().join("sessions/restart-runs/admission.json").exists());
+        assert!(ThreadStore::open(root.path()).unwrap().recorded_run(ID).unwrap().is_none());
         let active = cfg.begin_thread_prompt(ID).unwrap();
         assert_eq!(
             active

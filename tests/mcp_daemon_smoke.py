@@ -81,11 +81,15 @@ def smoke(root):
         call("collab_fetch", indexes=[0])
         for tool in ("collab_read", "collab_headers", "roster_status", "lesson_list"):
             call(tool)
-        watch = call("pr_watch", url="https://github.com/example/fixture/pull/1")
+        url = "https://github.com/example/fixture/pull/1"
+        legacy = call("pr_watch", url=url)
+        watch = call("watch_pull_request", thread_id="thr_live", url=url)
+        assert watch["id"] != legacy["id"]
+        call("pr_unwatch", id=legacy["id"])
         assert watch["created"]
         call("ci_logs", id=watch["id"], run_id=1)
         call("ci_rerun", id=watch["id"], run_id=1)
-        call("pr_unwatch", id=watch["id"])
+        call("unwatch_pull_request", id=watch["id"])
         for name in ("queue_status", "collab_status", "lesson_status", "pr_list", "worktree_list", "schedule_list"):
             call(name)
         launched = call("thread_launch", title="Fixture", id="thr_live", provider="claude", model="claude-opus-4-6", prompt="hello")

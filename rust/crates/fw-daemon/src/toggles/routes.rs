@@ -8,6 +8,7 @@ pub(crate) fn pace_models(toggles: &ToggleState) -> Vec<serde_json::Value> {
         ProviderKind::Codex,
         ProviderKind::Antigravity,
         ProviderKind::Bonsai,
+        ProviderKind::Qwen4,
     ] {
         for (tier, kind) in [
             ("light", ModelTier::Lightweight),
@@ -65,7 +66,7 @@ pub(super) fn parse_toggle_patch(body: &[u8]) -> Result<TogglePatch, Response> {
     Ok(patch)
 }
 
-fn map_toggle_error(err: ToggleError) -> Response {
+pub(crate) fn map_toggle_error(err: ToggleError) -> Response {
     match err {
         ToggleError::ManagedSettingLocked => error(403, "managed_setting_locked"),
         ToggleError::StoreUnavailable => error(503, "store_unavailable"),
@@ -79,6 +80,7 @@ pub(crate) fn respond_toggles(
     head: &Head<'_>,
     store: Option<&ToggleStore>,
     now: DateTime<Utc>,
+    skill_dir: Option<&Path>,
 ) -> Response {
     if !matches!(head.method, "GET" | "HEAD" | "POST" | "PATCH") {
         return error_with_allow(405, "method_not_allowed", Some("GET, HEAD, POST, PATCH"));
@@ -109,7 +111,16 @@ pub(crate) fn respond_toggles(
         Ok(patch) => patch,
         Err(resp) => return resp,
     };
-    match store.apply_patch(&patch, now.timestamp_millis()) {
+    let changes_mode = patch.provider_pacing.as_ref().is_some_and(|entries| {
+        entries.values().any(|entry| entry.as_ref().is_none_or(|p| p.mode.is_some()))
+    });
+    let result = if let Some(dir) = skill_dir.filter(|_| changes_mode) {
+        crate::http::save_pacing_patch(dir, store, &patch, now.timestamp_millis(), None)
+            .map(|(state, _)| state)
+    } else {
+        store.apply_patch(&patch, now.timestamp_millis()).map_err(map_toggle_error)
+    };
+    match result {
         Ok(toggles) => json_response(
             200,
             &json!({
@@ -121,6 +132,6 @@ pub(crate) fn respond_toggles(
                 "auto_routing_models": model_choices(),
             }),
         ),
-        Err(err) => map_toggle_error(err),
+        Err(resp) => resp,
     }
 }

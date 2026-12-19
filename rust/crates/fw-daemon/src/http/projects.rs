@@ -72,7 +72,7 @@ pub(super) fn lock_writer(dir: &Path) -> Result<fw_core::storage::SidecarLock, R
     .map_err(|_| error(503, "project_lock"))
 }
 
-pub(super) fn read_projects(path: &Path) -> Result<Vec<Value>, Response> {
+pub(crate) fn read_projects(path: &Path) -> Result<Vec<Value>, Response> {
     match storage::regular_exists_no_follow(path) {
         Ok(false) => Ok(Vec::new()),
         Ok(true) => storage::read(path, STORE_LIMIT)
@@ -220,14 +220,23 @@ pub(super) fn respond(
         None
     };
     if matches!(head.method, "GET" | "HEAD") {
+        let counts = if matches!(res, Resource::ProjectRules(_)) {
+            None
+        } else {
+            Some(super::project_counts::compute(dir, &rows, sessions))
+        };
         return match index {
             Some(i) if matches!(res, Resource::ProjectRules(_)) => {
                 json_response(200, &json!({"active_rules":crate::project_rules::section(&rows[i])}))
             }
-            Some(i) => json_response(200, &json!({"project":rows[i], "active_rules":crate::project_rules::section(&rows[i])})),
+            Some(i) => {
+                let id = rows[i]["id"].as_str().unwrap_or_default();
+                let project_counts = counts.as_ref().and_then(|map| map.get(id)).cloned().unwrap_or_default();
+                json_response(200, &json!({"project":rows[i], "active_rules":crate::project_rules::section(&rows[i]), "counts":project_counts}))
+            }
             None => json_response(
                 200,
-                &json!({"projects":rows,"roots":roots.map(WorkspaceRoots::names).unwrap_or_default().into_iter().filter(|name| allowed(name)).collect::<Vec<_>>()}),
+                &json!({"projects":rows,"roots":roots.map(WorkspaceRoots::names).unwrap_or_default().into_iter().filter(|name| allowed(name)).collect::<Vec<_>>(),"counts":counts.unwrap_or_default()}),
             ),
         };
     }

@@ -450,7 +450,7 @@ fn model_overrides_round_trip_and_resolve_by_precedence() {
 fn model_overrides_validate_and_forbidden_explicit_model_never_calls_transport() {
     let forbidden = CompactionModelOverride {
         provider: TEST_PROVIDER.into(),
-        model: "gemini-4-carbon".into(),
+        model: "gemini-4-blocked".into(),
     };
     let good = CompactionModelOverride {
         provider: TEST_PROVIDER.into(),

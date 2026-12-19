@@ -28,7 +28,8 @@ DOMAINS = {
         "Authentication & sessions": "auth devices",
         "Tailscale & Serve proxy": "tailscale",
         "Updater & rollback": "updater",
-        "Diagnostics & health": "diagnostics health ready status telemetry",
+        "Diagnostics & health": "diagnostics doctor health ready status telemetry",
+        "Browser pairing (origin-bound)": "pairing",
         "Licensing": "license",
         "Secrets request flow": "secrets",
         "SSE events": "events/stream",
@@ -66,8 +67,9 @@ DOMAINS = {
         "Usage meters & token economics": "token-economics",
         "Pacing modes": "pacing providers/pacing-mode",
         "Delegation balance policy": "delegation/balance",
+        "Authenticated peer computers": "peers",
         "Colab pacing": "colab/pacing",
-        "Colab probe & runtime": "colab",
+        "Colab runtime pool, leases & aggregate CU": "colab",
     },
     KNOWLEDGE: {
         "Retrieval & collections": "rag",
@@ -121,12 +123,43 @@ def declarations():
 
 def evidence(settings, tools):
     details = defaultdict(list)
-    if {"ci_logs", "ci_rerun"} <= tools:
+    if {"watch_pull_request", "unwatch_pull_request", "ci_logs", "ci_rerun"} <= tools:
         details[PLATFORM].append(
-            "The MCP server registers `ci_logs` and `ci_rerun`. The [PR Watch panel](../web/assets/pr_watch_panel.js) "
+            "With PR watching enabled, call `watch_pull_request` with `url` and `thread_id`. The daemon persists the watch "
+            "and wakes that thread on check pass or failure, a merge conflict, a new review, merge or closure. "
+            "Check, conflict and review wakes persist in `pr-wake-events.json`, so a restart delivers each once. "
+            "A watch with `thread_id` also links the PR to that thread; the link stays listed by `pr_list` after unwatch "
+            "or merge. `link_pull_request` adds a link without polling; `unlink_pull_request` and the PR Watch panel remove it. "
+            "Use the returned `id` for `ci_logs`, `ci_rerun` or `unwatch_pull_request`. The [PR Watch panel](../web/assets/pr_watch_panel.js) "
             "shows polling status and failure logs. Enable or disable polling in Settings → PR Watch & CI Logs. "
             "The primary daemon saves `pr_watch.enabled` and applies it immediately."
         )
+    peer_wiring = (
+        ("web/index.html", "/assets/peer_nodes.js"),
+        ("web/assets/peer_nodes.js", "V1_ROUTES.postPeers"),
+        ("web/assets/peer_nodes.js", "V1_ROUTES.postDelegates"),
+        ("web/assets/peer_nodes.js", "V1_ROUTES.getDelegates"),
+        ("web/assets/peer_nodes.js", "V1_ROUTES.postPeersPairingCode"),
+        ("rust/crates/fw-daemon/src/http/peers.rs", "shared_projects("),
+        ("rust/crates/fw-daemon/src/workload_balancer/linked.rs", "tailnet_dispatch::result("),
+        ("rust/crates/fw-daemon/src/http/auth.rs", "auth_store::redeem_pairing("),
+        ("rust/crates/fw-mcp/src/tools/mod.rs", "environment_link::handle_call("),
+        ("rust/crates/fw-daemon/src/http.rs", "peers::respond("),
+        ("rust/crates/fw-daemon/src/delegate_placement.rs", "filtered_snapshot("),
+        ("rust/crates/fw-daemon/src/http/session_routes.rs", "extend_delegates("),
+    )
+    peer_status = "Live & Wired" if all(
+        token in atlas.read(ROOT / path) for path, token in peer_wiring
+    ) else "Partially Wired / Drifted"
+    details[ROUTING].append(
+        f"**Peer computers** \u00b7 {peer_status}. Open Parallel Work Lanes, then Peer computers. "
+        "Choose providers and generate a single-use code under Settings > Peer Nodes. Enter the private HTTPS address and code or Orbis login "
+        "on the sender or use environment_link with a code. Link in both directions for reciprocal work. Links last for the daemon session. "
+        "GET /v1/peers reports capacity and worker metadata. POST /v1/delegates with target_node "
+        "set to auto and permission_mode set to read_only can place portable tasks from project-free threads. "
+        "Full Fleet with mesh preference also supports implicit auto placement. "
+        "Choose shared projects on the receiver. Hand off a read-only task or view a worker result on its peer card. See [peer setup](PEER_NODES.md)."
+    )
     delegation_wiring = (
         ("web/index.html", "persistDelegationToDaemon({ always_delegate:"),
         ("desktop/src/components/streamSettings.tsx", "always_delegate: change.always"),
@@ -151,7 +184,41 @@ def evidence(settings, tools):
         "loopback HTTP providers receive bounded text only. Text-only requests never fall back to a CLI. "
         "Custom CLIs need a loopback text bridge. "
         "Add endpoints under Providers and select a worker in Web delegation settings or Desktop Threads.",
+        "**Never hold (Live & Wired).** Select Never hold per provider in pacing settings "
+        "(`never_hold` via `POST /v1/providers/pacing-mode` or `provider_pacing` in `POST /v1/toggles`). "
+        "Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. "
+        "Both skip meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. "
+        "Select Auto to return to automatic pacing.",
+        "**Model discovery (Live & Wired).** Web and Desktop use the provider catalog. "
+        "Reported capabilities and successful prompt or delegate completions confirm provider-specific models. "
+        "Only measured samples contribute to performance profiles. A name alone stays pending. "
+        "Lightweight Antigravity tasks use Helium. Explicit Hydrogen and Fable pins remain available.",
+        "**Worker routing (Live & Wired).** Workers stop at 85% session or weekly usage. "
+        "Blind reviews require `author_provider` and `reviewer_family`. ML work is restricted to Astra 6.3 and Neon. "
+        "Auto delegates check ranked alternatives before launch. The `routing` receipt records the selected "
+        "provider, model, effort, node, mode, reason and failed candidates.",
         "Auto routing uses task tiers. Pro rules can be saved and reloaded, but dispatch ignores those rows.",
+        "**Auto classification (Live & Wired).** `POST /v1/auto/classify`, "
+        "Auto prompts, dispatch and slot refill share [category "
+        "selection](../rust/crates/fw-daemon/src/auto_policy/classification.rs). "
+        "Standard daemon builds include GLiClass. To opt in, set "
+        "`FW_DECISION_MODEL_DIR` to a trusted absolute local directory "
+        "containing `model.onnx` and `tokenizer.json` and `ORT_DYLIB_PATH` to "
+        "the absolute local ONNX Runtime 1.24+ library. Restart after "
+        "changes. The daemon caches the first load result. High-risk work "
+        "skips inference. Missing artifacts, uncertain predictions and builds "
+        "without `onnx-decision` use deterministic rules. Check `backend`, "
+        "`confidence` and `fallback_reason` in the response. Category "
+        "suggestions cannot relax confirmation, provider restrictions or "
+        "Claude ML isolation.",
+        "Auto classification stays in process. The loopback logprob "
+        "classifier and decision receipt writer remain unused here to avoid "
+        "forwarding prompts or creating a second log. Policy-only callers use "
+        "the full risk and touched-path rules, since the generic heuristic "
+        "predicts tiers. Dispatch uses "
+        "`fw_core::routing_receipt::prepare_eligible_menu`. "
+        "`revalidate_and_decide` handles provider selections, which GLiClass "
+        "never makes.",
         "The T3 bridge reads SQLite projections in read-only mode and delivers messages through the installed CLI.",
         "Custom core verification checks an HTTP health endpoint, connects to a Unix socket or checks for an executable binary without launching it.",
     ])
@@ -204,6 +271,13 @@ def evidence(settings, tools):
         details[KNOWLEDGE].append(
             "In **Project Memory**, search, create, edit, pin or delete entries and attach evidence and a commit SHA. "
             "Edits check the last read revision and keep the draft on conflict."
+        )
+    if (ROOT / "rust/crates/fw-daemon/src/context_packet.rs").is_file():
+        details[KNOWLEDGE].append(
+            "**Context packets and routine memory (Live & Wired).** Authenticated browser prompts "
+            "can save explicit formatting preferences. Project memory search includes archived task "
+            "preferences. Supplemental limits are 22 KiB for orchestration, 16 KiB for delegates "
+            "and 8 KiB for local text workers. Peer dispatch excludes local grounding."
         )
     gates = sorted(p.stem for p in (ROOT / "tests").glob("test_oss_*.py"))
     if gates:

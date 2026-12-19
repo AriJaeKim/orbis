@@ -25,6 +25,9 @@ fn normalize_effort_token(raw: &str) -> Option<&'static str> {
         "high" => Some("high"),
         "xhigh" | "extra_high" | "extra-high" | "very_high" => Some("xhigh"),
         "max" | "maximum" | "extreme" => Some("max"),
+        "ultra" => Some("ultra"),
+        "persistent" => Some("persistent"),
+        "ultrathink" => Some("ultrathink"),
         _ => None,
     }
 }
@@ -87,6 +90,20 @@ pub(super) fn extract_models_from_response(
         out.push(extract_model_hint(id, item));
     }
     Ok((out, skipped_denied))
+}
+
+pub(crate) fn catalog_capabilities(item: &Value) -> crate::model_registry::Capabilities {
+    let hint = extract_model_hint("", item);
+    let caps = &item["capabilities"];
+    let positive = |v: &Value| v.as_u64().filter(|&n| n > 0);
+    crate::model_registry::Capabilities {
+        context_window_tokens: hint.context_window.or_else(|| positive(&caps["contextWindow"])),
+        max_output_tokens: hint.max_output_tokens.or_else(|| positive(&caps["maxOutputTokens"])),
+        supports_tools: hint.supports_tools.or_else(|| caps["supportsTools"].as_bool()),
+        supports_vision: hint.supports_vision.or_else(|| caps["supportsVision"].as_bool()),
+        supports_reasoning_effort: hint.supports_reasoning_effort,
+        supports_prompt_cache: hint.supports_prompt_cache.or_else(|| caps["supportsPromptCache"].as_bool()),
+    }
 }
 
 fn extract_model_hint(id: &str, item: &Value) -> ModelDiscoveryHint {
@@ -297,6 +314,9 @@ pub(super) fn map_effort_levels(
     supports_thinking: bool,
     hinted: Option<Vec<String>>,
 ) -> Vec<String> {
+    if fw_core::direct_cli_runner::is_carbon(model_id) {
+        return fw_core::direct_cli_runner::CARBON_EFFORTS.map(str::to_owned).to_vec();
+    }
     if let Some(levels) = hinted
         && !levels.is_empty()
     {
@@ -321,7 +341,7 @@ pub(super) fn map_effort_levels(
         .iter()
         .any(|marker| lower.contains(marker));
         if is_full_scale {
-            CANONICAL_EFFORT_LEVELS
+            ["low", "medium", "high", "xhigh", "max"]
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect()
@@ -336,5 +356,43 @@ pub(super) fn map_effort_levels(
             .iter()
             .map(|s| (*s).to_owned())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{canonicalize_effort_levels, normalize_effort_token};
+
+    #[test]
+    fn normalize_effort_token_preserves_extended_tiers() {
+        assert_eq!(normalize_effort_token("ultra"), Some("ultra"));
+        assert_eq!(normalize_effort_token("  ULTRA "), Some("ultra"));
+        assert_eq!(normalize_effort_token("persistent"), Some("persistent"));
+        assert_eq!(normalize_effort_token("Persistent"), Some("persistent"));
+        assert_eq!(normalize_effort_token("ultrathink"), Some("ultrathink"));
+        assert_eq!(normalize_effort_token("ULTRATHINK"), Some("ultrathink"));
+        assert_eq!(normalize_effort_token("unknown_tier"), None);
+
+        let raw: Vec<String> = [
+            "ultrathink",
+            "persistent",
+            "ultra",
+            "high",
+            "low",
+            "ignored",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            canonicalize_effort_levels(&raw),
+            Some(vec![
+                "low".to_owned(),
+                "high".to_owned(),
+                "ultra".to_owned(),
+                "persistent".to_owned(),
+                "ultrathink".to_owned(),
+            ])
+        );
     }
 }

@@ -29,7 +29,7 @@ fn mock_transport_capability_and_speed_ingestion() {
             let payload = serde_json::to_vec(&json!({
                 "data": [
                     {
-                        "id": "gemini-4-carbon",
+                        "id": "gemini-4-blocked",
                         "context_length": 1000000
                     },
                     {

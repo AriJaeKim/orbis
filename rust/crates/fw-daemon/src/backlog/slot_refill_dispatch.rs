@@ -104,16 +104,31 @@ impl Ledger {
             Err(_) => return Ok(crate::managed::UNAVAILABLE),
         }
         let now = Utc::now();
-        let Some(path) = self.0.query_row(
-            "SELECT worktree FROM backlog_items WHERE id=?", [id], |row| row.get::<_, Option<String>>(0)
-        ).optional()?.flatten() else {
+        let Some((path, old_branch, repo, head, pr, imported)) = self.0.query_row(
+            "SELECT worktree,branch,repo,head_sha,pr_number IS NOT NULL,
+            EXISTS(SELECT 1 FROM queue_links WHERE item_id=backlog_items.id) FROM backlog_items WHERE id=? AND updated_at=?",
+            params![id,revision], |row| Ok((row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, bool>(4)?, row.get::<_, bool>(5)?))
+        ).optional()? else {
             return Ok("conflict");
         };
         if !retry_allowed(&self.0, id, now)? {
             return Ok("conflict");
         }
-        let Some(worktree) = checks.checkout(Path::new(&path)) else {
-            return Ok("conflict");
+        let (worktree, plan) = match path.as_deref().filter(|p| !p.trim().is_empty()) {
+            Some(p) => {
+                let Some(verified) = checks.checkout(Path::new(p)) else { return Ok("conflict") };
+                if imported && !checks.repos.matches_checkout(
+                    &repo, Path::new(&verified), old_branch.as_deref(), head.as_deref(), pr,
+                ) {
+                    return Ok("conflict");
+                }
+                (verified, None)
+            }
+            None => {
+                let Some(plan) = checks.repos.plan(&repo, id, old_branch.as_deref(), head.as_deref(), pr) else { return Ok("conflict") };
+                (plan.path.clone(), Some(plan))
+            }
         };
         let stamp = now.to_rfc3339();
         let owner = crate::execution_journal::Owner::new().map_err(|_| Error::Unavailable)?;
@@ -149,25 +164,26 @@ impl Ledger {
                 return Ok(None);
             }
             let changed = tx.execute(
-                "UPDATE backlog_items AS q SET status='in_progress', updated_at=?
-                 WHERE id=? AND updated_at=? AND worktree=? AND status='todo' AND terminal_receipt_json IS NULL
-                 AND NOT EXISTS (SELECT 1 FROM backlog_items a
-                     WHERE a.status='in_progress' AND a.repo=q.repo COLLATE NOCASE)",
-                params![stamp, id, revision, path],
+                "UPDATE backlog_items AS q SET status='in_progress', updated_at=?,
+                 worktree=coalesce(?,worktree), branch=coalesce(?,branch)
+                 WHERE id=? AND updated_at=? AND worktree IS ? AND status='todo' AND terminal_receipt_json IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM refill_claims WHERE item_id=q.id)",
+                params![stamp, plan.as_ref().map(|p| &p.path), plan.as_ref().map(|p| &p.branch),
+                    id, revision, path],
             )?;
             if changed == 0 {
                 return Ok(None);
             }
             let task = tx.query_row(
-                "SELECT repo,title,coalesce(notes,''),coalesce(branch,'')
-                 FROM backlog_items WHERE id=?",
+                "SELECT repo,title,coalesce(notes,''),coalesce(branch,''),coalesce(queue_id,id)
+                 FROM backlog_items LEFT JOIN queue_links ON item_id=id WHERE id=?",
                 [id],
                 |r| {
                     let repo: String = r.get(0)?;
                     let title: String = r.get(1)?;
                     let notes: String = r.get(2)?;
                     let branch: String = r.get(3)?;
-                    Ok(refill_prompt(id, &repo, &branch, &title, &notes))
+                    Ok(refill_prompt(&r.get::<_, String>(4)?, &repo, &branch, &title, &notes))
                 },
             )?;
             tx.execute("INSERT INTO refill_claims(item_id,run_id,claimed_at,owner_pid,owner_start,epoch,heartbeat_ms)
@@ -180,17 +196,24 @@ impl Ledger {
         };
         let mut parent_id = None;
         let mut persisted = false;
-        let result = svc
-            .create_thread(
-                NewThread {
-                    id: None,
-                    title: format!("Backlog {id}"),
-                    provider: provider.into(),
-                    model: model.into(),
-                    project_id: None,
-                },
-                now,
-            )
+        // Never hold SQLite's writer lock while running Git. Only the winner
+        // of the revision-checked claim may create the planned checkout.
+        let mut created = None;
+        let result = plan.as_ref().map(|p| p.create()).transpose()
+            .map_err(|_| ServiceError::Unavailable("provision_failed"))
+            .and_then(|info| {
+                created = info;
+                svc.create_thread(
+                    NewThread {
+                        id: None,
+                        title: format!("Backlog {id}"),
+                        provider: provider.into(),
+                        model: model.into(),
+                        project_id: None,
+                    },
+                    now,
+                )
+            })
             .and_then(|parent| {
                 parent_id = Some(parent.id.clone());
                 svc.create_refill_delegate(
@@ -238,7 +261,9 @@ impl Ledger {
             result,
             Err(ServiceError::Runner(crate::runner::RunnerError::AtCapacity { .. }))
         );
-        let status = if at_capacity {
+        let status = if matches!(result, Err(ServiceError::Unavailable("provision_failed"))) {
+            "provision_failed"
+        } else if at_capacity {
             denied.unwrap_or("stream_limit")
         } else if matches!(
             result,
@@ -248,6 +273,7 @@ impl Ledger {
         } else {
             "launch_failed"
         };
+        let mut released = false;
         let outcome = self.write(|tx|{
             // A worker may already have consumed argv before PID registration
             // failed. Let reconciliation quarantine ambiguous launches.
@@ -256,9 +282,12 @@ impl Ledger {
                  WHERE run_id=? AND worker_pid IS NULL)", [&run_id], |r| r.get::<_,bool>(0)
             )?;
             let at=Utc::now().to_rfc3339();
-            if !uncertain {
-                tx.execute("DELETE FROM refill_claims WHERE run_id=?", [&run_id])?;
-                tx.execute("UPDATE backlog_items SET status='todo',updated_at=? WHERE id=? AND status='in_progress' AND updated_at=?",params![at,id,stamp])?;
+            if !uncertain && tx.execute("DELETE FROM refill_claims WHERE run_id=?", [&run_id])? == 1 {
+                released = tx.execute(
+                    "UPDATE backlog_items SET status='todo',updated_at=?,worktree=?,branch=?
+                     WHERE id=? AND status='in_progress' AND updated_at=?",
+                    params![at,path,old_branch,id,stamp],
+                )? == 1;
             }
             if uncertain || !at_capacity {
                 event(tx,id,&at,if uncertain {"auto_refill_uncertain"}else{"auto_refill_failed"})?;
@@ -267,6 +296,12 @@ impl Ledger {
         });
         if !uncertain && (!persisted || outcome.is_ok()) && let Some(pid) = parent_id {
             let _ = svc.delete_thread(&pid);
+        }
+        if released && outcome.is_ok()
+            && let (Some(plan), Some(info)) = (plan, created)
+            && plan.rollback(&info).is_err()
+        {
+            return Ok("cleanup_failed");
         }
         outcome
     }

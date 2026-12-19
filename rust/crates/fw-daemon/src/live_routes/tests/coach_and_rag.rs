@@ -115,6 +115,50 @@ fn local_rag_backend_caches_sqlite_stats_non_blocking_and_fails_closed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn rag_contents_merges_sibling_docs_when_symbols_empty() {
+    let dir = crate::storage::tests::temp_root("rag-merge-docs");
+    let sym_path = dir.join("symbols.sqlite3");
+    let docs_path = dir.join("docs.sqlite3");
+    {
+        let sym_db = rusqlite::Connection::open(&sym_path).unwrap();
+        sym_db
+            .execute_batch(
+                "CREATE TABLE files(repo TEXT, file TEXT, language TEXT);
+                 CREATE TABLE symbols(id INTEGER PRIMARY KEY, repo TEXT, file TEXT, name TEXT);",
+            )
+            .unwrap();
+        let docs_db = rusqlite::Connection::open(&docs_path).unwrap();
+        docs_db
+            .execute_batch(
+                "CREATE TABLE files(root TEXT, file TEXT, chunk_count INTEGER);
+                 CREATE TABLE chunks(id INTEGER PRIMARY KEY, root TEXT, file TEXT, text TEXT);
+                 INSERT INTO files VALUES ('notes', 'guide.md', 4), ('notes', 'todo.txt', 2);
+                 INSERT INTO chunks VALUES (1, 'notes', 'guide.md', 'a'), (2, 'notes', 'todo.txt', 'b');",
+            )
+            .unwrap();
+    }
+
+    let backend = LocalRagBackend::new(&sym_path);
+    let mut report = backend.contents(true);
+    let start = Instant::now();
+    while report.total_files.is_none() && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+        report = backend.contents(false);
+    }
+    assert_eq!(report.total_files, Some(2));
+    assert_eq!(report.total_chunks, Some(6));
+    assert_eq!(
+        report.sources,
+        vec![json!({"name": "notes", "files": 2, "chunks": 6})]
+    );
+    let langs = report.languages.expect("inferred doc languages should be present");
+    assert_eq!(langs.get("markdown"), Some(&1));
+    assert_eq!(langs.get("text"), Some(&1));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 
 #[test]
 fn coach_activity_requires_recent_success_and_configuration() {

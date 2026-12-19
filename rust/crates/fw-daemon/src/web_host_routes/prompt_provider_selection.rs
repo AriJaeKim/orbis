@@ -55,7 +55,7 @@ pub(super) fn model_preferences(req: &PromptRequest) -> Result<ModelPreferences,
     {
         Some(raw) => {
             let norm = raw.to_ascii_lowercase();
-            if !valid_effort(&norm) {
+            if !super::request_validation::model_effort(requested_model.as_deref(), &norm) {
                 return Err(error(400, "invalid_effort"));
             }
             if norm == "auto" { None } else { Some(norm) }
@@ -324,6 +324,11 @@ pub(super) fn select_provider(
         None
     };
 
+    let effort = match resolved_model.as_deref() {
+        Some(model) if fw_core::direct_cli_runner::is_carbon(model) =>
+            fw_core::direct_cli_runner::agy_effort(model, effort.as_deref()).map(str::to_owned),
+        _ => effort,
+    };
     Ok(SelectedProvider {
         target: PromptTarget {
             provider,

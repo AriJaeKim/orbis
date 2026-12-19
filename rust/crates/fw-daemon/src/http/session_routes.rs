@@ -12,6 +12,7 @@ pub(super) fn respond_session(
     toggles: Option<&ToggleStore>,
     auto_policy: Option<&AutoPolicyStore>,
     now: DateTime<Utc>,
+    balancer: Option<&crate::workload_balancer::WorkloadBalancer>,
 ) -> Response {
     let Some(svc) = sessions else {
         return error(503, "sessions_unavailable");
@@ -217,26 +218,52 @@ pub(super) fn respond_session(
                 Ok(paging) => paging,
                 Err(code) => return error(400, code),
             };
-            match svc.get_thread(id) {
-                Ok(thread) => match paging {
-                    Some((max_bytes, cursor)) => match thread_page(thread, max_bytes, cursor.as_deref()) {
-                        Ok(page) => json_etag_response(
-                            &json!({
-                                "schema_version": SCHEMA_VERSION,
-                                "thread": page["thread"],
-                                "older_cursor": page["older_cursor"],
-                                "has_more": page["has_more"],
-                            }),
-                            head,
-                        ),
-                        Err(response) => response,
-                    },
-                    None => json_etag_response(
+            match paging {
+                Some(ThreadPageQuery { max_bytes, max_rows, cursor: encoded_cursor, preview }) => {
+                    let decoded_cursor = match encoded_cursor {
+                        Some(encoded) => match decode_thread_page_cursor(id, &encoded) {
+                            Ok(cursor) => Some(cursor),
+                            Err(response) => return response,
+                        },
+                        None => None,
+                    };
+                    let before_id = decoded_cursor.as_ref().map(|c| c.before_id.as_str());
+                    match svc.thread_history(id, max_bytes, max_rows, before_id) {
+                        Ok(page) => match thread_page_from_tail(page, decoded_cursor.as_ref()) {
+                            Ok(mut body) => {
+                                if preview && let Some(msg) = body["thread"]["messages"].get_mut(0) {
+                                    let text = msg["content"].as_str().unwrap_or_default();
+                                    let content: String = text.chars().take(768).collect();
+                                    let truncated = content.len() < text.len();
+                                    msg["content"] = json!(content);
+                                    msg.as_object_mut().unwrap().remove("metadata");
+                                    body["preview"] = json!(true);
+                                    body["content_truncated"] = json!(truncated);
+                                }
+                                json_etag_response(&body, head)
+                            }
+                            Err(response) => response,
+                        },
+                        Err(ServiceError::NotFound(msg))
+                            if decoded_cursor.is_some() && msg.starts_with("message ") =>
+                        {
+                            error(409, "cursor_expired")
+                        }
+                        Err(ServiceError::InvalidInput(msg))
+                            if msg.contains("exceeds max_bytes") =>
+                        {
+                            error(413, "thread_message_exceeds_page_limit")
+                        }
+                        Err(e) => map_service_error(e),
+                    }
+                }
+                None => match svc.get_thread(id) {
+                    Ok(thread) => json_etag_response(
                         &json!({"schema_version": SCHEMA_VERSION, "thread": thread}),
                         head,
                     ),
+                    Err(e) => map_service_error(e),
                 },
-                Err(e) => map_service_error(e),
             }
         }
         (Resource::Thread(id), "PATCH") | (Resource::ThreadArchive(id), "POST") => {
@@ -268,6 +295,7 @@ pub(super) fn respond_session(
                                 "id": thread.id,
                                 "title": thread.title,
                                 "pinned": thread.pinned,
+                                "settled": thread.settled,
                                 "starred": thread.starred,
                                 "archived": thread.archived,
                             },
@@ -327,12 +355,17 @@ pub(super) fn respond_session(
                 Err(code) => return error(400, code),
             };
             match svc.list_delegates(limit) {
-                Ok(delegates) => tagged_json(
+                Ok(delegates) => {
+                    let mut delegates: Vec<_> = delegates.into_iter().map(|d| json!(d)).collect();
+                    if let Some(b) = balancer.filter(|b| b.linked()) {
+                        b.extend_delegates(&mut delegates, limit);
+                    }
+                    tagged_json(
                     head,
                     serde_json::to_vec(&sanitize(&json!({"schema_version": SCHEMA_VERSION, "delegates": delegates})))
                         .expect("serializable delegate list"),
                     "private, no-cache",
-                ),
+                )},
                 Err(e) => map_service_error(e),
             }
         }
@@ -361,18 +394,23 @@ pub(super) fn respond_session(
             | Resource::PrWatchSettings
             | Resource::PrWatchCreate
             | Resource::PrUnwatch(_)
+            | Resource::PrLinkCreate
+            | Resource::PrUnlink(_)
             | Resource::PrCiLogs(_)
             | Resource::PrCiRerun(_),
             _,
         ) => respond_pr_watch(res, head, svc, now),
         (Resource::Delegate(id), "GET" | "HEAD") => {
+            if id.contains(':') && let Some(b) = balancer {
+                return peers::remote_result(b, id);
+            }
             if validate_id(id).is_err() {
                 return error(400, "invalid_id");
             }
             match svc.get_delegate(id) {
                 Ok(delegate) => json_response(
                     200,
-                    &json!({"schema_version": SCHEMA_VERSION, "delegate": delegate}),
+                    &sanitize(&json!({"schema_version": SCHEMA_VERSION, "delegate": delegate})),
                 ),
                 Err(e) => map_service_error(e),
             }
@@ -390,10 +428,14 @@ pub(super) fn respond_session(
                 }
             };
             match svc.cancel_delegate(id, reason, now) {
-                Ok(delegate) => json_response(
-                    200,
-                    &json!({"schema_version": SCHEMA_VERSION, "delegate": delegate}),
-                ),
+                Ok(delegate) => {
+                    let mut body = json!({"schema_version": SCHEMA_VERSION, "delegate": delegate});
+                    // Present while a lease owner has yet to honor the recorded request.
+                    if let Some(intent) = svc.delegate_cancel_intent(id) {
+                        body["cancel_requested_at"] = json!(intent.cancel_requested_at);
+                    }
+                    json_response(200, &sanitize(&body))
+                }
                 Err(e) => map_service_error(e),
             }
         }
@@ -511,5 +553,128 @@ mod tail_and_promoted_v1_tests {
         assert!(resource("/v1/local-llm/config") == Some(Resource::LocalLlmConfig));
         assert!(resource("/v1/thread-output") == Some(Resource::ThreadOutput));
         assert!(resource("/v1/threads/thr_1/tail") == Some(Resource::ThreadTail("thr_1")));
+    }
+
+    #[test]
+    fn get_thread_bounds_default_and_paged_tail() {
+        let now = Utc::now();
+        let root = std::env::temp_dir().join(format!(
+            "fw-bl0219-default-tail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ThreadStore::open(&root.join("threads")).unwrap();
+        store
+            .create_thread(
+                NewThread {
+                    id: Some("thr_large_legacy".into()),
+                    title: "Large legacy thread".into(),
+                    provider: "claude".into(),
+                    model: "claude-opus-5-5".into(),
+                    project_id: Some("orbis".into()),
+                },
+                now,
+            )
+            .unwrap();
+        let big_payload = "x".repeat(100 * 1024);
+        for i in 1..=10 {
+            store
+                .append_message(
+                    "thr_large_legacy",
+                    NewMessage {
+                        id: Some(format!("msg_{i}")),
+                        role: if i % 2 == 1 { "user".into() } else { "assistant".into() },
+                        content: format!("turn-{i}:{big_payload}"),
+                        finish_reason: None,
+                        partial: false,
+                    },
+                    now + chrono::Duration::seconds(i as i64),
+                )
+                .unwrap();
+        }
+
+        let svc = SessionService::with_optional_runner(store, None);
+        let tok = BearerToken::new(TOK).unwrap();
+        let empty = json!({});
+        let snap = Snapshot { status: &empty, providers: &empty };
+
+        // Paged GET /v1/threads/{id}?max_bytes=... uses bounded tail seek without full load.
+        let paged_res = route_with_sessions(
+            &authed_get(&format!(
+                "/v1/threads/thr_large_legacy?max_bytes={THREAD_PAGE_MAX_BYTES}"
+            )),
+            &snap,
+            Some(&svc),
+            Some(&tok),
+            now,
+        );
+        assert_eq!(paged_res.status, 200);
+        let paged_json: Value = serde_json::from_slice(&paged_res.body).unwrap();
+        let msgs = paged_json["thread"]["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 7, "10x100KiB messages should cap to 7 newest under 768KiB limit");
+        assert_eq!(msgs[0]["id"], "msg_4");
+        assert_eq!(msgs[6]["id"], "msg_10");
+        assert_eq!(paged_json["has_more"], true);
+        let older_cursor = paged_json["older_cursor"].as_str().expect("older_cursor present");
+
+        // Follow older_cursor to fetch the remaining older page.
+        let older_res = route_with_sessions(
+            &authed_get(&format!(
+                "/v1/threads/thr_large_legacy?max_bytes={THREAD_PAGE_MAX_BYTES}&cursor={older_cursor}"
+            )),
+            &snap,
+            Some(&svc),
+            Some(&tok),
+            now,
+        );
+        assert_eq!(older_res.status, 200);
+        let older_json: Value = serde_json::from_slice(&older_res.body).unwrap();
+        let older_msgs = older_json["thread"]["messages"].as_array().unwrap();
+        assert_eq!(older_msgs.len(), 3);
+        assert_eq!(older_msgs[0]["id"], "msg_1");
+        assert_eq!(older_msgs[2]["id"], "msg_3");
+        assert_eq!(older_json["has_more"], false);
+        assert!(older_json["older_cursor"].is_null());
+
+        // Single message exceeding max_bytes returns 413.
+        let too_small_res = route_with_sessions(
+            &authed_get("/v1/threads/thr_large_legacy?max_bytes=1"),
+            &snap,
+            Some(&svc),
+            Some(&tok),
+            now,
+        );
+        assert_eq!(too_small_res.status, 413);
+
+        let read = |suffix: &str| -> Value {
+            let response = route_with_sessions(
+                &authed_get(&format!("/v1/threads/thr_large_legacy{suffix}")),
+                &snap, Some(&svc), Some(&tok), now,
+            );
+            assert_eq!(response.status, 200);
+            serde_json::from_slice(&response.body).unwrap()
+        };
+        let preview = read("?preview=1");
+        assert_eq!(preview["content_truncated"], true);
+        assert_eq!(preview["thread"]["messages"][0]["content"].as_str().unwrap().len(), 768);
+        assert_eq!(read("")["thread"]["messages"].as_array().unwrap().len(), 7);
+        for i in 11..=32 {
+            svc.thread_store().lock().unwrap().append_message(
+                "thr_large_legacy",
+                NewMessage { id: Some(format!("msg_{i}")), role: "user".into(),
+                    content: "small".into(), finish_reason: None, partial: false },
+                now + chrono::Duration::seconds(i),
+            ).unwrap();
+        }
+        let default = read("");
+        assert_eq!(default["thread"]["messages"].as_array().unwrap().len(), 20);
+        assert_eq!(default["thread"]["messages"][0]["id"], "msg_13");
+        let prior = read(&format!("?cursor={}", default["older_cursor"].as_str().unwrap()));
+        assert_eq!(prior["thread"]["messages"].as_array().unwrap().last().unwrap()["id"], "msg_12");
+        assert_eq!(read("?full=1")["thread"]["messages"].as_array().unwrap().len(), 32);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

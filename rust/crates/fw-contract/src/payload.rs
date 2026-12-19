@@ -95,6 +95,19 @@ pub struct AuthStatus {
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct AuthInitRequest {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AuthInitResponse {
+    pub enabled: bool,
+    pub recovery_codes: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
@@ -128,6 +141,22 @@ pub struct DecisionInput {
     pub actor: String,
     #[serde(default)]
     pub note: Option<String>,
+    /// Fingerprint the operator reviewed. When sent it must equal the stored one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_sha256: Option<String>,
+    /// Answer text for a clarification or plan-decision request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<String>,
+}
+
+/// What a durable runtime request waits for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeRequestKind {
+    #[default]
+    Approval,
+    Clarification,
+    PlanDecision,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -140,6 +169,87 @@ pub struct PendingApproval {
     pub summary: String,
     pub requested_by: String,
     pub requested_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<RuntimeRequestKind>,
+    /// `waiting_for_input`, `decided`, `consumed`, `cancelled` or `expired`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+/// `POST /v1/runtime-requests`: a durable request a run waits on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeRequestInput {
+    pub kind: RuntimeRequestKind,
+    /// One of the approval categories, e.g. `policy_change`.
+    pub category: String,
+    /// `low`, `medium`, `high` or `critical`.
+    pub risk: String,
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    pub requested_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Lowercase hex SHA-256 of the action, target and permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_sha256: Option<String>,
+    /// Seconds until the request expires undecided or unconsumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+}
+
+/// `POST /v1/runtime-requests/{id}/cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeRequestCancel {
+    pub reason: String,
+}
+
+/// `POST /v1/runtime-requests/{id}/consume`: the executor's current action.
+/// Every bound field stored on the request must match exactly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeRequestConsume {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_sha256: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeRequestResponse {
+    pub schema_version: u8,
+    pub ok: bool,
+    pub request: PendingApproval,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<ApprovalDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeRequestsResponse {
+    pub schema_version: u8,
+    pub ok: bool,
+    pub count: usize,
+    pub requests: Vec<PendingApproval>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

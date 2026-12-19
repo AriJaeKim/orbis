@@ -25,6 +25,8 @@ export interface CreatedProjectPayload {
   goal: string;
   priority: TechnicalPriorityCode;
   orchestrator: string;
+  /** A daemon workspace root the project works in. Omitted when none was picked. */
+  workspace?: string;
 }
 
 export interface NewProjectModalProps {

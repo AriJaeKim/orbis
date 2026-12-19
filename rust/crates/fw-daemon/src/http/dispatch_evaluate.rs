@@ -15,6 +15,8 @@ struct Evaluation {
     prompt: String,
     #[serde(default)]
     text_only: bool,
+    #[serde(default)]
+    stall_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task_packet: Option<fw_contract::delegation_contract::TaskPacket>,
     #[serde(flatten)]
@@ -42,6 +44,8 @@ struct DispatchPlan {
     #[serde(skip_serializing_if = "Option::is_none")]
     loopback_endpoint: Option<&'static str>,
     review_panel: Vec<ModelFamily>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    placement: Option<crate::workload_balancer::BalanceDecision>,
     reason_codes: Vec<String>,
     policy_revision: i64,
     #[serde(flatten)]
@@ -107,6 +111,7 @@ impl DispatchPlan {
             model_id: decision.model.clone(),
             isolation: if writes { "worktree" } else { "none" },
             review_panel,
+            placement: None,
             reason_codes,
             policy_revision: policy.revision,
             decision,
@@ -192,6 +197,8 @@ pub(super) fn respond_dispatch_evaluate(
     toggles: Option<&ToggleStore>,
     sessions: Option<&SessionService>,
     live: Option<&crate::live_routes::LiveServices>,
+    balancer: Option<&crate::workload_balancer::WorkloadBalancer>,
+    telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
 ) -> Response {
     if head.method != "POST" {
         return error_with_allow(
@@ -252,14 +259,17 @@ pub(super) fn respond_dispatch_evaluate(
         let ml = task.has_ml_context();
         policy.apply_delegate_constraints(ml, &task);
         policy.task = Some(task.clone());
+        let mut status = snap.status.clone();
         let (rules, prefer) = match toggles.map(ToggleStore::load).transpose() {
             Ok(Some(state)) => {
+                crate::runtime::overlay_persisted_pacing_modes(&mut status, &Value::Null, Some(&state));
                 policy.claude_ml_context_isolation = state.safety_guardrails.claude_ml_context_isolation;
                 (state.auto_routing_rules, state.prefer_local_colab_mesh_delegates)
             }
             Ok(None) => (crate::auto_task_routing::default_rules(), false),
             Err(_) => return Err(error(503, "auto_routing_unavailable")),
         };
+        let snap = &Snapshot { status: &status, providers: snap.providers };
         let rule = crate::auto_task_routing::resolve_task(&rules, &input.prompt, &policy);
         let mut decision = crate::web_host_routes::evaluate_worker(
             snap,
@@ -277,7 +287,7 @@ pub(super) fn respond_dispatch_evaluate(
             .ok_or_else(|| error(503, "auto_policy_unavailable"))
             .and_then(|_| sessions.ok_or_else(|| error(503, "sessions_unavailable")))
             .and_then(|svc| {
-                delegate_guards::admit(&admitted, &classification, svc, live, now)
+                delegate_guards::admit(&admitted, &classification, svc, live, now, false)
                     .map(|(_, ram)| (svc, ram))
             });
         let mut endpoint = None;
@@ -313,8 +323,12 @@ pub(super) fn respond_dispatch_evaluate(
         if matches!(plan.action, Action::Delegate) && let Err(denial) = admission {
             plan.hold_for(&denial);
         }
-        if input.text_only && endpoint.is_none() {
-            if matches!(plan.action, Action::Delegate) {
+        let replan = input.stall_count >= fw_core::policy_eval::compute::REPLAN_STALL_COUNT;
+        if replan || (input.text_only && endpoint.is_none()) {
+            if replan {
+                plan.hold("replan_required");
+                plan.loopback_endpoint = None;
+            } else if matches!(plan.action, Action::Delegate) {
                 plan.hold("invalid_text_only");
             }
             plan.decision.shadow = None;
@@ -325,6 +339,20 @@ pub(super) fn respond_dispatch_evaluate(
             plan.model_id = None;
             plan.decision.fallback = None;
             plan.decision.eligible_fallbacks.clear();
+        }
+        if head.path == "/v1/dispatch/evaluate" && matches!(plan.action, Action::Delegate)
+            && endpoint.is_none() && plan.isolation == "none"
+            && !input.task_packet.as_ref().is_some_and(|p| p.requires_worktree())
+            && admitted.auto_delegate_mode == AutoDelegateMode::FullFleet
+            && let Some(b) = balancer.filter(|b| b.linked())
+            && let (Some(provider), Some(model)) = (plan.decision.provider, plan.model_id.as_deref())
+        {
+            use crate::workload_balancer::{linked, PlacementScope};
+            let provider = peers::provider_key(provider.as_str());
+            let requirements = delegate_requirements(&[], provider)?;
+            plan.placement = Some(b.filtered_snapshot(None, sessions, telemetry, PlacementScope::Fleet,
+                &requirements, |name, report| linked::permitted(&admitted, &classification.suggested_category, name)
+                    && report.supports(provider, model))?.decision);
         }
         Ok(plan)
     };
@@ -361,7 +389,7 @@ pub(super) fn respond_dispatch_evaluate(
 
 #[cfg(test)]
 #[test]
-fn ml_isolation_http_uses_persisted_switch_and_both_prompt_fields() {
+fn dispatch_evaluate_http_enforces_stall_limit_and_ml_isolation() {
     use crate::storage::tests::temp_root;
     use chrono::TimeZone;
     let dir = temp_root("dispatch-ml");
@@ -382,8 +410,22 @@ fn ml_isolation_http_uses_persisted_switch_and_both_prompt_fields() {
         );
         let resp = route_with_toggles(req.as_bytes(), &snap, Some(&store), Some(&bearer), now);
         assert_eq!(resp.status, 200);
-        let value: Value = serde_json::from_slice(&resp.body).unwrap();
-        value["considered_providers"]
+        serde_json::from_slice::<Value>(&resp.body).unwrap()
+    };
+    let codex_reason = || {
+        evaluate(r#""stall_count":0"#)["considered_providers"].as_array().unwrap()
+            .iter().find(|p| p["provider"] == "codex").unwrap()["reason"].clone()
+    };
+    assert_ne!(codex_reason(), "provider_pacing_hold");
+    let patch = serde_json::from_value(json!({"provider_pacing":{"openai":{"mode":"hold"}}})).unwrap();
+    store.apply_patch(&patch, now.timestamp_millis()).unwrap();
+    assert_eq!(codex_reason(), "provider_pacing_hold");
+    let stalled = evaluate(r#""stall_count":2"#);
+    assert_eq!(stalled["reason"], "replan_required");
+    assert_eq!(stalled["allowed"], false);
+    assert_ne!(evaluate(r#""stall_count":1"#)["reason"], "replan_required");
+    let evaluate = |extra: &str| {
+        evaluate(extra)["considered_providers"]
             .as_array()
             .unwrap()
             .iter()

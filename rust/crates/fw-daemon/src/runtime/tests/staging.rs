@@ -426,3 +426,64 @@ fn staging_and_production_daemons_isolate_state_ports_tokens_and_environment() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn shared_state_does_not_reconcile_dependencies() {
+    use crate::web_host_routes::durable_turn::Journal;
+    use chrono::{Duration, Utc};
+    use fw_contract::turn_settlement::{DependencyKind, DependencyStatus};
+
+    let root = temp_root("shared-state-no-dep-reconcile");
+    let dir = root.join("daemon");
+    fs::create_dir_all(&dir).unwrap();
+    let config = json!({
+        "daemon_http": {"enabled": true, "port": 39180}
+    });
+    fs::write(root.join("config.json"), config.to_string()).unwrap();
+
+    // Seed a pending child dependency past the missing-child grace window.
+    // A `--shared-state` secondary daemon must leave the stored row untouched,
+    // whereas the primary daemon reconciles it to `lost` at startup.
+    let journal = Journal::open(&dir).unwrap();
+    let status = journal
+        .register_dependency("thr_parent", "p_1", DependencyKind::ChildDelegate, "child_missing")
+        .unwrap();
+    assert_eq!(status, DependencyStatus::Pending);
+    drop(journal);
+
+    let past = (Utc::now() - Duration::hours(1)).to_rfc3339();
+    let db = rusqlite::Connection::open(dir.join("prompt-turns.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE turn_dependencies SET created_at=?, updated_at=? WHERE parent_prompt_id='p_1'",
+        rusqlite::params![past, past],
+    )
+    .unwrap();
+    drop(db);
+
+    let read_status = || -> String {
+        let db = rusqlite::Connection::open(dir.join("prompt-turns.sqlite3")).unwrap();
+        db.query_row(
+            "SELECT status FROM turn_dependencies WHERE parent_prompt_id='p_1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+
+    let args = RunOverrides {
+        staging: true,
+        shared_state: true,
+        port: Some(0),
+        ..RunOverrides::default()
+    };
+    let dev = Options::for_run(&dir, &args).unwrap();
+    with_live_daemon(&dir, dev, |_port, _token| {});
+    assert_eq!(read_status(), "pending");
+
+    let mut primary = Options::for_daemon_dir(&dir).unwrap();
+    primary.http.port = 0;
+    with_live_daemon(&dir, primary, |_port, _token| {});
+    assert_eq!(read_status(), "lost");
+
+    let _ = fs::remove_dir_all(&root);
+}

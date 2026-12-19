@@ -179,20 +179,22 @@ fn reconcile(tx: &Transaction, store: &ThreadStore, now: DateTime<Utc>) -> Resul
         }
         // A completed/cancelled worker never authorizes another launch. A
         // changed stamp means the operator or another workflow owns the row.
-        let retry = terminal.is_none_or(|r| r.state == DelegateState::Failed);
         let at = now.to_rfc3339();
         let ambiguous = claim.launching && claim.worker.is_none();
-        let (status, kind) = if ambiguous {
-            ("blocked", "auto_refill_uncertain")
-        } else {
-            ("todo", "auto_refill_recovered")
+        let (status, kind) = match terminal.map(|r| r.state) {
+            Some(DelegateState::Completed | DelegateState::NoChange) => {
+                ("in_review", "auto_refill_completed")
+            }
+            Some(DelegateState::Cancelled) => ("blocked", "auto_refill_cancelled"),
+            Some(DelegateState::Blocked) => ("blocked", "auto_refill_blocked"),
+            _ if ambiguous => ("blocked", "auto_refill_uncertain"),
+            _ => ("todo", "auto_refill_recovered"),
         };
-        if retry
-            && tx.execute(
-                "UPDATE backlog_items SET status=?,updated_at=? WHERE id=? AND status='in_progress'
+        if tx.execute(
+            "UPDATE backlog_items SET status=?,updated_at=? WHERE id=? AND status='in_progress'
              AND updated_at=? AND terminal_receipt_json IS NULL",
-                params![status, at, claim.item, claim.stamp],
-            )? == 1
+            params![status, at, claim.item, claim.stamp],
+        )? == 1
         {
             event(tx, &claim.item, &at, kind)?;
         }
@@ -201,5 +203,50 @@ fn reconcile(tx: &Transaction, store: &ThreadStore, now: DateTime<Utc>) -> Resul
             params![claim.run, claim.owner.epoch],
         )?;
     }
+    reconcile_orphans(tx, store, &now.to_rfc3339())?;
     Ok(recovery)
+}
+
+// Only the exact revision written by an automatic claim belongs to recovery.
+// Manual in-progress rows and subsequent operator edits keep their ownership.
+fn reconcile_orphans(tx: &Transaction, store: &ThreadStore, at: &str) -> Result<()> {
+    let mut stmt = tx.prepare(
+        "SELECT id FROM backlog_items b WHERE status='in_progress'
+         AND terminal_receipt_json IS NULL
+         AND NOT EXISTS (SELECT 1 FROM refill_claims WHERE item_id=b.id)
+         AND EXISTS (SELECT 1 FROM backlog_events WHERE item_id=b.id
+                     AND at=b.updated_at AND event_kind='auto_refill_claimed')",
+    )?;
+    let mut orphans = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    if orphans.is_empty() {
+        return Ok(());
+    }
+    store
+        .all_delegates(
+            || true,
+            |run| {
+                if !run.state.is_terminal()
+                    && let Some(id) = run.id.strip_prefix("refill-")
+                {
+                    // IDs are BL-<sequence>, optionally followed by a launch epoch.
+                    let end = id
+                        .match_indices('-')
+                        .nth(1)
+                        .map_or(id.len(), |(pos, _)| pos);
+                    orphans.remove(&id[..end]);
+                }
+                true
+            },
+        )
+        .map_err(|_| Error::Unavailable)?;
+    for id in orphans {
+        tx.execute(
+            "UPDATE backlog_items SET status='blocked', updated_at=? WHERE id=?",
+            params![at, id],
+        )?;
+        event(tx, &id, at, "auto_refill_orphaned")?;
+    }
+    Ok(())
 }

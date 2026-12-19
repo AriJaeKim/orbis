@@ -6,6 +6,10 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
     if let Some(route) = DesktopRoute::resolve(path) {
         return Some(Resource::Desktop(route));
     }
+    // fw_contract::T3_ATTACHMENT. t3_attachments tests resolve the contract path through here.
+    if let Some(id) = path.strip_prefix("/v1/integrations/t3/attachments/") {
+        return Some(Resource::T3Attachment(id));
+    }
     if let Some(rest) = path.strip_prefix("/v1/integrations/t3/threads/") {
         return Some(match rest.strip_suffix("/send") {
             Some(id) if !id.is_empty() && !id.contains('/') => Resource::T3Send(id),
@@ -18,10 +22,24 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
     {
         return Some(Resource::ApprovalDecide(id));
     }
+    if let Some(id) = path.strip_prefix(crate::approval_inbox::RUNTIME_REQUESTS_PATH)
+        .and_then(|s| s.strip_prefix('/')).and_then(|s| s.strip_suffix("/cancel"))
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+    {
+        return Some(Resource::RuntimeRequestCancel(id));
+    }
+    if let Some(id) = path.strip_prefix(crate::approval_inbox::RUNTIME_REQUESTS_PATH)
+        .and_then(|s| s.strip_prefix('/')).and_then(|s| s.strip_suffix("/consume"))
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+    {
+        return Some(Resource::RuntimeRequestConsume(id));
+    }
     match path {
         crate::approval_inbox::APPROVAL_INBOX_PATH => Some(Resource::Approvals),
+        crate::approval_inbox::RUNTIME_REQUESTS_PATH => Some(Resource::RuntimeRequests),
         "/v1/skills" => Some(Resource::Skills),
         "/v1/backlog/bookmarks" => Some(Resource::Bookmarks),
+        crate::ui_theme::UI_THEME_PATH => Some(Resource::UiTheme),
         "/v1/rag/telemetry" => Some(Resource::RagTelemetry),
         "/v1/team/roster" => Some(Resource::TeamRoster),
         "/v1/team/invite" => Some(Resource::TeamInvite),
@@ -51,6 +69,8 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         crate::clarify::CLARIFY_PATH => Some(Resource::Clarify),
         V1_PROMPT_HISTORY_PATH => Some(Resource::PromptHistory),
         V1_PROMPT_TRACE_PATH => Some(Resource::PromptTrace),
+        V1_TURNS_EVENTS_PATH => Some(Resource::TurnEvents),
+        V1_TURNS_SETTLEMENT_PATH => Some(Resource::TurnSettlement),
         V1_PROMPT_STEER_PATH => Some(Resource::PromptSteer),
         V1_THREAD_OUTPUT_PATH | API_THREAD_OUTPUT_PATH => Some(Resource::ThreadOutput),
         "/v1/file-policy" => Some(Resource::FilePolicy),
@@ -79,6 +99,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         p if crate::cores::suffix(p).is_some() => Some(Resource::Cores),
         crate::grants::PATH => Some(Resource::Grants),
         crate::agent_rules::PATH => Some(Resource::AgentRules),
+        crate::x_watch::PATH => Some(Resource::XWatch),
         LOOPS_CATALOG_PATH => Some(Resource::LoopsCatalog),
         LOOPS_TOGGLE_PATH => Some(Resource::LoopsToggle),
         AUTO_POLICY_PATH => Some(Resource::AutoPolicy),
@@ -152,8 +173,10 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         UPDATER_RESTORE_PATH => Some(Resource::UpdaterRestore),
         "/v1/token-economics" => Some(Resource::TokenEconomics),
         "/v1/telemetry/resources" => Some(Resource::TelemetryResources),
+        "/v1/peers" => Some(Resource::Peers),
         "/v1/delegation/balance" => Some(Resource::DelegationBalance),
         "/v1/delegation/balance/policy" => Some(Resource::DelegationBalancePolicy),
+        fw_contract::DOCTOR => Some(Resource::Doctor),
         crate::tailscale::TAILSCALE_STATUS_PATH => Some(Resource::TailscaleStatus),
         crate::standalone_cutover_route::STANDALONE_CUTOVER_PATH => Some(Resource::StandaloneCutover),
         COACH_LESSONS_PATH => Some(Resource::CoachLessons),
@@ -184,6 +207,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/prs/settings" => Some(Resource::PrWatchSettings),
         "/v1/prs" => Some(Resource::PrWatches),
         "/v1/prs/watch" => Some(Resource::PrWatchCreate),
+        "/v1/prs/links" => Some(Resource::PrLinkCreate),
         SCHEDULES_PATH => Some(Resource::Schedules),
         HOOK_TIMERS_PATH => Some(Resource::HookTimers),
         crate::sse::SSE_STREAM_PATH => Some(Resource::EventsStream),
@@ -258,6 +282,9 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
             }
             if let Some(id) = path.strip_prefix("/v1/prs/watch/") {
                 return (!id.is_empty() && !id.contains('/')).then_some(Resource::PrUnwatch(id));
+            }
+            if let Some(id) = path.strip_prefix("/v1/prs/links/") {
+                return (!id.is_empty() && !id.contains('/')).then_some(Resource::PrUnlink(id));
             }
             if let Some(rest) = path.strip_prefix("/v1/prs/") {
                 if let Some(id) = rest.strip_suffix("/ci-logs") {

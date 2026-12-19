@@ -272,3 +272,28 @@ pub struct TogglesResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pace_models: Option<Vec<PaceModel>>,
 }
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderPacingMode {
+    Auto,
+    Normal,
+    CatchUp,
+    Slow,
+    Burn,
+    Hold,
+    NeverHold,
+    NeverHoldSlow,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderPacingRequest {
+    pub provider_id: String,
+    pub mode: ProviderPacingMode,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct ProviderPacingResponse {
+    pub provider_pacing_modes: BTreeMap<String, String>,
+}

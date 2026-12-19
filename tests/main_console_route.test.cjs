@@ -163,9 +163,9 @@ test("both automatic modes create and send on no match and leave existing thread
   }
 });
 
-test("a navigation during loading cannot send to the wrong thread", async () => {
+test("navigation during Side Chat routing preserves the unsent note", async () => {
   const { ctx, route, calls } = setup();
-  route.set("auto_thread");
+  route.set("auto_side_chat");
   let click, restore;
   ctx.document.addEventListener = (type, handler) => { if (type === "click") click = handler; };
   ctx.addEntry = () => ({ row: { isConnected: true, remove() { this.isConnected = false; },
@@ -215,7 +215,7 @@ test("direct composer returns before the prompt API on a Side Chat match", async
   assert.deepEqual(calls, ["load sky"]);
 });
 
-function mountProjectPicker(ctx) {
+function mountProjectPicker(ctx, selectExisting = true) {
   ctx.window.FW_PROJECT_CREATE = {};
   const src = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/assets/project_create.js"), "utf8");
   const listeners = {};
@@ -223,7 +223,7 @@ function mountProjectPicker(ctx) {
   ctx.window.FW_PROJECTS_API = { list: () => projects };
   ctx.window.addEventListener = (name, fn) => { listeners[name] = fn; };
   ctx.quickBar = { appendChild: noop };
-  ctx.projectCreateOn = false;
+  ctx.pcListeners = [];
   ctx.setProjectCreate = noop;
   ctx.document.querySelector = noop;
   ctx.document.createElement = () => ({
@@ -240,7 +240,7 @@ function mountProjectPicker(ctx) {
     addEventListener(name, fn) { this[name] = fn; }
   });
   vm.runInContext(src.slice(src.indexOf("const pmKey ="), src.indexOf("pmWrap.append(")) +
-    "syncAll(); projGroup.children[1].children[1].click({stopPropagation(){}}); existingSel.value = 'SkySeas'; existingSel.change();", ctx);
+    (selectExisting ? "syncAll(); projGroup.children[1].children[1].click({stopPropagation(){}}); existingSel.value = 'SkySeas'; existingSel.change();" : "syncAll();"), ctx);
   return next => { if (next) projects = next; listeners["fw:projects-updated"](); };
 }
 
@@ -276,7 +276,7 @@ test("a rejected project create preserves the choice for retry even on a slow li
   const create = ctx.fetch;
   ctx.fetch = async (_, init) => {
     assert.equal(JSON.parse(init.body).project_id, "SkySeas");
-    return { ok: false, status: 400 };
+    return { ok: false, status: 400, json: async () => ({ error: "Could not create" }) };
   };
   await assert.rejects(ctx.ensureConversationThread("retry", { isConnected: true }), /Could not create/);
   assert.equal(window.__fwActiveChatThreadId, "sky");
@@ -294,4 +294,91 @@ test("a project change during creation stops dispatch and preserves the new choi
   assert.deepEqual(calls, ["POST /v1/threads"]);
   await ctx.dispatchLiveOrchPrompt("try again");
   assert.equal(ctx.allThreads[0].project_id, "api-service");
+});
+
+test("a saved Create mode cannot arm the next chat after reload", () => {
+  const { ctx, storage, window } = setup();
+  storage.set("fw_orch_project_mode_v1", "create");
+  storage.set("fw_project_create_v1", "1");
+  mountProjectPicker(ctx, false);
+  assert.equal(window.__fwPromptRouting.projectMode, "none");
+  vm.runInContext("projGroup.children[1].children[0].click({stopPropagation(){}})", ctx);
+  assert.equal(window.__fwPromptRouting.projectMode, "create");
+  assert.equal(storage.get("fw_orch_project_mode_v1"), "none");
+});
+
+for (const file of [false, true]) {
+  test("switching threads preserves " + (file ? "upload and attachment send" : "message send"), async () => {
+    const { ctx, window } = setup();
+    let change, finishUpload, finishReply, request;
+    const saved = [], visible = [];
+    window.addEventListener = (name, fn) => { if (name === "fw:active-thread-changed") change = fn; };
+    ctx.state.attachmentUploads = 0;
+    ctx.isTextLikeFile = () => false;
+    ctx.showToast = noop;
+    ctx.FileReader = class { readAsDataURL() { this.result = "data:application/pdf;base64,QQ=="; this.onload(); } };
+    vm.runInContext(section("const attachmentDrafts =", "window.__fwComposerSnapshot =") +
+      section("async function ingestAttachedFiles(", "// Composer Ask Clarifying Questions"), ctx);
+    const select = id => { ctx.setActiveChatThread(id); change(); };
+    select("A");
+    if (file) {
+      ctx.fetch = async url => {
+        assert.equal(url, "/v1/attachments");
+        await new Promise(resolve => { finishUpload = resolve; });
+        return { ok: true, json: async () => ({ upload_id: "upload-A" }) };
+      };
+      const upload = window.fwAttachFiles([{ name: "a.pdf", type: "application/pdf", size: 1 }]);
+      await new Promise(setImmediate);
+      select("B");
+      assert.equal(ctx.state.attachmentUploads, 0);
+      ctx.state.attachments.push({ name: "b.pdf" });
+      finishUpload();
+      assert.equal(await upload, 1);
+      assert.deepEqual(Array.from(ctx.state.attachments, f => f.name), ["b.pdf"]);
+      select("A");
+      assert.equal(ctx.state.attachments[0].upload_id, "upload-A");
+    }
+    window.__fwRecordLocalThreadMessage = (id, role, text) => saved.push([id, role, text]);
+    const output = { textContent: "B draft", classList: { add: noop, remove: noop }, setAttribute: noop };
+    Object.assign(ctx, {
+      AbortController, activePromptAbort: null, apiProfiles: new Map(), $: () => output,
+      resolveComposerSelection: () => ({ provider: "Auto", model: "Auto" }),
+      getAskClarify: noop, getDelegationSummary: noop,
+    });
+    ctx.document.documentElement = { getAttribute: noop };
+    window.fwReplySettings = { projectFor: noop, notify: noop };
+    vm.runInContext(section("async function submitComposer(", "const onboardingDraft ="), ctx);
+    ctx.fetch = async (url, init) => {
+      assert.equal(url, "/v1/prompt");
+      request = JSON.parse(init.body);
+      await new Promise(resolve => { finishReply = resolve; });
+      assert.equal(init.signal.aborted, false);
+      return { ok: true, json: async () => ({ ok: true, reply: "reply A" }) };
+    };
+    const pending = ctx.dispatchLiveOrchPrompt("hello", { attachments: ctx.state.attachments.slice() });
+    select("B");
+    ctx.addEntry = (...args) => visible.push(args);
+    await new Promise(setImmediate);
+    if (!request) assert.fail(JSON.stringify(await pending));
+    assert.equal(request.thread_id, "A");
+    assert.equal(request.log_in_thread, true);
+    if (file) assert.equal(request.attachments[0].upload_id, "upload-A");
+    finishReply();
+    assert.equal((await pending).ok, true);
+    assert.deepEqual(saved.at(-1), ["A", "assistant", "reply A"]);
+    assert.deepEqual(visible, []);
+    assert.equal(output.textContent, "B draft");
+    assert.equal(window.__fwActiveChatThreadId, "B");
+    if (file) assert.deepEqual(Array.from(ctx.state.attachments, f => f.name), ["b.pdf"]);
+  });
+}
+
+test("a new thread finishes creation in the background without selecting it", async () => {
+  const { ctx, window } = setup();
+  const row = { isConnected: true };
+  const pending = ctx.ensureConversationThread("hello", row);
+  row.isConnected = false;
+  ctx.setActiveChatThread("B");
+  assert.equal((await pending).threadId, "fresh");
+  assert.equal(window.__fwActiveChatThreadId, "B");
 });

@@ -17,6 +17,7 @@ pub mod doctor_format;
 pub mod dry_run;
 mod harness;
 mod hooks;
+mod hooks_doctor;
 mod ops;
 pub mod json_strict;
 pub mod license;

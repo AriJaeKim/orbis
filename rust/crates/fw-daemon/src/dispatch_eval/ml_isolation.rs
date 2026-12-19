@@ -74,7 +74,7 @@ fn matches_marker(normalized: &str) -> bool {
                 | "rag"
                 | "colab"
                 | "llm"
-                | "llms"
+                | "llms" | "localllm" | "localllms" | "modelroutingtasks"
                 | "embedding"
                 | "embeddings"
                 | "weights"
@@ -88,18 +88,21 @@ fn matches_marker(normalized: &str) -> bool {
                 | "modelrouting"
                 | "modelrouter"
                 | "machinelearning"
-                | "huggingface" | "pytorch" | "onnx" | "gguf"
+                | "huggingface" | "pytorch" | "onnx" | "gguf" | "gliclass"
                 | "bonsai" | "ollama" | "vllm" | "lora" | "qlora"
                 | "quantization" | "quantisation" | "quantize" | "quantized"
                 | "tensorflow" | "transformers" | "reranker" | "rerankers" | "reranking"
                 | "tokenization" | "model" | "models"
-        ) || word.starts_with("qwen") || word.starts_with("llama")
+        ) || word.starts_with("qwen")
+            || word.starts_with("llama")
+            || word.contains("gliclass")
             || matches!(
                 (prev, word),
                 ("machine" | "deep", "learning")
                     | ("vector", "search" | "searches" | "database" | "databases")
                     | ("neural", "network" | "networks")
                     | ("hugging", "face")
+                    | ("gli", "class")
                     | ("retrieval", "augmented")
                     | ("model", "routing" | "router")
                     | ("fine", "tune" | "tuning" | "tuned")

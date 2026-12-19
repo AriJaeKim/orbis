@@ -591,7 +591,7 @@ test("assistant chat bubble header wraps model label and Collapse button cleanly
   restored.querySelector = () => restoredBody;
 
   const toolbar = makeEl("button");
-  const stream = { querySelectorAll: () => [row, restored] };
+  const stream = { querySelector: () => null, querySelectorAll: () => [row, restored] };
   const scriptSrc = html.match(/<script id="orchReplyDisclosure">([\s\S]*?)<\/script>/)[1];
   vm.runInNewContext(scriptSrc, {
     document: { createElement: makeEl, getElementById: (id) => (id === "orchStream" ? stream : toolbar) },

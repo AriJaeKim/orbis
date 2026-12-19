@@ -588,3 +588,68 @@ fn drop_retries_a_transient_token_lock() {
     unlock.join().unwrap();
     assert!(!root.exists());
 }
+
+#[test]
+fn stages_enabled_user_mcp_servers_into_private_homes_and_omits_disabled() {
+    let tmp = TempDir::new("t3-mcp-stage");
+    let home = tmp.path();
+    put(
+        &home.join(".claude.json"),
+        br#"{"mcpServers":{"active-srv":{"command":"npx","args":["-y","srv"]},"paused-srv":{"command":"npx","disabled":true}},"unrelated":"skip"}"#,
+    );
+    put(
+        &home.join(".codex/config.toml"),
+        b"model = 'skip'\n[mcp_servers.active-srv]\ncommand = 'npx'\n[mcp_servers.paused-srv]\ncommand = 'npx'\nenabled = false\n",
+    );
+    put(
+        &home.join(".gemini/config/mcp_config.json"),
+        br#"{"mcpServers":{"active-srv":{"serverUrl":"https://mcp.example.com/v1"},"paused-srv":{"serverUrl":"https://paused.example.com","disabled":true}}}"#,
+    );
+
+    let claude_dir = home.join(".t3/userdata/providers/claudeAgent/one");
+    cache(home, "one", "one", "subscription", true);
+    put(
+        &claude_dir.join(".credentials.json"),
+        br#"{"claudeAiOauth":{"accessToken":"fixture"}}"#,
+    );
+    let mut claude_cmd = Command::new("claude");
+    let claude_guard = find(home, "claude")
+        .unwrap()
+        .configure(&mut claude_cmd)
+        .unwrap()
+        .unwrap();
+    let claude_staged = fs::read_to_string(claude_guard.path().join(".claude.json")).unwrap();
+    assert!(claude_staged.contains("active-srv"));
+    assert!(!claude_staged.contains("paused-srv"));
+    assert!(!claude_staged.contains("unrelated"));
+    drop(claude_guard);
+
+    let codex_dir = home.join(".t3/userdata/providers/codex/one");
+    put(&codex_dir.join("auth.json"), CODEX);
+    let mut codex_cmd = Command::new("codex");
+    let codex_guard = find(home, "codex")
+        .unwrap()
+        .configure(&mut codex_cmd)
+        .unwrap()
+        .unwrap();
+    let codex_staged = fs::read_to_string(codex_guard.path().join("config.toml")).unwrap();
+    assert!(codex_staged.contains("active-srv"));
+    assert!(!codex_staged.contains("paused-srv"));
+    assert!(!codex_staged.contains("model"));
+    drop(codex_guard);
+
+    let agy_dir = home.join(".t3/userdata/providers/antigravity/antigravity/antigravity-acp");
+    cache(home, "antigravity", "antigravity", "oauth", true);
+    put(&agy_dir.join(AGY_TOKEN), b"token");
+    let mut agy_cmd = Command::new("agy");
+    let agy_guard = find(home, "agy")
+        .unwrap()
+        .configure(&mut agy_cmd)
+        .unwrap()
+        .unwrap();
+    let agy_staged =
+        fs::read_to_string(agy_guard.path().join(".gemini/config/mcp_config.json")).unwrap();
+    assert!(agy_staged.contains("active-srv"));
+    assert!(!agy_staged.contains("paused-srv"));
+    drop(agy_guard);
+}

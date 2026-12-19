@@ -2,7 +2,8 @@ use super::{
     DeviceTier, DynamicRagRouter, ProjectScope, RAG_STAGE_TIMEOUT_MS, RAG_STAGE_WORKER_THREAD_NAME,
     RagEngineKind, RagPolicyConfig, RagPolicyError, RagPolicyStore, RagRetrievalOutcome,
     RagRetriever, RagRouteDecision, RagRouteInput, RagStageTimings, RagUiMode, RetrievalReceipt,
-    attach_rag_context_to_user_tail, elapsed_ms, tail::format_hits_for_tail,
+    attach_rag_context_to_user_tail, elapsed_ms,
+    tail::{dedup_hits, format_hits_for_tail},
 };
 use crate::personal_rag;
 use serde::{Deserialize, Serialize};
@@ -202,7 +203,11 @@ impl DynamicRagStage {
                 }
             }
         };
-        let decision = router.route_with_selection(input, selection);
+        let mut decision = router.route_with_selection(input, selection);
+        if crate::context_packet::private_query(&router.config().excluded_paths,input.prompt,input.touched_paths) {
+            decision.engine=RagEngineKind::None;
+            decision.reason="excluded_path".into();
+        }
 
         if !decision.engine.is_active() {
             let status = if decision.reason == "rag_auto_inject_disabled" {
@@ -256,7 +261,7 @@ impl DynamicRagStage {
 
         let timeout = Duration::from_millis(decision.timeout_ms.min(RAG_STAGE_TIMEOUT_MS));
         let engine = decision.engine;
-        let query = input.prompt.to_owned();
+        let query = fw_core::secrets::redact_rule(input.prompt);
         let project = input.project.map(str::to_owned);
         let max_hits = decision.max_hits;
         let metadata_only = decision.metadata_only;
@@ -283,10 +288,6 @@ impl DynamicRagStage {
                             timeout,
                         );
                         *times = measured;
-                        if engine == RagEngineKind::SymbolAst {
-                            times.retrieval.indexed_present =
-                                matches!(&result, RagRetrievalOutcome::Hits(h) if !h.is_empty());
-                        }
                         result
                     });
             let supplement = || {
@@ -325,12 +326,13 @@ impl DynamicRagStage {
                     return existing;
                 };
                 match existing {
-                    RagRetrievalOutcome::Hits(mut hits) if !personal.is_empty() => {
-                        // Reserve a slot for the best personal match when other sources fill the result.
-                        hits.truncate(max_hits.saturating_sub(1));
-                        hits.extend(personal);
-                        hits.truncate(max_hits);
-                        RagRetrievalOutcome::Hits(hits)
+                    RagRetrievalOutcome::Hits(hits) if !personal.is_empty() => {
+                        RagRetrievalOutcome::Hits(merge_personal_hits(
+                            hits,
+                            personal,
+                            max_hits,
+                            metadata_only,
+                        ))
                     }
                     RagRetrievalOutcome::Unavailable | RagRetrievalOutcome::Timeout
                         if !personal.is_empty() =>
@@ -351,6 +353,7 @@ impl DynamicRagStage {
                 {
                     return RagRetrievalOutcome::Unavailable;
                 }
+                dedup_hits(hits, metadata_only);
             }
             outcome
         });
@@ -445,6 +448,34 @@ impl DynamicRagStage {
     }
 }
 
+fn merge_personal_hits(
+    mut hits: Vec<super::RagHitItem>,
+    personal: Vec<super::RagHitItem>,
+    max_hits: usize,
+    metadata_only: bool,
+) -> Vec<super::RagHitItem> {
+    if personal.is_empty() || max_hits == 0 {
+        dedup_hits(&mut hits, metadata_only);
+        hits.truncate(max_hits);
+        return hits;
+    }
+    // Deduplicate before applying hit limits so duplicate snippets do not waste slots.
+    dedup_hits(&mut hits, metadata_only);
+    // Reserve a slot for the best personal match when other sources fill the result,
+    // preserving displaced distinct hits to backfill if personal only adds duplicates.
+    let keep = max_hits.saturating_sub(1);
+    let displaced = if hits.len() > keep {
+        hits.split_off(keep)
+    } else {
+        Vec::new()
+    };
+    hits.extend(personal);
+    hits.extend(displaced);
+    dedup_hits(&mut hits, metadata_only);
+    hits.truncate(max_hits);
+    hits
+}
+
 fn run_retriever_with_timeout(
     timeout: Duration,
     retrieve: impl FnOnce(&mut RagStageTimings) -> RagRetrievalOutcome + Send + 'static,
@@ -467,5 +498,134 @@ fn run_retriever_with_timeout(
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             (RagRetrievalOutcome::Unavailable, RagStageTimings::default())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::RagHitItem;
+    use super::*;
+
+    struct DuplicateSnippetRetriever(Vec<RagHitItem>);
+
+    impl RagRetriever for DuplicateSnippetRetriever {
+        fn retrieve(
+            &self,
+            _: RagEngineKind,
+            _: &str,
+            _: Option<&str>,
+            _: usize,
+            _: bool,
+            _: Duration,
+        ) -> RagRetrievalOutcome {
+            RagRetrievalOutcome::Hits(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn stage_deduplicates_normalized_snippets_before_applying_hit_limit() {
+        let config = RagPolicyConfig {
+            rag_auto_inject: true,
+            ..Default::default()
+        };
+
+        let mut hits = vec![
+            RagHitItem {
+                source: "thread_rag".into(),
+                path_or_id: "thread:dup-1".into(),
+                kind: "message".into(),
+                score: 0.99,
+                snippet: "Verify   Session\nGuard".into(),
+            },
+            RagHitItem {
+                source: "thread_rag".into(),
+                path_or_id: "thread:dup-2".into(),
+                kind: "message".into(),
+                score: 0.98,
+                snippet: "verify session guard".into(),
+            },
+            RagHitItem {
+                source: "thread_rag".into(),
+                path_or_id: "thread:dup-3".into(),
+                kind: "message".into(),
+                score: 0.97,
+                snippet: "  VERIFY\tSESSION  GUARD  ".into(),
+            },
+        ];
+        for idx in 1..super::super::MAX_RAG_HITS_PER_STAGE {
+            hits.push(RagHitItem {
+                source: "thread_rag".into(),
+                path_or_id: format!("thread:uniq-{idx}"),
+                kind: "message".into(),
+                score: 0.90 - (idx as f64) * 0.01,
+                snippet: format!("Distinct hit number {idx} survives limit"),
+            });
+        }
+
+        let stage = DynamicRagStage::with_static_policy(
+            config,
+            Some(Arc::new(DuplicateSnippetRetriever(hits))),
+        );
+        let prompt = "What did we decide about session guard resilience in earlier threads?";
+        let result = stage.execute(&RagRouteInput::for_prompt(prompt), prompt);
+        assert_eq!(result.trace.rag_status, "ok");
+        assert_eq!(result.trace.rag_hits, super::super::MAX_RAG_HITS_PER_STAGE);
+        assert_eq!(
+            result.trace.retrieval_receipt.injected_count,
+            super::super::MAX_RAG_HITS_PER_STAGE
+        );
+        assert!(result.prompt.contains("thread:dup-1"));
+        assert!(!result.prompt.contains("thread:dup-2"));
+        assert!(!result.prompt.contains("thread:dup-3"));
+        assert!(result.prompt.contains(&format!(
+            "thread:uniq-{}",
+            super::super::MAX_RAG_HITS_PER_STAGE - 1
+        )));
+    }
+
+    #[test]
+    fn merge_personal_hits_backfills_displaced_hit_when_personal_only_duplicates() {
+        let hit = |source: &str, path: &str, snippet: &str, score: f64| RagHitItem {
+            source: source.into(),
+            path_or_id: path.into(),
+            kind: "chunk".into(),
+            score,
+            snippet: snippet.into(),
+        };
+
+        let existing = vec![
+            hit("thread_rag", "thread:1", "Alpha  shared  snippet", 0.99),
+            hit("thread_rag", "thread:2", "Beta distinct snippet", 0.95),
+            hit("thread_rag", "thread:3", "Gamma displaced distinct snippet", 0.90),
+            hit("thread_rag", "thread:4", "Delta fourth snippet", 0.85),
+        ];
+
+        // 1. Personal only contains duplicates of already-retained hits -> backfill thread:3.
+        let personal_dups = vec![
+            hit("personal", "notes/dup-a.md", "alpha shared snippet", 0.98),
+            hit("personal", "notes/dup-b.md", "  BETA DISTINCT SNIPPET ", 0.94),
+        ];
+        let merged = merge_personal_hits(existing.clone(), personal_dups, 3, false);
+        assert_eq!(
+            merged
+                .iter()
+                .map(|h| h.path_or_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["thread:1", "thread:2", "thread:3"]
+        );
+
+        // 2. Personal contains a distinct hit -> it takes the reserved 3rd slot.
+        let personal_fresh = vec![
+            hit("personal", "notes/dup-a.md", "alpha shared snippet", 0.98),
+            hit("personal", "notes/fresh.md", "Personal unique finding", 0.92),
+        ];
+        let merged_fresh = merge_personal_hits(existing, personal_fresh, 3, false);
+        assert_eq!(
+            merged_fresh
+                .iter()
+                .map(|h| h.path_or_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["thread:1", "thread:2", "notes/fresh.md"]
+        );
     }
 }

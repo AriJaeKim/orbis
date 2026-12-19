@@ -1,3 +1,4 @@
+import { CARBON } from "./carbon";
 import type { DelegateTarget } from "./delegateTargets";
 
 export interface DelegatePickerProps {
@@ -18,8 +19,13 @@ export function DelegatePicker({ delegateTargets, delegateTarget, onTarget }: De
         </option>)}
       </select>
       {delegateTarget && delegateTarget.provider !== "auto" &&
-        <input aria-label="Delegate model" maxLength={128} value={delegateTarget.model}
+        <input list={delegateTarget.provider === "agy" ? "agy-models" : undefined} aria-label="Delegate model" maxLength={128} value={delegateTarget.model}
           onChange={e => onTarget?.({ ...delegateTarget, model: e.target.value })} />}
+      <datalist id="agy-models">
+        <option value="gemini-helium" />
+        <option value="gemini-4-neon" />
+        <option value={CARBON.value}>{CARBON.label}</option>
+      </datalist>
     </div>
   );
 }

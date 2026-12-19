@@ -341,8 +341,10 @@ pub const RAG_QUERY_STOPWORDS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadRagQuery {
-    pub query: String,
     #[serde(default)]
+    pub source: Option<String>,
+    pub query: String,
+    #[serde(default, alias = "project")]
     pub project_id: Option<String>,
     #[serde(default)]
     pub thread_id: Option<String>,
@@ -357,6 +359,7 @@ pub struct ThreadRagQuery {
 /// One ranked hit from a thread message or delegate run summary.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ThreadRagHit {
+    pub source: String,
     pub kind: &'static str,
     pub thread_id: String,
     pub thread_title: String,
@@ -824,6 +827,7 @@ pub(crate) fn search_projected(
         let snippet = extract_snippet(&doc.scrubbed_text, &matched_terms);
         let thread = entry.thread;
         scored.push(ThreadRagHit {
+            source: "orbis".into(),
             kind: doc.kind,
             thread_id: doc.thread_id.to_owned(),
             thread_title: entry.scrubbed_title.as_ref().to_owned(),
@@ -884,6 +888,7 @@ fn percent_decode(raw: &str) -> String {
 }
 
 fn parse_query_params(query_str: &str) -> Result<ThreadRagQuery, &'static str> {
+    let mut source = None;
     let mut query: Option<String> = None;
     let mut project_id: Option<String> = None;
     let mut thread_id: Option<String> = None;
@@ -896,7 +901,8 @@ fn parse_query_params(query_str: &str) -> Result<ThreadRagQuery, &'static str> {
         let val = percent_decode(v);
         match k {
             "q" | "query" => query = Some(val),
-            "project_id" => project_id = Some(val),
+            "source" => source = Some(val),
+            "project" | "project_id" => project_id = Some(val),
             "thread_id" => thread_id = Some(val),
             "role" => role = Some(val),
             "limit" => {
@@ -914,6 +920,7 @@ fn parse_query_params(query_str: &str) -> Result<ThreadRagQuery, &'static str> {
     }
 
     Ok(ThreadRagQuery {
+        source,
         query: query.ok_or("invalid_query")?,
         project_id,
         thread_id,
@@ -921,6 +928,37 @@ fn parse_query_params(query_str: &str) -> Result<ThreadRagQuery, &'static str> {
         limit,
         include_delegates,
     })
+}
+
+// Bound broad searches to recent records. Explicit thread IDs bypass the page.
+const THREAD_CANDIDATES: usize = 32;
+const DELEGATE_CANDIDATES: usize = 64;
+
+// list_page may read discarded logs to reconcile timestamps. Rank the metadata
+// snapshot first, then recheck scope when opening each selected conversation.
+mod live;
+
+fn recent_threads(
+    svc: &SessionService,
+    project: Option<&str>,
+    known: &mut HashSet<String>,
+    live_only: bool,
+) -> Result<Vec<ThreadRecord>, crate::runner::ServiceError> {
+    let store = svc.read_store()?;
+    let mut rows = store.list_metadata()?;
+    known.extend(rows.iter().map(|r| r.id.clone()));
+    if live_only { return Ok(Vec::new()); }
+    rows.retain(|row| project.is_none_or(|id| row.project_id.as_deref() == Some(id)));
+    rows.sort_unstable_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+    let mut threads = Vec::new();
+    for row in rows.into_iter().take(THREAD_CANDIDATES) {
+        match store.get_thread(&row.id) {
+            Ok(thread) if thread.project_id == row.project_id => threads.push(thread),
+            Ok(_) | Err(crate::threads::StoreError::NotFound(_)) => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(threads)
 }
 
 /// Handle `GET` / `HEAD` / `POST` `/v1/rag/threads/search`.
@@ -960,18 +998,26 @@ pub(crate) fn respond_thread_rag_search(
         .as_deref()
         .map(str::trim)
         .filter(|p| !p.is_empty());
-    let threads = match req
+    let source = req.source.as_deref().unwrap_or("all").trim();
+    if !matches!(source, "all" | "orbis" | "t3") {
+        return error(400, "invalid_source");
+    }
+    let mut known = HashSet::new();
+    let mut threads = match req
         .thread_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         Some(id) => match svc.get_thread(id) {
-            Ok(thread) => vec![thread],
+            Ok(thread) => {
+                known.insert(thread.id.clone());
+                if source == "t3" { Vec::new() } else { vec![thread] }
+            },
             Err(crate::runner::ServiceError::NotFound(_) | crate::runner::ServiceError::InvalidInput(_)) => Vec::new(),
             Err(_) => return error(500, "thread_store_error"),
         },
-        None => match svc.list_thread_page(project, None, None) {
+        None => match recent_threads(svc, project, &mut known, source == "t3") {
             Ok(threads) => threads,
             Err(_) => return error(500, "thread_store_error"),
         },
@@ -983,12 +1029,13 @@ pub(crate) fn respond_thread_rag_search(
             .as_deref()
             .is_none_or(|r| r.trim().is_empty() || r.trim().eq_ignore_ascii_case("delegate"))
     {
-        svc.list_delegates(500).unwrap_or_default()
+        svc.list_delegates(DELEGATE_CANDIDATES).unwrap_or_default()
     } else {
         Vec::new()
     };
 
-    match search_records(&threads, &delegates, &req) {
+    let db = (source != "orbis").then(crate::t3_integration::state_path).flatten();
+    match live::search(&mut threads, &delegates, &req, &known, db.as_deref()) {
         Ok(result) => json_response(200, &json!(result)),
         Err(code) => error(400, code),
     }
@@ -1004,7 +1051,7 @@ mod tests {
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_store() -> (PathBuf, ThreadStore) {
+    pub(super) fn temp_store() -> (PathBuf, ThreadStore) {
         let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "fw-thread-rag-test-{}-{id}",
@@ -1116,6 +1163,7 @@ mod tests {
             &threads,
             &delegates,
             &ThreadRagQuery {
+                source: None,
                 query: "colab_balance.json".into(),
                 project_id: Some("fleet-watch".into()),
                 thread_id: None,
@@ -1150,6 +1198,7 @@ mod tests {
             &[],
             &[],
             &ThreadRagQuery {
+                source: None,
                 query: "   ".into(),
                 project_id: None,
                 thread_id: None,
@@ -1271,6 +1320,7 @@ mod tests {
                     &threads,
                     &delegates,
                     &ThreadRagQuery {
+                        source: None,
                         query: noise_query.into(),
                         project_id,
                         thread_id: None,
@@ -1291,6 +1341,7 @@ mod tests {
             &threads,
             &delegates,
             &ThreadRagQuery {
+                source: None,
                 query: "rust daemon tailscale".into(),
                 project_id: Some("fleet-watch".into()),
                 thread_id: None,
@@ -1307,6 +1358,7 @@ mod tests {
             &threads,
             &delegates,
             &ThreadRagQuery {
+                source: None,
                 query: "orbit visualizer".into(),
                 project_id: Some("fleet-watch".into()),
                 thread_id: None,
@@ -1323,6 +1375,7 @@ mod tests {
             &threads,
             &delegates,
             &ThreadRagQuery {
+                source: None,
                 query: "recall how auth middleware works".into(),
                 project_id: Some("fleet-watch".into()),
                 thread_id: None,
@@ -1387,6 +1440,7 @@ mod tests {
             &threads,
             &delegates,
             &ThreadRagQuery {
+                source: None,
                 query: "panel".into(),
                 project_id: None,
                 thread_id: None,
@@ -1403,6 +1457,7 @@ mod tests {
             &threads,
             &delegates,
             &ThreadRagQuery {
+                source: None,
                 query: "orbit panel".into(),
                 project_id: None,
                 thread_id: None,
@@ -1420,6 +1475,7 @@ mod tests {
             &threads,
             &delegates,
             &ThreadRagQuery {
+                source: None,
                 query: "tailscale".into(),
                 project_id: None,
                 thread_id: None,
@@ -1444,7 +1500,7 @@ mod tests {
             .create_thread(
                 NewThread {
                     id: Some("thr-stream-1".into()),
-                    title: "Café fw-daemon rag_sqlite tuning".into(),
+                    title: "CafÃ© fw-daemon rag_sqlite tuning".into(),
                     provider: "agy".into(),
                     model: "gemini-4-neon".into(),
                     project_id: Some("orbis".into()),
@@ -1527,6 +1583,7 @@ mod tests {
             &threads,
             &delegates,
             &ThreadRagQuery {
+                source: None,
                 query: "A1b2C3d4E5f6G7h8I9j0".into(),
                 project_id: Some("orbis".into()),
                 thread_id: None,
@@ -1546,7 +1603,8 @@ mod tests {
             &threads,
             &delegates,
             &ThreadRagQuery {
-                query: "café fw-daemon rag_sqlite".into(),
+                source: None,
+                query: "cafÃ© fw-daemon rag_sqlite".into(),
                 project_id: Some("orbis".into()),
                 thread_id: None,
                 role: None,
@@ -1622,6 +1680,7 @@ mod tests {
         let threads = store.list_threads().unwrap();
         let delegates = store.list_delegates().unwrap();
         let req = ThreadRagQuery {
+            source: None,
             query: "rag_sqlite cache_size fts5".into(),
             project_id: Some("orbis".into()),
             thread_id: None,

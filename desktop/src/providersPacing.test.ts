@@ -15,7 +15,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 import { api, OFFLINE } from "./api";
 import { DEMO_PROVIDERS_PACING, DEMO_REGISTRY } from "./demo";
 import {
-  MODELS_SHOWN, NEAR_CAP_PTS, UNKNOWN_PROVIDER, applyPacingLocal, buildPacingView, capReadout, changePacing,
+  PACING_HINT, PACING_LABEL, MODELS_SHOWN, NEAR_CAP_PTS, UNKNOWN_PROVIDER, applyPacingLocal, buildPacingView, capReadout, changePacing,
   configuredMode, keyRef, modelsText, monthlyReadout, usageFor,
 } from "./providersPacing";
 import { PACING_MODES, SCHEMA_MISMATCH, sanitizeRegistry, sanitizeView } from "./registry";
@@ -156,8 +156,13 @@ describe("pacing rules", () => {
     expect(DEMO_PROVIDERS_PACING.pacing.every((r) => !r.session_override)).toBe(true);
   });
 
-  it("lists all six daemon modes", () => {
-    expect(PACING_MODES).toEqual(["auto", "normal", "catch_up", "slow", "burn", "hold"]);
+  it("explains the slow override in the selector", () => {
+    expect(PACING_LABEL.never_hold_slow).toBe("Never hold (slow)");
+    expect(PACING_HINT.never_hold_slow).toContain("one worker");
+  });
+
+  it("lists all daemon modes", () => {
+    expect(PACING_MODES).toEqual(["auto", "normal", "catch_up", "slow", "burn", "hold", "never_hold", "never_hold_slow"]);
   });
 });
 

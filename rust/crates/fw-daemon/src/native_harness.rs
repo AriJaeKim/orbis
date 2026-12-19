@@ -16,7 +16,7 @@
 //!   `allowed_origins`), unconditionally reject loopback/private/link-local hosts, require
 //!   transports to forbid cross-origin redirects and validate resolved peer IP addresses, and
 //!   resolve credentials solely via an explicit [`SecretProvider`] using an env-var name.
-//! - `gemini-4-carbon` is unconditionally rejected.
+//! - Denylisted models are rejected.
 //! - Secret material is wrapped in [`SecretValue`], never serialized, redacted in all
 //!   `Debug`/`Display` output, and scrubbed from all error variants via
 //!   [`sanitize_error_text`].
@@ -37,7 +37,7 @@ mod target;
 mod transport;
 
 /// Default loopback base URL for local Bonsai `llama-server`.
-pub const DEFAULT_BONSAI_BASE_URL: &str = "http://127.0.0.1:8089";
+pub use fw_core::direct_cli_runner::DEFAULT_BONSAI_BASE_URL;
 /// Default local Bonsai model identifier.
 pub const DEFAULT_BONSAI_MODEL: &str = "bonsai-2.5-27b";
 /// Default loopback base URL for local PC Qwen4-35B-A3B Abliterated `llama-server`.

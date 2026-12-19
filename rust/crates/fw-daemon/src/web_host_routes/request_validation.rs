@@ -3,7 +3,7 @@
 use super::*;
 
 /// Returns `true` when `model` matches any entry in the forbidden model denylist
-/// (case-insensitive, including provider-prefixed forms like `antigravity/gemini-4-carbon`).
+/// (case-insensitive, including provider-prefixed forms).
 #[must_use]
 pub fn is_forbidden_model(model: &str) -> bool {
     let normalized = model.trim().to_ascii_lowercase();
@@ -85,6 +85,27 @@ pub(super) fn valid_provider_name(provider: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
+pub(super) fn model_effort(model: Option<&str>, effort: &str) -> bool {
+    let normalized = model.map(|m| m.trim().to_ascii_lowercase());
+    valid_effort(effort)
+        || matches!(
+            (normalized.as_deref(), effort),
+            (
+                Some("gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-terra"),
+                "ultra"
+            ) | (Some("gpt-6.3-astra"), "persistent")
+                | (
+                    Some(
+                        "claude-opus-5-5"
+                            | "claude-sonnet-5-5"
+                            | "claude-haiku-5-5"
+                            | "claude-fable-5-2"
+                    ),
+                    "ultrathink"
+                )
+        )
+}
+
 pub(super) fn valid_effort(effort: &str) -> bool {
     matches!(effort, "auto" | "low" | "medium" | "high" | "xhigh" | "max")
 }
@@ -112,5 +133,41 @@ pub(super) fn infer_provider_from_model(model: &str) -> Option<&'static str> {
         Some("gemini")
     } else {
         None
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::model_effort;
+
+    #[test]
+    fn model_effort_matches_catalog_per_model_tiers() {
+        for model in ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"] {
+            assert!(model_effort(Some(model), "ultra"), "{model} ultra");
+        }
+        assert!(!model_effort(Some("gpt-6-luna"), "ultra"));
+        assert!(!model_effort(None, "ultra"));
+
+        assert!(model_effort(Some("gpt-6.3-astra"), "persistent"));
+        assert!(!model_effort(Some("gpt-6.2-astra"), "persistent"));
+        assert!(!model_effort(None, "persistent"));
+
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+        ] {
+            assert!(model_effort(Some(model), "ultrathink"), "{model} ultrathink");
+        }
+        assert!(!model_effort(Some("gpt-6.3-astra"), "ultrathink"));
+        assert!(!model_effort(None, "ultrathink"));
+
+        // Case-insensitive model matching.
+        assert!(model_effort(Some("GPT-6.3-ASTRA"), "ultra"));
+        assert!(model_effort(Some("GPT-6.3-ASTRA"), "persistent"));
+        assert!(!model_effort(Some("GPT-6.3-ASTRA"), "ultrathink"));
+        assert!(model_effort(Some("CLAUDE-OPUS-5-5"), "ultrathink"));
     }
 }

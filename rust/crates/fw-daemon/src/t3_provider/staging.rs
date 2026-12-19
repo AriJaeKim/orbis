@@ -9,6 +9,10 @@ const CREDENTIALS: &[&str] = &[
     ".credentials.json",
     ".gemini/antigravity-cli/antigravity-oauth-token",
     ".gemini/antigravity-cli/antigravity-oauth-token-unified",
+    ".claude.json",
+    "settings.json",
+    "config.toml",
+    ".gemini/config/mcp_config.json",
 ];
 
 /// Kept by the caller until the entire child tree has been reaped.

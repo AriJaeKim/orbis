@@ -1,0 +1,146 @@
+//! Durable snapshot of the mid-turn steer queue at `<state_dir>/steer_queue.json`.
+//!
+//! Lock order: the in-memory queue mutex, then this sidecar lock. No SQLite
+//! transaction is ever held here. A corrupt or redirected file disables
+//! persistence for the daemon lifetime and is never overwritten.
+#![forbid(unsafe_code)]
+
+use super::{
+    MAX_QUEUED_STEERS, MAX_STEER_MESSAGE_BYTES, MAX_STEER_QUEUES, PromptSteerItem,
+    is_valid_thread_output_id,
+};
+use crate::storage::{
+    atomic, ensure_dir_no_reparse, read, regular_exists_no_follow,
+};
+use fw_core::json::{Limits, parse_strict};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const STEER_QUEUE_FILE_NAME: &str = "steer_queue.json";
+const STEER_QUEUE_SCHEMA_VERSION: u8 = 1;
+// JSON escaping can grow each message byte to six bytes; 1 KiB covers per-item fields.
+const STEER_ITEM_OVERHEAD_BYTES: usize = 1024;
+const MAX_STEER_QUEUE_FILE_BYTES: usize =
+    MAX_STEER_QUEUES * MAX_QUEUED_STEERS * (MAX_STEER_MESSAGE_BYTES * 6 + STEER_ITEM_OVERHEAD_BYTES);
+const MAX_STEER_ID_LEN: usize = 128;
+
+/// One target's persisted steers. `pending` were never handed out (or were
+/// reserved by a turn that did not start); `delivered` await an exact ack.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SteerTargetSnapshot {
+    pub(super) target_id: String,
+    #[serde(default)]
+    pub(super) pending: Vec<PromptSteerItem>,
+    #[serde(default)]
+    pub(super) delivered: Vec<PromptSteerItem>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SteerQueueFile<T> {
+    schema_version: u8,
+    targets: T,
+}
+
+/// Owner of `steer_queue.json` and its sidecar lock.
+#[derive(Debug)]
+pub(super) struct SteerJournal {
+    state_dir: PathBuf,
+    disabled: AtomicBool,
+}
+
+impl SteerJournal {
+    pub(super) fn new(state_dir: PathBuf) -> Self {
+        Self {
+            state_dir,
+            disabled: AtomicBool::new(false),
+        }
+    }
+
+    fn path(&self) -> PathBuf {
+        self.state_dir.join(STEER_QUEUE_FILE_NAME)
+    }
+
+    fn disable(&self, why: &str) -> String {
+        self.disabled.store(true, Ordering::SeqCst);
+        format!("steer queue store disabled: {why}")
+    }
+
+    /// Read the snapshot. A missing file is empty; anything invalid disables writes.
+    pub(super) fn load(&self) -> Result<Vec<SteerTargetSnapshot>, String> {
+        let path = self.path();
+        if let Err(err) = ensure_dir_no_reparse(&self.state_dir) {
+            return Err(self.disable(&err.to_string()));
+        }
+        match regular_exists_no_follow(&path) {
+            Ok(false) => return Ok(Vec::new()),
+            Ok(true) => {}
+            Err(err) => return Err(self.disable(&err.to_string())),
+        }
+        let limits = Limits {
+            max_bytes: MAX_STEER_QUEUE_FILE_BYTES,
+            ..Limits::default()
+        };
+        let parsed = read(&path, MAX_STEER_QUEUE_FILE_BYTES)
+            .map_err(|err| err.to_string())
+            .and_then(|bytes| parse_strict(&bytes, limits).map_err(|err| err.to_string()))
+            .and_then(|value| {
+                serde_json::from_value::<SteerQueueFile<Vec<SteerTargetSnapshot>>>(value)
+                    .map_err(|err| err.to_string())
+            });
+        match parsed {
+            Ok(file) if file.schema_version == STEER_QUEUE_SCHEMA_VERSION && valid(&file.targets) => {
+                Ok(file.targets)
+            }
+            Ok(_) => Err(self.disable("invalid snapshot")),
+            Err(err) => Err(self.disable(&err)),
+        }
+    }
+
+    /// Replace the snapshot atomically under the sidecar lock.
+    pub(super) fn save(&self, targets: &[SteerTargetSnapshot]) -> Result<(), String> {
+        if self.disabled.load(Ordering::SeqCst) {
+            return Err("steer queue store disabled".to_owned());
+        }
+        ensure_dir_no_reparse(&self.state_dir).map_err(|err| err.to_string())?;
+        let path = self.path();
+        let _guard = crate::storage::store_lock(&path.with_extension("lock"))
+            .map_err(|err| err.to_string())?;
+        regular_exists_no_follow(&path).map_err(|err| err.to_string())?;
+        let bytes = serde_json::to_vec(&SteerQueueFile {
+            schema_version: STEER_QUEUE_SCHEMA_VERSION,
+            targets,
+        })
+        .map_err(|err| err.to_string())?;
+        if bytes.len() > MAX_STEER_QUEUE_FILE_BYTES {
+            return Err("steer queue snapshot too large".to_owned());
+        }
+        atomic(&path, &bytes, None).map_err(|err| err.to_string())
+    }
+}
+
+fn valid(targets: &[SteerTargetSnapshot]) -> bool {
+    let mut ids = HashSet::new();
+    let mut seen_targets = HashSet::new();
+    targets.len() <= MAX_STEER_QUEUES
+        && targets.iter().all(|target| {
+            seen_targets.insert(target.target_id.as_str())
+                && is_valid_thread_output_id(&target.target_id)
+                && target.pending.len() + target.delivered.len() <= MAX_QUEUED_STEERS
+                && target.pending.iter().chain(&target.delivered).all(|item| {
+                    item.target_id == target.target_id
+                        && !item.id.is_empty()
+                        && item.id.len() <= MAX_STEER_ID_LEN
+                        && !item.message.trim().is_empty()
+                        && item.message.len() <= MAX_STEER_MESSAGE_BYTES
+                        && ids.insert(item.id.clone())
+                })
+        })
+}
+
+#[cfg(test)]
+#[path = "steer_journal_tests.rs"]
+mod tests;

@@ -4,9 +4,12 @@ use super::*;
 
 pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
     match res {
-        Resource::ApprovalDecide(_) | Resource::TeamInvite | Resource::TeamRole => method == "POST",
+        Resource::ApprovalDecide(_) | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::TeamInvite | Resource::TeamRole => method == "POST",
+        Resource::RuntimeRequests => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Bookmarks | Resource::Skills => matches!(method, "GET" | "HEAD" | "PUT"),
+        Resource::UiTheme => matches!(method, "GET" | "HEAD" | "PATCH"),
         Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => matches!(method, "GET" | "HEAD"),
+        Resource::Peers => matches!(method, "GET" | "POST"),
         Resource::DelegationBalancePolicy => method == "PUT",
         Resource::Health
         | Resource::Capabilities
@@ -24,6 +27,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::TelemetryResources
         | Resource::DelegationBalance
         | Resource::TailscaleStatus
+        | Resource::Doctor
         | Resource::StandaloneCutover
         | Resource::CoachLessons
         | Resource::ModelCatalog
@@ -44,11 +48,14 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::Healthz
         | Resource::PromptHistory
         | Resource::PromptTrace
+        | Resource::TurnEvents
+        | Resource::TurnSettlement
         | Resource::ThreadOutput
         | Resource::ThreadTail(_)
         | Resource::LocalLlmStatus
         | Resource::WorkspaceTree
         | Resource::LocalMedia
+        | Resource::T3Attachment(_)
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
         | Resource::Live
@@ -100,7 +107,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::LocalLlmConfig => method == "PUT",
         Resource::McpConfigs => method == "GET",
         Resource::McpServers => method == "POST",
-        Resource::McpServer(_) => method == "DELETE",
+        Resource::McpServer(_) => matches!(method, "PATCH" | "DELETE"),
         Resource::DispatchLedger => matches!(method, "GET" | "HEAD" | "POST" | "PATCH"),
         Resource::FilePolicy => matches!(method, "GET" | "POST"),
         Resource::FileSession => method == "GET",
@@ -197,7 +204,10 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
             matches!(method, "GET" | "HEAD")
         }
         Resource::PrWatchSettings => method == "PUT",
-        Resource::PrWatchCreate | Resource::PrCiRerun(_) => method == "POST",
-        Resource::PrUnwatch(_) => method == "DELETE",
+        Resource::XWatch => matches!(method, "GET" | "HEAD" | "PATCH"),
+        Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_) => {
+            method == "POST"
+        }
+        Resource::PrUnwatch(_) | Resource::PrUnlink(_) => method == "DELETE",
     }
 }

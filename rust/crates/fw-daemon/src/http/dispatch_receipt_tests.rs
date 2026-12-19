@@ -212,12 +212,28 @@ fn dispatch_eval_t3_journal_replay_and_verified_profile() {
 
 #[test]
 fn dispatch_eval_t3_concurrent_prepares_share_engine_limit() {
+    concurrent_prepares(false);
+}
+
+#[test]
+fn never_hold_slow_serializes_concurrent_prepares_until_completion() {
+    concurrent_prepares(true);
+}
+
+fn concurrent_prepares(slow: bool) {
     let (dir, svc, _) = session_harness();
     let toggles = ToggleStore::new(&dir);
+    if slow {
+        let patch = serde_json::from_value(json!({"provider_pacing":{
+            "codex":{"mode":"never_hold_slow"}, "claude":{"mode":"never_hold_slow"},
+            "gemini":{"mode":"never_hold_slow"}
+        }})).unwrap();
+        toggles.apply_patch(&patch, Utc::now().timestamp_millis()).unwrap();
+    }
     let patch = serde_json::from_value(json!({"engine_settings":{
         "disk_free_gb":50,"tailscale_enabled":false,"tailscale_hosts":"","phone_https_bridge":false,
         "parallel_streams":null,"slot_refill":{"enabled":false,"min_active_streams":1},
-        "limits":{"max_concurrent_agents":1}
+        "limits":{"max_concurrent_agents":if slow { 4 } else { 1 }}
     }})).unwrap();
     toggles.apply_patch(&patch, Utc::now().timestamp_millis()).unwrap();
     let policy = AutoPolicyStore::new(&dir);
@@ -376,8 +392,20 @@ fn dispatch_eval_shadow_routing_is_task_specific_and_preserves_pins() {
         Some(&toggles),
         Some(&svc),
         Some(&delegate_guards::healthy()),
+        None, None,
     ));
-    assert_eq!(denied["plan"]["reason"], "provider_pacing_denied", "{denied}");
+    // The saved hold removes Codex before probe reservation.
+    assert_eq!(denied["launch"], false);
+    assert_eq!(denied["plan"]["reason"], "recovery_probe_unavailable", "{denied}");
+    let reserve = |alias_mode| {
+        let snapshot = json!({"provider_pacing_modes":{"openai":alias_mode}});
+        delegate_guards::reserve(Some(&toggles), &svc, None, &snapshot, "codex", false, now)
+            .is_ok()
+    };
+    assert!(!reserve("never_hold"), "a saved hold wins across aliases");
+    toggles.apply_patch(&pacing("never_hold"), now.timestamp_millis()).unwrap();
+    assert!(reserve("step_down"));
+    assert!(reserve("hold"), "an explicit mode supersedes a stale alias snapshot");
     toggles.apply_patch(&pacing("catch_up"), now.timestamp_millis()).unwrap();
     let mut rules = crate::auto_task_routing::default_rules();
     let standard = rules
@@ -397,4 +425,47 @@ fn dispatch_eval_shadow_routing_is_task_specific_and_preserves_pins() {
     let pinned = preview("review");
     assert_eq!(pinned["provider"], "codex", "{pinned}");
     assert!(pinned.get("shadow").is_none());
+}
+
+#[test]
+fn delegate_guards_read_only_reservation_skips_only_the_pr_limit() {
+    let (dir, svc, _) = session_harness();
+    let toggles = ToggleStore::new(&dir);
+    let now = Utc::now();
+    let patch = serde_json::from_value(json!({"engine_settings":{
+        "disk_free_gb":50,"tailscale_enabled":false,"tailscale_hosts":"","phone_https_bridge":false,
+        "parallel_streams":null,"slot_refill":{"enabled":false,"min_active_streams":1},
+        "limits":{"max_open_prs":1}
+    }})).unwrap();
+    toggles.apply_patch(&patch, now.timestamp_millis()).unwrap();
+    let live = delegate_guards::sample(Some(20.), Some(100.), Some(1));
+    let allowed = |read_only, mode| {
+        let status = json!({"provider_pacing_modes":{"codex":mode}});
+        delegate_guards::reserve(Some(&toggles), &svc, Some(&live), &status, "codex", read_only, now).is_ok()
+    };
+    assert!(allowed(true, "normal"));
+    assert!(!allowed(false, "normal"));
+    assert!(!allowed(true, "hold"));
+    for (provider, alias) in [("qwen4", "local"), ("local", "qwen4_local"), ("colab", "qwen4_colab")] {
+        let status = json!({"provider_pacing_modes":{(alias):"HoLd"}});
+        assert!(delegate_guards::reserve(Some(&toggles), &svc, Some(&live), &status, provider, true, now).is_err());
+    }
+}
+
+#[test]
+fn session_routes_redact_delegate_cancel_and_get() {
+    let (_root, svc, _stub) = session_harness();
+    let hdr = auth(&format!("Bearer {TOKEN}"));
+    let task = br#"{"id":"del_safe","parent_thread_id":"main-console","provider":"claude","model":"claude-opus-4-6","prompt":"Analyze logs"}"#;
+    assert_eq!(send_session(Some(&svc), &post("/v1/delegates", &hdr, task)).status, 201);
+    let reason = br#"{"reason":"https://user:fixture@example.org"}"#;
+    for request in [
+        post("/v1/delegates/del_safe/cancel", &hdr, reason),
+        get("/v1/delegates/del_safe", &hdr),
+    ] {
+        let response = send_session(Some(&svc), &request);
+        assert_eq!(response.status, 200);
+        assert_eq!(body(&response)["delegate"]["summary"], "https://<redacted>@example.org");
+        assert!(!body(&response).to_string().contains("fixture"));
+    }
 }

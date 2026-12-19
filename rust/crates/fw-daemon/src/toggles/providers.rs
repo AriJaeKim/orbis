@@ -3,7 +3,7 @@ use super::*;
 pub(crate) fn validate_pacing_mode(mode: &str) -> bool {
     matches!(
         mode,
-        "auto" | "normal" | "catch_up" | "slow" | "burn" | "hold"
+        "auto" | "normal" | "catch_up" | "slow" | "burn" | "hold" | "never_hold" | "never_hold_slow"
     )
 }
 
@@ -42,6 +42,8 @@ impl ProviderToggleSettings {
 #[serde(deny_unknown_fields)]
 pub struct ProviderPacingSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_runtimes: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserve_5h_pct: Option<f64>,
@@ -68,6 +70,9 @@ impl ProviderPacingSettings {
 
     // Older clients could persist larger caps. Keep them effective until explicitly edited.
     pub(super) fn validate_saved(&self) -> Result<(), ToggleError> {
+        if self.max_concurrent_runtimes.is_some_and(|n| !(1..=5).contains(&n)) {
+            return Err(ToggleError::InvalidInput("invalid_max_concurrent_runtimes"));
+        }
         validate_pre_reset_burn_window(self.pre_reset_burn_window_mins)?;
         if let Some(ref mode) = self.mode
             && !validate_pacing_mode(mode)
@@ -138,6 +143,8 @@ impl ProviderTogglePatch {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderPacingPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_runtimes: Option<u8>,
     #[serde(
         default,
         deserialize_with = "deserialize_double_option",
@@ -181,6 +188,9 @@ pub struct ProviderPacingPatch {
 impl ProviderPacingPatch {
     /// Validate supplied pacing settings.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        if self.max_concurrent_runtimes.is_some_and(|n| !(1..=5).contains(&n)) {
+            return Err(ToggleError::InvalidInput("invalid_max_concurrent_runtimes"));
+        }
         validate_pre_reset_burn_window(self.pre_reset_burn_window_mins.flatten())?;
         if let Some(Some(ref mode)) = self.mode
             && !validate_pacing_mode(mode)

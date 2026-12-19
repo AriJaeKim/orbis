@@ -32,7 +32,7 @@ function mount(storage: Pick<Storage, "getItem" | "setItem"> = localStorage, dis
     between("// (7) Orbit Prompt Composer", 'if ($("orbitEnv"))'),
     modelSheetScript(),
     'window.fwSetCodexApiProfiles([{ id: "codex_api", display_name: "Codex API Key", enabled: true,',
-    ' installed: true, auth_ready: true, models: ["gpt-6.2-astra"] }]);',
+    ' installed: true, auth_ready: true, models: ["gpt-6.2-astra", "gpt-6.3-astra"] }]);',
     discovery ? "mergeModelCatalog(...window.discovery);" : "",
     discovery ? 'window.fwHarnessTargets.set("harness:demo", "demo-cli");' : "",
     "window.fwOpenModelSheet(); return state.composer;",
@@ -65,6 +65,18 @@ const codex = '[data-ms-provider="Codex"][data-ms-model-id="gpt-6.2-astra"]';
 const api = '[data-ms-provider="Codex API Key"][data-ms-model-id="gpt-6.2-astra"]';
 const star = " + .fw-ms-star";
 
+it("selects Helium and keeps Astra effort defaults scoped to each account", () => {
+  const ui = mount();
+  ui.find('[data-ms-provider="Antigravity"][data-ms-model-id="gemini-helium"]').click();
+  expect(ui.state).toMatchObject({ model: "gemini-helium", effort: "High" });
+  ui.find('[data-ms-provider="Codex"][data-ms-model-id="gpt-6.3-astra"]').click();
+  expect(ui.state.effort).toBe("Medium");
+  ui.find('[data-ms-effort="persistent"]').click();
+  expect(ui.state.effort).toBe("Persistent");
+  ui.find('[data-ms-provider="Codex API Key"][data-ms-model-id="gpt-6.3-astra"]').click();
+  expect(ui.state.effort).toBe("Low");
+});
+
 it("searches labels, IDs, and provider aliases as the user types", () => {
   const ui = mount();
   ui.search("  GPT-6.2 aStRa ");
@@ -84,7 +96,8 @@ it("combines provider filtering with search and keeps defaults independent of re
   expect(ui.find(api).textContent).toContain("Default");
   ui.filter("Codex");
   ui.search("astra");
-  expect(ui.providers()).toEqual(["Codex"]);
+  expect(ui.providers()).toEqual(["Codex", "Codex"]);
+  expect(ui.find('[data-ms-model-id="gpt-6.3-astra"]').textContent).toContain("Astra");
   expect(ui.find(codex).textContent).not.toContain("Default");
   ui.search("");
   ui.filter("Auto");

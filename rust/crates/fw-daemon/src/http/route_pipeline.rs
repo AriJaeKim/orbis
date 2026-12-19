@@ -21,15 +21,37 @@ pub(super) fn route_full(
         .or_else(|| services.web_host?.core_dir.as_deref());
     let seconds = now.timestamp().max(0) as u64;
     let environment = services.environment;
+    let source = match peer_source::request(&head, raw, "loopback", services.live_services) {
+        Ok(source) => source,
+        Err(response) => return response,
+    };
     if auth::is_route(head.path) {
-        return auth::respond(raw, root, "loopback", seconds, false, environment);
+        return auth::respond(
+            raw,
+            root,
+            if head.path == AUTH_INIT { "unverified" } else { &source },
+            seconds,
+            false,
+            environment,
+            token,
+        );
+    }
+    if pairing_routes::is_route(&head) {
+        let cookie_ui = services.web_host.is_some_and(WebHostConfig::has_web_ui);
+        let caller = pairing_routes::Caller { root, source: &source, now: seconds, tls: false, token, cookie_ui };
+        return pairing_routes::respond(raw, &caller);
     }
     let env_token = token.filter(|t| t.environment != environment).map(|t| BearerToken {
         environment,
         ..t.clone()
     });
     let token = env_token.as_ref().or(token);
-    let scoped = token.and_then(|t| auth::scoped(t, root, &head, "loopback", seconds));
+    // Built from the environment-corrected token, so a paired scope carries the same environment.
+    let paired = match pairing_routes::scope(token, root, &head, raw, &source, seconds) {
+        Ok(paired) => paired,
+        Err(response) => return response,
+    };
+    let scoped = paired.or_else(|| token.and_then(|t| auth::scoped(t, root, &head, raw, &source, seconds)));
     let token = scoped.as_ref().or(token);
     let web_host_uploads = services
         .web_host
@@ -106,9 +128,9 @@ pub(super) fn route_full(
                     services.preview_sessions,
                     services.environment,
                     now,
-                    None,
-                    None,
-                    None,
+                    services.host_memory,
+                    services.resource_telemetry,
+                    services.workload_balancer,
                 )
             }
         }

@@ -39,7 +39,8 @@ const fwSheetCatalog = (() => {
     for (const [name, profile] of window.fwCodexApiProfiles || []) {
       for (const id of profile.models) {
         if (id === "Auto") continue;
-        const source = base.find((m) => m.provider === "Codex" && m.id === id);
+        const source = window.FW_T3_MODEL_CATALOG?.find(m => m.provider === name && m.id === id)
+          || base.find((m) => m.provider === "Codex" && m.id === id);
         base.push({ ...source, id, label: source?.label || id, provider: name, provider_group: name,
           efforts: source?.efforts || ["auto"], favorite: false, badge: "API key" });
       }
@@ -70,7 +71,7 @@ const fwSheetCatalog = (() => {
           const grp = String(p.name || p.id || "Custom");
           pModels.forEach((mid) => {
             const idStr = String(mid || "").trim();
-            if (!idStr || idStr.toLowerCase().includes("carbon")) return;
+            if (!idStr) return;
             const k = grp + "::" + idStr;
             if (!seen.has(k)) {
               base.push({

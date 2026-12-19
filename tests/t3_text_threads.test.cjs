@@ -73,7 +73,7 @@ test("nextFocusIndex handles arrows, j/k, Home/End and clamps", () => {
 function makeDom({ storage = {}, now = Date.now() } = {}) {
   const iso = (ms) => new Date(ms).toISOString();
   const dom = new JSDOM(`<!doctype html><body>
-    <div class="hdr"><button id="chatsNewThreadBtn">+</button></div>
+    <div class="fw-chats-sb-head"><div><button id="chatsNewThreadBtn">+</button></div></div>
     <input id="chatsRagSearchInput">
     <div id="chatsThreadList">
       <button data-chat-tid="a" class="is-active" data-chat-updated="${iso(now - 5_000)}"><div class="fw-chats-thread-row1"><span>A</span></div></button>
@@ -98,6 +98,8 @@ test("controller mounts the toggle, applies body density, decorates rows and per
   assert.equal(toggle.textContent, "Cards");
 
   const rowB = document.querySelector('[data-chat-tid="b"]');
+  assert.equal(document.querySelector('[aria-current="true"]').dataset.chatTid, "a");
+  assert.equal(rowB.hasAttribute("aria-current"), false);
   assert.ok(rowB.classList.contains("is-unread"), "updated after baseline, not open");
   assert.ok(rowB.querySelector(".fw-t3-row-unread"));
   assert.equal(rowB.querySelector(".fw-t3-row-age").textContent, "2m");
@@ -194,7 +196,18 @@ test("named editable custom thread layout persists, applies base density and row
   assert.ok(editBtn, "layout editor trigger mounted");
   editBtn.click();
 
+  const name = document.querySelector('[data-layout-field="name"]');
+  assert.equal(document.activeElement, name);
+  assert.equal(editBtn.getAttribute("aria-expanded"), "true");
+  name.value = "Discard";
+  name.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  assert.equal(document.activeElement, editBtn);
+  assert.equal(editBtn.getAttribute("aria-expanded"), "false");
+  assert.equal(localStorage.getItem(t3.CUSTOM_LAYOUT_KEY), null);
+  editBtn.click();
   const form = document.getElementById("chatsLayoutEditor");
+  assert.equal(form.previousElementSibling.className, "fw-chats-sb-head");
+  assert.equal(document.activeElement.value, "Custom");
   assert.ok(form, "layout editor form opened");
   form.querySelector('[data-layout-field="name"]').value = "Focus Mode";
   form.querySelector('[data-layout-field="base"]').value = "cards";
@@ -203,6 +216,8 @@ test("named editable custom thread layout persists, applies base density and row
   form.querySelector('[data-layout-field="showMeta"]').checked = false;
   form.dispatchEvent(new dom.window.Event("submit", { cancelable: true }));
 
+  assert.equal(document.activeElement, editBtn);
+  assert.equal(editBtn.getAttribute("aria-expanded"), "false");
   assert.equal(ctl.density, "custom");
   assert.equal(localStorage.getItem(t3.DENSITY_KEY), "custom");
   assert.deepEqual(JSON.parse(localStorage.getItem(t3.CUSTOM_LAYOUT_KEY)), {

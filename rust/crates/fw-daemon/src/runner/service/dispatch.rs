@@ -383,31 +383,6 @@ impl SessionService {
         self.create_prepared_delegate(input, None, isolation, effort, batch, refill, now)
     }
 
-    /// Apply rules and scoped memory once, before admission or route selection. Direct
-    /// runner callers and HTTP placement share this preparation step.
-    pub(crate) fn prepare_delegate_prompt(
-        &self,
-        parent: &str,
-        isolation: Option<&WorktreeIsolation>,
-        worktree: Option<&str>,
-        prompt: &mut String,
-    ) -> Result<(), ServiceError> {
-        let id = self.get_thread(parent)?.project_id;
-        let task_end = truncate_at_char_boundary(prompt, fw_core::project_memory::MAX_QUERY_BYTES).0.len();
-        if let Some(source) = &self.project_rules {
-            let repo = match (id.as_ref(), isolation, &self.worktrees) {
-                (None, Some(options), Some(manager)) => manager.repository(options.repo_path.as_deref())?,
-                _ => worktree.map(PathBuf::from),
-            };
-            source.append(id.as_deref(), repo.as_deref(), prompt);
-        }
-        // Never infer a memory scope from a path, repository name or task text.
-        if let Some(project) = id {
-            self.project_memory.append_to_prompt(&project, task_end, prompt);
-        }
-        Ok(())
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_prepared_delegate(
         &self,
@@ -643,12 +618,17 @@ impl SessionService {
             .filter(|r| !r.is_empty())
             .unwrap_or_else(|| "cancelled".into());
 
+        // Durable before any signal: a crash or a peer-owned child still ends cancelled.
+        let (current, summary) = self.record_cancel_intent(id, &summary, now)?;
+        if current.state == DelegateState::Cancelled {
+            return Ok(current);
+        }
         if let Ok(mut reasons) = self.cancel_reasons.lock() {
             reasons.insert(id.to_owned(), summary.clone());
         }
 
         // Fence a concurrent launch through terminal persistence when no local
-        // handle exists. A peer holding the lease must cancel its own child.
+        // handle exists. A peer holding the lease honors the recorded intent itself.
         let outcome = if let Some(cancelled) = self.loopback_cancels.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner).remove(id)
         {
@@ -665,11 +645,18 @@ impl SessionService {
             ))),
             Err(err) => Err(ServiceError::Runner(err)),
         };
-        let _live = reservation.inspect_err(|_| {
+        let live = reservation.inspect_err(|_| {
             if let Ok(mut reasons) = self.cancel_reasons.lock() {
                 reasons.remove(id);
             }
         })?;
+        if matches!(live, Some(None)) {
+            // Only the lease owner may signal the child. The intent stays recorded for it.
+            if let Ok(mut reasons) = self.cancel_reasons.lock() {
+                reasons.remove(id);
+            }
+            return self.get_delegate(id);
+        }
 
         let sink = self.coordinated_sink();
         sink.emit(CompletionEvent {
@@ -692,11 +679,10 @@ impl SessionService {
         Ok(persisted)
     }
 
-    fn reserve_orphan_cancel(&self, id: &str) -> Result<crate::storage::FileLock, ServiceError> {
+    /// `None` means another holder owns the live lease.
+    fn reserve_orphan_cancel(&self, id: &str) -> Result<Option<crate::storage::FileLock>, ServiceError> {
         let store = self.store.lock().map_err(|_| ServiceError::Internal("store poisoned".into()))?;
-        crate::storage::lock(&store.delegate_live_path(id)?)
-            .map_err(crate::threads::StoreError::Io)?
-            .ok_or_else(|| ServiceError::Conflict(format!("delegate {id} has a live owner")))
+        Ok(crate::storage::lock(&store.delegate_live_path(id)?).map_err(crate::threads::StoreError::Io)?)
     }
 }
 
@@ -759,6 +745,7 @@ impl super::CoordinatedSink {
         if run.state != DelegateState::Starting || run.parent_thread_id != parent
             || run.provider != provider
             || self.cancel_reasons.lock().map_err(|_| ServiceError::Internal("cancel lock poisoned".into()))?.contains_key(id)
+            || store.delegate_cancel_intent(id)?.is_some()
         {
             return Err(ServiceError::Conflict("delegate no longer launchable".into()));
         }

@@ -13,6 +13,18 @@ fn now() -> DateTime<Utc> {
 fn store() -> CustomProviderStore {
     CustomProviderStore::new(temp_root("model-registry"))
 }
+#[test]
+fn carbon_view_after_discovery() {
+    let r = store().registry;
+    let id = "gemini-4-carbon";
+    r.ingest_discovered_models("antigravity", [(id, Capabilities::default())], now()).unwrap();
+    let row = r.list().unwrap()[0].view();
+    assert_eq!(row["model_id"], id);
+    assert_eq!(row["supported_effort_levels"], json!(["low", "medium", "high"]));
+    assert_eq!(row["default_effort"], "high");
+    assert_eq!(row["option_key"], "thought_level");
+}
+
 fn seed_astra(r: &ModelRegistry) -> usize {
     r.ingest_discovered_models(PROVIDER, [(ID, Capabilities::default())], now())
         .unwrap()
@@ -81,6 +93,26 @@ fn request(s: &CustomProviderStore, method: &str, path: &str, body: &str, status
 const ROOT: &str = "/v1/models/registry";
 const PROBE: &str = "/v1/models/registry/probe";
 const SELECT: &str = r#"{"model_id":"gpt-6.3-astra"}"#;
+
+#[test]
+fn completion_updates_only_the_executing_catalog_provider() {
+    let r = store().registry;
+    for provider in ["claudeAgent", "antigravity"] {
+        r.ingest_discovered_models(provider, [("claude-fable-5-2", Capabilities::default())], now()).unwrap();
+    }
+    r.record_completion("claude", "claude-fable-5-2", None, now()).unwrap();
+    let rows = r.list().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].probe_status, Status::Observed);
+    assert_eq!(rows[0].efficiency_profile.sample_count, 0);
+    assert_eq!(rows[1].probe_status, Status::Pending);
+    r.record_completion("codex", ID, Some(&json!({"input_tokens": 10, "output_tokens": 3})), now()).unwrap();
+    let row = r.list().unwrap().pop().unwrap();
+    assert_eq!(row.probe_status, Status::Observed);
+    assert_eq!(row.efficiency_profile.sample_count, 1);
+    assert_eq!(row.efficiency_profile.cache_hit_rate, None);
+    assert_eq!(row.efficiency_profile.ttft_ms_p50, None);
+}
 
 #[test]
 fn discovery_is_idempotent_scoped_and_conservative() {
@@ -272,6 +304,7 @@ fn refresh_auto_profiles_once_but_cache_reads_do_not() {
                 fetched_at: now(),
                 live: refresh,
                 models: vec![DiscoveredModel {
+                    capabilities: Default::default(),
                     id: ID.into(),
                     label: ID.into(),
                     supported_effort_levels: vec![],
@@ -510,4 +543,21 @@ fn production_catalog_probe_and_explicit_provider_dispatch() {
     assert!(monitor.tick(due, || Some(state)).is_none());
     assert!(monitor.tick(due, || panic!("disarmed")).is_none());
     server.join().unwrap();
+}
+
+#[test]
+fn batch_keys_include_provider_and_merge_duplicate_discoveries() {
+    let registry = store().registry;
+    let caps = Capabilities { supports_tools: Some(true), ..Default::default() };
+    let batch = [
+        ("first", ID, Capabilities::default()),
+        ("second", ID, Capabilities::default()),
+        ("first", ID, caps),
+    ];
+    assert_eq!(registry.ingest_catalog(batch, now()).unwrap(), 2);
+    let rows = registry.list().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row.capabilities.supports_tools, (row.provider_id == "first").then_some(true));
+    }
 }

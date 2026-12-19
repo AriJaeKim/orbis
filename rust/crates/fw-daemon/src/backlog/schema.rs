@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS backlog_items (
    AND length(trim(json_extract(terminal_receipt_json,'$.note')))>0
    AND datetime(json_extract(terminal_receipt_json,'$.at')) IS NOT NULL
    AND CASE status WHEN 'done' THEN json_extract(terminal_receipt_json,'$.kind') IN ('merged_pr','already_merged_history')
-       WHEN 'dropped' THEN json_extract(terminal_receipt_json,'$.kind') IN ('dropped_by_ariel','superseded_by') END
+       WHEN 'dropped' THEN json_extract(terminal_receipt_json,'$.kind') IN ('dropped_by_owner','dropped_by_ariel','superseded_by') END
  ),0))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS active_pr ON backlog_items(repo,pr_number)
@@ -59,7 +59,56 @@ CREATE TRIGGER IF NOT EXISTS keep_events BEFORE DELETE ON backlog_events
  BEGIN SELECT RAISE(ABORT,'immutable event'); END;
 CREATE TRIGGER IF NOT EXISTS immutable_events BEFORE UPDATE ON backlog_events
  BEGIN SELECT RAISE(ABORT,'immutable event'); END;
+CREATE TABLE IF NOT EXISTS queue_links (
+ queue_id TEXT PRIMARY KEY, item_id TEXT UNIQUE NOT NULL REFERENCES backlog_items(id),
+ fingerprint TEXT NOT NULL, paused_at TEXT
+);
 CREATE TABLE IF NOT EXISTS backlog_sync (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), last_reconciled_at TEXT NOT NULL, degraded TEXT
 );
 ";
+
+const LEGACY_DROP: &str = "dropped_by_ariel";
+
+pub(super) fn receipt_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let kind: String = serde::Deserialize::deserialize(d)?;
+    Ok(if kind == LEGACY_DROP {
+        "dropped_by_owner".into()
+    } else {
+        kind
+    })
+}
+
+pub(super) fn initialize(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let legacy = || {
+        conn.prepare(
+            "SELECT 1 FROM sqlite_schema WHERE name='backlog_items'
+             AND instr(sql, ?1)>0 AND instr(sql,'dropped_by_owner')=0",
+        )?.exists([LEGACY_DROP])
+    };
+    if !legacy()? {
+        return conn.execute_batch(SCHEMA);
+    }
+    // SQLite cannot alter CHECK constraints. Keep dependent rows and immutable
+    // receipt bytes intact, and serialize competing upgrades across processes.
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if legacy()? {
+        tx.execute_batch(
+            "CREATE TEMP TABLE saved_items AS SELECT * FROM backlog_items;
+             DROP TABLE backlog_items;",
+        )?;
+        tx.execute_batch(SCHEMA)?;
+        tx.execute_batch(
+            "INSERT INTO backlog_items
+            SELECT seq,repo,title,priority,status,owner,source,branch,worktree,pr_number,
+                   head_sha,notes,created_at,updated_at,terminal_receipt_json FROM saved_items;
+            DROP TABLE saved_items;",
+        )?;
+        if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    tx.commit()?;
+    conn.pragma_update(None, "foreign_keys", true)
+}

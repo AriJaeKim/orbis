@@ -331,6 +331,7 @@ pub(crate) fn build_agy_command_args_for_mode(
     let lower = model.to_ascii_lowercase();
     for (suffix, eff) in [
         ("-xhigh", "xhigh"),
+        ("-max", "xhigh"),
         ("-medium", "medium"),
         ("-high", "high"),
         ("-low", "low"),
@@ -344,11 +345,14 @@ pub(crate) fn build_agy_command_args_for_mode(
         }
     }
 
+    let effort = fw_core::direct_cli_runner::agy_effort(&model, effort);
     let agy_ceiling = cli_activity_hard_ceiling(timeout);
-    let print_timeout_s = agy_ceiling
-        .as_secs()
-        .saturating_sub(AGY_PRINT_TIMEOUT_MARGIN_SECS)
-        .max(AGY_MIN_PRINT_TIMEOUT_SECS);
+    let print_timeout_s = if timeout.is_zero() { 0 } else {
+        agy_ceiling
+            .as_secs()
+            .saturating_sub(AGY_PRINT_TIMEOUT_MARGIN_SECS)
+            .max(AGY_MIN_PRINT_TIMEOUT_SECS)
+    };
     let mut args = vec![
         "--output-format".to_owned(),
         if stream_json {
@@ -364,6 +368,9 @@ pub(crate) fn build_agy_command_args_for_mode(
         "--model".to_owned(),
         model.clone(),
     ];
+    // A daemon prompt must not attach to a desktop server running in another Windows session.
+    #[cfg(windows)]
+    args.push("--no-server".to_owned());
     if let Some(eff) = effort {
         args.push("--effort".to_owned());
         args.push(eff.to_owned());

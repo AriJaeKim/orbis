@@ -1,3 +1,4 @@
+import { modelEffort } from "../../carbon";
 import { type ReplyToggle, useReplyDisclosure } from "../ReplyDisclosure";
 import { useEffect, useId, useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
 import "./live-chat.css";
@@ -412,10 +413,10 @@ export function LiveChatComposerView({
                     id={`${baseId}-effort`}
                     className="lc-select lc-picker-select"
                     title="Effort"
-                    value={state.config.effort}
+                    value={modelEffort(state.config.model, state.config.effort)}
                     onChange={(e) => dispatch({ type: "SET_EFFORT", effort: e.target.value as EffortLevel })}
                   >
-                    {EFFORT_LEVELS.map((opt) => (
+                    {EFFORT_LEVELS.filter(opt => modelEffort(state.config.model, opt.value) === opt.value).map((opt) => (
                       <option key={opt.value} value={opt.value}>
                         {opt.label}
                       </option>

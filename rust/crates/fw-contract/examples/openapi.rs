@@ -3,8 +3,8 @@
 //! to regenerate docs/openapi.v1.json. Pass -- --stdout for drift checks.
 
 use fw_contract::{
-    AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, Route, payload::*,
-    project_memory::*, settings::*, work::*,
+    AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, Route, operations::*,
+    pairing::*, payload::*, project_memory::*, settings::*, turn_events::*, turn_settlement::*, work::*,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::json;
@@ -37,6 +37,34 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
     let read = |response| (None, Some(response));
     let write = |request, response| (Some(request), Some(response));
     match (route.method, route.path) {
+        ("GET", "/v1/rag/threads/search") => read(content::<ThreadRagSearchResult>(schemas)),
+        ("POST", "/v1/rag/threads/search") => write(
+            content::<ThreadRagQuery>(schemas),
+            content::<ThreadRagSearchResult>(schemas),
+        ),
+        ("GET", "/v1/rag/engine") => read(content::<RagEngineResponse>(schemas)),
+        ("POST", "/v1/rag/engine") => write(
+            content::<RagEngineUpdate>(schemas),
+            content::<RagEngineUpdated>(schemas),
+        ),
+        ("POST", "/v1/prompt") => write(
+            content::<PromptRequest>(schemas),
+            content::<PromptResponse>(schemas),
+        ),
+        ("GET", "/v1/threads/{id}") => read(content::<ThreadResponse>(schemas)),
+        ("PATCH", "/v1/threads/{id}") => write(
+            content::<ThreadPatch>(schemas),
+            content::<ThreadPatched>(schemas),
+        ),
+        ("DELETE", "/v1/threads/{id}") => read(content::<ThreadDeleted>(schemas)),
+        ("POST", "/v1/backlog/{id}/close") => write(
+            content::<CloseBacklogRequest>(schemas),
+            content::<BacklogClosed>(schemas),
+        ),
+        ("POST", "/v1/schedules/{id}/run") => write(
+            content::<RunScheduleRequest>(schemas),
+            content::<ScheduleQueued>(schemas),
+        ),
         ("GET", "/v1/projects/{project_id}/memory") => read(content::<ProjectMemoryList>(schemas)),
         ("POST", "/v1/projects/{project_id}/memory") => write(
             content::<CreateProjectMemory>(schemas),
@@ -49,17 +77,41 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         ("DELETE", "/v1/projects/{project_id}/memory/{id}") => {
             read(content::<ProjectMemoryDeleted>(schemas))
         }
+        ("GET", TURN_EVENTS) => read(content::<TurnEventsResponse>(schemas)),
+        ("GET", TURN_SETTLEMENT) => read(content::<TurnSettlementResponse>(schemas)),
         ("GET", "/v1/health") => read(content::<HealthResponse>(schemas)),
         ("GET", "/v1/ready") => read(content::<ReadyResponse>(schemas)),
         ("GET", "/v1/status") => read(content::<StatusResponse>(schemas)),
         ("GET", AUTH_STATUS) => read(content::<AuthStatus>(schemas)),
+        ("POST", AUTH_INIT) => write(
+            content::<AuthInitRequest>(schemas),
+            content::<AuthInitResponse>(schemas),
+        ),
         ("POST", AUTH_LOGIN) => write(
             content::<LoginRequest>(schemas),
             content::<SessionResponse>(schemas),
         ),
         ("POST", AUTH_LOGOUT) => read(content::<SessionResponse>(schemas)),
+        ("POST", PAIRING_BEGIN) => write(
+            content::<PairingBeginRequest>(schemas),
+            content::<PairingGrant>(schemas),
+        ),
+        ("POST", PAIRING_APPROVE) => write(
+            content::<PairingApproveRequest>(schemas),
+            content::<PairingApproved>(schemas),
+        ),
+        ("POST", PAIRING_DISCONNECT) => write(
+            content::<PairingDisconnectRequest>(schemas),
+            content::<PairingDisconnected>(schemas),
+        ),
+        ("GET", PAIRING_SESSIONS) => read(content::<PairingSessions>(schemas)),
+        ("GET", DOCTOR) => read(content::<DoctorResponse>(schemas)),
         ("GET", "/v1/providers") => read(content::<ProvidersResponse>(schemas)),
         ("GET", "/v1/providers/auth") => read(content::<ProviderAuthResponse>(schemas)),
+        ("POST", "/v1/providers/pacing-mode") => write(
+            content::<ProviderPacingRequest>(schemas),
+            content::<ProviderPacingResponse>(schemas),
+        ),
         ("GET", "/v1/toggles") => read(content::<TogglesResponse>(schemas)),
         ("POST" | "PATCH", "/v1/toggles") => write(
             content::<TogglePatch>(schemas),
@@ -90,6 +142,19 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<DecisionInput>(schemas),
             content::<DecisionResponse>(schemas),
         ),
+        ("GET", "/v1/runtime-requests") => read(content::<RuntimeRequestsResponse>(schemas)),
+        ("POST", "/v1/runtime-requests") => write(
+            content::<RuntimeRequestInput>(schemas),
+            content::<RuntimeRequestResponse>(schemas),
+        ),
+        ("POST", "/v1/runtime-requests/{id}/cancel") => write(
+            content::<RuntimeRequestCancel>(schemas),
+            content::<RuntimeRequestResponse>(schemas),
+        ),
+        ("POST", "/v1/runtime-requests/{id}/consume") => write(
+            content::<RuntimeRequestConsume>(schemas),
+            content::<RuntimeRequestResponse>(schemas),
+        ),
         _ => (None, None),
     }
 }
@@ -108,6 +173,26 @@ fn main() {
                 object([(STAGING_SESSION, Value::Array(vec![]))]),
                 object([]),
             ]
+        } else if route.path == "/v1/peers/pairing-code" {
+            vec![
+                object([(SESSION, Value::Array(vec![]))]),
+                object([(STAGING_SESSION, Value::Array(vec![]))]),
+            ]
+        } else if matches!(
+            route.path,
+            "/v1/rag/threads/search"
+                | "/v1/rag/engine"
+                | "/v1/prompt"
+                | "/v1/threads/{id}"
+                | "/v1/backlog/{id}/close"
+                | "/v1/schedules/{id}/run"
+        ) {
+            // Web hosts also accept session cookies, with Origin checks on mutations.
+            vec![
+                object([("bearerAuth", Value::Array(vec![]))]),
+                object([(SESSION, Value::Array(vec![]))]),
+                object([(STAGING_SESSION, Value::Array(vec![]))]),
+            ]
         } else if route.requires_auth {
             vec![object([("bearerAuth", Value::Array(vec![]))])]
         } else {
@@ -124,6 +209,7 @@ fn main() {
                     | "/v1/pacing"
                     | "/v1/capabilities"
                     | "/v1/live"
+                    | "/v1/threads/{id}"
                     | "/v1/threads"
                     | "/v1/rag/query"
             )
@@ -144,8 +230,29 @@ fn main() {
             ("security", Value::Array(security)),
             ("responses", responses),
         ]);
+        match (route.method, route.path) {
+            ("GET", "/v1/rag/threads/search") => {
+                operation.insert("description", "Supply q or its alias query.".into());
+            }
+            ("GET", "/v1/threads/{id}") => {
+                operation.insert(
+                    "description",
+                    concat!(
+                        "Returns up to 20 messages by default. Use cursor for older messages ",
+                        "with or without max_bytes. Setting max_bytes replaces the row limit. ",
+                        "Use full=1 alone for a full export or preview=1 for a single truncated ",
+                        "message preview. Preview accepts cursor but excludes max_bytes."
+                    ).into(),
+                );
+            }
+            _ => {}
+        }
         if let Some(request) = request {
-            operation.insert("requestBody", json!({"required": true, "content": request}));
+            let required = route.path != "/v1/schedules/{id}/run";
+            operation.insert(
+                "requestBody",
+                json!({"required": required, "content": request}),
+            );
         }
         let mut parameters = Vec::new();
         for name in ["project_id", "id"] {
@@ -158,13 +265,45 @@ fn main() {
                 ]));
             }
         }
-        if route.method == "GET" && route.path == "/v1/projects/{project_id}/memory" {
-            for (name, kind) in [("q", "string"), ("limit", "integer")] {
+        if route.method == "GET" {
+            let query: &[(&str, &str)] = match route.path {
+                "/v1/projects/{project_id}/memory" => &[("q", "string"), ("limit", "integer")],
+                TURN_EVENTS => &[
+                    ("after_seq", "integer"),
+                    ("limit", "integer"),
+                    ("thread_id", "string"),
+                ],
+                TURN_SETTLEMENT => &[("thread_id", "string"), ("prompt_id", "string")],
+                "/v1/threads/{id}" => &[
+                    ("max_bytes", "integer"),
+                    ("cursor", "string"),
+                    ("full", "integer"),
+                    ("preview", "integer"),
+                ],
+                "/v1/rag/threads/search" => &[
+                    ("q", "string"),
+                    ("query", "string"),
+                    ("project_id", "string"),
+                    ("thread_id", "string"),
+                    ("role", "string"),
+                    ("limit", "integer"),
+                    ("include_delegates", "boolean"),
+                ],
+                _ => &[],
+            };
+            for &(name, kind) in query {
+                let schema = if name == "max_bytes" {
+                    json!({"type": kind, "minimum": 1, "maximum": 768 * 1024})
+                } else if matches!(name, "full" | "preview") {
+                    json!({"type": kind, "enum": [1]})
+                } else {
+                    json!({"type": kind})
+                };
                 parameters.push(object([
                     ("name", name.into()),
                     ("in", "query".into()),
                     ("required", false.into()),
-                    ("schema", object([("type", kind.into())])),
+                    ("schema", schema),
                 ]));
             }
         }

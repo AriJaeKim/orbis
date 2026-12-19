@@ -224,7 +224,7 @@
         const url = String(urlInput.value || "").trim();
         if (!url) return;
         return showDetail(prDetail, async () => {
-          await request("/v1/prs/watch", { method: "POST", body: { url } });
+          await request("/v1/prs/watch", { method: "POST", body: window.FWOperatorPanel.prWatchBody(url) });
           if (urlInput.value.trim() === url) urlInput.value = "";
           await loadPrs();
         });

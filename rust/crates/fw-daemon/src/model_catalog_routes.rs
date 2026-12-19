@@ -59,6 +59,8 @@ pub struct DiscoveredModel {
     pub label: String,
     pub supported_effort_levels: Vec<String>,
     pub tier: Option<String>,
+    #[serde(skip)]
+    pub capabilities: crate::model_registry::Capabilities,
 }
 
 /// Discovery output returned by a [`ModelCatalogProbe`] for one provider.
@@ -146,6 +148,7 @@ pub fn is_denied_model(id: &str) -> bool {
 }
 
 fn build_model(
+    item: &Value,
     id: &str,
     label: &str,
     efforts: impl IntoIterator<Item = String>,
@@ -164,6 +167,15 @@ fn build_model(
             supported_effort_levels.push(trimmed.to_owned());
         }
     }
+    let label = if id == "gemini-helium" {
+        supported_effort_levels = ["low", "medium", "high", "xhigh"].map(str::to_owned).to_vec();
+        "Gemini Helium"
+    } else if fw_core::direct_cli_runner::is_carbon(id) {
+        supported_effort_levels = fw_core::direct_cli_runner::CARBON_EFFORTS.map(str::to_owned).to_vec();
+        "Gemini 4 Carbon"
+    } else {
+        label
+    };
     let tier = tier
         .map(str::trim)
         .filter(|t| !t.is_empty())
@@ -173,6 +185,7 @@ fn build_model(
         label: label.to_owned(),
         supported_effort_levels,
         tier,
+        capabilities: crate::provider_ingest::catalog_capabilities(item),
     })
 }
 
@@ -209,6 +222,7 @@ fn project_t3(record: &Value) -> Option<ProviderDiscovery> {
                 .filter_map(|o| o["id"].as_str())
                 .map(str::to_owned);
             build_model(
+                m,
                 id,
                 m["name"].as_str().unwrap_or(id),
                 efforts,
@@ -308,6 +322,7 @@ fn codex_catalog(path: &Path) -> Option<ProviderDiscovery> {
                 .filter_map(|e| e["effort"].as_str())
                 .map(str::to_owned);
             build_model(
+                m,
                 id,
                 m["display_name"].as_str().unwrap_or(id),
                 levels,
@@ -367,7 +382,7 @@ fn runtime_models(data: &Value) -> Vec<DiscoveredModel> {
         .flatten()
         .filter_map(|m| {
             let id = m["id"].as_str().or_else(|| m["name"].as_str())?;
-            build_model(id, id, [], None)
+            build_model(m, id, id, [], None)
         })
         .collect()
 }
@@ -515,7 +530,8 @@ pub(crate) fn discover(
             _ => return error(400, "invalid_request"),
         }
     }
-    let mut failed = false;
+    let mut discovered = Vec::new();
+    let mut invalid_provider = false;
     let providers: Vec<Value> = ids
         .iter()
         .map(|provider| {
@@ -527,34 +543,34 @@ pub(crate) fn discover(
                         .into_iter()
                         .filter(|m| !is_denied_model(&m.id))
                         .collect();
-                    if let Some(store) = models
-                        && !allowed_models.is_empty()
-                    {
-                        failed |= store
-                            .ingest_discovered_models(
-                                provider,
-                                allowed_models.iter().map(|m| {
-                                    (
-                                        m.id.as_str(),
-                                        crate::model_registry::Capabilities {
-                                            supports_reasoning_effort: (!m
-                                                .supported_effort_levels
-                                                .is_empty())
-                                            .then_some(true),
-                                            ..Default::default()
-                                        },
-                                    )
-                                }),
-                                now,
-                            )
-                            .is_err();
+                    if models.is_some() && !allowed_models.is_empty() {
+                        if !crate::model_registry::valid_id(provider) {
+                            invalid_provider = true;
+                        } else {
+                            discovered.extend(allowed_models.iter().map(|m| {
+                                let mut caps = m.capabilities.clone();
+                                if provider == "antigravity" && m.id == "gemini-helium" {
+                                    caps.context_window_tokens.get_or_insert(1_000_000);
+                                    caps.max_output_tokens.get_or_insert(65_536);
+                                    caps.supports_vision.get_or_insert(true);
+                                }
+                                if !m.supported_effort_levels.is_empty() {
+                                    caps.supports_reasoning_effort.get_or_insert(true);
+                                }
+                                (provider.as_str(), m.id.clone(), caps)
+                            }));
+                        }
                     }
                     json!({
                         "provider": provider,
                         "available": true,
                         "source": if d.live { "live_probe" } else { "cached" },
                         "fetched_at": d.fetched_at,
-                        "models": allowed_models,
+                        "models": allowed_models.iter().map(|model| {
+                            let mut row = json!(model);
+                            crate::model_registry::apply_model_options(&model.id, &mut row);
+                            row
+                        }).collect::<Vec<_>>(),
                     })
                 }
                 None => json!({
@@ -567,7 +583,10 @@ pub(crate) fn discover(
             }
         })
         .collect();
-    if failed {
+    // Commit valid discoveries even when a different provider was invalid.
+    let failed = !discovered.is_empty()
+        && models.is_some_and(|store| store.ingest_catalog(discovered, now).is_err());
+    if failed || invalid_provider {
         return error(503, "model_registry_unavailable");
     }
     // Refresh can spend at most one registry probe. Cached GETs never invoke

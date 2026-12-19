@@ -4,7 +4,7 @@ use super::*;
 use fw_core::repetition_guard::RepetitionGuard;
 
 mod exit;
-pub(crate) use exit::{CliExit, cli_exit_failure};
+pub(crate) use exit::{CliExit, cli_exit_failure, stderr_indicates_auth_prompt};
 
 pub(super) const SCHEDULED_CLAUDE_ARGS: [&str; 2] = ["--permission-mode", "dontAsk"];
 
@@ -70,11 +70,19 @@ impl Default for StdCliPromptRunner {
 }
 
 impl StdCliPromptRunner {
+    pub(super) fn output_timeout(&self, program: &str) -> Duration {
+        match program {
+            "agy" | "gemini" => self.agy_timeout,
+            _ => self.timeout,
+        }
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self {
             timeout: effective_cli_prompt_timeout(CLI_PROMPT_TIMEOUT),
-            agy_timeout: effective_cli_prompt_timeout(AGY_IDLE_TIMEOUT),
+            // Zero means no deadline for interactive Gemini, including the legacy CLI.
+            agy_timeout: effective_cli_prompt_timeout(Duration::ZERO),
             max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
             path_override: None,
             workspace_dir_override: None,
@@ -170,6 +178,7 @@ pub(super) fn drain_cli_pipe(
     }
 }
 
+#[cfg(test)]
 pub(super) fn read_bounded_pipe_with_activity(
     reader: impl Read,
     limit: usize,

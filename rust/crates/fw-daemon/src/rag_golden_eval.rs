@@ -655,7 +655,7 @@ fn test_and_log_paths_are_demoted_in_vector_ranking() {
 }
 
 #[test]
-fn project_shards_isolate_vectors_and_cross_project_merge_is_explicit() {
+fn project_shards_isolate_documents_even_with_cross_project_patterns() {
     const QUERY: &str = "quarterly outlook for the sibling effort";
     let vectors: HashMap<String, Vec<f32>> =
         HashMap::from([(QUERY.to_owned(), embed(OTHER_ROADMAP, 0.2))]);
@@ -692,7 +692,7 @@ fn project_shards_isolate_vectors_and_cross_project_merge_is_explicit() {
     else {
         panic!("cross-project search should run")
     };
-    assert_eq!(rank_of(&all, OTHER_DOC), Some(0), "{all:?}");
+    assert_eq!(rank_of(&all, OTHER_DOC), None, "{all:?}");
     assert!(
         all.len() > 1,
         "cross-project merge also keeps the project's own rows"

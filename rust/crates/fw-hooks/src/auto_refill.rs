@@ -95,6 +95,17 @@ fn effective_policy(
                     .map_or(limit, |max| max.min(limit)),
             );
         }
+        if let Some(limit) = engine
+            .pointer("/limits/max_open_prs")
+            .filter(|v| !v.is_null())
+        {
+            let limit = u32::try_from(limit.as_u64()?).ok()?;
+            policy.max_open_prs = Some(
+                policy
+                    .max_open_prs
+                    .map_or(limit, |max| max.min(limit)),
+            );
+        }
     }
     Some(policy)
 }
@@ -206,6 +217,7 @@ mod tests {
                 provider_gates: [("codex".into(), ProviderGateDecision::Allow)].into(),
                 burn_mode_providers: ["codex".into()].into(),
                 active_conflict_keys: Default::default(),
+                open_prs_count: None,
             },
             candidates: vec![RefillCandidate {
                 task_id: "build-42".into(),

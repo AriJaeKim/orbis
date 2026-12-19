@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use super::continuation_gate::{self, HELD_NOTE};
+use crate::web_host_routes::durable_turn::{LineageEvent, LineageRecord};
 use std::collections::{BTreeMap, BTreeSet};
 use crate::restart_continuation::{
-    ContinuationPlan, DEFAULT_MAX_CONSECUTIVE_RESTARTS, Decision, FailReason, LiveEvidence,
+    DEFAULT_MAX_CONSECUTIVE_RESTARTS, Decision, FailReason, LiveEvidence,
     ParentLink, RestartInput, RunRecord, RunStatus, StopEvidence, ThreadState, decide,
 };
 
-const MAX_RESTART_RECORD_BYTES: usize = 4096;
 const DELEGATE_RECOVERY_ROLE: &str = "delegate-recovery";
 
 fn restart_id(prefix: &str, key: &str) -> String {
@@ -19,49 +20,26 @@ const RESUME_NOTE: &str =
 const FAILED_NOTE: &str =
     "The daemon stopped during this turn too many times. The interrupted run was marked failed.";
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RecordedRun {
-    // Oldest to newest. Keep only the predecessors needed for the crash-loop limit.
-    runs: Vec<RunRecord>,
-    continuation: Option<ContinuationPlan>,
+fn fail_reason(reason: FailReason) -> String {
+    serde_json::to_value(reason)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "failed".into())
 }
 
 impl ThreadStore {
-    fn read_recorded_run(&self, path: &Path) -> Result<Option<RecordedRun>, StoreError> {
-        match read(path, MAX_RESTART_RECORD_BYTES) {
-            Ok(raw) => {
-                let record: RecordedRun = parse_strict_record(&raw, MAX_RESTART_RECORD_BYTES)?;
-                if record.runs.is_empty()
-                    || record.runs.len() > DEFAULT_MAX_CONSECUTIVE_RESTARTS as usize + 1
-                {
-                    return Err(StoreError::Corrupt(
-                        "invalid restart run history length".into(),
-                    ));
-                }
-                for run in &record.runs {
-                    validate_id(&run.id).map_err(|error| StoreError::Corrupt(error.to_string()))?;
-                }
-                Ok(Some(record))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    }
-
     pub(crate) fn begin_recorded_run(
         &self,
         thread_id: &str,
         message_id: String,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let _guard = self.thread_lock()?;
         validate_id(thread_id)?;
         validate_id(&message_id)?;
-        ensure_dir_no_reparse(&self.restart_runs_dir)?;
-        let path = self.restart_runs_dir.join(format!("{thread_id}.json"));
+        let lineage = self.lineage()?;
+        let _guard = self.thread_lock()?;
         let (mut runs, predecessor) = self
-            .read_recorded_run(&path)?
+            .read_recorded_run(&lineage, thread_id)?
             .filter(|record| record.continuation.is_some())
             .map_or_else(
                 || Ok::<_, StoreError>((Vec::new(), None)),
@@ -89,11 +67,14 @@ impl ThreadStore {
             latest_turn: None,
         });
         Self::write_recorded_run(
-            &path,
-            &RecordedRun {
+            &lineage,
+            thread_id,
+            &LineageRecord {
                 runs,
                 continuation: None,
+                halt_reason: None,
             },
+            None,
         )
     }
 
@@ -103,23 +84,17 @@ impl ThreadStore {
         status: RunStatus,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let _guard = self.thread_lock()?;
         validate_id(thread_id)?;
-        let path = self.restart_runs_dir.join(format!("{thread_id}.json"));
-        if let Some(mut record) = self.read_recorded_run(&path)?
+        let lineage = self.lineage()?;
+        let _guard = self.thread_lock()?;
+        if let Some(mut record) = self.read_recorded_run(&lineage, thread_id)?
             && let Some(run) = record.runs.last_mut()
             && run.status == RunStatus::Running
         {
             run.status = status;
             run.completed_at_ms = Some(now.timestamp_millis());
-            Self::write_recorded_run(&path, &record)?;
+            Self::write_recorded_run(&lineage, thread_id, &record, None)?;
         }
-        Ok(())
-    }
-
-    fn write_recorded_run(path: &Path, record: &RecordedRun) -> Result<(), StoreError> {
-        let bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
-        atomic(path, &bytes, None)?;
         Ok(())
     }
 
@@ -127,26 +102,13 @@ impl ThreadStore {
     /// bounded local records and never starts a provider process.
     pub(crate) fn reconcile_interrupted_runs(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
         let live_refills = crate::backlog::reconcile_refills(self)?;
+        let lineage = self.lineage()?;
         let _guard = self.thread_lock()?;
         // Probe live `.started` locks after acquiring `thread_lock` so a concurrent
         // shared-state daemon cannot create a delegate between the claim snapshot and scan.
         let live_schedules = crate::schedules::live_schedule_claims(self.state_dir());
-        verify_dir_no_reparse(&self.restart_runs_dir)?;
-        match fs::read_dir(&self.restart_runs_dir) {
-            Ok(entries) => {
-                for entry in entries {
-                    let path = entry?.path();
-                    let Some(thread_id) = path.file_stem().and_then(|name| name.to_str()) else {
-                        continue;
-                    };
-                    if !path.extension().is_some_and(|ext| ext == "json") {
-                        continue;
-                    }
-                    self.reconcile_or_defer_recorded_run(thread_id, &path, now);
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        for thread_id in self.unsettled_restart_threads(&lineage)? {
+            self.reconcile_or_defer_recorded_run(&thread_id, now);
         }
         for mut run in self.list_delegates()? {
             if !run.state.is_terminal()
@@ -161,7 +123,7 @@ impl ThreadStore {
     }
 
     // A live owner or a failed probe/write leaves this target for a later pass.
-    fn reconcile_or_defer_recorded_run(&self, id: &str, path: &Path, now: DateTime<Utc>) -> bool {
+    fn reconcile_or_defer_recorded_run(&self, id: &str, now: DateTime<Utc>) -> bool {
         match self.has_active_thread_prompt_lock(id) {
             Ok(true) => return true,
             Ok(false) => {}
@@ -170,7 +132,7 @@ impl ThreadStore {
                 return true;
             }
         }
-        if let Err(error) = self.reconcile_recorded_run(id, path, now) {
+        if let Err(error) = self.reconcile_recorded_run(id, now) {
             eprintln!("warning: recorded run recovery failed: {error}");
             return true;
         }
@@ -200,9 +162,10 @@ impl ThreadStore {
         orphans: &mut BTreeMap<String, crate::schedules::RecoveredOrphan>,
         now: DateTime<Utc>,
     ) -> Result<BTreeSet<String>, StoreError> {
+        // Connect before `thread_lock`; each reconcile below reuses the handle.
+        self.lineage()?;
         let _guard = self.thread_lock()?;
         let live_schedules = crate::schedules::live_schedule_claims(self.state_dir());
-        verify_dir_no_reparse(&self.restart_runs_dir)?;
         let mut retry = BTreeSet::new();
         let mut deferred = BTreeMap::new();
         orphans.retain(|_, orphan| live_schedules.retain_outstanding(orphan));
@@ -212,8 +175,7 @@ impl ThreadStore {
                     if validate_id(thread_id).is_err() {
                         return false;
                     }
-                    let path = self.restart_runs_dir.join(format!("{thread_id}.json"));
-                    self.reconcile_or_defer_recorded_run(thread_id, &path, now)
+                    self.reconcile_or_defer_recorded_run(thread_id, now)
                 })
             });
             if !orphan.thread_ids.is_empty() {
@@ -238,11 +200,11 @@ impl ThreadStore {
     fn reconcile_recorded_run(
         &self,
         thread_id: &str,
-        path: &Path,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let thread_path = self.thread_path(thread_id)?;
-        let Some(mut record) = self.read_recorded_run(path)? else {
+        let lineage = self.lineage()?;
+        let Some(mut record) = self.read_recorded_run(&lineage, thread_id)? else {
             return Ok(());
         };
         let source = record.runs.last_mut().expect("validated restart history");
@@ -291,7 +253,29 @@ impl ThreadStore {
         if latest_turn_message.is_none_or(|msg| msg.id != source_id) {
             return Ok(());
         }
+        let gate = continuation_gate::evaluate(self.state_dir(), &thread.provider);
+        let halted = LineageEvent::Halted {
+            quota_pct: gate.quota_pct,
+            provider: &thread.provider,
+        };
         match decision {
+            // A hold or the quota cap leaves the run interrupted, with no continuation.
+            Decision::Resume(_) if gate.blocked.is_some() => {
+                let reason = gate.blocked.unwrap_or_default();
+                record = LineageRecord {
+                    runs: input.runs,
+                    continuation: None,
+                    halt_reason: Some(reason.to_owned()),
+                };
+                Self::write_recorded_run(&lineage, thread_id, &record, Some(halted))?;
+                self.append_restart_note(
+                    thread_id,
+                    &format!("held:{source_id}"),
+                    HELD_NOTE,
+                    Some(serde_json::json!({"reason": reason, "quota_pct": gate.quota_pct})),
+                    now,
+                )
+            }
             Decision::Resume(plan) => {
                 self.append_restart_note(
                     thread_id,
@@ -300,20 +284,22 @@ impl ThreadStore {
                     Some(serde_json::to_value(&plan).map_err(io::Error::other)?),
                     now,
                 )?;
-                record = RecordedRun {
+                record = LineageRecord {
                     runs: input.runs,
                     continuation: Some(plan),
+                    halt_reason: None,
                 };
-                Self::write_recorded_run(path, &record)
+                Self::write_recorded_run(&lineage, thread_id, &record, Some(LineageEvent::Scheduled))
             }
             Decision::MarkFailed { run_id, reason } => {
                 let mut runs = input.runs;
                 runs.last_mut().expect("validated restart history").status = RunStatus::Failed;
-                record = RecordedRun {
+                record = LineageRecord {
                     runs,
                     continuation: None,
+                    halt_reason: Some(fail_reason(reason)),
                 };
-                Self::write_recorded_run(path, &record)?;
+                Self::write_recorded_run(&lineage, thread_id, &record, Some(halted))?;
                 self.append_restart_note(
                     thread_id,
                     &run_id,
@@ -360,6 +346,10 @@ impl ThreadStore {
     ) -> Result<(), StoreError> {
         // Launch acquires this lease under thread_lock, before spawning.
         if crate::storage::is_locked(&self.delegate_live_path(&run.id)?)? {
+            return Ok(());
+        }
+        // A cancel requested before the owner died is honored, never resumed.
+        if self.cancel_if_requested(run, now)? {
             return Ok(());
         }
         let parent_path = self.thread_path(&run.parent_thread_id)?;
@@ -419,7 +409,25 @@ impl ThreadStore {
             source_is_maintenance_command: false,
             process_loss_count: None,
         };
-        run.summary = Some(match decide(&input, now.timestamp_millis()) {
+        let gate = continuation_gate::evaluate(self.state_dir(), &run.provider);
+        let halted = |reason: &str| {
+            self.lineage()?
+                .record_event(
+                    &child_id,
+                    &run.id,
+                    Some(reason),
+                    LineageEvent::Halted {
+                        quota_pct: gate.quota_pct,
+                        provider: &run.provider,
+                    },
+                )
+                .map_err(|error| StoreError::Io(io::Error::other(error)))
+        };
+        let summary = match decide(&input, now.timestamp_millis()) {
+            Decision::Resume(_) if gate.blocked.is_some() => {
+                halted(gate.blocked.unwrap_or_default())?;
+                HELD_NOTE.into()
+            }
             Decision::Resume(plan) => {
                 if !child_exists {
                     self.create_thread_locked(
@@ -442,15 +450,23 @@ impl ThreadStore {
                     Some(serde_json::to_value(&plan).map_err(io::Error::other)?),
                     now,
                 )?;
+                self.lineage()?
+                    .record_event(&child_id, &run.id, None, LineageEvent::Scheduled)
+                    .map_err(|error| StoreError::Io(io::Error::other(error)))?;
                 run.restart_continuation = Some(plan);
                 RESUME_NOTE.into()
             }
             Decision::MarkFailed { reason: FailReason::NotResumable, .. } => {
+                halted(&fail_reason(FailReason::NotResumable))?;
                 "The daemon stopped before the delegate completed. No restart checkpoint is available.".into()
             }
-            Decision::MarkFailed { .. } => FAILED_NOTE.into(),
+            Decision::MarkFailed { reason, .. } => {
+                halted(&fail_reason(reason))?;
+                FAILED_NOTE.into()
+            }
             Decision::Skip(_) => return Ok(()),
-        });
+        };
+        run.summary = Some(summary);
         run.state = DelegateState::Failed;
         run.updated_at = now.to_rfc3339();
         self.write_delegate(run, true)

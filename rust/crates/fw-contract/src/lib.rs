@@ -4,9 +4,14 @@
 
 pub mod delegation_contract;
 pub mod dispatch;
+pub mod operations;
+pub mod pairing;
 pub mod payload;
 pub mod project_memory;
 pub mod settings;
+pub mod tool_profile;
+pub mod turn_events;
+pub mod turn_settlement;
 pub mod work;
 
 /// Missing fields use serde's default. A supplied field must decode as T,
@@ -41,12 +46,16 @@ use Audience::*;
 const GET: &str = "GET";
 const POST: &str = "POST";
 pub const AUTH_STATUS: &str = "/v1/auth/status";
+pub const AUTH_INIT: &str = "/v1/auth/init";
 pub const AUTH_LOGIN: &str = "/v1/auth/login";
 pub const AUTH_LOGOUT: &str = "/v1/auth/logout";
+pub use pairing::{DOCTOR, PAIRING_APPROVE, PAIRING_BEGIN, PAIRING_DISCONNECT, PAIRING_SESSIONS};
 const RAG_QUERY: &str = "/v1/rag/query";
 const CUSTOM_SCRIPTS: &str = "/v1/custom-scripts";
 const HOOK_TIMERS: &str = "/v1/hook-timers";
 const T3_STATUS: &str = "/v1/integrations/t3";
+/// One T3 message image, served from T3 userdata by attachment ID.
+pub const T3_ATTACHMENT: &str = "/v1/integrations/t3/attachments/{id}";
 const FILE_POLICY: &str = "/v1/file-policy";
 const MEMORY_FILES: &str = "/v1/memory-files";
 const FEATURE_REQUESTS: &str = "/v1/feature-requests";
@@ -83,6 +92,11 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/status", Ui, "Read daemon status", true),
     route("GET", "/v1/live", Ui, "Read live fleet state", true),
     route("GET", "/v1/fleet/peers", Ui, "Read fleet peers", true),
+    route("GET", "/v1/peers", Ui, "Read linked computers and workers", true),
+    route("POST", "/v1/peers/pairing-code", Ui, "Generate a one-time peer pairing code", true),
+    route("POST", "/v1/peers", Ui, "Manage peer links and submit scoped work", true),
+    route("GET", "/v1/delegation/balance", Ui, "Read node capacity and balance policy", true),
+    route("PUT", "/v1/delegation/balance/policy", Ui, "Update the balance policy", true),
     route("POST", "/v1/attachments", Ui, "Upload a prompt attachment", true),
     route("POST", "/v1/transcribe", Ui, "Transcribe prompt audio", true),
     route("POST", "/v1/clarify", Ui, "Generate clarifying questions for a prompt", true),
@@ -101,8 +115,14 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("PATCH", "/v1/toggles", Ui, "Update feature toggles", true),
     route("POST", "/v1/toggles", Ui, "Apply feature toggle changes", true),
     route(GET, AUTH_STATUS, Ui, "Check browser session and lockout status", false),
+    route(POST, AUTH_INIT, Ui, "Initialize first-time owner login credentials on loopback", true),
     route(POST, AUTH_LOGIN, Ui, "Start a browser session", false),
     route(POST, AUTH_LOGOUT, Ui, "Clear the browser session cookie and revoke its session if present", false),
+    route(POST, PAIRING_BEGIN, Ui, "Ask to pair one browser origin with this daemon", false),
+    route(POST, PAIRING_APPROVE, Ui, "Approve a pending pairing request and issue its origin-bound token", true),
+    route(POST, PAIRING_DISCONNECT, Ui, "Revoke a paired browser token immediately", true),
+    route(GET, PAIRING_SESSIONS, Ui, "List paired browser origins and pending requests without tokens", true),
+    route(GET, DOCTOR, Ui, "Check provider CLIs, memory, disk and daemon readiness on this computer", true),
     route(GET, RAG_QUERY, Ui, "Search the retrieval index using query parameters", true),
     route(POST, RAG_QUERY, Ui, "Search the retrieval index using a JSON request", true),
     route(GET, CUSTOM_SCRIPTS, Ui, "List registered scripts", true),
@@ -110,6 +130,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route(GET, HOOK_TIMERS, Ui, "List hook timers", true),
     route(POST, HOOK_TIMERS, Ui, "Create a hook timer", true),
     route(GET, T3_STATUS, Ui, "Read T3 bridge status", true),
+    route(GET, T3_ATTACHMENT, Ui, "Read one T3 message image attachment", true),
     route(GET, FILE_POLICY, Ui, "Read the file access policy", true),
     route(POST, FILE_POLICY, Ui, "Update the file access policy", true),
     route(GET, MEMORY_FILES, Ui, "List memory files", true),
@@ -126,6 +147,10 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/rag/contents", Ui, "Read RAG index metadata and files", true),
     route("GET", "/v1/approvals", Ui, "List pending approvals", true),
     route("POST", "/v1/approvals/{id}/decide", Operator, "Decide a pending approval", true),
+    route("GET", "/v1/runtime-requests", Ui, "List runtime requests waiting for input", true),
+    route("POST", "/v1/runtime-requests", Operator, "Create a durable runtime request", true),
+    route("POST", "/v1/runtime-requests/{id}/cancel", Operator, "Cancel a runtime request", true),
+    route("POST", "/v1/runtime-requests/{id}/consume", Operator, "Consume an approved action-bound request once", true),
     route("GET", "/v1/secrets/pending", Ui, "List pending secret prompts", true),
     route("POST", "/v1/secrets/{id}/submit", Ui, "Submit a requested secret", true),
     route("POST", "/v1/secrets/{id}/cancel", Ui, "Cancel a pending secret prompt", true),
@@ -154,6 +179,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", "/v1/threads", Ui, "Create a thread", true),
     route("GET", "/v1/delegates", Internal, "List delegated tasks", true),
     route("POST", "/v1/delegates", Internal, "Start a delegated task", true),
+    route("GET", "/v1/delegates/{id}", Internal, "Read one delegated task", true),
+    route("GET", "/v1/events/stream", Internal, "Stream daemon events over SSE", true),
     route("GET", "/v1/wake/inbox", Internal, "Read wake events", true),
     route("GET", "/v1/telemetry/resources", Operator, "Read resource telemetry", true),
     route("GET", "/v1/token-economics", Operator, "Read token economics", true),
@@ -161,6 +188,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("PUT", "/v1/prs/settings", Operator, "Enable or disable PR polling", true),
     route("POST", "/v1/prs/watch", Operator, "Watch a pull request", true),
     route("DELETE", "/v1/prs/watch/{id}", Operator, "Stop watching a pull request", true),
+    route("POST", "/v1/prs/links", Operator, "Link a pull request to a thread", true),
+    route("DELETE", "/v1/prs/links/{id}", Operator, "Remove a thread pull request link", true),
     route("GET", "/v1/prs/{id}/ci-logs", Operator, "Read failed check logs", true),
     route("POST", "/v1/prs/{id}/ci-rerun", Operator, "Rerun failed jobs", true),
     route("GET", "/v1/license", Ui, "Read daemon license status", true),
@@ -179,14 +208,19 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", "/v1/harnesses", Operator, "Register a custom harness", true),
     route("GET", "/v1/mcp", Ui, "Read MCP server inventory", true),
     route("POST", "/v1/mcp/servers", Operator, "Upsert an MCP server entry", true),
+    route("PATCH", "/v1/mcp/servers/{id}", Operator, "Enable or disable an MCP server entry", true),
+    route("DELETE", "/v1/mcp/servers/{id}", Operator, "Remove an MCP server entry", true),
     route("GET", "/v1/grants", Ui, "Read standing grants verification status", true),
     route("GET", "/v1/agent-rules", Ui, "Read shared agent rules and harness sync status", true),
     route("PUT", "/v1/agent-rules", Operator, "Save shared agent rules and sync harness files", true),
+    route("GET", "/v1/x-watch", Ui, "Read account watch status and sanctioned feed sources", true),
+    route("PATCH", "/v1/x-watch", Operator, "Edit account watch feed URLs, interval and enablement", true),
     route("GET", "/v1/projects", Ui, "List registered projects", true),
     route("GET", "/v1/projects/{project_id}/memory", Ui, "List or search project memories", true),
     route("POST", "/v1/projects/{project_id}/memory", Ui, "Create a project memory", true),
     route("PATCH", "/v1/projects/{project_id}/memory/{id}", Ui, "Edit a project memory", true),
     route("DELETE", "/v1/projects/{project_id}/memory/{id}", Ui, "Delete a project memory", true),
+    route("POST", "/v1/providers/pacing-mode", Operator, "Set provider pacing mode", true),
     route("POST", "/v1/providers/test", Operator, "Run a provider readiness probe", true),
     route("POST", "/v1/diagnostics/export", Operator, "Export a redacted diagnostics archive", true),
     route("POST", "/v1/hook-modules/toggle", Operator, "Toggle a hook guard module", true),
@@ -194,7 +228,21 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", "/v1/local-llm/start", Operator, "Start the local LLM runtime", true),
     route("POST", "/v1/local-llm/stop", Operator, "Stop the local LLM runtime", true),
     route("PUT", "/v1/local-llm/config", Operator, "Update local LLM runtime configuration", true),
+    route("GET", "/v1/rag/threads/search", Ui, "Search thread messages and delegates by q or query", true),
+    route("POST", "/v1/rag/threads/search", Ui, "Search thread messages and delegates", true),
+    route("GET", "/v1/rag/engine", Ui, "Read the active search engine and choices", true),
+    route("POST", "/v1/rag/engine", Operator, "Select the search engine", true),
+    route("POST", "/v1/prompt", Ui, "Send a prompt", true),
+    route("GET", "/v1/threads/{id}", Ui, "Read a thread page, preview one message or export the full thread", true),
+    route("PATCH", "/v1/threads/{id}", Ui, "Update thread metadata", true),
+    route("DELETE", "/v1/threads/{id}", Ui, "Delete a thread", true),
+    route("POST", "/v1/backlog/{id}/close", Operator, "Close a backlog item with a terminal receipt", true),
+    route("POST", "/v1/schedules/{id}/run", Operator, "Queue a manual schedule run", true),
     route("GET", "/v1/thread-output", Ui, "Read bounded redacted thread output", true),
+    route(GET, turn_events::TURN_EVENTS, Ui, "Read durable turn lifecycle events after a sequence cursor", true),
+    route(GET, turn_settlement::TURN_SETTLEMENT, Ui, "Read whether a thread or turn may settle and what it waits on", true),
+    route("GET", "/v1/ui/theme", Ui, "Read UI theme and sidebar row preferences", true),
+    route("PATCH", "/v1/ui/theme", Ui, "Update UI theme and sidebar row preferences", true),
 ];
 
 #[test]
@@ -206,7 +254,7 @@ fn canonical_operations_are_unique_and_auth_is_explicit() {
         assert!(!route.summary.trim().is_empty());
         let optional = matches!(
             (route.method, route.path),
-            (GET, "/v1/health" | AUTH_STATUS) | (POST, AUTH_LOGIN | AUTH_LOGOUT)
+            (GET, "/v1/health" | AUTH_STATUS) | (POST, AUTH_LOGIN | AUTH_LOGOUT | PAIRING_BEGIN)
         );
         assert_eq!(route.requires_auth, !optional);
     }

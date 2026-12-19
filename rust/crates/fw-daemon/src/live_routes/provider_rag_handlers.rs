@@ -192,7 +192,7 @@ pub(crate) fn respond_rag_probe(
     live: Option<&LiveServices>,
     policy_dir: Option<&Path>,
 ) -> Response {
-    let raw_query = match parse_rag_probe_query(head.query) {
+    let (raw_query, project) = match parse_rag_probe_query(head.query) {
         Ok(q) => q,
         Err(resp) => return resp,
     };
@@ -204,7 +204,10 @@ pub(crate) fn respond_rag_probe(
         return json_response(200, &json!(RagProbeReport::unavailable(terms)));
     }
     let mut report = match live.and_then(|s| s.rag.as_ref()) {
-        Some(rag) => rag.probe(&terms),
+        Some(rag) => match project {
+            Some(id) => rag.probe_project(&terms, &id, true),
+            None => rag.probe(&terms),
+        },
         None => RagProbeReport::unavailable(terms),
     };
     let db = live
@@ -225,13 +228,14 @@ pub(crate) fn respond_rag_probe(
     json_response(200, &json!(report))
 }
 
-fn parse_rag_probe_query(query: Option<&str>) -> Result<String, Response> {
+fn parse_rag_probe_query(query: Option<&str>) -> Result<(String, Option<String>), Response> {
     let Some(q) = query else {
-        return Ok(String::new());
+        return Ok((String::new(), None));
     };
     if q.is_empty() {
-        return Ok(String::new());
+        return Ok((String::new(), None));
     }
+    let mut project = None;
     let mut out = String::new();
     for pair in q.split('&') {
         if pair.is_empty() {
@@ -240,12 +244,22 @@ fn parse_rag_probe_query(query: Option<&str>) -> Result<String, Response> {
         let Some((k, v)) = pair.split_once('=') else {
             return Err(error(400, "invalid_query"));
         };
+        if k == "project" && project.is_none() {
+            project = Some(
+                percent_decode(v)
+                    .filter(|v| {
+                        !v.trim().is_empty() && v.len() <= 128 && !v.chars().any(char::is_control)
+                    })
+                    .ok_or_else(|| error(400, "invalid_project"))?,
+            );
+            continue;
+        }
         if k != "q" {
             return Err(error(400, "unknown_query_param"));
         }
         out = percent_decode(v).ok_or_else(|| error(400, "invalid_query_encoding"))?;
     }
-    Ok(out)
+    Ok((out, project))
 }
 
 fn percent_decode(input: &str) -> Option<String> {

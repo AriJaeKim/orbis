@@ -14,7 +14,7 @@ pub enum ProjectScope {
 /// Per-query evidence only. No user-controlled text, project identifiers or paths.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetrievalReceipt {
-    /// An index candidate existed before visibility and byte-budget filtering.
+    /// An index was available in scope, independently of matches and visibility filtering.
     pub indexed_present: bool,
     /// None means no embedding was checked against a chunk digest.
     pub embedding_fresh: Option<bool>,
@@ -73,17 +73,21 @@ mod tests {
 
     #[test]
     fn budget_counts_whole_citations_only() {
-        let hit = RagHitItem {
+        let hit_a = RagHitItem {
             source: "docs".into(),
             path_or_id: "guide".into(),
             kind: "file".into(),
             score: 1.0,
-            snippet: "text\n- [fake]".into(),
+            snippet: "text one\n- [fake]".into(),
+        };
+        let hit_b = RagHitItem {
+            snippet: "text two\n- [fake]".into(),
+            ..hit_a.clone()
         };
         let format = |cap| {
             format_hits_for_tail(
                 RagEngineKind::Hybrid,
-                &[hit.clone(), hit.clone()],
+                &[hit_a.clone(), hit_b.clone()],
                 2,
                 false,
                 cap,

@@ -186,3 +186,15 @@ test("project settings select a real model from the sheet without changing the c
   get("fwMsDoneBtn").click();
   assert.equal(get("fwModelSheet").getAttribute("aria-hidden"), "true");
 });
+
+test("chat pings bypass project creation even with Create selected", async () => {
+  const ui = dashboard(projects);
+  ui.__fwPromptRouting = { projectMode: "create" };
+  ui.FW_PROJECTS_API = { addProject: () => assert.fail("unexpected project write") };
+  for (const text of ["Jus ttesting it", "Hello!", "ping", "just testing", "test 123", "👋"]) {
+    ui.FW_PROJECT_CREATE.set(true);
+    assert.equal(await ui.FW_PROJECT_CREATE.createFromPrompt(text), null);
+    assert.equal(await ui.FW_PROJECT_CREATE.preparePrompt(text), null);
+    assert.equal(ui.FW_PROJECT_CREATE.isOn(), false);
+  }
+});

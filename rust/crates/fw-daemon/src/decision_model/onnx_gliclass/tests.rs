@@ -176,6 +176,65 @@ fn runtime_routes_by_label_order_and_enforces_floor() {
 }
 
 #[test]
+fn configured_auto_classify_keeps_ml_isolation() {
+    use crate::auto_policy::{AutoPolicy, AutoPolicyStore, tests::post_classify};
+    use crate::auto_router::AutoRoutePolicy;
+
+    // Exercise lazy startup configuration without mutating the test runner's environment.
+    const CHILD: &str = "FW_TEST_GLICLASS_CONFIGURED";
+    let f = RedirectFixture::new("gli-configured");
+    if std::env::var_os(CHILD).is_none() {
+        fs::write(f.target.join("tokenizer.json"), JSON).unwrap();
+        fs::write(f.target.join("model.onnx"), hex::decode(GRAPH).unwrap()).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "decision_model::onnx_gliclass::tests::configured_auto_classify_keeps_ml_isolation",
+            ])
+            .env(CHILD, "1")
+            .env("FW_DECISION_MODEL_DIR", &f.target)
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        return;
+    }
+
+    let store = AutoPolicyStore::new(&f.target);
+    let mut policy = AutoPolicy::default();
+    policy.categories.truncate(2);
+    for (category, id) in policy.categories.iter_mut().zip(["low", "high"]) {
+        category.id = id.into();
+        category.allowed_providers = vec!["cloud".into()];
+    }
+    fs::write(store.policy_path(), serde_json::to_vec(&policy).unwrap()).unwrap();
+    let response = post_classify(&store, br#"{"prompt":"Review GLiClass"}"#);
+    assert_eq!(response.status, 200);
+    assert!(store.model.get().is_some());
+    let result: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    if std::env::var_os("ORT_DYLIB_PATH").is_some() {
+        assert_eq!(result["backend"], "local_onnx");
+        assert_eq!(result["suggested_category"], "high");
+    } else {
+        assert_eq!(result["backend"], "deterministic_heuristic");
+        assert_eq!(result["fallback_reason"], "model_or_runtime_unavailable");
+        assert_eq!(result["suggested_category"], "low");
+    }
+    let route = AutoRoutePolicy::from_stores(
+        Some(&store),
+        None,
+        "Review GLiClass",
+        &[],
+        chrono::Utc::now(),
+    );
+    assert_eq!(result["suggested_category"], route.category);
+    for endpoint in ["claude", "claudeAgent", "anthropic"] {
+        assert!(!route.allows_endpoint(endpoint));
+    }
+    assert!(route.allows_endpoint("codex"));
+}
+
+#[test]
 fn auto_classify_dispatches_to_gliclass_and_abstains_on_low_confidence() {
     use crate::auto_policy::{
         AutoPolicy, AutoPolicyStore, CATEGORY_HIGH_RISK_SENSITIVE, tests::post_classify,

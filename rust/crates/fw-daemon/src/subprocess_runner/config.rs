@@ -53,7 +53,8 @@ pub(super) fn has_persisted_session_id(plan: &CommandPlan) -> bool {
 pub struct SubprocessRunnerConfig {
     /// T3 instance selectors shared with model discovery and metering.
     pub t3_quota: Option<crate::t3_quota::T3QuotaConfig>,
-    /// Maximum wall-clock duration in milliseconds before a run is killed and failed.
+    /// Maximum wall-clock duration in milliseconds before a run is killed and failed
+    /// (`0` = unlimited / no wall-clock timeout).
     pub timeout_ms: u64,
     /// Hard byte cap per stream (stdout and stderr).
     pub max_capture_bytes: usize,

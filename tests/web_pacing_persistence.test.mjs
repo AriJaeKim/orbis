@@ -10,7 +10,7 @@ assert.ok(start > 0 && end > start, "pacing block present");
 const block = html.slice(start, end);
 
 function card(id, mode) {
-  const btns = ["auto", "catch_up", "burn", "hold"].map((v) => {
+  const btns = ["auto", "catch_up", "burn", "hold", "never_hold", "never_hold_slow"].map((v) => {
     const cls = new Set(mode === v ? ["is-active"] : []);
     const attrs = { "aria-checked": String(mode === v) };
     return { dataset: { value: v }, classList: { toggle: (c, on) => (on ? cls.add(c) : cls.delete(c)), has: (c) => cls.has(c) }, setAttribute: (k, val) => { attrs[k] = val; }, attrs, cls };
@@ -53,6 +53,26 @@ test("a rejected pacing write is not cached locally, reverts the selector and sh
   assert.deepEqual(active(c), ["auto"], "selector back to the last confirmed mode");
   assert.match(c.flag.textContent, /config_write_failed/);
   assert.doesNotMatch(c.flag.textContent, /saved on/i);
+});
+
+for (const mode of ["never_hold", "never_hold_slow"]) test(`${mode} persists for one provider, survives hydration and can be cleared`, async () => {
+  let saved;
+  const h = harness({ fetchImpl: async (url, init) => {
+    if (init.method === "POST") {
+      assert.equal(url, "/v1/providers/pacing-mode");
+      saved = JSON.parse(init.body);
+    }
+    return resp(200, { status: { provider_pacing_modes: { anthropic: saved.mode } } });
+  } });
+  await h.ctx.saveAdv("anthropic", { pacing: mode }, h.cards.anthropic);
+  assert.deepEqual(saved, { provider_id: "anthropic", mode: mode });
+  await h.ctx.hydratePacing();
+  assert.deepEqual(active(h.cards.anthropic), [mode]);
+  assert.deepEqual(active(h.cards.codex), ["auto"]);
+  await h.ctx.saveAdv("anthropic", { pacing: "auto" }, h.cards.anthropic);
+  assert.equal(saved.mode, "normal");
+  await h.ctx.hydratePacing();
+  assert.deepEqual(active(h.cards.anthropic), ["auto"]);
 });
 
 test("a 2xx write is cached and reported as saved", async () => {
@@ -293,6 +313,9 @@ test("provider stream max aligns with desktop MAX_PARALLEL_STREAMS and preserves
   vm.createContext(pCtx);
   vm.runInContext(html.slice(pStart, pEnd) + "\nthis.coercePacing = coercePacing; this.validatePacing = validatePacing; this.MAX_PARALLEL_STREAMS = MAX_PARALLEL_STREAMS;", pCtx);
   assert.equal(pCtx.MAX_PARALLEL_STREAMS, desktopMax);
+  assert.equal(pCtx.coercePacing({ mode: "never_hold" }).mode, "never_hold");
+  assert.equal(pCtx.coercePacing({ mode: "never_hold_slow" }).mode, "never_hold_slow");
+  assert.equal(pCtx.coercePacing({ mode: "neverhold" }).mode, "auto");
   assert.equal(pCtx.coercePacing({ max_streams: desktopMax + 32 }).max_streams, desktopMax + 32);
   assert.ok(pCtx.validatePacing({ reserve_5h_pct: 90, hard_cap_pct: 99, max_streams: desktopMax + 1 }).length > 0);
   assert.equal(pCtx.validatePacing({ reserve_5h_pct: 90, hard_cap_pct: 99, max_streams: desktopMax }).length, 0);

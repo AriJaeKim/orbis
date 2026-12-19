@@ -1,3 +1,9 @@
+/// Acquire before opening a write transaction. Never wait for a sidecar
+/// while holding a SQLite write transaction, including during recovery.
+pub(crate) fn store_lock(path: &Path) -> io::Result<fw_core::storage::SidecarLock> {
+    fw_core::storage::lock_sidecar(path, fw_core::storage::LOCK_WAIT, crate::execution_journal::POLL)
+}
+
 use std::{
     fs::{self, File, OpenOptions, Permissions},
     io::{self, Read, Write},

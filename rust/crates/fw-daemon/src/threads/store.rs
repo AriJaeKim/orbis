@@ -38,7 +38,12 @@ pub struct ThreadStore {
     #[cfg(test)]
     pub(super) fail_metadata_write: bool,
     pub(super) clear_events_dir: PathBuf,
+    /// Legacy location, read only to import files left by older binaries.
     pub(super) restart_runs_dir: PathBuf,
+    /// Lineage rows of `prompt-turns.sqlite3`, connected on first use.
+    pub(super) lineage: std::sync::Arc<
+        std::sync::Mutex<Option<std::sync::Arc<crate::web_host_routes::durable_turn::Lineage>>>,
+    >,
     pub(super) context_policy_path: PathBuf,
 }
 
@@ -71,6 +76,7 @@ impl ThreadStore {
             fail_metadata_write: false,
             clear_events_dir,
             restart_runs_dir: sessions.join("restart-runs"),
+            lineage: Default::default(),
             context_policy_path: sessions.join("context-policy.json"),
         };
         store.ensure_main_console()?;
@@ -105,6 +111,7 @@ impl ThreadStore {
             project_id: None,
             role: Some(MAIN_CONSOLE_ROLE.to_owned()),
             pinned: false,
+            settled: false,
             starred: false,
             archived: false,
         };
@@ -410,6 +417,7 @@ impl ThreadStore {
             project_id: input.project_id,
             role,
             pinned: false,
+            settled: false,
             starred: false,
             archived: false,
         };
@@ -466,6 +474,7 @@ impl ThreadStore {
             project_id: Some(project_id.to_owned()),
             role: Some(PROJECT_FEED_ROLE.to_owned()),
             pinned: false,
+            settled: false,
             starred: false,
             archived: false,
         };
@@ -606,7 +615,9 @@ impl ThreadStore {
         let _guard = self.thread_lock()?;
         let (mut thread, _) = self.read_thread_record(id, &path)?;
         let mut preferences = self.read_preferences(id)?;
-        if patch.title.is_none() && patch.pinned.is_none() && patch.starred.is_none() && patch.archived.is_none() {
+        if patch.title.is_none() && patch.pinned.is_none() && patch.starred.is_none() && patch.archived.is_none()
+            && patch.settled.is_none()
+        {
             return Err(StoreError::InvalidInput("at least one thread field is required".into()));
         }
         if let Some(title) = patch.title {
@@ -614,11 +625,17 @@ impl ThreadStore {
             preferences.title = Some(thread.title.clone());
         }
         preferences.pinned = patch.pinned.unwrap_or(preferences.pinned);
+        preferences.settled_override = patch.settled.unwrap_or(preferences.settled_override);
         preferences.starred = patch.starred.unwrap_or(preferences.starred);
         preferences.archived = patch.archived.unwrap_or(preferences.archived);
+        if preferences.archived {
+            crate::project_memory::Store::new(self.state_dir()).archive_task(id)
+                .map_err(|_| io::Error::other("task archive unavailable"))?;
+        }
         let bytes = serde_json::to_vec(&preferences).map_err(io::Error::other)?;
         atomic(&self.preferences_path(id), &bytes, None)?;
         thread.pinned = preferences.pinned;
+        thread.settled = preferences.settled_override;
         thread.starred = preferences.starred;
         thread.archived = preferences.archived;
         thread.messages.clear();
@@ -662,6 +679,19 @@ impl ThreadStore {
                 crate::storage::remove_if_present(&path)?;
             }
         }
+        Ok(())
+    }
+
+    /// The one writer of a delegate envelope. Callers serialize on `thread_lock`.
+    pub(super) fn write_stored(&self, path: &Path, envelope: &super::model::StoredDelegate) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec(envelope)
+            .map_err(|e| StoreError::Io(io::Error::other(e.to_string())))?;
+        if bytes.len() > super::model::MAX_DELEGATE_FILE_BYTES {
+            return Err(StoreError::InvalidInput(
+                "delegate record exceeds maximum storage size".into(),
+            ));
+        }
+        atomic(path, &bytes, None)?;
         Ok(())
     }
 }

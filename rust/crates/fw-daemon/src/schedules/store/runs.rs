@@ -299,7 +299,13 @@ impl ScheduleStore {
                     }
                     let entry = &mut record.run_history[index];
                     let reason = if is_expired {
-                        "error: timed out waiting for console admission"
+                        if record.execution_mode == ExecutionMode::Console
+                            && record.core_id.is_none() && record.route != RunRoute::Backlog
+                        {
+                            "error: timed out waiting for console admission"
+                        } else {
+                            "error: timed out waiting for schedule admission"
+                        }
                     } else {
                         fallback_reason
                     };

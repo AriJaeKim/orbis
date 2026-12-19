@@ -7,7 +7,10 @@ use super::*;
 /// What one `/v1/prompt` request holds while it runs: the thread's prompt slot
 /// and, for `log_in_thread` sends, the turn being saved in that thread.
 #[derive(Default)]
-pub(crate) struct PromptTurn<'a> {
+pub(super) struct PromptTurn<'a> {
+    pub(super) durable: Option<durable_turn::Running>,
+    pub(super) payload_sha256: Option<String>,
+    pub(super) asynchronous: bool,
     pub(super) delegation: Option<crate::http::PromptDelegation<'a>>,
     pub(super) unthreaded: Option<UnthreadedPrompt<'a>>,
     pub(super) active: Option<ActiveThreadPrompt<'a>>,
@@ -17,32 +20,14 @@ pub(crate) struct PromptTurn<'a> {
     pub(super) prompt_fingerprint: Option<String>,
     pub(super) dispatched: bool,
     pub(super) mutated: bool,
-}
-
-impl PromptTurn<'_> {
-    /// Saves the logged turn's outcome while the thread's prompt slot is
-    /// still held, then releases the slot.
-    pub(super) fn finish(self, response: &Response) {
-        let Self { active, log, receipt, dispatched, mutated, .. } = self;
-        if let Some(ticket) = receipt {
-            let saved = match response.status {
-                400..=599 if !dispatched && !mutated => ticket.release(),
-                500.. => ticket.unknown(),
-                status => ticket.confirm(status),
-            };
-            if let Err(e) = saved {
-                eprintln!("prompt receipt persistence failed: {e}");
-            }
-        }
-        if let Some(log) = log {
-            log.finish(response);
-        }
-        drop(active);
-    }
+    pub(super) preference: Option<crate::project_memory::routine::Capture>,
+    pub(super) worker: Option<String>,
+    pub(super) steer_carry_over: Option<(Arc<PromptSteerQueue>, String, String)>,
+    pub(super) pending_wakes: Option<PendingWakeConsumption>,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct PromptServices<'a> {
+pub(super) struct PromptServices<'a> {
     pub(super) config: Option<&'a WebHostConfig>,
     pub(super) auto_policy: Option<&'a AutoPolicyStore>,
     pub(super) provider_eval: Option<&'a ProviderEvalStore>,
@@ -50,7 +35,7 @@ pub(crate) struct PromptServices<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn respond_api_prompt_inner<'a>(
+pub(super) fn respond_api_prompt_inner<'a>(
     query: Option<&str>,
     body: &[u8],
     snap: &Snapshot<'_>,
@@ -85,6 +70,15 @@ pub(crate) fn respond_api_prompt_inner<'a>(
     }
     req.touches_ml = Some(context_task.has_ml_context());
     let thread_id = &options.thread_id;
+    // A retry of an attempt that is still open gets its receipt, not the busy
+    // error the first attempt would cause.
+    if recovery.is_none()
+        && let Some(journal) = config.and_then(|cfg| cfg.journal.as_ref())
+        && let Some((id, sent)) = options.prompt_id.as_deref().zip(turn.payload_sha256.as_deref())
+        && let Some(response) = journal.open_replay(id, thread_id.as_deref(), sent)
+    {
+        return response;
+    }
     turn.active = match thread_id.as_deref().zip(config) {
         Some((id, config)) => match config.begin_thread_prompt_with_lock(id, prompt_lock) {
             Some(active) => Some(active),
@@ -104,6 +98,9 @@ pub(crate) fn respond_api_prompt_inner<'a>(
         Ok(policy) => policy,
         Err(_) => return error(503, crate::managed::UNAVAILABLE),
     };
+    // Snapshot just the submitted field before thread history, attachments or retrieval.
+    let submitted = config.filter(|c|c.authenticated_user && !c.scheduled_turn && !c.demo_mode && recovery.is_none())
+        .map(|_|req.prompt.clone());
     let admission = match prompt_thread_admission::admit_thread(
         &mut req, thread_id.as_deref(), snap, services, recovery, managed.as_ref(),
     ) {
@@ -120,6 +117,7 @@ pub(crate) fn respond_api_prompt_inner<'a>(
     let toggle_unavailable = toggles.is_err();
     let toggle_state = toggles.ok().flatten();
 
+    turn.capture(config, submitted.as_deref(), req.project.as_deref(), &options);
     // Decide before applying inline context, selecting an inline provider or requiring
     // an inline executor. Thread admission has already restored persisted pins.
     let is_auto = req.provider.as_deref().is_none_or(|p| p.trim().eq_ignore_ascii_case("auto"));
@@ -253,6 +251,7 @@ pub(crate) fn respond_api_prompt_inner<'a>(
         return vision_error_response(&vision_unavailable());
     }
 
+    turn.asynchronous = req.asynchronous;
     let touched_paths = req.touched_paths.clone();
     let (mut resolved, mut augmentation) = match prepare_prompt(
         req,
@@ -281,6 +280,16 @@ pub(crate) fn respond_api_prompt_inner<'a>(
         Ok(message) => message,
         Err(response) => return response,
     };
+    if turn.asynchronous {
+        if user_message.is_none() && turn.log.is_none() {
+            return error(503, "thread_message_unavailable");
+        }
+        if let Some(accept) = config.and_then(|cfg| cfg.accept_prompt.as_ref()) {
+            accept(json_response(202, &json!({
+                "ok":true, "accepted":true, "prompt_id":options.prompt_id, "thread_id":thread_id
+            })));
+        }
+    }
     let dispatch = prompt_dispatch::Dispatch {
         touched_paths: &touched_paths, explicit,
         executor, snap, managed: managed.as_ref(), assignment: assignment.as_deref(),

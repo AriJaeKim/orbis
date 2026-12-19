@@ -69,7 +69,7 @@ test("backlog panel filters, creates, transitions by ID and submits receipts", a
   await submit(panel.nodes().find(n => n.tag === "form"));
   assert.deepEqual(posts().at(-1)[2], {title:"New", repo:"org/app", priority:"P2",
     status:"todo", notes:null, source:"web_backlog"});
-  for (const [label, kind] of [["Complete","merged_pr"],["Drop","dropped_by_ariel"]]) {
+  for (const [label, kind] of [["Complete","merged_pr"],["Drop","dropped_by_owner"]]) {
     const form = panel.nodes().find(n => n.children.includes(find(label))).children[1];
     form.children[0].value = "org/app#12";
     form.children[1].value = "reviewed";

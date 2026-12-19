@@ -32,6 +32,7 @@ enum TailLineControl {
 
 struct ReverseTailScanState<'a> {
     max_bytes: usize,
+    max_rows: usize,
     before_id: Option<&'a str>,
     cursor_found: bool,
     collected: Vec<ThreadMessage>,
@@ -45,9 +46,10 @@ struct ReverseTailScanState<'a> {
 }
 
 impl<'a> ReverseTailScanState<'a> {
-    fn new(max_bytes: usize, before_id: Option<&'a str>) -> Self {
+    fn new(max_bytes: usize, max_rows: usize, before_id: Option<&'a str>) -> Self {
         Self {
             max_bytes,
+            max_rows,
             before_id,
             cursor_found: before_id.is_none(),
             collected: Vec::new(),
@@ -107,7 +109,7 @@ impl<'a> ReverseTailScanState<'a> {
         let msg_bytes = serde_json::to_vec(&message)
             .map_err(io::Error::other)?
             .len();
-        if self.page_bytes.saturating_add(msg_bytes) > self.max_bytes {
+        if self.collected.len() >= self.max_rows || self.page_bytes.saturating_add(msg_bytes) > self.max_bytes {
             if self.collected.is_empty() {
                 return Err(StoreError::InvalidInput(
                     "thread message exceeds max_bytes page limit".into(),
@@ -137,6 +139,16 @@ impl ThreadStore {
         max_bytes: usize,
         before_id: Option<&str>,
     ) -> Result<ThreadTailPage, StoreError> {
+        self.get_thread_tail_limited(id, max_bytes, usize::MAX, before_id)
+    }
+
+    pub(crate) fn get_thread_tail_limited(
+        &self,
+        id: &str,
+        max_bytes: usize,
+        max_rows: usize,
+        before_id: Option<&str>,
+    ) -> Result<ThreadTailPage, StoreError> {
         if max_bytes < MIN_TAIL_PAGE_MAX_BYTES {
             return Err(StoreError::InvalidInput(
                 "max_bytes must be at least 1".into(),
@@ -155,14 +167,14 @@ impl ThreadStore {
             let log_len = fs::metadata(self.messages_path(id))
                 .map(|m| m.len())
                 .unwrap_or(0);
-            return Self::slice_messages_tail_page(thread, max_bytes, before_id, log_len);
+            return Self::slice_messages_tail_page(thread, max_bytes, max_rows, before_id, log_len);
         }
 
         let (mut thread, message_count) = self.read_thread_record(id, &path)?;
         let Some(committed_count) = message_count else {
             // Legacy inline thread format: messages already loaded from metadata JSON.
             thread.clear_events = self.read_clear_events(id)?;
-            return Self::slice_messages_tail_page(thread, max_bytes, before_id, 0);
+            return Self::slice_messages_tail_page(thread, max_bytes, max_rows, before_id, 0);
         };
 
         let (mut log, _) =
@@ -172,6 +184,7 @@ impl ThreadStore {
             &mut thread,
             committed_count,
             max_bytes,
+            max_rows,
             before_id,
         )? {
             TailScanOutcome::Page {
@@ -192,7 +205,7 @@ impl ThreadStore {
             TailScanOutcome::NeedsFullRecovery => {
                 let (full_thread, _) = self.load_thread_state(id, &path)?;
                 let log_len = log.metadata().map(|m| m.len()).unwrap_or(0);
-                Self::slice_messages_tail_page(full_thread, max_bytes, before_id, log_len)
+                Self::slice_messages_tail_page(full_thread, max_bytes, max_rows, before_id, log_len)
             }
         }
     }
@@ -200,6 +213,7 @@ impl ThreadStore {
     fn slice_messages_tail_page(
         mut thread: ThreadRecord,
         max_bytes: usize,
+        max_rows: usize,
         before_id: Option<&str>,
         bytes_scanned: u64,
     ) -> Result<ThreadTailPage, StoreError> {
@@ -213,7 +227,7 @@ impl ThreadStore {
         };
         let mut start = end;
         let mut page_bytes = 0usize;
-        while start > 0 {
+        while start > 0 && end - start < max_rows {
             let message = &thread.messages[start - 1];
             let msg_bytes = serde_json::to_vec(message)
                 .map_err(io::Error::other)?
@@ -247,6 +261,7 @@ impl ThreadStore {
         thread: &mut ThreadRecord,
         committed_count: usize,
         max_bytes: usize,
+        max_rows: usize,
         before_id: Option<&str>,
     ) -> Result<TailScanOutcome, StoreError> {
         let file_len = file.metadata()?.len();
@@ -271,7 +286,7 @@ impl ThreadStore {
             });
         }
 
-        let mut scan = ReverseTailScanState::new(max_bytes, before_id);
+        let mut scan = ReverseTailScanState::new(max_bytes, max_rows, before_id);
         let mut pos = file_len;
         let mut bytes_scanned = 0u64;
         let mut seen_trailing_newline = false;

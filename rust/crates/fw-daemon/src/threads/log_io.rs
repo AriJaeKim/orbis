@@ -301,6 +301,7 @@ impl ThreadStore {
             project_id: body.project_id,
             role: body.role,
             pinned: preferences.pinned,
+            settled: preferences.settled_override,
             starred: preferences.starred,
             archived: preferences.archived,
         };

@@ -16,7 +16,7 @@ fn upsert_query_close_and_prune_round_trip() {
                 task: Some("Port dispatch ledger to Rust".into()),
                 state: None,
                 next_check: Some(Some("wait for clippy".into())),
-                repo: Some(Some("AriJaeKim/fleet-watch".into())),
+                repo: Some(Some("example/project".into())),
                 pr: Some(Some(1480)),
                 head_sha: Some(Some("ABCDEF1234567".into())),
                 thread_id: Some(Some("mcp:launch:abc-123".into())),
@@ -52,7 +52,7 @@ fn upsert_query_close_and_prune_round_trip() {
     let md = render_markdown(&doc, None).expect("render markdown");
     assert!(md.contains("# Dispatch ledger"));
     assert!(md.contains("`pr-1480` **awaiting_review** neon: Port dispatch ledger to Rust"));
-    assert!(md.contains("AriJaeKim/fleet-watch #1480 @abcdef1"));
+    assert!(md.contains("example/project #1480 @abcdef1"));
 
     let closed = store
         .close(

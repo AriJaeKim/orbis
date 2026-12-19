@@ -71,7 +71,9 @@ pub(super) fn provider_cli_oauth_ready_with(
     })
 }
 
-pub(super) fn rw_options_response(res: Resource<'_>, head: &Head<'_>, rw: Option<&RwOptions>) -> Response {
+pub(super) fn rw_options_response(
+    res: Resource<'_>, head: &Head<'_>, rw: Option<&RwOptions>, toggles: Option<&ToggleStore>,
+) -> Response {
     let Some(rw) = rw else {
         return error(503, "endpoint_unavailable");
     };
@@ -88,49 +90,13 @@ pub(super) fn rw_options_response(res: Resource<'_>, head: &Head<'_>, rw: Option
             if !valid_provider_id(&body.provider_id) {
                 return error(400, "unknown_provider");
             }
-            let path = rw.skill_dir.join("config.json");
-            match crate::storage::regular_exists_no_follow(&path) {
-                Ok(true) => {}
-                Ok(false) => return error(503, "config_unavailable"),
-                Err(_) => return error(500, "config_unavailable"),
-            }
-            let lock_path = rw.skill_dir.join("config.json.lock");
-            let Ok(_lock) = fw_core::storage::lock_sidecar(
-                &lock_path,
-                Duration::from_millis(500),
-                Duration::from_millis(25),
-            ) else {
-                return error(503, "config_unavailable");
-            };
-            let mut config = match read_existing_json_object(&path) {
-                Ok(v) => v,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return error(503, "config_unavailable");
-                }
-                Err(_) => return error(500, "config_unavailable"),
-            };
-            let registry = fw_core::providers::inspect(
-                fw_core::providers::Source::File(&path),
-                |name| std::env::var_os(name).is_some(),
-            );
-            match registry.source {
-                Some("missing") => return error(503, "config_unavailable"),
-                Some("present") => {}
-                _ => return error(500, "config_unavailable"),
-            }
-            if !registry.ok || !registry.providers.contains_key(&body.provider_id) {
-                return error(400, "unknown_provider");
-            }
-            let mut modes = match config.remove("provider_pacing_modes") {
-                None => Map::new(),
-                Some(Value::Object(v)) => v,
-                Some(_) => return error(500, "config_unavailable"),
-            };
-            modes.insert(body.provider_id, Value::String(body.mode));
-            config.insert("provider_pacing_modes".into(), Value::Object(modes.clone()));
-            match write_json_object(&path, &config) {
-                Ok(()) => json_response(200, &json!({"provider_pacing_modes":modes})),
-                Err(_) => error(500, "config_write_failed"),
+            let Some(store) = toggles else { return error(503, "endpoint_unavailable") };
+            let Ok(patch) = serde_json::from_value(json!({
+                "provider_pacing": { (body.provider_id.clone()): { "mode": body.mode } }
+            })) else { return error(400, "invalid_pacing_mode") };
+            match save_pacing_patch(&rw.skill_dir, store, &patch, chrono::Utc::now().timestamp_millis(), Some(&body.provider_id)) {
+                Ok((_, modes)) => json_response(200, &json!({"provider_pacing_modes":modes})),
+                Err(resp) => resp,
             }
         }
         Resource::ProviderAuth => {
@@ -275,4 +241,84 @@ pub(super) fn valid_provider_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
+}
+
+// Lock config before toggles on both routes. Mirror the validated state, including
+// alias updates, and restore the previous config if the toggle commit fails.
+pub(crate) fn save_pacing_patch(
+    dir: &std::path::Path,
+    store: &ToggleStore,
+    patch: &crate::toggles::TogglePatch,
+    now_ms: i64,
+    registry_provider: Option<&str>,
+) -> Result<(crate::toggles::ToggleState, Map<String, Value>), Response> {
+    let path = dir.join("config.json");
+    match crate::storage::regular_exists_no_follow(&path) {
+        Ok(true) => {}
+        Ok(false) => return Err(error(503, "config_unavailable")),
+        Err(_) => return Err(error(500, "config_unavailable")),
+    }
+    let lock_path = dir.join("config.json.lock");
+    let Ok(_lock) = fw_core::storage::lock_sidecar(
+        &lock_path,
+        Duration::from_millis(500),
+        Duration::from_millis(25),
+    ) else {
+        return Err(error(503, "config_unavailable"));
+    };
+    let mut config = match read_existing_json_object(&path) {
+        Ok(v) => v,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(error(503, "config_unavailable"));
+        }
+        Err(_) => return Err(error(500, "config_unavailable")),
+    };
+    if let Some(provider) = registry_provider {
+        let registry = fw_core::providers::inspect(
+            fw_core::providers::Source::File(&path),
+            |name| std::env::var_os(name).is_some(),
+        );
+        match registry.source {
+            Some("missing") => return Err(error(503, "config_unavailable")),
+            Some("present") => {}
+            _ => return Err(error(500, "config_unavailable")),
+        }
+        if !registry.ok || !registry.providers.contains_key(registry_provider_id(provider)) {
+            return Err(error(400, "unknown_provider"));
+        }
+    }
+    let previous = config.clone();
+    let mut modes = match config.remove("provider_pacing_modes") {
+        None => Map::new(),
+        Some(Value::Object(v)) => v,
+        Some(_) => return Err(error(500, "config_unavailable")),
+    };
+    let mut written = false;
+    let mut failed = false;
+    let result = store.apply_patch_with_mirror(patch, now_ms, |state| {
+        for (id, entry) in patch.provider_pacing.iter().flatten() {
+            if entry.as_ref().is_none_or(|p| p.mode.is_some()) {
+                crate::runtime::clear_cloud_aliases(&mut modes, id);
+                modes.remove(id);
+            }
+        }
+        for (id, settings) in &state.provider_pacing {
+            if let Some(mode) = &settings.mode {
+                modes.insert(id.clone(), Value::String(mode.clone()));
+            }
+        }
+        config.insert("provider_pacing_modes".into(), Value::Object(modes.clone()));
+        write_json_object(&path, &config).map_err(|_| {
+            failed = true;
+            crate::toggles::ToggleError::StoreUnavailable
+        })?;
+        written = true;
+        Ok(())
+    });
+    match result {
+        Ok(state) => Ok((state, modes)),
+        Err(_) if written && write_json_object(&path, &previous).is_err() => Err(error(500, "config_unavailable")),
+        Err(_) if failed || registry_provider.is_some() => Err(error(500, "config_write_failed")),
+        Err(err) => Err(crate::toggles::map_toggle_error(err)),
+    }
 }

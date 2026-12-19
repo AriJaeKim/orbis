@@ -687,6 +687,18 @@ mod tests {
     }
 
     #[test]
+    fn helium_uses_provider_rates_through_the_public_alias() {
+        let mut helium = rate(1.5e-6);
+        helium["cache_read_input_token_cost"] = json!(0.075e-6);
+        let table = RateTable::parse(&json!({"google/gemini-helium": helium}));
+        let usage = Usage {
+            model: "gemini-helium", uncached_input: 1_000_000,
+            cached_input: 1_000_000, output: 1_000, ..Default::default()
+        };
+        close(priced(&table, &usage).cost_usd, 1.5825);
+    }
+
+    #[test]
     fn qualified_and_bracketed_models() {
         let table = RateTable::parse(&json!({"claude-fable-5-1":rate(1e-5)}));
         assert!(table.lookup("claude-fable-5-1").is_some());

@@ -138,6 +138,15 @@ impl ToggleStore {
         patch: &TogglePatch,
         now_ms: i64,
     ) -> Result<ToggleState, ToggleError> {
+        self.apply_patch_with_mirror(patch, now_ms, |_| Ok(()))
+    }
+
+    pub(crate) fn apply_patch_with_mirror(
+        &self,
+        patch: &TogglePatch,
+        now_ms: i64,
+        mirror: impl FnOnce(&ToggleState) -> Result<(), ToggleError>,
+    ) -> Result<ToggleState, ToggleError> {
         patch.validate()?;
         let _guard = WRITE_LOCK
             .lock()
@@ -179,6 +188,9 @@ impl ToggleStore {
             }
             if let Some(v) = fs_patch.rag {
                 next.fleet_sharing.rag = v;
+            }
+            if let Some(ids) = &fs_patch.shared_project_ids {
+                next.fleet_sharing.shared_project_ids.clone_from(ids);
             }
             if let Some(v) = fs_patch.skills {
                 next.fleet_sharing.skills = v;
@@ -303,6 +315,22 @@ impl ToggleStore {
         }
         if let Some(pacing) = &patch.provider_pacing {
             for (key, maybe_patch) in pacing {
+                // Explicit clears and deletions also retire stale sibling bypasses.
+                let update = match maybe_patch {
+                    None => Some(None),
+                    Some(patch) => patch.mode.clone(),
+                };
+                if let Some(mode) = update {
+                    for &alias in crate::web_host_routes::provider_name_aliases(key) {
+                        if !matches!(pacing.get(alias), Some(None))
+                            && !pacing.get(alias).and_then(Option::as_ref).is_some_and(|p| p.mode.is_some())
+                            && let Some(saved) = next.provider_pacing.get_mut(alias)
+                            && matches!(saved.mode.as_deref(), Some("never_hold" | "never_hold_slow"))
+                        {
+                            saved.mode = mode.clone();
+                        }
+                    }
+                }
                 match maybe_patch {
                     None => {
                         next.provider_pacing.remove(key);
@@ -326,6 +354,9 @@ impl ToggleStore {
                         }
                         if let Some(v) = pacing_patch.always_active {
                             entry.always_active = v;
+                        }
+                        if let Some(limit) = pacing_patch.max_concurrent_runtimes {
+                            entry.max_concurrent_runtimes = Some(limit);
                         }
                         if let Some(cap) = pacing_patch.daily_cu_cap {
                             entry.daily_cu_cap = cap.map(normalize_zero);
@@ -418,6 +449,7 @@ impl ToggleStore {
         if bytes.len() > MAX_TOGGLES_FILE_BYTES {
             return Err(ToggleError::StoreUnavailable);
         }
+        mirror(&next)?;
         atomic(&path, &bytes, None).map_err(|_| ToggleError::StoreUnavailable)?;
         Ok(next)
     }

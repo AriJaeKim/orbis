@@ -50,7 +50,9 @@ fn exclude_claude_before_ranking_and_fallbacks() {
             },
             |_| true,
         );
-        assert_eq!(disabled.provider, Some(ProviderKind::Claude));
+        assert_eq!(disabled.provider, Some(ProviderKind::Codex));
+        assert_eq!(disabled.model.as_deref(), Some(ASTRA_MODEL));
+        assert_eq!(disabled.eligible_fallbacks, d.eligible_fallbacks);
     }
 }
 
@@ -84,6 +86,11 @@ fn markers_are_case_and_separator_independent() {
         "fine_tune",
         "training",
         "Tokenizer",
+        "GLiClass",
+        "GLiClassClassifier",
+        "runGLiClass",
+        "GliClassClassifier",
+        "src/onnx_gliclass.rs",
         "inference",
         "machine learning",
         "src/colab.rs",
@@ -109,6 +116,8 @@ fn auto_endpoint_isolation_precedes_risk_and_provider_aliases() {
         }
         assert!(policy.allows_endpoint("codex"));
         policy.claude_ml_context_isolation = false;
-        assert!(policy.allows_endpoint("claude"));
+        for excluded in ["claude", "qwen4", "bonsai", "colab"] {
+            assert!(!policy.allows_endpoint(excluded));
+        }
     }
 }

@@ -249,3 +249,22 @@ test("local Markdown images and links render safe, zoomable thumbnails with esca
   window.inline(root, "![x](file:///C:/repo/%2e%2e/image.png) ![x](C:/repo/doc.svg) [file](file:///tmp/a.txt) ![x](//host/share/a.jpg)");
   assert.equal(root.querySelector("img, a"), null);
 });
+
+test("chat rows render sent and generated images again on history reload", t => {
+  const window = page(t, "<div></div>");
+  const row = window.document.querySelector("div");
+  window.eval(read("assets/thread_media.js"));
+  window.eval(section("function isSafeMediaUrl(", "function isValidThreadLinkId(") +
+    section("function appendInlineRich(", "// 1. Compact Auto pill:"));
+  const sent = window.fwThreadMedia.withUploads("see this", [{ upload_id: "att-item.jpg" }]);
+  for (const message of [sent, "![Generated image](C:/state/media/result.png)", "file:///C:/repo/output%20image.jpg"]) {
+    for (let i = 0; i < 2; i++) {
+      window.fwRenderRichText(row, message);
+      assert.equal(row.querySelectorAll("button.fw-media-thumb img").length, 1);
+      const src = row.querySelector("img").getAttribute("src");
+      if (message === sent) assert.equal(src, "/v1/uploads/att-item.jpg");
+      else assert.match(src, /^\/v1\/media\/local\?path=/);
+      assert.equal(row.querySelector("a"), null);
+    }
+  }
+});

@@ -1,6 +1,8 @@
 //! Optional single-owner browser login. The host CLI and daemon serialize all
 //! read/modify/write transactions under the same OS file lock.
 #![forbid(unsafe_code)]
+mod stream_session;
+pub(crate) use stream_session::StreamSession;
 use crate::http::RuntimeEnvironment;
 use crate::storage::{self, invalid};
 use aws_lc_rs::{
@@ -35,7 +37,7 @@ const GROUP_LEN: usize = 4;
 const SESSION_BYTES: usize = 32;
 const MAX_SESSIONS: usize = 48;
 const MAX_SOURCES: usize = 64;
-const MAX_USERNAME_BYTES: usize = 256;
+pub(crate) const MAX_USERNAME_BYTES: usize = 256;
 pub const MAX_PASSWORD_BYTES: usize = 1024;
 pub(crate) const DIGEST_BYTES: usize = 32;
 const PBKDF2_ITERATIONS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
@@ -104,6 +106,10 @@ fn wrap(bytes: &[u8], _: bool) -> io::Result<Vec<u8>> {
 
 #[derive(Serialize, Deserialize)]
 struct Session {
+    #[serde(default)]
+    peer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peer_source: Option<Hash>,
     // Legacy records have no trusted issuer. Keep the store readable but require a new login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     environment: Option<RuntimeEnvironment>,
@@ -132,6 +138,8 @@ struct State {
     recovery: Vec<(Salt, Hash)>,
     sessions: Vec<Session>,
     failures: Vec<Failure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pairing: Option<PairingGrant>,
 }
 fn digest(value: &str) -> Hash {
     Sha256::digest(value.as_bytes()).into()
@@ -169,6 +177,7 @@ impl State {
             .checked_add(1)
             .ok_or_else(|| invalid("epoch overflow"))?;
         self.sessions.clear();
+        self.pairing = None;
         self.failures.clear();
         self.recovery.clear();
         let mut codes = Vec::with_capacity(CODE_COUNT);
@@ -214,8 +223,16 @@ impl State {
             AuthResult::Locked
         }
     }
-    fn active(&self, s: &Session, now: u64) -> bool {
-        if s.epoch != self.session_epoch || s.last < s.start || now < s.last {
+    fn session_index(&self, environment: RuntimeEnvironment, hash: &Hash, at: Option<u64>, peer: bool) -> Option<usize> {
+        self.sessions.iter().position(|v| {
+            v.peer == peer && v.environment == Some(environment)
+                && equal(&v.digest, hash).is_ok()
+                && at.is_none_or(|now| Self::active(v, self.session_epoch, now))
+        })
+    }
+
+    fn active(s: &Session, epoch: u64, now: u64) -> bool {
+        if s.epoch != epoch || s.last < s.start || now < s.last {
             return false;
         }
         if s.stay_logged_in {
@@ -375,6 +392,7 @@ pub fn init(root: &Path, username: &str, password: &str) -> io::Result<Vec<Strin
             verifier: vec![],
             recovery: vec![],
             sessions: vec![],
+            pairing: None,
             failures: vec![],
         },
     };
@@ -399,6 +417,54 @@ pub fn reset_password(root: &Path, password: &str) -> io::Result<Vec<String>> {
     Ok(codes)
 }
 
+pub(crate) const PAIRING_TTL_SECS: u64 = 300;
+
+#[derive(Serialize, Deserialize)]
+struct PairingGrant {
+    digest: Hash,
+    issuer: Hash,
+    created: u64,
+}
+
+pub(crate) fn pairing_code(
+    root: &Path, environment: RuntimeEnvironment, now: u64, owner: &str,
+) -> io::Result<Option<String>> {
+    let mut tx = Transaction::load(root)?;
+    let issuer = digest(owner);
+    if tx.state.session_index(environment, &issuer, Some(now), false).is_none() {
+        return Ok(None);
+    }
+    let code = hex::encode(random::<16>()?);
+    tx.state.pairing = Some(PairingGrant { digest: digest(&code), issuer, created: now });
+    tx.save()?;
+    Ok(Some(code))
+}
+
+pub(crate) fn redeem_pairing(
+    root: &Path, environment: RuntimeEnvironment, source: &str, clock: impl FnOnce() -> u64, code: &str,
+) -> io::Result<AuthResult<String>> {
+    // Validate, consume and issue under the same auth-store lock and atomic save.
+    let mut tx = Transaction::load(root)?;
+    // Time spent waiting for the store lock counts toward the pairing TTL.
+    let now = clock();
+    let s = &mut tx.state;
+    let source = digest(source);
+    if s.remaining(source, now) > 0 {
+        return Ok(AuthResult::Locked);
+    }
+    if !s.pairing.as_ref().is_some_and(|grant| {
+        now.checked_sub(grant.created).is_some_and(|age| age < PAIRING_TTL_SECS)
+            && equal(&grant.digest, &digest(&code.to_ascii_lowercase())).is_ok()
+            && s.session_index(environment, &grant.issuer, Some(now), false).is_some()
+    }) {
+        let result = s.fail(source, now);
+        tx.save()?;
+        return Ok(result);
+    }
+    s.pairing = None;
+    grant_session(tx, environment, source, now, None)
+}
+
 pub(crate) enum AuthResult<T> {
     Granted(T),
     Denied,
@@ -412,6 +478,14 @@ pub(crate) fn login(
     username: &str,
     password: &str,
     stay_logged_in: bool,
+) -> io::Result<AuthResult<String>> {
+    issue(root, environment, source, now, username, password, Some(stay_logged_in))
+}
+
+/// None selects a peer-only session. Browser sessions never match peer requests.
+pub(crate) fn issue(
+    root: &Path, environment: RuntimeEnvironment, source: &str, now: u64,
+    username: &str, password: &str, browser: Option<bool>,
 ) -> io::Result<AuthResult<String>> {
     let mut tx = Transaction::load(root)?;
     let s = &mut tx.state;
@@ -433,8 +507,16 @@ pub(crate) fn login(
         tx.save()?;
         return Ok(result);
     }
+    grant_session(tx, environment, source, now, browser)
+}
+
+fn grant_session(mut tx: Transaction, environment: RuntimeEnvironment, source: Hash, now: u64,
+    browser: Option<bool>) -> io::Result<AuthResult<String>> {
+    let s = &mut tx.state;
     s.failures.retain(|f| f.source != source);
     let id = hex::encode(random::<SESSION_BYTES>()?);
+    // A concurrent request may have touched a session after this request began.
+    s.sessions.retain(|session| now < session.last || State::active(session, s.session_epoch, now));
     if s.sessions.len() >= MAX_SESSIONS {
         s.sessions.remove(0);
     }
@@ -444,7 +526,9 @@ pub(crate) fn login(
         epoch: s.session_epoch,
         start: now,
         last: now,
-        stay_logged_in,
+        peer: browser.is_none(),
+        peer_source: browser.is_none().then_some(source),
+        stay_logged_in: browser.unwrap_or(false),
     });
     tx.save()?;
     Ok(AuthResult::Granted(id))
@@ -483,27 +567,26 @@ pub(crate) fn recover(
     Ok(AuthResult::Granted(codes))
 }
 pub(crate) fn session(
-    root: &Path,
-    environment: RuntimeEnvironment,
-    source: &str,
-    now: u64,
-    id: Option<&str>,
-    logout: bool,
+    root: &Path, environment: RuntimeEnvironment, source: &str, now: u64,
+    id: Option<&str>, logout: bool,
+) -> io::Result<(bool, u64)> {
+    check_session(root, environment, source, now, id, logout, false)
+}
+
+pub(crate) fn check_session(
+    root: &Path, environment: RuntimeEnvironment, source: &str, now: u64,
+    id: Option<&str>, logout: bool, peer: bool,
 ) -> io::Result<(bool, u64)> {
     let mut tx = Transaction::load(root)?;
     let s = &mut tx.state;
     let remaining = s.remaining(digest(source), now);
     if let Some(id) = id {
         let hash = digest(id);
-        if let Some(index) = s
-            .sessions
-            .iter()
-            .position(|v| {
-                v.environment == Some(environment)
-                    && equal(&v.digest, &hash).is_ok()
-                    && (logout || s.active(v, now))
-            })
-        {
+        if let Some(index) = s.session_index(environment, &hash, (!logout).then_some(now), peer) {
+            // Legacy peer credentials must pair again. Never bind on first use.
+            if peer && s.sessions[index].peer_source != Some(digest(source)) {
+                return Ok((false, remaining));
+            }
             if logout {
                 s.sessions.remove(index);
             } else if now.saturating_sub(s.sessions[index].last) < SESSION_TOUCH_INTERVAL_SECS {
@@ -519,264 +602,4 @@ pub(crate) fn session(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use RuntimeEnvironment::{Production, Staging};
-    const USER: &str = "owner";
-    const PASS: &str = "first test password";
-    #[test]
-    fn auth_lock_unlocks_on_drop_even_with_duplicated_handle() {
-        let root = crate::storage::tests::temp_root("fw-auth-lock");
-        let dir = directory(&root);
-        fs::create_dir_all(&dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dir, fs::Permissions::from_mode(DIR_MODE)).unwrap();
-        }
-        let guard = lock(&dir).unwrap();
-        let dup = guard.0.try_clone().unwrap();
-        let probe = fs::OpenOptions::new().read(true).write(true).open(dir.join("auth.lock")).unwrap();
-        assert!(matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)));
-        drop(guard);
-        probe.try_lock().expect("dropping the guard must release the lock despite the duplicate");
-        drop(dup);
-        let _ = fs::remove_dir_all(&root);
-    }
-    fn fixture() -> (PathBuf, Vec<String>) {
-        let root = storage::tests::temp_root("auth-store");
-        let codes = init(&root, USER, PASS).unwrap();
-        (root, codes)
-    }
-    fn issue(root: &Path) -> String {
-        let AuthResult::Granted(id) = login(root, Production, "a", 1, USER, PASS, false).unwrap() else {
-            panic!("login failed")
-        };
-        id
-    }
-    #[test]
-    fn roundtrip_and_integrity() {
-        let key = random().unwrap();
-        let data = seal(&key, b"example").unwrap();
-        assert_eq!(open(&key, &mut data.clone()).unwrap(), b"example");
-        assert!(open(&random().unwrap(), &mut data.clone()).is_err());
-        for pos in [
-            0,
-            MAGIC.len(),
-            HEADER_BYTES - 1,
-            HEADER_BYTES,
-            data.len() - 1,
-        ] {
-            let mut bad = data.clone();
-            bad[pos] ^= 1;
-            assert!(open(&key, &mut bad).is_err());
-        }
-        assert!(open(&key, &mut []).is_err());
-    }
-    #[test]
-    fn rollback_and_break_glass() {
-        let (root, _) = fixture();
-        let path = directory(&root).join(STORE);
-        let old = fs::read(&path).unwrap();
-        issue(&root);
-        fs::write(&path, old).unwrap();
-        assert!(Transaction::load(&root).is_err());
-        assert!(enabled(&root).unwrap());
-        fs::remove_file(path).unwrap();
-        assert!(!enabled(&root).unwrap());
-    }
-    fn lock_after_first_failure(root: &Path, source: &str, now: u64) {
-        for _ in 2..LOCKOUT_THRESHOLD {
-            assert!(matches!(recover(root, source, now, "bad", "new").unwrap(), AuthResult::Denied));
-        }
-        assert!(matches!(recover(root, source, now, "bad", "new").unwrap(), AuthResult::Locked));
-    }
-    #[test]
-    fn recovery_rotates_once_and_revokes() {
-        let (root, codes) = fixture();
-        assert_eq!(codes.len(), CODE_COUNT);
-        let id = issue(&root);
-        let before = Transaction::load(&root).unwrap();
-        let epoch = before.state.session_epoch;
-        let key = before.key;
-        drop(before);
-        assert!(session(&root, Production, "a", 2, Some(&id), false).unwrap().0);
-        assert!(matches!(
-            login(&root, Production, "a", 3, "wrong", PASS, false).unwrap(),
-            AuthResult::Denied
-        ));
-        lock_after_first_failure(&root, "a", 4);
-        assert!(matches!(
-            recover(&root, "a", 4, &codes[0], "new").unwrap(),
-            AuthResult::Locked
-        ));
-        let pasted = format!("  {}\n", codes[0].replace('-', " ").to_uppercase());
-        let AuthResult::Granted(fresh) = recover(&root, "b", 4, &pasted, "new").unwrap() else {
-            panic!("recovery failed")
-        };
-        assert_eq!(fresh.len(), CODE_COUNT);
-        assert_ne!(codes, fresh);
-        assert!(matches!(
-            recover(&root, "b", 4, &codes[0], "reuse").unwrap(),
-            AuthResult::Denied
-        ));
-        lock_after_first_failure(&root, "b", 5);
-        assert!(matches!(
-            recover(&root, "b", 5, &fresh[0], "new").unwrap(),
-            AuthResult::Locked
-        ));
-        assert!(matches!(
-            login(&root, Production, "b", 5, USER, "new", false).unwrap(),
-            AuthResult::Locked
-        ));
-        assert_eq!(
-            session(&root, Production, "a", 4, Some(&id), false).unwrap(),
-            (false, 0)
-        );
-        let after = Transaction::load(&root).unwrap();
-        assert_eq!(after.key, key);
-        assert_eq!(after.state.session_epoch, epoch + 1);
-    }
-    #[test]
-    fn progressive_backoff_and_host_reset() {
-        let (root, _) = fixture();
-        let mut now = 1;
-        for _ in 1..LOCKOUT_THRESHOLD {
-            assert!(matches!(recover(&root, "a", now, "bad", "new").unwrap(), AuthResult::Denied));
-            assert_eq!(session(&root, Production, "a", now, None, false).unwrap().1, 0);
-        }
-        for delay in [30, 60, 120, 240, 480, 900, 900] {
-            assert!(matches!(
-                login(&root, Production, "a", now, USER, "wrong", false).unwrap(),
-                AuthResult::Locked
-            ));
-            assert!(matches!(
-                login(&root, Production, "a", now, USER, PASS, false).unwrap(),
-                AuthResult::Locked
-            ));
-            assert_eq!(session(&root, Production, "a", now, None, false).unwrap().1, delay);
-            assert_eq!(session(&root, Production, "b", now, None, false).unwrap().1, 0);
-            now += delay;
-        }
-        reset_password(&root, "new").unwrap();
-        assert_eq!(session(&root, Production, "a", now - 1, None, false).unwrap().1, 0);
-        disable(&root).unwrap();
-        assert!(!enabled(&root).unwrap());
-    }
-    #[test]
-    fn grouped_digest_accepts_unhyphenated_paste() {
-        let (root, codes) = fixture();
-        let mut tx = Transaction::load(&root).unwrap();
-        let (salt, hash) = &mut tx.state.recovery[0];
-        *hash = recovery_hash(salt, &codes[0]);
-        tx.save().unwrap();
-        drop(tx);
-        let pasted = codes[0].replace('-', "").to_uppercase();
-        assert!(matches!(
-            recover(&root, "a", 1, &pasted, "new").unwrap(),
-            AuthResult::Granted(_)
-        ));
-    }
-    #[test]
-    fn concurrent_recovery_has_one_winner() {
-        let (root, codes) = fixture();
-        let recover_once = || {
-            matches!(
-                recover(&root, "a", 1, &codes[0], "replacement").unwrap(),
-                AuthResult::Granted(_)
-            )
-        };
-        std::thread::scope(|scope| {
-            let other = scope.spawn(recover_once);
-            assert_ne!(recover_once(), other.join().unwrap());
-        });
-    }
-
-    #[test]
-    fn oversized_store_fails_closed() {
-        let (root, _) = fixture();
-        fs::write(
-            directory(&root).join(STORE),
-            vec![0; MAX_AUTH_STORE_BYTES + 1],
-        )
-        .unwrap();
-        assert!(enabled(&root).unwrap());
-        assert!(Transaction::load(&root).is_err());
-    }
-
-    #[test]
-    fn shared_store_rejects_foreign_and_unscoped_sessions() {
-        let (root, _) = fixture();
-        for (issuer, other) in [(Production, Staging), (Staging, Production)] {
-            let AuthResult::Granted(id) = login(&root, issuer, "a", 1, USER, PASS, false).unwrap() else {
-                panic!("login failed")
-            };
-            let valid = |env| session(&root, env, "a", 2, Some(&id), false).unwrap().0;
-            assert!(!valid(other));
-            session(&root, other, "a", 2, Some(&id), true).unwrap();
-            assert!(valid(issuer));
-
-            // Serialize a record without the environment field, as before the migration.
-            let mut tx = Transaction::load(&root).unwrap();
-            tx.state.sessions.last_mut().unwrap().environment = None;
-            tx.save().unwrap();
-            drop(tx);
-            assert!(!valid(issuer));
-            assert!(!valid(other));
-        }
-    }
-
-    #[test]
-    fn session_touch_is_throttled() {
-        let (root, _) = fixture();
-        let id = issue(&root);
-        let path = directory(&root).join(STORE);
-        let before = fs::read(&path).unwrap();
-        let due = 1 + SESSION_TOUCH_INTERVAL_SECS;
-        assert!(session(&root, Production, "a", due - 1, Some(&id), false).unwrap().0);
-        assert_eq!(fs::read(&path).unwrap(), before);
-        assert!(session(&root, Production, "a", due, Some(&id), false).unwrap().0);
-        assert_eq!(
-            Transaction::load(&root).unwrap().state.sessions[0].last,
-            due
-        );
-    }
-    #[test]
-    fn old_session_records_keep_the_idle_timeout() {
-        let (root, _) = fixture();
-        issue(&root);
-        let tx = Transaction::load(&root).unwrap();
-        let mut record = serde_json::to_value(&tx.state.sessions[0]).unwrap();
-        record.as_object_mut().unwrap().remove("stay_logged_in");
-        let legacy: Session = serde_json::from_value(record).unwrap();
-        assert!(tx.state.active(&legacy, legacy.last + IDLE_SECS - 1));
-        assert!(!tx.state.active(&legacy, legacy.last + IDLE_SECS));
-    }
-    #[test]
-    fn logout_removes_persistent_session_even_during_clock_rollback() {
-        let (root, _) = fixture();
-        let login_at = 1_000;
-        let AuthResult::Granted(id) = login(&root, Production, "a", login_at, USER, PASS, true).unwrap() else {
-            panic!("persistent login failed");
-        };
-        // Simulate clock rollback (now < session.last) so active() is false during logout.
-        let rolled_back_at = login_at - 100;
-        assert!(!session(&root, Production, "a", rolled_back_at, Some(&id), true).unwrap().0);
-        // When the clock moves forward again, the logged-out session must stay revoked.
-        assert!(!session(&root, Production, "a", login_at + 10, Some(&id), false).unwrap().0);
-    }
-
-    #[test]
-    fn idle_and_absolute_expiry() {
-        let (root, _) = fixture();
-        let id = issue(&root);
-        assert!(
-            !session(&root, Production, "a", 1 + IDLE_SECS, Some(&id), false)
-                .unwrap()
-                .0
-        );
-        let mut tx = Transaction::load(&root).unwrap();
-        tx.state.sessions[0].last = ABSOLUTE_SECS;
-        assert!(!tx.state.active(&tx.state.sessions[0], 1 + ABSOLUTE_SECS));
-    }
-}
+mod tests;

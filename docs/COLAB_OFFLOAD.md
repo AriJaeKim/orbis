@@ -1,5 +1,27 @@
 # Colab and local LLM offload
 
+## Orbis 0.4 runtime pool
+
+The daemon owns runtime admission. The Colab controls show each profile's ID, loopback endpoint, health, job, busy state, reservation and CU/hr. **Runtime limit** defaults to 1. Set it to 2 to 5 to opt into concurrent profiles. The limit counts standing and worker runtimes together. Lowering it blocks new admissions until capacity returns. It never evicts a runtime.
+
+Start from a verified empty account with an explicit daily cap. The installed warm server must support guarded daily caps, profile ledgers and authenticated loopback requests. The managed adapter uses its GPU setup, tunnel, watchdog and service lock. An existing single-runtime server expects exclusive account ownership. It cannot be adopted into a pool. Leave it alone until it ends normally. No setting change starts a replacement by itself.
+
+### Admission and spending
+
+- Use authenticated `PATCH /v1/colab/settings` with `{"max_concurrent_runtimes":2}`. The setting lives beside `daily_cu_cap` in `provider_pacing.colab`.
+- Use `POST /v1/colab/start` with a tier and optional job label, for example `{"tier":"l4","project":"build-27"}`. Each tier has one managed profile. T4 is the standing endpoint on port 8099. L4, A100, H100 and G4 use 8098, 8097, 8100 and 8101. Launch and stop transitions serialize. Already-running profiles can serve concurrently. Inference request limits remain separate.
+- The controller sums all daily ledgers in UTC and all active commitments. Under a cross-process lock the adapter checks the exact provider roster, rate, balance, day, cap and remaining slots again. Each launch reserves at most 50 CU, bounded by its share of unreserved daily headroom and the provider balance after reservations. Its runtime deadline uses the profile rate ceiling with a teardown margin. Unknown or inconsistent evidence blocks admission.
+- `GET /v1/colab/status`, `/v1/colab/probe` and `/v1/colab/pacing` expose `fleet`. The same view appears at `/v1/live` under `colab.fleet`. The monthly planning report is separate from daily admission. The account meter reports aggregate CU/hr. An isolated roster addition establishes each runtime's rate by difference. The adapter checks the sum against subsequent readings. Settlements debit each balance interval once, carrying excess to surviving reservations. Per-profile settlements reflect that accounting order and cannot identify exact per-job costs.
+- The controller reads bounded receipts. It returns null for incomplete totals and treats a managed status older than 90 seconds as unknown. The probe checks only fixed loopback addresses. Access keys and provider lock tokens stay out of responses.
+
+### Worker cleanup
+
+Use **Stop worker** or `POST /v1/colab/stop` with the exact `runtime_id` and current `lease_id` from status. Both daemon and worker check the lease. An empty stop cannot select a managed runtime. The standing T4 rejects stop and skips worker idle expiry. Its own spending deadline, remote watchdog and safety checks still apply. Workers follow the warm server's idle timeout after their last request. Cleanup stops only the generated session belonging to that lease.
+
+Wait for `teardown_verified: true`. The target must have zero assignments and 0.00 CU/hr. The provider roster must match every surviving lease and the rate must exactly equal their combined rate. The final worker leaves `active_workers: 0` even if a standing runtime remains billable. The last runtime requires an explicitly empty account, zero assignments and 0.00 CU/hr before releasing admission. Failed or ambiguous verification retains the lease and lock. Never clear an unverified lock automatically.
+
+## Historical single-session offload
+
 > Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/COLAB_OFFLOAD.md)
 
 Run a fixed, non-GUI FW suite (`unittest`, later `fuzz`) on Google Colab and prove the runtime is gone afterwards.

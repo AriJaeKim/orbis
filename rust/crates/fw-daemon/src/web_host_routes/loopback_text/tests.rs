@@ -4,6 +4,19 @@ use crate::native_harness::qwen::MAX_COMPLETION_TOKENS;
 use crate::native_harness::{ChatTransport, ChatTransportRequest, ChatTransportResponse};
 use std::sync::atomic::AtomicBool;
 
+#[test]
+fn schedule_dispatch_loopback_retries_only_connect_failure() {
+    for (message, retry) in [
+        ("failed to connect to localhost: connection refused", true),
+        ("failed to read HTTP response: connection reset", false),
+        ("failed to write HTTP request: broken pipe", false),
+        ("unknown transport failure", false),
+    ] {
+        let error = classify(NativeHarnessError::TransportIo(message.into()));
+        assert_eq!(crate::web_host_routes::schedule_can_fail_over(&error), retry);
+    }
+}
+
 fn request() -> ResolvedPromptRequest {
     ResolvedPromptRequest {
         prompt: "Summarize".into(),
@@ -270,7 +283,7 @@ fn malformed_or_incomplete_responses_never_become_successes() {
     let mut error = reply("ignore me");
     error["error"] = json!({"message":"untrusted"});
     let mut wrong = reply("ignore me");
-    wrong["model"] = json!("gemini-4-carbon");
+    wrong["model"] = json!("gemini-4-blocked");
     for bad in [
         json!({"choices":[{"message":{"role":"assistant","content":"missing model"}}]}),
         tool,

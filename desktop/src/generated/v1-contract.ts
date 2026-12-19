@@ -2,13 +2,21 @@
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 import type * as Memory from "./v1-project-memory";
 import type * as Delegation from "./v1-delegation";
-export type ActionsMode = "off" | "backlog" | "review";
-export type ApprovalDecision = "approve" | "reject" | "expire";
-export type ApprovalsResponse = {
-  count: number;
-  ok: boolean;
-  pending: Array<PendingApproval>;
-  schema_version: number;
+import type * as Work from "./v1-work";
+import type * as Onboarding from "./v1-onboarding";
+import type * as Approvals from "./v1-approvals";
+export type ActionsMode = Work.ActionsMode;
+export type AdHocStatus = Work.AdHocStatus;
+export type AdHocThreadRecord = Work.AdHocThreadRecord;
+export type ApprovalDecision = Approvals.ApprovalDecision;
+export type ApprovalsResponse = Approvals.ApprovalsResponse;
+export type AuthInitRequest = {
+  password: string;
+  username: string;
+};
+export type AuthInitResponse = {
+  enabled: boolean;
+  recovery_codes: Array<string>;
 };
 export type AuthStatus = {
   authenticated: boolean;
@@ -16,106 +24,38 @@ export type AuthStatus = {
   lockout_remaining_s: number;
 };
 export type AuthorProvider = Delegation.AuthorProvider;
-export type BacklogCounts = {
-  by_priority: Record<string, number>;
-  by_status: Record<string, number>;
-  total: number;
-};
-export type BacklogEntry = {
-  branch?: string | null;
-  head_sha?: string | null;
-  notes?: string | null;
-  owner?: string | null;
-  pr_number?: number | null;
-  priority?: string | null;
-  repo: string;
-  source?: string | null;
-  status?: string | null;
-  title: string;
-  worktree?: string | null;
-};
-export type BacklogItem = {
-  branch?: string | null;
-  created_at: string;
-  head_sha?: string | null;
-  id: string;
-  notes?: string | null;
-  owner?: string | null;
-  pr_number?: number | null;
-  priority?: string | null;
-  repo: string;
-  source?: string | null;
-  status?: string | null;
-  terminal_receipt_json?: unknown;
-  title: string;
-  updated_at: string;
-  worktree?: string | null;
-};
-export type BacklogMutationResponse = {
-  backlogged?: boolean | null;
-  id: string;
-  item?: BacklogItem | null;
-  ok: boolean;
-};
-export type BacklogRequest = BacklogEntry | {
-  action: string;
-  id: string;
-};
-export type BacklogResponse = {
-  counts: BacklogCounts;
-  items: Array<BacklogItem>;
-};
+export type BacklogClosed = Work.BacklogClosed;
+export type BacklogCounts = Work.BacklogCounts;
+export type BacklogEntry = Work.BacklogEntry;
+export type BacklogItem = Work.BacklogItem;
+export type BacklogMutationResponse = Work.BacklogMutationResponse;
+export type BacklogRequest = Work.BacklogRequest;
+export type BacklogResponse = Work.BacklogResponse;
 export type CapabilityGrant = Delegation.CapabilityGrant;
 export type CheckStatus = Delegation.CheckStatus;
+export type CloseBacklogRequest = Work.CloseBacklogRequest;
+export type CloseStatus = Work.CloseStatus;
 export type CoreMode = "bundled" | "custom";
 export type CreateProjectMemory = Memory.CreateProjectMemory;
-export type CreateScheduleRequest = {
-  actions_mode?: ActionsMode;
-  auto_retire?: boolean;
-  backlog_repo?: string | null;
-  cadence: ScheduleCadence;
-  category?: ScheduleCategory | null;
-  client_request_id?: string;
-  compute?: Record<string, unknown> | null;
-  core_id?: string | null;
-  execution_mode?: ExecutionMode;
-  max_iterations?: number | null;
-  model?: string | null;
-  name: string;
-  prompt: string;
-  provider?: string | null;
-  reasoning_effort?: string | null;
-  route?: RunRoute;
-  status?: InitialScheduleStatus | null;
-  target_thread_id?: string | null;
-  timezone?: string | null;
-  use_schedule_provider?: boolean;
-};
+export type CreateScheduleRequest = Work.CreateScheduleRequest;
 export type CustomCorePatch = {
   endpoint?: string;
   mode: CoreMode;
 };
-export type DecisionInput = {
-  actor: string;
-  attemptId: string;
-  decision: ApprovalDecision;
-  note?: string | null;
-  revision: string;
-};
-export type DecisionResponse = {
-  attemptId: string;
-  decision: ApprovalDecision;
-  id: string;
-  ok: boolean;
-  revision: string;
-  schema_version: number;
-  status: string;
-};
+export type DecisionInput = Approvals.DecisionInput;
+export type DecisionResponse = Approvals.DecisionResponse;
 export type Delegate = Delegation.Delegate;
 export type DelegateRequest = Delegation.DelegateRequest;
 export type DelegateResponse = Delegation.DelegateResponse;
+export type DelegateRouting = Delegation.DelegateRouting;
 export type DelegatesResponse = Delegation.DelegatesResponse;
+export type DependencyKind = "child_delegate" | "runtime_request" | "pr_watch";
+export type DependencyStatus = "pending" | "delivered" | "consumed" | "cancelled" | "lost";
 export type DispatchTaskKind = Delegation.DispatchTaskKind;
+export type DoctorCli = Onboarding.DoctorCli;
+export type DoctorDaemon = Onboarding.DoctorDaemon;
+export type DoctorResource = Onboarding.DoctorResource;
+export type DoctorResponse = Onboarding.DoctorResponse;
 export type EngineLimits = {
   max_backlog_items?: number | null;
   max_concurrent_agents?: number | null;
@@ -139,7 +79,7 @@ export type ErrorEnvelope = {
   retry_after_seconds?: number | null;
   schema_version: number;
 };
-export type ExecutionMode = "console" | "delegate" | "direct";
+export type ExecutionMode = Work.ExecutionMode;
 export type ExecutionRole = Delegation.ExecutionRole;
 export type ExperienceLevel = "default" | "vibe" | "engineer" | "complex";
 export type HealthResponse = {
@@ -149,7 +89,7 @@ export type HealthResponse = {
   service: string;
   version: string;
 };
-export type InitialScheduleStatus = "active" | "paused";
+export type InitialScheduleStatus = Work.InitialScheduleStatus;
 export type LoginRequest = {
   password: string;
   stay_logged_in?: boolean;
@@ -228,22 +168,24 @@ export type PaceModel = {
   provider: string;
   tier: string;
 };
+export type PairingApproveRequest = Onboarding.PairingApproveRequest;
+export type PairingApproved = Onboarding.PairingApproved;
+export type PairingBeginRequest = Onboarding.PairingBeginRequest;
+export type PairingDisconnectRequest = Onboarding.PairingDisconnectRequest;
+export type PairingDisconnected = Onboarding.PairingDisconnected;
+export type PairingGrant = Onboarding.PairingGrant;
+export type PairingSession = Onboarding.PairingSession;
+export type PairingSessions = Onboarding.PairingSessions;
 export type PatchProjectMemory = Memory.PatchProjectMemory;
-export type PendingApproval = {
-  category: string;
-  id: string;
-  requested_at: string;
-  requested_by: string;
-  revision: string;
-  risk: string;
-  summary: string;
-  title: string;
-};
+export type PeerReceipt = Delegation.PeerReceipt;
+export type PendingApproval = Approvals.PendingApproval;
 export type PermissionMode = Delegation.PermissionMode;
 export type ProjectMemory = Memory.ProjectMemory;
 export type ProjectMemoryDeleted = Memory.ProjectMemoryDeleted;
 export type ProjectMemoryList = Memory.ProjectMemoryList;
 export type ProjectMemoryResponse = Memory.ProjectMemoryResponse;
+export type PromptRequest = Work.PromptRequest;
+export type PromptResponse = Work.PromptResponse;
 export type Provider = {
   auth_mode?: string | null;
   display_name?: string | null;
@@ -264,6 +206,14 @@ export type ProviderAuthResponse = {
   providers: Record<string, ProviderAuth>;
   schema_version: number;
 };
+export type ProviderPacingMode = "auto" | "normal" | "catch_up" | "slow" | "burn" | "hold" | "never_hold" | "never_hold_slow";
+export type ProviderPacingRequest = {
+  mode: ProviderPacingMode;
+  provider_id: string;
+};
+export type ProviderPacingResponse = {
+  provider_pacing_modes: Record<string, string>;
+};
 export type ProviderRegistry = {
   anthropic?: Provider | null;
   antigravity?: Provider | null;
@@ -283,6 +233,12 @@ export type ProvidersResponse = {
   providers: ProviderRegistry;
   schema_version: number;
 };
+export type RagEngineConfig = Work.RagEngineConfig;
+export type RagEngineOption = Work.RagEngineOption;
+export type RagEngineResponse = Work.RagEngineResponse;
+export type RagEngineType = Work.RagEngineType;
+export type RagEngineUpdate = Work.RagEngineUpdate;
+export type RagEngineUpdated = Work.RagEngineUpdated;
 export type ReadyResponse = {
   max_snapshot_age_s: number;
   ready: boolean;
@@ -291,10 +247,18 @@ export type ReadyResponse = {
   snapshot_age_s?: number | null;
 };
 export type ReceiptCheck = Delegation.ReceiptCheck;
+export type ReceiptKind = Work.ReceiptKind;
 export type ReceiptStatus = Delegation.ReceiptStatus;
 export type ResultReceipt = Delegation.ResultReceipt;
 export type RiskLevel = Delegation.RiskLevel;
-export type RunRoute = "thread" | "work_thread" | "backlog";
+export type RunRoute = Work.RunRoute;
+export type RunScheduleRequest = Work.RunScheduleRequest;
+export type RuntimeRequestCancel = Approvals.RuntimeRequestCancel;
+export type RuntimeRequestConsume = Approvals.RuntimeRequestConsume;
+export type RuntimeRequestInput = Approvals.RuntimeRequestInput;
+export type RuntimeRequestKind = Approvals.RuntimeRequestKind;
+export type RuntimeRequestResponse = Approvals.RuntimeRequestResponse;
+export type RuntimeRequestsResponse = Approvals.RuntimeRequestsResponse;
 export type SafetyGuardrailsPatch = {
   claude_ml_context_isolation?: boolean;
   commit_reveal_blind_review_receipts?: boolean;
@@ -302,60 +266,20 @@ export type SafetyGuardrailsPatch = {
   protected_path_overlay_and_diff_gate?: boolean;
   signed_junit_merge_receipts?: boolean;
 };
-export type Schedule = {
-  cadence: ScheduleCadence;
-  category: ScheduleCategory;
-  created_at_ms: number;
-  execution_mode: ExecutionMode;
-  id: string;
-  model?: string | null;
-  name: string;
-  next_run_at_ms?: number | null;
-  prompt?: string | null;
-  prompt_len?: number | null;
-  prompt_preview?: string | null;
-  provider?: string | null;
-  run_count: number;
-  status: ScheduleStatus;
-  [key: string]: unknown;
-};
-export type ScheduleCadence = {
-  interval_secs: number;
-  kind: "interval";
-} | {
-  expression: string;
-  kind: "cron";
-};
-export type ScheduleCategory = "autopilot" | "custom_loop_improvement" | "custom_loop_autopilot" | "model_calibration" | "custom";
-export type ScheduleCounts = {
-  active: number;
-  completed: number;
-  paused: number;
-  total: number;
-};
-export type ScheduleResponse = {
-  schedule: Schedule;
-  schema_version: number;
-};
-export type ScheduleStatus = "active" | "paused" | "completed";
-export type Scheduler = {
-  degraded: boolean;
-  executes: boolean;
-  last_tick?: unknown;
-  mode: string;
-  reason?: string | null;
-};
-export type SchedulesResponse = {
-  compact?: boolean | null;
-  counts: ScheduleCounts;
-  scheduler: Scheduler;
-  schedules: Array<Schedule>;
-  schema_version: number;
-};
+export type Schedule = Work.Schedule;
+export type ScheduleCadence = Work.ScheduleCadence;
+export type ScheduleCategory = Work.ScheduleCategory;
+export type ScheduleCounts = Work.ScheduleCounts;
+export type ScheduleQueued = Work.ScheduleQueued;
+export type ScheduleResponse = Work.ScheduleResponse;
+export type ScheduleStatus = Work.ScheduleStatus;
+export type Scheduler = Work.Scheduler;
+export type SchedulesResponse = Work.SchedulesResponse;
 export type ScopeSize = Delegation.ScopeSize;
 export type SessionResponse = {
   authenticated: boolean;
 };
+export type SettlementState = "settled" | "waiting_for_dependencies" | "waiting_for_input";
 export type SlotRefill = {
   enabled: boolean;
   max_active_streams?: number | null;
@@ -382,6 +306,18 @@ export type TaskIsolation = Delegation.TaskIsolation;
 export type TaskKind = Delegation.TaskKind;
 export type TaskPacket = Delegation.TaskPacket;
 export type TaskScope = Delegation.TaskScope;
+export type TerminalReceipt = Work.TerminalReceipt;
+export type ThreadClearEvent = Work.ThreadClearEvent;
+export type ThreadDeleted = Work.ThreadDeleted;
+export type ThreadMessage = Work.ThreadMessage;
+export type ThreadMetadata = Work.ThreadMetadata;
+export type ThreadPatch = Work.ThreadPatch;
+export type ThreadPatched = Work.ThreadPatched;
+export type ThreadRagHit = Work.ThreadRagHit;
+export type ThreadRagQuery = Work.ThreadRagQuery;
+export type ThreadRagSearchResult = Work.ThreadRagSearchResult;
+export type ThreadRecord = Work.ThreadRecord;
+export type ThreadResponse = Work.ThreadResponse;
 export type TlsMode = "hybrid_preferred" | "hybrid_required" | "standard";
 export type TogglePatch = {
   ad_hoc_mode?: boolean | null;
@@ -436,16 +372,73 @@ export type TogglesResponse = {
   tls_group?: string | null;
   toggles: ToggleSettings;
 };
+export type TurnDependency = {
+  created_at: string;
+  dep_id: string;
+  dep_kind: DependencyKind;
+  parent_prompt_id: string;
+  parent_thread_id: string;
+  status: DependencyStatus;
+  updated_at: string;
+};
+export type TurnEvent = {
+  created_at: string;
+  kind: TurnEventKind;
+  payload?: TurnEventPayload | null;
+  prompt_id?: string | null;
+  seq: number;
+  thread_id?: string | null;
+};
+export type TurnEventKind = "accepted" | "running" | "completed" | "failed" | "cancelled" | "interrupted" | "continuation_scheduled" | "continuation_halted";
+export type TurnEventPayload = {
+  consecutive_restarts?: number | null;
+  error?: string | null;
+  provider?: string | null;
+  quota_pct?: number | null;
+  reason?: string | null;
+};
+export type TurnEventsResponse = {
+  events: Array<TurnEvent>;
+  has_more: boolean;
+  next_after_seq: number;
+  ok: boolean;
+  schema_version: number;
+};
+export type TurnSettlementResponse = {
+  can_settle: boolean;
+  dependencies: Array<TurnDependency>;
+  ok: boolean;
+  prompt_id?: string | null;
+  schema_version: number;
+  state: SettlementState;
+  thread_id: string;
+  truncated: boolean;
+  waiting_runtime_requests: Array<string>;
+};
 
 export type V1Requests = {
   postApprovalsIdDecide: DecisionInput;
+  postAuthInit: AuthInitRequest;
   postAuthLogin: LoginRequest;
   postBacklog: BacklogRequest;
+  postBacklogIdClose: CloseBacklogRequest;
   postDelegates: DelegateRequest;
   postLoopsToggle: LoopRequest;
+  postPairingApprove: PairingApproveRequest;
+  postPairingBegin: PairingBeginRequest;
+  postPairingDisconnect: PairingDisconnectRequest;
   postProjectsProjectIdMemory: CreateProjectMemory;
   patchProjectsProjectIdMemoryId: PatchProjectMemory;
+  postPrompt: PromptRequest;
+  postProvidersPacingMode: ProviderPacingRequest;
+  postRagEngine: RagEngineUpdate;
+  postRagThreadsSearch: ThreadRagQuery;
+  postRuntimeRequests: RuntimeRequestInput;
+  postRuntimeRequestsIdCancel: RuntimeRequestCancel;
+  postRuntimeRequestsIdConsume: RuntimeRequestConsume;
   postSchedules: CreateScheduleRequest;
+  postSchedulesIdRun: RunScheduleRequest;
+  patchThreadsId: ThreadPatch;
   patchToggles: TogglePatch;
   postToggles: TogglePatch;
 };
@@ -453,27 +446,50 @@ export type V1Requests = {
 export type V1Responses = {
   getApprovals: ApprovalsResponse;
   postApprovalsIdDecide: DecisionResponse;
+  postAuthInit: AuthInitResponse;
   postAuthLogin: SessionResponse;
   postAuthLogout: SessionResponse;
   getAuthStatus: AuthStatus;
   getBacklog: BacklogResponse;
   postBacklog: BacklogMutationResponse;
+  postBacklogIdClose: BacklogClosed;
   getDelegates: DelegatesResponse;
   postDelegates: DelegateResponse;
+  getDoctor: DoctorResponse;
   getHealth: HealthResponse;
   getLoopsCatalog: LoopCatalogResponse;
   postLoopsToggle: LoopResponse;
+  postPairingApprove: PairingApproved;
+  postPairingBegin: PairingGrant;
+  postPairingDisconnect: PairingDisconnected;
+  getPairingSessions: PairingSessions;
   getProjectsProjectIdMemory: ProjectMemoryList;
   postProjectsProjectIdMemory: ProjectMemoryResponse;
   deleteProjectsProjectIdMemoryId: ProjectMemoryDeleted;
   patchProjectsProjectIdMemoryId: ProjectMemoryResponse;
+  postPrompt: PromptResponse;
   getProviders: ProvidersResponse;
   getProvidersAuth: ProviderAuthResponse;
+  postProvidersPacingMode: ProviderPacingResponse;
+  getRagEngine: RagEngineResponse;
+  postRagEngine: RagEngineUpdated;
+  getRagThreadsSearch: ThreadRagSearchResult;
+  postRagThreadsSearch: ThreadRagSearchResult;
   getReady: ReadyResponse;
+  getRuntimeRequests: RuntimeRequestsResponse;
+  postRuntimeRequests: RuntimeRequestResponse;
+  postRuntimeRequestsIdCancel: RuntimeRequestResponse;
+  postRuntimeRequestsIdConsume: RuntimeRequestResponse;
   getSchedules: SchedulesResponse;
   postSchedules: ScheduleResponse;
+  postSchedulesIdRun: ScheduleQueued;
   getStatus: StatusResponse;
+  deleteThreadsId: ThreadDeleted;
+  getThreadsId: ThreadResponse;
+  patchThreadsId: ThreadPatched;
   getToggles: TogglesResponse;
   patchToggles: TogglesResponse;
   postToggles: TogglesResponse;
+  getTurnsEvents: TurnEventsResponse;
+  getTurnsSettlement: TurnSettlementResponse;
 };

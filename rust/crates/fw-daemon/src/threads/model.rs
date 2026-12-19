@@ -40,11 +40,10 @@ pub const MAIN_CONSOLE_THREAD_ID: &str = "main-console";
 pub const MAIN_CONSOLE_THREAD_TITLE: &str = "Main Console";
 /// Thread `role` marking the Main Console (pinned first, never deletable or archivable).
 pub const MAIN_CONSOLE_ROLE: &str = "main";
-/// Harness target recorded on the auto-created Main Console thread: the daemon's real
-/// default target, so default-config sends never hit `unknown_target`.
-pub const MAIN_CONSOLE_PROVIDER: &str = crate::harness_api::DEFAULT_HARNESS_TARGET;
-/// Harness model recorded on the auto-created Main Console thread (the default target's model).
-pub const MAIN_CONSOLE_MODEL: &str = crate::native_harness::DEFAULT_BONSAI_MODEL;
+/// Leave routing open until dispatch chooses a concrete target.
+pub const MAIN_CONSOLE_PROVIDER: &str = "auto";
+/// Auto is a valid nonempty model identifier.
+pub const MAIN_CONSOLE_MODEL: &str = "auto";
 
 /// True when `id` names the permanent Main Console thread.
 pub fn is_main_console_id(id: &str) -> bool {
@@ -178,6 +177,8 @@ pub struct ThreadRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub starred: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
@@ -207,6 +208,7 @@ impl ThreadRecord {
 pub struct ThreadPatch {
     pub title: Option<String>,
     pub pinned: Option<bool>,
+    pub settled: Option<bool>,
     pub starred: Option<bool>,
     pub archived: Option<bool>,
 }
@@ -448,10 +450,20 @@ pub(super) struct StoredClearEvents {
     pub(super) clear_events: Vec<ThreadClearEvent>,
 }
 
+/// Durable request to cancel a delegate, written before any process is signalled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelIntent {
+    pub cancel_requested_at: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct StoredDelegate {
     #[serde(default, skip_serializing_if = "is_false")]
     pub(super) pending_delivery: bool,
+    // Envelope-level so binaries without the field still read the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cancel_intent: Option<CancelIntent>,
     pub(super) schema_version: u8,
     pub(super) delegate: DelegateRun,
 }

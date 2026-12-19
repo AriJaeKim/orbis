@@ -96,10 +96,29 @@ pub(super) fn automatic_delegate(
             .resolved_model
             .as_deref()
             .is_some_and(|m| !m.is_empty() && m != "auto")
-        || services.auto_policy?.load().ok()?.auto_delegate_mode
-            == crate::auto_policy::AutoDelegateMode::Off
     {
         return None;
+    }
+    let store = services.auto_policy?;
+    let policy = store.load().ok()?;
+    if policy.auto_delegate_mode == crate::auto_policy::AutoDelegateMode::Off {
+        return None;
+    }
+    // Placement checks the whole outbound packet. If only older conversation
+    // triggers a guard, keep this chat inline instead of asking to delegate it.
+    // Never strip history or weaken a worker's launch checks.
+    if req.read_only != Some(true) && req.task_packet.is_none() && req.touched_paths.is_empty()
+        && let Some(history) = req.history.as_ref()
+    {
+        let protected = |text: &str| {
+            policy.classify_prompt(text, &[]).risk_level == crate::auto_policy::RiskLevel::High
+                || store.frozen_security_flags().requires_confirmation(text, &[]).unwrap_or(true)
+        };
+        if !protected(&req.prompt) && history.iter()
+            .filter_map(|item| item["content"].as_str()).any(protected)
+        {
+            return None;
+        }
     }
     Some(json!({
         "id":turn.delegate_id, "parent_thread_id":parent, "provider":"auto", "touched_paths":req.touched_paths,
@@ -167,6 +186,18 @@ pub(super) fn delegate_turn<'a>(
     let Some(host) = &turn.delegation else {
         return error(503, "sessions_unavailable");
     };
+    if let Some(Err(response)) = turn.durable.as_mut().map(durable_turn::Running::launch) {
+        return response;
+    }
+    // Register the child before launch when its id is known. A completion that
+    // lands before registration is recorded as a delivery and applied then.
+    let parent = input["parent_thread_id"].as_str().map(str::to_owned);
+    let known_child = input["id"].as_str().map(str::to_owned);
+    if let (Some(running), Some(parent), Some(child)) = (turn.durable.as_ref(), &parent, &known_child)
+        && let Err(err) = running.register_child(parent, child)
+    {
+        return err.response();
+    }
     let started = Instant::now();
     let worker = match host.launch(
         input,
@@ -180,6 +211,15 @@ pub(super) fn delegate_turn<'a>(
         Ok(worker) => worker,
         Err(response) => return response,
     };
+    if known_child.is_none()
+        && let (Some(running), Some(parent)) = (turn.durable.as_ref(), &parent)
+        && let Err(err) = running.register_child(parent, &worker.id)
+    {
+        // The child is already running; settlement then shows no wait for it.
+        eprintln!("[orbis] dependency registration failed for {}: {err:?}", worker.id);
+    }
+    turn.worker = Some(worker.id.clone());
+    turn.handoff_memory();
     turn.dispatched = true;
     let reply = receipt(&worker);
     if let Some((cfg, id)) = config.zip(options.prompt_id.as_deref()) {
@@ -263,11 +303,16 @@ pub(super) fn dispatch(
         policy
     });
     let explicit = explicit.unwrap_or_default();
+    // The attempt is durable as `accepted`. Mark it running before any provider can start.
+    if let Some(running) = turn.durable.as_mut() {
+        running.launch()?;
+    }
     let started = Instant::now();
     let prompt_id = resolved.prompt_id.clone();
     let mut handoff = || {
         if !turn.dispatched {
             turn.dispatched = true;
+            turn.handoff_memory();
             augmentation.handoff(config, prompt_id.as_deref());
         }
     };
@@ -334,10 +379,84 @@ pub(super) fn dispatch(
             },
         ));
     } else {
-        (
-            executor.execute_with_handoff(resolved, trace_store, None, &mut handoff),
-            Vec::new(),
-        )
+        let first = executor.execute_with_handoff(resolved, trace_store, None, &mut handoff);
+        if config.is_some_and(|cfg| cfg.schedule_pinned_quota_fallback)
+            && let Err(PromptError::QuotaExhausted(ref raw)) = first
+            && CliExit::parse(raw).is_none()
+            && !thread_prompt_interrupted()
+        {
+            eprintln!(
+                "[prompt_dispatch] pinned scheduled console provider '{}' returned quota_exhausted; falling back to auto in-turn",
+                resolved.provider
+            );
+            let mut fallback_providers = schedule_runner::admission::auto_providers(
+                snap,
+                assignment,
+                orchestrator,
+                toggle_unavailable,
+                managed,
+            );
+            disable_provider_in_map(&mut fallback_providers, &resolved.provider);
+            let mut policy = AutoRoutePolicy::from_stores(
+                services.auto_policy,
+                services.provider_eval,
+                &resolved.prompt,
+                touched_paths,
+                now,
+            );
+            policy.sync_ml_isolation(toggle_state.as_ref());
+            policy.managed = managed.cloned();
+            let effective_risk = if policy.is_high_risk {
+                RiskLevel::High
+            } else {
+                cloud_risk
+            };
+            if let Ok((next_provider, next_model)) = select_cloud_candidate(
+                snap.status,
+                &fallback_providers,
+                effective_risk,
+                Some(&policy),
+                toggle_state.as_ref(),
+                true,
+                now,
+            ) {
+                resolved.provider = next_provider;
+                resolved.model = next_model;
+                let fallback_ctx = AutoFallbackContext {
+                    status: snap.status.clone(),
+                    providers: fallback_providers,
+                    scheduled_auto: true,
+                    policy,
+                    cloud_risk: effective_risk,
+                    has_image,
+                    local_auto_fallback: false,
+                    requested_model: None,
+                    task_rule: configured_rule,
+                    toggles: toggle_state,
+                    now,
+                };
+                match auto_fallback::dispatch_auto(
+                    executor,
+                    resolved,
+                    trace_store,
+                    fallback_ctx,
+                    &mut handoff,
+                ) {
+                    Ok(success) => (Ok(success.output), success.attempts),
+                    Err(failure) => {
+                        if failure.no_eligible_cloud_after_loopback && !thread_prompt_interrupted() {
+                            (first, Vec::new())
+                        } else {
+                            (Err(failure.error), Vec::new())
+                        }
+                    }
+                }
+            } else {
+                (first, Vec::new())
+            }
+        } else {
+            (first, Vec::new())
+        }
     };
     Ok(Outcome {
         result: exec_result,
@@ -477,7 +596,7 @@ mod tests {
                 }
             }
             store.push_event(id, PromptTraceEvent::new("error", "Failed", "", "error", 1));
-            Err(PromptError::Unavailable("private details".into()))
+            Err(PromptError::Unavailable("cli_spawn_failed: private details".into()))
         }
     }
 
