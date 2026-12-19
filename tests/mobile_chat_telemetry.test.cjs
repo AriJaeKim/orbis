@@ -52,7 +52,15 @@ test("Qwen4 shows independent host and commit measurements and keeps port in foo
 
 function nativeChat(fetch) {
   const stream = { children: [], appendChild(node) { this.children.push(node); }, querySelector() { return null; },
-    replaceChildren() { this.children = []; }, querySelectorAll() { return []; }, addEventListener() {} };
+    replaceChildren() { this.children = []; }, addEventListener() {},
+    // Class selectors only, enough for the inline subagent card upsert/remove helpers.
+    querySelectorAll(sel) {
+      const cls = sel.startsWith(".") ? sel.slice(1) : null;
+      return this.children.filter(node => cls && node.className === cls).map(node => Object.assign(node, {
+        remove: () => { this.children = this.children.filter(child => child !== node); },
+        replaceWith: next => { this.children = this.children.map(child => child === node ? next : child); },
+      }));
+    } };
   const ctx = vm.createContext({
     fetch, AbortSignal, URL, state: { attachments: [] }, renderAttachments() {},
     window: {}, createReplyActivityDetails() { return null; }, activeThreadId: null, MAIN_CONSOLE_ID: "main-console",
@@ -427,10 +435,16 @@ test("a delegate event adds the spawned run's card to its open parent chat and i
   assert.equal(card.children[2].className, "fw-chat-subagent-status is-accent");
   const clock = node => node.children[3].children.find(child => child.className === "fw-chat-subagent-elapsed");
   assert.ok(clock(card).dataset.startedMs, "a running card ticks");
-  for (const [state, ticks] of [["queued", true], ["completed", false], ["mystery", false]]) {
+  const inlineCards = () => ctx.orchStream.children.filter(child => child.className === "fw-chat-subagent-card");
+  delegate.state = "queued";
+  await ctx.refreshNativeDelegateCard("run-1");
+  assert.equal(inlineCards().length, 1, "a queued run stays inline");
+  assert.ok(clock(inlineCards()[0]).dataset.startedMs, "a queued card ticks");
+  // A finished run leaves the stream and lives only in the Subthreads tray.
+  for (const state of ["completed", "mystery"]) {
     delegate.state = state;
-    await ctx.refreshNativeDelegateCard("run-1");
-    assert.equal(Boolean(clock(ctx.orchStream.children.at(-1)).dataset.startedMs), ticks, state);
+    assert.equal(await ctx.refreshNativeDelegateCard("run-1"), true, state);
+    assert.equal(inlineCards().length, 0, state);
   }
   delegate.parent_thread_id = "thr-other";
   const before = ctx.orchStream.children.length;

@@ -69435,7 +69435,11 @@ function fwRecentWork(host, work) {
     if (!delegate || delegate.parent_thread_id !== tid || activeThreadId !== tid) return false;
     const stream = activeChatStream();
     const follow = stream.scrollTop + stream.clientHeight >= stream.scrollHeight;
-    const added = window.fwThreadTranscript.upsertSubagentCard(stream, chatSubagentCard(delegate, false));
+    // Only running subthreads stay inline; finished ones live in the Subthreads tray alone.
+    const card = chatSubagentCard(delegate, false);
+    const added = isInlineSubagent(delegate)
+      ? window.fwThreadTranscript.upsertSubagentCard(stream, card)
+      : (window.fwThreadTranscript.removeSubagentCard(stream, card.dataset.subagentId), false);
     window.fwSubthreadsTray?.upsert(stream, tid, delegate, subthreadTrayOptions(false));
     if (added && follow) stream.scrollTop = stream.scrollHeight;
     return true;
@@ -69875,7 +69879,7 @@ function fwRecentWork(host, work) {
         if (m.expandable && onExpand) row.appendChild(window.fwThreadTranscript.expandControl(m, onExpand));
         targetStream.appendChild(row);
       });
-      delegates.forEach(d => targetStream.appendChild(chatSubagentCard(d, isT3)));
+      delegates.filter(isInlineSubagent).forEach(d => targetStream.appendChild(chatSubagentCard(d, isT3)));
       for (const rec of window.__fwFailedAttachmentRecoveries?.values() || []) {
         if (rec.threadKey !== String(tid) || !rec.message) continue;
         const row = window.__fwCreateChatEntry(targetStream, "system", "Send failed", rec.message, {}, { main: loadedIsMain });
@@ -69890,6 +69894,11 @@ function fwRecentWork(host, work) {
     return isT3 && d.child_thread_id
       ? () => loadThread("t3:" + d.child_thread_id, null, { id: d.child_thread_id, title: d.title, model: d.model })
       : openInspector;
+  }
+  // Same running test as the tray's describe(): in progress or waiting.
+  function isInlineSubagent(d) {
+    const bucket = classifySubStatus(d).bucket;
+    return bucket === "in_progress" || bucket === "waiting";
   }
   function chatSubagentCard(d, isT3) {
     const info = classifySubStatus(d);
