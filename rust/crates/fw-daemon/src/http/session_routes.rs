@@ -426,10 +426,14 @@ pub(super) fn respond_session(
                 }
             };
             match svc.cancel_delegate(id, reason, now) {
-                Ok(delegate) => json_response(
-                    200,
-                    &sanitize(&json!({"schema_version": SCHEMA_VERSION, "delegate": delegate})),
-                ),
+                Ok(delegate) => {
+                    let mut body = json!({"schema_version": SCHEMA_VERSION, "delegate": delegate});
+                    // Present while a lease owner has yet to honor the recorded request.
+                    if let Some(intent) = svc.delegate_cancel_intent(id) {
+                        body["cancel_requested_at"] = json!(intent.cancel_requested_at);
+                    }
+                    json_response(200, &sanitize(&body))
+                }
                 Err(e) => map_service_error(e),
             }
         }

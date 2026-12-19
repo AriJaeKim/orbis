@@ -12,7 +12,7 @@ use super::{
         validate_timestamp, validate_worktree,
     },
 };
-use crate::storage::{atomic, read, verify_dir_no_reparse};
+use crate::storage::{read, verify_dir_no_reparse};
 use chrono::{DateTime, Utc};
 use std::{fs, io, path::Path};
 
@@ -23,23 +23,21 @@ impl ThreadStore {
         pending_delivery: bool,
     ) -> Result<(), StoreError> {
         let path = self.delegate_path(&delegate.id)?;
-        let envelope = StoredDelegate {
+        // Every rewrite keeps a recorded cancel intent. Callers serialize on `thread_lock`.
+        let cancel_intent = match self.read_delegate_file(&delegate.id, &path) {
+            Ok(stored) => stored.cancel_intent,
+            Err(StoreError::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
+        self.write_stored(&path, &StoredDelegate {
             pending_delivery,
+            cancel_intent,
             schema_version: STORE_SCHEMA_VERSION,
             delegate: delegate.clone(),
-        };
-        let bytes = serde_json::to_vec(&envelope)
-            .map_err(|e| StoreError::Io(io::Error::other(e.to_string())))?;
-        if bytes.len() > MAX_DELEGATE_FILE_BYTES {
-            return Err(StoreError::InvalidInput(
-                "delegate record exceeds maximum storage size".into(),
-            ));
-        }
-        atomic(&path, &bytes, None)?;
-        Ok(())
+        })
     }
 
-    fn read_delegate_file(
+    pub(super) fn read_delegate_file(
         &self,
         expected_id: &str,
         path: &Path,
@@ -73,6 +71,12 @@ impl ThreadStore {
             validate_timestamp(start)?;
         }
         validate_timestamp(&delegate.updated_at)?;
+        if let Some(intent) = &stored.cancel_intent {
+            validate_timestamp(&intent.cancel_requested_at)?;
+            if intent.reason.len() > MAX_SUMMARY_BYTES {
+                return Err(StoreError::Corrupt("cancel reason exceeds maximum size".into()));
+            }
+        }
         super::delegate_lineage::validate_stored(delegate)?;
         Ok(stored)
     }

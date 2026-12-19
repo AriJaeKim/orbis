@@ -1146,9 +1146,6 @@
     "1de65b762e5e37805a5f",
     "fbe5329ef3ea10a51776"
   ],
-  "crates/fw-daemon/src/threads/delegates.rs": [
-    "66fd2799ff2188e3eaaa"
-  ],
   "crates/fw-daemon/src/threads/log_io.rs": [
     "700ff7d976d32a8e365e",
     "19a790cd8a15ea5e52bc",

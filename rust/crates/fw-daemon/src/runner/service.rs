@@ -17,6 +17,7 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
+mod cancel_intent;
 mod dispatch;
 mod delivery;
 mod packet;
@@ -155,6 +156,7 @@ pub struct SessionService {
     wakeups: Arc<Mutex<Vec<CompletionEvent>>>,
     subscribers: Arc<Mutex<Vec<SubscriberSlot>>>,
     cancel_reasons: Arc<Mutex<HashMap<String, String>>>,
+    cancel_scan: Mutex<cancel_intent::Scan>,
     inbox: Arc<WakeInbox>,
     retry: delivery::RetryWorker,
     worktrees: Option<Arc<dyn DelegateWorktrees>>,
@@ -205,6 +207,7 @@ impl SessionService {
             wakeups: Arc::new(Mutex::new(Vec::new())),
             subscribers: Arc::new(Mutex::new(Vec::new())),
             cancel_reasons: Arc::new(Mutex::new(HashMap::new())),
+            cancel_scan: Mutex::default(),
             loopback_cancels: Arc::default(),
             inbox: Arc::new(inbox),
             retry,

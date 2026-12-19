@@ -514,6 +514,7 @@ pub(crate) use auto_fallback::*;
 #[derive(Default)]
 struct PromptTurn<'a> {
     durable: Option<durable_turn::Running>,
+    payload_sha256: Option<String>,
     asynchronous: bool,
     delegation: Option<crate::http::PromptDelegation<'a>>,
     unthreaded: Option<UnthreadedPrompt<'a>>,
@@ -588,6 +589,15 @@ fn respond_api_prompt_inner<'a>(
     }
     req.touches_ml = Some(context_task.has_ml_context());
     let thread_id = &options.thread_id;
+    // A retry of an attempt that is still open gets its receipt, not the busy
+    // error the first attempt would cause.
+    if recovery.is_none()
+        && let Some(journal) = config.and_then(|cfg| cfg.journal.as_ref())
+        && let Some((id, sent)) = options.prompt_id.as_deref().zip(turn.payload_sha256.as_deref())
+        && let Some(response) = journal.open_replay(id, thread_id.as_deref(), sent)
+    {
+        return response;
+    }
     turn.active = match thread_id.as_deref().zip(config) {
         Some((id, config)) => match config.begin_thread_prompt_with_lock(id, prompt_lock) {
             Some(active) => Some(active),

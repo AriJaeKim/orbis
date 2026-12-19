@@ -101,7 +101,7 @@ pub fn respond_prompt_trace(query: Option<&str>, config: Option<&WebHostConfig>)
     });
     if let Some(turn) = config.and_then(|cfg| cfg.journal.as_ref()).and_then(|j| j.lookup(parsed.id)) {
         payload["found"] = json!(true);
-        payload["done"] = json!(turn["status"] != "running");
+        payload["done"] = json!(!durable_turn::open_status(&turn["status"]));
         payload["status"] = turn["status"].clone();
         payload["turn"] = turn;
     }
