@@ -91,6 +91,8 @@ export const V1_ROUTES = Object.freeze({
   postProvidersPacingMode: "/v1/providers/pacing-mode",
   postProvidersTest: "/v1/providers/test",
   getPrs: "/v1/prs",
+  postPrsLinks: "/v1/prs/links",
+  deletePrsLinksId: "/v1/prs/links/{id}",
   putPrsSettings: "/v1/prs/settings",
   postPrsWatch: "/v1/prs/watch",
   deletePrsWatchId: "/v1/prs/watch/{id}",

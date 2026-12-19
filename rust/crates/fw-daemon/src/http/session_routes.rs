@@ -394,6 +394,8 @@ pub(super) fn respond_session(
             | Resource::PrWatchSettings
             | Resource::PrWatchCreate
             | Resource::PrUnwatch(_)
+            | Resource::PrLinkCreate
+            | Resource::PrUnlink(_)
             | Resource::PrCiLogs(_)
             | Resource::PrCiRerun(_),
             _,

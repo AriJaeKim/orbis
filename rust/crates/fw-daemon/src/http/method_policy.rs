@@ -202,7 +202,9 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
             matches!(method, "GET" | "HEAD")
         }
         Resource::PrWatchSettings => method == "PUT",
-        Resource::PrWatchCreate | Resource::PrCiRerun(_) => method == "POST",
-        Resource::PrUnwatch(_) => method == "DELETE",
+        Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_) => {
+            method == "POST"
+        }
+        Resource::PrUnwatch(_) | Resource::PrUnlink(_) => method == "DELETE",
     }
 }

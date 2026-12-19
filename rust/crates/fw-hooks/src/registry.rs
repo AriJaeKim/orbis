@@ -46,6 +46,33 @@ pub fn legacy_config_path(skill_dir: &Path) -> PathBuf {
     skill_dir.join(LEGACY_CONFIG_FILE)
 }
 
+/// Skill sub-directory that holds provider hook adapters (`~/.fleet-watch/hooks/`).
+pub const HOOKS_DIR_NAME: &str = "hooks";
+/// Folder-name suffix used for disposable agent worktree roots (`neon-wt`, `cuw-wt`).
+const WORKTREE_ROOT_SUFFIX: &str = "-wt";
+
+/// The canonical hook adapter directory inside a Fleet Watch skill directory.
+#[must_use]
+pub fn canonical_hooks_dir(skill_dir: &Path) -> PathBuf {
+    skill_dir.join(HOOKS_DIR_NAME)
+}
+
+/// The nearest ancestor of `path` that is an ephemeral checkout: a folder named `*-wt`,
+/// or a linked git worktree (an ancestor holding a `.git` *file*). Hook registrations
+/// must never point there, because the worktree is deleted after its task.
+#[must_use]
+pub fn ephemeral_worktree_root(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|dir| {
+            let named = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.len() > WORKTREE_ROOT_SUFFIX.len() && n.ends_with(WORKTREE_ROOT_SUFFIX));
+            named || dir.join(".git").is_file()
+        })
+        .map(Path::to_path_buf)
+}
+
 fn file_name_is(path: &Path, names: &[&str]) -> bool {
     path.file_name()
         .and_then(|s| s.to_str())
@@ -458,5 +485,24 @@ mod tests {
             find("guard_paths").unwrap().shim_target(skill),
             canonical_config_path(skill)
         );
+    }
+
+    #[test]
+    fn hooks_dir_is_canonical_and_worktrees_are_detected() {
+        let base = std::env::temp_dir().join(format!("fw-hooks-wt-{}", std::process::id()));
+        let skill = base.join(".fleet-watch");
+        assert_eq!(canonical_hooks_dir(&skill), skill.join("hooks"));
+        assert_eq!(ephemeral_worktree_root(&canonical_hooks_dir(&skill)), None);
+        let named = base.join("cuw-wt").join("install-main").join("adapters").join("codex.py");
+        assert_eq!(ephemeral_worktree_root(&named), Some(base.join("cuw-wt")));
+        assert_eq!(ephemeral_worktree_root(&base.join("-wt").join("x")), None, "bare suffix is not a root");
+        let linked = base.join("checkout");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(linked.join(".git"), "gitdir: elsewhere").unwrap();
+        assert_eq!(ephemeral_worktree_root(&linked.join("tools").join("a.py")), Some(linked.clone()));
+        let main = base.join("main");
+        std::fs::create_dir_all(main.join(".git")).unwrap();
+        assert_eq!(ephemeral_worktree_root(&main.join("a.py")), None, "a primary checkout is not ephemeral");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

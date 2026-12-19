@@ -202,6 +202,8 @@ pub(super) fn preflight_head<'a>(
                 | Resource::PrWatchSettings
                 | Resource::PrWatchCreate
                 | Resource::PrUnwatch(_)
+                | Resource::PrLinkCreate
+                | Resource::PrUnlink(_)
                 | Resource::PrCiLogs(_)
                 | Resource::PrCiRerun(_)
                 | Resource::Approvals

@@ -229,6 +229,10 @@ pub(super) enum Resource<'a> {
     PrWatchCreate,
     /// `DELETE /v1/prs/watch/{id}`.
     PrUnwatch(&'a str),
+    /// `POST /v1/prs/links`.
+    PrLinkCreate,
+    /// `DELETE /v1/prs/links/{id}`.
+    PrUnlink(&'a str),
     /// `GET /v1/prs/{id}/ci-logs`.
     PrCiLogs(&'a str),
     /// `POST /v1/prs/{id}/ci-rerun`.

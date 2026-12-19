@@ -158,17 +158,21 @@ impl InboxState {
     }
 
     fn trim_history(&mut self) {
-        if self.events.len() <= MAX_INBOX_EVENTS {
+        // Unapplied non-terminal PR wakes beyond their cap always go, oldest first.
+        let overflow = durable::pr_event_overflow(&self.events);
+        if self.events.len() <= MAX_INBOX_EVENTS && overflow.is_empty() {
             return;
         }
         let history = |row: &RetainedEvent| row.applied_to_prompt || !durable::is_durable(row);
         let count = self.events.iter().filter(|row| history(row)).count();
         let mut excess = count.saturating_sub(MAX_INBOX_EVENTS);
         self.events.retain(|row| {
-            if excess == 0 || !history(row) {
-                return true;
+            if !overflow.contains(&row.event.sequence) {
+                if excess == 0 || !history(row) {
+                    return true;
+                }
+                excess -= 1;
             }
-            excess -= 1;
             self.discarded_through = self.discarded_through.max(row.event.sequence);
             for id in &row.completed_batch_runs {
                 self.completed_batch_runs.remove(id);

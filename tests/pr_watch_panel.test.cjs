@@ -110,3 +110,35 @@ test("omit synthetic and placeholder chat IDs from watch requests", async t => {
     assert.deepEqual(calls.filter(([path]) => path === "/v1/prs/watch").at(-1)[2], {url});
   }
 });
+
+test("link a PR to a thread, list it after unwatch, then remove the link", async t => {
+  const links = [];
+  const link = {id: "prl_0123456789ab", repository: "owner/repo", number: 7, title: "<b>x</b>",
+    thread_id: "thr_parent", state: "merged", last_event: "merged", watching: false};
+  const {root, calls, click, win} = await open(t, (path, method, payload) => {
+    if (path === "/v1/capabilities") return active;
+    if (path === "/v1/prs/links") {
+      links.push(link);
+      return {...link, url: payload.url, created: true};
+    }
+    if (method === "DELETE") links.pop();
+    return {watches: [], links};
+  });
+  assert.match(root.textContent, /No thread PR links/);
+  const [, linkUrl, linkThread] = root.querySelectorAll("input");
+  linkUrl.value = "https://github.com/owner/repo/pull/7";
+  linkThread.value = "thr_parent";
+  await click("Link PR");
+  assert.deepEqual(calls.find(([path]) => path === "/v1/prs/links").slice(1),
+    ["POST", {url: "https://github.com/owner/repo/pull/7", thread_id: "thr_parent"}]);
+  assert.match(root.textContent, /owner\/repo #7 · <b>x<\/b> · thr_parent · merged · last merged · not watching/);
+  assert.equal(root.querySelector("b"), null);
+  win.confirm = () => false;
+  const count = calls.length;
+  await click("Remove link");
+  assert.equal(calls.length, count);
+  win.confirm = () => true;
+  await click("Remove link");
+  assert.ok(calls.some(c => c[0] === "/v1/prs/links/prl_0123456789ab" && c[1] === "DELETE"));
+  assert.match(root.textContent, /No thread PR links/);
+});

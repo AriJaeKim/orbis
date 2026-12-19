@@ -83,6 +83,7 @@ pub mod memory_files;
 mod personal_rag;
 pub mod phone_pwa;
 mod poll;
+pub mod pr_links;
 pub mod pr_watch;
 pub mod queued_run_order;
 pub mod preview_routes;

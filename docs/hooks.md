@@ -5,7 +5,10 @@ The native hook executable is `fw-hook-shim`. Install the binary for your platfo
 ```sh
 fw-hook-shim --version
 fleet-watch doctor --json
+fleet-watch hooks doctor
 ```
+
+Keep the skill directory at its canonical location (`~/.fleet-watch`) and any provider hook adapters in `~/.fleet-watch/hooks/`. Agent worktrees are deleted after each task, so a hook registered there breaks silently. `fleet-watch hooks install` refuses a `--skill-dir` inside a `*-wt` folder or linked git worktree. `fleet-watch hooks doctor` reads the Claude, Codex and Antigravity hook files and exits 1 when a registered command points into a worktree (`ephemeral_worktree`), at an adapter script outside `~/.fleet-watch/hooks/` (`outside_canonical`) or at a missing file (`missing`). It changes nothing.
 
 ## Configure a guard
 

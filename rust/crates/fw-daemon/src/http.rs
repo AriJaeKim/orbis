@@ -696,6 +696,8 @@ fn respond_preflighted(
             | Resource::PrWatchSettings
             | Resource::PrWatchCreate
             | Resource::PrUnwatch(_)
+            | Resource::PrLinkCreate
+            | Resource::PrUnlink(_)
             | Resource::PrCiLogs(_)
             | Resource::PrCiRerun(_)
     ) {
@@ -10421,6 +10423,21 @@ mod tests {
         assert_eq!(r.status, 400);
         let r = send_session(Some(&svc), &get("/v1/prs", &hdr));
         assert_eq!(body(&r)["count"], 0);
+
+        let link = br#"{"url":"https://github.com/a/b/pull/1","thread_id":"thr_links"}"#;
+        let r = send_session(Some(&svc), &post("/v1/prs/links", &hdr, link));
+        assert_eq!(r.status, 201);
+        let link_id = body(&r)["id"].as_str().unwrap().to_owned();
+        assert_eq!(send_session(Some(&svc), &post("/v1/prs/links", &hdr, link)).status, 200);
+        let r = send_session(Some(&svc), &post("/v1/prs/links", &hdr, br#"{"url":"https://github.com/a/b/pull/1"}"#));
+        assert_eq!(r.status, 400, "thread_id is required");
+        assert_eq!(body(&send_session(Some(&svc), &get("/v1/prs", &hdr)))["link_count"], 2, "watch auto-link outlives unwatch");
+        let r = send_session(Some(&svc), &get("/v1/prs/links", &hdr));
+        assert_eq!(r.status, 405);
+        let r = send_session(Some(&svc), &delete_req(&format!("/v1/prs/links/{link_id}"), &hdr));
+        assert_eq!(r.status, 200);
+        let r = send_session(Some(&svc), &delete_req(&format!("/v1/prs/links/{link_id}"), &hdr));
+        assert_eq!(r.status, 404);
         let _ = std::fs::remove_dir_all(&root);
     }
 

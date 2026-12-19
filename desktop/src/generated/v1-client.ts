@@ -91,6 +91,8 @@ export const V1_ROUTES = Object.freeze({
   postProvidersPacingMode: "/v1/providers/pacing-mode",
   postProvidersTest: "/v1/providers/test",
   getPrs: "/v1/prs",
+  postPrsLinks: "/v1/prs/links",
+  deletePrsLinksId: "/v1/prs/links/{id}",
   putPrsSettings: "/v1/prs/settings",
   postPrsWatch: "/v1/prs/watch",
   deletePrsWatchId: "/v1/prs/watch/{id}",
@@ -343,6 +345,10 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postProvidersTest); },
   async getPrs<T>(request: Request<"GET", typeof V1_ROUTES.getPrs, T>) {
     return request("GET", V1_ROUTES.getPrs); },
+  async postPrsLinks<T>(request: Request<"POST", typeof V1_ROUTES.postPrsLinks, T>) {
+    return request("POST", V1_ROUTES.postPrsLinks); },
+  async deletePrsLinksId<T>(request: Request<"DELETE", string, T>, id: string) {
+    return request("DELETE", bind(V1_ROUTES.deletePrsLinksId, id)); },
   async putPrsSettings<T>(request: Request<"PUT", typeof V1_ROUTES.putPrsSettings, T>) {
     return request("PUT", V1_ROUTES.putPrsSettings); },
   async postPrsWatch<T>(request: Request<"POST", typeof V1_ROUTES.postPrsWatch, T>) {
