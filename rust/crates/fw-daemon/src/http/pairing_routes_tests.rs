@@ -124,8 +124,14 @@ fn approve_needs_the_operator() {
     let daemon = BearerToken::new(DAEMON_TOKEN).unwrap();
     let (paired_token, _) = pair(&root, &daemon, false);
     let approve_with = |headers: &str, c: &Caller<'_>| {
-        let body = json!({ "grant_id": begin_grant(&root, false) }).to_string();
-        respond(&request("POST", APPROVE, &format!("{JSON}{headers}"), &body), c)
+        let grant = begin_grant(&root, false);
+        let body = json!({ "grant_id": grant }).to_string();
+        let response = respond(&request("POST", APPROVE, &format!("{JSON}{headers}"), &body), c);
+        // A refused approval leaves its request pending. Clear it so the per-origin cap stays free.
+        if response.status != 200 {
+            pairing::approve(Some(&root), &grant, None, NOW).expect("refused approval keeps the grant");
+        }
+        response
     };
     let with_token = caller(&root, Some(&daemon));
     assert_eq!(code(&approve_with("", &with_token)), (401, "unauthorized".into()));
@@ -165,10 +171,16 @@ fn begin_validates_the_request_and_caps_pending() {
     let remote = Caller { source: "100.64.0.7", ..caller(&root, None) };
     assert_eq!(code(&respond(&request("POST", BEGIN, JSON, &app), &remote)), (403, "loopback_only".into()));
 
-    for _ in 0..pairing::MAX_PENDING_GRANTS {
+    // One origin cannot take more than its share of the pending slots.
+    for _ in 0..pairing::MAX_PENDING_PER_ORIGIN {
         assert_eq!(post(JSON, &app).status, 200);
     }
     assert_eq!(code(&post(JSON, &app)), (429, "too_many_pending_pairings".into()));
+    let site = |i: usize| json!({ "origin": format!("https://site{i}.example.com") }).to_string();
+    for i in pairing::MAX_PENDING_PER_ORIGIN..pairing::MAX_PENDING_GRANTS {
+        assert_eq!(post(JSON, &site(i)).status, 200);
+    }
+    assert_eq!(code(&post(JSON, &site(0))), (429, "too_many_pending_pairings".into()));
 }
 
 #[test]
@@ -240,7 +252,8 @@ fn sessions_lists_metadata_only() {
         "created_at": NOW, "expires_at": NOW + pairing::SESSION_TTL_S,
     }));
     assert_eq!(rows[1], json!({
-        "session_id": kept_id, "origin": APP, "remembered": true, "created_at": NOW, "expires_at": null,
+        "session_id": kept_id, "origin": APP, "remembered": true, "created_at": NOW,
+        "expires_at": NOW + pairing::REMEMBERED_SESSION_TTL_S,
     }));
     assert_eq!(all["pending"][0]["grant_id"], waiting.as_str());
     assert_eq!(all["pending"][0]["origin"], APP);
@@ -301,4 +314,105 @@ fn cors_answers_only_begin_and_paired_origins() {
         let raw = request("GET", "/v1/doctor", &headers, "");
         assert!(headers_for(&raw, "127.0.0.1").is_empty(), "{headers}");
     }
+}
+
+#[test]
+fn paired_scope_denies_every_sensitive_resource() {
+    let blocked = [
+        Resource::SecretsRequest,
+        Resource::SecretsPending,
+        Resource::SecretsSubmit("s1"),
+        Resource::SecretsCancel("s1"),
+        Resource::SecretsConsume("s1"),
+        Resource::UpdaterStatus,
+        Resource::UpdaterCheck,
+        Resource::UpdaterRemove,
+        Resource::UpdaterRestore,
+        Resource::Devices,
+        Resource::DeviceScreenshot("d1"),
+        Resource::DeviceAction("d1"),
+        Resource::Schedules,
+        Resource::ScheduleRun("sched_1"),
+        Resource::HookTimers,
+        Resource::HookTimerRun("h1"),
+        Resource::HarnessPrompt,
+        Resource::WebPrompt,
+        Resource::Approvals,
+        Resource::ApprovalDecide("a1"),
+        Resource::TeamRoster,
+        Resource::TeamInvite,
+        Resource::TeamRole,
+        Resource::Toggles,
+        Resource::WorkspaceFile,
+        Resource::EventsStream,
+    ];
+    let daemon = BearerToken::new(DAEMON_TOKEN).unwrap();
+    let scoped = BearerToken { browser: auth::Browser::Paired([7; 32]), ..daemon.clone() };
+    for res in blocked {
+        for method in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] {
+            assert!(!paired_allowed(res, method), "{method}");
+            let denied = check_paired_route(Some(&scoped), res, method).unwrap_err();
+            assert_eq!(code(&denied), (403, "pairing_scope".into()));
+            // The daemon's own token is never limited by the paired allowlist.
+            assert!(check_paired_route(Some(&daemon), res, method).is_ok());
+            assert!(check_paired_route(None, res, method).is_ok());
+        }
+    }
+    for res in [Resource::Health, Resource::Ready, Resource::Status, Resource::Doctor, Resource::Projects] {
+        assert!(paired_allowed(res, "GET") && paired_allowed(res, "HEAD"));
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            assert!(!paired_allowed(res, method), "{method}");
+        }
+    }
+}
+
+#[test]
+fn paired_token_reaches_only_allowlisted_routes_through_the_full_pipeline() {
+    const SITE: &str = "https://pipeline.example.com";
+    let daemon = BearerToken::new(DAEMON_TOKEN).unwrap();
+    // The pure route pipeline has no state directory, so this pairing is in memory only.
+    let c = Caller { root: None, source: "127.0.0.1", now: NOW, tls: false, token: Some(&daemon), cookie_ui: false };
+    let body = json!({ "origin": SITE, "remember": false }).to_string();
+    let grant = value(&respond(&request("POST", BEGIN, &format!("{JSON}{}", origin(SITE)), &body), &c));
+    let body = json!({ "grant_id": grant["grant_id"] }).to_string();
+    let approved = value(&respond(&request("POST", APPROVE, &format!("{JSON}{}", bearer(DAEMON_TOKEN)), &body), &c));
+    let token = approved["token"].as_str().expect("paired token");
+
+    let empty = json!({});
+    let snap = Snapshot { status: &empty, providers: &empty };
+    let at = DateTime::from_timestamp(NOW as i64, 0).unwrap();
+    let send = |method: &str, path: &str, headers: &str| {
+        let body = if method == "POST" { "{}" } else { "" };
+        route_at(&request(method, path, &format!("{JSON}{headers}"), body), &snap, Some(&daemon), at)
+    };
+    let paired_headers = format!("{}{}", bearer(token), origin(SITE));
+
+    let allowed = send("GET", "/v1/doctor", &paired_headers);
+    assert_eq!(allowed.status, 200, "{:?}", String::from_utf8_lossy(&allowed.body));
+    assert_eq!(value(&allowed)["daemon"]["status"], "connected");
+    assert_eq!(send("GET", "/v1/status", &paired_headers).status, 200);
+
+    for path in [
+        "/v1/secrets/request",
+        "/v1/updater/remove",
+        "/v1/updater/restore",
+        "/v1/harness/prompt",
+        "/v1/approvals/a1/decide",
+        "/v1/team/invite",
+        "/v1/team/role",
+        "/v1/schedules/sched_1/run",
+    ] {
+        assert_eq!(code(&send("POST", path, &paired_headers)), (403, "pairing_scope".into()), "{path}");
+    }
+    // Reads outside the allowlist and writes to an allowlisted route are denied too.
+    assert_eq!(code(&send("GET", "/v1/approvals", &paired_headers)), (403, "pairing_scope".into()));
+    assert_eq!(code(&send("POST", "/v1/projects", &paired_headers)), (403, "pairing_scope".into()));
+    // The same token from another origin, or with no origin, is rejected before routing.
+    for headers in [format!("{}{}", bearer(token), origin(OTHER)), bearer(token)] {
+        assert_eq!(code(&send("GET", "/v1/doctor", &headers)), (403, "pairing_origin_mismatch".into()));
+    }
+    // The daemon's own token is not narrowed: it still passes auth on a blocked route.
+    let own = send("GET", "/v1/approvals", &bearer(DAEMON_TOKEN));
+    assert!(!matches!(own.status, 401 | 403), "{}", own.status);
+    assert_eq!(send("GET", "/v1/doctor", &bearer(DAEMON_TOKEN)).status, 200);
 }

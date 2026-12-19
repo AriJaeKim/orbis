@@ -21,6 +21,8 @@ pub(super) fn preflight_head<'a>(
         }
         None => return Err(error(404, "not_found")),
     };
+    // A paired browser token is confined to its allowlist before any other auth rule.
+    pairing_routes::check_paired_route(token, res, head.method)?;
     // Configuration and control routes require the private local API bearer even when
     // this listener also accepts browser cookies. Selected dashboard GETs are allowed
     // over authenticated browser sessions; writes remain strictly bearer-only.

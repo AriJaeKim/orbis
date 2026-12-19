@@ -4,7 +4,7 @@
 //! (`approve`), and the page receives one token that is valid only together with its
 //! exact `Origin`. Pending requests and 12-hour sessions live in memory. A remembered
 //! connection persists only `SHA-256(token) -> origin` in `pairing.json`, so the file
-//! never holds a usable credential. Protocol shape follows `azakhary/humanoit`
+//! never holds a usable credential, and it ends 30 days after approval. Protocol shape follows `azakhary/humanoit`
 //! `companion/pairing.mjs` (MIT); this is an independent Rust implementation.
 #![forbid(unsafe_code)]
 
@@ -23,9 +23,13 @@ pub const LOCK_FILE: &str = "pairing.json.lock";
 /// A pending request the operator has not approved expires after two minutes.
 pub const GRANT_TTL_S: u64 = 2 * 60;
 pub const MAX_PENDING_GRANTS: usize = 32;
+/// One origin holds at most this many pending requests, so it cannot fill every slot.
+pub const MAX_PENDING_PER_ORIGIN: usize = 2;
 /// A session that is not remembered ends after twelve hours or a daemon restart.
 pub const SESSION_TTL_S: u64 = 12 * 60 * 60;
 pub const MAX_SESSIONS: usize = 64;
+/// A remembered connection ends thirty days after it was approved.
+pub const REMEMBERED_SESSION_TTL_S: u64 = 30 * 24 * 60 * 60;
 pub const MAX_REMEMBERED: usize = 64;
 pub const TOKEN_BYTES: usize = 32;
 pub const MAX_ORIGIN_BYTES: usize = 255;
@@ -210,6 +214,17 @@ fn load(root: &Path) -> io::Result<Vec<Remembered>> {
     Ok(file.remembered)
 }
 
+fn remembered_expiry(row: &Remembered) -> u64 {
+    row.created_at.saturating_add(REMEMBERED_SESSION_TTL_S)
+}
+
+/// [`load`] without the connections whose thirty days are over.
+fn load_current(root: &Path, now: u64) -> io::Result<Vec<Remembered>> {
+    let mut rows = load(root)?;
+    rows.retain(|row| remembered_expiry(row) > now);
+    Ok(rows)
+}
+
 /// Owner-only (`0o600`) temp file plus rename. Callers hold the sidecar lock.
 fn save(root: &Path, remembered: Vec<Remembered>) -> io::Result<()> {
     let file = StoreFile { schema_version: STORE_SCHEMA_VERSION, remembered };
@@ -230,7 +245,7 @@ fn remembered_session(row: &Remembered) -> Option<(Digest32, Session)> {
         origin: row.origin.clone(),
         remembered: true,
         created_at: row.created_at,
-        expires_at: None,
+        expires_at: Some(remembered_expiry(row)),
     };
     Some((digest, session))
 }
@@ -253,7 +268,8 @@ pub fn begin(root: Option<&Path>, origin: &str, remember: bool, now: u64) -> Res
     let mut all = memory();
     let state = all.entry(key(root)).or_default();
     state.pending.retain(|grant| grant.expires_at > now);
-    if state.pending.len() >= MAX_PENDING_GRANTS {
+    let same_origin = state.pending.iter().filter(|grant| grant.origin == origin).count();
+    if state.pending.len() >= MAX_PENDING_GRANTS || same_origin >= MAX_PENDING_PER_ORIGIN {
         return Err(PairingError::TooManyPending);
     }
     let grant = Grant {
@@ -296,7 +312,8 @@ pub fn approve(
     if remember.unwrap_or(grant.remember) {
         let root = root.ok_or(PairingError::RememberUnavailable)?;
         let _lock = storage::store_lock(&root.join(LOCK_FILE)).map_err(PairingError::Io)?;
-        let mut rows = load(root).map_err(PairingError::Io)?;
+        // Expired rows are dropped here, so they never count against the cap.
+        let mut rows = load_current(root, now).map_err(PairingError::Io)?;
         if rows.len() >= MAX_REMEMBERED {
             return Err(PairingError::TooManySessions);
         }
@@ -332,7 +349,7 @@ pub fn resolve(root: Option<&Path>, token: &str, now: u64) -> Option<Session> {
             return Some(live_session(live));
         }
     }
-    load(root?)
+    load_current(root?, now)
         .ok()?
         .iter()
         .filter_map(remembered_session)
@@ -348,7 +365,7 @@ pub fn sessions(root: Option<&Path>, now: u64) -> io::Result<Vec<Session>> {
         state.sessions.iter().map(live_session).collect()
     };
     if let Some(root) = root {
-        list.extend(load(root)?.iter().filter_map(remembered_session).map(|(_, session)| session));
+        list.extend(load_current(root, now)?.iter().filter_map(remembered_session).map(|(_, session)| session));
     }
     Ok(list)
 }

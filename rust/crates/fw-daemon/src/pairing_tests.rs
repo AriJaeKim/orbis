@@ -104,7 +104,7 @@ fn remembered_token_persists_only_its_sha256_and_survives_reopen() {
     let root = temp_root("pairing-remembered");
     let approved = paired(&root, true);
     assert!(approved.session.remembered);
-    assert_eq!(approved.session.expires_at, None);
+    assert_eq!(approved.session.expires_at, Some(NOW + REMEMBERED_SESSION_TTL_S));
 
     let text = std::fs::read_to_string(root.join(STORE_FILE)).unwrap();
     assert!(!text.contains(&approved.token), "the plaintext token must never reach disk");
@@ -186,8 +186,9 @@ fn disconnect_revokes_immediately() {
 #[test]
 fn caps_bound_pending_sessions_and_remembered() {
     let root = temp_root("pairing-caps");
+    let site = |i: usize| format!("https://site{i}.example.com");
     let grants: Vec<Grant> =
-        (0..MAX_PENDING_GRANTS).map(|_| begin(Some(&root), ORIGIN, false, NOW).unwrap()).collect();
+        (0..MAX_PENDING_GRANTS).map(|i| begin(Some(&root), &site(i), false, NOW).unwrap()).collect();
     assert!(matches!(begin(Some(&root), ORIGIN, false, NOW), Err(PairingError::TooManyPending)));
     assert_eq!(pending(Some(&root), NOW).len(), MAX_PENDING_GRANTS);
     // Expired requests free their slots.
@@ -222,4 +223,46 @@ fn remember_needs_a_state_directory_and_the_approver_can_override_it() {
     assert!(!root.join(STORE_FILE).exists());
     let plain = begin(Some(&root), ORIGIN, false, NOW).unwrap();
     assert!(approve(Some(&root), &plain.grant_id, Some(true), NOW).unwrap().session.remembered);
+}
+
+#[test]
+fn one_origin_holds_at_most_two_pending_requests() {
+    let root = temp_root("pairing-origin-cap");
+    const OTHER: &str = "https://other.example.com";
+    let first = begin(Some(&root), ORIGIN, false, NOW).unwrap();
+    for _ in 1..MAX_PENDING_PER_ORIGIN {
+        begin(Some(&root), ORIGIN, false, NOW).unwrap();
+    }
+    assert!(matches!(begin(Some(&root), ORIGIN, false, NOW), Err(PairingError::TooManyPending)));
+    // Another origin is unaffected, and the first origin's cap is still global-cap independent.
+    assert!(begin(Some(&root), OTHER, false, NOW).is_ok());
+    assert_eq!(pending(Some(&root), NOW).len(), MAX_PENDING_PER_ORIGIN + 1);
+    // An approved or expired request frees its slot.
+    approve(Some(&root), &first.grant_id, None, NOW).unwrap();
+    assert!(begin(Some(&root), ORIGIN, false, NOW).is_ok());
+    assert!(matches!(begin(Some(&root), ORIGIN, false, NOW), Err(PairingError::TooManyPending)));
+    assert!(begin(Some(&root), ORIGIN, false, NOW + GRANT_TTL_S).is_ok());
+}
+
+#[test]
+fn remembered_connection_ends_after_thirty_days() {
+    let root = temp_root("pairing-remembered-ttl");
+    let approved = paired(&root, true);
+    let end = NOW + REMEMBERED_SESSION_TTL_S;
+    assert_eq!(REMEMBERED_SESSION_TTL_S, 30 * 24 * 60 * 60);
+    assert_eq!(approved.session.expires_at, Some(end));
+    // Valid through the last second, also after a restart drops in-memory state.
+    memory().remove(root.as_path());
+    assert_eq!(resolve(Some(&root), &approved.token, end - 1), Some(approved.session.clone()));
+    assert_eq!(sessions(Some(&root), end - 1).unwrap(), vec![approved.session]);
+    // Rejected and no longer listed once the thirty days are over.
+    assert_eq!(resolve(Some(&root), &approved.token, end), None);
+    assert!(sessions(Some(&root), end).unwrap().is_empty());
+    assert_eq!(load(&root).unwrap().len(), 1, "reading never rewrites the store");
+    // The next remembered approval drops the expired row from disk.
+    let grant = begin(Some(&root), ORIGIN, true, end).unwrap();
+    let fresh = approve(Some(&root), &grant.grant_id, None, end).unwrap();
+    let rows = load(&root).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].token_sha256, hex::encode(Sha256::digest(fresh.token.as_bytes())));
 }

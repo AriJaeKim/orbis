@@ -2,8 +2,9 @@
 //! browser on another origin needs.
 //!
 //! A paired token is accepted only on a direct loopback connection and only together
-//! with the exact `Origin` it was approved for. It never satisfies a daemon-bearer-only
-//! route and can never approve another pairing.
+//! with the exact `Origin` it was approved for. It reaches only the read-only routes
+//! named in [`paired_allowed`], never satisfies a daemon-bearer-only route and can never
+//! approve another pairing.
 
 use super::*;
 use crate::pairing::{self, PairingError};
@@ -94,6 +95,37 @@ pub(super) fn scope(
         browser: auth::Browser::Paired(Sha256::digest(credential.as_bytes()).into()),
         ..token.clone()
     }))
+}
+
+/// The only routes a paired browser token may reach outside `/v1/pairing/*`: read-only
+/// health, readiness, status and the project list. Everything else is denied, including
+/// secrets, updater, devices, schedule and hook runs, harness prompts, approvals, team
+/// routes and any route added later. Widening this list is an auth change.
+pub(super) fn paired_allowed(res: Resource<'_>, method: &str) -> bool {
+    matches!(method, "GET" | "HEAD")
+        && matches!(
+            res,
+            Resource::Health
+                | Resource::Healthz
+                | Resource::Ready
+                | Resource::Status
+                | Resource::Capabilities
+                | Resource::Doctor
+                | Resource::Projects
+        )
+}
+
+/// Reject a request whose scope is a paired browser token on a route outside its allowlist.
+pub(super) fn check_paired_route(
+    token: Option<&BearerToken>,
+    res: Resource<'_>,
+    method: &str,
+) -> Result<(), Response> {
+    let paired = token.is_some_and(|token| matches!(token.browser, auth::Browser::Paired(_)));
+    if paired && !paired_allowed(res, method) {
+        return Err(error(403, "pairing_scope"));
+    }
+    Ok(())
 }
 
 pub(super) fn is_route(head: &Head<'_>) -> bool {

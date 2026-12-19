@@ -41,15 +41,16 @@ pub(super) fn route_full(
         let caller = pairing_routes::Caller { root, source: &source, now: seconds, tls: false, token, cookie_ui };
         return pairing_routes::respond(raw, &caller);
     }
-    let paired = match pairing_routes::scope(token, root, &head, raw, &source, seconds) {
-        Ok(paired) => paired,
-        Err(response) => return response,
-    };
     let env_token = token.filter(|t| t.environment != environment).map(|t| BearerToken {
         environment,
         ..t.clone()
     });
     let token = env_token.as_ref().or(token);
+    // Built from the environment-corrected token, so a paired scope carries the same environment.
+    let paired = match pairing_routes::scope(token, root, &head, raw, &source, seconds) {
+        Ok(paired) => paired,
+        Err(response) => return response,
+    };
     let scoped = paired.or_else(|| token.and_then(|t| auth::scoped(t, root, &head, raw, &source, seconds)));
     let token = scoped.as_ref().or(token);
     let web_host_uploads = services

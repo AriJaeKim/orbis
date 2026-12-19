@@ -43,7 +43,7 @@ pub struct PairingApproved {
     pub session_id: String,
     pub origin: String,
     pub remembered: bool,
-    /// Unix seconds. `null` for a remembered connection.
+    /// Unix seconds. A remembered connection ends 30 days after approval.
     pub expires_at: Option<u64>,
 }
 
@@ -66,7 +66,7 @@ pub struct PairingSession {
     pub remembered: bool,
     /// Unix seconds.
     pub created_at: u64,
-    /// Unix seconds. `null` for a remembered connection.
+    /// Unix seconds. A remembered connection ends 30 days after approval.
     pub expires_at: Option<u64>,
 }
 

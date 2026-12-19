@@ -37,6 +37,7 @@ export function CheckComputerCard({ load = loadDoctor }: CheckComputerCardProps)
       () => setRows(readinessRows(null, "unreachable")),
     );
   }, [load]);
+  // eslint-disable-next-line no-restricted-syntax -- external sync: read the daemon's doctor report on mount.
   useEffect(refresh, [refresh]);
   return (
     <section className="ob-section" aria-labelledby="ob-check-title" data-testid="check-computer-card">
@@ -69,6 +70,7 @@ export function FirstProjectCard({ onStart, loadRoots = listDaemonProjectRoots }
   const [folder, setFolder] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // eslint-disable-next-line no-restricted-syntax -- external sync: read the daemon's project folders on mount.
   useEffect(() => {
     let live = true;
     void loadRoots().then(

@@ -1927,7 +1927,7 @@
       "PairingApproved": {
         "properties": {
           "expires_at": {
-            "description": "Unix seconds. `null` for a remembered connection.",
+            "description": "Unix seconds. A remembered connection ends 30 days after approval.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -2034,7 +2034,7 @@
             "type": "integer"
           },
           "expires_at": {
-            "description": "Unix seconds. `null` for a remembered connection.",
+            "description": "Unix seconds. A remembered connection ends 30 days after approval.",
             "format": "uint64",
             "minimum": 0,
             "type": [
