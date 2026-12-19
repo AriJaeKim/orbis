@@ -22279,7 +22279,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const panelRoute = /^\/v1\/capabilities$/.test(url.pathname)
       || /^\/v1\/prs(?:\/(?:settings|watch(?:\/pr_[a-zA-Z0-9_-]+)?|pr_[a-zA-Z0-9_-]+\/ci-(?:logs|rerun)))?$/.test(url.pathname)
       || /^\/v1\/projects\/[a-z0-9][a-z0-9_-]{0,63}\/memory(?:\/[a-zA-Z0-9_-]+)?$/.test(url.pathname);
-    if (url.origin !== location.origin || !(controlRoute || panelRoute)) {
+    const imageRoute = /^\/v1\/(?:uploads\/att-[a-z0-9_-]{1,85}\.(?:png|jpe?g|gif|webp)|integrations\/t3\/attachments\/[a-z0-9][a-z0-9_-]{0,255})$/i.test(url.pathname);
+    if (url.origin !== location.origin || !(controlRoute || panelRoute || imageRoute)) {
       throw new Error("Unexpected private API route");
     }
     const headers = new Headers(options.headers);
