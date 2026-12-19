@@ -48,6 +48,21 @@
     return result;
   }
 
+  function traceDetail(body, item, type, status, failed) {
+    const completed = status === "completed";
+    if (!failed && !completed && status !== "interrupted" && status !== "cancelled") return body;
+    // Keep existing failure diagnostics. Only completed commands expose new output.
+    const diagnostics = failed || (completed && type === "command_execution");
+    const timing = Number.isSafeInteger(item.elapsed_ms) && item.elapsed_ms >= 0
+      ? "Elapsed " + item.elapsed_ms + " ms" : "";
+    const exit = diagnostics && Number.isSafeInteger(item.exit_code) ? "Exit code " + item.exit_code : "";
+    const stderr = failed && typeof item.stderr === "string" && item.stderr;
+    const output = diagnostics && typeof item.output === "string" && item.output;
+    if (!timing && !exit && !stderr && !output) return body;
+    const metadata = timing && exit ? timing + " · " + exit : timing || exit;
+    return [body, metadata, stderr && "stderr", stderr, output && "Output", output].filter(Boolean).join("\n");
+  }
+
   function event(item, type, detail, id) {
     const value = String(item.status || "").toLowerCase();
     const status = /^[a-z_]{1,32}$/.test(value) ? value : "unknown";
@@ -61,10 +76,7 @@
     const delegate = type === "dynamic_tool" && (item.task_title || item.child_thread_id || target);
     const title = delegate ? [item.task_title || "Delegate", target].filter(Boolean).join(" · ")
       : String(item.toolName || item.name || summary || label);
-    const diagnostics = ["failed", "error"].includes(status) ? [
-      item.exit_code != null ? "Exit code " + item.exit_code : "",
-      item.stderr && "stderr\n" + item.stderr, item.output && "Output\n" + item.output,
-    ].filter(Boolean) : [];
+    const failed = status === "failed" || status === "error";
     const body = delegate ? title : summary ? label + " · " + detail : String(detail ?? "");
     return {
       id: String(item.id ?? item.message_id ?? id),
@@ -72,8 +84,8 @@
       title: preview(title, delegate ? 240 : 80),
       preview: !delegate && body.length > 240 ? preview(body) : "",
       childThreadId: delegate && item.child_thread_id,
-      detail: [body, ...diagnostics].filter(Boolean).join("\n"),
-      status: ["failed", "error"].includes(status) ? "error"
+      detail: traceDetail(body, item, type, status, failed),
+      status: failed ? "error"
         : ["running", "working", "in_progress", "streaming"].includes(status) ? "running"
         : status === "completed" ? "done" : status,
     };

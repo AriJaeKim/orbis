@@ -156,7 +156,7 @@ test("Scheduled drawer wraps full tagged, native and live task text while ordina
 });
 
 // Run the real drawer and its delegated handlers with delayed, synthetic API responses.
-async function navigation(t, { delegates = [], adhoc = [] } = {}) {
+async function navigation(t, { delegates = [], adhoc = [], threads = [{ id: "a", status: "streaming" }] } = {}) {
   const dom = new JSDOM(markup, { url: "https://example.test/", runScripts: "outside-only", pretendToBeVisual: true });
   const { window: w } = dom, doc = w.document;
   t.after(() => w.close());
@@ -174,7 +174,7 @@ async function navigation(t, { delegates = [], adhoc = [] } = {}) {
   w.fetch = async (url, init = {}) => {
     const { pathname } = new URL(url, w.location.href);
     calls.push({ pathname, ...init });
-    if (pathname === "/v1/threads") return response(200, { threads: [{ id: "a", status: "streaming" }] });
+    if (pathname === "/v1/threads") return response(200, { threads });
     if (pathname === "/v1/schedules") return response(200, { items: [schedule] });
     if (pathname === "/v1/adhoc") return response(200, { ok: true, threads: adhoc });
     if (pathname.startsWith("/v1/adhoc/")) return response(200, { ok: true, thread: adhoc[0] });
@@ -530,4 +530,91 @@ test("a T3 trace opens an encoded child transcript and links back", async t => {
   findCard(w, "#orchStream button", "Open parent thread").click();
   await tick();
   assert.equal(w.__fwActiveChatThreadId, "t3:test/a");
+});
+
+test("cached T3 child retains its title and parent link before and after an identical refresh", async t => {
+  const { w, get, pending } = await navigation(t);
+  const child = { id: "child", title: "Review results", model: "test" };
+  const data = { parent_thread_id: "test/a", messages: [{ role: "assistant", content: "Done" }] };
+  const path = "/v1/integrations/t3/threads/child";
+  const first = w.__fwLoadChatThread("t3:child", null, child);
+  pending.get(path)(response(200, data));
+  await first;
+  findCard(w, "#orchStream button", "Open parent thread").click();
+  const reopen = w.__fwLoadChatThread("t3:child");
+  const link = findCard(w, "#orchStream button", "Open parent thread");
+  assert.ok(link);
+  assert.equal(get("#orchPageTitle").textContent, child.title);
+  pending.get(path)(response(200, data));
+  await reopen;
+  assert.equal(findCard(w, "#orchStream button", "Open parent thread"), link);
+  assert.equal(get("#orchPageTitle").textContent, child.title);
+  link.click();
+  assert.equal(w.__fwActiveChatThreadId, "t3:test/a");
+});
+
+test("All keeps running roots accessible while browsing 100 children of a pinned thread", async t => {
+  const threads = [{ id: "parent", pinned: true }, { id: "active", status: "running" }];
+  const delegates = Array.from({ length: 100 }, (_, i) => ({
+    id: "d" + i, parent_thread_id: "parent", state: "completed", updated_at_ms: 1700000000000 + i,
+  }));
+  delegates.push({ ...delegates[99] }, { id: "live", parent_thread_id: "parent", state: "running" });
+  const { w, get, pending } = await navigation(t, { threads, delegates });
+  get('[data-chat-filter="all"]').click();
+  await tick();
+  const list = get("#chatsThreadList");
+  const ids = () => [...list.querySelectorAll("[data-chat-tid]")].map(row => row.dataset.chatTid);
+  const check = () => {
+    const rows = ids();
+    assert.ok(rows.includes("active"));
+    assert.ok(rows.includes("delegate:live"));
+    assert.ok(rows.length <= 60);
+    assert.equal(new Set(rows).size, rows.length);
+    return rows.filter(id => id.startsWith("delegate:d"));
+  };
+  const recent = check();
+  assert.equal(recent[0], "delegate:d99");
+  assert.ok(recent.length < 10);
+  const firstChild = get('[data-chat-tid="delegate:d99"]');
+  delegates.reverse();
+  get('[data-chat-filter="all"]').click();
+  await tick();
+  assert.deepEqual(check(), recent);
+  assert.equal(get('[data-chat-tid="delegate:d99"]'), firstChild);
+  get("[data-chat-children-more]").click();
+  const seen = new Set(check());
+  assert.ok(seen.size > recent.length);
+  while (get("[data-chat-children-more]")) {
+    const before = seen.size;
+    get("[data-chat-children-more]").click();
+    check().forEach(id => seen.add(id));
+    assert.ok(seen.size > before);
+  }
+  assert.equal(seen.size, 100);
+  get("[data-chat-children-less]").click();
+  assert.deepEqual(check(), recent);
+  get('[data-chat-tid="active"]').click();
+  assert.equal(w.__fwActiveChatThreadId, "active");
+  assert.ok(pending.has("/v1/threads/active"));
+});
+
+test("All pages tied children with two free rows and deduplicates persisted T3 threads", async t => {
+  const threads = Array.from({ length: 57 }, (_, i) => ({ id: "root" + i, status: "running" }));
+  threads[1].id = "t3:test/a";
+  const delegates = ["c", "a", "b"].map(id => ({ id, parent_thread_id: "root0", state: "completed" }));
+  delegates.push({ id: "copy", thread_id: "test/a", parent_thread_id: "root0", state: "running" });
+  const { get } = await navigation(t, { threads, delegates });
+  get('[data-chat-filter="all"]').click();
+  await tick();
+  const rows = () => [...get("#chatsThreadList").querySelectorAll(".fw-chats-thread-item")];
+  const children = () => rows().map(row => row.dataset.chatTid).filter(id => id?.startsWith("delegate:"));
+  assert.equal(rows().length, 60);
+  assert.equal(get("[data-t3-recent]"), null);
+  assert.deepEqual(children(), ["delegate:a", "delegate:b"]);
+  get("[data-chat-children-more]").click();
+  assert.deepEqual(children(), ["delegate:c"]);
+  assert.equal(get("[data-t3-recent]"), null);
+  assert.equal(get("[data-chat-children-more]"), null);
+  get("[data-chat-children-prev]").click();
+  assert.deepEqual(children(), ["delegate:a", "delegate:b"]);
 });

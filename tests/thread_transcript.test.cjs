@@ -188,13 +188,48 @@ test("renderConversation marks finished and running T3 children and offers expan
   assert.equal(ctx.stream.querySelector(".orch-entry").dataset.rawMessage, "Head [truncated]");
 });
 
+test("completed commands expand to exact timing, observed exit code and plain text output", t => {
+  const ctx = client(t, true);
+  const output = "<img src=x onerror=bad> &amp;\n" + "x".repeat(16000);
+  ctx.renderConversation("t3:1", {}, messages, [], true, [
+    { id: "c", type: "command_execution", summary: "check", status: "completed",
+      elapsed_ms: 0, exit_code: 0, output, updated_at: now },
+  ]);
+  const row = ctx.stream.querySelector(".fw-trace-row");
+  assert.equal(row.dataset.status, "done");
+  assert.equal(row.open, false);
+  assert.doesNotMatch(row.querySelector("summary").textContent, /<img|xxx/);
+  row.querySelector("summary").click();
+  assert.ok(row.open);
+  assert.equal(row.querySelector(".fw-trace-row-detail").textContent,
+    "check\nElapsed 0 ms · Exit code 0\nOutput\n" + output);
+  assert.equal(row.querySelector("img"), null);
+});
+
+test("trace details use only reported terminal fields and keep other tool results private", t => {
+  const ctx = client(t, false);
+  const command = { type: "command_execution", status: "completed", summary: "check" };
+  const [row] = ctx.fwThreadTranscript.project([], [
+    command,
+    { ...command, output: "ok", elapsed_ms: null, exit_code: null },
+    { ...command, exit_code: 3, elapsed_ms: -1, output: { raw: "private" } },
+    { ...command, status: "running", elapsed_ms: 10, exit_code: 0, output: "pending" },
+    { ...command, type: "dynamic_tool", elapsed_ms: 1225, output: "private", exit_code: 0 },
+    { ...command, status: "error", elapsed_ms: 7, stderr: "failed" },
+  ], true);
+  assert.deepEqual(Array.from(row.activity, step => step.detail), [
+    "check", "check\nOutput\nok", "check\nExit code 3", "check",
+    "Tool call · check\nElapsed 1225 ms", "check\nElapsed 7 ms\nstderr\nfailed",
+  ]);
+});
+
 test("long traces expand without splitting a word and show failure output safely", t => {
   const ctx = client(t, true);
   const summary = "check ".repeat(39) + "uninterrupted 🧪 tail";
   ctx.renderConversation("t3:1", {}, messages, [], true, [
     { id: "r", type: "reasoning", summary, updated_at: now },
     { id: "c", type: "command_execution", summary, status: "failed", exit_code: 17,
-      stderr: "<img src=x>", output: "log", updated_at: now },
+      elapsed_ms: 19, stderr: "<img src=x>", output: "log", updated_at: now },
   ]);
   const rows = ctx.stream.querySelectorAll(".fw-trace-row");
   assert.equal(rows.length, 2);
@@ -206,7 +241,8 @@ test("long traces expand without splitting a word and show failure output safely
     row.querySelector("summary").click();
     assert.equal(row.open, false);
   }
-  assert.match(rows[1].textContent, /Exit code 17\nstderr\n<img src=x>\nOutput\nlog/);
+  assert.equal(rows[1].dataset.status, "error");
+  assert.match(rows[1].textContent, /Elapsed 19 ms · Exit code 17\nstderr\n<img src=x>\nOutput\nlog/);
   assert.equal(rows[1].querySelector("img"), null);
 });
 

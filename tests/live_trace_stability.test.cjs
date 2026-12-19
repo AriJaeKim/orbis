@@ -279,3 +279,90 @@ test("parallel Gemini results preserve command identity and failures", () => {
   assert.deepEqual(Array.from(snap.traceEvents, e => [e.status, e.detail]),
     [["ok", "cmd1\n0.45s"], ["error", "cmd2\n0.20s\nfailed"]]);
 });
+
+function traceViews(h) {
+  return [h.window.__fwWorkingTurn.snapshot.traceEvents, h.store.getSnapshot().events];
+}
+
+test("Codex reverse completions match the original command before display normalization", () => {
+  const h = harness();
+  for (const [i, cmd] of ["git status", "git diff"].entries())
+    h.emit(i + 1, { kind: "tool_call", title: ">_ " + cmd, detail: cmd, status: "running" });
+  h.emit(3, { kind: "tool_result", title: ">_ git diff (exit 2)", detail: "bad option", status: "error" });
+  h.emit(4, { kind: "tool_result", title: ">_ git status", detail: "git status", status: "ok" });
+  for (const [i, rows] of traceViews(h).entries())
+    assert.deepEqual(Array.from(rows, e => [e.status, e.detail]),
+      [[i ? "done" : "ok", "git status"], ["error", "git diff\nbad option"]]);
+});
+
+test("fallback retires unfinished calls and isolates anonymous results and reused step IDs", () => {
+  const h = harness();
+  h.emit(1, { kind: "status", title: "Running codex CLI", execution: { provider: "codex" } });
+  h.emit(2, { kind: "tool_call", title: "Read", detail: "old", tool_call_id: "step-1" });
+  h.emit(3, { kind: "status", title: "Fallback to agy" });
+  h.emit(4, { kind: "status", title: "Running agy CLI", execution: { provider: "agy" } });
+  h.emit(5, { kind: "tool_result", title: "Tool error", detail: "unrelated", status: "error" });
+  h.emit(6, { kind: "tool_call", title: "Read", detail: "new", tool_call_id: "step-1" });
+  h.emit(7, { kind: "tool_result", title: "Read", detail: "output", tool_call_id: "step-1" });
+  for (const [i, rows] of traceViews(h).entries())
+    assert.deepEqual(Array.from(rows.filter(e => e.kind.startsWith("tool_")), e => [e.kind, e.status, e.detail]),
+      [["tool_call", "unknown", "old"], ["tool_result", "error", "unrelated"], ["tool_call", i ? "done" : "ok", "new\noutput"]]);
+});
+
+test("sequential anonymous calls with repeated labels keep separate outputs", () => {
+  const h = harness();
+  for (const [i, cmd] of ["first", "second"].entries()) {
+    h.emit(i * 2 + 1, { kind: "tool_call", title: "Read", detail: cmd });
+    h.emit(i * 2 + 2, { kind: "tool_result", title: "Tool result", detail: String(i) });
+  }
+  for (const rows of traceViews(h))
+    assert.deepEqual(Array.from(rows, e => e.detail), ["first\n0", "second\n1"]);
+});
+
+test("equal active labels and generic results stay separate, preserving both call IDs", () => {
+  const h = harness();
+  for (const id of ["a", "b"]) h.emit(id === "a" ? 1 : 2, { kind: "tool_call", title: "Read", detail: id, call_id: id });
+  h.emit(3, { kind: "tool_result", title: "Read", detail: "unknown owner", status: "error" });
+  h.emit(4, { kind: "tool_result", title: "Tool result", detail: "unidentified" });
+  for (const rows of traceViews(h))
+    assert.deepEqual(Array.from(rows, e => [e.kind, e.id, e.detail]),
+      [["tool_call", "a", "a"], ["tool_call", "b", "b"], ["tool_result", "", "unknown owner"], ["tool_result", "", "unidentified"]]);
+});
+
+test("direct provider trace respects retry markers, explicit provider changes and contradictory commands", () => {
+  const { store } = harness();
+  const call = { kind: "tool_call", title: ">_ a", status: "running", detail: "a", provider: "codex" };
+  const result = { kind: "tool_result", title: ">_ b (exit 1)", status: "error", detail: "b failed" };
+  store.ingestEvent(call);
+  store.ingestEvent(result);
+  store.ingestEvent({ kind: "status", title: "Retrying via loopback", status: "running" });
+  store.ingestEvent({ ...call, call_id: "one" });
+  store.ingestEvent({ ...result, call_id: "one", provider: "agy" });
+  assert.deepEqual(Array.from(store.getSnapshot().events.filter(e => e.kind.startsWith("tool_")), e => [e.status, e.detail]),
+    [["unknown", "a"], ["error", "b failed"], ["unknown", "a"], ["error", "b failed"]]);
+});
+
+test("eviction from the provider timeline cannot make an ambiguous result look unique", () => {
+  const h = harness();
+  h.emit(1, { kind: "tool_call", title: ">_ same", detail: "same\nfirst" });
+  for (let i = 2; i <= 121; i++) h.emit(i, { kind: "status", title: "Step " + i, status: "ok" });
+  h.emit(122, { kind: "tool_call", title: ">_ same", detail: "same\nsecond" });
+  h.emit(123, { kind: "tool_result", title: ">_ same (exit 1)", status: "error", detail: "failed" });
+  h.emit(124, { kind: "done", title: "Done" });
+  for (const rows of traceViews(h)) {
+    const calls = rows.filter(e => e.kind === "tool_call");
+    assert.equal(calls.at(-1).detail, "same\nsecond");
+    assert.ok(calls.every(e => e.status === "unknown"));
+    assert.equal(rows.find(e => e.kind === "tool_result").detail, "failed");
+  }
+});
+
+test("explicit IDs disambiguate equal command previews even after an anonymous result", () => {
+  const h = harness();
+  for (const id of [1, 2]) h.emit(id, { kind: "tool_call", title: ">_ a", detail: "a", call_id: String(id) });
+  h.emit(3, { kind: "tool_result", title: ">_ a", detail: "unattributed" });
+  h.emit(4, { kind: "tool_result", call_id: "2", title: "Tool error", status: "error", detail: "failed" });
+  h.store.finishPrompt({ promptId: "p", ok: true });
+  assert.deepEqual(Array.from(h.store.getSnapshot().events, e => [e.status, e.detail]),
+    [["unknown", "a"], ["error", "a\nfailed"], ["ok", "unattributed"]]);
+});

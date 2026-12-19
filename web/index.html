@@ -35235,7 +35235,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
       const traceEvents = Array.isArray(s.traceEvents)
         ? s.traceEvents.map((ev) => s.transcript ? ev : Object.assign({}, ev, {
-            status: ev.kind === "error" ? "error" : ev.status === "running" ? "ok" : ev.status
+            status: ev.kind === "error" ? "error" : ev.status === "running" ? (ev.ambiguous ? "unknown" : "ok") : ev.status
           }))
         : [];
 
@@ -35645,7 +35645,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           const output = raw.stdout || raw.aggregated_output || raw.stderr;
           if (output && !detail.includes(output)) detail = [detail, output].filter(Boolean).join("\n");
         }
-        const evId = raw.call_id || raw.tool_call_id || raw.id || raw.event_id || "";
+        const evId = String(raw.call_id ?? raw.tool_call_id ?? raw.id ?? raw.event_id ?? "");
+        const toolFrame = window.PromptTraceStore?.traceToolFrame(turn, traceEvents, raw, kind, evId, kind === "tool_result") || {};
+        if (kind === "tool_call" && status === "active") status = "running";
         if (kind === "rag") {
           const outcome = String(raw.rag_status || detail.match(/\bstatus=(\w+)/i)?.[1] || status).toLowerCase();
           status = ["ok", "running", "timeout"].includes(outcome) ? outcome : "warn";
@@ -35676,8 +35678,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             detail = "No matches";
             status = "info";
           } else if (echo) {
-            if (kind === "tool_result" && traceEvents.at(-1)?.kind === "tool_call" && traceEvents.at(-1).detail === detail)
-              detail = raw.stderr || "";
             title = (kind === "tool_call" ? "Command" : "Command result") + (exit?.[0] || "");
           }
         }
@@ -35702,21 +35702,20 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
 
         const terminal = kind === "done" || kind === "error";
-        if (terminal || ["thinking", "status", "tool_call", "tool_result"].includes(kind) ||
+        if (terminal || toolFrame.reset || ["thinking", "status", "tool_call", "tool_result"].includes(kind) ||
             (kind === "delta" && traceEvents.at(-1)?.kind !== "delta")) {
           for (const prev of traceEvents) {
-            if (prev.status !== "running" || (!terminal && !["thinking", "status"].includes(prev.kind))) continue;
-            prev.status = terminal && status === "error" ? "error" : "ok";
+            if (prev.status !== "running") continue;
+            if (toolFrame.ambiguous?.has(prev)) prev.ambiguous = true;
+            if (prev.kind === "tool_call" && (toolFrame.reset || (terminal && prev.ambiguous))) prev.status = "unknown";
+            else if (terminal || ["thinking", "status"].includes(prev.kind)) prev.status = terminal && status === "error" ? "error" : "ok";
+            else continue;
             if (prev._el) updateTraceRowElement(prev._el, prev);
           }
         }
 
-        const rowKey = evId && (kind === "delta" || kind === "done" ? kind + ":" + evId : String(evId));
-        let target = rowKey ? traceRowById.get(rowKey) : null;
-        if (kind === "tool_result" && !evId) {
-          const open = row => row.kind === "tool_call" && row.status === "running";
-          target = traceEvents.find(row => open(row) && row.title === title) || traceEvents.find(open);
-        }
+        const rowKey = !toolFrame.toolKey && evId && (kind === "delta" || kind === "done" ? kind + ":" + evId : evId);
+        let target = toolFrame.match || (rowKey ? traceRowById.get(rowKey) : null);
         if (!target && kind === "delta" && traceEvents.length) {
           const last = traceEvents[traceEvents.length - 1];
           if (last && last.kind === "delta" && last.status === "running" && !last.id && !evId) {
@@ -35739,7 +35738,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           target.status = status;
           if (target._el) updateTraceRowElement(target._el, target);
         } else {
-          const entry = { id: evId ? String(evId) : "", kind, title, detail, status };
+          const entry = { id: evId, kind, title, detail, status };
+          if (toolFrame.toolKey) Object.assign(entry, { toolKey: toolFrame.toolKey, toolLabel: toolFrame.toolLabel });
           const rowEl = buildTraceRowElement(entry);
           Object.defineProperty(entry, "_el", { value: rowEl, enumerable: false, writable: true });
           traceEvents.push(entry);
@@ -35789,7 +35789,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
               status,
               title,
               detail,
-              id: evId ? String(evId) : "",
+              id: evId,
+              toolKey: toolFrame.toolKey,
               provider: raw.provider || "",
               model: raw.model || "",
               tool: raw.tool || raw.name || "",
@@ -67860,16 +67861,21 @@ function fwRecentWork(host, work) {
       const before = anchor.nextSibling;
       for (const node of nodes) listEl.insertBefore(node, before);
     };
-    let recent = [];
-    if (!searchInput.value && activeFilter === "running") {
+    const recent = [];
+    if (!searchInput.value && (activeFilter === "running" || activeFilter === "all")) {
       const shown = new Set(Array.from(listEl.querySelectorAll("[data-chat-tid]"),
         row => bareSubagentId(row.dataset.chatTid)));
-      recent = t3RunningThreads().filter(t => !shown.has(t.id));
-      if (recent.length) listEl.querySelector(".live-empty-note")?.remove();
-    } else if (!searchInput.value && activeFilter === "all") {
-      recent = t3Page.slice(0, T3_RECENT_ROWS);
+      const running = activeFilter === "running";
+      const slots = !running && shown.size ? Math.min(T3_RECENT_ROWS, THREAD_LIST_LIMIT - shown.size) : T3_RECENT_ROWS;
+      for (const thread of running ? t3RunningThreads() : t3Page) {
+        if (!running && recent.length >= slots) break;
+        if (!thread?.id || shown.has(thread.id)) continue;
+        shown.add(thread.id);
+        recent.push(thread);
+      }
+      if (running && recent.length) listEl.querySelector(".live-empty-note")?.remove();
     }
-    const versions = recent.map(t => JSON.stringify([t.id, t.title, t.preview, t.project, t.status,
+    const versions = recent.map(t => JSON.stringify([t.id, t.parent_thread_id, t.title, t.preview, t.project, t.status,
       t.model, t.provider, t.subagents_count, isScheduledThreadRecord(t)]));
     if (previous.length === recent.length && versions.every((v, i) => previous[i]._fwVersion === v)) {
       // The click must still open the latest thread metadata.
@@ -67964,6 +67970,63 @@ function fwRecentWork(host, work) {
   t3Load();
 
   let lastThreadMarkup = "";
+  const RECENT_CHILD_ROWS = 5;
+  const CHILD_PAGE_ROWS = 20;
+  let childPage = 0;
+  function drawerThreadRows(threads) {
+    // Reserve conversation rows before nesting. Slicing a flattened tree
+    // would let one pinned parent's history push running chats off the list.
+    const idOf = t => String(t.thread_id || t.id || "");
+    const ids = new Set(threads.map(idOf));
+    const seen = new Set();
+    const roots = [], children = [];
+    for (const t of threads) {
+      const id = idOf(t);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (t.parent_thread_id && (ids.has(t.parent_thread_id) || t.parent_thread_id === MAIN_CONSOLE_ID)) {
+        children.push(t);
+      } else roots.push(t);
+    }
+    const delegates = allDelegates.filter(d => d.parent_thread_id &&
+      (ids.has(d.parent_thread_id) || d.parent_thread_id === MAIN_CONSOLE_ID));
+    const known = new Set(Array.from(seen, bareSubagentId));
+    for (const d of mergeSubagents(delegates)) {
+      const item = buildDelegateItem(d);
+      if (known.has(bareSubagentId(item.id))) continue;
+      children.push({ ...item, updated_at_ms: d.updated_at_ms, completed_at: d.completed_at });
+    }
+    const live = [], recent = [];
+    for (const item of children) {
+      const time = firstScheduledTimestampMs(item.updated_at_ms, item.updated_at, item.completed_at,
+        item.finished_at, item.started_at, item.created_at) || 0;
+      const group = idOf(item) === activeThreadId || isRunningStatus(normStatus(item)) ? live : recent;
+      group.push({ item, time });
+    }
+    const newest = (a, b) => b.time - a.time || idOf(a.item).localeCompare(idOf(b.item));
+    const rows = roots.slice(0, THREAD_LIST_LIMIT);
+    rows.push(...live.sort(newest).slice(0, THREAD_LIST_LIMIT - rows.length).map(r => r.item));
+    const size = Math.min(CHILD_PAGE_ROWS, THREAD_LIST_LIMIT - rows.length);
+    const pages = size ? Math.ceil(recent.length / size) : 0;
+    const expandable = size > RECENT_CHILD_ROWS && recent.length > RECENT_CHILD_ROWS;
+    // When space is tight the preview already fills a page. Go directly to
+    // older rows instead of offering an expansion that shows the same rows.
+    childPage = pages <= 1 && !expandable ? 0 : Math.min(childPage, pages);
+    const start = Math.max(0, childPage - 1) * size;
+    const count = childPage ? size : Math.min(size, RECENT_CHILD_ROWS);
+    rows.push(...recent.sort(newest).slice(start, start + count).map(r => r.item));
+
+    let controls = "";
+    if (childPage > 1) controls += '<button type="button" class="mini-btn" data-chat-children-prev>Newer subthreads</button>';
+    if (size && start + count < recent.length) {
+      const expand = !childPage && expandable;
+      const next = expand ? 1 : Math.max(1, childPage) + 1;
+      controls += '<button type="button" class="mini-btn" data-chat-children-more="' + next + '">' +
+        (expand ? "Show more subthreads (" + recent.length + ")" : "Older subthreads") + '</button>';
+    }
+    if (childPage && expandable) controls += '<button type="button" class="mini-btn" data-chat-children-less>Show fewer subthreads</button>';
+    return { rows: window.fwThreadTranscript.nested(rows), controls };
+  }
   function renderThreadList(items, isSearch) {
     if (typeof syncScheduledSortBarVisibility === "function") syncScheduledSortBarVisibility(Boolean(isSearch));
     if (activeFilter === "t3") return;
@@ -68085,11 +68148,9 @@ function fwRecentWork(host, work) {
         + (window.__fwShowOlderEphemeralThreads ? 'Hide older ephemeral threads' : ('Show ' + hiddenEphemeralCount + ' older ephemeral'))
         + '</button>')
       : '';
-    if (!isSearch && activeFilter === "all" && allDelegates.length) {
-      const ids = new Set(filtered.map(t => t.thread_id || t.id));
-      const kids = allDelegates.filter(d => d.parent_thread_id && (ids.has(d.parent_thread_id)
-        || d.parent_thread_id === MAIN_CONSOLE_ID)).map(d => buildDelegateItem(d));
-      filtered = window.fwThreadTranscript.nested(filtered.concat(kids.filter(d => !ids.has(d.id))));
+    let childControls = "";
+    if (!isSearch && activeFilter === "all" && (allDelegates.length || filtered.some(t => t.parent_thread_id))) {
+      ({ rows: filtered, controls: childControls } = drawerThreadRows(filtered));
     }
     const markup = filtered.slice(0, THREAD_LIST_LIMIT).map((t) => {
       const tid = String(t.thread_id || t.id || "");
@@ -68130,7 +68191,7 @@ function fwRecentWork(host, work) {
         '<div class="fw-chats-thread-meta"><span>' + esc(src) + '</span><span>·</span><span>' + esc(st) + '</span></div>' +
         '</button>'
       );
-    }).join("") + olderToggleHtml;
+    }).join("") + childControls + olderToggleHtml;
 
     // Preserve focus and handlers on identical polls. Empty and T3 views
     // replace these buttons independently. Recent T3 rows refresh separately.
@@ -68141,6 +68202,12 @@ function fwRecentWork(host, work) {
     listEl.innerHTML = markup;
     lastThreadMarkup = markup;
     if (!isSearch) t3Recent();
+    if (childControls) {
+      const changePage = page => { childPage = page; renderThreadList(allThreads, false); };
+      listEl.querySelector("[data-chat-children-more]")?.addEventListener("click", event => changePage(Number(event.currentTarget.dataset.chatChildrenMore)));
+      listEl.querySelector("[data-chat-children-prev]")?.addEventListener("click", () => changePage(childPage - 1));
+      listEl.querySelector("[data-chat-children-less]")?.addEventListener("click", () => changePage(0));
+    }
     const toggleOlderBtn = listEl.querySelector("#fwToggleOlderThreadsBtn");
     if (toggleOlderBtn) {
       toggleOlderBtn.addEventListener("click", () => {
@@ -69439,6 +69506,11 @@ function fwRecentWork(host, work) {
   const t3Transcripts = new Map();
   function paintNativeT3(chat, transcript) {
     const { messages, snapshot, traces, subagents, subMeta } = transcript;
+    // A trace or deep link may reopen by ID alone. Restore identity before the
+    // first render because an unchanged refresh won't render a second time.
+    if (transcript.title && chat.thread.title === chat.id) chat.thread.title = transcript.title;
+    chat.thread.parent_thread_id ||= transcript.parent_thread_id;
+    chat.thread.model ||= transcript.model;
     const stream = isDockedOrch && orchStream ? orchStream : streamEl;
     const top = stream.scrollTop;
     const follow = !chat.snapshot || top + stream.clientHeight >= stream.scrollHeight;
@@ -69454,7 +69526,8 @@ function fwRecentWork(host, work) {
 
     // Touch on cached paints and successful refreshes. Keep request state local to each selection.
     t3Transcripts.delete(chat.id);
-    t3Transcripts.set(chat.id, transcript);
+    const { title, model, parent_thread_id } = chat.thread;
+    t3Transcripts.set(chat.id, { ...transcript, title, model, parent_thread_id });
     if (t3Transcripts.size > T3_TRANSCRIPT_CACHE_LIMIT) {
       t3Transcripts.delete(t3Transcripts.keys().next().value);
     }
@@ -81974,7 +82047,44 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     });
   }
 
+  function openTraceTool(row) {
+    return /^(running|active)$/i.test(row.status) && (row.kind === "tool_call" ||
+      (row.kind === "status" && /^Running\s*\u00b7/i.test(row.title)));
+  }
+
+  // Match the producer's command before the UI shortens its title to "Command".
+  // Codex sends the first line plus an optional exit suffix. Detail may be output.
+  function traceToolFrame(owner, rows, ev, kind, id, result, mirroredKey) {
+    const title = String(ev.title || "").trim();
+    const start = kind === "status" && title.match(/^(?:Fallback to (.+)|Retrying via loopback|Dispatching to (.+)|Running (.+) CLI\b|Session\s*\u00b7)/i);
+    const provider = ev.execution?.provider || ev.provider || start?.[1] || start?.[2] || start?.[3];
+    const reset = !!(start || (provider && owner.traceProvider && provider !== owner.traceProvider));
+    if (reset || provider) owner.traceProvider = provider;
+    if (!result && kind !== "tool_call") return { reset };
+
+    const label = ev.command ? ">_ " + ev.command :
+      result && title.startsWith(">_ ") ? title.replace(/ \(exit -?\d+\)$/, "") : title;
+    const generic = !label || /^(tool(?: result| error)?|tool_result|command result)$/i.test(label);
+    const commandTool = /^(run_command|bash|shell|execute)$/i.test(label);
+    const candidates = reset || (!result && !id) ? [] : rows.filter(row => {
+      if (!openTraceTool(row)) return false;
+      if (id) return row.id === id;
+      const name = row.toolLabel || row.title || "";
+      return generic || name === label || (commandTool && name.startsWith(">_ ")) ||
+        (label.startsWith(">_ ") && name.startsWith(">_ ") && row.detail === label.slice(3));
+    });
+    // The 120-row store may have evicted one of two identical calls. Replay the
+    // full turn's decision using a local row key, never as a provider call ID.
+    const match = mirroredKey ? candidates.find(row => row.toolKey === mirroredKey)
+      : candidates.length === 1 ? candidates[0] : null;
+    const toolKey = mirroredKey || match?.toolKey || (owner.nextToolKey || 0) + 1;
+    owner.nextToolKey = Math.max(owner.nextToolKey || 0, toolKey);
+    return { reset, toolKey, toolLabel: label,
+      match, ambiguous: result && !match && candidates.length ? new Set(candidates) : null };
+  }
+
   const PromptTraceStore = {
+    traceToolFrame,
     subscribe(fn) {
       if (typeof fn !== "function") return () => {};
       subscribers.add(fn);
@@ -82035,7 +82145,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         };
       }
       const events = Array.isArray(traceState.current.events) ? traceState.current.events.slice() : [];
-      const evId = String(ev.call_id || ev.tool_call_id || ev.id || "");
+      const evId = String(ev.call_id ?? ev.tool_call_id ?? ev.id ?? ev.event_id ?? "");
       let kind = String(ev.kind || ev.type || "status").toLowerCase();
       const rawMsg = String(ev.detail || ev.title || "");
       if (kind === "error" && /is ignoring \d+ unrecognized configuration setting|check for typos or deprecated settings/i.test(rawMsg)) {
@@ -82050,15 +82160,19 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       const providerStart = kind === "status" && /^(Running .+ CLI\b|Session\s*\u00b7)/i.test(title);
       const result = kind === "tool_result" || (kind === "done" && (evId || /^(running )?tool\b/i.test(title)))
         || (kind === "tool_call" && /^(done|ok|completed|failed|error)$/i.test(ev.status));
-      const openTool = row => running(row) && (row.kind === "tool_call" || (row.kind === "status" && /^Running\s*\u00b7/i.test(row.title)));
-      let idx = evId ? events.findIndex(row => row.id === evId &&
-        (kind !== "delta" && kind !== "done" || row.kind === kind || (kind === "done" && openTool(row)))) : -1;
-      if (result && idx < 0 && !evId) {
-        // Daemon frames omit call IDs. Prefer the command, then FIFO for generic results.
-        idx = events.findIndex(row => openTool(row) && row.title === title);
-        if (idx < 0) idx = events.findIndex(openTool);
+      const frame = traceToolFrame(traceState.current, events, ev.raw || ev, kind, evId, result, ev.toolKey);
+      if (frame.reset || frame.ambiguous) {
+        events.forEach((row, i) => {
+          if (frame.ambiguous?.has(row)) events[i] = { ...row, ambiguous: true };
+          else if (frame.reset && openTraceTool(row)) events[i] = { ...row, status: "unknown" };
+        });
       }
-      if (result && idx >= 0 && (events[idx].kind === "tool_call" || openTool(events[idx]))) {
+      const { toolKey, toolLabel } = frame;
+      const idx = frame.match ? events.indexOf(frame.match)
+        : evId && !toolKey ? events.findIndex(row => !row.toolKey && row.id === evId &&
+          (kind !== "delta" && kind !== "done" || row.kind === kind)) : -1;
+      if (toolKey) ev = { ...ev, toolKey, toolLabel, status: ev.status || (result ? "ok" : "running") };
+      if (result && idx >= 0 && (events[idx].kind === "tool_call" || events[idx].kind === "status")) {
         const call = events[idx];
         events[idx] = { ...call, status: /^(error|failed)$/i.test(ev.status) ? "error" : "done",
           detail: [call.detail, ev.detail !== call.detail && ev.detail].filter(Boolean).join("\n"),
@@ -82095,7 +82209,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
             break;
           }
         }
-        if (!isDup || fallback || kind === "tool_call" || providerStart) events.push(ev);
+        if (!isDup || fallback || toolKey || providerStart) events.push(ev);
       }
       const evPromptId = ev.promptId || ev.prompt_id;
       const evFailed = ev.ok === false || Boolean(ev.error) || /^(error|failed)$/i.test(String(ev.status || ""));
@@ -82107,13 +82221,13 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         const st = String(row.status || "").toLowerCase();
         return !st || /^(running|active|working|in_progress|started|pending)$/.test(st);
       };
-      if (providerStart || isTerminalEv || ["thinking", "tool_call", "tool_result"].includes(kind) ||
+      if (frame.reset || isTerminalEv || ["thinking", "tool_call", "tool_result"].includes(kind) ||
           (kind === "delta" && last?.kind !== "delta")) {
         const terminalRowStatus = (evFailed || traceState.current.status === "failed") ? "error" : "done";
         events.forEach((row, i) => {
           if (row === ev) return;
           if (isTerminalEv) {
-            if (isOpenRow(row)) events[i] = { ...row, status: terminalRowStatus };
+            if (isOpenRow(row)) events[i] = { ...row, status: row.ambiguous ? "unknown" : terminalRowStatus };
           } else if (running(row) && ["status", "thinking"].includes(row.kind) && (!evId || row.id !== evId)) {
             events[i] = { ...row, status: "done" };
           }
@@ -82204,7 +82318,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
           if (!row || typeof row !== "object") return row;
           const st = String(row.status || "").toLowerCase();
           if (!st || /^(running|active|working|in_progress|started|pending)$/.test(st)) {
-            return { ...row, status: settledStatus };
+            return { ...row, status: row.ambiguous ? "unknown" : settledStatus };
           }
           return row;
         });
@@ -82385,14 +82499,14 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       const st = String(ev.status || "ok").toLowerCase();
       const isErr = st === "error" || st === "failed" || String(ev.kind || "").toLowerCase() === "error";
       const isRun = !snap.done && (st === "running" || st === "active");
-      const k = "tool-" + (ev.id || idx);
+      const k = ev.toolKey ? "trace-tool-" + ev.toolKey : "tool-" + (ev.id || idx);
       seenToolKeys.add(meta.label.toLowerCase());
       rows.push(timelineRow({
         key: k,
         cls: isErr ? "is-error" : "is-tool",
         icon: meta.icon,
         title: meta.label,
-        pillText: isErr ? "error" : (isRun ? "running" : (st !== "done" && typeof ev.elapsed_ms === "number" ? formatDurationShort(ev.elapsed_ms) : "done")),
+        pillText: st === "unknown" ? "unknown" : isErr ? "error" : (isRun ? "running" : (st !== "done" && typeof ev.elapsed_ms === "number" ? formatDurationShort(ev.elapsed_ms) : "done")),
         pillCls: isErr ? "is-error" : (isRun ? "is-running" : "is-done"),
         detail: ev.detail || (ev.provider ? ("Provider: " + ev.provider) : "Completed with no extra output."),
         openKeys: openKeys
