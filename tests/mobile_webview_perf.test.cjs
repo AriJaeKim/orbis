@@ -72,11 +72,14 @@ test("identical thread polls keep buttons but refresh metadata and recover after
     collectRunningIdSet: () => new Set(), allThreads: [], archivedThreads: [row], listEl,
     isRunningStatus: () => false, isFailedStatus: () => false, normStatus: () => "done", isScheduledThreadRecord: () => false,
     formatThreadSource: () => "test", isMainConsoleThread: () => false, activeThreadId: "",
-    THREAD_LIST_LIMIT: 10, esc: String, t3Recent() {}, window: {} });
+    THREAD_LIST_LIMIT: 10, esc: String, t3Recent() {}, window: { __fwT3Threads: [{ id: "t3:x", title: "Saved", archived: true }, { id: "t3:y" }] } });
   render();
   renderedThreads.clear();
   render();
   assert.equal(writes, 1);
+  assert.equal(renderedThreads.get("t3:x").archived, true);
+  assert.equal(renderedThreads.get("t3:x").persisted, true);
+  assert.equal(renderedThreads.has("t3:y"), false);
   assert.equal(renderedThreads.get("a").title, "A");
   row.title = "B";
   render();

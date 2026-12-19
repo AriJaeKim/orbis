@@ -404,6 +404,28 @@ pub(super) fn outputs(
 
 // before_id anchors the message tuple. before_seq anchors the trace ordinal,
 // with before_trace_id disambiguating equal ordinals. Advance either or both.
+/// Store every redacted message page or fail before claiming ownership.
+pub(crate) fn saved_detail(db: &Connection, id: &str, max_bytes: usize) -> rusqlite::Result<Option<Value>> {
+    let mut page = Page::default();
+    let mut data = detail(db, id, &page)?;
+    let mut bytes = data.to_string().len();
+    let mut chunks = Vec::new();
+    while let Some(anchor) = data["next_before_id"].as_str() {
+        page.before_id = Some(anchor.to_owned());
+        let mut older = detail(db, id, &page)?;
+        bytes = bytes.saturating_add(older["messages"].to_string().len());
+        if bytes > max_bytes { return Ok(None) }
+        chunks.push(older["messages"].take());
+        data["next_before_id"] = older["next_before_id"].take();
+    }
+    let mut messages = Vec::new();
+    for chunk in chunks.iter_mut().rev().chain(std::iter::once(&mut data["messages"])) {
+        if let Some(rows) = chunk.as_array_mut() { messages.append(rows); }
+    }
+    data["messages"] = Value::Array(messages);
+    Ok(Some(data))
+}
+
 pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result<Value> {
     let limit = page.limit.unwrap_or(DEFAULT_MESSAGE_ROWS);
     let mut messages = Vec::new();

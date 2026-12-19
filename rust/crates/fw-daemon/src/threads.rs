@@ -28,6 +28,7 @@ mod scheduled;
 mod store;
 mod tail;
 mod validation;
+pub(crate) use validation::validate_title;
 mod wake;
 
 #[cfg(test)]
