@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { backoffCapMs } from "./connectionRuntime";
 import { finite, isObj, text } from "./daemonValues";
 
 export interface SseWireFrame {
@@ -256,6 +257,8 @@ export function startDaemonEventStream(options: DaemonEventStreamOptions): Daemo
   let cursor: string | null = options.lastEventId ?? null;
   const pollFn = options.poll ?? pollDaemonEvents;
 
+  let attempt = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
   const pump = async () => {
     while (active) {
       try {
@@ -265,20 +268,24 @@ export function startDaemonEventStream(options: DaemonEventStreamOptions): Daemo
           timeoutMs: options.timeoutMs,
         });
         if (!active) break;
+        if (res.eof && res.frames.length === 0) throw new Error("Daemon event stream closed");
         if (res.last_event_id !== null && res.last_event_id.length > 0) {
           cursor = res.last_event_id;
         }
         for (const frame of res.frames) {
+          if (!active) return;
           if (frame.id !== null && frame.id.length > 0) {
             cursor = frame.id;
           }
           const decoded = parseDaemonSseFrame(frame);
           if (decoded !== null) {
             options.onEvent(decoded);
+            attempt = 0;
           }
         }
       } catch (err) {
         if (!active) break;
+        retryTimer = setTimeout(() => void pump(), backoffCapMs(attempt++));
         options.onError?.(err);
         break;
       }
@@ -290,6 +297,7 @@ export function startDaemonEventStream(options: DaemonEventStreamOptions): Daemo
   return {
     stop: () => {
       active = false;
+      clearTimeout(retryTimer);
     },
     lastEventId: () => cursor,
   };

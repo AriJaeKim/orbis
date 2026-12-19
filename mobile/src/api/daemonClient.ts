@@ -147,7 +147,9 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
     fetchResources: () => request(V1_ROUTES.getTelemetryResources, parseResources),
     fetchDelegationBalance: () => request('/v1/delegation/balance', parseBalance),
     fetchGrants: () => request('/v1/grants', parseGrants),
-    saveGrants: (content: string) => request('/v1/grants', parseGrants, { method: 'PUT', body: { content } }),
+    saveGrants: (content: string, expectedSha256?: string | null) => request('/v1/grants', parseGrants, {
+      method: 'PUT', body: { content, expected_sha256: expectedSha256 },
+    }),
   };
 }
 

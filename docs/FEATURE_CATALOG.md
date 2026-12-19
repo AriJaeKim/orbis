@@ -16,7 +16,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 58 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 413 |
+| Test suites (files) | 414 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -227,7 +227,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Web | 110 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
 | Rust integration | 50 | `rust/crates/*/tests/*.rs` |
-| Desktop | 173 | `desktop/src/**/*.test.*` |
+| Desktop | 174 | `desktop/src/**/*.test.*` |
 | Mobile | 1 | `mobile/tests/*.test.*` |
 | Android Java | 7 | `android/*/test/**/*Test.java` |
 | Android JS | 1 | `android/*/test/*.test.js` |
@@ -316,7 +316,7 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 | components/timeline | `AgentWorkSwimlanes`, `MaximizeUsageControl`, `PrioritizationMvpBoard`, `TimelinePanel` |
 | components/token-economics | `TokenEconomicsCard` |
 | components/visualizer | `MultiVisualizerDeck`, `VisualizerPanel` |
-| panelWorkbench | `HostSummary`, `LiveFeed`, `PanelWorkbench` |
+| panelWorkbench | `AccountWatch`, `HostSummary`, `LiveFeed`, `PanelWorkbench`, `TurnEvents` |
 | settings | `FleetSettingsView`, `ProvidersSettingsSection`, `SafetySettingsView` |
 
 ### Android APK, iOS WebView shell & Expo Mobile

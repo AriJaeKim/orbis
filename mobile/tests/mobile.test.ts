@@ -91,7 +91,7 @@ test('typed route parsers and write payloads match the daemon', async () => {
         if (init.method === 'GET') return response({ schema_version: 1, status: 'tampered', content: null, sha256: null });
         assert.equal(init.method, 'PUT');
         assert.equal(init.headers['Content-Type'], 'application/json');
-        assert.deepEqual(JSON.parse(init.body!), { content: '# Grants' });
+        assert.deepEqual(JSON.parse(init.body!), { content: '# Grants', expected_sha256: verified.sha256 });
         return response(verified);
       case '/v1/prompt':
         assert.equal(init.method, 'POST');
@@ -111,7 +111,7 @@ test('typed route parsers and write payloads match the daemon', async () => {
     { id: 'peer', reachable: false, cpu: null, ram: null, jobs: null, capabilities: null },
   ]);
   assert.deepEqual(await api.fetchGrants(), { status: 'tampered', content: null, sha256: null });
-  assert.equal((await api.saveGrants('# Grants')).sha256, verified.sha256);
+  assert.equal((await api.saveGrants('# Grants', verified.sha256)).sha256, verified.sha256);
   assert.equal(await api.sendPrompt('main-console', 'Hello'), 'Hello back');
 });
 

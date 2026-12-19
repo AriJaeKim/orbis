@@ -384,12 +384,21 @@ public final class MainActivity extends Activity {
                 String saved = savedUrl(MainActivity.this);
                 if (uri != null && !saved.isEmpty()
                         && ApkUpdateVerifier.isSameOrigin(saved, uri.toString())) {
-                    String path = uri.getPath();
-                    if (path != null && (path.startsWith("/download/") || path.endsWith(".apk"))) {
+                    if ("/download/fleet-watch.apk".equals(uri.getEncodedPath())) {
+                        if (!request.isForMainFrame()) return true;
                         triggerApkUpdate();
                         return true;
                     }
                     return false;
+                }
+                if (uri != null && request.isForMainFrame() && request.hasGesture()
+                        && ApkUpdateVerifier.isReleaseLink(uri.toString())) {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, uri)
+                                .addCategory(Intent.CATEGORY_BROWSABLE));
+                    } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+                        Toast.makeText(MainActivity.this, "Cannot open release link", Toast.LENGTH_SHORT).show();
+                    }
                 }
                 return true;
             }

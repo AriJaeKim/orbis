@@ -281,6 +281,13 @@ export function App(
     threadPageGenerationRef.current[threadId] = generation;
     return generation;
   };
+  const clearPageLoading = useCallback((threadId: string, generation: number) => {
+    if (threadPageGenerationRef.current[threadId] !== generation) return;
+    setThreadPageById((prev) => {
+      const state = prev[threadId];
+      return state?.loading ? { ...prev, [threadId]: { ...state, loading: false } } : prev;
+    });
+  }, []);
   const lastEventIdRef = useRef<string | null>(null);
   const delegateSeqRef = useRef(0);
   const [mode, setMode] = useState<ExperienceMode>(() => loadMode());
@@ -478,9 +485,13 @@ export function App(
   useEffect(() => { void refresh(); }, [refresh]);
   useEffect(() => {
     if (!isLiveTauri() && !isBrowserHostedOrigin()) return undefined;
+    const refreshTimer = window.setInterval(
+      () => void runCycle("periodic"), connection.current.config.staleThresholdMs / 2,
+    );
     const handlers = WAKE_EVENTS.map((name) => [name, () => void runCycle(name)] as const);
     handlers.forEach(([name, h]) => window.addEventListener(name, h));
     return () => {
+      window.clearInterval(refreshTimer);
       handlers.forEach(([name, h]) => window.removeEventListener(name, h));
       if (retryTimer.current !== null) window.clearTimeout(retryTimer.current);
       retryTimer.current = null;
@@ -577,12 +588,13 @@ export function App(
               setThreadPageById((prev) => ({ ...prev, [page.thread.id]: outcome.pageState }));
               setThreadRefreshNeeded((pending) => ({ ...pending, [page.thread.id]: false }));
             })
-            .catch(() => undefined);
+            .catch(() => clearPageLoading(threadId, generation));
         } else if (parsed.event.type === "stream_reset" || parsed.event.type === "lagged") {
           void refreshDaemonWorkspace();
         }
       },
       onError: () => {
+        void refreshDaemonWorkspace();
         setWorkspace((prev) => ({ ...prev, sseStatus: "fallback" }));
       },
     });
@@ -592,7 +604,7 @@ export function App(
       handle.stop();
       delegateDetails.dispose();
     };
-  }, [live, refreshDaemonWorkspace]);
+  }, [live, refreshDaemonWorkspace, clearPageLoading]);
 
   const handleSelectThread = useCallback((threadId: string) => {
     navigationIntentRef.current += 1;
@@ -607,9 +619,13 @@ export function App(
           setWorkspace((prev) => ({ ...prev, threads: { ...prev.threads, [t.id]: t } }));
           setThreadPageById((prev) => ({ ...prev, [t.id]: { cursor: page.older_cursor, hasMore: page.has_more, loading: false } }));
         })
-        .catch((err) => setWorkspace((prev) => ({ ...prev, error: formatDaemonError(err, "Failed to load thread.") })));
+        .catch((err) => {
+          if (threadPageGenerationRef.current[threadId] !== generation) return;
+          clearPageLoading(threadId, generation);
+          setWorkspace((prev) => ({ ...prev, error: formatDaemonError(err, "Failed to load thread.") }));
+        });
     }
-  }, [live]);
+  }, [live, clearPageLoading]);
 
   // Onboarding "Pick a project folder & start": the normal project save, then straight into its live thread.
   const handleStartFirstProject = useCallback(async (workspace: string): Promise<string | null> => {

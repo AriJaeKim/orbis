@@ -41,6 +41,7 @@ pub const API_SCHEMA_VERSION: u64 = 1;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 /// One absolute deadline for writing the request and reading the whole reply, even if the peer trickles bytes.
 pub const IO_DEADLINE: Duration = Duration::from_millis(1500);
+const GENERATION_DEADLINE: Duration = Duration::from_secs(120);
 /// Extended deadline for `POST /v1/diagnostics/export` (bounded file reads + redaction + zip compression).
 pub const DIAGNOSTICS_IO_DEADLINE: Duration = Duration::from_secs(15);
 const READ_CHUNK: usize = 16 * 1024;
@@ -1050,7 +1051,7 @@ pub fn post_web_prompt(api: &LocalApi, payload: &Value) -> Result<Value, DaemonC
     optional_resource_id(obj, "thread_id")?;
     let body = encode_json_body(payload)?;
     let reply = request_object_client_deadline(
-        api, "POST", "/v1/prompt", Some(&body), false, Duration::from_secs(120),
+        api, "POST", "/v1/prompt", Some(&body), false, GENERATION_DEADLINE,
     )?;
     Ok(Value::Object(reply))
 }
@@ -1073,7 +1074,9 @@ pub fn post_harness_prompt(api: &LocalApi, payload: &Value) -> Result<Value, Dae
         }
     }
     let body = encode_json_body(payload)?;
-    let mut reply = request_object_client(api, "POST", HARNESS_PROMPT_ROUTE, Some(&body))?;
+    let mut reply = request_object_client_deadline(
+        api, "POST", HARNESS_PROMPT_ROUTE, Some(&body), true, GENERATION_DEADLINE,
+    )?;
     reply.remove("schema_version");
     if !reply.get("request_id").is_some_and(Value::is_string) {
         return Err(DaemonClientError::new(DaemonErrorCode::MalformedResponse));
@@ -1920,6 +1923,8 @@ mod tests {
         );
 
         let (port, heads) = serve(1, |_| {
+            // Generation can outlast the ordinary IPC budget.
+            std::thread::sleep(IO_DEADLINE + Duration::from_millis(200));
             http(
                 "200 OK",
                 br#"{"schema_version":1,"request_id":"hp-1234","target":"bonsai","model":"qwen","content":"ok","finish_reason":"stop","usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4},"elapsed_ms":12}"#,

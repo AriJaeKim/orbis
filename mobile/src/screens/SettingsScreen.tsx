@@ -94,7 +94,7 @@ function GrantsEditor({ client }: { client: DaemonClient }) {
           || result.sha256 !== write.original.sha256) {
           throw new Error('Standing Grants changed on the daemon. Reload before editing again.');
         }
-        result = await client.saveGrants(write.content);
+        result = await client.saveGrants(write.content, write.original.sha256);
         if (result.status !== 'verified' || result.content !== write.content) {
           throw new Error('The daemon could not verify the saved document. Reload before editing again.');
         }
