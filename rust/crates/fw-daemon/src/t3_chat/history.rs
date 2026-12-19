@@ -269,7 +269,8 @@ fn bounded(text: &str, limit: Option<usize>) -> (String, usize, bool) {
 }
 
 const MESSAGE_SELECT: &str =
-    "SELECT thread_id,message_id,role,created_at,coalesce(json_extract(payload_json,'$.text'),'')
+    "SELECT thread_id,message_id,role,created_at,coalesce(json_extract(payload_json,'$.text'),''),rowid,
+    substr(json_extract(payload_json,'$.attachments'),1,16384)
     FROM orchestration_v2_projection_messages";
 
 fn stamp(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Value> {
@@ -281,11 +282,15 @@ fn stamp(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Value> {
 
 fn message(row: &rusqlite::Row<'_>, limit: Option<usize>) -> rusqlite::Result<Value> {
     let (content, total, truncated) = bounded(&row.get::<_, String>(4)?, limit);
-    Ok(
-        json!({"thread_id":row.get::<_,String>(0)?,"message_id":row.get::<_,String>(1)?,
+    let mut item = json!({"thread_id":row.get::<_,String>(0)?,"message_id":row.get::<_,String>(1)?,
         "role":row.get::<_,String>(2)?,"created_at":stamp(row,3)?,
-        "content":content,"total_chars":total,"truncated":truncated}),
-    )
+        "content":content,"total_chars":total,"truncated":truncated});
+    let sequence = row.get::<_, i64>(5)?;
+    let images = super::images::names(row.get::<_, Option<String>>(6)?.as_deref());
+    if !images.is_empty() {
+        item["image_paths"] = json!(images.iter().map(|name| format!("t3-images/{sequence}/{name}")).collect::<Vec<_>>());
+    }
+    Ok(item)
 }
 
 // Sort only keys from the covering (thread_id,created_at,message_id) index.

@@ -174,7 +174,7 @@ test("sent photos use portable IDs and inline fallback bytes stay out of saved m
   appendInlineRich(root, message.split("\n\n")[1]);
   window.fwThreadMedia.appendInlineUploads(root, attachments);
   assert.deepEqual(root.children.map(b => b.children[0].src), [
-    "/v1/uploads/att-one.png", attachments[3].data_url
+    "/v1/media/local?path=%2Fv1%2Fuploads%2Fatt-one.png", attachments[3].data_url
   ]);
 });
 
@@ -279,11 +279,20 @@ test("edited dashboard scripts compile in their original scopes", () => {
     if (markers.some(marker => match[1].includes(marker))) new vm.Script(match[1]);
   }
 });
-test("both upload URL forms use the canonical endpoint directly", () => {
+test("Webview drive paths and preencoded local URLs share authenticated thumbnails", () => {
+  const { document, window } = dom();
+  for (const src of ["/C:\\repo\\a b.png", "file:///C:/repo/a%20b.png", "/v1/media/local?path=C%3A%2Frepo%2Fa%20b.png"]) {
+    const root = document.createElement("div");
+    assert.equal(window.fwThreadMedia.append(root, src, "preview"), true);
+    assert.equal(root.children[0].children[0].src, "/v1/media/local?path=C%3A%2Frepo%2Fa%20b.png");
+  }
+});
+
+test("both upload URL forms use authenticated local media", () => {
   const { document, window } = dom();
   for (const prefix of ["api", "v1"]) {
     const root = document.createElement("div");
     window.fwThreadMedia.append(root, "/" + prefix + "/uploads/att-a.png", "photo");
-    assert.equal(root.children[0].children[0].src, "/v1/uploads/att-a.png");
+    assert.equal(root.children[0].children[0].src, "/v1/media/local?path=%2Fv1%2Fuploads%2Fatt-a.png");
   }
 });

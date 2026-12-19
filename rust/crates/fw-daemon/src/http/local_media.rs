@@ -21,6 +21,7 @@ pub(super) fn respond(
     web: Option<&WebHostConfig>,
     daemon: Option<&Path>,
     policy_dir: Option<&Path>,
+    bridge: Option<&Path>,
 ) -> Response {
     let Some(raw) = head
         .query
@@ -36,7 +37,16 @@ pub(super) fn respond(
     // Resolve managed upload references through the same ID validator as POST
     // /v1/prompt. The client never needs the host uploads directory.
     let resolved;
-    let path = if let Some(id) = raw.strip_prefix("/v1/uploads/") {
+    let mut bridge_root = None;
+    let path = if let Some(reference) = raw.strip_prefix("t3-images/") {
+        let Some(dir) = bridge else { return error(403, "media_denied") };
+        let Some(name) = crate::t3_chat::image_file(dir, reference) else {
+            return error(403, "media_denied");
+        };
+        bridge_root = Some(dir.join("attachments"));
+        resolved = dir.join("attachments").join(name);
+        resolved.as_path()
+    } else if let Some(id) = raw.strip_prefix("/v1/uploads/") {
         let Some(dir) = uploads else { return error(403, "media_denied") };
         let Ok(file) = crate::attachments_routes::resolve_upload_id(dir, id) else {
             return error(403, "media_denied");
@@ -80,6 +90,7 @@ pub(super) fn respond(
     let mut allowed = uploads
         .into_iter()
         .map(Path::to_path_buf)
+        .chain(bridge_root)
         .chain(dirs)
         .chain(roots.project_paths().cloned());
     let Some(root) = allowed.find(|base| base.parent().is_some() && path_within_root(path, base)) else {
@@ -326,7 +337,7 @@ mod tests {
         roots.insert("b", repo_b);
         let raw = "GET /v1/media/local?path=output%2Fchart.png HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
         let head = super::super::head::parse_head(raw.as_bytes()).unwrap();
-        let resp = respond(&head, Some(&roots), None, Some(&daemon), None);
+        let resp = respond(&head, Some(&roots), None, Some(&daemon), None, None);
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, PNG);
     }
@@ -440,7 +451,7 @@ mod tests {
         let encoded = art_img.to_str().unwrap().replace('\\', "/");
         let raw_art = format!("GET /v1/media/local?path={encoded} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         let head = super::super::head::parse_head(raw_art.as_bytes()).unwrap();
-        let art_resp = respond(&head, Some(&roots), Some(&web), Some(&daemon), None);
+        let art_resp = respond(&head, Some(&roots), Some(&web), Some(&daemon), None, None);
         assert_eq!(art_resp.status, 200);
         assert_eq!(art_resp.body, PNG);
     }

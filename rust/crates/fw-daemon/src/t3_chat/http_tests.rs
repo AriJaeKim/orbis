@@ -94,6 +94,38 @@ mod t3_chat_pagination {
     }
 
     #[test]
+    fn local_media_serves_only_visible_t3_message_images() {
+        let f = Fixture::new();
+        let dir = f._dir.outside.join("attachments");
+        std::fs::create_dir(&dir).unwrap();
+        let png = b"\x89PNG\r\n\x1a\n";
+        std::fs::write(dir.join("pic.png"), png).unwrap();
+        std::fs::write(dir.join("other.png"), png).unwrap();
+        for role in ["user", "assistant"] {
+            f.db.execute(r#"INSERT INTO orchestration_v2_projection_messages VALUES(
+                ?1,'t:1',?1,?2,'{"text":"","attachments":[
+                {"type":"image","id":"pic","mimeType":"image/png"},
+                {"type":"image","id":"../other","mimeType":"image/png"}]}')"#, params![role,STAMP]).unwrap();
+        }
+        let data = f.json(THREAD);
+        let rows = data["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let paths = row["image_paths"].as_array().unwrap();
+            assert_eq!(paths.len(), 1);
+            let path = paths[0].as_str().unwrap();
+            let url = format!("/v1/media/local?path={path}");
+            let response = f.request(&url);
+            assert_eq!(response.status, 200);
+            assert_eq!(response.body, png);
+            assert!(response.headers.iter().any(|(k,v)| *k == "Content-Type" && v == "image/png"));
+            assert_eq!(f.request(&url.replace("pic.png", "other.png")).status, 403);
+        }
+        f.db.execute("UPDATE orchestration_v2_projection_threads SET archived_at=1", []).unwrap();
+        assert_eq!(f.request("/v1/media/local?path=t3-images/1/pic.png").status, 403);
+    }
+
+    #[test]
     fn list_previews_redact_tokens_split_at_display_limits() {
         let f = Fixture::new();
         let token = ["sk-", &"x".repeat(32)].concat();

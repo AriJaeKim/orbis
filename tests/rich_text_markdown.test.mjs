@@ -283,7 +283,7 @@ test("chat lists and backticked host paths preview through local media", () => {
     "Inline path `artifacts/render.png` in text.",
   ].join("\n"));
   assert.deepEqual(container.querySelectorAll("img").map(img => img.src), [
-    "/v1/uploads/att-example.jpg",
+    "/v1/media/local?path=%2Fv1%2Fuploads%2Fatt-example.jpg",
     "/v1/media/local?path=output%2Fchart.png",
     "/v1/media/local?path=media%2Fframe.webp",
     "/v1/media/local?path=C%3A%2Fworkspace%2Fframe%2001.png",
