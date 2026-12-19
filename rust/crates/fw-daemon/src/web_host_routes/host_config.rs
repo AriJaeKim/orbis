@@ -229,6 +229,7 @@ impl WebHostConfig {
     pub fn new() -> Self {
         Self {
             demo_mode: false,
+            bundled_web_ui: false,
             web_ui_index_path: None,
             ui_dir: None,
             max_web_ui_bytes: DEFAULT_MAX_WEB_UI_BYTES,
@@ -317,11 +318,11 @@ impl WebHostConfig {
         self
     }
 
-    /// Returns `true` when either a Vite/Tauri `ui_dir` bundle directory or a
-    /// legacy single-file `web_ui_index_path` is configured.
+    /// Only a configured disk bundle, explicitly enabled embedded UI or demo
+    /// host serves browser content. A default disabled config stays inert.
     #[must_use]
     pub fn has_web_ui(&self) -> bool {
-        self.ui_dir.is_some() || self.web_ui_index_path.is_some()
+        self.bundled_web_ui || self.demo_mode || self.ui_dir.is_some() || self.web_ui_index_path.is_some()
     }
 
     /// Returns the effective `index.html` path (`<ui_dir>/index.html` when present,

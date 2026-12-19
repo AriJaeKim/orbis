@@ -50,7 +50,8 @@
     note.className = "fw-subthreads-note";
     body.append(search, list, note);
     el.append(toggle, body);
-    const state = { el, tid: String(tid ?? ""), agents: new Map(), opts: {}, toggle, count, running, body, search, list, note };
+    const state = { el, tid: String(tid ?? ""), agents: new Map(), opts: {}, live: new Set(), groups: new Map(),
+      toggle, count, running, body, search, list, note };
     const setOpen = open => {
       el.classList.toggle("is-open", open);
       toggle.setAttribute("aria-expanded", String(open));
@@ -61,83 +62,150 @@
       const open = !el.classList.contains("is-open");
       setOpen(open);
       storeOpen(open);
+      if (open) paint(state);
+      else {
+        state.list.replaceChildren();
+        for (const wrap of state.groups.values()) wrap.replaceChildren(wrap.firstChild);
+      }
     });
     search.addEventListener("input", () => paint(state));
     return state;
   }
 
-  function row(doc, agent, info, opts, now) {
-    const T = root.fwThreadTranscript;
+  function makeRow(doc, id) {
     const item = doc.createElement("button");
     item.type = "button";
     item.className = "fw-subthreads-row";
-    item.dataset.subagentId = agentId(agent);
+    item.dataset.subagentId = id;
     const led = doc.createElement("span");
-    led.className = "led " + (info.tone || "muted");
     const name = doc.createElement("span");
     name.className = "fw-subthreads-title";
-    name.textContent = agentTitle(agent);
-    name.title = name.textContent;
     const badge = doc.createElement("span");
-    badge.className = "fw-chat-subagent-status is-" + (info.tone || "muted");
-    badge.textContent = info.label || "Unknown";
     const meta = doc.createElement("span");
     meta.className = "fw-subthreads-meta mono";
     const model = doc.createElement("span");
-    model.textContent = agent.model ? agent.model + " · " : "";
-    // Same clock class as the inline cards, so the stream's tick advances running rows.
     const clock = doc.createElement("span");
     clock.className = "fw-chat-subagent-elapsed";
-    clock.textContent = T?.elapsed ? T.elapsed(agent, info.running, now) : "";
-    const start = T?.time ? T.time(agent.started_at ?? agent.created_at) : NaN;
-    if (info.running && Number.isFinite(start)) clock.dataset.startedMs = String(start);
     meta.append(model, clock);
     item.append(led, name, badge, meta);
-    const open = opts.open?.(agent);
-    if (typeof open === "function") item.addEventListener("click", open);
-    else item.disabled = true;
+    const view = { item, led, name, badge, model, clock };
+    item.addEventListener("click", event => view.open?.call(item, event));
+    return view;
+  }
+
+  function text(el, value) {
+    if (el.textContent !== value) el.textContent = value;
+  }
+
+  function row(state, entry, now) {
+    const { agent, info } = entry;
+    const view = entry.view ||= makeRow(state.el.ownerDocument, agentId(agent));
+    const { item, led, name, badge, model, clock } = view;
+    const tone = info.tone || "muted";
+    if (tone !== view.tone) {
+      led.className = "led " + tone;
+      badge.className = "fw-chat-subagent-status is-" + tone;
+      view.tone = tone;
+    }
+    const title = agentTitle(agent);
+    if (name.title !== title) name.title = name.textContent = title;
+    text(badge, info.label || "Unknown");
+    text(model, agent.model ? agent.model + " · " : "");
+    const T = root.fwThreadTranscript;
+    text(clock, T?.elapsed ? T.elapsed(agent, info.running, now) : "");
+    const start = info.running && T?.time ? T.time(agent.started_at ?? agent.created_at) : NaN;
+    if (Number.isFinite(start)) {
+      if (clock.dataset.startedMs !== String(start)) clock.dataset.startedMs = String(start);
+    } else if (clock.hasAttribute("data-started-ms")) clock.removeAttribute("data-started-ms");
+    const open = state.opts.open?.(agent);
+    view.open = typeof open === "function" ? open : null;
+    if (item.disabled !== !view.open) item.disabled = !view.open;
     return item;
   }
 
-  function group(doc, title, rows) {
-    const wrap = doc.createElement("div");
-    wrap.className = "fw-subthreads-group";
-    const head = doc.createElement("div");
-    head.className = "fw-subthreads-group-head";
-    head.textContent = title + " (" + rows.length + ")";
-    wrap.append(head, ...rows);
+  // Preserve matching nodes, including focus, when a poll returns the same order.
+  function place(parent, nodes) {
+    let next = parent.firstChild, kept;
+    for (const node of nodes) {
+      // A disappearing predecessor should not detach the remaining focused row.
+      if (next && next !== node) {
+        kept ||= new Set(nodes);
+        while (next && !kept.has(next)) {
+          const stale = next;
+          next = next.nextSibling;
+          stale.remove();
+        }
+      }
+      if (node === next) next = next.nextSibling;
+      else parent.insertBefore(node, next);
+    }
+    while (next) {
+      const stale = next;
+      next = next.nextSibling;
+      stale.remove();
+    }
+  }
+
+  function group(state, title, rows) {
+    let wrap = state.groups.get(title);
+    if (!wrap) {
+      const doc = state.el.ownerDocument;
+      wrap = doc.createElement("div");
+      wrap.className = "fw-subthreads-group";
+      const head = doc.createElement("div");
+      head.className = "fw-subthreads-group-head";
+      wrap.append(head);
+      state.groups.set(title, wrap);
+    }
+    text(wrap.firstChild, title + " (" + rows.length + ")");
+    place(wrap, [wrap.firstChild, ...rows]);
     return wrap;
   }
 
-  function paint(state, now = Date.now()) {
-    const doc = state.el.ownerDocument;
-    const describe = state.opts.describe || (() => ({ label: "", tone: "muted", running: false }));
-    const all = [...state.agents.values()].map(agent => ({ agent, info: describe(agent) }));
-    const runningCount = all.filter(x => x.info.running).length;
-    const total = Math.max(Number(state.opts.total) || 0, all.length);
-    state.count.textContent = String(total);
-    state.running.textContent = runningCount ? runningCount + " running" : "";
-    state.running.hidden = !runningCount;
-    state.search.hidden = all.length < FILTER_MIN_ROWS;
+  const bucket = info => info.running ? "Running" : info.idle ? "Idle" : "Completed";
+  function put(state, key, agent, previous) {
+    const info = state.opts.describe?.(agent) || {};
+    const entry = { agent, info, view: previous?.view };
+    state.agents.set(key, entry);
+    if (info.running) state.live.add(key);
+    else state.live.delete(key);
+    return entry;
+  }
+
+  function paint(state, changed = null) {
+    const size = state.agents.size;
+    const total = Math.max(Number(state.opts.total) || 0, size);
+    const running = state.live.size;
+    text(state.count, String(total));
+    text(state.running, running ? running + " running" : "");
+    if (state.running.hidden !== !running) state.running.hidden = !running;
+    if (state.el.hidden !== !size) state.el.hidden = !size;
+    if (state.body.hidden) return;
+    const now = Date.now();
+    if (state.search.hidden !== (size < FILTER_MIN_ROWS)) state.search.hidden = size < FILTER_MIN_ROWS;
     const query = state.search.hidden ? "" : state.search.value.trim().toLowerCase();
-    const shown = query
-      ? all.filter(({ agent, info }) => [agentTitle(agent), agent.model, info.label, agentId(agent)]
-        .some(v => String(v ?? "").toLowerCase().includes(query)))
-      : all;
-    const live = shown.filter(x => x.info.running).map(x => row(doc, x.agent, x.info, state.opts, now));
-    // Idle (queued or waiting) children are not running: they get their own group.
-    const idle = shown.filter(x => !x.info.running && x.info.idle).map(x => row(doc, x.agent, x.info, state.opts, now));
-    const done = shown.filter(x => !x.info.running && !x.info.idle).map(x => row(doc, x.agent, x.info, state.opts, now));
+    if (changed?.view?.item.isConnected && !query && state.list.contains(changed.view.item)) {
+      row(state, changed, now);
+      return;
+    }
+    const rows = { Running: [], Idle: [], Completed: [] };
+    for (const entry of state.agents.values()) {
+      const { agent, info } = entry;
+      if (query && ![agentTitle(agent), agent.model, info.label, agentId(agent)]
+        .some(v => String(v ?? "").toLowerCase().includes(query))) continue;
+      rows[bucket(info)].push(row(state, entry, now));
+    }
     const groups = [];
-    if (live.length) groups.push(group(doc, "Running", live));
-    if (idle.length) groups.push(group(doc, "Idle", idle));
-    if (done.length) groups.push(group(doc, "Completed", done));
-    state.list.replaceChildren(...groups);
+    for (const [title, items] of Object.entries(rows)) {
+      if (items.length) groups.push(group(state, title, items));
+      else state.groups.delete(title);
+    }
+    place(state.list, groups);
     const notes = [];
-    if (query && !shown.length) notes.push("No subthreads match \u201c" + state.search.value.trim() + "\u201d.");
-    if (state.opts.truncated || total > all.length) notes.push("Showing the newest " + all.length + " of " + total + ".");
-    state.note.textContent = notes.join(" ");
-    state.note.hidden = !notes.length;
+    if (query && !groups.length) notes.push("No subthreads match \u201c" + state.search.value.trim() + "\u201d.");
+    if (state.opts.truncated || total > size) notes.push("Showing the newest " + size + " of " + total + ".");
+    text(state.note, notes.join(" "));
+    if (state.note.hidden !== !notes.length) state.note.hidden = !notes.length;
   }
 
   // Build or reuse the tray for this stream and thread. Call before the stream is
@@ -153,17 +221,29 @@
     const doc = stream.ownerDocument;
     state.refocus = doc.activeElement === state.search
       ? [state.search.selectionStart, state.search.selectionEnd] : null;
-    state.agents = new Map(list.map(agent => [agentId(agent) || Math.random().toString(36), agent]));
+    state.focusedRow = state.el.contains(doc.activeElement) && doc.activeElement?.matches(".fw-subthreads-row")
+      ? doc.activeElement : null;
+    const previous = state.agents;
+    state.agents = new Map();
+    state.live.clear();
     state.opts = opts;
+    for (const agent of list) {
+      const key = agentId(agent) || Symbol();
+      put(state, key, agent, previous.get(key));
+    }
     paint(state);
-    state.el.hidden = !state.agents.size;
     return state.el;
   }
 
   function mount(stream, el) {
     if (!stream || !el) return;
-    stream.prepend(el);
+    if (stream.firstChild !== el) stream.prepend(el);
     const state = trays.get(stream);
+    if (state?.el === el && state.focusedRow) {
+      const row = state.focusedRow;
+      state.focusedRow = null;
+      if (!row.disabled && el.contains(row) && stream.ownerDocument.activeElement !== row) row.focus({ preventScroll: true });
+    }
     if (state?.el === el && state.refocus) {
       state.search.focus();
       try { state.search.setSelectionRange(...state.refocus); } catch { /* non-text input */ }
@@ -182,17 +262,26 @@
     } else if (state.tid !== threadKey) {
       return false;
     }
-    const added = !state.agents.has(agentId(agent));
-    state.agents.set(agentId(agent), agent);
-    const total = (Number(state.opts.total) || 0) + (added ? 1 : 0);
+    const key = agentId(agent);
+    const previous = state.agents.get(key);
+    const before = state.opts;
+    const total = (Number(before.total) || 0) + (previous ? 0 : 1);
     state.opts = {
-      ...state.opts,
+      ...before,
       ...opts,
-      total: Math.max(total, state.agents.size),
-      truncated: opts?.truncated === true || state.opts.truncated === true,
+      total: Math.max(total, state.agents.size + (previous ? 0 : 1)),
+      truncated: opts?.truncated === true || before.truncated === true,
     };
-    paint(state);
-    state.el.hidden = false;
+    const sameRules = before.describe === state.opts.describe && before.open === state.opts.open;
+    if (before.describe !== state.opts.describe) {
+      for (const [id, entry] of state.agents) {
+        if (id !== key) put(state, id, entry.agent, entry);
+      }
+    }
+    const next = put(state, key, agent, previous);
+    const patch = sameRules && previous && bucket(next.info) === bucket(previous.info)
+      && before.truncated === state.opts.truncated;
+    if (!patch || !state.body.hidden) paint(state, patch ? next : null);
     if (!state.el.isConnected) mount(stream, state.el);
     return true;
   }

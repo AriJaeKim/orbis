@@ -30,8 +30,10 @@ use std::{
 #[derive(Debug, Clone)]
 pub struct ThreadStore {
     pub(crate) registry: crate::model_registry::ModelRegistry,
+    pub(super) listing: std::sync::Arc<std::sync::Mutex<super::listing::ListingCache>>,
     pub(super) logs: super::verified_log::LogCache,
     pub(super) threads_dir: PathBuf,
+    pub(super) delegate_cache: super::delegates::DelegateCache,
     pub(super) delegates_dir: PathBuf,
     pub(super) permission_ceilings_dir: PathBuf,
     pub(super) max_thread_log_bytes: u64,
@@ -67,8 +69,10 @@ impl ThreadStore {
         ensure_dir_no_reparse(&clear_events_dir)?;
         let store = Self {
             registry: crate::model_registry::ModelRegistry::new(state_dir),
+            listing: Default::default(),
             logs: Default::default(),
             threads_dir,
+            delegate_cache: Default::default(),
             delegates_dir,
             permission_ceilings_dir,
             max_thread_log_bytes: MAX_THREAD_LOG_BYTES,
@@ -208,11 +212,23 @@ impl ThreadStore {
     }
 
     pub(super) fn read_preferences(&self, id: &str) -> Result<ThreadPreferences, StoreError> {
-        const MAX_PREFERENCES_BYTES: usize = 4096;
-        match read(&self.preferences_path(id), MAX_PREFERENCES_BYTES) {
-            Ok(raw) => parse_strict_record(&raw, MAX_PREFERENCES_BYTES),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ThreadPreferences::default()),
+        Self::parse_preferences(self.preference_bytes(id)?.as_deref())
+    }
+
+    pub(super) fn preference_bytes(&self, id: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        match read(&self.preferences_path(id), Self::MAX_PREFERENCES_BYTES) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
+        }
+    }
+
+    const MAX_PREFERENCES_BYTES: usize = 4096;
+
+    pub(super) fn parse_preferences(raw: Option<&[u8]>) -> Result<ThreadPreferences, StoreError> {
+        match raw {
+            Some(bytes) => parse_strict_record(bytes, Self::MAX_PREFERENCES_BYTES),
+            None => Ok(ThreadPreferences::default()),
         }
     }
 

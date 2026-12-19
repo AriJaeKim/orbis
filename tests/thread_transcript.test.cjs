@@ -187,3 +187,48 @@ test("renderConversation marks finished and running T3 children and offers expan
   ctx.renderConversation("t3:parent", {}, [{ message_id: "m1", role: "assistant", content: "Head", truncated: true }], [], true);
   assert.equal(ctx.stream.querySelector(".orch-entry").dataset.rawMessage, "Head [truncated]");
 });
+
+test("long traces expand without splitting a word and show failure output safely", t => {
+  const ctx = client(t, true);
+  const summary = "check ".repeat(39) + "uninterrupted 🧪 tail";
+  ctx.renderConversation("t3:1", {}, messages, [], true, [
+    { id: "r", type: "reasoning", summary, updated_at: now },
+    { id: "c", type: "command_execution", summary, status: "failed", exit_code: 17,
+      stderr: "<img src=x>", output: "log", updated_at: now },
+  ]);
+  const rows = ctx.stream.querySelectorAll(".fw-trace-row");
+  assert.equal(rows.length, 2);
+  for (const row of rows) {
+    assert.match(row.querySelector("summary").textContent, /check…/);
+    row.querySelector("summary").click();
+    assert.ok(row.open);
+    assert.ok(row.querySelector(".fw-trace-row-detail").textContent.startsWith(summary));
+    row.querySelector("summary").click();
+    assert.equal(row.open, false);
+  }
+  assert.match(rows[1].textContent, /Exit code 17\nstderr\n<img src=x>\nOutput\nlog/);
+  assert.equal(rows[1].querySelector("img"), null);
+});
+
+test("delegate traces open the exact T3 child and retain its model and title", t => {
+  const ctx = client(t, true);
+  const child = "thread:delegated-task:command%3A1";
+  let opened;
+  ctx.__fwLoadChatThread = id => { opened = id; };
+  ctx.renderConversation("t3:1", {}, messages, [], true, [
+    { id: "d", type: "dynamic_tool", summary: "t3-code.delegate_task", task_title: "Check",
+      provider: "codex", model: "astra", child_thread_id: child, updated_at: now },
+  ]);
+  const row = ctx.stream.querySelector(".fw-trace-row");
+  assert.equal(row.querySelector(".fw-trace-title").textContent, "Check · codex / astra");
+  row.querySelector(".orch-starter-chip").click();
+  assert.equal(opened, "t3:" + child);
+});
+
+test("children follow parents and orphans and cycles remain accessible once", t => {
+  const ctx = client(t, true);
+  const items = [["child","parent"], ["parent"], ["orphan","outside"], ["a","b"], ["b","a"]]
+    .map(([id, parent_thread_id]) => ({ id, parent_thread_id }));
+  assert.deepEqual(Array.from(ctx.fwThreadTranscript.nested(items), x => x.id),
+    ["parent", "child", "orphan", "a", "b"]);
+});

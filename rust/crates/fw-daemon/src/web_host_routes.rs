@@ -410,6 +410,8 @@ pub struct WebHostConfig {
     pub(crate) journal: Option<Arc<durable_turn::Journal>>,
     pub(crate) accept_prompt: Option<Arc<dyn Fn(Response) + Send + Sync>>,
     pub(crate) demo_mode: bool,
+    /// Explicitly enabled with no configured or discovered disk bundle.
+    pub(crate) bundled_web_ui: bool,
     pub web_ui_index_path: Option<PathBuf>,
     pub ui_dir: Option<PathBuf>,
     pub max_web_ui_bytes: usize,
@@ -7217,6 +7219,15 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         assert_eq!(nested_tool_done.len(), 1);
         assert_eq!(nested_tool_done[0].kind, "tool_result");
         assert_eq!(nested_tool_done[0].detail, "0.45s");
+        let result = parse_cli_stream_line(
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.77,"stdout":"hello"}}"#,
+        );
+        assert_eq!(result[0].detail, "0.77s\nhello");
+        assert_eq!(result[0].clone().normalized().tool_call_id.as_deref(), Some("agy-step-2"));
+        assert_eq!(nested_tool_active[0].tool_call_id, result[0].tool_call_id);
+        assert!(parse_cli_stream_line(
+            r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response"}}"#,
+        ).is_empty());
         let nested_delta = parse_cli_stream_line(
             r#"{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hello"}}"#,
         );

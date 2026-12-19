@@ -10,7 +10,7 @@ const vm = require("node:vm");
 const { createHash, webcrypto } = require("node:crypto");
 
 const html = readFileSync(path.join(__dirname, "..", "web", "index.html"), "utf8");
-const OPEN = '<script id="fwReviewProcessScript" src="assets/review_process_ui.js"></script>';
+const OPEN = '<script id="fwReviewProcessScript" src="/assets/review_process_ui.js"></script>';
 const start = html.indexOf(OPEN);
 const source = readFileSync(path.join(__dirname, "..", "web", "assets", "review_process_ui.js"), "utf8");
 const SEED_ID = "three-model-blind";

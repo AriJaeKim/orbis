@@ -371,12 +371,32 @@ test("delegate wake link renders in the docked stream and binds the stream once"
   assert.match(ctx.orchStream.children[0].children.find(el => el.className === "fw-md").innerHTML, /class="fw-t3-wake-link"/);
 });
 
+test("idle T3 polls skip parsing and rendering, and a new chat starts without a tag", async () => {
+  const tags = [];
+  let parsed = 0;
+  const ctx = nativeChat(async (url, init) => {
+    const tag = init.headers?.["If-None-Match"];
+    tags.push(tag);
+    if (tag) return { status: 304, json() { parsed++; } };
+    return { ok: true, headers: { get: name => name === "ETag" ? '"page"' : null },
+      json() { parsed++; return { messages: [{ role: "assistant", content: url }] }; } };
+  });
+  await ctx.loadThread("t3:one", null, { id: "one" });
+  const row = ctx.orchStream.children[0];
+  await ctx.refreshNativeT3(ctx.window.__fwCurrentT3());
+  assert.equal(parsed, 1);
+  assert.equal(ctx.orchStream.children[0], row);
+  await ctx.loadThread("t3:two", null, { id: "two" });
+  assert.deepEqual(tags, [undefined, '"page"', undefined]);
+});
+
 test("a cut T3 reply expands in place from the single-message route and stays expanded across polls", async () => {
   const requests = [];
   const page = { messages: [{ message_id: "m/1", role: "assistant", content: "Head", truncated: true, total_chars: 9 }] };
-  const ctx = nativeChat(async url => {
+  const ctx = nativeChat(async (url, init) => {
     requests.push(url);
-    return { ok: true, json: async () => url.includes("/messages/")
+    if (requests.length === 3) assert.equal(init.headers?.["If-None-Match"], undefined);
+    return { ok: true, headers: { get: () => '"preview"' }, json: async () => url.includes("/messages/")
       ? { message_id: "m/1", content: "Head tail", total_chars: 9, truncated: false } : page };
   });
   await ctx.loadThread("t3:work", null, { id: "work" });

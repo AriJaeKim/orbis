@@ -11,6 +11,8 @@ pub struct PromptTraceEvent {
     pub status: String,
     pub elapsed_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rag_engine: Option<String>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub(super) execution: Option<Value>,
@@ -63,6 +65,7 @@ impl PromptTraceEvent {
             detail: bound_redacted_text(detail, MAX_TRACE_DETAIL_CHARS),
             status: norm_status.to_owned(),
             elapsed_ms,
+            tool_call_id: None,
             execution: None,
             rag_engine: None,
             rag_hits: None,
@@ -114,6 +117,7 @@ impl PromptTraceEvent {
         if let Some(fields) = self.execution {
             base = base.with_execution(fields);
         }
+        base.tool_call_id = self.tool_call_id.map(|id| bound_redacted_text(&id, MAX_TRACE_TITLE_CHARS));
         base.rag_engine = self
             .rag_engine
             .map(|v| bound_redacted_text(&v, MAX_TRACE_TITLE_CHARS));

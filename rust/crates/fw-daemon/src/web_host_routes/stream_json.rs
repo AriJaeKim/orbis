@@ -14,6 +14,25 @@ pub(super) fn compact_json_or_str(val: &Value) -> String {
     }
 }
 
+pub(super) fn agy_tool_result_detail(
+    step_obj: &Map<String, Value>,
+    tool_info: Option<&Map<String, Value>>,
+) -> String {
+    let dur_detail = step_obj
+        .get("duration_seconds")
+        .and_then(Value::as_f64)
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .map(|s| format!("{s:.2}s"))
+        .unwrap_or_default();
+    let output = ["error", "stdout", "output", "result", "stderr"]
+        .iter()
+        .filter_map(|key| step_obj.get(*key).or_else(|| tool_info?.get(*key)))
+        .map(compact_json_or_str)
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or_default();
+    format!("{dur_detail}\n{output}").trim().to_owned()
+}
+
 pub(super) fn format_tool_call_event(
     name: &str,
     input: Option<&Value>,

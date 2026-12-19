@@ -69,10 +69,13 @@ mod t3_chat_pagination {
             self.db.execute("INSERT INTO orchestration_v2_projection_messages VALUES(?1,?2,'assistant',?3,json_object('text',?4))",params![id,thread,at,text]).unwrap();
         }
         fn request(&self, path: &str) -> Response {
+            self.request_with_headers(path, "")
+        }
+        fn request_with_headers(&self, path: &str, extra: &str) -> Response {
             let st = t3_quota_status(NOW);
             let p = providers();
             route_with_live_services(
-                &get(path, &auth(&format!("Bearer {TOKEN}"))),
+                &get(path, &(auth(&format!("Bearer {TOKEN}")) + extra)),
                 &Snapshot {
                     status: &st,
                     providers: &p,
@@ -92,6 +95,44 @@ mod t3_chat_pagination {
             );
             body(&response)
         }
+    }
+
+    #[test]
+    fn thread_detail_revalidates_until_history_changes() {
+        let f = Fixture::new();
+        let first = f.request(THREAD);
+        assert_eq!(first.status, 200);
+        let tag = first.header("ETag").unwrap();
+        assert_eq!(tag, etag(&first.body));
+        let headers = format!("If-None-Match: {tag}\r\n");
+        let hit = f.request_with_headers(THREAD, &headers);
+        assert_eq!(hit.status, 304);
+        assert_eq!(hit.header("ETag"), Some(tag));
+        assert!(hit.body.is_empty());
+
+        f.insert("t:1", "m1", STAMP, "New reply");
+        let changed = f.request_with_headers(THREAD, &headers);
+        assert_eq!(changed.status, 200);
+        assert_ne!(changed.header("ETag").unwrap(), tag);
+        assert_eq!(body(&changed)["messages"][0]["content"], "New reply");
+    }
+
+    #[test]
+    fn completed_child_round_trips_through_encoded_chat_route() {
+        let f = Fixture::new();
+        let id = "thread:delegated-task:command%3A1";
+        f.db.execute("INSERT INTO orchestration_v2_projection_threads VALUES(
+            ?1,'Review','p',2,json_object('lineage',json_object('parentThreadId','t:1',
+            'relationshipToParent','subagent')),NULL,NULL)", [id]).unwrap();
+        f.db.execute("INSERT INTO orchestration_v2_projection_subagents VALUES(
+            'agent','t:1','completed',2,'{}',?1,2)", [id]).unwrap();
+        f.insert(id, "message", STAMP, "Review finished");
+        let list = f.json("/v1/integrations/t3/threads");
+        assert_eq!(list["threads"][0]["parent_thread_id"], "t:1");
+        assert_eq!(f.json(THREAD)["subagents"][0]["child_thread_id"], id);
+        let child = f.json("/v1/integrations/t3/threads/thread%3Adelegated-task%3Acommand%253A1");
+        assert_eq!(child["parent_thread_id"], "t:1");
+        assert_eq!(child["messages"][0]["content"], "Review finished");
     }
 
     #[test]

@@ -35066,7 +35066,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         iconEl.innerHTML = meta.svg;
       }
       const titleEl = det.querySelector(".fw-trace-title");
-      if (titleEl) titleEl.textContent = title;
+      if (titleEl) {
+        titleEl.textContent = ev.preview ? title + " · " + ev.preview : title;
+        if (ev.preview || ev.childThreadId) {
+          titleEl.style.whiteSpace = "normal";
+          titleEl.style.overflowWrap = "anywhere";
+        }
+      }
 
       const badgeEl = det.querySelector(".fw-trace-badge");
       if (badgeEl) {
@@ -35206,6 +35212,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       body.className = "fw-trace-row-detail mono";
 
       det.append(sum, body);
+      if (ev.childThreadId) {
+        const link = document.createElement("button");
+        link.type = "button";
+        link.className = "orch-starter-chip";
+        link.textContent = "Open child thread →";
+        link.addEventListener("click", () => window.__fwLoadChatThread("t3:" + ev.childThreadId));
+        det.appendChild(link);
+      }
       return updateTraceRowElement(det, ev);
     }
 
@@ -35593,6 +35607,18 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       wrap.append(top, meta, traceFeed, thinkDetails, tasksDetails);
 
       let traceScrollPending = false;
+      let executionPhase = "";
+      function setExecutionPhase(phase) {
+        if (phase === executionPhase) return;
+        executionPhase = phase;
+        phaseBadge.textContent = phase;
+        latestWorkSnapshot.phase = phase;
+        const task = latestWorkSnapshot.tasks.find(t => t.label.startsWith("Model execution ("));
+        if (task) {
+          task.detail = phase;
+          renderTasksList(latestWorkSnapshot.tasks);
+        }
+      }
       let tracePinnedTop = null;
       function followTrace() {
         traceScrollPending = false;
@@ -35613,6 +35639,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         let status = String(raw.status || (kind === "error" ? "error" : (kind === "done" || kind === "tool_result" ? "ok" : "running"))).toLowerCase();
         let title = String(raw.title || raw.stage || raw.name || (kind === "delta" ? "Streaming output" : kind)).trim();
         let detail = String(raw.detail ?? raw.text ?? raw.delta ?? "");
+        if (kind === "thinking" && detail.trim() === "Planning next step") return;
+        if (kind === "tool_result") {
+          if (status === "failed" || raw.ok === false) status = "error";
+          const output = raw.stdout || raw.aggregated_output || raw.stderr;
+          if (output && !detail.includes(output)) detail = [detail, output].filter(Boolean).join("\n");
+        }
         const evId = raw.call_id || raw.tool_call_id || raw.id || raw.event_id || "";
         if (kind === "rag") {
           const outcome = String(raw.rag_status || detail.match(/\bstatus=(\w+)/i)?.[1] || status).toLowerCase();
@@ -35669,17 +35701,22 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           }
         }
 
-        if (kind === "done") {
-          traceEvents.forEach((prev) => {
-            if (prev.status === "running") {
-              prev.status = "ok";
-              if (prev._el) updateTraceRowElement(prev._el, prev);
-            }
-          });
+        const terminal = kind === "done" || kind === "error";
+        if (terminal || ["thinking", "status", "tool_call", "tool_result"].includes(kind) ||
+            (kind === "delta" && traceEvents.at(-1)?.kind !== "delta")) {
+          for (const prev of traceEvents) {
+            if (prev.status !== "running" || (!terminal && !["thinking", "status"].includes(prev.kind))) continue;
+            prev.status = terminal && status === "error" ? "error" : "ok";
+            if (prev._el) updateTraceRowElement(prev._el, prev);
+          }
         }
 
         const rowKey = evId && (kind === "delta" || kind === "done" ? kind + ":" + evId : String(evId));
         let target = rowKey ? traceRowById.get(rowKey) : null;
+        if (kind === "tool_result" && !evId) {
+          const open = row => row.kind === "tool_call" && row.status === "running";
+          target = traceEvents.find(row => open(row) && row.title === title) || traceEvents.find(open);
+        }
         if (!target && kind === "delta" && traceEvents.length) {
           const last = traceEvents[traceEvents.length - 1];
           if (last && last.kind === "delta" && last.status === "running" && !last.id && !evId) {
@@ -35687,7 +35724,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           }
         }
 
-        if (target) {
+        if (kind === "tool_result" && target?.kind === "tool_call") {
+          const command = target.command ?? target.detail;
+          target.command = command;
+          target.status = status;
+          target.detail = [command, detail !== command && detail].filter(Boolean).join("\n");
+          target.preview = detail !== command ? detail.replace(/\s+/g, " ").slice(0, 120) : "";
+          if (target._el) updateTraceRowElement(target._el, target);
+        } else if (target) {
           if (title && kind !== "delta") target.title = title;
           if (detail) {
             target.detail = kind === "delta" ? (target.detail || "") + detail : detail;
@@ -35703,6 +35747,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           traceFeed.appendChild(rowEl);
         }
 
+        if (kind === "tool_call" || kind === "tool_result") {
+          setExecutionPhase(traceEvents.some(row => row.kind === "tool_call" && row.status === "running")
+            ? "Running tool" : "Executing");
+        } else if (kind === "thinking") setExecutionPhase("Thinking");
+        else if (kind === "delta") setExecutionPhase("Responding");
+        else if (kind === "status" && /^(Running .+ CLI|Session \u00b7)/i.test(title)) setExecutionPhase("Executing");
         traceFeed.hidden = traceEvents.length === 0;
         fwRecentWork(wrap, { traceEvents });
         if (traceEvents.length > 0 && !thinkDetails.dataset.userToggled) {
@@ -36105,7 +36155,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
           // Build real Thinking / Phase / Telemetry lines
           const thinkingLines = [];
-          const phaseStr = (statusData && (statusData.phase || statusData.stage || statusData.status_text))
+          const phaseStr = executionPhase || (statusData && (statusData.phase || statusData.stage || statusData.status_text))
             || (liveDataSnap && liveDataSnap.prompt_trace && liveDataSnap.prompt_trace.phase)
             || (statusData && statusData.connected ? "Executing" : "Routing");
           phaseBadge.textContent = String(phaseStr).slice(0, 28);
@@ -67112,6 +67162,7 @@ function fwRecentWork(host, work) {
       snippet: String(d.summary || d.prompt || d.task || "").slice(0, 120),
       updated_at: d.updated_at || d.finished_at || d.started_at || d.created_at || "",
       _isDelegateEntry: true,
+      parent_thread_id: d.parent_thread_id,
       _delegateId: delId,
       _delegateThreadId: delTid
     };
@@ -67610,11 +67661,14 @@ function fwRecentWork(host, work) {
   const t3Status = document.getElementById("t3Bridge");
   let t3Page = [], t3Next = null, t3Loading = false, t3Error = "";
   const T3_SEND_TIMEOUT_MS = 30_000; // Includes the daemon CLI deadline and network latency.
-  async function t3Request(path, body, signal) {
+  async function t3Request(path, body, signal, poll) {
     const init = { credentials: "same-origin", cache: "no-store" };
     if (body) Object.assign(init, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     if (signal) init.signal = signal;
+    if (poll?.etag) init.headers = { "If-None-Match": poll.etag };
     const response = await fetch(path, init);
+    if (poll && response.status === 304) return null;
+    if (poll) poll.etag = response.headers?.get("ETag");
     const data = await response.json();
     if (!response.ok) throw new Error(data.error?.code || data.error || "T3 unavailable");
     return data;
@@ -67703,12 +67757,28 @@ function fwRecentWork(host, work) {
       }).filter(x => x.text);
     });
   }
+  const T3_FIRST_PAGE_TTL_MS = 2500;
+  let t3FirstPending, t3FirstPage, t3FirstExpiresMs = 0;
+  function t3ListPage(offset = 0, force = false) {
+    if (offset) return t3Request(T3_THREADS + "?offset=" + offset);
+    if (t3FirstPending) return t3FirstPending;
+    if (force) t3FirstExpiresMs = 0;
+    if (Date.now() < t3FirstExpiresMs) return Promise.resolve(t3FirstPage);
+    t3FirstPending = t3Request(T3_THREADS + "?offset=0").then(page => {
+      if (Array.isArray(page?.threads)) {
+        t3FirstPage = page;
+        t3FirstExpiresMs = Date.now() + T3_FIRST_PAGE_TTL_MS;
+      }
+      return page;
+    }).finally(() => { t3FirstPending = null; });
+    return t3FirstPending;
+  }
   let t3Pending;
-  async function t3Monitor() {
+  async function t3Monitor({ polling = false } = {}) {
     if (t3Pending) return t3Pending;
     t3Pending = Promise.all([
       t3Request(T3_ROOT).catch(() => null),
-      t3Request(T3_THREADS + "?offset=0").catch(() => null)
+      t3ListPage(0, !polling).catch(() => null)
     ]).then(([data, page]) => {
       const bridge = data?.bridge;
       const state = bridge?.up === true ? "Online" : bridge?.up === false ? "Offline" : "Unknown";
@@ -67775,7 +67845,7 @@ function fwRecentWork(host, work) {
     const row = t3Button("", () => loadThread("t3:" + thread.id, null, thread));
     row.className = "fw-chats-thread-item" + (isScheduledThreadRecord(thread) ? " is-scheduled" : "");
     row.innerHTML = '<div class="fw-chats-thread-row1"><span class="tag">T3</span><span class="fw-chats-thread-title">' +
-      esc(thread.title || thread.id) + '</span></div><div class="fw-chats-thread-snippet">' +
+      (thread.parent_thread_id ? "↳ " : "") + esc(thread.title || thread.id) + '</span></div><div class="fw-chats-thread-snippet">' +
       esc(thread.preview || "") + '</div><div class="fw-chats-thread-meta">' +
       esc([thread.project, thread.status, thread.model || thread.provider, Number.isInteger(thread.subagents_count) && thread.subagents_count + " agents"].filter(Boolean).join(" / ")) + '</div>';
     return row;
@@ -67820,9 +67890,9 @@ function fwRecentWork(host, work) {
     if (activeFilter !== "t3") return;
     const query = searchInput.value.trim().toLowerCase();
     const scroll = listEl.scrollTop;
-    listEl.replaceChildren(t3Button(t3Loading ? "Loading..." : "Refresh T3", () => t3Load()));
+    listEl.replaceChildren(t3Button(t3Loading ? "Loading..." : "Refresh T3", () => t3Load(0, true)));
     if (t3Error) listEl.append(t3Error);
-    for (const thread of t3Page) {
+    for (const thread of window.fwThreadTranscript.nested(t3Page)) {
       if (query && ![thread.title, thread.project, thread.preview].join(" ").toLowerCase().includes(query)) continue;
       listEl.append(t3Row(thread));
     }
@@ -67830,13 +67900,13 @@ function fwRecentWork(host, work) {
     else if (!t3Loading && !t3Error && !t3Page.length) listEl.append("No active T3 threads");
     listEl.scrollTop = scroll;
   }
-  async function t3Load(offset = 0) {
+  async function t3Load(offset = 0, force = false) {
     if (t3Loading) return;
     t3Loading = true;
     t3Error = "";
     t3Render();
     try {
-      const page = await t3Request(T3_THREADS + "?offset=" + offset);
+      const page = await t3ListPage(offset, force);
       t3Page = offset ? Array.from(new Map(t3Page.concat(page.threads).map(t => [t.id, t])).values()) : page.threads;
       t3Next = page.next_offset;
     } catch (e) {
@@ -67888,8 +67958,8 @@ function fwRecentWork(host, work) {
     if (document.hidden) return;
     if (["all", "t3"].includes(activeFilter) && listEl.offsetParent && !listEl.scrollTop && !searchInput.value) t3Load();
     const chat = typeof currentT3 === "function" ? currentT3() : null;
-    if (chat) { refreshNativeT3(chat); t3Monitor(); }
-    else if (!document.hidden && t3Status.offsetParent) t3Monitor();
+    if (chat) { refreshNativeT3(chat); t3Monitor({ polling: true }); }
+    else if (!document.hidden && t3Status.offsetParent) t3Monitor({ polling: true });
   }, T3_REFRESH_MS);
   t3Load();
 
@@ -68015,6 +68085,12 @@ function fwRecentWork(host, work) {
         + (window.__fwShowOlderEphemeralThreads ? 'Hide older ephemeral threads' : ('Show ' + hiddenEphemeralCount + ' older ephemeral'))
         + '</button>')
       : '';
+    if (!isSearch && activeFilter === "all" && allDelegates.length) {
+      const ids = new Set(filtered.map(t => t.thread_id || t.id));
+      const kids = allDelegates.filter(d => d.parent_thread_id && (ids.has(d.parent_thread_id)
+        || d.parent_thread_id === MAIN_CONSOLE_ID)).map(d => buildDelegateItem(d));
+      filtered = window.fwThreadTranscript.nested(filtered.concat(kids.filter(d => !ids.has(d.id))));
+    }
     const markup = filtered.slice(0, THREAD_LIST_LIMIT).map((t) => {
       const tid = String(t.thread_id || t.id || "");
       const record = persistedById.get(tid);
@@ -68049,7 +68125,7 @@ function fwRecentWork(host, work) {
         '<button class="fw-chats-thread-item' + activeCls +
         '" type="button" aria-haspopup="dialog" data-chat-tid="' + esc(tid) + '"' +
         pinnedAttr + isSchedAttr + isDelAttr + isActAttr + updatedAttr + '>' +
-        '<div class="fw-chats-thread-row1"><span class="led ' + led + '"></span><span class="fw-chats-thread-title">' + esc(title) + '</span>' + markers + '</div>' +
+        '<div class="fw-chats-thread-row1"><span class="led ' + led + '"></span><span class="fw-chats-thread-title">' + (t.parent_thread_id ? "↳ " : "") + esc(title) + '</span>' + markers + '</div>' +
         (snippet ? '<div class="fw-chats-thread-snippet">' + esc(snippet) + '</div>' : '') +
         '<div class="fw-chats-thread-meta"><span>' + esc(src) + '</span><span>·</span><span>' + esc(st) + '</span></div>' +
         '</button>'
@@ -68086,7 +68162,7 @@ function fwRecentWork(host, work) {
           const delId = btn.getAttribute("data-chat-delegate-id") || "";
           setDrawerOpen(false);
           if (delTid && !delTid.startsWith("delegate:")) return loadThread(delTid);
-          if (delId) return loadThread(delId);
+          if (delId) return loadThread(btn.dataset.chatTid || ("delegate:" + delId));
           if (typeof window.__fwOpenSubagentInspector === "function") {
             window.__fwOpenSubagentInspector(delId || null);
           } else {
@@ -68230,7 +68306,7 @@ function fwRecentWork(host, work) {
       if (orchTitleEl) orchTitleEl.textContent = title;
       if (srcTagEl) srcTagEl.textContent = meta + " · " + stInfo.label;
       targetStream.innerHTML = "";
-      const promptText = String(sub.task || sub.prompt || "").trim();
+      const promptText = String(sub.task || sub.prompt || sub.task_packet?.objective || "").trim();
       if (promptText) {
         const uRow = document.createElement("article");
         uRow.className = "orch-entry";
@@ -69359,29 +69435,55 @@ function fwRecentWork(host, work) {
     });
   }
 
-  async function refreshNativeT3(chat) {
+  const T3_TRANSCRIPT_CACHE_LIMIT = 16;
+  const t3Transcripts = new Map();
+  function paintNativeT3(chat, transcript) {
+    const { messages, snapshot, traces, subagents, subMeta } = transcript;
+    const stream = isDockedOrch && orchStream ? orchStream : streamEl;
+    const top = stream.scrollTop;
+    const follow = !chat.snapshot || top + stream.clientHeight >= stream.scrollHeight;
+    const restore = chat.snapshot ? window.fwThreadTranscript.captureOpen(stream) : null;
+    renderConversation(chat.tid, chat.thread, messages, subagents, true, traces,
+      (message, button) => expandT3Message(chat, message, button),
+      subMeta);
+    chat.messages = messages;
+    reattachWorkingTurn(stream, { ...chat.work, messages }, messages.at(-1));
+    restore?.();
+    stream.scrollTop = follow ? stream.scrollHeight : top;
+    chat.snapshot = snapshot;
+
+    // Touch on cached paints and successful refreshes. Keep request state local to each selection.
+    t3Transcripts.delete(chat.id);
+    t3Transcripts.set(chat.id, transcript);
+    if (t3Transcripts.size > T3_TRANSCRIPT_CACHE_LIMIT) {
+      t3Transcripts.delete(t3Transcripts.keys().next().value);
+    }
+  }
+
+  async function refreshNativeT3(chat, force = false) {
     if (chat.loading) return;
     chat.loading = true;
     try {
-      const data = await t3Request(chat.path + "?max_chars=" + T3_MESSAGE_PAGE_CHARS);
+      const poll = { etag: force ? null : chat.etag };
+      const data = await t3Request(chat.path + "?max_chars=" + T3_MESSAGE_PAGE_CHARS, null, chat.signal, poll);
       if (currentT3() !== chat) return;
+      if (data === null) {
+        if (srcTagEl) srcTagEl.textContent = "T3";
+        return;
+      }
       if (!Array.isArray(data.messages)) throw new Error("Missing T3 transcript");
+      chat.thread.parent_thread_id = data.parent_thread_id || chat.thread.parent_thread_id;
       const messages = data.messages.map(m => t3ExpandedMessage(chat, m));
-      const snapshot = JSON.stringify([messages, data.traces || [], data.subagents || [], data.subagents_total ?? null, data.subagents_truncated === true]);
+      const snapshot = JSON.stringify([messages, data.traces || [], data.subagents || [], data.subagents_total ?? null, data.subagents_truncated === true, chat.thread.parent_thread_id]);
       if (srcTagEl) srcTagEl.textContent = "T3";
-      if (chat.snapshot === snapshot) return;
-      const stream = isDockedOrch && orchStream ? orchStream : streamEl;
-      const top = stream.scrollTop;
-      const follow = !chat.snapshot || top + stream.clientHeight >= stream.scrollHeight;
-      const restore = window.fwThreadTranscript.captureOpen(stream);
-      renderConversation(chat.tid, chat.thread, messages, Array.isArray(data.subagents) ? data.subagents : [], true, data.traces,
-        (message, button) => expandT3Message(chat, message, button),
-        { total: data.subagents_total, truncated: data.subagents_truncated === true });
-      chat.messages = messages;
-      reattachWorkingTurn(stream, { ...chat.work, messages }, messages.at(-1));
-      restore();
-      stream.scrollTop = follow ? stream.scrollHeight : top;
-      chat.snapshot = snapshot;
+      if (chat.snapshot !== snapshot) {
+        paintNativeT3(chat, {
+          messages, snapshot, traces: data.traces,
+          subagents: Array.isArray(data.subagents) ? data.subagents : [],
+          subMeta: { total: data.subagents_total, truncated: data.subagents_truncated === true },
+        });
+      }
+      chat.etag = poll.etag;
     } catch {
       if (currentT3() !== chat) return;
       if (!chat.snapshot) {
@@ -69391,7 +69493,7 @@ function fwRecentWork(host, work) {
       } else if (srcTagEl) srcTagEl.textContent = "T3 · Refresh failed";
     } finally {
       chat.loading = false;
-      if (chat.repaint) { chat.repaint = false; refreshNativeT3(chat); }
+      if (chat.repaint) { chat.repaint = false; refreshNativeT3(chat, true); }
     }
   }
 
@@ -69415,7 +69517,7 @@ function fwRecentWork(host, work) {
       (chat.expanded ??= new Map()).set(mid, full);
       if (currentT3() !== chat) return;
       if (chat.loading) chat.repaint = true;
-      else await refreshNativeT3(chat);
+      else await refreshNativeT3(chat, true);
     } catch {
       button.disabled = false;
       button.textContent = "Couldn't load the full message. Try again";
@@ -69448,7 +69550,21 @@ function fwRecentWork(host, work) {
   function onDelegateEvents(changes) {
     window.__fwRefreshOrchSubagentStrip?.();
     const chat = currentT3();
-    if (chat) { refreshNativeT3(chat); return; }
+    if (chat) {
+      // Older daemons send only task_id and state. Use the last delegate list
+      // for known parents, and refresh conservatively for newly spawned tasks.
+      let parents;
+      const relevant = changes.some(change => {
+        let ids = [change.parent_thread_id, change.thread_id].filter(Boolean);
+        if (!ids.length) {
+          parents ??= new Map(allDelegates.map(d => [d.task_id || d.id || d.delegate_id, d.parent_thread_id]));
+          ids = [parents.get(change.task_id)].filter(Boolean);
+        }
+        return !ids.length || ids.some(id => id === chat.id || id === chat.tid || id === "unknown");
+      });
+      if (relevant) refreshNativeT3(chat);
+      return;
+    }
     for (const change of changes) refreshNativeDelegateCard(change.task_id).catch(() => {});
   }
   window.__fwOnDelegateEvents = onDelegateEvents;
@@ -69589,27 +69705,34 @@ function fwRecentWork(host, work) {
     }
     if (String(tid).startsWith("schedule:")) return openScheduleAsThread(tid.slice(9), opts?.schedule);
     const tsDirect = (isDockedOrch && orchStream) ? orchStream : streamEl;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    loadThread._abort = ctrl;
     if (t3Thread) {
       const title = t3Thread.title || t3Thread.id;
-      nativeT3 = { tid, id: t3Thread.id, work: t3Thread, thread: { title, source: "T3", model: t3Thread.model },
+      nativeT3 = { tid, signal: ctrl?.signal, id: t3Thread.id, work: t3Thread, thread: { title, source: "T3", model: t3Thread.model, parent_thread_id: t3Thread.parent_thread_id },
         path: T3_THREADS + "/" + encodeURIComponent(t3Thread.id) };
       if (titleEl) titleEl.textContent = title;
       if (orchTitleEl) orchTitleEl.textContent = title;
       if (srcTagEl) srcTagEl.textContent = "T3";
-      tsDirect.textContent = "Loading T3 conversation…";
-      reattachWorkingTurn(tsDirect, nativeT3.work);
+      const cached = t3Transcripts.get(nativeT3.id);
+      if (cached) {
+        paintNativeT3(nativeT3, cached);
+      } else {
+        tsDirect.textContent = "Loading T3 conversation…";
+        reattachWorkingTurn(tsDirect, nativeT3.work);
+      }
       window.__fwSyncComposerButtons?.();
       return refreshNativeT3(nativeT3);
     }
     if (String(tid).startsWith("adhoc_")) {
       let aThr = null, aErr = "";
       try {
-        const aResp = await fetch("/v1/adhoc/" + encodeURIComponent(tid), { credentials: "same-origin", cache: "no-store" });
+        const aResp = await fetch("/v1/adhoc/" + encodeURIComponent(tid), { credentials: "same-origin", cache: "no-store", signal: ctrl?.signal });
         const aData = await aResp.json().catch(() => null);
         aThr = aResp.ok && aData && aData.ok !== false ? aData.thread : null;
         if (!aThr) aErr = adhocErrText(aData, aResp.status);
       } catch (err) { aErr = (err && err.message) || "network_error"; }
-      if (activeThreadId !== tid || !tsDirect) return;
+      if (ctrl?.signal.aborted || activeThreadId !== tid || !tsDirect) return;
       if (aThr) return renderAdhocThread(tsDirect, aThr);
       tsDirect.dataset.adhocKey = "";
       const aTitle = "Ad-Hoc: " + tid;
@@ -69637,11 +69760,9 @@ function fwRecentWork(host, work) {
       tsDirect.textContent = "Loading conversation…";
     }
     reattachWorkingTurn(tsDirect, work, last);
-    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
     let timedOut = false;
     let timeoutId = null;
     if (ctrl) {
-      loadThread._abort = ctrl;
       if (typeof setTimeout === "function") {
         timeoutId = setTimeout(() => {
           timedOut = true;
@@ -69861,6 +69982,9 @@ function fwRecentWork(host, work) {
       const tray = window.fwSubthreadsTray?.render(targetStream, tid, delegates, subthreadTrayOptions(isT3, subMeta));
       targetStream.replaceChildren();
       window.fwSubthreadsTray?.mount(targetStream, tray);
+      if (isT3 && thread.parent_thread_id) {
+        targetStream.appendChild(t3Button("Open parent thread →", () => loadThread("t3:" + thread.parent_thread_id)));
+      }
       msgs.forEach((m) => {
         const kind = fwThreadMessageKind(m.role);
         const model = m.model || (isT3 && kind === "assistant" ? thread.model || "T3" : "");
@@ -69906,14 +70030,17 @@ function fwRecentWork(host, work) {
     return window.fwThreadTranscript.subagentCard(d, subStatusLabel(d), info.tone, subagentOpener(d, isT3), isInlineSubagent(d));
   }
   // The tray groups by the same status buckets the inline cards use.
+  function describeTrayAgent(d) {
+    const info = classifySubStatus(d);
+    return { label: subStatusLabel(d), tone: info.tone, running: info.bucket === "in_progress", idle: info.bucket === "waiting" };
+  }
+  function openT3Subthread(d) { return subagentOpener(d, true); }
+  function openNativeSubthread(d) { return subagentOpener(d, false); }
   function subthreadTrayOptions(isT3, subMeta = {}) {
     return {
       total: subMeta.total, truncated: subMeta.truncated === true,
-      describe: (d) => {
-        const info = classifySubStatus(d);
-        return { label: subStatusLabel(d), tone: info.tone, running: isInlineSubagent(d), idle: info.bucket === "waiting" };
-      },
-      open: (d) => subagentOpener(d, isT3),
+      describe: describeTrayAgent,
+      open: isT3 ? openT3Subthread : openNativeSubthread,
     };
   }
 
@@ -81934,7 +82061,8 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       if (result && idx >= 0 && (events[idx].kind === "tool_call" || openTool(events[idx]))) {
         const call = events[idx];
         events[idx] = { ...call, status: /^(error|failed)$/i.test(ev.status) ? "error" : "done",
-          detail: ev.detail || call.detail, elapsed_ms: ev.elapsed_ms ?? call.elapsed_ms };
+          detail: [call.detail, ev.detail !== call.detail && ev.detail].filter(Boolean).join("\n"),
+          elapsed_ms: ev.elapsed_ms ?? call.elapsed_ms };
         kind = "tool_result";
       } else if (evId) {
         if (idx >= 0) {
@@ -81979,13 +82107,14 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         const st = String(row.status || "").toLowerCase();
         return !st || /^(running|active|working|in_progress|started|pending)$/.test(st);
       };
-      if (providerStart || isTerminalEv) {
+      if (providerStart || isTerminalEv || ["thinking", "tool_call", "tool_result"].includes(kind) ||
+          (kind === "delta" && last?.kind !== "delta")) {
         const terminalRowStatus = (evFailed || traceState.current.status === "failed") ? "error" : "done";
         events.forEach((row, i) => {
           if (row === ev) return;
           if (isTerminalEv) {
             if (isOpenRow(row)) events[i] = { ...row, status: terminalRowStatus };
-          } else if (running(row) && row.kind === "status" && (!evId || row.id !== evId)) {
+          } else if (running(row) && ["status", "thinking"].includes(row.kind) && (!evId || row.id !== evId)) {
             events[i] = { ...row, status: "done" };
           }
         });

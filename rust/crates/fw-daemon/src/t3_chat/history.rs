@@ -6,7 +6,8 @@ use rusqlite::OptionalExtension;
 
 const DEFAULT_MESSAGE_ROWS: usize = 10;
 const DEFAULT_TRACE_ROWS: usize = 30;
-const TRACE_SUMMARY_CHARS: i64 = 240;
+#[path = "trace.rs"]
+mod trace;
 // A default page shows whole replies. Longer ones expand by message ID.
 const MESSAGE_CHARS: usize = 32 * 1024;
 const DEFAULT_HISTORY_BYTES: usize = 256 * 1024;
@@ -222,7 +223,7 @@ impl Request {
         }
     }
 
-    pub(super) fn read(&self, db: &Connection) -> rusqlite::Result<Response> {
+    pub(super) fn read(&self, db: &Connection, head: &Head<'_>) -> rusqlite::Result<Response> {
         let data = match self {
             Self::Threads(offset) => list(db, *offset)?,
             Self::Outputs(page) => {
@@ -270,6 +271,10 @@ impl Request {
                 value
             }
         };
+        if matches!(self, Self::Thread(..)) {
+            let body = serde_json::to_vec(&data).expect("serializable T3 detail");
+            return Ok(crate::http::tagged_json(head, body, "no-store"));
+        }
         Ok(json_response(200, &data))
     }
 }
@@ -446,6 +451,11 @@ pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result
     }
     messages.reverse();
     let next_id = more.then(|| messages[0]["message_id"].clone());
+    let parent: Option<String> = db.query_row(
+        "SELECT json_extract(payload_json,'$.lineage.parentThreadId')
+         FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+        [id], |row| row.get(0),
+    ).optional()?.flatten();
     let mut agents = rows(
         db,
         "SELECT json_object('id',subagent_id,'title',substr(json_extract(payload_json,'$.title'),1,?3),\
@@ -471,62 +481,19 @@ pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result
         )?
     };
     let subagents_truncated = subagents_total > agents.len() as i64;
-    let trace_sql = "SELECT json_object('id',turn_item_id,'seq',ordinal,'type',type,'status',status,\
-        'updated_at',updated_at,'summary',substr(\
-        CASE type \
-        WHEN 'command_execution' THEN coalesce(\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.input')='text' \
-            THEN json_extract(payload_json,'$.input') END,char(9,10,13,32)),''),\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.title')='text' \
-            THEN json_extract(payload_json,'$.title') END,char(9,10,13,32)),''),type) \
-        WHEN 'dynamic_tool' THEN coalesce(\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.title')='text' \
-            THEN json_extract(payload_json,'$.title') END,char(9,10,13,32)),''),\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.toolName')='text' \
-            THEN json_extract(payload_json,'$.toolName') END,char(9,10,13,32)),''),type) \
-        WHEN 'file_change' THEN coalesce(\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.fileName')='text' \
-            THEN json_extract(payload_json,'$.fileName') END,char(9,10,13,32)),''),\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.title')='text' \
-            THEN json_extract(payload_json,'$.title') END,char(9,10,13,32)),''),type) \
-        ELSE coalesce(\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.summary')='text' \
-            THEN json_extract(payload_json,'$.summary') END,char(9,10,13,32)),''),\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.text')='text' \
-            THEN json_extract(payload_json,'$.text') END,char(9,10,13,32)),''),\
-          nullif(trim(CASE WHEN json_type(payload_json,'$.title')='text' \
-            THEN json_extract(payload_json,'$.title') END,char(9,10,13,32)),''),type) \
-        END,1,?2)) \
-        FROM orchestration_v2_projection_turn_items \
-        WHERE thread_id=?1 AND type IN \
-          ('reasoning','command_execution','dynamic_tool','file_change','file_search','web_search') \
-        AND (?4 IS NULL OR (ordinal,turn_item_id)<(?4,coalesce(?5,''))) \
-        ORDER BY ordinal DESC,turn_item_id DESC LIMIT ?3";
     let limit = page.limit.unwrap_or(DEFAULT_TRACE_ROWS);
-    let mut traces = Vec::new();
-    if (page.before_seq.is_some() || page.before_id.is_none())
+    let mut traces = if (page.before_seq.is_some() || page.before_id.is_none())
         && db.table_exists(None, "orchestration_v2_projection_turn_items")?
     {
-        traces = rows(
-            db,
-            trace_sql,
-            params![
-                id,
-                TRACE_SUMMARY_CHARS + REDACTION_LOOKAHEAD,
-                limit as i64 + 1,
-                page.before_seq,
-                page.before_trace_id
-            ],
-        )?;
-    }
+        trace::read(db, id, page, limit)?
+    } else {
+        Vec::new()
+    };
     let more = traces.len() > limit;
     traces.truncate(limit);
     traces.reverse();
-    for trace in &mut traces {
-        redact_field(&mut trace["summary"], TRACE_SUMMARY_CHARS);
-    }
     Ok(
-        json!({"source":"t3","id":id,"messages":messages,"subagents":agents,
+        json!({"source":"t3","id":id,"parent_thread_id":parent.filter(|p| valid(p)),"messages":messages,"subagents":agents,
         "subagents_total":subagents_total,"subagents_truncated":subagents_truncated,"traces":traces,
         "next_before_id":next_id,"next_before_seq":more.then(||&traces[0]["seq"]),
         "next_before_trace_id":more.then(||&traces[0]["id"])}),
