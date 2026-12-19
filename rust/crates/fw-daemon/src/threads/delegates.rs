@@ -272,7 +272,7 @@ impl ThreadStore {
         Ok(())
     }
 
-    pub(super) fn scan_delegates(
+    fn scan_delegates(
         &self,
         mut within_budget: impl FnMut() -> bool,
         mut accept: impl FnMut(StoredDelegate) -> bool,

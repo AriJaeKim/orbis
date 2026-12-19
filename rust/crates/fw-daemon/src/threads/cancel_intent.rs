@@ -9,8 +9,11 @@
 use super::{
     model::{CancelIntent, DelegateRun, DelegateState, MAX_SUMMARY_BYTES, StoreError},
     store::ThreadStore,
+    validation::validate_id,
 };
+use crate::storage::verify_dir_no_reparse;
 use chrono::{DateTime, Utc};
+use std::{collections::BTreeSet, fs, time::SystemTime};
 
 impl ThreadStore {
     /// Record the intent to cancel `id`. The first request wins, and a terminal
@@ -45,19 +48,42 @@ impl ThreadStore {
     }
 
     /// Non-terminal runs with a recorded intent, for the owner's honoring pass.
-    pub(crate) fn pending_cancel_intents(&self) -> Result<Vec<(DelegateRun, CancelIntent)>, StoreError> {
+    ///
+    /// Recording an intent rewrites the delegate file, so only files modified at
+    /// or after `since` and the ids in `retry` are read. `None` reads every file.
+    /// A file that cannot be read is logged and skipped: it never hides another
+    /// run's request.
+    pub(crate) fn pending_cancel_intents(
+        &self,
+        since: Option<SystemTime>,
+        retry: &BTreeSet<String>,
+    ) -> Result<Vec<(DelegateRun, CancelIntent)>, StoreError> {
+        verify_dir_no_reparse(&self.delegates_dir)?;
         let mut pending = Vec::new();
-        self.scan_delegates(
-            || true,
-            |row| {
-                if !row.delegate.state.is_terminal()
-                    && let Some(intent) = row.cancel_intent
-                {
-                    pending.push((row.delegate, intent));
+        for entry in fs::read_dir(&self.delegates_dir)?.flatten() {
+            let path = entry.path();
+            let Some(id) = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            // An unreadable modification time counts as changed.
+            let changed = since.is_none_or(|since| {
+                entry.metadata().and_then(|meta| meta.modified()).map_or(true, |at| at >= since)
+            });
+            if !changed && !retry.contains(id) {
+                continue;
+            }
+            match validate_id(id).and_then(|()| self.read_delegate_file(id, &path)) {
+                Ok(row) => {
+                    if !row.delegate.state.is_terminal()
+                        && let Some(intent) = row.cancel_intent
+                    {
+                        pending.push((row.delegate, intent));
+                    }
                 }
-                true
-            },
-        )?;
+                Err(error) => eprintln!("cancel intent scan skipped delegate file {id}: {error}"),
+            }
+        }
         Ok(pending)
     }
 
@@ -119,7 +145,7 @@ mod tests {
         // A terminal write from the owner keeps the recorded request.
         store.transition_delegate("child", DelegateState::Cancelled, Some("stop now".into()), now).unwrap();
         assert_eq!(store.delegate_cancel_intent("child").unwrap().unwrap(), first);
-        assert!(store.pending_cancel_intents().unwrap().is_empty());
+        assert!(store.pending_cancel_intents(None, &BTreeSet::new()).unwrap().is_empty());
         // The run object itself is unchanged, so a binary without the field still parses it.
         let raw: serde_json::Value = serde_json::from_slice(
             &std::fs::read(root.join("sessions/delegates/child.json")).unwrap(),
@@ -169,13 +195,33 @@ mod tests {
         assert_eq!(reopened.list_threads().unwrap().len(), threads_before + 1);
         // A live owner keeps its run. The request waits for that owner.
         assert_eq!(reopened.get_delegate("leased").unwrap().state, DelegateState::Working);
-        assert_eq!(reopened.pending_cancel_intents().unwrap().len(), 1);
+        assert_eq!(reopened.pending_cancel_intents(None, &BTreeSet::new()).unwrap().len(), 1);
         drop(lease);
         reopened.reconcile_interrupted_runs(now).unwrap();
         assert_eq!(reopened.get_delegate("leased").unwrap().state, DelegateState::Cancelled);
         // A second pass changes nothing.
         reopened.reconcile_interrupted_runs(now).unwrap();
         assert_eq!(reopened.get_delegate("asked").unwrap(), asked);
+    }
+
+    #[test]
+    fn scan_skips_corrupt_files_and_reads_only_changed_or_retried_ones() {
+        let (root, store) = store_with("cancel-intent-scan", &[("asked", false), ("broken", false)]);
+        let now = Utc::now();
+        store.request_delegate_cancel("asked", "stop", now).unwrap();
+        std::fs::write(root.join("sessions/delegates/broken.json"), b"{not json").unwrap();
+        let ids = |since, retry: &[&str]| {
+            let retry = retry.iter().map(|id| (*id).to_owned()).collect();
+            let found = store.pending_cancel_intents(since, &retry).unwrap();
+            found.into_iter().map(|(run, _)| run.id).collect::<Vec<_>>()
+        };
+        // The corrupt sibling does not hide the request.
+        assert_eq!(ids(None, &[]), ["asked"]);
+        // Nothing changed after this point, so nothing is read.
+        let later = SystemTime::now() + std::time::Duration::from_secs(3600);
+        assert!(ids(Some(later), &[]).is_empty());
+        // A carried-over id is read again whatever its age.
+        assert_eq!(ids(Some(later), &["asked", "broken"]), ["asked"]);
     }
 
     #[test]

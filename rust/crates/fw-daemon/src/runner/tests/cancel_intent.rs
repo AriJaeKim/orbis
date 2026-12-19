@@ -92,3 +92,25 @@ fn recorded_intent_blocks_a_later_launch() {
     assert_eq!(svc.honor_cancel_intents(Utc::now()), 1);
     assert_eq!(svc.get_delegate(&req.run_id).unwrap().state, DelegateState::Cancelled);
 }
+
+#[test]
+fn corrupt_sibling_does_not_block_another_runs_cancel_and_later_requests_are_found() {
+    let root = temp_root("cancel-intent-corrupt");
+    let svc = SessionService::new(ThreadStore::open(&root).unwrap(), Arc::new(StubAgentRunner::new()));
+    parent_thread(&svc, "parent");
+    for id in ["broken", "first", "second"] {
+        svc.create_delegate(delegate_request(id, "parent"), Utc::now()).unwrap();
+    }
+    std::fs::write(root.join("sessions/delegates/broken.json"), b"{not json").unwrap();
+    // Another daemon records both requests: this service holds no in-memory state for them.
+    let peer = ThreadStore::open(&root).unwrap();
+    peer.request_delegate_cancel("first", "peer stop", Utc::now()).unwrap();
+    assert_eq!(svc.honor_cancel_intents(Utc::now()), 1);
+    assert_eq!(svc.get_delegate("first").unwrap().state, DelegateState::Cancelled);
+    assert!(!svc.get_delegate("second").unwrap().state.is_terminal());
+    // A request written after the first full pass is picked up by the next one.
+    peer.request_delegate_cancel("second", "peer stop", Utc::now()).unwrap();
+    assert_eq!(svc.honor_cancel_intents(Utc::now()), 1);
+    assert_eq!(svc.get_delegate("second").unwrap().state, DelegateState::Cancelled);
+    assert_eq!(svc.honor_cancel_intents(Utc::now()), 0);
+}

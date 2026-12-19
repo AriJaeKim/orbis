@@ -276,7 +276,14 @@ mod tests {
         }
         // The same request again replays the receipt and starts nothing.
         let raw = send_loopback_request(&server,&snap,request.as_bytes());
-        assert!(raw.starts_with("HTTP/1.1 202 Accepted") || raw.starts_with("HTTP/1.1 409"), "{raw}");
+        assert!(raw.starts_with("HTTP/1.1 202 Accepted"), "{raw}");
+        let replay: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!((&replay["replayed"], &replay["phase"], &replay["ok"]), (&json!(true), &json!("running"), &json!(true)));
+        // The same id with other content is a conflict, not a busy thread.
+        let other = body.replace("hello", "jello");
+        let raw = send_loopback_request(&server,&snap,request.replace(&body, &other).as_bytes());
+        assert!(raw.starts_with("HTTP/1.1 409") && raw.contains("prompt_id_conflict"), "{raw}");
+        assert_eq!(turns(&thread(&store)),vec![pair("user","hello")]);
         tx.send(()).unwrap();
         while open(&journal) {
             assert!(std::time::Instant::now() < deadline);

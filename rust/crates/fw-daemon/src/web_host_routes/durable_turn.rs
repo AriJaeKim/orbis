@@ -138,32 +138,21 @@ impl Journal {
                 reply_id: None,
             });
         }
-        let (stored, status, stored_thread): (Option<String>, String, Option<String>) = db
-            .query_row(
-                "SELECT payload_sha256, status, thread_id FROM turns WHERE prompt_id=?",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .map_err(|_| unavailable())?;
-        let response = match payload {
-            // A generated or derived id carries no payload proof.
-            None => error(409, "prompt_id_already_used"),
-            Some(sent) if stored.as_deref() == Some(sent) && stored_thread.as_deref() == thread => {
-                json_response(
-                    202,
-                    &json!({
-                        "schema_version":SCHEMA_VERSION, "ok":true, "accepted":true, "replayed":true,
-                        "prompt_id":id, "thread_id":thread, "phase":status
-                    }),
-                )
-            }
-            Some(_) => error(409, "prompt_id_conflict"),
-        };
+        let (response, status) = stored_receipt(&db, id, thread, payload).map_err(|_| unavailable())?;
         Err(Refused {
             response,
             duplicate: payload.is_some()
                 && matches!(status.as_str(), "accepted" | "running" | "completed"),
         })
+    }
+    /// The receipt for a retry of an attempt that is still accepted or running:
+    /// the replay for the same payload and thread, a conflict otherwise. `None`
+    /// when no such open attempt exists. Callers ask before the thread-busy
+    /// check, which the first attempt itself is holding.
+    pub(super) fn open_replay(&self, id: &str, thread: Option<&str>, payload: &str) -> Option<Response> {
+        let db = self.0.lock().ok()?;
+        let (response, status) = stored_receipt(&db, id, thread, Some(payload)).ok()?;
+        open_status(&json!(status)).then_some(response)
     }
     pub(super) fn lookup(&self, id: &str) -> Option<Value> {
         self.0
@@ -187,6 +176,36 @@ impl Journal {
             })
             .ok()
     }
+}
+/// Answer a repeated `id` from its stored row: the response and the stored status.
+fn stored_receipt(
+    db: &Connection,
+    id: &str,
+    thread: Option<&str>,
+    payload: Option<&str>,
+) -> rusqlite::Result<(Response, String)> {
+    let (stored, status, stored_thread): (Option<String>, String, Option<String>) = db.query_row(
+        "SELECT payload_sha256, status, thread_id FROM turns WHERE prompt_id=?",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let response = match payload {
+        // A generated or derived id carries no payload proof.
+        None => error(409, "prompt_id_already_used"),
+        Some(sent) if stored.as_deref() == Some(sent) && stored_thread.as_deref() == thread => {
+            // `ok` reports the attempt, not the replay: false once it ended without a result.
+            let ok = !matches!(status.as_str(), "failed" | "interrupted" | "cancelled");
+            json_response(
+                202,
+                &json!({
+                    "schema_version":SCHEMA_VERSION, "ok":ok, "accepted":true, "replayed":true,
+                    "prompt_id":id, "thread_id":thread, "phase":status
+                }),
+            )
+        }
+        Some(_) => error(409, "prompt_id_conflict"),
+    };
+    Ok((response, status))
 }
 /// Why `Journal::start` did not hand out a new attempt.
 #[derive(Debug)]
@@ -475,6 +494,26 @@ mod attempt_tests {
             assert_eq!(turn["status"], terminal);
             assert_eq!(turn["reply_id"], Value::Null);
         }
+    }
+
+    #[test]
+    fn replay_of_an_attempt_that_ended_without_a_result_is_not_ok() {
+        let (_root, journal) = journal("turn-replay-failed");
+        let sent = payload_sha256(&json!({"prompt":"hello","prompt_id":"p"}));
+        let mut run = journal.start("p", Some("t"), &request(), Some(&sent)).unwrap();
+        // Open attempts answer the early check. Closed ones do not.
+        let open = journal.open_replay("p", Some("t"), &sent).unwrap();
+        assert_eq!((open.status, body(&open)["ok"].clone()), (202, json!(true)));
+        assert_eq!(journal.open_replay("p", Some("t"), "other").unwrap().status, 409);
+        assert!(journal.open_replay("absent", Some("t"), &sent).is_none());
+        run.launch().unwrap();
+        run.finish(&error(502, "provider_failed"), false);
+        assert_eq!(status(&journal, "p").0, "failed");
+        assert!(journal.open_replay("p", Some("t"), &sent).is_none());
+        let refused = journal.start("p", Some("t"), &request(), Some(&sent)).err().unwrap();
+        assert!(!refused.duplicate);
+        let replay = body(&refused.response);
+        assert_eq!((&replay["ok"], &replay["phase"], &replay["replayed"]), (&json!(false), &json!("failed"), &json!(true)));
     }
 
     #[test]

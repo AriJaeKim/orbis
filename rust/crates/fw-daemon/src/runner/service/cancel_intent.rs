@@ -3,6 +3,23 @@
 use super::{ServiceError, SessionService};
 use crate::threads::{CancelIntent, DelegateRun, DelegateState};
 use chrono::{DateTime, Utc};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, SystemTime},
+};
+
+/// Files modified this long before the previous pass began are read again,
+/// covering a write that was in flight while that pass listed the directory.
+const SCAN_OVERLAP: Duration = Duration::from_secs(5);
+
+/// What the previous honoring pass left for the next one.
+#[derive(Default)]
+pub(super) struct Scan {
+    /// Start of the previous pass. `None` makes the next pass read every file.
+    since: Option<SystemTime>,
+    /// Requests seen but not finished, such as a child leased by a peer.
+    retry: BTreeSet<String>,
+}
 
 impl SessionService {
     /// Persist the intent before any signal. Returns the stored run and the
@@ -29,25 +46,35 @@ impl SessionService {
     /// Finish every recorded cancel this daemon is allowed to finish: its own
     /// children and ownerless ones. Children leased by a live peer are left for
     /// that peer's pass. Returns how many runs ended `cancelled`.
+    ///
+    /// The first pass reads every delegate file. Later passes read only files
+    /// changed since the previous pass and requests it could not finish. The
+    /// directory is read on a copy of the store handle, not under the store lock.
     pub fn honor_cancel_intents(&self, now: DateTime<Utc>) -> usize {
-        let pending = {
-            let Ok(store) = self.store.lock() else { return 0 };
-            match store.pending_cancel_intents() {
-                Ok(pending) => pending,
-                Err(error) => {
-                    eprintln!("cancel intent scan failed: {error}");
-                    return 0;
-                }
+        let Ok(store) = self.store.lock().map(|store| store.clone()) else { return 0 };
+        let Ok(mut scan) = self.cancel_scan.lock() else { return 0 };
+        let started = SystemTime::now();
+        let pending = match store.pending_cancel_intents(scan.since, &scan.retry) {
+            Ok(pending) => pending,
+            Err(error) => {
+                // Keep the old mark so the next pass covers the same files.
+                eprintln!("cancel intent scan failed: {error}");
+                return 0;
             }
         };
         let mut cancelled = 0;
+        let mut retry = BTreeSet::new();
         for (run, intent) in pending {
             match self.cancel_delegate(&run.id, Some(intent.reason), now) {
                 Ok(run) if run.state == DelegateState::Cancelled => cancelled += 1,
-                Ok(_) => {}
-                Err(error) => eprintln!("cancel intent for {} not honored: {error}", run.id),
+                Ok(run) => drop(retry.insert(run.id)),
+                Err(error) => {
+                    eprintln!("cancel intent for {} not honored: {error}", run.id);
+                    retry.insert(run.id);
+                }
             }
         }
+        *scan = Scan { since: started.checked_sub(SCAN_OVERLAP), retry };
         cancelled
     }
 }
