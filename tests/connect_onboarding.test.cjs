@@ -416,6 +416,35 @@ test("Pick a project folder & start creates the project and opens its live threa
   assert.match(env.document.getElementById("fwFirstProjectNote").textContent, /daemon said no/);
 });
 
+test("cross-origin paired mode disables first-project Start and explains read-only scope", async () => {
+  const body = makeNode("div");
+  const env = makeEnv({
+    origin: PAGE, selectors: { ".onboarding-body": body },
+    respond: url => (url === DAEMON + ROUTES.getProjects
+      ? json(200, { projects: [], roots: ["C:/code/shop"] }) : json(200, {})),
+  });
+  env.body.appendChild(body);
+  env.window.fwPairing = {
+    crossOrigin: () => true,
+    base: () => DAEMON,
+    authHeaders: () => ({ Authorization: "Bearer tok-1" }),
+  };
+  let added = false;
+  env.window.FW_PROJECTS_API = {
+    addProject: async () => { added = true; return { id: "proj-1" }; },
+  };
+  const controller = cards.createController(env);
+  controller.mountIntoDom();
+  const startBtn = env.document.getElementById("fwFirstProjectStartBtn");
+  assert.equal(startBtn.disabled, true);
+  assert.deepEqual(await controller.loadFolders(), ["C:/code/shop"]);
+  assert.equal(startBtn.disabled, true);
+  assert.match(env.document.getElementById("fwFirstProjectNote").textContent, /read-only/i);
+  assert.match(env.document.getElementById("fwFirstProjectNote").textContent, new RegExp(DAEMON.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.equal(await controller.startProject(), null);
+  assert.equal(added, false);
+});
+
 test("new helpers are loaded by the page and never hard-code a /v1 route", () => {
   const html = fs.readFileSync("web/index.html", "utf8");
   for (const name of ["connect_onboarding", "pairing_approval", "onboarding_cards"]) {

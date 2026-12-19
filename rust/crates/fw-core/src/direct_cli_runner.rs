@@ -195,7 +195,16 @@ pub fn agy_effort<'a>(model: &str, effort: Option<&'a str>) -> Option<&'a str> {
     }
 }
 
-const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+const EFFORTS: [&str; 8] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+    "ultrathink",
+];
 
 const CLAUDE_AUTH_ENV: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
@@ -789,6 +798,29 @@ mod tests {
                 assert!(build_request(provider, "model", None, prompt).is_err());
             }
             assert!(build_request(provider, "model", Some("bad\"=true"), "hello").is_err());
+        }
+    }
+
+    #[test]
+    fn accepts_extended_effort_levels() {
+        for (provider, model, effort) in [
+            (Provider::Codex, "gpt-6.3-astra", "ultra"),
+            (Provider::Codex, "gpt-6.3-astra", "persistent"),
+            (Provider::Claude, "claude-opus-5-5", "ultrathink"),
+        ] {
+            let DirectRequest::Cli { command, .. } =
+                build_request(provider, model, Some(effort), PROMPT).unwrap()
+            else {
+                panic!("expected CLI")
+            };
+            let args: Vec<_> = command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.iter().any(|arg| arg.contains(effort)),
+                "expected effort {effort} in args {args:?}"
+            );
         }
     }
 
