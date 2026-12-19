@@ -13,7 +13,7 @@ export type TransportState = "connected" | "reconnecting" | "offline";
  */
 export type DataFreshness = "fresh" | "stale" | "cached" | "unknown";
 /** What woke the runtime. */
-export type WakeTrigger = "manual" | "focus" | "online" | "retry_timer" | "unanswered";
+export type WakeTrigger = "periodic" | "manual" | "focus" | "online" | "retry_timer" | "unanswered";
 /** probe = ask the established link; reconnect = a fresh attempt while down; wait = do nothing now. */
 export type WakeAction = "probe" | "reconnect" | "wait";
 /** transient = retried with backoff; blocked = auth/config failure that waits for an explicit wakeup. */

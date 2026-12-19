@@ -11,6 +11,7 @@ fn head<'a>(method: &'a str, body: &'a [u8]) -> Head<'a> {
         method,
         path: "/v1/team",
         query: None,
+        if_match: None,
         if_none_match: None,
         if_modified_since: None,
         authorization: None,

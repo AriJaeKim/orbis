@@ -12,3 +12,11 @@
 @media (max-width: 760px) {
   .workbench-body { grid-template-columns: minmax(0, 1fr); }
 }
+
+.monitor-panel { overflow-wrap: anywhere; }
+.monitor-panel fieldset { border: 0; padding: 0; min-width: 0; }
+.monitor-panel form, .monitor-panel ol { display: grid; gap: 10px; margin: 12px 0; padding: 16px; background: var(--panel-2); border-radius: 10px; }
+.monitor-panel li { list-style: none; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+.monitor-panel input:not([type=checkbox]) { display: block; width: 100%; box-sizing: border-box; margin-top: 4px; }
+.monitor-panel button { justify-self: start; margin-right: 8px; }
+.monitor-panel form :is(h3, p) { margin: 0; }

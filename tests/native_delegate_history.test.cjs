@@ -54,6 +54,7 @@ function client(t) {
   vm.runInContext(read("assets/thread_transcript.js") + read("assets/subthreads_tray.js") +
     require("./chat_thread_selection.cjs")(html) +
     section("function classifySubStatus(", "// Aliases bridge") +
+    section("const historyId = m =>", "async function loadMainHistory(") +
     section("async function loadThread(", "// Only local turns own a trace") +
     section("function renderConversation(", "window.__fwLoadChatThread ="), ctx);
   const load = (tid, data, opts) => {

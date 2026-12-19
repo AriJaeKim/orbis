@@ -249,8 +249,11 @@ pub struct PromptRequest {
 pub struct ThreadResponse {
     pub schema_version: u8,
     pub thread: ThreadRecord,
+    #[schemars(extend("pattern" = "^([0-9a-f]{2})+$"))]
     pub older_cursor: Option<String>,
     pub has_more: Option<bool>,
+    pub preview: Option<bool>,
+    pub content_truncated: Option<bool>,
 }
 
 #[derive(JsonSchema)]

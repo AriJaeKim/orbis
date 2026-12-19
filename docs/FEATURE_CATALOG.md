@@ -8,15 +8,15 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | --- | --- |
 | Workspace crates | 7 |
 | API route families | 67 |
-| API paths | 249 |
-| API operations (excluding HEAD) | 322 |
+| API paths | 250 |
+| API operations (excluding HEAD) | 323 |
 | MCP tools | 65 |
 | CLI commands | 15 |
 | Web tabs | 5 |
 | Settings groups | 59 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 420 |
+| Test suites (files) | 448 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -26,7 +26,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **209 of 222** distinct literals or dynamic prefixes across the full API. **31 of 31** desktop panels have reachable mounts before behavioral overrides. The scorecard uses registered, called successors for /api/(root), /api/hooks, /api/local-llm. The legacy URLs have no callers. Static checks determine **317** entries. Manifest overrides determine **9** entries.
+Found client requests for **209 of 222** distinct literals or dynamic prefixes across the full API. **31 of 31** desktop panels have reachable mounts before behavioral overrides. The scorecard uses registered, called successors for /api/(root), /api/hooks, /api/local-llm. The legacy URLs have no callers. Static checks determine **321** entries. Manifest overrides determine **9** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -35,13 +35,13 @@ Found client requests for **209 of 222** distinct literals or dynamic prefixes a
 | CLI commands | 15 | 0 | 0 | 0 | 15 |
 | Web tabs | 5 | 0 | 0 | 0 | 5 |
 | Settings groups | 56 | 0 | 3 | 0 | 59 |
-| Tauri commands | 41 | 0 | 0 | 0 | 41 |
+| Tauri commands | 45 | 0 | 0 | 0 | 45 |
 | Desktop views | 7 | 1 | 0 | 0 | 8 |
 | Desktop panels | 30 | 0 | 1 | 0 | 31 |
 | Hook modes | 12 | 0 | 0 | 0 | 12 |
 | Curated loops | 16 | 0 | 0 | 0 | 16 |
 | Mobile shells and screens | 6 | 1 | 0 | 0 | 7 |
-| **Total** | 315 | 3 | 8 | 0 | 326 |
+| **Total** | 319 | 3 | 8 | 0 | 330 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -55,7 +55,7 @@ Found client requests for **209 of 222** distinct literals or dynamic prefixes a
 | Web tabs | Live & Wired | `chats`, `constellation`, `fleet`, `monitor`, `project` |
 | Settings groups | Live & Wired | `Account Watch`, `App & Connection`, `Auto Mode Policy & Routing Matrix`, `Auto Task Delegation`, `Backgrounds & Local Wallpaper`, `Built-in SVG Avatars (Zero External URLs)`, `Custom Color Pickers`, `Custom Harnesses`, `Customizability Prompt`, `Default Text-Gen / Local Model`, `Diagnostics & Reset`, `Drawer Swipes`, `Engine Limits & Refill`, `Experience Presets`, `FW Review Process`, `File Visibility & Access`, `Font Size`, `Guide & Help`, `Hook Timers & Custom Scripts`, `Import & Export`, `Improvement & 24/7 Autopilot Loops`, `Install / Connect Your Own Core`, `Interface Style`, `License & Build`, `Live Background & Wallpaper`, `Live Subsystem JSON Inspector`, `Login & Remote Access`, `MCP Servers`, `Main Console`, `Menu Size`, `Model + Effort Routing`, `Model Drift`, `OSS reuse`, `Orbis Display & Nodes`, `Orbis Ring Order`, `Overview Blocks`, `PR Watch & CI Logs`, `Per-Provider Granularity`, `Phone Settings`, `Polymath Packs`, `Pro Operator Envelope`, `Provider & Compute Blocks`, `Providers & Models`, `Quick Jump & Live Commands`, `Reply defaults`, `Reset Layout (Per Page)`, `Safety & Hooks`, `Saved Themes`, `Subscription Optimization`, `T3 Code`, `Theme Presets`, `Theme Studio`, `Turn Events`, `Universal Providers (+ Add Any Provider)`, `User Cores`, `Vibe a Theme` |
 | Settings groups | Partially Wired / Drifted | `Pro Routing Rules`, `Quick Connect`, `RAG Engine Type` |
-| Tauri commands | Live & Wired | `activate_license_token`, `check_update_manifest`, `daemon_append_thread_message`, `daemon_cancel_delegate`, `daemon_change_thread`, `daemon_create_delegate`, `daemon_create_thread`, `daemon_get_balance`, `daemon_get_delegate`, `daemon_get_fleet_peers`, `daemon_get_thread`, `daemon_get_thread_page`, `daemon_get_toggles`, `daemon_harness_prompt`, `daemon_list_custom_providers`, `daemon_list_delegates`, `daemon_list_projects`, `daemon_list_threads`, `daemon_panel_request`, `daemon_patch_toggles`, `daemon_poll_events`, `daemon_put_balance_policy`, `daemon_save_custom_provider`, `daemon_save_project`, `daemon_schedule`, `daemon_web_prompt`, `export_diagnostics_bundle`, `export_diagnostics_report`, `get_daemon_license_status`, `get_daemon_live_view`, `get_dashboard_snapshot`, `get_license_details`, `get_license_status`, `get_orbis_snapshot`, `get_provider_config`, `get_providers_pacing`, `get_token_economics`, `get_update_status`, `import_license_json`, `set_provider_pacing_mode`, `verify_license_token` |
+| Tauri commands | Live & Wired | `activate_license_token`, `check_update_manifest`, `daemon_append_thread_message`, `daemon_cancel_delegate`, `daemon_change_thread`, `daemon_create_delegate`, `daemon_create_thread`, `daemon_get_balance`, `daemon_get_delegate`, `daemon_get_fleet_peers`, `daemon_get_thread`, `daemon_get_thread_page`, `daemon_get_toggles`, `daemon_harness_prompt`, `daemon_list_custom_providers`, `daemon_list_delegates`, `daemon_list_projects`, `daemon_list_thread_summaries`, `daemon_list_threads`, `daemon_panel_request`, `daemon_patch_toggles`, `daemon_poll_events`, `daemon_put_balance_policy`, `daemon_read_image`, `daemon_save_custom_provider`, `daemon_save_project`, `daemon_schedule`, `daemon_steer_thread`, `daemon_upload_attachment`, `daemon_web_prompt`, `export_diagnostics_bundle`, `export_diagnostics_report`, `get_daemon_license_status`, `get_daemon_live_view`, `get_dashboard_snapshot`, `get_license_details`, `get_license_status`, `get_orbis_snapshot`, `get_provider_config`, `get_providers_pacing`, `get_token_economics`, `get_update_status`, `import_license_json`, `set_provider_pacing_mode`, `verify_license_token` |
 | Desktop views | Live & Wired | `Fleet`, `Flowchart`, `Orbit`, `Overview`, `Panels`, `Safety`, `Timeline` |
 | Desktop views | Built / Unwired | `Schedules` |
 | Desktop panels | Live & Wired | `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `ContextWindowPanel`, `FleetGraphPanel`, `HardwareResourceGatesPanel`, `LicenseDiagnosticsPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `ProviderPacingAndInstallPanel`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RagDirectoryPanel`, `RagVisualizerPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `ScheduledTasksPanel`, `TeamCloudCollaborationPanel`, `ThemeStudioPanel`, `TimelinePanel`, `UpdatesPanel`, `VisualizerPanel`, `XrealGlassesHudPanel` |
@@ -127,7 +127,7 @@ Source · [auth_store](../rust/crates/fw-daemon/src/auth_store.rs), [tailscale](
 | Polymath Packs | `/v1/packs`, `/v1/packs/{id}`, `/v1/packs/{id}/export` |
 | Prompt router, steering & queue | `/v1/adhoc`, `/v1/adhoc/{id}`, `/v1/clarify`, `/v1/prompt`, `/v1/prompt/history`, `/v1/prompt/steer`, `/v1/prompt/trace` |
 | Schedules | `/v1/schedules`, `/v1/schedules/preview`, `/v1/schedules/{id}`, `/v1/schedules/{id}/run`, `/v1/schedules/{id}/runs/{run}/artifact` |
-| T3 SQLite reads & CLI delivery | `/v1/integrations/t3`, `/v1/integrations/t3/attachments/{id}`, `/v1/integrations/t3/outputs`, `/v1/integrations/t3/quota-source`, `/v1/integrations/t3/threads`, `/v1/integrations/t3/threads/{id}`, `/v1/integrations/t3/threads/{id}/send` |
+| T3 SQLite reads & CLI delivery | `/v1/integrations/t3`, `/v1/integrations/t3/attachments/{id}`, `/v1/integrations/t3/outputs`, `/v1/integrations/t3/quota-source`, `/v1/integrations/t3/threads`, `/v1/integrations/t3/threads/{id}`, `/v1/integrations/t3/threads/{id}/messages/{message_id}`, `/v1/integrations/t3/threads/{id}/send` |
 | Threads & output | `/api/thread`, `/api/thread-output`, `/v1/thread-output`, `/v1/threads`, `/v1/threads/import-handoff`, `/v1/threads/{id}`, `/v1/threads/{id}/archive`, `/v1/threads/{id}/clear`, `/v1/threads/{id}/handoff`, `/v1/threads/{id}/interrupt`, `/v1/threads/{id}/messages`, `/v1/threads/{id}/tail` |
 | Wake delivery | `/v1/wake/delivery`, `/v1/wake/inbox`, `/v1/wake/poll`, `/v1/wake/status` |
 
@@ -233,12 +233,12 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 
 | Suite | Files | Discovery |
 | --- | --- | --- |
-| Python | 71 | `tests/test_*.py` |
-| Web | 116 | `tests/*.test.*` |
+| Python | 72 | `tests/test_*.py` |
+| Web | 122 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
 | Rust integration | 50 | `rust/crates/*/tests/*.rs` |
-| Desktop | 173 | `desktop/src/**/*.test.*` |
-| Mobile | 1 | `mobile/tests/*.test.*` |
+| Desktop | 190 | `desktop/src/**/*.test.*` |
+| Mobile | 5 | `mobile/tests/*.test.*` |
 | Android Java | 7 | `android/*/test/**/*Test.java` |
 | Android JS | 1 | `android/*/test/*.test.js` |
 
@@ -285,7 +285,7 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 | Folder | TSX components |
 | --- | --- |
 | . | `App`, `Banners`, `CollapsibleCard`, `DelegatePicker`, `FleetGraphPanel`, `LicenseDiagnosticsPanel`, `ModeSwitcher`, `NavTabs`, `OnboardingModal`, `ProviderConfigEditor`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RichText`, `SettingsPrimitives`, `ThreadActionScope`, `ThreadDensityToggle`, `ThreadsToggleButton`, `ThreadsWorkspace`, `ThreadsWorkspaceRows`, `UpdatesPanel` |
-| components | `ChatMessageContent`, `CommandPalette`, `CoreGateWaterfall`, `DaemonControls`, `FleetMeshSharingCard`, `MasterDetailPane`, `RagCorpusStrip`, `ReplyDisclosure`, `StateViews`, `SubagentInspectorDrawer`, `TufteMicroCharts` |
+| components | `ChatMessageContent`, `CommandPalette`, `CoreGateWaterfall`, `DaemonControls`, `FleetMeshSharingCard`, `MasterDetailPane`, `RagCorpusStrip`, `ReplyDisclosure`, `StateViews`, `SubagentInspectorDrawer`, `TranscriptImages`, `TufteMicroCharts` |
 | components/add-provider | `AddProviderModal` |
 | components/agent-brain | `AgentBrainPanel` |
 | components/approval-inbox | `ApprovalInboxPanel` |
@@ -300,13 +300,13 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 | components/fleet-telemetry-bar | `FleetTelemetryBar` |
 | components/layout-canvas | `DesktopLayoutCanvas` |
 | components/license | `LicenseCard` |
-| components/live-chat | `LiveChatComposerPanel`, `LiveChatDensityFrame` |
+| components/live-chat | `LiveChatAttachments`, `LiveChatComposerPanel`, `LiveChatDensityFrame` |
 | components/miro-flowchart | `MiroFlowchartCanvas` |
 | components/onboarding | `CohortFeedbackModal`, `ProviderConnectCard`, `ReadinessCards` |
 | components/operator-controls | `ContextWindowPanel`, `HardwareResourceGatesPanel`, `ProSafetyHooksPanel` |
 | components/orbis-flowchart | `OrbisFlowchartView` |
 | components/orbit | `OrbitAndFleetGuideModal`, `OrbitConstellationPanel` |
-| components/orchestrator-page | `CopyEntryButton`, `DelegateActivityRow`, `OrchestratorPage`, `SideChatsStrip`, `ThreadRouteFields` |
+| components/orchestrator-page | `CopyEntryButton`, `DelegateActivityRow`, `OrchestratorPage`, `PromptInput`, `SideChatsStrip`, `ThreadRouteFields` |
 | components/pretool-settings | `PreToolSettingsPanel` |
 | components/pro-power | `AirGapAndRollbackCard`, `DaemonUpdaterCard`, `ProPowerPanel`, `QuietHoursAutonomyCard`, `StorageSweeperCard`, `TokenEfficiencyAndResetsCard` |
 | components/pro-routing | `ModelPickers`, `ProRoutingPanel` |
@@ -326,7 +326,7 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 | components/timeline | `AgentWorkSwimlanes`, `MaximizeUsageControl`, `PrioritizationMvpBoard`, `TimelinePanel` |
 | components/token-economics | `TokenEconomicsCard` |
 | components/visualizer | `MultiVisualizerDeck`, `VisualizerPanel` |
-| panelWorkbench | `HostSummary`, `LiveFeed`, `PanelWorkbench` |
+| panelWorkbench | `AccountWatch`, `HostSummary`, `LiveFeed`, `PanelWorkbench`, `TurnEvents` |
 | settings | `FleetSettingsView`, `ProvidersSettingsSection`, `SafetySettingsView` |
 
 ### Android APK, iOS WebView shell & Expo Mobile

@@ -8,7 +8,9 @@ const EXPAND: &str = "/messages/node%253A42%3Apart";
 fn fixture() -> Connection {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(
-        "CREATE TABLE orchestration_v2_projection_messages(
+        "CREATE TABLE orchestration_v2_projection_threads(thread_id PRIMARY KEY,payload_json);
+         INSERT INTO orchestration_v2_projection_threads VALUES('t:1','{\"lineage\":{\"parentThreadId\":\"t:parent\"}}');
+         CREATE TABLE orchestration_v2_projection_messages(
             message_id TEXT PRIMARY KEY,thread_id,role,created_at,payload_json);
          CREATE TABLE orchestration_v2_projection_subagents(
             subagent_id,thread_id,status,updated_at,payload_json,child_thread_id,completed_at);",
@@ -47,6 +49,28 @@ fn detached(data: &Value, suffix: &str) -> Value {
 }
 
 #[test]
+fn saved_clipping_keeps_lineage_and_image_only_rows_at_zero_bytes_left() {
+    let db = fixture();
+    insert(&db, "old", 1, "older text");
+    insert(&db, "img", 2, "");
+    insert(&db, NESTED, 3, "界界![later](/v1/uploads/att-1.webp)");
+    let saved = saved_detail(&db, THREAD, 32 * 1024).unwrap().unwrap();
+    let query = "limit=3&max_bytes=5";
+    let page = RecentPage::parse(query).unwrap();
+    let current = page.read(&db, THREAD);
+    assert_eq!(current["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(current["messages"][0]["message_id"], "img");
+    assert_eq!(current["messages"][1]["content"], "界");
+    assert_eq!(current["messages"][1]["image_refs"].as_array().unwrap().len(), 1);
+    assert_eq!(current["parent_thread_id"], "t:parent");
+    assert_eq!(current["next_before_id"], "img");
+    assert!(saved_tail_matches(&saved, &current, &page));
+    let mut expected = current;
+    expected["detached"] = json!(true);
+    assert_eq!(detached(&saved, &format!("?{query}")), expected);
+}
+
+#[test]
 fn saved_expansion_recovers_40k_ending_and_matches_live_metadata() {
     let db = fixture();
     let text = format!("{}END!", "abc ".repeat(9_999));
@@ -66,7 +90,7 @@ fn saved_expansion_recovers_40k_ending_and_matches_live_metadata() {
     assert_eq!(full["content"], text);
     assert_eq!(full["truncated"], false);
     let live_full = Request::Message(THREAD.into(), NESTED.into())
-        .read(&db)
+        .read(&db, &parse_head(b"GET /t HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap())
         .unwrap();
     assert_eq!(
         full,

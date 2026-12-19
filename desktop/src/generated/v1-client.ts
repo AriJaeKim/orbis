@@ -1,5 +1,7 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
+import { threadClient } from "./v1-threads";
+export type { V1Queries } from "./v1-threads";
 export const V1_ROUTES = Object.freeze({
   getAgentRules: "/v1/agent-rules",
   putAgentRules: "/v1/agent-rules",
@@ -53,6 +55,12 @@ export const V1_ROUTES = Object.freeze({
   postHookTimers: "/v1/hook-timers",
   getIntegrationsT3: "/v1/integrations/t3",
   getIntegrationsT3AttachmentsId: "/v1/integrations/t3/attachments/{id}",
+  getIntegrationsT3Outputs: "/v1/integrations/t3/outputs",
+  getIntegrationsT3Threads: "/v1/integrations/t3/threads",
+  postIntegrationsT3Threads: "/v1/integrations/t3/threads",
+  getIntegrationsT3ThreadsId: "/v1/integrations/t3/threads/{id}",
+  getIntegrationsT3ThreadsIdMessagesMessageId: "/v1/integrations/t3/threads/{id}/messages/{message_id}",
+  postIntegrationsT3ThreadsIdSend: "/v1/integrations/t3/threads/{id}/send",
   getLicense: "/v1/license",
   postLicenseImport: "/v1/license/import",
   getLive: "/v1/live",
@@ -66,6 +74,7 @@ export const V1_ROUTES = Object.freeze({
   postMcpServers: "/v1/mcp/servers",
   deleteMcpServersId: "/v1/mcp/servers/{id}",
   patchMcpServersId: "/v1/mcp/servers/{id}",
+  getMediaLocal: "/v1/media/local",
   getMemoryFiles: "/v1/memory-files",
   getModelsCatalog: "/v1/models/catalog",
   getModelsDrift: "/v1/models/drift",
@@ -140,6 +149,7 @@ export const V1_ROUTES = Object.freeze({
   deleteThreadsId: "/v1/threads/{id}",
   getThreadsId: "/v1/threads/{id}",
   patchThreadsId: "/v1/threads/{id}",
+  postThreadsIdMessages: "/v1/threads/{id}/messages",
   getToggles: "/v1/toggles",
   patchToggles: "/v1/toggles",
   postToggles: "/v1/toggles",
@@ -169,6 +179,7 @@ const bind = (path: string, id: string, project = false): string => {
   return path.replace(project ? "{project_id}" : "{id}", id);
 };
 export const V1_CLIENT = Object.freeze({
+  ...threadClient(V1_ROUTES, bind),
   async getAgentRules<T>(request: Request<"GET", typeof V1_ROUTES.getAgentRules, T>) {
     return request("GET", V1_ROUTES.getAgentRules); },
   async putAgentRules<T>(request: Request<"PUT", typeof V1_ROUTES.putAgentRules, T>) {
@@ -435,16 +446,10 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getTeamRoster); },
   async getTelemetryResources<T>(request: Request<"GET", typeof V1_ROUTES.getTelemetryResources, T>) {
     return request("GET", V1_ROUTES.getTelemetryResources); },
-  async getThreadOutput<T>(request: Request<"GET", typeof V1_ROUTES.getThreadOutput, T>) {
-    return request("GET", V1_ROUTES.getThreadOutput); },
-  async getThreads<T>(request: Request<"GET", typeof V1_ROUTES.getThreads, T>) {
-    return request("GET", V1_ROUTES.getThreads); },
   async postThreads<T>(request: Request<"POST", typeof V1_ROUTES.postThreads, T>) {
     return request("POST", V1_ROUTES.postThreads); },
   async deleteThreadsId<T>(request: Request<"DELETE", string, T>, id: string) {
     return request("DELETE", bind(V1_ROUTES.deleteThreadsId, id)); },
-  async getThreadsId<T>(request: Request<"GET", string, T>, id: string) {
-    return request("GET", bind(V1_ROUTES.getThreadsId, id)); },
   async patchThreadsId<T>(request: Request<"PATCH", string, T>, id: string) {
     return request("PATCH", bind(V1_ROUTES.patchThreadsId, id)); },
   async getToggles<T>(request: Request<"GET", typeof V1_ROUTES.getToggles, T>) {

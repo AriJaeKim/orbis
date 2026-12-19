@@ -203,45 +203,15 @@
     "/v1/toggles": 1,
     "/v1/token-economics": 1
   },
-  "mobile/src/App.tsx": {
-    "/api/connection": 1,
-    "/api/daemonClient": 1
-  },
   "mobile/src/api/daemonClient.ts": {
     "/v1/backlog/": 1,
     "/v1/backlog?limit=": 1,
     "/v1/delegation/balance": 1,
     "/v1/grants": 2,
-    "/v1/prompt": 1,
     "/v1/schedules/": 1,
     "/v1/schedules?compact=1": 1,
     "/v1/threads/": 1,
     "/v1/threads?archived=false&limit=": 1
-  },
-  "mobile/src/screens/ConsoleScreen.tsx": {
-    "/api/contracts": 1,
-    "/api/daemonClient": 1,
-    "/api/formatters": 1
-  },
-  "mobile/src/screens/FleetScreen.tsx": {
-    "/api/daemonClient": 1,
-    "/api/formatters": 1
-  },
-  "mobile/src/screens/MonitorScreen.tsx": {
-    "/api/daemonClient": 1,
-    "/api/formatters": 1
-  },
-  "mobile/src/screens/SettingsScreen.tsx": {
-    "/api/connection": 1,
-    "/api/contracts": 1,
-    "/api/daemonClient": 1
-  },
-  "mobile/src/screens/consoleDrafts.ts": {
-    "/api/contracts": 1,
-    "/api/daemonClient": 1
-  },
-  "mobile/src/storage/connectionStore.ts": {
-    "/api/connection": 1
   },
   "web/assets/backlog_panel.js": {
     "/v1/backlog": 1

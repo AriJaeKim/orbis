@@ -7,6 +7,12 @@ fn options_load_web_host_defaults_off_and_fails_closed_on_invalid_paths() {
     let daemon = skill.join("daemon");
     fs::create_dir(&daemon).unwrap();
 
+    let mut isolated = Options::default();
+    assert!(isolated.bridge_userdata.is_none());
+    isolated.bridge_userdata = Some(skill.join("fixture"));
+    isolated.enable_demo_mode();
+    assert!(isolated.bridge_userdata.is_none());
+
     // Off by default when missing, null, false, or non-bool enabled.
     for config in [
         json!({}),
@@ -16,6 +22,7 @@ fn options_load_web_host_defaults_off_and_fails_closed_on_invalid_paths() {
     ] {
         fs::write(skill.join(CONFIG_FILE), config.to_string()).unwrap();
         let opts = Options::for_daemon_dir(&daemon).unwrap();
+        assert_eq!(opts.bridge_userdata, crate::t3_integration::userdata());
         assert_eq!(opts.web_host, WebHostRuntimeConfig::default(), "{config}");
         assert!(!opts.web_host.enabled);
     }

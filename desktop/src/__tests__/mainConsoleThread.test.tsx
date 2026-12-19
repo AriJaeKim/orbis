@@ -84,14 +84,35 @@ describe("Main Console thread", () => {
 });
 
 describe("reconcileThreadsSnapshot", () => {
+  const wire = (id: string) => ({ ...WIRE_THREADS[0], id }) as unknown as DaemonThreadRecord;
+  const summary = (id: string) => ({ ...WIRE_THREADS[0], id, pinned: false, starred: false, archived: false, message_count: 64 });
+
+  it("keeps local edits, new threads and deletions while applying unrelated metadata", () => {
+    const active = { ...wire("active"), clear_events: [{ cleared_at: "now", cleared_count: 10, handoff_message_id: "h" }],
+      messages: [{ id: "m", content: "loaded", role: "user" as const, created_at: "now" }] };
+    const prev = { ...INITIAL_DAEMON_WORKSPACE, selectedThreadId: active.id, threads: {
+      active, edited: { ...wire("edited"), title: "Local", pinned: true }, created: wire("created"),
+    } };
+    const next = reconcileThreadsSnapshot(prev, [summary("deleted"), summary("edited"),
+      { ...summary("active"), starred: true }, { ...summary("archive"), archived: true, message_count: null }],
+      true, new Set(["deleted", "edited", "created"]));
+    expect(next.threads.deleted).toBeUndefined();
+    expect(next.threads.edited).toBe(prev.threads.edited);
+    expect(next.threads.created).toBe(prev.threads.created);
+    expect(next.threads.active.messages).toBe(active.messages);
+    expect(next.threads.active.clear_events).toBe(active.clear_events);
+    expect(fromDaemonThreads([next.threads.active, next.threads.archive])).toMatchObject([
+      { id: "active", starred: true, messageCount: 64 }, { id: "archive", archived: true, messageCount: null },
+    ]);
+  });
+
   it("prunes vanished threads and falls back to Main Console when the active thread disappears", () => {
-    const wire = (id: string) => ({ ...WIRE_THREADS[0], id }) as unknown as DaemonThreadRecord;
     const prev: DaemonWorkspaceState = {
       ...INITIAL_DAEMON_WORKSPACE,
       threads: { thr_gone: wire("thr_gone"), [MAIN_CONSOLE_THREAD_ID]: wire(MAIN_CONSOLE_THREAD_ID) },
       selectedThreadId: "thr_gone",
     };
-    const next = reconcileThreadsSnapshot(prev, [wire(MAIN_CONSOLE_THREAD_ID), wire("thr_kept")]);
+    const next = reconcileThreadsSnapshot(prev, [summary(MAIN_CONSOLE_THREAD_ID), summary("thr_kept")]);
     expect(Object.keys(next.threads).sort()).toEqual([MAIN_CONSOLE_THREAD_ID, "thr_kept"]);
     expect(next.threads.thr_gone).toBeUndefined();
     expect(next.selectedThreadId).toBe(MAIN_CONSOLE_THREAD_ID);

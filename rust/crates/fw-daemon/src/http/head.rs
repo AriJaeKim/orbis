@@ -22,6 +22,7 @@ pub(crate) struct Head<'a> {
     pub(crate) method: &'a str,
     pub(crate) path: &'a str,
     pub(crate) query: Option<&'a str>,
+    pub(crate) if_match: Option<&'a str>,
     pub(crate) if_none_match: Option<&'a str>,
     pub(crate) if_modified_since: Option<&'a str>,
     pub(crate) authorization: Option<&'a str>,
@@ -73,6 +74,7 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
     }
     let mut host = None;
     let mut origin = None;
+    let mut if_match = None;
     let mut if_none_match = None;
     let mut secure_cookie = false;
     let mut if_modified_since = None;
@@ -110,6 +112,10 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
         } else if name.eq_ignore_ascii_case("if-modified-since") {
             // Repeated dates are invalid. Keep an unparseable sentinel for all repeats.
             if_modified_since = Some(if if_modified_since.is_some() { "" } else { value });
+        } else if name.eq_ignore_ascii_case("if-match") {
+            if if_match.replace(value).is_some() {
+                return Err(error(400, "duplicate_if_match"));
+            }
         } else if name.eq_ignore_ascii_case("if-none-match") {
             if if_none_match.replace(value).is_some() {
                 return Err(error(400, "duplicate_if_none_match"));
@@ -189,6 +195,7 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
         method,
         path,
         query,
+        if_match,
         if_none_match,
         if_modified_since,
         authorization,

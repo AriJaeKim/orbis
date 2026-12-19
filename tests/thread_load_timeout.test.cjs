@@ -96,6 +96,7 @@ function createHarness(fetchImpl, { allThreads = [] } = {}) {
   const src = require("./chat_thread_selection.cjs")(html)
     + section("  function esc(s) {", "  function setDrawerOpen(open) {")
     + section("  let nativeT3 = null;", "  function t3WakeMarkup(")
+    + section("  const activeChatStream =", "  const nativeDelegateRequests =")
     + section("  const T3_TRANSCRIPT_CACHE_LIMIT =", "  // Live delegate events")
     + section("  async function loadThread(", "  // Only local turns own a trace")
     + "\nthis.loadThread = loadThread;";

@@ -68,6 +68,7 @@ impl ActiveThreadPrompt<'_> {
     pub(super) fn record_run(
         &self,
         raw_prompt: &str,
+        image_ids: &[String],
         now: DateTime<Utc>,
         mutated: &mut bool,
         prepare: impl FnOnce(&ThreadStore) -> Result<(), Response>,
@@ -99,8 +100,9 @@ impl ActiveThreadPrompt<'_> {
         state.recorded = true;
         let mut message = prompt_inputs::prompt_message("user", raw_prompt);
         message.id = Some(message_id);
+        let metadata = (!image_ids.is_empty()).then(|| json!({ "upload_ids": image_ids }));
         store
-            .append_message(&self.id, message, now)
+            .append_message_with_metadata(&self.id, message, metadata, now)
             .map(|(message, _)| message)
             .map_err(|_| error(500, "thread_user_message_save_failed"))
     }

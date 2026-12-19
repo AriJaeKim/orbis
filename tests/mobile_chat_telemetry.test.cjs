@@ -50,7 +50,7 @@ test("Qwen4 shows independent host and commit measurements and keeps port in foo
   }
 });
 
-function nativeChat(fetch) {
+function nativeChat(fetch, window = {}) {
   const stream = { children: [], appendChild(node) { this.children.push(node); }, querySelector() { return null; },
     replaceChildren() { this.children = []; }, addEventListener() {},
     // Class selectors only, enough for the inline subagent card upsert/remove helpers.
@@ -63,7 +63,7 @@ function nativeChat(fetch) {
     } };
   const ctx = vm.createContext({
     fetch, AbortSignal, URL, crypto: require("node:crypto").webcrypto, state: { attachments: [] }, renderAttachments() {},
-    window: {}, createReplyActivityDetails() { return null; }, activeThreadId: null, MAIN_CONSOLE_ID: "main-console",
+    window, createReplyActivityDetails() { return null; }, activeThreadId: null, MAIN_CONSOLE_ID: "main-console",
     allThreads: [], titleEl: {}, orchTitleEl: {}, srcTagEl: {}, isDockedOrch: true, orchStream: stream,
     document: { getElementById() {}, createElement: () => ({
       dataset: {}, style: {}, children: [], listeners: {},
@@ -426,6 +426,30 @@ test("a late reply never clears another conversation or a retyped identical draf
   }
 });
 
+test("a T3 send during a poll refreshes immediately and coalesces extra events", async () => {
+  let reads = 0, sent = 0, finish;
+  const ctx = nativeChat(async (_, init) => {
+    if (init.method === "POST") {
+      sent++;
+      return t3Response({ ...t3Receipt("steered"), thread_id: "work" });
+    }
+    if (++reads === 2) return new Promise(resolve => { finish = resolve; });
+    return { ok: true, json: async () => ({ messages: [{ role: "user", content: sent ? "New" : "First" }] }) };
+  });
+  await ctx.loadThread("t3:work", null, { id: "work" });
+  const chat = ctx.window.__fwCurrentT3();
+  const pending = ctx.refreshNativeT3(chat);
+  assert.equal(await ctx.window.__fwReplyT3(chat, "New"), true);
+  ctx.refreshNativeT3(chat);
+  assert.equal(reads, 2);
+  finish({ ok: true, json: async () => ({ messages: [{ role: "user", content: "First" }] }) });
+  await pending;
+  await new Promise(setImmediate);
+  assert.equal(reads, 3);
+  assert.equal(sent, 1);
+  assert.equal(ctx.orchStream.children[0].dataset.rawMessage, "New");
+});
+
 test("a late T3 transcript cannot replace the main console", async () => {
   let finish;
   const ctx = nativeChat(() => new Promise(resolve => { finish = resolve; }));
@@ -528,6 +552,37 @@ test("photo intake holds Send until upload finishes and reports a rejected image
   assert.equal(ctx.state.attachments.length, 0);
   assert.equal(ctx.state.attachmentUploads, 0);
   assert.match(alerts.at(-1), /Could not attach screen.png/);
+});
+
+test("photo chips appear before upload, stay in order and respect removal", async () => {
+  const uploads = [], released = [], paints = [];
+  const ctx = nativeChat(() => new Promise(resolve => uploads.push(resolve)));
+  Object.assign(ctx, {
+    state: { attachments: [], attachmentUploads: 0 },
+    showToast() {}, isTextLikeFile: () => false,
+    renderAttachments: () => paints.push(ctx.state.attachments.map(item => item.previewUrl)),
+    URL: { createObjectURL: file => "blob:" + file.name, revokeObjectURL: url => released.push(url) },
+    FileReader: class {
+      readAsDataURL() { this.result = "data:image/png;base64,iVBORw0KGgo="; this.onload(); }
+    }
+  });
+  vm.runInContext(section("async function ingestAttachedFiles(", "    // Composer Ask Clarifying Questions"), ctx);
+  const pick = names => ctx.window.fwAttachFiles(names.map(name => ({ name, size: 8, type: "image/png" })));
+  const first = pick(["a.png", "b.png"]);
+  const second = pick(["c.png"]);
+  assert.deepEqual(paints.at(-1), ["blob:a.png", "blob:b.png", "blob:c.png"]);
+  assert.equal(ctx.state.attachmentUploads, 2);
+  await new Promise(setImmediate);
+  ctx.removeAttachments([ctx.state.attachments[0]]);
+  uploads[2]({ ok: true, json: async () => ({ upload_id: "att-c.png" }) });
+  assert.equal(await second, 1);
+  assert.equal(ctx.state.attachmentUploads, 1);
+  uploads[0]({ ok: true, json: async () => ({ upload_id: "att-a.png" }) });
+  uploads[1]({ ok: true, json: async () => ({ upload_id: "att-b.png" }) });
+  assert.equal(await first, 1);
+  assert.equal(ctx.state.attachmentUploads, 0);
+  assert.deepEqual(ctx.state.attachments.map(item => item.upload_id), ["att-b.png", "att-c.png"]);
+  assert.deepEqual(released, ["blob:a.png"]);
 });
 
 test("overview preserves failed uploads and retries an image without a caption", async () => {
@@ -707,12 +762,12 @@ test("idle T3 polls skip parsing and rendering, and a new chat starts without a 
 
 test("a cut T3 reply expands in place from the single-message route and stays expanded across polls", async () => {
   const requests = [];
-  const page = { messages: [{ message_id: "m/1", role: "assistant", content: "Head", truncated: true, total_chars: 9 }] };
+  const page = { messages: [{ message_id: "m/1", role: "assistant", content: "Head", truncated: true, total_chars: 9, content_revision: "v1" }] };
   const ctx = nativeChat(async (url, init) => {
     requests.push(url);
     if (requests.length === 3) assert.equal(init.headers?.["If-None-Match"], undefined);
     return { ok: true, headers: { get: () => '"preview"' }, json: async () => url.includes("/messages/")
-      ? { message_id: "m/1", content: "Head tail", total_chars: 9, truncated: false } : page };
+      ? { message_id: "m/1", content: "Head tail", total_chars: 9, truncated: false, content_revision: "v1" } : page };
   });
   await ctx.loadThread("t3:work", null, { id: "work" });
   const row = ctx.orchStream.children[0];
@@ -727,10 +782,28 @@ test("a cut T3 reply expands in place from the single-message route and stays ex
   assert.equal(expanded.children.some(child => child.className === "fw-chat-expand-message"), false);
   await ctx.refreshNativeT3(ctx.window.__fwCurrentT3());
   assert.equal(ctx.orchStream.children[0].dataset.rawMessage, "Head tail");
-  // An edited message no longer matches the expanded copy and shows its preview again.
-  page.messages[0] = { ...page.messages[0], content: "Head2", total_chars: 20 };
+  // Only the hidden suffix changed. The preview and total length stayed identical.
+  page.messages[0] = { ...page.messages[0], content_revision: "v2" };
   await ctx.refreshNativeT3(ctx.window.__fwCurrentT3());
-  assert.equal(ctx.orchStream.children[0].dataset.rawMessage, "Head2");
+  assert.equal(ctx.orchStream.children[0].dataset.rawMessage, "Head");
+  assert.equal(ctx.window.__fwCurrentT3().expanded.size, 0);
+});
+
+test("T3 expansion requires matching length, prefix and revision, including capped messages", () => {
+  const ctx = nativeChat();
+  const preview = { message_id: "m", content: "Head", total_chars: 10, truncated: true, content_revision: "v1" };
+  const full = { ...preview, content: "Head tail" };
+  const expanded = ctx.t3ExpandedMessage({ expanded: new Map([["m", full]]) },
+    { ...preview, image_refs: ["/v1/integrations/t3/attachments/image"] });
+  assert.equal(expanded.image_refs, undefined, "an expanded image is rendered only from the full content");
+  for (const change of [{ total_chars: 11 }, { content: "Edit" }, { content_revision: undefined }, { content_revision: "" }]) {
+    const chat = { expanded: new Map([["m", full]]) };
+    const next = { ...preview, ...change };
+    assert.equal(ctx.t3ExpandedMessage(chat, next), next);
+    assert.equal(chat.expanded.size, 0);
+  }
+  const chat = { expanded: new Map([["m", full]]) };
+  assert.match(ctx.t3ExpandedMessage(chat, preview).content, /^Head tail\n\n\[Message exceeds/);
 });
 
 test("a failed expand keeps the preview and lets the reader retry", async () => {
@@ -747,6 +820,51 @@ test("a failed expand keeps the preview and lets the reader retry", async () => 
   fail = false;
   await button.listeners.click();
   assert.equal(ctx.orchStream.children[0].dataset.rawMessage, "Head tail");
+  // A legacy daemon cannot prove that an unseen suffix is still current.
+  await ctx.refreshNativeT3(ctx.window.__fwCurrentT3());
+  assert.equal(ctx.orchStream.children[0].dataset.rawMessage, "Head");
+});
+
+test("late delegate reads cannot restore a finished card or overwrite another thread's tray", async () => {
+  let nextRequest, threadChanged;
+  const ctx = nativeChat(url => new Promise(resolve => nextRequest({ url, resolve })), {
+    addEventListener(name, callback) { if (name === "fw:active-thread-changed") threadChanged = callback; },
+  });
+  vm.runInContext(section("function classifySubStatus(", "// Aliases bridge") +
+    "function openInspector() {} activeThreadId = 'thr-1';", ctx);
+  const tray = [];
+  ctx.window.fwSubthreadsTray = { upsert: (_, tid, run) => tray.push([tid, run.id, run.state]) };
+  async function start(id) {
+    const pending = new Promise(resolve => { nextRequest = resolve; });
+    const result = ctx.refreshNativeDelegateCard(id);
+    const { url, resolve } = await Promise.race([pending, result]);
+    assert.equal(url, "/v1/delegates/" + id);
+    return state => {
+      resolve({ ok: state !== null, json: async () => ({ delegate: { id, parent_thread_id: "thr-1", state } }) });
+      return result;
+    };
+  }
+  const old = await start("a");
+  const other = await start("b");
+  const latest = await start("a");
+  assert.equal(await latest("completed"), true);
+  assert.equal(await old("running"), false);
+  assert.equal(ctx.orchStream.children.length, 0);
+  assert.equal(await other("running"), true);
+  const away = await start("b");
+  ctx.setActiveChatThread("thr-2");
+  assert.equal(await away("completed"), false);
+  ctx.setActiveChatThread("thr-1");
+  const beforeNavigation = await start("b");
+  threadChanged(); // Leave the thread and come back before the response arrives.
+  assert.equal(await beforeNavigation("completed"), false);
+  const superseded = await start("a");
+  const retry = await start("a");
+  assert.equal(await superseded("running"), false);
+  assert.equal(vm.runInContext("nativeDelegateRequests.size", ctx), 1);
+  assert.equal(await retry(null), false);
+  assert.deepEqual(tray, [["thr-1", "a", "completed"], ["thr-1", "b", "running"]]);
+  assert.equal(vm.runInContext("nativeDelegateRequests.size", ctx), 0);
 });
 
 test("a delegate event adds the spawned run's card to its open parent chat and ignores other threads", async () => {

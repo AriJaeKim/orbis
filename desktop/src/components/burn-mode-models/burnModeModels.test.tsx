@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { V1_ROUTES } from "../../generated/v1-client";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../../App";
 import { fetchBurnModeModels, patchBurnModeModels, type BurnModeModelsMap } from "../../daemonApi";
@@ -119,6 +119,24 @@ describe("burnModeModelsModel pure helpers", () => {
 });
 
 describe("BurnModeModelsCard UI", () => {
+  it.each(["success", "error"])("keeps a saved preset after a late initial load (%s)", async (result) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const loadModels = async () => {
+      await gate;
+      if (result === "error") throw new Error("stale load");
+      return { ok: true, burn_mode_models: { "gemini-4-neon": false } };
+    };
+    const saveModels = vi.fn(async () => ({ "gemini-4-neon": true }));
+    render(<BurnModeModelsCard loadModels={loadModels} saveModels={saveModels} />);
+    await act(async () => { fireEvent.click(screen.getByTestId("burn-mode-preset-gemini-4-neon")); });
+    expect(saveModels).toHaveBeenCalledOnce();
+    await act(async () => { release(); });
+    const toggle = screen.getByRole("checkbox", { name: "Burn mode for gemini-4-neon" }) as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("renders per-model toggles and supports toggle, add custom, validation, and remove", async () => {
     let serverState: BurnModeModelsMap = {
       "gemini-4-neon": true,

@@ -32,7 +32,7 @@ test("chat message footer prevents 1-char vertical wrap and bounds usage pill on
   assert.match(livePart, /badge\.className = "tag mono fw-md-usage"/);
 
   assert.match(html, /const row = createChatEntry\(stream, kind, label, message, meta\)/);
-  assert.match(html, /const row = window\.__fwCreateChatEntry\(targetStream, kind, label, m.content/);
+  assert.match(html, /const row = live \|\| window\.__fwCreateChatEntry\(targetStream, kind, label, m\.content/);
 });
 
 test("mobile corner tools reserve top clearance on <= 768px tabs so + New Custom Schedule never overlaps", () => {

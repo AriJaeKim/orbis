@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { backoffCapMs } from "./connectionRuntime";
 import { finite, isObj, text } from "./daemonValues";
 
 export interface SseWireFrame {
@@ -64,6 +65,7 @@ export type DaemonLiveEvent =
     };
 
 export interface ParsedSseEvent {
+  /** Resume point, including current_cursor for an unnumbered recovery pair. */
   id: string | null;
   eventName: string | null;
   event: DaemonLiveEvent;
@@ -113,6 +115,19 @@ export function parseSseWireChunk(raw: string): { frames: SseWireFrame[]; rest: 
   return { frames, rest: normalized.slice(offset) };
 }
 
+// Match the native header limit and the daemon's epoch-u64 format. Legacy bare
+// sequence numbers always fail the epoch check, so cannot be recovery points.
+const MAX_LAST_EVENT_ID_LEN = 128;
+function recoveryCursor(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > MAX_LAST_EVENT_ID_LEN) return null;
+  const match = /^[a-zA-Z0-9]+-([0-9]+)$/.exec(value);
+  return match && BigInt(match[1]) <= 0xffff_ffff_ffff_ffffn ? value : null;
+}
+
+function isRecoveryControl(name: string | null): boolean {
+  return name === "stream_reset" || name === "lagged" || name === "resnapshot_required";
+}
+
 /** Validate and decode one SSE frame into a typed `DaemonLiveEvent`; returns null on malformed/unknown payloads. */
 export function parseDaemonSseFrame(frame: SseWireFrame): ParsedSseEvent | null {
   if (frame.data.length === 0) return null;
@@ -124,13 +139,15 @@ export function parseDaemonSseFrame(frame: SseWireFrame): ParsedSseEvent | null 
   }
   if (!isObj(parsed)) return null;
 
-  if (frame.event === "stream_reset" || frame.event === "lagged") {
+  if (isRecoveryControl(frame.event)) {
     const reason = text(parsed.reason);
     if (reason === null) return null;
+    const metadata = frame.event === "resnapshot_required";
+    const lagged = frame.event === "lagged" || (metadata && reason === "subscriber_lagged");
     return {
-      id: frame.id,
+      id: metadata ? recoveryCursor(parsed.current_cursor) : frame.id,
       eventName: frame.event,
-      event: { type: frame.event, reason },
+      event: { type: lagged ? "lagged" : "stream_reset", reason },
     };
   }
 
@@ -239,7 +256,16 @@ export interface DaemonEventStreamOptions {
   timeoutMs?: number;
   poll?: (options: PollDaemonEventsOptions) => Promise<SsePollResult>;
   onEvent: (event: ParsedSseEvent) => void;
+  /** Once after a successful poll containing one or more resets. Failed polls refresh via onError. */
+  onResnapshot?: () => void;
+  /** Only a final, undelivered recovery is attached to the close error. */
   onError?: (error: unknown) => void;
+}
+
+export class DaemonEventStreamClosed extends Error {
+  constructor(readonly recovery: ParsedSseEvent | null) {
+    super("Daemon event stream closed");
+  }
 }
 
 export interface DaemonEventStreamHandle {
@@ -256,29 +282,68 @@ export function startDaemonEventStream(options: DaemonEventStreamOptions): Daemo
   let cursor: string | null = options.lastEventId ?? null;
   const pollFn = options.poll ?? pollDaemonEvents;
 
+  let attempt = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
   const pump = async () => {
     while (active) {
       try {
+        const requestedCursor = cursor;
         const res = await pollFn({
-          lastEventId: cursor,
+          lastEventId: requestedCursor,
           maxEvents: options.maxEvents,
           timeoutMs: options.timeoutMs,
         });
         if (!active) break;
-        if (res.last_event_id !== null && res.last_event_id.length > 0) {
-          cursor = res.last_event_id;
-        }
-        for (const frame of res.frames) {
-          if (frame.id !== null && frame.id.length > 0) {
+        let delivered = false;
+        let needsSnapshot = false;
+        if (res.last_event_id) cursor = res.last_event_id;
+        for (let i = 0; i < res.frames.length; i++) {
+          if (!active) return;
+          const frame = res.frames[i];
+          const decoded = parseDaemonSseFrame(frame);
+          if (!decoded && isRecoveryControl(frame.event)) {
+            cursor = null;
+            // The control name alone invalidates any starts whose finishes may have been lost.
+            const invalidation: ParsedSseEvent = {
+              id: null, eventName: frame.event,
+              event: { type: frame.event === "lagged" ? "lagged" : "stream_reset", reason: "malformed_control" },
+            };
+            if (!options.onError) options.onEvent(invalidation);
+            throw new DaemonEventStreamClosed(invalidation);
+          }
+          if (decoded?.event.type === "stream_reset" || decoded?.event.type === "lagged") {
+            // Tauri echoes the rejected request id in last_event_id. Consume the
+            // daemon's two adjacent controls as one, even when the second is corrupt.
+            const next = res.frames[i + 1];
+            if (decoded.eventName !== "resnapshot_required" && next?.event === "resnapshot_required") {
+              i++;
+              const metadata = parseDaemonSseFrame(next);
+              if (metadata?.event.type === decoded.event.type && metadata.event.reason === decoded.event.reason) {
+                decoded.id = metadata.id;
+              }
+            }
+            if (decoded.event.type === "stream_reset" && decoded.id === requestedCursor) decoded.id = null;
+            cursor = decoded.id || null;
+            // EOF describes the whole poll. Apply any reset preceding more frames
+            // in wire order so fallback cannot erase starts from the new epoch.
+            if (decoded.event.type === "lagged" || (res.eof && i === res.frames.length - 1)) {
+              if (!options.onError) options.onEvent(decoded);
+              throw new DaemonEventStreamClosed(decoded);
+            }
+            needsSnapshot = true;
+          } else if (frame.id) {
             cursor = frame.id;
           }
-          const decoded = parseDaemonSseFrame(frame);
-          if (decoded !== null) {
-            options.onEvent(decoded);
-          }
+          if (decoded === null) continue;
+          options.onEvent(decoded);
+          delivered = true;
         }
+        if (res.eof) throw new DaemonEventStreamClosed(null);
+        if (active && needsSnapshot) options.onResnapshot?.();
+        if (delivered) attempt = 0;
       } catch (err) {
         if (!active) break;
+        retryTimer = setTimeout(() => void pump(), backoffCapMs(attempt++));
         options.onError?.(err);
         break;
       }
@@ -290,6 +355,7 @@ export function startDaemonEventStream(options: DaemonEventStreamOptions): Daemo
   return {
     stop: () => {
       active = false;
+      clearTimeout(retryTimer);
     },
     lastEventId: () => cursor,
   };

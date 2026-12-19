@@ -222,7 +222,7 @@ def item_operations(dispatch, constants, methods):
         if match := re.search(r'match rest.strip_suffix\("([^"]+)"\).*?=> Resource::(\w+)\(id\),\s*'
                               r'_ => Resource::(\w+)\(.*?Thread\(rest\)', block, re.S):
             for path, variant in ((item + match[1], match[2]), (item, match[3])):
-                for verb in methods[variant]:
+                for verb in methods.get(variant, ()):
                     yield verb, path
 
     guards = [
@@ -233,7 +233,7 @@ def item_operations(dispatch, constants, methods):
     ]
     for pattern, template in guards:
         for *parts, variant in re.findall(pattern, dispatch):
-            for verb in methods[variant]:
+            for verb in methods.get(variant, ()):
                 yield verb, template.format(*parts)
     if match := re.search(r'let rest = path.strip_prefix\("([^"]+)"\)\?;\s*let \(id, export\) = '
                           r'rest.strip_suffix\("([^"]+)"\).*?Resource::(\w+)\(id\).*?Resource::(\w+)\(id\)', dispatch, re.S):
@@ -251,6 +251,22 @@ def helper_policy(source, name):
         for key in re.findall(r'Self::(\w+)', keys) or ["_"]:
             policy[key] = strings.get(token, token.strip('"')).split(", ")
     return policy
+
+
+def t3_message_operations(root, dispatch, http, mounted):
+    # The T3 read mount delegates a second path split to the history parser.
+    mount = re.search(
+        r'if let Some\(rest\) = path\.strip_prefix\("([^"]+/)"\) \{[^}]+'
+        r'Resource::T3Read\(crate::t3_chat::Target::Thread\(rest\)\)', dispatch)
+    if mount and ("GET", mount[1] + "{id}") in mounted and "crate::t3_chat::respond(" in http:
+        chat = rust(root / "t3_chat.rs")
+        if "history::Request::parse(target, head)" in chat:
+            history = rust(root / "t3_chat/history.rs")
+            nested = re.search(
+                r'Target::Thread\(rest\) => \{\s*let \(raw, message\) = match rest\.split_once\("(/[\w-]+/)"\)'
+                r' \{\s*Some\(\(id, msg\)\) if head\.method != "POST" => \(id, Some\(msg\)\)', history)
+            if nested and "return Ok(Self::Message(id, mid))" in history:
+                yield "GET", mount[1] + "{id}" + nested[1] + "{message_id}"
 
 
 def helper_operations(root, dispatch, constants):
@@ -331,6 +347,7 @@ def operations(root, http):
         constants = route_constants(root, http)
         dispatch = http.split("fn resource(", 1)[1].split("\\n}", 1)[0]
         result.update(dispatched_operations(http, constants))
+        result.update(t3_message_operations(root, dispatch, http, result))
         result.update(helper_operations(root, dispatch, constants))
         if "auth::is_route(" in http:
             result.update(auth_operations(http, rust(root / "http/auth.rs"), constants))

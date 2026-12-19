@@ -1,10 +1,12 @@
 import type { DaemonDelegateRun, DaemonThreadRecord, DelegateState } from "../daemonApi";
+import { isChildLinkId, type ThreadChildLink } from "../threadChildLinks";
+import { normalizeRunState, type ThreadRunState } from "../threadsWorkspaceModel";
 import type { SubagentNode, SubagentStatus } from "./SubagentInspectorDrawer";
 import { extractShortIdHex, SIDE_CHAT_FALLBACK_PREFIX } from "./orchestrator-page/SideChatsStrip";
 
 export const FLEET_ORCHESTRATOR_ID = "fleet-orchestrator";
 
-export function mapDelegateStateToSubagentStatus(state: DelegateState): SubagentStatus {
+export function mapDelegateStateToSubagentStatus(state: DelegateState | ThreadRunState): SubagentStatus {
   switch (state) {
     case "starting":
     case "working":
@@ -66,18 +68,38 @@ function threadStatus(
   if (children.some((c) => c.status === "failed")) {
     return "failed";
   }
-  if (children.length > 0 || thread.messages.length > 0) {
+  if (children.length > 0 || thread.messages?.length || thread.message_count) {
     return "completed";
   }
   return "waiting";
 }
 
+type InspectorThread = DaemonThreadRecord | ThreadChildLink;
+
+function isProjection(thread: InspectorThread): thread is ThreadChildLink {
+  return isChildLinkId(thread.id) && "parent_thread_id" in thread && !("messages" in thread);
+}
+
 function threadToNode(
-  thread: DaemonThreadRecord,
+  thread: InspectorThread,
   children: readonly SubagentNode[],
   promptInFlight: boolean,
 ): SubagentNode {
-  const latestMessages = thread.messages.slice(-4).map((m) => `[${m.role}] ${m.content}`);
+  if (isProjection(thread)) {
+    return {
+      id: thread.id,
+      name: thread.title?.trim() || thread.id,
+      role: thread.source === "t3" ? "T3" : "Delegate",
+      provider: thread.provider ?? undefined,
+      model: thread.model ?? "",
+      status: mapDelegateStateToSubagentStatus(normalizeRunState(thread.status)),
+      canStop: false,
+      children: children.length ? children : undefined,
+    };
+  }
+  const messages = thread.messages ?? [];
+  const latestMessages = messages.slice(-4).map((m) => `[${m.role}] ${m.content}`);
+  const count = "message_count" in thread ? thread.message_count : thread.messages?.length;
   return {
     id: thread.id,
     name: thread.title.trim() || "Active Thread",
@@ -85,33 +107,44 @@ function threadToNode(
     provider: thread.provider,
     status: threadStatus(thread, children, promptInFlight),
     model: thread.model ?? "",
-    brief: `${thread.provider} · ${thread.messages.length} messages`,
+    brief: count == null ? thread.provider : `${thread.provider} · ${count} messages`,
     logs: latestMessages.length > 0 ? latestMessages : undefined,
-    summary: thread.messages.slice().reverse().find((message) => message.role === "assistant")?.content,
+    summary: messages.slice().reverse().find((message) => message.role === "assistant")?.content,
     children: children.length > 0 ? children : undefined,
   };
 }
 
 /**
  * Build a SubagentInspectorDrawer execution tree from live & completed daemon
- * threads and delegate runs. Returns null when neither an active thread nor
- * any delegate runs exist.
+ * threads, read-only child links and delegate runs. Older lists mix child
+ * links into the record map. Summary scans supply them separately.
  */
 export function buildSubagentInspectorTree(
-  activeThread: DaemonThreadRecord | null,
-  threads: Readonly<Record<string, DaemonThreadRecord>>,
+  activeThread: InspectorThread | null,
+  threads: Readonly<Record<string, InspectorThread>>,
   delegates: readonly DaemonDelegateRun[],
   promptInFlight = false,
+  childLinks: readonly ThreadChildLink[] = Object.values(threads).filter(isProjection),
 ): SubagentNode | null {
-  if (!activeThread && delegates.length === 0) {
+  if (!activeThread && delegates.length === 0 && !childLinks.length) {
     return null;
   }
 
   const byParent = new Map<string, SubagentNode[]>();
+  const seen = new Set<string>();
   for (const delegate of delegates) {
+    seen.add(`delegate:${delegate.id}`);
     const list = byParent.get(delegate.parent_thread_id) ?? [];
     list.push(delegateToNode(delegate));
     byParent.set(delegate.parent_thread_id, list);
+  }
+  for (const link of childLinks) {
+    if (link.id === activeThread?.id || seen.has(link.id)) continue;
+    seen.add(link.id);
+    const list = byParent.get(link.parent_thread_id) ?? [];
+    const loaded = threads[link.id];
+    list.push(threadToNode(loaded && !isProjection(loaded) ? loaded : link, [], false));
+    byParent.set(link.parent_thread_id, list);
   }
 
   if (activeThread) {
@@ -120,7 +153,7 @@ export function buildSubagentInspectorTree(
     for (const [parentId, children] of byParent.entries()) {
       if (parentId === activeThread.id) continue;
       const parentThread = threads[parentId];
-      if (parentThread) {
+      if (parentThread && !isProjection(parentThread)) {
         otherThreadNodes.push(threadToNode(parentThread, children, false));
       } else {
         otherThreadNodes.push(...children);
@@ -132,7 +165,7 @@ export function buildSubagentInspectorTree(
   const groupedChildren: SubagentNode[] = [];
   for (const [parentId, children] of byParent.entries()) {
     const parentThread = threads[parentId];
-    if (parentThread) {
+    if (parentThread && !isProjection(parentThread)) {
       groupedChildren.push(threadToNode(parentThread, children, false));
     } else {
       groupedChildren.push(...children);
@@ -151,7 +184,7 @@ export function buildSubagentInspectorTree(
     role: "Coordinator",
     status: rootStatus,
     model: delegates[0]?.model ?? "",
-    summary: `${delegates.length} subagent${delegates.length === 1 ? "" : "s"} tracked`,
+    summary: `${seen.size} subagent${seen.size === 1 ? "" : "s"} tracked`,
     children: groupedChildren,
   };
 }

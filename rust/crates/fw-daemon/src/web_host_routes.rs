@@ -368,6 +368,7 @@ mod cli_resolve;
 pub(crate) use cli_resolve::*;
 
 mod generated_media;
+pub(crate) use generated_media::managed_image_targets;
 mod cli_runner_io;
 pub use cli_runner_io::*;
 
@@ -840,6 +841,16 @@ fn respond_api_prompt_inner<'a>(
         Ok(message) => message,
         Err(response) => return response,
     };
+    // The durable user message now owns these uploads, even if the provider
+    // is interrupted or the asynchronous acknowledgement never arrives.
+    if user_message.as_ref()
+        .and_then(|message| message.metadata.as_ref())
+        .and_then(|metadata| metadata.get("upload_ids"))
+        .and_then(Value::as_array)
+        .is_some_and(|ids| !ids.is_empty())
+    {
+        augmentation.commit_uploads();
+    }
     if let Some(active) = turn.active.as_ref() {
         active.bind_request(client_request_id, options.prompt_id.clone());
     }

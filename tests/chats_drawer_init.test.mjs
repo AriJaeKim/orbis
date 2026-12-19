@@ -175,6 +175,9 @@ async function navigation(t, { delegates = [], adhoc = [], threads = [{ id: "a",
     const { pathname } = new URL(url, w.location.href);
     calls.push({ pathname, ...init });
     if (pathname === "/v1/threads") return response(200, { threads });
+    if (pathname === "/v1/threads/main-console") {
+      return response(200, { thread: { id: "main-console", messages: [] } });
+    }
     if (pathname === "/v1/schedules") return response(200, { items: [schedule] });
     if (pathname === "/v1/adhoc") return response(200, { ok: true, threads: adhoc });
     if (pathname.startsWith("/v1/adhoc/")) return response(200, { ok: true, thread: adhoc[0] });

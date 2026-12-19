@@ -289,7 +289,7 @@ where
             )));
         live_services.colab = Some(colab.clone());
         live_services.coach = coach.clone();
-        live_services.bridge_userdata = crate::t3_integration::userdata();
+        live_services.bridge_userdata.clone_from(&options.bridge_userdata);
         live_services = live_services.with_fw_dir(&fw_dir);
         let local_rag_backend: Option<Arc<dyn crate::live_routes::RagBackend>> =
             rag_path.clone().map(|rag_index| {

@@ -27,18 +27,102 @@ const DEFAULT_OUTPUT_ROWS: usize = 50;
 // Bound the image list one message can carry in a page.
 const MAX_MESSAGE_ATTACHMENTS: usize = 16;
 const MAX_ATTACHMENT_ID_BYTES: usize = 256;
+// Match the web thread media renderer's att-<stem>.<raster> grammar.
+const MAX_UPLOAD_STEM_BYTES: usize = 85;
 const ATTACHMENT_MIME_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 /// T3 attachment IDs are file stems. Allow no dot, separator or drive prefix.
 pub(crate) fn attachment_id(id: &str) -> bool {
     id.len() <= MAX_ATTACHMENT_ID_BYTES
         && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
 /// Authenticated daemon path for one validated attachment ID.
 pub(crate) fn attachment_path(id: &str) -> String {
     fw_contract::T3_ATTACHMENT.replace("{id}", id)
+}
+
+fn image_target_id(target: &str) -> Option<&str> {
+    let prefix = fw_contract::T3_ATTACHMENT.strip_suffix("{id}")?;
+    target.strip_prefix(prefix).filter(|id| attachment_id(id))
+}
+
+// Only canonical daemon routes cross the wire. The shared Markdown parser
+// validates managed raster paths and excludes fenced examples. Check names
+// again after decoding so a percent-encoded credential cannot be promoted.
+fn image_routes(text: &str) -> impl Iterator<Item = String> + '_ {
+    use fw_core::secrets::looks_like_raw_secret;
+    crate::web_host_routes::managed_image_targets(text, |s| image_target_id(s).is_some())
+        .filter_map(|target| {
+            if let Some(id) = image_target_id(target) {
+                return (!looks_like_raw_secret(id, true)).then(|| attachment_path(id));
+            }
+            let route = fw_contract::ROUTE_MEDIA_LOCAL;
+            let decoded;
+            let path = if let Some(query) = target.strip_prefix(route) {
+                decoded =
+                    crate::workspace_routes::percent_decode(query.strip_prefix("?path=")?).ok()?;
+                decoded.as_str()
+            } else {
+                target
+            };
+            let name = path.rsplit_once('/')?.1;
+            let prefix = crate::web_host_routes::UPLOAD_ID_PREFIX;
+            if !path.starts_with("media/") {
+                let stem = name.strip_prefix(prefix)?.rsplit_once('.')?.0;
+                if stem.is_empty() || stem.len() > MAX_UPLOAD_STEM_BYTES || stem.contains('.') {
+                    return None;
+                }
+            }
+            if name.len() > MAX_ATTACHMENT_ID_BYTES
+                || looks_like_raw_secret(name.strip_prefix(prefix).unwrap_or(name), true)
+            {
+                return None;
+            }
+            Some(format!("{route}?path={}", path.replace('/', "%2F")))
+        })
+}
+
+pub(super) fn add_image_refs(item: &mut Value, clean: &str, preview: &str) {
+    if clean.len() <= preview.len() || !clean.contains("](") {
+        return;
+    }
+    let visible: std::collections::HashSet<_> = image_routes(preview).collect();
+    let mut refs = Vec::new();
+    for route in image_routes(clean) {
+        if visible.contains(&route)
+            || refs.contains(&route)
+            || item["attachments"].as_array().is_some_and(|images| {
+                images
+                    .iter()
+                    .any(|image| image["url"].as_str() == Some(route.as_str()))
+            })
+        {
+            continue;
+        }
+        refs.push(route);
+        if refs.len() == MAX_MESSAGE_ATTACHMENTS {
+            break;
+        }
+    }
+    // A saved expansion can itself be clipped. Its managed links follow any
+    // newly hidden links from this page's shorter prefix.
+    if let Some(tail) = item.get("image_refs").and_then(Value::as_array) {
+        for link in tail.iter().filter_map(Value::as_str) {
+            if refs.len() == MAX_MESSAGE_ATTACHMENTS {
+                break;
+            }
+            if !visible.contains(link) && !refs.iter().any(|r| r == link) {
+                refs.push(link.to_owned());
+            }
+        }
+    }
+    if !refs.is_empty() {
+        item["image_refs"] = json!(refs);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -150,12 +234,22 @@ impl Page {
                     page.limit = Some(n);
                 }
                 "max_chars" if !outputs && page.max_chars.is_none() && number() => {
-                    page.max_chars = Some(value.parse::<usize>().ok()
-                        .filter(|n| (1..=MAX_MESSAGE_BYTES).contains(n)).ok_or("invalid_max_chars")?);
+                    page.max_chars = Some(
+                        value
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|n| (1..=MAX_MESSAGE_BYTES).contains(n))
+                            .ok_or("invalid_max_chars")?,
+                    );
                 }
                 "max_bytes" if !outputs && page.max_bytes.is_none() && number() => {
-                    page.max_bytes = Some(value.parse::<usize>().ok()
-                        .filter(|n| (1..=MAX_MESSAGE_BYTES).contains(n)).ok_or("invalid_max_bytes")?);
+                    page.max_bytes = Some(
+                        value
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|n| (1..=MAX_MESSAGE_BYTES).contains(n))
+                            .ok_or("invalid_max_bytes")?,
+                    );
                 }
                 "cursor" if outputs && page.cursor.is_none() => {
                     page.cursor = Some(decode_cursor(&value).ok_or("invalid_cursor")?);
@@ -262,7 +356,7 @@ impl Request {
                     .query_row(
                         &format!("{MESSAGE_SELECT} WHERE thread_id=?1 AND message_id=?2"),
                         params![id, mid],
-                        |row| message(row, None),
+                        expanded_message,
                     )
                     .optional()?
                 else {
@@ -279,28 +373,17 @@ impl Request {
     }
 }
 
-fn trim_content(clean: &mut String, limit: Option<usize>) -> bool {
+fn bound_redacted(clean: &str, limit: Option<usize>) -> (&str, usize) {
+    let total = clean.chars().count();
     let bytes = match limit {
-        Some(n) if n >= clean.len() => return false,
+        Some(n) if n >= clean.len() => clean.len(),
         Some(n) => clean
             .char_indices()
             .nth(n)
             .map_or(clean.len(), |(idx, _)| idx),
-        None => truncate_utf8_bytes(clean, MAX_MESSAGE_BYTES).len(),
+        None => clean.len(),
     };
-    let truncated = bytes < clean.len();
-    clean.truncate(bytes);
-    truncated
-}
-
-fn bounded(text: &str, limit: Option<usize>) -> (String, usize, bool) {
-    bound_redacted(redact_secrets_only(text), limit)
-}
-
-fn bound_redacted(mut clean: String, limit: Option<usize>) -> (String, usize, bool) {
-    let total = clean.chars().count();
-    let truncated = trim_content(&mut clean, limit);
-    (clean, total, truncated)
+    (&clean[..bytes], total)
 }
 
 const MESSAGE_SELECT: &str =
@@ -317,23 +400,34 @@ fn stamp(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Value> {
     }
 }
 
-fn message(row: &rusqlite::Row<'_>, limit: Option<usize>) -> rusqlite::Result<Value> {
+fn message(
+    row: &rusqlite::Row<'_>,
+    limit: Option<usize>,
+    max_bytes: usize,
+) -> rusqlite::Result<(Value, usize)> {
     let clean = redact_secrets_only(&row.get::<_, String>(4)?);
     // Page and expansion must agree even when their UTF-8 cutoffs differ.
     let revision = blake3::hash(clean.as_bytes()).to_hex().to_string();
-    let (content, total, truncated) = bound_redacted(clean, limit);
-    Ok(
-        json!({"thread_id":row.get::<_,String>(0)?,"message_id":row.get::<_,String>(1)?,
+    let (prefix, total) = bound_redacted(&clean, limit);
+    let content = truncate_utf8_bytes(prefix, max_bytes);
+    let truncated = content.len() < clean.len();
+    let mut item = json!({"thread_id":row.get::<_,String>(0)?,"message_id":row.get::<_,String>(1)?,
         "role":row.get::<_,String>(2)?,"created_at":stamp(row,3)?,
         "content":content,"content_revision":revision,"total_chars":total,"truncated":truncated,
         "streaming":row.get::<_,bool>(5)?,
-        "attachments":image_attachments(row.get::<_,Option<String>>(6)?.as_deref())}),
-    )
+        "attachments":image_attachments(row.get::<_,Option<String>>(6)?.as_deref())});
+    add_image_refs(&mut item, &clean, content);
+    // A split code point still exhausts the page budget.
+    Ok((item, prefix.len().min(max_bytes)))
+}
+
+fn expanded_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    message(row, None, MAX_MESSAGE_BYTES).map(|(item, _)| item)
 }
 
 // T3 stores message images as `<attachments dir>/<id>.<ext>`. Expose only image
 // metadata and the daemon route, never the host path or non-image attachments.
-fn image_attachments(raw: Option<&str>) -> Vec<Value> {
+pub(super) fn image_attachments(raw: Option<&str>) -> Vec<Value> {
     let Some(items) = raw.and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok()) else {
         return Vec::new();
     };
@@ -342,8 +436,12 @@ fn image_attachments(raw: Option<&str>) -> Vec<Value> {
         .filter(|item| item["type"] == "image")
         .filter_map(|item| {
             let id = item["id"].as_str().filter(|id| attachment_id(id))?;
-            let mime = item["mimeType"].as_str().filter(|m| ATTACHMENT_MIME_TYPES.contains(m));
-            let name = item["name"].as_str().map(|n| redacted_preview(n, MAX_TITLE_CHARS));
+            let mime = item["mimeType"]
+                .as_str()
+                .filter(|m| ATTACHMENT_MIME_TYPES.contains(m));
+            let name = item["name"]
+                .as_str()
+                .map(|n| redacted_preview(n, MAX_TITLE_CHARS));
             Some(json!({"id":id,"type":"image","name":name,"mime_type":mime,
                 "size_bytes":item["sizeBytes"].as_u64(),"url":attachment_path(id)}))
         })
@@ -369,7 +467,9 @@ pub(super) fn outputs(
           WHERE ?1 IS NULL OR (m.created_at,m.message_id)<(?1,?2)
           ORDER BY m.created_at DESC,m.message_id DESC LIMIT ?3)
         SELECT b.created_at,b.message_id,b.thread_id,coalesce(substr(a.title,1,?4),''),
-          CASE WHEN m.role='assistant' THEN json_extract(m.payload_json,'$.text') END
+          CASE WHEN m.role='assistant' THEN coalesce(json_extract(m.payload_json,'$.text'),'') END,
+          CASE WHEN m.role='assistant' AND json_type(m.payload_json,'$.attachments')='array'
+            THEN json_extract(m.payload_json,'$.attachments') END
         FROM batch b JOIN active a ON a.thread_id=b.thread_id
         JOIN orchestration_v2_projection_messages m ON m.message_id=b.message_id
         ORDER BY b.created_at DESC,b.message_id DESC"
@@ -396,19 +496,25 @@ pub(super) fn outputs(
             let Some(text) = row.get::<_, Option<String>>(4)? else {
                 continue;
             };
-            if text.trim().is_empty() {
+            let attachments = image_attachments(row.get::<_, Option<String>>(5)?.as_deref());
+            if text.trim().is_empty() && attachments.is_empty() {
                 continue;
             }
             if result.len() == limit {
                 return Ok(json!({"outputs":result,"next_cursor":cursor}));
             }
-            let (preview, total, truncated) = bounded(&text, Some(OUTPUT_PREVIEW_CHARS as usize));
+            let clean = redact_secrets_only(&text);
+            let (preview, total) = bound_redacted(&clean, Some(OUTPUT_PREVIEW_CHARS as usize));
+            let truncated = preview.len() < clean.len();
             let created = millis(&key.0).ok_or(rusqlite::Error::InvalidQuery)?;
-            result.push(
-                json!({"message_id":key.1,"thread_id":row.get::<_,String>(2)?,
+            let mut output = json!({"message_id":key.1,"thread_id":row.get::<_,String>(2)?,
                 "thread_title":redacted_preview(&row.get::<_,String>(3)?, MAX_TITLE_CHARS),"created_at_ms":created,
-                "preview":preview,"total_chars":total,"truncated":truncated}),
-            );
+                "preview":preview,"total_chars":total,"truncated":truncated});
+            if !attachments.is_empty() {
+                output["attachments"] = Value::Array(attachments);
+            }
+            add_image_refs(&mut output, &clean, preview);
+            result.push(output);
             if result.len() == limit {
                 cursor = Some(encode_cursor(db, &key)?);
             }
@@ -419,228 +525,11 @@ pub(super) fn outputs(
     }
 }
 
-/// Scan once in display order, retaining the same redacted rows as /messages/{id}.
-/// Charge the exact serialized size, including JSON escaping and array separators.
-pub(crate) fn saved_detail(
-    db: &Connection,
-    id: &str,
-    max_bytes: usize,
-) -> rusqlite::Result<Option<Value>> {
-    let mut data = detail_metadata(db, id, &Page::default())?;
-    let mut bytes = data.to_string().len();
-    if bytes > max_bytes {
-        return Ok(None);
-    }
-    let mut statement = db.prepare(&format!(
-        "{MESSAGE_SELECT} WHERE thread_id=?1 ORDER BY created_at,message_id"
-    ))?;
-    let mut rows = statement.query([id])?;
-    let mut messages = Vec::new();
-    while let Some(row) = rows.next()? {
-        let item = message(row, None)?;
-        bytes = bytes
-            .saturating_add(usize::from(!messages.is_empty()))
-            .saturating_add(item.to_string().len());
-        if bytes > max_bytes {
-            return Ok(None);
-        }
-        messages.push(item);
-    }
-    data["messages"] = Value::Array(messages);
-    Ok(Some(data))
-}
-
-// Snapshots are already redacted. Preserve total_chars and any prior truncation,
-// including a preview-only reply written by an older daemon.
-fn project_saved(row: &mut Value, limit: Option<usize>) {
-    if let Some(Value::String(content)) = row.get_mut("content")
-        && trim_content(content, limit)
-    {
-        row["truncated"] = json!(true);
-    }
-}
-
-/// Only unanchored message pages describe the current tail. Reuse the same
-/// validation and byte budget for browser polls and explicit limits.
-pub(crate) struct RecentPage(Page);
-
-impl RecentPage {
-    pub(crate) fn parse(query: &str) -> Option<Self> {
-        let page = Page::parse(query, false).ok()?;
-        (page.before_id.is_none() && page.before_seq.is_none()).then_some(Self(page))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn read(&self, db: &Connection, id: &str) -> Value {
-        detail(db, id, &self.0).unwrap()
-    }
-}
-
-/// Compare the same projection as detail(), including the exclusive cursor.
-/// A matching suffix alone cannot distinguish 11 messages from the last 10.
-pub(crate) fn saved_tail_matches(data: &Value, poll: &Value, page: &RecentPage) -> bool {
-    let (Some(rows), Some(latest)) = (data["messages"].as_array(), poll["messages"].as_array())
-    else {
-        return false;
-    };
-    let Some(start) = rows.len().checked_sub(latest.len()) else {
-        return false;
-    };
-    let more = start > 0;
-    if poll.get("has_more").is_some_and(|v| v.as_bool() != Some(more)) {
-        return false;
-    }
-    if more {
-        if latest.is_empty()
-            || !poll["next_before_id"].is_string()
-            || poll["next_before_id"] != latest[0]["message_id"]
-        {
-            return false;
-        }
-    } else if !poll["next_before_id"].is_null() {
-        return false;
-    }
-    // Upgrade preview-only snapshots. A byte-capped UTF-8 row can be short
-    // by up to three bytes.
-    if rows.iter().any(|row| {
-        row["truncated"] == true
-            && row["content"]
-                .as_str()
-                .is_some_and(|s| s.len() < MAX_MESSAGE_BYTES - 3)
-    }) {
-        return false;
-    }
-    let mut remaining = page.0.byte_budget();
-    for (i, (saved, live)) in rows[start..].iter().zip(latest).rev().enumerate() {
-        let mut projected = saved.clone();
-        project_saved(&mut projected, Some(page.0.max_chars.unwrap_or(MESSAGE_CHARS)));
-        if !fits_page(&mut projected, &mut remaining, i == 0) || &projected != live {
-            return false;
-        }
-    }
-    true
-}
-
-/// Check the oldest row and one moving window before the visible tail.
-/// Seek by the saved boundary, never OFFSET. Compare full saved projections
-/// (including content_revision), independent of unrelated DB or trace writes.
-/// None means stale. Zero restarts the sweep on the next poll.
-pub(crate) fn check_saved_prefix(
-    db: &Connection,
-    id: &str,
-    rows: &[Value],
-    end: usize,
-) -> rusqlite::Result<Option<usize>> {
-    let Some(anchor) = rows.get(end).and_then(|row| row["message_id"].as_str()) else {
-        return Ok(None);
-    };
-    if end > DEFAULT_MESSAGE_ROWS {
-        let sql = format!("{MESSAGE_SELECT} WHERE thread_id=?1 ORDER BY created_at,message_id LIMIT 1");
-        let first = db.query_row(&sql, [id], |row| message(row, None)).optional()?;
-        if first.as_ref() != rows.first() {
-            return Ok(None);
-        }
-    }
-    let mut stmt = db.prepare(&format!(
-        "{MESSAGE_SELECT} WHERE thread_id=?1 AND (created_at,message_id) < (
-            SELECT created_at,message_id FROM orchestration_v2_projection_messages
-            WHERE thread_id=?1 AND message_id=?2)
-         ORDER BY created_at DESC,message_id DESC LIMIT ?3"
-    ))?;
-    let mut live = stmt.query(params![id, anchor, DEFAULT_MESSAGE_ROWS as i64 + 1])?;
-    let start = end.saturating_sub(DEFAULT_MESSAGE_ROWS);
-    for expected in rows[start..end].iter().rev() {
-        let Some(row) = live.next()? else {
-            return Ok(None);
-        };
-        if &message(row, None)? != expected {
-            return Ok(None);
-        }
-    }
-    if start == 0 && live.next()?.is_some() {
-        return Ok(None);
-    }
-    Ok(Some(start))
-}
-
-/// Read an owned snapshot after applying local overlays. A live message-level 404
-/// is authoritative, even if the saved thread still contains that message.
-pub(crate) fn saved_response(
-    head: &Head<'_>,
-    target: Target<'_>,
-    fallback: &Response,
-    mut data: Value,
-) -> Option<Response> {
-    if head.method != "GET" || !matches!(fallback.status, 404 | 503) {
-        return None;
-    }
-    if fallback.status == 404
-        && serde_json::from_slice::<Value>(&fallback.body).ok()?["error"]["code"]
-            != "t3_thread_not_found"
-    {
-        return None;
-    }
-    let request = Request::parse(target, head).ok()?;
-    let id = request.thread_id()?;
-    if data["id"] != id {
-        return None;
-    }
-    let page = match request {
-        Request::Message(_, mid) => {
-            let rows = data.get_mut("messages")?.as_array_mut()?;
-            let Some(row) = rows.iter_mut().find(|row| row["message_id"] == mid) else {
-                return Some(error(404, "t3_message_not_found"));
-            };
-            project_saved(row, None);
-            return Some(json_response(200, row));
-        }
-        Request::Thread(_, page) if page.before_seq.is_none() => page,
-        _ => return None,
-    };
-    let rows = data.get_mut("messages")?.as_array_mut()?;
-    let chars = page.max_chars.unwrap_or(MESSAGE_CHARS);
-    // The detached browser poll displays the entire saved transcript.
-    // Explicit pages use the live row, byte and exclusive anchor rules.
-    if page.limit.is_none() && page.before_id.is_none() && page.max_bytes.is_none() {
-        for row in rows {
-            project_saved(row, Some(chars));
-        }
-        data["next_before_id"] = Value::Null;
-    } else {
-        if let Some(anchor) = &page.before_id {
-            let Some(end) = rows.iter().position(|row| row["message_id"] == *anchor) else {
-                return Some(error(409, "cursor_expired"));
-            };
-            rows.truncate(end);
-        }
-        let mut remaining = page.byte_budget();
-        let end = rows.len();
-        let mut start = end;
-        let limit = page.limit.unwrap_or(DEFAULT_MESSAGE_ROWS);
-        for row in rows.iter_mut().rev().take(limit) {
-            project_saved(row, Some(chars));
-            if !fits_page(row, &mut remaining, start == end) {
-                break;
-            }
-            start -= 1;
-        }
-        rows.drain(..start);
-        let next = (start > 0).then(|| rows[0]["message_id"].clone());
-        data["next_before_id"] = next.unwrap_or(Value::Null);
-        if page.before_id.is_some() {
-            data["traces"] = json!([]);
-        } else if let Some(limit) = page.limit
-            && let Some(traces) = data["traces"].as_array_mut()
-        {
-            traces.drain(..traces.len().saturating_sub(limit));
-        }
-    }
-    // Only the newest trace batch is persisted.
-    data["next_before_seq"] = Value::Null;
-    data["next_before_trace_id"] = Value::Null;
-    data["detached"] = json!(true);
-    Some(json_response(200, &data))
-}
+#[path = "saved_history.rs"]
+mod saved;
+pub(crate) use saved::{
+    RecentPage, check_saved_prefix, saved_detail, saved_response, saved_tail_matches,
+};
 
 impl Page {
     fn byte_budget(&self) -> usize {
@@ -650,22 +539,6 @@ impl Page {
             DEFAULT_HISTORY_BYTES
         })
     }
-}
-
-// Never split a later row across pages. Only the newest row can be clipped.
-fn fits_page(item: &mut Value, remaining: &mut usize, first: bool) -> bool {
-    let content = item["content"].as_str().unwrap_or_default();
-    if *remaining == 0 || (!first && content.len() > *remaining) {
-        return false;
-    }
-    if content.len() > *remaining {
-        item["content"] = json!(truncate_utf8_bytes(content, *remaining));
-        item["truncated"] = json!(true);
-        *remaining = 0;
-    } else {
-        *remaining -= content.len();
-    }
-    true
 }
 
 // before_id anchors the message tuple. before_seq anchors the trace ordinal,
@@ -686,15 +559,27 @@ pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result
         let mut statement = db.prepare(&sql)?;
         let mut rows = statement.query(params![id, page.before_id, limit as i64 + 1])?;
         while let Some(row) = rows.next()? {
-            if messages.len() == limit || remaining == 0 {
+            // Image-only messages still fit when the text budget is exhausted.
+            if messages.len() == limit {
                 more = true;
                 break;
             }
-            let mut item = message(row, Some(page.max_chars.unwrap_or(MESSAGE_CHARS)))?;
-            if !fits_page(&mut item, &mut remaining, messages.is_empty()) {
+            // Only the first row can be clipped to fit. Later rows move to the next page.
+            let max_bytes = if messages.is_empty() {
+                remaining
+            } else {
+                usize::MAX
+            };
+            let (item, bytes) = message(
+                row,
+                Some(page.max_chars.unwrap_or(MESSAGE_CHARS)),
+                max_bytes,
+            )?;
+            if bytes > remaining {
                 more = true;
                 break;
             }
+            remaining -= bytes;
             messages.push(item);
         }
     }
@@ -722,7 +607,12 @@ fn detail_metadata(db: &Connection, id: &str, page: &Page) -> rusqlite::Result<V
          'updated_at',updated_at,'completed_at',completed_at) \
          FROM orchestration_v2_projection_subagents \
          WHERE thread_id=?1 ORDER BY completed_at IS NULL DESC,updated_at DESC LIMIT ?2",
-        params![id, SUBAGENT_ROWS as i64, MAX_TITLE_CHARS + REDACTION_LOOKAHEAD, SUBAGENT_FIELD_CHARS],
+        params![
+            id,
+            SUBAGENT_ROWS as i64,
+            MAX_TITLE_CHARS + REDACTION_LOOKAHEAD,
+            SUBAGENT_FIELD_CHARS
+        ],
     )?;
     for agent in &mut agents {
         redact_field(&mut agent["title"], MAX_TITLE_CHARS);
@@ -760,3 +650,62 @@ fn detail_metadata(db: &Connection, id: &str, page: &Page) -> rusqlite::Result<V
 #[cfg(test)]
 #[path = "history_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod image_ref_tests {
+    use super::*;
+
+    #[test]
+    fn only_omitted_managed_images_are_promoted() {
+        let route = fw_contract::ROUTE_MEDIA_LOCAL;
+        let attached = attachment_path("already-attached");
+        let visible = "![visible](media/here.png)";
+        let text = format!(
+            "{visible}\n![duplicate]({route}?path=media%2Fhere.png)\n\
+             [attached]({attached})\n![bad]({attached}?key=value)\n\
+             ![external](https://example.com/media/photo.png)\n![private](/private/unmanaged/x.png)\n\
+             ![private]({route}?path=C%3A%2FUsers%2Fname%2Fa.png)\n\
+             ![escape]({route}?path=media%2F..%2Fx.png)\n![bad](media/x.svg)\n\
+             ![bad]({route}?path=media%2F%73k-123456789012345678901234.png)\n\
+             ~~~\n![sample](media/code.png)\n~~~\n\
+             ![private label](/v1/uploads/att-1.webp)\n\
+             [same]({route}?path=%2Fv1%2Fuploads%2Fatt-1.webp)"
+        );
+        let mut item = json!({"attachments":[{"url":attached}]});
+        add_image_refs(&mut item, &redact_secrets_only(&text), visible);
+        assert_eq!(
+            item["image_refs"],
+            json!([format!("{route}?path=%2Fv1%2Fuploads%2Fatt-1.webp")])
+        );
+        let mut full = json!({});
+        add_image_refs(&mut full, &text, &text);
+        assert!(full.get("image_refs").is_none());
+    }
+
+    #[test]
+    fn byte_clipping_keeps_bounded_refs_without_changing_revision_or_text() {
+        let db = Connection::open_in_memory().unwrap();
+        let links = (0..20)
+            .map(|n| format!("![image]({})\n", attachment_path(&format!("a{n}"))))
+            .collect::<String>();
+        let text = format!("界界{links}");
+        let read = |budget| {
+            db.query_row("SELECT 't','m','assistant',1,?1,0,NULL", [&text], |row| {
+                message(row, None, budget)
+            })
+            .unwrap()
+        };
+        let (small, charged) = read(5);
+        let (full, _) = read(MAX_MESSAGE_BYTES);
+        assert_eq!(charged, 5);
+        assert_eq!(small["content"], "界");
+        assert_eq!(small["truncated"], true);
+        assert_eq!(
+            small["image_refs"].as_array().unwrap().len(),
+            MAX_MESSAGE_ATTACHMENTS
+        );
+        assert_eq!(small["content_revision"], full["content_revision"]);
+        assert_eq!(full["content"], text);
+        assert!(full.get("image_refs").is_none());
+    }
+}

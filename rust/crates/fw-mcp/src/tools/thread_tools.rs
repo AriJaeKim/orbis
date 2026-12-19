@@ -6,6 +6,9 @@ use super::{BadArguments, ToolOutput};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
+#[cfg(test)]
+mod pagination_tests;
+
 pub(super) const NAMES: &[&str] = &[
     "thread_list",
     "thread_read",
@@ -19,13 +22,23 @@ pub(super) const NAMES: &[&str] = &[
 const MAX_BATCH: usize = 20;
 const DEFAULT_PAGE_BYTES: u64 = 12 * 1024;
 const MAX_PAGE_BYTES: u64 = 768 * 1024;
+// The summary cursor is a nonzero offset followed by a snapshot digest, both hex.
+const SUMMARY_OFFSET_LEN: usize = 16;
+const SUMMARY_CURSOR_LEN: usize = SUMMARY_OFFSET_LEN + 64;
 
 pub(super) fn tool(name: &str) -> Value {
     match name {
-        "thread_list" => descriptor(name, "List local threads. Optionally filter by project or archive status.",
-            json!({"project":string(64),"limit":integer(1,1000),"archived":boolean()}), &[], true, false),
-        "thread_read" => descriptor(name, "Read the newest page of a thread (default 12 KiB, oversized messages previewed). Pass older_cursor from the result to read earlier messages.",
-            json!({"id":id(),"max_bytes":integer(1,MAX_PAGE_BYTES),"cursor":string(4096)}), &["id"], true, false),
+        "thread_list" => descriptor(name, "List full local threads by default. For metadata pages use view=summary, then pass next_cursor as cursor with the same view, filters and limit.",
+            json!({"project":string(64),"limit":integer(1,1000),"archived":boolean(),
+                "view":{"type":"string","enum":["full","summary"]},
+                "cursor":{"type":"string","minLength":SUMMARY_CURSOR_LEN,"maxLength":SUMMARY_CURSOR_LEN}}), &[], true, false),
+        "thread_read" => descriptor(name, concat!(
+            "Read the newest page of a thread (default 12 KiB, oversized messages previewed). ",
+            "Pass older_cursor as cursor for earlier messages. Only those pages allow ",
+            "include_delegates=false to skip delegate details."
+        ),
+            json!({"id":id(),"max_bytes":integer(1,MAX_PAGE_BYTES),"cursor":string(4096),
+                "include_delegates":boolean()}), &["id"], true, false),
         "create_threads" => descriptor(name, "Launch 1-20 independent threads concurrently. Results follow input order. Check each result before retrying. Prompt replies remain in the threads.",
             json!({"threads":{"type":"array","minItems":1,"maxItems":MAX_BATCH,
                 "items":tool("thread_launch")["inputSchema"]}}), &["threads"], false, false),
@@ -57,41 +70,8 @@ pub(super) fn handle_call(
         let id = args.get("id").and_then(Value::as_str).unwrap_or_default();
         let route = format!("/v1/threads/{id}");
         match name {
-            "thread_list" => {
-                let mut filters = Vec::new();
-                if let Some(project) = args.get("project").and_then(Value::as_str) {
-                    filters.push(format!("project={project}"));
-                }
-                for field in ["limit", "archived"] {
-                    if let Some(value) = args.get(field) {
-                        filters.push(format!("{field}={value}"));
-                    }
-                }
-                let route = format!("/v1/threads?{}", filters.join("&"));
-                client.request("GET", route.trim_end_matches('?'), None)
-            }
-            "thread_read" => {
-                let max_bytes = args
-                    .get("max_bytes")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(DEFAULT_PAGE_BYTES);
-                let mut read_route = format!("{route}?max_bytes={max_bytes}");
-                if let Some(cursor) = args.get("cursor").and_then(Value::as_str) {
-                    read_route.push_str("&cursor=");
-                    read_route.push_str(cursor);
-                }
-                match client.request("GET", &read_route, None) {
-                    Err(err) if err.payload["http_status"] == 413 && !args.contains_key("max_bytes") => {
-                        let mut retry = format!("{route}?preview=1");
-                        if let Some(cursor) = args.get("cursor").and_then(Value::as_str) {
-                            retry.push_str("&cursor=");
-                            retry.push_str(cursor);
-                        }
-                        client.request("GET", &retry, None)
-                    }
-                    result => result,
-                }
-            }
+            "thread_list" => client.request("GET", &list_route(args), None),
+            "thread_read" => read_page(&route, args, |path| client.request("GET", path, None)),
             "thread_send" => run_prompt(&client, id, args),
             "thread_launch" => launch(&client, args),
             "thread_interrupt" => client.request("POST", &format!("{route}/interrupt"), None),
@@ -103,6 +83,52 @@ pub(super) fn handle_call(
             _ => unreachable!("unknown thread tool"),
         }
     })()))
+}
+
+fn list_route(args: &Map<String, Value>) -> String {
+    let mut filters = Vec::new();
+    for field in ["project", "limit", "archived", "view", "cursor"] {
+        if let Some(value) = args.get(field) {
+            // validate_call restricts strings to query-safe IDs, enum values and hex.
+            match value {
+                Value::String(text) => filters.push(format!("{field}={text}")),
+                _ => filters.push(format!("{field}={value}")),
+            }
+        }
+    }
+    let mut route = String::from("/v1/threads");
+    if !filters.is_empty() {
+        route.push('?');
+        route.push_str(&filters.join("&"));
+    }
+    route
+}
+
+fn read_page(
+    route: &str,
+    args: &Map<String, Value>,
+    mut get: impl FnMut(&str) -> Result<Value, ToolOutput>,
+) -> Result<Value, ToolOutput> {
+    let max_bytes = args.get("max_bytes").and_then(Value::as_u64);
+    let cursor = args
+        .get("cursor")
+        .and_then(Value::as_str)
+        .map(|token| format!("&cursor={token}"))
+        .unwrap_or_default();
+    let mut path = format!(
+        "{route}?max_bytes={}{cursor}",
+        max_bytes.unwrap_or(DEFAULT_PAGE_BYTES)
+    );
+    if args.get("include_delegates") == Some(&Value::Bool(false)) {
+        path.push_str("&include_delegates=0");
+    }
+    match get(&path) {
+        // Preview already omits delegates and rejects the opt-out parameter.
+        Err(err) if err.payload["http_status"] == 413 && max_bytes.is_none() => {
+            get(&format!("{route}?preview=1{cursor}"))
+        }
+        result => result,
+    }
 }
 
 fn run_prompt(
@@ -152,16 +178,30 @@ fn validate_call(name: &str, args: &Map<String, Value>) -> Result<(), BadArgumen
             return Err(BadArguments("invalid project ID".into()));
         }
     }
-    if args
-        .get("cursor")
-        .and_then(Value::as_str)
-        .is_some_and(|cursor| {
-            cursor.len() % 2 != 0 || !cursor.bytes().all(|b| b.is_ascii_hexdigit())
-        })
-    {
+    // Validate the wire format here. The daemon checks the snapshot or thread generation.
+    let cursor = args.get("cursor").and_then(Value::as_str);
+    if args.get("include_delegates") == Some(&Value::Bool(false)) && cursor.is_none() {
         return Err(BadArguments(
-            "cursor must be a daemon thread page cursor".into(),
+            "include_delegates=false requires a history cursor".into(),
         ));
+    }
+    if let Some(token) = cursor {
+        let hex = token.bytes().all(|b| b.is_ascii_hexdigit());
+        if name == "thread_list" {
+            if args.get("view").and_then(Value::as_str) != Some("summary")
+                || !hex
+                || token.len() != SUMMARY_CURSOR_LEN
+                || token.bytes().take(SUMMARY_OFFSET_LEN).all(|b| b == b'0')
+            {
+                return Err(BadArguments(
+                    "expected view=summary and a summary cursor".into(),
+                ));
+            }
+        } else if !hex || token.len() % 2 != 0 {
+            return Err(BadArguments(
+                "cursor must be a daemon thread page cursor".into(),
+            ));
+        }
     }
     Ok(())
 }

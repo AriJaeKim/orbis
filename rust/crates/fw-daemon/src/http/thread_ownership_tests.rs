@@ -56,7 +56,7 @@ fn browser_poll_refreshes_all_pages_and_limits_only_the_detached_response() {
         let target = t3_chat::Target::Thread(head.path.rsplit_once("/threads/").unwrap().1);
         bridge(Some(&svc), &head, target, Some(&live), || {
             t3_chat::respond(
-                |_, _, _, _| panic!("unexpected delivery"),
+                |_, _, _, _, _| panic!("unexpected delivery"),
                 &head,
                 target,
                 Some(&live),
@@ -216,7 +216,7 @@ fn offline_reads_only_owned_history_and_never_accepts_sends() {
             let head = parse_head(raw).unwrap();
             bridge(Some(&svc), &head, target, Some(live), || {
                 t3_chat::respond(
-                    |_, _, _, _| panic!("offline delivery"),
+                    |_, _, _, _, _| panic!("offline delivery"),
                     &head,
                     target,
                     Some(live),

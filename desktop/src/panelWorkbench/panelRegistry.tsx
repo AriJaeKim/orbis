@@ -1,6 +1,8 @@
-import { useState, type ComponentType, type ReactNode } from "react";
+import { useContext, useMemo, useState, type ComponentType, type ReactNode } from "react";
 import { loadSkills } from "../components/agent-brain/skillSettings";
 import { loadHostAgentBrainState } from "../components/agent-brain/agentBrainState";
+import { workbenchHistory } from "../components/live-chat/workbenchHistory";
+import { WorkbenchChatContext } from "../components/live-chat/WorkbenchChatContext";
 import { lazyPanel } from "../lazyPanels";
 import { LiveFeed } from "./LiveFeed";
 import {
@@ -179,6 +181,10 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
               <ContextWindowPanel initialConfig={config} effectiveConfig={config} storage={null} onChange={save} />} />
             : <fieldset disabled><ContextWindowPanel storage={null} /></fieldset>} />,
       }))),
+  def("turn-events", "Turn Events & Settlement", "agents", "Inspect lifecycle events and open dependencies by thread.",
+    () => import("./TurnEvents")),
+  def("account-watch", "Account Watch", "operator", "Manage public feeds and check delivery status.",
+    () => import("./AccountWatch")),
   def("hardware-gates", "Hardware gates", "operator", "Disk, concurrency, PR and Tailscale settings.",
     () => import("../components/operator-controls/HardwareResourceGatesPanel")
       .then(({ HardwareResourceGatesPanel }) => ({
@@ -272,16 +278,30 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
     "Add a server or enable a saved draft before applying. Apply adds selected stdio servers to the Claude "
       + "and Codex configs and saves enabled agent files to daemon agent memory. "
       + "The daemon stores skill settings. Coach decisions and memory notes stay local."),
-  def("live-chat", "Chat composer", "agents", "Draft a prompt with attachments, voice and context controls.",
+  def("live-chat", "Chat composer", "agents", "Send text and files to the selected thread.",
     () => Promise.all([import("../components/live-chat/LiveChatComposerPanel"), import("../components/live-chat/LiveChatDensityFrame")])
       .then(([{ LiveChatComposerPanel }, { LiveChatDensityFrame }]) => ({
-        default: () => (
-          <LiveChatDensityFrame>
-            <LiveChatComposerPanel threadId="workbench-draft" onSend={(request) => sendLiveChatTurn(request)} />
-          </LiveChatDensityFrame>
-        ),
-      })),
-    "Messages go to the daemon's native harness. Choose a configured provider and model. Effort and delegation must stay on Auto. Clarify and Save to Backlog must stay off."),
+        default: function WorkbenchChat() {
+          const { thread, live } = useContext(WorkbenchChatContext);
+          const canSend = live && thread?.id && !thread.archived;
+          const messages = useMemo(() => workbenchHistory(thread), [thread]);
+          return (
+            <LiveChatDensityFrame>
+              {thread && <p className="muted">Thread: {thread.title || thread.id}</p>}
+              <LiveChatComposerPanel
+                threadId={thread?.id ?? ""}
+                recordedMessages={messages}
+                recordedThread
+                initialState={{
+                  voice: { status: "unavailable", engine: "No voice connection" },
+                  context: { usedTokens: null, windowTokens: null, clearing: false, compacting: false, lastHandoffSummary: null },
+                }}
+                onSend={canSend ? request => sendLiveChatTurn(request) : undefined}
+              />
+            </LiveChatDensityFrame>
+          );
+        },
+      }))),
   def("queue-bookmarks", "Queue and bookmarks", "agents", "Queued work and bookmarked verdicts by track.",
     () => import("../QueueBookmarksPanel")
       .then(({ QueueBookmarksPanel }) => ({

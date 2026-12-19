@@ -1,7 +1,7 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useImperativeHandle, useRef, useState, type ReactNode } from 'react';
 import {
   Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View,
-  type TextInputProps,
+  type TextInputProps, type ViewProps,
 } from 'react-native';
 
 const palettes = {
@@ -17,61 +17,89 @@ export const paletteFor = (theme: ThemeName) => palettes[theme];
 export const errorText = (error: unknown) => error instanceof Error ? error.message : 'Something went wrong.';
 export const NOT_CONNECTED = 'Set up a daemon connection in Settings.';
 
-export function useReading<T>(read: () => Promise<T>, intervalMs?: number) {
+export function useReading<T>(read: (signal: AbortSignal) => Promise<T>, intervalMs?: number, enabled = true) {
   const [data, setData] = useState<T>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(true);
   const active = useRef(false);
-  const generation = useRef(0);
+  const lifetime = useRef<AbortController | null>(null);
   const refresh = useCallback(async () => {
-    if (active.current) return;
-    const version = generation.current;
+    const signal = lifetime.current?.signal;
+    if (!signal || active.current) return;
     active.current = true;
     setBusy(true);
     try {
-      const value = await read();
-      if (version === generation.current) {
+      const value = await read(signal);
+      if (!signal.aborted) {
         setData(value);
         setError('');
       }
     } catch (failure) {
-      if (version === generation.current) {
+      if (!signal.aborted) {
         setData(undefined);
         setError(errorText(failure));
       }
     } finally {
-      if (version === generation.current) {
+      if (!signal.aborted) {
         active.current = false;
         setBusy(false);
       }
     }
   }, [read]);
   useEffect(() => {
+    if (!enabled) return;
+    lifetime.current = new AbortController();
     void refresh();
     const timer = intervalMs === undefined ? undefined : setInterval(() => void refresh(), intervalMs);
     return () => {
-      generation.current += 1;
+      lifetime.current?.abort();
+      lifetime.current = null;
       active.current = false;
       clearInterval(timer);
     };
-  }, [refresh, intervalMs]);
+  }, [refresh, intervalMs, enabled]);
   return { data, error, busy, refresh };
 }
 
-export function Page({ title, busy = false, refresh, children }: {
+export function Page({ title, busy = false, refresh, children, onViewport, shiftScroll }: {
   title: string; busy?: boolean; refresh?: () => void; children: ReactNode;
+  onViewport?: (y: number, height: number) => void;
+  shiftScroll?: React.Ref<(delta: number) => void>;
 }) {
   const colors = usePalette();
-  return <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.page}
+  const scroll = useRef<ScrollView>(null);
+  const viewport = useRef({ y: 0, height: 0 });
+  useImperativeHandle(shiftScroll, () => (delta: number) => {
+    const y = Math.max(0, viewport.current.y + delta);
+    viewport.current.y = y;
+    scroll.current?.scrollTo({ y, animated: false });
+    onViewport?.(y, viewport.current.height);
+  }, [onViewport]);
+  useEffect(() => {
+    onViewport?.(viewport.current.y, viewport.current.height);
+  }, [onViewport]);
+  return <ScrollView ref={scroll} keyboardShouldPersistTaps="handled" contentContainerStyle={styles.page}
+    onLayout={onViewport && (event => {
+      viewport.current.height = event.nativeEvent.layout.height;
+      onViewport(viewport.current.y, viewport.current.height);
+    })}
+    scrollEventThrottle={64}
+    onScroll={onViewport && (event => {
+      const { contentOffset, layoutMeasurement } = event.nativeEvent;
+      viewport.current = { y: contentOffset.y, height: layoutMeasurement.height };
+      onViewport(contentOffset.y, layoutMeasurement.height);
+    })}
     refreshControl={refresh && <RefreshControl refreshing={busy} onRefresh={refresh} tintColor={colors.accent} />}>
     <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>{title}</Text>
     {children}
   </ScrollView>;
 }
 
-export function Card({ title, children }: { title: string; children: ReactNode }) {
+export function Card({ title, children, onLayout }: {
+  title: string; children: ReactNode; onLayout?: ViewProps['onLayout'];
+}) {
   const colors = usePalette();
-  return <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.line }]}>
+  return <View onLayout={onLayout} style={[styles.card, { backgroundColor: colors.card, borderColor: colors.line }]}>
     <Text accessibilityRole="header" style={[styles.heading, { color: colors.text }]}>{title}</Text>
     {children}
   </View>;

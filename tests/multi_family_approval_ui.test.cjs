@@ -22,11 +22,68 @@ function makeEl(initial = {}) {
     },
     addEventListener(type, fn) { listeners[type] = fn; },
     async fire(type) {
-      if (listeners[type]) await listeners[type]();
+      if (listeners[type]) await listeners[type]({ preventDefault() {} });
     },
     ...initial
   };
 }
+
+
+function mountGrants(initial, saveResponse) {
+  const els = Object.fromEntries(["", "Form", "Content", "Badge", "Status", "Save", "Reset", "Load"]
+    .map(s => ["fwStandingGrants" + s, makeEl()]));
+  const start = html.indexOf("  function bindStandingGrants()");
+  const end = html.indexOf("  function bindMultiFamilyApproval()", start);
+  assert.ok(start >= 0 && end > start);
+  const writes = [];
+  vm.runInNewContext(html.slice(start, end) + "\nbindStandingGrants();", {
+    document: { getElementById: id => els[id] },
+    apiJsonLive: async () => ({ ok: true, data: initial }),
+    putSettings: async (path, data) => {
+      writes.push([path, JSON.parse(JSON.stringify(data))]);
+      return saveResponse;
+    },
+    setStatus: (el, msg) => { el.textContent = msg; }
+  });
+  return { els, writes };
+}
+
+test("an older grants edit keeps its draft after a conflict and cannot overwrite the newer value", async () => {
+  const sha256 = "a".repeat(64);
+  const { els, writes } = mountGrants({ status: "verified", content: "old", sha256 }, { ok: false, status: 409 });
+  await els.fwStandingGrantsLoad.fire("click");
+  els.fwStandingGrantsContent.value = "my draft";
+  await els.fwStandingGrantsContent.fire("input");
+  await els.fwStandingGrantsForm.fire("submit");
+  assert.deepEqual(writes, [["/v1/grants", { content: "my draft", expected_sha256: sha256 }]]);
+  assert.equal(els.fwStandingGrantsContent.value, "my draft");
+  assert.match(els.fwStandingGrantsStatus.textContent, /reload/i);
+  await els.fwStandingGrantsContent.fire("input");
+  await els.fwStandingGrantsForm.fire("submit");
+  assert.equal(els.fwStandingGrantsSave.disabled, true);
+  assert.equal(writes.length, 1);
+  await els.fwStandingGrantsLoad.fire("click");
+  await els.fwStandingGrantsContent.fire("input");
+  assert.equal(els.fwStandingGrantsSave.disabled, false);
+});
+
+test("grants creation checks absence, replacement stays available and verified edits need a revision", async () => {
+  for (const status of ["uninitialized", "tampered", "verified"]) {
+    const { els, writes } = mountGrants({ status, content: "" }, { ok: false, status: 413 });
+    await els.fwStandingGrantsLoad.fire("click");
+    els.fwStandingGrantsContent.value = "draft";
+    await els.fwStandingGrantsContent.fire("input");
+    await els.fwStandingGrantsForm.fire("submit");
+    if (status === "verified") {
+      assert.equal(writes.length, 0);
+      assert.equal(els.fwStandingGrantsSave.disabled, true);
+    } else {
+      const data = status === "uninitialized" ? { content: "draft", expected_sha256: null } : { content: "draft" };
+      assert.deepEqual(writes, [["/v1/grants", data]]);
+      assert.match(els.fwStandingGrantsStatus.textContent, /64 KiB/);
+    }
+  }
+});
 
 function mountBinding(fetchImpl) {
   const panel = makeEl({ open: false });

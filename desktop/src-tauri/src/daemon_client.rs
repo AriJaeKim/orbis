@@ -19,6 +19,13 @@ use serde_json::Value;
 use crate::contract::{DashboardSnapshot, ShellError, ShellErrorCode};
 use crate::{is_dir_non_reparse, is_regular_non_reparse, open_no_follow, providers};
 
+pub(crate) mod media;
+pub(crate) mod steer;
+mod thread_summaries;
+#[cfg(test)]
+mod receipt_tests;
+pub use thread_summaries::list_thread_summaries;
+
 /// Folder under the skill directory that holds the daemon's private state.
 pub const DAEMON_DIR: &str = "daemon";
 /// The daemon's private endpoint record.
@@ -41,6 +48,7 @@ pub const API_SCHEMA_VERSION: u64 = 1;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 /// One absolute deadline for writing the request and reading the whole reply, even if the peer trickles bytes.
 pub const IO_DEADLINE: Duration = Duration::from_millis(1500);
+const GENERATION_DEADLINE: Duration = Duration::from_secs(120);
 /// Extended deadline for `POST /v1/diagnostics/export` (bounded file reads + redaction + zip compression).
 pub const DIAGNOSTICS_IO_DEADLINE: Duration = Duration::from_secs(15);
 const READ_CHUNK: usize = 16 * 1024;
@@ -244,15 +252,27 @@ fn exchange_with_stage_deadline(
     path: &str,
     body: Option<&[u8]>,
     io_deadline: Duration,
+    max_response_bytes: usize,
 ) -> Result<Vec<u8>, ExchangeError> {
     let pre_send = |reason| ExchangeError { reason, after_send: false };
     let post_send = |reason| ExchangeError { reason, after_send: true };
     let unreachable = DaemonFallbackReason::Unreachable;
     let mut stream = connect_loopback(api.addr()).map_err(pre_send)?;
     let deadline = Instant::now() + io_deadline;
-    stream.set_write_timeout(Some(remaining(deadline).map_err(pre_send)?)).map_err(|_| pre_send(unreachable))?;
     let request = build_request(api, method, path, body);
-    stream.write_all(&request).map_err(|_| pre_send(unreachable))?;
+    // Recheck the absolute deadline after partial writes, including large media uploads.
+    let mut pending = request.as_slice();
+    while !pending.is_empty() {
+        stream
+            .set_write_timeout(Some(remaining(deadline).map_err(pre_send)?))
+            .map_err(|_| pre_send(unreachable))?;
+        match stream.write(pending) {
+            Ok(0) => return Err(pre_send(unreachable)),
+            Ok(n) => pending = &pending[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(pre_send(unreachable)),
+        }
+    }
     drop(request);
     let mut reply = Vec::new();
     let mut chunk = vec![0u8; READ_CHUNK];
@@ -261,7 +281,7 @@ fn exchange_with_stage_deadline(
         match stream.read(&mut chunk) {
             Ok(0) => return Ok(reply),
             Ok(n) => {
-                if reply.len() + n > MAX_RESPONSE_BYTES {
+                if reply.len() + n > max_response_bytes {
                     return Err(post_send(DaemonFallbackReason::ResponseTooLarge));
                 }
                 reply.extend_from_slice(&chunk[..n]);
@@ -279,11 +299,12 @@ fn exchange_with_deadline(
     body: Option<&[u8]>,
     io_deadline: Duration,
 ) -> Result<Vec<u8>, DaemonFallbackReason> {
-    exchange_with_stage_deadline(api, method, path, body, io_deadline).map_err(|e| e.reason)
+    exchange_with_stage_deadline(api, method, path, body, io_deadline, MAX_RESPONSE_BYTES)
+        .map_err(|e| e.reason)
 }
 
-/// Parse a complete `Connection: close` reply into its status code and body.
-fn parse_reply(reply: &[u8]) -> Result<(u16, &[u8]), DaemonFallbackReason> {
+/// Parse a complete `Connection: close` reply into its status code, head and body.
+fn parse_reply(reply: &[u8]) -> Result<(u16, &str, &[u8]), DaemonFallbackReason> {
     let malformed = DaemonFallbackReason::MalformedResponse;
     let head_end = reply.windows(HEAD_END.len()).position(|w| w == HEAD_END).ok_or(malformed)?;
     let head = std::str::from_utf8(&reply[..head_end]).map_err(|_| malformed)?;
@@ -311,7 +332,7 @@ fn parse_reply(reply: &[u8]) -> Result<(u16, &[u8]), DaemonFallbackReason> {
     if content_length.is_some_and(|n| n != body.len()) {
         return Err(malformed);
     }
-    Ok((code, body))
+    Ok((code, head, body))
 }
 
 /// GET one authenticated route and return the value under its reply key (`null` stays `null`).
@@ -353,7 +374,7 @@ pub fn request_object_with_deadline(
         return Err(DaemonFallbackReason::InvalidEndpoint);
     }
     let reply = exchange_with_deadline(api, method, path, body, io_deadline)?;
-    let (code, body) = parse_reply(&reply)?;
+    let (code, _, body) = parse_reply(&reply)?;
     match code {
         HTTP_OK | HTTP_CREATED => {}
         HTTP_UNAUTHORIZED => return Err(DaemonFallbackReason::Unauthorized),
@@ -682,7 +703,9 @@ impl DaemonClientError {
         }
         if let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(body) {
             if let Some(raw_code) = root.get("error").and_then(|e| e.get("code")).and_then(Value::as_str) {
-                let known = allowlisted_daemon_code(raw_code).or_else(|| crate::daemon_state::allowlisted_code(raw_code));
+                let known = allowlisted_daemon_code(raw_code)
+                    .or_else(|| crate::daemon_state::allowlisted_code(raw_code))
+                    .or_else(|| steer::allowlisted_code(raw_code));
                 if let Some((daemon_code, next_action, message)) = known {
                     return Self {
                         code: DaemonErrorCode::HttpError,
@@ -822,7 +845,25 @@ pub(crate) fn request_object_client_deadline(
     if body.is_some_and(|b| b.len() > MAX_REQUEST_BODY_BYTES) || !valid_method(method) || !valid_path(path) {
         return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
     }
-    let reply = match exchange_with_stage_deadline(api, method, path, body, deadline) {
+    let exchange = exchange_with_stage_deadline(api, method, path, body, deadline, MAX_RESPONSE_BYTES);
+    parse_object_exchange(exchange, method, require_schema)
+}
+
+fn parse_object_exchange(
+    exchange: Result<Vec<u8>, ExchangeError>,
+    method: &str,
+    require_schema: bool,
+) -> Result<serde_json::Map<String, Value>, DaemonClientError> {
+    parse_object_exchange_bounded(exchange, method, require_schema, MAX_RESPONSE_BYTES)
+}
+
+fn parse_object_exchange_bounded(
+    exchange: Result<Vec<u8>, ExchangeError>,
+    method: &str,
+    require_schema: bool,
+    max_body_bytes: usize,
+) -> Result<serde_json::Map<String, Value>, DaemonClientError> {
+    let reply = match exchange {
         Ok(bytes) => bytes,
         Err(ExchangeError { reason, after_send }) => {
             if after_send && method == "POST" && reason == DaemonFallbackReason::Unreachable {
@@ -831,13 +872,16 @@ pub(crate) fn request_object_client_deadline(
             return Err(DaemonClientError::from(reason));
         }
     };
-    let (code, body) = match parse_reply(&reply) {
+    let (code, _, body) = match parse_reply(&reply) {
         Ok(parsed) => parsed,
         Err(DaemonFallbackReason::MalformedResponse) if method == "POST" => {
             return Err(DaemonClientError::after_send_lost_reply(DaemonErrorCode::MalformedResponse));
         }
         Err(reason) => return Err(DaemonClientError::from(reason)),
     };
+    if body.len() > max_body_bytes {
+        return Err(DaemonClientError::new(DaemonErrorCode::ResponseTooLarge));
+    }
     match code {
         HTTP_OK | HTTP_CREATED => {}
         HTTP_UNAUTHORIZED => return Err(DaemonClientError::new(DaemonErrorCode::Unauthorized)),
@@ -895,6 +939,62 @@ pub fn list_threads(api: &LocalApi) -> Result<Value, DaemonClientError> {
     }
 }
 
+const MAX_SAFE_JS_INTEGER: u64 = (1 << 53) - 1;
+const MAX_PAGE_CURSOR_BYTES: usize = 1024;
+
+fn valid_thread_message(row: &Value) -> bool {
+    row["id"].as_str().is_some_and(valid_resource_id)
+        && matches!(row["role"].as_str(), Some("user" | "assistant" | "system" | "delegate"))
+        && row["content"].is_string()
+        && row["created_at"].as_str().is_some_and(|s| !s.is_empty())
+        && row.get("partial").is_none_or(Value::is_boolean)
+        && ["finish_reason", "rag_context_preview"].iter()
+            .all(|key| row[*key].is_null() || row[*key].is_string())
+        && (row["metadata"].is_null() || (row["metadata"].is_object()
+            && row["metadata"].get("upload_ids").is_none_or(|ids|
+                ids.as_array().is_some_and(|ids| ids.iter().all(Value::is_string)))))
+}
+
+fn valid_thread(row: &Value, id: Option<&str>) -> bool {
+    let Some(messages) = row["messages"].as_array() else { return false };
+    let mut seen = std::collections::HashSet::new();
+    row["id"].as_str().is_some_and(|s| valid_resource_id(s) && id.is_none_or(|i| i == s))
+        && ["title", "provider", "model", "created_at", "updated_at"].iter()
+            .all(|key| row[*key].as_str().is_some_and(|s| !s.is_empty()))
+        && ["role", "effort", "source"].iter().all(|key| row.get(*key).is_none_or(Value::is_string))
+        && ["pinned", "starred", "archived", "settled"].iter()
+            .all(|key| row.get(*key).is_none_or(Value::is_boolean))
+        && (row["project_id"].is_null() || row["project_id"].is_string())
+        && row.get("traces").is_none_or(Value::is_array)
+        && (row["message_count"].is_null() || row["message_count"].as_u64()
+            .is_some_and(|n| n >= messages.len() as u64 && n <= MAX_SAFE_JS_INTEGER))
+        && messages.iter().all(|m| valid_thread_message(m)
+            && m["id"].as_str().is_some_and(|id| seen.insert(id)))
+        && row.get("clear_events").is_none_or(|events| events.as_array().is_some_and(|events|
+            events.iter().all(|e| e["cleared_at"].is_string()
+                && e["cleared_count"].as_u64().is_some_and(|n| n <= MAX_SAFE_JS_INTEGER)
+                && e["handoff_message_id"].as_str().is_some_and(valid_resource_id))))
+}
+
+fn valid_page_cursor(value: &str) -> bool {
+    (2..=MAX_PAGE_CURSOR_BYTES).contains(&value.len()) && value.len() % 2 == 0
+        && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_page(reply: &serde_json::Map<String, Value>, id: &str, cursor: Option<&str>) -> bool {
+    let Some(thread) = reply.get("thread").filter(|row| valid_thread(row, Some(id))) else {
+        return false;
+    };
+    match (reply.get("older_cursor"), reply.get("has_more")) {
+        (Some(Value::Null), Some(Value::Bool(false))) => true,
+        (Some(Value::String(next)), Some(Value::Bool(true))) => {
+            thread["messages"].get(0).is_some() && valid_page_cursor(next)
+                && cursor.is_none_or(|prev| !next.eq_ignore_ascii_case(prev))
+        }
+        _ => false,
+    }
+}
+
 /// `POST /v1/threads` -> returns the created `thread` object.
 pub fn create_thread(api: &LocalApi, payload: &Value) -> Result<Value, DaemonClientError> {
     let obj = payload.as_object().ok_or_else(|| DaemonClientError::new(DaemonErrorCode::InvalidInput))?;
@@ -904,7 +1004,11 @@ pub fn create_thread(api: &LocalApi, payload: &Value) -> Result<Value, DaemonCli
     non_empty_str(obj, "model")?;
     let body = encode_json_body(payload)?;
     let reply = request_object_client(api, "POST", THREADS_ROUTE, Some(&body))?;
-    take_object_key(reply, "thread")
+    let thread = take_object_key(reply, "thread")?;
+    if !valid_thread(&thread, payload["id"].as_str()) {
+        return Err(DaemonClientError::after_send_lost_reply(DaemonErrorCode::MalformedResponse));
+    }
+    Ok(thread)
 }
 
 /// `GET /v1/threads/:id` -> returns the `thread` object.
@@ -914,6 +1018,14 @@ pub fn get_thread(api: &LocalApi, id: &str) -> Result<Value, DaemonClientError> 
     }
     let path = format!("{THREADS_ROUTE}/{id}");
     let reply = request_object_client(api, "GET", &path, None)?;
+    let valid = if reply.contains_key("older_cursor") || reply.contains_key("has_more") {
+        valid_page(&reply, id, None)
+    } else {
+        reply.get("thread").is_some_and(|row| valid_thread(row, Some(id)))
+    };
+    if !valid {
+        return Err(DaemonClientError::new(DaemonErrorCode::MalformedResponse));
+    }
     take_object_key(reply, "thread")
 }
 
@@ -939,22 +1051,21 @@ pub fn get_thread_page(api: &LocalApi, id: &str, cursor: Option<&str>) -> Result
     }
     let mut path = format!("{THREADS_ROUTE}/{id}?max_bytes={THREAD_PAGE_MAX_BYTES}");
     if let Some(cursor) = cursor {
-        if cursor.is_empty() || !cursor.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if !valid_page_cursor(cursor) {
             return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
         }
         path.push_str("&cursor=");
         path.push_str(cursor);
     }
     let mut reply = request_object_client(api, "GET", &path, None)?;
-    match (reply.remove("thread"), reply.remove("older_cursor"), reply.remove("has_more")) {
-        (Some(thread @ Value::Object(_)), Some(cursor @ (Value::Null | Value::String(_))), Some(has_more @ Value::Bool(_))) => {
-            Ok(serde_json::json!({"thread": thread, "older_cursor": cursor, "has_more": has_more}))
-        }
-        _ => Err(DaemonClientError::new(DaemonErrorCode::MalformedResponse)),
+    if !valid_page(&reply, id, cursor) {
+        return Err(DaemonClientError::new(DaemonErrorCode::MalformedResponse));
     }
+    reply.retain(|key, _| matches!(key.as_str(), "thread" | "older_cursor" | "has_more"));
+    Ok(Value::Object(reply))
 }
 
-/// `POST /v1/threads/:id/messages` -> returns `{ message, thread }`.
+/// `POST /v1/threads/:id/messages` -> committed message plus receipt or legacy thread.
 pub fn append_thread_message(api: &LocalApi, id: &str, payload: &Value) -> Result<Value, DaemonClientError> {
     if !valid_resource_id(id) {
         return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
@@ -963,6 +1074,12 @@ pub fn append_thread_message(api: &LocalApi, id: &str, payload: &Value) -> Resul
     optional_resource_id(obj, "id")?;
     non_empty_str(obj, "role")?;
     non_empty_str(obj, "content")?;
+    let compact = match obj.get("response_view") {
+        None => false,
+        Some(Value::String(s)) if s == "full" => false,
+        Some(Value::String(s)) if s == "receipt" => true,
+        _ => return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput)),
+    };
     if let Some(reason) = obj.get("finish_reason") {
         match reason {
             Value::Null => {}
@@ -979,10 +1096,28 @@ pub fn append_thread_message(api: &LocalApi, id: &str, payload: &Value) -> Resul
     let path = format!("{THREADS_ROUTE}/{id}/messages");
     let mut reply = request_object_client(api, "POST", &path, Some(&body))?;
     reply.remove("schema_version");
-    if !reply.get("message").is_some_and(Value::is_object) || !reply.get("thread").is_some_and(Value::is_object) {
-        return Err(DaemonClientError::new(DaemonErrorCode::MalformedResponse));
+    if !valid_append_reply(&reply, id, payload, compact) {
+        return Err(DaemonClientError::after_send_lost_reply(DaemonErrorCode::MalformedResponse));
     }
     Ok(Value::Object(reply))
+}
+
+fn valid_append_reply(
+    reply: &serde_json::Map<String, Value>, id: &str, payload: &Value, compact: bool,
+) -> bool {
+    let Some(message) = reply.get("message") else { return false };
+    if !valid_thread_message(message) || message["role"] != payload["role"]
+        || payload["id"].as_str().is_some_and(|s| message["id"] != s) {
+        return false;
+    }
+    if compact {
+        !reply.contains_key("thread") && reply.get("receipt").is_some_and(|r|
+            r["thread_id"].as_str() == Some(id)
+                && r["updated_at"].as_str().is_some_and(|s| !s.is_empty())
+                && r["message_count"].as_u64().is_some_and(|n| (1..=MAX_SAFE_JS_INTEGER).contains(&n)))
+    } else {
+        reply.get("thread").is_some_and(|row| valid_thread(row, Some(id)))
+    }
 }
 
 /// `GET /v1/delegates` -> returns the `delegates` array.
@@ -1050,7 +1185,7 @@ pub fn post_web_prompt(api: &LocalApi, payload: &Value) -> Result<Value, DaemonC
     optional_resource_id(obj, "thread_id")?;
     let body = encode_json_body(payload)?;
     let reply = request_object_client_deadline(
-        api, "POST", "/v1/prompt", Some(&body), false, Duration::from_secs(120),
+        api, "POST", "/v1/prompt", Some(&body), false, GENERATION_DEADLINE,
     )?;
     Ok(Value::Object(reply))
 }
@@ -1073,7 +1208,9 @@ pub fn post_harness_prompt(api: &LocalApi, payload: &Value) -> Result<Value, Dae
         }
     }
     let body = encode_json_body(payload)?;
-    let mut reply = request_object_client(api, "POST", HARNESS_PROMPT_ROUTE, Some(&body))?;
+    let mut reply = request_object_client_deadline(
+        api, "POST", HARNESS_PROMPT_ROUTE, Some(&body), true, GENERATION_DEADLINE,
+    )?;
     reply.remove("schema_version");
     if !reply.get("request_id").is_some_and(Value::is_string) {
         return Err(DaemonClientError::new(DaemonErrorCode::MalformedResponse));
@@ -1825,7 +1962,11 @@ mod tests {
             } else if head.starts_with("POST /v1/threads HTTP/1.1") {
                 http("201 Created", br#"{"schema_version":1,"thread":{"id":"thr_1","title":"T","provider":"claude","model":"opus","created_at":"2026-12-07T00:00:00Z","updated_at":"2026-12-07T00:00:00Z","messages":[]}}"#)
             } else if head.starts_with("GET /v1/threads/thr_1?max_bytes=786432") {
-                http("200 OK", br#"{"schema_version":1,"thread":{"id":"thr_1","title":"T","provider":"claude","model":"opus","created_at":"2026-12-07T00:00:00Z","updated_at":"2026-12-07T00:00:00Z","messages":[]},"older_cursor":"aabb","has_more":true}"#)
+                http("200 OK", br#"{"schema_version":1,"thread":{
+                    "id":"thr_1","title":"T","provider":"claude","model":"opus",
+                    "created_at":"2026-12-07T00:00:00Z","updated_at":"2026-12-07T00:00:00Z",
+                    "messages":[{"id":"m1","role":"user","content":"hi","created_at":"2026-12-07T00:00:00Z"}]
+                },"older_cursor":"aabb","has_more":true}"#)
             } else if head.starts_with("GET /v1/threads/thr_1 HTTP/1.1") {
                 http("200 OK", br#"{"schema_version":1,"thread":{"id":"thr_1","title":"T","provider":"claude","model":"opus","created_at":"2026-12-07T00:00:00Z","updated_at":"2026-12-07T00:00:00Z","messages":[]}}"#)
             } else if head.starts_with("POST /v1/threads/thr_1/messages HTTP/1.1") {
@@ -1920,6 +2061,8 @@ mod tests {
         );
 
         let (port, heads) = serve(1, |_| {
+            // Generation can outlast the ordinary IPC budget.
+            std::thread::sleep(IO_DEADLINE + Duration::from_millis(200));
             http(
                 "200 OK",
                 br#"{"schema_version":1,"request_id":"hp-1234","target":"bonsai","model":"qwen","content":"ok","finish_reason":"stop","usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4},"elapsed_ms":12}"#,

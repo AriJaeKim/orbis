@@ -54,6 +54,7 @@ def requests(source):
     if "/v1/" not in source and "/api/" not in source:
         return set()
     paths = set(re.findall(CALL + LITERAL, source))
+    paths.update(feature_reality_callers.deadline_callers(source))
     arguments = set(re.findall(CALL + r"&?([\w.]+)", source))
     arguments.update(re.findall(r"\b(?:path|route):\s*(\w+)", source))
     declarations = re.findall(r"\b(?:const|let(?: mut)?)\s+(\w+)(?::\s*&str)?\s*=\s*"

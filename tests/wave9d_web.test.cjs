@@ -15,16 +15,19 @@ function dom(fetchImpl) {
   const element = tag => {
     const listeners = {};
     return {
-      tag, children: [], setAttribute() {}, showModal() {},
-      remove() { this.removed = true; },
+      tag, children: [], isConnected: true, setAttribute() {}, showModal() { this.open = true; },
+      remove() { this.removed = true; this.isConnected = false; },
       fire(type) { return listeners[type]?.(); },
       replaceWith(text) { this.replaced = text; },
       focus() { this.focused = true; },
-      close() { listeners.close?.(); },
+      close() { this.open = false; listeners.close?.(); },
       click() { return listeners.click?.(); },
       scrollIntoView() { this.scrolled = true; scrollCalls += 1; },
-      append(...nodes) { this.children.push(...nodes); },
-      appendChild(node) { this.children.push(node); },
+      append(...nodes) { for (const node of nodes) this.appendChild(node); },
+      appendChild(node) {
+        if (typeof node === "object") node.parentNode = this;
+        this.children.push(node);
+      },
       addEventListener(type, callback) { listeners[type] = callback; },
       set innerHTML(_) { assert.fail("Document previews must use text nodes"); }
     };
@@ -32,16 +35,23 @@ function dom(fetchImpl) {
   const document = { createElement: element, createTextNode: String, body: element("body") };
   const calls = [];
   const fetchOptions = [];
-  const context = vm.createContext({ TextDecoder, AbortController, document, window: {}, fwPrivateFetch: async (url, options) => {
+  const observers = new Set();
+  class MutationObserver {
+    constructor(callback) { this.callback = callback; }
+    observe() { observers.add(this); }
+    disconnect() { observers.delete(this); }
+  }
+  const context = vm.createContext({ TextDecoder, AbortController, document, window: { MutationObserver }, fwPrivateFetch: async (url, options) => {
     calls.push(url);
     fetchOptions.push(options);
     if (fetchImpl) return fetchImpl(url, options);
     return { ok: true, json: async () => ({ ok: true, content: "first\n<script>alert(1)</script>\nlast" }) };
   } });
   vm.runInContext(section("window.fwFetchWorkspaceFile =", "// Keep the connected private bearer") +
+    read("assets/thread_documents.js") + "\n" +
     read("assets/thread_media.js") + "\n" +
     section("function appendInlineRich(", "window.fwRenderRichText ="), context);
-  return { ...context, calls, fetchOptions, getScrollCalls: () => scrollCalls };
+  return { ...context, calls, fetchOptions, observers, getScrollCalls: () => scrollCalls };
 }
 
 function deferred() {
@@ -91,6 +101,23 @@ test("closing a document preview before fetch resolves aborts with zero post-clo
   assert.equal(body.textContent, "Loading…");
   assert.equal(body.children.length, 0);
   assert.equal(getScrollCalls(), 0);
+});
+
+test("removing a document source aborts the preview without refocusing a detached button", async () => {
+  const fetch = deferred();
+  const { document, appendInlineRich, fetchOptions, observers } = dom(() => fetch.promise);
+  const root = document.createElement("div");
+  appendInlineRich(root, "[map](file:///C:/repo/notes.md)");
+  const button = root.children[0];
+  const pending = button.click();
+  button.remove();
+  for (const observer of observers) observer.callback();
+  assert.equal(fetchOptions[0].signal.aborted, true);
+  assert.equal(document.body.children[0].removed, true);
+  assert.equal(button.focused, undefined);
+  assert.equal(observers.size, 0);
+  fetch.resolve({ ok: false });
+  await pending;
 });
 
 test("closing a document preview during json parse skips detached writes and scroll", async () => {
@@ -194,8 +221,32 @@ test("sent photos use portable IDs and inline fallback bytes stay out of saved m
   appendInlineRich(root, message.split("\n\n")[1]);
   window.fwThreadMedia.appendInlineUploads(root, attachments);
   assert.deepEqual(root.children.filter(b => b.className === "fw-media-thumb").map(b => b.children[0].src), [
-    "/v1/uploads/att-one.png", attachments[3].data_url
+    "/v1/media/local?path=%2Fv1%2Fuploads%2Fatt-one.png", attachments[3].data_url
   ]);
+});
+
+test("connected thumbnails request private media immediately, including uploads", async () => {
+  const { document, window, calls, fwPrivateFetch } = dom(async () => ({
+    ok: true, headers: { get: () => "image/jpeg; charset=binary" }, blob: async () => "photo"
+  }));
+  window.fwPrivateFetch = fwPrivateFetch;
+  fwPrivateFetch.hasBearer = () => true;
+  const released = [];
+  vm.runInNewContext(read("assets/thread_media.js"), { document, window, fwPrivateFetch,
+    URL: { createObjectURL: bytes => "blob:" + bytes, revokeObjectURL: url => released.push(url) } });
+  const root = document.createElement("div");
+  for (const ref of ["uploads/att-one.jpg", "output/sample.jpg"]) window.fwThreadMedia.append(root, ref, "preview");
+  assert.deepEqual(calls, ["/v1/media/local?path=%2Fv1%2Fuploads%2Fatt-one.jpg", "/v1/media/local?path=output%2Fsample.jpg"]);
+  const images = root.children.filter(b => b.className === "fw-media-thumb").map(b => b.children[0]);
+  assert.equal(images.length, 2);
+  for (const image of images) {
+    assert.equal(image.loading, "eager");
+    assert.equal(image.src, undefined);
+  }
+  await new Promise(setImmediate);
+  for (const image of images) { assert.equal(image.src, "blob:photo"); image.fire("load"); }
+  assert.deepEqual(released, ["blob:photo", "blob:photo"]);
+  assert.equal(calls.length, 2);
 });
 
 test("private media retries with a same-origin authenticated fetch and releases its object URL", async () => {
@@ -316,17 +367,17 @@ test("only Windows PowerShell trace output repairs misdecoded UTF-8", () => {
   assert.equal(window.fwThreadMedia.shellText("powershell", "caf\u00e9"), "caf\u00e9");
 });
 
-test("both upload URL forms use the canonical endpoint directly", () => {
+test("both upload URL forms resolve to the same managed file through local media", () => {
   const { document, window } = dom();
   for (const prefix of ["api", "v1"]) {
     const root = document.createElement("div");
     window.fwThreadMedia.append(root, "/" + prefix + "/uploads/att-a.png", "photo");
-    assert.equal(root.children[0].children[0].src, "/v1/uploads/att-a.png");
+    assert.equal(root.children[0].children[0].src, "/v1/media/local?path=%2Fv1%2Fuploads%2Fatt-a.png");
   }
 });
 
 test("attachment lines validate mixed paths and download from the card and zoom", async () => {
-  const { document, window, calls, fwPrivateFetch } = dom(async () => ({
+  const { document, window, calls, fwPrivateFetch, observers } = dom(async () => ({
     ok: true, blob: async () => ({ type: "image/jpeg" })
   }));
   const revoked = [];
@@ -355,6 +406,12 @@ test("attachment lines validate mixed paths and download from the card and zoom"
     assert.equal(link.removed, true);
   }
   assert.deepEqual(revoked, ["blob:photo", "blob:photo"]);
+  assert.equal(observers.size, 1);
+  dialog.close();
+  assert.equal(observers.size, 0);
+  assert.equal(thumb.focused, true);
+  assert.equal(dialog.removed, true);
+  assert.equal(dialog.children.at(-1).parentNode, thumb);
 });
 
 test("private image fetch accepts only same-origin upload and T3 image routes", async () => {

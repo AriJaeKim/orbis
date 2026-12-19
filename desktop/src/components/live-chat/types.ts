@@ -1,4 +1,5 @@
 import { CARBON } from "../../carbon";
+import type { TranscriptMedia } from "../../threadTranscript";
 import type { RagTraceData } from "../rag-trace";
 
 export type ProviderFamily = "auto" | "claude" | "codex" | "codex_api" | "gemini" | "antigravity" | "openrouter";
@@ -135,14 +136,17 @@ export type ChatRole = "user" | "assistant" | "system";
 
 /**
  * Delivery state of a user submission.
+ * - waiting: local FIFO, no request sent yet.
+ * - steering: waiting on the daemon to confirm queueing.
+ * - queued: queued for the current turn, consumption unconfirmed.
  * - pending: sent, host has not yet accepted it (provisional).
  * - accepted: host accepted it; later failures keep the accepted status and partial output.
  * - rejected: host explicitly refused it before acceptance (safe to restore to the composer).
  * - unknown: no acknowledgement either way; it may or may not have been delivered. Never auto-retried.
  */
-export type SubmissionDelivery = "pending" | "accepted" | "rejected" | "unknown";
+export type SubmissionDelivery = "waiting" | "steering" | "queued" | "pending" | "accepted" | "rejected" | "unknown";
 
-export interface ChatMessage {
+export interface ChatMessage extends TranscriptMedia {
   id: string;
   role: ChatRole;
   text: string;
@@ -154,7 +158,13 @@ export interface ChatMessage {
   delivery?: SubmissionDelivery;
   /** Host or transport reason for a rejected / unknown delivery. */
   deliveryReason?: string;
-  /** True once a rejected submission has been restored to the composer. */
+  /** Only recorded turns support an idempotent manual retry. */
+  clientRequestId?: string;
+  /** Last persisted row already visible before this submission. */
+  afterRecordedId?: string;
+  /** End of the local send window for a recorded prompt. */
+  submissionEndedAtMs?: number;
+  /** True once a failed submission has been restored to the composer. */
   restored?: boolean;
   /** Assistant messages only: the run failed after acceptance; text is the retained partial output. */
   interrupted?: boolean;
@@ -185,6 +195,7 @@ export interface LiveChatState {
   threadId: string;
   messages: readonly ChatMessage[];
   draft: string;
+  retryOf?: string;
   attachments: readonly SafeAttachment[];
   attachmentError: string | null;
   config: ComposerConfig;
@@ -210,11 +221,12 @@ export interface ChatRunScope {
 }
 
 export type ChatStreamEvent = ChatRunScope & (
-  | { type: "accepted" }
+  | { type: "uploaded"; uploadIds: string[] }
+  | { type: "accepted"; uploadIds?: string[] }
   | { type: "rejected"; reason?: string }
   | { type: "chunk"; chunk: string }
   | { type: "tool_call"; card: ToolCallCard }
-  | { type: "complete" }
+  | { type: "complete"; notice?: string }
   | { type: "error"; error: string }
 );
 
@@ -222,6 +234,9 @@ export interface ChatSendRequest extends ChatRunScope {
   prompt: string;
   config: ComposerConfig;
   attachments: readonly SafeAttachment[];
+  /** Workbench only. File bytes stay out of the transcript and prompt payload. */
+  files?: readonly File[];
+  clientRequestId?: string;
   signal: AbortSignal;
   onStreamEvent: (event: ChatStreamEvent) => void;
 }

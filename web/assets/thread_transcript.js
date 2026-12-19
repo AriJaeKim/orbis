@@ -141,6 +141,63 @@
   }
   // The bridge polls full snapshots. Preserve expanded steps even when a
   // previously standalone trace is moved under its newly arrived answer.
+  // Keep unchanged transcript rows mounted. In particular, a poll that changes
+  // the tail should not restart image fetches, decoding or an open preview.
+  const rowVersions = new WeakMap();
+  function reconcile(stream, tid, tray) {
+    const mounted = typeof stream.insertBefore === "function";
+    const previous = new Map();
+    if (mounted) {
+      for (const row of stream.children) {
+        const key = row.dataset?.replyId;
+        if (key && row.dataset.replyThread === String(tid) && rowVersions.has(row)) previous.set(key, row);
+      }
+    } else {
+      stream.replaceChildren();
+    }
+    root.fwSubthreadsTray?.mount(stream, tray);
+    const ordered = new Set();
+    function place(row) {
+      if (mounted) ordered.add(row);
+      else stream.appendChild(row);
+    }
+    function retain(message, version) {
+      if (!version) return false;
+      const key = String(message.id ?? message.message_id ?? "");
+      const row = previous.get(key);
+      previous.delete(key);
+      if (!row || rowVersions.get(row) !== version || row.dataset.mediaFailed) return false;
+      place(row);
+      return true;
+    }
+    return {
+      retain,
+      add(row, version) {
+        if (version) rowVersions.set(row, version);
+        place(row);
+      },
+      finish() {
+        if (!mounted) return;
+        // Prune first so one obsolete row doesn't move the entire retained tail.
+        const first = () => tray?.parentNode === stream ? tray.nextSibling : stream.firstChild;
+        let cursor = first();
+        while (cursor) {
+          const old = cursor;
+          cursor = old.nextSibling;
+          if (!ordered.has(old)) old.remove();
+        }
+        cursor = first();
+        const active = stream.ownerDocument?.activeElement;
+        for (const row of ordered) {
+          // insertBefore blurs a moved subtree. Leave the focused row in place
+          // and move any skipped siblings past it when their turn comes.
+          if (row === cursor || (active && row.contains(active))) cursor = row.nextSibling;
+          else stream.insertBefore(row, cursor);
+        }
+      }
+    };
+  }
+
   function captureOpen(stream) {
     const opened = new Set();
     const key = el => {
@@ -233,6 +290,6 @@
     return !!old;
   }
 
-  root.fwThreadTranscript = { project, time, captureOpen, subagentCard, nested, expandControl, elapsed,
+  root.fwThreadTranscript = { project, time, reconcile, captureOpen, subagentCard, nested, expandControl, elapsed,
     tickElapsed, upsertSubagentCard, removeSubagentCard };
 })(globalThis);

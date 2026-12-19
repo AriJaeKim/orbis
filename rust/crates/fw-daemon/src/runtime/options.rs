@@ -97,6 +97,9 @@ pub struct Options {
     /// when constructed via `Options::default()` for test isolation; populated with
     /// `~/.fleet-watch` by [`Options::for_daemon_dir`]).
     pub colab_fw_dir: Option<PathBuf>,
+    /// T3 projection source for a configured daemon. Default and demo instances
+    /// do not read the operator's chats or attachments.
+    pub bridge_userdata: Option<PathBuf>,
     /// Allowlisted read-only workspace roots for `/v1/workspace/*`.
     pub workspace_roots: crate::workspace_routes::WorkspaceRoots,
     /// Opt-in period of the background incremental RAG sync ticker (`None` = off). Set from
@@ -136,7 +139,10 @@ impl Options {
         let skill = root.as_deref().unwrap_or(Path::new("."));
         if root.is_none() && args.config.is_none() && args.web_index.is_none() && !args.shared_state
         {
-            let mut options = Self::default();
+            let mut options = Self {
+                bridge_userdata: crate::t3_integration::userdata(),
+                ..Self::default()
+            };
             options.apply_runtime_overrides(args.staging, args.port);
             return Ok(options);
         }
@@ -320,6 +326,7 @@ impl Options {
             web_host,
             colab_keepwarm,
             colab_fw_dir: default_runtime_fw_dir(),
+            bridge_userdata: crate::t3_integration::userdata(),
             workspace_roots,
             rag_auto_sync: if http.enabled {
                 crate::rag_indexer::auto_sync_interval(

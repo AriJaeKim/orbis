@@ -269,7 +269,7 @@ describe("Pre-OSS UI Polish Wave — Cached Snapshot & Calm Reconnecting Status 
     );
     expect(reconnectingHtml).toContain('data-testid="cached-snapshot-pill"');
     expect(reconnectingHtml).toContain("Cached snapshot · Reconnecting…");
-    expect(reconnectingHtml).toContain("3m ago");
+    expect(reconnectingHtml).toContain("5m ago"); // Already 2m old when cached 3m ago.
     expect(reconnectingHtml).toContain("retrying in 5s");
 
     // Unknown age is reported honestly as "snapshot age unknown", never "0s".
@@ -283,7 +283,7 @@ describe("Pre-OSS UI Polish Wave — Cached Snapshot & Calm Reconnecting Status 
         onRefresh={() => undefined}
         source={{ kind: "snapshot", reason: CACHED_SNAPSHOT_REASON }}
         connection={null}
-        cachedSnapshotAtMs={null}
+        cachedSnapshotAtMs={NOW_MS - 120_000}
       />,
     );
     expect(unknownAgeHtml).toContain('data-testid="cached-snapshot-pill"');

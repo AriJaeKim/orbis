@@ -3,8 +3,9 @@
 //! to regenerate docs/openapi.v1.json. Pass -- --stdout for drift checks.
 
 use fw_contract::{
-    AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, Route, operations::*,
-    pairing::*, payload::*, project_memory::*, settings::*, turn_events::*, turn_settlement::*, work::*,
+    AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
+    operations::*, pairing::*, payload::*, project_memory::*, settings::*, turn_events::*, turn_settlement::*,
+    work::*,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::json;
@@ -267,6 +268,7 @@ fn main() {
         }
         if route.method == "GET" {
             let query: &[(&str, &str)] = match route.path {
+                ROUTE_MEDIA_LOCAL => &[("path", "string")],
                 "/v1/projects/{project_id}/memory" => &[("q", "string"), ("limit", "integer")],
                 TURN_EVENTS => &[
                     ("after_seq", "integer"),
@@ -302,7 +304,7 @@ fn main() {
                 parameters.push(object([
                     ("name", name.into()),
                     ("in", "query".into()),
-                    ("required", false.into()),
+                    ("required", (route.path == ROUTE_MEDIA_LOCAL).into()),
                     ("schema", schema),
                 ]));
             }
@@ -313,6 +315,7 @@ fn main() {
         if let Some(target) = route.alias_of {
             operation.insert("x-alias-of", target.into());
         }
+        fw_contract::thread_api::describe(route, &mut operation, &mut schemas);
         let methods = paths.entry(route.path).or_insert_with(BTreeMap::new);
         let previous = methods.insert(route.method.to_ascii_lowercase(), operation);
         assert!(previous.is_none(), "duplicate operation: {route:?}");

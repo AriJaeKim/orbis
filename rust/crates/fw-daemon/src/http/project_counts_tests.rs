@@ -8,7 +8,7 @@ fn native(id: &str, archived: bool) -> ThreadMetadata {
         title: id.into(),
         project_id: Some("work".into()),
         archived,
-        updated_at: String::new(),
+        ..ThreadMetadata::default()
     }
 }
 

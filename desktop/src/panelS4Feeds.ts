@@ -6,7 +6,8 @@ import type { McpServerEntry, McpStatusById } from "./components/agent-brain/age
 import type { OrbitNode, OrbitRoute } from "./components/orbit/types";
 import type { StorageSweeperTelemetry, SweeperCandidate, TokenEfficiencyTelemetry } from "./components/pro-power/types";
 import type { VisualizerSeed, VisualizerTelemetry } from "./components/visualizer/visualizerModel";
-import type { DaemonDelegateRun, DaemonThreadRecord, FleetPeersResponse } from "./daemonApi";
+import type { DaemonDelegateRun, DaemonThreadSummary, FleetPeersResponse } from "./daemonApi";
+import { readWorkspaceSummaries } from "./workspaceSnapshots";
 import type { CreatedProjectPayload } from "./components/project-create";
 
 /// Shared daemon feeds and pure mappers for Desktop Wiring Slice S4 (operator safety, agents, commercial ops,
@@ -314,6 +315,13 @@ export const ORBIT_POLL_INTERVAL_MS = 15_000;
 
 // ---- Project visualizer ----
 
+/// Project membership is filtered after paging. A broken chain must not look like a complete project.
+export async function loadProjectThreadSummaries(): Promise<DaemonThreadSummary[]> {
+  const { rows, error } = await readWorkspaceSummaries(() => true);
+  if (error !== null) throw new Error(error);
+  return rows.filter((row): row is DaemonThreadSummary => !("source" in row));
+}
+
 /// The most threads drawn around one project, so the orbit stays readable.
 export const MAX_PROJECT_THREADS = 24;
 
@@ -327,7 +335,7 @@ export interface ProjectVisualizerFeed {
 /// Draw only open threads belonging to the newest project.
 export function projectVisualizerFeed(
   projects: readonly CreatedProjectPayload[],
-  threads: readonly DaemonThreadRecord[],
+  threads: readonly DaemonThreadSummary[],
   delegates: readonly DaemonDelegateRun[],
 ): ProjectVisualizerFeed | null {
   const project = projects[projects.length - 1];

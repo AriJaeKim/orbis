@@ -1,3 +1,5 @@
+import { ATTACHMENT_ONLY_PROMPT, uploadComposerFiles } from "./composerUploads";
+import { sendDaemonWebPrompt } from "./daemonThreads";
 import { sha256Hex } from "./sha256Hex";
 import { applySkills } from "./components/agent-brain/skillSettings";
 import { SAMPLE_MCP_IDS } from "./components/agent-brain/agentBrainState";
@@ -7,10 +9,10 @@ import { DAEMON_IPC_FAILURE_COPY } from "./components/commercial-ops/types";
 import type { ByokProviderConfig } from "./components/commercial-ops/types";
 import { ChatSubmissionRejectedError, type ChatSendRequest } from "./components/live-chat/types";
 import type { SweeperDryRunPreview } from "./components/pro-power/types";
-import { fetchFleetPeers, listDaemonDelegates, listDaemonThreads, sendDaemonHarnessPrompt, triageDaemonError, type HarnessPromptRequest, type HarnessPromptResponse } from "./daemonApi";
+import { fetchFleetPeers, listDaemonDelegates, sendDaemonHarnessPrompt, triageDaemonError, type HarnessPromptRequest, type HarnessPromptResponse } from "./daemonApi";
 import { listDaemonProjects } from "./daemonPersistence";
 import {
-  asObject, count, mapMcpInventory, mcpAddBody, mcpStatusesFor, projectVisualizerFeed, pruneCandidate,
+  asObject, count, loadProjectThreadSummaries, mapMcpInventory, mcpAddBody, mcpStatusesFor, projectVisualizerFeed, pruneCandidate,
   pruneDryRun, s4Json, S4_ROUTES, type FleetGraphFeed, type ProjectVisualizerFeed,
 } from "./panelS4Feeds";
 
@@ -41,29 +43,62 @@ export async function applyAgentBrainDraft(request: AgentBrainApplyRequest, read
   }
 }
 
-// ---- Live chat: one turn through the daemon's native harness ----
+// ---- Live chat: Workbench recorded turns and standalone harness prompts ----
 
 const AUTO = "auto";
 type HarnessSend = (payload: HarnessPromptRequest) => Promise<HarnessPromptResponse>;
 
-/// The harness only serves targets configured in `native_harness.targets`, so the family is sent as the target
-/// name and the daemon rejects one it does not serve. The reply arrives whole, so it is one chunk.
-export async function sendLiveChatTurn(request: ChatSendRequest, send: HarnessSend = sendDaemonHarnessPrompt): Promise<void> {
-  const { threadId, runId, messageId, config } = request;
-  if (config.family === AUTO || config.model === AUTO) {
+export async function sendLiveChatTurn(
+  request: ChatSendRequest, send: HarnessSend = sendDaemonHarnessPrompt,
+  webPrompt = sendDaemonWebPrompt, upload = uploadComposerFiles,
+): Promise<void> {
+  const { threadId, runId, messageId, config, clientRequestId, files = [] } = request;
+  if (request.signal.aborted) return;
+  if (!clientRequestId && (config.family === AUTO || config.model === AUTO)) {
     throw new ChatSubmissionRejectedError("Pick a provider and model. The daemon harness does not choose one automatically.");
   }
-  if (request.attachments.length > 0) {
-    throw new ChatSubmissionRejectedError("The daemon harness does not take attachments yet. Remove them and send again.");
+  if (files.length !== request.attachments.length || (files.length && !clientRequestId)) {
+    throw new ChatSubmissionRejectedError("Restore the original files in an active thread or attach them again.");
   }
+  if (clientRequestId && !threadId.trim()) throw new ChatSubmissionRejectedError("Select an active thread.");
+  if (!files.length && !request.prompt.trim()) throw new ChatSubmissionRejectedError("Add a prompt or file.");
   if (config.effort !== AUTO || config.autoDelegate !== AUTO || config.clarify !== "off" || config.saveToBacklog !== false) {
     throw new ChatSubmissionRejectedError(
       "The harness requires Auto effort and Auto delegation. Turn off Clarify and Save to Backlog.",
     );
   }
-  let reply: HarnessPromptResponse;
+  const scope = { threadId, runId, messageId };
+  let attachments: { upload_id: string }[] = [];
+  if (files.length) {
+    try {
+      attachments = await upload(files);
+    } catch (err) {
+      // No prompt has been dispatched. Restore the same File objects for retry.
+      throw new ChatSubmissionRejectedError(err instanceof Error ? err.message : "Attachment upload failed.");
+    }
+    if (request.signal.aborted) throw new ChatSubmissionRejectedError("Stopped before sending the prompt.");
+    if (attachments.length !== files.length || attachments.some(item => !item.upload_id)) {
+      throw new ChatSubmissionRejectedError("Missing attachment upload receipt.");
+    }
+    request.onStreamEvent({ ...scope, type: "uploaded", uploadIds: attachments.map(item => item.upload_id) });
+    if (request.signal.aborted) throw new ChatSubmissionRejectedError("Stopped before sending the prompt.");
+  }
+  let content: unknown;
   try {
-    reply = await send({ target: config.family, model: config.model, prompt: request.prompt });
+    if (clientRequestId) {
+      const reply = await webPrompt({
+        thread_id: threadId, record_in_thread: true, client_request_id: clientRequestId,
+        prompt: request.prompt || ATTACHMENT_ONLY_PROMPT,
+        ...(attachments.length ? { attachments } : {}),
+      });
+      if (reply.ok !== true && !(reply.replayed === true && reply.phase === "confirmed")) {
+        throw new Error("Unconfirmed turn");
+      }
+      content = reply.reply;
+    } else {
+      const reply = await send({ target: config.family, model: config.model, prompt: request.prompt });
+      content = reply.content;
+    }
   } catch (err) {
     const uncertain = "Delivery unconfirmed. Check the thread before sending again.";
     const triage = triageDaemonError(err, uncertain);
@@ -72,17 +107,21 @@ export async function sendLiveChatTurn(request: ChatSendRequest, send: HarnessSe
         (triage.daemonCode !== null || triage.code === "invalid_input" || triage.code === "unauthorized")) {
       throw new ChatSubmissionRejectedError(triage.guidance);
     }
-    // The composer reserves draft restoration for confirmed refusals.
+    // A lost acknowledgement must never trigger an automatic resend.
     throw new Error(triage.nextAction === "verify_outcome" ? triage.guidance : uncertain);
   }
   if (request.signal.aborted) return;
-  const scope = { threadId, runId, messageId };
-  request.onStreamEvent({ ...scope, type: "accepted" });
-  if (typeof reply.content !== "string") {
-    request.onStreamEvent({ ...scope, type: "error", error: "The daemon harness returned no reply text." });
+  request.onStreamEvent({
+    ...scope, type: "accepted",
+    ...(attachments.length ? { uploadIds: attachments.map(item => item.upload_id) } : {}),
+  });
+  if (typeof content !== "string" || !content.trim()) {
+    request.onStreamEvent(clientRequestId
+      ? { ...scope, type: "complete", notice: "Delivery confirmed. Check the thread for the reply." }
+      : { ...scope, type: "error", error: "The daemon harness returned no reply text." });
     return;
   }
-  request.onStreamEvent({ ...scope, type: "chunk", chunk: reply.content });
+  request.onStreamEvent({ ...scope, type: "chunk", chunk: content });
   request.onStreamEvent({ ...scope, type: "complete" });
 }
 
@@ -234,6 +273,6 @@ export async function loadFleetGraph(): Promise<FleetGraphFeed> {
 }
 
 export async function loadProjectVisualizer(): Promise<ProjectVisualizerFeed | null> {
-  const [projects, threads, delegates] = await Promise.all([listDaemonProjects(), listDaemonThreads(), listDaemonDelegates()]);
+  const [projects, threads, delegates] = await Promise.all([listDaemonProjects(), loadProjectThreadSummaries(), listDaemonDelegates()]);
   return projectVisualizerFeed(projects, threads, delegates);
 }

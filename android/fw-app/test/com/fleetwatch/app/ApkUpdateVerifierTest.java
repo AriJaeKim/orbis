@@ -51,6 +51,13 @@ public final class ApkUpdateVerifierTest {
         String httpsScheme = "https" + "://";
         String baseHttp = httpScheme + "100.64.0.1:8444";
         String baseHttps = httpsScheme + "100.64.0.1:8444";
+        String releases = "https://github.com/AriJaeKim/orbis/releases";
+        equal(true, ApkUpdateVerifier.isReleaseLink(releases));
+        equal(true, ApkUpdateVerifier.isReleaseLink(releases + "/latest/download/Orbis-android.apk"));
+        equal(true, ApkUpdateVerifier.isReleaseLink(releases + "/download/preview/Orbis-ios-unsigned-preview.ipa"));
+        equal(false, ApkUpdateVerifier.isReleaseLink(releases + "/../issues"));
+        equal(false, ApkUpdateVerifier.isReleaseLink(releases.replace("github.com", "github.com.evil.example")));
+        equal(false, ApkUpdateVerifier.isReleaseLink(releases.replace("orbis", "another")));
         equal(true, ApkUpdateVerifier.isSameOrigin(baseHttp, baseHttp + "/api/threads"));
         equal(false, ApkUpdateVerifier.isSameOrigin(baseHttps, baseHttp + "/api/threads"));
         equal(false, ApkUpdateVerifier.isSameOrigin(baseHttp, httpScheme + "100.64.0.2:8444/api/threads"));

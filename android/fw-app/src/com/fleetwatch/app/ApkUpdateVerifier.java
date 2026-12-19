@@ -18,6 +18,12 @@ import java.util.Map;
  * Zero android.* dependencies so every guardrail runs directly under desktop JVM tests.
  */
 public final class ApkUpdateVerifier {
+    // Only the release page and asset paths linked by the dashboard may leave the WebView.
+    static boolean isReleaseLink(String url) {
+        return url != null && url.matches("https://github\\.com/AriJaeKim/orbis/releases"
+                + "(?:/[A-Za-z0-9_-][A-Za-z0-9._-]*){0,4}/?");
+    }
+
     static final int MAX_BASE_URL_LENGTH = 256;
     static final int MAX_DOWNLOAD_URL_LENGTH = 1024;
     static final long MAX_MANIFEST_BYTES = 64L * 1024L;

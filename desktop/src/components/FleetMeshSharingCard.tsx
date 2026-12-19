@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CollapsibleCard } from "../CollapsibleCard";
 import {
   createDefaultFleetSharingConfig,
@@ -120,53 +120,60 @@ export function FleetMeshSharingCard(props: FleetMeshSharingCardProps) {
     [onToggleMinimize],
   );
 
-  const [config, setConfig] = useState<FleetSharingConfig>(() =>
+  const [confirmed, setConfig] = useState<FleetSharingConfig>(() =>
     initialData ? initialData.fleet_sharing : createDefaultFleetSharingConfig(true),
   );
   const [peers, setPeers] = useState<FleetPeer[]>(() => (initialData ? initialData.peers : []));
   const [legacyResponse, setLegacyResponse] = useState<boolean>(() => Boolean(initialData?.legacy));
   const [loading, setLoading] = useState<boolean>(() => !initialData);
-  const [saving, setSaving] = useState<boolean>(false);
+  const [pending, setPending] = useState<FleetSharingConfig | null>(null);
+  const config = pending ?? confirmed;
+  const saving = pending !== null;
+  const saveRevision = useRef(0);
   const [error, setError] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
+  useEffect(() => {
+    if (initialData) return;
+    let active = true;
+    const revision = saveRevision.current;
     setLoading(true);
     setError(null);
-    try {
-      const res = await loadPeers();
-      setConfig(res.fleet_sharing);
-      setPeers(res.peers);
-      setLegacyResponse(res.legacy);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load fleet peers.");
-    } finally {
-      setLoading(false);
+    async function refresh() {
+      try {
+        const res = await loadPeers();
+        if (!active) return;
+        // A PATCH replaces the sharing config only. The peer inventory is still useful.
+        if (revision === saveRevision.current) setConfig(res.fleet_sharing);
+        setPeers(res.peers);
+        setLegacyResponse(res.legacy);
+      } catch (err) {
+        if (active && revision === saveRevision.current) {
+          setError((current) => current ?? (err instanceof Error ? err.message : "Failed to load fleet peers."));
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
     }
-  }, [loadPeers]);
-
-  useEffect(() => {
-    if (!initialData) {
-      void refresh();
-    }
-  }, [initialData, refresh]);
+    void refresh();
+    return () => { active = false; };
+  }, [initialData, loadPeers]);
 
   const applyOptimisticPatch = useCallback(
     async (nextConfig: FleetSharingConfig, patch: FleetSharingPatch) => {
-      const previous = config;
-      setConfig(nextConfig);
-      setSaving(true);
+      setPending(nextConfig);
       setError(null);
       try {
         const updated = await saveSharing(patch);
+        saveRevision.current += 1;
         setConfig(updated);
+        setError(null);
       } catch (err) {
-        setConfig(previous);
         setError(err instanceof Error ? err.message : "Failed to save fleet sharing setting.");
       } finally {
-        setSaving(false);
+        setPending(null);
       }
     },
-    [config, saveSharing],
+    [saveSharing],
   );
 
   const handleToggleGlobal = (cap: FleetCapability, nextValue: boolean) => {

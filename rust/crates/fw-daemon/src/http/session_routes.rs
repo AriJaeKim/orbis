@@ -9,6 +9,11 @@ use child_links::{ThreadEntry, ThreadPage, child_links};
 #[cfg(test)]
 mod delegate_tests;
 
+mod thread_summary;
+
+#[cfg(test)]
+mod receipt_tests;
+
 // A failed lookup must neither hide the transcript nor claim the parent has no workers.
 fn attach_parent_delegates(
     body: &mut Value,
@@ -131,16 +136,18 @@ pub(super) fn respond_session(
             }
         }
         (Resource::Threads, "GET" | "HEAD") => {
-            let ThreadsListQuery { project, limit, archived } = match threads_list_query(head.query) {
+            let query = match threads_list_query(head.query) {
                 Ok(parsed) => parsed,
                 Err(code) => return error(400, code),
             };
-            match svc.list_thread_page(project.as_deref(), archived, limit) {
+            if query.summary {
+                return thread_summary::respond(head, svc, &query, || child_links(live, svc));
+            }
+            let listed = svc.list_thread_page(query.project.as_deref(), query.archived, query.limit);
+            match listed {
                 Ok(threads) => {
                     let mut page: Vec<_> = threads.iter().map(ThreadEntry::Native).collect();
-                    // The paged native drawer reads T3 and delegates independently.
-                    // Preserve its native budget and project/archive semantics.
-                    if project.is_none() && archived != Some(true) && limit.is_none() {
+                    if query.project.is_none() && query.archived != Some(true) && query.limit.is_none() {
                         page.extend(child_links(live, svc).into_iter().map(ThreadEntry::Child));
                     }
                     tagged_json(
@@ -365,13 +372,22 @@ pub(super) fn respond_session(
                 Ok(v) => v,
                 Err(r) => return r,
             };
+            let compact = input.response_view == MessageResponseView::Receipt;
+            let message = NewMessage {
+                id: input.id,
+                role: input.role,
+                content: input.content,
+                finish_reason: input.finish_reason,
+                partial: input.partial,
+            };
             let result = if let Some(output) = input.tool_result {
-                if input.role != "assistant"
-                    || input.partial
-                    || input.finish_reason.is_some()
-                    || input.id.is_some()
+                if input.metadata.is_some()
+                    || message.role != "assistant"
+                    || message.partial
+                    || message.finish_reason.is_some()
+                    || message.id.is_some()
                     || output.tool.trim().is_empty()
-                    || input.content.contains('\0')
+                    || message.content.contains('\0')
                 {
                     return error(400, "invalid_tool_output");
                 }
@@ -384,27 +400,39 @@ pub(super) fn respond_session(
                     .append_tool_output(
                         id,
                         &output.project_id,
-                        &redact(&input.content),
+                        &redact(&message.content),
                         json!({"tool":redact(&output.tool), "exit_status":output.exit_status,
                         "verdict":output.verdict.as_deref().map(redact),
                         "stderr":output.stderr.as_deref().map(redact)}),
                         now,
                     )
                     .map_err(ServiceError::from)
+            } else if let Some(trace) = input.metadata {
+                if !compact || message.role != "assistant" {
+                    return error(400, "invalid_request");
+                }
+                let store = svc.thread_store();
+                let Ok(store) = store.lock() else {
+                    return crate::http_guards::internal_error_response();
+                };
+                store.append_message_with_metadata(id, message, Some(json!(trace)), now)
+                    .map_err(ServiceError::from)
             } else {
-                svc.append_message(
-                    id,
-                    NewMessage {
-                        id: input.id,
-                        role: input.role,
-                        content: input.content,
-                        finish_reason: input.finish_reason,
-                        partial: input.partial,
-                    },
-                    now,
-                )
+                svc.append_message(id, message, now)
             };
             match result {
+                Ok((message, thread)) if compact => json_response(
+                    201,
+                    &json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "message": message,
+                        "receipt": {
+                            "thread_id": thread.id,
+                            "updated_at": thread.updated_at,
+                            "message_count": thread.messages.len(),
+                        },
+                    }),
+                ),
                 Ok((message, thread)) => json_response(
                     201,
                     &json!({

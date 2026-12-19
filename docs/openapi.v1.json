@@ -4064,6 +4064,747 @@
         },
         "type": "object"
       },
+      "T3Accepted": {
+        "properties": {
+          "accepted": {
+            "const": true,
+            "type": "boolean"
+          },
+          "delivery": {
+            "default": null,
+            "enum": [
+              "accepted",
+              "steered",
+              "queued",
+              "started"
+            ],
+            "type": "string"
+          },
+          "message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "const": "t3",
+            "type": "string"
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "accepted",
+          "source"
+        ],
+        "type": "object"
+      },
+      "T3Attachment": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "mime_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "size_bytes": {
+            "anyOf": [
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": {
+            "const": "image",
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "name",
+          "mime_type",
+          "size_bytes",
+          "url"
+        ],
+        "type": "object"
+      },
+      "T3CreateRequest": {
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "project_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "project_id": {
+                "type": "string"
+              },
+              "thread_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "thread_id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "T3Message": {
+        "properties": {
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/T3Attachment"
+            },
+            "type": "array"
+          },
+          "content": {
+            "type": "string"
+          },
+          "content_revision": {
+            "type": "string"
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/T3Timestamp"
+          },
+          "image_refs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "type": "array"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "streaming": {
+            "type": "boolean"
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "total_chars": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "thread_id",
+          "message_id",
+          "role",
+          "created_at",
+          "content",
+          "content_revision",
+          "total_chars",
+          "truncated",
+          "streaming",
+          "attachments"
+        ],
+        "type": "object"
+      },
+      "T3Output": {
+        "properties": {
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/T3Attachment"
+            },
+            "type": "array"
+          },
+          "created_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "image_refs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "type": "array"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "preview": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "thread_title": {
+            "type": "string"
+          },
+          "total_chars": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "message_id",
+          "thread_id",
+          "thread_title",
+          "created_at_ms",
+          "preview",
+          "total_chars",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "T3OutputsResponse": {
+        "properties": {
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "maxLength": 2304,
+            "pattern": "^([0-9a-f]{2})+$"
+          },
+          "outputs": {
+            "items": {
+              "$ref": "#/components/schemas/T3Output"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "outputs",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "T3RecentOutput": {
+        "properties": {
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/T3Attachment"
+            },
+            "type": "array"
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/T3Timestamp"
+          },
+          "id": {
+            "type": "string"
+          },
+          "image_refs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "type": "array"
+          },
+          "streaming": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "created_at",
+          "streaming"
+        ],
+        "type": "object"
+      },
+      "T3SendRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "client_request_id": {
+            "default": null,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+            "type": "string"
+          },
+          "message": {
+            "description": "Required even for an upload-only send, when it can be empty.",
+            "type": "string"
+          },
+          "mode": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "queue",
+              "steer"
+            ],
+            "type": "string"
+          },
+          "retry_only": {
+            "default": false,
+            "description": "Check an existing receipt without sending again. Requires client_request_id when true.",
+            "type": "boolean"
+          },
+          "upload_ids": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 8,
+            "type": "array"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "type": "object"
+      },
+      "T3Subagent": {
+        "properties": {
+          "child_thread_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "completed_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/T3Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/T3Timestamp"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "status",
+          "child_thread_id",
+          "model",
+          "started_at",
+          "updated_at",
+          "completed_at"
+        ],
+        "type": "object"
+      },
+      "T3ThreadResponse": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/T3Message"
+            },
+            "type": "array"
+          },
+          "next_before_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "next_before_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "next_before_trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parent_thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "const": "t3",
+            "type": "string"
+          },
+          "subagents": {
+            "items": {
+              "$ref": "#/components/schemas/T3Subagent"
+            },
+            "type": "array"
+          },
+          "subagents_total": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "subagents_truncated": {
+            "type": "boolean"
+          },
+          "traces": {
+            "items": {
+              "$ref": "#/components/schemas/T3Trace"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "source",
+          "id",
+          "messages",
+          "subagents",
+          "subagents_total",
+          "subagents_truncated",
+          "traces",
+          "next_before_id",
+          "next_before_seq",
+          "next_before_trace_id"
+        ],
+        "type": "object"
+      },
+      "T3ThreadSummary": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "preview": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recent_outputs": {
+            "items": {
+              "$ref": "#/components/schemas/T3RecentOutput"
+            },
+            "type": "array"
+          },
+          "source": {
+            "const": "t3",
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "subagents_count": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/T3Timestamp"
+          }
+        },
+        "required": [
+          "source",
+          "id",
+          "title",
+          "project",
+          "project_id",
+          "status",
+          "model",
+          "updated_at",
+          "subagents_count",
+          "preview",
+          "recent_outputs"
+        ],
+        "type": "object"
+      },
+      "T3ThreadsResponse": {
+        "properties": {
+          "next_offset": {
+            "anyOf": [
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "threads": {
+            "items": {
+              "$ref": "#/components/schemas/T3ThreadSummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "threads",
+          "next_offset"
+        ],
+        "type": "object"
+      },
+      "T3Timestamp": {
+        "anyOf": [
+          {
+            "format": "int64",
+            "type": "integer"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "T3Trace": {
+        "properties": {
+          "child_thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "elapsed_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "exit_code": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "output": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stderr": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "type": "string"
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/T3Timestamp"
+          }
+        },
+        "required": [
+          "id",
+          "seq",
+          "type",
+          "status",
+          "updated_at",
+          "summary"
+        ],
+        "type": "object"
+      },
       "TaskBudget": {
         "additionalProperties": false,
         "properties": {
@@ -4257,6 +4998,156 @@
         ],
         "type": "object"
       },
+      "ThreadAppendRequest": {
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "type": "string"
+              },
+              "finish_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "partial": {
+                "default": false,
+                "type": "boolean"
+              },
+              "response_view": {
+                "default": "full",
+                "enum": [
+                  "full",
+                  "receipt"
+                ],
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "role",
+              "content"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "type": "string"
+              },
+              "finish_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "metadata": {
+                "$ref": "#/components/schemas/ThreadAssistantTrace"
+              },
+              "partial": {
+                "default": false,
+                "type": "boolean"
+              },
+              "response_view": {
+                "const": "receipt",
+                "type": "string"
+              },
+              "role": {
+                "const": "assistant",
+                "type": "string"
+              }
+            },
+            "required": [
+              "role",
+              "content",
+              "response_view",
+              "metadata"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ThreadAppendResponse": {
+        "anyOf": [
+          {
+            "properties": {
+              "message": {
+                "$ref": "#/components/schemas/ThreadMessage"
+              },
+              "schema_version": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "thread": {
+                "$ref": "#/components/schemas/ThreadRecord"
+              }
+            },
+            "required": [
+              "schema_version",
+              "message",
+              "thread"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "message": {
+                "$ref": "#/components/schemas/ThreadMessage"
+              },
+              "receipt": {
+                "$ref": "#/components/schemas/ThreadReceipt"
+              },
+              "schema_version": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "schema_version",
+              "message",
+              "receipt"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ThreadAssistantTrace": {
+        "additionalProperties": false,
+        "properties": {
+          "rag_context_preview": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rag_trace": true
+        },
+        "required": [
+          "rag_trace"
+        ],
+        "type": "object"
+      },
       "ThreadClearEvent": {
         "properties": {
           "cleared_at": {
@@ -4295,6 +5186,147 @@
           "ok"
         ],
         "type": "object"
+      },
+      "ThreadListChild": {
+        "properties": {
+          "delegate_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parent_thread_id": {
+            "type": "string"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "enum": [
+              "t3",
+              "delegate"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "$ref": "#/components/schemas/T3Timestamp"
+          }
+        },
+        "required": [
+          "id",
+          "source",
+          "parent_thread_id",
+          "title",
+          "provider",
+          "model",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "ThreadListResponse": {
+        "anyOf": [
+          {
+            "properties": {
+              "schema_version": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "threads": {
+                "items": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ThreadRecord"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ThreadListChild"
+                    }
+                  ]
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "schema_version",
+              "threads"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "has_more": {
+                "type": "boolean"
+              },
+              "next_cursor": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "pattern": "^[0-9a-f]{80}$"
+              },
+              "schema_version": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "threads": {
+                "items": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ThreadSummary"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ThreadListChild"
+                    }
+                  ]
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "schema_version",
+              "threads",
+              "next_cursor",
+              "has_more"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "ThreadMessage": {
         "properties": {
@@ -4363,6 +5395,49 @@
           "settled",
           "starred",
           "archived"
+        ],
+        "type": "object"
+      },
+      "ThreadOutputMessage": {
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "timestamp": {
+            "default": null,
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "content"
+        ],
+        "type": "object"
+      },
+      "ThreadOutputResponse": {
+        "properties": {
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/ThreadOutputMessage"
+            },
+            "maxItems": 200,
+            "type": "array"
+          },
+          "ok": {
+            "const": true,
+            "type": "boolean"
+          },
+          "thread_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "thread_id",
+          "messages"
         ],
         "type": "object"
       },
@@ -4606,6 +5681,27 @@
         ],
         "type": "object"
       },
+      "ThreadReceipt": {
+        "properties": {
+          "message_count": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "thread_id",
+          "updated_at",
+          "message_count"
+        ],
+        "type": "object"
+      },
       "ThreadRecord": {
         "properties": {
           "archived": {
@@ -4680,6 +5776,12 @@
       },
       "ThreadResponse": {
         "properties": {
+          "content_truncated": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "has_more": {
             "type": [
               "boolean",
@@ -4687,8 +5789,15 @@
             ]
           },
           "older_cursor": {
+            "pattern": "^([0-9a-f]{2})+$",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "preview": {
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -4705,6 +5814,88 @@
         "required": [
           "schema_version",
           "thread"
+        ],
+        "type": "object"
+      },
+      "ThreadSummary": {
+        "properties": {
+          "archived": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "message_count": {
+            "anyOf": [
+              {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model": {
+            "type": "string"
+          },
+          "pinned": {
+            "type": "boolean"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "provider": {
+            "type": "string"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "settled": {
+            "type": "boolean"
+          },
+          "starred": {
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "provider",
+          "model",
+          "role",
+          "project_id",
+          "created_at",
+          "updated_at",
+          "pinned",
+          "settled",
+          "starred",
+          "archived",
+          "message_count"
         ],
         "type": "object"
       },
@@ -6390,21 +7581,458 @@
             "name": "id",
             "required": true,
             "schema": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,255}$",
               "type": "string"
             }
           }
         ],
         "responses": {
           "2XX": {
+            "content": {
+              "image/gif": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
             "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
           }
         },
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
           }
         ],
         "summary": "Read one T3 message image attachment",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/integrations/t3/outputs": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "description": "Pass the opaque hex next_cursor unchanged.",
+              "maxLength": 2304,
+              "pattern": "^([0-9a-fA-F]{2})+$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/T3OutputsResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Page through recent T3 outputs",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/integrations/t3/threads": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/T3ThreadsResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "List T3 threads and recent outputs",
+        "x-audience": "Ui"
+      },
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/T3CreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/T3Accepted"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Start a T3 thread with a message or a thread handoff",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/integrations/t3/threads/{id}": {
+      "get": {
+        "description": "Use next_before_id for older messages. For traces pass next_before_seq and next_before_trace_id together. IDs are literal keys, URL-encoded once.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "maxLength": 256,
+              "pattern": "^(?!.*\\.\\.)[a-zA-Z0-9]([a-zA-Z0-9:_.-]|%3A)*$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "max_chars",
+            "required": false,
+            "schema": {
+              "maximum": 262144,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "max_bytes",
+            "required": false,
+            "schema": {
+              "maximum": 262144,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before_id",
+            "required": false,
+            "schema": {
+              "maxLength": 1024,
+              "pattern": "^(?!.*\\.\\.)[a-zA-Z0-9]([a-zA-Z0-9:_.-]|%[a-fA-F0-9]{2})*$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before_seq",
+            "required": false,
+            "schema": {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before_trace_id",
+            "required": false,
+            "schema": {
+              "maxLength": 1024,
+              "pattern": "^(?!.*\\.\\.)[a-zA-Z0-9]([a-zA-Z0-9:_.-]|%[a-fA-F0-9]{2})*$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/T3ThreadResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Read T3 messages, subagents and traces",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/integrations/t3/threads/{id}/messages/{message_id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "maxLength": 256,
+              "pattern": "^(?!.*\\.\\.)[a-zA-Z0-9]([a-zA-Z0-9:_.-]|%3A)*$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "message_id",
+            "required": true,
+            "schema": {
+              "maxLength": 1024,
+              "pattern": "^(?!.*\\.\\.)[a-zA-Z0-9]([a-zA-Z0-9:_.-]|%[a-fA-F0-9]{2})*$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/T3Message"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Expand one T3 message",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/integrations/t3/threads/{id}/send": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "maxLength": 256,
+              "pattern": "^(?!.*\\.\\.)[a-zA-Z0-9]([a-zA-Z0-9:_.-]|%3A)*$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/T3SendRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/T3Accepted"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Send a message to a T3 thread",
         "x-audience": "Ui"
       }
     },
@@ -6679,6 +8307,74 @@
         ],
         "summary": "Enable or disable an MCP server entry",
         "x-audience": "Operator"
+      }
+    },
+    "/v1/media/local": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "image/gif": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Read a local raster image by path",
+        "x-audience": "Ui"
       }
     },
     "/v1/memory-files": {
@@ -8590,14 +10286,51 @@
     },
     "/v1/thread-output": {
       "get": {
+        "parameters": [
+          {
+            "description": "Pass the literal thread ID. URL-encode it once.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^(?!\\.$)(?!.*\\.\\.)[a-zA-Z0-9:_.-]+$",
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadOutputResponse"
+                }
+              }
+            },
             "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
           }
         },
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
           }
         ],
         "summary": "Read bounded redacted thread output",
@@ -8606,17 +10339,102 @@
     },
     "/v1/threads": {
       "get": {
+        "description": "The default full view returns thread records. Use view=summary for metadata only. Set include_children=1 in the summary view to mix in read-only T3 and delegate links. The unpaged full view includes them by default. Child links are omitted for project filters or archived-only queries. Pass next_cursor unchanged with view=summary and the same filters. Restart from page one on 409. A null message_count means unknown.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "view",
+            "required": false,
+            "schema": {
+              "default": "full",
+              "enum": [
+                "full",
+                "summary"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_children",
+            "required": false,
+            "schema": {
+              "enum": [
+                "1"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "archived",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "pattern": "^[0-9a-f]{80}$",
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadListResponse"
+                }
+              }
+            },
             "description": "Successful operation"
           },
           "304": {
             "description": "Not Modified"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
           }
         },
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
           }
         ],
         "summary": "List threads",
@@ -8707,10 +10525,12 @@
             }
           },
           {
+            "description": "Pass older_cursor unchanged, an opaque hex token for this thread.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
+              "pattern": "^([0-9a-fA-F]{2})+$",
               "type": "string"
             }
           },
@@ -8831,6 +10651,75 @@
           }
         ],
         "summary": "Update thread metadata",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/threads/{id}/messages": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThreadAppendRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadAppendResponse"
+                }
+              }
+            },
+            "description": "Message appended. Full thread by default, receipt on request."
+          },
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadAppendResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Append a message and return the thread or a receipt",
         "x-audience": "Ui"
       }
     },
