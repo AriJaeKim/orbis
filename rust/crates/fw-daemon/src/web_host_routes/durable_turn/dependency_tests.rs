@@ -1,6 +1,7 @@
 //! Parent dependency, consumption and settlement tests.
 use super::dependencies::{
-    Consumption, DependencyError, MAX_PENDING_DEPENDENCY_SECONDS, REASON_PARENT_CANCELLED, backdate, status_of,
+    ChildRun, Consumption, DependencyError, MAX_PENDING_DEPENDENCY_SECONDS, MISSING_CHILD_GRACE_SECONDS,
+    REASON_PARENT_CANCELLED, backdate, status_of,
 };
 use super::*;
 use crate::approval_inbox::{
@@ -376,5 +377,135 @@ fn dependency_wake_delivery_then_consumption_are_separate_steps() {
     assert_eq!(state(&journal), SettlementState::WaitingForDependencies);
     assert_eq!(journal.consume_children(PARENT, &children).unwrap(), 2);
     assert_eq!(journal.consume_children(PARENT, &children).unwrap(), 0);
+    assert_eq!(state(&journal), SettlementState::Settled);
+}
+
+#[test]
+fn dependency_lost_child_follows_delegate_run_state() {
+    let (_root, journal) = journal("dependency-lost-probe");
+    let runs = [
+        ("run-open", ChildRun::Open),
+        ("run-delivering", ChildRun::Delivering),
+        ("run-ended", ChildRun::Ended),
+        ("run-missing-new", ChildRun::Missing),
+        ("run-missing-old", ChildRun::Missing),
+        ("run-unknown", ChildRun::Unknown),
+        ("run-raced", ChildRun::Ended),
+    ];
+    for (id, _) in runs {
+        journal.register_dependency(PARENT, PROMPT, Kind::ChildDelegate, id).unwrap();
+    }
+    let probe: std::collections::HashMap<_, _> = runs.into_iter().collect();
+    journal.set_child_probe(Arc::new(move |id: &str| probe[id]));
+    // A completion still owed to the inbox is not overdue, however long it waits.
+    backdate(&journal, "run-delivering", MAX_PENDING_DEPENDENCY_SECONDS + 1);
+    backdate(&journal, "run-missing-old", MISSING_CHILD_GRACE_SECONDS + 1);
+    // Delivered before reconciliation: an acknowledged run is not lost.
+    journal.record_delivery(Kind::ChildDelegate, "run-raced").unwrap();
+    let read = |id: &str| {
+        journal.settlement(PARENT, Some(PROMPT), Utc::now()).unwrap().dependencies.into_iter()
+            .find(|d| d.dep_id == id).unwrap().status
+    };
+    let expected = [
+        ("run-open", DependencyStatus::Pending),
+        ("run-delivering", DependencyStatus::Pending),
+        ("run-ended", DependencyStatus::Lost),
+        ("run-missing-new", DependencyStatus::Pending),
+        ("run-missing-old", DependencyStatus::Lost),
+        ("run-unknown", DependencyStatus::Pending),
+        ("run-raced", DependencyStatus::Delivered),
+    ];
+    for (id, status) in expected {
+        assert_eq!(read(id), status, "read {id}");
+    }
+    assert_eq!(journal.reconcile_dependencies().unwrap(), 2);
+    for (id, status) in expected {
+        let stored = status_of(&journal, PROMPT, Kind::ChildDelegate, id).unwrap();
+        assert_eq!(stored, serde_json::to_value(status).unwrap().as_str().unwrap(), "stored {id}");
+    }
+}
+
+fn delegate_service(
+    root: &std::path::Path,
+    journal: Option<&Arc<Journal>>,
+) -> (crate::runner::SessionService, Arc<crate::runner::StubAgentRunner>) {
+    let stub = Arc::new(crate::runner::StubAgentRunner::new());
+    let svc = crate::runner::SessionService::for_daemon(
+        crate::threads::ThreadStore::open(root).unwrap(),
+        Some(stub.clone()),
+        false,
+        journal.map(|journal| child_delivery_recorder(Arc::clone(journal))),
+    );
+    svc.create_thread(
+        crate::threads::NewThread {
+            id: Some(PARENT.into()),
+            title: "Parent".into(),
+            provider: "claude".into(),
+            model: "claude-opus-4-6".into(),
+            project_id: None,
+        },
+        Utc::now(),
+    )
+    .unwrap();
+    if let Some(journal) = journal {
+        journal.set_child_probe(delegate_store_probe(svc.thread_store()));
+    }
+    (svc, stub)
+}
+
+fn start_child(svc: &crate::runner::SessionService, id: &str) {
+    let request = crate::runner::StartDelegateRequest {
+        id: Some(id.into()),
+        parent_thread_id: PARENT.into(),
+        provider: "codex".into(),
+        model: "gpt-5.3-codex".into(),
+        prompt: "Do the work".into(),
+        worktree: None,
+        ..Default::default()
+    };
+    svc.create_delegate(request, Utc::now()).unwrap();
+}
+
+#[test]
+fn dependency_child_delivered_at_inbox_arrival_before_parent_prompt() {
+    let (root, journal) = journal("dependency-inbox-arrival");
+    let journal = Arc::new(journal);
+    let (svc, stub) = delegate_service(&root, Some(&journal));
+    // Registered before launch, as prompt dispatch does for a known child id.
+    journal.register_dependency(PARENT, PROMPT, Kind::ChildDelegate, "d-real").unwrap();
+    start_child(&svc, "d-real");
+    assert_eq!(journal.reconcile_dependencies().unwrap(), 0);
+    assert_eq!(status_of(&journal, PROMPT, Kind::ChildDelegate, "d-real").as_deref(), Some("pending"));
+    stub.finish_success("d-real", "done").unwrap();
+    // The wake is in the inbox and the row is delivered; no parent prompt ran.
+    assert_eq!(svc.wake_inbox().events_for(PARENT).len(), 1);
+    assert_eq!(status_of(&journal, PROMPT, Kind::ChildDelegate, "d-real").as_deref(), Some("delivered"));
+    // An idle parent does not lose it after the pending bound.
+    backdate(&journal, "d-real", MAX_PENDING_DEPENDENCY_SECONDS + 1);
+    assert_eq!(journal.reconcile_dependencies().unwrap(), 0);
+    assert_eq!(status_of(&journal, PROMPT, Kind::ChildDelegate, "d-real").as_deref(), Some("delivered"));
+    assert_eq!(state(&journal), SettlementState::WaitingForDependencies);
+    assert_eq!(journal.consume_children(PARENT, &["d-real".to_owned()]).unwrap(), 1);
+    assert_eq!(state(&journal), SettlementState::Settled);
+}
+
+#[test]
+fn dependency_lost_child_uses_real_delegate_store() {
+    let (root, journal) = journal("dependency-lost-store");
+    let journal = Arc::new(journal);
+    // This service delivers without the journal hook, as a lost journal write would.
+    let (svc, stub) = delegate_service(&root, None);
+    journal.set_child_probe(delegate_store_probe(svc.thread_store()));
+    for id in ["d-ended", "d-missing"] {
+        journal.register_dependency(PARENT, PROMPT, Kind::ChildDelegate, id).unwrap();
+    }
+    start_child(&svc, "d-ended");
+    stub.finish_failure("d-ended", "exit status 2").unwrap();
+    // `d-missing` never launched; it is lost only after the grace period.
+    assert_eq!(journal.reconcile_dependencies().unwrap(), 1);
+    assert_eq!(status_of(&journal, PROMPT, Kind::ChildDelegate, "d-ended").as_deref(), Some("lost"));
+    assert_eq!(status_of(&journal, PROMPT, Kind::ChildDelegate, "d-missing").as_deref(), Some("pending"));
+    backdate(&journal, "d-missing", MISSING_CHILD_GRACE_SECONDS + 1);
+    assert_eq!(journal.reconcile_dependencies().unwrap(), 1);
     assert_eq!(state(&journal), SettlementState::Settled);
 }

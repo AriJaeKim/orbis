@@ -31,7 +31,7 @@ fn run_to(journal: &Arc<Journal>, id: &str, thread: &str, terminal: &str) {
 
 fn page(journal: &Journal, query: &str) -> TurnEventsResponse {
     let mut config = WebHostConfig::new();
-    config.journal = Some(Arc::new(Journal(Mutex::new(connect_same(journal)), journal.1.clone())));
+    config.journal = Some(Arc::new(Journal(Mutex::new(connect_same(journal)), journal.1.clone(), Default::default())));
     let response = respond_turn_events(Some(query), Some(&config));
     assert_eq!(response.status, 200, "{query}");
     serde_json::from_slice(&response.body).unwrap()

@@ -1,7 +1,7 @@
 //! Durable parent -> dependency rows and parent settlement.
 //!
 //! Three separate facts are kept apart:
-//! - delivery: the dependency's result reached the parent (`record_delivery`);
+//! - delivery: the dependency's result reached the parent's wake inbox (`record_delivery`);
 //! - consumption: the parent used that result, at most once (`mark_dependency_consumed`);
 //! - settlement: nothing the parent waits on is still open (`settlement`).
 //!
@@ -42,6 +42,48 @@ const MAX_SETTLEMENT_ROWS: usize = 500;
 /// Cancellation reason written to runtime requests of a cancelled parent turn.
 pub(crate) const REASON_PARENT_CANCELLED: &str = "parent_cancelled";
 const MAX_ID_BYTES: usize = 128;
+/// How long a registered child may be absent from the delegate store before it is
+/// `lost`: 5 minutes. A child registered before launch has no run file yet.
+pub(crate) const MISSING_CHILD_GRACE_SECONDS: i64 = 5 * 60;
+
+/// What the delegate store says about a child delegate run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChildRun {
+    /// The store could not be read. Reconciliation changes nothing.
+    Unknown,
+    /// Starting or working.
+    Open,
+    /// Terminal, and its completion is still owed to the parent's wake inbox.
+    Delivering,
+    /// Terminal, and its completion was acknowledged. A row still `pending` lost it.
+    Ended,
+    /// No run with this id.
+    Missing,
+}
+
+/// Reads one child run's state. Never called while the journal lock is held:
+/// completion delivery takes the thread store lock, then the journal lock.
+pub(crate) type ChildProbe = Arc<dyn Fn(&str) -> ChildRun + Send + Sync>;
+
+/// A probe over the daemon's delegate store. `child_delegate` rows store the
+/// delegate run id as `dep_id`.
+pub(crate) fn delegate_store_probe(store: Arc<Mutex<crate::threads::ThreadStore>>) -> ChildProbe {
+    Arc::new(move |id| {
+        let Ok(store) = store.lock() else {
+            return ChildRun::Unknown;
+        };
+        match store.get_delegate(id) {
+            Ok(run) if !run.state.is_terminal() => ChildRun::Open,
+            Ok(run) => match store.delivery_pending(&run.id) {
+                Ok(true) => ChildRun::Delivering,
+                Ok(false) => ChildRun::Ended,
+                Err(_) => ChildRun::Unknown,
+            },
+            Err(crate::threads::StoreError::NotFound(_)) => ChildRun::Missing,
+            Err(_) => ChildRun::Unknown,
+        }
+    })
+}
 
 /// Why a dependency write was refused.
 #[derive(Debug, PartialEq, Eq)]
@@ -106,19 +148,33 @@ fn parse_status(raw: &str) -> rusqlite::Result<DependencyStatus> {
 /// is never discarded, and a closed row stays closed.
 fn effective(
     stored: DependencyStatus,
-    child_newest_turn: Option<&str>,
+    child: (Option<ChildRun>, Option<&str>),
+    created_at: &str,
     updated_at: &str,
     now: DateTime<Utc>,
 ) -> DependencyStatus {
     if stored != DependencyStatus::Pending {
         return stored;
     }
-    // A child whose newest turn ended without a result and has no open turn
-    // will never deliver. Interrupted means its daemon owner stopped.
+    let older_than = |at: &str, seconds: i64| {
+        DateTime::parse_from_rfc3339(at)
+            .map_or(true, |at| (now - at.with_timezone(&Utc)).num_seconds() >= seconds)
+    };
+    let (run, child_newest_turn) = child;
+    match run {
+        // Its completion is on the way to the parent's inbox: keep waiting.
+        Some(ChildRun::Delivering) => return stored,
+        // Terminal and acknowledged, yet never recorded as delivered here.
+        Some(ChildRun::Ended) => return DependencyStatus::Lost,
+        Some(ChildRun::Missing) if older_than(created_at, MISSING_CHILD_GRACE_SECONDS) => {
+            return DependencyStatus::Lost;
+        }
+        _ => {}
+    }
+    // Fallback for a child run as a prompt thread: its newest turn ended without
+    // a result and no turn is open. Interrupted means its daemon owner stopped.
     let child_gone = matches!(child_newest_turn, Some("interrupted" | "failed" | "cancelled"));
-    let overdue = DateTime::parse_from_rfc3339(updated_at).map_or(true, |at| {
-        (now - at.with_timezone(&Utc)).num_seconds() >= MAX_PENDING_DEPENDENCY_SECONDS
-    });
+    let overdue = older_than(updated_at, MAX_PENDING_DEPENDENCY_SECONDS);
     if child_gone || overdue {
         DependencyStatus::Lost
     } else {
@@ -134,24 +190,34 @@ const SELECT_ROWS: &str = "SELECT d.parent_thread_id, d.parent_prompt_id, d.dep_
              ORDER BY t.rowid DESC LIMIT 1) END
     FROM turn_dependencies AS d";
 
+/// Delegate store states of child runs, keyed by run id. Empty when no probe is set.
+type ChildRuns = std::collections::HashMap<String, ChildRun>;
+
 fn read_rows(
     db: &Connection,
     filter: &str,
     args: &[&dyn rusqlite::ToSql],
     now: DateTime<Utc>,
+    runs: &ChildRuns,
 ) -> rusqlite::Result<Vec<TurnDependency>> {
     let mut statement = db.prepare(&format!("{SELECT_ROWS} WHERE {filter} ORDER BY d.rowid"))?;
     let rows = statement.query_map(args, |row| {
         let stored = parse_status(&row.get::<_, String>(4)?)?;
+        let dep_kind = parse_kind(&row.get::<_, String>(2)?)?;
+        let dep_id: String = row.get(3)?;
+        let created_at: String = row.get(5)?;
         let updated_at: String = row.get(6)?;
-        let child: Option<String> = row.get(7)?;
+        let turn: Option<String> = row.get(7)?;
+        let run = (dep_kind == DependencyKind::ChildDelegate)
+            .then(|| runs.get(&dep_id).copied())
+            .flatten();
         Ok(TurnDependency {
             parent_thread_id: row.get(0)?,
             parent_prompt_id: row.get(1)?,
-            dep_kind: parse_kind(&row.get::<_, String>(2)?)?,
-            dep_id: row.get(3)?,
-            status: effective(stored, child.as_deref(), &updated_at, now),
-            created_at: row.get(5)?,
+            status: effective(stored, (run, turn.as_deref()), &created_at, &updated_at, now),
+            dep_kind,
+            dep_id,
+            created_at,
             updated_at,
         })
     })?;
@@ -164,11 +230,12 @@ fn reconcile(
     filter: &str,
     args: &[&dyn rusqlite::ToSql],
     now: DateTime<Utc>,
+    runs: &ChildRuns,
 ) -> rusqlite::Result<usize> {
     let pending = format!("{filter} AND d.status='pending'");
     let stamp = now.to_rfc3339();
     let mut changed = 0;
-    for row in read_rows(db, &pending, args, now)? {
+    for row in read_rows(db, &pending, args, now, runs)? {
         if row.status == DependencyStatus::Lost {
             changed += db.execute(
                 "UPDATE turn_dependencies SET status='lost', updated_at=?
@@ -216,9 +283,10 @@ pub(super) fn cancel_for_parent(db: &Transaction<'_>, parent_prompt_id: &str) ->
     )
 }
 
-/// Reconcile every pending row. Run once when the journal opens.
+/// Reconcile every pending row without the delegate store. Run once when the
+/// journal opens; `Journal::reconcile_dependencies` adds the store's view.
 pub(super) fn reconcile_all(db: &Transaction<'_>, now: DateTime<Utc>) -> rusqlite::Result<usize> {
-    reconcile(db, "1=1", &[], now)
+    reconcile(db, "1=1", &[], now, &ChildRuns::new())
 }
 
 /// Close the open runtime requests bound to a cancelled parent turn.
@@ -259,6 +327,31 @@ impl Settlement {
 impl Journal {
     fn dependency_db(&self) -> Result<std::sync::MutexGuard<'_, Connection>, DependencyError> {
         self.0.lock().map_err(|_| DependencyError::Unavailable)
+    }
+
+    /// Install the delegate store probe. The first call wins.
+    pub(crate) fn set_child_probe(&self, probe: ChildProbe) {
+        let _ = self.2.set(probe);
+    }
+
+    /// Probe the pending child rows `filter` selects. The journal lock is released
+    /// before the probe runs, so it may take the thread store lock.
+    fn child_runs(&self, filter: &str, args: &[&dyn rusqlite::ToSql]) -> Result<ChildRuns, DependencyError> {
+        let Some(probe) = self.2.get() else {
+            return Ok(ChildRuns::new());
+        };
+        let ids: Vec<String> = {
+            let db = self.dependency_db()?;
+            let mut statement = db.prepare(&format!(
+                "SELECT DISTINCT d.dep_id FROM turn_dependencies AS d WHERE ({filter})
+                 AND d.status='pending' AND d.dep_kind='child_delegate'"
+            ))?;
+            statement.query_map(args, |row| row.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        Ok(ids.into_iter().map(|id| {
+            let run = probe(&id);
+            (id, run)
+        }).collect())
     }
 
     /// Record that `parent_prompt_id` waits on `dep_id`. Call before launching the
@@ -377,13 +470,14 @@ impl Journal {
         Ok((closed, cancel_runtime_requests(&self.1, parent_prompt_id)))
     }
 
-    /// Persist reconciliation for every pending row. Returns rows marked `lost`.
-    /// Live reconciliation runs in `Journal::open`.
-    #[cfg(test)]
+    /// Persist reconciliation for every pending row, with the delegate store's view
+    /// when a probe is set. Returns rows marked `lost`. A row delivered between the
+    /// probe and the write stays delivered: the write only moves `pending` rows.
     pub(crate) fn reconcile_dependencies(&self) -> Result<usize, DependencyError> {
+        let runs = self.child_runs("1=1", &[])?;
         let mut db = self.dependency_db()?;
         let db = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let changed = reconcile_all(&db, Utc::now())?;
+        let changed = reconcile(&db, "1=1", &[], Utc::now(), &runs)?;
         db.commit()?;
         Ok(changed)
     }
@@ -424,14 +518,12 @@ impl Journal {
         prompt_id: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<Settlement, DependencyError> {
+        const FILTER: &str = "d.parent_thread_id=?1 AND (?2 IS NULL OR d.parent_prompt_id=?2)";
+        // Probe first, then read: a child delivered meanwhile reads `delivered`, never `lost`.
+        let runs = self.child_runs(FILTER, &[&thread_id, &prompt_id])?;
         let mut rows = {
             let db = self.dependency_db()?;
-            read_rows(
-                &db,
-                "d.parent_thread_id=?1 AND (?2 IS NULL OR d.parent_prompt_id=?2)",
-                &[&thread_id, &prompt_id],
-                now,
-            )?
+            read_rows(&db, FILTER, &[&thread_id, &prompt_id], now, &runs)?
         };
         let filter = RuntimeFilter {
             thread_id: Some(thread_id.to_owned()),
@@ -497,8 +589,21 @@ pub(crate) fn completed_children<'a>(events: impl IntoIterator<Item = &'a InboxE
     ids
 }
 
-/// The parent prompt picked up these wakes: record each child's delivery.
-/// Best effort: a failed write leaves the row pending, never consumed.
+/// Records a child's delivery when its completion reaches the parent's wake inbox.
+/// Completion delivery calls it after the inbox write returns, so the inbox lock is
+/// released, and before the run is acknowledged. A failed write leaves the row
+/// pending; the parent's next prompt records it again.
+pub(crate) fn child_delivery_recorder(journal: Arc<Journal>) -> Arc<dyn Fn(&str) + Send + Sync> {
+    Arc::new(move |run_id| {
+        if let Err(err) = journal.record_delivery(DependencyKind::ChildDelegate, run_id) {
+            eprintln!("[web-host] child delivery not journaled for {run_id}: {err:?}");
+        }
+    })
+}
+
+/// The parent prompt picked up these wakes: record each child's delivery again.
+/// Idempotent backup for `child_delivery_recorder`. Best effort: a failed write
+/// leaves the row pending, never consumed.
 pub(crate) fn record_child_deliveries(journal: &Journal, children: &[String]) {
     for child in children {
         let _ = journal.record_delivery(DependencyKind::ChildDelegate, child);
@@ -562,7 +667,7 @@ pub(super) fn status_of(journal: &Journal, parent_prompt_id: &str, kind: Depende
 pub(super) fn backdate(journal: &Journal, dep_id: &str, seconds: i64) {
     let at = (Utc::now() - chrono::Duration::seconds(seconds)).to_rfc3339();
     journal.0.lock().unwrap().execute(
-        "UPDATE turn_dependencies SET updated_at=? WHERE dep_id=?",
+        "UPDATE turn_dependencies SET created_at=?1, updated_at=?1 WHERE dep_id=?2",
         params![at, dep_id],
     ).unwrap();
 }

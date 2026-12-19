@@ -9,7 +9,7 @@ pub const TURN_SETTLEMENT: &str = "/v1/turns/settlement";
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DependencyKind {
-    /// A delegated child thread. `dep_id` is the child thread id.
+    /// A delegated child run. `dep_id` is the delegate run id (`delegate_id`).
     ChildDelegate,
     /// A runtime request waiting for input. `dep_id` is the request id.
     RuntimeRequest,

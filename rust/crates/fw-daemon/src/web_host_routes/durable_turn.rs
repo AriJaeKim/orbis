@@ -26,7 +26,8 @@ mod event_tests;
 mod tests;
 
 pub(crate) use dependencies::{
-    completed_children, record_child_deliveries, respond_turn_settlement,
+    child_delivery_recorder, completed_children, delegate_store_probe, record_child_deliveries,
+    respond_turn_settlement,
 };
 pub(crate) use events::respond_turn_events;
 pub(crate) use lineage::{Lineage, LineageEvent, LineageRecord};
@@ -130,7 +131,12 @@ pub(super) fn payload_sha256(body: &Value) -> String {
 
 /// The journal connection and the state directory it lives in. The directory also
 /// holds the runtime request store that settlement reads.
-pub(crate) struct Journal(Mutex<Connection>, std::path::PathBuf);
+/// The third field reads child delegate runs for dependency reconciliation.
+pub(crate) struct Journal(
+    Mutex<Connection>,
+    std::path::PathBuf,
+    std::sync::OnceLock<dependencies::ChildProbe>,
+);
 impl Journal {
     pub(crate) fn open(dir: &std::path::Path) -> rusqlite::Result<Self> {
         let mut connection = connect(dir)?;
@@ -157,7 +163,7 @@ impl Journal {
         // Children interrupted above, or waiting past the bound, become `lost`.
         dependencies::reconcile_all(&db, Utc::now())?;
         db.commit()?;
-        Ok(Self(Mutex::new(connection), dir.to_path_buf()))
+        Ok(Self(Mutex::new(connection), dir.to_path_buf(), Default::default()))
     }
     /// One bounded page of lifecycle events after `after_seq`, oldest first.
     pub(crate) fn events(&self, after_seq: i64, limit: usize, thread: Option<&str>) -> Option<Value> {

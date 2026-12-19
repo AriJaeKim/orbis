@@ -76,7 +76,13 @@ pub(super) struct CoordinatedSink {
     cancel_reasons: Arc<Mutex<HashMap<String, String>>>,
     inbox: Arc<WakeInbox>,
     retry: std::sync::Weak<SyncSender<()>>,
+    delivered: Option<DeliveryHook>,
 }
+
+/// Called with a delegate run id once its completion is in the parent's wake inbox,
+/// after the inbox lock is released and while the thread store lock is held.
+/// It must not take the thread store lock.
+pub(crate) type DeliveryHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl CompletionSink for CoordinatedSink {
     fn intentional_exits_enabled(&self) -> bool {
@@ -158,6 +164,7 @@ pub struct SessionService {
     cancel_reasons: Arc<Mutex<HashMap<String, String>>>,
     cancel_scan: Mutex<cancel_intent::Scan>,
     inbox: Arc<WakeInbox>,
+    delivered: Option<DeliveryHook>,
     retry: delivery::RetryWorker,
     worktrees: Option<Arc<dyn DelegateWorktrees>>,
     pr_watcher: std::sync::OnceLock<Arc<crate::pr_watch::PrWatcher>>,
@@ -180,13 +187,16 @@ impl SessionService {
 
     /// Create a [`SessionService`] with an optional [`AgentRunner`].
     pub fn with_optional_runner(store: ThreadStore, runner: Option<Arc<dyn AgentRunner>>) -> Self {
-        Self::for_daemon(store, runner, false)
+        Self::for_daemon(store, runner, false, None)
     }
 
+    /// `delivered` runs for every completion that reaches the wake inbox, including
+    /// the completions recovered here, before this returns.
     pub(crate) fn for_daemon(
         store: ThreadStore,
         runner: Option<Arc<dyn AgentRunner>>,
         shared_state: bool,
+        delivered: Option<DeliveryHook>,
     ) -> Self {
         let inbox = WakeInbox::open_for_role(store.state_dir(), shared_state).unwrap_or_else(|e| {
             eprintln!("completion outbox unavailable: {e}");
@@ -210,6 +220,7 @@ impl SessionService {
             cancel_scan: Mutex::default(),
             loopback_cancels: Arc::default(),
             inbox: Arc::new(inbox),
+            delivered,
             retry,
             worktrees: None,
             pr_watcher: Default::default(),
@@ -344,6 +355,7 @@ impl SessionService {
             cancel_reasons: self.cancel_reasons.clone(),
             inbox: self.inbox.clone(),
             retry: self.retry.sender(),
+            delivered: self.delivered.clone(),
         })
     }
 

@@ -1297,7 +1297,7 @@
         "oneOf": [
           {
             "const": "child_delegate",
-            "description": "A delegated child thread. `dep_id` is the child thread id.",
+            "description": "A delegated child run. `dep_id` is the delegate run id (`delegate_id`).",
             "type": "string"
           },
           {
