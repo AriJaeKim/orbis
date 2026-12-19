@@ -171,6 +171,15 @@
     return !old;
   }
 
+  // Drops the inline card for a subagent id; returns true when one was removed.
+  function removeSubagentCard(stream, id) {
+    const key = String(id ?? "");
+    const old = key && [...stream.querySelectorAll(".fw-chat-subagent-card")]
+      .find(el => el.dataset.subagentId === key);
+    if (old) old.remove();
+    return !!old;
+  }
+
   root.fwThreadTranscript = { project, time, captureOpen, subagentCard, expandControl, elapsed,
-    tickElapsed, upsertSubagentCard };
+    tickElapsed, upsertSubagentCard, removeSubagentCard };
 })(globalThis);

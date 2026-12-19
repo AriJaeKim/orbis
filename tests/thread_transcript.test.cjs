@@ -111,7 +111,7 @@ test("T3 subagents and system wakes preserve child navigation without interpreti
   const ctx = client(t, true);
   const opened = [];
   ctx.loadThread = tid => opened.push(tid);
-  ctx.classifySubStatus = () => ({ tone: "active" });
+  ctx.classifySubStatus = () => ({ tone: "active", bucket: "in_progress" });
   ctx.subStatusLabel = () => "Running";
   ctx.renderConversation("t3:parent", {}, [{ role: "system",
     content: "Delegated task node:delegated-task:abc (Work) in child thread thread:abc [completed]:" }],
@@ -139,6 +139,10 @@ test("subagent cards show a status badge and elapsed time, tick while running an
   assert.equal(T.upsertSubagentCard(ctx.stream, done), false);
   assert.equal(ctx.stream.querySelectorAll(".fw-chat-subagent-card").length, 1);
   assert.equal(ctx.stream.querySelector(".fw-chat-subagent-status").textContent, "Completed");
+  assert.equal(T.removeSubagentCard(ctx.stream, running.dataset.subagentId), true);
+  assert.equal(ctx.stream.querySelectorAll(".fw-chat-subagent-card").length, 0);
+  assert.equal(T.removeSubagentCard(ctx.stream, running.dataset.subagentId), false);
+  T.upsertSubagentCard(ctx.stream, done);
   T.tickElapsed(ctx.stream, start + 9e6);
   assert.equal(ctx.stream.querySelector(".fw-chat-subagent-elapsed").textContent, "42s");
   // No start time: the card says so instead of showing 0s.
@@ -168,8 +172,14 @@ test("renderConversation marks finished and running T3 children and offers expan
   assert.equal(rows[1].dataset.rawMessage, "No id [truncated]");
   button.click();
   assert.deepEqual(picked, ["m1"]);
-  const [live, done] = ctx.stream.querySelectorAll(".fw-chat-subagent-card");
+  // Only running children render inline; finished ones live in the Subthreads tray.
+  const inline = ctx.stream.querySelectorAll(".fw-chat-subagent-card");
+  assert.equal(inline.length, 1);
+  const live = inline[0];
+  assert.equal(live.dataset.subagentId, "a");
   assert.ok(live.querySelector(".fw-chat-subagent-elapsed").dataset.startedMs);
+  const done = ctx.chatSubagentCard({ subagent_id: "b", title: "Done", status: "completed",
+    started_at: "2026-12-15T10:00:00Z", completed_at: "2026-12-15T10:03:00Z", child_thread_id: "thread:b" }, true);
   assert.equal(done.querySelector(".fw-chat-subagent-elapsed").dataset.startedMs, undefined);
   assert.equal(done.querySelector(".fw-chat-subagent-elapsed").textContent, "3m 0s");
   assert.equal(done.querySelector(".fw-chat-subagent-status").className, "fw-chat-subagent-status is-ok");
