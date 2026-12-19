@@ -17471,6 +17471,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </form>
           </details>
 
+          <details class="panel" id="fwApprovalInbox">
+            <summary class="panel-head">Runtime Approval Inbox</summary>
+            <div class="panel-body">
+              <button type="button" class="keycap-btn" id="fwApprovalRefresh">Refresh</button>
+              <span class="fw-wave-status" role="status" id="fwApprovalStatus"></span>
+              <div id="fwApprovalRequests" style="overflow-wrap:anywhere"></div>
+            </div>
+          </details>
+
           <details class="panel" id="fwStandingGrants">
             <summary class="panel-head">Standing Grants <span class="tag mono" id="fwStandingGrantsBadge">Unknown</span></summary>
             <form class="panel-body" id="fwStandingGrantsForm">
@@ -21959,6 +21968,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="/assets/backlog_panel.js" defer></script>
 <script src="/assets/oss_onboarding.js" defer></script>
 <script src="/assets/connect_onboarding.js" defer></script>
+<script src="/assets/runtime_approvals.js" defer></script>
 <script src="/assets/pairing_approval.js" defer></script>
 <script src="/assets/onboarding_cards.js" defer></script>
 <script type="module" src="/assets/auth_init_card.js"></script>
@@ -49783,12 +49793,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           '<span class="fwx-routing-summary-left">' +
             '<span class="setting-group-label" style="margin:0;">Pro Routing Rules</span>' +
             '<span class="tag mono" id="fwxRoutingCount"></span>' +
+            '<span class="tag amber">Inactive &middot; saved only</span>' +
           '</span>' +
           '<span class="fwx-routing-chev" aria-hidden="true">▾</span>' +
         '</summary>' +
         '<div class="fwx-routing-body">' +
           '<div class="setting-desc">Match a task, pick its primary model, the fallback chain to try next, and an optional offload target. ' +
-            'Rules run top to bottom. Apply saves them to the daemon; dispatch keeps using the Auto Routing tiers until it supports Pro rules.</div>' +
+            'Apply saves these rules to the daemon; dispatch keeps using the Auto Routing tiers until it supports Pro rules.</div>' +
           '<div id="fwxRoutingList"></div>' +
           '<button class="keycap-btn fwx-rule-add" type="button" id="fwxRoutingAdd">+ Add Rule</button>' +
         '</div>' +
