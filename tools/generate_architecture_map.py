@@ -71,7 +71,7 @@ def production(path):
 def routing_source(daemon):
     source = daemon("http")
     for module in (
-        "resource_lookup", "method_policy", "route_pipeline", "interaction_routes",
+        "resource_lookup", "method_policy", "route_pipeline", "interaction_routes", "preflighted_dispatch",
         "live_rag_routes", "prompt_routes", "web_delivery", "workspace_routes",
     ):
         if f"mod {module};" in source:
@@ -157,6 +157,31 @@ def web_assets(page):
     return re.findall(r'<script\b[^>]*src="/?(assets/(?:[\w-]+/)*[\w.-]+\.js)"', page)
 
 
+def setting_label(line):
+    match = re.search(r'class="setting-group-label"[^>]*>([^<]+)<', line)
+    if not match:
+        match = re.search(r'el\("div", (?:\{ class: )?"setting-group-label", '
+                          r'(?:style: "[^"]*" \}, \[)?"([^"]+)"', line)
+    if match:
+        value = html.unescape(match[1]).strip()
+        if re.fullmatch(r"[\w &+()/,-]{1,80}", value):
+            return value
+    return None
+
+
+def asset_settings(line):
+    """Keep a generated group's evidence inside the script that defines it."""
+    for path in web_assets(line):
+        content = read(ROOT / "web" / path)
+        if "setting-group-label" not in content:
+            continue
+        lines = content.splitlines()
+        starts = [(i, label) for i, row in enumerate(lines) if (label := setting_label(row))]
+        for index, (i, label) in enumerate(starts):
+            end = starts[index + 1][0] if index + 1 < len(starts) else len(lines)
+            yield label, (lines[i - 1] if i else "", "\n".join(lines[i:end]))
+
+
 def web_inventory():
     page = read(ROOT / "web/index.html")
     lines = page.splitlines()
@@ -176,14 +201,11 @@ def web_inventory():
             current = None
         for tab in re.findall(r'<button\b[^>]*data-tab="([\w-]+)"', line):
             tabs.setdefault(tab, number)
-        label = re.search(r'class="setting-group-label"[^>]*>([^<]+)<', line)
-        if not label:
-            label = re.search(r'el\("div", (?:\{ class: )?"setting-group-label", '
-                              r'(?:style: "[^"]*" \}, \[)?"([^"]+)"', line)
-        if label:
-            value = html.unescape(label[1]).strip()
-            if re.fullmatch(r"[\w &+()/,-]{1,80}", value):
-                settings.setdefault(value, number)
+        if label := setting_label(line):
+            settings.setdefault(label, number)
+        if "<script" in line and "src=" in line:
+            for label, _ in asset_settings(line):
+                settings.setdefault(label, number)
     sources = [page, *(read(ROOT / "web" / asset) for asset in web_assets(page))]
     contracts = sorted(set(re.findall(r"window\.(__fw\w+)\s*=(?!=)", "\n".join(sources))))
     return tabs, settings, scripts, contracts

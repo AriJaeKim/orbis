@@ -144,7 +144,7 @@ def evidence(settings, tools):
         ("rust/crates/fw-daemon/src/workload_balancer/linked.rs", "tailnet_dispatch::result("),
         ("rust/crates/fw-daemon/src/http/auth.rs", "auth_store::redeem_pairing("),
         ("rust/crates/fw-mcp/src/tools/mod.rs", "environment_link::handle_call("),
-        ("rust/crates/fw-daemon/src/http.rs", "peers::respond("),
+        ("rust/crates/fw-daemon/src/http/preflighted_dispatch.rs", "peers::respond("),
         ("rust/crates/fw-daemon/src/delegate_placement.rs", "filtered_snapshot("),
         ("rust/crates/fw-daemon/src/http/session_routes.rs", "extend_delegates("),
     )
