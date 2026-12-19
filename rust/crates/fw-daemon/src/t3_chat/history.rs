@@ -10,8 +10,9 @@ const TRACE_SUMMARY_CHARS: i64 = 240;
 // A default page shows whole replies. Longer ones expand by message ID.
 const MESSAGE_CHARS: usize = 32 * 1024;
 const DEFAULT_HISTORY_BYTES: usize = 256 * 1024;
-// Completed children stay listed, so one parent cannot return an unbounded card list.
-const SUBAGENT_ROWS: usize = 20;
+// Completed children stay listed for the Subthreads tray. The cap keeps one parent's list
+// bounded (about 100 x 0.5 KiB); `subagents_total` reports how many exist past it.
+const SUBAGENT_ROWS: usize = 100;
 const SUBAGENT_FIELD_CHARS: i64 = 64;
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_HISTORY_ID_BYTES: usize = 1024;
@@ -459,6 +460,17 @@ pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result
     for agent in &mut agents {
         redact_field(&mut agent["title"], MAX_TITLE_CHARS);
     }
+    // Count only when the page is full: a short page is already the whole list.
+    let subagents_total: i64 = if agents.len() < SUBAGENT_ROWS {
+        agents.len() as i64
+    } else {
+        db.query_row(
+            "SELECT count(*) FROM orchestration_v2_projection_subagents WHERE thread_id=?1",
+            [id],
+            |r| r.get(0),
+        )?
+    };
+    let subagents_truncated = subagents_total > agents.len() as i64;
     let trace_sql = "SELECT json_object('id',turn_item_id,'seq',ordinal,'type',type,'status',status,\
         'updated_at',updated_at,'summary',substr(\
         CASE type \
@@ -514,7 +526,8 @@ pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result
         redact_field(&mut trace["summary"], TRACE_SUMMARY_CHARS);
     }
     Ok(
-        json!({"source":"t3","id":id,"messages":messages,"subagents":agents,"traces":traces,
+        json!({"source":"t3","id":id,"messages":messages,"subagents":agents,
+        "subagents_total":subagents_total,"subagents_truncated":subagents_truncated,"traces":traces,
         "next_before_id":next_id,"next_before_seq":more.then(||&traces[0]["seq"]),
         "next_before_trace_id":more.then(||&traces[0]["id"])}),
     )

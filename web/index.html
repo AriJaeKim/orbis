@@ -21949,6 +21949,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script type="module" src="/assets/auth_init_card.js"></script>
 <script src="/assets/chat_execution.js"></script>
 <script src="/assets/thread_transcript.js"></script>
+<script src="/assets/subthreads_tray.js"></script>
 <script src="/assets/delegate_events.js"></script>
 <script src="/assets/schedule-compute.js"></script>
 <script src="/assets/dispatch_preview.js"></script>
@@ -64676,6 +64677,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 </script>
 <link id="fwT3MarkdownAndSubagentsCss" rel="stylesheet"
   href="assets/styles/t3-markdown-subagents.css">
+<link id="fwSubthreadsTrayCss" rel="stylesheet"
+  href="assets/styles/subthreads-tray.css">
 <script id="fwT3MarkdownRendererScript">
 (function () {
   "use strict";
@@ -69370,7 +69373,8 @@ function fwRecentWork(host, work) {
       const follow = !chat.snapshot || top + stream.clientHeight >= stream.scrollHeight;
       const restore = window.fwThreadTranscript.captureOpen(stream);
       renderConversation(chat.tid, chat.thread, messages, Array.isArray(data.subagents) ? data.subagents : [], true, data.traces,
-        (message, button) => expandT3Message(chat, message, button));
+        (message, button) => expandT3Message(chat, message, button),
+        { total: data.subagents_total, truncated: data.subagents_truncated === true });
       chat.messages = messages;
       reattachWorkingTurn(stream, { ...chat.work, messages }, messages.at(-1));
       restore();
@@ -69431,6 +69435,7 @@ function fwRecentWork(host, work) {
     const stream = activeChatStream();
     const follow = stream.scrollTop + stream.clientHeight >= stream.scrollHeight;
     const added = window.fwThreadTranscript.upsertSubagentCard(stream, chatSubagentCard(delegate, false));
+    window.fwSubthreadsTray?.upsert(stream, tid, delegate, subthreadTrayOptions(false));
     if (added && follow) stream.scrollTop = stream.scrollHeight;
     return true;
   }
@@ -69831,7 +69836,7 @@ function fwRecentWork(host, work) {
     targetStream.scrollTop = targetStream.scrollHeight;
   }
 
-  function renderConversation(tid, thread, msgs, delegates, isT3 = false, traces = thread.traces, onExpand = null) {
+  function renderConversation(tid, thread, msgs, delegates, isT3 = false, traces = thread.traces, onExpand = null, subMeta = {}) {
       isT3 = isT3 || String(thread.source).toLowerCase() === "t3" || String(tid).startsWith("t3:");
       msgs = window.fwThreadTranscript.project(msgs, traces, isT3, t3WakeMarkup);
       const loadedIsMain = isMainConsoleThread({ id: tid, role: thread.role });
@@ -69845,7 +69850,10 @@ function fwRecentWork(host, work) {
         return;
       }
       bindT3WakeLinks(targetStream);
+      // Built before the stream is cleared so a focused filter keeps its caret.
+      const tray = window.fwSubthreadsTray?.render(targetStream, tid, delegates, subthreadTrayOptions(isT3, subMeta));
       targetStream.replaceChildren();
+      window.fwSubthreadsTray?.mount(targetStream, tray);
       msgs.forEach((m) => {
         const kind = fwThreadMessageKind(m.role);
         const model = m.model || (isT3 && kind === "assistant" ? thread.model || "T3" : "");
@@ -69876,12 +69884,25 @@ function fwRecentWork(host, work) {
   }
 
   // Only a running or waiting card counts up. Any other status shows its last known duration.
-  function chatSubagentCard(d, isT3) {
-    const open = isT3 && d.child_thread_id
+  function subagentOpener(d, isT3) {
+    return isT3 && d.child_thread_id
       ? () => loadThread("t3:" + d.child_thread_id, null, { id: d.child_thread_id, title: d.title, model: d.model })
       : openInspector;
+  }
+  function chatSubagentCard(d, isT3) {
     const info = classifySubStatus(d);
-    return window.fwThreadTranscript.subagentCard(d, subStatusLabel(d), info.tone, open, info.bucket === "in_progress" || info.bucket === "waiting");
+    return window.fwThreadTranscript.subagentCard(d, subStatusLabel(d), info.tone, subagentOpener(d, isT3), info.bucket === "in_progress" || info.bucket === "waiting");
+  }
+  // The tray groups by the same status buckets the inline cards use.
+  function subthreadTrayOptions(isT3, subMeta = {}) {
+    return {
+      total: subMeta.total, truncated: subMeta.truncated === true,
+      describe: (d) => {
+        const info = classifySubStatus(d);
+        return { label: subStatusLabel(d), tone: info.tone, running: info.bucket === "in_progress" || info.bucket === "waiting" };
+      },
+      open: (d) => subagentOpener(d, isT3),
+    };
   }
 
   window.__fwLoadChatThread = loadThread;

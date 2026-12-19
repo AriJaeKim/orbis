@@ -398,6 +398,29 @@ mod t3_chat_pagination {
         assert_eq!(finished["model"], "sol");
         assert_eq!(finished["started_at"], "2026-02-01T00:00:00Z");
         assert_eq!(finished["completed_at"], "2026-02-01T00:05:00Z");
+        assert_eq!(page["subagents_total"], 2);
+        assert_eq!(page["subagents_truncated"], false);
+    }
+
+    #[test]
+    fn subthread_list_caps_at_one_hundred_and_reports_the_total() {
+        const CHILDREN: usize = 101;
+        let f = Fixture::new();
+        f.db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+             INSERT INTO orchestration_v2_projection_subagents
+                 SELECT printf('s%03d',i),'t:1','completed',i,json_object('title','Child'),
+                        printf('c%03d',i),'2026-02-01T00:05:00Z' FROM n",
+            [CHILDREN as i64],
+        )
+        .unwrap();
+        let page = f.json(THREAD);
+        let agents = page["subagents"].as_array().unwrap();
+        assert_eq!(agents.len(), 100);
+        // Newest first: the oldest child is the one past the cap.
+        assert_eq!(agents[0]["id"], "s101");
+        assert_eq!(page["subagents_total"], CHILDREN);
+        assert_eq!(page["subagents_truncated"], true);
     }
 
     #[test]
