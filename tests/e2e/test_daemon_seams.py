@@ -2,6 +2,8 @@
 from contextlib import closing
 import json
 import sqlite3
+import sys
+import time
 
 if __package__:
     from .harness import LiveDaemonCase
@@ -43,6 +45,20 @@ EXTERNAL_PROBE_PREFIXES = (
 
 class DaemonSeams(LiveDaemonCase):
     def tearDown(self):
+        # Windows kills the job immediately. Let startup replacements settle
+        # before stopping, then count any remaining scratch files as failures.
+        if sys.platform == "win32":
+            deadline = time.monotonic() + 3
+            quiet_since = time.monotonic()
+            modified = self.state.stat().st_mtime_ns
+            while time.monotonic() < deadline:
+                time.sleep(0.025)
+                current = self.state.stat().st_mtime_ns
+                if current != modified or any(self.state.glob(".fw-*.tmp")):
+                    modified = current
+                    quiet_since = time.monotonic()
+                elif time.monotonic() - quiet_since >= 0.2:
+                    break
         self.stop()
         powershell = self.root / "home/AppData/Local/Microsoft/PowerShell"
         unexpected = set()
