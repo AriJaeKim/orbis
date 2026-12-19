@@ -73186,19 +73186,29 @@ function openServerOrigin(raw) {
     const template = "# Standing Grants\n\nRecord actions you explicitly authorize here.\n";
     const labels = { verified: "Verified", uninitialized: "Uninitialized", tampered: "Tampered" };
     let savedState = null;
+    let expectedRevision;
+    let reloadRequired = false;
     let dirty = false;
     let busy = false;
     function sync() {
       badge.textContent = labels[savedState] || "Unknown";
       badge.className = "tag mono" + (savedState === "verified" ? " ok" : savedState === "tampered" ? " amber" : "");
       content.disabled = reset.disabled = busy || !savedState;
-      save.disabled = busy || !savedState || !dirty;
+      save.disabled = busy || !savedState || !dirty || reloadRequired;
       reload.disabled = busy;
     }
     function apply(data) {
       savedState = data && Object.hasOwn(labels, data.status) ? data.status : null;
       content.value = data && typeof data.content === "string" ? data.content : "";
       dirty = savedState === "uninitialized";
+      // Null means create only. A damaged file has no verified revision to compare.
+      expectedRevision = savedState === "verified" ? data.sha256 : dirty ? null : undefined;
+      reloadRequired = savedState === "verified" &&
+        (typeof expectedRevision !== "string" || !/^[a-f0-9]{64}$/.test(expectedRevision));
+      if (reloadRequired) {
+        setStatus(status, "The grants revision is missing. Reload before saving.", "is-err");
+        return;
+      }
       setStatus(status, savedState === "tampered"
         ? "Stored grants failed verification. Enter replacement grants or start from the template."
         : savedState ? "" : "Standing grants are unavailable.", savedState === "verified" ? "" : "is-warn");
@@ -73223,13 +73233,18 @@ function openServerOrigin(raw) {
     });
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      if (busy || !savedState || !dirty) return;
+      if (busy || !savedState || !dirty || reloadRequired) return;
       busy = true;
       sync();
-      const res = await putSettings(path, { content: content.value });
+      const update = { content: content.value };
+      if (expectedRevision !== undefined) update.expected_sha256 = expectedRevision;
+      const res = await putSettings(path, update);
       if (res.ok) {
         apply(res.data);
-        if (savedState === "verified") setStatus(status, "Grants saved and verified.", "is-ok");
+        if (savedState === "verified" && !reloadRequired) setStatus(status, "Grants saved and verified.", "is-ok");
+      } else if (res.status === 409) {
+        reloadRequired = true;
+        setStatus(status, "Grants changed elsewhere. Copy your draft, then reload before saving.", "is-err");
       } else {
         setStatus(status, res.status === 413
           ? "Grants exceed the 64 KiB limit." : "Could not confirm the save. Reload to check verification.", "is-err");
