@@ -803,6 +803,10 @@ fn respond_preflighted(
         return respond_updater(UpdaterRoute::Restore, head, repo_updater, schedules, now);
     }
     let policy_dir = rag_policy.map(RagPolicyStore::state_dir);
+    if res == Resource::XWatch {
+        let fw_dir = live_services.and_then(|s| s.fw_dir.as_deref());
+        return crate::x_watch::respond(head, fw_dir);
+    }
     if res == Resource::AgentRules {
         let fw_dir = live_services.and_then(|s| s.fw_dir.as_deref());
         return crate::agent_rules::respond(head, fw_dir, policy_dir);

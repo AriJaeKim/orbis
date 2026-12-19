@@ -140,6 +140,8 @@ class StoreRegistry(unittest.TestCase):
         # The isolated seam run never creates projects, blind receipts, external rules or images.
         # Require explicit owners without permitting these files in a blank profile.
         self.assertIn(("backlog_queue", "<fw>/backlog-queue.json", "ExternalJson", "backlog::queue"), stores())
+        # The account watch never creates its config; a PATCH from the operator does.
+        self.assertIn(("x_watch_config", "<fw>/x-watch-config.json", "ExternalJson", "x_watch"), stores())
         for entry in (
             ("execution_unknown", "execution-unknown-*.json", "CanonicalJson", "execution_journal"),
             ("delegates", "sessions/delegates/*", "CanonicalJson", "threads::store"),
@@ -152,6 +154,7 @@ class StoreRegistry(unittest.TestCase):
             ("blind_review_receipts", "blind-review-receipts.json", "CanonicalJson", "review_process_routes::receipts"),
             ("agent_rules", "<fw>/SHARED_AGENT_RULES.md", "ExternalText", "agent_rules"),
             ("agent_rules_lock", "<fw>/agent-rules.lock", "LockOrLog", "agent_rules"),
+            ("x_watch_lock", "<fw>/x-watch-config.json.lock", "LockOrLog", "x_watch"),
             ("generated_media", "media/*.png", "StagedMedia", "storage::local_paths"),
             # Written on the first remembered browser approval only.
             ("pairing", "pairing.json", "CanonicalJson", "pairing"),

@@ -181,6 +181,8 @@ pub(super) enum Resource<'a> {
     CoreVerify,
     Grants,
     AgentRules,
+    /// `GET|HEAD|PATCH /v1/x-watch`
+    XWatch,
     LoopsCatalog,
     LoopsToggle,
     AutoPolicy,

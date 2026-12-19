@@ -200,6 +200,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::WakeInbox
                 | Resource::PrWatches
                 | Resource::PrWatchSettings
+                | Resource::XWatch
                 | Resource::PrWatchCreate
                 | Resource::PrUnwatch(_)
                 | Resource::PrLinkCreate

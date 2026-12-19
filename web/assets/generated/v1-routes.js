@@ -153,6 +153,8 @@ export const V1_ROUTES = Object.freeze({
   getUpdaterStatus: "/v1/updater/status",
   getWakeInbox: "/v1/wake/inbox",
   postWorktreesPrune: "/v1/worktrees/prune",
+  getXWatch: "/v1/x-watch",
+  patchXWatch: "/v1/x-watch",
 });
 
 /**

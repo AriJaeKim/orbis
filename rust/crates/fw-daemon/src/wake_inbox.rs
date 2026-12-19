@@ -40,6 +40,8 @@ pub const KIND_DELEGATE_COMPLETION: &str = "delegate_completion";
 pub const KIND_DELEGATE_COMPLETION_BATCH: &str = "delegate_completion_batch";
 /// Wake kind emitted when a watched PR's checks, reviews or lifecycle change.
 pub const KIND_PR_UPDATE: &str = "pr_update";
+/// Wake kind emitted for a new item from a watched account's sanctioned feed.
+pub const KIND_ACCOUNT_WATCH_ITEM: &str = "account_watch_item";
 
 /// One structured wake event addressed to a thread.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

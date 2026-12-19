@@ -158,6 +158,8 @@ where
     }
     let skill_dir = resolve_skill_dir_for_state_dir(dir).unwrap_or_else(|| PathBuf::from("."));
     let fw_dir = default_runtime_fw_dir().unwrap_or_else(|| skill_dir.clone());
+    // Built before `fw_dir` moves into the RAG indexer; it spawns nothing until ticked.
+    let x_watcher = crate::x_watch::XWatcher::new(fw_dir.clone(), Arc::new(crate::x_watch::CurlFetch));
     let rag_path = detect_local_rag_index(Some(&fw_dir), dir, &skill_dir);
     let rules = crate::project_rules::Source(dir.to_path_buf(), options.workspace_roots.clone());
     let frozen = crate::frozen_context::Store::new(rules.clone());
@@ -713,6 +715,13 @@ where
             // Bounded and non-blocking: runs `gh` on a worker thread at most once per
             // interval, and only while at least one PR is watched.
             watcher.spawn_tick_if_due(crate::pr_watch::DEFAULT_TICK_INTERVAL);
+        }
+        if !options.shared_state
+            && let Some(svc) = sessions.as_ref()
+        {
+            // Checks once a minute on a worker thread; per-account intervals (hourly by
+            // default) decide what is fetched. Nothing runs without x-watch-config.json.
+            x_watcher.spawn_tick_if_due(&svc.wake_inbox());
         }
         if let Some(dispatch) = &mut dispatch {
             dispatch.check()?;

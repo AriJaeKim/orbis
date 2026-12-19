@@ -31,7 +31,7 @@ async function openPanel(t, id, script, respond) {
   root.getClientRects = () => [true];
   win.routes = await import("data:text/javascript;base64," + Buffer.from(asset("generated/v1-routes.js")).toString("base64"));
   for (const name of ["operator_panel.js", script]) {
-    assert.ok(html.includes('src="assets/' + name + '"'));
+    assert.ok(html.includes('src="/assets/' + name + '"'));
     win.eval(asset(name).replace('import("./generated/v1-routes.js")', "Promise.resolve(window.routes)"));
   }
   assert.equal(calls.length, 0);
