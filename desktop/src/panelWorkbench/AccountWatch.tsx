@@ -98,7 +98,7 @@ export default function AccountWatch() {
           <p>Seen posts {a.posts ?? "unknown"} · Feed items {a.items ?? "unknown"}</p>
           <p>{a.results.join(" · ") || "No checks yet"}</p>
           {fields.map(([key, title], i) => <label key={key}>{title}
-            <input name={key} type="url" placeholder="https://..." maxLength={2048} defaultValue={a.urls[i] ?? ""} />
+            <input name={key} type="url" placeholder="Public feed URL" maxLength={2048} defaultValue={a.urls[i] ?? ""} />
           </label>)}
           <label>Interval (seconds)<input name="seconds" type="number" required min={data.bounds[0]}
             max={data.bounds[1]} defaultValue={a.seconds} /></label>

@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import AccountWatch, { watchState } from "./AccountWatch";
 import TurnEvents, { settlement } from "./TurnEvents";
 import { apiJson } from "./panelFeeds";
+import { V1_ROUTES } from "../generated/v1-client";
 
 vi.mock("./panelFeeds", () => ({ apiJson: vi.fn() }));
 const request = vi.mocked(apiJson);
@@ -18,7 +19,7 @@ it("pages forward and back using the daemon cursor", async () => {
   render(<TurnEvents />);
   fireEvent.click(await screen.findByText("Next 100"));
   await screen.findByText("#22 finished");
-  expect(request).toHaveBeenCalledWith("GET", "/v1/turns/events?after_seq=17&limit=100");
+  expect(request).toHaveBeenCalledWith("GET", V1_ROUTES.getTurnsEvents + "?after_seq=17&limit=100");
   fireEvent.click(screen.getByText("Previous"));
   await screen.findByText("#17 started");
 });
@@ -37,7 +38,7 @@ it("adds a handle without sending credentials", async () => {
   fireEvent.change(await screen.findByLabelText("Add account handle"), { target: { value: "sample" } });
   fireEvent.click(screen.getByText("Add account"));
   await screen.findByText("Saved.");
-  expect(request).toHaveBeenCalledWith("PATCH", "/v1/x-watch", { handle: "sample" });
+  expect(request).toHaveBeenCalledWith("PATCH", V1_ROUTES.patchXWatch, { handle: "sample" });
 });
 
 it("rejects unknown status, inconsistent activity and X page URLs", () => {
