@@ -607,6 +607,7 @@ impl LoopbackServer {
                         self.serve_peer_dispatch(&mut stream, conn_slot, endpoint, id, *input, pending);
                     }
                     Ok(DelegatePlacement::Local(response)) | Err(response) => {
+                        crate::delegate_events::publish_created(&self.events, &response);
                         if (200..300).contains(&response.status)
                             && let Some(live) = self.live_services.as_ref()
                         {

@@ -162,6 +162,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", "/v1/threads", Ui, "Create a thread", true),
     route("GET", "/v1/delegates", Internal, "List delegated tasks", true),
     route("POST", "/v1/delegates", Internal, "Start a delegated task", true),
+    route("GET", "/v1/delegates/{id}", Internal, "Read one delegated task", true),
+    route("GET", "/v1/events/stream", Internal, "Stream daemon events over SSE", true),
     route("GET", "/v1/wake/inbox", Internal, "Read wake events", true),
     route("GET", "/v1/telemetry/resources", Operator, "Read resource telemetry", true),
     route("GET", "/v1/token-economics", Operator, "Read token economics", true),

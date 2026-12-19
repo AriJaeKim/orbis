@@ -519,6 +519,10 @@ where
             service.start_cleanup(dir, &sessions, options.shared_state)?;
         }
         if let Some(server) = &http {
+            // Live subagent cards refresh on these events. Polling stays as the fallback.
+            sessions.subscribe(Arc::new(crate::delegate_events::DelegateEventSink::new(
+                server.event_bus().clone(),
+            )));
             server.attach_schedule_routes(&schedule_routes, sessions.clone(), schedule_web);
         }
         Some(sessions)

@@ -7,8 +7,12 @@ use rusqlite::OptionalExtension;
 const DEFAULT_MESSAGE_ROWS: usize = 10;
 const DEFAULT_TRACE_ROWS: usize = 30;
 const TRACE_SUMMARY_CHARS: i64 = 240;
-const MESSAGE_CHARS: usize = 768;
-const DEFAULT_HISTORY_BYTES: usize = 12 * 1024;
+// A default page shows whole replies. Longer ones expand by message ID.
+const MESSAGE_CHARS: usize = 32 * 1024;
+const DEFAULT_HISTORY_BYTES: usize = 256 * 1024;
+// Completed children stay listed, so one parent cannot return an unbounded card list.
+const SUBAGENT_ROWS: usize = 20;
+const SUBAGENT_FIELD_CHARS: i64 = 64;
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_HISTORY_ID_BYTES: usize = 1024;
 // Hex doubles the JSON bytes. Literal history IDs need no JSON escaping.
@@ -269,7 +273,8 @@ fn bounded(text: &str, limit: Option<usize>) -> (String, usize, bool) {
 }
 
 const MESSAGE_SELECT: &str =
-    "SELECT thread_id,message_id,role,created_at,coalesce(json_extract(payload_json,'$.text'),'')
+    "SELECT thread_id,message_id,role,created_at,coalesce(json_extract(payload_json,'$.text'),''),
+    coalesce(json_extract(payload_json,'$.streaming'),0)=1
     FROM orchestration_v2_projection_messages";
 
 fn stamp(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Value> {
@@ -284,7 +289,8 @@ fn message(row: &rusqlite::Row<'_>, limit: Option<usize>) -> rusqlite::Result<Va
     Ok(
         json!({"thread_id":row.get::<_,String>(0)?,"message_id":row.get::<_,String>(1)?,
         "role":row.get::<_,String>(2)?,"created_at":stamp(row,3)?,
-        "content":content,"total_chars":total,"truncated":truncated}),
+        "content":content,"total_chars":total,"truncated":truncated,
+        "streaming":row.get::<_,bool>(5)?}),
     )
 }
 
@@ -403,10 +409,13 @@ pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result
     let mut agents = rows(
         db,
         "SELECT json_object('id',subagent_id,'title',substr(json_extract(payload_json,'$.title'),1,?3),\
-         'status',status,'child_thread_id',child_thread_id) \
+         'status',status,'child_thread_id',child_thread_id,\
+         'model',substr(json_extract(payload_json,'$.model'),1,?4),\
+         'started_at',substr(json_extract(payload_json,'$.startedAt'),1,?4),\
+         'updated_at',updated_at,'completed_at',completed_at) \
          FROM orchestration_v2_projection_subagents \
-         WHERE thread_id=?1 AND completed_at IS NULL ORDER BY updated_at DESC LIMIT ?2",
-        params![id, PAGE as i64, MAX_TITLE_CHARS + REDACTION_LOOKAHEAD],
+         WHERE thread_id=?1 ORDER BY completed_at IS NULL DESC,updated_at DESC LIMIT ?2",
+        params![id, SUBAGENT_ROWS as i64, MAX_TITLE_CHARS + REDACTION_LOOKAHEAD, SUBAGENT_FIELD_CHARS],
     )?;
     for agent in &mut agents {
         redact_field(&mut agent["title"], MAX_TITLE_CHARS);
