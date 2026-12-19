@@ -6,6 +6,10 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
     if let Some(route) = DesktopRoute::resolve(path) {
         return Some(Resource::Desktop(route));
     }
+    // fw_contract::T3_ATTACHMENT. t3_attachments tests resolve the contract path through here.
+    if let Some(id) = path.strip_prefix("/v1/integrations/t3/attachments/") {
+        return Some(Resource::T3Attachment(id));
+    }
     if let Some(rest) = path.strip_prefix("/v1/integrations/t3/threads/") {
         return Some(match rest.strip_suffix("/send") {
             Some(id) if !id.is_empty() && !id.contains('/') => Resource::T3Send(id),

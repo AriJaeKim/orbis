@@ -184,6 +184,38 @@ mod t3_chat_pagination {
     }
 
     #[test]
+    fn messages_expose_only_valid_image_attachments_as_daemon_routes() {
+        let f = Fixture::new();
+        let items = serde_json::json!([
+            {"type":"image","id":"t2-img-1","name":"shot KEY=hiddenvalue.png","mimeType":"image/png","sizeBytes":68},
+            {"type":"image","id":"t2-img-2","name":"raw.svg","mimeType":"image/svg+xml"},
+            {"type":"file","id":"t2-doc","name":"notes.txt","mimeType":"text/plain"},
+            {"type":"image","id":"../escape","name":"x.png","mimeType":"image/png"},
+            {"type":"image","id":"C:\\Users\\x.png","mimeType":"image/png"}
+        ]);
+        f.db.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES('m','t2','user',?1,json_object('text','see','attachments',json(?2)))",
+            params![STAMP, items.to_string()],
+        )
+        .unwrap();
+        f.insert("t2", "plain", STAMP, "no images");
+        let base = "/v1/integrations/t3/threads/t2";
+        let detail = f.json(base);
+        let one = f.json(&format!("{base}/messages/m"));
+        for attachments in [&detail["messages"][0]["attachments"], &one["attachments"]] {
+            let list = attachments.as_array().unwrap();
+            assert_eq!(list.len(), 2, "{attachments}");
+            assert_eq!(list[0]["url"], "/v1/integrations/t3/attachments/t2-img-1");
+            assert_eq!(list[0]["mime_type"], "image/png");
+            assert_eq!(list[0]["size_bytes"], 68);
+            assert!(!list[0]["name"].as_str().unwrap().contains("hiddenvalue"));
+            assert_eq!(list[1]["id"], "t2-img-2");
+            assert!(list[1]["mime_type"].is_null());
+        }
+        assert_eq!(detail["messages"][1]["attachments"], serde_json::json!([]));
+    }
+
+    #[test]
     fn outputs_span_old_threads_filter_hidden_rows_and_keep_exact_cursor_order() {
         let f = Fixture::new();
         f.db.execute_batch("

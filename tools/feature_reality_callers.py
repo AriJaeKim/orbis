@@ -16,7 +16,7 @@ TRANSPORT = "browserDaemonTransport"
 ROUTE = re.compile(r"/(?:api|v1)/[a-z0-9_/-]+")
 HELPERS = {"request", "requestRag", "mountRagAdmin", "apiJson", "apiJsonLive", "api",
            "loadList", "policyApi", "mutate", "putSettings", "readJson", "save",
-           "browserDaemonFetchJson", "fetchWithTimeout", "fwPanelRead"}
+           "browserDaemonFetchJson", "fetchWithTimeout", "fwPanelRead", "thumbnail"}
 FREEZE = ["Object", ".", "freeze"]
 FETCH = object()
 UNKNOWN = frozenset()
@@ -117,6 +117,10 @@ def _value(expr, env):
             return {f[0]: _value(f[2:], env) for f in _fields(expr) if f[1:2] == [":"]}
         text = _string(expr)
         return {text} if text is not None else env.get(word, UNKNOWN)
+    if len(expr) == 2 and isinstance(route := env.get(expr[0]), _RouteFn) and _is(expr[1], "("):
+        args = list(_split(expr[1].body))
+        paths = route.routes.get(_string(args[0]) if args else None, UNKNOWN)
+        return {re.sub(r"\{\w+\}", DYNAMIC, path) for path in paths} if len(args) > 1 else UNKNOWN
     if len(expr) == 3 and expr[1] == ".":
         table = env.get(expr[0])
         return table.get(expr[2], UNKNOWN) if isinstance(table, dict) else UNKNOWN
@@ -133,6 +137,12 @@ def _value(expr, env):
             values = {base + suffix for base in values for suffix in suffixes}
         return values
     return UNKNOWN
+
+
+@dataclass(eq=False)
+class _RouteFn:
+    """The generated `v1Route(operation, id)`. Each path parameter is dynamic."""
+    routes: dict
 
 
 @dataclass(eq=False)
@@ -223,6 +233,9 @@ class _Scan:
             skip.update(range(i+3, end))
         elif name == "fetchFn" and env.get("fetch") is FETCH and _bound_fetch(expr):
             env[name] = FETCH
+        elif (_is(name, "{") and expr[:2] == ["await", "import"] and len(expr) == 3 and _is(expr[2], "(")
+              and _string(expr[2].body) == self.module and ["v1Route"] in _split(name.body)):
+            env["v1Route"] = _RouteFn(self.routes)
         elif name == "CFG":
             env[name] = {f[0]: _value(f[2:], env) for f in _fields(expr) if f[1:2] == [":"]}
         else:

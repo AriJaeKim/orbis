@@ -17,7 +17,7 @@ use std::{
 };
 
 mod history;
-pub(crate) use history::Target;
+pub(crate) use history::{Target, attachment_id};
 
 pub(crate) const MAX_BODY: usize = 64 * 1024;
 const MAX_TITLE_CHARS: i64 = 160;

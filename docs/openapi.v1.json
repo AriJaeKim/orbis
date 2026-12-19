@@ -6231,6 +6231,32 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/integrations/t3/attachments/{id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read one T3 message image attachment",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/license": {
       "get": {
         "responses": {

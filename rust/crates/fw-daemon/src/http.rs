@@ -49,6 +49,7 @@ mod prompt_routes;
 pub(crate) use prompt_routes::PromptDelegation;
 mod web_delivery;
 mod local_media;
+mod t3_attachments;
 mod workspace_routes;
 mod list_queries;
 mod method_policy;
@@ -813,6 +814,10 @@ fn respond_preflighted(
     }
     if res == Resource::LocalMedia {
         return local_media::respond(head, workspace_roots, web_host, effective_daemon_dir, policy_dir);
+    }
+    if let Resource::T3Attachment(id) = res {
+        let dir = live_services.and_then(|s| s.bridge_userdata.as_deref());
+        return t3_attachments::respond(head, id, dir);
     }
     if let Some(response) = workspace_routes::respond(
         res, head, design_docs, sessions, workspace_roots, policy_dir, token, now,

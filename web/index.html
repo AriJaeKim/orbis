@@ -69859,6 +69859,9 @@ function fwRecentWork(host, work) {
         row.dataset.replyThread = tid;
         row.dataset.replyId = m.id ?? m.message_id ?? "";
         row.dataset.streaming = String(Boolean(m.streaming || m.status === "streaming" || m.status === "running"));
+        if (isT3 && Array.isArray(m.attachments) && m.attachments.length) {
+          window.fwThreadMedia?.t3Attachments(row.querySelector(".fw-md") || row, m.attachments).catch(() => {});
+        }
         if (m.expandable && onExpand) row.appendChild(window.fwThreadTranscript.expandControl(m, onExpand));
         targetStream.appendChild(row);
       });

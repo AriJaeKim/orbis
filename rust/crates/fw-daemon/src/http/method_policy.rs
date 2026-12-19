@@ -54,6 +54,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::LocalLlmStatus
         | Resource::WorkspaceTree
         | Resource::LocalMedia
+        | Resource::T3Attachment(_)
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
         | Resource::Live

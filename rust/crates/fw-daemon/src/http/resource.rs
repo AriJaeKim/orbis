@@ -160,6 +160,7 @@ pub(super) enum Resource<'a> {
     FileSession,
     WorkspaceTree,
     LocalMedia,
+    T3Attachment(&'a str),
     WorkspaceFile,
     WorkspaceGit,
     Live,

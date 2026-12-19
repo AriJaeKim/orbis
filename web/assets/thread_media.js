@@ -5,6 +5,8 @@
   const IMAGE = /\.(?:png|jpe?g|gif|webp)$/i;
   const UPLOAD = /^att-[a-z0-9_-]{1,85}\.(?:png|jpe?g|gif|webp)$/i;
   const UPLOADS = "/v1" + "/uploads/";
+  // Mirrors the daemon's T3 attachment ID rule.
+  const T3_ATTACHMENT_ID = /^[a-z0-9][a-z0-9_-]{0,255}$/i;
   function localPath(raw) {
     let path = String(raw || "").trim();
     if (/^file:\/\//i.test(path)) {
@@ -74,11 +76,26 @@
   function append(parent, raw, alt) {
     const path = localPath(raw);
     if (!path) return false;
-    return thumbnail(parent, path, alt, !path.startsWith(UPLOADS));
+    const privateMedia = !path.startsWith(UPLOADS);
+    return thumbnail(parent, privateMedia ? MEDIA_PATH + encodeURIComponent(path) : path, alt, privateMedia);
   }
 
-  function thumbnail(parent, path, alt, privateMedia) {
-    const url = privateMedia ? MEDIA_PATH + encodeURIComponent(path) : path;
+  // T3 message images. The ID is checked here and by v1Route, which builds the
+  // path from the generated table. The server-provided `url` is never used.
+  async function t3Attachments(parent, attachments) {
+    if (!parent || !Array.isArray(attachments) || !attachments.length) return 0;
+    const { v1Route } = await import("./generated/v1-routes.js");
+    let shown = 0;
+    for (const item of attachments.slice(0, 16)) {
+      if (item?.type !== "image" || !T3_ATTACHMENT_ID.test(item.id)) continue;
+      const url = v1Route("getIntegrationsT3AttachmentsId", item.id);
+      const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : "T3 image";
+      if (thumbnail(parent, url, name, true)) shown += 1;
+    }
+    return shown;
+  }
+
+  function thumbnail(parent, url, alt, privateMedia) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "fw-media-thumb";
@@ -182,5 +199,5 @@
     parent.appendChild(button);
     return true;
   }
-  window.fwThreadMedia = Object.freeze({ append, documentLink, standalone, withUploads, appendInlineUploads });
+  window.fwThreadMedia = Object.freeze({ append, documentLink, standalone, withUploads, appendInlineUploads, t3Attachments });
 })();

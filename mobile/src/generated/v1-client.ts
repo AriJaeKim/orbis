@@ -52,6 +52,7 @@ export const V1_ROUTES = Object.freeze({
   getHookTimers: "/v1/hook-timers",
   postHookTimers: "/v1/hook-timers",
   getIntegrationsT3: "/v1/integrations/t3",
+  getIntegrationsT3AttachmentsId: "/v1/integrations/t3/attachments/{id}",
   getLicense: "/v1/license",
   postLicenseImport: "/v1/license/import",
   getLive: "/v1/live",
@@ -269,6 +270,8 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postHookTimers); },
   async getIntegrationsT3<T>(request: Request<"GET", typeof V1_ROUTES.getIntegrationsT3, T>) {
     return request("GET", V1_ROUTES.getIntegrationsT3); },
+  async getIntegrationsT3AttachmentsId<T>(request: Request<"GET", string, T>, id: string) {
+    return request("GET", bind(V1_ROUTES.getIntegrationsT3AttachmentsId, id)); },
   async getLicense<T>(request: Request<"GET", typeof V1_ROUTES.getLicense, T>) {
     return request("GET", V1_ROUTES.getLicense); },
   async postLicenseImport<T>(request: Request<"POST", typeof V1_ROUTES.postLicenseImport, T>) {
