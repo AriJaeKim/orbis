@@ -436,12 +436,8 @@ test("a delegate event adds the spawned run's card to its open parent chat and i
   const clock = node => node.children[3].children.find(child => child.className === "fw-chat-subagent-elapsed");
   assert.ok(clock(card).dataset.startedMs, "a running card ticks");
   const inlineCards = () => ctx.orchStream.children.filter(child => child.className === "fw-chat-subagent-card");
-  delegate.state = "queued";
-  await ctx.refreshNativeDelegateCard("run-1");
-  assert.equal(inlineCards().length, 1, "a queued run stays inline");
-  assert.ok(clock(inlineCards()[0]).dataset.startedMs, "a queued card ticks");
-  // A finished run leaves the stream and lives only in the Subthreads tray.
-  for (const state of ["completed", "mystery"]) {
+  // Idle, queued and finished runs leave the stream and live only in the Subthreads tray.
+  for (const state of ["idle", "queued", "waiting", "completed", "mystery"]) {
     delegate.state = state;
     assert.equal(await ctx.refreshNativeDelegateCard("run-1"), true, state);
     assert.equal(inlineCards().length, 0, state);

@@ -125,9 +125,12 @@
         .some(v => String(v ?? "").toLowerCase().includes(query)))
       : all;
     const live = shown.filter(x => x.info.running).map(x => row(doc, x.agent, x.info, state.opts, now));
-    const done = shown.filter(x => !x.info.running).map(x => row(doc, x.agent, x.info, state.opts, now));
+    // Idle (queued or waiting) children are not running: they get their own group.
+    const idle = shown.filter(x => !x.info.running && x.info.idle).map(x => row(doc, x.agent, x.info, state.opts, now));
+    const done = shown.filter(x => !x.info.running && !x.info.idle).map(x => row(doc, x.agent, x.info, state.opts, now));
     const groups = [];
     if (live.length) groups.push(group(doc, "Running", live));
+    if (idle.length) groups.push(group(doc, "Idle", idle));
     if (done.length) groups.push(group(doc, "Completed", done));
     state.list.replaceChildren(...groups);
     const notes = [];
