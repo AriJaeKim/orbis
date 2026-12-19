@@ -91,6 +91,9 @@ pub(super) fn scope(
         return Ok(None);
     };
     found?;
+    if token.is_none() && !paired_head_allowed(head) {
+        return Err(error(403, "pairing_scope"));
+    }
     Ok(token.map(|token| BearerToken {
         browser: auth::Browser::Paired(Sha256::digest(credential.as_bytes()).into()),
         ..token.clone()
@@ -113,6 +116,13 @@ pub(super) fn paired_allowed(res: Resource<'_>, method: &str) -> bool {
                 | Resource::Doctor
                 | Resource::Projects
         )
+}
+
+fn paired_head_allowed(head: &Head<'_>) -> bool {
+    (head.path == DISCONNECT && head.method == "POST")
+        || (head.path == SESSIONS && head.method == "GET")
+        || worktree_routes::request_resource(head)
+            .is_some_and(|res| paired_allowed(res, head.method))
 }
 
 /// Reject a request whose scope is a paired browser token on a route outside its allowlist.
@@ -174,7 +184,9 @@ pub(super) fn cors_headers(
     if head.method == "OPTIONS" || !cross_origin(head) || !local(head, raw, source) {
         return Vec::new();
     }
-    if head.path == BEGIN || matches!(paired(root, head, raw, source, now), Some(Ok(_))) {
+    if head.path == BEGIN
+        || (paired_head_allowed(head) && matches!(paired(root, head, raw, source, now), Some(Ok(_))))
+    {
         return allow_origin(origin);
     }
     Vec::new()

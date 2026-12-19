@@ -49,6 +49,11 @@ pub(super) fn execution_response(
     // `GET /v1/prompt/steer?id=<prompt_id>&drain=1`.
     let carried_steers = match (prompt_id.as_deref(), thread_id.as_deref(), config) {
         (Some(pid), Some(tid), Some(cfg)) => {
+            turn.steer_carry_over = Some((
+                Arc::clone(&cfg.prompt_steer_queue),
+                pid.to_owned(),
+                tid.to_owned(),
+            ));
             let carried = cfg.prompt_steer_queue.carry_over(pid, tid);
             if carried > 0 {
                 cfg.prompt_trace_store.push_event(
@@ -89,19 +94,6 @@ pub(super) fn execution_response(
             if is_forbidden_model(&out.model) {
                 return error(502, "forbidden_model");
             }
-            if let Some(cfg) = config
-                && !applied_wakes.is_empty()
-            {
-                // Wake ack and dependency consumption are separate facts.
-                if let (Some(journal), Some(tid)) = (cfg.journal.as_deref(), thread_id.as_deref()) {
-                    let events = cfg.prompt_wake_inbox.events_for(tid);
-                    let children = super::durable_turn::completed_children(
-                        events.iter().filter(|e| applied_wakes.contains(&e.sequence)),
-                    );
-                    let _ = journal.consume_children(tid, &children);
-                }
-                cfg.prompt_wake_inbox.mark_applied_to_prompt(&applied_wakes);
-            }
             let mut execution = trace_store.zip(prompt_id.as_deref())
                 .map(|(store, id)| store.execution(id, &out.provider)).unwrap_or_default();
             execution.insert("provider".into(), json!(out.provider));
@@ -137,6 +129,22 @@ pub(super) fn execution_response(
                 }
                 None => false,
             };
+            if let Some(cfg) = config
+                && !applied_wakes.is_empty()
+            {
+                // Wake ack and dependency consumption are separate facts.
+                let pending = PendingWakeConsumption {
+                    journal: cfg.journal.clone(),
+                    inbox: Arc::clone(&cfg.prompt_wake_inbox),
+                    thread_id: thread_id.clone(),
+                    applied_wakes,
+                };
+                if recording.is_none() && turn.log.is_some() {
+                    turn.pending_wakes = Some(pending);
+                } else {
+                    pending.consume();
+                }
+            }
             if let Some(registry) = recording.map(|(store, _)| store)
                 .or_else(|| config.and_then(|cfg| cfg.prompt_threads.as_deref()))
                 .and_then(|store| store.lock().ok().map(|s| s.registry.clone()))
@@ -329,4 +337,112 @@ pub(super) fn settle_reply(
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::threads::{NewThread, ThreadPatch, ThreadStore};
+    use crate::wake_inbox::WakeInbox;
+
+    struct ArchiveMidTurn {
+        store: Arc<Mutex<ThreadStore>>,
+        thread_id: &'static str,
+        archive: bool,
+    }
+
+    impl PromptExecutor for ArchiveMidTurn {
+        fn execute(
+            &self,
+            request: &ResolvedPromptRequest,
+        ) -> Result<PromptExecutionOutput, PromptError> {
+            if self.archive {
+                self.store
+                    .lock()
+                    .unwrap()
+                    .patch_thread(
+                        self.thread_id,
+                        ThreadPatch { archived: Some(true), ..Default::default() },
+                    )
+                    .unwrap();
+            }
+            Ok(PromptExecutionOutput {
+                reply: "saved reply".into(),
+                provider: request.provider.clone(),
+                model: request.model.clone().unwrap_or_default(),
+                latency_ms: Some(1),
+            })
+        }
+    }
+
+    #[test]
+    fn passive_log_failure_defers_and_skips_wake_consumption() {
+        let now = DateTime::parse_from_rfc3339("2026-12-14T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let status = json!({});
+        let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
+        let snap = Snapshot { status: &status, providers: &providers };
+
+        for (label, archive, expect_remaining) in [
+            ("failed-persist", true, 1usize),
+            ("succeeded-persist", false, 0usize),
+        ] {
+            let dir = crate::storage::tests::temp_root(&format!("passive-wake-{label}"));
+            let store = Arc::new(Mutex::new(ThreadStore::open(&dir).unwrap()));
+            store
+                .lock()
+                .unwrap()
+                .create_thread(
+                    NewThread {
+                        id: Some("thr_passive".into()),
+                        title: "Passive".into(),
+                        provider: "claude".into(),
+                        model: "claude-sonnet-4-5".into(),
+                        project_id: None,
+                    },
+                    now,
+                )
+                .unwrap();
+            let inbox = Arc::new(WakeInbox::new());
+            inbox.push(
+                "thr_passive",
+                "delegate_completed",
+                json!({"task_id": "child_1", "status": "completed"}),
+                now.to_rfc3339(),
+            );
+            let config = WebHostConfig::new()
+                .with_prompt_threads(Arc::clone(&store))
+                .with_prompt_wake_inbox(Arc::clone(&inbox))
+                .with_prompt_executor(Arc::new(ArchiveMidTurn {
+                    store: Arc::clone(&store),
+                    thread_id: "thr_passive",
+                    archive,
+                }));
+            let body = serde_json::to_vec(&json!({
+                "prompt": "hello",
+                "thread_id": "thr_passive",
+                "log_in_thread": true,
+                "provider": "claude"
+            }))
+            .unwrap();
+            let response = respond_api_prompt_with_all_stores(
+                None,
+                &body,
+                &snap,
+                Some(&config),
+                None,
+                None,
+                None,
+                None,
+                now,
+            );
+            assert_eq!(response.status, 200, "{label}");
+            assert_eq!(
+                inbox.pending_for_prompt("thr_passive").len(),
+                expect_remaining,
+                "{label}"
+            );
+        }
+    }
 }

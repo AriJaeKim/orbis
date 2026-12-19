@@ -531,6 +531,28 @@ struct PromptTurn<'a> {
     mutated: bool,
     preference: Option<crate::project_memory::routine::Capture>,
     worker: Option<String>,
+    steer_carry_over: Option<(Arc<PromptSteerQueue>, String, String)>,
+    pending_wakes: Option<PendingWakeConsumption>,
+}
+
+struct PendingWakeConsumption {
+    journal: Option<Arc<durable_turn::Journal>>,
+    inbox: Arc<WakeInbox>,
+    thread_id: Option<String>,
+    applied_wakes: std::collections::HashSet<u64>,
+}
+
+impl PendingWakeConsumption {
+    fn consume(self) {
+        if let (Some(journal), Some(tid)) = (self.journal.as_deref(), self.thread_id.as_deref()) {
+            let events = self.inbox.events_for(tid);
+            let children = durable_turn::completed_children(
+                events.iter().filter(|e| self.applied_wakes.contains(&e.sequence)),
+            );
+            let _ = journal.consume_children(tid, &children);
+        }
+        self.inbox.mark_applied_to_prompt(&self.applied_wakes);
+    }
 }
 
 pub(crate) mod routine;

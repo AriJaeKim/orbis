@@ -284,7 +284,7 @@ impl ApprovalInboxStore {
             return Err(ApprovalError::InvalidInput("invalid_binding"));
         }
         self.mutate(id, now_ms, |record| {
-            if !record.binding.binds_action() {
+            if !is_approval(&record.binding.kind) || !record.binding.binds_action() {
                 return Err(ApprovalError::InvalidInput("missing_binding"));
             }
             record.closed_error()?;

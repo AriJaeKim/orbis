@@ -148,7 +148,9 @@ struct Patch {
 type EnvLookup = dyn Fn(&str) -> Option<String> + Send + Sync;
 
 fn process_env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+    std::env::var(name)
+        .ok()
+        .filter(|v| !v.trim().is_empty() && !v.chars().any(char::is_control))
 }
 
 fn valid_handle(handle: &str) -> bool {

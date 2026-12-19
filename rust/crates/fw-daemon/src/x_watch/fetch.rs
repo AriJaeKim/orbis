@@ -160,6 +160,7 @@ impl CurlFetch {
         };
         let mut cmd = Command::new("curl");
         cmd.args([
+            "-q",
             "--silent",
             "--show-error",
             "--proto",
@@ -197,6 +198,9 @@ impl CurlFetch {
 
 impl Fetch for CurlFetch {
     fn get(&self, url: &Url, accept: &str, bearer: Option<&str>) -> Result<Vec<u8>, String> {
+        if bearer.is_some_and(|token| token.chars().any(char::is_control)) {
+            return Err("invalid_bearer_token".into());
+        }
         validate_url(url.as_str())?;
         let ip = resolve_public(url)?;
         let mut child = Self::command(url, ip, accept, bearer.is_some())

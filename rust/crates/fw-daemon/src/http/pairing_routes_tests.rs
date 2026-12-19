@@ -419,3 +419,30 @@ fn paired_token_reaches_only_allowlisted_routes_through_the_full_pipeline() {
     assert!(!matches!(own.status, 401 | 403), "{}", own.status);
     assert_eq!(send("GET", "/v1/doctor", &bearer(DAEMON_TOKEN)).status, 200);
 }
+
+#[test]
+fn bearerless_paired_token_is_scoped_and_cors_is_gated() {
+    let root = temp_root("pairing-routes-bearerless-scope");
+    let daemon = BearerToken::new(DAEMON_TOKEN).unwrap();
+    let (token, _) = pair(&root, &daemon, false);
+    let paired_headers = format!("{}{}", bearer(&token), origin(APP));
+
+    let blocked = request("GET", "/v1/approvals", &paired_headers, "");
+    let head = parse_head(&blocked).unwrap();
+    let err = scope(None, Some(&root), &head, &blocked, "127.0.0.1", NOW).unwrap_err();
+    assert_eq!(code(&err), (403, "pairing_scope".into()));
+    assert!(cors_headers(Some(&root), &head, &blocked, "127.0.0.1", NOW).is_empty());
+
+    let allowed_get = request("GET", "/v1/doctor", &paired_headers, "");
+    let head = parse_head(&allowed_get).unwrap();
+    assert!(scope(None, Some(&root), &head, &allowed_get, "127.0.0.1", NOW).unwrap().is_none());
+    assert_eq!(cors_headers(Some(&root), &head, &allowed_get, "127.0.0.1", NOW), allow_origin(APP));
+
+    let sessions = request("GET", SESSIONS, &paired_headers, "");
+    let head = parse_head(&sessions).unwrap();
+    assert_eq!(cors_headers(Some(&root), &head, &sessions, "127.0.0.1", NOW), allow_origin(APP));
+
+    let disconnect = request("POST", DISCONNECT, &format!("{JSON}{paired_headers}"), "{}");
+    let head = parse_head(&disconnect).unwrap();
+    assert_eq!(cors_headers(Some(&root), &head, &disconnect, "127.0.0.1", NOW), allow_origin(APP));
+}
