@@ -175,7 +175,12 @@
     const added = !state.agents.has(agentId(agent));
     state.agents.set(agentId(agent), agent);
     const total = (Number(state.opts.total) || 0) + (added ? 1 : 0);
-    state.opts = { ...state.opts, ...opts, total: Math.max(total, state.agents.size) };
+    state.opts = {
+      ...state.opts,
+      ...opts,
+      total: Math.max(total, state.agents.size),
+      truncated: opts?.truncated === true || state.opts.truncated === true,
+    };
     paint(state);
     state.el.hidden = false;
     if (!state.el.isConnected) mount(stream, state.el);

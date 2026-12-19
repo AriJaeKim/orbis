@@ -237,7 +237,10 @@
     import("./generated/v1-routes.js").then(({ V1_ROUTES }) => {
       const controller = createController({ window, document, api: api(V1_ROUTES) });
       window.fwOnboardingCards = controller;
-      const begin = () => {
+      const begin = async () => {
+        if (window.fwPairingReady) {
+          try { await window.fwPairingReady; } catch {}
+        }
         controller.mountIntoDom();
         window.addEventListener("fw:pairing-connected", () => {
           controller.checkComputer();

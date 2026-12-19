@@ -22065,7 +22065,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
   window.fwFormatEffortLabel = formatEffortLabel;
   function isCarbonModelId(raw) {
-    const tail = String(raw || "").trim().split("/").pop().split(":")[0].toLowerCase().replace(/-(?:low|medium|high|xhigh|max)$/, "");
+    const tail = String(raw || "").trim().split("/").pop().split(":")[0].toLowerCase().replace(/-(?:low|medium|high|xhigh|max|ultra|persistent|ultrathink)$/, "");
     return tail === "gemini-4-carbon";
   }
   window.fwModelDisplayLabel = (prov, slug) => {
@@ -22078,8 +22078,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   // Match the /v1/prompt CLI runner, including catalogs supplied by other hosts.
   window.fwPromptEfforts = (levels, model) => {
     const allowed = levels.filter(e => /^(auto|low|medium|high|xhigh|max)$/i.test(e)
-      || (model === "gpt-6.3-astra" && /^(ultra|persistent)$/i.test(e))
-      || (model === "claude-fable-5-2" && /^ultrathink$/i.test(e)));
+      || (/^(gpt-6\.3-astra|gpt-6\.2-astra|gpt-6\.2-sol|gpt-6\.1-terra)$/.test(model) && /^ultra$/i.test(e))
+      || (model === "gpt-6.3-astra" && /^persistent$/i.test(e))
+      || (/^(claude-opus-5-5|claude-sonnet-5-5|claude-haiku-5-5|claude-fable-5-2)$/.test(model) && /^ultrathink$/i.test(e)));
     return allowed.length ? allowed : ["auto"];
   };
   window.fwModelEfforts = (family, model) => {
@@ -69365,7 +69366,7 @@ function fwRecentWork(host, work) {
       if (currentT3() !== chat) return;
       if (!Array.isArray(data.messages)) throw new Error("Missing T3 transcript");
       const messages = data.messages.map(m => t3ExpandedMessage(chat, m));
-      const snapshot = JSON.stringify([messages, data.traces || [], data.subagents || []]);
+      const snapshot = JSON.stringify([messages, data.traces || [], data.subagents || [], data.subagents_total ?? null, data.subagents_truncated === true]);
       if (srcTagEl) srcTagEl.textContent = "T3";
       if (chat.snapshot === snapshot) return;
       const stream = isDockedOrch && orchStream ? orchStream : streamEl;

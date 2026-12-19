@@ -351,7 +351,9 @@ where
         ));
         // One durable steer queue for every web host config: they share the file.
         let steer_queue = Arc::new(crate::web_host_routes::PromptSteerQueue::durable(dir));
-        if let Some(journal) = &journal {
+        if !options.shared_state
+            && let Some(journal) = &journal
+        {
             let moved = steer_queue.reconcile_finished(journal);
             if moved > 0 {
                 eprintln!("[web-host] carried {moved} steer(s) from finished prompts to their threads");

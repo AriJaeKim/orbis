@@ -338,7 +338,7 @@ pub(super) fn map_effort_levels(
         .iter()
         .any(|marker| lower.contains(marker));
         if is_full_scale {
-            CANONICAL_EFFORT_LEVELS
+            ["low", "medium", "high", "xhigh", "max"]
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect()

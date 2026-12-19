@@ -50,6 +50,8 @@ impl PromptTurn<'_> {
             receipt,
             dispatched,
             mutated,
+            steer_carry_over,
+            pending_wakes,
             ..
         } = self;
         if let Some(ticket) = receipt {
@@ -64,12 +66,20 @@ impl PromptTurn<'_> {
         }
         let passive = log.is_some();
         let saved = log.and_then(|log| log.finish(response));
+        if saved.is_some()
+            && let Some(wakes) = pending_wakes
+        {
+            wakes.consume();
+        }
         if let Some(mut running) = durable {
             if passive {
                 running.reply_id = saved;
             }
             let missing_reply = passive && running.reply_id.is_none();
             running.finish(response, missing_reply);
+        }
+        if let Some((queue, pid, tid)) = steer_carry_over {
+            let _ = queue.carry_over(&pid, &tid);
         }
         drop(active);
     }

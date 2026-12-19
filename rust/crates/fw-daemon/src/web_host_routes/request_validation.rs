@@ -86,9 +86,23 @@ pub(super) fn valid_provider_name(provider: &str) -> bool {
 }
 
 pub(super) fn model_effort(model: Option<&str>, effort: &str) -> bool {
-    valid_effort(effort) || matches!((model, effort),
-        (Some("gpt-6.3-astra"), "ultra" | "persistent")
-        | (Some("claude-fable-5-2"), "ultrathink"))
+    valid_effort(effort)
+        || matches!(
+            (model, effort),
+            (
+                Some("gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-terra"),
+                "ultra"
+            ) | (Some("gpt-6.3-astra"), "persistent")
+                | (
+                    Some(
+                        "claude-opus-5-5"
+                            | "claude-sonnet-5-5"
+                            | "claude-haiku-5-5"
+                            | "claude-fable-5-2"
+                    ),
+                    "ultrathink"
+                )
+        )
 }
 
 pub(super) fn valid_effort(effort: &str) -> bool {
@@ -118,5 +132,35 @@ pub(super) fn infer_provider_from_model(model: &str) -> Option<&'static str> {
         Some("gemini")
     } else {
         None
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::model_effort;
+
+    #[test]
+    fn model_effort_matches_catalog_per_model_tiers() {
+        for model in ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"] {
+            assert!(model_effort(Some(model), "ultra"), "{model} ultra");
+        }
+        assert!(!model_effort(Some("gpt-6-luna"), "ultra"));
+        assert!(!model_effort(None, "ultra"));
+
+        assert!(model_effort(Some("gpt-6.3-astra"), "persistent"));
+        assert!(!model_effort(Some("gpt-6.2-astra"), "persistent"));
+        assert!(!model_effort(None, "persistent"));
+
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+        ] {
+            assert!(model_effort(Some(model), "ultrathink"), "{model} ultrathink");
+        }
+        assert!(!model_effort(Some("gpt-6.3-astra"), "ultrathink"));
+        assert!(!model_effort(None, "ultrathink"));
     }
 }

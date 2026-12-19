@@ -225,16 +225,27 @@ impl PromptSteerQueue {
             return Err((429, "steer_queue_full"));
         }
         let bucket = inner.buckets.entry(target_id.to_owned()).or_default();
-        if bucket.len() >= MAX_QUEUED_STEERS && bucket.expired_claim(admitted_at) {
-            bucket.awaiting_ack.clear();
-            bucket.claimed_at = None;
-        }
+        let cleared_claim =
+            if bucket.len() >= MAX_QUEUED_STEERS && bucket.expired_claim(admitted_at) {
+                let prev_ack = std::mem::take(&mut bucket.awaiting_ack);
+                let prev_claimed_at = bucket.claimed_at.take();
+                Some((prev_ack, prev_claimed_at))
+            } else {
+                None
+            };
         if bucket.len() >= MAX_QUEUED_STEERS {
             return Err((429, "steer_queue_full"));
         }
+        let Ok(id) = crate::threads::generate_id("steer") else {
+            if let Some((prev_ack, prev_claimed_at)) = cleared_claim {
+                bucket.awaiting_ack = prev_ack;
+                bucket.claimed_at = prev_claimed_at;
+            }
+            return Err((500, "steer_id_failed"));
+        };
         let item = PromptSteerItem {
             // An acknowledgement from a prior daemon lifetime must never match a new item.
-            id: crate::threads::generate_id("steer").map_err(|_| (500, "steer_id_failed"))?,
+            id,
             target_id: target_id.to_owned(),
             message: bounded_msg,
             status: "waiting".to_owned(),
@@ -246,6 +257,10 @@ impl PromptSteerQueue {
         if !self.persist(&inner) {
             if let Some(bucket) = inner.buckets.get_mut(target_id) {
                 bucket.items.pop_back();
+                if let Some((prev_ack, prev_claimed_at)) = cleared_claim {
+                    bucket.awaiting_ack = prev_ack;
+                    bucket.claimed_at = prev_claimed_at;
+                }
             }
             return Err((503, "steer_store_unavailable"));
         }
