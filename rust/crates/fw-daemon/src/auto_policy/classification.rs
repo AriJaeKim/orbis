@@ -19,7 +19,18 @@ impl AutoPolicy {
         prompt: &str,
         touched_paths: &[String],
     ) -> AutoClassification {
-        let response = self.classify_prompt(prompt, touched_paths);
+        self.classify_for_dispatch(store, prompt, prompt, touched_paths)
+    }
+
+    pub(crate) fn classify_for_dispatch(
+        &self,
+        store: Option<&AutoPolicyStore>,
+        prompt: &str,
+        risk_text: &str,
+        touched_paths: &[String],
+    ) -> AutoClassification {
+        // Only deterministic rules see packet/context text, never the prediction model.
+        let response = self.classify_risk_text(prompt, risk_text, touched_paths);
         // A model can only suggest a category. Never load it for protected work.
         let prediction = match (response.risk_level, store) {
             (RiskLevel::High, _) => Err("high_risk_policy"),

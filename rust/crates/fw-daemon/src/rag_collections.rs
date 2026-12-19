@@ -66,7 +66,7 @@ impl CapabilitySlot {
 // and threads share an engine, but must never resolve to the same file.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Domain {
+pub(crate) enum Domain {
     #[serde(alias = "code_ast")]
     Symbols,
     #[serde(alias = "docs_spec")]
@@ -135,9 +135,9 @@ impl Domain {
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Key {
-    project_id: Option<String>,
-    domain: Domain,
+pub(crate) struct Key {
+    pub(crate) project_id: Option<String>,
+    pub(crate) domain: Domain,
     id: Option<String>,
 }
 
@@ -827,9 +827,9 @@ fn search<'a>(
     Ok(best.hits)
 }
 
-/// One compact-shard match, still keyed by the chunk digest the indexer wrote.
+/// A digest is only meaningful in its originating collection.
 pub(crate) struct ShardHit {
-    pub(crate) pattern: bool,
+    pub(crate) key: Key,
     pub(crate) digest: String,
     pub(crate) score: f32,
 }
@@ -844,16 +844,26 @@ pub(crate) enum ShardSearchError {
     Failed,
 }
 
+pub(crate) struct ShardSelection<'a> {
+    pub project: Option<&'a str>,
+    pub cross_project: bool,
+    pub domains: &'a [Domain],
+}
+
 /// Select exact project shards and optionally sanitized pattern shards before top-K.
 pub(crate) fn search_sharded_until(
     root: &Path,
-    project: Option<&str>,
-    cross_project: bool,
+    selection: ShardSelection<'_>,
     scope: &str,
     vector: &[f32],
     top_k: usize,
     deadline: Instant,
 ) -> std::result::Result<Vec<ShardHit>, ShardSearchError> {
+    let ShardSelection {
+        project,
+        cross_project,
+        domains,
+    } = selection;
     if project.is_some_and(|id| !slug(id)) {
         return Err(ShardSearchError::NoShards);
     }
@@ -870,6 +880,7 @@ pub(crate) fn search_sharded_until(
     .map_err(|_| ShardSearchError::NoShards)?;
     entries.retain(|e| {
         e.enabled
+            && domains.contains(&e.key.domain)
             && !matches!(
                 e.key.domain,
                 Domain::Personal | Domain::MemoryGlobal | Domain::MemoryProject
@@ -896,7 +907,7 @@ pub(crate) fn search_sharded_until(
         .map(|hits| {
             hits.into_iter()
                 .map(|hit| ShardHit {
-                    pattern: hit.key.domain == Domain::MemoryPatterns,
+                    key: hit.key.clone(),
                     digest: hit.digest,
                     score: hit.score,
                 })
@@ -1065,9 +1076,9 @@ pub(crate) fn respond(
     }
 }
 
+mod registration;
 #[cfg(test)]
 mod tests;
-mod registration;
 pub(crate) use registration::register_projects;
 
 #[test]
@@ -1078,8 +1089,11 @@ fn expired_search_does_not_wait_for_collection_lock() {
     assert!(matches!(
         search_sharded_until(
             &other,
-            None,
-            false,
+            ShardSelection {
+                project: None,
+                cross_project: false,
+                domains: &Domain::ALL,
+            },
             "model",
             &[1.0],
             1,
@@ -1089,8 +1103,11 @@ fn expired_search_does_not_wait_for_collection_lock() {
     ));
     let result = search_sharded_until(
         &root.join("."),
-        None,
-        false,
+        ShardSelection {
+            project: None,
+            cross_project: false,
+            domains: &Domain::ALL,
+        },
         "model",
         &[1.0],
         1,

@@ -497,8 +497,11 @@ fn shard_hits(
     let deadline = Instant::now() + budget;
     search_sharded_until(
         root,
-        project,
-        cross_project,
+        ShardSelection {
+            project,
+            cross_project,
+            domains: &Domain::ALL,
+        },
         "model",
         query,
         top_k,
@@ -604,8 +607,11 @@ fn multi_shard_top_k_matches_exhaustive_ranking_with_cross_shard_ties() {
     // Fewer matches than top_k returns them all and never pads.
     let narrow = search_sharded_until(
         &root,
-        Some("orbis"),
-        false,
+        ShardSelection {
+            project: Some("orbis"),
+            cross_project: false,
+            domains: &Domain::ALL,
+        },
         "other-scope",
         &[-1., 0.],
         MAX_QUERY_TOP_K,
@@ -618,8 +624,11 @@ fn multi_shard_top_k_matches_exhaustive_ranking_with_cross_shard_ties() {
     assert_eq!(
         search_sharded_until(
             &root,
-            Some("missing"),
-            false,
+            ShardSelection {
+                project: Some("missing"),
+                cross_project: false,
+                domains: &Domain::ALL,
+            },
             "model",
             &query,
             3,

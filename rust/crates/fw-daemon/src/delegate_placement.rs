@@ -304,8 +304,9 @@ fn place_admitted_delegate(
                 .authorized_delegate_mode(&input.parent_thread_id, Some(mode), None)
                 .map_err(map_service_error)?;
         }
+        let risk_text = task.risk_text(&input.prompt, input.task_packet.as_ref());
         let (mut route_policy, admitted, classification) = policy
-            .authorize_auto_delegate(&input.parent_thread_id, &input.prompt, Some((&task, ml)), || {
+            .authorize_auto_delegate(&input.parent_thread_id, &input.prompt, Some((&task, &risk_text)), || {
                 let parent = svc
                     .get_thread(&input.parent_thread_id)
                     .map_err(|err| match err {

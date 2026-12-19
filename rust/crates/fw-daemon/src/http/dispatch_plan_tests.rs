@@ -100,6 +100,65 @@ fn dispatch_eval_worker_plan_matches_complexity_and_filters_held_or_author_fallb
 }
 
 #[test]
+fn dispatch_eval_and_auto_delegate_check_every_risk_text_source() {
+    let (root, svc, stub) = session_harness();
+    let store = AutoPolicyStore::new(&root);
+    let hdr = auth(&format!("Bearer {TOKEN}"));
+    let request = |path, task: &Value| {
+        route_full(
+            &post(path, &hdr, task.to_string().as_bytes()),
+            &Snapshot {
+                status: &dispatch_status(70.0, 40.0, 10.0),
+                providers: &json!({}),
+            },
+            RouteServices {
+                sessions: Some(&svc),
+                auto_policy: Some(&store),
+                live_services: Some(&delegate_guards::healthy()),
+                ..Default::default()
+            },
+            Some(&bearer()),
+            &T3QuotaConfig::default(),
+            at(NOW),
+        )
+    };
+    let check = |prompt, objective, context, active| {
+        let mut task = json!({
+            "task_kind":"research", "risk_level":"low", "prompt":prompt, "prompt_context":context,
+            "task_packet":{"version":1, "task_id":"p", "objective":objective,
+                           "constraints":{"isolation":"none"}}
+        });
+        let plan = body(&request("/v1/dispatch/evaluate", &task));
+        assert_eq!(plan["action"], "approval_required", "{plan}");
+        assert_eq!(plan["allowed"], false);
+        let reasons = plan["reason_codes"].as_array().unwrap();
+        assert_eq!(reasons.contains(&json!("coder_auth")), active, "{plan}");
+        assert!(reasons.contains(&json!("auto_delegate_requires_confirmation")));
+        task["parent_thread_id"] = json!("main-console");
+        task["provider"] = json!("auto");
+        assert_eq!(
+            code(&request("/v1/delegates", &task)),
+            "auto_delegate_requires_confirmation"
+        );
+    };
+    let risky = "Review authentication";
+    check(risky, "Inspect", "Notes", true);
+    check("Inspect", risky, "Notes", true);
+    check("Inspect", "Notes", risky, true);
+
+    store.release_session_denials("main-console");
+    // The launch snapshot still requires confirmation after the live rule is removed.
+    let mut policy = store.load().unwrap();
+    policy
+        .high_risk_rules
+        .retain(|rule| rule.id != "coder_auth");
+    std::fs::write(store.policy_path(), serde_json::to_vec(&policy).unwrap()).unwrap();
+    check("Inspect", risky, "Notes", false);
+    check("Inspect", "Notes", risky, false);
+    assert!(stub.recorded_runs().is_empty());
+}
+
+#[test]
 fn dispatch_eval_preview_and_auto_delegate_use_the_same_path_and_author_constraints() {
     let (root, svc, stub) = session_harness();
     let store = AutoPolicyStore::new(&root);
