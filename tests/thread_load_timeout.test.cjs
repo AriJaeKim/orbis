@@ -312,6 +312,7 @@ test("T3 first page shares pending work, expires and retries after failure", asy
   vm.runInContext(section("  const T3_FIRST_PAGE_TTL_MS", "  let t3Pending;"), ctx);
   const first = ctx.t3ListPage();
   assert.equal(first, ctx.t3ListPage(0));
+  assert.equal(first, ctx.t3ListPage(0, true));
   const page = await first;
   now = 2000;
   assert.equal(await ctx.t3ListPage(), page);
@@ -321,4 +322,6 @@ test("T3 first page shares pending work, expires and retries after failure", asy
   await assert.rejects(ctx.t3ListPage(), /offline/);
   await ctx.t3ListPage();
   assert.equal(calls, 4);
+  await ctx.t3ListPage(0, true);
+  assert.equal(calls, 5);
 });

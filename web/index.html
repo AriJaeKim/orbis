@@ -67705,9 +67705,10 @@ function fwRecentWork(host, work) {
   }
   const T3_FIRST_PAGE_TTL_MS = 2500;
   let t3FirstPending, t3FirstPage, t3FirstExpiresMs = 0;
-  function t3ListPage(offset = 0) {
+  function t3ListPage(offset = 0, force = false) {
     if (offset) return t3Request(T3_THREADS + "?offset=" + offset);
     if (t3FirstPending) return t3FirstPending;
+    if (force) t3FirstExpiresMs = 0;
     if (Date.now() < t3FirstExpiresMs) return Promise.resolve(t3FirstPage);
     t3FirstPending = t3Request(T3_THREADS + "?offset=0").then(page => {
       if (Array.isArray(page?.threads)) {
@@ -67719,11 +67720,11 @@ function fwRecentWork(host, work) {
     return t3FirstPending;
   }
   let t3Pending;
-  async function t3Monitor() {
+  async function t3Monitor({ polling = false } = {}) {
     if (t3Pending) return t3Pending;
     t3Pending = Promise.all([
       t3Request(T3_ROOT).catch(() => null),
-      t3ListPage().catch(() => null)
+      t3ListPage(0, !polling).catch(() => null)
     ]).then(([data, page]) => {
       const bridge = data?.bridge;
       const state = bridge?.up === true ? "Online" : bridge?.up === false ? "Offline" : "Unknown";
@@ -67835,7 +67836,7 @@ function fwRecentWork(host, work) {
     if (activeFilter !== "t3") return;
     const query = searchInput.value.trim().toLowerCase();
     const scroll = listEl.scrollTop;
-    listEl.replaceChildren(t3Button(t3Loading ? "Loading..." : "Refresh T3", () => t3Load()));
+    listEl.replaceChildren(t3Button(t3Loading ? "Loading..." : "Refresh T3", () => t3Load(0, true)));
     if (t3Error) listEl.append(t3Error);
     for (const thread of t3Page) {
       if (query && ![thread.title, thread.project, thread.preview].join(" ").toLowerCase().includes(query)) continue;
@@ -67845,13 +67846,13 @@ function fwRecentWork(host, work) {
     else if (!t3Loading && !t3Error && !t3Page.length) listEl.append("No active T3 threads");
     listEl.scrollTop = scroll;
   }
-  async function t3Load(offset = 0) {
+  async function t3Load(offset = 0, force = false) {
     if (t3Loading) return;
     t3Loading = true;
     t3Error = "";
     t3Render();
     try {
-      const page = await t3ListPage(offset);
+      const page = await t3ListPage(offset, force);
       t3Page = offset ? Array.from(new Map(t3Page.concat(page.threads).map(t => [t.id, t])).values()) : page.threads;
       t3Next = page.next_offset;
     } catch (e) {
@@ -67903,8 +67904,8 @@ function fwRecentWork(host, work) {
     if (document.hidden) return;
     if (["all", "t3"].includes(activeFilter) && listEl.offsetParent && !listEl.scrollTop && !searchInput.value) t3Load();
     const chat = typeof currentT3 === "function" ? currentT3() : null;
-    if (chat) { refreshNativeT3(chat); t3Monitor(); }
-    else if (!document.hidden && t3Status.offsetParent) t3Monitor();
+    if (chat) { refreshNativeT3(chat); t3Monitor({ polling: true }); }
+    else if (!document.hidden && t3Status.offsetParent) t3Monitor({ polling: true });
   }, T3_REFRESH_MS);
   t3Load();
 
