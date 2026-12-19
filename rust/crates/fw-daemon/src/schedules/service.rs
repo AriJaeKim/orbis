@@ -153,7 +153,7 @@ impl ScheduleService {
         &self,
         run: &DueScheduleRun,
         reason: &str,
-        now_ms: i64,
+        failed_at_ms: i64,
     ) -> bool {
         if MAX_TRANSIENT_RETRIES == 0 || !is_transient_cli_failure(reason) {
             return false;
@@ -166,7 +166,7 @@ impl ScheduleService {
         }
         state.waiting.push(RetryEntry {
             run: run.clone(),
-            ready_at_ms: now_ms.saturating_add(self.limits.transient_retry_backoff_ms.max(0)),
+            ready_at_ms: failed_at_ms.saturating_add(self.limits.transient_retry_backoff_ms.max(0)),
         });
         true
     }

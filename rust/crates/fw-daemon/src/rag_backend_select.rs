@@ -113,16 +113,22 @@ mod tests {
     }
 
     #[test]
-    fn absent_settings_use_the_hybrid_default_without_writing_it() {
+    fn saving_unchanged_default_keeps_sqlite_available() {
         let dir = TempDir::new(TEST_DIR);
         let store = ModularChoicesStore::new(dir.path());
-        assert_eq!(
-            load_rag_backend(&store),
-            RagBackendSelection::Unsupported {
-                requested_engine: RagEngineType::HybridBgeSmall
-            }
-        );
+        let config = store.load_rag_engine().unwrap();
+        let expected = RagBackendSelection::Selected {
+            requested_engine: RagEngineType::Fts5KeywordOnly,
+            backend: RagQueryBackend::Sqlite,
+        };
+        assert_eq!(load_rag_backend(&store), expected);
         assert!(!store.rag_engine_path().exists());
+        let update = RagEngineUpdate {
+            engine: config.engine.as_id().into(),
+            external_url: config.external_url,
+        };
+        store.set_rag_engine(&update, UPDATED_AT_MS).unwrap();
+        assert_eq!(load_rag_backend(&store), expected);
     }
 
     #[test]

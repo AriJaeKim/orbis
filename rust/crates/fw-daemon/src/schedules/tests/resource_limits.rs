@@ -385,6 +385,7 @@ fn unreadable_ram_never_blocks_and_manual_runs_bypass_the_ceiling() {
 fn transient_cli_failure_retries_once_after_backoff_and_then_succeeds() {
     let dispatcher = GuardDispatcher::new(Box::new(|index, _| {
         if index == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
             Err(TRANSIENT_ERR.into())
         } else {
             Ok("launched".into())
@@ -416,7 +417,9 @@ fn transient_cli_failure_retries_once_after_backoff_and_then_succeeds() {
     );
     assert_eq!(dispatcher.call_count(), 1);
 
-    let retry = service.tick(fire_ms + CAP_TEST_BACKOFF_MS);
+    let ready_ms = service.lock_retries().waiting[0].ready_at_ms;
+    assert!(ready_ms >= fire_ms + CAP_TEST_BACKOFF_MS + 10);
+    let retry = service.tick(ready_ms);
     assert_eq!(
         (retry.succeeded, retry.failed, retry.retried),
         (1, 0, 0),
@@ -449,7 +452,8 @@ fn persistent_transient_failure_stops_after_one_retry() {
     let fire_ms = 3_600_000;
 
     assert_eq!(service.tick(fire_ms).retried, 1);
-    let retry = service.tick(fire_ms + CAP_TEST_BACKOFF_MS);
+    let ready_ms = service.lock_retries().waiting[0].ready_at_ms;
+    let retry = service.tick(ready_ms);
     assert_eq!(
         (retry.succeeded, retry.failed, retry.retried),
         (0, 1, 0),
@@ -514,7 +518,7 @@ fn transient_retry_waits_for_ram_and_the_dispatch_budget() {
 
     // Backoff elapsed but RAM is high: both retries stay queued, nothing fails.
     *ram.lock().unwrap() = Some(95.0);
-    let ready_ms = fire_ms + CAP_TEST_BACKOFF_MS;
+    let ready_ms = service.lock_retries().waiting.iter().map(|e| e.ready_at_ms).max().unwrap();
     let blocked = service.tick(ready_ms);
     assert_eq!(
         (blocked.deferred_ram, blocked.failed, blocked.succeeded),
@@ -542,9 +546,10 @@ fn retry_of_a_deleted_schedule_is_dropped() {
         .unwrap()
         .id;
     assert_eq!(service.tick(3_600_000).retried, 1);
+    let ready_ms = service.lock_retries().waiting[0].ready_at_ms;
     service.store().delete(&id).unwrap();
     assert_eq!(
-        service.tick(3_600_000 + CAP_TEST_BACKOFF_MS),
+        service.tick(ready_ms),
         ScheduleTickReport::default()
     );
     assert_eq!(dispatcher.call_count(), 1);

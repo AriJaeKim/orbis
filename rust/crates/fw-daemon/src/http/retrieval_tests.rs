@@ -212,6 +212,9 @@ fn rag_query_requires_auth_and_returns_scoped_read_only_results() {
         &crate::modular_choices::RagEngineUpdate { engine: engine.into(), external_url: None },
         at(NOW).timestamp_millis(),
     ).unwrap();
+    let default = choices.load_rag_engine().unwrap();
+    select(default.engine.as_id());
+    assert_eq!(send(&post(url, &hdr, query), Some(&bearer())).status, 200);
     for (engine, reason) in [("off", "rag_disabled"), ("hybrid_bge_small", "rag_backend_unsupported")] {
         select(engine);
         let reply = send(&post(url, &hdr, query), Some(&bearer()));

@@ -608,6 +608,14 @@ test("RAG engine ids in the web UI are exactly the daemon's RagEngineType ids", 
   assert.doesNotMatch(html, /hybrid_fts5_bge|binary_1bit_compact|custom_http|custom_url/);
 });
 
+test("RAG controls default to SQLite and mark unsupported engines unavailable", () => {
+  assert.match(html, /<option value="fts5_keyword_only" selected>FTS5 Keyword-Only \(Default\)/);
+  for (const id of ["hybrid_bge_small", "binary_compact_1bit", "external_http"]) {
+    assert.ok(html.includes('data-rag-engine="' + id + '" disabled>'));
+    assert.ok(html.includes('<option value="' + id + '" disabled>'));
+  }
+});
+
 test("RAG request body uses the daemon's field names (engine, external_url)", () => {
   assert.match(modular, /pub struct RagEngineUpdate \{\s*pub engine: String,\s*#\[serde\(default\)\]\s*pub external_url: Option<String>,/);
   const src = between("  async function applyRagEngine(", "  if (ragEngineGrid) {");
