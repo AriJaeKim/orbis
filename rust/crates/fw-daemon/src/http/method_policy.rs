@@ -26,6 +26,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::TelemetryResources
         | Resource::DelegationBalance
         | Resource::TailscaleStatus
+        | Resource::Doctor
         | Resource::StandaloneCutover
         | Resource::CoachLessons
         | Resource::ModelCatalog

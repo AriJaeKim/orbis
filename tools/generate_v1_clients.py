@@ -96,13 +96,17 @@ def contract_types(spec, routes):
     output = HEADER + 'import type * as Memory from "./v1-project-memory";\n'
     output += 'import type * as Delegation from "./v1-delegation";\n'
     output += 'import type * as Work from "./v1-work";\n'
+    output += 'import type * as Onboarding from "./v1-onboarding";\n'
     work = HEADER + 'import type { TaskPacket } from "./v1-delegation";\n'
-    memory = delegation = HEADER
+    memory = delegation = onboarding = HEADER
     for name, schema in sorted(spec["components"]["schemas"].items()):
         definition = f"export type {name} = {ts_type(schema)};\n"
         if "ProjectMemory" in name:
             memory += definition
             output += f"export type {name} = Memory.{name};\n"
+        elif name.startswith(("Doctor", "Pairing")):
+            onboarding += definition
+            output += f"export type {name} = Onboarding.{name};\n"
         elif name in DELEGATION_TYPES:
             delegation += definition
             output += f"export type {name} = Delegation.{name};\n"
@@ -125,13 +129,13 @@ def contract_types(spec, routes):
         output += f"\nexport type {name} = {{\n"
         output += "".join(f"  {op}: {value};\n" for op, value in table.items())
         output += "};\n"
-    return output, memory, delegation, work
+    return output, memory, delegation, work, onboarding
 
 
 def generate(root):
     spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
     routes = operations(spec)
-    payloads, memory, delegation, work = contract_types(spec, routes)
+    payloads, memory, delegation, work, onboarding = contract_types(spec, routes)
     entries = "".join(f'  {name}: "{path}",\n' for name, (_, path) in routes.items())
     shared = HEADER + "export const V1_ROUTES = Object.freeze({\n" + entries
     web = shared + """});
@@ -188,6 +192,8 @@ export const V1_CLIENT = Object.freeze({
         )
     client += "});\n"
     for target, content in (
+        ("desktop/src/generated/v1-onboarding.ts", onboarding),
+        ("mobile/src/generated/v1-onboarding.ts", onboarding),
         ("desktop/src/generated/v1-work.ts", work),
         ("mobile/src/generated/v1-work.ts", work),
         ("desktop/src/generated/v1-delegation.ts", delegation),

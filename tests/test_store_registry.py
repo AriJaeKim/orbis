@@ -153,6 +153,9 @@ class StoreRegistry(unittest.TestCase):
             ("agent_rules", "<fw>/SHARED_AGENT_RULES.md", "ExternalText", "agent_rules"),
             ("agent_rules_lock", "<fw>/agent-rules.lock", "LockOrLog", "agent_rules"),
             ("generated_media", "media/*.png", "StagedMedia", "storage::local_paths"),
+            # Written on the first remembered browser approval only.
+            ("pairing", "pairing.json", "CanonicalJson", "pairing"),
+            ("pairing_lock", "pairing.json.lock", "LockOrLog", "pairing"),
         ):
             self.assertIn(entry, stores())
             paths.remove(entry[1])

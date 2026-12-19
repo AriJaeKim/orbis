@@ -18,6 +18,7 @@ impl LoopbackServer {
         let root = self.rw_options.as_ref().map(|rw| rw.daemon_dir.as_path())
             .or(self.web_host.core_dir.as_deref());
         let source = peer.ip().to_string();
+        let peer_ip = source.clone();
         let mut parsed = parse_head(&raw);
         if let Ok(head) = &mut parsed {
             head.secure_cookie |= secure;
@@ -25,6 +26,33 @@ impl LoopbackServer {
         }
         if let Ok(head) = &parsed && self.web_host.demo_mode && !demo_read(head) {
             reject_from_head(&mut stream, &error(403, "demo_read_only"));
+            return;
+        }
+        if let Ok(head) = &parsed {
+            let seconds = Utc::now().timestamp().max(0) as u64;
+            stream.response_headers.extend(pairing_routes::cors_headers(root, head, &raw, &source, seconds));
+        }
+        if let Ok(head) = &parsed && pairing_routes::is_route(head) {
+            let length = match pairing_routes::preflight(head) {
+                Ok(n) => n,
+                Err(response) => {
+                    reject_from_head(&mut stream, &response);
+                    return;
+                }
+            };
+            let start = head.body_start;
+            let until = Instant::now() + IO_DEADLINE;
+            if read_request_body(&mut stream, &mut raw, start, length, until).is_ok() {
+                let caller = pairing_routes::Caller {
+                    root,
+                    source: &source,
+                    now: Utc::now().timestamp().max(0) as u64,
+                    tls: secure,
+                    token: self.token.as_ref(),
+                    cookie_ui: self.web_host.has_web_ui(),
+                };
+                write_response(&mut stream, pairing_routes::respond(&raw, &caller));
+            }
             return;
         }
         if let Ok(head) = &parsed && auth::is_route(head.path) {
@@ -66,9 +94,19 @@ impl LoopbackServer {
             _ => source,
         };
         let seconds = Utc::now().timestamp().max(0) as u64;
-        let scoped = self.token.as_ref().and_then(|token| {
+        let paired = match parsed.as_ref() {
+            Ok(head) => match pairing_routes::scope(self.token.as_ref(), root, head, &raw, &peer_ip, seconds) {
+                Ok(paired) => paired,
+                Err(response) => {
+                    reject_from_head(&mut stream, &response);
+                    return;
+                }
+            },
+            Err(_) => None,
+        };
+        let scoped = paired.or_else(|| self.token.as_ref().and_then(|token| {
             auth::scoped(token, root, parsed.as_ref().ok()?, &raw, &source, seconds)
-        });
+        }));
         let request_token = scoped.as_ref().or(self.token.as_ref());
         let (need_body, body_start, is_head) = match parsed {
             Ok(head) => match preflight_head(

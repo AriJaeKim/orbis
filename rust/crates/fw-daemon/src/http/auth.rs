@@ -22,6 +22,8 @@ pub(super) enum Browser {
     Legacy,
     Denied,
     Session([u8; auth_store::DIGEST_BYTES]),
+    /// SHA-256 of a paired browser token already checked against its exact origin.
+    Paired([u8; 32]),
 }
 pub(super) fn credential<'a>(header: Option<&'a str>, cookie_name: &str) -> Option<&'a str> {
     let mut id = None;

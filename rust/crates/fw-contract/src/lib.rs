@@ -5,6 +5,7 @@
 pub mod delegation_contract;
 pub mod dispatch;
 pub mod operations;
+pub mod pairing;
 pub mod payload;
 pub mod project_memory;
 pub mod settings;
@@ -45,6 +46,7 @@ pub const AUTH_STATUS: &str = "/v1/auth/status";
 pub const AUTH_INIT: &str = "/v1/auth/init";
 pub const AUTH_LOGIN: &str = "/v1/auth/login";
 pub const AUTH_LOGOUT: &str = "/v1/auth/logout";
+pub use pairing::{DOCTOR, PAIRING_APPROVE, PAIRING_BEGIN, PAIRING_DISCONNECT, PAIRING_SESSIONS};
 const RAG_QUERY: &str = "/v1/rag/query";
 const CUSTOM_SCRIPTS: &str = "/v1/custom-scripts";
 const HOOK_TIMERS: &str = "/v1/hook-timers";
@@ -111,6 +113,11 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route(POST, AUTH_INIT, Ui, "Initialize first-time owner login credentials on loopback", true),
     route(POST, AUTH_LOGIN, Ui, "Start a browser session", false),
     route(POST, AUTH_LOGOUT, Ui, "Clear the browser session cookie and revoke its session if present", false),
+    route(POST, PAIRING_BEGIN, Ui, "Ask to pair one browser origin with this daemon", false),
+    route(POST, PAIRING_APPROVE, Ui, "Approve a pending pairing request and issue its origin-bound token", true),
+    route(POST, PAIRING_DISCONNECT, Ui, "Revoke a paired browser token immediately", true),
+    route(GET, PAIRING_SESSIONS, Ui, "List paired browser origins and pending requests without tokens", true),
+    route(GET, DOCTOR, Ui, "Check provider CLIs, memory, disk and daemon readiness on this computer", true),
     route(GET, RAG_QUERY, Ui, "Search the retrieval index using query parameters", true),
     route(POST, RAG_QUERY, Ui, "Search the retrieval index using a JSON request", true),
     route(GET, CUSTOM_SCRIPTS, Ui, "List registered scripts", true),
@@ -231,7 +238,7 @@ fn canonical_operations_are_unique_and_auth_is_explicit() {
         assert!(!route.summary.trim().is_empty());
         let optional = matches!(
             (route.method, route.path),
-            (GET, "/v1/health" | AUTH_STATUS) | (POST, AUTH_LOGIN | AUTH_LOGOUT)
+            (GET, "/v1/health" | AUTH_STATUS) | (POST, AUTH_LOGIN | AUTH_LOGOUT | PAIRING_BEGIN)
         );
         assert_eq!(route.requires_auth, !optional);
     }

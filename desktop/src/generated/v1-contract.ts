@@ -3,6 +3,7 @@
 import type * as Memory from "./v1-project-memory";
 import type * as Delegation from "./v1-delegation";
 import type * as Work from "./v1-work";
+import type * as Onboarding from "./v1-onboarding";
 export type ActionsMode = Work.ActionsMode;
 export type AdHocStatus = Work.AdHocStatus;
 export type AdHocThreadRecord = Work.AdHocThreadRecord;
@@ -67,6 +68,10 @@ export type DelegateResponse = Delegation.DelegateResponse;
 export type DelegateRouting = Delegation.DelegateRouting;
 export type DelegatesResponse = Delegation.DelegatesResponse;
 export type DispatchTaskKind = Delegation.DispatchTaskKind;
+export type DoctorCli = Onboarding.DoctorCli;
+export type DoctorDaemon = Onboarding.DoctorDaemon;
+export type DoctorResource = Onboarding.DoctorResource;
+export type DoctorResponse = Onboarding.DoctorResponse;
 export type EngineLimits = {
   max_backlog_items?: number | null;
   max_concurrent_agents?: number | null;
@@ -179,6 +184,14 @@ export type PaceModel = {
   provider: string;
   tier: string;
 };
+export type PairingApproveRequest = Onboarding.PairingApproveRequest;
+export type PairingApproved = Onboarding.PairingApproved;
+export type PairingBeginRequest = Onboarding.PairingBeginRequest;
+export type PairingDisconnectRequest = Onboarding.PairingDisconnectRequest;
+export type PairingDisconnected = Onboarding.PairingDisconnected;
+export type PairingGrant = Onboarding.PairingGrant;
+export type PairingSession = Onboarding.PairingSession;
+export type PairingSessions = Onboarding.PairingSessions;
 export type PatchProjectMemory = Memory.PatchProjectMemory;
 export type PeerReceipt = Delegation.PeerReceipt;
 export type PendingApproval = {
@@ -386,6 +399,9 @@ export type V1Requests = {
   postBacklogIdClose: CloseBacklogRequest;
   postDelegates: DelegateRequest;
   postLoopsToggle: LoopRequest;
+  postPairingApprove: PairingApproveRequest;
+  postPairingBegin: PairingBeginRequest;
+  postPairingDisconnect: PairingDisconnectRequest;
   postProjectsProjectIdMemory: CreateProjectMemory;
   patchProjectsProjectIdMemoryId: PatchProjectMemory;
   postPrompt: PromptRequest;
@@ -411,9 +427,14 @@ export type V1Responses = {
   postBacklogIdClose: BacklogClosed;
   getDelegates: DelegatesResponse;
   postDelegates: DelegateResponse;
+  getDoctor: DoctorResponse;
   getHealth: HealthResponse;
   getLoopsCatalog: LoopCatalogResponse;
   postLoopsToggle: LoopResponse;
+  postPairingApprove: PairingApproved;
+  postPairingBegin: PairingGrant;
+  postPairingDisconnect: PairingDisconnected;
+  getPairingSessions: PairingSessions;
   getProjectsProjectIdMemory: ProjectMemoryList;
   postProjectsProjectIdMemory: ProjectMemoryResponse;
   deleteProjectsProjectIdMemoryId: ProjectMemoryDeleted;

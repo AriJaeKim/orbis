@@ -64,6 +64,7 @@ Huge thank-you to everyone who tested, gave feedback, and helped shape Orbis:
 
 - **[earendil-works/pi](https://github.com/earendil-works/pi)** by Mario Zechner and Earendil Works (MIT, Copyright (c) 2026 Earendil Inc.) informed Orbis's prompt cache warming policy. See [NOTICE](NOTICE) for the MIT permission notice.
 - **[NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)** (MIT, Copyright (c) 2025 Nous Research) informed Orbis's repetition detection. See [NOTICE](NOTICE) for the MIT permission notice. The adaptation excludes upstream credentials, the Google Cloud OAuth Client ID, Nous Portal endpoints, and upstream branding.
+- **[azakhary/humanoit](https://github.com/azakhary/humanoit)** (MIT) — its companion pairing flow (`companion/pairing.mjs`) inspired Orbis's origin-bound browser pairing: short-lived grants, a local approval step, and remembered connections stored only as token digests. Reimplemented in Rust; no code was copied.
 
 ## X Posts, Write-Ups & Community Concepts
 
