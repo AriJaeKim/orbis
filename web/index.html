@@ -14829,6 +14829,34 @@ html[data-mode="complex"] #chatContext { display: inline-block; }
   border-color: var(--accent-line);
   background: var(--bg-hover);
 }
+.fw-chat-subagent-card { width: 100%; color: var(--ink); font: inherit; text-align: left; }
+.fw-chat-subagent-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fw-chat-subagent-status {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--ink-2);
+}
+.fw-chat-subagent-status.is-accent { color: var(--accent); border-color: var(--accent-line); }
+.fw-chat-subagent-status.is-amber { color: var(--amber); }
+.fw-chat-subagent-status.is-ok { color: var(--ok); }
+.fw-chat-subagent-status.is-danger { color: var(--danger); }
+.fw-chat-subagent-elapsed { font-variant-numeric: tabular-nums; }
+.fw-chat-expand-message {
+  display: block;
+  margin-top: 8px;
+  padding: 5px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--accent-line);
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.fw-chat-expand-message:disabled { opacity: .6; cursor: default; }
 .fw-chats-floating-wrap {
   display: flex;
   justify-content: center;
@@ -21916,6 +21944,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script type="module" src="/assets/auth_init_card.js"></script>
 <script src="/assets/chat_execution.js"></script>
 <script src="/assets/thread_transcript.js"></script>
+<script src="/assets/delegate_events.js"></script>
 <script src="/assets/schedule-compute.js"></script>
 <script src="/assets/dispatch_preview.js"></script>
 <script src="/assets/schedule-run.js"></script>
@@ -39656,7 +39685,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const MAX_UPLOAD_BYTES = 12 * 1024 * 1024;
       const UPLOAD_CONCURRENCY = 3;
       const MAX_IMAGE_EDGE_PX = 2048;
-      const MIN_DOWNSCALE_BYTES = 1536 * 1024;
+      // A phone photo near 1 MB is resized before upload instead of being sent whole.
+      const MIN_DOWNSCALE_BYTES = 768 * 1024;
+      // Without an uploads folder an image travels inside the 64 KiB prompt body.
+      const MAX_INLINE_IMAGE_DATA_URL_CHARS = 48 * 1024;
       const IMAGE_DECODE_TIMEOUT_MS = 1500;
       const IMAGE_DOWNSCALE_QUALITY = 0.88;
       async function maybeDownscaleImageDataUrl(file, dataUrl) {
@@ -39746,6 +39778,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
         let uploadId = "";
         let rejected = false;
+        let uploadsOff = false;
         if (dataUrl) {
           try {
             const up = await fetch("/v1/attachments", {
@@ -39759,6 +39792,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
               if (ub && typeof ub.upload_id === "string") uploadId = ub.upload_id;
             } else {
               rejected = [400, 413, 415, 422].includes(up.status);
+              uploadsOff = up.status === 503;
             }
           } catch (_) { /* fall back to inline data_url */ }
           if (uploadId) dataUrl = "";
@@ -39769,6 +39803,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           notifyUpload("Uploaded " + completed + "/" + batch.length + " files\u2026");
         }
         if (visible()) window.__fwSyncComposerButtons?.();
+        if (image && uploadsOff && dataUrl.length > MAX_INLINE_IMAGE_DATA_URL_CHARS) {
+          return { error: "Photo uploads are not set up on this daemon. Configure an uploads folder, then attach " + file.name + " again." };
+        }
         if (image && ((!dataUrl && !uploadId) || rejected)) {
           return {
             error: file.size > MAX_UPLOAD_BYTES
@@ -47699,6 +47736,66 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     c.append(body);
     return c;
   }
+  /* ---------- token mix by type ---------- */
+  const UNCACHED_INPUT_TARGET_PCT = 20;
+  const TOKEN_TYPES = Object.freeze([
+    ["Uncached input", "uncached_input_tokens", "input", COLORS.input],
+    ["Cache read", "cached_input_tokens", "cache_read", COLORS.cacheRead],
+    ["Cache write", "cache_write_tokens", "cache_write", COLORS.cacheWrite],
+    ["Output", "output_tokens", "output", COLORS.output]
+  ]);
+  // Share of processed tokens and of cost per type. A missing field stays null (shown "unknown"), never 0.
+  function tokenTypeShares(scope) {
+    const s = scope && typeof scope === "object" ? scope : {};
+    const t = s.totals && typeof s.totals === "object" ? s.totals : {};
+    const complete = t.cost_complete !== false;
+    const cost = complete ? s.cost_by_type : s.priced_cost_by_type;
+    const costs = cost && typeof cost === "object" ? cost : {};
+    const costSum = [...TOKEN_TYPES.map(([, , key]) => costs[key]), costs.unsplit];
+    const costTotal = costSum.every(measured) ? costSum.reduce((a, b) => a + b, 0) : null;
+    const processed = measured(t.processed_tokens) && t.processed_tokens > 0 ? t.processed_tokens : null;
+    const rows = TOKEN_TYPES.map(([label, tokenKey, costKey, color]) => {
+      const n = t[tokenKey];
+      const tokenPct = processed !== null && measured(n) && n <= processed ? n / processed * MAX_PERCENT : null;
+      const costPct = costTotal ? costs[costKey] / costTotal * MAX_PERCENT : null;
+      return { key: costKey, label, color, tokens: measured(n) ? n : null, tokenPct, costPct };
+    });
+    const input = rows[0];
+    return { rows, costScope: costTotal ? (complete ? "full" : "partial") : "unknown",
+      targetPct: UNCACHED_INPUT_TARGET_PCT,
+      overTarget: [input.tokenPct, input.costPct].some(p => p !== null && p > UNCACHED_INPUT_TARGET_PCT) };
+  }
+  const sharePct = (p) => p === null ? "unknown" : p > 0 && p < 0.1 ? "<0.1%" : p.toFixed(1) + "%";
+  function tokenMixPanel(scope) {
+    const mix = tokenTypeShares(scope);
+    const sec = htmlEl("div", "tok-subsec fwte-mix" + (mix.overTarget ? " is-over-target" : ""));
+    sec.dataset.fwteMix = "1";
+    sec.append(htmlEl("div", "tok-section-title", "Token mix by type"));
+    const head = htmlEl("div", "fwte-mix-row fwte-mix-head");
+    head.append(htmlEl("span", "", "Type"), htmlEl("span", "", "Share of tokens"),
+      htmlEl("span", "", "Share of cost" + (mix.costScope === "partial" ? " (priced subset)" : "")));
+    sec.append(head);
+    for (const row of mix.rows) {
+      const over = row.key === "input" && mix.overTarget;
+      const line = htmlEl("div", "fwte-mix-row" + (over ? " is-over-target" : ""));
+      line.dataset.type = row.key;
+      const name = htmlEl("span", "fwte-mix-name");
+      const dot = htmlEl("span", "tok-split-dot");
+      dot.style.background = row.color;
+      name.append(dot, htmlEl("span", "", row.label));
+      line.append(name, htmlEl("span", "mono", sharePct(row.tokenPct)), htmlEl("span", "mono", sharePct(row.costPct)));
+      sec.append(line);
+    }
+    const input = mix.rows[0];
+    const note = input.tokenPct === null && input.costPct === null
+      ? "Uncached input share is unknown. Target: " + mix.targetPct + "% or less."
+      : mix.overTarget
+        ? "Uncached input is above the " + mix.targetPct + "% target (" + sharePct(input.tokenPct) + " of tokens, " +
+          sharePct(input.costPct) + " of cost)."
+        : "Uncached input is within the " + mix.targetPct + "% target.";
+    sec.append(htmlEl("div", "fwte-mix-note" + (mix.overTarget ? " is-over-target" : ""), note));
+    return sec;
+  }
   /* ---------- assembled chart set ---------- */
   function buildCharts(data, rangeKey) {
     const root = htmlEl("div", "fwte-root");
@@ -47812,6 +47909,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     SVG_NS, GEOM, THRESH, COLORS, COST_TYPES, MESSAGES, CACHE_HIT_OPTIMAL_GOAL_PCT,
     resolveCacheHitGoalPct, buildCharts, trendChart, donutChart, comparisonChart,
     gaugeChart, emptyState, resolveScope, availableRanges, costOf, publish, subscribe,
+    UNCACHED_INPUT_TARGET_PCT, tokenTypeShares, tokenMixPanel,
     getState: () => state, setRefresher, requestRefresh, mount, bindOrbisView,
     orbisView: null
   };
@@ -48023,6 +48121,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           frag.append(sec);
         }
       } catch { /* chart failure leaves KPIs and tables intact */ }
+
+      try {
+        const mix = charts()?.tokenMixPanel(scope);
+        if (mix) frag.append(mix);
+      } catch { /* the mix panel is additive; KPIs and tables stay */ }
 
       const split = complete ? (scope.cost_by_type || scope.priced_cost_by_type)
         : (scope.priced_cost_by_type || scope.cost_by_type);
@@ -50523,6 +50626,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   #tokenEconomicsBody .tok-section-title { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; opacity: .72; margin-bottom: 6px; font-weight: 600; }
   #tokenEconomicsBody .tok-split-bar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: rgba(148,163,184,.18); }
   #tokenEconomicsBody .tok-split-seg { height: 100%; }
+  #tokenEconomicsBody .fwte-mix-row { display: grid; grid-template-columns: minmax(0, 1.4fr) 1fr 1fr; gap: 8px; padding: 4px 0; font-size: 12px; border-bottom: 1px solid rgba(148,163,184,.14); }
+  #tokenEconomicsBody .fwte-mix-head { font-size: 10.5px; text-transform: uppercase; letter-spacing: .05em; opacity: .65; }
+  #tokenEconomicsBody .fwte-mix-name { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+  #tokenEconomicsBody .fwte-mix-row.is-over-target { color: #f87171; font-weight: 600; }
+  #tokenEconomicsBody .fwte-mix-note { margin-top: 6px; font-size: 11.5px; opacity: .8; }
+  #tokenEconomicsBody .fwte-mix-note.is-over-target { opacity: 1; padding: 6px 10px; border-radius: 6px; background: rgba(248,113,113,.10); border-left: 2px solid #f87171; }
   #tokenEconomicsBody .tok-split-legend { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; font-size: 11.5px; opacity: .88; }
   #tokenEconomicsBody .tok-split-item { display: inline-flex; align-items: center; gap: 5px; }
   #tokenEconomicsBody .tok-split-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
@@ -59971,6 +60080,7 @@ function subsCardPreview(item) {
     const op = document.getElementById("orchPage");
     if (op && op.classList.contains("is-docked-main")) refreshOrchSubagentStrip();
   }, 260);
+  window.__fwRefreshOrchSubagentStrip = refreshOrchSubagentStrip;
   const ORCH_SUBAGENT_POLL_MS = 8000;
   fwVisibleInterval(() => {
     if (document.hidden) return;
@@ -69220,18 +69330,19 @@ function fwRecentWork(host, work) {
     if (chat.loading) return;
     chat.loading = true;
     try {
-      const data = await t3Request(chat.path);
+      const data = await t3Request(chat.path + "?max_chars=" + T3_MESSAGE_PAGE_CHARS);
       if (currentT3() !== chat) return;
       if (!Array.isArray(data.messages)) throw new Error("Missing T3 transcript");
-      const snapshot = JSON.stringify([data.messages, data.traces || [], data.subagents || []]);
+      const messages = data.messages.map(m => t3ExpandedMessage(chat, m));
+      const snapshot = JSON.stringify([messages, data.traces || [], data.subagents || []]);
       if (srcTagEl) srcTagEl.textContent = "T3";
       if (chat.snapshot === snapshot) return;
       const stream = isDockedOrch && orchStream ? orchStream : streamEl;
       const top = stream.scrollTop;
       const follow = !chat.snapshot || top + stream.clientHeight >= stream.scrollHeight;
-      const messages = data.messages;
       const restore = window.fwThreadTranscript.captureOpen(stream);
-      renderConversation(chat.tid, chat.thread, messages, Array.isArray(data.subagents) ? data.subagents : [], true, data.traces);
+      renderConversation(chat.tid, chat.thread, messages, Array.isArray(data.subagents) ? data.subagents : [], true, data.traces,
+        (message, button) => expandT3Message(chat, message, button));
       chat.messages = messages;
       reattachWorkingTurn(stream, { ...chat.work, messages }, messages.at(-1));
       restore();
@@ -69244,7 +69355,68 @@ function fwRecentWork(host, work) {
         stream.textContent = "T3 conversation unavailable. Retrying…";
         reattachWorkingTurn(stream, chat.work);
       } else if (srcTagEl) srcTagEl.textContent = "T3 · Refresh failed";
-    } finally { chat.loading = false; }
+    } finally {
+      chat.loading = false;
+      if (chat.repaint) { chat.repaint = false; refreshNativeT3(chat); }
+    }
+  }
+
+  // The page asks for the daemon's per-message cap. A longer message keeps truncated: true.
+  const T3_MESSAGE_PAGE_CHARS = 32768;
+  // An expanded message stays expanded across polls until its length changes.
+  function t3ExpandedMessage(chat, m) {
+    const full = chat.expanded?.get(String(m?.message_id ?? ""));
+    if (!full || full.total_chars !== m.total_chars) return m;
+    return { ...m, truncated: false,
+      content: full.content + (full.truncated ? "\n\n[Message exceeds the daemon's single-message cap]" : "") };
+  }
+  async function expandT3Message(chat, message, button) {
+    const mid = String(message.message_id ?? message.id ?? "");
+    if (!mid || button.disabled) return;
+    button.disabled = true;
+    button.textContent = "Loading full message…";
+    try {
+      const full = await t3Request(chat.path + "/messages/" + encodeURIComponent(mid));
+      if (typeof full.content !== "string") throw new Error("Missing T3 message");
+      (chat.expanded ??= new Map()).set(mid, full);
+      if (currentT3() !== chat) return;
+      if (chat.loading) chat.repaint = true;
+      else await refreshNativeT3(chat);
+    } catch {
+      button.disabled = false;
+      button.textContent = "Couldn't load the full message. Try again";
+    }
+  }
+
+  // Live delegate events (/v1/events/stream) name the run that changed. The
+  // card and strip are then re-read from the canonical /v1 routes.
+  const SUBAGENT_CLOCK_TICK_MS = 1000;
+  const activeChatStream = () => (isDockedOrch && orchStream) ? orchStream : streamEl;
+  async function refreshNativeDelegateCard(taskId) {
+    const tid = activeThreadId;
+    if (!tid || currentT3() || String(tid).startsWith("t3:")) return false;
+    const response = await fetch("/v1/delegates/" + encodeURIComponent(taskId), { credentials: "same-origin", cache: "no-store" });
+    if (!response.ok) return false;
+    const delegate = (await response.json()).delegate;
+    if (!delegate || delegate.parent_thread_id !== tid || activeThreadId !== tid) return false;
+    const stream = activeChatStream();
+    const follow = stream.scrollTop + stream.clientHeight >= stream.scrollHeight;
+    const added = window.fwThreadTranscript.upsertSubagentCard(stream, chatSubagentCard(delegate, false));
+    if (added && follow) stream.scrollTop = stream.scrollHeight;
+    return true;
+  }
+  function onDelegateEvents(changes) {
+    window.__fwRefreshOrchSubagentStrip?.();
+    const chat = currentT3();
+    if (chat) { refreshNativeT3(chat); return; }
+    for (const change of changes) refreshNativeDelegateCard(change.task_id).catch(() => {});
+  }
+  window.__fwOnDelegateEvents = onDelegateEvents;
+  if (!window.FW_DEMO && window.fwDelegateEvents) {
+    window.__fwDelegateEventStream = window.fwDelegateEvents.connect({ onChange: onDelegateEvents });
+  }
+  if (typeof fwVisibleInterval === "function") {
+    fwVisibleInterval(() => window.fwThreadTranscript.tickElapsed(activeChatStream()), SUBAGENT_CLOCK_TICK_MS);
   }
 
   window.__fwCurrentT3 = currentT3;
@@ -69627,7 +69799,7 @@ function fwRecentWork(host, work) {
     targetStream.scrollTop = targetStream.scrollHeight;
   }
 
-  function renderConversation(tid, thread, msgs, delegates, isT3 = false, traces = thread.traces) {
+  function renderConversation(tid, thread, msgs, delegates, isT3 = false, traces = thread.traces, onExpand = null) {
       isT3 = isT3 || String(thread.source).toLowerCase() === "t3" || String(tid).startsWith("t3:");
       msgs = window.fwThreadTranscript.project(msgs, traces, isT3, t3WakeMarkup);
       const loadedIsMain = isMainConsoleThread({ id: tid, role: thread.role });
@@ -69646,7 +69818,8 @@ function fwRecentWork(host, work) {
         const kind = fwThreadMessageKind(m.role);
         const model = m.model || (isT3 && kind === "assistant" ? thread.model || "T3" : "");
         const label = kind === "user" ? "You" : kind === "system" ? "Fleet Watch" : model || m.provider || "Fleet Watch";
-        const row = window.__fwCreateChatEntry(targetStream, kind, label, m.content, {
+        const cut = m.expandable && !onExpand ? " [truncated]" : "";
+        const row = window.__fwCreateChatEntry(targetStream, kind, label, m.content + cut, {
           ...m, model, rag_trace: m.rag_trace || m.metadata?.rag_trace || m.metadata?.rag || m.rag,
           rag_context_preview: m.rag_context_preview || m.metadata?.rag_context_preview,
           snapshot: m.activity?.length ? { transcript: true, traceEvents: m.activity } : null,
@@ -69654,14 +69827,10 @@ function fwRecentWork(host, work) {
         row.dataset.replyThread = tid;
         row.dataset.replyId = m.id ?? m.message_id ?? "";
         row.dataset.streaming = String(Boolean(m.streaming || m.status === "streaming" || m.status === "running"));
+        if (m.expandable && onExpand) row.appendChild(window.fwThreadTranscript.expandControl(m, onExpand));
         targetStream.appendChild(row);
       });
-      delegates.forEach(d => {
-        const open = isT3 && d.child_thread_id
-          ? () => loadThread("t3:" + d.child_thread_id, null, { id: d.child_thread_id, title: d.title, model: d.model })
-          : openInspector;
-        targetStream.appendChild(window.fwThreadTranscript.subagentCard(d, subStatusLabel(d), classifySubStatus(d).tone, open));
-      });
+      delegates.forEach(d => targetStream.appendChild(chatSubagentCard(d, isT3)));
       for (const rec of window.__fwFailedAttachmentRecoveries?.values() || []) {
         if (rec.threadKey !== String(tid) || !rec.message) continue;
         const row = window.__fwCreateChatEntry(targetStream, "system", "Send failed", rec.message, {}, { main: loadedIsMain });
@@ -69669,6 +69838,15 @@ function fwRecentWork(host, work) {
         targetStream.appendChild(row);
       }
       targetStream.scrollTop = targetStream.scrollHeight;
+  }
+
+  // A running card counts up. A finished one shows its final duration.
+  function chatSubagentCard(d, isT3) {
+    const open = isT3 && d.child_thread_id
+      ? () => loadThread("t3:" + d.child_thread_id, null, { id: d.child_thread_id, title: d.title, model: d.model })
+      : openInspector;
+    const info = classifySubStatus(d);
+    return window.fwThreadTranscript.subagentCard(d, subStatusLabel(d), info.tone, open, info.bucket !== "done");
   }
 
   window.__fwLoadChatThread = loadThread;

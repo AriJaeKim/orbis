@@ -12,6 +12,7 @@ mod t3_chat_pagination {
     const STAMP: &str = "2026-01-01T00:00:00.123456Z";
     const PREVIEW_CHARS: usize = 1_200;
     const DETAIL_CHARS: usize = 16_384;
+    const DEFAULT_CHARS: usize = 32 * 1024;
     const FULL_BYTES: usize = 256 * 1024;
 
     struct Online;
@@ -291,7 +292,10 @@ mod t3_chat_pagination {
         assert_eq!(items[1]["total_chars"], DETAIL_CHARS + 1);
         assert_eq!(items[1]["preview"], "\u{1f333}".repeat(PREVIEW_CHARS));
         let preview_page = f.json(THREAD);
-        assert_eq!(preview_page["messages"][2]["content"], "\u{1f333}".repeat(768));
+        assert_eq!(preview_page["messages"][2]["content"], long);
+        assert_eq!(preview_page["messages"][2]["truncated"], false);
+        assert_eq!(preview_page["messages"][3]["truncated"], true);
+        assert_eq!(preview_page["messages"][3]["content"], "a".repeat(DEFAULT_CHARS));
         let small = f.json(&format!("{THREAD}?before_id=d&max_bytes=7"));
         assert_eq!(small["messages"][0]["content"], "\u{1f333}");
         assert_eq!(small["next_before_id"], "c:1");
@@ -321,6 +325,47 @@ mod t3_chat_pagination {
         );
         assert!(!full["content"].as_str().unwrap().contains("example-secret"));
         assert_eq!(f.json(OUTPUTS)["outputs"][0]["preview"], full["content"]);
+    }
+
+    #[test]
+    fn default_page_keeps_long_replies_streaming_state_and_completed_children() {
+        let f = Fixture::new();
+        // Longer than the old 768-character preview and the old 12 KiB page budget.
+        let long = "x".repeat(20_000);
+        f.insert("t:1", "long", STAMP, &long);
+        f.db.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES('live','t:1','assistant',?1,\
+             json_object('text','partial','streaming',json('true')))",
+            [STAMP],
+        )
+        .unwrap();
+        f.db.execute_batch(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES
+             ('done','t:1','completed',5,json_object('title','Finished','model','sol',
+               'startedAt','2026-02-01T00:00:00Z'),'child-done','2026-02-01T00:05:00Z'),
+             ('run','t:1','running',1,json_object('title','Active'),'child-run',NULL);",
+        )
+        .unwrap();
+        let page = f.json(THREAD);
+        let [live, whole] = &page["messages"].as_array().unwrap()[..] else { panic!("{page}") };
+        assert_eq!(live["message_id"], "live");
+        assert_eq!(live["streaming"], true);
+        assert_eq!(whole["content"], long);
+        assert_eq!(whole["truncated"], false);
+        assert_eq!(whole["streaming"], false);
+        let single = f.json(&format!("{THREAD}/messages/live"));
+        assert_eq!(single["streaming"], true);
+        // Active children sort first. Finished ones remain with their timing fields.
+        let [active, finished] = &page["subagents"].as_array().unwrap()[..] else { panic!("{page}") };
+        assert_eq!(active["id"], "run");
+        assert_eq!(active["completed_at"], Value::Null);
+        assert_eq!(active["started_at"], Value::Null);
+        assert_eq!(finished["id"], "done");
+        assert_eq!(finished["status"], "completed");
+        assert_eq!(finished["child_thread_id"], "child-done");
+        assert_eq!(finished["model"], "sol");
+        assert_eq!(finished["started_at"], "2026-02-01T00:00:00Z");
+        assert_eq!(finished["completed_at"], "2026-02-01T00:05:00Z");
     }
 
     #[test]
