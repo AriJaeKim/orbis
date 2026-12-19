@@ -53,6 +53,8 @@
 
   function standalone(parent, line) {
     let path = String(line || "").trim();
+    const attached = /^attached file:\s*(.+)$/i.exec(path);
+    if (attached) return append(parent, attached[1], "Attached image");
     if (path.length >= 2 && ((path.startsWith("`") && path.endsWith("`") && !path.slice(1, -1).includes("`"))
         || (path.startsWith("\"") && path.endsWith("\"") && !path.slice(1, -1).includes("\""))
         || (path.startsWith("'") && path.endsWith("'") && !path.slice(1, -1).includes("'")))) {
@@ -62,7 +64,44 @@
       && append(parent, path, "Local image");
   }
 
-  function zoom(button, image) {
+  function downloadButton(url, name) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "mini-btn fw-media-download";
+    button.textContent = "Download";
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        const response = url.startsWith("data:") ? await fetch(url)
+          : await fwPrivateFetch(url, { cache: "no-store" });
+        if (!response.ok) throw new Error("Image unavailable");
+        const blob = await response.blob();
+        const type = /^image\/(png|jpeg|gif|webp)$/i.exec(blob.type);
+        if (!type) throw new Error("Unsupported image");
+        const base = name.split(/[\\/]/).pop().replace(IMAGE, "")
+          .replace(/[^\p{L}\p{N} _-]/gu, "_").trim().slice(0, 100);
+        const link = document.createElement("a");
+        link.download = (base || "image") + "." + type[1].toLowerCase().replace("jpeg", "jpg");
+        link.href = URL.createObjectURL(blob);
+        try {
+          document.body.append(link);
+          link.click();
+          button.textContent = "Download";
+        } finally {
+          link.remove();
+          // Allow mobile browsers to start reading before releasing the blob.
+          setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+        }
+      } catch {
+        button.textContent = "Retry download";
+      } finally {
+        button.disabled = false;
+      }
+    });
+    return button;
+  }
+
+  function zoom(button, image, url, name) {
     const dialog = document.createElement("dialog");
     dialog.className = "fw-media-zoom";
     dialog.setAttribute("aria-label", image.alt || "Image preview");
@@ -77,7 +116,7 @@
       dialog.remove();
       button.focus();
     }, { once: true });
-    dialog.append(close, image);
+    dialog.append(close, downloadButton(url, name), image);
     document.body.append(dialog);
     dialog.showModal();
   }
@@ -86,7 +125,7 @@
     const path = localPath(raw);
     if (!path) return false;
     const privateMedia = !path.startsWith(UPLOADS);
-    return thumbnail(parent, privateMedia ? MEDIA_PATH + encodeURIComponent(path) : path, alt, privateMedia);
+    return thumbnail(parent, privateMedia ? MEDIA_PATH + encodeURIComponent(path) : path, alt, privateMedia, path);
   }
 
   // T3 message images. The ID is checked here and by v1Route, which builds the
@@ -99,12 +138,12 @@
       if (item?.type !== "image" || !T3_ATTACHMENT_ID.test(item.id)) continue;
       const url = v1Route("getIntegrationsT3AttachmentsId", item.id);
       const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : "T3 image";
-      if (thumbnail(parent, url, name, true)) shown += 1;
+      if (thumbnail(parent, url, name, true, typeof item.name === "string" ? item.name : "")) shown += 1;
     }
     return shown;
   }
 
-  function thumbnail(parent, url, alt, privateMedia) {
+  function thumbnail(parent, url, alt, privateMedia, name = "") {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "fw-media-thumb";
@@ -131,8 +170,9 @@
     }, { once: true });
     image.src = url;
     button.append(image);
-    button.addEventListener("click", () => zoom(button, image));
+    button.addEventListener("click", () => zoom(button, image, url, name));
     parent.appendChild(button);
+    parent.appendChild(downloadButton(url, name));
     return true;
   }
   function parseDocument(raw) {
