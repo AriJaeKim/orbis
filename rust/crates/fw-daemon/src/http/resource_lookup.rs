@@ -201,6 +201,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/prs/settings" => Some(Resource::PrWatchSettings),
         "/v1/prs" => Some(Resource::PrWatches),
         "/v1/prs/watch" => Some(Resource::PrWatchCreate),
+        "/v1/prs/links" => Some(Resource::PrLinkCreate),
         SCHEDULES_PATH => Some(Resource::Schedules),
         HOOK_TIMERS_PATH => Some(Resource::HookTimers),
         crate::sse::SSE_STREAM_PATH => Some(Resource::EventsStream),
@@ -275,6 +276,9 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
             }
             if let Some(id) = path.strip_prefix("/v1/prs/watch/") {
                 return (!id.is_empty() && !id.contains('/')).then_some(Resource::PrUnwatch(id));
+            }
+            if let Some(id) = path.strip_prefix("/v1/prs/links/") {
+                return (!id.is_empty() && !id.contains('/')).then_some(Resource::PrUnlink(id));
             }
             if let Some(rest) = path.strip_prefix("/v1/prs/") {
                 if let Some(id) = rest.strip_suffix("/ci-logs") {

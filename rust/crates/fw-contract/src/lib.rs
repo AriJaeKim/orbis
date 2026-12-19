@@ -184,6 +184,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("PUT", "/v1/prs/settings", Operator, "Enable or disable PR polling", true),
     route("POST", "/v1/prs/watch", Operator, "Watch a pull request", true),
     route("DELETE", "/v1/prs/watch/{id}", Operator, "Stop watching a pull request", true),
+    route("POST", "/v1/prs/links", Operator, "Link a pull request to a thread", true),
+    route("DELETE", "/v1/prs/links/{id}", Operator, "Remove a thread pull request link", true),
     route("GET", "/v1/prs/{id}/ci-logs", Operator, "Read failed check logs", true),
     route("POST", "/v1/prs/{id}/ci-rerun", Operator, "Rerun failed jobs", true),
     route("GET", "/v1/license", Ui, "Read daemon license status", true),

@@ -173,6 +173,8 @@ pub(super) fn representation_for(
         | Resource::PrWatchSettings
         | Resource::PrWatchCreate
         | Resource::PrUnwatch(_)
+        | Resource::PrLinkCreate
+        | Resource::PrUnlink(_)
         | Resource::PrCiLogs(_)
         | Resource::PrCiRerun(_)
         | Resource::SchedulePreview

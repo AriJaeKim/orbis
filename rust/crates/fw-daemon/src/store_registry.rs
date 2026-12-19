@@ -52,6 +52,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("pr_watches_lock", "pr_watches.lock", LockOrLog, "pr_watch", None),
     // The PR outbox shares the completion lock and sequence.
     store!("pr_wake_outbox", "pr-wake-outbox.json", CanonicalJson, "wake_inbox::durable", None),
+    store!("pr_wake_events", "pr-wake-events.json", CanonicalJson, "wake_inbox::durable", None),
     store!("completion_lock", "completion-outbox.lock", LockOrLog, "wake_inbox::durable", None),
     store!("completion_outbox", "completion-outbox.json", CanonicalJson, "wake_inbox::durable", None),
     store!("projects", "projects.json", CanonicalJson, "http::projects", None),

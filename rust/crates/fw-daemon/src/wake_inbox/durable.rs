@@ -1,5 +1,10 @@
 //! The durable delivery boundary is the sequenced inbox, including prompt
 //! acknowledgements. Partial batches are flushed exactly once on restart.
+//!
+//! PR wakes persist in two sidecars that share the completion lock and sequence:
+//! terminal merged/closed wakes in `pr-wake-outbox.json` (the format older binaries read)
+//! and non-terminal check, conflict and review wakes in `pr-wake-events.json`, which older
+//! binaries ignore, so a rollback keeps reading the terminal file.
 use super::*;
 use crate::storage;
 use std::{
@@ -25,26 +30,34 @@ impl Disk {
         self.path.with_file_name("pr-wake-outbox.json")
     }
 
+    fn pr_events_path(&self) -> PathBuf {
+        self.path.with_file_name(PR_EVENTS_FILE)
+    }
+
     fn save(&self, state: &InboxState, previous: Vec<(u64, bool)>) -> io::Result<()> {
         if state.sequence == u64::MAX {
             return Err(storage::invalid("outbox sequence exhausted"));
         }
         let changed = previous != pr_keys(state);
-        let wakes = if changed {
-            let rows: Vec<_> = state.events.iter().filter(|r| terminal_pr(r)).collect();
+        let encode_rows = |keep: fn(&RetainedEvent) -> bool| -> io::Result<Vec<u8>> {
+            let rows: Vec<_> = state.events.iter().filter(|r| keep(r)).collect();
             let bytes = serde_json::to_vec(&rows)?;
             if bytes.len() > MAX_BYTES {
                 return Err(storage::invalid("PR outbox size exceeded"));
             }
-            Some(bytes)
+            Ok(bytes)
+        };
+        let wakes = if changed {
+            Some((encode_rows(terminal_pr)?, encode_rows(nonterminal_pr)?))
         } else {
             None
         };
         // Reserve cursors first under the shared lock. A failed PR write can
         // leave a gap, but rollback binaries will never reuse a PR cursor.
         storage::atomic(&self.path, &encode(state)?, None)?;
-        if let Some(bytes) = wakes {
-            storage::atomic(&self.pr_path(), &bytes, None)?;
+        if let Some((terminal, events)) = wakes {
+            storage::atomic(&self.pr_path(), &terminal, None)?;
+            storage::atomic(&self.pr_events_path(), &events, None)?;
         }
         Ok(())
     }
@@ -55,13 +68,16 @@ fn pr_keys(state: &InboxState) -> Vec<(u64, bool)> {
     state
         .events
         .iter()
-        .filter(|r| terminal_pr(r))
+        .filter(|r| durable_pr(r))
         .map(|r| (r.event.sequence, r.applied_to_prompt))
         .collect()
 }
 
 const VERSION: u8 = 1;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
+const PR_EVENTS_FILE: &str = "pr-wake-events.json";
+/// Unapplied non-terminal PR wakes kept across restarts. Older ones become trimmable history.
+pub(super) const MAX_PENDING_PR_EVENTS: usize = MAX_INBOX_EVENTS / 2;
 
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
@@ -139,7 +155,10 @@ impl Disk {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let pr_available = match self.read_pr(&mut state) {
+        let pr_available = match self
+            .read_pr(&mut state, &self.pr_path(), terminal_pr)
+            .and_then(|()| self.read_pr(&mut state, &self.pr_events_path(), nonterminal_pr))
+        {
             Ok(()) => true,
             Err(err) => {
                 eprintln!("warning: PR wake outbox unavailable: {err}");
@@ -149,8 +168,13 @@ impl Disk {
         Ok((state, pr_available))
     }
 
-    fn read_pr(&self, state: &mut InboxState) -> io::Result<()> {
-        match storage::read(&self.pr_path(), MAX_BYTES) {
+    fn read_pr(
+        &self,
+        state: &mut InboxState,
+        path: &Path,
+        expected: fn(&RetainedEvent) -> bool,
+    ) -> io::Result<()> {
+        match storage::read(path, MAX_BYTES) {
             Ok(bytes) => {
                 let value = fw_core::json::parse_strict(
                     &bytes,
@@ -170,7 +194,7 @@ impl Disk {
                         || seq > state.sequence
                         || delegates.contains(&seq)
                         || crate::threads::validate_id(&row.event.thread_id).is_err()
-                        || !terminal_pr(row)
+                        || !expected(row)
                         || !row.completed_batch_runs.is_empty()
                     {
                         return Err(storage::invalid("invalid PR outbox entry"));
@@ -321,8 +345,36 @@ pub(super) fn terminal_pr(row: &RetainedEvent) -> bool {
         )
 }
 
+/// Check, conflict and review wakes for a watch that is still active.
+pub(super) fn nonterminal_pr(row: &RetainedEvent) -> bool {
+    let payload = &row.event.payload;
+    row.event.kind == KIND_PR_UPDATE
+        && payload["unwatched"] == false
+        && payload["watch_id"].is_string()
+        && matches!(
+            payload["event"].as_str(),
+            Some("checks_passed" | "checks_failed" | "conflict" | "review_changed")
+        )
+}
+
+pub(super) fn durable_pr(row: &RetainedEvent) -> bool {
+    terminal_pr(row) || nonterminal_pr(row)
+}
+
 pub(super) fn is_durable(row: &RetainedEvent) -> bool {
-    !row.completed_batch_runs.is_empty() || terminal_pr(row)
+    !row.completed_batch_runs.is_empty() || durable_pr(row)
+}
+
+/// Sequences of the oldest unapplied non-terminal PR wakes beyond
+/// [`MAX_PENDING_PR_EVENTS`]. They are trimmed like history so the sidecar stays bounded.
+pub(super) fn pr_event_overflow(events: &VecDeque<RetainedEvent>) -> HashSet<u64> {
+    let pending: Vec<u64> = events
+        .iter()
+        .filter(|r| !r.applied_to_prompt && nonterminal_pr(r))
+        .map(|r| r.event.sequence)
+        .collect();
+    let excess = pending.len().saturating_sub(MAX_PENDING_PR_EVENTS);
+    pending.into_iter().take(excess).collect()
 }
 
 fn matches_payload(row: &RetainedEvent) -> bool {
@@ -589,5 +641,52 @@ mod tests {
         let unavailable = WakeInbox::unavailable();
         assert!(complete(&unavailable, "first").is_err());
         assert_eq!(unavailable.latest_sequence(), 0);
+    }
+
+    fn pr_event(event: &str) -> Value {
+        json!({"watch_id":"pr_1", "event":event, "unwatched":false})
+    }
+
+    #[test]
+    fn nonterminal_pr_wakes_survive_restart_once_in_their_own_sidecar() {
+        let dir = temp_root("nonterminal-pr");
+        let first = WakeInbox::open(&dir).unwrap();
+        for event in ["checks_failed", "conflict", "review_changed"] {
+            assert_ne!(first.push("owner", KIND_PR_UPDATE, pr_event(event), "now"), 0);
+        }
+        // Rollback binaries read only the terminal file, which stays free of these rows.
+        let terminal: Vec<Value> =
+            serde_json::from_slice(&std::fs::read(dir.join("pr-wake-outbox.json")).unwrap()).unwrap();
+        assert!(terminal.is_empty());
+        let second = WakeInbox::open(&dir).unwrap();
+        let pending = second.pending_for_prompt("owner");
+        assert_eq!(pending.len(), 3);
+        assert_eq!(pending[0].payload["event"], "checks_failed");
+        second.mark_applied_to_prompt(&HashSet::from([1, 2]));
+        // A peer write merges the acknowledgement; the next restart delivers only the rest.
+        complete(&first, "other-run").unwrap();
+        let restarted = WakeInbox::open(&dir).unwrap();
+        let pending = restarted.pending_for_prompt("owner");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].payload["event"], "review_changed");
+    }
+
+    #[test]
+    fn pending_nonterminal_pr_wakes_are_bounded_and_corrupt_sidecar_fails_closed() {
+        let dir = temp_root("nonterminal-cap");
+        let inbox = WakeInbox::open(&dir).unwrap();
+        inbox
+            .update(&mut inbox.lock_state(), |state| {
+                for _ in 0..MAX_INBOX_EVENTS + 8 {
+                    state.push("owner", KIND_PR_UPDATE, pr_event("checks_failed"), "now".into(), vec![]);
+                }
+            })
+            .unwrap();
+        let restarted = WakeInbox::open(&dir).unwrap();
+        let pending = restarted.pending_for_prompt("owner").len();
+        assert_eq!(pending, MAX_PENDING_PR_EVENTS);
+        std::fs::write(dir.join(PR_EVENTS_FILE), "bad").unwrap();
+        let degraded = WakeInbox::open(&dir).unwrap();
+        assert_eq!(degraded.push("owner", KIND_PR_UPDATE, pr_event("conflict"), "now"), 0);
     }
 }

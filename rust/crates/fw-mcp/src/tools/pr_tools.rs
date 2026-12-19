@@ -20,8 +20,11 @@ pub const CI_LOGS: &str = "ci_logs";
 pub const CI_RERUN: &str = "ci_rerun";
 pub const WATCH_PULL_REQUEST: &str = "watch_pull_request";
 pub const UNWATCH_PULL_REQUEST: &str = "unwatch_pull_request";
-pub const TOOL_NAMES: [&str; 7] = [
+pub const LINK_PULL_REQUEST: &str = "link_pull_request";
+pub const UNLINK_PULL_REQUEST: &str = "unlink_pull_request";
+pub const TOOL_NAMES: [&str; 9] = [
     PR_WATCH, PR_UNWATCH, PR_LIST, CI_LOGS, CI_RERUN, WATCH_PULL_REQUEST, UNWATCH_PULL_REQUEST,
+    LINK_PULL_REQUEST, UNLINK_PULL_REQUEST,
 ];
 
 /// `config.json` block that opts the tools in.
@@ -162,6 +165,31 @@ pub fn descriptors() -> Vec<Value> {
         }),
         watch(WATCH_PULL_REQUEST, &["url", "thread_id"]),
         unwatch(UNWATCH_PULL_REQUEST),
+        json!({
+            "name": LINK_PULL_REQUEST,
+            "description": "Link a GitHub PR to a thread without polling. The link stays listed in pr_list after unwatch or merge.",
+            "annotations": mutating_annotations(false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["url", "thread_id"],
+                "properties": {
+                    "url": {"type": "string", "minLength": 1, "maxLength": MAX_URL_BYTES, "description": "https URL of the pull request."},
+                    "thread_id": id_schema("Thread that owns the link.")
+                }
+            }
+        }),
+        json!({
+            "name": UNLINK_PULL_REQUEST,
+            "description": "Remove a thread PR link by link id. Any watch on the PR is unchanged.",
+            "annotations": mutating_annotations(true, true, false),
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id"],
+                "properties": {"id": id_schema("Link id (prl_...) from pr_list or link_pull_request.")}
+            }
+        }),
     ]
 }
 
@@ -221,7 +249,7 @@ fn optional_u64(
 /// Validate arguments for `name` and build the daemon request.
 pub fn build_request(name: &str, args: &Map<String, Value>) -> Result<PrRequest, BadArguments> {
     match name {
-        PR_WATCH | WATCH_PULL_REQUEST => {
+        PR_WATCH | WATCH_PULL_REQUEST | LINK_PULL_REQUEST => {
             reject_unknown(args, &["url", "thread_id"])?;
             let url = args
                 .get("url")
@@ -245,11 +273,12 @@ pub fn build_request(name: &str, args: &Map<String, Value>) -> Result<PrRequest,
                     body.insert("thread_id".into(), json!(thread));
                 }
             }
+            let link = name == LINK_PULL_REQUEST;
             Ok(PrRequest {
                 method: "POST",
-                route: "/v1/prs/watch".into(),
+                route: if link { "/v1/prs/links" } else { "/v1/prs/watch" }.into(),
                 body: Value::Object(body).to_string(),
-                timeout: GH_TIMEOUT,
+                timeout: if link { LOCAL_TIMEOUT } else { GH_TIMEOUT },
             })
         }
         PR_UNWATCH | UNWATCH_PULL_REQUEST => {
@@ -258,6 +287,16 @@ pub fn build_request(name: &str, args: &Map<String, Value>) -> Result<PrRequest,
             Ok(PrRequest {
                 method: "DELETE",
                 route: format!("/v1/prs/watch/{id}"),
+                body: String::new(),
+                timeout: LOCAL_TIMEOUT,
+            })
+        }
+        UNLINK_PULL_REQUEST => {
+            reject_unknown(args, &["id"])?;
+            let id = required_id(args, "id", "id must be a link id")?;
+            Ok(PrRequest {
+                method: "DELETE",
+                route: format!("/v1/prs/links/{id}"),
                 body: String::new(),
                 timeout: LOCAL_TIMEOUT,
             })
@@ -476,6 +515,14 @@ mod tests {
         assert_eq!(build_request(UNWATCH_PULL_REQUEST, &id).unwrap(),
                    build_request(PR_UNWATCH, &id).unwrap());
         assert_eq!(descriptors()[5]["inputSchema"]["required"], json!(["url","thread_id"]));
+        let url_only = args(json!({"url":url}));
+        assert!(build_request(LINK_PULL_REQUEST, &url_only).is_err(), "links need an owning thread");
+        let link = build_request(LINK_PULL_REQUEST, &input).unwrap();
+        assert_eq!((link.method, link.route.as_str(), link.timeout), ("POST", "/v1/prs/links", LOCAL_TIMEOUT));
+        let unlink = build_request(UNLINK_PULL_REQUEST, &args(json!({"id":"prl_0123456789ab"}))).unwrap();
+        assert_eq!((unlink.method, unlink.route.as_str()), ("DELETE", "/v1/prs/links/prl_0123456789ab"));
+        assert!(build_request(UNLINK_PULL_REQUEST, &args(json!({"id":"../x"}))).is_err());
+        assert_eq!(descriptors()[8]["annotations"]["destructiveHint"], true);
     }
 
     #[test]

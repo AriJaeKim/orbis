@@ -190,6 +190,13 @@ pub(super) struct WatchPrBody {
     pub(super) thread_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LinkPrBody {
+    pub(super) url: String,
+    pub(super) thread_id: String,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CiRerunBody {

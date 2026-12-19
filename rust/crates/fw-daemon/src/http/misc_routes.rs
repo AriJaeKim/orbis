@@ -159,6 +159,22 @@ pub(super) fn respond_pr_watch(
             }
             watcher.unwatch(id).map(|body| (200, body))
         }
+        (Resource::PrLinkCreate, "POST") => {
+            let input: LinkPrBody =
+                match parse_json_body_with_limit(head.body, MAX_PR_WATCH_BODY_BYTES) {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                };
+            watcher
+                .link(&input.url, &input.thread_id, now)
+                .map(|body| (if body["created"] == true { 201 } else { 200 }, body))
+        }
+        (Resource::PrUnlink(id), "DELETE") => {
+            if validate_id(id).is_err() {
+                return error(400, "invalid_id");
+            }
+            watcher.unlink(id).map(|body| (200, body))
+        }
         (Resource::PrCiLogs(id), "GET" | "HEAD") => {
             if validate_id(id).is_err() {
                 return error(400, "invalid_id");

@@ -127,6 +127,9 @@ def evidence(settings, tools):
         details[PLATFORM].append(
             "With PR watching enabled, call `watch_pull_request` with `url` and `thread_id`. The daemon persists the watch "
             "and wakes that thread on check pass or failure, a merge conflict, a new review, merge or closure. "
+            "Check, conflict and review wakes persist in `pr-wake-events.json`, so a restart delivers each once. "
+            "A watch with `thread_id` also links the PR to that thread; the link stays listed by `pr_list` after unwatch "
+            "or merge. `link_pull_request` adds a link without polling; `unlink_pull_request` and the PR Watch panel remove it. "
             "Use the returned `id` for `ci_logs`, `ci_rerun` or `unwatch_pull_request`. The [PR Watch panel](../web/assets/pr_watch_panel.js) "
             "shows polling status and failure logs. Enable or disable polling in Settings → PR Watch & CI Logs. "
             "The primary daemon saves `pr_watch.enabled` and applies it immediately."
