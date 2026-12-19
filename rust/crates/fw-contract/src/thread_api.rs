@@ -97,7 +97,7 @@ pub struct ThreadSummary {
 #[schemars(inline)]
 pub enum ThreadListItem<T> {
     Native(T),
-    Child(ThreadListChild),
+    Child(Box<ThreadListChild>),
 }
 
 #[derive(JsonSchema)]
