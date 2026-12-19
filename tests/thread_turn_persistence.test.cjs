@@ -84,7 +84,7 @@ test("daemon notes render as system rows, not replies", () => {
   assert.equal(kind("user"), "user");
   assert.equal(kind("assistant"), "assistant");
   assert.equal(kind(undefined), "assistant");
-  assert.match(html, /renderConversation\(tid, localThr \|\| \{\}, localMsgs, \[\]\)/);
+  assert.match(html, /renderConversation\(tid, localThr \|\| \{\}, localMsgs, \[\], false, localThr\?\.traces, null,\s*\{ keepDelegates: prevTid === tid, unavailable: true \}\)/);
   assert.match(html, /const kind = fwThreadMessageKind\(m.role\)/);
 });
 

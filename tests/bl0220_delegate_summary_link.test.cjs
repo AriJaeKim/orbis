@@ -105,7 +105,9 @@ test("readActivityThread falls back to /v1/delegates/{id} for native delegate ru
     }
   });
   vm.runInContext(sliceBetween(html, "function delegatePreview(", "function subsCardPreview"), ctx);
-  vm.runInContext(sliceBetween(html, "async function readActivityThread(", "async function openThreadInFullChatById("), ctx);
+  ctx.routes = await import("../web/assets/generated/v1-routes.js");
+  const read = sliceBetween(html, "async function readActivityThread(", "async function openThreadInFullChatById(");
+  vm.runInContext(read.replace('import("./assets/generated/v1-routes.js")', 'routes'), ctx);
 
   const detail = await ctx.readActivityThread("del_3f3fe1f0fd744a1c288d9af3", null);
   assert.deepEqual(calls, ["/v1/delegates/del_3f3fe1f0fd744a1c288d9af3"]);
@@ -115,4 +117,6 @@ test("readActivityThread falls back to /v1/delegates/{id} for native delegate ru
   assert.equal(detail.summary, "Clean worker output");
   assert.equal(detail.messages.length, 1);
   assert.equal(detail.messages[0].content, "Clean worker output");
+  await ctx.readActivityThread("task:2/3", null);
+  assert.equal(calls.at(-1), "/v1/delegates/task%3A2%2F3");
 });

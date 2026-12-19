@@ -37386,9 +37386,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }).then(async (resp) => {
         const data = await resp?.json?.().catch(() => null);
         const steer = data?.steer;
-        if (steer && (steer.target_id !== promptId || steer.requestId !== requestId ||
-            typeof steer.id !== "string" || !steer.id.trim() ||
-            !["active_turn", "next_turn"].includes(data.delivery))) return uncertain();
+        if (steer && !sq?.matchesReceipt?.(data, promptId, requestId)) return uncertain();
         if (!resp?.ok || data?.ok !== true || !steer) {
           const rolledBack = resp?.status === 503 && data?.error?.code === "steer_store_unavailable";
           if (rolledBack || resp?.status === 409 || resp?.status === 413) {
@@ -59552,7 +59550,8 @@ function subsCardPreview(item) {
         }))
       };
     }
-    const delRes = await fetch("/v1/delegates/" + encodeURIComponent(threadId), {
+    const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
+    const delRes = await fetch(V1_ROUTES.getDelegatesId.replace("{id}", encodeURIComponent(threadId)), {
       credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(4000)
     }).catch(() => null);
     if (!delRes || !delRes.ok) return null;
@@ -65038,6 +65037,11 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const snapshot = window.__fwComposerSnapshot?.(true);
     return { thread: snapshot?.thread ?? String(window.__fwActiveChatThreadId || ""), route: snapshot?.route };
   }
+  function matchesReceipt(data, target, requestId) {
+    const steer = data?.steer;
+    return !!target && !!requestId && steer?.target_id === target && steer.requestId === requestId &&
+      typeof steer.id === "string" && !!steer.id.trim() && ["active_turn", "next_turn"].includes(data.delivery);
+  }
   function rememberSteer(promptId, key, requestId) {
     const intent = captureIntent();
     if (promptId && requestId && threadKeyOf(intent.thread) === threadKeyOf(key)) {
@@ -65795,7 +65799,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   window.__fwSteerQueueMode = () => effectiveMode();
   window.__fwSteerQueuePref = () => sendMode;
   window.__fwSteerQueue = {
-    addFollowUp, addLateSteer, rememberSteer, trackSteer, sweep, currentKey, isRunHere,
+    addFollowUp, addLateSteer, rememberSteer, matchesReceipt, trackSteer, sweep, currentKey, isRunHere,
     render: () => { render(); if (needsActivePoll()) scheduleRunPoll(); else stopRunPoll(); },
     tryDrain, onStateChange, isPolling: () => runPollTimer !== null
   };
@@ -65937,7 +65941,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const notes = Array.isArray(data?.notes) ? data.notes.filter(n =>
         typeof n?.text === "string" && typeof n.id === "string") : [];
       for (const n of notes) {
-        if (n.state === "Running" || n.state === "Sending") n.state = "Failed";
+        if (n.state === "Running" || n.state === "Sending") {
+          n.state = n.action === "Steer" ? "Delivery unknown · check thread" : "Failed";
+        }
       }
       threads.set(key, { notes, draft: typeof data?.draft === "string" ? data.draft : "" });
     }
@@ -65967,6 +65973,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const cleanId = String(note.id || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
       note.requestId = "side_" + (cleanId || Date.now().toString(36));
     }
+    let awaitingReceipt = false;
     update(key, note.id, "Sending");
     try {
       if (action === "Queue") {
@@ -65975,9 +65982,13 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         return;
       }
       const turn = window.__fwWorkingTurns ? window.__fwWorkingTurns.get(key) : window.__fwWorkingTurn;
-      const prompt = queue.isRunHere() && (!turn?.threadId || turn.threadId === key) && turn?.promptId;
+      const sameTurn = queue.isRunHere() && (!turn?.threadId || turn.threadId === key);
+      const legacy = !window.__fwWorkingTurns && !turn && window.__fwOrchRunningThreadId === key;
+      const prompt = sameTurn && (turn?.promptId || (legacy && window.__fwActivePromptId));
       if (!prompt && !window.__fwActiveChatThreadId) throw Error();
       note.steerPromptId = prompt || "";
+      save("thread:" + key, thread(key));
+      awaitingReceipt = true;
       queue.rememberSteer?.(prompt, key, note.requestId);
       const target = prompt ? { prompt_id: prompt } : { thread_id: key };
       const response = await fetch("/v1/prompt/steer", {
@@ -65985,17 +65996,36 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...target, message: note.text, requestId: note.requestId })
       });
-      const data = response.ok && await response.json();
-      if (data?.ok !== true || !data.steer?.id || (data.steer.requestId && data.steer.requestId !== note.requestId)) throw Error();
-      note.steerId = data.steer.id;
-      if (prompt && data.delivery === "next_turn") {
-        queue.addLateSteer(prompt, key, note.text, data.steer.id, note.id, note.requestId);
-      } else if (prompt) queue.trackSteer(prompt, key, data.steer.id);
-      update(key, note.id, data.delivery === "next_turn" ? "Queued" : "Pending");
+      const data = await response.json().catch(() => null);
+      if (!response.ok || data?.ok !== true) {
+        awaitingReceipt = !(data?.ok === false || [400, 403, 404, 409, 413, 422, 429].includes(response.status) ||
+          (response.status === 503 && data?.error?.code === "steer_store_unavailable"));
+        throw Error();
+      }
+      if (!queue.matchesReceipt(data, prompt || key, note.requestId)) throw Error();
+      const id = data.steer.id;
+      // A turn-end drain may already have moved this note back into the queue.
+      if (note.state !== "Sending") return note.steerId === id;
+      note.steerId = id;
+      if (data.delivery === "next_turn") {
+        if (prompt) queue.addLateSteer(prompt, key, note.text, id, note.id, note.requestId);
+        update(key, note.id, "Queued");
+      } else {
+        // Queue admission and provider acknowledgement are separate events.
+        update(key, note.id, "Sent");
+        if (prompt && turn?.promptId === prompt) {
+          const accepted = () => {
+            if (note.steerId === id && note.state === "Sent") update(key, note.id, "Steered");
+          };
+          if (turn.acceptedSteers?.has(id)) accepted();
+          else (turn.steerLabels ??= new Map()).set(id, accepted);
+        }
+        if (prompt) queue.trackSteer(prompt, key, id);
+      }
       return true;
     } catch {
       if (note.state === "Sending") {
-        update(key, note.id, "Failed");
+        update(key, note.id, awaitingReceipt ? "Delivery unknown · check thread" : "Failed");
         if (note.steerPromptId) queue.trackSteer(note.steerPromptId, key, note.requestId);
       }
       return false;
