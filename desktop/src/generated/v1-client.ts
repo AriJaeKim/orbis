@@ -153,6 +153,8 @@ export const V1_ROUTES = Object.freeze({
   getUpdaterStatus: "/v1/updater/status",
   getWakeInbox: "/v1/wake/inbox",
   postWorktreesPrune: "/v1/worktrees/prune",
+  getXWatch: "/v1/x-watch",
+  patchXWatch: "/v1/x-watch",
 } as const);
 
 // Callers own authentication, body encoding and runtime validation.
@@ -469,4 +471,8 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getWakeInbox); },
   async postWorktreesPrune<T>(request: Request<"POST", typeof V1_ROUTES.postWorktreesPrune, T>) {
     return request("POST", V1_ROUTES.postWorktreesPrune); },
+  async getXWatch<T>(request: Request<"GET", typeof V1_ROUTES.getXWatch, T>) {
+    return request("GET", V1_ROUTES.getXWatch); },
+  async patchXWatch<T>(request: Request<"PATCH", typeof V1_ROUTES.patchXWatch, T>) {
+    return request("PATCH", V1_ROUTES.patchXWatch); },
 });

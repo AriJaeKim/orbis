@@ -25,6 +25,11 @@
       "mount(\"prWatchPanel\", async (content, run)",
       "/v1/prs"
     ],
+    "Account Watch": [
+      "xWatchPanel",
+      "mount(\"xWatchPanel\", async (content, run)",
+      "/v1/x-watch"
+    ],
     "Turn Events": [
       "turnEventsPanel",
       "mount(\"turnEventsPanel\", async (content, run)",

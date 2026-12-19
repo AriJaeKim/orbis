@@ -8988,6 +8988,36 @@
         "summary": "Prune worktrees",
         "x-audience": "Operator"
       }
+    },
+    "/v1/x-watch": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read account watch status and sanctioned feed sources",
+        "x-audience": "Ui"
+      },
+      "patch": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Edit account watch feed URLs, interval and enablement",
+        "x-audience": "Operator"
+      }
     }
   }
 }

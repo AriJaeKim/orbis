@@ -153,6 +153,7 @@ pub mod updater;
 pub mod usage_limit_recovery;
 pub mod user_facing_errors;
 pub mod wake_inbox;
+mod x_watch;
 pub mod wake_router;
 pub mod web_host_routes;
 pub mod webhook_triggers;

@@ -238,6 +238,7 @@ pub(super) fn representation_for(
         | Resource::CoreVerify
         | Resource::Grants
         | Resource::AgentRules
+        | Resource::XWatch
         | Resource::LoopsCatalog
         | Resource::LoopsToggle
         | Resource::AutoPolicy

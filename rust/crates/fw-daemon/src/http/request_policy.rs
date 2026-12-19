@@ -195,6 +195,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::HookTimerLogs(_) | Resource::ScheduleArtifact(..) => ALLOW,
         Resource::WakeInbox | Resource::PrWatches | Resource::PrCiLogs(_) => ALLOW,
         Resource::PrWatchSettings => "PUT",
+        Resource::XWatch => "GET, HEAD, PATCH",
         Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_) => "POST",
         Resource::PrUnwatch(_) | Resource::PrUnlink(_) => "DELETE",
     }
@@ -305,6 +306,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::Cores => crate::cores::LIMIT,
         Resource::Grants => crate::grants::MAX_BODY_BYTES,
         Resource::AgentRules => crate::agent_rules::MAX_BODY_BYTES,
+        Resource::XWatch => crate::x_watch::MAX_BODY_BYTES,
         Resource::LoopsToggle => MAX_LOOPS_TOGGLE_BODY_BYTES,
         Resource::AutoPolicy => MAX_AUTO_POLICY_BODY_BYTES,
         Resource::AutoClassify => MAX_AUTO_CLASSIFY_BODY_BYTES,
