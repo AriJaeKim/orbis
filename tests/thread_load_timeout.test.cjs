@@ -51,7 +51,7 @@ function makeEl(tag = "div") {
 function createHarness(fetchImpl, { allThreads = [] } = {}) {
   const stream = makeEl("div");
   const rendered = [];
-  const window = { __fwActiveChatThreadId: "main-console" };
+  const window = { fwThreadTranscript: { captureOpen: () => () => {} }, __fwActiveChatThreadId: "main-console" };
   const ctx = vm.createContext({
     window,
     document: {
@@ -81,20 +81,22 @@ function createHarness(fetchImpl, { allThreads = [] } = {}) {
     renderThreadList() {},
     reattachWorkingTurn() {},
     openScheduleAsThread() {},
-    refreshNativeT3() {},
+    T3_THREADS: "/threads",
+    t3Request: fetchImpl,
     formatThreadSource: (t) => t.source || "Native",
     fwPickThreadMessages: (serverMsgs) => serverMsgs,
     fwSyncThreadCache: (cache, tid, msgs) => cache.set(String(tid), msgs),
     budgetConfirmedHistory() {},
-    renderConversation(tid, thread, msgs) {
-      rendered.push({ tid, thread, msgs });
+    renderConversation(tid, thread, msgs, subagents, isT3, traces, expand, subMeta) {
+      rendered.push({ tid, thread, msgs, subagents, traces, subMeta });
       stream.replaceChildren(...msgs.map((m) => Object.assign(makeEl("article"), { textContent: m.content })));
     },
     console,
   });
   const src = require("./chat_thread_selection.cjs")(html)
     + section("  function esc(s) {", "  function setDrawerOpen(open) {")
-    + "let nativeT3 = null;\n"
+    + section("  let nativeT3 = null;", "  function t3WakeMarkup(")
+    + section("  const T3_TRANSCRIPT_CACHE_LIMIT =", "  // Live delegate events")
     + section("  async function loadThread(", "  // Only local turns own a trace")
     + "\nthis.loadThread = loadThread;";
   vm.runInContext(src, ctx);
@@ -290,9 +292,7 @@ test("switching T3 and ad-hoc chats aborts each previous transcript fetch", asyn
     init.signal.addEventListener("abort", () => reject(new Error("aborted")));
   }));
   ctx.T3_THREADS = "/t3";
-  vm.runInContext(section("  async function t3Request(", "  function t3List(")
-    + section("  function currentT3(", "  function bindT3WakeLinks(")
-    + section("  async function refreshNativeT3(", "  function t3ExpandedMessage("), ctx);
+  vm.runInContext(section("  async function t3Request(", "  function t3List("), ctx);
   const first = ctx.loadThread("t3:a", null, { id: "a" });
   const second = ctx.loadThread("adhoc_b");
   assert.equal(signals[0].aborted, true);
@@ -324,4 +324,55 @@ test("T3 first page shares pending work, expires and retries after failure", asy
   assert.equal(calls, 4);
   await ctx.t3ListPage(0, true);
   assert.equal(calls, 5);
+});
+
+test("T3 paints immediately, skips unchanged redraws and ignores late same-ID responses", async () => {
+  const requests = [];
+  const { ctx, stream, rendered } = createHarness(() => new Promise(resolve => requests.push(resolve)));
+  const open = id => ctx.loadThread("t3:" + id, null, { id });
+  const original = { messages: [{ content: "old" }], traces: [{ id: 1 }],
+    subagents: [{ id: "child" }], subagents_total: 2, subagents_truncated: true };
+  const first = open("a");
+  assert.match(stream.textContent, /Loading T3/);
+  requests.shift()(original);
+  await first;
+  const other = open("b");
+  requests.shift()({ messages: [] });
+  await other;
+  stream.textContent = "";
+  const late = open("a");
+  assert.equal(stream.textContent, "");
+  assert.deepEqual(rendered.at(-1), rendered[0]);
+  const stale = requests.shift();
+  const back = open("b");
+  requests.shift()({ messages: [] });
+  await back;
+  const current = open("a");
+  const count = rendered.length;
+  stale({ messages: [{ content: "stale" }] });
+  await late;
+  requests.shift()(original);
+  await current;
+  assert.equal(rendered.length, count);
+  const update = open("a");
+  assert.equal(rendered.at(-1).msgs[0].content, "old");
+  requests.shift()({ messages: [{ content: "new" }] });
+  await update;
+  assert.equal(rendered.at(-1).msgs[0].content, "new");
+});
+
+test("T3 evicts the least recently viewed thread after 16 entries", async () => {
+  const { ctx, rendered } = createHarness(async () => ({ messages: [] }));
+  const open = id => ctx.loadThread("t3:" + id, null, { id: String(id) });
+  for (let i = 0; i < 16; i++) await open(i);
+  await open(0);
+  await open(16);
+  const count = rendered.length;
+  const hit = open(0);
+  assert.equal(rendered.length, count + 1);
+  await hit;
+  const miss = open(1);
+  assert.equal(rendered.length, count + 1);
+  await miss;
+  assert.equal(rendered.length, count + 2);
 });

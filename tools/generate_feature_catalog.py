@@ -220,7 +220,9 @@ def evidence(settings, tools):
         "`revalidate_and_decide` handles provider selections, which GLiClass "
         "never makes.",
         "The T3 bridge reads SQLite projections in read-only mode and delivers messages through the installed CLI. "
-        "Native chat polls send the active thread ETag and skip transcript parsing and rendering on HTTP 304.",
+        "Native chat polls send the active thread ETag and skip transcript parsing and rendering on HTTP 304. "
+        "The web client displays the last transcript for up to 16 recently viewed T3 threads "
+        "while refreshing from the daemon. This cache lives only in page memory.",
         "Custom core verification checks an HTTP health endpoint, connects to a Unix socket or checks for an executable binary without launching it.",
     ])
     dedup = ROOT / "tools/research_dedup.py"

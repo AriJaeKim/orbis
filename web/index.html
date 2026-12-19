@@ -69378,6 +69378,31 @@ function fwRecentWork(host, work) {
     });
   }
 
+  const T3_TRANSCRIPT_CACHE_LIMIT = 16;
+  const t3Transcripts = new Map();
+  function paintNativeT3(chat, transcript) {
+    const { messages, snapshot, traces, subagents, subMeta } = transcript;
+    const stream = isDockedOrch && orchStream ? orchStream : streamEl;
+    const top = stream.scrollTop;
+    const follow = !chat.snapshot || top + stream.clientHeight >= stream.scrollHeight;
+    const restore = chat.snapshot ? window.fwThreadTranscript.captureOpen(stream) : null;
+    renderConversation(chat.tid, chat.thread, messages, subagents, true, traces,
+      (message, button) => expandT3Message(chat, message, button),
+      subMeta);
+    chat.messages = messages;
+    reattachWorkingTurn(stream, { ...chat.work, messages }, messages.at(-1));
+    restore?.();
+    stream.scrollTop = follow ? stream.scrollHeight : top;
+    chat.snapshot = snapshot;
+
+    // Touch on cached paints and successful refreshes. Keep request state local to each selection.
+    t3Transcripts.delete(chat.id);
+    t3Transcripts.set(chat.id, transcript);
+    if (t3Transcripts.size > T3_TRANSCRIPT_CACHE_LIMIT) {
+      t3Transcripts.delete(t3Transcripts.keys().next().value);
+    }
+  }
+
   async function refreshNativeT3(chat, force = false) {
     if (chat.loading) return;
     chat.loading = true;
@@ -69393,22 +69418,13 @@ function fwRecentWork(host, work) {
       const messages = data.messages.map(m => t3ExpandedMessage(chat, m));
       const snapshot = JSON.stringify([messages, data.traces || [], data.subagents || [], data.subagents_total ?? null, data.subagents_truncated === true]);
       if (srcTagEl) srcTagEl.textContent = "T3";
-      if (chat.snapshot === snapshot) {
-        chat.etag = poll.etag;
-        return;
+      if (chat.snapshot !== snapshot) {
+        paintNativeT3(chat, {
+          messages, snapshot, traces: data.traces,
+          subagents: Array.isArray(data.subagents) ? data.subagents : [],
+          subMeta: { total: data.subagents_total, truncated: data.subagents_truncated === true },
+        });
       }
-      const stream = isDockedOrch && orchStream ? orchStream : streamEl;
-      const top = stream.scrollTop;
-      const follow = !chat.snapshot || top + stream.clientHeight >= stream.scrollHeight;
-      const restore = window.fwThreadTranscript.captureOpen(stream);
-      renderConversation(chat.tid, chat.thread, messages, Array.isArray(data.subagents) ? data.subagents : [], true, data.traces,
-        (message, button) => expandT3Message(chat, message, button),
-        { total: data.subagents_total, truncated: data.subagents_truncated === true });
-      chat.messages = messages;
-      reattachWorkingTurn(stream, { ...chat.work, messages }, messages.at(-1));
-      restore();
-      stream.scrollTop = follow ? stream.scrollHeight : top;
-      chat.snapshot = snapshot;
       chat.etag = poll.etag;
     } catch {
       if (currentT3() !== chat) return;
@@ -69640,8 +69656,13 @@ function fwRecentWork(host, work) {
       if (titleEl) titleEl.textContent = title;
       if (orchTitleEl) orchTitleEl.textContent = title;
       if (srcTagEl) srcTagEl.textContent = "T3";
-      tsDirect.textContent = "Loading T3 conversation…";
-      reattachWorkingTurn(tsDirect, nativeT3.work);
+      const cached = t3Transcripts.get(nativeT3.id);
+      if (cached) {
+        paintNativeT3(nativeT3, cached);
+      } else {
+        tsDirect.textContent = "Loading T3 conversation…";
+        reattachWorkingTurn(tsDirect, nativeT3.work);
+      }
       window.__fwSyncComposerButtons?.();
       return refreshNativeT3(nativeT3);
     }
