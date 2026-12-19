@@ -160,7 +160,8 @@ impl Journal {
                 )?;
             }
         }
-        // Children interrupted above, or waiting past the bound, become `lost`.
+        // Non-child dependencies waiting past the bound become `lost`. Child rows wait
+        // for `reconcile_dependencies`, after completion recovery.
         dependencies::reconcile_all(&db, Utc::now())?;
         db.commit()?;
         Ok(Self(Mutex::new(connection), dir.to_path_buf(), Default::default()))

@@ -164,6 +164,8 @@ fn effective(
     match run {
         // Its completion is on the way to the parent's inbox: keep waiting.
         Some(ChildRun::Delivering) => return stored,
+        // The store could not be read: no evidence either way.
+        Some(ChildRun::Unknown) => return stored,
         // Terminal and acknowledged, yet never recorded as delivered here.
         Some(ChildRun::Ended) => return DependencyStatus::Lost,
         Some(ChildRun::Missing) if older_than(created_at, MISSING_CHILD_GRACE_SECONDS) => {
@@ -283,10 +285,12 @@ pub(super) fn cancel_for_parent(db: &Transaction<'_>, parent_prompt_id: &str) ->
     )
 }
 
-/// Reconcile every pending row without the delegate store. Run once when the
-/// journal opens; `Journal::reconcile_dependencies` adds the store's view.
+/// Reconcile every pending row except child delegates. Run once when the journal
+/// opens, before startup completion recovery: a child whose completion is still
+/// owed must not be marked lost before recovery delivers it. Child rows are left
+/// to `Journal::reconcile_dependencies`, which runs after recovery with the probe.
 pub(super) fn reconcile_all(db: &Transaction<'_>, now: DateTime<Utc>) -> rusqlite::Result<usize> {
-    reconcile(db, "1=1", &[], now, &ChildRuns::new())
+    reconcile(db, "d.dep_kind<>'child_delegate'", &[], now, &ChildRuns::new())
 }
 
 /// Close the open runtime requests bound to a cancelled parent turn.

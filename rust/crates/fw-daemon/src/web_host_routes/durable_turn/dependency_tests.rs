@@ -208,6 +208,9 @@ fn dependency_lost_child_is_bounded() {
     assert_eq!(state(&journal), SettlementState::WaitingForDependencies);
     drop(journal);
     let journal = Journal::open(&root).unwrap();
+    // Opening the journal leaves child rows to the reconciliation after recovery.
+    assert_eq!(status_of(&journal, PROMPT, Kind::ChildDelegate, "child-dies").as_deref(), Some("pending"));
+    assert_eq!(journal.reconcile_dependencies().unwrap(), 1);
     assert_eq!(status_of(&journal, PROMPT, Kind::ChildDelegate, "child-dies").as_deref(), Some("lost"));
     assert_eq!(state(&journal), SettlementState::WaitingForDependencies);
     // A pending dependency past the bound reads `lost` before and after it is persisted.
@@ -436,7 +439,8 @@ fn delegate_service(
         false,
         journal.map(|journal| child_delivery_recorder(Arc::clone(journal))),
     );
-    svc.create_thread(
+    // A restarted service finds the parent already stored.
+    let _ = svc.create_thread(
         crate::threads::NewThread {
             id: Some(PARENT.into()),
             title: "Parent".into(),
@@ -445,8 +449,8 @@ fn delegate_service(
             project_id: None,
         },
         Utc::now(),
-    )
-    .unwrap();
+    );
+    assert!(svc.get_thread(PARENT).is_ok());
     if let Some(journal) = journal {
         journal.set_child_probe(delegate_store_probe(svc.thread_store()));
     }
@@ -508,4 +512,27 @@ fn dependency_lost_child_uses_real_delegate_store() {
     backdate(&journal, "d-missing", MISSING_CHILD_GRACE_SECONDS + 1);
     assert_eq!(journal.reconcile_dependencies().unwrap(), 1);
     assert_eq!(state(&journal), SettlementState::Settled);
+}
+
+#[test]
+fn dependency_owed_child_survives_restart_until_recovery_delivers() {
+    let (root, journal) = journal("dependency-restart-owed");
+    let journal = Arc::new(journal);
+    // The child finishes while no journal hook is installed: its completion is
+    // in the inbox, but the run stays unacknowledged so delivery is still owed.
+    let (svc, stub) = delegate_service(&root, None);
+    journal.register_dependency(PARENT, PROMPT, Kind::ChildDelegate, "d-owed").unwrap();
+    start_child(&svc, "d-owed");
+    stub.finish_success("d-owed", "done").unwrap();
+    svc.thread_store().lock().unwrap().set_delivery_pending_for_test("d-owed");
+    backdate(&journal, "d-owed", MAX_PENDING_DEPENDENCY_SECONDS + 1);
+    drop((svc, stub, journal));
+    // Restart order: journal first, then the service recovers owed completions.
+    let journal = Arc::new(Journal::open(&root).unwrap());
+    assert_eq!(status_of(&journal, PROMPT, Kind::ChildDelegate, "d-owed").as_deref(), Some("pending"));
+    let (svc, _stub) = delegate_service(&root, Some(&journal));
+    assert_eq!(status_of(&journal, PROMPT, Kind::ChildDelegate, "d-owed").as_deref(), Some("delivered"));
+    assert_eq!(journal.reconcile_dependencies().unwrap(), 0);
+    assert_eq!(state(&journal), SettlementState::WaitingForDependencies);
+    drop(svc);
 }
