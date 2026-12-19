@@ -54,7 +54,7 @@ test("working trace replaces provider, model and effort on fallback", () => {
     "const latestWorkSnapshot = null, fwViewedTurnKey = () => 1, cModel = {}; let fwResolvedRoute;",
     section("const FW_PROVIDER_LABELS =", "// Replace the pre-route guess"),
     'const kind = "status", title = "", detail = "";',
-    section("const executedRoute = typeof fwRouteFromTraceEvent", 'if (kind === "done")'),
+    section("const executedRoute = typeof fwRouteFromTraceEvent", 'const terminal = kind === "done"'),
     "return cModel.textContent;"
   ].join("\n"));
   const turn = { key: 1 };

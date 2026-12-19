@@ -35066,7 +35066,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         iconEl.innerHTML = meta.svg;
       }
       const titleEl = det.querySelector(".fw-trace-title");
-      if (titleEl) titleEl.textContent = title;
+      if (titleEl) titleEl.textContent = ev.preview ? title + " \u00b7 " + ev.preview : title;
 
       const badgeEl = det.querySelector(".fw-trace-badge");
       if (badgeEl) {
@@ -35593,6 +35593,18 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       wrap.append(top, meta, traceFeed, thinkDetails, tasksDetails);
 
       let traceScrollPending = false;
+      let executionPhase = "";
+      function setExecutionPhase(phase) {
+        if (phase === executionPhase) return;
+        executionPhase = phase;
+        phaseBadge.textContent = phase;
+        latestWorkSnapshot.phase = phase;
+        const task = latestWorkSnapshot.tasks.find(t => t.label.startsWith("Model execution ("));
+        if (task) {
+          task.detail = phase;
+          renderTasksList(latestWorkSnapshot.tasks);
+        }
+      }
       let tracePinnedTop = null;
       function followTrace() {
         traceScrollPending = false;
@@ -35613,6 +35625,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         let status = String(raw.status || (kind === "error" ? "error" : (kind === "done" || kind === "tool_result" ? "ok" : "running"))).toLowerCase();
         let title = String(raw.title || raw.stage || raw.name || (kind === "delta" ? "Streaming output" : kind)).trim();
         let detail = String(raw.detail ?? raw.text ?? raw.delta ?? "");
+        if (kind === "thinking" && detail.trim() === "Planning next step") return;
+        if (kind === "tool_result") {
+          if (status === "failed" || raw.ok === false) status = "error";
+          const output = raw.stdout || raw.aggregated_output || raw.stderr;
+          if (output && !detail.includes(output)) detail = [detail, output].filter(Boolean).join("\n");
+        }
         const evId = raw.call_id || raw.tool_call_id || raw.id || raw.event_id || "";
         if (kind === "rag") {
           const outcome = String(raw.rag_status || detail.match(/\bstatus=(\w+)/i)?.[1] || status).toLowerCase();
@@ -35669,17 +35687,22 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           }
         }
 
-        if (kind === "done") {
-          traceEvents.forEach((prev) => {
-            if (prev.status === "running") {
-              prev.status = "ok";
-              if (prev._el) updateTraceRowElement(prev._el, prev);
-            }
-          });
+        const terminal = kind === "done" || kind === "error";
+        if (terminal || ["thinking", "status", "tool_call", "tool_result"].includes(kind) ||
+            (kind === "delta" && traceEvents.at(-1)?.kind !== "delta")) {
+          for (const prev of traceEvents) {
+            if (prev.status !== "running" || (!terminal && !["thinking", "status"].includes(prev.kind))) continue;
+            prev.status = terminal && status === "error" ? "error" : "ok";
+            if (prev._el) updateTraceRowElement(prev._el, prev);
+          }
         }
 
         const rowKey = evId && (kind === "delta" || kind === "done" ? kind + ":" + evId : String(evId));
         let target = rowKey ? traceRowById.get(rowKey) : null;
+        if (kind === "tool_result" && !evId) {
+          const open = row => row.kind === "tool_call" && row.status === "running";
+          target = traceEvents.find(row => open(row) && row.title === title) || traceEvents.find(open);
+        }
         if (!target && kind === "delta" && traceEvents.length) {
           const last = traceEvents[traceEvents.length - 1];
           if (last && last.kind === "delta" && last.status === "running" && !last.id && !evId) {
@@ -35687,7 +35710,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           }
         }
 
-        if (target) {
+        if (kind === "tool_result" && target?.kind === "tool_call") {
+          const command = target.command ?? target.detail;
+          target.command = command;
+          target.status = status;
+          target.detail = [command, detail !== command && detail].filter(Boolean).join("\n");
+          target.preview = detail !== command ? detail.replace(/\s+/g, " ").slice(0, 120) : "";
+          if (target._el) updateTraceRowElement(target._el, target);
+        } else if (target) {
           if (title && kind !== "delta") target.title = title;
           if (detail) {
             target.detail = kind === "delta" ? (target.detail || "") + detail : detail;
@@ -35703,6 +35733,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           traceFeed.appendChild(rowEl);
         }
 
+        if (kind === "tool_call" || kind === "tool_result") {
+          setExecutionPhase(traceEvents.some(row => row.kind === "tool_call" && row.status === "running")
+            ? "Running tool" : "Executing");
+        } else if (kind === "thinking") setExecutionPhase("Thinking");
+        else if (kind === "delta") setExecutionPhase("Responding");
+        else if (kind === "status" && /^(Running .+ CLI|Session \u00b7)/i.test(title)) setExecutionPhase("Executing");
         traceFeed.hidden = traceEvents.length === 0;
         fwRecentWork(wrap, { traceEvents });
         if (traceEvents.length > 0 && !thinkDetails.dataset.userToggled) {
@@ -36105,7 +36141,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
           // Build real Thinking / Phase / Telemetry lines
           const thinkingLines = [];
-          const phaseStr = (statusData && (statusData.phase || statusData.stage || statusData.status_text))
+          const phaseStr = executionPhase || (statusData && (statusData.phase || statusData.stage || statusData.status_text))
             || (liveDataSnap && liveDataSnap.prompt_trace && liveDataSnap.prompt_trace.phase)
             || (statusData && statusData.connected ? "Executing" : "Routing");
           phaseBadge.textContent = String(phaseStr).slice(0, 28);
@@ -82000,7 +82036,8 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       if (result && idx >= 0 && (events[idx].kind === "tool_call" || openTool(events[idx]))) {
         const call = events[idx];
         events[idx] = { ...call, status: /^(error|failed)$/i.test(ev.status) ? "error" : "done",
-          detail: ev.detail || call.detail, elapsed_ms: ev.elapsed_ms ?? call.elapsed_ms };
+          detail: [call.detail, ev.detail !== call.detail && ev.detail].filter(Boolean).join("\n"),
+          elapsed_ms: ev.elapsed_ms ?? call.elapsed_ms };
         kind = "tool_result";
       } else if (evId) {
         if (idx >= 0) {
@@ -82045,13 +82082,14 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         const st = String(row.status || "").toLowerCase();
         return !st || /^(running|active|working|in_progress|started|pending)$/.test(st);
       };
-      if (providerStart || isTerminalEv) {
+      if (providerStart || isTerminalEv || ["thinking", "tool_call", "tool_result"].includes(kind) ||
+          (kind === "delta" && last?.kind !== "delta")) {
         const terminalRowStatus = (evFailed || traceState.current.status === "failed") ? "error" : "done";
         events.forEach((row, i) => {
           if (row === ev) return;
           if (isTerminalEv) {
             if (isOpenRow(row)) events[i] = { ...row, status: terminalRowStatus };
-          } else if (running(row) && row.kind === "status" && (!evId || row.id !== evId)) {
+          } else if (running(row) && ["status", "thinking"].includes(row.kind) && (!evId || row.id !== evId)) {
             events[i] = { ...row, status: "done" };
           }
         });

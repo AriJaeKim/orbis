@@ -224,9 +224,8 @@ test("command previews do not echo and only a quiet rg exit 1 means no matches",
   emit(6, { ...result, title: ">_ git status (exit 1)", detail: "git status" });
   const rows = window.__fwWorkingTurn.snapshot.traceEvents;
   assert.equal(rows[0].title, "Command");
-  assert.equal(rows[0].detail, cmd);
-  assert.equal(rows[1].detail, "No matches");
-  assert.deepEqual(Array.from(rows, e => e.status), ["running", "info", "error", "error", "error", "error"]);
+  assert.equal(rows[0].detail, cmd + "\nNo matches");
+  assert.deepEqual(Array.from(rows, e => e.status), ["info", "error", "error", "error", "error"]);
 });
 
 test("rg exit 1 preserves diagnostics prefixed by the command", () => {
@@ -244,4 +243,39 @@ test("equivalent terminal events with distinct sequence numbers render once per 
   emit(1, done);
   emit(2, { ...done });
   assert.deepEqual(Array.from(window.__fwWorkingTurn.snapshot.traceEvents, e => e.detail), ["Finished tests"]);
+});
+
+test("live Gemini steps settle, suppress empty planning and update the execution task", () => {
+  const { window, emit, store } = harness();
+  const snap = window.__fwWorkingTurn.snapshot;
+  const task = { label: "Model execution (Gemini)", detail: "Routing", status: "active" };
+  snap.tasks.push(task);
+  emit(1, { kind: "status", title: "Running gemini CLI" });
+  emit(2, { kind: "status", title: "Session \u00b7 gemini-4-neon" });
+  for (const seq of [3, 4]) emit(seq, { kind: "thinking", detail: "Planning next step" });
+  emit(5, { kind: "thinking", detail: "Checking files" });
+  assert.equal(task.detail, "Thinking");
+  emit(6, { kind: "tool_call", title: ">_ git status", detail: "git status" });
+  assert.equal(task.detail, "Running tool");
+  assert.deepEqual(Array.from(store.getSnapshot().events, e => e.status), ["done", "done", "done", "running"]);
+  emit(7, { kind: "tool_result", title: "run_command", detail: "0.77s", stdout: "clean\n" + "x".repeat(200) });
+  const rows = snap.traceEvents;
+  assert.deepEqual(Array.from(rows, e => e.status), ["ok", "ok", "ok", "ok"]);
+  assert.match(rows[3].preview, /^0\.77s clean/);
+  assert.equal(rows[3].preview.length, 120);
+  assert.equal(rows[3].detail, "git status\n0.77s\nclean\n" + "x".repeat(200));
+  emit(8, { kind: "delta", detail: "Ready" });
+  assert.equal(task.detail, "Responding");
+});
+
+test("parallel Gemini results preserve command identity and failures", () => {
+  const { window, emit } = harness();
+  for (const id of [1, 2]) emit(id, { kind: "tool_call", tool_call_id: "agy-step-" + id,
+    title: ">_ cmd" + id, detail: "cmd" + id });
+  emit(3, { kind: "tool_result", tool_call_id: "agy-step-2", status: "error", detail: "0.20s\nfailed" });
+  const snap = window.__fwWorkingTurn.snapshot;
+  assert.equal(snap.phase, "Running tool");
+  emit(4, { kind: "tool_result", tool_call_id: "agy-step-1", detail: "0.45s" });
+  assert.deepEqual(Array.from(snap.traceEvents, e => [e.status, e.detail]),
+    [["ok", "cmd1\n0.45s"], ["error", "cmd2\n0.20s\nfailed"]]);
 });
