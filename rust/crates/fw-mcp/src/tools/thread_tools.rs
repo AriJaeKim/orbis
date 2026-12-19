@@ -29,7 +29,10 @@ const SUMMARY_CURSOR_LEN: usize = SUMMARY_OFFSET_LEN + 64;
 
 pub(super) fn tool(name: &str) -> Value {
     match name {
-        "thread_list" => descriptor(name, "List full local threads by default. Use view=summary for metadata and include_children=true for child links. Pass next_cursor as cursor with the same view, filters and limit.",
+        "thread_list" => descriptor(name, concat!(
+            "List full local threads by default. Use view=summary for metadata and ",
+            "include_children=true for child links. Pass next_cursor as cursor with the same view, filters and limit."
+        ),
             json!({"project":string(64),"limit":integer(1,1000),"archived":boolean(),
                 "view":{"type":"string","enum":["full","summary"]},"include_children":boolean(),
                 "cursor":{"type":"string","minLength":SUMMARY_CURSOR_LEN,"maxLength":SUMMARY_CURSOR_LEN}}), &[], true, false),
@@ -49,7 +52,10 @@ pub(super) fn tool(name: &str) -> Value {
             &["title","provider","model"], false, false),
         "thread_send" => descriptor(name, "Run a prompt in an existing thread with recent history. Wait for the enabled harness to reply.",
             json!({"id":id(),"prompt":string(8192),"effort":string(64)}), &["id","prompt"], false, false),
-        "thread_interrupt" => descriptor(name, "Request interruption of the active prompt. Pass expected_prompt_id to avoid interrupting a replacement turn. Omit it to stop whatever is running.",
+        "thread_interrupt" => descriptor(name, concat!(
+            "Request interruption of the active prompt. Pass expected_prompt_id to avoid ",
+            "interrupting a replacement turn. Omit it to stop whatever is running."
+        ),
             json!({"id":id(),"expected_prompt_id":{"type":"string","minLength":1,
                 "maxLength":MAX_THREAD_ID_LEN,"pattern":OUTPUT_ID_PATTERN}}), &["id"], false, true),
         "thread_organize" => descriptor(name, "Rename, pin, archive or settle a thread. Settled suppresses automatic recovery. Set false to undo. Supply at least one change.",
