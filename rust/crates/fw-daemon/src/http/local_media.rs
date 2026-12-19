@@ -119,10 +119,14 @@ fn respond_with_home(
         .chain(dirs)
         .chain(roots.project_paths().cloned())
         .chain(project_workspaces(policy_dir));
-    let Some(root) = allowed.find(|base| base.parent().is_some() && path_within_root(path, base)) else {
-        return error(403, "media_denied");
+    let (root, brain) = match allowed.find(|base| base.parent().is_some() && path_within_root(path, base)) {
+        Some(root) => (root, false),
+        None => match brain_media_roots(home).into_iter().find(|base| path_within_root(path, base)) {
+            Some(root) => (root, true),
+            None => return error(403, "media_denied"),
+        },
     };
-    let Some((mime, body)) = read_image(path, &root, roots, policy_dir) else {
+    let Some((mime, body)) = read_image(path, &root, brain, roots, policy_dir) else {
         return error(403, "media_denied");
     };
     let mut headers = base_headers(MEDIA_CACHE);
@@ -148,6 +152,35 @@ fn project_workspaces(state_dir: Option<&Path>) -> Vec<PathBuf> {
         .filter_map(|row| row["workspace"].as_str())
         .filter(|raw| crate::personal_rag::valid_path(raw))
         .map(PathBuf::from)
+        .filter(|path| storage::verify_dir_no_reparse(path).is_ok() && path.is_dir())
+        .collect()
+}
+
+/// Maximum provider-instance folders scanned under `.t3/userdata/providers/antigravity`.
+const MAX_BRAIN_PROVIDER_DIRS: usize = 64;
+
+/// Antigravity writes generated images under `brain/<conversation>/`. The `brain` folder
+/// itself is the root, so the dot folders above it (`.gemini`, `.t3`) never reach the
+/// segment checks. Only existing, non-reparse directories are returned.
+fn brain_media_roots(home: Option<&Path>) -> Vec<PathBuf> {
+    let Some(home) = home.filter(|h| h.is_absolute()) else {
+        return Vec::new();
+    };
+    let mut candidates = vec![home.join(".gemini").join("antigravity").join("brain")];
+    let providers = home.join(".t3").join("userdata").join("providers").join("antigravity");
+    if storage::verify_dir_no_reparse(&providers).is_ok()
+        && let Ok(entries) = fs::read_dir(&providers)
+    {
+        candidates.extend(
+            entries
+                .flatten()
+                .take(MAX_BRAIN_PROVIDER_DIRS)
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink()))
+                .map(|entry| entry.path().join("antigravity-acp").join("brain")),
+        );
+    }
+    candidates
+        .into_iter()
         .filter(|path| storage::verify_dir_no_reparse(path).is_ok() && path.is_dir())
         .collect()
 }
@@ -186,6 +219,7 @@ fn path_within_root(path: &Path, base: &Path) -> bool {
 fn read_image(
     path: &Path,
     root: &Path,
+    brain: bool,
     roots: &WorkspaceRoots,
     policy_dir: Option<&Path>,
 ) -> Option<(&'static str, Vec<u8>)> {
@@ -197,7 +231,9 @@ fn read_image(
         "webp" => MIME_WEBP,
         _ => return None,
     };
-    for part in path.components() {
+    // A brain root sits under a dot folder on purpose; only the segments below it are checked.
+    let checked = if brain { path.strip_prefix(root).ok()? } else { path };
+    for part in checked.components() {
         if let Component::Normal(name) = part {
             let name = name.to_str()?;
             let lower = name.to_ascii_lowercase();
@@ -260,6 +296,8 @@ mod tests {
         0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0, 1, 5,
         1, 1, 39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
     ];
+    // JPEG magic bytes (SOI + JFIF APP0 marker); the server checks the signature only.
+    const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 0, 0xFF, 0xD9];
 
     fn request(
         path: &Path,
@@ -454,9 +492,9 @@ mod tests {
             .status,
             403
         );
-        assert!(read_image(&valid, &root, &roots, None).is_some());
+        assert!(read_image(&valid, &root, false, &roots, None).is_some());
         fs::write(dir.path().join("file-policy.json"), b"{}invalid").unwrap();
-        assert!(read_image(&valid, &root, &roots, Some(dir.path())).is_none());
+        assert!(read_image(&valid, &root, false, &roots, Some(dir.path())).is_none());
     }
 
     #[test]
@@ -587,5 +625,53 @@ mod tests {
             get("%USERPROFILE%/Documents/Yura/shot.png", Some(Path::new("relative"))).status,
             403
         );
+    }
+
+    /// Antigravity image-generator output under `brain/<conv>/` is served; anything else
+    /// under `.t3` or `.gemini` stays denied.
+    #[test]
+    fn brain_generated_images_are_allowed_and_nothing_else_under_dot_folders() {
+        let dir = TempDir::new("fw-brain-media");
+        let home = dir.path().join("home");
+        let t3 = home.join(".t3").join("userdata");
+        let t3_brain = t3
+            .join("providers")
+            .join("antigravity")
+            .join("abc123")
+            .join("antigravity-acp")
+            .join("brain");
+        let gem_brain = home.join(".gemini").join("antigravity").join("brain");
+        fs::create_dir_all(t3_brain.join("conv1")).unwrap();
+        fs::create_dir_all(gem_brain.join("conv2")).unwrap();
+        fs::write(t3_brain.join("conv1").join("cat.jpg"), JPEG).unwrap();
+        fs::write(gem_brain.join("conv2").join("cat.png"), PNG).unwrap();
+        fs::write(t3_brain.join("conv1").join("notes.png"), b"not an image").unwrap();
+        fs::write(t3.join("statev2.sqlite"), b"SQLite format 3").unwrap();
+        fs::write(t3.join("secret.png"), PNG).unwrap();
+        fs::write(gem_brain.join("conv2").join("cat.txt"), b"x").unwrap();
+        let roots = WorkspaceRoots::new();
+        let get = |path: &Path| {
+            let raw = path.to_string_lossy().replace('\\', "/");
+            let line = format!("GET /v1/media/local?path={raw} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            let head = super::super::head::parse_head(line.as_bytes()).unwrap();
+            respond_with_home(&head, Some(&roots), None, None, None, Some(&home))
+        };
+        let ok = get(&t3_brain.join("conv1").join("cat.jpg"));
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.body, JPEG);
+        let ok = get(&gem_brain.join("conv2").join("cat.png"));
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.body, PNG);
+        for denied in [
+            t3_brain.join("conv1").join("notes.png"),
+            t3.join("statev2.sqlite"),
+            t3.join("secret.png"),
+            t3_brain.join("conv1").join("..").join("..").join("..").join("..").join("..").join("secret.png"),
+            gem_brain.join("conv2").join("cat.txt"),
+        ] {
+            assert_eq!(get(&denied).status, 403, "{}", denied.display());
+        }
+        assert!(brain_media_roots(None).is_empty());
+        assert!(brain_media_roots(Some(Path::new("relative"))).is_empty());
     }
 }
