@@ -30,6 +30,7 @@ use std::{
 #[derive(Debug, Clone)]
 pub struct ThreadStore {
     pub(crate) registry: crate::model_registry::ModelRegistry,
+    pub(super) listing: std::sync::Arc<std::sync::Mutex<super::listing::ListingCache>>,
     pub(super) logs: super::verified_log::LogCache,
     pub(super) threads_dir: PathBuf,
     pub(super) delegates_dir: PathBuf,
@@ -67,6 +68,7 @@ impl ThreadStore {
         ensure_dir_no_reparse(&clear_events_dir)?;
         let store = Self {
             registry: crate::model_registry::ModelRegistry::new(state_dir),
+            listing: Default::default(),
             logs: Default::default(),
             threads_dir,
             delegates_dir,
