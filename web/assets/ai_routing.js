@@ -7,8 +7,8 @@
 
   const CFG = {
     storageKey: "fw.aiRouting.v1",
-    authUrl: "/v1/providers/auth",
-    promptUrl: "/v1/prompt",
+    authUrl: document.currentScript.dataset.authUrl,
+    promptUrl: document.currentScript.dataset.promptUrl,
     authTtlMs: 60000,
     connectedStatus: "connected",
     manualModes: ["engineer", "complex", "pro"],

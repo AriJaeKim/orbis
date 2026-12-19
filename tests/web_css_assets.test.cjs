@@ -76,7 +76,9 @@ test("Waves 4 through 6 keep the original IDs, synchronous scripts and embedded 
     const attr = id ? ` id="${id}"` : "";
     const tag = file.endsWith(".css")
       ? `<link${attr} rel="stylesheet" href="assets/${file}">`
-      : `<script${attr} src="assets/${file}"></script>`;
+      : id === "fwAiRoutingScript"
+        ? '<script id="fwAiRoutingScript" src="/assets/ai_routing.js" data-auth-url="/v1/providers/auth" data-prompt-url="/v1/prompt"></script>'
+        : `<script${attr} src="assets/${file}"></script>`;
     assert.equal(html.split(tag).length, 2, tag);
     assert.ok(html.indexOf(tag) > previous, tag);
     previous = html.indexOf(tag);
