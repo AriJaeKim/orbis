@@ -219,7 +219,8 @@ def evidence(settings, tools):
         "`fw_core::routing_receipt::prepare_eligible_menu`. "
         "`revalidate_and_decide` handles provider selections, which GLiClass "
         "never makes.",
-        "The T3 bridge reads SQLite projections in read-only mode and delivers messages through the installed CLI.",
+        "The T3 bridge reads SQLite projections in read-only mode and delivers messages through the installed CLI. "
+        "Native chat polls send the active thread ETag and skip transcript parsing and rendering on HTTP 304.",
         "Custom core verification checks an HTTP health endpoint, connects to a Unix socket or checks for an executable binary without launching it.",
     ])
     dedup = ROOT / "tools/research_dedup.py"
