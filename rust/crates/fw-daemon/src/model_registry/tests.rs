@@ -544,3 +544,20 @@ fn production_catalog_probe_and_explicit_provider_dispatch() {
     assert!(monitor.tick(due, || panic!("disarmed")).is_none());
     server.join().unwrap();
 }
+
+#[test]
+fn batch_keys_include_provider_and_merge_duplicate_discoveries() {
+    let registry = store().registry;
+    let caps = Capabilities { supports_tools: Some(true), ..Default::default() };
+    let batch = [
+        ("first", ID, Capabilities::default()),
+        ("second", ID, Capabilities::default()),
+        ("first", ID, caps),
+    ];
+    assert_eq!(registry.ingest_catalog(batch, now()).unwrap(), 2);
+    let rows = registry.list().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row.capabilities.supports_tools, (row.provider_id == "first").then_some(true));
+    }
+}

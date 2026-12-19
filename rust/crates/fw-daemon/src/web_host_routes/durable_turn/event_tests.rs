@@ -8,6 +8,36 @@ fn root(name: &str) -> std::path::PathBuf {
     root
 }
 
+fn plan(db: &Connection, sql: &str, args: impl rusqlite::Params) -> String {
+    db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap()
+        .query_map(args, |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .join(" ")
+}
+
+#[test]
+fn latest_child_turn_uses_thread_index_without_sorting() {
+    let dir = root("latest-child-plan");
+    let db = connect(&dir).unwrap();
+    db.execute_batch("DROP INDEX idx_turns_thread").unwrap();
+    drop(db);
+    let db = connect(&dir).unwrap();
+    let detail = plan(&db, dependencies::SELECT_ROWS, []);
+    assert!(detail.contains("SEARCH t USING INDEX idx_turns_thread"), "{detail}");
+    assert!(!detail.contains("TEMP B-TREE"), "{detail}");
+}
+
+#[test]
+fn filtered_events_seek_by_thread_and_sequence() {
+    let db = connect(&root("thread-page-plan")).unwrap();
+    let detail = plan(&db, events::THREAD_PAGE, params![10, 5, "thread"]);
+    assert!(detail.contains("SEARCH turn_events USING INDEX turn_events_thread"), "{detail}");
+    assert!(!detail.contains("TEMP B-TREE"), "{detail}");
+}
+
 fn request() -> ResolvedPromptRequest {
     ResolvedPromptRequest {
         prompt: "hello".into(),
