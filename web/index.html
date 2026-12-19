@@ -35066,7 +35066,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         iconEl.innerHTML = meta.svg;
       }
       const titleEl = det.querySelector(".fw-trace-title");
-      if (titleEl) titleEl.textContent = ev.preview ? title + " \u00b7 " + ev.preview : title;
+      if (titleEl) {
+        titleEl.textContent = ev.preview ? title + " · " + ev.preview : title;
+        if (ev.preview || ev.childThreadId) {
+          titleEl.style.whiteSpace = "normal";
+          titleEl.style.overflowWrap = "anywhere";
+        }
+      }
 
       const badgeEl = det.querySelector(".fw-trace-badge");
       if (badgeEl) {
@@ -35206,6 +35212,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       body.className = "fw-trace-row-detail mono";
 
       det.append(sum, body);
+      if (ev.childThreadId) {
+        const link = document.createElement("button");
+        link.type = "button";
+        link.className = "orch-starter-chip";
+        link.textContent = "Open child thread →";
+        link.addEventListener("click", () => window.__fwLoadChatThread("t3:" + ev.childThreadId));
+        det.appendChild(link);
+      }
       return updateTraceRowElement(det, ev);
     }
 
@@ -67148,6 +67162,7 @@ function fwRecentWork(host, work) {
       snippet: String(d.summary || d.prompt || d.task || "").slice(0, 120),
       updated_at: d.updated_at || d.finished_at || d.started_at || d.created_at || "",
       _isDelegateEntry: true,
+      parent_thread_id: d.parent_thread_id,
       _delegateId: delId,
       _delegateThreadId: delTid
     };
@@ -67830,7 +67845,7 @@ function fwRecentWork(host, work) {
     const row = t3Button("", () => loadThread("t3:" + thread.id, null, thread));
     row.className = "fw-chats-thread-item" + (isScheduledThreadRecord(thread) ? " is-scheduled" : "");
     row.innerHTML = '<div class="fw-chats-thread-row1"><span class="tag">T3</span><span class="fw-chats-thread-title">' +
-      esc(thread.title || thread.id) + '</span></div><div class="fw-chats-thread-snippet">' +
+      (thread.parent_thread_id ? "↳ " : "") + esc(thread.title || thread.id) + '</span></div><div class="fw-chats-thread-snippet">' +
       esc(thread.preview || "") + '</div><div class="fw-chats-thread-meta">' +
       esc([thread.project, thread.status, thread.model || thread.provider, Number.isInteger(thread.subagents_count) && thread.subagents_count + " agents"].filter(Boolean).join(" / ")) + '</div>';
     return row;
@@ -67877,7 +67892,7 @@ function fwRecentWork(host, work) {
     const scroll = listEl.scrollTop;
     listEl.replaceChildren(t3Button(t3Loading ? "Loading..." : "Refresh T3", () => t3Load(0, true)));
     if (t3Error) listEl.append(t3Error);
-    for (const thread of t3Page) {
+    for (const thread of window.fwThreadTranscript.nested(t3Page)) {
       if (query && ![thread.title, thread.project, thread.preview].join(" ").toLowerCase().includes(query)) continue;
       listEl.append(t3Row(thread));
     }
@@ -68070,6 +68085,12 @@ function fwRecentWork(host, work) {
         + (window.__fwShowOlderEphemeralThreads ? 'Hide older ephemeral threads' : ('Show ' + hiddenEphemeralCount + ' older ephemeral'))
         + '</button>')
       : '';
+    if (!isSearch && activeFilter === "all" && allDelegates.length) {
+      const ids = new Set(filtered.map(t => t.thread_id || t.id));
+      const kids = allDelegates.filter(d => d.parent_thread_id && (ids.has(d.parent_thread_id)
+        || d.parent_thread_id === MAIN_CONSOLE_ID)).map(d => buildDelegateItem(d));
+      filtered = window.fwThreadTranscript.nested(filtered.concat(kids.filter(d => !ids.has(d.id))));
+    }
     const markup = filtered.slice(0, THREAD_LIST_LIMIT).map((t) => {
       const tid = String(t.thread_id || t.id || "");
       const record = persistedById.get(tid);
@@ -68104,7 +68125,7 @@ function fwRecentWork(host, work) {
         '<button class="fw-chats-thread-item' + activeCls +
         '" type="button" aria-haspopup="dialog" data-chat-tid="' + esc(tid) + '"' +
         pinnedAttr + isSchedAttr + isDelAttr + isActAttr + updatedAttr + '>' +
-        '<div class="fw-chats-thread-row1"><span class="led ' + led + '"></span><span class="fw-chats-thread-title">' + esc(title) + '</span>' + markers + '</div>' +
+        '<div class="fw-chats-thread-row1"><span class="led ' + led + '"></span><span class="fw-chats-thread-title">' + (t.parent_thread_id ? "↳ " : "") + esc(title) + '</span>' + markers + '</div>' +
         (snippet ? '<div class="fw-chats-thread-snippet">' + esc(snippet) + '</div>' : '') +
         '<div class="fw-chats-thread-meta"><span>' + esc(src) + '</span><span>·</span><span>' + esc(st) + '</span></div>' +
         '</button>'
@@ -68141,7 +68162,7 @@ function fwRecentWork(host, work) {
           const delId = btn.getAttribute("data-chat-delegate-id") || "";
           setDrawerOpen(false);
           if (delTid && !delTid.startsWith("delegate:")) return loadThread(delTid);
-          if (delId) return loadThread(delId);
+          if (delId) return loadThread(btn.dataset.chatTid || ("delegate:" + delId));
           if (typeof window.__fwOpenSubagentInspector === "function") {
             window.__fwOpenSubagentInspector(delId || null);
           } else {
@@ -68285,7 +68306,7 @@ function fwRecentWork(host, work) {
       if (orchTitleEl) orchTitleEl.textContent = title;
       if (srcTagEl) srcTagEl.textContent = meta + " · " + stInfo.label;
       targetStream.innerHTML = "";
-      const promptText = String(sub.task || sub.prompt || "").trim();
+      const promptText = String(sub.task || sub.prompt || sub.task_packet?.objective || "").trim();
       if (promptText) {
         const uRow = document.createElement("article");
         uRow.className = "orch-entry";
@@ -69451,8 +69472,9 @@ function fwRecentWork(host, work) {
         return;
       }
       if (!Array.isArray(data.messages)) throw new Error("Missing T3 transcript");
+      chat.thread.parent_thread_id = data.parent_thread_id || chat.thread.parent_thread_id;
       const messages = data.messages.map(m => t3ExpandedMessage(chat, m));
-      const snapshot = JSON.stringify([messages, data.traces || [], data.subagents || [], data.subagents_total ?? null, data.subagents_truncated === true]);
+      const snapshot = JSON.stringify([messages, data.traces || [], data.subagents || [], data.subagents_total ?? null, data.subagents_truncated === true, chat.thread.parent_thread_id]);
       if (srcTagEl) srcTagEl.textContent = "T3";
       if (chat.snapshot !== snapshot) {
         paintNativeT3(chat, {
@@ -69687,7 +69709,7 @@ function fwRecentWork(host, work) {
     loadThread._abort = ctrl;
     if (t3Thread) {
       const title = t3Thread.title || t3Thread.id;
-      nativeT3 = { tid, signal: ctrl?.signal, id: t3Thread.id, work: t3Thread, thread: { title, source: "T3", model: t3Thread.model },
+      nativeT3 = { tid, signal: ctrl?.signal, id: t3Thread.id, work: t3Thread, thread: { title, source: "T3", model: t3Thread.model, parent_thread_id: t3Thread.parent_thread_id },
         path: T3_THREADS + "/" + encodeURIComponent(t3Thread.id) };
       if (titleEl) titleEl.textContent = title;
       if (orchTitleEl) orchTitleEl.textContent = title;
@@ -69960,6 +69982,9 @@ function fwRecentWork(host, work) {
       const tray = window.fwSubthreadsTray?.render(targetStream, tid, delegates, subthreadTrayOptions(isT3, subMeta));
       targetStream.replaceChildren();
       window.fwSubthreadsTray?.mount(targetStream, tray);
+      if (isT3 && thread.parent_thread_id) {
+        targetStream.appendChild(t3Button("Open parent thread →", () => loadThread("t3:" + thread.parent_thread_id)));
+      }
       msgs.forEach((m) => {
         const kind = fwThreadMessageKind(m.role);
         const model = m.model || (isT3 && kind === "assistant" ? thread.model || "T3" : "");

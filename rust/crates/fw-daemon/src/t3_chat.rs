@@ -98,10 +98,14 @@ fn redact_field(field: &mut Value, limit: i64) {
     }
 }
 
+mod children;
+pub(crate) use children::recent_children;
+
 fn list(db: &Connection, offset: u32) -> rusqlite::Result<Value> {
     let sql = format!(
         "SELECT json_object(\
          'source','t3','id',t.thread_id,'title',substr(t.title,1,?4),\
+         'parent_thread_id',json_extract(t.payload_json,'$.lineage.parentThreadId'),\
          'project',substr(p.title,1,?4),'project_id',p.project_id,\
          'status',coalesce((SELECT status FROM orchestration_v2_projection_runs \
            WHERE thread_id=t.thread_id ORDER BY ordinal DESC LIMIT 1),'idle'),\
