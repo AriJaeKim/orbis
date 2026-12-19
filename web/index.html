@@ -17331,20 +17331,35 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
             <p class="section-sub" style="margin:0 0 10px;">Choose how Fleet Watch indexes and recalls local threads, docs, and project context via <code class="mono">/v1/rag/engine</code>.</p>
             <div class="fw-rag-engine-grid" id="fwRagEngineGrid" role="radiogroup" aria-label="RAG Engine Type">
-              <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="hybrid_bge_small" disabled>
-                <span class="fw-rag-opt-title"><span>Hybrid FTS5 + Local BGE-Small</span><span class="tag">Unavailable</span></span>
+              <button class="fw-rag-opt" type="button" role="radio"
+                aria-checked="false" data-rag-engine="hybrid_bge_small" disabled>
+                <span class="fw-rag-opt-title">
+                  <span>Hybrid FTS5 + Local BGE-Small</span>
+                  <span class="tag">Unavailable</span>
+                </span>
                 <span class="fw-rag-opt-desc">Full semantic + keyword recall on local CPU/GPU (~180 MB RAM)</span>
               </button>
-              <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="binary_compact_1bit" disabled>
-                <span class="fw-rag-opt-title"><span>1-Bit Binary Compact</span><span class="tag">Unavailable</span></span>
+              <button class="fw-rag-opt" type="button" role="radio"
+                aria-checked="false" data-rag-engine="binary_compact_1bit" disabled>
+                <span class="fw-rag-opt-title">
+                  <span>1-Bit Binary Compact</span>
+                  <span class="tag">Unavailable</span>
+                </span>
                 <span class="fw-rag-opt-desc">32× smaller quantized vectors built for constrained &amp; wearable devices</span>
               </button>
               <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="fts5_keyword_only">
-                <span class="fw-rag-opt-title"><span>FTS5 Keyword-Only</span><span class="tag ok">Default</span></span>
+                <span class="fw-rag-opt-title">
+                  <span>FTS5 Keyword-Only</span>
+                  <span class="tag ok">Default</span>
+                </span>
                 <span class="fw-rag-opt-desc">Pure SQLite FTS5 lexical search · zero embedding model · instant startup</span>
               </button>
-              <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="external_http" disabled>
-                <span class="fw-rag-opt-title"><span>Custom HTTP / External</span><span class="tag">Unavailable</span></span>
+              <button class="fw-rag-opt" type="button" role="radio"
+                aria-checked="false" data-rag-engine="external_http" disabled>
+                <span class="fw-rag-opt-title">
+                  <span>Custom HTTP / External</span>
+                  <span class="tag">Unavailable</span>
+                </span>
                 <span class="fw-rag-opt-desc">Delegate retrieval to an external Qdrant, Chroma, or custom HTTP RAG service</span>
               </button>
               <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="tree_index">
@@ -72676,7 +72691,8 @@ function openServerOrigin(raw) {
   }
 
   async function applyRagEngine(engineChoice, customEndpoint) {
-    const engine = engineChoice || selectedRagEngine || (engRagSelect && engRagSelect.value) || "fts5_keyword_only";
+    const engine = engineChoice || selectedRagEngine ||
+      (engRagSelect && engRagSelect.value) || "fts5_keyword_only";
     selectedRagEngine = engine;
     syncRagEngineControls();
     if (ragApplyBtn) ragApplyBtn.disabled = true;
