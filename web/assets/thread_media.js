@@ -234,11 +234,12 @@
   // Build T3 image paths from validated IDs. Ignore the server-provided URL.
   async function t3Attachments(parent, attachments) {
     if (!parent || !Array.isArray(attachments) || !attachments.length) return 0;
-    const { v1Route } = await routes();
+    // Use the same generated prefix and offline default as Markdown. The
+    // caller keeps this row across polls, even if the module never arrives.
     let shown = 0;
     for (const item of attachments.slice(0, 16)) {
       if (item?.type !== "image" || typeof item.id !== "string" || !T3_ATTACHMENT_ID.test(item.id)) continue;
-      const url = v1Route("getIntegrationsT3AttachmentsId", item.id);
+      const url = t3Prefix + item.id;
       const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : "T3 image";
       if (thumbnail(parent, url, name, true, typeof item.name === "string" ? item.name : "")) shown += 1;
     }

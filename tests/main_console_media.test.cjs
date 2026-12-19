@@ -408,27 +408,35 @@ test("structural feed changes retain matching images and isolate identical outpu
 
 test("a delayed attachment cannot cross threads with colliding composite output IDs", async t => {
   const { ctx, stream, requests, opened, render } = await consoleView(t);
-  const routes = ctx.routeModule;
-  let resolveOld;
-  ctx.routeModule = new Promise(resolve => { resolveOld = resolve; });
+  const send = ctx.fwPrivateFetch;
+  const delayed = Promise.withResolvers();
+  let signal;
+  ctx.fwPrivateFetch = Object.assign((url, options) => {
+    if (signal) return send(url, options);
+    signal = options.signal;
+    return delayed.promise;
+  }, { hasBearer: send.hasBearer });
   const attachments = [{ type: "image", id: "shared" }];
   ctx.t3Snapshot = [{ id: "a:b", title: "Reply", recent_outputs: [{ id: "c", attachments }] }];
   render();
   await tick();
   const old = stream.querySelector(".orch-feed-output");
   assert.equal(requests.length, 0);
-  ctx.routeModule = routes;
+  assert.equal(signal.aborted, false);
   ctx.t3Snapshot = [{ id: "a", title: "Reply", recent_outputs: [{ id: "b:c", attachments }] }];
   render();
   await tick();
   const image = stream.querySelector("img");
-  assert.ok(image);
+  assert.equal(image.src, "blob:preview-1");
+  assert.equal(signal.aborted, true);
   assert.equal(old.isConnected, false);
   stream.querySelector(".orch-feed-output button").click();
   assert.deepEqual(opened, ["t3:a"]);
-  resolveOld(routes);
+  let reads = 0;
+  delayed.resolve({ ok: true, headers: { get: () => "image/png" }, blob: () => ++reads });
   await tick();
   assert.equal(stream.querySelectorAll("img").length, 1);
   assert.equal(stream.querySelector("img"), image);
   assert.equal(requests.length, 1);
+  assert.equal(reads, 0);
 });

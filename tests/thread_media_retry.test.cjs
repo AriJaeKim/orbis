@@ -41,8 +41,8 @@ function fixture(t, responses, bearer = true, IntersectionObserver) {
   return { window, root, media: window.fwThreadMedia, calls, signals, timers, tick, created, revoked, fire };
 }
 
-test("classic script uses the generated media route after loading and stays usable offline", async t => {
-  for (const offline of [false, true]) {
+for (const offline of [false, true]) {
+  test("classic script renders T3 thumbnails immediately when route loading " + (offline ? "fails" : "succeeds"), async t => {
     const { window } = new JSDOM("<article></article>", { runScripts: "outside-only" });
     t.after(() => window.close());
     const root = window.document.querySelector("article");
@@ -52,9 +52,17 @@ test("classic script uses the generated media route after loading and stays usab
     window.eval(read("thread_media.js").replace('import("./generated/v1-routes.js")', "window.routes"));
     window.fwThreadMedia.append(root, "output/start.png", "Before");
     assert.equal(root.querySelector("img").src, "/v1/media/local?path=output%2Fstart.png");
+    const slot = window.document.createElement("div");
+    const pending = window.fwThreadMedia.t3Attachments(slot, [{ type: "image", id: "a", url: "https://invalid.example/ignored" }]);
+    const early = slot.querySelector("img")?.getAttribute("src");
     if (offline) reject(new Error("offline"));
-    else resolve({ V1_ROUTES: { getMediaLocal: "/generated/local", getIntegrationsT3AttachmentsId: "/generated/t3/{id}" } });
+    else resolve({ V1_ROUTES: { getMediaLocal: "/generated/local", getIntegrationsT3AttachmentsId: "/generated/t3/{id}" },
+      v1Route: (_, id) => "/generated/t3/" + id });
+    assert.equal(await pending, 1);
+    assert.equal(early, "/v1/integrations/t3/attachments/a");
     await settle();
+    assert.equal(await window.fwThreadMedia.t3Attachments(slot, [{ type: "image", id: "b" }, { type: "image", id: "a/b" }]), 1);
+    assert.equal(slot.querySelectorAll("img")[1].src, (offline ? "/v1/integrations/t3/attachments/" : "/generated/t3/") + "b");
     window.fwThreadMedia.appendMetadataUploads(root, { metadata: { upload_ids: ["att-one.png"] } });
     const path = offline ? "/v1/media/local" : "/generated/local";
     assert.equal(root.querySelectorAll("img")[1].src, path + "?path=%2Fv1%2Fuploads%2Fatt-one.png");
@@ -63,8 +71,8 @@ test("classic script uses the generated media route after loading and stays usab
       assert.equal(root.querySelectorAll("img")[2].src, "/generated/t3/pic_1");
       assert.equal(window.fwThreadMedia.isT3Attachment("/generated/t3/bad?extra"), false);
     }
-  }
-});
+  });
+}
 
 test("indexed T3 images recover independently on an unchanged row, with a finite retry budget", async t => {
   const { root, media, window, calls, timers, tick, created, revoked, fire } =
