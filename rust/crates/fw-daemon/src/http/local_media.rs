@@ -15,12 +15,44 @@ pub(super) const MAX_LOCAL_MEDIA_BYTES: usize = 15 * 1024 * 1024;
 pub(super) const MEDIA_CACHE: &str = "private, no-store";
 const MEDIA_DIRS: [&str; 5] = ["media", "scratch", "reports", "artifacts", "output"];
 
+const USERPROFILE_PREFIX: &str = "%USERPROFILE%";
+
 pub(super) fn respond(
     head: &Head<'_>,
     roots: Option<&WorkspaceRoots>,
     web: Option<&WebHostConfig>,
     daemon: Option<&Path>,
     policy_dir: Option<&Path>,
+) -> Response {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    respond_with_home(head, roots, web, daemon, policy_dir, home.as_deref())
+}
+
+/// Expand a leading `%USERPROFILE%/` or `%USERPROFILE%\` (any case) to `home`, so links that
+/// older redaction rewrote still resolve. `None` means no such prefix; `Some(None)` means the
+/// prefix is present but the remainder is unsafe (`..`, a drive, an ADS) or no absolute home is
+/// known. The result still passes the allowed-root, policy, reparse and magic-byte checks.
+fn expand_userprofile(raw: &str, home: Option<&Path>) -> Option<Option<PathBuf>> {
+    let head = raw.get(..USERPROFILE_PREFIX.len())?;
+    if !head.eq_ignore_ascii_case(USERPROFILE_PREFIX) {
+        return None;
+    }
+    let rest = &raw[USERPROFILE_PREFIX.len()..];
+    let Some(rel) = rest.strip_prefix(['/', '\\']) else { return Some(None) };
+    let rel = rel.replace('\\', "/");
+    let home = home.filter(|h| h.is_absolute());
+    Some(home.filter(|_| safe_relative(&rel)).map(|h| h.join(rel)))
+}
+
+fn respond_with_home(
+    head: &Head<'_>,
+    roots: Option<&WorkspaceRoots>,
+    web: Option<&WebHostConfig>,
+    daemon: Option<&Path>,
+    policy_dir: Option<&Path>,
+    home: Option<&Path>,
 ) -> Response {
     let Some(raw) = head
         .query
@@ -36,7 +68,11 @@ pub(super) fn respond(
     // Resolve managed upload references through the same ID validator as POST
     // /v1/prompt. The client never needs the host uploads directory.
     let resolved;
-    let path = if let Some(id) = raw.strip_prefix("/v1/uploads/") {
+    let path = if let Some(expanded) = expand_userprofile(&raw, home) {
+        let Some(file) = expanded else { return error(403, "media_denied") };
+        resolved = file;
+        resolved.as_path()
+    } else if let Some(id) = raw.strip_prefix("/v1/uploads/") {
         let Some(dir) = uploads else { return error(403, "media_denied") };
         let Ok(file) = crate::attachments_routes::resolve_upload_id(dir, id) else {
             return error(403, "media_denied");
@@ -506,5 +542,50 @@ mod tests {
         }
         fs::write(state.join("file-policy.json"), b"{}invalid").unwrap();
         assert_eq!(get(&shot, Some(&state)).status, 403, "invalid file policy fails closed");
+    }
+
+    /// Older chat messages carry `%USERPROFILE%/...` links. They expand to the home folder and
+    /// then face the same root, traversal and content checks as an absolute path.
+    #[test]
+    fn userprofile_prefix_expands_to_home_inside_allowed_roots_only() {
+        let dir = TempDir::new("fw-userprofile-media");
+        let home = dir.path().join("home");
+        let project = home.join("Documents").join("Yura");
+        let outside = home.join("Pictures");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(project.join("shot.png"), PNG).unwrap();
+        fs::write(outside.join("shot.png"), PNG).unwrap();
+        let mut roots = WorkspaceRoots::new();
+        roots.insert("yura", project);
+        let get = |raw: &str, home: Option<&Path>| {
+            let encoded = raw.replace('\\', "%5C").replace('%', "%25").replace("%255C", "%5C");
+            let line = format!("GET /v1/media/local?path={encoded} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            let head = super::super::head::parse_head(line.as_bytes()).unwrap();
+            respond_with_home(&head, Some(&roots), None, None, None, home)
+        };
+        for raw in [
+            "%USERPROFILE%/Documents/Yura/shot.png",
+            "%userprofile%\\Documents\\Yura\\shot.png",
+        ] {
+            let ok = get(raw, Some(&home));
+            assert_eq!(ok.status, 200, "{raw}");
+            assert_eq!(ok.body, PNG, "{raw}");
+        }
+        for raw in [
+            "%USERPROFILE%/Pictures/shot.png",
+            "%USERPROFILE%/Documents/Yura/../../Pictures/shot.png",
+            "%USERPROFILE%\\Documents\\Yura\\..\\..\\Pictures\\shot.png",
+            "%USERPROFILE%/Documents/Yura/missing.png",
+            "%USERPROFILE%Documents/Yura/shot.png",
+            "%USERPROFILE%/C:/Documents/Yura/shot.png",
+        ] {
+            assert_eq!(get(raw, Some(&home)).status, 403, "{raw}");
+        }
+        assert_eq!(get("%USERPROFILE%/Documents/Yura/shot.png", None).status, 403);
+        assert_eq!(
+            get("%USERPROFILE%/Documents/Yura/shot.png", Some(Path::new("relative"))).status,
+            403
+        );
     }
 }

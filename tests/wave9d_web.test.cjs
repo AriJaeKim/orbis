@@ -164,6 +164,26 @@ test("saved generated media renders through the authenticated raster route on ev
   }
 });
 
+test("real home paths and legacy %USERPROFILE% image links render through the raster route", () => {
+  const { document, window, appendInlineRich } = dom();
+  const users = ["C:", "Users", "demo"].join("/");
+  const cases = [
+    ["![shot](" + users + "/Documents/Yura/a.png)", "C%3A%2FUsers%2Fdemo%2FDocuments%2FYura%2Fa.png"],
+    ["![shot](file:///" + users + "/Documents/Yura/a.png)", "C%3A%2FUsers%2Fdemo%2FDocuments%2FYura%2Fa.png"],
+    ["![shot](%USERPROFILE%/Documents/Yura/a%20b.png)", "%25USERPROFILE%25%2FDocuments%2FYura%2Fa%20b.png"],
+    ["`%userprofile%\\Documents\\Yura\\a.png`", "%25USERPROFILE%25%2FDocuments%2FYura%2Fa.png"],
+  ];
+  for (const [text, encoded] of cases) {
+    const root = document.createElement("div");
+    appendInlineRich(root, text);
+    assert.equal(root.children[0]?.children[0]?.src, "/v1/media/local?path=" + encoded, text);
+  }
+  for (const bad of ["%USERPROFILE%/../x.png", "%USERPROFILE%/C:/x.png", "%USERPROFILE%//host/x.png",
+    "%USERPROFILE%/a.svg"]) {
+    assert.equal(window.fwThreadMedia.append(null, bad, "x"), false, bad);
+  }
+});
+
 test("sent photos use portable IDs and inline fallback bytes stay out of saved messages", () => {
   const { document, window, appendInlineRich } = dom();
   const root = document.createElement("div");

@@ -394,6 +394,23 @@ fn redact_text_scrubs_only_secret_words() {
     assert_eq!(redact_text("plain pong\n"), "plain pong\n");
 }
 
+/// `redact_secrets_only` scrubs the same credentials as `redact_text` but keeps home paths;
+/// `redact_text` (exports, events) still rewrites them.
+#[test]
+fn redact_secrets_only_keeps_home_paths_and_redact_text_does_not() {
+    let key = fake_key();
+    let user = ["sam", "ple"].concat();
+    let path = format!("C:/Users/{user}/Documents/a.png");
+    let unix = format!("/home/{user}/b.rs");
+    let text = format!("{path} {unix} {key} Bearer {key} password={key}");
+    let local = redact_secrets_only(&text);
+    assert!(local.starts_with(&format!("{path} {unix} ")), "{local}");
+    assert!(!local.contains(&key), "{local}");
+    let export = redact_text(&text);
+    assert!(!export.contains(&user) && export.contains("%USERPROFILE%"), "{export}");
+    assert!(!export.contains(&key), "{export}");
+}
+
 /// An opaque credential with no known prefix, so only context (a scheme or an
 /// assignment) can mark it as secret.
 const OPAQUE: &str = "0123456789abcdefOPAQUE";

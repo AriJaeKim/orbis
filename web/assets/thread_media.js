@@ -7,13 +7,22 @@
   const UPLOADS = "/v1" + "/uploads/";
   // Mirrors the daemon's T3 attachment ID rule.
   const T3_ATTACHMENT_ID = /^[a-z0-9][a-z0-9_-]{0,255}$/i;
+  const HOME = /^%userprofile%[\\/]/i;
   function localPath(raw) {
     let path = String(raw || "").trim();
     if (/^file:\/\//i.test(path)) {
       if (!/^file:\/\/\//i.test(path)) return null;
       path = path.slice(7);
     }
+    // Older redaction rewrote home folders to %USERPROFILE%; the daemon expands it.
+    const home = HOME.exec(path);
+    if (home) path = path.slice(home[0].length);
     try { path = decodeURIComponent(path); } catch { return null; }
+    if (home) {
+      path = path.replace(/\\/g, "/");
+      if (/^[\\/]|:/.test(path)) return null;
+      path = "%USERPROFILE%/" + path;
+    }
     path = path.replace(/^\/(?=[a-z]:\/)/i, "").replace(/\\/g, "/").replace(/^\.\//, "");
     if (!IMAGE.test(path) || /[\x00-\x1f]/.test(path) || path.startsWith("//")
         || path.split("/").includes("..")) return null;
@@ -49,7 +58,7 @@
         || (path.startsWith("'") && path.endsWith("'") && !path.slice(1, -1).includes("'")))) {
       path = path.slice(1, -1).trim();
     }
-    return /^(?:file:\/\/\/|workspace:\/\/|[a-z]:[\\/]|\/(?![\\/])|(?:uploads|output|media|artifacts|reports|scratch)\/|\.\/)/i.test(path)
+    return /^(?:file:\/\/\/|workspace:\/\/|%userprofile%[\\/]|[a-z]:[\\/]|\/(?![\\/])|(?:uploads|output|media|artifacts|reports|scratch)\/|\.\/)/i.test(path)
       && append(parent, path, "Local image");
   }
 
