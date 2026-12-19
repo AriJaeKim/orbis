@@ -120,6 +120,37 @@ fn peer_delegates_filter_before_limiting() {
 }
 
 #[test]
+fn cached_delegates_match_uncached_order_and_refresh_modified_files() {
+    let root = temp_root("delegate-cache");
+    let store = ThreadStore::open(&root).unwrap();
+    let now = Utc::now();
+    new_thread(&store, "parent");
+    for id in ["run-b", "run-a"] {
+        store.create_delegate(
+            NewDelegate {
+                id: Some(id.into()),
+                parent_thread_id: "parent".into(),
+                provider: "codex".into(),
+                model: "m".into(),
+                worktree: None,
+            },
+            now,
+        ).unwrap();
+    }
+    let expected = store.list_delegates().unwrap();
+    assert_eq!(store.latest_delegates(2).unwrap(), expected);
+    assert_eq!(store.clone().latest_delegates(2).unwrap(), expected);
+    assert_eq!(store.delegate_cache.lock().unwrap().hits, 2);
+
+    let changed = store.transition_delegate(
+        "run-b", DelegateState::Working, Some("updated".into()), now + chrono::Duration::seconds(1),
+    ).unwrap();
+    assert_eq!(store.latest_delegates(1).unwrap(), vec![changed]);
+    assert_eq!(store.delegate_cache.lock().unwrap().hits, 1);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn globally_limited_delegates_validate_every_file() {
     let root = temp_root("delegate-top-k");
     let store = ThreadStore::open(&root).unwrap();
