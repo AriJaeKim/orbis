@@ -90,6 +90,13 @@ pub(super) fn record_interrupted_owner(
     Ok(())
 }
 
+pub(super) const THREAD_PAGE: &str =
+    "SELECT seq, thread_id, prompt_id, kind, payload_json, created_at FROM turn_events
+     WHERE seq > ?1 AND thread_id = ?3 ORDER BY seq LIMIT ?2";
+const ALL_PAGE: &str =
+    "SELECT seq, thread_id, prompt_id, kind, payload_json, created_at FROM turn_events
+     WHERE seq > ?1 ORDER BY seq LIMIT ?2";
+
 /// Events with `seq > after_seq`, oldest first, at most `limit` of them.
 pub(super) fn page(
     db: &Connection,
@@ -98,13 +105,15 @@ pub(super) fn page(
     thread: Option<&str>,
 ) -> rusqlite::Result<Value> {
     let limit = limit.clamp(1, MAX_PAGE_EVENTS);
-    let mut statement = db.prepare(
-        "SELECT seq, thread_id, prompt_id, kind, payload_json, created_at FROM turn_events
-         WHERE seq > ?1 AND (?2 IS NULL OR thread_id = ?2) ORDER BY seq LIMIT ?3",
-    )?;
     // One extra row tells the reader whether another page exists.
-    let mut events = statement
-        .query_map(params![after_seq, thread, limit as i64 + 1], |row| {
+    let fetch = limit as i64 + 1;
+    let mut statement = db.prepare(if thread.is_some() { THREAD_PAGE } else { ALL_PAGE })?;
+    let rows = match thread {
+        Some(id) => statement.query(params![after_seq, fetch, id])?,
+        None => statement.query(params![after_seq, fetch])?,
+    };
+    let mut events = rows
+        .mapped(|row| {
             let payload: Option<String> = row.get(4)?;
             Ok(json!({
                 "seq": row.get::<_, i64>(0)?,
@@ -114,7 +123,7 @@ pub(super) fn page(
                 "payload": payload.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()),
                 "created_at": row.get::<_, String>(5)?,
             }))
-        })?
+        })
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let has_more = events.len() > limit;
     events.truncate(limit);
