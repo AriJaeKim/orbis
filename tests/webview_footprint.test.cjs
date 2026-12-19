@@ -75,6 +75,7 @@ test("trace follows a pinned five-row burst once and respects scrolling away bef
     scrollTop: { get: () => top, set(value) { writes++; top = value - 400; } }
   });
   Object.assign(ctx, { stream, traceFeed, wrap: ctx.$("wrap"), current: () => true, promptId: "p",
+    phaseBadge: {}, latestWorkSnapshot: { tasks: [] },
     ORCH_PAGE: { bottomGap: 32 }, traceEvents: [], traceRowById: new Map(), fwRecentWork() {},
     thinkDetails: { dataset: {} }, tasksDetails: { dataset: {} },
     buildTraceRowElement: () => ctx.document.createElement("div") });
