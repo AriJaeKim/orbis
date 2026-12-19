@@ -1,6 +1,7 @@
 //! End-to-end tests for `POST /v1/harness/prompt`: a mock OpenAI-compatible loopback
 //! server behind the real [`LoopbackServer`], [`LoopbackHttpTransport`] and [`EventBus`].
 use super::*;
+mod receipts;
 use crate::{
     http::{BearerToken, LoopbackServer, Snapshot},
     sse::{EventSubscription, RecvOutcome},
@@ -1382,7 +1383,7 @@ fn thread_context_excludes_other_threads_metadata_and_pre_clear_while_honoring_h
         DEFAULT_THREAD_CONTEXT_BYTES,
         &input,
         &policy,
-        &store.registry,
+        &store,
     ).unwrap();
     let handoff = prepared.clear.unwrap().summary;
     assert!(handoff.contains("work completed"));

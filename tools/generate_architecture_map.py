@@ -316,6 +316,10 @@ clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use 
 8. http/peers.rs binds workers to a peer session and rechecks the receiver's project allowlist on handoff.
    workload_balancer/linked.rs filters results and limits each summary and log excerpt to 8 KiB.
 
+Tool receipts use the admitted thread's JSONL log. `harness_api/context/receipts.rs` builds a
+request-local FTS5 index from one redacted result. It stays out of the shared RAG indexes.
+Native prompts and recorded web prompts both use `assemble_thread_messages`.
+
 ## Test Suites & CI Verification Gates
 
 | Scope | Discovery or command |

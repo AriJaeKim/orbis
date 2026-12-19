@@ -18,6 +18,10 @@ pub enum CompactionEntryKind {
         exit_status: Option<i32>,
         verdict: Option<String>,
     },
+    /// Redacted, replayable output with a receipt bound to the stored message.
+    StoredToolResult {
+        receipt: String,
+    },
     PrunedToolResult,
 }
 
@@ -102,8 +106,65 @@ fn historical_turn_count(turns: &[CompactionTurn]) -> usize {
     turns.len().saturating_sub(RECENT_PROTECTED_TURNS)
 }
 
+/// Hash the producer's content. Only redacted diagnostics enter the projection.
+pub(crate) fn tool_receipt(
+    content: &str,
+    tool: &str,
+    exit_status: Option<i32>,
+    verdict: Option<&str>,
+    message_id: Option<&str>,
+    stderr: Option<&str>,
+) -> String {
+    use crate::harness_api::redact_text;
+    use serde_json::json;
+    let mut receipt = json!({"pruned_tool_output": {
+        "tool": redact_text(tool), "exit_status": exit_status,
+        "verdict": verdict.map(redact_text), "original_bytes": content.len(),
+        "sha256": format!("{:x}", Sha256::digest(content.as_bytes())),
+    }});
+    if let Some(id) = message_id {
+        receipt["lookup"] = json!(format!("/receipt {id} <phrase or #line>"));
+    }
+    let clean = redact_text(content);
+    let mut errors = Vec::new();
+    if let Some(text) = stderr.filter(|s| !s.is_empty()) {
+        errors.push(redact_text(text));
+    }
+    let mut stderr_block = false;
+    for line in clean.lines() {
+        let lower = line.trim_start().to_ascii_lowercase();
+        if matches!(lower.trim(), "stderr:" | "[stderr]" | "--- stderr") {
+            stderr_block = true;
+        } else if matches!(lower.trim(), "stdout:" | "[stdout]" | "--- stdout") {
+            stderr_block = false;
+        }
+        if stderr_block || lower.starts_with("stderr:") || lower.starts_with("[stderr]") {
+            errors.push(line.to_owned());
+        }
+        if receipt.get("first_failure").is_none()
+            && (lower.starts_with("error")
+                || lower.starts_with("fatal")
+                || lower.starts_with("failed")
+                || lower.ends_with("failed")
+                || lower.contains(" failed:")
+                || lower.contains("... failed")
+                || lower.starts_with("failure:")
+                || lower.contains("assertionerror")
+                || lower.contains("panicked at")
+                || lower.starts_with("fail ")
+                || lower.contains(": error"))
+        {
+            receipt["first_failure"] = json!(line);
+        }
+    }
+    if !errors.is_empty() {
+        receipt["stderr"] = json!(errors);
+    }
+    receipt.to_string()
+}
+
 /// Replace only shrinking, unprotected tool payloads with structured receipts. The receipt
-/// keeps producer metadata verbatim (null status/verdict means unknown) and hashes the raw bytes.
+/// keeps redacted producer metadata (null status/verdict means unknown) and hashes the raw bytes.
 fn prune_tool_results(turns: &mut [CompactionTurn]) {
     let count = turns.len();
     let historical = historical_turn_count(turns);
@@ -116,26 +177,25 @@ fn prune_tool_results(turns: &mut [CompactionTurn]) {
             {
                 continue;
             }
-            if let CompactionEntryKind::ToolResult {
-                tool,
-                exit_status,
-                verdict,
-            } = &entry.kind
-            {
-                let stub = serde_json::json!({
-                    "pruned_tool_output": {
-                        "tool": tool,
-                        "exit_status": exit_status,
-                        "verdict": verdict,
-                        "original_bytes": bytes,
-                        "sha256": format!("{:x}", Sha256::digest(entry.content.as_bytes())),
-                    }
-                })
-                .to_string();
-                if stub.len() < bytes {
-                    entry.kind = CompactionEntryKind::PrunedToolResult;
-                    entry.content = stub;
-                }
+            let stub = match &entry.kind {
+                CompactionEntryKind::ToolResult {
+                    tool,
+                    exit_status,
+                    verdict,
+                } => tool_receipt(
+                    &entry.content,
+                    tool,
+                    *exit_status,
+                    verdict.as_deref(),
+                    None,
+                    None,
+                ),
+                CompactionEntryKind::StoredToolResult { receipt } => receipt.clone(),
+                _ => continue,
+            };
+            if stub.len() < bytes {
+                entry.kind = CompactionEntryKind::PrunedToolResult;
+                entry.content = stub;
             }
         }
     }

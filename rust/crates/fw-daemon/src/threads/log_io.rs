@@ -337,6 +337,39 @@ impl ThreadStore {
         self.append_message_with_metadata(thread_id, input, None, now)
     }
 
+    /// Only typed assistant output, never a role inferred from transcript text.
+    pub(crate) fn append_tool_output(
+        &self,
+        id: &str,
+        project: &str,
+        content: &str,
+        mut metadata: serde_json::Value,
+        now: DateTime<Utc>,
+    ) -> Result<(ThreadMessage, ThreadRecord), StoreError> {
+        validate_project_id(project)?;
+        metadata["project_id"] = serde_json::json!(project);
+        validate_message_metadata(&metadata)?;
+        if content.is_empty() || content.len() > MAX_MESSAGE_CONTENT_BYTES {
+            return Err(StoreError::InvalidInput("invalid tool output size".into()));
+        }
+        let _guard = self.thread_lock()?;
+        let thread = self.load_thread(id, &self.thread_path(id)?)?;
+        if thread.archived || thread.project_id.as_deref() != Some(project) {
+            return Err(StoreError::InvalidInput("invalid tool output scope".into()));
+        }
+        self.append_message_locked(
+            id,
+            generate_id("msg")?,
+            "assistant".into(),
+            content.into(),
+            None,
+            false,
+            Some("tool_output".into()),
+            Some(metadata),
+            now,
+        )
+    }
+
     pub(crate) fn append_message_with_metadata(
         &self,
         thread_id: &str,

@@ -160,6 +160,22 @@ def evidence(settings, tools):
         "Full Fleet with mesh preference also supports implicit auto placement. "
         "Choose shared projects on the receiver. Hand off a read-only task or view a worker result on its peer card. See [peer setup](PEER_NODES.md)."
     )
+    receipt_wiring = (
+        ("http/session_routes.rs", "store.append_tool_output"),
+        ("harness_api/context.rs", "receipts::lookup("),
+        ("harness_api.rs", "assemble_thread_messages("),
+        ("web_host_routes/prompt_recording.rs", "harness_api::recorded_history("),
+    )
+    wired = all(token in "".join(atlas.production(DAEMON / path).split())
+                for path, token in receipt_wiring)
+    status = "Live & Wired" if wired else "Partially Wired / Drifted"
+    details[KNOWLEDGE].append(
+        f"**Search pruned tool output** \u00b7 {status}. With auto-compaction enabled, "
+        "use `/receipt <message_id> <phrase>` or `/receipt <message_id> #12` in the same "
+        "project thread. Native and recorded web prompts receive up to eight redacted lines "
+        "as quoted data. Lookup expires 24 hours after the output was recorded and stops "
+        "at clear or deletion. [Input and limits](tool-receipts.md)."
+    )
     delegation_wiring = (
         ("web/index.html", "persistDelegationToDaemon({ always_delegate:"),
         ("desktop/src/components/streamSettings.tsx", "always_delegate: change.always"),

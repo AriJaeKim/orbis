@@ -73,6 +73,7 @@ pub(super) fn record_prompt<'a>(
                         store,
                         &thread,
                         resolved,
+                        raw_prompt,
                         frozen_bytes,
                         &mut generation,
                     ) {
