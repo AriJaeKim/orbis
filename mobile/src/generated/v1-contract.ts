@@ -1,16 +1,85 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
-import type * as Memory from "./v1-project-memory";
-import type * as Delegation from "./v1-delegation";
-import type * as Work from "./v1-work";
-import type * as Onboarding from "./v1-onboarding";
-import type * as Approvals from "./v1-approvals";
-import type * as Threads from "./v1-threads";
-export type ActionsMode = Work.ActionsMode;
-export type AdHocStatus = Work.AdHocStatus;
-export type AdHocThreadRecord = Work.AdHocThreadRecord;
-export type ApprovalDecision = Approvals.ApprovalDecision;
-export type ApprovalsResponse = Approvals.ApprovalsResponse;
+import type {
+  ApprovalDecision, ApprovalsResponse, DecisionInput, DecisionResponse, PendingApproval,
+  RuntimeRequestCancel, RuntimeRequestConsume, RuntimeRequestInput, RuntimeRequestKind,
+  RuntimeRequestResponse, RuntimeRequestsResponse
+} from "./v1-approvals";
+export type {
+  ApprovalDecision, ApprovalsResponse, DecisionInput, DecisionResponse, PendingApproval,
+  RuntimeRequestCancel, RuntimeRequestConsume, RuntimeRequestInput, RuntimeRequestKind,
+  RuntimeRequestResponse, RuntimeRequestsResponse
+};
+import type {
+  AuthorProvider, CapabilityGrant, CheckStatus, Delegate, DelegateRequest, DelegateResponse,
+  DelegateRouting, DelegatesResponse, DispatchTaskKind, ExecutionRole, PeerReceipt, PermissionMode,
+  ReceiptCheck, ReceiptStatus, ResultReceipt, RiskLevel, ScopeSize, TaskBudget, TaskConstraints,
+  TaskIsolation, TaskKind, TaskPacket, TaskScope
+} from "./v1-delegation";
+export type {
+  AuthorProvider, CapabilityGrant, CheckStatus, Delegate, DelegateRequest, DelegateResponse,
+  DelegateRouting, DelegatesResponse, DispatchTaskKind, ExecutionRole, PeerReceipt, PermissionMode,
+  ReceiptCheck, ReceiptStatus, ResultReceipt, RiskLevel, ScopeSize, TaskBudget, TaskConstraints,
+  TaskIsolation, TaskKind, TaskPacket, TaskScope
+};
+import type {
+  DoctorCli, DoctorDaemon, DoctorResource, DoctorResponse, PairingApproveRequest, PairingApproved,
+  PairingBeginRequest, PairingDisconnectRequest, PairingDisconnected, PairingGrant, PairingSession,
+  PairingSessions
+} from "./v1-onboarding";
+export type {
+  DoctorCli, DoctorDaemon, DoctorResource, DoctorResponse, PairingApproveRequest, PairingApproved,
+  PairingBeginRequest, PairingDisconnectRequest, PairingDisconnected, PairingGrant, PairingSession,
+  PairingSessions
+};
+import type {
+  CreateProjectMemory, PatchProjectMemory, ProjectMemory, ProjectMemoryDeleted, ProjectMemoryList,
+  ProjectMemoryResponse
+} from "./v1-project-memory";
+export type {
+  CreateProjectMemory, PatchProjectMemory, ProjectMemory, ProjectMemoryDeleted, ProjectMemoryList,
+  ProjectMemoryResponse
+};
+import type {
+  DependencyKind, DependencyStatus, SettlementState, T3Accepted, T3Attachment, T3CreateRequest,
+  T3DetachedSummary, T3Message, T3Output, T3OutputsResponse, T3RecentOutput, T3SendRequest,
+  T3Subagent, T3ThreadResponse, T3ThreadSummary, T3ThreadsResponse, T3Timestamp, T3Trace,
+  ThreadAppendRequest, ThreadAppendResponse, ThreadAssistantTrace, ThreadInterruptRequest,
+  ThreadInterruptResponse, ThreadListChild, ThreadListResponse, ThreadOutputMessage,
+  ThreadOutputResponse, ThreadReceipt, ThreadSummary, ThreadToolResult, TurnDependency, TurnEvent,
+  TurnEventKind, TurnEventPayload, TurnEventsResponse, TurnSettlementResponse
+} from "./v1-threads";
+export type {
+  DependencyKind, DependencyStatus, SettlementState, T3Accepted, T3Attachment, T3CreateRequest,
+  T3DetachedSummary, T3Message, T3Output, T3OutputsResponse, T3RecentOutput, T3SendRequest,
+  T3Subagent, T3ThreadResponse, T3ThreadSummary, T3ThreadsResponse, T3Timestamp, T3Trace,
+  ThreadAppendRequest, ThreadAppendResponse, ThreadAssistantTrace, ThreadInterruptRequest,
+  ThreadInterruptResponse, ThreadListChild, ThreadListResponse, ThreadOutputMessage,
+  ThreadOutputResponse, ThreadReceipt, ThreadSummary, ThreadToolResult, TurnDependency, TurnEvent,
+  TurnEventKind, TurnEventPayload, TurnEventsResponse, TurnSettlementResponse
+};
+import type {
+  ActionsMode, AdHocStatus, AdHocThreadRecord, BacklogClosed, BacklogCounts, BacklogEntry,
+  BacklogItem, BacklogMutationResponse, BacklogRequest, BacklogResponse, CloseBacklogRequest,
+  CloseStatus, CreateScheduleRequest, ExecutionMode, InitialScheduleStatus, PromptRequest,
+  PromptResponse, RagEngineConfig, RagEngineOption, RagEngineResponse, RagEngineType,
+  RagEngineUpdate, RagEngineUpdated, ReceiptKind, RunRoute, RunScheduleRequest, Schedule,
+  ScheduleCadence, ScheduleCategory, ScheduleCounts, ScheduleQueued, ScheduleResponse,
+  ScheduleStatus, Scheduler, SchedulesResponse, TerminalReceipt, ThreadClearEvent, ThreadDeleted,
+  ThreadMessage, ThreadMetadata, ThreadPatch, ThreadPatched, ThreadRagHit, ThreadRagQuery,
+  ThreadRagSearchResult, ThreadRecord, ThreadResponse
+} from "./v1-work";
+export type {
+  ActionsMode, AdHocStatus, AdHocThreadRecord, BacklogClosed, BacklogCounts, BacklogEntry,
+  BacklogItem, BacklogMutationResponse, BacklogRequest, BacklogResponse, CloseBacklogRequest,
+  CloseStatus, CreateScheduleRequest, ExecutionMode, InitialScheduleStatus, PromptRequest,
+  PromptResponse, RagEngineConfig, RagEngineOption, RagEngineResponse, RagEngineType,
+  RagEngineUpdate, RagEngineUpdated, ReceiptKind, RunRoute, RunScheduleRequest, Schedule,
+  ScheduleCadence, ScheduleCategory, ScheduleCounts, ScheduleQueued, ScheduleResponse,
+  ScheduleStatus, Scheduler, SchedulesResponse, TerminalReceipt, ThreadClearEvent, ThreadDeleted,
+  ThreadMessage, ThreadMetadata, ThreadPatch, ThreadPatched, ThreadRagHit, ThreadRagQuery,
+  ThreadRagSearchResult, ThreadRecord, ThreadResponse
+};
 export type AuthInitRequest = {
   password: string;
   username: string;
@@ -24,39 +93,11 @@ export type AuthStatus = {
   enabled: boolean;
   lockout_remaining_s: number;
 };
-export type AuthorProvider = Delegation.AuthorProvider;
-export type BacklogClosed = Work.BacklogClosed;
-export type BacklogCounts = Work.BacklogCounts;
-export type BacklogEntry = Work.BacklogEntry;
-export type BacklogItem = Work.BacklogItem;
-export type BacklogMutationResponse = Work.BacklogMutationResponse;
-export type BacklogRequest = Work.BacklogRequest;
-export type BacklogResponse = Work.BacklogResponse;
-export type CapabilityGrant = Delegation.CapabilityGrant;
-export type CheckStatus = Delegation.CheckStatus;
-export type CloseBacklogRequest = Work.CloseBacklogRequest;
-export type CloseStatus = Work.CloseStatus;
 export type CoreMode = "bundled" | "custom";
-export type CreateProjectMemory = Memory.CreateProjectMemory;
-export type CreateScheduleRequest = Work.CreateScheduleRequest;
 export type CustomCorePatch = {
   endpoint?: string;
   mode: CoreMode;
 };
-export type DecisionInput = Approvals.DecisionInput;
-export type DecisionResponse = Approvals.DecisionResponse;
-export type Delegate = Delegation.Delegate;
-export type DelegateRequest = Delegation.DelegateRequest;
-export type DelegateResponse = Delegation.DelegateResponse;
-export type DelegateRouting = Delegation.DelegateRouting;
-export type DelegatesResponse = Delegation.DelegatesResponse;
-export type DependencyKind = Threads.DependencyKind;
-export type DependencyStatus = Threads.DependencyStatus;
-export type DispatchTaskKind = Delegation.DispatchTaskKind;
-export type DoctorCli = Onboarding.DoctorCli;
-export type DoctorDaemon = Onboarding.DoctorDaemon;
-export type DoctorResource = Onboarding.DoctorResource;
-export type DoctorResponse = Onboarding.DoctorResponse;
 export type EngineLimits = {
   max_backlog_items?: number | null;
   max_concurrent_agents?: number | null;
@@ -80,8 +121,6 @@ export type ErrorEnvelope = {
   retry_after_seconds?: number | null;
   schema_version: number;
 };
-export type ExecutionMode = Work.ExecutionMode;
-export type ExecutionRole = Delegation.ExecutionRole;
 export type ExperienceLevel = "default" | "vibe" | "engineer" | "complex";
 export type HealthResponse = {
   environment: string;
@@ -90,7 +129,6 @@ export type HealthResponse = {
   service: string;
   version: string;
 };
-export type InitialScheduleStatus = Work.InitialScheduleStatus;
 export type LoginRequest = {
   password: string;
   stay_logged_in?: boolean;
@@ -169,24 +207,6 @@ export type PaceModel = {
   provider: string;
   tier: string;
 };
-export type PairingApproveRequest = Onboarding.PairingApproveRequest;
-export type PairingApproved = Onboarding.PairingApproved;
-export type PairingBeginRequest = Onboarding.PairingBeginRequest;
-export type PairingDisconnectRequest = Onboarding.PairingDisconnectRequest;
-export type PairingDisconnected = Onboarding.PairingDisconnected;
-export type PairingGrant = Onboarding.PairingGrant;
-export type PairingSession = Onboarding.PairingSession;
-export type PairingSessions = Onboarding.PairingSessions;
-export type PatchProjectMemory = Memory.PatchProjectMemory;
-export type PeerReceipt = Delegation.PeerReceipt;
-export type PendingApproval = Approvals.PendingApproval;
-export type PermissionMode = Delegation.PermissionMode;
-export type ProjectMemory = Memory.ProjectMemory;
-export type ProjectMemoryDeleted = Memory.ProjectMemoryDeleted;
-export type ProjectMemoryList = Memory.ProjectMemoryList;
-export type ProjectMemoryResponse = Memory.ProjectMemoryResponse;
-export type PromptRequest = Work.PromptRequest;
-export type PromptResponse = Work.PromptResponse;
 export type Provider = {
   auth_mode?: string | null;
   display_name?: string | null;
@@ -234,12 +254,6 @@ export type ProvidersResponse = {
   providers: ProviderRegistry;
   schema_version: number;
 };
-export type RagEngineConfig = Work.RagEngineConfig;
-export type RagEngineOption = Work.RagEngineOption;
-export type RagEngineResponse = Work.RagEngineResponse;
-export type RagEngineType = Work.RagEngineType;
-export type RagEngineUpdate = Work.RagEngineUpdate;
-export type RagEngineUpdated = Work.RagEngineUpdated;
 export type ReadyResponse = {
   max_snapshot_age_s: number;
   ready: boolean;
@@ -247,19 +261,6 @@ export type ReadyResponse = {
   schema_version: number;
   snapshot_age_s?: number | null;
 };
-export type ReceiptCheck = Delegation.ReceiptCheck;
-export type ReceiptKind = Work.ReceiptKind;
-export type ReceiptStatus = Delegation.ReceiptStatus;
-export type ResultReceipt = Delegation.ResultReceipt;
-export type RiskLevel = Delegation.RiskLevel;
-export type RunRoute = Work.RunRoute;
-export type RunScheduleRequest = Work.RunScheduleRequest;
-export type RuntimeRequestCancel = Approvals.RuntimeRequestCancel;
-export type RuntimeRequestConsume = Approvals.RuntimeRequestConsume;
-export type RuntimeRequestInput = Approvals.RuntimeRequestInput;
-export type RuntimeRequestKind = Approvals.RuntimeRequestKind;
-export type RuntimeRequestResponse = Approvals.RuntimeRequestResponse;
-export type RuntimeRequestsResponse = Approvals.RuntimeRequestsResponse;
 export type SafetyGuardrailsPatch = {
   claude_ml_context_isolation?: boolean;
   commit_reveal_blind_review_receipts?: boolean;
@@ -267,20 +268,9 @@ export type SafetyGuardrailsPatch = {
   protected_path_overlay_and_diff_gate?: boolean;
   signed_junit_merge_receipts?: boolean;
 };
-export type Schedule = Work.Schedule;
-export type ScheduleCadence = Work.ScheduleCadence;
-export type ScheduleCategory = Work.ScheduleCategory;
-export type ScheduleCounts = Work.ScheduleCounts;
-export type ScheduleQueued = Work.ScheduleQueued;
-export type ScheduleResponse = Work.ScheduleResponse;
-export type ScheduleStatus = Work.ScheduleStatus;
-export type Scheduler = Work.Scheduler;
-export type SchedulesResponse = Work.SchedulesResponse;
-export type ScopeSize = Delegation.ScopeSize;
 export type SessionResponse = {
   authenticated: boolean;
 };
-export type SettlementState = Threads.SettlementState;
 export type SlotRefill = {
   enabled: boolean;
   max_active_streams?: number | null;
@@ -301,51 +291,6 @@ export type StatusSnapshot = {
   weekly_pct?: number | null;
   [key: string]: unknown;
 };
-export type T3Accepted = Threads.T3Accepted;
-export type T3Attachment = Threads.T3Attachment;
-export type T3CreateRequest = Threads.T3CreateRequest;
-export type T3DetachedSummary = Threads.T3DetachedSummary;
-export type T3Message = Threads.T3Message;
-export type T3Output = Threads.T3Output;
-export type T3OutputsResponse = Threads.T3OutputsResponse;
-export type T3RecentOutput = Threads.T3RecentOutput;
-export type T3SendRequest = Threads.T3SendRequest;
-export type T3Subagent = Threads.T3Subagent;
-export type T3ThreadResponse = Threads.T3ThreadResponse;
-export type T3ThreadSummary = Threads.T3ThreadSummary;
-export type T3ThreadsResponse = Threads.T3ThreadsResponse;
-export type T3Timestamp = Threads.T3Timestamp;
-export type T3Trace = Threads.T3Trace;
-export type TaskBudget = Delegation.TaskBudget;
-export type TaskConstraints = Delegation.TaskConstraints;
-export type TaskIsolation = Delegation.TaskIsolation;
-export type TaskKind = Delegation.TaskKind;
-export type TaskPacket = Delegation.TaskPacket;
-export type TaskScope = Delegation.TaskScope;
-export type TerminalReceipt = Work.TerminalReceipt;
-export type ThreadAppendRequest = Threads.ThreadAppendRequest;
-export type ThreadAppendResponse = Threads.ThreadAppendResponse;
-export type ThreadAssistantTrace = Threads.ThreadAssistantTrace;
-export type ThreadClearEvent = Work.ThreadClearEvent;
-export type ThreadDeleted = Work.ThreadDeleted;
-export type ThreadInterruptRequest = Threads.ThreadInterruptRequest;
-export type ThreadInterruptResponse = Threads.ThreadInterruptResponse;
-export type ThreadListChild = Threads.ThreadListChild;
-export type ThreadListResponse = Threads.ThreadListResponse;
-export type ThreadMessage = Work.ThreadMessage;
-export type ThreadMetadata = Work.ThreadMetadata;
-export type ThreadOutputMessage = Threads.ThreadOutputMessage;
-export type ThreadOutputResponse = Threads.ThreadOutputResponse;
-export type ThreadPatch = Work.ThreadPatch;
-export type ThreadPatched = Work.ThreadPatched;
-export type ThreadRagHit = Work.ThreadRagHit;
-export type ThreadRagQuery = Work.ThreadRagQuery;
-export type ThreadRagSearchResult = Work.ThreadRagSearchResult;
-export type ThreadReceipt = Threads.ThreadReceipt;
-export type ThreadRecord = Work.ThreadRecord;
-export type ThreadResponse = Work.ThreadResponse;
-export type ThreadSummary = Threads.ThreadSummary;
-export type ThreadToolResult = Threads.ThreadToolResult;
 export type TlsMode = "hybrid_preferred" | "hybrid_required" | "standard";
 export type TogglePatch = {
   ad_hoc_mode?: boolean | null;
@@ -404,12 +349,6 @@ export type TogglesResponse = {
   tls_group?: string | null;
   toggles: ToggleSettings;
 };
-export type TurnDependency = Threads.TurnDependency;
-export type TurnEvent = Threads.TurnEvent;
-export type TurnEventKind = Threads.TurnEventKind;
-export type TurnEventPayload = Threads.TurnEventPayload;
-export type TurnEventsResponse = Threads.TurnEventsResponse;
-export type TurnSettlementResponse = Threads.TurnSettlementResponse;
 
 export type V1Requests = {
   postApprovalsIdDecide: DecisionInput;

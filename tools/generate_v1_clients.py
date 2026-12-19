@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import textwrap
 
 ROOT = Path(__file__).resolve().parents[1]
 V1_PREFIX = "/v1/"
@@ -96,42 +97,49 @@ DELEGATION_TYPES = {
 
 
 def contract_types(spec, routes):
-    output = HEADER + 'import type * as Memory from "./v1-project-memory";\n'
-    output += 'import type * as Delegation from "./v1-delegation";\n'
-    output += 'import type * as Work from "./v1-work";\n'
-    output += 'import type * as Onboarding from "./v1-onboarding";\n'
-    output += 'import type * as Approvals from "./v1-approvals";\n'
+    output = ""
+    exports = {}
     work = HEADER + 'import type { Delegate, TaskPacket } from "./v1-delegation";\n'
-    output += 'import type * as Threads from "./v1-threads";\n'
     threads = HEADER + 'import type { ThreadMessage, ThreadRecord } from "./v1-work";\n'
     memory = delegation = onboarding = approvals = HEADER
     for name, schema in sorted(spec["components"]["schemas"].items()):
         definition = f"export type {name} = {ts_type(schema)};\n"
         if "ProjectMemory" in name:
             memory += definition
-            output += f"export type {name} = Memory.{name};\n"
+            module = "v1-project-memory"
         elif name.startswith(("Approval", "Decision", "PendingApproval", "RuntimeRequest")):
             approvals += definition
-            output += f"export type {name} = Approvals.{name};\n"
+            module = "v1-approvals"
         elif name.startswith(("Doctor", "Pairing")):
             onboarding += definition
-            output += f"export type {name} = Onboarding.{name};\n"
+            module = "v1-onboarding"
         elif name in DELEGATION_TYPES:
             delegation += definition
-            output += f"export type {name} = Delegation.{name};\n"
+            module = "v1-delegation"
         elif name.startswith(("T3", "Turn", "Dependency", "Settlement", "ThreadAppend", "ThreadAssistant",
                               "ThreadReceipt", "ThreadSummary", "ThreadList", "ThreadOutput",
                               "ThreadInterrupt", "ThreadTool")):
             threads += definition
-            output += f"export type {name} = Threads.{name};\n"
+            module = "v1-threads"
         elif name.startswith(("AdHoc", "Backlog", "Prompt", "RagEngine", "Thread")) or "Schedule" in name or name in {
             "ActionsMode", "CloseBacklogRequest", "CloseStatus", "ExecutionMode", "ReceiptKind",
             "RunRoute", "TerminalReceipt",
         }:
             work += definition
-            output += f"export type {name} = Work.{name};\n"
+            module = "v1-work"
         else:
             output += definition
+            continue
+        exports.setdefault(module, []).append(name)
+    # Keep the public type names and local references, without duplicating
+    # each schema as a separate alias in the shared contract entry point.
+    declarations = []
+    for module, names in sorted(exports.items()):
+        members = textwrap.fill(", ".join(names), width=100, initial_indent="  ",
+                                subsequent_indent="  ", break_long_words=False)
+        declarations.append(f'import type {{\n{members}\n}} from "./{module}";\n')
+        declarations.append(f"export type {{\n{members}\n}};\n")
+    output = HEADER + "".join(declarations) + output
     requests, responses = {}, {}
     for name, (verb, path) in routes.items():
         operation = spec["paths"][path][verb.lower()]
