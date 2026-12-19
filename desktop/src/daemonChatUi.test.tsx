@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const tauriMocks = vi.hoisted(() => ({
@@ -480,6 +480,37 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     );
     tauriMocks.isTauri.mockReturnValue(true);
     tauriMocks.invoke.mockReset();
+  });
+
+  it("refreshes a healthy dashboard before expiry without restarting chat", async () => {
+    vi.useFakeTimers();
+    tauriMocks.invoke.mockImplementation(async (cmd) => {
+      switch (cmd) {
+        case "get_daemon_live_view": return makeLiveView();
+        case "get_providers": return makeProviders();
+        case "get_providers_pacing": return makePacing();
+        case "daemon_list_threads":
+        case "daemon_list_delegates": return [];
+        case "daemon_poll_events": return new Promise(() => undefined);
+        default: return null;
+      }
+    });
+    const calls = (cmd: string) => tauriMocks.invoke.mock.calls.filter(([name]) => name === cmd).length;
+    try {
+      const view = render(<App />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(calls("daemon_poll_events")).toBe(1);
+      for (let cycle = 1; cycle <= 3; cycle++) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(150_000); });
+        expect(calls("get_daemon_live_view")).toBe(cycle + 1);
+        expect(calls("daemon_poll_events")).toBe(1);
+      }
+      view.unmount();
+      await vi.advanceTimersByTimeAsync(150_000);
+      expect(calls("get_daemon_live_view")).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("loads threads, creates a thread, sends a prompt, renders reply, and updates via SSE", async () => {

@@ -205,7 +205,7 @@ describe("daemonApi", () => {
         .mockRejectedValueOnce(new Error("offline"))
         .mockResolvedValueOnce({ frames: [], last_event_id: null, eof: true })
         .mockResolvedValueOnce({
-          frames: [{ id: "2", event: "message", data: '{"type":"stream_reset","reason":"epoch_mismatch"}' }],
+          frames: [{ id: "2", event: "stream_reset", data: '{"type":"stream_reset","reason":"epoch_mismatch"}' }],
           last_event_id: "2", eof: false,
         })
         .mockRejectedValue(new Error("offline"));
