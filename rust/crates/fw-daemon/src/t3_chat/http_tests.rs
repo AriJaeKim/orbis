@@ -191,7 +191,7 @@ mod t3_chat_pagination {
             {"type":"image","id":"t2-img-2","name":"raw.svg","mimeType":"image/svg+xml"},
             {"type":"file","id":"t2-doc","name":"notes.txt","mimeType":"text/plain"},
             {"type":"image","id":"../escape","name":"x.png","mimeType":"image/png"},
-            {"type":"image","id":"C:\\Users\\x.png","mimeType":"image/png"}
+            {"type":"image","id":"C:\\Windows\\x.png","mimeType":"image/png"}
         ]);
         f.db.execute(
             "INSERT INTO orchestration_v2_projection_messages VALUES('m','t2','user',?1,json_object('text','see','attachments',json(?2)))",
