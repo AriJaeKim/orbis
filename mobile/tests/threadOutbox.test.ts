@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createDaemonClient, type DaemonFetch } from '../src/api/daemonClient';
 import { canSteer, ThreadOutbox } from '../src/screens/threadOutbox';
 
-const connection = { serverUrl: 'https://orbis.synthetic.ts.net', token: 'a'.repeat(32), allowPrivateHttp: false };
+const connection = { serverUrl: 'https://orbis.example.org', token: 'a'.repeat(32), allowPrivateHttp: false };
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
 const prompt = '/v1/prompt';
 const steer = prompt + '/steer';

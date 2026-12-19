@@ -6,7 +6,7 @@ import { imageGroups } from '../src/api/threadImages';
 import { ThreadHistory, THREAD_POLL_MS } from '../src/screens/threadHistory';
 import { ThreadPreviews, IMAGE_RETRY_MS, PREVIEW_HEIGHT } from '../src/screens/threadPreviews';
 
-const connection = { serverUrl: 'https://orbis.synthetic.ts.net', token: 'a'.repeat(32), allowPrivateHttp: false };
+const connection = { serverUrl: 'https://orbis.example.org', token: 'a'.repeat(32), allowPrivateHttp: false };
 const response = (data: unknown, status = 200) =>
   ({ status, ok: status === 200, json: async () => data });
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));

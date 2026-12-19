@@ -16,7 +16,7 @@ TRANSPORT = "browserDaemonTransport"
 ROUTE = re.compile(r"/(?:api|v1)/[a-z0-9_/-]+")
 HELPERS = {"request", "requestRag", "mountRagAdmin", "apiJson", "apiJsonLive", "api",
            "loadList", "policyApi", "mutate", "putSettings", "readJson", "save",
-           "browserDaemonFetchJson", "fetchWithTimeout", "fwPanelRead", "thumbnail"}
+           "browserDaemonFetchJson", "authenticatedRequest", "fetchWithTimeout", "fwPanelRead", "thumbnail"}
 FREEZE = ["Object", ".", "freeze"]
 FETCH = object()
 UNKNOWN = frozenset()
@@ -316,6 +316,32 @@ def web_callers(page, scripts, web=WEB):
         if any(key in block for key in ("/api/", "/v1/", "V1_ROUTES", "fwPrivateFetch")):
             scan.walk(_parse(block), {"fetch": FETCH, "fwPanelRead": FETCH, "fwPrivateFetch": FETCH})
     return scan.paths
+
+
+def deadline_callers(source):
+    """Trace a fallible Rust path builder into the native transport in its own function."""
+    if "exchange_with_stage_deadline(" not in source:
+        return set()
+    constants = dict(re.findall(r'(?m)^const (\w+): &str = "(' + ROUTE.pattern + r'(?:\{id\})?)";', source))
+    bodies = dict(re.findall(r"(?ms)^(?:pub(?:\(crate\))?\s+)?fn (\w+)\([^)]*\)[^{]*\{(.*?)^}", source))
+    exchange = r'\bexchange_with_stage_deadline\(\s*\w+,\s*"(?:GET|POST|PATCH|DELETE|PUT)",\s*&(\w+)\s*,'
+    paths = set()
+    for body in bodies.values():
+        for call in re.finditer(exchange, body):
+            # Only follow a direct binding, with no intervening statements or shadowing.
+            bind = re.search(r'\blet ' + call[1] + r' = (\w+)\([^;]*\)\?;\s*(?:let \w+ = )?$', body[:call.start()])
+            if not bind:
+                continue
+            builder = bodies.get(bind[1], "")
+            for name in re.findall(r'\bOk\((\w+)\.replace\("\{id\}",\s*\w+\)\)', builder):
+                route = constants.get(name, "")
+                if route.endswith("/{id}"):
+                    paths.add(route.removesuffix("{id}"))
+            for var, name in re.findall(r'\blet (\w+) = format!\("\{(\w+)\}\?[^"]*"\);', builder):
+                route = constants.get(name)
+                if route and "{" not in route and re.search(r'\bOk\(' + var + r'\)', builder):
+                    paths.add(route)
+    return paths
 
 
 def desktop_callers(graph):

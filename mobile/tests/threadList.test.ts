@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createDaemonClient, DaemonError } from '../src/api/daemonClient';
 import { InvalidDaemonResponse } from '../src/api/contracts';
 
-const connection = { serverUrl: 'https://orbis.synthetic.ts.net', token: 'a'.repeat(32), allowPrivateHttp: false };
+const connection = { serverUrl: 'https://orbis.example.org', token: 'a'.repeat(32), allowPrivateHttp: false };
 const response = (data: unknown, status = 200) => ({ status, ok: status === 200, json: async () => data });
 const thread = (id: string, archived = false) => ({ id, title: id, provider: 'sample', archived });
 const page = (threads: ReturnType<typeof thread>[], next_cursor: string | null = null) =>

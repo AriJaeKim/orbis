@@ -7,7 +7,7 @@ import type { T3Message } from '../src/generated/v1-threads';
 import { ThreadHistory } from '../src/screens/threadHistory';
 import { canSteer } from '../src/screens/threadOutbox';
 
-const connection = { serverUrl: 'https://orbis.synthetic.ts.net', token: 'a'.repeat(32), allowPrivateHttp: false };
+const connection = { serverUrl: 'https://orbis.example.org', token: 'a'.repeat(32), allowPrivateHttp: false };
 const t3 = (id: string) => V1_ROUTES.getIntegrationsT3AttachmentsId.replace('{id}', id);
 const local = (path: string) => V1_ROUTES.getMediaLocal + '?path=' + encodeURIComponent(path);
 const response = (data: unknown) => ({ status: 200, ok: true, json: async () => data });

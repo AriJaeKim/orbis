@@ -655,7 +655,7 @@ mod image_ref_tests {
         let text = format!(
             "{visible}\n![duplicate]({route}?path=media%2Fhere.png)\n\
              [attached]({attached})\n![bad]({attached}?key=value)\n\
-             ![external](https://example.com/media/photo.png)\n![private](/home/user/x.png)\n\
+             ![external](https://example.com/media/photo.png)\n![private](/private/unmanaged/x.png)\n\
              ![private]({route}?path=C%3A%2FUsers%2Fname%2Fa.png)\n\
              ![escape]({route}?path=media%2F..%2Fx.png)\n![bad](media/x.svg)\n\
              ![bad]({route}?path=media%2F%73k-123456789012345678901234.png)\n\
