@@ -25,6 +25,9 @@ fn panel_routes_auth_and_persisted_round_trips() {
     for path in [
         "/v1/approvals",
         "/v1/approvals/apr-x/decide",
+        "/v1/runtime-requests",
+        "/v1/runtime-requests/apr-x/cancel",
+        "/v1/runtime-requests/apr-x/consume",
         "/v1/backlog/bookmarks",
         "/v1/skills",
         "/v1/ui/theme",
@@ -80,6 +83,24 @@ fn panel_routes_auth_and_persisted_round_trips() {
     assert_eq!(confirmed.status, "confirmed");
     assert_eq!(write("POST", &path, decision)["attemptId"], "attempt");
     assert_eq!(read("/v1/approvals")["count"], 0);
+    let input = json!({
+        "kind": "clarification", "category": "prod_deploy", "risk": "low",
+        "title": "Which branch?", "requested_by": "run-worker", "run_id": "run-1",
+    });
+    let created = send(json_request(
+        "POST",
+        "/v1/runtime-requests",
+        &hdr,
+        input.to_string().as_bytes(),
+    ));
+    assert_eq!(created.status, 201, "{:?}", body(&created));
+    let request: fw_contract::payload::RuntimeRequestResponse =
+        serde_json::from_value(body(&created)).unwrap();
+    assert_eq!(request.request.state.as_deref(), Some("waiting_for_input"));
+    assert_eq!(read("/v1/runtime-requests?run_id=run-1")["count"], 1);
+    assert_eq!(read("/v1/runtime-requests?run_id=run-2")["count"], 0);
+    let cancel = format!("/v1/runtime-requests/{}/cancel", request.request.id);
+    assert_eq!(write("POST", &cancel, json!({"reason": "run_cancelled"}))["request"]["state"], "cancelled");
     let list = json!({"bookmarks":[{"id":"b","title":"docs","url":"https://example.org","track":"docs","verdict":"bookmark","summary":"","tags":[]}]});
     let saved = write("PUT", "/v1/backlog/bookmarks", list.clone());
     assert_eq!(saved["bookmarks"], list["bookmarks"]);

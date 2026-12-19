@@ -6,6 +6,9 @@ use super::*;
 pub(super) enum Resource<'a> {
     Approvals,
     ApprovalDecide(&'a str),
+    RuntimeRequests,
+    RuntimeRequestCancel(&'a str),
+    RuntimeRequestConsume(&'a str),
     Bookmarks,
     Skills,
     UiTheme,

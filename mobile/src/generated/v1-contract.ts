@@ -4,16 +4,12 @@ import type * as Memory from "./v1-project-memory";
 import type * as Delegation from "./v1-delegation";
 import type * as Work from "./v1-work";
 import type * as Onboarding from "./v1-onboarding";
+import type * as Approvals from "./v1-approvals";
 export type ActionsMode = Work.ActionsMode;
 export type AdHocStatus = Work.AdHocStatus;
 export type AdHocThreadRecord = Work.AdHocThreadRecord;
-export type ApprovalDecision = "approve" | "reject" | "expire";
-export type ApprovalsResponse = {
-  count: number;
-  ok: boolean;
-  pending: Array<PendingApproval>;
-  schema_version: number;
-};
+export type ApprovalDecision = Approvals.ApprovalDecision;
+export type ApprovalsResponse = Approvals.ApprovalsResponse;
 export type AuthInitRequest = {
   password: string;
   username: string;
@@ -46,22 +42,8 @@ export type CustomCorePatch = {
   endpoint?: string;
   mode: CoreMode;
 };
-export type DecisionInput = {
-  actor: string;
-  attemptId: string;
-  decision: ApprovalDecision;
-  note?: string | null;
-  revision: string;
-};
-export type DecisionResponse = {
-  attemptId: string;
-  decision: ApprovalDecision;
-  id: string;
-  ok: boolean;
-  revision: string;
-  schema_version: number;
-  status: string;
-};
+export type DecisionInput = Approvals.DecisionInput;
+export type DecisionResponse = Approvals.DecisionResponse;
 export type Delegate = Delegation.Delegate;
 export type DelegateRequest = Delegation.DelegateRequest;
 export type DelegateResponse = Delegation.DelegateResponse;
@@ -194,16 +176,7 @@ export type PairingSession = Onboarding.PairingSession;
 export type PairingSessions = Onboarding.PairingSessions;
 export type PatchProjectMemory = Memory.PatchProjectMemory;
 export type PeerReceipt = Delegation.PeerReceipt;
-export type PendingApproval = {
-  category: string;
-  id: string;
-  requested_at: string;
-  requested_by: string;
-  revision: string;
-  risk: string;
-  summary: string;
-  title: string;
-};
+export type PendingApproval = Approvals.PendingApproval;
 export type PermissionMode = Delegation.PermissionMode;
 export type ProjectMemory = Memory.ProjectMemory;
 export type ProjectMemoryDeleted = Memory.ProjectMemoryDeleted;
@@ -278,6 +251,12 @@ export type ResultReceipt = Delegation.ResultReceipt;
 export type RiskLevel = Delegation.RiskLevel;
 export type RunRoute = Work.RunRoute;
 export type RunScheduleRequest = Work.RunScheduleRequest;
+export type RuntimeRequestCancel = Approvals.RuntimeRequestCancel;
+export type RuntimeRequestConsume = Approvals.RuntimeRequestConsume;
+export type RuntimeRequestInput = Approvals.RuntimeRequestInput;
+export type RuntimeRequestKind = Approvals.RuntimeRequestKind;
+export type RuntimeRequestResponse = Approvals.RuntimeRequestResponse;
+export type RuntimeRequestsResponse = Approvals.RuntimeRequestsResponse;
 export type SafetyGuardrailsPatch = {
   claude_ml_context_isolation?: boolean;
   commit_reveal_blind_review_receipts?: boolean;
@@ -431,6 +410,9 @@ export type V1Requests = {
   postProvidersPacingMode: ProviderPacingRequest;
   postRagEngine: RagEngineUpdate;
   postRagThreadsSearch: ThreadRagQuery;
+  postRuntimeRequests: RuntimeRequestInput;
+  postRuntimeRequestsIdCancel: RuntimeRequestCancel;
+  postRuntimeRequestsIdConsume: RuntimeRequestConsume;
   postSchedules: CreateScheduleRequest;
   postSchedulesIdRun: RunScheduleRequest;
   patchThreadsId: ThreadPatch;
@@ -471,6 +453,10 @@ export type V1Responses = {
   getRagThreadsSearch: ThreadRagSearchResult;
   postRagThreadsSearch: ThreadRagSearchResult;
   getReady: ReadyResponse;
+  getRuntimeRequests: RuntimeRequestsResponse;
+  postRuntimeRequests: RuntimeRequestResponse;
+  postRuntimeRequestsIdCancel: RuntimeRequestResponse;
+  postRuntimeRequestsIdConsume: RuntimeRequestResponse;
   getSchedules: SchedulesResponse;
   postSchedules: ScheduleResponse;
   postSchedulesIdRun: ScheduleQueued;

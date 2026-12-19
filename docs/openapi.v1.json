@@ -728,6 +728,13 @@
         "additionalProperties": false,
         "description": "An operator's decision submission (`POST` body).",
         "properties": {
+          "action_sha256": {
+            "description": "Fingerprint the operator reviewed. When sent it must equal the stored one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "actor": {
             "type": "string"
           },
@@ -739,6 +746,13 @@
           },
           "note": {
             "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "response": {
+            "description": "Answer text for a clarification or plan-decision request.",
             "type": [
               "string",
               "null"
@@ -2152,11 +2166,39 @@
       },
       "PendingApproval": {
         "properties": {
+          "action_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "category": {
             "type": "string"
           },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "type": "string"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeRequestKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "prompt_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "requested_at": {
             "type": "string"
@@ -2170,8 +2212,27 @@
           "risk": {
             "type": "string"
           },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "`waiting_for_input`, `decided`, `consumed`, `cancelled` or `expired`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "summary": {
             "type": "string"
+          },
+          "thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "title": {
             "type": "string"
@@ -3347,6 +3408,191 @@
       },
       "RunScheduleRequest": {
         "additionalProperties": false,
+        "type": "object"
+      },
+      "RuntimeRequestCancel": {
+        "additionalProperties": false,
+        "description": "`POST /v1/runtime-requests/{id}/cancel`.",
+        "properties": {
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "RuntimeRequestConsume": {
+        "additionalProperties": false,
+        "description": "`POST /v1/runtime-requests/{id}/consume`: the executor's current action.\nEvery bound field stored on the request must match exactly.",
+        "properties": {
+          "action_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prompt_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "RuntimeRequestInput": {
+        "additionalProperties": false,
+        "description": "`POST /v1/runtime-requests`: a durable request a run waits on.",
+        "properties": {
+          "action_sha256": {
+            "description": "Lowercase hex SHA-256 of the action, target and permission.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "category": {
+            "description": "One of the approval categories, e.g. `policy_change`.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/RuntimeRequestKind"
+          },
+          "prompt_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requested_by": {
+            "type": "string"
+          },
+          "risk": {
+            "description": "`low`, `medium`, `high` or `critical`.",
+            "type": "string"
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "default": "",
+            "type": "string"
+          },
+          "thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "ttl_seconds": {
+            "description": "Seconds until the request expires undecided or unconsumed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "category",
+          "risk",
+          "title",
+          "requested_by"
+        ],
+        "type": "object"
+      },
+      "RuntimeRequestKind": {
+        "description": "What a durable runtime request waits for.",
+        "enum": [
+          "approval",
+          "clarification",
+          "plan_decision"
+        ],
+        "type": "string"
+      },
+      "RuntimeRequestResponse": {
+        "properties": {
+          "decision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalDecision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "request": {
+            "$ref": "#/components/schemas/PendingApproval"
+          },
+          "response": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "ok",
+          "request"
+        ],
+        "type": "object"
+      },
+      "RuntimeRequestsResponse": {
+        "properties": {
+          "count": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "requests": {
+            "items": {
+              "$ref": "#/components/schemas/PendingApproval"
+            },
+            "type": "array"
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "ok",
+          "count",
+          "requests"
+        ],
         "type": "object"
       },
       "SafetyGuardrailsPatch": {
@@ -7577,6 +7823,186 @@
           }
         ],
         "summary": "Check snapshot readiness",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/runtime-requests": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeRequestsResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List runtime requests waiting for input",
+        "x-audience": "Ui"
+      },
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuntimeRequestInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeRequestResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create a durable runtime request",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/runtime-requests/{id}/cancel": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuntimeRequestCancel"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeRequestResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Cancel a runtime request",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/runtime-requests/{id}/consume": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuntimeRequestConsume"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeRequestResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Consume an approved action-bound request once",
         "x-audience": "Operator"
       }
     },

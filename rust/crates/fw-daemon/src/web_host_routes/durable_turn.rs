@@ -226,6 +226,13 @@ impl Journal {
             })
             .ok()
     }
+    #[cfg(test)]
+    pub(super) fn insert_for_test(&self, id: &str, thread: &str, status: &str) {
+        self.0.lock().unwrap().execute(
+            "INSERT INTO turns(prompt_id,thread_id,status,started_at,updated_at,owner) VALUES(?,?,?,'s','s','{}')",
+            params![id, thread, status],
+        ).unwrap();
+    }
 }
 /// Answer a repeated `id` from its stored row: the response and the stored status.
 fn stored_receipt(

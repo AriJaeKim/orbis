@@ -351,6 +351,7 @@ pub use prompt_trace_events::*;
 mod prompt_trace_store;
 pub use prompt_trace_store::*;
 
+mod steer_journal;
 mod steer_queue;
 pub use steer_queue::*;
 

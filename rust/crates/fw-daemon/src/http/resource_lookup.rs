@@ -18,8 +18,21 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
     {
         return Some(Resource::ApprovalDecide(id));
     }
+    if let Some(id) = path.strip_prefix(crate::approval_inbox::RUNTIME_REQUESTS_PATH)
+        .and_then(|s| s.strip_prefix('/')).and_then(|s| s.strip_suffix("/cancel"))
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+    {
+        return Some(Resource::RuntimeRequestCancel(id));
+    }
+    if let Some(id) = path.strip_prefix(crate::approval_inbox::RUNTIME_REQUESTS_PATH)
+        .and_then(|s| s.strip_prefix('/')).and_then(|s| s.strip_suffix("/consume"))
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+    {
+        return Some(Resource::RuntimeRequestConsume(id));
+    }
     match path {
         crate::approval_inbox::APPROVAL_INBOX_PATH => Some(Resource::Approvals),
+        crate::approval_inbox::RUNTIME_REQUESTS_PATH => Some(Resource::RuntimeRequests),
         "/v1/skills" => Some(Resource::Skills),
         "/v1/backlog/bookmarks" => Some(Resource::Bookmarks),
         crate::ui_theme::UI_THEME_PATH => Some(Resource::UiTheme),

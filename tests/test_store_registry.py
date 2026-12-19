@@ -156,6 +156,9 @@ class StoreRegistry(unittest.TestCase):
             # Written on the first remembered browser approval only.
             ("pairing", "pairing.json", "CanonicalJson", "pairing"),
             ("pairing_lock", "pairing.json.lock", "LockOrLog", "pairing"),
+            # Written on the first accepted steer only.
+            ("steer_queue", "steer_queue.json", "CanonicalJson", "web_host_routes::steer_journal"),
+            ("steer_queue_lock", "steer_queue.lock", "LockOrLog", "web_host_routes::steer_journal"),
         ):
             self.assertIn(entry, stores())
             paths.remove(entry[1])

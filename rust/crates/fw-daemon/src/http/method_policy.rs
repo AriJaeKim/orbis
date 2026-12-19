@@ -4,7 +4,8 @@ use super::*;
 
 pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
     match res {
-        Resource::ApprovalDecide(_) | Resource::TeamInvite | Resource::TeamRole => method == "POST",
+        Resource::ApprovalDecide(_) | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::TeamInvite | Resource::TeamRole => method == "POST",
+        Resource::RuntimeRequests => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Bookmarks | Resource::Skills => matches!(method, "GET" | "HEAD" | "PUT"),
         Resource::UiTheme => matches!(method, "GET" | "HEAD" | "PATCH"),
         Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => matches!(method, "GET" | "HEAD"),

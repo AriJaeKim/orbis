@@ -112,6 +112,10 @@ export const V1_ROUTES = Object.freeze({
   getRagThreadsSearch: "/v1/rag/threads/search",
   postRagThreadsSearch: "/v1/rag/threads/search",
   getReady: "/v1/ready",
+  getRuntimeRequests: "/v1/runtime-requests",
+  postRuntimeRequests: "/v1/runtime-requests",
+  postRuntimeRequestsIdCancel: "/v1/runtime-requests/{id}/cancel",
+  postRuntimeRequestsIdConsume: "/v1/runtime-requests/{id}/consume",
   getSchedules: "/v1/schedules",
   postSchedules: "/v1/schedules",
   postSchedulesIdRun: "/v1/schedules/{id}/run",
@@ -381,6 +385,14 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postRagThreadsSearch); },
   async getReady<T>(request: Request<"GET", typeof V1_ROUTES.getReady, T>) {
     return request("GET", V1_ROUTES.getReady); },
+  async getRuntimeRequests<T>(request: Request<"GET", typeof V1_ROUTES.getRuntimeRequests, T>) {
+    return request("GET", V1_ROUTES.getRuntimeRequests); },
+  async postRuntimeRequests<T>(request: Request<"POST", typeof V1_ROUTES.postRuntimeRequests, T>) {
+    return request("POST", V1_ROUTES.postRuntimeRequests); },
+  async postRuntimeRequestsIdCancel<T>(request: Request<"POST", string, T>, id: string) {
+    return request("POST", bind(V1_ROUTES.postRuntimeRequestsIdCancel, id)); },
+  async postRuntimeRequestsIdConsume<T>(request: Request<"POST", string, T>, id: string) {
+    return request("POST", bind(V1_ROUTES.postRuntimeRequestsIdConsume, id)); },
   async getSchedules<T>(request: Request<"GET", typeof V1_ROUTES.getSchedules, T>) {
     return request("GET", V1_ROUTES.getSchedules); },
   async postSchedules<T>(request: Request<"POST", typeof V1_ROUTES.postSchedules, T>) {

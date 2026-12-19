@@ -141,6 +141,19 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<DecisionInput>(schemas),
             content::<DecisionResponse>(schemas),
         ),
+        ("GET", "/v1/runtime-requests") => read(content::<RuntimeRequestsResponse>(schemas)),
+        ("POST", "/v1/runtime-requests") => write(
+            content::<RuntimeRequestInput>(schemas),
+            content::<RuntimeRequestResponse>(schemas),
+        ),
+        ("POST", "/v1/runtime-requests/{id}/cancel") => write(
+            content::<RuntimeRequestCancel>(schemas),
+            content::<RuntimeRequestResponse>(schemas),
+        ),
+        ("POST", "/v1/runtime-requests/{id}/consume") => write(
+            content::<RuntimeRequestConsume>(schemas),
+            content::<RuntimeRequestResponse>(schemas),
+        ),
         _ => (None, None),
     }
 }
