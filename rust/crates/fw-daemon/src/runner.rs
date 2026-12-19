@@ -12,6 +12,7 @@ mod logs;
 mod request;
 mod service;
 mod stub;
+pub(crate) mod targets;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -23,11 +24,11 @@ pub use completion::MAX_WAKE_SUMMARY_BYTES;
 pub(crate) use completion::{completion_message, completion_payload};
 pub use execution::{
     AgentRunner, CancelOutcome, ChannelSink, CompletionEvent, CompletionSink, OutputChunk,
-    OutputStream, RecordingSink, RunHandle, RunnerError, RunnerPermit,
+    LaunchGuard, OutputStream, RecordingSink, RunHandle, RunnerError, RunnerPermit,
 };
 pub use logs::{DelegateLogPage, LogCursor};
 pub(crate) use logs::{DelegateLogTail, LogText};
-pub(crate) use request::validate_delegate_fields;
+pub(crate) use request::{delegate_provider, validate_delegate_fields};
 pub use request::{
     DelegateWorktrees, ProvisionedWorktree, ServiceError, StartDelegateRequest, WorktreeIsolation,
     validate_isolation,

@@ -1,7 +1,12 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
+import { V1_ROUTES } from "../generated/v1-client";
 const { readFileSync } = await vi.importActual<{ readFileSync(path: string, encoding: string): string }>("node:fs");
 const html = readFileSync("../web/index.html", "utf8");
+
+// Vitest serves the desktop root. Supply the matching generated routes to the classic web script.
+const paceGoal = readFileSync("../web/assets/pace_goal.js", "utf8")
+  .replaceAll('import("./generated/v1-routes.js")', "Promise.resolve(routes)");
 
 const models = ["light", "standard", "complex"].map(tier => ({ tier, provider: "codex", model: tier }));
 const cost = { processed_tokens: 1_000_000, total_cost_usd: 4, cost_complete: true };
@@ -21,15 +26,18 @@ async function boot(providers = {}, paid = true, saved = {}, online = true, scor
   vi.stubGlobal("fwStopInterval", vi.fn());
   const request = vi.fn(async (path: string, init: RequestInit) => {
     if (init.method === "POST" && !online) throw Error();
-    const payload = path === "/api/toggles" ? {
+    const payload = path === "/v1/toggles" ? {
       pace_models: models, toggles: init.body ? JSON.parse(String(init.body)) : saved
     } : path.includes("economics") ? { available: paid, by_model: prices }
       : { calibration: { fresh: true, scores } };
     return { ok: true, json: async () => payload };
   });
   vi.stubGlobal("fetch", request);
-  new Function(html.match(/<script id="paceGoalScript">([\s\S]*?)<\/script>/)![1])();
+  new Function("routes", paceGoal)({ V1_ROUTES });
   await new Promise(resolve => setTimeout(resolve, 0));
+  expect(request.mock.calls.map(([path]) => path)).toEqual([
+    V1_ROUTES.getToggles, V1_ROUTES.getTokenEconomics, V1_ROUTES.getLoopsCatalog,
+  ]);
   return request;
 }
 afterEach(() => {
@@ -42,7 +50,7 @@ it("persists Optimal via toggles and restores the server selection", async () =>
   choose(3);
   await new Promise(resolve => setTimeout(resolve, 0));
   const post = request.mock.calls.find(([, init]) => init.method === "POST")!;
-  expect(post[0]).toBe("/api/toggles");
+  expect(post[0]).toBe("/v1/toggles");
   const saved = JSON.parse(String(post[1].body));
   expect(saved.pace_goal.profiles[saved.pace_goal.selected].strategy).toBe("optimal");
   localStorage.clear();
@@ -50,12 +58,14 @@ it("persists Optimal via toggles and restores the server selection", async () =>
   expect(select().selectedOptions[0].text).toBe("Optimal (Cost-Aware)");
 });
 it("keeps a custom goal and edits through failed writes and stale server reads", async () => {
-  await boot({}, true, {}, false);
+  const offline = await boot({}, true, {}, false);
   choose(3);
   document.querySelector<HTMLInputElement>("[name=custom]")!.value = "Night";
   document.querySelector<HTMLButtonElement>("[value=copy]")!.click();
   document.querySelector<HTMLInputElement>("[name=budget]")!.value = "0";
   document.querySelector<HTMLButtonElement>("button")!.click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(offline.mock.calls.filter(([, init]) => init.method === "POST")).toHaveLength(3);
   await boot();
   expect(select().selectedOptions[0].text).toBe("Night");
   expect(document.querySelector<HTMLInputElement>("[name=budget]")!.value).toBe("0");

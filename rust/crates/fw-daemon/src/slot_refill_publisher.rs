@@ -1,14 +1,10 @@
 //! Opt-in publisher for `daemon/slot_refill.json`, the observation read by the
 //! `fw-hooks` `auto_refill` PreToolUse advisory.
 //!
-//! An external producer must supply its raw view in `daemon/slot_refill_input.json` (an
-//! explicit `observed_at` or `measured_at` sample timestamp in Unix seconds or
-//! RFC3339 plus `snapshot` and `candidates`). Each tick this module validates
-//! the sample timestamp, bounds, redacts and normalizes the payload, carries
-//! the validated `observed_at`, and atomically replaces `slot_refill.json`.
-//! Missing, stale, future-skewed or invalid input removes the published file so
-//! the hook goes silent instead of acting on old data. Unknown RAM is published
-//! as `null`, never `0`.
+//! Prefer fresh external samples. Otherwise build a local observation using
+//! the same validation and redaction. Unknown RAM remains null.
+#[path = "slot_refill_live.rs"]
+pub(crate) mod live;
 use crate::{
     clock::epoch_now,
     storage::{atomic, read, regular, remove_if_present, verify_dir_no_reparse},
@@ -242,6 +238,7 @@ fn fresh_input(dir: &Path, now: f64) -> Option<(Input, f64)> {
     Some((serde_json::from_value(value).ok()?, observed_at.min(now)))
 }
 
+#[cfg(test)]
 /// One publish attempt for the daemon directory. `now` is Unix seconds.
 pub(crate) fn publish_at(dir: &Path, now: f64) -> io::Result<Outcome> {
     let out = dir.join(OUTPUT_FILE);
@@ -264,6 +261,7 @@ pub(crate) fn publish_at(dir: &Path, now: f64) -> io::Result<Outcome> {
     Ok(Outcome::Published)
 }
 
+#[cfg(test)]
 pub(crate) fn publish(dir: &Path) -> io::Result<Outcome> {
     publish_at(dir, epoch_now())
 }
@@ -273,16 +271,9 @@ pub(crate) fn clear(dir: &Path) -> io::Result<()> {
     remove_if_present(&dir.join(OUTPUT_FILE))
 }
 
-/// One daemon tick. `slot_refill.enabled` is re-read from `<skill>/config.json`
-/// (`dir` is `<skill>/daemon`) so turning it off takes effect without a restart
-/// and removes the published file.
-pub(crate) fn tick(dir: &Path) -> io::Result<Outcome> {
-    if dir.parent().is_some_and(load_enabled) {
-        publish(dir)
-    } else {
-        clear(dir)?;
-        Ok(Outcome::Cleared)
-    }
+#[cfg(test)]
+fn tick(dir: &Path) -> io::Result<Outcome> {
+    live::tick(&mut live::SlotRefillRuntime::new(crate::auto_policy::AutoPolicyStore::new(dir)), &Value::Null, None, || None, None, || None)
 }
 
 #[cfg(test)]
@@ -631,6 +622,7 @@ mod tests {
         let config = skill.join("config.json");
         fs::write(&config, r#"{"slot_refill":{"enabled":true}}"#).unwrap();
         assert_eq!(tick(&daemon).unwrap(), Outcome::Published);
+        assert_eq!(live::summary(&daemon)["source"], "external_input");
         assert!(daemon.join(OUTPUT_FILE).exists());
         // Disabled live: the next tick removes the file even though input is fresh.
         fs::write(&config, r#"{"slot_refill":{"enabled":false}}"#).unwrap();

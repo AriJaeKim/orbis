@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import chatThreadSelection from "./chat_thread_selection.cjs";
 
 const INDEX_HTML_PATH = path.resolve(import.meta.dirname, "../web/index.html");
 
@@ -12,7 +13,7 @@ function extractEnsureConversationThreadSource() {
   assert.notEqual(start, -1, "ensureConversationThread must exist in web/index.html");
   const end = html.indexOf("window.__fwEnsureConversationThread = ensureConversationThread;", start);
   assert.notEqual(end, -1, "window.__fwEnsureConversationThread assignment must follow ensureConversationThread");
-  return html.slice(start, end);
+  return chatThreadSelection(html) + html.slice(start, end);
 }
 
 test("ensureConversationThread posts CreateThreadBody-compatible payload without unknown source field", async () => {
@@ -76,11 +77,17 @@ test("ensureConversationThread posts CreateThreadBody-compatible payload without
   assert.deepEqual(Object.keys(capturedBody).sort(), ["initial_message", "model", "provider", "title"]);
   assert.equal(capturedBody.initial_message, "Continue work across all projects");
   assert.equal(capturedBody.title, "Continue work across all projects");
-  assert.equal(capturedBody.provider, "bonsai");
+  assert.equal(capturedBody.provider, "auto");
   assert.equal(capturedBody.model, "auto");
   assert.equal("source" in capturedBody, false);
   assert.equal(result.threadId, "thr_test123");
   assert.equal(result.created, true);
+  for (const [selection, expected] of [["", "auto"], ["Bonsai (Local)", "bonsai"], ["Codex API Key", "codex"]]) {
+    elements.composerFamily.value = selection;
+    sandbox.window.__fwActiveChatThreadId = sandbox.activeThreadId = "main-console";
+    await sandbox.__fn("New thread with " + selection, pendingRow);
+    assert.equal(capturedBody.provider, expected);
+  }
 });
 
 test("ensureConversationThread maps provider aliases and includes project_id only when selected", async () => {

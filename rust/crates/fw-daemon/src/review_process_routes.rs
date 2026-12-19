@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `/v1/review-process` HTTP surface and persistence for the FW review process.
 //!
 //! - `GET  /v1/review-process`                 full document + derived `resolved` map
@@ -31,6 +33,8 @@ use std::{
     path::Path,
 };
 
+mod receipts;
+
 pub(crate) const ROOT: &str = "/v1/review-process";
 pub(crate) const PROFILES: &str = "/v1/review-process/profiles";
 pub(crate) const PROFILE_PREFIX: &str = "/v1/review-process/profiles/";
@@ -45,6 +49,9 @@ pub(crate) enum Target<'a> {
     Root,
     Profiles,
     Profile(&'a str),
+    Commit,
+    Reveal,
+    Receipt(&'a str),
 }
 
 impl<'a> Target<'a> {
@@ -52,6 +59,12 @@ impl<'a> Target<'a> {
         match path {
             ROOT => Some(Self::Root),
             PROFILES => Some(Self::Profiles),
+            receipts::COMMIT => Some(Self::Commit),
+            receipts::REVEAL => Some(Self::Reveal),
+            _ if path.starts_with(receipts::PREFIX) => {
+                let id = path.strip_prefix(receipts::PREFIX)?;
+                crate::packs::valid_id(id).then_some(Self::Receipt(id))
+            }
             _ => {
                 let id = path.strip_prefix(PROFILE_PREFIX)?;
                 crate::packs::valid_id(id).then_some(Self::Profile(id))
@@ -61,7 +74,8 @@ impl<'a> Target<'a> {
     pub(crate) fn allowed_methods(self) -> &'static str {
         match self {
             Self::Root => "GET, PUT",
-            Self::Profiles => "POST",
+            Self::Profiles | Self::Commit | Self::Reveal => "POST",
+            Self::Receipt(_) => "GET",
             Self::Profile(_) => "PUT, DELETE",
         }
     }
@@ -69,7 +83,8 @@ impl<'a> Target<'a> {
         matches!(
             (self, method),
             (Self::Root, "GET" | "PUT")
-                | (Self::Profiles, "POST")
+                | (Self::Profiles | Self::Commit | Self::Reveal, "POST")
+                | (Self::Receipt(_), "GET")
                 | (Self::Profile(_), "PUT" | "DELETE")
         )
     }
@@ -201,6 +216,12 @@ fn handle(
     body: &[u8],
 ) -> Result<Response, Response> {
     let dir = store.ok_or_else(unavailable)?.state_dir();
+    if matches!(target, Target::Commit | Target::Reveal | Target::Receipt(_)) {
+        if query.is_some() {
+            return Err(error(400, "invalid_query"));
+        }
+        return receipts::handle(dir, target, body);
+    }
     let path = dir.join(FILE);
     if method == "GET" && target == Target::Root {
         verify_dir_no_reparse(dir).map_err(|_| unavailable())?;

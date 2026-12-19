@@ -20,7 +20,7 @@ struct ProviderTestRequest {
     provider: String,
 }
 
-/// Handle `POST /v1/providers/test` and `/api/providers/test`.
+/// Handle `POST /v1/providers/test`.
 pub(crate) fn respond_provider_test(
     head: &Head<'_>,
     live: Option<&LiveServices>,
@@ -89,7 +89,7 @@ pub(super) fn provider_script_next_hint(provider: &str, status: &str) -> Option<
     }
 }
 
-/// Handle `POST /v1/providers/script` and `/api/providers/script`.
+/// Handle `POST /v1/providers/script`.
 pub(crate) fn respond_provider_script(
     head: &Head<'_>,
     live: Option<&LiveServices>,
@@ -148,7 +148,7 @@ pub(crate) fn respond_provider_script(
     )
 }
 
-/// Handle `GET/HEAD /v1/rag/contents` and `/api/rag/contents`.
+/// Handle `GET/HEAD /v1/rag/contents`.
 pub(crate) fn respond_rag_contents(
     head: &Head<'_>,
     live: Option<&LiveServices>,
@@ -186,13 +186,13 @@ pub(crate) fn respond_rag_contents(
     json_response(200, &json!(report))
 }
 
-/// Handle `GET/HEAD /v1/rag/probe?q=...` and `/api/rag/probe?q=...`.
+/// Handle `GET/HEAD /v1/rag/probe?q=...`.
 pub(crate) fn respond_rag_probe(
     head: &Head<'_>,
     live: Option<&LiveServices>,
     policy_dir: Option<&Path>,
 ) -> Response {
-    let raw_query = match parse_rag_probe_query(head.query) {
+    let (raw_query, project) = match parse_rag_probe_query(head.query) {
         Ok(q) => q,
         Err(resp) => return resp,
     };
@@ -204,7 +204,10 @@ pub(crate) fn respond_rag_probe(
         return json_response(200, &json!(RagProbeReport::unavailable(terms)));
     }
     let mut report = match live.and_then(|s| s.rag.as_ref()) {
-        Some(rag) => rag.probe(&terms),
+        Some(rag) => match project {
+            Some(id) => rag.probe_project(&terms, &id, true),
+            None => rag.probe(&terms),
+        },
         None => RagProbeReport::unavailable(terms),
     };
     let db = live
@@ -225,13 +228,14 @@ pub(crate) fn respond_rag_probe(
     json_response(200, &json!(report))
 }
 
-fn parse_rag_probe_query(query: Option<&str>) -> Result<String, Response> {
+fn parse_rag_probe_query(query: Option<&str>) -> Result<(String, Option<String>), Response> {
     let Some(q) = query else {
-        return Ok(String::new());
+        return Ok((String::new(), None));
     };
     if q.is_empty() {
-        return Ok(String::new());
+        return Ok((String::new(), None));
     }
+    let mut project = None;
     let mut out = String::new();
     for pair in q.split('&') {
         if pair.is_empty() {
@@ -240,12 +244,22 @@ fn parse_rag_probe_query(query: Option<&str>) -> Result<String, Response> {
         let Some((k, v)) = pair.split_once('=') else {
             return Err(error(400, "invalid_query"));
         };
+        if k == "project" && project.is_none() {
+            project = Some(
+                percent_decode(v)
+                    .filter(|v| {
+                        !v.trim().is_empty() && v.len() <= 128 && !v.chars().any(char::is_control)
+                    })
+                    .ok_or_else(|| error(400, "invalid_project"))?,
+            );
+            continue;
+        }
         if k != "q" {
             return Err(error(400, "unknown_query_param"));
         }
         out = percent_decode(v).ok_or_else(|| error(400, "invalid_query_encoding"))?;
     }
-    Ok(out)
+    Ok((out, project))
 }
 
 fn percent_decode(input: &str) -> Option<String> {

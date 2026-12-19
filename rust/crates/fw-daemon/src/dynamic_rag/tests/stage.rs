@@ -59,7 +59,7 @@ fn stage_fails_open_on_missing_index_and_timeout() {
     let prompt = "Refactor the authentication middleware callers in auth.rs";
 
     // 1. No retriever wired -> unavailable, zero mutation
-    let stage_none = DynamicRagStage::default();
+    let stage_none = DynamicRagStage::with_static_policy(automatic_policy(), None);
     let res_unavail = stage_none.execute(&RagRouteInput::for_prompt(prompt), prompt);
     assert_eq!(res_unavail.prompt, prompt);
     assert_eq!(res_unavail.trace.rag_status, "unavailable");
@@ -68,7 +68,7 @@ fn stage_fails_open_on_missing_index_and_timeout() {
 
     // 2. Retriever reports Unavailable -> fail open cleanly
     let stage_missing = DynamicRagStage::with_static_policy(
-        RagPolicyConfig::default(),
+        automatic_policy(),
         Some(Arc::new(StubRetriever::unavailable())),
     );
     let res_missing = stage_missing.execute(&RagRouteInput::for_prompt(prompt), prompt);
@@ -79,7 +79,7 @@ fn stage_fails_open_on_missing_index_and_timeout() {
     // 3. Slow retriever exceeds stage_timeout_ms -> fail open with "timeout"
     let fast_timeout_cfg = RagPolicyConfig {
         stage_timeout_ms: MIN_RAG_STAGE_TIMEOUT_MS,
-        ..RagPolicyConfig::default()
+        ..automatic_policy()
     };
     let slow = Arc::new(StubRetriever::delayed(
         Duration::from_millis(250),
@@ -132,7 +132,7 @@ fn composite_local_retriever_queries_real_thread_store() {
         .expect("append msg");
 
     let retriever = Arc::new(CompositeLocalRagRetriever::new().with_thread_state_dir(&dir));
-    let stage = DynamicRagStage::with_static_policy(RagPolicyConfig::default(), Some(retriever));
+    let stage = DynamicRagStage::with_static_policy(automatic_policy(), Some(retriever));
     let prompt = "What did we decide about the Orbis UI layout spec in the earlier thread?";
     let res = stage.execute(
         &RagRouteInput {
@@ -190,7 +190,7 @@ c.close()
 
     let backend = Arc::new(LocalRagBackend::new(&symbols_db));
     let retriever = Arc::new(CompositeLocalRagRetriever::new().with_rag_backend(backend));
-    let stage = DynamicRagStage::with_static_policy(RagPolicyConfig::default(), Some(retriever));
+    let stage = DynamicRagStage::with_static_policy(automatic_policy(), Some(retriever));
 
     // 1. Matching code prompt injects tail context (`rag_status = "ok"`, not `"unavailable"`).
     let prompt = "Refactor verify_bearer_guard callers in src/auth_guard.rs";
@@ -220,7 +220,7 @@ c.close()
             .with_rag_backend(Arc::new(LocalRagBackend::new(&corrupt_db))),
     );
     let corrupt_stage =
-        DynamicRagStage::with_static_policy(RagPolicyConfig::default(), Some(corrupt_retriever));
+        DynamicRagStage::with_static_policy(automatic_policy(), Some(corrupt_retriever));
     let corrupt_res = corrupt_stage.execute(&RagRouteInput::for_prompt(prompt), prompt);
     assert_eq!(corrupt_res.trace.rag_status, "unavailable");
     assert_eq!(corrupt_res.trace.rag_hits, 0);
@@ -291,7 +291,7 @@ fn stage_copy_pastable_injects_zero_threads_while_domain_recall_stays_precise() 
     }
 
     let retriever = Arc::new(CompositeLocalRagRetriever::new().with_thread_state_dir(&dir));
-    let stage = DynamicRagStage::with_static_policy(RagPolicyConfig::default(), Some(retriever));
+    let stage = DynamicRagStage::with_static_policy(automatic_policy(), Some(retriever));
 
     // 1. Exact live founder prompt injects ZERO threads both with project and without project.
     let meta_prompt = "Make this convo copy and pastable";
@@ -311,6 +311,7 @@ fn stage_copy_pastable_injects_zero_threads_while_domain_recall_stays_precise() 
         );
         assert_eq!(res.decision.engine, RagEngineKind::None);
         assert_eq!(res.trace.rag_status, "skipped");
+        assert_eq!(res.trace.rag_reason, "meta_conversation_prompt");
         assert_eq!(res.trace.rag_hits, 0);
         assert_eq!(res.trace.injected_bytes, 0);
         assert_eq!(res.prompt, meta_prompt);

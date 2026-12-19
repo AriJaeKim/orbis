@@ -20,6 +20,8 @@ pub struct PromptTraceSnapshot {
 
 #[derive(Debug, Default)]
 pub(super) struct PromptTraceEntry {
+    reported_model: bool,
+    execution: Map<String, Value>,
     events: VecDeque<PromptTraceEvent>,
     base_seq: usize,
     done: bool,
@@ -49,6 +51,19 @@ impl PromptTraceStore {
         Self::default()
     }
 
+    pub(super) fn execution(&self, id: &str, provider: &str) -> Map<String, Value> {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.entries.get(id)
+            .filter(|e| e.execution.get("provider").and_then(Value::as_str) == Some(provider))
+            .map(|e| {
+                let mut fields = e.execution.clone();
+                if !e.reported_model {
+                    fields.remove("model");
+                }
+                fields
+            }).unwrap_or_default()
+    }
+
     /// Append one redacted, bounded trace event for `prompt_id`.
     pub fn push_event(&self, prompt_id: &str, event: PromptTraceEvent) {
         if !is_valid_thread_output_id(prompt_id) {
@@ -72,6 +87,17 @@ impl PromptTraceStore {
             inner.entries.remove(&evict_key);
         }
         let entry = inner.entries.entry(prompt_id.to_owned()).or_default();
+        // Retain only the latest attempt, even if its start leaves the event ring.
+        if let Some(Value::Object(fields)) = &event.execution {
+            if fields.contains_key("provider") {
+                entry.execution.clear();
+                entry.reported_model = false;
+            } else if fields.get("model").and_then(Value::as_str).is_some_and(|m| !m.is_empty()) {
+                entry.reported_model = true;
+            }
+            entry.execution.extend(fields.clone());
+            event.execution = Some(Value::Object(entry.execution.clone()));
+        }
         if is_terminal && entry.defer_terminal {
             if event.kind == "done" {
                 return;
@@ -160,6 +186,7 @@ impl PromptTraceStore {
     /// and emit a live `"rag"` trace event for `prompt_id`.
     pub fn record_rag_stage(&self, prompt_id: &str, record: RagTraceRecord) {
         let fallback_trace = RagTracePayload {
+            reason: record.rag_reason.clone(),
             engine: record.rag_engine.clone(),
             status: record.rag_status.clone(),
             hits: record.rag_hits,
@@ -186,6 +213,7 @@ impl PromptTraceStore {
             return;
         }
         let sanitized = RagTraceRecord {
+            rag_reason: bound_redacted_text(&record.rag_reason, MAX_TRACE_TITLE_CHARS),
             rag_engine: bound_redacted_text(&record.rag_engine, MAX_TRACE_TITLE_CHARS),
             rag_hits: record.rag_hits,
             rag_latency_ms: record.rag_latency_ms,
@@ -232,6 +260,15 @@ impl PromptTraceStore {
     /// Read buffered trace events for `prompt_id`, optionally skipping up to `after` sequence index.
     #[must_use]
     pub fn snapshot(&self, prompt_id: &str, after: Option<usize>) -> PromptTraceSnapshot {
+        self.read_snapshot(prompt_id, after, true)
+    }
+
+    fn read_snapshot(
+        &self,
+        prompt_id: &str,
+        after: Option<usize>,
+        detail: bool,
+    ) -> PromptTraceSnapshot {
         let inner = self
             .inner
             .lock()
@@ -257,9 +294,17 @@ impl PromptTraceStore {
             done: entry.done,
             events,
             next_index,
-            rag: entry.rag.clone(),
-            rag_trace: entry.rag_trace.clone(),
-            attempts: entry.attempts.clone(),
+            rag: if detail { entry.rag.clone() } else { None },
+            rag_trace: if detail {
+                entry.rag_trace.clone()
+            } else {
+                None
+            },
+            attempts: if detail {
+                entry.attempts.clone()
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -269,6 +314,7 @@ impl PromptTraceStore {
         mut stream: crate::tls::HttpStream,
         prompt_id: &str,
         after: Option<usize>,
+        mut session: Option<crate::auth_store::StreamSession>,
         shutdown: Option<&AtomicBool>,
     ) {
         if stream
@@ -295,10 +341,11 @@ impl PromptTraceStore {
         loop {
             if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire))
                 || started.elapsed() >= MAX_PROMPT_TRACE_SSE_DURATION
+                || session.as_mut().is_some_and(|s| s.revoked())
             {
                 break;
             }
-            let snap = self.snapshot(prompt_id, Some(cursor));
+            let snap = self.read_snapshot(prompt_id, Some(cursor), false);
             if !snap.events.is_empty() {
                 let mut seq = snap.next_index.saturating_sub(snap.events.len());
                 for ev in &snap.events {
@@ -307,7 +354,9 @@ impl PromptTraceStore {
                         continue;
                     };
                     let frame = format!("id: {seq}\nevent: trace\ndata: {payload}\n\n");
-                    if stream.write_all(frame.as_bytes()).is_err() {
+                    if session.as_mut().is_some_and(|s| s.revoked())
+                        || stream.write_all(frame.as_bytes()).is_err()
+                    {
                         return;
                     }
                 }
@@ -345,5 +394,115 @@ impl PromptTraceStore {
                 let _ = self.changed.wait_timeout(inner, wait_for);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod live_execution {
+    use super::*;
+
+    #[test]
+    fn event_snapshot_preserves_cursor_without_copying_rag_detail() {
+        let store = PromptTraceStore::new();
+        store.record_rag_stage(
+            "turn",
+            serde_json::from_value(json!({
+                "rag_engine":"hybrid","rag_hits":1,"rag_latency_ms":4,"rag_status":"ok"
+            }))
+            .unwrap(),
+        );
+        let full = store.snapshot("turn", None);
+        assert!(full.rag_trace.is_some());
+        let slim = store.read_snapshot("turn", None, false);
+        assert_eq!(slim.events, full.events);
+        assert_eq!(slim.next_index, full.next_index);
+        assert_eq!(slim.done, full.done);
+        assert!(slim.rag_trace.is_none() && slim.rag.is_none());
+        assert!(
+            store
+                .read_snapshot("turn", Some(slim.next_index), false)
+                .events
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn deferred_done_preserves_turn_counters_and_context_until_fallback() {
+        let store = PromptTraceStore::new();
+        let id = "turn-42";
+        let start = |provider| PromptTraceEvent::new("status", "Run", "", "running", 0)
+            .with_execution(json!({"provider": provider}));
+        store.push_event(id, start("codex"));
+        store.defer_terminal(id, true);
+        for line in [
+            r#"{"type":"turn_context","payload":{"model":"sol","effort":"medium","cwd":"private"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0,"output_tokens":3,"quota":12}}"#,
+        ] {
+            for event in parse_cli_stream_line(line) {
+                store.push_event(id, event);
+            }
+        }
+        let meta = store.execution(id, "codex");
+        assert_eq!(meta["effort"], "medium");
+        assert_eq!(meta["model"], "sol");
+        assert!(!meta.contains_key("cwd"));
+        assert_eq!(meta["usage"], json!({"input_tokens":8,"cached_input_tokens":0,"output_tokens":3}));
+        assert!(!store.snapshot(id, None).done);
+        store.push_event(id, start("claude"));
+        assert!(store.execution(id, "codex").is_empty());
+        assert_eq!(store.execution(id, "claude").len(), 1);
+    }
+
+    #[test]
+    fn agy_init_and_terminal_usage_merge_without_empty_counters() {
+        let store = PromptTraceStore::new();
+        let id = "agy-42";
+        store.push_event(id, PromptTraceEvent::new("status", "Run", "", "running", 0)
+            .with_execution(json!({"provider":"agy","effort":"high"})));
+        for line in [
+            r#"{"event":"init","init":{"model":"gemini-4-neon"}}"#,
+            r#"{"event":"result","result":{"status":"SUCCESS","usage":{"cache_read_tokens":0,"input_tokens":8}}}"#,
+        ] {
+            store.push_event(id, parse_cli_stream_line(line).remove(0));
+        }
+        let meta = store.execution(id, "agy");
+        assert_eq!(meta["model"], "gemini-4-neon");
+        assert_eq!(meta["effort"], "high");
+        assert_eq!(meta["usage"], json!({"input_tokens":8,"cache_read_tokens":0}));
+        let plain = parse_cli_stream_line(r#"{"status":"SUCCESS","usage":{"cache_read_tokens":2}}"#);
+        assert_eq!(plain[0].execution, Some(json!({"usage":{"cache_read_tokens":2}})));
+        for line in [
+            r#"{"type":"result","usage":{"input_tokens":-1,"quota":3}}"#,
+            r#"{"event":"result","result":{"status":"SUCCESS"}}"#,
+            r#"{"type":"turn.completed","usage":{}}"#,
+        ] {
+            assert!(parse_cli_stream_line(line)[0].execution.is_none());
+        }
+    }
+
+    #[test]
+    fn execution_fields_are_redacted_and_bounded_before_display_and_storage() {
+        let secret = format!("sk-{}", "x".repeat(42));
+        let secret = secret.as_str();
+        let store = PromptTraceStore::new();
+        for field in ["provider", "model", "effort"] {
+            let make = |text: &str| PromptTraceEvent::new("status", "Run", "", "running", 0)
+                .with_execution(json!({(field):text,"unrelated":secret}));
+            let event = make(secret);
+            assert!(!serde_json::to_string(&event).unwrap().contains(secret));
+            store.push_event(field, event);
+            store.push_event(field, make(&"x".repeat(MAX_TRACE_TITLE_CHARS + 1)));
+            let snapshot = store.snapshot(field, None);
+            assert!(!format!("{snapshot:?}").contains(secret));
+            let fields = snapshot.events[1].execution.as_ref().unwrap();
+            assert_eq!(fields[field].as_str().unwrap().len(), MAX_TRACE_TITLE_CHARS);
+        }
+    }
+
+    #[test]
+    fn result_usage_excludes_account_and_invalid_values() {
+        let events = parse_cli_stream_line(r#"{"type":"result","total_cost_usd":0,"usage":{"input_tokens":-1,"cache_read_input_tokens":2,"output_tokens":null},"rate_limits":{}}"#);
+        assert_eq!(events[0].execution.as_ref().unwrap()["usage"],
+                   json!({"cost_usd":0.0,"cache_read_input_tokens":2}));
     }
 }

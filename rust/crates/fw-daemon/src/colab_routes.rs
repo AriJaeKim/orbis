@@ -15,10 +15,10 @@
 pub use crate::colab_clear_lock::ColabClearLockRequest;
 use crate::http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 use crate::storage::{
-    atomic, ensure_dir_no_reparse, is_reparse_or_symlink, read as storage_read,
-    regular_exists_no_follow, verify_dir_no_reparse, verify_file_no_reparse,
-    verify_parent_no_reparse,
+    is_reparse_or_symlink, read as storage_read, regular_exists_no_follow, verify_dir_no_reparse,
+    verify_file_no_reparse, verify_parent_no_reparse,
 };
+use crate::toggles::{ProviderPacingPatch, TogglePatch, ToggleStore};
 use fw_core::json::{Limits, parse_strict};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -32,7 +32,19 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+/// Shared interpretation of persisted settings for status, keep-warm and live.
+pub(crate) fn colab_settings(state: &crate::toggles::ToggleState) -> (bool, f64) {
+    let pacing = state.provider_pacing.get("colab");
+    (
+        pacing.is_some_and(|p| p.always_active),
+        pacing
+            .and_then(|p| p.daily_cu_cap)
+            .unwrap_or(DEFAULT_COLAB_DAILY_CU_CAP),
+    )
+}
+
 pub const COLAB_STATUS_PATH: &str = "/v1/colab/status";
+pub const COLAB_PROBE_PATH: &str = "/v1/colab/probe";
 pub const COLAB_START_PATH: &str = "/v1/colab/start";
 pub const COLAB_STOP_PATH: &str = "/v1/colab/stop";
 pub const COLAB_SETTINGS_PATH: &str = "/v1/colab/settings";
@@ -57,15 +69,34 @@ const COLAB_OUTPUT_CAPTURE_LIMIT: usize = 64 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 mod controller;
+pub(crate) fn project_fleet(value: &mut Value, controller: Option<&Arc<dyn ColabController>>) {
+    if let Some(controller) = controller {
+        let status = controller.status().ok();
+        value["fleet"] = json!(status.as_ref().and_then(|s| s.fleet.as_ref()));
+        if !status
+            .as_ref()
+            .is_some_and(|s| s.fleet.as_ref().is_some_and(|f| f.has_headroom(s)))
+        {
+            value["dispatch_recommended"] = json!(false);
+        }
+    }
+}
+
+mod fleet;
+pub use fleet::{RuntimeFleet, RuntimeInfo};
 mod handlers;
 mod model;
+mod probe;
+pub(crate) use probe::{cached_runtime_health, t4_server_health};
 
 #[cfg(test)]
 use controller::runner_failure_message;
 pub use controller::{LocalColabController, StdColabProcessRunner};
+pub(crate) use controller::{read_strict_json_object, warm_dirs};
 pub(crate) use handlers::{
-    colab_no_controller, map_colab_error, reject_query, respond_colab_settings,
-    respond_colab_start, respond_colab_status, respond_colab_stop, status_json_response,
+    apply_live_runtime_probes, colab_no_controller, map_colab_error, reject_query,
+    respond_colab_settings, respond_colab_start, respond_colab_status, respond_colab_stop,
+    status_json_response,
 };
 pub use model::*;
 

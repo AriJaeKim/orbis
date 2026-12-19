@@ -127,6 +127,28 @@ const click = (name: string) => fireEvent.click(screen.getByRole("button", { nam
 const change = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
 
 describe("live schedule controls", () => {
+  it("edits and clears an existing schedule's compute context", async () => {
+    const client = harness();
+    render(<ScheduledTasksPanel client={client} />);
+    await screen.findByText("Report");
+    click("Edit");
+    change("Auto compute phase", "audit");
+    change("Consecutive stalls", "1");
+    fireEvent.click(screen.getByLabelText("blind review"));
+    change("Author provider", "claude");
+    await screen.findByText(/run 3$/);
+    click("Save");
+    await waitFor(() => expect(client.edit).toHaveBeenCalledWith("a", { compute: {
+      phase: "audit", stall_count: 1, high_risk: false, conflict: false, blind_review: true, author_provider: "claude",
+    } }));
+    click("Edit");
+    expect((screen.getByLabelText("Auto compute phase") as HTMLSelectElement).value).toBe("audit");
+    click("Clear compute context");
+    await screen.findByText(/run 3$/);
+    click("Save");
+    await waitFor(() => expect(client.edit).toHaveBeenLastCalledWith("a", { compute: null }));
+  });
+
   it("creates an interval in minutes, edits only the changed fields, and previews UTC cron in the chosen timezone", async () => {
     const client = harness();
     render(<ScheduledTasksPanel client={client} />);

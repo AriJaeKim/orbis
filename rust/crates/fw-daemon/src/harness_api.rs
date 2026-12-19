@@ -27,7 +27,7 @@ use crate::{
         DEFAULT_REQUEST_TIMEOUT, EnvSecretProvider, LoopbackHttpConfig, LoopbackHttpTransport,
         MAX_REQUEST_MESSAGES_BYTES, NativeChatRequest, NativeChatResponse, NativeHarnessError,
         NativeHarnessRunner, NativeProviderTarget, NormalizedTokenUsage,
-        redact_inline_auth_schemes, validate_chat_request,
+        qwen, redact_inline_auth_schemes, validate_chat_request,
     },
     runner::{ServiceError, SessionService},
     sse::{EventBus, LiveEvent},
@@ -36,7 +36,7 @@ use crate::{
 };
 use fw_core::{
     json::{Limits, parse_strict},
-    redact::scrub_for_export,
+    redact::{scrub_for_export, scrub_secrets_only_cow},
     secrets::{REDACTED, has_url_credentials, looks_like_raw_secret, strip_url_credentials},
 };
 use serde::Deserialize;
@@ -444,6 +444,7 @@ pub struct HarnessService {
     events: Option<EventBus>,
     in_flight: AtomicUsize,
     totals: Mutex<HarnessUsageTotals>,
+    frozen_context: Option<Arc<crate::frozen_context::Store>>,
 }
 
 impl fmt::Debug for HarnessService {
@@ -476,6 +477,8 @@ fn classify(err: &NativeHarnessError, elapsed: Duration, timeout: Duration) -> F
         NativeHarnessError::TransportIo(msg) => {
             if msg.contains("deadline exceeded") || elapsed >= timeout {
                 f(504, "upstream_timeout")
+            } else if err.connect_failed() {
+                f(502, "upstream_connect_failed")
             } else {
                 f(502, "upstream_unavailable")
             }
@@ -504,7 +507,18 @@ fn elapsed_ms(d: Duration) -> u64 {
 /// scrubbed next; then any single word that still looks like a key or a URL with
 /// userinfo is replaced by [`REDACTED`].
 pub fn redact_text(text: &str) -> String {
-    let scrubbed = redact_inline_auth_schemes(&scrub_for_export(text, None));
+    redact_secret_words(&redact_inline_auth_schemes(&scrub_for_export(text, None)))
+}
+
+/// Same credential scrubbing as [`redact_text`], but local home-directory paths
+/// (`C:\Users\<name>`, `/Users/<name>`, `/home/<name>`) stay as written, so they can be copied
+/// and their images resolved. Only for authenticated local display (T3 chat history); exports,
+/// telemetry and events keep [`redact_text`].
+pub fn redact_secrets_only(text: &str) -> String {
+    redact_secret_words(&redact_inline_auth_schemes(&scrub_secrets_only_cow(text)))
+}
+
+fn redact_secret_words(scrubbed: &str) -> String {
     let mut out = String::with_capacity(scrubbed.len());
     let mut word_start = None;
     let flush = |out: &mut String, word: &str| {
@@ -561,7 +575,13 @@ impl HarnessService {
             events: None,
             in_flight: AtomicUsize::new(0),
             totals: Mutex::new(HarnessUsageTotals::default()),
+            frozen_context: None,
         }
+    }
+
+    pub(crate) fn with_frozen_context(mut self, store: Arc<crate::frozen_context::Store>) -> Self {
+        self.frozen_context = Some(store);
+        self
     }
 
     /// Publish redacted `harness_prompt_started` / `harness_prompt_finished` events here.
@@ -638,6 +658,7 @@ impl HarnessService {
             .targets
             .get(&input.target)
             .ok_or_else(|| error(400, "unknown_target"))?;
+        crate::managed::check(&input.target).map_err(|(status, code)| error(status, code))?;
         if !valid_harness_model(&input.model) || validate_model(&input.model).is_err() {
             return Err(error(400, "invalid_model"));
         }
@@ -656,6 +677,13 @@ impl HarnessService {
         if let Err(err) = provider.validate() {
             let failure = classify(&err, Duration::ZERO, self.config.request_timeout);
             return Err(error(failure.status, failure.code));
+        }
+        if qwen::applies(&input.target, &provider, target.canonical_model())
+            && (!input.tools.is_empty()
+                || input.max_tokens.is_some_and(|n| n > qwen::MAX_COMPLETION_TOKENS)
+                || input.system.as_deref().is_some_and(crate::frozen_context::reserved))
+        {
+            return Err(error(400, "invalid_request"));
         }
         // Stateless callers that omit `thread_id` never see any thread history; the Main
         // Console is only loaded when explicitly named.
@@ -698,14 +726,7 @@ impl HarnessService {
                 let budget = input
                     .max_context_bytes
                     .unwrap_or(DEFAULT_THREAD_CONTEXT_BYTES);
-                let mut system = input.system.clone().unwrap_or_default();
-                if thread_id == crate::threads::MAIN_CONSOLE_THREAD_ID {
-                    crate::web_host_routes::append_workspace_grounding(
-                        &mut system,
-                        thread.project_id.as_deref(),
-                    );
-                }
-                let system = (!system.is_empty()).then_some(system);
+                let system = context::thread_system(self, &thread, &input, budget)?;
                 let store = sessions.thread_store();
                 let registry = store.lock().map_err(|_| error(500, "internal_error"))?.registry.clone();
                 let policy = sessions.context_policy().map_err(|_| error(500, "context_policy_unavailable"))?;
@@ -748,6 +769,24 @@ impl HarnessService {
     /// Run a prepared prompt and build the response. Emits one started and one finished
     /// event; neither carries prompt or completion text.
     pub fn execute(&self, prompt: PreparedPrompt) -> Response {
+        self.execute_cancellable(prompt, &|| false, &mut || {})
+    }
+
+    fn execute_cancellable(
+        &self,
+        mut prompt: PreparedPrompt,
+        cancelled: &dyn Fn() -> bool,
+        handoff: &mut dyn FnMut(),
+    ) -> Response {
+        let configured = self.config.targets.get(&prompt.target).and_then(HarnessTarget::canonical_model);
+        let local_qwen = qwen::applies(&prompt.target, &prompt.request.target, configured);
+        if local_qwen && let Err(err) = qwen::prepare(&mut prompt.request) {
+            let failure = classify(&err, Duration::ZERO, self.config.request_timeout);
+            return error(failure.status, failure.code);
+        }
+        if cancelled() {
+            return error(409, "prompt_interrupted");
+        }
         let PreparedPrompt {
             request_id,
             target,
@@ -767,7 +806,14 @@ impl HarnessService {
             model: model.clone(),
         });
         let started = Instant::now();
-        let result = self.runner.complete(&request);
+        let result = self.runner.deadline().and_then(|deadline| {
+            self.runner.complete_until(&request, deadline, cancelled, handoff)
+        }).and_then(|response| {
+            if local_qwen {
+                qwen::check_reply(&response, local_qwen)?;
+            }
+            Ok(response)
+        });
         drop(request);
         let elapsed = started.elapsed();
         let ms = elapsed_ms(elapsed);
@@ -810,7 +856,11 @@ impl HarnessService {
                 )
             }
             Err(err) => {
-                let failure = classify(&err, elapsed, self.config.request_timeout);
+                let failure = if cancelled() {
+                    Failure { status: 409, code: "prompt_interrupted", upstream_status: None }
+                } else {
+                    classify(&err, elapsed, self.config.request_timeout)
+                };
                 {
                     let mut totals = self.totals.lock().unwrap_or_else(|e| e.into_inner());
                     totals.prompts_failed = totals.prompts_failed.saturating_add(1);
@@ -846,10 +896,13 @@ impl HarnessService {
 
     /// Validate, reserve a slot, and run one request synchronously.
     pub fn handle(self: &Arc<Self>, body: &[u8]) -> Response {
-        self.handle_with_history(body, &[])
+        self.handle_with_history(body, &[], &|| false, &mut || {})
     }
 
-    pub(crate) fn handle_with_history(self: &Arc<Self>, body: &[u8], history: &[ChatMessage]) -> Response {
+    pub(crate) fn handle_with_history(
+        self: &Arc<Self>, body: &[u8], history: &[ChatMessage], cancelled: &dyn Fn() -> bool,
+        handoff: &mut dyn FnMut(),
+    ) -> Response {
         let mut prepared = match self.prepare(body) {
             Ok(p) => p,
             Err(r) => return r,
@@ -863,7 +916,7 @@ impl HarnessService {
         let Some(_slot) = self.try_acquire() else {
             return error(429, "harness_busy");
         };
-        self.execute(prepared)
+        self.execute_cancellable(prepared, cancelled, handoff)
     }
 }
 

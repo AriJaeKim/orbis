@@ -1,0 +1,218 @@
+#[test]
+fn route_pipeline_host_memory_overrides_snapshot() {
+    let mut status = dispatch_status(10.0, 10.0, 10.0);
+    status["host"] = json!({"memory":{"used_percent":35.0}});
+    let snap = Snapshot {
+        status: &status,
+        providers: &json!({}),
+    };
+    let raw = post(
+        "/v1/dispatch/evaluate",
+        &auth(&format!("Bearer {TOKEN}")),
+        br#"{"task_kind":"implementation","risk_level":"medium"}"#,
+    );
+    let evaluate = |host_memory| {
+        let r = route_full(
+            &raw,
+            &snap,
+            RouteServices {
+                host_memory,
+                ..Default::default()
+            },
+            Some(&bearer()),
+            &T3QuotaConfig::default(),
+            at(NOW),
+        );
+        assert_eq!(r.status, 200);
+        body(&r)["considered_providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["reason"] == "host_ram_critical")
+    };
+    assert!(!evaluate(None));
+    assert!(evaluate(crate::host::snapshot_from_bytes(1000, 60)));
+}
+
+#[test]
+fn route_pipeline_peers_behind_serve_keep_distinct_sessions_and_overrides() {
+    struct Nodes;
+    impl crate::live_routes::FleetPeersBackend for Nodes {
+        fn list_peers(&self) -> Vec<crate::live_routes::FleetPeer> {
+            crate::live_routes::parse_tailscale_status_json(
+                br#"{"Peer":{
+                "a":{"HostName":"alpha","Online":true,"TailscaleIPs":["100.64.0.1"]},
+                "b":{"HostName":"beta","Online":true,"TailscaleIPs":["100.64.0.2"]}
+            }}"#,
+            )
+        }
+    }
+    let live = crate::live_routes::LiveServices::default().with_fleet_peers(Arc::new(Nodes));
+    let (root, svc, _) = session_harness();
+    crate::auth_store::init(&root, "owner", "test").unwrap();
+    let policy = RagPolicyStore::new(&root);
+    let toggles = ToggleStore::new(&root);
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(root.clone());
+    let snap = Snapshot {
+        status: &status(),
+        providers: &providers(),
+    };
+    let send = |raw: &[u8]| {
+        route_full(
+            raw,
+            &snap,
+            RouteServices {
+                sessions: Some(&svc),
+                live_services: Some(&live),
+                workload_balancer: Some(&balancer),
+                rag_policy: Some(&policy),
+                toggles: Some(&toggles),
+                ..Default::default()
+            },
+            Some(&bearer()),
+            &T3QuotaConfig::default(),
+            Utc::now(),
+        )
+    };
+    let proxy = |ip: &str| {
+        format!(
+            "X-Forwarded-Proto: https\r\nX-Forwarded-For: {ip}\r\nTailscale-User-Login: same@example.org\r\n"
+        )
+    };
+    let login = |ip| {
+        send(&post(
+            AUTH_LOGIN,
+            &proxy(ip),
+            br#"{"username":"owner","password":"test","scope":"peer"}"#,
+        ))
+    };
+    let session = |ip| {
+        let r = login(ip);
+        assert_eq!(r.status, 200);
+        auth(&format!(
+            "Peer {}",
+            body(&r)["peer_session"].as_str().unwrap()
+        ))
+    };
+    let (a, b) = ("100.64.0.1", "100.64.0.2");
+    let (first, second) = (session(a), session(b));
+    let read = |ip, id: &str| send(&get("/v1/peers?scope=local", &(proxy(ip) + id))).status;
+    assert_eq!(read(a, &first), 200);
+    assert_eq!(read(b, &second), 200);
+    assert_eq!(read(b, &first), 401);
+    for invalid in [
+        "100.64.0.3",
+        "127.0.0.1",
+        "100.64.0.1, 100.64.0.2",
+        "100.64.0.1\r\nX-Forwarded-For: 100.64.0.2",
+    ] {
+        assert_eq!(login(invalid).status, 403);
+        assert_eq!(read(invalid, &first), 403);
+    }
+    assert_eq!(
+        send(&json_request(
+            "PATCH",
+            "/v1/toggles",
+            &auth(&format!("Bearer {TOKEN}")),
+            br#"{"fleet_sharing":{"services":true,"peers":{"beta":{"services":false}}}}"#
+        ))
+        .status,
+        200
+    );
+    assert_eq!(read(a, &first), 200);
+    assert_eq!(read(b, &second), 403);
+}
+
+#[test]
+fn route_pipeline_peers_and_balance_use_configured_services() {
+    let (root, svc, _) = session_harness();
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(root.clone());
+    let telemetry =
+        crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(24.0, 8.0);
+    let snap = Snapshot {
+        status: &status(),
+        providers: &providers(),
+    };
+    let token = bearer();
+    let request = |path: &str, configured: bool| {
+        let raw = get(path, &auth(&format!("Bearer {TOKEN}")));
+        route_full(
+            &raw,
+            &snap,
+            RouteServices {
+                sessions: Some(&svc),
+                workload_balancer: configured.then_some(&balancer),
+                resource_telemetry: Some(&telemetry),
+                ..Default::default()
+            },
+            Some(&token),
+            &T3QuotaConfig::default(),
+            Utc::now(),
+        )
+    };
+    for path in ["/v1/peers", "/v1/delegation/balance"] {
+        let missing = request(path, false);
+        assert_eq!(missing.status, 503);
+        assert!(String::from_utf8_lossy(&missing.body).contains("balance_unavailable"));
+        let response = request(path, true);
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        if path == "/v1/peers" {
+            assert_eq!(body["peers"], json!([]));
+        } else {
+            assert_eq!(body["nodes"][0]["ram_pct"], 24.0);
+        }
+    }
+}
+
+#[test]
+fn route_pipeline_peers_enforce_policy_on_authenticated_source() {
+    let (root, svc, _) = session_harness();
+    crate::auth_store::init(&root, "owner", "test").unwrap();
+    let policy = RagPolicyStore::new(&root);
+    let toggles = ToggleStore::new(&root);
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(root.clone());
+    let snap = Snapshot {
+        status: &status(),
+        providers: &providers(),
+    };
+    let token = bearer();
+    let send = |raw: &[u8]| {
+        route_full(
+            raw,
+            &snap,
+            RouteServices {
+                sessions: Some(&svc),
+                workload_balancer: Some(&balancer),
+                rag_policy: Some(&policy),
+                toggles: Some(&toggles),
+                ..Default::default()
+            },
+            Some(&token),
+            &T3QuotaConfig::default(),
+            Utc::now(),
+        )
+    };
+    let login = send(&post(
+        "/v1/auth/login",
+        "",
+        br#"{"username":"owner","password":"test","scope":"peer"}"#,
+    ));
+    assert_eq!(login.status, 200);
+    let body: Value = serde_json::from_slice(&login.body).unwrap();
+    let peer = auth(&format!("Peer {}", body["peer_session"].as_str().unwrap()));
+    let raw = get("/v1/peers?scope=local", &peer);
+    assert_eq!(send(&raw).status, 200);
+    let patch = br#"{"fleet_sharing":{"services":true,"peers":{"localhost":{"services":false}}}}"#;
+    assert_eq!(
+        send(&json_request(
+            "PATCH",
+            "/v1/toggles",
+            &auth(&format!("Bearer {TOKEN}")),
+            patch
+        ))
+        .status,
+        200
+    );
+    assert_eq!(send(&raw).status, 403);
+}

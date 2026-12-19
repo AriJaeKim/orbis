@@ -40,6 +40,7 @@ use crate::ledger::{
 };
 
 mod guards;
+pub use guards::GUARD_BYTES;
 use guards::GuardWindows;
 #[cfg(test)]
 use guards::{TAIL_BUFFER_MAX_BYTES, TAIL_HASH_WINDOW_BYTES};
@@ -50,9 +51,6 @@ pub const SCAN_CACHE_VERSION: u32 = 1;
 
 /// Versioned cache file name, so an older build never reads a newer layout.
 pub const SCAN_CACHE_FILE_NAME: &str = "usage-scan-cache-v1.json";
-
-/// Bytes covered by each guard hash.
-pub const GUARD_BYTES: u64 = 4096;
 
 /// A cache file larger than this is ignored on load and trimmed on save.
 pub const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;

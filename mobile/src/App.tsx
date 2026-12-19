@@ -71,7 +71,7 @@ export default function App() {
           {!!error && <Copy tone="error">{error}</Copy>}
           <View style={styles.fill}>
             {client && <View key={connectionVersion} style={tab === 'Console' ? styles.fill : styles.hidden}>
-              <ConsoleScreen client={client} />
+              <ConsoleScreen client={client} active={tab === 'Console'} />
             </View>}
             {tab === 'Settings' && <SettingsScreen {...{ connection, client, makeClient, save, clear, theme }}
               setTheme={changeTheme} />}

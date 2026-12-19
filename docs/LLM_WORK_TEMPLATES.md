@@ -29,7 +29,7 @@ packet is advisory. Auto Policy still decides admission.
 | `source`, `discovered_at` | `auto_ingested`, `user_custom` or `builtin`, with UTC discovery time (fractional seconds allowed). |
 | `provenance`, `probe_status` | `observed` requires an observation. `inferred_from_family` is pending. `unknown` can also follow a manual edit to a previously observed row. |
 | `capabilities` | Positive token limits and four nullable support flags as shown below. A measured `false` differs from `null`. |
-| `efficiency_profile` | Keep every field below. Count the last 0-32 valid samples. With no samples all four metrics are null. Cache and acceptance rates range from 0 to 1. Output/input can exceed 1. |
+| `efficiency_profile` | Keep every field below. Count the last 0-32 valid samples. With no samples all seven metrics are null. Without worker outcomes, leave the worker success rate, median latency in milliseconds and HTTP 502 count null. Rates range from 0 to 1. Output/input can exceed 1. |
 | `billing_class` | Provider billing evidence gives `api`, `subscription` or `local`. Use `null` when unknown. |
 | `concurrency_cap` | Copy the provider report's `concurrency.max_concurrent_tasks` (1-1024) or `null` if unavailable. A missing cap blocks dispatch. |
 
@@ -75,6 +75,9 @@ context window when both are known.
     "output_to_input_ratio": 0.25,
     "ttft_ms_p50": null,
     "first_pass_accept_rate": 1,
+    "worker_success_rate": null,
+    "worker_latency_ms_p50": null,
+    "worker_502_count": null,
     "sample_count": 3,
     "recommended_compact_threshold_tokens": null,
     "recommended_reasoning_effort": "low",

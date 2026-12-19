@@ -115,3 +115,14 @@
 .scheduled-tasks__form label { display: grid; gap: 0.25rem; }
 .scheduled-tasks__form :is(input, select, textarea) { min-width: 0; }
 .scheduled-tasks__form textarea { resize: vertical; }
+
+.scheduled-tasks__scheduler {
+  padding: 0.55rem 0.75rem;
+  border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
+  border-radius: 0.45rem;
+  font-size: 0.9rem;
+}
+
+.scheduled-tasks__scheduler[data-tone="active"] {
+  border-color: color-mix(in srgb, #2e9d5b 60%, transparent);
+}

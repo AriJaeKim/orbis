@@ -14,6 +14,7 @@ use std::{
 mod cadence;
 mod catalog;
 mod dispatch;
+mod durable;
 mod editing;
 mod execution;
 mod occurrences;
@@ -21,15 +22,22 @@ mod persistence;
 mod preview;
 mod quota;
 mod resource_limits;
+mod routing;
+mod shared_state_recovery;
+mod stall;
 
 fn sample_req(cadence: ScheduleCadence) -> CreateScheduleRequest {
     CreateScheduleRequest {
+        route: Default::default(),
+        actions_mode: Default::default(),
+        backlog_repo: None,
         core_id: None,
         name: "15-min FW tick".into(),
         prompt: "Drain CORE and refill freed slots.".into(),
         cadence,
         category: None,
         execution_mode: ExecutionMode::Direct,
+        use_schedule_provider: false,
         target_thread_id: Some("neon-main".into()),
         provider: Some("gemini".into()),
         model: Some("gemini-4-neon".into()),

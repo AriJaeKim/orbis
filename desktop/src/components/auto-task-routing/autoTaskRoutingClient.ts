@@ -1,3 +1,4 @@
+import { V1_ROUTES } from "../../generated/v1-client";
 import { invoke } from "@tauri-apps/api/core";
 import { isLiveTauri } from "../../api";
 import { browserDaemonFetchJson } from "../../browserDaemonTransport";
@@ -21,24 +22,30 @@ export interface RoutingRule {
   enabled: boolean;
 }
 
+export type StoredRule = RoutingRule | { id: string; task_match: string; [key: string]: unknown };
+
+export function isProRule(rule: StoredRule): rule is Exclude<StoredRule, RoutingRule> {
+  return !!rule && typeof rule === "object" && "task_match" in rule;
+}
+
 export interface RoutingSettings {
-  toggles: { auto_routing_rules: RoutingRule[] };
+  toggles: { auto_routing_rules: StoredRule[] };
   auto_routing_models: Record<TaskTier, string[]>;
 }
 
 export interface RoutingClient {
   load: () => Promise<RoutingSettings>;
-  save: (rules: RoutingRule[]) => Promise<RoutingSettings>;
+  save: (rules: StoredRule[]) => Promise<RoutingSettings>;
 }
 
-async function request(rules?: RoutingRule[]): Promise<RoutingSettings> {
+async function request(rules?: StoredRule[]): Promise<RoutingSettings> {
   const payload = rules && { auto_routing_rules: rules };
   const response = isLiveTauri()
     ? await (payload
       ? invoke<RoutingSettings>("daemon_patch_toggles", { payload })
       : invoke<RoutingSettings>("daemon_get_toggles"))
     : await browserDaemonFetchJson({
-      path: "/api/toggles",
+      path: payload ? V1_ROUTES.patchToggles : V1_ROUTES.getToggles,
       method: payload ? "PATCH" : "GET",
       body: payload,
     }) as unknown as RoutingSettings;

@@ -1,3 +1,9 @@
+/// Acquire before opening a write transaction. Never wait for a sidecar
+/// while holding a SQLite write transaction, including during recovery.
+pub(crate) fn store_lock(path: &Path) -> io::Result<fw_core::storage::SidecarLock> {
+    fw_core::storage::lock_sidecar(path, fw_core::storage::LOCK_WAIT, crate::execution_journal::POLL)
+}
+
 use std::{
     fs::{self, File, OpenOptions, Permissions},
     io::{self, Read, Write},
@@ -27,6 +33,9 @@ const DEFAULT_NEW_FILE_MODE: u32 = 0o600;
 const UNIX_PERM_MASK: u32 = 0o777;
 
 mod private_file;
+pub(crate) use private_file::private_dir;
+mod local_paths;
+pub(crate) use local_paths::{atomic_private_local, open_local_file, reject_hard_links, verify_local_path};
 
 pub(crate) fn invalid(s: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s.into())
@@ -217,7 +226,7 @@ fn probe_target_version(path: &Path) -> Option<TargetVersion> {
 }
 
 #[cfg(windows)]
-fn is_windows_rename_lock(err: &io::Error) -> bool {
+pub(crate) fn is_windows_rename_lock(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::PermissionDenied
         || matches!(
             err.raw_os_error(),
@@ -323,18 +332,48 @@ pub(crate) fn lock(path: &Path) -> io::Result<Option<FileLock>> {
     }
 }
 
+/// Probe whether an existing regular file currently holds an active OS lock
+/// without creating it if absent. Fails closed on symlinks or reparse points.
+pub(crate) fn is_locked(path: &Path) -> io::Result<bool> {
+    let file = match regular(
+        path,
+        OpenOptions::new().read(true).write(true).truncate(false),
+    ) {
+        Ok((file, _)) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            Ok(false)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
 pub(crate) fn read_with_permissions(
     path: &Path,
     limit: usize,
 ) -> io::Result<(Vec<u8>, Permissions)> {
     let (file, meta) = regular(path, OpenOptions::new().read(true))?;
-    let perms = meta.permissions();
+    Ok((read_bounded(file, limit)?, meta.permissions()))
+}
+
+pub(crate) fn read_bounded(file: File, limit: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    read_bounded_into(file, limit, &mut bytes)?;
+    Ok(bytes)
+}
+
+pub(crate) fn read_bounded_into(file: File, limit: usize, bytes: &mut Vec<u8>) -> io::Result<()> {
+    bytes.clear();
+    file.take(limit as u64 + 1).read_to_end(bytes)?;
     if bytes.len() > limit {
         return Err(invalid("file exceeds size limit"));
     }
-    Ok((bytes, perms))
+    Ok(())
 }
 
 pub(crate) fn read(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
@@ -370,6 +409,12 @@ pub(crate) fn atomic_with<T>(
 pub(crate) fn atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let policy = private_file::OwnerOnly::new()?;
     replace_with(path, policy.permissions(), Some(&policy), |f| f.write_all(bytes))
+}
+
+/// Re-applies the user-only DACL to an existing private regular file on Windows.
+pub(crate) fn repair_private_acl(path: &Path) -> io::Result<()> {
+    verify_file_no_reparse(path)?;
+    private_file::OwnerOnly::new()?.repair_existing(path)
 }
 
 fn replace_with<T>(

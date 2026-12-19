@@ -214,10 +214,10 @@ def child_env(tmp):
     return env
 
 
-def _run(cmd, stdin_bytes, env, cwd):
+def _run(cmd, stdin_bytes, env, cwd, *, timeout_s=CHILD_TIMEOUT_S, stderr=subprocess.PIPE):
     kwargs = {"creationflags": CREATE_NO_WINDOW} if os.name == "nt" else {}
-    proc = subprocess.run(cmd, input=stdin_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=cwd,
-                          timeout=CHILD_TIMEOUT_S, check=False, **kwargs)
+    proc = subprocess.run(cmd, input=stdin_bytes, stdout=subprocess.PIPE, stderr=stderr, env=env, cwd=cwd,
+                          timeout=timeout_s, check=False, **kwargs)
     return proc.returncode, proc.stdout
 
 

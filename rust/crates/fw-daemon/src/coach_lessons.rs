@@ -4,9 +4,9 @@
 //! Replaces the legacy Python Coach lessons surface inside `fw-daemon` with zero
 //! new dependencies:
 //! - `GET`/`HEAD` is strictly read-only: never creates, migrates, or mutates Coach stores.
-//! - `POST /v1/coach/lessons/propose` requires bearer auth, redacts secrets, enforces
-//!   optional `expected_seq` CAS and bounded `audit_log` recording, and persists via
-//!   sibling lock + atomic rename.
+//! - Runtime SQLite writes belong to the pinned Coach writer. HTTP proposals
+//!   cannot shadow that ledger. Standalone JSON proposals use bearer auth,
+//!   optional `expected_seq` CAS, a sibling lock and atomic rename.
 //! - `POST /v1/coach/lessons/verify` fails closed over loopback HTTP (`403
 //!   pinned_verifier_required`) because the shared bearer token has no per-seat
 //!   caller-bound principal; verification requires a pinned MCP server identity.
@@ -29,7 +29,7 @@ pub use snapshot::{
     CoachLessonView, CoachLessonsSnapshot, LessonStateFilter, load_snapshot_for_dirs,
     load_snapshot_from_path, parse_query,
 };
-pub(crate) use snapshot::{load_sqlite_snapshot_in_dir, respond};
+pub(crate) use snapshot::{load_canonical_snapshot, respond};
 pub use writes::{
     CoachWriteError, ProposeLessonRequest, ProposeLessonResponse, VerifyLessonRequest,
     VerifyLessonResponse, propose_lesson_in_path, verify_lesson_in_path,

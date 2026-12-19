@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "stores": {
+    "toggles.json": {
+      "roots": [
+        {"file": "rust/crates/fw-daemon/src/toggles/state.rs", "type": "ToggleState"}
+      ]
+    },
+    "schedules.json": {
+      "roots": [
+        {"file": "rust/crates/fw-daemon/src/schedules/store.rs", "type": "PersistedSchedules"}
+      ]
+    },
+    "config.json": {
+      "roots": [
+        {"file": "rust/crates/fw-daemon/src/runtime/config.rs", "fn": "load_skill_config"},
+        {"file": "rust/crates/fw-core/src/providers.rs", "fn": "inspect"}
+      ]
+    },
+    "balance_input.json": {
+      "roots": [
+        {"file": "rust/crates/fw-cli/src/pace.rs", "fn": "run_pace"},
+        {"file": "rust/crates/fw-daemon/src/balance_input.rs", "fn": "publish"}
+      ]
+    }
+  },
+  "strict_persisted_allowlist": [
+    {"store": "schedules.json", "file": "rust/crates/fw-core/src/policy_eval/compute.rs", "type": "ComputeContext"},
+    {"store": "toggles.json", "file": "rust/crates/fw-daemon/src/auto_task_routing.rs", "type": "AutoRoutingRule"},
+    {"store": "toggles.json", "file": "rust/crates/fw-daemon/src/toggles/approval.rs", "type": "MultiFamilyApprovalConfig"},
+    {"store": "toggles.json", "file": "rust/crates/fw-daemon/src/toggles/providers.rs", "type": "ProviderPacingSettings"},
+    {"store": "toggles.json", "file": "rust/crates/fw-daemon/src/toggles/providers.rs", "type": "ProviderToggleSettings"},
+    {"store": "toggles.json", "file": "rust/crates/fw-daemon/src/toggles/sharing.rs", "type": "FleetSharingConfig"},
+    {"store": "toggles.json", "file": "rust/crates/fw-daemon/src/toggles/sharing.rs", "type": "PeerSharingOverrides"},
+    {"store": "toggles.json", "file": "rust/crates/fw-daemon/src/toggles/state.rs", "type": "AutoDelegationSettings"},
+    {"store": "toggles.json", "file": "rust/crates/fw-daemon/src/toggles/state.rs", "type": "EngineLimits"},
+    {"store": "toggles.json", "file": "rust/crates/fw-daemon/src/toggles/state.rs", "type": "EngineSettings"},
+    {"store": "toggles.json", "file": "rust/crates/fw-daemon/src/toggles/state.rs", "type": "GoalProfile"},
+    {"store": "toggles.json", "file": "rust/crates/fw-daemon/src/toggles/state.rs", "type": "MaximizeUsageModules"},
+    {"store": "toggles.json", "file": "rust/crates/fw-daemon/src/toggles/state.rs", "type": "MaximizeUsageSettings"},
+    {"store": "toggles.json", "file": "rust/crates/fw-daemon/src/toggles/state.rs", "type": "PaceGoal"},
+    {"store": "toggles.json", "file": "rust/crates/fw-daemon/src/toggles/state.rs", "type": "ToggleState"}
+  ],
+  "strict_request_dtos": [
+    {"file": "rust/crates/fw-daemon/src/toggles/state.rs", "type": "TogglePatch"},
+    {"file": "rust/crates/fw-daemon/src/toggles/approval.rs", "type": "MultiFamilyApprovalPatch"},
+    {"file": "rust/crates/fw-daemon/src/toggles/providers.rs", "type": "ProviderTogglePatch"},
+    {"file": "rust/crates/fw-daemon/src/toggles/providers.rs", "type": "ProviderPacingPatch"},
+    {"file": "rust/crates/fw-daemon/src/toggles/sharing.rs", "type": "PeerSharingOverridesPatch"},
+    {"file": "rust/crates/fw-daemon/src/toggles/sharing.rs", "type": "FleetSharingPatch"},
+    {"file": "rust/crates/fw-daemon/src/schedules/types.rs", "type": "CreateScheduleRequest"},
+    {"file": "rust/crates/fw-daemon/src/schedules/types.rs", "type": "UpdateScheduleRequest"},
+    {"file": "rust/crates/fw-daemon/src/schedules/preview.rs", "type": "SchedulePreviewRequest"},
+    {"file": "rust/crates/fw-daemon/src/schedules/occurrence.rs", "type": "OccurrenceOutcome"}
+  ]
+}

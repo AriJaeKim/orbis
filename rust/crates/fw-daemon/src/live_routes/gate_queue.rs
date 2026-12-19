@@ -96,12 +96,13 @@ pub struct GateQueueCompletedEntry {
     pub runner_host: Option<String>,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
+    pub completed_at: Option<String>,
     pub started_epoch: Option<f64>,
     pub finished_epoch: Option<f64>,
     pub duration_s: Option<u64>,
 }
 
-/// Summary projection of `<daemon_dir>/gates/queue.json` for `/v1/live` and `/api/live`.
+/// Summary projection of `<daemon_dir>/gates/queue.json` for `/v1/live`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GateQueueSummary {
     pub available: bool,
@@ -137,6 +138,23 @@ pub(super) fn short_head(head: &str) -> Option<String> {
     }
 }
 
+fn completion_epoch(value: &Value) -> Option<f64> {
+    value.as_f64().or_else(|| {
+        let text = value.as_str()?;
+        text.parse().ok().or_else(|| {
+            DateTime::parse_from_rfc3339(text).ok().map(|dt| dt.timestamp_millis() as f64 / 1000.0)
+        })
+    }).filter(|ts| *ts > 0.0 && epoch_f64_to_rfc3339(Some(*ts)).is_some())
+}
+
+fn failure_count(obj: &Map<String, Value>) -> Option<u64> {
+    // A failed gate can reflect infrastructure failure without any failed tests.
+    // Never synthesize a count from its terminal state.
+    [obj.get("failed"), obj.get("totals").and_then(|v| v.get("failed"))]
+        .into_iter().flatten()
+        .find_map(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+}
+
 /// Read `<daemon_dir>/gates/queue.json` fail-closed and return a bounded summary projection.
 #[must_use]
 pub fn read_gate_queue_summary(daemon_dir: &Path, now: DateTime<Utc>) -> GateQueueSummary {
@@ -166,7 +184,7 @@ pub fn read_gate_queue_summary(daemon_dir: &Path, now: DateTime<Utc>) -> GateQue
     let mut counts = GateQueueCounts::default();
     let mut running = Vec::new();
     let mut queued = Vec::new();
-    let mut recent_completed = Vec::new();
+    let mut recent_completed: Vec<GateQueueCompletedEntry> = Vec::new();
 
     for entry in entries {
         let Some(obj) = entry.as_object() else {
@@ -245,23 +263,23 @@ pub fn read_gate_queue_summary(daemon_dir: &Path, now: DateTime<Utc>) -> GateQue
                     .and_then(Value::as_f64)
                     .filter(|v| v.is_finite() && *v > 0.0);
                 let finished_epoch = obj
-                    .get("finished_at")
-                    .and_then(Value::as_f64)
-                    .filter(|v| v.is_finite() && *v > 0.0);
+                    .get("completed_at")
+                    .and_then(completion_epoch)
+                    .or_else(|| obj.get("finished_at").and_then(completion_epoch));
                 let duration_s = match (started_epoch, finished_epoch) {
                     (Some(s), Some(f)) => Some(((f - s).max(0.0)) as u64),
                     _ => None,
                 };
-                if recent_completed.len() == MAX_GATE_QUEUE_RECENT_COMPLETED {
-                    recent_completed.remove(0);
-                }
-                recent_completed.push(GateQueueCompletedEntry {
+                // Queue order is submission order. Retain the newest completions
+                // even when workers finish out of order, oldest first as before.
+                let index = recent_completed.partition_point(|e| e.finished_epoch <= finished_epoch);
+                recent_completed.insert(index, GateQueueCompletedEntry {
                     id: obj.get("id").and_then(Value::as_u64),
                     pr: obj.get("pr").and_then(Value::as_u64),
                     head_short,
                     state,
                     ran: obj.get("ran").and_then(Value::as_u64),
-                    failed: obj.get("failed").and_then(Value::as_u64),
+                    failed: failure_count(obj),
                     skipped: obj.get("skipped").and_then(Value::as_u64),
                     reason: obj
                         .get("reason")
@@ -273,10 +291,14 @@ pub fn read_gate_queue_summary(daemon_dir: &Path, now: DateTime<Utc>) -> GateQue
                         .map(redact_string),
                     started_at: epoch_f64_to_rfc3339(started_epoch),
                     finished_at: epoch_f64_to_rfc3339(finished_epoch),
+                    completed_at: epoch_f64_to_rfc3339(finished_epoch),
                     started_epoch,
                     finished_epoch,
                     duration_s,
                 });
+                if recent_completed.len() > MAX_GATE_QUEUE_RECENT_COMPLETED {
+                    recent_completed.remove(0);
+                }
             }
             _ => {}
         }

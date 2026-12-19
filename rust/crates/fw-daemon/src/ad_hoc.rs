@@ -25,8 +25,8 @@ use crate::{
     web_host_routes::{
         AutoFallbackContext, PromptError, PromptExecutor, PromptTraceStore, ResolvedPromptRequest,
         WebHostConfig, append_workspace_grounding, apply_pacing_holds_to_policy, auto_project,
-        configured_task_route_with_rule, execute_auto_with_fallback, is_image_attachment,
-        is_vision_provider, prepare_prompt_attachments, select_cloud_candidate,
+        configured_task_route_with_rule, dispatch_auto, is_image_attachment,
+        is_vision_provider, stage_prompt_attachments, select_cloud_candidate,
         select_vision_candidate_from_map, vision_error_response, vision_unavailable,
     },
 };
@@ -52,12 +52,8 @@ use std::{
 
 /// Canonical v1 collection route for detached Ad-Hoc background threads.
 pub const ADHOC_THREADS_PATH: &str = "/v1/adhoc";
-/// Legacy web-UI alias for [`ADHOC_THREADS_PATH`].
-pub const LEGACY_ADHOC_THREADS_PATH: &str = "/api/adhoc";
 /// Canonical v1 item route prefix for detached Ad-Hoc background threads.
 pub const ADHOC_THREAD_ITEM_PREFIX: &str = "/v1/adhoc/";
-/// Legacy web-UI alias for [`ADHOC_THREAD_ITEM_PREFIX`].
-pub const LEGACY_ADHOC_THREAD_ITEM_PREFIX: &str = "/api/adhoc/";
 
 /// Persisted filename inside `<state_dir>`.
 pub const ADHOC_THREADS_FILE_NAME: &str = "adhoc-threads.json";
@@ -166,7 +162,7 @@ pub struct AdHocCounts {
     pub failed: usize,
 }
 
-/// Request payload for `POST /v1/adhoc` (and `/api/adhoc`).
+/// Request payload for `POST /v1/adhoc`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdHocCreateRequest {
@@ -198,6 +194,7 @@ pub struct AdHocCreateRequest {
 pub enum AdHocError {
     InvalidInput(&'static str),
     ForbiddenModel,
+    ManagedPolicy(u16, &'static str),
     NotFound,
     StillRunning,
     ConcurrencyLimit,
@@ -213,6 +210,7 @@ impl fmt::Display for AdHocError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidInput(code) => write!(f, "invalid input: {code}"),
+            Self::ManagedPolicy(_, code) => f.write_str(code),
             Self::ForbiddenModel => f.write_str("forbidden model"),
             Self::NotFound => f.write_str("ad-hoc thread not found"),
             Self::StillRunning => f.write_str("ad-hoc thread is still running"),
@@ -275,7 +273,15 @@ fn valid_meta_token(val: &str) -> bool {
 fn valid_effort(effort: &str) -> bool {
     matches!(
         effort,
-        "auto" | "low" | "medium" | "high" | "xhigh" | "max" | "ultrathink" | "ultra"
+        "auto"
+            | "low"
+            | "medium"
+            | "high"
+            | "xhigh"
+            | "max"
+            | "ultrathink"
+            | "ultra"
+            | "persistent"
     )
 }
 
@@ -601,8 +607,22 @@ impl AdHocStore {
         provider_eval: Option<&ProviderEvalStore>,
         now: DateTime<Utc>,
     ) -> Result<AdHocThreadRecord, AdHocError> {
-        let mut prompt = req.prompt.trim().to_owned();
-        if prompt.is_empty() {
+        self.spawn_tracked(req, snap, config, auto_policy, provider_eval, now, &mut false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_tracked(
+        &self,
+        req: AdHocCreateRequest,
+        snap: &Snapshot<'_>,
+        config: Option<&WebHostConfig>,
+        auto_policy: Option<&AutoPolicyStore>,
+        provider_eval: Option<&ProviderEvalStore>,
+        now: DateTime<Utc>,
+        mutated: &mut bool,
+    ) -> Result<AdHocThreadRecord, AdHocError> {
+        let mut prompt = req.prompt;
+        if prompt.trim().is_empty() {
             return Err(AdHocError::InvalidInput("empty_prompt"));
         }
         if prompt.len() > MAX_ADHOC_PROMPT_BYTES {
@@ -732,7 +752,19 @@ impl AdHocStore {
             config.and_then(|cfg| cfg.dynamic_rag.clone());
 
         let prompt_preview = bound_redacted(&prompt, MAX_ADHOC_PREVIEW_CHARS);
-        executor.append_project_rules(project.as_deref(), &mut prompt);
+        let frozen = config.and_then(|cfg| cfg.frozen_context.as_ref());
+        let mut core = crate::frozen_context::Core::load(frozen, project.as_deref())
+            .map_err(AdHocError::InvalidInput)?;
+        let original_len = prompt.len();
+        let memory = config.filter(|cfg|cfg.authenticated_user && !cfg.demo_mode)
+            .and(frozen).and_then(|store|crate::project_memory::routine::Capture::parse(
+                Some(&store.source.0),&prompt,project.as_deref(),None));
+        let packet_store=frozen.cloned();
+        if frozen.is_some() {
+            core.classify(&mut prompt);
+        } else {
+            executor.append_project_rules(project.as_deref(), &mut prompt);
+        }
         if prompt.len() > MAX_ADHOC_PROMPT_BYTES {
             return Err(AdHocError::InvalidInput("prompt_too_large"));
         }
@@ -742,6 +774,8 @@ impl AdHocStore {
         let toggle_state = config
             .and_then(|cfg| cfg.task_routing_toggles.as_ref())
             .and_then(|store| store.load().ok());
+        let managed = crate::managed::load(config)
+            .map_err(|_| AdHocError::ManagedPolicy(503, crate::managed::UNAVAILABLE))?;
         let mut auto_route_policy = if is_auto {
             let mut policy = AutoRoutePolicy::from_stores(
                 auto_policy,
@@ -750,6 +784,8 @@ impl AdHocStore {
                 &req.touched_paths,
                 now,
             );
+            policy.sync_ml_isolation(toggle_state.as_ref());
+            policy.managed = managed.clone();
             apply_pacing_holds_to_policy(
                 &mut policy,
                 snap.status,
@@ -801,6 +837,7 @@ impl AdHocStore {
                 snap.status,
                 snap.providers,
                 Some(executor.as_ref()),
+                auto_route_policy.as_ref().expect("auto image policy"),
                 cloud_risk,
                 toggle_state.as_ref(),
                 now,
@@ -861,11 +898,39 @@ impl AdHocStore {
             return Err(AdHocError::ForbiddenModel);
         }
 
+        if provider != "auto" && !crate::managed::allows(managed.as_ref(), &provider) {
+            return Err(AdHocError::ManagedPolicy(403, crate::managed::DENIED));
+        }
         if has_image && !is_vision_provider(&provider) {
             return Err(AdHocError::Vision(vision_unavailable()));
         }
+        let category = auto_route_policy.as_ref().map(|policy| policy.category.clone());
+        let is_high_risk = auto_route_policy.as_ref().is_some_and(|policy| policy.is_high_risk);
+        let route = if let Some(policy) = auto_route_policy {
+            DetachedRoute::Auto(Box::new(AutoFallbackContext {
+                scheduled_auto: false,
+                status: snap.status.clone(),
+                providers: snap.providers.clone(),
+                policy,
+                cloud_risk,
+                has_image,
+                local_auto_fallback,
+                requested_model,
+                task_rule: configured_rule,
+                toggles: toggle_state,
+                now,
+            }))
+        } else {
+            let mut explicit = AutoRoutePolicy::default();
+            explicit.sync_ml_isolation(toggle_state.as_ref());
+            explicit.set_task_context(&prompt, &req.touched_paths);
+            if explicit.excludes_ml_endpoint(&provider) {
+                return Err(AdHocError::ManagedPolicy(409, "claude_ml_context_excluded"));
+            }
+            DetachedRoute::Explicit(Box::new(explicit))
+        };
         let mut worker_guard = self.try_reserve_worker_slot()?;
-        let (attachments, _) = prepare_prompt_attachments(
+        let (attachments, mut uploads) = stage_prompt_attachments(
             req.attachments,
             config.and_then(|cfg| cfg.uploads_dir.as_deref()),
             now,
@@ -886,17 +951,18 @@ impl AdHocStore {
             status: AdHocStatus::Running,
             reply: None,
             error: None,
-            category: auto_route_policy.as_ref().map(|p| p.category.clone()),
-            is_high_risk: auto_route_policy.as_ref().is_some_and(|p| p.is_high_risk),
+            category: category.clone(),
+            is_high_risk,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             finished_at_ms: None,
             duration_ms: None,
         };
         self.insert_running(record.clone())?;
+        *mutated = true;
 
-        let rag_category = match auto_route_policy.as_ref() {
-            Some(policy) => policy.category.clone(),
+        let rag_category = match category {
+            Some(category) => category,
             None => auto_policy
                 .and_then(|store| store.load().ok())
                 .unwrap_or_default()
@@ -906,6 +972,9 @@ impl AdHocStore {
         let touched_paths = req.touched_paths;
         let rag_auto_inject = req.rag_auto_inject;
 
+        if frozen.is_some() {
+            prompt.truncate(original_len);
+        }
         let resolved_req = ResolvedPromptRequest {
             prompt,
             provider,
@@ -917,18 +986,7 @@ impl AdHocStore {
             prompt_id: Some(prompt_id),
             permission_mode: None,
         };
-        let fallback_ctx = auto_route_policy.clone().map(|policy| AutoFallbackContext {
-            status: snap.status.clone(),
-            providers: snap.providers.clone(),
-            policy,
-            cloud_risk,
-            has_image,
-            local_auto_fallback,
-            requested_model,
-            task_rule: configured_rule,
-            toggles: toggle_state,
-            now,
-        });
+
         let store_clone = self.clone();
         let spawn_result = thread::Builder::new()
             .name(ADHOC_WORKER_THREAD_NAME.to_owned())
@@ -947,18 +1005,17 @@ impl AdHocStore {
                         rag_auto_inject_override: rag_auto_inject,
                         has_inline_file_context: !worker_req.attachments.is_empty(),
                     };
-                    let default_stage;
-                    let stage = match dynamic_rag.as_deref() {
-                        Some(s) => s,
-                        None => {
-                            default_stage = DynamicRagStage::default();
-                            &default_stage
-                        }
-                    };
+                    let stage = dynamic_rag.unwrap_or_default();
                     let mut prompt = worker_req.prompt.clone();
                     append_workspace_grounding(&mut prompt, worker_req.project.as_deref());
                     let rag_result = stage.execute(&rag_input, &prompt);
-                    worker_req.prompt = rag_result.prompt;
+                    let raw=std::mem::replace(&mut worker_req.prompt,rag_result.prompt);
+                    if let Some(store)=packet_store {
+                        crate::web_host_routes::routine::assemble(
+                            &store, &mut core, &mut worker_req, &raw, Some(&thread_id),
+                        ).map_err(|_|PromptError::InvalidInput("protected_context_too_large".into()))?;
+                    }
+                    core.attach(&mut worker_req, Some(&thread_id), String::new(), false);
                     if let (Some(pid), Some(store)) =
                         (worker_req.prompt_id.as_deref(), trace_store.as_deref())
                     {
@@ -968,9 +1025,19 @@ impl AdHocStore {
                         executor.as_ref(),
                         &worker_req,
                         trace_store.as_deref(),
-                        fallback_ctx.as_ref(),
+                        route,
+                        &mut || {
+                            if let Some(pref)=memory.as_ref() && pref.save(now_ms,None).is_err() {
+                                eprintln!("routine memory unavailable");
+                            }
+                            uploads.commit();
+                        },
                     )
                 }));
+                if let Some(pref)=memory.as_ref() && pref.complete().is_err() {
+                    eprintln!("routine archive unavailable");
+                }
+                drop(uploads);
                 let elapsed_ms =
                     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 match outcome {
@@ -1041,17 +1108,30 @@ impl AdHocStore {
     }
 }
 
+enum DetachedRoute {
+    Auto(Box<AutoFallbackContext>),
+    Explicit(Box<AutoRoutePolicy>),
+}
+
 fn run_detached_worker(
     executor: &dyn PromptExecutor,
     resolved: &ResolvedPromptRequest,
     trace_store: Option<&PromptTraceStore>,
-    fallback_ctx: Option<&AutoFallbackContext>,
+    route: DetachedRoute,
+    handoff: &mut dyn FnMut(),
 ) -> Result<crate::web_host_routes::PromptExecutionOutput, PromptError> {
-    match fallback_ctx {
-        Some(ctx) => execute_auto_with_fallback(executor, resolved, trace_store, ctx)
+    match route {
+        DetachedRoute::Auto(ctx) => dispatch_auto(executor, resolved, trace_store, *ctx, handoff)
             .map(|success| success.output)
             .map_err(|failure| failure.error),
-        None => executor.execute_with_trace(resolved, trace_store),
+        DetachedRoute::Explicit(mut policy) => {
+            // Retrieval and workspace grounding can introduce ML context after admission.
+            resolved.inspect_outbound(&mut policy);
+            if policy.excludes_ml_endpoint(&resolved.provider) {
+                return Err(PromptError::Unavailable("claude_ml_context_excluded".into()));
+            }
+            executor.execute_with_handoff(resolved, trace_store, None, handoff)
+        }
     }
 }
 
@@ -1089,6 +1169,7 @@ fn parse_list_query(query: Option<&str>) -> Result<(Option<String>, Option<AdHoc
 fn map_adhoc_error(err: AdHocError) -> Response {
     match err {
         AdHocError::InvalidInput(code) => error(400, code),
+        AdHocError::ManagedPolicy(status, code) => error(status, code),
         AdHocError::ForbiddenModel => error(400, "forbidden_model"),
         AdHocError::NotFound => error(404, "not_found"),
         AdHocError::StillRunning => error(409, "adhoc_still_running"),
@@ -1102,7 +1183,7 @@ fn map_adhoc_error(err: AdHocError) -> Response {
     }
 }
 
-/// Handle `GET` / `HEAD` / `POST /v1/adhoc` (and `/api/adhoc`).
+/// Handle `GET` / `HEAD` / `POST /v1/adhoc`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn respond_adhoc_collection(
     head: &Head<'_>,
@@ -1177,7 +1258,7 @@ pub(crate) fn respond_adhoc_collection(
     }
 }
 
-/// Handle `GET` / `HEAD` / `DELETE /v1/adhoc/<id>` (and `/api/adhoc/<id>`).
+/// Handle `GET` / `HEAD` / `DELETE /v1/adhoc/<id>`.
 pub(crate) fn respond_adhoc_item(head: &Head<'_>, id: &str, store: Option<&AdHocStore>) -> Response {
     let Some(store) = store else {
         return error(503, "adhoc_unavailable");
@@ -1213,9 +1294,23 @@ pub(crate) fn respond_adhoc_item(head: &Head<'_>, id: &str, store: Option<&AdHoc
     }
 }
 
-/// Convenience helper for `POST /api/prompt` when `ad_hoc: true` is set.
+/// Convenience helper for `POST /v1/prompt` when `ad_hoc: true` is set.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_adhoc_from_prompt(
+    store: Option<&AdHocStore>,
+    req: AdHocCreateRequest,
+    snap: &Snapshot<'_>,
+    web_host: Option<&WebHostConfig>,
+    auto_policy: Option<&AutoPolicyStore>,
+    provider_eval: Option<&ProviderEvalStore>,
+    now: DateTime<Utc>,
+) -> Response {
+    spawn_adhoc_tracked(&mut false, store, req, snap, web_host, auto_policy, provider_eval, now)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_adhoc_tracked(
+    mutated: &mut bool,
     store: Option<&AdHocStore>,
     req: AdHocCreateRequest,
     snap: &Snapshot<'_>,
@@ -1227,7 +1322,7 @@ pub fn spawn_adhoc_from_prompt(
     let Some(store) = store else {
         return error(503, "adhoc_unavailable");
     };
-    match store.spawn_detached(req, snap, web_host, auto_policy, provider_eval, now) {
+    match store.spawn_tracked(req, snap, web_host, auto_policy, provider_eval, now, mutated) {
         Ok(thread) => json_response(
             202,
             &json!({
@@ -1359,6 +1454,36 @@ mod tests {
     }
 
     #[test]
+    fn detached_uploads_rollback_on_insert_failure_and_worker_rejection() {
+        let dir = crate::storage::tests::temp_root("adhoc-rollback");
+        let store = AdHocStore::new(&dir);
+        let (status, providers) = dummy_snap();
+        let snap = Snapshot { status: &status, providers: &providers };
+        let uploads = dir.join("uploads");
+        let cfg = WebHostConfig::new().with_uploads_dir(&uploads)
+            .with_prompt_executor(Arc::new(crate::web_host_routes::HarnessPromptExecutor::unavailable()));
+        let req: AdHocCreateRequest = serde_json::from_value(json!({
+            "prompt":"go", "provider":"claude",
+            "attachments":[{"data_url":"data:text/plain;base64,dGVzdA=="}]
+        })).unwrap();
+        let spawn = || store.spawn_detached(req.clone(), &snap, Some(&cfg), None, None, Utc::now());
+        std::fs::write(store.store_path(), b"invalid").unwrap();
+        assert!(matches!(spawn(), Err(AdHocError::StoreUnavailable(_))));
+        assert_eq!(std::fs::read_dir(&uploads).unwrap().count(), 0);
+        std::fs::remove_file(store.store_path()).unwrap();
+        let record = spawn().unwrap();
+        for _ in 0..100 {
+            if store.get(&record.id).unwrap().status.is_terminal() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(store.get(&record.id).unwrap().status, AdHocStatus::Failed);
+        assert_eq!(std::fs::read_dir(&uploads).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn spawn_detached_completes_and_redacts_secrets() {
         let dir = crate::storage::tests::temp_root("fw-adhoc-complete");
         let store = AdHocStore::new(&dir);
@@ -1440,7 +1565,7 @@ mod tests {
                 AdHocCreateRequest {
                     prompt: "hello".to_owned(),
                     provider: Some("antigravity".to_owned()),
-                    model: Some("gemini-4-carbon".to_owned()),
+                    model: Some("gemini-4-blocked".to_owned()),
                     effort: None,
                     project: None,
                     attachments: Vec::new(),

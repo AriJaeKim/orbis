@@ -1,0 +1,355 @@
+/* 1. Orbis Logo (clean rounded-square frame so zero orbits clip) */
+.app-header .brand-mark.fw-orbis-brand-mark {
+  width: 28px !important;
+  height: 28px !important;
+  border-radius: 8px !important;
+  background: #030303 !important;
+  border: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.16)) !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45) !important;
+}
+.fw-brand-logo-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.fw-sb-brand-logo {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: #030303;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  object-fit: cover;
+  display: block;
+  flex-shrink: 0;
+}
+
+/* 2. Wave A/B/C Shared Gemini Card Primitives */
+.fw-wave-card {
+  border-radius: 16px;
+}
+.fw-wave-action-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.fw-wave-status {
+  font-size: 11px;
+  color: var(--ink-2, #9aa0a6);
+  line-height: 1.4;
+}
+/* Vector collections: table on desktop, stacked cards on phones (no clipped actions) */
+.fw-vc-wrap { overflow: auto; max-height: 24rem; }
+.fw-vc-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.fw-vc-time { white-space: nowrap; overflow-wrap: normal; word-break: normal; }
+.fw-vc-sub { display: block; font-size: 10px; color: var(--ink-2, #9aa0a6); }
+@media (max-width: 720px) {
+  .fw-vc-wrap { overflow: visible; max-height: none; }
+  .fw-vc-table, .fw-vc-table tbody { display: block; width: 100% !important; }
+  .fw-vc-table thead { display: none; }
+  .fw-vc-table tr.fw-vc-row {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 10px;
+    padding: 12px; margin: 0 0 10px; box-sizing: border-box; min-width: 0;
+    border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 12px;
+  }
+  .fw-vc-table td { display: block; min-width: 0; padding: 0; overflow-wrap: anywhere; word-break: break-word; }
+  .fw-vc-table td.fw-vc-name { grid-column: 1 / 3; font-weight: 600; }
+  .fw-vc-table td.fw-vc-state { grid-column: 3; justify-self: end; text-align: right; font-size: 11px; }
+  .fw-vc-table td.fw-vc-project, .fw-vc-table td.fw-vc-domain { grid-row: 2; font-size: 11px; color: var(--ink-2, #9aa0a6); }
+  .fw-vc-table td.fw-vc-project { grid-column: 1 / 3; }
+  .fw-vc-table td.fw-vc-domain { grid-column: 3; justify-self: end; }
+  /* The name already says the domain, so do not print the same word twice on a card. */
+  .fw-vc-table td.fw-vc-domain.is-duplicate { display: none; }
+  .fw-vc-table .fw-vc-date, .fw-vc-table .fw-vc-time { display: block; }
+  .fw-vc-table td.fw-vc-stat::before {
+    content: attr(data-label); display: block; font-size: 10px; text-transform: uppercase;
+    letter-spacing: .04em; color: var(--ink-2, #9aa0a6);
+  }
+  .fw-vc-table td.fw-vc-actions { grid-column: 1 / -1; }
+  .fw-vc-table td.fw-vc-actions .mini-btn { flex: 1 1 calc(50% - 6px); min-width: 0; min-height: 36px; white-space: normal; }
+}
+/* Collapsible cards: a real chevron, since display:flex hides the native marker */
+#fwVectorCatalog > summary.panel-head, #fwWindows > summary.panel-head {
+  list-style: none; cursor: pointer; flex-wrap: nowrap; gap: 8px; margin-bottom: 0;
+}
+#fwVectorCatalog > summary.panel-head::-webkit-details-marker, #fwWindows > summary.panel-head::-webkit-details-marker { display: none; }
+#fwVectorCatalog > summary.panel-head::after, #fwWindows > summary.panel-head::after {
+  content: ""; flex: none; width: 7px; height: 7px; margin: 0 4px 3px auto;
+  border-right: 2px solid var(--ink-2, #9aa0a6); border-bottom: 2px solid var(--ink-2, #9aa0a6);
+  transform: rotate(45deg); transition: transform 140ms ease;
+}
+#fwVectorCatalog[open] > summary.panel-head::after, #fwWindows[open] > summary.panel-head::after {
+  transform: rotate(-135deg); margin-bottom: 0; margin-top: 3px;
+}
+#fwVectorCatalog[open] > summary.panel-head, #fwWindows[open] > summary.panel-head { margin-bottom: 10px; }
+/* Context windows: themed card sections instead of browser-default white fieldset borders */
+.fw-cw { display: grid; gap: 10px; min-width: 0; }
+.fw-cw p, .fw-cw h4 { margin: 0; }
+.fw-cw-note { font-size: 12px; line-height: 1.45; color: var(--ink-2, #9aa0a6); }
+.fw-cw-heading { font-size: 12px; letter-spacing: .04em; text-transform: uppercase; }
+.fw-cw-fields { display: grid; gap: 10px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.fw-cw-fields[hidden] { display: none; }
+.fw-cw-flags { display: grid; gap: 8px; }
+.fw-cw-flag { display: flex; align-items: flex-start; gap: 8px; min-width: 0; line-height: 1.35; }
+.fw-cw-flag input { flex: none; margin: 2px 0 0; accent-color: var(--accent); }
+.fw-cw-profiles { display: grid; gap: 10px; min-width: 0; }
+[data-window-row] {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); gap: 10px;
+  min-width: 0; padding: 10px; box-sizing: border-box;
+  border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg-raised);
+}
+.fw-cw-field { display: grid; align-content: start; gap: 4px; min-width: 0; font-size: 12px; color: var(--ink-2, #9aa0a6); }
+.fw-cw-field .settings-input { width: 100%; box-sizing: border-box; flex: none; }
+[data-window-row] > button { grid-column: 1 / -1; justify-self: start; }
+.fw-cw-actions, .fw-cw-tools { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; min-width: 0; }
+.fw-cw-tools[hidden] { display: none; }
+.fw-cw-preset { display: grid; gap: 4px; flex: 1 1 10rem; min-width: 0; }
+.fw-cw-caption { font-size: 11px; color: var(--ink-2, #9aa0a6); }
+.fw-cw-preset .settings-input { width: 100%; box-sizing: border-box; flex: none; }
+.fw-cw-status { display: block; min-height: 1.4em; font-size: 12px; color: var(--ink-2, #9aa0a6); overflow-wrap: anywhere; }
+/* Safe right padding so the floating top-right drawer button never covers card text on phones */
+@media (max-width: 480px) {
+  .fleet-delegate-strip { padding-right: max(12px, env(safe-area-inset-right, 0px)); }
+  #fleetDelegatePreference { min-width: 0; max-width: 100%; padding-right: 44px; }
+  #fleetDelegatePreference .setting-name, #fleetDelegatePreference .setting-desc { overflow-wrap: anywhere; }
+}
+.fw-wave-status.is-ok { color: var(--ok, #34b37e); }
+.fw-wave-status.is-warn { color: var(--amber, #e89b3c); }
+.fw-wave-status.is-err { color: var(--danger, #e05252); }
+
+/* Wave A: Universal + Add Any Provider & Capability Ingestion */
+.fw-wa-form {
+  margin-top: 10px;
+  padding: 12px;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--gem-surface-2, var(--bg-raised, #1b1e24)) 70%, transparent);
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.fw-wa-form[hidden] { display: none !important; }
+.fw-wa-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 10px;
+}
+.fw-wa-grid .is-full {
+  grid-column: 1 / -1;
+}
+@media (max-width: 600px) {
+  .fw-wa-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.fw-wa-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-2, #b4bcc8);
+  line-height: 1.4;
+  cursor: pointer;
+}
+.fw-wa-check-row input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: var(--gem-accent, #8ab4f8);
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+.fw-wa-ingest-card {
+  margin-top: 10px;
+  padding: 12px;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--gem-accent-soft, rgba(138, 180, 248, 0.1)) 65%, var(--bg-card, #14161a));
+  border: 1px solid var(--gem-accent-line, rgba(138, 180, 248, 0.34));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.fw-wa-ingest-card[hidden] { display: none !important; }
+.fw-wa-ingest-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.fw-wa-metrics-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.fw-wa-metric {
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-well, #0a0c10) 68%, transparent);
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.fw-wa-metric-lbl {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-3, #80868b);
+}
+.fw-wa-metric-val {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink, #e8eaed);
+}
+.fw-wa-chip-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.fw-wa-chip-lbl {
+  font-size: 11px;
+  color: var(--ink-3, #80868b);
+  min-width: 78px;
+}
+.fw-wa-chips {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.fw-wa-list {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.fw-wa-prov-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 11px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--gem-surface-2, var(--bg-raised, #1b1e24)) 72%, transparent);
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+}
+.fw-wa-prov-meta {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.fw-wa-prov-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--ink);
+}
+.fw-wa-prov-sub {
+  font-size: 11px;
+  color: var(--ink-3, #9aa0a6);
+  margin-top: 2px;
+  word-break: break-all;
+}
+.fw-wa-prov-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Wave B: RAG Engine Selector + Loops Catalog */
+.fw-rag-engine-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px;
+}
+.fw-rag-opt {
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.1));
+  background: color-mix(in srgb, var(--gem-surface-2, var(--bg-raised, #1b1e24)) 75%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.fw-rag-opt:hover {
+  border-color: var(--gem-line-strong, rgba(255, 255, 255, 0.22));
+}
+.fw-rag-opt.is-selected {
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.55));
+  background: color-mix(in srgb, var(--gem-accent-soft, rgba(138, 180, 248, 0.14)) 75%, var(--bg-card, #14161a));
+}
+.fw-rag-opt-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.fw-rag-opt-desc {
+  font-size: 11.5px;
+  color: var(--ink-2, #9aa0a6);
+  line-height: 1.38;
+}
+.fw-rag-custom-row {
+  margin-top: 8px;
+}
+.fw-rag-custom-row[hidden] { display: none !important; }
+
+.fw-loops-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.fw-loops-section-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.fw-loops-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 8px;
+}
+.fw-loop-card {
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.09));
+  background: color-mix(in srgb, var(--gem-surface-2, var(--bg-raised, #1b1e24)) 72%, transparent);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.fw-loop-card.is-enabled {
+  border-color: var(--ok-line, rgba(52, 179, 126, 0.36));
+}
+.fw-loop-main {
+  min-width: 0;
+  flex: 1;
+}
+.fw-loop-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.fw-loop-desc {
+  font-size: 11.5px;
+  color: var(--ink-2, #9aa0a6);
+  margin-top: 2px;
+  line-height: 1.35;
+}

@@ -39,7 +39,7 @@ fn http_route_enforces_bearer_auth_methods_and_round_trip() {
         "id": "mig-4",
         "owner": "neon",
         "task": format!("Migrate ledger {fake_ant_token}"),
-        "repo": "AriJaeKim/fleet-watch",
+        "repo": "example/project",
         "pr": 1480,
         "dod_profile": "fw_pr"
     }))

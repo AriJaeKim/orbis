@@ -259,11 +259,18 @@ impl DynamicRagRouter {
     /// Deterministically select the RAG engine, token/byte budget, and retrieval mode.
     #[must_use]
     pub fn route(&self, input: &RagRouteInput<'_>) -> RagRouteDecision {
+        self.route_with_selection(input, None)
+    }
+
+    pub(super) fn route_with_selection(
+        &self,
+        input: &RagRouteInput<'_>,
+        selection: Option<RagEngineKind>,
+    ) -> RagRouteDecision {
         let mode = input
             .mode
             .and_then(RagUiMode::parse)
             .unwrap_or(RagUiMode::Default);
-        let mode_defaults = self.config.defaults_for_mode(mode);
         let project_override = input
             .project
             .map(str::trim)
@@ -287,6 +294,25 @@ impl DynamicRagRouter {
                 .unwrap_or(self.config.rag_auto_inject),
         };
 
+        let metadata_only =
+            device_tier == DeviceTier::ThinWearable && !self.config.federated_peer_available;
+
+        if !effective_enabled || selection == Some(RagEngineKind::None) {
+            return RagRouteDecision {
+                engine: RagEngineKind::None,
+                token_budget: 0,
+                max_inject_bytes: 0,
+                max_hits: 0,
+                timeout_ms,
+                metadata_only,
+                device_tier,
+                mode,
+                reason: "rag_auto_inject_disabled".to_owned(),
+                custom_source_ids: Vec::new(),
+            };
+        }
+
+        let mode_defaults = self.config.defaults_for_mode(mode);
         let mut token_budget = project_override
             .and_then(|o| o.max_tokens)
             .unwrap_or(mode_defaults.max_tokens);
@@ -305,25 +331,7 @@ impl DynamicRagRouter {
             .min(token_byte_cap)
             .min(MAX_RAG_INJECT_BYTES);
         let max_hits = device_tier.default_max_hits();
-        let metadata_only =
-            device_tier == DeviceTier::ThinWearable && !self.config.federated_peer_available;
-
         let custom_source_ids = self.resolve_custom_sources(mode_defaults, project_override);
-
-        if !effective_enabled {
-            return RagRouteDecision {
-                engine: RagEngineKind::None,
-                token_budget: 0,
-                max_inject_bytes: 0,
-                max_hits: 0,
-                timeout_ms,
-                metadata_only,
-                device_tier,
-                mode,
-                reason: "rag_auto_inject_disabled".to_owned(),
-                custom_source_ids: Vec::new(),
-            };
-        }
 
         // Self-contained, trivial, and meta-conversation prompts skip retrieval even when
         // a project is attached, unless explicit code/doc/repo/domain or topical recall cues exist.
@@ -333,7 +341,8 @@ impl DynamicRagRouter {
         let has_substantive_topic = !substantive_terms.is_empty();
         let has_recall_cue = contains_any_phrase(&prompt_lower, RECALL_SEARCH_CUES);
         let has_recall_with_topic = has_recall_cue && has_substantive_topic;
-        let has_code_or_doc_cue = !input.touched_paths.is_empty()
+        let orbis = contains_any_phrase(&prompt_lower, &["orbis", "fleet watch", "fleet-watch"]);
+        let has_code_or_doc_cue = orbis || !input.touched_paths.is_empty()
             || contains_any_phrase(&prompt_lower, CODE_KEYWORDS)
             || contains_any_phrase(&prompt_lower, DOC_THREAD_KEYWORDS)
             || contains_any_phrase(&prompt_lower, CROSS_REPO_SEARCH_CUES)
@@ -351,7 +360,7 @@ impl DynamicRagRouter {
             && !contains_any_phrase(&prompt_lower, CONCEPTUAL_KEYWORDS);
         let skip_reason = if no_domain_cue && is_trivial_greeting(&prompt_lower) {
             Some("trivial_prompt")
-        } else if input.has_inline_file_context && should_skip_for_inline_file(&prompt_lower) {
+        } else if input.has_inline_file_context && !(orbis && has_recall_cue) && should_skip_for_inline_file(&prompt_lower) {
             Some("exact_file_provided")
         } else if no_domain_cue && is_meta_conversation_prompt(&prompt_lower) {
             Some("meta_conversation_prompt")
@@ -383,8 +392,9 @@ impl DynamicRagRouter {
             };
         }
 
-        // Per-project explicit engine override takes precedence over auto heuristics.
-        if let Some(forced) = project_override.and_then(|o| o.forced_engine) {
+        // Project policy takes priority over the global choice and auto heuristics.
+        let project_engine = project_override.and_then(|o| o.forced_engine);
+        if let Some(forced) = project_engine.or(selection) {
             let active = forced.is_active();
             return RagRouteDecision {
                 engine: forced,
@@ -395,7 +405,12 @@ impl DynamicRagRouter {
                 metadata_only,
                 device_tier,
                 mode,
-                reason: "project_override".to_owned(),
+                reason: if project_engine.is_some() {
+                    "project_override"
+                } else {
+                    "rag_engine_selection"
+                }
+                .to_owned(),
                 custom_source_ids: if active {
                     custom_source_ids
                 } else {

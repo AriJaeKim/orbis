@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
+import chatThreadSelection from "./chat_thread_selection.cjs";
 
 const INDEX_HTML_PATH = path.resolve(import.meta.dirname, "..", "web", "index.html");
 const html = fs.readFileSync(INDEX_HTML_PATH, "utf8");
@@ -16,20 +17,20 @@ test("all 401 cookie refresh and ETag root fetches use HEAD / instead of downloa
   }
 });
 
-test("online reconnect listener probes lightweight /v1/health instead of heavy /api/live", () => {
+test("online reconnect listener probes lightweight /v1/health instead of heavy /v1/live", () => {
   const idx = html.indexOf("const HEALTH_PROBE_TIMEOUT_MS = 4000;");
   assert.notEqual(idx, -1, "HEALTH_PROBE_TIMEOUT_MS must be defined for online reconnect probe");
   const slice = html.slice(idx, idx + 700);
   assert.match(slice, /fetch\("\/v1\/health",\s*probeInit\)/);
-  assert.doesNotMatch(slice, /fetch\("\/api\/live"/);
+  assert.doesNotMatch(slice, /fetch\("\/v1\/live"/);
 });
 
-test("ensureConversationThread does not block POST /api/prompt on slow links and persists under the same id", async () => {
+test("ensureConversationThread does not block POST /v1/prompt on slow links and persists under the same id", async () => {
   const start = html.indexOf("async function ensureConversationThread(");
   assert.notEqual(start, -1, "ensureConversationThread must exist");
   const end = html.indexOf("window.__fwEnsureConversationThread = ensureConversationThread;", start);
   assert.notEqual(end, -1, "window.__fwEnsureConversationThread assignment must follow");
-  const fnSource = html.slice(start, end);
+  const fnSource = chatThreadSelection(html) + html.slice(start, end);
 
   let resolveSlowFetch;
   const fetchCalls = [];

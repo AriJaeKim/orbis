@@ -99,18 +99,20 @@ fn ram_probe_of(value: &Arc<Mutex<Option<f64>>>) -> RamProbe {
 }
 
 #[test]
-fn transient_cli_failure_detection_is_narrow() {
+fn is_transient_cli_failure_detection_narrow() {
     for transient in [
         "cli_failed (codex, exit 101, process_error)",
         "CLI_FAILED (claude, timed out)",
         "cli_failed: provider temporarily unavailable",
         "cli_failed (codex, exit 101)",
+        r#"cli_failed {"provider":"codex","exit_code":101,"failure_category":"invalid_arguments","diagnostic":"unknown option"}"#,
     ] {
         assert!(is_transient_cli_failure(transient), "{transient}");
     }
     for permanent in [
         "provider unreachable",
         "cli_failed (codex, exit 2, bad_prompt)",
+        r#"cli_failed {"provider":"codex","exit_code":1010,"failure_category":"invalid_arguments","diagnostic":"unknown option"}"#,
         "core_evidence_missing",
         "exit 101 without the marker",
         "",

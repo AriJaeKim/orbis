@@ -15,6 +15,23 @@ const scripts = [...document.scripts]
     || s.textContent.includes("function initFwChatsWorkspace("))
   .map(s => new vm.Script(s.textContent, { filename: s.id || "initFwChatsWorkspace" }));
 assert.equal(scripts.length, 6);
+// The drawer and long-press action share the same controllers as the desktop rail and Run Now.
+const slice = (start, end) => {
+  const i = html.indexOf(start), j = html.indexOf(end, i);
+  assert.ok(i >= 0 && j > i, start);
+  return html.slice(i, j);
+};
+scripts.push(
+  new vm.Script(createRequire(import.meta.url)("./chat_thread_rows.cjs")(html) +
+    slice("const FW_PROVIDER_LABELS =", "function getLiveRoutingTelemetry(") +
+    slice("function getTraceIconMeta(", "function syncOrchWorkingBubble(")),
+  new vm.Script(slice("(function initMobileChromeAndSwipeThreads()", "// 1. Drawer header actions") + "})();"),
+  new vm.Script(fs.readFileSync(new URL("../web/assets/schedule-run.js", import.meta.url), "utf8")),
+  new vm.Script("(() => {" + slice("const FWS = {", "function fwsWhenAbs(") +
+    slice("async function fwsCall(", "function fwsToast(") +
+    "const fwsRefresh = async () => {}, fwsToast = () => {};" +
+    slice("async function fwsRun(", "function fwsOutputLabel(") + "})();")
+);
 document.querySelectorAll("script, style").forEach(s => s.remove());
 const markup = page.serialize();
 page.window.close();
@@ -61,6 +78,7 @@ for (const width of [390, 1440]) {
       const list = document.getElementById("chatsThreadList");
       const banner = document.getElementById("chatsThreadError");
       assert.match(list.textContent, /Loading threads/);
+      assert.ok(document.querySelector('#fwChatsSidebar [data-chat-tid="main-console"]'));
       assert.ok(document.getElementById("chatsScheduledSortBar"));
       // Execute whole classic scripts in their shared global scope and original declaration order.
       for (const script of scripts) script.runInContext(dom.getInternalVMContext());
@@ -158,8 +176,9 @@ async function navigation(t, { delegates = [], adhoc = [] } = {}) {
     calls.push({ pathname, ...init });
     if (pathname === "/v1/threads") return response(200, { threads: [{ id: "a", status: "streaming" }] });
     if (pathname === "/v1/schedules") return response(200, { items: [schedule] });
-    if (pathname === "/api/adhoc") return response(200, { ok: true, threads: adhoc });
-    if (pathname.startsWith("/api/adhoc/")) return response(200, { ok: true, thread: adhoc[0] });
+    if (pathname === "/v1/adhoc") return response(200, { ok: true, threads: adhoc });
+    if (pathname.startsWith("/v1/adhoc/")) return response(200, { ok: true, thread: adhoc[0] });
+    if (pathname === "/v1/rag/threads/search") return response(200, { hits: [] });
     if (pathname === "/v1/integrations/t3/threads") return response(200, { threads: [thread] });
     if (pathname.endsWith("/run")) return response(200, { queued: true });
     if (/\/(threads|schedules)\//.test(pathname)) return new Promise(resolve => pending.set(pathname, resolve));
@@ -177,6 +196,56 @@ async function navigation(t, { delegates = [], adhoc = [] } = {}) {
 
 const findCard = (w, selector, text) =>
   [...w.document.querySelectorAll(selector)].find(row => row.textContent.includes(text));
+
+test("Main Console stays in the drawer while changing categories, searching and opening threads", async t => {
+  const { w, get, tabs, pending } = await navigation(t);
+  const mainSelector = '[data-chat-tid="main-console"]';
+  const main = get(mainSelector);
+  const list = get("#chatsThreadList");
+  assert.ok(main);
+  assert.equal(main.getAttribute("aria-current"), "page");
+
+  for (const filter of ["t3", "running", "completed", "scheduled", "archived", "all"]) {
+    get(`[data-chat-filter="${filter}"]`).click();
+    await tick();
+    assert.equal(get(mainSelector), main, filter);
+    assert.equal(w.document.querySelectorAll(mainSelector).length, 1, filter);
+    assert.equal(list.contains(main), false, filter);
+  }
+
+  const search = get("#chatsRagSearchInput");
+  search.value = "no matches";
+  search.dispatchEvent(new w.Event("input"));
+  t.mock.timers.tick(180);
+  await tick();
+  assert.match(list.textContent, /No matching threads/);
+  assert.equal(get(mainSelector), main);
+
+  get('[data-chat-filter="scheduled"]').click();
+  get('#chatsThreadList [data-run-schedule="night/1"]').click();
+  assert.equal(w.__fwActiveChatThreadId, "schedule:night/1");
+  assert.equal(main.hasAttribute("aria-current"), false);
+  pending.get("/v1/schedules/night%2F1")(response(200, {}));
+  await tick();
+
+  get('[data-sb-tab="workers"]').click();
+  assert.equal(list.hidden, true);
+  assert.equal(main.closest("[hidden]"), null);
+  const menu = get(".fw-thread-actions-dialog");
+  menu.showModal = () => menu.setAttribute("open", "");
+  main.dispatchEvent(new w.KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true }));
+  assert.equal(menu.open, true);
+  assert.equal(menu.querySelector("h3").textContent, "Main Console");
+  assert.match(menu.textContent, /Notifications & Bubbles/);
+  assert.doesNotMatch(menu.textContent, /Archive|Delete/);
+  menu.removeAttribute("open");
+  main.click();
+  assert.equal(w.__fwActiveChatThreadId, "main-console");
+  assert.equal(main.getAttribute("aria-current"), "page");
+  assert.equal(tabs.at(-1), "chats");
+  assert.equal(get("#fwChatsSidebar").classList.contains("is-open"), false);
+  await tick();
+});
 
 test("schedule moves from a ticking running row to its own outcome and opens its history", async t => {
   const { w, get, schedule, pending } = await navigation(t);
@@ -196,6 +265,8 @@ test("schedule moves from a ticking running row to its own outcome and opens its
   assert.equal(running(), undefined);
   const card = findCard(w, ".orch-feed-output button", "Nightly");
   assert.match(card.textContent, /schedule-model · succeeded.*Latest <img> result/);
+  // The card carries its own finish time (regression: the formatter was out of scope and blanked the feed).
+  assert.match(card.querySelector(".orch-feed-meta").textContent, /^schedule-model · succeeded · \S/);
   assert.equal(card.querySelector("img"), null);
   card.click();
   assert.equal(w.__fwActiveChatThreadId, "schedule:night/1");
@@ -242,6 +313,9 @@ test("T3 work keeps the latest five nonempty messages, safely and in order on re
     await tick();
   };
   await deliver();
+  const recent = get(".fw-remote-work details");
+  assert.equal(recent.open, false);
+  recent.open = true;
   const lines = () => get(".fw-remote-work .fw-recent-work").textContent.split("\n");
   assert.deepEqual(lines().slice(0, 4), ["two", "three", "four", "<img src=x>"].map(s => "assistant · " + s));
   assert.equal(lines().length, 5);
@@ -251,6 +325,7 @@ test("T3 work keeps the latest five nonempty messages, safely and in order on re
   await tick();
   messages.push({ role: "tool", content: "next" });
   await deliver();
+  assert.ok(get(".fw-remote-work details").open);
   assert.equal(lines()[0], "assistant · three");
   assert.equal(lines().at(-1), "tool · next");
 });

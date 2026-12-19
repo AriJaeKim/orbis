@@ -118,16 +118,10 @@ pub(crate) fn respond(
         Ok(filter) => filter,
         Err(code) => return error(400, code),
     };
-    let result = if let Some(path) = explicit_path {
-        load_snapshot_from_path(path, filter)
-    } else if let Some((daemon_dir, skill_dir)) = rw {
-        load_snapshot_for_dirs_with_fw(daemon_dir, skill_dir, fw_dir, filter)
-    } else if let Some(fw) = fw_dir {
-        load_sqlite_snapshot_in_dir(fw, filter)
-            .map(|opt| opt.unwrap_or_else(CoachLessonsSnapshot::unavailable))
-    } else {
+    if explicit_path.is_none() && rw.is_none() && fw_dir.is_none() {
         return error(503, "coach_lessons_unavailable");
-    };
+    }
+    let result = load_canonical_snapshot(rw, fw_dir, explicit_path, filter);
     match result {
         Ok(snapshot) => {
             let value =
@@ -164,19 +158,6 @@ pub(super) fn sqlite_store_exists_in_dir(base_dir: &Path) -> io::Result<bool> {
     find_sqlite_store_in_dir(base_dir).map(|opt| opt.is_some())
 }
 
-/// Read a Coach Loop snapshot from a `lessons/lessons.sqlite3` store under
-/// `base_dir`, returning `Ok(None)` when missing and failing closed on redirects
-/// or corrupt SQLite/event data.
-pub(crate) fn load_sqlite_snapshot_in_dir(
-    base_dir: &Path,
-    filter: Option<LessonStateFilter>,
-) -> io::Result<Option<CoachLessonsSnapshot>> {
-    let Some(db_path) = find_sqlite_store_in_dir(base_dir)? else {
-        return Ok(None);
-    };
-    read_sqlite_snapshot(&db_path, filter).map(Some)
-}
-
 fn read_sqlite_snapshot(
     db_path: &Path,
     filter: Option<LessonStateFilter>,
@@ -209,53 +190,63 @@ pub fn load_snapshot_from_path(
     load_existing_file(path, filter)
 }
 
-/// Resolve and load the Coach lessons store from `skill_dir`/`daemon_dir`.
-///
-/// Checks an optional `coach_lessons.snapshot_path` (or `coach_lessons_path`) in
-/// `<skill_dir>/config.json` first, otherwise probes `coach-lessons.json` and
-/// `coach-lessons.jsonl` in `daemon_dir` and `skill_dir`, and falls back to
-/// `lessons/lessons.sqlite3` when JSON/JSONL files are absent. Any symlink or
-/// Windows reparse point along a probed path fails closed with an error.
+/// Resolve the same store for HTTP reads, writes, live state and manual ticks.
+/// A runtime root reserves its SQLite ledger even before intake creates it.
+/// Standalone readers without that root can use a legacy snapshot only in
+/// the absence of a SQLite ledger.
+pub(super) fn lesson_store_path(
+    rw: Option<(&Path, &Path)>,
+    fw_dir: Option<&Path>,
+    explicit: Option<&Path>,
+) -> io::Result<Option<PathBuf>> {
+    if let Some(fw) = fw_dir {
+        return Ok(Some(find_sqlite_store_in_dir(fw)?.unwrap_or_else(|| {
+            fw.join(DEFAULT_SQLITE_SUBDIR)
+                .join(DEFAULT_SQLITE_STORE_FILE)
+        })));
+    }
+    if let Some((daemon, skill)) = rw {
+        for dir in [skill, daemon] {
+            if let Some(path) = find_sqlite_store_in_dir(dir)? {
+                return Ok(Some(path));
+            }
+        }
+        if explicit.is_none() {
+            if let Some(path) = configured_snapshot_path(skill)? {
+                return Ok(Some(path));
+            }
+            for dir in [daemon, skill] {
+                for name in DEFAULT_SNAPSHOT_FILES {
+                    let path = dir.join(name);
+                    if regular_exists_no_follow(&path)? {
+                        return Ok(Some(path));
+                    }
+                }
+            }
+            return Ok(Some(daemon.join(DEFAULT_WRITE_STORE_FILE)));
+        }
+    }
+    Ok(explicit.map(Path::to_owned))
+}
+
+pub(crate) fn load_canonical_snapshot(
+    rw: Option<(&Path, &Path)>,
+    fw_dir: Option<&Path>,
+    explicit: Option<&Path>,
+    filter: Option<LessonStateFilter>,
+) -> io::Result<CoachLessonsSnapshot> {
+    match lesson_store_path(rw, fw_dir, explicit)? {
+        Some(path) => load_snapshot_from_path(&path, filter),
+        None => Ok(CoachLessonsSnapshot::unavailable()),
+    }
+}
+
 pub fn load_snapshot_for_dirs(
     daemon_dir: &Path,
     skill_dir: &Path,
     filter: Option<LessonStateFilter>,
 ) -> io::Result<CoachLessonsSnapshot> {
-    load_snapshot_for_dirs_with_fw(daemon_dir, skill_dir, None, filter)
-}
-
-fn load_snapshot_for_dirs_with_fw(
-    daemon_dir: &Path,
-    skill_dir: &Path,
-    fw_dir: Option<&Path>,
-    filter: Option<LessonStateFilter>,
-) -> io::Result<CoachLessonsSnapshot> {
-    verify_dir_no_reparse(skill_dir)?;
-    if let Some(configured) = configured_snapshot_path(skill_dir)? {
-        return load_snapshot_from_path(&configured, filter);
-    }
-    verify_dir_no_reparse(daemon_dir)?;
-    for dir in [daemon_dir, skill_dir] {
-        for name in DEFAULT_SNAPSHOT_FILES {
-            let candidate = dir.join(name);
-            if regular_exists_no_follow(&candidate)? {
-                return load_existing_file(&candidate, filter);
-            }
-        }
-    }
-    for dir in [skill_dir, daemon_dir] {
-        if let Some(snap) = load_sqlite_snapshot_in_dir(dir, filter)? {
-            return Ok(snap);
-        }
-    }
-    if let Some(fw) = fw_dir
-        && fw != skill_dir
-        && fw != daemon_dir
-        && let Some(snap) = load_sqlite_snapshot_in_dir(fw, filter)?
-    {
-        return Ok(snap);
-    }
-    Ok(CoachLessonsSnapshot::unavailable())
+    load_canonical_snapshot(Some((daemon_dir, skill_dir)), None, None, filter)
 }
 
 pub(super) fn configured_snapshot_path(skill_dir: &Path) -> io::Result<Option<PathBuf>> {

@@ -34,18 +34,23 @@ fn live_route_projects_fleet_usage_daemon_team_gate_coach_loop_rag_and_scheduled
         r#"{"outcome":"ready","ts":"2026-12-08T19:00:00Z"}"#,
     )
     .unwrap();
-    std::fs::write(
-        daemon_dir.join("coach-lessons.json"),
-        r#"{
-            "schema_version": 1,
-            "available": true,
-            "lessons": [
-                {"id":"les-1","state":"active","claim":"Always run cargo clippy","category":"rust","tier":"L1"},
-                {"id":"les-2","state":"l2_pending","claim":"Pin dependency versions","category":"security","tier":"L2"}
-            ]
-        }"#,
-    )
-    .unwrap();
+    // A stale JSON snapshot must not mask the runtime's SQLite events.
+    std::fs::write(daemon_dir.join("coach-lessons.json"), r#"{"lessons":[]}"#).unwrap();
+    let lessons = fw_dir.join("lessons");
+    std::fs::create_dir_all(&lessons).unwrap();
+    rusqlite::Connection::open(lessons.join("lessons.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            r#"CREATE TABLE events(id INTEGER PRIMARY KEY, lesson_id, seq, kind, actor, payload, created_at);
+               INSERT INTO events VALUES
+               (1,'L000001',1,'proposed','N','{"claim":"Always run cargo clippy","category":"rust"}',1.0),
+               (2,'L000001',2,'verified','TC','{}',2.0),
+               (3,'L000001',3,'active','coach','{}',3.0),
+               (4,'L000002',1,'proposed','N','{"claim":"Pin dependency versions","category":"security"}',4.0),
+               (5,'L000002',2,'verified','TC','{}',5.0),
+               (6,'L000002',3,'l2_pending','coach','{}',6.0);"#,
+        )
+        .unwrap();
     std::fs::write(
         daemon_dir.join("team_gate.json"),
         r#"{
@@ -101,7 +106,9 @@ fn live_route_projects_fleet_usage_daemon_team_gate_coach_loop_rag_and_scheduled
         .with_fleet_peers(Arc::new(StubFleetPeers(vec![peer])))
         .with_service_prober(Arc::new(StubServiceProber));
 
-    for path in [LIVE_PATH, LEGACY_LIVE_PATH] {
+    {
+
+        let path = LIVE_PATH;
         let resp = route_with_live_services(
             &http_get(path, &auth_hdr()),
             &snap,
@@ -228,7 +235,9 @@ fn live_route_projects_worktrees_and_redacted_collab_tail() {
     };
     let tok = BearerToken::new(TOKEN).unwrap();
 
-    for path in [LIVE_PATH, LEGACY_LIVE_PATH] {
+    {
+
+        let path = LIVE_PATH;
         let resp = crate::http::route_with_toggles_and_live(
             &http_get(path, &auth_hdr()),
             &snap,
@@ -341,7 +350,7 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
 
     // 1. First poll misses cache and executes probes once.
     let r1 = route_with_live_services(
-        &http_get(LEGACY_LIVE_PATH, &auth_hdr()),
+        &http_get(LIVE_PATH, &auth_hdr()),
         &snap,
         Some(&services),
         Some(&token),
@@ -354,10 +363,10 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
     let b1: Value = serde_json::from_slice(&r1.body).unwrap();
     assert_eq!(b1["refresh"], false);
 
-    // 2. Rapid follow-up polls on both /api/live and /v1/live hit cache with zero re-probing.
-    for path in [LEGACY_LIVE_PATH, LIVE_PATH] {
+    // 2. Rapid follow-up polls on /v1/live hit cache with zero re-probing.
+    for _ in 0..2 {
         let r_hit = route_with_live_services(
-            &http_get(path, &auth_hdr()),
+            &http_get(LIVE_PATH, &auth_hdr()),
             &snap,
             Some(&services),
             Some(&token),
@@ -384,7 +393,7 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
 
     // 3. `?refresh=1` always bypasses and invalidates cache.
     let r_refresh = route_with_live_services(
-        &http_get("/api/live?refresh=1", &auth_hdr()),
+        &http_get("/v1/live?refresh=1", &auth_hdr()),
         &snap,
         Some(&services),
         Some(&token),
@@ -399,7 +408,7 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
 
     // 4. Next non-refresh poll rebuilds a fresh cached non-refresh snapshot, then caches it.
     let r_after_refresh = route_with_live_services(
-        &http_get(LEGACY_LIVE_PATH, &auth_hdr()),
+        &http_get(LIVE_PATH, &auth_hdr()),
         &snap,
         Some(&services),
         Some(&token),
@@ -411,7 +420,7 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
     assert_eq!(b_after["refresh"], false);
 
     let r_hit2 = route_with_live_services(
-        &http_get(LEGACY_LIVE_PATH, &auth_hdr()),
+        &http_get(LIVE_PATH, &auth_hdr()),
         &snap,
         Some(&services),
         Some(&token),
@@ -424,7 +433,7 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
     // 5. Explicit dirty invalidation forces immediate recomputation.
     services.invalidate_live_cache();
     let r_dirty = route_with_live_services(
-        &http_get(LEGACY_LIVE_PATH, &auth_hdr()),
+        &http_get(LIVE_PATH, &auth_hdr()),
         &snap,
         Some(&services),
         Some(&token),
@@ -441,7 +450,7 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
         }))
         .with_snapshot_cache_ttl(Duration::from_millis(15));
     let _ = route_with_live_services(
-        &http_get(LEGACY_LIVE_PATH, &auth_hdr()),
+        &http_get(LIVE_PATH, &auth_hdr()),
         &snap,
         Some(&short_services),
         Some(&token),
@@ -450,11 +459,163 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
     assert_eq!(short_ttl_calls.load(Ordering::SeqCst), 1);
     thread::sleep(Duration::from_millis(25));
     let _ = route_with_live_services(
-        &http_get(LEGACY_LIVE_PATH, &auth_hdr()),
+        &http_get(LIVE_PATH, &auth_hdr()),
         &snap,
         Some(&short_services),
         Some(&token),
         now,
     );
     assert_eq!(short_ttl_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn identical_concurrent_live_misses_run_probes_once() {
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+    #[derive(Default)]
+    struct SlowProbe(AtomicUsize);
+    impl ServiceProbeBackend for SlowProbe {
+        fn probe_services(&self) -> BTreeMap<String, LocalServiceStatus> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(40));
+            BTreeMap::new()
+        }
+    }
+    let probe = Arc::new(SlowProbe::default());
+    let services = LiveServices::new()
+        .with_service_prober(probe.clone())
+        .with_rag(Arc::new(StubRag))
+        .with_snapshot_cache_ttl(Duration::from_secs(20));
+    let barrier = Barrier::new(4);
+    let token = BearerToken::new(TOKEN).unwrap();
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let snap = Snapshot {
+                    status: &json!({"ok":true}),
+                    providers: &json!({}),
+                };
+                barrier.wait();
+                let response = route_with_live_services(
+                    &http_get(LIVE_PATH, &auth_hdr()),
+                    &snap,
+                    Some(&services),
+                    Some(&token),
+                    Utc::now(),
+                );
+                assert_eq!(response.status, 200);
+            });
+        }
+    });
+    assert_eq!(probe.0.load(Ordering::SeqCst), 1);
+    assert_eq!(services.snapshot_cache_stats(), (3, 1));
+}
+
+#[test]
+fn oversized_live_response_is_shared_only_with_current_waiters() {
+    exercise_inflight_live_request(false);
+}
+
+#[test]
+fn invalidating_during_live_build_releases_waiters_and_fences_old_result() {
+    exercise_inflight_live_request(true);
+}
+
+#[test]
+fn pending_snapshot_wait_respects_its_deadline() {
+    let result = services::SnapshotResult::default();
+    assert!(matches!(
+        result.wait(Duration::ZERO),
+        services::BuildState::Pending
+    ));
+}
+
+fn exercise_inflight_live_request(invalidate: bool) {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        mpsc,
+    };
+    use std::time::Instant;
+    const LIMIT: Duration = Duration::from_secs(10);
+    struct BlockFirst {
+        calls: AtomicUsize,
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl ServiceProbeBackend for BlockFirst {
+        fn probe_services(&self) -> BTreeMap<String, LocalServiceStatus> {
+            let call = self.calls.fetch_add(1, SeqCst);
+            if call == 0 {
+                self.entered.send(()).unwrap();
+                self.release.lock().unwrap().recv_timeout(LIMIT).unwrap();
+            }
+            let mut services = StubServiceProber.probe_services();
+            services.get_mut("bonsai").unwrap().up = call > 0;
+            services
+        }
+    }
+    let (entered, started) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let probe = Arc::new(BlockFirst {
+        calls: AtomicUsize::new(0),
+        entered,
+        release: Mutex::new(gate),
+    });
+    let live = LiveServices::new()
+        .with_service_prober(probe.clone())
+        .with_rag(Arc::new(StubRag))
+        .with_snapshot_cache_ttl(Duration::from_secs(20));
+    let status = if invalidate {
+        json!({"ok":true})
+    } else {
+        json!({"padding":"x".repeat(services::MAX_LIVE_SNAPSHOT_CACHE_BYTES)})
+    };
+    let snap = Snapshot {
+        status: &status,
+        providers: &Value::Null,
+    };
+    let token = BearerToken::new(TOKEN).unwrap();
+    let now = Utc::now();
+    let request = || {
+        let response = route_with_live_services(
+            &http_get(LIVE_PATH, &auth_hdr()),
+            &snap,
+            Some(&live),
+            Some(&token),
+            now,
+        );
+        assert_eq!(response.status, 200);
+        response.body
+    };
+    thread::scope(|scope| {
+        let first = scope.spawn(request);
+        started.recv_timeout(LIMIT).unwrap();
+        let second = scope.spawn(request);
+        let deadline = Instant::now() + LIMIT;
+        while !live.snapshot_cache.lock().unwrap().has_waiter() {
+            assert!(Instant::now() < deadline, "second request did not join");
+            thread::sleep(Duration::from_millis(1));
+        }
+        if invalidate {
+            live.invalidate_live_cache();
+            let fresh = second.join().unwrap();
+            assert_eq!(probe.calls.load(SeqCst), 2);
+            release.send(()).unwrap();
+            let old = first.join().unwrap();
+            assert!(fresh != old);
+            assert_eq!(request(), fresh);
+        } else {
+            release.send(()).unwrap();
+            let first = first.join().unwrap();
+            assert!(first.len() > services::MAX_LIVE_SNAPSHOT_CACHE_BYTES);
+            assert!(first == second.join().unwrap());
+            assert_eq!(probe.calls.load(SeqCst), 1);
+            assert!(live.snapshot_cache.lock().unwrap().entry.is_none());
+            request();
+        }
+        assert_eq!(probe.calls.load(SeqCst), 2);
+    });
 }

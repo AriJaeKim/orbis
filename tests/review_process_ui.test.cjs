@@ -7,6 +7,7 @@ const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { createHash, webcrypto } = require("node:crypto");
 
 const html = readFileSync(path.join(__dirname, "..", "web", "index.html"), "utf8");
 const OPEN = '<script id="fwReviewProcessScript" src="assets/review_process_ui.js"></script>';
@@ -70,6 +71,9 @@ function mount({ host = "127.0.0.1", fail } = {}) {
     assert.equal(options.headers.Authorization, "Bearer fixture");
     assert.equal(options.redirect, "error");
     if (fail) return reply(fail.status, { error: fail.error });
+    if (url.endsWith("/commit") || url.endsWith("/reveal") || url.includes("/receipts/")) {
+      return reply(200, { receipt: { review_id: payload?.review_id || url.split("/").pop() } });
+    }
     const [pathname, query] = url.split("?");
     if (options.method !== "GET") {
       const expected = options.method === "DELETE"
@@ -95,7 +99,7 @@ function mount({ host = "127.0.0.1", fail } = {}) {
   }
   const window = {};
   vm.runInNewContext(source, {
-    window, location: { hostname: host }, document: { createElement: element },
+    window, crypto: webcrypto, TextEncoder, location: { hostname: host }, document: { createElement: element },
     fetch, confirm: () => true, JSON, Number, Object, Set, String, encodeURIComponent
   });
   const api = window.fwReviewProcess.setup({
@@ -106,7 +110,8 @@ function mount({ host = "127.0.0.1", fail } = {}) {
 }
 
 test("hook passes the private header builder without exposing it globally", () => {
-  assert.ok(start > 0 && start < html.indexOf('<script>\r\n(function () {\r\n  "use strict";\r\n\r\n  const PACE_MODES'),
+  const settings = html.search(/\(function \(\) \{\s*"use strict";\s*const PACE_MODES/);
+  assert.ok(start > 0 && start < settings,
     "script must load before the Settings IIFE that calls setup()");
   assert.match(html, /^ {2}window\.fwReviewProcess\?\.setup\(\{ headers: harnessHeaders \}\);\r?$/m);
   assert.doesNotMatch(source, /window\.(harnessHeaders|harnessBearer)/);
@@ -299,4 +304,42 @@ test("an unrelated revision conflict keeps the unsaved profile without replaying
   assert.equal(calls.at(-1)[2].expected_revision, 1);
   assert.equal(doc.profiles[0].reviewers[0].model, "draft");
   assert.equal(doc.scope_overrides.plan.enabled, false);
+});
+
+test("blind receipts send only the commitment before an explicit reveal", async () => {
+  const { ui, calls } = mount();
+  ui.rpReviewId.value = "review-1";
+  ui.rpTarget.value = "#123";
+  ui.rpAuthor.value = ui.rpReviewer.value = "codex";
+  ui.rpVerdict.value = "REVISE";
+  ui.rpNonce.value = "";
+  await ui.rpCommit.onclick();
+  assert.equal(calls.length, 0);
+  ui.rpReviewer.value = "gemini";
+  await ui.rpCommit.onclick();
+  const nonce = ui.rpNonce.value;
+  assert.match(nonce, /^[0-9a-f]{64}$/);
+  const hash = createHash("sha256").update('["review-1","#123","codex","gemini","REVISE"]').update(nonce).digest("hex");
+  assert.deepEqual(calls[0], ["/v1/review-process/commit", "POST", {
+    review_id: "review-1", pr_or_head_sha: "#123", author_family: "codex",
+    reviewer_family: "gemini", verdict_commitment_sha256: hash
+  }]);
+  await ui.rpLookup.onclick();
+  assert.deepEqual(calls[1], ["/v1/review-process/receipts/review-1", "GET", undefined]);
+  await ui.rpReveal.onclick();
+  assert.deepEqual(calls[2], ["/v1/review-process/reveal", "POST", {
+    review_id: "review-1", verdict: "REVISE", nonce
+  }]);
+  assert.equal(JSON.parse(ui.rpReceipt.textContent).review_id, "review-1");
+});
+
+test("receipt lookup rejects invalid IDs and reports daemon errors", async () => {
+  const { ui, calls } = mount({ fail: { status: 404, error: { code: "review_commitment_not_found" } } });
+  ui.rpReviewId.value = "../other";
+  await ui.rpLookup.onclick();
+  assert.equal(calls.length, 0);
+  ui.rpReviewId.value = "missing";
+  await ui.rpLookup.onclick();
+  assert.equal(ui.rpReceipt.textContent, "review_commitment_not_found");
+  assert.equal(ui.reviewProcessPanel.inert, false);
 });

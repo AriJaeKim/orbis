@@ -2,7 +2,11 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const html = require("node:fs").readFileSync(require.resolve("../web/index.html"), "utf8");
-const [, script] = html.match(/<script id="fwRagVisualScript">([\s\S]*?)<\/script>/);
+const [, source] = html.match(/<script id="fwRagVisualScript">([\s\S]*?)<\/script>/);
+
+const generated = require("node:fs").readFileSync(require.resolve("../web/assets/generated/v1-routes.js"), "utf8");
+const routes = vm.runInNewContext(generated.replaceAll("export ", "") + "\nV1_ROUTES");
+const script = source.replaceAll('import("./assets/generated/v1-routes.js")', "Promise.resolve({ V1_ROUTES: routes })");
 
 function setup(result, status = () => result, sizes = {}, saveConfig = body => ({ body })) {
   const requests = [];
@@ -26,7 +30,8 @@ function setup(result, status = () => result, sizes = {}, saveConfig = body => (
       const reply = await saveConfig(saved.at(-1));
       return { ok: reply.status === undefined, status: reply.status || 200, json: async () => reply.body };
     }
-    if (url === "/v1/rag/sync") {
+    if (url === "/v1/rag/sync" && method === "GET"
+        && !requests.some(([verb, path]) => verb === "POST" && path === url)) {
       const info = await status();
       return { ok: info !== null, status: info === null ? 404 : 200, json: async () => info };
     }
@@ -38,7 +43,7 @@ function setup(result, status = () => result, sizes = {}, saveConfig = body => (
     };
     return { ok: true, json: async () => url.includes("contents") ? contents : job };
   };
-  vm.runInNewContext(script, { window, document, fetch, AbortController, clearTimeout,
+  vm.runInNewContext(script, { routes, window, document, fetch, AbortController, clearTimeout,
     setTimeout(fn, ms) { if (ms === 1000) queueMicrotask(fn); } });
   const card = window.FW_RAG_VISUAL.mountFleet(createElement());
   const byText = text => nodes.find(n => n.textContent === text);
@@ -75,19 +80,26 @@ test("Refresh only reads status, rebuild polls then loads the committed timestam
   assert.ok(byText("org/test-model") && byText("384-d"));
   await byText("Refresh").click();
   assert.deepEqual(requests, [
-    ["GET", "/v1/rag/sync"], ["GET", "/api/rag/contents"],
-    ["GET", "/api/rag/contents?refresh=1"]
+    ["GET", "/v1/rag/sync"], ["GET", "/v1/rag/contents"],
+    ["GET", "/v1/rag/contents?refresh=1"]
   ]);
   const button = byText("Rebuild Index");
   const pending = button.click();
   assert.equal(button.disabled, true);
   await pending;
   assert.deepEqual(requests.slice(3), [
-    ["POST", "/api/rag/rebuild"], ["GET", "/api/rag/rebuild"], ["GET", "/api/rag/contents?refresh=1"]
+    ["POST", "/v1/rag/rebuild"], ["GET", "/v1/rag/rebuild"], ["GET", "/v1/rag/contents?refresh=1"]
   ]);
   assert.equal(badge.textContent, "Healthy");
   assert.ok(byText("Search index rebuilt - 42 stored symbols"));
   assert.equal(button.disabled, false);
+});
+
+test("document fallback reports chunks separately", async () => {
+  const { card, byText } = setup({ id: 1, state: "complete", symbols: 0, docs: 2 });
+  await card.load();
+  await byText("Rebuild Index").click();
+  assert.ok(byText("Search index rebuilt - 0 stored symbols, 2 document chunks"));
 });
 
 test("rebuild failure reports the reason and preserves stale status", async () => {
@@ -106,8 +118,8 @@ test("Sync Files polls once per job and refreshes after commit", async () => {
   const done = sync.click();
   assert.ok(sync.disabled && rebuild.disabled);
   await done;
-  assert.deepEqual(requests, [["POST", "/api/rag/sync"], ["GET", "/api/rag/sync"],
-    ["GET", "/api/rag/contents?refresh=1"]]);
+  assert.deepEqual(requests, [["POST", "/v1/rag/sync"], ["GET", "/v1/rag/sync"],
+    ["GET", "/v1/rag/contents?refresh=1"]]);
   assert.ok(byText("Synced 2 files, 4 unchanged, 10 symbols indexed"));
   assert.ok(!sync.disabled && !rebuild.disabled);
 });
@@ -190,7 +202,7 @@ test("auto-sync cadence picker saves the chosen cadence and shows what the daemo
   assert.ok(byText("Auto-sync: off (manual Sync Files)"));
   assert.ok(byText("Auto-sync turned off"));
   // Saving reads nothing else: no extra status or contents requests.
-  assert.equal(requests.filter(([method, url]) => method === "POST" || url !== "/v1/rag/sync" && url !== "/api/rag/contents").length, 2);
+  assert.equal(requests.filter(([method, url]) => method === "POST" || url !== "/v1/rag/sync" && url !== "/v1/rag/contents").length, 2);
 });
 
 test("auto-sync cadence picker rolls back and explains a failed save", async () => {

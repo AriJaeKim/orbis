@@ -140,6 +140,22 @@ fn patch_settings_validates_and_updates_daily_cu_cap() {
     assert_eq!(resp_status.status, 200);
     assert_eq!(parse_body(&resp_status)["daily_cu_cap"], 120.0);
 
+    assert!(parse_body(&resp_status).get("endpoint_health").is_none());
+    let probe = route_with_colab(
+        &req_bytes("GET", COLAB_PROBE_PATH, Some(&auth), ""),
+        &snap,
+        Some(&ctrl),
+        Some(&tok),
+        Utc::now(),
+    );
+    assert_eq!(probe.status, 200);
+    let runtime = parse_body(&probe);
+    assert_eq!(runtime["endpoint_health"], "unknown");
+    assert_eq!(
+        runtime["endpoint_url"],
+        crate::native_harness::DEFAULT_QWEN4_ABLITERATED_COLAB_T4_BASE_URL
+    );
+
     // Reject <= 0 and non-numeric JSON values fail-closed.
     for (payload, expected_code) in [
         (r#"{"daily_cu_cap":0}"#, "invalid_daily_cu_cap"),
@@ -171,6 +187,7 @@ fn patch_settings_validates_and_updates_daily_cu_cap() {
         assert!(!validate_daily_cu_cap(bad), "expected reject for {bad}");
         assert_eq!(
             validate_settings_request(&ColabSettingsRequest {
+                max_concurrent_runtimes: None,
                 always_active: None,
                 daily_cu_cap: Some(bad),
             }),
@@ -197,6 +214,7 @@ fn auth_and_method_checks_fail_closed() {
     // Missing or wrong bearer token -> 401 across all 4 routes.
     for (method, path, body) in [
         ("GET", COLAB_STATUS_PATH, ""),
+        ("GET", COLAB_PROBE_PATH, ""),
         ("POST", COLAB_START_PATH, ""),
         ("POST", COLAB_STOP_PATH, ""),
         ("PATCH", COLAB_SETTINGS_PATH, r#"{"always_active":true}"#),
@@ -233,6 +251,7 @@ fn auth_and_method_checks_fail_closed() {
     // Wrong methods -> 405 with exact Allow header.
     for (method, path, expected_allow) in [
         ("POST", COLAB_STATUS_PATH, "GET, HEAD"),
+        ("POST", COLAB_PROBE_PATH, "GET, HEAD"),
         ("GET", COLAB_START_PATH, "POST"),
         ("DELETE", COLAB_STOP_PATH, "POST"),
         ("POST", COLAB_SETTINGS_PATH, "PATCH"),

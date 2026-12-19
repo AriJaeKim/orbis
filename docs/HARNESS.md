@@ -69,9 +69,9 @@ rejects `https://` endpoints.
   `is_globally_reachable_ip`. Cloud calls need a custom `ChatTransport` that
   provides TLS; the bundled loopback transport is for local servers.
 
-**Model policy.** `is_forbidden_model` matches the substrings `gemini-4-carbon`
-and `gemini_4_carbon` case-insensitively. Matching model IDs return `ForbiddenModel`.
-Other model IDs go through the daemon's `validate_model`.
+**Model policy.** The native harness checks the shared denylist and validates model IDs.
+Gemini 4 Carbon (`gemini-4-carbon`) supports `low`, `medium` and `high` for
+`thought_level`. It defaults to `high` and clamps `xhigh` to `high`.
 
 ## Secrets (BYOK)
 

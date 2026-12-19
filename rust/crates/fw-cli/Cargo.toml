@@ -15,13 +15,14 @@ default = ["host-auth"]
 host-auth = ["dep:fw-daemon"]
 
 [dependencies]
-fw-daemon = { path = "../fw-daemon", optional = true }
+fw-daemon = { path = "../fw-daemon", optional = true, default-features = false }
 caseless.workspace = true
 chrono = "=0.4.45"
 crc32fast = "=1.5.6"
 curve25519-dalek.workspace = true
 ed25519-dalek.workspace = true
 fw-core = { path = "../fw-core" }
+fw-hooks = { path = "../fw-hooks" }
 flate2 = "=1.1.11"
 hex.workspace = true
 regex.workspace = true

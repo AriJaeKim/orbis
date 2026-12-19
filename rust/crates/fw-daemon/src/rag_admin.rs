@@ -94,6 +94,7 @@ fn query_input(head: &Head<'_>) -> Result<QueryRequest, Response> {
 
 pub(crate) fn respond_query(
     head: &Head<'_>,
+    choices: Option<&crate::modular_choices::ModularChoicesStore>,
     services: Option<&LiveServices>,
     policy_dir: Option<&Path>,
 ) -> Response {
@@ -113,17 +114,54 @@ pub(crate) fn respond_query(
     if project_id.is_some_and(|id| !validate_rag_project_id(id)) {
         return error(400, "invalid_project_id");
     }
+    use crate::rag_backend_select::{RagBackendSelection, RagQueryBackend, load_rag_backend};
+    let backend = match choices.filter(|store| store.rag_engine_path().exists()) {
+        None => RagQueryBackend::Sqlite,
+        Some(store) => match load_rag_backend(store) {
+            RagBackendSelection::Selected { backend, .. } => backend,
+            RagBackendSelection::Disabled { .. } => return error(503, "rag_disabled"),
+            RagBackendSelection::Unsupported { .. } => return error(503, "rag_backend_unsupported"),
+            RagBackendSelection::SettingsUnavailable => return error(503, "rag_settings_unavailable"),
+        },
+    };
     let terms = extract_query_terms(query);
-    let Some(raw) = services
-        .and_then(|live| live.rag.as_deref())
-        .and_then(|backend| backend.search_local(&terms, project_id, input.limit))
-    else {
+    let search = Instant::now();
+    let Some(index) = services.and_then(|live| live.rag.as_deref()) else {
+        return error(503, "rag_query_unavailable");
+    };
+    let lexical = || index.search_local(&terms, project_id, input.limit);
+    let tree = || {
+        crate::rag_sqlite::documents::tree_search(
+            index.symbol_rebuild_path()?,
+            query,
+            &terms,
+            project_id,
+            input.limit,
+        )
+    };
+    let raw = match backend {
+        RagQueryBackend::Sqlite => lexical(),
+        RagQueryBackend::TreeIndex => tree(),
+        RagQueryBackend::Hybrid => match (tree(), lexical()) {
+            (Some(mut sections), Some(hits)) => {
+                for hit in hits {
+                    if !sections.iter().any(|s| {
+                        s.kind == "tree_index" && s.source == hit.source && s.path == hit.path
+                    }) {
+                        sections.push(hit);
+                    }
+                }
+                Some(sections)
+            }
+            (sections, hits) => sections.or(hits),
+        },
+    };
+    let Some(raw) = raw else {
         return error(503, "rag_query_unavailable");
     };
 
-    let db = services
-        .and_then(|s| s.rag.as_deref())
-        .and_then(|b| b.sync_path());
+    let lexical_ms = search.elapsed().as_millis() as u64;
+    let db = index.sync_path();
     let Some(policy) = crate::file_policy::Disclosure::current(policy_dir, db) else {
         return error(503, "rag_query_unavailable");
     };
@@ -150,15 +188,18 @@ pub(crate) fn respond_query(
             })
         })
         .collect();
+    let elapsed = started.elapsed().as_millis() as u64;
+    let timings = crate::dynamic_rag::RagStageTimings { lexical_ms: Some(lexical_ms), ..Default::default() };
+    crate::rag_telemetry::record_query(query, !hits.is_empty(), &timings, elapsed);
     let mut result = json!({
         "ok": true,
         "query": clean(query),
-        "engine": "sqlite",
+        "engine": backend,
         "hit_count": hits.len(),
         "hits": hits,
     });
     if head.method == "POST" {
-        result["total_ms"] = json!(started.elapsed().as_millis());
+        result["total_ms"] = json!(elapsed);
         return json_response(200, &result);
     }
     // Keep volatile timing out of the GET representation. Recheck policy and
@@ -186,5 +227,48 @@ pub(crate) fn respond_source_update(
         Ok(policy) => json_response(200, &json!({ "ok": true, "policy": policy })),
         Err(RagPolicyError::InvalidInput(code)) => error(400, code),
         Err(RagPolicyError::StoreUnavailable) => error(503, "rag_policy_unavailable"),
+    }
+}
+
+/// POST /v1/rag/document lists headings first. A section ordinal selects one direct span.
+pub(crate) fn respond_document(
+    head: &Head<'_>,
+    services: Option<&LiveServices>,
+    policy_dir: Option<&Path>,
+) -> Response {
+    use crate::rag_sqlite::documents;
+    let input: documents::Request = match request(head, MAX_QUERY_BODY_BYTES) {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    if !validate_rag_project_id(&input.project_id)
+        || input.path.contains(['\\', '\0', ':'])
+        || input
+            .path
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+        || input
+            .section
+            .is_some_and(|s| s >= crate::rag_indexer::documents::MAX_SECTIONS)
+        || input.offset > crate::rag_indexer::MAX_FILE
+    {
+        return error(400, "invalid_request");
+    }
+    let Some(db) = services
+        .and_then(|s| s.rag.as_deref())
+        .and_then(|b| b.symbol_rebuild_path())
+    else {
+        return error(503, "rag_query_unavailable");
+    };
+    let Some(policy) = crate::file_policy::Disclosure::current(policy_dir, Some(db)) else {
+        return error(503, "rag_query_unavailable");
+    };
+    if !policy.allows(&input.project_id, &input.path) {
+        return error(404, "document_not_found");
+    }
+    match documents::read(db, &input) {
+        Ok(Some(result)) => json_response(200, &result),
+        Ok(None) => error(404, "document_not_found"),
+        Err(_) => error(503, "rag_query_unavailable"),
     }
 }

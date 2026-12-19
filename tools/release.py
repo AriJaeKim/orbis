@@ -21,6 +21,7 @@ import zipfile
 PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PUBKEY_FILE = os.path.join(PKG, 'rust', 'assets', 'update_key.pub')
 LICENSE_PUBKEY_FILE = os.path.join(PKG, 'rust', 'assets', 'license_key.pub')
+LIVE_LANE_PUBKEY_FILE = os.path.join(PKG, 'rust', 'assets', 'live_lane_key.pub')  # trusted when present
 DEFAULT_OUT = os.path.join(PKG, 'releases')
 RELEASE_DOCS = ('LICENSE', 'NOTICE', 'README.md', 'AGENTS.md', 'CONTRIBUTING.md',
                 'CODE_OF_CONDUCT.md', 'SECURITY.md', 'CHANGELOG.md')
@@ -28,7 +29,8 @@ RELEASE_DOCS = ('LICENSE', 'NOTICE', 'README.md', 'AGENTS.md', 'CONTRIBUTING.md'
 # Load the guard by filename so it cannot come from another checkout.
 _sibling_imports = _run_path(str(Path(__file__).resolve().parent / "checkout_imports.py"))["sibling_imports"]
 with _sibling_imports(globals(),
-                      'release_profiles', 'release_manifest', 'release_archives', 'release_license', 'release_cli'):
+                      'release_profiles', 'release_manifest', 'release_archives', 'release_license', 'release_cli',
+                      'release_gates', 'live_lane_receipt'):
     from .release_profiles import (MANIFEST, UU, ED, TOP, BINARIES, PROFILE_ORDER,
         DEFAULT_PROFILE, RELEASE_PROFILES, Stop, get_profile, profiles_manifest, manifest_filename,
         archive_filename, patch_filename, _patch_matches_profile, cmd_profiles)
@@ -37,6 +39,8 @@ with _sibling_imports(globals(),
     from .release_license import (LICENSE_SCHEMA_VERSION, MAX_LICENSE_BYTES, read_seed,
         _parse_utc_timestamp, _valid_license_pubkey, _write_license_file)
     from .release_cli import (build_parser)
+    from .release_gates import check_release
+    from .live_lane_receipt import (release_gate_problem)
 
 
 def _load(name, path):
@@ -126,6 +130,11 @@ def build_full_zip(stage, version, root, profile, sidecar):
 def cmd_build(a):
     profile = getattr(a, 'profile', DEFAULT_PROFILE) or DEFAULT_PROFILE
     get_profile(profile)
+    problem = release_gate_problem(
+        getattr(a, 'live_lane_receipt', None), a.commit, pubkey_file=getattr(a, 'live_lane_pubkey', None),
+        trusted_pubkey_file=LIVE_LANE_PUBKEY_FILE, allow_unsigned=getattr(a, 'allow_unsigned_live_lane_receipt', False))
+    if problem:
+        raise Stop(problem)
     version = a.version.strip()
     try:
         UU.version_key(version)
@@ -142,6 +151,9 @@ def cmd_build(a):
             raise Stop('--from %s is not older than --version %s' % (v, version))
         if v not in froms:
             froms.append(v)
+    check_release(PKG, version, a.commit, getattr(a, 'debt_baseline', None),
+                  getattr(a, 'allow_unchanged_debt_reason', None),
+                  getattr(a, 'allow_bootstrap_debt_baseline', False))
     seed = read_seed(a.key)
     pub = ED.public_key(seed)
     try:

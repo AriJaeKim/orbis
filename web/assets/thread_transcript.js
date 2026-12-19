@@ -1,0 +1,185 @@
+// Shared by the embedded client and Desktop's stream selector. Keep the
+// transcript separate from the original messages used for sending and polling.
+(function (root) {
+  "use strict";
+  const activityRoles = new Set(["tool", "tool_call", "tool_result", "reasoning", "thinking",
+    "command_execution", "dynamic_tool", "file_change", "file_search", "web_search", "turn_status", "status"]);
+  const labels = new Map([
+    ["reasoning", "Thinking"], ["thinking", "Thinking"], ["command_execution", "Command"],
+    ["dynamic_tool", "Tool call"], ["file_change", "File change"], ["file_search", "File search"],
+    ["web_search", "Web search"], ["tool_result", "Tool result"], ["turn_status", "Turn status"],
+    ["system", "System"], ["status", "Status"],
+  ]);
+
+  function time(value) {
+    if (value == null || value === "") return NaN;
+    const n = typeof value === "number" || /^\d+$/.test(value) ? Number(value) : NaN;
+    return Number.isFinite(n) ? new Date(n < 1e11 ? n * 1000 : n).getTime() : Date.parse(value);
+  }
+
+  function event(item, type, detail, id) {
+    const value = String(item.status || "").toLowerCase();
+    const status = /^[a-z_]{1,32}$/.test(value) ? value : "unknown";
+    const kind = type === "reasoning" || type === "thinking" ? "thinking"
+      : ["system", "status", "turn_status"].includes(type) ? "status"
+      : type === "tool_result" ? "tool_result" : "tool_call";
+    const label = labels.get(type) || type.replaceAll("_", " ");
+    const summary = ["dynamic_tool", "file_change", "file_search", "web_search"].includes(type)
+      ? String(detail ?? "").split("\n", 1)[0].trim() : "";
+    const title = String(item.toolName || item.name || summary || label);
+    return {
+      id: String(item.id ?? item.message_id ?? id),
+      kind,
+      title: title.length > 80 ? title.slice(0, 79) + "…" : title,
+      detail: summary ? label + " · " + detail : String(detail ?? ""),
+      status: ["failed", "error"].includes(status) ? "error"
+        : ["running", "working", "in_progress", "streaming"].includes(status) ? "running"
+        : status === "completed" ? "done" : status,
+    };
+  }
+
+  function project(messages, traces, isT3, wakeMarkup) {
+    const rows = [];
+    let pending = [];
+    const flush = () => {
+      if (pending.length) rows.push({ role: "system", content: "", activity: pending, activityOnly: true });
+      pending = [];
+    };
+    // The bridge returns two independently paged lists and no turn IDs.
+    // Interleave by timestamp, never carrying activity across a user boundary.
+    const timed = [], undated = [];
+    for (const [index, tr] of (Array.isArray(traces) ? traces : []).entries()) {
+      if (!tr || typeof tr !== "object") continue;
+      const at = time(tr.updated_at ?? tr.created_at);
+      const entry = event(tr, String(tr.type || tr.kind || "tool"), tr.summary ?? tr.detail ?? tr.text, "trace-" + index);
+      if (Number.isFinite(at)) timed.push({ at, entry });
+      else undated.push(entry);
+    }
+    timed.sort((a, b) => a.at - b.at);
+    let next = 0;
+    for (const [index, m] of messages.entries()) {
+      if (!m || typeof m !== "object") continue;
+      const role = String(m.role || "assistant").toLowerCase();
+      const at = time(m.created_at ?? m.timestamp);
+      while (next < timed.length && (timed[next].at < at || (role !== "user" && timed[next].at === at))) {
+        pending.push(timed[next++].entry);
+      }
+      const text = String(m.content ?? m.text ?? "");
+      const marked = text + (m.truncated ? " [truncated]" : "");
+      const wake = isT3 && wakeMarkup?.(marked);
+      if (!wake && (activityRoles.has(role) || (isT3 && !["assistant", "user", "delegate"].includes(role)))) {
+        pending.push(event(m, role, marked, "message-" + index));
+        continue;
+      }
+      if (role !== "assistant") flush();
+      // A cut T3 message with an ID gets an expand control instead of a text marker.
+      const expandable = Boolean(isT3 && m.truncated && (m.message_id ?? m.id) != null && m.message_id !== "");
+      const row = { ...m, role, content: expandable ? text : marked, wake, expandable,
+        activityOnly: false, activity: undefined };
+      if (pending.length) row.activity = pending;
+      pending = [];
+      rows.push(row);
+    }
+    pending.push(...timed.slice(next).map(item => item.entry));
+    flush();
+    // No timestamp means there is no basis for attributing a trace to a reply.
+    if (undated.length) rows.push({ role: "system", content: "", activity: undated, activityOnly: true });
+    return rows;
+  }
+  // The bridge polls full snapshots. Preserve expanded steps even when a
+  // previously standalone trace is moved under its newly arrived answer.
+  function captureOpen(stream) {
+    const opened = new Set();
+    const key = el => {
+      const row = el.closest(".orch-entry");
+      const step = el.dataset.traceId ?? el.querySelector("[data-trace-id]")?.dataset.traceId;
+      return JSON.stringify([row?.dataset.replyThread, el.className.split(" ")[0],
+        step ?? (row?.dataset.replyId || row?.dataset.rawMessage)]);
+    };
+    for (const el of stream.querySelectorAll("details[open]")) opened.add(key(el));
+    return () => {
+      if (opened.size) {
+        for (const el of stream.querySelectorAll("details")) if (opened.has(key(el))) el.open = true;
+      }
+    };
+  }
+  function expandControl(message, expand) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "fw-chat-expand-message";
+    const total = Number(message.total_chars);
+    button.textContent = "Expand full message" +
+      (Number.isFinite(total) && total > 0 ? " (" + total.toLocaleString("en-US") + " characters)" : "");
+    button.addEventListener("click", () => expand(message, button));
+    return button;
+  }
+
+  const SECOND_MS = 1000, MINUTE_MS = 60 * SECOND_MS, HOUR_MS = 60 * MINUTE_MS;
+  function duration(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return "";
+    if (ms < MINUTE_MS) return Math.floor(ms / SECOND_MS) + "s";
+    if (ms < HOUR_MS) return Math.floor(ms / MINUTE_MS) + "m " + Math.floor(ms % MINUTE_MS / SECOND_MS) + "s";
+    return Math.floor(ms / HOUR_MS) + "h " + Math.floor(ms % HOUR_MS / MINUTE_MS) + "m";
+  }
+  // A running agent counts up to now. A finished one stops at its completion time.
+  // A missing start or end reads "elapsed unknown", never 0s.
+  function elapsed(agent, active, now = Date.now()) {
+    const start = time(agent.started_at ?? agent.created_at);
+    const end = active ? now : [agent.completed_at, agent.updated_at].map(time).find(Number.isFinite);
+    return duration(end - start) || "elapsed unknown";
+  }
+  function subagentCard(agent, status, tone, open, active = false, now = Date.now()) {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "fw-chat-subagent-card";
+    card.dataset.subagentId = String(agent.id ?? agent.subagent_id ?? "");
+    const led = document.createElement("span");
+    led.className = "led " + tone;
+    const name = document.createElement("span");
+    name.className = "fw-chat-subagent-title";
+    name.textContent = agent.role || agent.title || agent.id || "Subagent";
+    const badge = document.createElement("span");
+    badge.className = "fw-chat-subagent-status is-" + tone;
+    badge.textContent = status || "Unknown";
+    const tag = document.createElement("span");
+    tag.className = "tag mono";
+    const model = document.createElement("span");
+    model.textContent = agent.model ? agent.model + " · " : "";
+    const clock = document.createElement("span");
+    clock.className = "fw-chat-subagent-elapsed";
+    clock.textContent = elapsed(agent, active, now);
+    const start = time(agent.started_at ?? agent.created_at);
+    if (active && Number.isFinite(start)) clock.dataset.startedMs = String(start);
+    tag.append(model, clock);
+    card.append(led, name, badge, tag);
+    card.addEventListener("click", open);
+    return card;
+  }
+  // Advance the clocks of running cards between transcript refreshes.
+  function tickElapsed(stream, now = Date.now()) {
+    for (const clock of stream?.querySelectorAll?.(".fw-chat-subagent-elapsed[data-started-ms]") ?? []) {
+      clock.textContent = duration(now - Number(clock.dataset.startedMs)) || "elapsed unknown";
+    }
+  }
+  // Insert or replace one card in place, keeping scroll and the other rows.
+  function upsertSubagentCard(stream, card) {
+    const id = card.dataset.subagentId;
+    const old = id && [...stream.querySelectorAll(".fw-chat-subagent-card")]
+      .find(el => el.dataset.subagentId === id);
+    if (old) old.replaceWith(card);
+    else stream.appendChild(card);
+    return !old;
+  }
+
+  // Drops the inline card for a subagent id; returns true when one was removed.
+  function removeSubagentCard(stream, id) {
+    const key = String(id ?? "");
+    const old = key && [...stream.querySelectorAll(".fw-chat-subagent-card")]
+      .find(el => el.dataset.subagentId === key);
+    if (old) old.remove();
+    return !!old;
+  }
+
+  root.fwThreadTranscript = { project, time, captureOpen, subagentCard, expandControl, elapsed,
+    tickElapsed, upsertSubagentCard, removeSubagentCard };
+})(globalThis);

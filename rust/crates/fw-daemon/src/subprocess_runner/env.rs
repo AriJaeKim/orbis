@@ -87,6 +87,8 @@ pub(crate) fn provider_allowed_env_vars(provider: AgentProvider) -> &'static [&'
             "GEMINI_API_KEY",
             "GOOGLE_API_KEY",
             "GOOGLE_CLOUD_PROJECT",
+            "GEMINI_HOME",
+            "ANTIGRAVITY_APP_DATA_DIR",
             "AGY_HOME",
             "AGY_CONFIG_DIR",
         ],
@@ -116,7 +118,7 @@ pub(super) fn sanitize_path_env(raw: &OsStr) -> Option<OsString> {
     }
 }
 
-pub(super) fn build_child_env(
+pub(crate) fn build_child_env(
     provider: AgentProvider,
     plan_env: &BTreeMap<String, String>,
     lookup: impl Fn(&str) -> Option<OsString>,
@@ -327,6 +329,22 @@ pub(super) fn resolve_spawn_target(
     resolve_bare_program_in_path(program, path).map(|exe| (exe, None))
 }
 
+pub(super) fn resolve_program(
+    program: &str,
+    config: &SubprocessRunnerConfig,
+) -> Result<(PathBuf, Option<PathBuf>), RunnerError> {
+    match config.program_paths.get(program) {
+        Some(configured) => {
+            canonicalize_allowed_executable(configured).map(|exe| (exe, None))
+        }
+        None => resolve_spawn_target(
+            program,
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("APPDATA").as_deref(),
+        ),
+    }
+}
+
 pub(super) fn validate_plan_for_spawn(
     plan: &CommandPlan,
     config: &SubprocessRunnerConfig,
@@ -370,16 +388,7 @@ pub(super) fn validate_plan_for_spawn(
             .iter()
             .any(|allowed| allowed == program)
         {
-            return match config.program_paths.get(program) {
-                Some(configured) => {
-                    canonicalize_allowed_executable(configured).map(|exe| (exe, None))
-                }
-                None => resolve_spawn_target(
-                    program,
-                    std::env::var_os("PATH").as_deref(),
-                    std::env::var_os("APPDATA").as_deref(),
-                ),
-            };
+            return resolve_program(program, config);
         }
         return Err(RunnerError::InvalidInput(format!(
             "program '{program}' is not in the subprocess runner allowlist"

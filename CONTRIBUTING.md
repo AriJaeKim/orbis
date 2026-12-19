@@ -6,7 +6,7 @@ Orbis is open-source software licensed under the [MIT License](LICENSE).
 
 1. Clone the repository and follow the [native setup guide](docs/SETUP.md). AI assistants installing for a user should follow [AGENTS.md](AGENTS.md).
 2. For a bug report, include the platform, Orbis version, reproduction steps and expected result. Share redacted output. Use the private reporting route in [SECURITY.md](SECURITY.md) for security findings.
-3. For a fix, create a feature branch from `main`, run the relevant checks and open a draft pull request
+3. For a fix, create a feature branch from `dev`, run the relevant checks and open a draft pull request targeting `dev`
    with the results and any skips.
 
 ## Directory Map

@@ -1,10 +1,9 @@
-//! Bounded read-only workspace inspection routes (`/v1/workspace/*` and `/api/workspace/*`).
+//! Bounded read-only workspace inspection routes (`/v1/workspace/*`).
 //!
-//! Replaces the Python `personal-live/server.py` `/api/workspace/tree`, `/api/workspace/file`,
-//! and `/api/workspace/git` endpoints natively in `fw-daemon` with zero new dependencies:
+//! Native workspace tree, file and Git endpoints:
 //! - Explicit allowlisted workspace root map (`WorkspaceRoots`), fail-closed on unknown roots.
 //! - Rejects symlinks and Windows reparse points/junctions (`verify_dir_no_reparse`,
-//!   `verify_file_no_reparse`, `is_reparse_or_symlink`, TOCTOU-safe `storage::regular`),
+//!   `verify_file_no_reparse`, `is_reparse_or_symlink`, TOCTOU-safe `storage::open_local_file`),
 //!   `..` traversal, absolute paths, NUL bytes, drive letters, Windows device names,
 //!   blocked directories (`.git`, `node_modules`, `target`, `.venv`, `__pycache__`, plus any
 //!   caller-configured protected directory names), and secret-like filenames (`.env*`,
@@ -13,20 +12,21 @@
 //! - Bounded directory listings (`MAX_WORKSPACE_TREE_ENTRIES = 500`), bounded file reads
 //!   (`MAX_WORKSPACE_FILE_BYTES = 128 KiB`), binary detection, and secret redaction via
 //!   [`crate::harness_api::redact_text`] (backed by `fw_core::secrets`).
-//! - Shell-free, bounded-timeout, bounded-output `git status --short --branch` and
-//!   `git log -n 10 --oneline` with `CREATE_NO_WINDOW` on Windows.
+//! - Bounded, shell-free Git status and history, filtered by workspace path rules.
 #![forbid(unsafe_code)]
+
+mod git_metadata;
 
 use crate::{
     harness_api::redact_text,
     html_render_safety::{MIME_PDF, MIME_SQLITE, MIME_SVG, MIME_ZIP, file_header_mime_type},
     http::{Head, Response, SCHEMA_VERSION, error, json_response},
-    storage::{is_reparse_or_symlink, regular, verify_dir_no_reparse, verify_file_no_reparse},
+    storage::{is_reparse_or_symlink, open_local_file, verify_dir_no_reparse, verify_file_no_reparse},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -36,22 +36,16 @@ use std::time::{Duration, Instant};
 
 /// Canonical versioned workspace tree route (`GET/HEAD`).
 pub const WORKSPACE_TREE_PATH: &str = "/v1/workspace/tree";
-/// Legacy web UI alias for workspace tree.
-pub const LEGACY_WORKSPACE_TREE_PATH: &str = "/api/workspace/tree";
 /// Canonical versioned workspace file route (`GET/HEAD`).
 pub const WORKSPACE_FILE_PATH: &str = "/v1/workspace/file";
-/// Legacy web UI alias for workspace file.
-pub const LEGACY_WORKSPACE_FILE_PATH: &str = "/api/workspace/file";
 /// Canonical versioned workspace git status route (`GET/HEAD`).
 pub const WORKSPACE_GIT_PATH: &str = "/v1/workspace/git";
-/// Legacy web UI alias for workspace git status.
-pub const LEGACY_WORKSPACE_GIT_PATH: &str = "/api/workspace/git";
 
-/// Maximum directory entries returned by `/api/workspace/tree` and `/v1/workspace/tree`.
+/// Maximum directory entries returned by `/v1/workspace/tree`.
 pub const MAX_WORKSPACE_TREE_ENTRIES: usize = 500;
 /// Backwards-compatible alias for [`MAX_WORKSPACE_TREE_ENTRIES`].
 pub const MAX_TREE_ENTRIES: usize = MAX_WORKSPACE_TREE_ENTRIES;
-/// Maximum file bytes read by `/api/workspace/file` and `/v1/workspace/file` (128 KiB).
+/// Maximum file bytes read by `/v1/workspace/file` (128 KiB).
 pub const MAX_WORKSPACE_FILE_BYTES: usize = 128 * 1024;
 /// Backwards-compatible alias for [`MAX_WORKSPACE_FILE_BYTES`].
 pub const MAX_FILE_BYTES: usize = MAX_WORKSPACE_FILE_BYTES;
@@ -199,7 +193,7 @@ impl WorkspaceRoots {
         self.roots.insert(key, path);
     }
 
-    fn is_blocked_segment(&self, name: &str) -> bool {
+    pub(crate) fn is_blocked_segment(&self, name: &str) -> bool {
         let low = name.to_ascii_lowercase();
         BLOCKED_DIRS.iter().any(|b| *b == low) || self.protected_dirs.contains(&low)
     }
@@ -306,7 +300,7 @@ pub(crate) fn is_blocked_file(name: &str) -> bool {
     false
 }
 
-fn percent_decode(raw: &str) -> Result<String, &'static str> {
+pub(crate) fn percent_decode(raw: &str) -> Result<String, &'static str> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -598,17 +592,48 @@ pub(crate) fn respond_tree(
     )
 }
 
+// Resolve chat links before using the normal workspace reader and redaction.
+fn chat_document(roots: &WorkspaceRoots, raw: &str) -> Option<(WorkspaceRoots, String, String)> {
+    let path = Path::new(raw);
+    crate::storage::verify_local_path(path, false).ok()?;
+    let mut scoped = roots.clone();
+    if let Some(dir) = std::env::home_dir().map(|h| h.join(".fleet-watch"))
+        && path == dir.join("ARCHITECTURE_MAP.md")
+    {
+        scoped.insert("orbis-map", dir);
+        return Some((scoped, "orbis-map".into(), "ARCHITECTURE_MAP.md".into()));
+    }
+    let (name, rel) = roots.roots.iter().find_map(|(name, base)| {
+        base.parent()?;
+        Some((name.clone(), path.strip_prefix(base).ok()?))
+    })?;
+    if rel.iter().any(|part| part.to_str().is_none_or(|s| s.starts_with('.') || s.contains(':'))) {
+        return None;
+    }
+    Some((scoped, name, rel.to_str()?.to_owned()))
+}
+
 pub(crate) fn respond_file(
     head: &Head<'_>,
     roots: Option<&WorkspaceRoots>,
     policy_dir: Option<&Path>,
 ) -> Response {
-    let Some(roots) = roots else {
+    let Some(roots) = roots.filter(|registry| !registry.is_empty()) else {
         return error(503, "workspace_unavailable");
     };
     let (raw_root, raw_rel) = match parse_query_params(head.query) {
         Ok(v) => v,
         Err(code) => return error(400, code),
+    };
+    let scoped;
+    let (roots, raw_root, raw_rel) = if raw_root.is_empty() && Path::new(&raw_rel).is_absolute() {
+        let Some((registry, name, rel)) = chat_document(roots, &raw_rel) else {
+            return error(403, "blocked_path");
+        };
+        scoped = registry;
+        (&scoped, name, rel)
+    } else {
+        (roots, raw_root, raw_rel)
     };
     let (rname, target, clean_rel) = match resolve_safe_path(roots, &raw_root, &raw_rel) {
         Ok(v) => v,
@@ -641,7 +666,10 @@ pub(crate) fn respond_file(
     if verify_file_no_reparse(&target).is_err() {
         return error(403, "symlink_blocked");
     }
-    let Ok((file, meta)) = regular(&target, OpenOptions::new().read(true)) else {
+    let Ok(file) = open_local_file(&target) else {
+        return error(403, "unreadable_file");
+    };
+    let Ok(meta) = file.metadata() else {
         return error(403, "unreadable_file");
     };
     let mut raw = Vec::new();
@@ -751,34 +779,29 @@ fn build_readonly_git_command(root_dir: &Path, args: &[&str]) -> Command {
     cmd
 }
 
-fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut truncated = false;
     let mut buf = Vec::new();
     let mut chunk = [0u8; GIT_READ_CHUNK_BYTES];
     loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len() < max_bytes {
-                    let take = n.min(max_bytes - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                }
-                // Keep draining until EOF so the child never blocks on a full pipe buffer.
-            }
-            Err(_) => break,
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            return Ok((buf, truncated));
         }
+        let take = n.min(max_bytes - buf.len());
+        buf.extend_from_slice(&chunk[..take]);
+        // Drain through EOF, even if the cap lands exactly between records.
+        truncated |= take < n;
     }
-    buf
 }
 
-fn run_git_bounded(root_dir: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn run_git_bounded(root_dir: &Path, args: &[&str]) -> Option<(String, bool)> {
     let mut cmd = build_readonly_git_command(root_dir, args);
     let mut child = cmd.spawn().ok()?;
-    let stdout_pipe = child.stdout.take();
+    let stdout_pipe = child.stdout.take()?;
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        let out = stdout_pipe
-            .map(|p| read_bounded(p, MAX_GIT_OUTPUT_BYTES))
-            .unwrap_or_default();
+        let out = read_bounded(stdout_pipe, MAX_GIT_OUTPUT_BYTES);
         let _ = tx.send(out);
     });
 
@@ -804,8 +827,8 @@ fn run_git_bounded(root_dir: &Path, args: &[&str]) -> Option<String> {
     if !status.success() {
         return None;
     }
-    let bytes = rx.recv_timeout(GIT_PIPE_JOIN_GRACE).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    let (bytes, truncated) = rx.recv_timeout(GIT_PIPE_JOIN_GRACE).ok()?.ok()?;
+    Some((String::from_utf8_lossy(&bytes).into_owned(), truncated))
 }
 
 pub(crate) fn respond_git(
@@ -850,7 +873,10 @@ pub(crate) fn respond_git(
         return error(403, "symlink_blocked");
     }
 
-    let Some(status_stdout) = run_git_bounded(root_dir, &["status", "--short", "--branch"]) else {
+    let Some((status_stdout, truncated)) = run_git_bounded(
+        root_dir,
+        &["status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all"],
+    ) else {
         return json_response(
             200,
             &json!({
@@ -867,45 +893,35 @@ pub(crate) fn respond_git(
         );
     };
 
-    let lines: Vec<&str> = status_stdout
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .collect();
+    let header = status_stdout.split_once('\0');
     let mut branch: Option<String> = None;
     let mut ahead: u32 = 0;
     let mut behind: u32 = 0;
     let mut dirty: u32 = 0;
     let mut status_lines: Vec<String> = Vec::new();
 
-    if let Some(first) = lines.first()
+    if let Some((first, body)) = header
         && let Some(hdr) = first.strip_prefix("## ")
     {
         let raw_branch = hdr.split("...").next().unwrap_or(hdr).trim();
         let cleaned = raw_branch
             .strip_prefix("No commits yet on ")
             .unwrap_or(raw_branch);
-        branch = Some(cleaned.chars().take(MAX_BRANCH_LEN).collect());
+        if git_metadata::visible_path(roots, cleaned) {
+            branch = Some(cleaned.chars().take(MAX_BRANCH_LEN).collect());
+        }
         ahead = parse_bracket_count(hdr, "ahead ");
         behind = parse_bracket_count(hdr, "behind ");
-        let body = &lines[1..];
-        dirty = body.len() as u32;
-        status_lines = body
-            .iter()
-            .take(MAX_GIT_STATUS_ENTRIES)
-            .map(|line| redact_text(line))
-            .collect();
+        (dirty, status_lines) = git_metadata::status(roots, body);
     }
 
     let log_limit = MAX_GIT_LOG_ENTRIES.to_string();
-    let log_lines: Vec<String> = run_git_bounded(root_dir, &["log", "-n", &log_limit, "--oneline"])
-        .map(|out| {
-            out.lines()
-                .filter(|l| !l.trim().is_empty())
-                .take(MAX_GIT_LOG_ENTRIES)
-                .map(redact_text)
-                .collect()
-        })
-        .unwrap_or_default();
+    let log_lines = run_git_bounded(root_dir, &[
+        "log", "--root", "-n", &log_limit, "-z", "--format=%x00%h %s", "--name-only",
+        "--no-renames", "--no-notes", "--no-show-signature", "--diff-merges=first-parent",
+    ])
+    .map(|(out, _)| git_metadata::log(roots, &out))
+    .unwrap_or_default();
 
     json_response(
         200,
@@ -914,7 +930,7 @@ pub(crate) fn respond_git(
             "ok": true,
             "root": rname,
             "branch": branch,
-            "dirty": dirty,
+            "dirty": (!truncated).then_some(dirty),
             "ahead": ahead,
             "behind": behind,
             "status": status_lines,
@@ -986,6 +1002,10 @@ mod tests {
         let mut roots = WorkspaceRoots::new();
         roots.add_protected_dir("privatevault");
         roots.insert("demo", dir.clone());
+        let link = |file: &str| chat_document(&roots, dir.join(file).to_str().unwrap());
+        assert!(link("src/app.rs").is_some());
+        assert!(link(".codex/session.md").is_none());
+        assert!(link("../outside.md").is_none());
         let empty = json!({});
         let snap = Snapshot {
             status: &empty,
@@ -994,14 +1014,19 @@ mod tests {
         let tok_str = "workspace-secret-token-1234567890abcdef";
         let tok = BearerToken::new(tok_str).unwrap();
 
+        for (file, expected) in [("src/app.rs", 200), (".env", 403), ("PrivateVault/private.txt", 403), ("config.json", 403)] {
+            let path = dir.join(file).display().to_string().replace('\\', "/").replace(' ', "%20");
+            let request = get_req(&format!("/v1/workspace/file?path={path}"), Some(tok_str));
+            let response = route_with_workspace_roots(&request, &snap, Some(&roots), Some(&tok), Utc::now());
+            assert_eq!(response.status, expected, "{file}");
+            assert!(!String::from_utf8_lossy(&response.body).contains("sk-ant-secretvalue"));
+        }
+
         // Unauthenticated rejected on all three routes
         for route_path in [
             WORKSPACE_TREE_PATH,
-            LEGACY_WORKSPACE_TREE_PATH,
             WORKSPACE_FILE_PATH,
-            LEGACY_WORKSPACE_FILE_PATH,
             WORKSPACE_GIT_PATH,
-            LEGACY_WORKSPACE_GIT_PATH,
         ] {
             let unauth = route_with_workspace_roots(
                 &get_req(route_path, None),
@@ -1033,9 +1058,9 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["src"]);
 
-        // File read works via legacy /api alias, exposes size + size_bytes, and redacts secrets
+        // File read works via the workspace route, exposes size + size_bytes, and redacts secrets
         let file = route_with_workspace_roots(
-            &get_req("/api/workspace/file?root=demo&path=src/app.rs", Some(tok_str)),
+            &get_req("/v1/workspace/file?root=demo&path=src/app.rs", Some(tok_str)),
             &snap,
             Some(&roots),
             Some(&tok),
@@ -1121,7 +1146,7 @@ mod tests {
         let tok = BearerToken::new(tok_str).unwrap();
 
         let r_big = route_with_workspace_roots(
-            &get_req("/api/workspace/file?root=demo&path=big.txt", Some(tok_str)),
+            &get_req("/v1/workspace/file?root=demo&path=big.txt", Some(tok_str)),
             &snap,
             Some(&roots),
             Some(&tok),
@@ -1139,7 +1164,7 @@ mod tests {
         );
 
         let r_bin = route_with_workspace_roots(
-            &get_req("/api/workspace/file?root=demo&path=bin.dat", Some(tok_str)),
+            &get_req("/v1/workspace/file?root=demo&path=bin.dat", Some(tok_str)),
             &snap,
             Some(&roots),
             Some(&tok),
@@ -1202,7 +1227,7 @@ mod tests {
 
             // Directory listing omits the junction/symlink
             let tree = route_with_workspace_roots(
-                &get_req("/api/workspace/tree?root=demo", Some(tok_str)),
+                &get_req("/v1/workspace/tree?root=demo", Some(tok_str)),
                 &snap,
                 Some(&roots),
                 Some(&tok),
@@ -1220,7 +1245,7 @@ mod tests {
 
             // Direct traversal through junction/symlink returns 403
             let direct_tree = route_with_workspace_roots(
-                &get_req("/api/workspace/tree?root=demo&path=escape_link", Some(tok_str)),
+                &get_req("/v1/workspace/tree?root=demo&path=escape_link", Some(tok_str)),
                 &snap,
                 Some(&roots),
                 Some(&tok),
@@ -1230,7 +1255,7 @@ mod tests {
 
             let direct_file = route_with_workspace_roots(
                 &get_req(
-                    "/api/workspace/file?root=demo&path=escape_link/leak.txt",
+                    "/v1/workspace/file?root=demo&path=escape_link/leak.txt",
                     Some(tok_str),
                 ),
                 &snap,
@@ -1255,29 +1280,28 @@ mod tests {
         let _ = fs::remove_dir_all(&outside);
     }
 
-    #[test]
-    fn git_route_returns_branch_dirty_status_and_log() {
-        let dir = make_temp_dir("git");
-        let run = |args: &[&str]| {
-            let mut cmd = Command::new("git");
-            cmd.args(args).current_dir(&dir);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            cmd.output().expect("git command runs")
-        };
+    fn run_git(dir: &Path, args: &[&str]) -> std::process::Output {
+        let mut cmd = Command::new("git");
+        cmd.args(args).current_dir(dir);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.output().expect("git command runs")
+    }
+
+    fn init_git(dir: &Path) {
+        let run = |args: &[&str]| run_git(dir, args);
         assert!(run(&["init", "-b", "main"]).status.success());
         assert!(run(&["config", "user.email", "test@example.com"]).status.success());
         assert!(run(&["config", "user.name", "Test User"]).status.success());
-        fs::write(dir.join("README.md"), "# Hello\n").unwrap();
-        assert!(run(&["add", "README.md"]).status.success());
-        assert!(run(&["commit", "-m", "initial commit"]).status.success());
-        fs::write(dir.join("dirty.txt"), "untracked\n").unwrap();
+    }
 
+    fn git_response(dir: &Path) -> Value {
         let mut roots = WorkspaceRoots::new();
-        roots.insert("demo", dir.clone());
+        roots.add_protected_dir("private vault");
+        roots.insert("demo", dir.to_path_buf());
         let empty = json!({});
         let snap = Snapshot {
             status: &empty,
@@ -1287,7 +1311,7 @@ mod tests {
         let tok = BearerToken::new(tok_str).unwrap();
 
         let r = route_with_workspace_roots(
-            &get_req("/api/workspace/git?root=demo", Some(tok_str)),
+            &get_req("/v1/workspace/git?root=demo", Some(tok_str)),
             &snap,
             Some(&roots),
             Some(&tok),
@@ -1298,6 +1322,66 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["root"], "demo");
         assert_eq!(v["branch"], "main");
+        v
+    }
+
+    #[test]
+    fn git_route_hides_protected_root_when_show_root_is_disabled() {
+        let dir = make_temp_dir("git-root");
+        init_git(&dir);
+        fs::create_dir(dir.join("Private Vault")).unwrap();
+        fs::write(dir.join("Private Vault/notes.txt"), "private").unwrap();
+        for args in [
+            &["config", "log.showRoot", "false"][..],
+            &["add", "-f", "Private Vault"],
+            &["commit", "-m", "confidential subject"],
+        ] {
+            assert!(run_git(&dir, args).status.success());
+        }
+        let v = git_response(&dir);
+        assert_eq!(v["log"], json!([]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_route_reports_unknown_dirty_when_protected_entries_fill_the_cap() {
+        let dir = make_temp_dir("git-cap");
+        init_git(&dir);
+        let hidden = dir.join("Private Vault");
+        fs::create_dir(&hidden).unwrap();
+        let prefix = "a".repeat(100);
+        for i in 0..=MAX_GIT_OUTPUT_BYTES / prefix.len() {
+            fs::write(hidden.join(format!("{prefix}{i}.txt")), "").unwrap();
+        }
+        fs::write(dir.join("zzz-visible.txt"), "").unwrap();
+        let v = git_response(&dir);
+        assert_eq!(v.get("dirty"), Some(&Value::Null));
+        assert_eq!(v["status"], json!([]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_route_returns_branch_dirty_status_and_log() {
+        let dir = make_temp_dir("git");
+        let run = |args: &[&str]| run_git(&dir, args);
+        init_git(&dir);
+        fs::write(dir.join("README.md"), "# Hello\n").unwrap();
+        assert!(run(&["add", "README.md"]).status.success());
+        assert!(run(&["commit", "-m", "initial commit"]).status.success());
+        let hidden = dir.join("nested/Private Vault");
+        fs::create_dir_all(&hidden).unwrap();
+        fs::write(hidden.join("hidden.txt"), "original\n").unwrap();
+        assert!(run(&["add", "nested"]).status.success());
+        assert!(run(&["commit", "-m", "Update hidden.txt"]).status.success());
+        fs::write(dir.join("README.md"), "public\n").unwrap();
+        assert!(run(&["commit", "-am", "Mention PRIVATE VAULT/other.txt"]).status.success());
+        fs::write(hidden.join("hidden.txt"), "modified\n").unwrap();
+        fs::write(dir.join(".env"), "blocked\n").unwrap();
+        fs::create_dir_all(dir.join("other/dist")).unwrap();
+        fs::write(dir.join("other/dist/hidden.txt"), "blocked\n").unwrap();
+        fs::write(dir.join("dirty.txt"), "untracked\n").unwrap();
+
+        let v = git_response(&dir);
         assert_eq!(v["dirty"], 1);
         assert_eq!(v["ahead"], 0);
         assert_eq!(v["behind"], 0);
@@ -1330,6 +1414,18 @@ mod tests {
         let cfg_empty = json!({ "workspace_roots": {} });
         let roots_empty = WorkspaceRoots::from_config(&cfg_empty, &dir, Some(&sub));
         assert!(roots_empty.is_empty());
+        let empty = json!({});
+        let snap = Snapshot { status: &empty, providers: &empty };
+        let token = "workspace-secret-token-1234567890abcdef";
+        let auth = BearerToken::new(token).unwrap();
+        let map = std::env::home_dir().unwrap().join(".fleet-watch/ARCHITECTURE_MAP.md");
+        let path = map.display().to_string().replace('\\', "/").replace(' ', "%20");
+        let req = get_req(&format!("{WORKSPACE_FILE_PATH}?path={path}"), Some(token));
+        for disabled in [None, Some(&roots_empty)] {
+            let res = route_with_workspace_roots(&req, &snap, disabled, Some(&auth), Utc::now());
+            assert_eq!(res.status, 503);
+            assert!(String::from_utf8_lossy(&res.body).contains("workspace_unavailable"));
+        }
 
         // Absent config falls back to default_repo_root when supplied (absolute or relative to skill_dir)
         let cfg_absent = json!({});
@@ -1351,7 +1447,7 @@ mod tests {
         let tok_str = "workspace-secret-token-1234567890abcdef";
         let tok = BearerToken::new(tok_str).unwrap();
         let legacy = tok.legacy_browser_cookie();
-        let cookie_req = get_req_cookie("/api/workspace/tree?root=alpha", &legacy);
+        let cookie_req = get_req_cookie("/v1/workspace/tree?root=alpha", &legacy);
         let without_wh = route_with_workspace_roots_and_web_host(
             &cookie_req,
             &snap,
@@ -1409,7 +1505,7 @@ mod tests {
         for blocked in [
             "/v1/workspace/file?root=wt&path=.git",
             "/v1/workspace/file?root=wt&path=.git.",
-            "/api/workspace/file?root=wt&path=.git",
+            "/v1/workspace/file?root=wt&path=.git",
         ] {
             let r = route_with_workspace_roots(
                 &get_req(blocked, Some(tok_str)),

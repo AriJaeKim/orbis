@@ -248,7 +248,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Ignore [WATCH] lines, so watched repositories are deduplicated like any other entry.",
     )
     parser.add_argument(
-        "--observed-release",
+        "--observed-release", "--observed-tag",
         action="append",
         default=[],
         metavar="REPO=TAG",

@@ -66,7 +66,7 @@ it("uses the newer state for a duplicate and distinguishes unavailable counts", 
   expect(mount([], false).stream.textContent).toContain("unavailable");
   const { toggle } = mount([{ id: "a", status: "completed", updated_at: "2026-01-01" }], true,
     [{ id: "a", state: "starting", updated_at: "2026-01-02" }]);
-  expect(toggle().textContent).toContain("1 in progress · 0 to do · 1 total");
+  expect(toggle().textContent).toContain("1 in progress · 0 to do · 0 done · 1 total");
 });
 
 it("shows model and status for children beyond the old 12-row cutoff", () => {

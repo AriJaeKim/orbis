@@ -1,0 +1,166 @@
+//! Resolve thread routing and project constraints while the prompt slot is held.
+
+use super::*;
+
+pub(super) struct ThreadAdmission<'a> {
+    pub recording: Option<(&'a Mutex<ThreadStore>, &'a str)>,
+    pub assignment: Option<Vec<String>>,
+    pub orchestrator: bool,
+    pub scheduled_target: bool,
+    pub log_in_thread: bool,
+}
+
+pub(super) fn admit_thread<'a>(
+    req: &mut PromptRequest,
+    thread_id: Option<&'a str>,
+    snap: &Snapshot<'_>,
+    services: PromptServices<'a>,
+    recovery: Option<&HeldPrompt>,
+    managed: Option<&fw_core::managed_policy::ManagedPolicy>,
+) -> Result<ThreadAdmission<'a>, Response> {
+    let PromptServices { config, now, .. } = services;
+    // Only the private scheduler supplies an explicit pin or pre-admitted compute target.
+    let orchestrator = config.is_some_and(|cfg| cfg.scheduled_turn && cfg.schedule_orchestrator);
+    let scheduled_target = config.is_some_and(|cfg| cfg.scheduled_turn)
+        && req.provider.as_deref().is_some_and(|p| p != "auto");
+    let pinned = scheduled_target && config.is_some_and(|cfg| cfg.scheduled_compute.is_none());
+    let log_in_thread = req.log_in_thread && !req.record_in_thread && recovery.is_none();
+    let mut feed_assignment = None;
+    let recording = if req.record_in_thread {
+        let Some(id) = thread_id else {
+            return Err(error(400, "missing_thread_id"));
+        };
+        let Some(store) = config.and_then(|cfg| cfg.prompt_threads.as_deref()) else {
+            return Err(error(503, "threads_unavailable"));
+        };
+        let Ok(threads) = store.lock() else {
+            return Err(error(503, "threads_unavailable"));
+        };
+        let thread = match threads.get_thread(id) {
+            Ok(thread) => thread,
+            Err(StoreError::NotFound(_)) => return Err(error(404, "thread_not_found")),
+            Err(StoreError::InvalidInput(_)) => return Err(error(400, "invalid_thread_id")),
+            Err(_) => return Err(error(500, "thread_read_failed")),
+        };
+        if thread.archived {
+            return Err(error(409, "thread_archived"));
+        }
+        if let Some(recovery) = recovery
+            && !recovery.matches_thread(&thread)
+        {
+            return Err(error(409, "recovery_superseded"));
+        }
+        req.history = Some(recent_thread_history(&thread));
+        // Project feeds carry a role and a placeholder model. Use the selected
+        // project target, subject to the normal prompt validation below.
+        let reads_thread_route = thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE);
+        let scheduled_auto_fallback = config.is_some_and(|cfg| cfg.scheduled_turn && cfg.schedule_auto)
+            && req.provider.as_deref() == Some("auto");
+        if reads_thread_route && !scheduled_target && !scheduled_auto_fallback {
+            req.provider = Some(thread.provider);
+            if !thread.model.eq_ignore_ascii_case("auto") {
+                req.model = Some(thread.model);
+            }
+        }
+        // Use the latest project configuration even for clients sending just a thread ID.
+        // Scheduler pins and recovery have their own route and admission rules.
+        if !reads_thread_route && recovery.is_none() && !config.is_some_and(|cfg| cfg.scheduled_turn)
+            && let Some(row) = threads.project_row(thread.project_id.as_deref()).map_err(|code| error(503, code))?
+        {
+            feed_assignment = Some(crate::threads::project_assignment::assignment(&row)
+                .map_err(|code| error(503, code))?);
+            let target = &row["target"];
+            if let Some(provider) = target["provider"].as_str() {
+                req.provider = Some(crate::threads::project_assignment::canonical(provider)
+                    .map_err(|code| error(503, code))?);
+                req.model = target["model"].as_str().filter(|m| !m.eq_ignore_ascii_case("auto")).map(str::to_owned);
+                req.effort = target["effort"].as_str().filter(|e| !e.eq_ignore_ascii_case("auto")).map(str::to_owned);
+            } else if let Some(provider @ ("claude" | "codex" | "gemini" | "local")) = row["orchestrator"].as_str() {
+                req.provider = Some(crate::threads::project_assignment::canonical(provider).map_err(|code| error(503, code))?);
+                req.model = None;
+            }
+        }
+        if pinned {
+            let Ok(provider) = crate::threads::project_assignment::canonical(
+                req.provider.as_deref().unwrap_or_default(),
+            ) else {
+                return Err(error(503, "scheduled_thread_provider_unavailable"));
+            };
+            // Interactive Bonsai requests with a Qwen model try Qwen first. A pin cannot switch endpoints.
+            if provider == "bonsai" && is_qwen_model(req.model.as_deref()) {
+                return Err(error(503, "scheduled_thread_provider_unavailable"));
+            }
+            req.provider = Some(provider);
+        }
+        if (pinned || (reads_thread_route && !scheduled_target))
+            && config.is_some_and(|cfg| cfg.scheduled_turn)
+            && req.provider.as_deref().is_some_and(|provider| {
+                if provider != "auto" && !schedule_runner::admission::scheduled_allowed(provider, managed) {
+                    return true;
+                }
+                if (pinned || orchestrator) && provider != "auto" {
+                    let state = config
+                        .and_then(|cfg| cfg.task_routing_toggles.as_ref())
+                        .and_then(|store| store.load().ok());
+                    let mut policy = AutoRoutePolicy::from_stores(
+                        services.auto_policy, services.provider_eval, &req.prompt, &req.touched_paths, now,
+                    );
+                    policy.sync_ml_isolation(state.as_ref());
+                    schedule_runner::admission::admit_pin(
+                        snap,
+                        provider,
+                        req.model.as_deref(),
+                        &policy,
+                        Default::default(),
+                        orchestrator,
+                        is_local_provider(provider)
+                            .then(crate::host::sample_memory)
+                            .flatten(),
+                        now,
+                    )
+                    .is_err()
+                } else {
+                    !schedule_runner::admission::project_available(
+                        snap,
+                        provider,
+                        orchestrator,
+                        now,
+                    )
+                }
+            })
+        {
+            if !config.is_some_and(|cfg| cfg.schedule_auto) {
+                return Err(error(503, "scheduled_thread_provider_unavailable"));
+            }
+            // The inherited route is unhealthy. Re-select without its model hint.
+            req.provider = Some("auto".into());
+            req.model = None;
+        }
+        req.resolved_model = None;
+        req.project = thread.project_id;
+        normalize_request_project(&mut req.project);
+        Some((store, id))
+    } else {
+        None
+    };
+    let assignment = if feed_assignment.is_some() {
+        feed_assignment
+    } else if let Some(store) = config.and_then(|cfg| cfg.prompt_threads.as_deref()) {
+        let Ok(threads) = store.lock() else {
+            return Err(error(503, "threads_unavailable"));
+        };
+        match threads.project_assignment(req.project.as_deref()) {
+            Ok(ids) => ids,
+            Err(code) => return Err(error(503, code)),
+        }
+    } else {
+        None
+    };
+    Ok(ThreadAdmission {
+        recording,
+        assignment,
+        orchestrator,
+        scheduled_target,
+        log_in_thread,
+    })
+}

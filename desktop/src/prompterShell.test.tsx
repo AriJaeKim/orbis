@@ -304,3 +304,72 @@ describe("prompter shell state", () => {
     expect(stopHtml).not.toContain("Partial (token limit reached)");
   });
 });
+
+it("honors a thread pin despite stale always and reuses the daemon key on receipt failure", async () => {
+  const thread = { id: "parent", title: "Main", provider: "codex", model: "auto",
+    created_at: "", updated_at: "", messages: [] };
+  const webPrompt = vi.fn().mockResolvedValue({ ok: true, replayed: true, run_id: "worker", reply: "Run worker" });
+  const appendMessage = vi.fn().mockResolvedValue({ thread });
+  const deps: DaemonClientDeps = {
+    listThreads: vi.fn(), listDelegates: vi.fn(), createThread: vi.fn(), getThread: vi.fn().mockResolvedValue(thread),
+    appendMessage, getDelegate: vi.fn(), cancelDelegate: vi.fn(), webPrompt, createDelegate: vi.fn(),
+    harnessPrompt: vi.fn().mockResolvedValue({ content: "inline" }),
+  };
+  const request = { text: "Summarize", clarify: false, delegate: { mode: "smart", streams: "auto", always: true } } as const;
+  await sendPromptToDaemonThread({ thread, request }, deps);
+  expect(deps.harnessPrompt).toHaveBeenCalledWith(expect.objectContaining({ target: "codex" }));
+  expect(webPrompt).not.toHaveBeenCalled();
+  thread.provider = "auto";
+  appendMessage.mockRejectedValueOnce(new Error("receipt failed"));
+  const send = () => sendPromptToDaemonThread({ thread, request: { ...request,
+    delegate: { ...request.delegate, always: false } } }, deps);
+  await expect(send()).rejects.toThrow("receipt failed");
+  await send();
+  const first = webPrompt.mock.calls[0][0];
+  expect(first).toMatchObject({ thread_id: "parent", record_in_thread: true, client_request_id: expect.any(String) });
+  expect(first).not.toHaveProperty("provider");
+  expect(webPrompt.mock.calls[1][0]).toEqual(first);
+  expect(appendMessage).toHaveBeenLastCalledWith(thread.id, {
+    id: first.client_request_id, role: "assistant", content: "Run worker",
+  });
+  expect(deps.createDelegate).not.toHaveBeenCalled();
+  await send();
+  expect(webPrompt.mock.calls[2][0].client_request_id).not.toBe(first.client_request_id);
+});
+
+it.each(["auto", "unavailable"])("keeps the harness send when default effort is %s", async (mode) => {
+  const thread = { id: "pinned", title: "Pinned", provider: "codex", model: "auto",
+    created_at: "", updated_at: "", messages: [] };
+  const deps: DaemonClientDeps = {
+    listThreads: vi.fn(), listDelegates: vi.fn(), createThread: vi.fn(), getThread: vi.fn(),
+    appendMessage: vi.fn().mockResolvedValue({ thread }), getDelegate: vi.fn(), cancelDelegate: vi.fn(),
+    webPrompt: vi.fn(), createDelegate: vi.fn(), harnessPrompt: vi.fn().mockResolvedValue({ content: "ok" }),
+    providerDefaults: mode === "auto" ? vi.fn().mockResolvedValue({ model: "gpt-6-luna", effort: "auto" })
+      : vi.fn().mockRejectedValue(new Error("toggles unavailable")),
+  };
+  const request = { text: "Review", clarify: false, delegate: { mode: "off", streams: "auto" } } as const;
+  await sendPromptToDaemonThread({ thread, request }, deps);
+  expect(deps.providerDefaults).toHaveBeenCalledWith("codex");
+  expect(deps.harnessPrompt).toHaveBeenCalledWith(expect.objectContaining({
+    target: "codex", ...(mode === "auto" && { model: "gpt-6-luna" }),
+  }));
+  expect(deps.webPrompt).not.toHaveBeenCalled();
+});
+
+it("sends daemon defaults and prioritizes thread model and effort on recorded turns", async () => {
+  const thread = { id: "pinned", title: "Pinned", provider: "codex", model: "auto",
+    created_at: "", updated_at: "", messages: [] };
+  const webPrompt = vi.fn().mockResolvedValue({ ok: true });
+  const deps: DaemonClientDeps = {
+    listThreads: vi.fn(), listDelegates: vi.fn(), createThread: vi.fn(), getThread: vi.fn().mockResolvedValue(thread),
+    appendMessage: vi.fn(), getDelegate: vi.fn(), cancelDelegate: vi.fn(), webPrompt, createDelegate: vi.fn(),
+    harnessPrompt: vi.fn(), providerDefaults: vi.fn().mockResolvedValue({ model: "gpt-6-luna", effort: "medium" }),
+  };
+  const request = { text: "Review", clarify: false, delegate: { mode: "off", streams: "auto" } } as const;
+  await sendPromptToDaemonThread({ thread, request }, deps);
+  expect(deps.providerDefaults).toHaveBeenCalledWith("codex");
+  expect(webPrompt.mock.calls[0][0]).toMatchObject({ thread_id: "pinned", model: "gpt-6-luna", effort: "medium" });
+  await sendPromptToDaemonThread({ thread: { ...thread, model: "gpt-6.2-sol", effort: "high" }, request }, deps);
+  expect(webPrompt.mock.calls[1][0]).toMatchObject({ model: "gpt-6.2-sol", effort: "high" });
+  expect(deps.harnessPrompt).not.toHaveBeenCalled();
+});

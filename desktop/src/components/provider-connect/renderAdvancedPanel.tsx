@@ -1,3 +1,6 @@
+import { modelEffort } from "../../carbon";
+import { ProviderDefaults } from "./ProviderDefaults";
+import { StreamInput, type useProviderLimits } from "../streamSettings";
 import {
   CONNECT_AUTH_METHODS,
   CONNECT_AUTH_METHOD_LABELS,
@@ -25,6 +28,7 @@ function fieldErrorsFor(
 }
 
 export function renderAdvancedPanel({
+  limits,
   advancedPanelId,
   advancedTabId,
   baseId,
@@ -33,6 +37,7 @@ export function renderAdvancedPanel({
   focusedProviderId,
   applyAction,
 }: {
+  limits?: ReturnType<typeof useProviderLimits>;
   advancedPanelId: string;
   advancedTabId: string;
   baseId: string;
@@ -197,6 +202,8 @@ export function renderAdvancedPanel({
                   )}
                 </div>
 
+                {limits ? <ProviderDefaults key={row.id} row={row} saved={limits.providers[row.id]}
+                  loaded={Boolean(limits.values)} /> : <>
                 <div className={`field${modelInvalid ? " field-error" : ""}`}>
                   <label htmlFor={`${fieldBase}-model`}>Default Model</label>
                   <input
@@ -240,7 +247,7 @@ export function renderAdvancedPanel({
                   <label htmlFor={`${fieldBase}-effort`}>Reasoning Effort</label>
                   <select
                     id={`${fieldBase}-effort`}
-                    value={row.config.reasoningEffort}
+                    value={modelEffort(row.config.defaultModel, row.config.reasoningEffort)}
                     onChange={(e) =>
                       applyAction({
                         type: "set_reasoning_effort",
@@ -249,22 +256,32 @@ export function renderAdvancedPanel({
                       })
                     }
                   >
-                    {REASONING_EFFORTS.map((effort) => (
+                    {REASONING_EFFORTS.filter(level => modelEffort(row.config.defaultModel, level) === level).map((effort) => (
                       <option key={effort} value={effort}>
                         {REASONING_EFFORT_LABELS[effort]}
                       </option>
                     ))}
                   </select>
-                  <p className="muted small">Default reasoning depth: low, medium, high, or xhigh.</p>
+                  <p className="muted small">
+                    Default reasoning depth:{" "}
+                    {modelEffort(row.config.defaultModel, "xhigh") === "xhigh"
+                      ? "low, medium, high, or xhigh."
+                      : "low, medium, or high."}
+                  </p>
                 </div>
 
+                </>}
                 <div className="field">
+                  {limits ? <StreamInput label="Max Parallel Streams Cap" allowUnlimited
+                    value={limits.values?.[row.id] ?? "unlimited"} disabled={!limits.values}
+                    onCommit={n => limits.save(row.id, n)} /> : <>
                   <label htmlFor={`${fieldBase}-streams`}>Max Parallel Streams Cap</label>
                   <input
                     id={`${fieldBase}-streams`}
                     type="number"
                     min={MIN_PARALLEL_STREAMS}
                     max={MAX_PARALLEL_STREAMS}
+                    step={1}
                     value={row.config.maxParallelStreams}
                     onChange={(e) =>
                       applyAction({
@@ -274,6 +291,7 @@ export function renderAdvancedPanel({
                       })
                     }
                   />
+                  </>}
                   <p className="muted small">
                     Concurrent stream cap ({MIN_PARALLEL_STREAMS}–{MAX_PARALLEL_STREAMS}).
                   </p>

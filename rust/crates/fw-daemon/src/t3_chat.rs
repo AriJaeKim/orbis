@@ -1,5 +1,5 @@
 //! Read T3's v2 projections. Only the installed T3 client writes to its server.
-use crate::harness_api::redact_text;
+use crate::harness_api::redact_secrets_only;
 use crate::{
     http::{Head, Response, error, json_response, parse_json_body_with_limit},
     live_routes::LiveServices,
@@ -17,7 +17,7 @@ use std::{
 };
 
 mod history;
-pub(crate) use history::Target;
+pub(crate) use history::{Target, attachment_id};
 
 pub(crate) const MAX_BODY: usize = 64 * 1024;
 const MAX_TITLE_CHARS: i64 = 160;
@@ -30,7 +30,7 @@ const MAX_ID_BYTES: usize = 256;
 const CLI_TIMEOUT: Duration = Duration::from_secs(15);
 const CLI_POLL: Duration = Duration::from_millis(40);
 const RUNTIME_BYTES: usize = 8192;
-const ACTIVE: &str = " FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
+pub(crate) const ACTIVE: &str = " FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
  WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL AND p.archived_at IS NULL";
 
 fn valid(id: &str) -> bool {
@@ -42,7 +42,7 @@ fn valid(id: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b":_-.".contains(&c))
 }
-fn open(dir: &Path) -> rusqlite::Result<Connection> {
+pub(crate) fn open(dir: &Path) -> rusqlite::Result<Connection> {
     let db =
         Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
@@ -71,12 +71,25 @@ pub(crate) fn inventory(live: Option<&LiveServices>) -> Option<Value> {
     let count: i64 = db
         .query_row(&format!("SELECT count(*){ACTIVE}"), [], |r| r.get(0))
         .ok()?;
-    Some(json!({"projects":projects,"leases":leases,"thread_count":count}))
+    // Keep open work ahead of history, restricted to the same visible parents as the thread list.
+    let agents = rows(&db, &format!(
+        "SELECT json_object('subagent_id',a.subagent_id,'child_thread_id',a.child_thread_id,
+         'status',a.status,'updated_at',a.updated_at,'title',substr(json_extract(a.payload_json,'$.title'),1,?1))
+         FROM orchestration_v2_projection_subagents a
+         WHERE a.thread_id IN (SELECT t.thread_id{ACTIVE})
+         ORDER BY a.completed_at IS NULL DESC,a.updated_at DESC LIMIT ?2"
+    ), [MAX_TITLE_CHARS + REDACTION_LOOKAHEAD, PAGE as i64]).ok().map(|mut rows| {
+        for row in &mut rows {
+            redact_field(&mut row["title"], MAX_TITLE_CHARS);
+        }
+        rows
+    });
+    Some(json!({"projects":projects,"leases":leases,"thread_count":count,"subagents":agents}))
 }
 // Read past the display boundary so a split token still has its identifying suffix.
 const REDACTION_LOOKAHEAD: i64 = 128;
 fn redacted_preview(text: &str, limit: i64) -> String {
-    redact_text(text).chars().take(limit as usize).collect()
+    redact_secrets_only(text).chars().take(limit as usize).collect()
 }
 
 fn redact_field(field: &mut Value, limit: i64) {
@@ -374,6 +387,8 @@ mod tests {
         assert_eq!(status["projects"][0]["title"], "Demo");
         assert_eq!(status["leases"][0]["run_id"], "run");
         assert_eq!(status["thread_count"], 1);
+        assert_eq!(status["subagents"][0]["child_thread_id"], "child");
+        assert_eq!(status["subagents"][0]["status"], "running");
         let read = |id| {
             let head = parse_head(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
             respond(

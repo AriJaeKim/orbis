@@ -164,7 +164,7 @@ fn live_daemon_serves_web_host_index_and_healthz_only_when_enabled() {
         assert_eq!(hz["ok"], true);
         assert_eq!(hz["engine"], "fw-daemon-rust");
 
-        let (live_status, _, live_body) = raw_http_get(port, "/api/live", Some(token));
+        let (live_status, _, live_body) = raw_http_get(port, "/v1/live", Some(token));
         assert_eq!(live_status, 200);
         let live: Value = serde_json::from_str(&live_body).unwrap();
         assert_eq!(live["mode"], "NATIVE_RUST");
@@ -233,7 +233,7 @@ fn live_daemon_wires_local_colab_controller_and_web_host_harness_executor() {
         let (prompt_code, _, _) = raw_http_request(
             port,
             "POST",
-            "/api/prompt",
+            "/v1/prompt",
             Some(token),
             Some(&prompt_payload),
         );
@@ -266,7 +266,7 @@ fn live_daemon_wires_local_colab_controller_and_web_host_harness_executor() {
         let (prompt_code, _, prompt_body) = raw_http_request(
             port,
             "POST",
-            "/api/prompt",
+            "/v1/prompt",
             Some(token),
             Some(&prompt_payload),
         );

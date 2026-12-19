@@ -93,11 +93,22 @@ export function parseBalance(value: unknown) {
   });
 }
 
-function threadSummary(value: unknown) {
-  const data = object(value);
-  return { id: string(data.id), title: string(data.title), provider: string(data.provider) };
+function optionalString(value: unknown): string | null {
+  if (value == null) return null;
+  return string(value);
 }
-export function parseThreads(value: unknown) {
+
+export interface ThreadSummary { id: string; title: string; provider: string; role: string | null }
+function threadSummary(value: unknown): ThreadSummary {
+  const data = object(value);
+  return {
+    id: string(data.id),
+    title: string(data.title),
+    provider: string(data.provider),
+    role: optionalString(data.role),
+  };
+}
+export function parseThreads(value: unknown): ThreadSummary[] {
   return list(envelope(value).threads).map(threadSummary);
 }
 export function parseThread(value: unknown) {
@@ -127,8 +138,121 @@ export function parseGrants(value: unknown): Grants {
   throw new InvalidDaemonResponse();
 }
 
-export function parsePrompt(value: unknown): string {
+export type PromptResult =
+  | { ok: true; reply: string }
+  | { ok: false; code: string | null };
+
+export function daemonErrorCode(value: unknown): string | null {
+  if (!value || typeof value !== 'object' || !('error' in value)) return null;
+  const error = value.error;
+  if (typeof error === 'string') return error;
+  return error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+    ? error.code : null;
+}
+
+export function parsePrompt(value: unknown): PromptResult {
+  const data = object(value);
+  if (data.ok === true) return { ok: true, reply: string(data.reply) };
+  if (data.ok === false) return { ok: false, code: daemonErrorCode(data) };
+  throw new InvalidDaemonResponse();
+}
+
+export interface BacklogItem {
+  id: string;
+  repo: string;
+  title: string;
+  priority: string | null;
+  status: string | null;
+  branch: string | null;
+  prNumber: number | null;
+  notes: string | null;
+}
+
+export interface BacklogSnapshot {
+  items: BacklogItem[];
+  total: number | null;
+}
+
+export function parseBacklog(value: unknown): BacklogSnapshot {
+  const data = object(value);
+  const items = list(data.items).map(entry => {
+    const item = object(entry);
+    return {
+      id: string(item.id),
+      repo: string(item.repo),
+      title: string(item.title),
+      priority: optionalString(item.priority),
+      status: optionalString(item.status),
+      branch: optionalString(item.branch),
+      prNumber: finite(item.pr_number),
+      notes: optionalString(item.notes),
+    };
+  });
+  const counts = data.counts == null ? null : object(data.counts);
+  return { items, total: counts ? finite(counts.total) : null };
+}
+
+export function parseBacklogMutation(value: unknown): { id: string } {
   const data = object(value);
   if (data.ok !== true) throw new InvalidDaemonResponse();
-  return string(data.reply);
+  return { id: string(data.id) };
+}
+
+export interface ScheduleSummary {
+  id: string;
+  name: string;
+  status: string;
+  runCount: number | null;
+  nextRunAtMs: number | null;
+  lastRunAtMs: number | null;
+  lastOutcome: string | null;
+}
+
+export interface SchedulerHealth {
+  mode: string | null;
+  executes: boolean | null;
+  degraded: boolean | null;
+  reason: string | null;
+}
+
+export interface SchedulesSnapshot {
+  schedules: ScheduleSummary[];
+  total: number | null;
+  active: number | null;
+  scheduler: SchedulerHealth;
+}
+
+export function parseSchedules(value: unknown): SchedulesSnapshot {
+  const data = envelope(value);
+  const schedules = list(data.schedules).map(entry => {
+    const item = object(entry);
+    return {
+      id: string(item.id),
+      name: string(item.name),
+      status: string(item.status),
+      runCount: finite(item.run_count),
+      nextRunAtMs: finite(item.next_run_at_ms),
+      lastRunAtMs: finite(item.last_run_at_ms),
+      lastOutcome: optionalString(item.last_outcome),
+    };
+  });
+  const counts = data.counts == null ? null : object(data.counts);
+  const sched = data.scheduler == null ? null : object(data.scheduler);
+  return {
+    schedules,
+    total: counts ? finite(counts.total) : null,
+    active: counts ? finite(counts.active) : null,
+    scheduler: {
+      mode: sched ? optionalString(sched.mode) : null,
+      executes: sched && typeof sched.executes === 'boolean' ? sched.executes : null,
+      degraded: sched && typeof sched.degraded === 'boolean' ? sched.degraded : null,
+      reason: sched ? optionalString(sched.reason) : null,
+    },
+  };
+}
+
+export function parseScheduleRun(value: unknown): { id: string; queued: true } {
+  const data = envelope(value);
+  if (data.queued !== true) throw new InvalidDaemonResponse();
+  return { id: string(object(data.schedule).id), queued: true };
 }

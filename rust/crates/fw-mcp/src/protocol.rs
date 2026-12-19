@@ -10,6 +10,7 @@ use crate::strict_json::{
     MAX_FILE_JSON_DEPTH, MAX_OUTPUT_FRAME_BYTES, MAX_REQUEST_JSON_DEPTH,
 };
 use crate::tool_exposure::{SearchableTool, ToolExposure, ToolExposureMode, TOOL_SEARCH};
+use crate::tool_profile::ToolProfile;
 use crate::tools::{
     call_tool_with_context, collab_tools, lesson_tools, list_tools_with_context,
 };
@@ -55,6 +56,8 @@ pub struct ServerConfig {
     pub compact: CompactOptions,
     /// Start with core tools and discover additional tools through tool_search.
     pub tool_exposure: bool,
+    /// Role scope for the catalog; tools outside it are neither listed nor callable.
+    pub tool_profile: ToolProfile,
 }
 
 impl ServerConfig {
@@ -70,6 +73,7 @@ impl ServerConfig {
             fixed_now: None,
             compact: CompactOptions::default(),
             tool_exposure: false,
+            tool_profile: ToolProfile::default(),
         }
     }
 }
@@ -117,11 +121,11 @@ impl McpServer {
     }
 
     fn tool_catalog(&self) -> Vec<Value> {
-        list_tools_with_context(
+        self.config.tool_profile.filter(list_tools_with_context(
             &self.config.skill_dir,
             self.config.collab_file.as_deref(),
             self.config.pinned_agent.as_deref(),
-        )
+        ))
     }
 
     fn deferred_tool_page(&self, id: Value, cursor: Option<&Value>) -> Value {
@@ -314,6 +318,12 @@ impl McpServer {
                         ));
                     }
                 };
+                if self.config.tool_profile != ToolProfile::Implementation
+                    && !(self.config.tool_exposure && tool_name == TOOL_SEARCH)
+                    && !self.tool_catalog().iter().any(|tool| tool["name"] == tool_name)
+                {
+                    return Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, "unknown tool"));
+                }
                 if self.config.tool_exposure {
                     if tool_name == TOOL_SEARCH {
                         return Some(self.search_tools(id_val, &args_map));

@@ -142,6 +142,64 @@ impl ProviderIngestTransport for LoopbackIngestTransport {
         &self,
         request: &TransportRequest,
     ) -> Result<TransportResponse, IngestTransportError> {
+        self.execute_with_handoff(request, &mut || {}, &|| false)
+    }
+}
+
+const CANCEL_POLL: Duration = Duration::from_millis(100);
+
+fn io_slice(deadline: Instant, stopped: &dyn Fn() -> bool) -> io::Result<Duration> {
+    if stopped() {
+        return Err(io::Error::other("delegate cancelled"));
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(remaining.min(CANCEL_POLL))
+}
+
+fn socket_io<T>(
+    deadline: Instant,
+    stopped: &dyn Fn() -> bool,
+    mut op: impl FnMut(Duration) -> io::Result<T>,
+) -> io::Result<T> {
+    loop {
+        match op(io_slice(deadline, stopped)?) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn read_socket(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+    stopped: &dyn Fn() -> bool,
+) -> io::Result<usize> {
+    socket_io(deadline, stopped, |timeout| {
+        stream.set_read_timeout(Some(timeout))?;
+        stream.read(buf)
+    })
+}
+
+impl LoopbackIngestTransport {
+    pub(super) fn execute_with_handoff(
+        &self,
+        request: &TransportRequest,
+        handoff: &mut dyn FnMut(),
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<TransportResponse, IngestTransportError> {
         let parsed = parse_validated_url(&request.url)
             .map_err(|code| IngestTransportError::UnsupportedScheme(code.to_owned()))?;
         if parsed.scheme != UrlScheme::Http || !parsed.is_loopback {
@@ -174,11 +232,9 @@ impl ProviderIngestTransport for LoopbackIngestTransport {
         let mut stream = None;
         let mut last_err = None;
         for addr in candidates {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(IngestTransportError::Io("connect deadline exceeded".into()));
-            }
-            match TcpStream::connect_timeout(&addr, remaining) {
+            match socket_io(deadline, stopped, |timeout| {
+                TcpStream::connect_timeout(&addr, timeout)
+            }) {
                 Ok(s) => {
                     stream = Some(s);
                     break;
@@ -226,17 +282,25 @@ impl ProviderIngestTransport for LoopbackIngestTransport {
             wire_bytes.extend_from_slice(&request.body);
         }
 
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(IngestTransportError::Io("write deadline exceeded".into()));
+        let mut pending = wire_bytes.as_slice();
+        let mut handed_off = false;
+        while !pending.is_empty() {
+            let written = socket_io(deadline, stopped, |timeout| {
+                stream.set_write_timeout(Some(timeout))?;
+                if !handed_off {
+                    handoff();
+                    handed_off = true;
+                }
+                stream.write(pending)
+            })
+            .map_err(|e| IngestTransportError::Io(e.to_string()))?;
+            if written == 0 {
+                return Err(IngestTransportError::Io(
+                    "socket closed during write".into(),
+                ));
+            }
+            pending = &pending[written..];
         }
-        stream
-            .set_write_timeout(Some(remaining))
-            .map_err(|e| IngestTransportError::Io(e.to_string()))?;
-        stream
-            .write_all(&wire_bytes)
-            .and_then(|()| stream.flush())
-            .map_err(|e| IngestTransportError::Io(e.to_string()))?;
 
         let send_done = Instant::now();
         let mut first_byte_at: Option<Instant> = None;
@@ -258,14 +322,7 @@ impl ProviderIngestTransport for LoopbackIngestTransport {
                     "response headers too large".into(),
                 ));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(IngestTransportError::Io("read deadline exceeded".into()));
-            }
-            stream
-                .set_read_timeout(Some(remaining))
-                .map_err(|e| IngestTransportError::Io(e.to_string()))?;
-            match stream.read(&mut buf) {
+            match read_socket(&mut stream, &mut buf, deadline, stopped) {
                 Ok(0) => {
                     return Err(IngestTransportError::Protocol(
                         "unexpected EOF before response headers".into(),
@@ -288,21 +345,14 @@ impl ProviderIngestTransport for LoopbackIngestTransport {
         let mut trailing = raw[body_start..].to_vec();
 
         let body = if is_chunked {
-            read_chunked_body(&mut stream, &mut trailing, max_bytes, deadline)?
+            read_chunked_body(&mut stream, &mut trailing, max_bytes, deadline, stopped)?
         } else if let Some(expected_len) = content_length {
             if trailing.len() > expected_len {
                 trailing.truncate(expected_len);
             }
             while trailing.len() < expected_len {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(IngestTransportError::Io("read deadline exceeded".into()));
-                }
-                stream
-                    .set_read_timeout(Some(remaining))
-                    .map_err(|e| IngestTransportError::Io(e.to_string()))?;
                 let need = (expected_len - trailing.len()).min(buf.len());
-                match stream.read(&mut buf[..need]) {
+                match read_socket(&mut stream, &mut buf[..need], deadline, stopped) {
                     Ok(0) => {
                         return Err(IngestTransportError::Protocol(
                             "truncated HTTP response body".into(),
@@ -319,14 +369,7 @@ impl ProviderIngestTransport for LoopbackIngestTransport {
                 return Err(IngestTransportError::ResponseTooLarge { limit: max_bytes });
             }
             loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(IngestTransportError::Io("read deadline exceeded".into()));
-                }
-                stream
-                    .set_read_timeout(Some(remaining))
-                    .map_err(|e| IngestTransportError::Io(e.to_string()))?;
-                match stream.read(&mut buf) {
+                match read_socket(&mut stream, &mut buf, deadline, stopped) {
                     Ok(0) => break,
                     Ok(n) => {
                         if trailing.len() + n > max_bytes {
@@ -442,6 +485,7 @@ fn read_chunked_body(
     buf: &mut Vec<u8>,
     max_bytes: usize,
     deadline: Instant,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, IngestTransportError> {
     let mut out = Vec::new();
     let mut scratch = [0u8; 4096];
@@ -449,15 +493,8 @@ fn read_chunked_body(
 
     let mut read_more =
         |stream: &mut TcpStream, buf: &mut Vec<u8>| -> Result<usize, IngestTransportError> {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(IngestTransportError::Io("read deadline exceeded".into()));
-            }
-            stream
-                .set_read_timeout(Some(remaining))
-                .map_err(|e| IngestTransportError::Io(e.to_string()))?;
             loop {
-                match stream.read(&mut scratch) {
+                match read_socket(stream, &mut scratch, deadline, stopped) {
                     Ok(n) => {
                         buf.extend_from_slice(&scratch[..n]);
                         return Ok(n);

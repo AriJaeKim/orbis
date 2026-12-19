@@ -1,0 +1,338 @@
+use super::tests::AutoFixture;
+use crate::{
+    live_routes::{LocalRagBackend, RagBackend},
+    rag_sqlite::documents::{Request, read},
+};
+use rusqlite::Connection;
+use std::fs;
+
+const FILE: &str = "guide.md";
+const PROJECT: &str = "demo";
+const TERM: &str = "quasaranchor";
+const TITLE: &str = "guide.md > Parent > Child > Repeated";
+const LONG_SECTION: usize = 40_000;
+
+thread_local! {
+    pub(super) static AFTER_DISCOVERY: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn unchanged_discovery_uses_concurrently_updated_root_for_document_cleanup() {
+    let fx = AutoFixture::new("sync-root-change");
+    fs::write(fx.root.join("stable.rs"), "fn stable() {}").unwrap();
+    assert_eq!(fx.sync().unwrap().files_updated, 1);
+    let new_root = super::Fixture::new();
+    fs::write(new_root.0.join("guide.txt"), "still here").unwrap();
+    let docs = Connection::open(fx.path.with_file_name("docs.sqlite3")).unwrap();
+    docs.execute_batch(
+        "CREATE TABLE chunks(root TEXT, file TEXT);
+         INSERT INTO chunks VALUES ('demo','guide.txt'), ('demo','gone.txt');",
+    )
+    .unwrap();
+    let writer = Connection::open(&fx.path).unwrap();
+    writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+    writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let root = new_root.0.display().to_string();
+    AFTER_DISCOVERY.set(Some(Box::new(move || {
+        assert_eq!(
+            writer
+                .execute("UPDATE repos SET root=? WHERE name='demo'", [root])
+                .unwrap(),
+            1
+        );
+    })));
+    let progress = fx.sync().unwrap();
+    assert_eq!(progress.files_skipped_unchanged, 1);
+    assert_eq!(progress.files_updated, 0);
+    assert_eq!(progress.files_pruned, 1);
+    let files = docs
+        .prepare("SELECT file FROM chunks")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(files, ["guide.txt"]);
+}
+
+fn request() -> Request {
+    Request {
+        project_id: PROJECT.into(),
+        path: FILE.into(),
+        ..Request::default()
+    }
+}
+
+#[test]
+fn project_memory_before_document_import_survives_sync_and_stays_out_of_general_search() {
+    let mut fx = AutoFixture::new("project-memory-sync");
+    let store = crate::project_memory::Store::new(&fx.fw_dir);
+    let input = serde_json::from_value(serde_json::json!({
+        "key":"test", "category":"lesson", "content":TERM
+    }))
+    .unwrap();
+    store.create(PROJECT, input, 1).unwrap();
+    crate::project_memory::routine::Capture::parse(
+        Some(&fx.fw_dir), "I prefer tables", Some(PROJECT), None
+    ).unwrap().save(1,None).unwrap();
+    assert!(!fx.path.with_file_name("docs.sqlite3").exists());
+    let index = fx.fw_dir.join("index");
+    let docs = index.join("docs.sqlite3");
+    assert!(docs.is_file());
+    let symbols = index.join("symbols.sqlite3");
+    fs::rename(&fx.path, &symbols).unwrap();
+    fx.path = symbols;
+    fx.sync().unwrap();
+    let store = crate::project_memory::Store::new(&fx.fw_dir);
+    let hits = crate::rag_sqlite::query_terms_native(&fx.path, Some(&docs), &[TERM.to_owned()], 1)
+        .unwrap();
+    assert!(hits.is_empty());
+    assert!(store.preferences(Some(PROJECT),None).contains("tables"));
+    assert_eq!(
+        store.query_project_memory(PROJECT, TERM, 1).unwrap()[0].content,
+        TERM
+    );
+}
+
+#[test]
+fn tree_search_fills_limit_despite_repeated_headings() {
+    use crate::{rag_sqlite::documents::tree_search, tree_index::MAX_TREE_HITS};
+
+    let fx = AutoFixture::new("doc-tree-dense");
+    let dense = format!("# {TERM}\n").repeat(MAX_TREE_HITS);
+    fs::write(fx.root.join(FILE), dense).unwrap();
+    for name in ["other.md", "third.md", "fourth.md"] {
+        fs::write(fx.root.join(name), format!("# {TERM} additional context\n")).unwrap();
+    }
+    fx.sync().unwrap();
+    let terms = [TERM.to_owned()];
+    let hits = tree_search(&fx.path, TERM, &terms, Some(PROJECT), 3).unwrap();
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits[0].path, FILE);
+    let paths: std::collections::HashSet<_> = hits.iter().map(|hit| &hit.path).collect();
+    assert_eq!(paths.len(), 3);
+}
+
+#[test]
+fn toc_first_scoped_search_and_byte_exact_section_pages() {
+    let fx = AutoFixture::new("doc-toc");
+    let text = format!(
+        "\u{524d}\u{8a00}\r\n# Parent\r\n## Child\r\n### Repeated\r\n{TERM}\r\n### Repeated\r\n{}",
+        "\u{754c}".repeat(LONG_SECTION)
+    );
+    fs::write(fx.root.join(FILE), &text).unwrap();
+    fx.sync().unwrap();
+    let backend = LocalRagBackend::new(&fx.path);
+    let terms = [TERM.to_owned()];
+    let hits = backend.search_local(&terms, Some(PROJECT), 1).unwrap();
+    assert_eq!(hits[0].symbol, TITLE);
+    assert!(hits[0].snippet.contains(TERM));
+    assert!(
+        backend
+            .search_local(&terms, Some("Demo"), 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(backend.probe_symbols_only(&terms).hits.is_empty());
+    assert!(
+        backend
+            .probe_project(&terms, PROJECT, false)
+            .hits
+            .is_empty()
+    );
+    assert_eq!(backend.probe(&terms).hits.len(), 1);
+    let mut input = request();
+    let manifest = read(&fx.path, &input).unwrap().unwrap();
+    assert!(!manifest.to_string().contains(TERM));
+    let toc = manifest["toc"].as_array().unwrap();
+    assert_eq!(toc[0]["level"], 0);
+    assert_eq!(toc[3]["breadcrumb"], TITLE);
+    assert_eq!(toc[4]["breadcrumb"], TITLE);
+    input.revision = Some(manifest["revision"].as_str().unwrap().into());
+    let mut restored = String::new();
+    for (id, entry) in toc.iter().enumerate() {
+        assert_eq!(entry["section"], id);
+        assert_eq!(entry["start_byte"], restored.len());
+        input.section = Some(id);
+        input.offset = 0;
+        loop {
+            let page = read(&fx.path, &input).unwrap().unwrap();
+            restored.push_str(page["text"].as_str().unwrap());
+            let Some(next) = page["next_offset"].as_u64() else {
+                break;
+            };
+            assert!(next as usize > input.offset);
+            input.offset = next as usize;
+        }
+        assert_eq!(entry["end_byte"], restored.len());
+    }
+    assert_eq!(restored, text);
+    assert_eq!(fx.sync().unwrap().files_skipped_unchanged, 1);
+    fs::write(fx.root.join(FILE), "no headings").unwrap();
+    fx.sync().unwrap();
+    input.section = None;
+    input.offset = 0;
+    assert!(read(&fx.path, &input).unwrap().is_none());
+    assert!(backend.probe(&terms).hits.is_empty());
+    assert_eq!(
+        read(&fx.path, &request()).unwrap().unwrap()["toc"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn backfill_and_purge_all_native_tables() {
+    for action in ["exclude", "unregister", "delete"] {
+        let fx = AutoFixture::new("doc-purge");
+        let path = fx.root.join(FILE);
+        fs::write(&path, format!("# Guide\n{TERM}")).unwrap();
+        fx.sync().unwrap();
+        let db = Connection::open(&fx.path).unwrap();
+        db.execute("UPDATE fw_doc_files SET version=version-1", [])
+            .unwrap();
+        assert!(read(&fx.path, &request()).unwrap().is_none());
+        assert_eq!(fx.sync().unwrap().files_updated, 1);
+        assert!(read(&fx.path, &request()).unwrap().is_some());
+        match action {
+            "exclude" => fs::write(
+                fx.store.policy_path(),
+                serde_json::json!({
+                    "schema_version":1, "excluded_paths":[path]
+                })
+                .to_string(),
+            )
+            .unwrap(),
+            "unregister" => {
+                db.execute("DELETE FROM repos", []).unwrap();
+            }
+            _ => fs::remove_file(&path).unwrap(),
+        }
+        fx.sync().unwrap();
+        for table in [
+            "fw_doc_files",
+            "fw_doc_headings",
+            "fw_doc_chunks",
+            "fw_doc_fts",
+        ] {
+            let count: i64 = db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "{action} left {table} rows");
+        }
+    }
+}
+
+#[test]
+fn heading_pages_keep_duplicate_sections_ordered_and_scrub_secrets() {
+    const SECTIONS: usize = 150;
+    let fx = AutoFixture::new("doc-pages");
+    let text = "# Same\npassword=synthetic-secret-value\n".repeat(SECTIONS);
+    fs::write(fx.root.join(FILE), text).unwrap();
+    fx.sync().unwrap();
+    let mut input = request();
+    let mut count = 0;
+    loop {
+        let result = read(&fx.path, &input).unwrap().unwrap();
+        for entry in result["toc"].as_array().unwrap() {
+            assert_eq!(entry["section"], count);
+            count += 1;
+        }
+        let Some(offset) = result["next_offset"].as_u64() else {
+            break;
+        };
+        assert!(offset as usize > input.offset);
+        input.offset = offset as usize;
+    }
+    assert_eq!(count, SECTIONS);
+    input.section = Some(count - 1);
+    input.offset = 0;
+    let result = read(&fx.path, &input).unwrap().unwrap();
+    // The existing export policy masks the entire field for a credential assignment.
+    assert_eq!(result["text"], fw_core::secrets::REDACTED);
+    assert!(!result.to_string().contains("synthetic-secret-value"));
+}
+
+#[test]
+fn tree_and_hybrid_selection_reach_query_and_prompt_with_project_scope() {
+    use crate::{
+        dynamic_rag::{CompositeLocalRagRetriever, DynamicRagStage, RagRouteInput},
+        http::parse_head,
+        live_routes::LiveServices,
+        modular_choices::{ModularChoicesStore, respond_rag_engine},
+        rag_admin::respond_query,
+    };
+    use std::sync::Arc;
+    let fx = AutoFixture::new("tree-engine-selection");
+    fs::write(
+        fx.root.join(FILE),
+        "# Quasaranchor\nsection sentinel\n# Unrelated\nother text",
+    )
+    .unwrap();
+    fs::write(
+        fx.root.join("lexical.md"),
+        "# Separate\nQuasaranchor in body only",
+    )
+    .unwrap();
+    fx.sync().unwrap();
+    let dir = fx.store.state_dir();
+    let choices = ModularChoicesStore::new(dir);
+    let index = Arc::new(LocalRagBackend::new(&fx.path));
+    let live = LiveServices::new().with_rag(index.clone());
+    let stage = DynamicRagStage::with_policy_store(
+        fx.store.clone(),
+        Some(Arc::new(
+            CompositeLocalRagRetriever::new().with_rag_backend(index),
+        )),
+    );
+    let query = |project: &str| {
+        let raw = format!(
+            "GET /v1/rag/query?q={TERM}&project_id={project} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        );
+        let head = parse_head(raw.as_bytes()).unwrap();
+        let reply = respond_query(&head, Some(&choices), Some(&live), Some(dir));
+        assert_eq!(reply.status, 200);
+        serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap()
+    };
+    let prompt = "Search documentation for Quasaranchor";
+    let mut input = RagRouteInput::for_prompt(prompt);
+    input.project = Some(PROJECT);
+    input.rag_auto_inject_override = Some(true);
+    for engine in ["tree_index", "hybrid"] {
+        let body = serde_json::json!({"engine": engine});
+        let raw = format!("POST /v1/rag/engine HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{body}");
+        let head = parse_head(raw.as_bytes()).unwrap();
+        assert_eq!(
+            respond_rag_engine(&head, Some(&choices), chrono::Utc::now()).status,
+            200
+        );
+        let result = query(PROJECT);
+        assert_eq!(result["engine"], engine);
+        if engine == "hybrid" {
+            assert_eq!(result["hit_count"], 2);
+            assert_eq!(result["hits"][1]["path"], "lexical.md");
+        } else {
+            assert_eq!(result["hit_count"], 1);
+        }
+        let hit = &result["hits"][0];
+        assert_eq!(hit["kind"], "tree_index");
+        assert!(hit["snippet"].as_str().unwrap().contains("guide.md:1-2"));
+        assert!(!hit["snippet"].as_str().unwrap().contains("other text"));
+        assert_eq!(query("other")["hit_count"], 0);
+        let injected = stage.execute(&input, prompt);
+        assert_eq!(injected.trace.rag_engine, engine);
+        assert!(injected.prompt.contains("section sentinel"), "{injected:?}");
+    }
+    fs::write(
+        fx.store.policy_path(),
+        serde_json::json!({
+            "schema_version":1, "excluded_paths":[fx.root.join(FILE), fx.root.join("lexical.md")]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(query(PROJECT)["hit_count"], 0);
+    assert_eq!(stage.execute(&input, prompt).prompt, prompt);
+}

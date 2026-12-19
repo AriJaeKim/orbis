@@ -73,7 +73,7 @@ fn provider_pacing_daily_cu_cap_validates_bounds_and_persists() {
         );
     }
 
-    // Valid updates via /api/toggles for 1, 200, 3000, and null.
+    // Valid updates via /v1/toggles for 1, 200, 3000, and null.
     for (payload, expected) in [
         (
             br#"{"provider_pacing":{"colab":{"daily_cu_cap":1}}}"#.as_slice(),
@@ -94,7 +94,7 @@ fn provider_pacing_daily_cu_cap_validates_bounds_and_persists() {
     ] {
         let h = format!("{hdr}Content-Length: {}\r\n", payload.len());
         let resp = route_with_toggles(
-            &req_bytes("POST", "/api/toggles", &h, payload),
+            &req_bytes("POST", "/v1/toggles", &h, payload),
             &snap,
             Some(&store),
             Some(&tok),
@@ -119,7 +119,7 @@ fn provider_pacing_daily_cu_cap_validates_bounds_and_persists() {
 
     // Reloading from disk preserves provider_pacing state.
     let get_resp = route_with_toggles(
-        &req_bytes("GET", "/api/toggles", &hdr, b""),
+        &req_bytes("GET", "/v1/toggles", &hdr, b""),
         &snap,
         Some(&store),
         Some(&tok),
@@ -135,7 +135,7 @@ fn provider_pacing_daily_cu_cap_validates_bounds_and_persists() {
     let seed_h = format!("{hdr}Content-Length: {}\r\n", seed.len());
     assert_eq!(
         route_with_toggles(
-            &req_bytes("POST", "/api/toggles", &seed_h, seed),
+            &req_bytes("POST", "/v1/toggles", &seed_h, seed),
             &snap,
             Some(&store),
             Some(&tok),
@@ -177,7 +177,7 @@ fn provider_pacing_daily_cu_cap_validates_bounds_and_persists() {
     ] {
         let h = format!("{hdr}Content-Length: {}\r\n", bad_payload.len());
         let bad = route_with_toggles(
-            &req_bytes("POST", "/api/toggles", &h, bad_payload),
+            &req_bytes("POST", "/v1/toggles", &h, bad_payload),
             &snap,
             Some(&store),
             Some(&tok),
@@ -222,10 +222,10 @@ fn post_toggles_accepts_ui_provider_pacing_with_burn_mode_aliases() {
     let now = at_now();
     let hdr = auth_hdr();
 
-    let payload = br#"{"provider_pacing":{"claude":{"mode":"burn"},"gemini":{"mode":"slow"}},"burn_mode":{"anthropic":true,"gemini":false}}"#;
+    let payload = br#"{"provider_pacing":{"claude":{"mode":"burn"},"gemini":{"mode":"never_hold_slow"},"codex":{"mode":"never_hold"}},"burn_mode":{"anthropic":true,"gemini":false}}"#;
     let h = format!("{hdr}Content-Length: {}\r\n", payload.len());
     let resp = route_with_toggles(
-        &req_bytes("POST", "/api/toggles", &h, payload),
+        &req_bytes("POST", "/v1/toggles", &h, payload),
         &snap,
         Some(&store),
         Some(&tok),
@@ -235,9 +235,85 @@ fn post_toggles_accepts_ui_provider_pacing_with_burn_mode_aliases() {
     let body = parsed_body(&resp);
     assert_eq!(body["ok"], true);
     assert_eq!(body["provider_pacing"]["claude"]["mode"], "burn");
-    assert_eq!(body["provider_pacing"]["gemini"]["mode"], "slow");
+    assert_eq!(body["provider_pacing"]["gemini"]["mode"], "never_hold_slow");
+    assert_eq!(store.load().unwrap().provider_pacing["gemini"].mode.as_deref(), Some("never_hold_slow"));
+    assert_eq!(body["provider_pacing"]["codex"]["mode"], "never_hold");
+    assert_eq!(store.load().unwrap().provider_pacing["codex"].mode.as_deref(), Some("never_hold"));
     assert_eq!(body["toggles"]["providers"]["claude"]["burn_mode"], true);
     assert_eq!(body["toggles"]["providers"]["gemini"]["burn_mode"], false);
 
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn streams_patch_round_trip_preserves_fractional_reserve_mode_and_saved_cap() {
+    let root = temp_root("partial-pacing");
+    let store = ToggleStore::new(&root);
+    for mode in ["normal", "slow"] {
+        let baseline = json!({"provider_pacing":{"codex":{
+            "mode":mode, "reserve_5h_pct":75.5, "hard_cap_pct":85
+        }}});
+        store
+            .apply_patch(
+                &parse_toggle_patch(baseline.to_string().as_bytes()).unwrap(),
+                1,
+            )
+            .unwrap();
+        let update = ProviderPacingPatch {
+            max_streams: Some(Some(3)),
+            ..Default::default()
+        };
+        let patch = json!({"provider_pacing":{"codex":update}});
+        assert_eq!(patch["provider_pacing"]["codex"], json!({"max_streams":3}));
+        let saved = store
+            .apply_patch(
+                &parse_toggle_patch(patch.to_string().as_bytes()).unwrap(),
+                2,
+            )
+            .unwrap();
+        let persisted = ToggleStore::new(&root).load().unwrap();
+        assert_eq!(saved.provider_pacing, persisted.provider_pacing);
+        let settings = &persisted.provider_pacing["codex"];
+        assert_eq!(settings.hard_cap_pct, Some(85.0));
+        assert_eq!(settings.reserve_5h_pct, Some(75.5));
+        assert_eq!(settings.mode.as_deref(), Some(mode));
+        assert_eq!(settings.max_streams, Some(3));
+    }
+    let clear = ProviderPacingPatch {
+        hard_cap_pct: Some(None),
+        ..Default::default()
+    };
+    assert_eq!(json!(clear), json!({"hard_cap_pct":null}));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn toggle_patch_distinguishes_missing_and_explicitly_cleared_cap() {
+    let mut patch = ProviderTogglePatch {
+        burn_mode: Some(false),
+        ..Default::default()
+    };
+    assert_eq!(json!(patch), json!({"burn_mode": false}));
+    patch.daily_cu_cap = Some(None);
+    assert_eq!(json!(patch), json!({"burn_mode": false, "daily_cu_cap": null}));
+}
+
+#[test]
+fn provider_holds_clear_sibling_bypasses_and_override_snapshot() {
+    let dir = crate::storage::tests::temp_root("pacing-alias-clear");
+    let store = ToggleStore::new(&dir);
+    let apply = |value: serde_json::Value| {
+        let patch = parse_toggle_patch(value.to_string().as_bytes()).unwrap();
+        store.apply_patch(&patch, 1).unwrap();
+        store.load().unwrap()
+    };
+    for clear in [json!(null), json!({"mode":null})] {
+        apply(json!({"provider_pacing":{"openai":{"mode":"never_hold_slow"}}}));
+        let state = apply(json!({"provider_pacing":{"codex":clear}}));
+        assert!(state.provider_pacing.get("openai").and_then(|p| p.mode.as_ref()).is_none());
+    }
+    let state = apply(json!({"provider_pacing":{"codex":{"mode":"normal"}}}));
+    let status = json!({"provider_pacing_modes":{"openai":"never_hold"}});
+    assert!(crate::web_host_routes::never_hold(&status, None, "openai"));
+    assert!(!crate::web_host_routes::never_hold(&status, Some(&state), "openai"));
 }

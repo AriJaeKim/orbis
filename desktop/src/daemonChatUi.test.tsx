@@ -526,6 +526,8 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
             ? { message: afterUser.messages[0], thread: afterUser }
             : { message: afterAssistant.messages[1], thread: afterAssistant };
         }
+        case "daemon_get_toggles":
+          return { toggles: { provider_granularity: {} } };
         case "daemon_harness_prompt":
           return {
             request_id: "req-1",
@@ -584,7 +586,9 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     // Create a new thread
     fireEvent.click(screen.getByRole("button", { name: "+ New Thread" }));
     await waitFor(() => {
-      expect(tauriMocks.invoke).toHaveBeenCalledWith("daemon_create_thread", expect.anything());
+      expect(tauriMocks.invoke).toHaveBeenCalledWith("daemon_create_thread", expect.objectContaining({
+        payload: expect.objectContaining({ provider: "auto", model: "auto" }),
+      }));
     });
 
     // Send prompt on new thread
@@ -917,6 +921,8 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
             message: { id: "m-1", role: "user", content: "Fail me", created_at: "2026-12-07T18:00:00Z" },
             thread,
           };
+        case "daemon_get_toggles":
+          return { toggles: { provider_granularity: {} } };
         case "daemon_harness_prompt":
           throw {
             code: "http_error",

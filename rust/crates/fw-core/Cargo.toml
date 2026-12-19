@@ -13,6 +13,10 @@ harness = false # Run Criterion smoke mode during cargo test.
 name = "redact_home"
 harness = false
 
+[[bench]]
+name = "hot_paths"
+harness = false
+
 [dev-dependencies]
 criterion.workspace = true
 

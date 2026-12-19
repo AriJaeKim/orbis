@@ -126,8 +126,10 @@ function normalizeRunState(value: unknown): ThreadRunState {
       return "working";
     case "waiting":
       return "waiting";
+    case "no_change":
     case "completed":
       return "completed";
+    case "blocked":
     case "failed":
       return "failed";
     case "cancelled":
@@ -197,6 +199,7 @@ export function fromDaemonThreadSummary(wire: unknown): ThreadSummaryView | null
     return null;
   }
   const category = asNonEmptyString(wire.category);
+  const project = wire.role === "project_feed" && asNonEmptyTrimmed(wire.project_id);
   const isMain = isMainConsoleThread({ id, role: wire.role });
   return {
     id,
@@ -215,6 +218,7 @@ export function fromDaemonThreadSummary(wire: unknown): ThreadSummaryView | null
     ...(wire.archived === true ? { archived: true } : {}),
     ...(category ? { category } : {}),
     ...(isMain ? { isMain: true } : {}),
+    ...(project ? { orchestratorProject: project } : {}),
   };
 }
 
@@ -293,6 +297,10 @@ export function fromDaemonThreads(
   }
 
   return Array.from(byId.values());
+}
+
+export function threadPinRank(thread: ThreadSummaryView): number {
+  return thread.isMain ? 3 : thread.orchestratorProject ? 2 : thread.pinned ? 1 : 0;
 }
 
 /** Deterministic comparator: `updatedAtEpochS desc`, then `id asc` (ASCII code-unit order). */

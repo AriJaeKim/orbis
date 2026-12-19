@@ -1,12 +1,7 @@
 // @vitest-environment jsdom
-import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { html, modelSheetScript } from "./webDashboardFixture";
+import { afterEach, expect, it, vi } from "vitest";
 
-let html: string;
-beforeAll(async () => {
-  const mod = "node:fs";
-  const fs = await import(/* @vite-ignore */ mod);
-  html = fs.readFileSync("../web/index.html", "utf8");
-});
 
 function between(start: string, end: string) {
   const a = html.indexOf(start);
@@ -24,21 +19,20 @@ afterEach(() => {
 function mount(storage: Pick<Storage, "getItem" | "setItem"> = localStorage, discovery?: object) {
   const frame = document.body.appendChild(document.createElement("iframe"));
   const doc = frame.contentDocument!;
-  doc.body.innerHTML = between('<dialog id="fwModelSheet"', '<script id="fwModelSheetScript">') +
+  doc.body.innerHTML = between('<dialog id="fwModelSheet"', '</dialog>') + '</dialog>' +
     ["composerFamily", "composerModel", "composerEffort", "orbitFamily", "orbitModel", "orbitEffort"]
       .map(id => `<select id="${id}"><option>Auto</option></select>`).join("");
-  const scriptTag = '<script id="fwModelSheetScript">';
   const script = [
     "const state = { composer: {} }, saveLivePrefs = () => {}, renderProvidersModelsSettings = () => {};",
-    between("const BUILTIN_COMPOSER_PROVIDERS =", 'fetch("/api/models")'),
+    between("const BUILTIN_COMPOSER_PROVIDERS =", 'window.__fwReloadModelCatalog ='),
     between("function getCustomProviderByName(", "function findFamilyForModel("),
     between("function populateComposerEfforts(", "const NL_ROUTE_TARGETS ="),
     between("const autoDefaults = window.FW_COMPOSER_DEFAULTS", "function resolveComposerSelection()"),
     between("// Cascaded Computer -> Provider", 'if ($("composerEnv"))'),
     between("// (7) Orbit Prompt Composer", 'if ($("orbitEnv"))'),
-    between(scriptTag, "</script>").slice(scriptTag.length),
+    modelSheetScript(),
     'window.fwSetCodexApiProfiles([{ id: "codex_api", display_name: "Codex API Key", enabled: true,',
-    ' installed: true, auth_ready: true, models: ["gpt-6.2-astra"] }]);',
+    ' installed: true, auth_ready: true, models: ["gpt-6.2-astra", "gpt-6.3-astra"] }]);',
     discovery ? "mergeModelCatalog(...window.discovery);" : "",
     discovery ? 'window.fwHarnessTargets.set("harness:demo", "demo-cli");' : "",
     "window.fwOpenModelSheet(); return state.composer;",
@@ -71,6 +65,18 @@ const codex = '[data-ms-provider="Codex"][data-ms-model-id="gpt-6.2-astra"]';
 const api = '[data-ms-provider="Codex API Key"][data-ms-model-id="gpt-6.2-astra"]';
 const star = " + .fw-ms-star";
 
+it("selects Helium and keeps Astra effort defaults scoped to each account", () => {
+  const ui = mount();
+  ui.find('[data-ms-provider="Antigravity"][data-ms-model-id="gemini-helium"]').click();
+  expect(ui.state).toMatchObject({ model: "gemini-helium", effort: "High" });
+  ui.find('[data-ms-provider="Codex"][data-ms-model-id="gpt-6.3-astra"]').click();
+  expect(ui.state.effort).toBe("Medium");
+  ui.find('[data-ms-effort="persistent"]').click();
+  expect(ui.state.effort).toBe("Persistent");
+  ui.find('[data-ms-provider="Codex API Key"][data-ms-model-id="gpt-6.3-astra"]').click();
+  expect(ui.state.effort).toBe("Low");
+});
+
 it("searches labels, IDs, and provider aliases as the user types", () => {
   const ui = mount();
   ui.search("  GPT-6.2 aStRa ");
@@ -90,7 +96,8 @@ it("combines provider filtering with search and keeps defaults independent of re
   expect(ui.find(api).textContent).toContain("Default");
   ui.filter("Codex");
   ui.search("astra");
-  expect(ui.providers()).toEqual(["Codex"]);
+  expect(ui.providers()).toEqual(["Codex", "Codex"]);
+  expect(ui.find('[data-ms-model-id="gpt-6.3-astra"]').textContent).toContain("Astra");
   expect(ui.find(codex).textContent).not.toContain("Default");
   ui.search("");
   ui.filter("Auto");

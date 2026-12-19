@@ -1,6 +1,6 @@
-//! Mode-tailored Clarify route (`POST /v1/clarify` and legacy alias `POST /api/clarify`).
+//! Mode-tailored Clarify route (`POST /v1/clarify`).
 //!
-//! Replaces the Python `personal-live/server.py` `/api/clarify` endpoint natively inside
+//! Replaces the Python `personal-live/server.py` `/v1/clarify` endpoint natively inside
 //! `fw-daemon` with zero new dependencies:
 //! - Strict bounded JSON parsing (`fw_core::json::parse_strict` + `deny_unknown_fields`).
 //! - Mode-tailored steering (`default` plain-English/outcomes, `vibe` look-and-feel/flow,
@@ -21,8 +21,6 @@ use std::collections::HashSet;
 
 /// Canonical versioned loopback route for Clarify turns.
 pub const CLARIFY_PATH: &str = "/v1/clarify";
-/// Legacy web UI compatibility alias for Clarify turns.
-pub const LEGACY_CLARIFY_PATH: &str = "/api/clarify";
 /// Maximum request body accepted by `POST /v1/clarify` (32 KiB).
 pub const MAX_CLARIFY_BODY_BYTES: usize = 32 * 1024;
 /// Maximum prompt Unicode scalar values forwarded into the Clarify meta-prompt.
@@ -542,7 +540,7 @@ mod tests {
         .to_string();
 
         let resp = route_with_clarify_backend(
-            &post_req(LEGACY_CLARIFY_PATH, Some("clarify-secret-token-1234567890abcdef"), &body),
+            &post_req(CLARIFY_PATH, Some("clarify-secret-token-1234567890abcdef"), &body),
             &snap,
             Some(&backend),
             Some(&token),

@@ -428,3 +428,84 @@ fn schedule_busy_retry_expires_between_tick_and_dispatch() {
             .contains("timed out waiting for console admission")
     );
 }
+
+#[test]
+fn expired_core_and_durable_schedules_do_not_dispatch_or_mark_journal_unknown() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct DurableCount(Arc<AtomicUsize>);
+    impl ScheduleDispatcher for DurableCount {
+        fn durable_claim(&self) -> bool {
+            true
+        }
+        fn dispatch(&self, _: &DueScheduleRun) -> Result<String, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok("unexpected".into())
+        }
+    }
+
+    let dir = crate::storage::tests::temp_root("schedule-expired-core-durable");
+    let path = dir.join(SCHEDULES_FILE_NAME);
+    let store = ScheduleStore::open(&path).unwrap();
+    let id = create_console(&store);
+    let (_, mut run) = store.run_now(&id, 2).unwrap();
+    run.core_id = Some("nonexistent-core-must-not-run".into());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let svc = ScheduleService::new(store, Box::new(DurableCount(Arc::clone(&calls))));
+    svc.lock_retries()
+        .busy_since
+        .insert(run.occurrence_id.clone(), 2);
+    let timeout = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT;
+    let started = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    let report = svc.dispatch_runs(
+        vec![run.clone()],
+        2 + timeout.as_millis() as i64 - 1000,
+        started,
+        Default::default(),
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        (report.failed, report.succeeded, report.deferred_busy),
+        (1, 0, 0)
+    );
+    let row = svc.store().get(&id).unwrap().unwrap();
+    assert!(
+        row.last_outcome
+            .unwrap()
+            .contains("timed out waiting for schedule admission")
+    );
+    // Unsubmitted admission expiry must never leave an OutcomeUnknown ticket in execution-journal.json.
+    let journal_file = dir.join("execution-journal.json");
+    if journal_file.exists() {
+        let text = std::fs::read_to_string(&journal_file).unwrap_or_default();
+        assert!(
+            !text.contains("outcome_unknown") && !text.contains("OutcomeUnknown"),
+            "unexpected OutcomeUnknown in execution-journal.json: {text}"
+        );
+    }
+    // Also exercise post-reservation ticket release directly via store.reserve_execution + receipts::settle.
+    let mut run2 = run.clone();
+    run2.occurrence_id = "occ-expire-after-reserve".into();
+    let ticket = svc
+        .store()
+        .reserve_execution(&run2)
+        .unwrap()
+        .expect("fresh ticket");
+    let expired: std::thread::Result<Result<String, String>> =
+        Ok(Err(schedule_output::admission_timeout(ExecutionMode::Direct).into()));
+    receipts::settle(ticket, &expired, ExecutionMode::Direct).unwrap();
+    let jtext = std::fs::read_to_string(&journal_file).unwrap_or_default();
+    assert!(
+        !jtext.contains("outcome_unknown") && !jtext.contains("OutcomeUnknown"),
+        "unexpected OutcomeUnknown in execution-journal.json: {jtext}"
+    );
+    // Re-reserving the same occurrence must succeed with a fresh ticket, proving release.
+    let re_reserved = svc
+        .store()
+        .reserve_execution(&run2)
+        .expect("re-reserve must not fail with Backlogged/Conflict")
+        .expect("released ticket must allow a fresh reservation");
+    re_reserved.release().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -97,8 +97,8 @@ function routeContext() {
 
 test("Thinking & Telemetry shows the executed provider/model instead of the pre-route guess", () => {
   const ctx = routeContext();
-  // Before the daemon resolves a route, Auto keeps the pre-route estimate.
-  assert.match(ctx.getLiveRoutingTelemetry().modelChip, /^Auto → Gemini \(pace-aware\)$/);
+  // Before the daemon resolves a route, Auto stays pending.
+  assert.match(ctx.getLiveRoutingTelemetry().modelChip, /^Auto · awaiting decision$/);
 
   // `Session · <model>` status event from the stream resolves the executed route.
   const route = ctx.fwRouteFromTraceEvent({ kind: "status", title: "Session · claude-sonnet-5-5", detail: "claude-sonnet-5-5" });
@@ -127,9 +127,9 @@ test("Thinking & Telemetry shows the executed provider/model instead of the pre-
 });
 
 test("live trace ingestion and the finished reply footer both apply the executed route", () => {
-  const ingest = section("function ingestTraceEvent(raw) {", "if (kind === \"done\") {");
+  const ingest = section("function ingestTraceEvent(raw) {", "function acceptTrace(item, seq)");
   assert.match(ingest, /fwRouteFromTraceEvent\(/);
-  assert.match(ingest, /fwResolvedRoute = /);
+  assert.match(ingest, /if \(turn\.key === fwViewedTurnKey\(\)\) fwResolvedRoute = turn\.route;/);
   const footer = section("function createReplyActivityDetails(snap, meta) {", "const extraThink");
   assert.match(footer, /fwApplyRouteToTelemetryLines\(/);
   assert.match(footer, /meta\.provider \|\| meta\.model/);

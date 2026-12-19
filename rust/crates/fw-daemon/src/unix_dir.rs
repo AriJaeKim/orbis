@@ -1,4 +1,4 @@
-//! Descriptor-relative operations for Unix quarantine cleanup.
+//! Descriptor-relative operations for Unix file staging and quarantine cleanup.
 use std::{
     ffi::{CStr, CString, OsStr, OsString},
     fs::File,
@@ -67,6 +67,40 @@ fn open_child(parent: &File, name: &OsStr, flags: libc::c_int) -> io::Result<Fil
     }
     // SAFETY: openat returned a fresh owned descriptor, transferred exactly once.
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Stage and publish relative to one descriptor, even if an ancestor is renamed.
+pub(crate) fn atomic_private(parent: &Path, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    let dir = open_root(parent)?;
+    use rustix::fs::{Mode, OFlags, openat, renameat};
+    let target = component(name)?;
+    let temp = format!(".fw-{}.tmp", crate::storage::nonce()?);
+    let source = component(OsStr::new(&temp))?;
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut file = File::from(openat(
+        &dir,
+        source.as_c_str(),
+        flags,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        let pinned = dir.metadata()?;
+        let current = open_root(parent)?.metadata()?;
+        if (current.dev(), current.ino()) != (pinned.dev(), pinned.ino()) {
+            return Err(io::Error::other("media directory replaced"));
+        }
+        renameat(&dir, source.as_c_str(), &dir, target.as_c_str())?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = unlink(&dir, OsStr::new(&temp), &file);
+    }
+    result?;
+    dir.sync_all()
 }
 
 // Linux bind mounts can share st_dev with their parent. Compare mount IDs
@@ -245,5 +279,33 @@ fn worktree_unlink_rejects_name_swapped_after_open() {
     assert_eq!(std::fs::read(&child).unwrap(), b"replacement");
     unlink(&parent, OsStr::new("old"), &pinned).unwrap();
     std::fs::remove_file(child).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn unix_dir_staging_is_private_and_replaces_only_the_named_entry() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("orbis-stage-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let target = root.join("media");
+    let other = root.join("other");
+    atomic_private(&root, OsStr::new("other"), b"unchanged").unwrap();
+    symlink(&other, &target).unwrap();
+    atomic_private(&root, OsStr::new("media"), b"payload").unwrap();
+    assert_eq!(std::fs::read(&other).unwrap(), b"unchanged");
+    assert_eq!(std::fs::read(&target).unwrap(), b"payload");
+    assert_eq!(
+        target.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(atomic_private(&root, OsStr::new("../escape"), b"x").is_err());
+    assert!(atomic_private(&root, OsStr::new("."), b"x").is_err());
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+    std::fs::remove_file(target).unwrap();
+    std::fs::remove_file(other).unwrap();
     std::fs::remove_dir(root).unwrap();
 }

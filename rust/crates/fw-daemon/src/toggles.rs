@@ -21,12 +21,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Mutex,
 };
 
 mod approval;
 mod providers;
 mod routes;
+mod safety_guardrails;
 mod sharing;
 mod state;
 mod store;
@@ -37,10 +38,12 @@ pub use approval::{
     AdversarialReviewSignOff, MultiFamilyApprovalConfig, MultiFamilyApprovalDecision,
     MultiFamilyApprovalPatch, canonical_agent_family, evaluate_multi_family_approval,
 };
+pub(crate) use providers::validate_pacing_mode;
 pub use providers::{
     ProviderPacingPatch, ProviderPacingSettings, ProviderTogglePatch, ProviderToggleSettings,
 };
-pub(crate) use routes::respond_toggles;
+pub(crate) use routes::{map_toggle_error, pace_models, respond_toggles};
+pub use safety_guardrails::{SafetyGuardrailsConfig, SafetyGuardrailsPatch};
 pub use sharing::{
     FleetCapability, FleetSharingConfig, FleetSharingPatch, PeerSharingOverrides,
     PeerSharingOverridesPatch,
@@ -73,8 +76,10 @@ pub const MAX_DAILY_CU_CAP: f64 = 3000.0;
 pub const MAX_FLEET_SHARING_PEERS: usize = 64;
 /// Maximum length of a validated Tailscale peer key (`[a-zA-Z0-9._-]{1,128}`).
 pub const MAX_PEER_KEY_LEN: usize = 128;
-/// Maximum allowed concurrent stream cap in `provider_pacing`.
-pub const MAX_PACING_STREAMS: u64 = 64;
+/// Maximum new stream limit across delegation, provider pacing and Provider Connect.
+pub const MAX_PARALLEL_STREAMS: u64 = 64;
+/// Compatibility name for callers of the pacing API.
+pub use MAX_PARALLEL_STREAMS as MAX_PACING_STREAMS;
 /// Maximum length of a validated default schedule provider.
 pub const MAX_SCHEDULE_PROVIDER_LEN: usize = 32;
 /// Maximum length of a validated default schedule model.

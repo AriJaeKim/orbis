@@ -67,6 +67,8 @@ fn delegate_lifecycle_and_state_transitions_are_enforced() {
         .unwrap();
     assert_eq!(done.state, DelegateState::Completed);
     assert_eq!(done.summary.as_deref(), Some("all tests green"));
+    assert_eq!(done.started_at, Some(t1.to_rfc3339()));
+    assert_eq!(done.updated_at, t3.to_rfc3339());
     assert_eq!(store.get_delegate("del-1").unwrap(), done);
 
     // Terminal states reject further transitions.
@@ -137,7 +139,7 @@ fn malformed_json_wrong_schema_and_id_mismatch_fail_closed() {
     ));
     fs::remove_file(store.threads_dir().join("real-id.json")).unwrap();
 
-    // Unknown field on delegate envelope fails closed
+    // New envelope fields are compatible. Known delivery flags still require a terminal run.
     fs::write(
         store.delegates_dir().join("del-bad.json"),
         concat!(
@@ -149,6 +151,14 @@ fn malformed_json_wrong_schema_and_id_mismatch_fail_closed() {
         .as_bytes(),
     )
     .unwrap();
+    assert_eq!(
+        store.get_delegate("del-bad").unwrap().state,
+        DelegateState::Working
+    );
+    let path = store.delegates_dir().join("del-bad.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["pending_delivery"] = serde_json::json!(true);
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
     assert!(matches!(
         store.get_delegate("del-bad"),
         Err(StoreError::Corrupt(_))
@@ -172,7 +182,17 @@ fn compact_settled_delegate_preview_preserves_failed_diagnostics_and_compacts_se
         worktree: None,
         state,
         summary,
+        started_at: None,
         updated_at: "2026-12-09T12:00:00Z".into(),
+        execution_role: fw_contract::delegation_contract::ExecutionRole::Worker,
+        seat_id: None,
+        root_task_id: None,
+        parent_run_id: None,
+        delegation_depth: fw_contract::delegation_contract::MAX_DELEGATION_DEPTH,
+        capability_grant: fw_contract::delegation_contract::CapabilityGrant::WORKER_DEFAULT,
+        task_packet: None,
+        prompt_fingerprint: None,
+        result_receipt: None,
     };
 
     // 1. Completed delegate with long ASCII summary is compacted to <= SETTLED_PREVIEW_MAX_CHARS.
@@ -225,14 +245,11 @@ fn compact_settled_delegate_preview_preserves_failed_diagnostics_and_compacts_se
         "FATAL: build failed at crate::threads:42\n{}",
         "backtrace frame -> ".repeat(250)
     );
-    let failed = make_delegate(DelegateState::Failed, Some(full_error.clone()));
-    for limit in [SETTLED_PREVIEW_MAX_CHARS, TINY_MAX_CHARS, 0] {
-        let kept = compact_settled_delegate_preview(&failed, limit);
-        assert_eq!(
-            kept.summary.as_deref(),
-            Some(full_error.as_str()),
-            "Failed delegate diagnostics must NEVER be truncated at limit={limit}"
-        );
+    for state in [DelegateState::Failed, DelegateState::Blocked] {
+        let diagnostic = make_delegate(state, Some(full_error.clone()));
+        for limit in [SETTLED_PREVIEW_MAX_CHARS, TINY_MAX_CHARS, 0] {
+            assert_eq!(compact_settled_delegate_preview(&diagnostic, limit), diagnostic);
+        }
     }
 
     // 6. Non-settled runs (Starting, Working) are not truncated.

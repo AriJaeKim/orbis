@@ -25,7 +25,7 @@ pub const DEFAULT_T3_CODE_PORT: u16 = 3773;
 /// Default loopback port for Ollama.
 pub const DEFAULT_OLLAMA_PORT: u16 = 11434;
 
-/// Loopback service ports probed on `127.0.0.1` for `/v1/live` and `/api/live`.
+/// Loopback service ports probed on `127.0.0.1` for `/v1/live`.
 pub const LOCAL_SERVICE_PORTS: &[(&str, u16)] = &[
     ("bonsai", DEFAULT_BONSAI_PORT),
     ("qwen4_local", DEFAULT_LOCAL_LLM_PORT),
@@ -33,7 +33,7 @@ pub const LOCAL_SERVICE_PORTS: &[(&str, u16)] = &[
     ("ollama", DEFAULT_OLLAMA_PORT),
 ];
 
-/// Loopback TCP probe status for one local service in `/v1/live` / `/api/live`.
+/// Loopback TCP probe status for one local service in `/v1/live`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LocalServiceStatus {
     pub up: bool,
@@ -41,7 +41,7 @@ pub struct LocalServiceStatus {
     pub latency_ms: Option<f64>,
 }
 
-/// Pluggable local loopback service prober for `/v1/live` and `/api/live`.
+/// Pluggable local loopback service prober for `/v1/live`.
 pub trait ServiceProbeBackend: Send + Sync {
     fn probe_services(&self) -> BTreeMap<String, LocalServiceStatus>;
 }
@@ -217,12 +217,20 @@ impl LocalProviderTester {
         env_var: &str,
         started: Instant,
     ) -> ProviderTestResult {
-        let installed = binaries.iter().any(|bin| find_on_path(bin));
+        let agy = provider == "gemini" && crate::gemini::cli_path().is_some();
+        let installed = agy || binaries.iter().any(|bin| find_on_path(bin));
+        let skill = self.skill_dir.as_deref();
         let oauth_ready = installed
-            && self
-                .skill_dir
-                .as_deref()
-                .is_some_and(|dir| crate::http::provider_cli_oauth_ready(dir, provider));
+            && (provider != "gemini" || agy || find_on_path("agy"))
+            && skill.is_none_or(|dir| crate::http::provider_cli_oauth_ready(dir, provider))
+            && (crate::t3_provider::native_oauth_ready(provider)
+                || skill
+                    .map(crate::t3_quota::T3QuotaConfig::load)
+                    .transpose()
+                    .is_ok_and(|quota| {
+                        crate::t3_provider::discover(provider, Some(&quota.unwrap_or_default()))
+                            .is_ok_and(|auth| auth.is_some_and(|a| a.oauth_ready()))
+                    }));
         let env_set = std::env::var_os(env_var).is_some_and(|v| !v.is_empty());
         probe_cli_presence(
             provider,
@@ -336,7 +344,7 @@ pub(super) fn probe_cli_presence(
     }
 }
 
-fn find_on_path(bin: &str) -> bool {
+pub(crate) fn find_on_path(bin: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };

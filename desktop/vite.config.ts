@@ -7,7 +7,7 @@ const DEV_PORT = 1420;
 export default defineConfig({
   plugins: [react()],
   clearScreen: false,
-  server: { port: DEV_PORT, strictPort: true, watch: { ignored: ["**/src-tauri/**"] } },
+  server: { host: "localhost", port: DEV_PORT, strictPort: true, watch: { ignored: ["**/src-tauri/**"] } },
   build: { target: ["es2021", "safari14"], outDir: "dist", emptyOutDir: true },
   test: { environment: "node", include: ["src/**/*.test.{ts,tsx}"] },
 });

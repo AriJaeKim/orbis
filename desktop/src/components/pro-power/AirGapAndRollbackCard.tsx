@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import {
   isSnapshotCryptographicallyVerified,
   isValidAirGapReceipt,
@@ -12,6 +13,7 @@ import type {
 } from "./types";
 
 export interface AirGapAndRollbackCardProps {
+  airGapControl?: ReactNode;
   airGapMode: boolean;
   airGapReceipt?: AirGapDispatcherReceipt | null;
   airGapStatus?: AirGapDispatcherStatus;
@@ -27,6 +29,7 @@ export interface AirGapAndRollbackCardProps {
 
 export function AirGapAndRollbackCard({
   airGapMode,
+  airGapControl,
   airGapReceipt = null,
   airGapStatus: explicitAirGapStatus,
   snapshot,
@@ -50,10 +53,11 @@ export function AirGapAndRollbackCard({
         <div>
           <h2 id="pp-airgap-heading">Offline Air-Gap &amp; Rollback Snapshot Guard</h2>
           <p className="muted small">
-            Request local-only GPU and local model dispatch enforcement and verify last-known-good rollback backups via host receipts.
+            {airGapControl ? "Save a local-only routing preference. Cloud dispatch may still be active."
+              : "Request local-only GPU and local model dispatch enforcement and verify last-known-good rollback backups via host receipts."}
           </p>
         </div>
-        {airGapStatus === "enforced" && hasConfirmedEnforcement ? (
+        {airGapControl ? null : airGapStatus === "enforced" && hasConfirmedEnforcement ? (
           <span
             className="badge pp-badge-airgap"
             role="status"
@@ -104,7 +108,7 @@ export function AirGapAndRollbackCard({
         )}
       </div>
 
-      <div
+      {airGapControl ?? <div
         className={`pp-airgap-box ${
           hasConfirmedEnforcement &&
           (airGapStatus === "enforced" ||
@@ -140,7 +144,7 @@ export function AirGapAndRollbackCard({
                     ? "Dispatcher rejected Air-Gap enforcement. External cloud dispatch may still be active."
                     : "External cloud providers permitted within pacing caps. Enable Air-Gap to request local-only compute isolation."}
         </p>
-      </div>
+      </div>}
 
       <div className="pp-section-block">
         <div className="pp-card-head">

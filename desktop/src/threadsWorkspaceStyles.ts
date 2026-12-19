@@ -38,3 +38,11 @@ export const BADGE_PILL_STYLE: CSSProperties = {
   fontWeight: 600,
   fontVariantNumeric: "tabular-nums",
 };
+
+export const HEADER_ROW_STYLE: CSSProperties = {
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "space-between",
+  gap: "8px",
+  flexWrap: "wrap",
+};

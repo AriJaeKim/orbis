@@ -51,6 +51,38 @@ impl fmt::Display for ProjectScope<'_> {
     }
 }
 
+/// Check the selected index on a lexical miss without scanning text or fetching payloads.
+pub(crate) fn has_rows(
+    db: &std::path::Path,
+    project: Option<&str>,
+    engine: crate::dynamic_rag::RagEngineKind,
+) -> bool {
+    use crate::dynamic_rag::RagEngineKind;
+    use std::time::{Duration, Instant};
+    const PRESENCE_BUDGET_MS: u64 = 25;
+    let deadline = Instant::now() + Duration::from_millis(PRESENCE_BUDGET_MS);
+    let Some(conn) = super::open_readonly_sqlite(db, deadline) else {
+        return false;
+    };
+    let tables: &[&str] = match engine {
+        RagEngineKind::SymbolAst => &["symbols", "symbols_fts"],
+        RagEngineKind::TreeIndex => &["fw_doc_files"],
+        RagEngineKind::Hybrid => &["symbols", "fw_doc_files", "chunks", "symbols_fts"],
+        _ => return false,
+    };
+    tables.iter().any(|table| {
+        let cols = super::load_table_columns(&conn, table);
+        if cols.is_empty() {
+            return false;
+        }
+        let source = super::first_col(&cols, &["repo", "root", "source"]);
+        let scope = ProjectScope::new(source, "", project);
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {scope})");
+        conn.query_row(&sql, scope.params(&[], &[]).as_slice(), |row| row.get(0))
+            .unwrap_or(false)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{MAX_QUERY_TOP_K, query_scoped_terms, tests::SYMBOL_SCHEMA};

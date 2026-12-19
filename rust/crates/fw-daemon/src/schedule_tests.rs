@@ -33,6 +33,31 @@ mod schedule_routes {
     }
 
     #[test]
+    fn schedule_rejects_pinned_bonsai_qwen_on_create_and_partial_patch() {
+        let dir = crate::storage::tests::temp_root("bonsai-pin");
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(RecordOnlyDispatcher));
+        let mut input: Value = serde_json::from_slice(&hourly_schedule("bonsai")).unwrap();
+        input["provider"] = json!("Bonsai");
+        input["model"] = json!("Qwen4-35b");
+        input["use_schedule_provider"] = json!(true);
+        let rejected = |r: Response| {
+            assert_eq!(r.status, 400, "{}", body(&r));
+            assert_eq!(body(&r)["error"]["code"], "cannot_pin_bonsai_to_qwen_model");
+        };
+        rejected(send_schedules(
+            &access,
+            &post(SCHEDULES_PATH, &schedule_auth(), input.to_string().as_bytes()),
+        ));
+        input["use_schedule_provider"] = json!(false);
+        let row = create_schedule(&access, input.to_string().as_bytes());
+        let id = row["id"].as_str().unwrap();
+        rejected(patch(&access, id, json!({"use_schedule_provider": true})));
+        let valid = patch(&access, id, json!({"use_schedule_provider": true, "model": "bonsai-27b"}));
+        assert_eq!(valid.status, 200);
+        rejected(patch(&access, id, json!({"model": "qwen4-35b"})));
+    }
+
+    #[test]
     fn schedule_legacy_persistence_defaults_and_explicit_modes() {
         let dir = crate::storage::tests::temp_root("legacy-mode");
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(RecordOnlyDispatcher));
@@ -75,6 +100,7 @@ mod schedule_routes {
     }
 
     include!("schedule_busy_tests.rs");
+    include!("schedule_starter_tests.rs");
 
     #[test]
     fn schedule_compute_survives_storage_and_controls_console_delegate_and_direct() {
@@ -95,8 +121,7 @@ mod schedule_routes {
             .with_prompt_executor(Arc::new(Echo))
             .with_live_services(delegate_guards::healthy())
             .with_auto_policy(AutoPolicyStore::new(&dir));
-        let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(Echo))
-            .with_cloud_fallback_snapshot(Arc::new(delegate_snapshot));
+        let dispatcher = schedule_fixture(Arc::new(Echo));
         server.attach_schedule_routes(&dispatcher.routes, svc.clone(), None);
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let service = access.service().unwrap();
@@ -117,7 +142,8 @@ mod schedule_routes {
             result
         };
         assert!(run().contains("codex gpt-6.3-astra high"));
-        assert_eq!(svc.get_thread("main-console").unwrap().messages.len(), 2);
+        assert_eq!(svc.get_thread(&crate::threads::scheduled_work_thread_id(id)).unwrap().messages.len(), 2);
+        assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
         assert_eq!(patch(&access, id, json!({"execution_mode":"delegate","compute":{"merge_conflict":true}})).status, 200);
         run();
         assert_eq!(stub.recorded_runs()[0].model, "gpt-6.3-astra");
@@ -131,7 +157,7 @@ mod schedule_routes {
         mode: &str,
         rule: &str,
         providers: Value,
-        status: u16,
+        response: Result<u16, &str>,
     ) -> (String, Vec<String>, Arc<SessionService>) {
         struct Cloud(crate::project_rules::Source);
         impl PromptExecutor for Cloud {
@@ -182,7 +208,7 @@ mod schedule_routes {
             .with_live_services(delegate_guards::healthy())
             .with_auto_policy(AutoPolicyStore::new(&dir));
         let (dispatcher, requests) = crate::web_host_routes::tests::schedule_test_harness(
-            status,
+            response,
             Arc::new(delegate_snapshot),
         );
         server.attach_schedule_routes(&dispatcher.routes, svc.clone(), None);
@@ -205,11 +231,8 @@ mod schedule_routes {
             .unwrap()
             .last_outcome
             .unwrap();
-        assert_eq!(
-            report.succeeded,
-            usize::from(status != 403),
-            "{mode}: {result}"
-        );
+        let expected = usize::from(!matches!(response, Ok(403 | 503)));
+        assert_eq!(report.succeeded, expected, "{mode}: {result}");
         (result, requests(), svc)
     }
 
@@ -219,11 +242,11 @@ mod schedule_routes {
             "console",
             "Deploy to production per the project rule",
             json!([]),
-            200,
+            Ok(200),
         );
         assert!(out.contains("codex gpt-6.3-astra 1"), "{out}");
         assert!(local.is_empty());
-        let (_, local, _) = run_project_tick("console", "Follow the project rule", json!([]), 200);
+        let (_, local, _) = run_project_tick("console", "Follow the project rule", json!([]), Ok(200));
         assert_eq!(local.len(), 1);
         assert_eq!(local[0].matches("the project rule").count(), 1);
     }
@@ -232,7 +255,7 @@ mod schedule_routes {
     fn schedule_compute_filters_local_and_cloud_before_ranking() {
         for mode in ["console", "delegate"] {
             let (out, local, svc) =
-                run_project_tick(mode, "Follow the project rule", json!(["claude"]), 200);
+                run_project_tick(mode, "Follow the project rule", json!(["claude"]), Ok(200));
             assert!(local.is_empty());
             if mode == "console" {
                 assert!(out.contains("claude ") && out.ends_with(" 1"), "{out}");
@@ -251,7 +274,7 @@ mod schedule_routes {
                 mode,
                 "Follow the project rule",
                 json!(["qwen4", "claude"]),
-                503,
+                Err("failed to connect to 127.0.0.1"),
             );
             assert_eq!(local.len(), 1);
             assert_eq!(local[0].matches("the project rule").count(), 1);
@@ -276,15 +299,18 @@ mod schedule_routes {
 
     #[test]
     fn schedule_compute_never_retries_a_loopback_refusal() {
-        for mode in ["console", "delegate"] {
-            let (out, local, svc) =
-                run_project_tick(mode, "Follow the project rule", json!([]), 403);
-            assert_eq!(local.len(), 1);
-            if mode == "console" {
-                assert!(out.contains("forbidden_model"), "{out}");
-            } else {
-                assert!(out.contains("loopback_request_rejected"), "{out}");
-                assert_eq!(svc.list_delegates(10).unwrap().len(), 1);
+        for (status, console, delegate) in [
+            (403, "forbidden_model", "loopback_request_rejected"),
+            (503, "prompt_executor_unavailable", "loopback_response_failed"),
+        ] {
+            for mode in ["console", "delegate"] {
+                let (out, local, svc) = run_project_tick(
+                    mode, "Follow the project rule", json!(["qwen4", "claude"]), Ok(status),
+                );
+                assert_eq!(local.len(), 1);
+                let expected = if mode == "console" { console } else { delegate };
+                assert!(out.contains(expected), "{out}");
+                assert_eq!(svc.list_delegates(10).unwrap().len(), usize::from(mode == "delegate"));
             }
         }
     }
@@ -297,8 +323,7 @@ mod schedule_routes {
         let server = LoopbackServer::bind(0, Some(bearer()))
             .unwrap()
             .with_prompt_executor(reply.clone());
-        let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
-            .with_cloud_fallback_snapshot(Arc::new(|| Some((json!({}), json!({})))));
+        let dispatcher = schedule_fixture(reply);
         server.attach_schedule_routes(&dispatcher.routes, svc.clone(), None);
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let service = access.service().unwrap();
@@ -326,8 +351,15 @@ mod schedule_routes {
             }
             service.request_run(id, 1).unwrap();
             assert_eq!(service.drain_pending(1).succeeded, 1);
+            assert_eq!(svc.get_thread(&crate::threads::scheduled_work_thread_id(id)).unwrap().messages.len(), 2);
         }
-        assert_eq!(svc.get_thread("main-console").unwrap().messages.len(), 6);
+        assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
+    }
+
+    fn schedule_fixture(exec: Arc<dyn PromptExecutor>) -> PromptExecutorScheduleDispatcher {
+        PromptExecutorScheduleDispatcher::new(exec)
+            .with_schedule_test_memory()
+            .with_cloud_fallback_snapshot(Arc::new(delegate_snapshot))
     }
 
     fn delegate_snapshot() -> Option<(Value, Value)> {
@@ -341,7 +373,7 @@ mod schedule_routes {
     }
 
     #[test]
-    fn schedule_delegate_guards_preserve_auto_intent_and_orchestrator_exemption() {
+    fn schedule_delegate_resource_guards_apply_to_orchestrators_and_inherited_auto() {
         struct Stale;
         impl crate::live_routes::PrSnapshotBackend for Stale {
             fn pr_snapshot(&self, _: Option<&std::path::Path>, now: DateTime<Utc>, _: bool)
@@ -365,13 +397,14 @@ mod schedule_routes {
             let server = LoopbackServer::bind(0, Some(bearer())).unwrap()
                 .with_live_services(delegate_guards::healthy().with_pr_snapshot(Arc::new(Stale)))
                 .with_auto_policy(AutoPolicyStore::new(&dir));
-            let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(Reply("unused".into())))
-                .with_toggle_store(toggles)
-                .with_cloud_fallback_snapshot(Arc::new(delegate_snapshot));
+            let dispatcher = schedule_fixture(Arc::new(Reply("unused".into())))
+                .with_toggle_store(toggles);
             server.attach_schedule_routes(&dispatcher.routes, Arc::new(svc), None);
             let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
             let service = access.service().unwrap();
-            for (name, provider, allowed) in [("ordinary", "auto", false), ("Neon", "auto", true), ("explicit", "codex", true)] {
+            for (name, provider, allowed) in [
+                ("ordinary", "auto", false), ("Neon", "auto", false), ("explicit", "codex", true),
+            ] {
                 let mut create: Value = serde_json::from_slice(&hourly_schedule(name)).unwrap();
                 create["execution_mode"] = json!("delegate");
                 create["provider"] = json!(provider);
@@ -412,9 +445,8 @@ mod schedule_routes {
             .unwrap()
             .with_live_services(delegate_guards::healthy())
             .with_auto_policy(AutoPolicyStore::new(&dir));
-        let dispatcher = PromptExecutorScheduleDispatcher::new(reply)
-            .with_toggle_store(toggles)
-            .with_cloud_fallback_snapshot(Arc::new(delegate_snapshot));
+        let dispatcher = schedule_fixture(reply)
+            .with_toggle_store(toggles);
         server.attach_schedule_routes(&dispatcher.routes, Arc::new(svc), None);
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let service = access.service().unwrap();
@@ -452,7 +484,7 @@ mod schedule_routes {
     fn schedule_calibration_forces_direct_and_retains_report() {
         let dir = crate::storage::tests::temp_root("schedule-calibration");
         let report = json!({"stall_count":0, "models":[{"provider":"codex","model":"gpt-6.2-sol","tier":"standard","samples":10,"passed":8,"tool_calling":true}]}).to_string();
-        let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(Reply(report.clone())))
+        let dispatcher = schedule_fixture(Arc::new(Reply(report.clone())))
             .with_toggle_store(ToggleStore::new(&dir));
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let mut create: Value = serde_json::from_slice(&hourly_schedule("calibration")).unwrap();
@@ -488,7 +520,7 @@ mod schedule_routes {
         }
         let dir = crate::storage::tests::temp_root("schedule-direct-retry");
         let dispatcher =
-            PromptExecutorScheduleDispatcher::new(Arc::new(Transient(AtomicUsize::new(0))));
+            schedule_fixture(Arc::new(Transient(AtomicUsize::new(0))));
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let row = create_schedule(&access, &hourly_schedule("retry"));
         let id = row["id"].as_str().unwrap();
@@ -572,7 +604,7 @@ mod schedule_routes {
     #[test]
     fn schedule_output_limit_survives_disk_and_http_detail() {
         let dir = crate::storage::tests::temp_root("schedule-output-cap");
-        let dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(Reply("🪐".repeat(20000))));
+        let dispatcher = schedule_fixture(Arc::new(Reply("🪐".repeat(20000))));
         let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
         let mut create: Value = serde_json::from_slice(&hourly_schedule("limit")).unwrap();
         create["execution_mode"] = json!("direct");
@@ -659,6 +691,8 @@ mod schedule_routes {
         }
     }
 
+    include!("schedule_tests/cli_exit.rs");
+
     #[test]
     fn schedule_console_delegate_direct_output_and_replay() {
         let (dir, svc, stub) = session_harness();
@@ -680,8 +714,7 @@ mod schedule_routes {
             .unwrap()
             .with_prompt_executor(reply.clone());
         let open = || {
-            let dispatcher = PromptExecutorScheduleDispatcher::new(reply.clone())
-                .with_cloud_fallback_snapshot(Arc::new(|| Some((json!({}), json!({})))));
+            let dispatcher = schedule_fixture(reply.clone());
             server.attach_schedule_routes(&dispatcher.routes, svc.clone(), None);
             ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher))
         };
@@ -721,62 +754,33 @@ mod schedule_routes {
         assert_eq!(first["run_history"][0]["output"], text);
         assert!(first["last_outcome"].as_str().unwrap().len() <= 256);
         assert_eq!(first["last_outcome"], first["run_history"][0]["summary"]);
-        assert!(
-            !body(&send_schedules(
-                &access,
-                &get(SCHEDULES_PATH, &schedule_auth())
-            ))["schedules"][0]["run_history"][0]
-                .as_object()
-                .unwrap()
-                .contains_key("output")
-        );
-        assert!(
-            !std::fs::read_to_string(dir.join("schedules.json"))
-                .unwrap()
-                .contains("output\":")
-        );
-        assert_eq!(
-            patch(&access, id, json!({"target_thread_id":"second"})).status,
-            200
-        );
+        let first_run = &body(&send_schedules(&access, &get(SCHEDULES_PATH, &schedule_auth())))
+            ["schedules"][0]["run_history"][0];
+        assert!(!first_run.as_object().unwrap().contains_key("output"));
+        assert!(!std::fs::read_to_string(dir.join("schedules.json")).unwrap().contains("output\":"));
+        assert_eq!(patch(&access, id, json!({"target_thread_id":"second"})).status, 200);
         run();
-        for thread in ["main-console", "second"] {
+        let sched_tid = crate::threads::scheduled_work_thread_id(id);
+        for thread in [sched_tid.as_str(), "second"] {
             let messages = svc.get_thread(thread).unwrap().messages;
             assert_eq!(messages.len(), 2);
-            assert!(messages[0].content.contains("Scheduled: daily"));
-            assert!(messages[0].content.contains("sweep the queue"));
+            assert!(messages[0].content.contains("Scheduled: daily") && messages[0].content.contains("sweep the queue"));
             assert_eq!(messages[1].content, text);
         }
-        assert!(
-            svc.get_thread("main-console").unwrap().messages[0]
-                .content
-                .contains(&queued.run_history[0].occurrence_id)
-        );
+        assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
+        assert!(svc.get_thread(&sched_tid).unwrap().messages[0].content.contains(&queued.run_history[0].occurrence_id));
         stub.set_behavior(crate::runner::StubBehavior::CompleteImmediately {
             summary: "delegate\nreply".into(),
         });
-        assert_eq!(
-            patch(
-                &access,
-                id,
-                json!({"execution_mode":"delegate","provider":"codex","model":"gpt-6.2-sol"})
-            )
-            .status,
-            200
-        );
+        let del_patch = json!({"execution_mode":"delegate","provider":"codex","model":"gpt-6.2-sol"});
+        assert_eq!(patch(&access, id, del_patch).status, 200);
         run();
         assert_eq!(stub.recorded_runs().len(), 1);
         assert_eq!(stub.recorded_runs()[0].parent_thread_id, "second");
         assert_eq!(detail()["run_history"][2]["output"], "delegate\nreply");
-        assert_eq!(
-            patch(&access, id, json!({"execution_mode":"direct"})).status,
-            200
-        );
+        assert_eq!(patch(&access, id, json!({"execution_mode":"direct"})).status, 200);
         run();
-        assert_eq!(
-            detail()["run_history"][3]["output"],
-            format!("[codex/fake] {text}")
-        );
+        assert_eq!(detail()["run_history"][3]["output"], format!("[codex/fake] {text}"));
         let messages = svc.get_thread("second").unwrap().messages;
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[2].role, "delegate");

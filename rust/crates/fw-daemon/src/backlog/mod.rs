@@ -1,16 +1,29 @@
+#![forbid(unsafe_code)]
+
 //! Local queue authority. Reconciliation accepts observations, never infers completion from absence.
+mod queue;
+pub(crate) use queue::QueueSync;
 mod routes;
+pub(crate) mod scheduled_actions;
+mod scheduled_work;
 mod schema;
 mod snapshot;
 #[cfg(test)]
 mod tests;
 pub(crate) use routes::{respond, save_prompt};
+pub use scheduled_work::{Backlogged, enqueue_scheduled, schedule_source};
 pub use snapshot::{Document, backlog_documents};
+pub(crate) use snapshot::ActiveBacklogRow;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::{path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
 
 #[derive(Debug, PartialEq)]
 pub enum Error {
@@ -30,26 +43,12 @@ impl From<rusqlite::Error> for Error {
 }
 type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Debug, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Entry {
-    #[serde(alias = "project_id")]
-    pub repo: String,
-    #[serde(alias = "prompt")]
-    pub title: String,
-    pub priority: Option<String>,
-    pub status: Option<String>,
-    pub owner: Option<String>,
-    pub source: Option<String>,
-    pub branch: Option<String>,
-    pub worktree: Option<String>,
-    pub pr_number: Option<i64>,
-    pub head_sha: Option<String>,
-    pub notes: Option<String>,
-}
+pub use fw_contract::work::BacklogEntry as Entry;
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalReceipt {
+    #[serde(deserialize_with = "schema::receipt_kind")]
     pub kind: String,
     pub reference: String,
     pub at: DateTime<Utc>,
@@ -83,7 +82,9 @@ fn blank(s: &str) -> bool {
 }
 
 const MAX_TITLE_BYTES: usize = crate::feature_requests::MAX_PROMPT_BYTES;
-const MAX_NOTES_BYTES: usize = 8192;
+const SCHEDULE_NOTES_HEADER_OVERHEAD_BYTES: usize = 512;
+const MAX_NOTES_BYTES: usize =
+    crate::schedules::MAX_PROMPT_BYTES + SCHEDULE_NOTES_HEADER_OVERHEAD_BYTES;
 const MAX_REPO_BYTES: usize = 256;
 const MAX_OWNER_BYTES: usize = 128;
 const MAX_SOURCE_BYTES: usize = 256;
@@ -94,8 +95,96 @@ const MAX_RECEIPT_NOTE_BYTES: usize = 2048;
 const MAX_RECEIPT_REFERENCE_BYTES: usize = 1024;
 const MAX_ACTIVE_BACKLOG_ITEMS: i64 = 10_000;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CACHED_LEDGERS: usize = 8;
 
-fn normalize_repo(repo: &str) -> Result<String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(not(any(unix, windows)))]
+    len: u64,
+}
+
+struct CachedLedger {
+    ledger: Arc<Mutex<Ledger>>,
+    identity: FileIdentity,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct LedgerCache {
+    entries: HashMap<PathBuf, CachedLedger>,
+    tick: u64,
+}
+
+impl LedgerCache {
+    fn lock(cache: &Mutex<Self>) -> std::sync::MutexGuard<'_, Self> {
+        cache.lock().unwrap_or_else(|poisoned| {
+            let mut guard = poisoned.into_inner();
+            guard.entries.clear();
+            cache.clear_poison();
+            guard
+        })
+    }
+
+    fn lookup(&mut self, key: &Path, identity: Option<FileIdentity>) -> Option<Arc<Mutex<Ledger>>> {
+        let entry = self.entries.get_mut(key)?;
+        if Some(entry.identity) != identity || entry.ledger.is_poisoned() {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        entry.last_used = self.tick;
+        Some(Arc::clone(&entry.ledger))
+    }
+}
+
+static SHARED_LEDGERS: OnceLock<Mutex<LedgerCache>> = OnceLock::new();
+
+fn validate_ledger_dir(dir: &Path) -> Result<PathBuf> {
+    crate::storage::ensure_dir_no_reparse(dir).map_err(|_| Error::Unavailable)?;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        crate::storage::regular_exists_no_follow(&dir.join(format!("backlog.sqlite3{suffix}")))
+            .map_err(|_| Error::Unavailable)?;
+    }
+    Ok(dir.join("backlog.sqlite3"))
+}
+
+fn file_identity(path: &Path) -> Result<Option<FileIdentity>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if crate::storage::is_reparse_or_symlink(&meta) || !meta.is_file() {
+                return Err(Error::Unavailable);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                Ok(Some(FileIdentity {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                }))
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                Ok(Some(FileIdentity {
+                    creation_time: meta.creation_time(),
+                }))
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                Ok(Some(FileIdentity { len: meta.len() }))
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(Error::Unavailable),
+    }
+}
+
+pub(crate) fn normalize_repo(repo: &str) -> Result<String> {
     if repo.len() > MAX_REPO_BYTES {
         return Err(Error::Invalid);
     }
@@ -108,14 +197,17 @@ fn normalize_repo(repo: &str) -> Result<String> {
 }
 
 pub struct Ledger(Connection);
+mod slot_refill_dispatch;
+pub(crate) use slot_refill_dispatch::{refill_prompt, retry_allowed};
+mod refill_claims;
+pub(crate) use refill_claims::{begin_refill_launch, record_refill_worker, reconcile_refills};
 impl Ledger {
-    pub fn open(dir: &Path) -> Result<Self> {
-        crate::storage::ensure_dir_no_reparse(dir).map_err(|_| Error::Unavailable)?;
-        let path = dir.join("backlog.sqlite3");
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            crate::storage::regular_exists_no_follow(&dir.join(format!("backlog.sqlite3{suffix}")))
-                .map_err(|_| Error::Unavailable)?;
-        }
+    fn open_validated(path: &Path) -> Result<Self> {
+        // Concurrent first opens can race the journal-mode switch before WAL is active.
+        // Serialize initialization per database without holding the shared cache lock.
+        static OPENS: OnceLock<crate::concurrency::FileMutationQueue> = OnceLock::new();
+        let _guard = OPENS.get_or_init(Default::default).lock_file(path)
+            .map_err(|_| Error::Unavailable)?;
         let conn = Connection::open_with_flags(
             path,
             rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -124,8 +216,85 @@ impl Ledger {
         conn.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA recursive_triggers=ON;",
         )?;
-        conn.execute_batch(schema::SCHEMA)?;
+        schema::initialize(&conn)?;
         Ok(Self(conn))
+    }
+    pub fn open(dir: &Path) -> Result<Self> {
+        let path = validate_ledger_dir(dir)?;
+        Self::open_validated(&path)
+    }
+    fn open_readonly(dir: &Path, busy_timeout_ms: u64) -> Result<Connection> {
+        crate::storage::verify_dir_no_reparse(dir).map_err(|_| Error::Unavailable)?;
+        let path = dir.join("backlog.sqlite3");
+        if !crate::storage::regular_exists_no_follow(&path).map_err(|_| Error::Unavailable)? {
+            return Err(Error::Missing);
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            crate::storage::regular_exists_no_follow(&dir.join(format!("backlog.sqlite3{suffix}")))
+                .map_err(|_| Error::Unavailable)?;
+        }
+        let conn = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
+        Ok(conn)
+    }
+    pub fn shared(dir: &Path) -> Result<Arc<Mutex<Self>>> {
+        Self::shared_in(
+            dir,
+            SHARED_LEDGERS.get_or_init(Mutex::default),
+            Self::open_validated,
+        )
+    }
+    fn shared_in(
+        dir: &Path,
+        cache_lock: &Mutex<LedgerCache>,
+        open: impl FnOnce(&Path) -> Result<Self>,
+    ) -> Result<Arc<Mutex<Self>>> {
+        let path = validate_ledger_dir(dir)?;
+        let key = std::path::absolute(dir).map_err(|_| Error::Unavailable)?;
+        let current_identity = file_identity(&path)?;
+        let stale = {
+            let mut cache = LedgerCache::lock(cache_lock);
+            if let Some(hit) = cache.lookup(&key, current_identity) {
+                return Ok(hit);
+            }
+            cache.entries.remove(&key)
+        };
+        drop(stale);
+
+        // SQLite can wait for a writer during initialization. Keep other paths available.
+        let ledger = open(&path)?;
+        let identity = file_identity(&path)?.ok_or(Error::Unavailable)?;
+        let mut cache = LedgerCache::lock(cache_lock);
+        if let Some(winner) = cache.lookup(&key, Some(identity)) {
+            return Ok(winner);
+        }
+        cache.entries.remove(&key);
+        while cache.entries.len() >= MAX_CACHED_LEDGERS {
+            let Some(oldest_key) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(dir_key, _)| dir_key.clone())
+            else {
+                break;
+            };
+            cache.entries.remove(&oldest_key);
+        }
+        cache.tick = cache.tick.wrapping_add(1);
+        let last_used = cache.tick;
+        let shared = Arc::new(Mutex::new(ledger));
+        cache.entries.insert(
+            key,
+            CachedLedger {
+                ledger: Arc::clone(&shared),
+                identity,
+                last_used,
+            },
+        );
+        Ok(shared)
     }
     fn write<T>(&mut self, action: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
         let tx = self
@@ -153,12 +322,7 @@ impl Ledger {
                 }
                 merge(tx, e, &now, "reconcile")?;
             }
-            tx.execute(
-                "INSERT INTO backlog_sync VALUES(1,?1,?2)
-                 ON CONFLICT(singleton) DO UPDATE SET last_reconciled_at=?1,degraded=?2",
-                params![now, degraded],
-            )?;
-            Ok(())
+            record_sync(tx, &now, degraded)
         })
     }
     fn close(&mut self, id: &str, c: Close) -> Result<()> {
@@ -166,7 +330,7 @@ impl Ledger {
         if !matches!(
             (c.status.as_str(), r.kind.as_str()),
             ("done", "merged_pr" | "already_merged_history")
-                | ("dropped", "dropped_by_ariel" | "superseded_by")
+                | ("dropped", "dropped_by_owner" | "superseded_by")
         ) || blank(&r.reference)
             || r.reference.len() > MAX_RECEIPT_REFERENCE_BYTES
             || r.note.len() > MAX_RECEIPT_NOTE_BYTES
@@ -204,6 +368,14 @@ impl Ledger {
         })
     }
 }
+fn record_sync(tx: &Transaction, now: &str, degraded: Option<&str>) -> Result<()> {
+    tx.execute(
+        "INSERT INTO backlog_sync VALUES(1,?1,?2)
+         ON CONFLICT(singleton) DO UPDATE SET last_reconciled_at=?1,degraded=?2",
+        params![now, degraded],
+    )?;
+    Ok(())
+}
 fn event(tx: &Transaction, id: &str, now: &str, kind: &str) -> Result<()> {
     let detail = serde_json::to_string(&snapshot::item(tx, id)?).map_err(|_| Error::Unavailable)?;
     tx.execute(
@@ -212,7 +384,7 @@ fn event(tx: &Transaction, id: &str, now: &str, kind: &str) -> Result<()> {
     )?;
     Ok(())
 }
-fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
+fn validate_entry(e: &Entry) -> Result<String> {
     let repo = normalize_repo(&e.repo)?;
     if blank(&e.title)
         || e.title.len() > MAX_TITLE_BYTES
@@ -235,6 +407,10 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
     {
         return Err(Error::Invalid);
     }
+    Ok(repo)
+}
+fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
+    let repo = validate_entry(e)?;
     let mut stmt = tx.prepare(
         "SELECT id,pr_number FROM backlog_items WHERE repo=?1 AND terminal_receipt_json IS NULL
          AND (pr_number=?2 OR branch=?3) ORDER BY pr_number=?2 DESC",
@@ -242,6 +418,7 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
     let mut matches = stmt.query(params![repo, e.pr_number, e.branch])?;
     let id = if let Some(row) = matches.next()? {
         let id: String = row.get(0)?;
+        if kind == "queue_added" { return Err(Error::Conflict); }
         let old: Option<i64> = row.get(1)?;
         if matches.next()?.is_some() || old.zip(e.pr_number).is_some_and(|(a, b)| a != b) {
             return Err(Error::Conflict);
@@ -269,11 +446,15 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
         )?;
         id
     } else {
-        if tx
-            .prepare(
-                "SELECT 1 FROM backlog_items WHERE terminal_receipt_json IS NULL LIMIT 1 OFFSET ?",
-            )?
-            .exists([MAX_ACTIVE_BACKLOG_ITEMS - 1])?
+        // The immediate transaction serializes this count and the insert, including scheduled work.
+        let dir = tx.path().and_then(|path| Path::new(path).parent()).ok_or(Error::Unavailable)?;
+        let state = crate::toggles::ToggleStore::new(dir).load().map_err(|_| Error::Unavailable)?;
+        let queued: i64 = tx.query_row(
+            "SELECT count(*) FROM backlog_items WHERE terminal_receipt_json IS NULL",
+            [], |row| row.get(0),
+        )?;
+        if queued >= MAX_ACTIVE_BACKLOG_ITEMS
+            || crate::engine_limits_gate::admit_backlog_item(&state, queued.try_into().ok()).is_err()
         {
             return Err(Error::Conflict);
         }

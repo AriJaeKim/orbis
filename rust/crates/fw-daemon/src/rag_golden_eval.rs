@@ -469,6 +469,18 @@ struct Fixture {
     provider: Arc<CompactCollectionVectorProvider>,
 }
 
+impl Fixture {
+    fn search(&self, query: &str, project: &str) -> VectorSearch {
+        self.provider.search_until(
+            query,
+            Some(project),
+            false,
+            RECALL_K,
+            Instant::now() + GOLDEN_EVAL_VECTOR_TIMEOUT,
+        )
+    }
+}
+
 fn fixture_with(embedder: Arc<dyn QueryEmbedder>, cross_project: bool) -> Fixture {
     let root = temp_root("golden-rag");
     let chunks = corpus();
@@ -537,7 +549,9 @@ fn rank_of(hits: &[RagHitItem], file: &str) -> Option<usize> {
 #[test]
 fn golden_queries_hybrid_recall_beats_lexical_without_regressions() {
     let fx = fixture_with(synthetic(), false);
-    let hybrid_retriever = fx.hybrid.with_vector_stage_timeout(GOLDEN_EVAL_VECTOR_TIMEOUT);
+    let hybrid_retriever = fx
+        .hybrid
+        .with_vector_stage_timeout(GOLDEN_EVAL_VECTOR_TIMEOUT);
     let cases = cases();
     assert!(
         cases.len() >= 15,
@@ -626,12 +640,9 @@ fn golden_queries_hybrid_recall_beats_lexical_without_regressions() {
 #[test]
 fn test_and_log_paths_are_demoted_in_vector_ranking() {
     let fx = fixture_with(synthetic(), false);
-    let VectorSearch::Verified { hits, stale: 0 } = fx.provider.search(
-        "which vendor does the scheduler pick",
-        Some(PROJECT),
-        false,
-        RECALL_K,
-    ) else {
+    let VectorSearch::Verified { hits, stale: 0 } =
+        fx.search("which vendor does the scheduler pick", PROJECT)
+    else {
         panic!("vector search should run")
     };
     // Raw cosine puts the decoys first; demotion must put the real document ahead of both.
@@ -644,7 +655,7 @@ fn test_and_log_paths_are_demoted_in_vector_ranking() {
 }
 
 #[test]
-fn project_shards_isolate_vectors_and_cross_project_merge_is_explicit() {
+fn project_shards_isolate_documents_even_with_cross_project_patterns() {
     const QUERY: &str = "quarterly outlook for the sibling effort";
     let vectors: HashMap<String, Vec<f32>> =
         HashMap::from([(QUERY.to_owned(), embed(OTHER_ROADMAP, 0.2))]);
@@ -652,9 +663,7 @@ fn project_shards_isolate_vectors_and_cross_project_merge_is_explicit() {
     let VectorSearch::Verified {
         hits: own,
         stale: 0,
-    } = isolated
-        .provider
-        .search(QUERY, Some(PROJECT), false, RECALL_K)
+    } = isolated.search(QUERY, PROJECT)
     else {
         panic!("project shards exist")
     };
@@ -665,9 +674,7 @@ fn project_shards_isolate_vectors_and_cross_project_merge_is_explicit() {
     let VectorSearch::Verified {
         hits: theirs,
         stale: 0,
-    } = isolated
-        .provider
-        .search(QUERY, Some(OTHER_PROJECT), false, RECALL_K)
+    } = isolated.search(QUERY, OTHER_PROJECT)
     else {
         panic!("other project has its own shard")
     };
@@ -681,22 +688,18 @@ fn project_shards_isolate_vectors_and_cross_project_merge_is_explicit() {
     let VectorSearch::Verified {
         hits: all,
         stale: 0,
-    } = merged
-        .provider
-        .search(QUERY, Some(PROJECT), false, RECALL_K)
+    } = merged.search(QUERY, PROJECT)
     else {
         panic!("cross-project search should run")
     };
-    assert_eq!(rank_of(&all, OTHER_DOC), Some(0), "{all:?}");
+    assert_eq!(rank_of(&all, OTHER_DOC), None, "{all:?}");
     assert!(
         all.len() > 1,
         "cross-project merge also keeps the project's own rows"
     );
 
     assert_eq!(
-        isolated
-            .provider
-            .search(QUERY, Some("ghost"), false, RECALL_K),
+        isolated.search(QUERY, "ghost"),
         VectorSearch::Fallback(VectorFallbackReason::NoCollection)
     );
 }

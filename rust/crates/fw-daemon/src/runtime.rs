@@ -24,7 +24,7 @@ pub use delegate_runner::{DELEGATE_RUNNER_CONFIG_KEY, DelegateRunnerConfig};
 pub use options::{Options, RunOverrides};
 pub use phone_pwa::{PHONE_PWA_CONFIG_KEY, PhonePwaRuntimeConfig};
 pub use signals::{install_signals, request_shutdown};
-pub(crate) use status::overlay_persisted_pacing_modes;
+pub(crate) use status::{clear_cloud_aliases, overlay_persisted_pacing_modes};
 pub use web_host::{
     BUNDLED_WEB_UI_DIR, BUNDLED_WEB_UI_INDEX_FILENAME, WEB_HOST_CONFIG_KEY, WebHostRuntimeConfig,
     discover_bundled_web_ui_index, discover_bundled_web_ui_index_from,
@@ -85,7 +85,10 @@ pub fn run_configured(
     args: RunOverrides,
 ) -> io::Result<RunOutcome> {
     let options = Options::for_run(dir, &args)?;
-    let runner = if options.http.enabled {
+    if !options.demo_mode && let Some(home) = std::env::home_dir() {
+        crate::t3_provider::sweep_stale(&home);
+    }
+    let runner = if options.http.enabled && !options.demo_mode {
         options.delegate_runner.build_runner()?
     } else {
         None
@@ -135,7 +138,7 @@ pub fn run_with_options(
     poll: impl FnMut() -> io::Result<Value>,
     options: &Options,
 ) -> io::Result<RunOutcome> {
-    let runner = if options.http.enabled {
+    let runner = if options.http.enabled && !options.demo_mode {
         options.delegate_runner.build_runner()?
     } else {
         None

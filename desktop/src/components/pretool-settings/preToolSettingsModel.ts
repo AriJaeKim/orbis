@@ -239,6 +239,8 @@ export type PreToolSettingsAction =
   | { type: "addCustom"; draft: CustomRuleDraft }
   | { type: "removeCustom"; id: string }
   | { type: "apply" }
+  /** The host confirmed these rules: they become the baseline, and later edits stay unsaved. */
+  | { type: "applied"; rules: readonly PreToolRule[] }
   | { type: "discard" }
   | { type: "resetDefaults" };
 
@@ -305,6 +307,8 @@ export function preToolSettingsReducer(s: PreToolSettingsState, a: PreToolSettin
     }
     case "apply":
       return { ...s, error: null, baseline: cloneRules(s.draft) };
+    case "applied":
+      return { ...s, error: null, baseline: cloneRules(a.rules) };
     case "discard":
       return {
         ...s, error: null, draft: cloneRules(s.baseline),

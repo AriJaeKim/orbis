@@ -13,6 +13,7 @@ export interface StorageSweeperCardProps {
   error?: string | null;
   prunePending?: boolean;
   hasHostSweeper?: boolean;
+  previewOnly?: boolean;
   onDryRunScan: () => void;
   onConfirmPreview?: (previewHash: string | null) => void;
   onSafePrune: () => void;
@@ -26,14 +27,15 @@ export function StorageSweeperCard({
   error,
   prunePending = false,
   hasHostSweeper = false,
+  previewOnly = false,
   onDryRunScan,
   onConfirmPreview,
   onSafePrune,
 }: StorageSweeperCardProps) {
   const safeCount = dryRunPreview ? dryRunPreview.safeToPruneItems.length : 0;
-  const canConfirm = dryRunPreview !== null && !prunePending && (
+  const canConfirm = !previewOnly && dryRunPreview !== null && !prunePending && (
     hasHostSweeper
-      ? isValidHostSweeperPreview(dryRunPreview, telemetry.candidates)
+      ? dryRunPreview.junctionsSkipped !== null && isValidHostSweeperPreview(dryRunPreview, telemetry.candidates)
       : dryRunPreview.executionMode === "simulated_preview"
   );
   const confirmationValid =
@@ -48,7 +50,8 @@ export function StorageSweeperCard({
         <div>
           <h2 id="pp-sweeper-heading">Worktree &amp; Cache Sweeper</h2>
           <p className="muted small">
-            Reclaim stale merged worktrees and idle build caches (<code>rust/target</code>, temp worktrees).
+            {previewOnly ? "Preview idle worktrees. Merge status is unknown." :
+              <>Reclaim stale merged worktrees and idle build caches (<code>rust/target</code>, temp worktrees).</>}
           </p>
         </div>
         <div className="pp-actions">
@@ -56,11 +59,11 @@ export function StorageSweeperCard({
             className={`badge ${hasHostSweeper ? "pp-badge-info" : "pp-badge-warn"}`}
             data-testid="sweeper-mode-badge"
           >
-            {hasHostSweeper ? "Host Sweeper Connected" : "Simulated Preview"}
+            {previewOnly ? "Daemon dry run" : hasHostSweeper ? "Host Sweeper Connected" : "Simulated Preview"}
           </span>
-          <span className="badge pp-badge-safe" data-testid="sweeper-safety-badge">
+          {!previewOnly && <span className="badge pp-badge-safe" data-testid="sweeper-safety-badge">
             Junction &amp; Active-Worktree Safe
-          </span>
+          </span>}
         </div>
       </div>
 
@@ -71,15 +74,19 @@ export function StorageSweeperCard({
             {formatGb(telemetry.diskFreeGb)}
           </span>
           <span className="pp-metric-hint">
-            {hasHostSweeper ? "Live host volume" : "Simulated Preview volume"}
+            {previewOnly ? "Not reported" : hasHostSweeper ? "Live host volume" : "Simulated Preview volume"}
           </span>
         </div>
         <div className="pp-metric" role="listitem">
-          <span className="pp-metric-label">Stale Merged Worktrees</span>
-          <span className="pp-metric-value" data-testid="sweeper-stale-worktrees">
-            {formatCount(telemetry.staleMergedWorktreesCount)}
+          <span className="pp-metric-label">
+            {previewOnly ? "Idle Worktrees" : "Stale Merged Worktrees"}
           </span>
-          <span className="pp-metric-hint">Merged branches ready to clean</span>
+          <span className="pp-metric-value" data-testid="sweeper-stale-worktrees">
+            {formatCount(previewOnly ? telemetry.idleWorktreesCount ?? null : telemetry.staleMergedWorktreesCount)}
+          </span>
+          <span className="pp-metric-hint">
+            {previewOnly ? "Dry-run candidates" : "Merged branches ready to clean"}
+          </span>
         </div>
         <div className="pp-metric" role="listitem">
           <span className="pp-metric-label">Idle Build Cache</span>
@@ -107,17 +114,19 @@ export function StorageSweeperCard({
           disabled={!confirmationValid}
           onClick={onSafePrune}
         >
-          {hasHostSweeper ? "Safe Prune" : "Safe Prune (Simulated Preview)"}
+          {previewOnly ? "Pruning disabled" : hasHostSweeper ? "Safe Prune" : "Safe Prune (Simulated Preview)"}
           {dryRunPreview && safeCount > 0 ? ` (${safeCount})` : ""}
         </button>
         <span className="chip pp-chip-guard">
-          Never traverses junctions · Preserves active PRs &amp; locked runners
+          {previewOnly ? "The daemon cannot enforce the previewed set during pruning." :
+            <>Never traverses junctions · Preserves active PRs &amp; locked runners</>}
         </span>
       </div>
 
       {!dryRunPreview && (
         <p className="muted small pp-tile-note" data-testid="sweeper-scan-required-hint">
-          Run Dry-Run Scan and confirm the resulting preview ID/hash before pruning.
+          {previewOnly ? "Run Dry-Run Scan to preview candidates." :
+            "Run Dry-Run Scan and confirm the resulting preview ID/hash before pruning."}
         </p>
       )}
 
@@ -143,10 +152,12 @@ export function StorageSweeperCard({
           <div className="pp-split-lists">
             <div className="pp-list-box">
               <h3 className="pp-subhead">
-                Safe to Prune ({dryRunPreview.safeToPruneItems.length})
+                {previewOnly ? "Candidates" : "Safe to Prune"} ({dryRunPreview.safeToPruneItems.length})
               </h3>
               {dryRunPreview.safeToPruneItems.length === 0 ? (
-                <p className="muted small">No stale items eligible for pruning.</p>
+                <p className="muted small">
+                  {previewOnly ? "No idle candidates." : "No stale items eligible for pruning."}
+                </p>
               ) : (
                 <ul className="pp-item-list" data-testid="sweeper-safe-list">
                   {dryRunPreview.safeToPruneItems.map((item) => (
@@ -164,10 +175,12 @@ export function StorageSweeperCard({
 
             <div className="pp-list-box">
               <h3 className="pp-subhead">
-                Protected ({dryRunPreview.protectedItems.length})
+                {previewOnly ? "Protected items" : <>Protected ({dryRunPreview.protectedItems.length})</>}
               </h3>
               {dryRunPreview.protectedItems.length === 0 ? (
-                <p className="muted small">No protected items detected.</p>
+                <p className="muted small">
+                  {previewOnly ? "Individual protected items are not reported." : "No protected items detected."}
+                </p>
               ) : (
                 <ul className="pp-item-list" data-testid="sweeper-protected-list">
                   {dryRunPreview.protectedItems.map((item) => (

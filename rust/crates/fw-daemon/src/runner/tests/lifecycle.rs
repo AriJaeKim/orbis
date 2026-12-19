@@ -259,6 +259,7 @@ fn terminal_completion_appends_parent_message_and_inbox_wake_exactly_once() {
     assert_eq!(events[1].payload["summary"], "exit status 2");
     assert!(events[1].payload["worktree"].is_null());
     assert_eq!(events[2].payload["state"], "cancelled");
+    assert_eq!(events[2].payload["succeeded"], false);
     assert_eq!(events[2].payload["summary"], "user aborted");
     let finish: Vec<_> = delegate_messages(&svc, "p-wake")
         .into_iter()
@@ -294,4 +295,100 @@ fn completion_wake_summary_is_bounded() {
     let messages = delegate_messages(&svc, "p-big");
     assert!(messages[0].content.ends_with("[truncated]"));
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn intentional_exits_are_terminal_and_survive_reopen() {
+    let root = temp_root("fw-runner-intentional-exits");
+    let stub = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(ThreadStore::open(&root).unwrap(), stub.clone());
+    parent_thread(&svc, "parent");
+    for (id, summary, expected) in [
+        (
+            "blocked",
+            "BLOCKED: waiting for input",
+            DelegateState::Blocked,
+        ),
+        (
+            "unchanged",
+            "NO_CHANGE\nalready fixed",
+            DelegateState::NoChange,
+        ),
+        (
+            "ordinary",
+            "Discuss BLOCKED cases",
+            DelegateState::Completed,
+        ),
+        ("failed", "NO_CHANGE", DelegateState::Failed),
+        ("disabled", "BLOCKED", DelegateState::Completed),
+    ] {
+        if id == "disabled" {
+            crate::toggles::ToggleStore::new(&root)
+                .apply_patch(
+                    &serde_json::from_str(
+                        r#"{"safety_guardrails":{"mutation_and_drift_canaries":false}}"#,
+                    )
+                    .unwrap(),
+                    Utc::now().timestamp_millis(),
+                )
+                .unwrap();
+        }
+        svc.create_delegate(delegate_request(id, "parent"), Utc::now())
+            .unwrap();
+        if id == "failed" {
+            stub.finish_failure(id, summary).unwrap();
+        } else {
+            assert_eq!(stub.finish_success(id, summary).unwrap().state, expected);
+        }
+        let events = svc.wakeup_events();
+        let event = events.last().unwrap();
+        assert_eq!(event.state, expected);
+        let payload = completion_payload(event, None, None);
+        assert_eq!(payload["state"], expected.as_str());
+        assert_eq!(
+            payload["succeeded"],
+            matches!(expected, DelegateState::Completed | DelegateState::NoChange)
+        );
+        let run = ThreadStore::open(&root).unwrap().get_delegate(id).unwrap();
+        assert_eq!(run.state, expected);
+        assert!(run.state.is_terminal());
+        assert!(!run.state.can_transition_to(DelegateState::Working));
+        assert!(matches!(
+            svc.cancel_delegate(id, None, Utc::now()),
+            Err(ServiceError::Conflict(_))
+        ));
+    }
+}
+
+#[test]
+fn intentional_exits_only_consider_final_successful_cli_replies() {
+    let sink = RecordingSink::new();
+    let codex = r#"{"type":"item.completed","item":{"type":"agent_message","text":"BLOCKED"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"NO_CHANGE: already fixed"}}"#;
+    assert_eq!(
+        sink.successful_state("codex", codex),
+        DelegateState::Completed
+    );
+    assert_eq!(
+        sink.successful_state(
+            "codex",
+            &format!("{codex}\n{{\"type\":\"turn.completed\"}}")
+        ),
+        DelegateState::NoChange
+    );
+    assert_eq!(
+        sink.successful_state(
+            "claude",
+            r#"{"type":"result","subtype":"success","result":"BLOCKED"}"#
+        ),
+        DelegateState::Blocked
+    );
+    assert_eq!(
+        sink.successful_state("agy", r#"{"status":"SUCCESS","response":"NO_CHANGE"}"#),
+        DelegateState::NoChange
+    );
+    assert_eq!(
+        sink.successful_state("agy", r#"{"status":"ERROR","response":"NO_CHANGE"}"#),
+        DelegateState::Completed
+    );
 }

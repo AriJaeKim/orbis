@@ -145,6 +145,11 @@ fn open_rejects_more_than_max_schedules_without_truncating() {
     let make_records = |count: usize| -> PersistedSchedules {
         let items = (0..count)
             .map(|i| ScheduleRecord {
+                auto_retire: false,
+                stall: None,
+                route: Default::default(),
+                actions_mode: Default::default(),
+                backlog_repo: None,
                 core_id: None,
                 id: format!("sched-{i:016x}"),
                 name: format!("sched-{i}"),
@@ -154,6 +159,7 @@ fn open_rejects_more_than_max_schedules_without_truncating() {
                 category: ScheduleCategory::Custom,
                 legacy_target: false,
                 execution_mode: ExecutionMode::Direct,
+                use_schedule_provider: false,
                 target_thread_id: None,
                 provider: None,
                 model: None,
@@ -171,6 +177,7 @@ fn open_rejects_more_than_max_schedules_without_truncating() {
             .collect();
         PersistedSchedules {
             version: SCHEDULES_FILE_VERSION,
+            orphan_retries: BTreeMap::new(),
             items,
         }
     };

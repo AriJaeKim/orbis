@@ -24,8 +24,10 @@ pub enum Phase {
 pub enum ProviderKind {
     Claude,
     Codex,
+    #[serde(alias = "gemini", alias = "agy")]
     Antigravity,
     Bonsai,
+    Qwen4,
 }
 
 impl ProviderKind {
@@ -37,6 +39,7 @@ impl ProviderKind {
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
             Self::Bonsai => "bonsai",
+            Self::Qwen4 => "qwen4",
         }
     }
 
@@ -47,11 +50,11 @@ impl ProviderKind {
     pub const fn has_weekly_quota(self) -> bool {
         match self {
             Self::Claude | Self::Codex | Self::Antigravity => true,
-            Self::Bonsai => false,
+            Self::Bonsai | Self::Qwen4 => false,
         }
     }
 
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Antigravity, Self::Bonsai];
+    pub const ALL: [Self; 5] = [Self::Claude, Self::Codex, Self::Antigravity, Self::Bonsai, Self::Qwen4];
 }
 
 /// Observe, dedup and audit declare a self-contained, text-only tick.

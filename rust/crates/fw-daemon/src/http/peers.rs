@@ -1,0 +1,495 @@
+//! Only export this session’s workers and explicitly shared local projects.
+//! Never forward a local session, or aggregate remote rows into the outbound report.
+use super::*;
+use crate::live_routes::LiveServices;
+use crate::model_catalog_routes::{LocalProbe, ModelCatalogProbe};
+use crate::resource_telemetry::ResourceTelemetry;
+use crate::workload_balancer::{
+    PlacementScope, WorkloadBalancer,
+    linked::{Agent, MAX_AGENTS, Report, SharedProject, WorkerResult, owned, remote_parent},
+};
+
+pub(super) fn remote_result(b: &WorkloadBalancer, id: &str) -> Response {
+    let Some((node, remote)) = id.split_once(':') else {
+        return error(400, "invalid_id");
+    };
+    if !crate::workload_balancer::linked::valid_host(node) || validate_id(remote).is_err() {
+        return error(400, "invalid_id");
+    }
+    match b.remote_status(node, remote) {
+        Ok(delegate) => json_response(
+            200,
+            &json!({"schema_version": SCHEMA_VERSION, "delegate":delegate}),
+        ),
+        Err(e) => e,
+    }
+}
+
+fn result_id(query: &str) -> Option<&str> {
+    query
+        .strip_prefix("scope=result&id=")
+        .filter(|id| validate_id(id).is_ok())
+}
+
+pub(super) fn peer_scope(head: &Head<'_>) -> bool {
+    match (head.method, head.query) {
+        ("GET", Some("scope=local" | "scope=projects"))
+        | ("POST", Some("scope=delegate" | "scope=handoff")) => true,
+        ("GET", Some(query)) => result_id(query).is_some(),
+        _ => false,
+    }
+}
+
+fn shared_projects(
+    store: Option<&ToggleStore>,
+    ids: &[String],
+) -> Result<Vec<SharedProject>, Response> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dir = store
+        .ok_or_else(|| error(503, "projects_unavailable"))?
+        .state_dir();
+    let rows = projects::read_projects(&dir.join("projects.json"))?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let id = row["id"].as_str()?;
+            if row["archived"] == true || !ids.iter().any(|v| v == id) {
+                return None;
+            }
+            let p = SharedProject {
+                id: id.into(),
+                name: row["name"].as_str()?.into(),
+                repo_tag: row["repoTag"].as_str().unwrap_or_default().into(),
+            };
+            p.valid().then_some(p)
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, tag = "action", rename_all = "snake_case")]
+enum Change {
+    Link {
+        url: String,
+        username: Option<String>,
+        password: Option<String>,
+        pairing_code: Option<String>,
+    },
+    Unlink {
+        node_id: String,
+    },
+}
+
+pub(super) fn change(body: &[u8], b: &WorkloadBalancer) -> Result<Response, Response> {
+    let revoked = match parse_json_body_with_limit(body, 8192)? {
+        Change::Link {
+            url,
+            username,
+            password,
+            pairing_code,
+        } => {
+            let credentials = match (username, password, pairing_code) {
+                (Some(user), Some(password), None) =>
+                    json!({"scope":"peer","username":user,"password":password}),
+                (None, None, Some(code)) if code.len() == 32 && code.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                    json!({"scope":"peer","pairing_code":code}),
+                _ => return Err(error(400, "invalid_peer_credentials")),
+            };
+            b.connect(&url, &credentials)?;
+            None
+        }
+        Change::Unlink { node_id } => Some(b.unlink(&node_id)?),
+    };
+    Ok(json_response(
+        200,
+        &json!({"schema_version":SCHEMA_VERSION,"peers":b.views(),"revoked":revoked}),
+    ))
+}
+
+pub(super) fn provider_key(provider: &str) -> &str {
+    crate::runner::AgentProvider::parse(provider)
+        .map(crate::runner::AgentProvider::as_str)
+        .unwrap_or(provider)
+}
+
+pub(super) fn portable_request(input: &CreateDelegateBody) -> bool {
+    matches!(
+        input.permission_mode,
+        Some(crate::runner::PermissionMode::ReadOnly)
+    ) && !input
+        .task_packet
+        .as_ref()
+        .is_some_and(|p| p.requires_worktree())
+        && !input.capability_grant.is_some_and(|grant| {
+            grant.edit || grant.delegate || grant.publish || grant.merge || grant.test
+        })
+}
+
+fn metadata(run: crate::threads::DelegateRun) -> Agent {
+    Agent {
+        id: run.id,
+        parent_thread_id: run.parent_thread_id,
+        provider: run.provider,
+        model: run.model,
+        state: run.state,
+        updated_at: run.updated_at,
+    }
+}
+
+fn report(
+    owner: &str,
+    projects: Vec<SharedProject>,
+    snap: &Snapshot<'_>,
+    b: &WorkloadBalancer,
+    svc: &SessionService,
+    telemetry: Option<&ResourceTelemetry>,
+) -> Result<Response, Response> {
+    let mut snapshot = b.snapshot(None, Some(svc), telemetry, PlacementScope::Local, &[])?;
+    snapshot.local.capabilities.retain(|c| {
+        c.strip_prefix("provider:").is_none_or(|provider| {
+            crate::web_host_routes::schedule_runner::admission::available(
+                snap.status,
+                snap.providers,
+                provider,
+                false,
+            ) && svc.check_delegate_transport(provider).is_ok()
+        })
+    });
+    let mut models = std::collections::BTreeMap::new();
+    let probe = LocalProbe::from_env();
+    for capability in &snapshot.local.capabilities {
+        let Some(provider) = capability.strip_prefix("provider:") else {
+            continue;
+        };
+        let catalog_id = match provider {
+            "claude" => "claudeAgent",
+            "gemini" | "agy" => "antigravity",
+            other => other,
+        };
+        if !crate::model_catalog_routes::PROVIDERS.contains(&catalog_id) {
+            continue;
+        }
+        if let Some(discovery) = probe.as_ref().and_then(|p| p.discover(catalog_id, false)) {
+            models.insert(
+                provider.to_owned(),
+                discovery
+                    .models
+                    .into_iter()
+                    .map(|m| m.id)
+                    .filter(|id| !crate::model_catalog_routes::is_denied_model(id))
+                    .take(MAX_AGENTS)
+                    .collect(),
+            );
+        }
+    }
+    let agents = svc
+        .list_peer_delegates(MAX_AGENTS, owner)
+        .map_err(map_service_error)?
+        .into_iter()
+        .map(metadata)
+        .filter(Agent::valid)
+        .collect();
+    Ok(json_response(
+        200,
+        &json!(Report {
+            schema_version: SCHEMA_VERSION,
+            capacity: snapshot.local,
+            models,
+            projects,
+            results: true,
+            agents
+        }),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn receive(
+    head: &Head<'_>,
+    owner: &str,
+    project_ids: &[String],
+    b: &WorkloadBalancer,
+    svc: &SessionService,
+    snap: &Snapshot<'_>,
+    toggles: Option<&ToggleStore>,
+    policy: Option<&AutoPolicyStore>,
+    live: Option<&LiveServices>,
+    telemetry: Option<&ResourceTelemetry>,
+    now: DateTime<Utc>,
+) -> Result<Response, Response> {
+    let mut input: CreateDelegateBody = parse_json_body(head.body)?;
+    let handoff = head.query == Some("scope=handoff");
+    if handoff != input.remote_project_id.is_some() || head.fw_run_id.is_some() {
+        return Err(error(403, "peer_task_not_permitted"));
+    }
+    if handoff
+        && !shared_projects(toggles, project_ids)?
+            .iter()
+            .any(|p| Some(&p.id) == input.remote_project_id.as_ref())
+    {
+        return Err(error(403, "peer_project_not_shared"));
+    }
+    input.provider = provider_key(&input.provider).into();
+    // Never attach peer work to an arbitrary existing local project or worktree.
+    if input.target_node.as_deref() != Some("local")
+        || input.worktree.is_some()
+        || input.repo_path.is_some()
+        || input.base_branch.is_some()
+        || !matches!(input.isolation.as_deref(), None | Some("none"))
+        || input.parent_run_id.is_some()
+        || input.batch_group_id.is_some()
+        || !portable_request(&input)
+        || input.task_kind.is_none_or(|k| k.requires_worktree(false))
+        || !matches!(input.provider.as_str(), "codex" | "claude" | "agy")
+        || !crate::web_host_routes::schedule_runner::admission::available(
+            snap.status,
+            snap.providers,
+            &input.provider,
+            false,
+        )
+        || !b
+            .local_capabilities()?
+            .contains(&format!("provider:{}", input.provider))
+    {
+        return Err(error(403, "peer_task_not_permitted"));
+    }
+    let id = input
+        .id
+        .clone()
+        .ok_or_else(|| error(400, "missing_delegate_id"))?;
+    validate_id(&id).map_err(|_| error(400, "invalid_delegate_id"))?;
+    validate_id(&input.parent_thread_id).map_err(|_| error(400, "invalid_parent_thread_id"))?;
+    peer_export::filter(&mut input)?;
+    let project_id = input.remote_project_id.take();
+    let original = input.parent_thread_id;
+    input.parent_thread_id = remote_parent(owner, &id, &original);
+    input.capability_grant = Some(fw_contract::delegation_contract::CapabilityGrant::NONE);
+    let title = "Peer workers";
+    match svc.get_thread(&input.parent_thread_id) {
+        Err(ServiceError::NotFound(_)) => {
+            svc.create_thread(
+                NewThread {
+                    id: Some(input.parent_thread_id.clone()),
+                    title: title.into(),
+                    provider: input.provider.clone(),
+                    model: input
+                        .model
+                        .clone()
+                        .ok_or_else(|| error(400, "missing_model"))?,
+                    project_id: project_id.clone(),
+                },
+                now,
+            )
+            .map_err(map_service_error)?;
+        }
+        Ok(t) if t.project_id == project_id && t.title == title && !t.archived => {}
+        _ => return Err(error(409, "peer_parent_conflict")),
+    }
+    // Do not ground untrusted tasks with this machine's personal or project
+    // memories. A mandatory local rule cannot be dropped or shown to the peer.
+    if svc
+        .packet(
+            &input.parent_thread_id,
+            None,
+            None,
+            &mut input.prompt,
+            Some(0),
+        )
+        .map_err(map_service_error)?
+    {
+        return Err(error(409, "peer_requires_local_policy"));
+    }
+    let balance = BalanceContext {
+        prepared_project: Some(project_id.as_deref()),
+        balancer: Some(b),
+        live,
+        telemetry,
+        authenticated: true,
+        ..Default::default()
+    };
+    let bytes = serde_json::to_vec(&input).map_err(|_| error(400, "bad_delegate"))?;
+    let DelegatePlacement::Local(response) =
+        place_delegate(&bytes, svc, snap, toggles, policy, balance, now)?
+    else {
+        return Err(error(403, "peer_relay_denied"));
+    };
+    if !(200..300).contains(&response.status) {
+        return Err(response);
+    }
+    let mut agent = metadata(svc.get_delegate(&id).map_err(map_service_error)?);
+    if agent.parent_thread_id != input.parent_thread_id {
+        return Err(error(409, "peer_parent_conflict"));
+    }
+    agent.parent_thread_id = original;
+    Ok(json_response(
+        201,
+        &json!({"schema_version":SCHEMA_VERSION,"delegate":agent}),
+    ))
+}
+
+fn inbound_allowed(
+    token: Option<&BearerToken>,
+    balancer: &WorkloadBalancer,
+    live: Option<&LiveServices>,
+    sharing: &crate::toggles::FleetSharingConfig,
+) -> bool {
+    let Some(auth::Browser::Peer(_, Some(source))) = token.map(|t| &t.browser) else {
+        return false;
+    };
+    let ip = source.to_canonical();
+    let address = ip.to_string();
+    let nodes = live.and_then(|l| l.fleet_peers.as_ref())
+        .map(|backend| backend.list_peers()).unwrap_or_default();
+    let names = balancer.linked_names_at(&address);
+    machine_allowed(sharing, ip, &nodes, &names)
+}
+
+fn machine_allowed(
+    sharing: &crate::toggles::FleetSharingConfig,
+    ip: std::net::IpAddr,
+    nodes: &[crate::live_routes::FleetPeer],
+    links: &[String],
+) -> bool {
+    use crate::toggles::FleetCapability::Services;
+    let address = ip.to_string();
+    let mut matches = nodes.iter().filter(|node| {
+        node.tailscale_ips.iter().chain(node.ip.iter())
+            .any(|addr| addr.parse::<std::net::IpAddr>() == Ok(ip))
+    });
+    if let Some(node) = matches.next() {
+        if node.is_self || matches.next().is_some() {
+            return false;
+        }
+        return sharing.effective(&[
+            node.dns_name.as_deref().unwrap_or_default(),
+            node.dns.as_deref().unwrap_or_default(),
+            &node.hostname, &node.host, &address,
+        ], Services);
+    }
+    // Never inherit a global allow for an unidentified remote source.
+    if ip.is_loopback() {
+        return sharing.effective(&[&address, "localhost"], Services);
+    }
+    matches!(links, [name] if sharing.effective(&[name, &address], Services))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn respond(
+    head: &Head<'_>,
+    token: Option<&BearerToken>,
+    balancer: Option<&WorkloadBalancer>,
+    sessions: Option<&SessionService>,
+    telemetry: Option<&ResourceTelemetry>,
+    snap: &Snapshot<'_>,
+    toggles: Option<&ToggleStore>,
+    policy: Option<&AutoPolicyStore>,
+    live: Option<&LiveServices>,
+    now: DateTime<Utc>,
+) -> Response {
+    let Some(b) = balancer else {
+        return error(503, "balance_unavailable");
+    };
+    let sharing = crate::toggles::FleetSharingConfig::from_store(toggles);
+    if head.query.is_some() && !inbound_allowed(token, b, live, &sharing) {
+        return error(403, "service_sharing_disabled");
+    }
+    let handle = || -> Result<Response, Response> {
+        let owner = || auth::peer_id(head).ok_or_else(|| error(403, "peer_session_required"));
+        let service = || sessions.ok_or_else(|| error(503, "sessions_unavailable"));
+        match (head.method, head.query) {
+            ("GET", None) => Ok(json_response(
+                200,
+                &json!({"schema_version":SCHEMA_VERSION,"peers":b.views()}),
+            )),
+            // Direct in-process callers. Socket requests use the bounded worker.
+            ("POST", None) => change(head.body, b),
+            ("GET", Some("scope=projects")) => {
+                owner()?;
+                if sharing.shared_project_ids.is_empty() {
+                    return Err(error(403, "peer_projects_disabled"));
+                }
+                let projects = shared_projects(toggles, &sharing.shared_project_ids)?;
+                Ok(json_response(
+                    200,
+                    &json!({"schema_version":SCHEMA_VERSION,"projects":projects}),
+                ))
+            }
+            ("GET", Some(q)) if result_id(q).is_some() => {
+                let owner = owner()?;
+                let missing = || error(404, "unknown_delegate");
+                let run = service()?
+                    .get_delegate(result_id(q).unwrap())
+                    .map_err(|_| missing())?;
+                if !owned(owner, &run) {
+                    return Err(missing());
+                }
+                let agent = metadata(run.clone());
+                if !agent.valid() {
+                    return Err(missing());
+                }
+                let svc = service()?;
+                let logs = svc
+                    .delegate_logs_enabled
+                    .then(|| {
+                        svc.delegate_log_page(
+                            &run.id,
+                            None,
+                            crate::runner::DelegateLogTail::MAX_BYTES,
+                        )
+                        .ok()?
+                        .into_tail()
+                    })
+                    .flatten();
+                Ok(json_response(
+                    200,
+                    &json!(WorkerResult::new(agent, &run, logs)),
+                ))
+            }
+            ("GET", Some("scope=local")) => report(
+                owner()?,
+                shared_projects(toggles, &sharing.shared_project_ids)?,
+                snap,
+                b,
+                sessions.ok_or_else(|| error(503, "sessions_unavailable"))?,
+                telemetry,
+            ),
+            ("POST", Some("scope=delegate" | "scope=handoff")) => receive(
+                head,
+                owner()?,
+                &sharing.shared_project_ids,
+                b,
+                sessions.ok_or_else(|| error(503, "sessions_unavailable"))?,
+                snap,
+                toggles,
+                policy,
+                live,
+                telemetry,
+                now,
+            ),
+            _ => Err(error(400, "invalid_peer_request")),
+        }
+    };
+    handle().unwrap_or_else(|e| e)
+}
+
+#[test]
+fn inbound_peers_require_known_machine_and_apply_service_overrides() {
+    let ip = "100.64.1.2".parse().unwrap();
+    let node: crate::live_routes::FleetPeer = serde_json::from_value(json!({
+        "host":"worker", "hostname":"worker", "dns_name":"worker.example.ts.net",
+        "os":"linux", "online":true, "tailscale_ips":["100.64.1.2"], "is_self":false
+    })).unwrap();
+    let nodes = [node];
+    let mut sharing = crate::toggles::FleetSharingConfig::default();
+    assert!(!machine_allowed(&sharing, ip, &[], &[]));
+    assert!(machine_allowed(&sharing, ip, &nodes, &[]));
+    sharing.peers.entry("worker.example.ts.net".into()).or_default().services = Some(false);
+    assert!(!machine_allowed(&sharing, ip, &nodes, &[]));
+    assert!(!machine_allowed(&sharing, ip, &[], &["worker.example.ts.net".into()]));
+    sharing.services = false;
+    sharing.peers.clear();
+    assert!(!machine_allowed(&sharing, ip, &nodes, &[]));
+    sharing.peers.entry("worker".into()).or_default().services = Some(true);
+    assert!(machine_allowed(&sharing, ip, &nodes, &[]));
+}

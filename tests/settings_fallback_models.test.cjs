@@ -39,8 +39,10 @@ function setup(storage = new Map()) {
   vm.runInContext([
     'const instanceIds = new Map(), apiProfiles = new Map(), CUSTOMIZE_STORAGE_KEY = "prefs";',
     section("  const BUILTIN_COMPOSER_PROVIDERS =", "  let discovered = {}") + "let discovered = {};",
-    section("  const modelAliases =", '  fetch("/api/models")'),
-    section("  function unavailableFallback(", "  function renderProvidersModelsSettings("),
+    section("  function formatEffortLabel(", "  const modelAliases ="),
+    section("  const NL_ROUTE_TARGETS =", "  window.__fwHandleNlModelRoute ="),
+    section("  const modelAliases =", '  window.__fwReloadModelCatalog ='),
+    section("  let fallbackCatalog =", "  function renderProvidersModelsSettings("),
     section("  function saveCustomization()", "  function applySavedProviderCustomization("),
     "loadCustomization(); wireFallbackModels();",
   ].join("\n"), ctx);
@@ -52,6 +54,40 @@ function setup(storage = new Map()) {
   const group = label => select.children.find(c => c.label === label)?.children || [];
   return {ctx, select, input, form, state, group, choose, document, window};
 }
+
+test("Carbon quick switch, schedule presets and stale discovery use the same model", () => {
+  const {window, ctx} = setup();
+  for (const alias of ["carbon", "Gemini 4 Carbon", "gemini-4-carbon"]) {
+    const {target} = window.__fwParseNlModelRoute("switch to " + alias);
+    assert.equal(target.model, "gemini-4-carbon");
+    assert.equal(target.provider, "Antigravity");
+  }
+  ctx.mergeModelCatalog({providers: [{provider:"antigravity", available:true, models:[{id:"gemini-4-carbon"}]}]});
+  for (const family of ["gemini", "auto"]) {
+    assert.equal(window.fwScheduleModels(family).get("gemini-4-carbon"), "Gemini 4 Carbon");
+  }
+  assert.deepEqual([...window.fwScheduleModels("codex")].map(pair => [...pair]), [["", "Auto"]]);
+  ctx.mergeModelCatalog({providers: [{provider: "antigravity", available: true,
+    models: [
+      {id: "gemini-4-carbon", supported_effort_levels: ["xhigh"]},
+      {id: "google/gemini-4-carbon:latest", supported_effort_levels: ["xhigh"]},
+      {id: "models/Gemini-4-Carbon", supported_effort_levels: ["xhigh"]},
+      {id: "google/GEMINI-4-CARBON-XHIGH:latest", supported_effort_levels: ["xhigh"]},
+      {id: "gemini-4-carbon-low", supported_effort_levels: ["xhigh"]},
+    ]}]});
+  for (const id of [
+    "gemini-4-carbon",
+    "google/gemini-4-carbon:latest",
+    "models/Gemini-4-Carbon",
+    "google/GEMINI-4-CARBON-XHIGH:latest",
+    "gemini-4-carbon-low",
+  ]) {
+    assert.deepEqual([...window.fwModelEfforts("Gemini", id)], ["Auto", "Low", "Medium", "High"]);
+    const row = window.FW_T3_MODEL_CATALOG.find(m => m.id === id);
+    assert.deepEqual([...row.efforts], ["auto", "low", "medium", "high"]);
+    assert.equal(row.default_effort, "high");
+  }
+});
 
 test("live catalog, registry, profiles, custom and local models share the fallback picker", () => {
   const {ctx, select, group, state, window} = setup();
@@ -66,7 +102,12 @@ test("live catalog, registry, profiles, custom and local models share the fallba
   assert.ok(select.children.flatMap(c => c.children).length > 4);
   assert.equal(group("Codex")[0].textContent, "GPT-6.3 Astra");
   assert.equal(group("Claude")[1].textContent, "Claude Haiku 5.5");
-  assert.equal(group("Antigravity / Gemini")[0].disabled, true);
+  const carbon = group("Antigravity / Gemini").find(o => o.value === "gemini-4-carbon");
+  assert.equal(carbon.textContent, "Gemini 4 Carbon");
+  assert.ok(!carbon.disabled);
+  const row = window.FW_T3_MODEL_CATALOG.find(m => m.id === carbon.value);
+  assert.deepEqual([...row.efforts], ["auto", "low", "medium", "high"]);
+  assert.equal(row.default_effort, "high");
   assert.ok(group("Local LLM").some(o => o.value === "bonsai-2.5-27b"));
   assert.ok(group("Colab").some(o => o.textContent.includes("Colab T4")));
   assert.equal(group("My provider")[0].value, "org/my-model");
@@ -100,7 +141,7 @@ test("custom draft is preserved during refresh and only valid trimmed IDs persis
   const storage = new Map();
   const {ctx, choose, input, form, document, select} = setup(storage);
   choose("");
-  for (const value of ["  ", "<script>", "a".repeat(257), "x\u0001y", "gemini-4-carbon"]) {
+  for (const value of ["  ", "<script>", "a".repeat(257), "x\u0001y"]) {
     input.value = value;
     input.fire("input");
     form.fire("submit");
@@ -117,4 +158,67 @@ test("custom draft is preserved during refresh and only valid trimmed IDs persis
   const restored = setup(storage);
   assert.equal(restored.group("Saved")[0].value, "org/model:v2");
   assert.equal(restored.select.value, "org/model:v2");
+});
+
+test("authoritative refresh removes unavailable and disappeared providers, models and effort choices", () => {
+  const { ctx, window } = setup();
+  ctx.mergeModelCatalog({providers: [
+    { provider: "extra", available: true, models: ["old"] },
+    { provider: "gone", available: true, models: ["stale"] },
+    { provider: "codex", available: true, models: ["obsolete"] }
+  ]});
+  assert.ok(window.FW_MODEL_CATALOG.extra.includes("old"));
+  ctx.mergeModelCatalog({catalog: [{provider:"extra",id:"old"}], providers: [
+    { provider: "extra", available: false, models: ["old"] },
+    { provider: "codex", available: false, models: ["obsolete"] }
+  ]});
+  assert.equal(window.FW_MODEL_CATALOG.extra, undefined);
+  assert.equal(window.FW_MODEL_CATALOG.gone, undefined);
+  assert.deepEqual([...window.FW_MODEL_CATALOG.Codex], ["Auto"]);
+  assert.equal(vm.runInContext("instanceIds.size", ctx), 0);
+  assert.equal(window.FW_T3_MODEL_CATALOG.some(m => ["old","obsolete","stale"].includes(m.id)), false);
+  vm.runInContext(section("  function formatEffortLabel(", "  const modelAliases ="), ctx);
+  assert.deepEqual([...window.fwPromptEfforts(["auto","high","max","persistent","ultrathink","ultra"])], ["auto","high","max"]);
+  assert.ok(!window.fwModelEfforts("Claude", "claude-opus-5-5").includes("Ultrathink"));
+});
+
+test("Auto omits preview fields and preserves explicit and custom intent", () => {
+  const route = {source:"auto", model:"preview", effort:"Low"};
+  const auto = {provider:"Auto", model:"Auto", effort:"Auto", routed:route};
+  const serialize = sel => vm.runInNewContext(section("      // Auto previews", "      // Claude-only permission mode: omitted")
+    + "JSON.stringify(promptPayload)", {sel, promptPayload:{provider:"auto",model:"preview",resolved_model:"preview",effort:sel.effort === "Auto" ? route.effort : sel.effort}});
+  assert.deepEqual(JSON.parse(serialize(auto)), {provider:"auto"});
+  assert.deepEqual(JSON.parse(serialize({...auto, effort:"High"})), {provider:"auto", effort:"High"});
+  assert.equal(JSON.parse(serialize({...auto, model:"preview"})).model, "preview");
+  assert.equal(JSON.parse(serialize({...auto, routed:{...route,source:"custom"}})).effort, "Low");
+  const fields = vm.runInNewContext(section("  function requestFields(route)", "  async function run(taskId") + "requestFields");
+  assert.deepEqual({...fields(route)}, {provider:"auto"});
+});
+
+test("classifier feedback includes a zero confidence and the fallback reason", async () => {
+  const messages = [];
+  await vm.runInNewContext(section("    async function testAutoClassify()", "    const headerRow =") + "testAutoClassify()", {
+    window:{prompt:() => "test"}, showToast:m => messages.push(m),
+    fetch:async () => ({ok:true,json:async () => ({suggested_category:"docs",backend:"rules",confidence:0,fallback_reason:"low_confidence"})})
+  });
+  assert.match(messages[0], /docs .*rules.*confidence 0.*fallback: low_confidence/);
+});
+
+test("Helium and Astra keep provider defaults and supported effort choices", () => {
+  const { window, ctx } = setup();
+  for (const family of ["Gemini", "Antigravity"]) {
+    assert.ok(window.FW_MODEL_CATALOG[family].includes("gemini-helium"));
+    assert.deepEqual([...window.fwModelEfforts(family, "gemini-helium")], ["Auto","Low","Medium","High","XHigh"]);
+  }
+  for (const [provider, level] of [["Codex","medium"], ["Codex API Key","low"]]) {
+    assert.ok(window.FW_MODEL_CATALOG[provider].includes("gpt-6.3-astra"));
+    assert.equal(window.FW_T3_MODEL_CATALOG.find(m => m.provider === provider && m.id === "gpt-6.3-astra").default_effort, level);
+    assert.ok(window.fwModelEfforts(provider, "gpt-6.3-astra").includes("Persistent"));
+  }
+  ctx.mergeModelCatalog({providers:[{provider:"codex",available:true,models:[
+    {id:"gpt-6.3-astra",supported_effort_levels:["low","medium","persistent"]},
+    {id:"future-model",supported_effort_levels:["medium"]}
+  ]}]});
+  assert.ok(window.fwModelEfforts("Codex", "gpt-6.3-astra").includes("Persistent"));
+  assert.ok(window.FW_MODEL_CATALOG.Codex.includes("future-model"));
 });

@@ -1,0 +1,384 @@
+//! CLI output can contain prompts, paths and credentials. Only copy recognized
+//! diagnostic phrases, never arbitrary bytes, even from nominally redacted stderr.
+use super::super::PromptError;
+use serde::{Deserialize, Serialize};
+
+const PREFIX: &str = "cli_failed ";
+const MAX_DIAGNOSTIC_BYTES: usize = 48;
+const GEMINI_AUTH_EXIT: i32 = 41;
+const GEMINI_AUTH_HINT: &str = "Sign in again with Gemini CLI on this host";
+const AMBIGUOUS_OUTPUT: &str = "ambiguous_output";
+const OUTPUT_HINT: &str = "CLI failed after producing output";
+const MARKERS: &[(&str, &[&str])] = &[
+    (
+        "quota_exhausted",
+        &[
+            "hit your usage limit",
+            "usage limit",
+            "quota exceeded",
+            "rate limit",
+            "hit your limit",
+        ],
+    ),
+    (
+        "timeout",
+        &[
+            "timed out",
+            "print-timeout",
+            "print timeout",
+            "context deadline exceeded",
+            "deadline exceeded",
+            "etimedout",
+            "operation timed out",
+        ],
+    ),
+    (
+        "permission_denied",
+        &[
+            "createprocesssecurityenvironment",
+            "permission denied",
+            "access denied",
+            "not permitted",
+            "eacces",
+            "eperm",
+        ],
+    ),
+    (
+        "authentication",
+        &[
+            "authentication required",
+            "authentication failed",
+            "please log in",
+            "not logged in",
+            "not authenticated",
+            "signed out",
+            "unauthorized",
+            "sign in",
+            "waiting for authentication",
+            "paste the authorization code",
+            "oauth login required",
+            "oauth failed",
+            "oauth refresh failed",
+            "oauth token expired",
+            "invalid_grant",
+        ],
+    ),
+    (
+        "invalid_arguments",
+        &[
+            "unknown option",
+            "unrecognized argument",
+            "unexpected argument",
+            "invalid argument",
+        ],
+    ),
+    (
+        "process_error",
+        &[
+            "out of memory",
+            "connection refused",
+            "connection reset",
+            "broken pipe",
+            "temporarily unavailable",
+            "no space left on device",
+            "command not found",
+            "segmentation fault",
+            "panicked",
+            "process exited unsuccessfully",
+        ],
+    ),
+    ("terminated", &["process terminated"]),
+];
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct CliExit {
+    provider: String,
+    exit_code: Option<i32>,
+    pub(crate) failure_category: String,
+    diagnostic: String,
+}
+
+impl CliExit {
+    pub(crate) fn retryable(&self) -> bool {
+        !matches!(
+            self.failure_category.as_str(),
+            "auth_error" | "authentication" | AMBIGUOUS_OUTPUT
+        ) && (self.exit_code == Some(101)
+            || matches!(self.failure_category.as_str(), "process_error" | "timeout"))
+    }
+
+    fn valid(&self) -> bool {
+        if self.provider == "gemini" && self.exit_code == Some(GEMINI_AUTH_EXIT) {
+            return self.failure_category == "auth_error" && self.diagnostic == GEMINI_AUTH_HINT;
+        }
+        matches!(
+            self.provider.as_str(),
+            "claude" | "codex" | "agy" | "gemini" | "unknown"
+        ) && self.diagnostic.len() <= MAX_DIAGNOSTIC_BYTES
+            && ((self.failure_category == AMBIGUOUS_OUTPUT && self.diagnostic == OUTPUT_HINT)
+                || MARKERS.iter().any(|(category, markers)| {
+                    *category == self.failure_category
+                        && markers.contains(&self.diagnostic.as_str())
+                }))
+    }
+
+    pub(crate) fn from_error(error: &serde_json::Value) -> Option<Self> {
+        let exit: Self = serde_json::from_value(error.clone()).ok()?;
+        exit.canonical()
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        let exit: Self = serde_json::from_str(raw.strip_prefix(PREFIX)?).ok()?;
+        exit.canonical()
+    }
+
+    // Gemini CLI defines 41 as fatal authentication, even with misleading stderr.
+    fn canonical(mut self) -> Option<Self> {
+        if self.provider == "gemini" && self.exit_code == Some(GEMINI_AUTH_EXIT) {
+            self.failure_category = "auth_error".into();
+            self.diagnostic = GEMINI_AUTH_HINT.into();
+        }
+        self.valid().then_some(self)
+    }
+
+    pub(crate) fn actionable_message(&self) -> Option<&'static str> {
+        if self.diagnostic == "createprocesssecurityenvironment" {
+            return Some("Windows could not create the CLI command sandbox. Check the daemon account permissions or select another provider.");
+        }
+        if !matches!(self.failure_category.as_str(), "authentication" | "auth_error") {
+            return None;
+        }
+        Some(match self.provider.as_str() {
+            "agy" => {
+                "Antigravity CLI is signed out — run `agy login` on the host machine, or pick another model."
+            }
+            "gemini" => {
+                "Gemini CLI is signed out — run `gemini` to sign in on the host machine, or pick another model."
+            }
+            "claude" => {
+                "Claude CLI is signed out — run `claude login` on the host machine, or pick another model."
+            }
+            "codex" => {
+                "Codex CLI is signed out — run `codex login` on the host machine, or pick another model."
+            }
+            _ => "The provider's CLI is signed out — sign in on the host machine, or pick another model.",
+        })
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        format!(
+            "{PREFIX}{}",
+            serde_json::to_string(self).expect("CLI receipt")
+        )
+    }
+}
+
+const AUTH_PROMPT_MARKERS: &[&str] = &[
+    "authentication required",
+    "authentication failed",
+    "please log in",
+    "not logged in",
+    "not authenticated",
+    "signed out",
+    "unauthorized",
+    "please sign in",
+    "sign in to",
+    "waiting for authentication",
+    "paste the authorization code",
+    "oauth login required",
+    "oauth failed",
+    "oauth refresh failed",
+    "oauth token expired",
+    "invalid_grant",
+];
+
+pub(crate) fn stderr_indicates_auth_prompt(stderr: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    AUTH_PROMPT_MARKERS.iter().any(|m| lower.contains(*m))
+}
+
+pub(crate) fn cli_exit_failure(
+    program: &'static str,
+    code: Option<i32>,
+    stderr: &[u8],
+    stdout: &[u8],
+) -> PromptError {
+    let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let stdout = String::from_utf8_lossy(stdout).to_ascii_lowercase();
+    let (category, diagnostic) = MARKERS
+        .iter()
+        .find_map(|(category, markers)| {
+            let marker = markers.iter().find(|m| {
+                stderr.contains(**m) || (*category != "timeout" && stdout.contains(**m))
+            })?;
+            // Assistant text can quote a login error after tools have already run.
+            // Only stderr with empty stdout can establish a pre-output rejection.
+            // Preserve ambiguity through both Auto fallback and delayed retries.
+            if *category == "authentication" && !stdout.trim().is_empty() {
+                return Some((AMBIGUOUS_OUTPUT, OUTPUT_HINT));
+            }
+            Some((*category, *marker))
+        })
+        .unwrap_or(if code.is_some() {
+            ("process_error", "process exited unsuccessfully")
+        } else {
+            ("terminated", "process terminated")
+        });
+    let mut exit = CliExit {
+        provider: program.to_owned(),
+        exit_code: code,
+        failure_category: category.to_owned(),
+        diagnostic: diagnostic.to_owned(),
+    };
+    if !matches!(program, "claude" | "codex" | "agy" | "gemini") {
+        exit.provider = "unknown".into();
+    }
+    let exit = exit.canonical().expect("static CLI receipt");
+    let summary = exit.summary();
+    match exit.failure_category.as_str() {
+        "quota_exhausted" => PromptError::QuotaExhausted(summary),
+        "timeout" => PromptError::Timeout(summary),
+        _ => PromptError::Backend(summary),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::web_host_routes::prompt_backend_error_response;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn cli_exit_auth_replay_requires_pre_execution_evidence() {
+        use crate::web_host_routes::schedule_can_fail_over;
+        let quoted = cli_exit_failure("codex", Some(1), b"broken pipe", b"not logged in");
+        let after_tool = cli_exit_failure("gemini", Some(2), b"unauthorized", b"tool: saved");
+        for err in [quoted, after_tool] {
+            assert!(!schedule_can_fail_over(&err));
+            assert!(!CliExit::parse(&err.to_string()).unwrap().retryable());
+        }
+        assert!(schedule_can_fail_over(&cli_exit_failure(
+            "codex",
+            Some(1),
+            b"not logged in",
+            b"  ",
+        )));
+        assert!(schedule_can_fail_over(&cli_exit_failure(
+            "gemini",
+            Some(41),
+            b"",
+            b"not logged in",
+        )));
+    }
+
+    #[test]
+    fn timeout_markers_only_classify_stderr() {
+        assert!(matches!(
+            cli_exit_failure("codex", Some(2), b"", b"the previous request timed out"),
+            PromptError::Backend(_)
+        ));
+        assert!(matches!(
+            cli_exit_failure("codex", Some(2), b"request timed out", b""),
+            PromptError::Timeout(_)
+        ));
+    }
+
+    #[test]
+    fn windows_sandbox_failure_is_actionable_and_redacted() {
+        for program in ["agy", "gemini"] {
+            let err = cli_exit_failure(program, Some(1),
+                b"CreateProcessSecurityEnvironment: Access is denied. SECRET", b"");
+            let response = prompt_backend_error_response(&err.to_string());
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["error"]["failure_category"], "permission_denied");
+            assert!(body["error"]["message"].as_str().unwrap().contains("sandbox"));
+            assert!(!body.to_string().contains("SECRET"));
+        }
+    }
+
+    #[test]
+    fn bad_exit_has_bounded_diagnostics_without_credentials_or_echoed_prompts() {
+        let err = cli_exit_failure(
+            "claude",
+            Some(2),
+            b"unknown option --key=SECRET Bearer xyz",
+            b"echoed prompt",
+        );
+        let response = prompt_backend_error_response(&err.to_string());
+        assert_eq!(response.status, 502);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let error = &body["error"];
+        assert_eq!(error["provider"], "claude");
+        assert_eq!(error["exit_code"], 2);
+        assert_eq!(error["failure_category"], "invalid_arguments");
+        assert_eq!(error["diagnostic"], "unknown option");
+        assert_eq!(error["detail"], error["failure_category"]);
+        for raw in ["SECRET", "xyz", "echoed prompt"] {
+            assert!(!body.to_string().contains(raw));
+        }
+        for field in ["provider", "diagnostic", "failure_category", "exit_code"] {
+            let mut forged = error.clone();
+            forged[field] = json!("secret");
+            assert!(CliExit::from_error(&forged).is_none());
+        }
+    }
+
+    #[test]
+    fn cli_auth_errors_surface_actionable_provider_messages() {
+        use crate::web_host_routes::prompt_contract::retry_trace_detail;
+        for (provider, stderr, expected_cmd) in [
+            ("agy", b"Error: Authentication required (OAuth token expired)" as &[u8], "agy login"),
+            ("agy", b"Please log in to continue", "agy login"),
+            ("gemini", b"Please sign in to your account", "gemini"),
+            ("claude", b"Not logged in. Run login.", "claude login"),
+            ("codex", b"HTTP 401 Unauthorized", "codex login"),
+            ("codex", b"oauth refresh failed", "codex login"),
+        ] {
+            let err = cli_exit_failure(provider, Some(1), stderr, b"");
+            let response = prompt_backend_error_response(&err.to_string());
+            assert_eq!(response.status, 502);
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            let msg = body["error"]["message"].as_str().unwrap();
+            assert!(
+                msg.contains(expected_cmd),
+                "provider={provider} stderr={:?} got message={msg:?}",
+                String::from_utf8_lossy(stderr)
+            );
+            assert!(
+                !msg.contains("updating or signed out"),
+                "should not return generic CLI failure message: {msg:?}"
+            );
+            assert_eq!(body["error"]["failure_category"], "authentication");
+            assert_eq!(body["error"]["detail"], "authentication");
+            assert!(retry_trace_detail(&err).contains(expected_cmd));
+            assert!(stderr_indicates_auth_prompt(stderr));
+        }
+        for benign in [
+            b"connection reset by peer" as &[u8],
+            b"OAuth token refreshed successfully",
+            b"oauth token refreshed",
+        ] {
+            assert!(
+                !stderr_indicates_auth_prompt(benign),
+                "benign stderr must not trigger auth fast-fail: {:?}",
+                String::from_utf8_lossy(benign)
+            );
+        }
+        for prompt in [
+            b"Waiting for authentication in browser..." as &[u8],
+            b"Paste the authorization code here:",
+            b"oauth login required",
+            b"oauth failed: token revoked",
+            b"error: invalid_grant",
+        ] {
+            assert!(
+                stderr_indicates_auth_prompt(prompt),
+                "expected auth prompt match for {:?}",
+                String::from_utf8_lossy(prompt)
+            );
+        }
+        let benign_exit = cli_exit_failure("agy", Some(1), b"OAuth token refreshed successfully", b"");
+        let benign_parsed = CliExit::parse(&benign_exit.to_string()).unwrap();
+        assert_eq!(benign_parsed.failure_category, "process_error");
+    }
+}

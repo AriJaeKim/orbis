@@ -4,10 +4,16 @@ use super::*;
 use crate::{dynamic_rag::truncate_utf8_bytes, http::decode_query_component};
 use rusqlite::OptionalExtension;
 
-const DEFAULT_MESSAGE_ROWS: usize = 50;
+const DEFAULT_MESSAGE_ROWS: usize = 10;
 const DEFAULT_TRACE_ROWS: usize = 30;
 const TRACE_SUMMARY_CHARS: i64 = 240;
-const MESSAGE_CHARS: usize = 16_384;
+// A default page shows whole replies. Longer ones expand by message ID.
+const MESSAGE_CHARS: usize = 32 * 1024;
+const DEFAULT_HISTORY_BYTES: usize = 256 * 1024;
+// Completed children stay listed for the Subthreads tray. The cap keeps one parent's list
+// bounded (about 100 x 0.5 KiB); `subagents_total` reports how many exist past it.
+const SUBAGENT_ROWS: usize = 100;
+const SUBAGENT_FIELD_CHARS: i64 = 64;
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_HISTORY_ID_BYTES: usize = 1024;
 // Hex doubles the JSON bytes. Literal history IDs need no JSON escaping.
@@ -17,6 +23,22 @@ const CURSOR_METADATA_BYTES: usize = 128;
 const MAX_CURSOR_BYTES: usize = HEX_CHARS_PER_BYTE * (MAX_HISTORY_ID_BYTES + CURSOR_METADATA_BYTES);
 const MAX_PAGE_ROWS: usize = 100;
 const DEFAULT_OUTPUT_ROWS: usize = 50;
+// Bound the image list one message can carry in a page.
+const MAX_MESSAGE_ATTACHMENTS: usize = 16;
+const MAX_ATTACHMENT_ID_BYTES: usize = 256;
+const ATTACHMENT_MIME_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// T3 attachment IDs are file stems. Allow no dot, separator or drive prefix.
+pub(crate) fn attachment_id(id: &str) -> bool {
+    id.len() <= MAX_ATTACHMENT_ID_BYTES
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+/// Authenticated daemon path for one validated attachment ID.
+pub(crate) fn attachment_path(id: &str) -> String {
+    fw_contract::T3_ATTACHMENT.replace("{id}", id)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Target<'a> {
@@ -28,6 +50,8 @@ pub(crate) enum Target<'a> {
 #[derive(Default)]
 pub(super) struct Page {
     limit: Option<usize>,
+    max_chars: Option<usize>,
+    max_bytes: Option<usize>,
     cursor: Option<Cursor>,
     before_id: Option<String>,
     before_seq: Option<i64>,
@@ -123,6 +147,14 @@ impl Page {
                         return Err("invalid_limit");
                     }
                     page.limit = Some(n);
+                }
+                "max_chars" if !outputs && page.max_chars.is_none() && number() => {
+                    page.max_chars = Some(value.parse::<usize>().ok()
+                        .filter(|n| (1..=MAX_MESSAGE_BYTES).contains(n)).ok_or("invalid_max_chars")?);
+                }
+                "max_bytes" if !outputs && page.max_bytes.is_none() && number() => {
+                    page.max_bytes = Some(value.parse::<usize>().ok()
+                        .filter(|n| (1..=MAX_MESSAGE_BYTES).contains(n)).ok_or("invalid_max_bytes")?);
                 }
                 "cursor" if outputs && page.cursor.is_none() => {
                     page.cursor = Some(decode_cursor(&value).ok_or("invalid_cursor")?);
@@ -243,7 +275,7 @@ impl Request {
 }
 
 fn bounded(text: &str, limit: Option<usize>) -> (String, usize, bool) {
-    let mut clean = redact_text(text);
+    let mut clean = redact_secrets_only(text);
     let total = clean.chars().count();
     let bytes = match limit {
         Some(n) => clean
@@ -258,7 +290,10 @@ fn bounded(text: &str, limit: Option<usize>) -> (String, usize, bool) {
 }
 
 const MESSAGE_SELECT: &str =
-    "SELECT thread_id,message_id,role,created_at,coalesce(json_extract(payload_json,'$.text'),'')
+    "SELECT thread_id,message_id,role,created_at,coalesce(json_extract(payload_json,'$.text'),''),
+    coalesce(json_extract(payload_json,'$.streaming'),0)=1,
+    CASE WHEN json_type(payload_json,'$.attachments')='array'
+      THEN json_extract(payload_json,'$.attachments') END
     FROM orchestration_v2_projection_messages";
 
 fn stamp(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Value> {
@@ -273,8 +308,30 @@ fn message(row: &rusqlite::Row<'_>, limit: Option<usize>) -> rusqlite::Result<Va
     Ok(
         json!({"thread_id":row.get::<_,String>(0)?,"message_id":row.get::<_,String>(1)?,
         "role":row.get::<_,String>(2)?,"created_at":stamp(row,3)?,
-        "content":content,"total_chars":total,"truncated":truncated}),
+        "content":content,"total_chars":total,"truncated":truncated,
+        "streaming":row.get::<_,bool>(5)?,
+        "attachments":image_attachments(row.get::<_,Option<String>>(6)?.as_deref())}),
     )
+}
+
+// T3 stores message images as `<attachments dir>/<id>.<ext>`. Expose only image
+// metadata and the daemon route, never the host path or non-image attachments.
+fn image_attachments(raw: Option<&str>) -> Vec<Value> {
+    let Some(items) = raw.and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok()) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter(|item| item["type"] == "image")
+        .filter_map(|item| {
+            let id = item["id"].as_str().filter(|id| attachment_id(id))?;
+            let mime = item["mimeType"].as_str().filter(|m| ATTACHMENT_MIME_TYPES.contains(m));
+            let name = item["name"].as_str().map(|n| redacted_preview(n, MAX_TITLE_CHARS));
+            Some(json!({"id":id,"type":"image","name":name,"mime_type":mime,
+                "size_bytes":item["sizeBytes"].as_u64(),"url":attachment_path(id)}))
+        })
+        .take(MAX_MESSAGE_ATTACHMENTS)
+        .collect()
 }
 
 // Sort only keys from the covering (thread_id,created_at,message_id) index.
@@ -350,6 +407,13 @@ pub(super) fn outputs(
 pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result<Value> {
     let limit = page.limit.unwrap_or(DEFAULT_MESSAGE_ROWS);
     let mut messages = Vec::new();
+    let mut more = false;
+    // Budget the redacted UTF-8 content across messages, newest first.
+    let mut remaining = page.max_bytes.unwrap_or(if page.max_chars.is_some() {
+        MAX_MESSAGE_BYTES
+    } else {
+        DEFAULT_HISTORY_BYTES
+    });
     if page.before_id.is_some() || page.before_seq.is_none() {
         let sql = format!(
             "{MESSAGE_SELECT} WHERE thread_id=?1 AND
@@ -357,28 +421,56 @@ pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result
             FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND message_id=?2))
             ORDER BY created_at DESC,message_id DESC LIMIT ?3"
         );
-        messages = db
-            .prepare(&sql)?
-            .query_map(params![id, page.before_id, limit as i64 + 1], |r| {
-                message(r, Some(MESSAGE_CHARS))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut statement = db.prepare(&sql)?;
+        let mut rows = statement.query(params![id, page.before_id, limit as i64 + 1])?;
+        while let Some(row) = rows.next()? {
+            if messages.len() == limit || remaining == 0 {
+                more = true;
+                break;
+            }
+            let mut item = message(row, Some(page.max_chars.unwrap_or(MESSAGE_CHARS)))?;
+            let content = item["content"].as_str().unwrap_or_default();
+            if content.len() > remaining {
+                if !messages.is_empty() {
+                    more = true;
+                    break;
+                }
+                item["content"] = json!(truncate_utf8_bytes(content, remaining));
+                item["truncated"] = json!(true);
+                remaining = 0;
+            } else {
+                remaining -= content.len();
+            }
+            messages.push(item);
+        }
     }
-    let more = messages.len() > limit;
-    messages.truncate(limit);
     messages.reverse();
     let next_id = more.then(|| messages[0]["message_id"].clone());
     let mut agents = rows(
         db,
         "SELECT json_object('id',subagent_id,'title',substr(json_extract(payload_json,'$.title'),1,?3),\
-         'status',status,'child_thread_id',child_thread_id) \
+         'status',status,'child_thread_id',child_thread_id,\
+         'model',substr(json_extract(payload_json,'$.model'),1,?4),\
+         'started_at',substr(json_extract(payload_json,'$.startedAt'),1,?4),\
+         'updated_at',updated_at,'completed_at',completed_at) \
          FROM orchestration_v2_projection_subagents \
-         WHERE thread_id=?1 AND completed_at IS NULL ORDER BY updated_at DESC LIMIT ?2",
-        params![id, PAGE as i64, MAX_TITLE_CHARS + REDACTION_LOOKAHEAD],
+         WHERE thread_id=?1 ORDER BY completed_at IS NULL DESC,updated_at DESC LIMIT ?2",
+        params![id, SUBAGENT_ROWS as i64, MAX_TITLE_CHARS + REDACTION_LOOKAHEAD, SUBAGENT_FIELD_CHARS],
     )?;
     for agent in &mut agents {
         redact_field(&mut agent["title"], MAX_TITLE_CHARS);
     }
+    // Count only when the page is full: a short page is already the whole list.
+    let subagents_total: i64 = if agents.len() < SUBAGENT_ROWS {
+        agents.len() as i64
+    } else {
+        db.query_row(
+            "SELECT count(*) FROM orchestration_v2_projection_subagents WHERE thread_id=?1",
+            [id],
+            |r| r.get(0),
+        )?
+    };
+    let subagents_truncated = subagents_total > agents.len() as i64;
     let trace_sql = "SELECT json_object('id',turn_item_id,'seq',ordinal,'type',type,'status',status,\
         'updated_at',updated_at,'summary',substr(\
         CASE type \
@@ -434,7 +526,8 @@ pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result
         redact_field(&mut trace["summary"], TRACE_SUMMARY_CHARS);
     }
     Ok(
-        json!({"source":"t3","id":id,"messages":messages,"subagents":agents,"traces":traces,
+        json!({"source":"t3","id":id,"messages":messages,"subagents":agents,
+        "subagents_total":subagents_total,"subagents_truncated":subagents_truncated,"traces":traces,
         "next_before_id":next_id,"next_before_seq":more.then(||&traces[0]["seq"]),
         "next_before_trace_id":more.then(||&traces[0]["id"])}),
     )

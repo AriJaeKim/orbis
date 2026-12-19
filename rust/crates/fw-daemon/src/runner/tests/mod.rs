@@ -8,11 +8,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 
+mod cancel_intent;
 mod capacity;
 mod commands;
 mod isolation;
 mod lifecycle;
 mod policy;
+mod restart_launch;
 mod subscribers;
 
 fn sample_request(provider: AgentProvider, model: &str) -> RunRequest {

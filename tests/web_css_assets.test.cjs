@@ -5,15 +5,15 @@ const { join } = require("node:path");
 
 const ROOT = join(__dirname, "..");
 const html = readFileSync(join(ROOT, "web", "index.html"), "utf8");
-const webUiRs = readFileSync(
-  join(ROOT, "rust", "crates", "fw-daemon", "src", "web_host_routes", "web_ui.rs"),
+const embeddedAssetsRs = readFileSync(
+  join(ROOT, "rust", "crates", "fw-daemon", "src", "web_host_routes", "web_ui", "embedded_assets.rs"),
   "utf8",
 );
 
-test("every linked web/assets/styles/*.css exists, respects 600-line cap, and is embedded in web_ui.rs", () => {
+test("every linked web/assets/styles/*.css exists, respects 600-line cap, and is embedded in web_ui/embedded_assets.rs", () => {
   const links = [...html.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*href="assets\/(styles\/[^"]+)"[^>]*>/g)]
     .map((m) => m[1]);
-  assert.ok(links.length >= 21, `expected >= 21 extracted CSS links, got ${links.length}`);
+  assert.ok(links.length >= 34, `expected >= 34 extracted CSS links, got ${links.length}`);
   const unique = new Set(links);
   assert.equal(unique.size, links.length, "duplicate extracted stylesheet links in web/index.html");
   for (const rel of links) {
@@ -23,8 +23,69 @@ test("every linked web/assets/styles/*.css exists, respects 600-line cap, and is
     const lines = body.split(/\r?\n/).length - (body.endsWith("\n") ? 1 : 0);
     assert.ok(lines > 0 && lines <= 600, `${rel} has ${lines} lines (must be 1..=600)`);
     assert.ok(
-      webUiRs.includes(`"${rel}"`),
-      `${rel} must be registered in EMBEDDED_WEB_UI_ASSETS in web_ui.rs for single-file installs`,
+      embeddedAssetsRs.includes(`"${rel}"`),
+      `${rel} must be registered in EMBEDDED_WEB_UI_ASSETS in web_ui/embedded_assets.rs for single-file installs`,
     );
+  }
+});
+
+test("BL-0015 wave 3 stylesheets (ui-polish-pass2 deferred: its removal makes the base diff exceed the file-size gate) are linked from web/index.html, non-empty, and keep their original ids", () => {
+  const expected = [
+    ["fwWaveABCLogoStyle", "wave-abc-logo-a.css"],
+    ["fwWaveABCLogoStyleB", "wave-abc-logo-b.css"],
+    ["fwOrchThinkingPipelineCss", "orch-thinking-pipeline-a.css"],
+    ["fwOrchThinkingPipelineCssB", "orch-thinking-pipeline-b.css"],
+    ["fwChatMainDesignSystemCss", "chat-main-design-system-a.css"],
+    ["fwChatMainDesignSystemCssB", "chat-main-design-system-b.css"],
+    ["fwThemeAndSurfaceParity20261211Css", "theme-surface-parity-20261211-a.css"],
+    ["fwThemeAndSurfaceParity20261211CssB", "theme-surface-parity-20261211-b.css"],
+  ];
+  for (const [id, file] of expected) {
+    assert.ok(
+      html.includes(`<link id="${id}" rel="stylesheet" href="assets/styles/${file}">`),
+      `${id} must link assets/styles/${file}`,
+    );
+    assert.ok(!html.includes(`<style id="${id}">`), `${id} must no longer be an inline <style>`);
+    const body = readFileSync(join(ROOT, "web", "assets", "styles", file), "utf8");
+    assert.ok(body.trim().length > 0, `${file} must be non-empty`);
+  }
+});
+
+test("Waves 4 through 6 keep the original IDs, synchronous scripts and embedded dashboard assets", () => {
+  const assets = [
+    ["paceGoalScript", "pace_goal.js"],
+    ["fwNotifyBubblePrefs", "notify_bubble_prefs.js"],
+    ["fwModelSheetAndMobileFixCss", "styles/model-sheet-and-mobile-fix.css"],
+    ["fwPinnedBlocksScript", "pinned_blocks.js"],
+    ["fwClarifyFlowScript", "clarify_flow.js"],
+    ["fwDefaultOverviewSpecScript", "default_overview.js"],
+    ["fwOrbisUxFixesScript", "orbis_ux_fixes.js"],
+    ["fwSafeAttachMenuScript", "safe_attach_menu.js"],
+    ["", "collapsible_bottom_nav.js"],
+    ["fwWebviewQuickWinsScript", "webview_quick_wins.js"],
+    ["fwOrchThinkingPipelineScript", "orch_thinking_pipeline.js"],
+    ["fwPass4PhonePolishCss", "styles/pass4-phone-polish.css"],
+    ["fwToolsMicAttach20261210Script", "tools_mic_attach.js"],
+    ["fwHeaderAndGesturesPolish20261210Script", "header_and_gestures_polish.js"],
+    ["fwEightItemPolish20261210Script", "eight_item_polish.js"],
+    ["fwT3VisualsAndSecretsScript", "t3_visuals_and_secrets.js"],
+  ];
+  let previous = -1;
+  for (const [id, file] of assets) {
+    const attr = id ? ` id="${id}"` : "";
+    const tag = file.endsWith(".css")
+      ? `<link${attr} rel="stylesheet" href="assets/${file}">`
+      : `<script${attr} src="assets/${file}"></script>`;
+    assert.equal(html.split(tag).length, 2, tag);
+    assert.ok(html.indexOf(tag) > previous, tag);
+    previous = html.indexOf(tag);
+    if (id) assert.equal(html.split(attr).length, 2, id);
+    assert.ok(embeddedAssetsRs.includes(`"${file}"`), file);
+    const body = readFileSync(join(ROOT, "web", "assets", file), "utf8");
+    assert.doesNotMatch(body, /(?<!\r)\n|\r(?!\n)/, file);
+    const lines = body.split("\r\n");
+    if (lines.at(-1) === "") lines.pop();
+    assert.ok(body.trim() && lines.length <= 400, file);
+    assert.ok(lines.every(line => line.length <= 200), file);
   }
 });

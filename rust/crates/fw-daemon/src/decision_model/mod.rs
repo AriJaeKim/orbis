@@ -19,7 +19,7 @@ use std::time::Instant;
 
 pub const MAX_DECISION_QUESTIONS: usize = 32;
 pub const MIN_CONFIDENCE_THRESHOLD: f64 = 0.80;
-const MAX_PROMPT_BYTES: usize = 16384;
+pub(crate) const MAX_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_LABEL_BYTES: usize = 128;
 const MAX_LABELS: usize = 128;
 
@@ -44,7 +44,8 @@ pub struct Decision {
     pub question_id: String,
     pub label: String,
     pub predicted_label: Option<String>,
-    pub confidence: f64,
+    /// Measured model evidence only. Rules and missing predictions have no score.
+    pub confidence: Option<f64>,
     pub provenance: DecisionBackendKind,
     pub latency_ms: u128,
     pub escalated: bool,
@@ -66,10 +67,15 @@ pub trait DecisionClassifier {
         policy: &DecisionPolicy,
     ) -> Result<Vec<Decision>, &'static str>;
 }
+struct Prediction {
+    label: String,
+    confidence: Option<f64>,
+}
+
 trait Backend {
     const KIND: DecisionBackendKind;
     const MIN_CONFIDENCE: f64 = 0.0;
-    fn predict(&self, q: &Question) -> Option<(String, f64)>;
+    fn predict(&self, q: &Question) -> Option<Prediction>;
 }
 impl<B: Backend> DecisionClassifier for B {
     fn classify(
@@ -100,10 +106,17 @@ impl<B: Backend> DecisionClassifier for B {
                     && (0.0..=1.0).contains(&policy.min_confidence))
                 .then(|| self.predict(q))
                 .flatten()
-                .filter(|(label, p)| q.allowed_labels.contains(label) && (0.0..=1.0).contains(p));
-                let confidence = prediction.as_ref().map_or(0., |p| p.1);
-                let predicted_label = prediction.map(|p| p.0);
-                let escalated = confidence < policy.min_confidence.max(B::MIN_CONFIDENCE)
+                .filter(|p| {
+                    q.allowed_labels.contains(&p.label)
+                        && match p.confidence {
+                            Some(score) => (0.0..=1.0).contains(&score),
+                            None => B::KIND == DecisionBackendKind::Deterministic,
+                        }
+                });
+                let confidence = prediction.as_ref().and_then(|p| p.confidence);
+                let predicted_label = prediction.map(|p| p.label);
+                let escalated = confidence
+                    .is_some_and(|p| p < policy.min_confidence.max(B::MIN_CONFIDENCE))
                     || predicted_label
                         .as_ref()
                         .is_none_or(|l| l == &q.escalate_label);
@@ -132,7 +145,7 @@ pub struct DeterministicHeuristicClassifier {
 }
 impl Backend for DeterministicHeuristicClassifier {
     const KIND: DecisionBackendKind = DecisionBackendKind::Deterministic;
-    fn predict(&self, q: &Question) -> Option<(String, f64)> {
+    fn predict(&self, q: &Question) -> Option<Prediction> {
         let risk = self.policy.classify_prompt(&q.prompt, &[]);
         if risk.risk_level == RiskLevel::High {
             return None;
@@ -143,13 +156,13 @@ impl Backend for DeterministicHeuristicClassifier {
             routing::TaskTier::Standard => "standard",
             routing::TaskTier::Complex => "complex",
         };
-        Some((
-            if q.allowed_labels.iter().any(|s| s == label) {
+        Some(Prediction {
+            label: if q.allowed_labels.iter().any(|s| s == label) {
                 label.to_owned()
             } else {
                 risk.suggested_category
             },
-            1.,
-        ))
+            confidence: None,
+        })
     }
 }

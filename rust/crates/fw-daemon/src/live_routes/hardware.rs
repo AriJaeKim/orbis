@@ -35,7 +35,7 @@ pub struct HardwareCpuReport {
     pub cores: Option<u64>,
 }
 
-/// Safe, bounded host hardware summary projected into `/v1/live` and `/api/live`.
+/// Safe, bounded host hardware summary projected into `/v1/live`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HardwareReport {
     pub ram: HardwareRamReport,
@@ -47,7 +47,7 @@ pub struct HardwareReport {
     pub disk_c: HardwareDiskReport,
 }
 
-/// Injectable host hardware prober for deterministic `/v1/live` & `/api/live` projections.
+/// Injectable host hardware prober for deterministic `/v1/live` projections.
 pub trait HardwareProbeBackend: Send + Sync {
     fn probe_hardware(&self) -> HardwareReport;
 }

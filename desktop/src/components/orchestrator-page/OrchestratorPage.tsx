@@ -1,15 +1,18 @@
-import { type ReplyToggle, ReplyDisclosure, useReplyDisclosure } from "../ReplyDisclosure";
+import { ThreadRouteFields, type RouteChoice } from "./ThreadRouteFields";
+import { type ReplyToggle, useReplyDisclosure } from "../ReplyDisclosure";
 import { memo, useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import "./orchestratorPage.css";
-import { RichText } from "../../RichText";
-import { RagTraceCard } from "../rag-trace";
+import { StreamInput, useDelegateSettings } from "../streamSettings";
+import { ChatMessageContent } from "../ChatMessageContent";
 import {
   AUTOMATIC_ORCHESTRATOR_LABEL,
   isOrchestratorLockedAutomatic,
   type UiComplexityMode,
 } from "../../releaseUx";
 import { SideChatsStrip, type SideChatItem } from "./SideChatsStrip";
-import { CopyEntryButton } from "./CopyEntryButton";
+import { DelegateActivityRow } from "./DelegateActivityRow";
+import { ThreadDensityToggle } from "../../ThreadDensityToggle";
+import { resolveThreadDensityPreset, useCustomThreadLayout, useThreadDensity, type CustomThreadLayout, type ThreadDensity } from "../../threadDensity";
 import {
   canSend,
   capStream,
@@ -19,7 +22,6 @@ import {
   deriveExecutionStage,
   escapeAction,
   formatCompactThreadLabel,
-  formatEntryTimestamp,
   formatStageSummary,
   formatStreamsOption,
   isNearBottom,
@@ -45,12 +47,17 @@ import {
 } from "./orchestratorPageModel";
 
 export interface OrchestratorPageViewProps {
+  route?: RouteChoice;
+  changeRoute?: (patch: RouteChoice) => void;
+  modelPinned?: boolean;
   layout: "fullscreen" | "split";
   state: OrchestratorState;
   entries: readonly StreamEntry[];
   draft: string;
   clarify: boolean;
   delegateMode: DelegateMode;
+  alwaysDelegate?: boolean;
+  onAlwaysDelegate?: (on: boolean) => void;
   delegateStreams: DelegateStreams;
   menuOpen?: boolean;
   unread?: number;
@@ -79,9 +86,12 @@ export interface OrchestratorPageViewProps {
   onInspectSubagents?: () => void;
   /** Active UI mode: Default/Creative/Vibe locks Orchestrator to Automatic without manual picker. */
   experienceMode?: UiComplexityMode;
+  density?: ThreadDensity; onDensityChange?: (density: ThreadDensity) => void; customLayout?: CustomThreadLayout; // "text" (default) | "cards" | "custom"
 }
 
 export interface OrchestratorPageProps {
+  syncDelegation?: boolean;
+  routeThread?: { id: string; model: string; provider: string };
   state: OrchestratorState;
   entries: readonly StreamEntry[];
   /** Host-injected write path. Absent => fail-closed read-only. */
@@ -103,8 +113,8 @@ export interface OrchestratorPageProps {
   experienceMode?: UiComplexityMode;
 }
 
-const StreamRow = memo(function StreamRow({ entry: e, ...disclosure }: { entry: StreamEntry } & ReplyToggle) {
-  const ts = e.kind === "orchestrator" ? formatEntryTimestamp(e.createdAt) : null;
+const StreamRow = memo(function StreamRow({ entry: e, density, ...disclosure }: { entry: StreamEntry; density?: ThreadDensity } & ReplyToggle) {
+  if (e.kind === "delegate" && density !== "cards") return <DelegateActivityRow entry={e} />;
   const isPartial = e.kind === "orchestrator" && Boolean(e.partial);
   const rawAgent = e.agent ?? "agent";
   const compactAgent = e.kind === "delegate"
@@ -121,23 +131,7 @@ const StreamRow = memo(function StreamRow({ entry: e, ...disclosure }: { entry: 
           {compactAgent}{e.status ? ` (${e.status})` : ""}:{" "}
         </span>
       )}
-      {e.kind === "orchestrator" ? (
-        <ReplyDisclosure {...disclosure} text={e.text}>
-          {e.ragTrace && <RagTraceCard trace={e.ragTrace} />}
-          <RichText text={e.text} />
-        </ReplyDisclosure>
-      ) : e.kind === "user" ? e.text : <RichText text={e.text} />}
-      {e.kind === "orchestrator" && (
-        <footer className="orch-msg-foot">
-          {isPartial && (
-            <span className="orch-partial-badge" role="status">
-              Partial (token limit reached)
-            </span>
-          )}
-          <CopyEntryButton text={e.text} />
-          {ts && <time className="orch-msg-time" dateTime={e.createdAt}>{ts}</time>}
-        </footer>
-      )}
+      <ChatMessageContent {...e} disclosure={disclosure} />
     </li>
   );
 });
@@ -159,19 +153,22 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
   const stageCollapsed = Boolean(p.stageCollapsed);
   const stageTitle = stage?.title || ORCHESTRATOR_PAGE_CONFIG.defaultStageTitle;
   const lockedAuto = p.experienceMode !== undefined && isOrchestratorLockedAutomatic(p.experienceMode);
+  const density: ThreadDensity = p.density ?? "text";
+  const preset = resolveThreadDensityPreset(density, p.customLayout);
   return (
     <section
-      className={`orch-page orch-${p.layout}`}
+      className={`orch-page orch-${p.layout} orch-density-${preset}`}
       role="dialog"
       aria-modal={p.layout === "fullscreen" ? "true" : undefined}
       aria-label="Orchestrator"
-      data-layout={p.layout}
+      data-layout={p.layout} data-density={density}
     >
       <header className="orch-top" style={{ position: "sticky", top: 0 }}>
         <button type="button" className="orch-back" onClick={p.onBack}>← Back</button>
         <strong>Orchestrator</strong>
         <span className={`orch-pill orch-${p.state.status}`} role="status">● {formatStatusPill(p.state)}</span>
         {output.toolbar}
+        {p.onDensityChange && <ThreadDensityToggle density={density} onChange={p.onDensityChange} customLayout={p.customLayout} className="orch-density-toggle" />}
       </header>
       {p.threadPills && p.threadPills.length > 0 && (
         <div className="orch-thread-strip" role="tablist" aria-label="Chat threads">
@@ -202,7 +199,7 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
       )}
       <ol className="orch-stream" aria-live="polite" aria-label="Orchestrator events" ref={p.streamRef} onScroll={p.onStreamScroll}>
         {entries.map(e => (
-          <StreamRow key={e.replyId ?? e.seq} entry={e} {...output.props(replyKey(e))} />
+          <StreamRow key={e.replyId ?? e.seq} entry={e} density={preset} {...output.props(replyKey(e))} />
         ))}
       </ol>
       {p.error && (
@@ -266,6 +263,8 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
           <button type="button" className="orch-pill-btn" aria-pressed={p.clarify} onClick={p.onToggleClarify} disabled={p.readOnly}>
             {formatClarifyLabel(p.clarify)}
           </button>
+          {!lockedAuto && p.changeRoute && !p.readOnly &&
+            <ThreadRouteFields route={p.route} changeRoute={p.changeRoute} modelPinned={p.modelPinned} />}
           <span className="orch-delegate-wrap">
             {lockedAuto ? (
               <span
@@ -291,6 +290,12 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
                 </button>
               ))}
             </div>
+            <StreamInput label="Parallel workstreams" value={p.delegateStreams}
+              onCommit={n => p.onPickStreams?.(n)} />
+            {p.onAlwaysDelegate && <label className="orch-menu-item">
+              <input type="checkbox" checked={!!p.alwaysDelegate} disabled={p.delegateMode === "off"}
+                onChange={e => p.onAlwaysDelegate?.(e.target.checked)} /> Always delegate while on
+            </label>}
             <div className="orch-menu-group" role="group" aria-label="Mode">
               {DELEGATE_MODES.map((m) => (
                 <button key={m.value} type="button" role="menuitemradio" aria-checked={p.delegateMode === m.value} className="orch-menu-item" onClick={() => p.onPickMode?.(m.value)}>
@@ -326,10 +331,14 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
 
 export function OrchestratorPage(props: OrchestratorPageProps) {
   const readOnly = isReadOnly(props.onSendPrompt);
+  const [choices, setChoices] = useState<Record<string, RouteChoice>>({});
+  const thread = props.routeThread;
+  const id = thread && ["auto", "codex", "claude", "agy", "gemini"].includes(thread.provider) ? thread.id : undefined;
+  const route = id ? choices[id] : undefined;
   const [draft, setDraft] = useState<string>(() => loadDraft()); // restore only; never auto-sends
   const [clarify, setClarify] = useState(false);
-  const [mode, setMode] = useState<DelegateMode>("smart");
-  const [streams, setStreams] = useState<DelegateStreams>(ORCHESTRATOR_PAGE_CONFIG.defaultDelegateStreams);
+  const lockedAuto = props.experienceMode !== undefined && isOrchestratorLockedAutomatic(props.experienceMode);
+  const { mode, streams, always, pick, syncError } = useDelegateSettings(!!props.syncDelegation && !readOnly);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string>();
   const initialWidth = props.viewportWidthPx ?? (typeof window !== "undefined" ? window.innerWidth : ORCHESTRATOR_PAGE_CONFIG.mobileBreakpointPx + 1);
@@ -358,7 +367,6 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
   const draftRef = useRef(draft);
   const change = (t: string) => { draftRef.current = t; setDraft(t); saveDraft(t); };
 
-  const lockedAuto = props.experienceMode !== undefined && isOrchestratorLockedAutomatic(props.experienceMode);
   const send = async () => {
     const handler = props.onSendPrompt;
     if (!handler || !canSend(draft, readOnly, sending)) return;
@@ -367,9 +375,12 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
     setError(undefined);
     try {
       const effectiveDelegate = lockedAuto
-        ? { mode: "smart" as DelegateMode, streams: "auto" as DelegateStreams }
-        : { mode, streams };
-      const res = await handler({ text: sentDraft.trim(), clarify, delegate: effectiveDelegate });
+        ? { mode: "smart" as DelegateMode, streams: "auto" as DelegateStreams, ...(always ? { always } : {}) }
+        : { mode, streams, ...(always ? { always } : {}) };
+      const res = await handler({ text: sentDraft.trim(), clarify, delegate: effectiveDelegate,
+        ...(!lockedAuto && route?.model?.trim() ? { model: route.model.trim() } : {}),
+        ...(!lockedAuto && route?.effort ? { effort: route.effort } : {}),
+      });
       if (dead.current) return;
       if (res.accepted) { if (draftRef.current === sentDraft) change(""); }
       else {
@@ -383,6 +394,8 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
   };
 
   const [menuOpen, setMenuOpen] = useState(false);
+  const [density, setDensity] = useThreadDensity();
+  const [customLayout] = useCustomThreadLayout();
   const [atBottom, setAtBottom] = useState(true);
   const [unread, setUnread] = useState(0);
   const streamRef = useRef<HTMLOListElement>(null);
@@ -444,6 +457,9 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
     <OrchestratorPageView
       layout={pageLayout(props.viewportWidthPx ?? width)}
       state={props.state}
+      route={route}
+      modelPinned={thread?.model !== "auto"}
+      changeRoute={id ? patch => setChoices(prev => ({ ...prev, [id]: { ...prev[id], ...patch } })) : undefined}
       entries={props.entries}
       draft={draft}
       clarify={clarify}
@@ -451,7 +467,7 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
       delegateStreams={streams}
       readOnly={readOnly}
       sending={sending}
-      error={error}
+      error={error ?? syncError}
       threadPills={props.threadPills}
       onSelectThread={props.onSelectThread}
       executionStage={resolvedStage}
@@ -465,8 +481,10 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
       atBottom={atBottom}
       streamRef={streamRef}
       onToggleMenu={() => setMenuOpen((o) => !o)}
-      onPickMode={(m) => { setMode(m); if (m === "off") setMenuOpen(false); }}
-      onPickStreams={(s) => { setStreams(s); setMenuOpen(false); }}
+      alwaysDelegate={always}
+      onAlwaysDelegate={props.syncDelegation ? on => pick({ always: on }) : undefined}
+      onPickMode={(m) => { pick({ mode: m }); if (m === "off") setMenuOpen(false); }}
+      onPickStreams={(s) => { pick({ streams: s }); setMenuOpen(false); }}
       onStreamScroll={onStreamScroll}
       onJumpToBottom={jumpToBottom}
       onSend={send}
@@ -474,7 +492,7 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
       activeSideChatId={props.activeSideChatId}
       onSelectSideChat={props.onSelectSideChat}
       onInspectSubagents={props.onInspectSubagents}
-      experienceMode={props.experienceMode}
+      experienceMode={props.experienceMode} density={density} onDensityChange={setDensity} customLayout={customLayout}
     />
   );
 }

@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "max_waiver_days": 60,
+  "warn_before_days": 7,
+  "waivers": []
+}

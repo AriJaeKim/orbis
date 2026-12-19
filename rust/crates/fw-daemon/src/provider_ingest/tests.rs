@@ -97,3 +97,13 @@ impl ProviderIngestTransport for MockTransport {
         (self.handler)(request)
     }
 }
+
+#[test]
+fn canonical_effort_levels_include_extended_tiers() {
+    for level in ["low", "medium", "high", "xhigh", "max", "ultra", "persistent", "ultrathink"] {
+        assert!(
+            CANONICAL_EFFORT_LEVELS.contains(&level),
+            "missing canonical effort level {level}"
+        );
+    }
+}

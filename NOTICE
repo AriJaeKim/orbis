@@ -1,4 +1,4 @@
-Fleet Watch
+Orbis
 Copyright (c) 2026 AriJaeKim
 
 This project is licensed under the MIT License. See LICENSE for license terms.
@@ -6,7 +6,7 @@ This project is licensed under the MIT License. See LICENSE for license terms.
 Third-Party Notices
 -------------------
 Core runtime (watcher, desktop UI, installer, MCP servers, hooks, and tooling):
-Fleet Watch's core runtime uses the Python standard library only (including
+Orbis's core runtime uses the Python standard library only (including
 Tkinter/Tcl/Tk provided by the Python installation) and bundles no third-party
 Python runtime dependencies.
 
@@ -49,12 +49,21 @@ Orbis's clean-room implementation.
 Upstream credentials, the Google Cloud OAuth Client ID, Nous Portal
 endpoints, and upstream branding are excluded from the adaptation.
 
+Bundled three.js (https://github.com/mrdoob/three.js):
+The Orbis daemon embeds two unmodified files from the npm package three
+0.170.0 (build/three.module.min.js and
+examples/jsm/controls/OrbitControls.js) under the MIT License below and serves
+them to the web UI from /vendor/three/. The upstream license text is kept in
+web/vendor/three/LICENSE and the pinned SHA-256 digests in
+web/vendor/three/MANIFEST.json.
+
 MIT License
 
 Copyright (c) 2026 T3 Tools Inc.
 Copyright (c) 2026 Earendil Inc.
 Copyright (c) 2025 Nous Research
 Copyright (c) 2026 zackruce
+Copyright (c) 2010-2024 three.js authors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

@@ -1,0 +1,262 @@
+/* ============================================================================
+   PASS 4: PHONE SCREENSHOT POLISH (Header Chrome Dedupe + Instant 4-Mode Picker)
+   ============================================================================ */
+
+/* 1. Remove redundant top-right New +, Settings gear(s), and onboarding link in Mode menu */
+#orchDockedNewBtn,
+#orchPage.is-docked-main #orchDockedNewBtn,
+#orchDockedSettingsBtn,
+#orchPage.is-docked-main #orchDockedSettingsBtn,
+#chatsClearBtn,
+.fw-chats-header #chatsClearBtn,
+#fwMobSettingsBtn,
+#orchPage.is-docked-main #orchExpand,
+#modeMenuOnboardingBtn {
+  display: none !important;
+}
+
+/* On Chats, hide the app header shortcuts for Inbox and Settings. */
+body.fw-on-chats-tab .app-header #openInboxBtn,
+body.fw-on-chats-tab .app-header #openSettingsBtn,
+.app-header:has(~ .app-main #tab-overview.is-active) #openInboxBtn,
+.app-header:has(~ .app-main #tab-overview.is-active) #openSettingsBtn {
+  display: none !important;
+}
+
+/* Mobile: ultra-clean Chat header (hamburger + title/status only, zero right-side overlap) */
+@media (max-width: 1023px) {
+  #orchPage.is-docked-main .orch-top-actions {
+    display: none !important;
+  }
+}
+
+/* 2. Instant 4-Mode Picker Sheet (Left Menu Mode button — zero forced onboarding) */
+.fw-mode-picker-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1240;
+  background: rgba(6, 8, 12, 0.56);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 16px;
+}
+.fw-mode-picker-backdrop[hidden] {
+  display: none !important;
+}
+@media (min-width: 640px) {
+  .fw-mode-picker-backdrop {
+    align-items: center;
+  }
+}
+.fw-mode-picker-sheet {
+  width: min(440px, 100%);
+  border-radius: 24px;
+  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 96%, transparent);
+  border: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.14));
+  box-shadow: var(--gem-shadow-lg, 0 24px 64px rgba(0, 0, 0, 0.58));
+  color: var(--gem-ink, var(--ink, #e3e3e3));
+  padding: 16px 16px calc(16px + env(safe-area-inset-bottom, 0px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.fw-mode-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 2px 4px 4px;
+}
+.fw-mode-picker-title {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--gem-ink, var(--ink));
+}
+.fw-mode-picker-close {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.1));
+  background: var(--gem-surface-2, rgba(255, 255, 255, 0.06));
+  color: var(--gem-ink-2, var(--ink-2));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+.fw-mode-picker-close:hover {
+  background: var(--gem-surface-hover, rgba(255, 255, 255, 0.12));
+  color: var(--gem-ink, var(--ink));
+}
+.fw-mode-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.fw-mode-picker-opt {
+  width: 100%;
+  text-align: left;
+  border-radius: 16px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.1));
+  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 76%, transparent);
+  color: var(--gem-ink, var(--ink));
+  padding: 12px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease, transform 120ms ease;
+}
+.fw-mode-picker-opt:hover {
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.4));
+  background: var(--gem-surface-hover, #303236);
+}
+.fw-mode-picker-opt.is-active {
+  border-color: var(--gem-accent, #8ab4f8);
+  background: color-mix(in srgb, var(--gem-accent-soft, rgba(138, 180, 248, 0.16)) 80%, var(--gem-surface-2, #282a2c));
+}
+.fw-mode-picker-opt-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.fw-mode-picker-opt-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--gem-ink, var(--ink));
+}
+.fw-mode-picker-opt-desc {
+  font-size: 12px;
+  color: var(--gem-ink-2, var(--ink-2));
+  line-height: 1.35;
+}
+.fw-mode-picker-check {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.18));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 22px;
+  color: transparent;
+}
+.fw-mode-picker-opt.is-active .fw-mode-picker-check {
+  border-color: var(--gem-accent, #8ab4f8);
+  background: var(--gem-accent, #8ab4f8);
+  color: #0b0e14;
+}
+/* Default and Vibe lock routing to Auto — hide the manual model picker in both;
+   keep it visible and clickable in Engineer and Complex on both Desktop and Mobile. */
+:root[data-mode="default"] #orchTargetBtn,
+:root[data-mode="vibe"] #orchTargetBtn,
+:root[data-mode="simple"] #orchTargetBtn,
+:root:not([data-mode]) #orchTargetBtn,
+:root[data-mode="default"] #orbitModelSheetBtn,
+:root[data-mode="vibe"] #orbitModelSheetBtn,
+:root[data-mode="simple"] #orbitModelSheetBtn,
+:root:not([data-mode]) #orbitModelSheetBtn,
+:root[data-mode="default"] #promptTargetBtn,
+:root[data-mode="vibe"] #promptTargetBtn,
+:root[data-mode="simple"] #promptTargetBtn,
+:root:not([data-mode]) #promptTargetBtn {
+  display: none !important;
+  pointer-events: none !important;
+}
+:root[data-mode="creative"] #orchTargetBtn,
+:root[data-mode="engineer"] #orchTargetBtn,
+:root[data-mode="complex"] #orchTargetBtn,
+:root[data-mode="creative"] #orbitModelSheetBtn,
+:root[data-mode="engineer"] #orbitModelSheetBtn,
+:root[data-mode="complex"] #orbitModelSheetBtn,
+:root[data-mode="creative"] #promptTargetBtn,
+:root[data-mode="engineer"] #promptTargetBtn,
+:root[data-mode="complex"] #promptTargetBtn {
+  display: inline-flex !important;
+  pointer-events: auto !important;
+  visibility: visible !important;
+}
+/* Smooth GPU-accelerated page, dialog & drawer open animations */
+@keyframes fwPageEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+@keyframes fwOrchEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 16px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+@keyframes fwSheetEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+.tab-panel.is-active {
+  animation: fwPageEnter 240ms cubic-bezier(0.22, 1, 0.36, 1) both !important;
+  will-change: transform, opacity;
+}
+#orchPageOverlay[open] {
+  animation: fwOrchEnter 240ms cubic-bezier(0.22, 1, 0.36, 1) both !important;
+  will-change: transform, opacity;
+}
+.settings-backdrop.is-open .settings-sheet,
+.orch-pipeline-card:not([hidden]),
+dialog[open] > .orbis-flow__drawer {
+  animation: fwSheetEnter 210ms cubic-bezier(0.22, 1, 0.36, 1) both !important;
+  will-change: transform, opacity;
+}
+#fwChatsSidebar,
+#fwRightDrawer,
+.inbox-drawer {
+  transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+  will-change: transform;
+}
+#inboxBackdrop {
+  z-index: 2147483600 !important;
+}
+#fwChatsBackdrop,
+#inboxBackdrop,
+.settings-backdrop {
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tab-panel.is-active,
+  #orchPageOverlay[open],
+  .settings-backdrop.is-open .settings-sheet,
+  .orch-pipeline-card:not([hidden]),
+  dialog[open] > .orbis-flow__drawer {
+    animation: none !important;
+  }
+  #fwChatsSidebar,
+  #fwRightDrawer,
+  .inbox-drawer,
+  #fwChatsBackdrop,
+  #inboxBackdrop,
+  .settings-backdrop {
+    transition: none !important;
+  }
+}

@@ -127,3 +127,115 @@ fn capacity_rejection_does_not_persist_delegate_or_emit_failure_wake_and_allows_
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn saved_stream_limit_serializes_admission_across_parents_and_releases_on_completion() {
+    check_concurrent_admission(false, false, false);
+}
+
+#[test]
+fn dispatch_delegates_share_stream_limit_across_independent_stores() {
+    check_concurrent_admission(false, false, true);
+}
+
+#[test]
+fn provider_stream_limit_serializes_concurrent_starts_across_parents() {
+    check_concurrent_admission(true, false, false);
+    check_concurrent_admission(true, false, true);
+}
+
+#[test]
+fn dispatch_provider_pacing_cap_wins_over_larger_stream_limit() {
+    check_concurrent_admission(true, true, false);
+}
+
+fn check_concurrent_admission(provider_limit: bool, pacing: bool, independent: bool) {
+    use crate::toggles::{TogglePatch, ToggleStore};
+    use std::sync::Barrier;
+
+    let root = temp_root("fw-delegate-streams");
+    let runner = Arc::new(CappedStubRunner::new(8));
+    let svc = SessionService::new(ThreadStore::open(&root).unwrap(), runner.clone());
+    let toggles = ToggleStore::new(&root);
+    let set = |streams: &str, agents: &str| {
+        let patch: TogglePatch = serde_json::from_value(serde_json::json!({
+            "auto_delegation": {
+                "enabled": true, "mode": "smart", "max_streams": streams, "agent_count": agents
+            }
+        })).unwrap();
+        toggles.apply_patch(&patch, 1).unwrap();
+    };
+    if provider_limit {
+        set("8", "9");
+        let patch = serde_json::from_value(serde_json::json!({
+            "provider_granularity": {"openai": {"stream_limit": if pacing { 4 } else { 1 }}},
+            "provider_pacing": {"codex": {"max_streams": if pacing { 1 } else { 4 }}}
+        })).unwrap();
+        toggles.apply_patch(&patch, 2).unwrap();
+    } else {
+        set("1", "9");
+    }
+    parent_thread(&svc, "first");
+    parent_thread(&svc, "second");
+    let peer = independent.then(|| SessionService::new(ThreadStore::open(&root).unwrap(), runner.clone()));
+    let barrier = Barrier::new(2);
+    let start = |svc: &SessionService, id, parent| {
+        barrier.wait();
+        svc.create_delegate(delegate_request(id, parent), Utc::now())
+    };
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| start(&svc, "a", "first"));
+        let b = start(peer.as_ref().unwrap_or(&svc), "b", "second");
+        (a.join().unwrap(), b)
+    });
+    let (winner, rejected, retry) = match (a, b) {
+        (Ok((run, _)), Err(err)) => (run, err, delegate_request("b", "second")),
+        (Err(err), Ok((run, _))) => (run, err, delegate_request("a", "first")),
+        _ => panic!("exactly one delegate must be admitted"),
+    };
+    assert!(matches!(rejected, ServiceError::Runner(RunnerError::AtCapacity { limit: 1 })));
+    assert!(svc.wakeup_events().is_empty());
+    runner.finish_success(&winner.id, "done").unwrap();
+    svc.create_delegate(retry, Utc::now()).unwrap();
+
+    if provider_limit {
+        let mut other = delegate_request("other", "first");
+        other.provider = "claude".into();
+        other.model = "claude-sonnet-4-5".into();
+        svc.create_delegate(other, Utc::now()).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+
+    // One agent per prompt is not a global concurrency limit.
+    for (streams, id) in [("2", "c"), ("auto", "d"), ("unlimited", "e"), ("64", "f")] {
+        set(streams, "1");
+        svc.create_delegate(delegate_request(id, "first"), Utc::now()).unwrap();
+    }
+    set("2", "64");
+    assert!(matches!(
+        svc.create_delegate(delegate_request("g", "second"), Utc::now()),
+        Err(ServiceError::Runner(RunnerError::AtCapacity { limit: 2 }))
+    ));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn slot_refill_never_admits_a_partial_stream_scan() {
+    let root = crate::storage::tests::TempDir::new("refill-stream-scan");
+    let svc = SessionService::new(ThreadStore::open(root.path()).unwrap(), Arc::new(StubAgentRunner::new()));
+    parent_thread(&svc, "parent");
+    for id in ["one", "two"] {
+        svc.create_delegate(delegate_request(id, "parent"), Utc::now()).unwrap();
+    }
+    let toggles = crate::toggles::ToggleStore::new(root.path());
+    let patch = serde_json::from_value(serde_json::json!({
+        "auto_delegation": {"enabled": true, "mode": "smart", "max_streams": "1", "agent_count": "9"}
+    })).unwrap();
+    toggles.apply_patch(&patch, 1).unwrap();
+    let result = SessionService::check_stream_limits(
+        &svc.thread_store().lock().unwrap(), &toggles.load().unwrap(), "codex",
+        Some(&mut |_, _| panic!("blocked scan must not report partial occupancy")),
+    );
+    assert!(matches!(result, Err(ServiceError::Runner(RunnerError::AtCapacity { limit: 1 }))));
+}

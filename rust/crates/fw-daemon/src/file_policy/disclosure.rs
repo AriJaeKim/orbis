@@ -38,15 +38,22 @@ pub(crate) fn registered_roots(
         rag_sqlite::first_col(&cols, &["path", "root"]).ok_or(rusqlite::Error::InvalidQuery)?;
     let mut stmt = conn.prepare(&format!("SELECT {name},{path} FROM {table} LIMIT ?"))?;
     let rows = stmt.query_map([(MAX_REPOS + 1) as i64], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        let root = row.get_ref(1)?.as_str().ok().map(str::to_owned);
+        Ok((row.get::<_, String>(0)?, root))
     })?;
     let mut roots = BTreeMap::new();
-    for row in rows {
+    for (index, row) in rows.enumerate() {
+        if index >= MAX_REPOS {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         let (name, root) = row?;
-        if !personal_rag::valid_path(&root)
-            || roots.len() >= MAX_REPOS
-            || roots.insert(name, root.into()).is_some()
-        {
+        let Some(root) = root.filter(|s| personal_rag::valid_path(s)) else {
+            if table == "repos" {
+                continue;
+            }
+            return Err(rusqlite::Error::InvalidQuery);
+        };
+        if roots.insert(name, root.into()).is_some() {
             return Err(rusqlite::Error::InvalidQuery);
         }
     }

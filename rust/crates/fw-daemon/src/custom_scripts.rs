@@ -5,7 +5,7 @@
 //! symlink/reparse-point rejection. Every execution is shell-free, bounded in
 //! stdout/stderr bytes and wall-clock time, isolated in a process tree via
 //! [`fw_meters::ChildGuard`], and scrubbed through secret redaction before
-//! returning over `/v1/scripts`.
+//! returning over `/v1/custom-scripts`.
 #![forbid(unsafe_code)]
 
 use crate::{
@@ -40,12 +40,12 @@ use std::{
 };
 
 /// Canonical v1 collection route for custom scripts.
-pub const CUSTOM_SCRIPTS_PATH: &str = "/v1/scripts";
+pub const CUSTOM_SCRIPTS_PATH: &str = "/v1/custom-scripts";
 /// Canonical v1 configuration route for allowlisted script directories.
-pub const CUSTOM_SCRIPTS_CONFIG_PATH: &str = "/v1/scripts/config";
+pub const CUSTOM_SCRIPTS_CONFIG_PATH: &str = "/v1/custom-scripts/config";
 /// Canonical v1 item route prefix for custom scripts.
-pub const CUSTOM_SCRIPTS_ITEM_PREFIX: &str = "/v1/scripts/";
-/// Action suffix for invoking a registered script (`POST /v1/scripts/{id}/run`).
+pub const CUSTOM_SCRIPTS_ITEM_PREFIX: &str = "/v1/custom-scripts/";
+/// Action suffix for invoking a registered script (`POST /v1/custom-scripts/{id}/run`).
 pub const CUSTOM_SCRIPTS_RUN_SUFFIX: &str = "/run";
 /// Reserved path segment that cannot be used as a script identifier.
 pub const RESERVED_CONFIG_SEGMENT: &str = "config";
@@ -93,7 +93,7 @@ pub const MAX_SCRIPT_ENV_KEY_LEN: usize = 128;
 pub const MAX_SCRIPT_ENV_VALUE_LEN: usize = 2048;
 /// Maximum number of host environment variables allowed to pass through.
 pub const MAX_ENV_PASSTHROUGH_KEYS: usize = 16;
-/// Maximum stdin payload accepted on `POST /v1/scripts/{id}/run` (16 KiB).
+/// Maximum stdin payload accepted on `POST /v1/custom-scripts/{id}/run` (16 KiB).
 pub const MAX_SCRIPT_STDIN_BYTES: usize = 16 * 1024;
 /// Default wall-clock timeout per script invocation (30 seconds).
 pub const DEFAULT_SCRIPT_TIMEOUT_MS: u64 = 30_000;
@@ -318,7 +318,7 @@ pub struct CustomScriptsConfig {
     pub default_scripts_dir: String,
 }
 
-/// Request payload for `POST /v1/scripts`.
+/// Request payload for `POST /v1/custom-scripts`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateCustomScriptRequest {
@@ -338,7 +338,7 @@ pub struct CreateCustomScriptRequest {
     pub permissions: ScriptPermissions,
 }
 
-/// Request payload for `PUT`/`PATCH /v1/scripts/{id}`.
+/// Request payload for `PUT`/`PATCH /v1/custom-scripts/{id}`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateCustomScriptRequest {
@@ -358,14 +358,14 @@ pub struct UpdateCustomScriptRequest {
     pub permissions: Option<ScriptPermissions>,
 }
 
-/// Request payload for `PUT /v1/scripts/config`.
+/// Request payload for `PUT /v1/custom-scripts/config`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateScriptsConfigRequest {
     pub allowed_dirs: Vec<String>,
 }
 
-/// Request payload for `POST /v1/scripts/{id}/run`.
+/// Request payload for `POST /v1/custom-scripts/{id}/run`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunCustomScriptRequest {
@@ -1505,7 +1505,7 @@ fn parse_json_body<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Re
     serde_json::from_value(val).map_err(|_| error(400, "invalid_json"))
 }
 
-/// HTTP responder for `GET`/`HEAD`/`POST /v1/scripts`.
+/// HTTP responder for `GET`/`HEAD`/`POST /v1/custom-scripts`.
 pub(crate) fn respond_scripts_collection(
     head: &Head,
     store: Option<&CustomScriptsStore>,
@@ -1548,7 +1548,7 @@ pub(crate) fn respond_scripts_collection(
     }
 }
 
-/// HTTP responder for `GET`/`HEAD`/`PUT /v1/scripts/config`.
+/// HTTP responder for `GET`/`HEAD`/`PUT /v1/custom-scripts/config`.
 pub(crate) fn respond_scripts_config(
     head: &Head,
     store: Option<&CustomScriptsStore>,
@@ -1589,7 +1589,7 @@ pub(crate) fn respond_scripts_config(
     }
 }
 
-/// HTTP responder for `GET`/`HEAD`/`PUT`/`PATCH`/`DELETE /v1/scripts/{id}`.
+/// HTTP responder for `GET`/`HEAD`/`PUT`/`PATCH`/`DELETE /v1/custom-scripts/{id}`.
 pub(crate) fn respond_script_item(
     head: &Head,
     id: &str,
@@ -1641,7 +1641,7 @@ pub(crate) fn respond_script_item(
     }
 }
 
-/// HTTP responder for `POST /v1/scripts/{id}/run`.
+/// HTTP responder for `POST /v1/custom-scripts/{id}/run`.
 pub(crate) fn respond_script_run(
     head: &Head,
     id: &str,
@@ -2064,9 +2064,9 @@ mod tests {
             providers: &providers_val,
         };
 
-        // Unauthenticated GET /v1/scripts -> 401.
+        // Unauthenticated GET /v1/custom-scripts -> 401.
         let unauth = route_with_custom_scripts(
-            b"GET /v1/scripts HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            b"GET /v1/custom-scripts HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             &snap,
             Some(&store),
             Some(&token),
@@ -2076,7 +2076,7 @@ mod tests {
 
         // Missing token configuration also fails closed with 401.
         let no_token = route_with_custom_scripts(
-            b"GET /v1/scripts HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            b"GET /v1/custom-scripts HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             &snap,
             Some(&store),
             None,
@@ -2084,7 +2084,7 @@ mod tests {
         );
         assert_eq!(no_token.status, 401);
 
-        // Authenticated POST /v1/scripts -> 201.
+        // Authenticated POST /v1/custom-scripts -> 201.
         let body = r#"{"id":"echo_one","name":"Echo One","path":"echo_arg.py","invocation":"python"}"#;
         let create_req = format!(
             "POST /v1/custom-scripts HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -2099,7 +2099,7 @@ mod tests {
         );
         assert_eq!(created.status, 201);
 
-        // Authenticated POST /v1/scripts/echo_one/run -> 200 with stdout.
+        // Authenticated POST /v1/custom-scripts/echo_one/run -> 200 with stdout.
         let run_body = r#"{"args":["hello-fw"]}"#;
         let run_req = format!(
             "POST /v1/custom-scripts/echo_one/run HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{run_body}",
@@ -2117,7 +2117,7 @@ mod tests {
         assert_eq!(parsed["result"]["success"], true);
         assert_eq!(parsed["result"]["stdout"], "arg=hello-fw\n");
 
-        // Authenticated PUT /v1/scripts/echo_one -> 200.
+        // Authenticated PUT /v1/custom-scripts/echo_one -> 200.
         let update_body = r#"{"description":"Updated description"}"#;
         let update_req = format!(
             "PUT /v1/custom-scripts/echo_one HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{update_body}",
@@ -2134,9 +2134,9 @@ mod tests {
         let updated_json: serde_json::Value = serde_json::from_slice(&updated.body).unwrap();
         assert_eq!(updated_json["script"]["description"], "Updated description");
 
-        // Authenticated GET /v1/scripts/config -> 200.
+        // Authenticated GET /v1/custom-scripts/config -> 200.
         let cfg_req = format!(
-            "GET /v1/scripts/config HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n"
+            "GET /v1/custom-scripts/config HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n"
         );
         let cfg_resp = route_with_custom_scripts(
             cfg_req.as_bytes(),
@@ -2147,9 +2147,9 @@ mod tests {
         );
         assert_eq!(cfg_resp.status, 200);
 
-        // Authenticated DELETE /v1/scripts/echo_one -> 200.
+        // Authenticated DELETE /v1/custom-scripts/echo_one -> 200.
         let del_req = format!(
-            "DELETE /v1/scripts/echo_one HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n"
+            "DELETE /v1/custom-scripts/echo_one HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n"
         );
         let deleted = route_with_custom_scripts(
             del_req.as_bytes(),
@@ -2163,7 +2163,7 @@ mod tests {
         // Corrupt store fails closed with 503 and is never overwritten.
         fs::write(store.file_path(), b"{not valid json").unwrap();
         let corrupt_req = format!(
-            "GET /v1/scripts HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n"
+            "GET /v1/custom-scripts HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n"
         );
         let corrupt_resp = route_with_custom_scripts(
             corrupt_req.as_bytes(),

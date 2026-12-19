@@ -26,6 +26,7 @@ pub mod protocol;
 pub mod sources;
 pub mod strict_json;
 pub mod tool_exposure;
+pub mod tool_profile;
 pub mod tools;
 
 pub use compact::CompactOptions;

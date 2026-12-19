@@ -1,0 +1,515 @@
+use std::{fs, process::Command};
+fn cli() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_fleet-watch"))
+}
+#[test]
+fn documented_commands_reach_the_binary() {
+    let top = cli().arg("--help").output().unwrap();
+    for name in ["compact-output", "harness", "version", "update", "hooks"] {
+        assert!(String::from_utf8_lossy(&top.stdout).contains(name));
+        let out = cli().args([name, "--help"]).output().unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains(name),
+            "{name}: {out:?}"
+        );
+    }
+    let out = cli().args(["version", "--json"]).output().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+}
+#[test]
+fn install_refuses_worktree_skill_dir_and_doctor_is_wired() {
+    let base = std::env::temp_dir().join(format!("fw-hooks-wt-refuse-{}", std::process::id()));
+    let skill = base.join("lane-wt").join(".fleet-watch");
+    fs::create_dir_all(&skill).unwrap();
+    let out = cli()
+        .args(["hooks", "install", "--client", "codex", "--dry-run", "--host-home"])
+        .arg(&base)
+        .arg("--skill-dir")
+        .arg(&skill)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ephemeral worktree"), "{out:?}");
+    assert!(!base.join(".codex").exists(), "refusal writes nothing");
+    let out = cli().args(["hooks", "doctor", "--host-home"]).arg(&base).arg("--skill-dir").arg(&skill).output().unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "worktree skill dir fails the doctor");
+    assert_eq!(report["skill_dir_worktree"], base.join("lane-wt").display().to_string());
+    let _ = fs::remove_dir_all(&base);
+}
+#[test]
+fn install_preview_backup_verify_and_repeat() {
+    let home = std::env::temp_dir().join(format!(
+        "fw-hooks-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    for (client, rel) in [
+        ("claude", ".claude/settings.json"),
+        ("codex", ".codex/hooks.json"),
+        ("antigravity", ".gemini/config/hooks.json"),
+    ] {
+        let file = home.join(rel);
+        let run = |dry: bool| {
+            let mut cmd = cli();
+            cmd.args(["hooks", "install", "--client", client, "--host-home"])
+                .arg(&home)
+                .arg("--skill-dir")
+                .arg(&home);
+            if dry {
+                cmd.arg("--dry-run");
+            }
+            cmd.output().unwrap()
+        };
+        let out = run(true);
+        assert!(out.status.success(), "{out:?}");
+        assert!(!file.exists());
+        let dir = file.parent().unwrap();
+        fs::create_dir_all(dir).unwrap();
+        let original = br#"{"other":123}"#;
+        fs::write(&file, original).unwrap();
+        let out = run(false);
+        assert!(out.status.success(), "{out:?}");
+        let bytes = fs::read(&file).unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["other"], 123);
+        assert!(doc["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("--module usage_hook"));
+        assert!(run(false).status.success());
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        let backups: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p != &file)
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(&backups[0]).unwrap(), original);
+        fs::write(&file, "broken").unwrap();
+        assert!(!run(false).status.success());
+        assert_eq!(fs::read(&file).unwrap(), b"broken");
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+mod hook_modes {
+    use super::cli;
+    use serde_json::{json, Value};
+    use std::{
+        fs,
+        io::Write,
+        path::{Path, PathBuf},
+        process::{Command, Output, Stdio},
+        sync::OnceLock,
+    };
+
+    const GUARD_CONFIG: &str = "hooks-config.json";
+    const LEGACY_CONFIG: &str = "hooks.json";
+    const DENY_PATTERN: &str = "deploy prod";
+    /// Every mode with the events it must register on a host that supports them all.
+    const EXPECTED: [(&str, &[&str]); 12] = [
+        ("guard_protected_branches", &["PreToolUse"]),
+        ("guard_paths", &["PreToolUse"]),
+        ("guard_commands", &["PreToolUse"]),
+        ("prompt_cache_guard", &["PreToolUse", "UserPromptSubmit"]),
+        ("surgical_read_guard", &["PreToolUse"]),
+        (
+            "usage_hook",
+            &["UserPromptSubmit", "SessionStart", "PostToolUse"],
+        ),
+        ("usage_statusline", &["statusLine"]),
+        ("dispatch_gate_hook", &["PreToolUse"]),
+        ("auto_refill", &["PreToolUse"]),
+        ("rag_inject", &["UserPromptSubmit"]),
+        ("lesson_prompt_inject", &["UserPromptSubmit"]),
+        ("handoff_snapshot", &["Stop", "UserPromptSubmit"]),
+    ];
+    const CLIENTS: [(&str, &str, &[&str]); 3] = [
+        (
+            "claude",
+            ".claude/settings.json",
+            &[
+                "SessionStart",
+                "UserPromptSubmit",
+                "PreToolUse",
+                "PostToolUse",
+                "Stop",
+                "statusLine",
+            ],
+        ),
+        (
+            "codex",
+            ".codex/hooks.json",
+            &[
+                "SessionStart",
+                "UserPromptSubmit",
+                "PreToolUse",
+                "PostToolUse",
+                "Stop",
+            ],
+        ),
+        (
+            "antigravity",
+            ".gemini/config/hooks.json",
+            &["UserPromptSubmit", "PreToolUse", "Stop"],
+        ),
+    ];
+
+    fn scratch(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("fw-hooks-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Build (or reuse) `fw-hook-shim` beside the CLI binary under test.
+    fn shim() -> &'static Path {
+        static SHIM: OnceLock<PathBuf> = OnceLock::new();
+        SHIM.get_or_init(|| {
+            let bin_dir = Path::new(env!("CARGO_BIN_EXE_fleet-watch"))
+                .parent()
+                .unwrap();
+            let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let mut build = Command::new(cargo);
+            build
+                .args([
+                    "build",
+                    "--locked",
+                    "-p",
+                    "fw-hooks",
+                    "--bin",
+                    "fw-hook-shim",
+                ])
+                .arg("--manifest-path")
+                .arg(manifest);
+            if bin_dir.file_name().is_some_and(|n| n == "release") {
+                build.arg("--release");
+            }
+            let out = build.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let path = bin_dir.join(format!("fw-hook-shim{}", std::env::consts::EXE_SUFFIX));
+            assert!(path.is_file(), "missing {}", path.display());
+            path
+        })
+    }
+
+    fn install(home: &Path, skill: &Path, client: &str, module: &str, dry: bool) -> Output {
+        let mut cmd = cli();
+        cmd.args(["hooks", "install", "--client", client, "--module", module])
+            .arg("--host-home")
+            .arg(home)
+            .arg("--skill-dir")
+            .arg(skill);
+        if dry {
+            cmd.arg("--dry-run");
+        }
+        cmd.output().unwrap()
+    }
+
+    fn commands_for(doc: &Value, module: &str) -> Vec<(String, String)> {
+        let marker = format!("--module {module} ");
+        let mut found = Vec::new();
+        if let Some(cmd) = doc["statusLine"]["command"].as_str() {
+            if cmd.contains(&marker) {
+                found.push(("statusLine".to_owned(), cmd.to_owned()));
+            }
+        }
+        for (event, groups) in doc["hooks"].as_object().into_iter().flatten() {
+            for group in groups.as_array().unwrap() {
+                for entry in group["hooks"].as_array().unwrap() {
+                    let cmd = entry["command"].as_str().unwrap();
+                    if cmd.contains(&marker) {
+                        found.push((event.clone(), cmd.to_owned()));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn event_fixture(event: &str, skill: &Path) -> Value {
+        let cwd = skill.to_str().unwrap();
+        let tool = json!({"command": DENY_PATTERN});
+        match event {
+            "PreToolUse" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
+                "tool_name":"Bash","tool_input":tool}),
+            "PostToolUse" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
+                "tool_name":"Bash","tool_input":tool,"tool_response":{}}),
+            "UserPromptSubmit" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
+                "prompt":"summarise the release notes"}),
+            "SessionStart" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
+                "source":"startup"}),
+            "Stop" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
+                "stop_hook_active":false}),
+            _ => json!({"session_id":"s","model":{"display_name":"m"},
+                "workspace":{"current_dir":cwd}}),
+        }
+    }
+
+    /// Run a registered `fw-hook-shim ... "<target>"` command with a fixture event.
+    fn run_registered(command: &str, stdin: &Value, home: &Path) -> Output {
+        let rest = command.strip_prefix("fw-hook-shim ").unwrap();
+        let (flags, target) = rest.split_once(" \"").unwrap();
+        let mut child = Command::new(shim())
+            .args(flags.split_whitespace())
+            .arg(target.strip_suffix('"').unwrap())
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("CODEX_HOME", home.join(".codex"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let bytes = serde_json::to_vec(stdin).unwrap();
+        if let Err(err) = child.stdin.take().unwrap().write_all(&bytes) {
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe,
+                "stdin write failed: {err}"
+            );
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    fn decision(out: &Output) -> Value {
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn write_guard_config(skill: &Path) {
+        let doc = json!({"enabled":true,"modules":{"guard_commands":{"enabled":true,
+            "rules":[{"id":"publish","pattern":DENY_PATTERN}]}}});
+        fs::write(skill.join(GUARD_CONFIG), doc.to_string()).unwrap();
+    }
+
+    #[test]
+    fn every_mode_registers_each_supported_event_and_its_command_runs() {
+        let root = scratch("modes");
+        for (client, rel, host_events) in CLIENTS {
+            let (home, skill) = (root.join(client), root.join(client).join("skill"));
+            fs::create_dir_all(&skill).unwrap();
+            write_guard_config(&skill);
+            let file = home.join(rel);
+            for (module, events) in EXPECTED {
+                let want: Vec<_> = events.iter().filter(|e| host_events.contains(e)).collect();
+                let before = fs::read(&file).ok();
+                let preview = install(&home, &skill, client, module, true);
+                if want.is_empty() {
+                    assert!(!preview.status.success(), "{client} {module}");
+                    assert!(!install(&home, &skill, client, module, false)
+                        .status
+                        .success());
+                    assert_eq!(fs::read(&file).ok(), before, "{client} {module}");
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&preview.stdout).into_owned();
+                assert!(
+                    text.starts_with("Preview "),
+                    "{client} {module}: {preview:?}"
+                );
+                assert_eq!(
+                    fs::read(&file).ok(),
+                    before,
+                    "preview wrote {client} {module}"
+                );
+                let out = install(&home, &skill, client, module, false);
+                assert!(out.status.success(), "{client} {module}: {out:?}");
+                let bytes = fs::read(&file).unwrap();
+                let doc: Value = serde_json::from_slice(&bytes).unwrap();
+                let found = commands_for(&doc, module);
+                let mut got: Vec<_> = found.iter().map(|(e, _)| e.as_str()).collect();
+                let mut want_sorted: Vec<_> = want.iter().map(|e| **e).collect();
+                got.sort_unstable();
+                want_sorted.sort_unstable();
+                assert_eq!(got, want_sorted, "{client} {module}");
+                let guard = module.starts_with("guard_") || module.ends_with("_guard");
+                let target = if guard {
+                    skill.join(GUARD_CONFIG)
+                } else {
+                    skill.clone()
+                };
+                let flag = if guard { "--config" } else { "--skill-dir" };
+                let expected = format!(
+                    "fw-hook-shim --module {module} {flag} \"{}\"",
+                    std::path::absolute(&target).unwrap().display()
+                );
+                assert!(found.iter().all(|(_, cmd)| *cmd == expected), "{found:?}");
+                let again = install(&home, &skill, client, module, false);
+                assert!(String::from_utf8_lossy(&again.stdout).starts_with("Already installed"));
+                assert_eq!(
+                    fs::read(&file).unwrap(),
+                    bytes,
+                    "{client} {module} not idempotent"
+                );
+                for (event, cmd) in &found {
+                    let out = run_registered(cmd, &event_fixture(event, &skill), &home);
+                    assert!(out.status.success(), "{client} {module} {event}: {out:?}");
+                    if event != "statusLine" && !out.stdout.is_empty() {
+                        serde_json::from_slice::<Value>(&out.stdout)
+                            .unwrap_or_else(|e| panic!("{client} {module} {event}: {e} {out:?}"));
+                    }
+                }
+            }
+            let backups = fs::read_dir(file.parent().unwrap())
+                .unwrap()
+                .filter(|e| {
+                    e.as_ref()
+                        .unwrap()
+                        .path()
+                        .to_string_lossy()
+                        .ends_with(".bak")
+                })
+                .count();
+            assert!(backups > 0, "{client}: no backups");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn installed_guard_honours_the_safety_overlay_switch() {
+        let root = scratch("overlay");
+        let skill = root.join("skill");
+        fs::create_dir_all(skill.join("daemon")).unwrap();
+        write_guard_config(&skill);
+        assert!(install(&root, &skill, "claude", "guard_commands", false)
+            .status
+            .success());
+        let doc: Value =
+            serde_json::from_slice(&fs::read(root.join(".claude/settings.json")).unwrap()).unwrap();
+        let (_, cmd) = commands_for(&doc, "guard_commands").pop().unwrap();
+        let event = event_fixture("PreToolUse", &skill);
+        let deny = decision(&run_registered(&cmd, &event, &root));
+        assert_eq!(deny["hookSpecificOutput"]["permissionDecision"], "deny");
+        fs::write(
+            skill.join("daemon/hooks_toggles.json"),
+            br#"{"schema_version":1,"hooks":{"guard_commands":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(decision(&run_registered(&cmd, &event, &root)), json!({}));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn legacy_command(module: &str, skill: &Path) -> String {
+        format!(
+            "fw-hook-shim --module {module} --config \"{}\"",
+            skill.join(LEGACY_CONFIG).display()
+        )
+    }
+
+    /// Write a Claude settings file under `root` and return its path.
+    fn settings(root: &Path, doc: &Value) -> PathBuf {
+        let file = root.join(".claude/settings.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, doc.to_string()).unwrap();
+        file
+    }
+
+    #[test]
+    fn legacy_registration_is_migrated_in_place_with_its_config() {
+        let root = scratch("legacy");
+        let skill = std::path::absolute(root.join("skill")).unwrap();
+        fs::create_dir_all(&skill).unwrap();
+        let legacy_config = json!({"enabled":true,"modules":{"guard_paths":{"enabled":true}}});
+        fs::write(skill.join(LEGACY_CONFIG), legacy_config.to_string()).unwrap();
+        let sibling = json!({"type":"command","command":"other-tool","timeout":7});
+        let other = json!({"hooks":[{"type":"command","command":"another"}]});
+        let original = json!({"hooks":{"PreToolUse":[{"matcher":"Bash|Edit","hooks":[
+            {"type":"command","command":legacy_command("guard_paths", &skill),"timeout":30},
+            sibling
+        ]}, other]}});
+        let file = settings(&root, &original);
+        let preview = install(&root, &skill, "claude", "guard_paths", true);
+        let text = String::from_utf8_lossy(&preview.stdout);
+        assert!(text.contains("migrated 1 legacy") && text.contains("copied legacy config"));
+        assert_eq!(fs::read(&file).unwrap(), original.to_string().as_bytes());
+        assert!(
+            !skill.join(GUARD_CONFIG).exists(),
+            "preview wrote the config"
+        );
+        let out = install(&root, &skill, "claude", "guard_paths", false);
+        assert!(out.status.success(), "{out:?}");
+        let doc: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let list = doc["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            (&list[0]["matcher"], &list[1]),
+            (&json!("Bash|Edit"), &other)
+        );
+        let (migrated, kept) = (&list[0]["hooks"][0], &list[0]["hooks"][1]);
+        assert_eq!((&migrated["timeout"], kept), (&json!(30), &sibling));
+        let canonical = migrated["command"].as_str().unwrap();
+        assert!(
+            canonical.ends_with(&format!("{GUARD_CONFIG}\"")),
+            "{canonical}"
+        );
+        let copied: Value =
+            serde_json::from_slice(&fs::read(skill.join(GUARD_CONFIG)).unwrap()).unwrap();
+        assert_eq!(copied, legacy_config);
+        let again = install(&root, &skill, "claude", "guard_paths", false);
+        assert!(String::from_utf8_lossy(&again.stdout).starts_with("Already installed"));
+        // A later migration never overwrites an existing canonical config.
+        let kept_config = br#"{"enabled":false}"#;
+        fs::write(skill.join(GUARD_CONFIG), kept_config).unwrap();
+        settings(&root, &original);
+        assert!(install(&root, &skill, "claude", "guard_paths", false)
+            .status
+            .success());
+        assert_eq!(fs::read(skill.join(GUARD_CONFIG)).unwrap(), kept_config);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn foreign_or_custom_registrations_are_refused_even_beside_a_legacy_one() {
+        let root = scratch("conflict");
+        let skill = std::path::absolute(root.join("skill")).unwrap();
+        let foreign = std::path::absolute(root.join("other-install")).unwrap();
+        fs::create_dir_all(&skill).unwrap();
+        let group = |cmd: String| json!({"hooks":[{"type":"command","command":cmd}]});
+        let custom = "fw-hook-shim --module guard_paths --config \"/x/custom.json\"".to_owned();
+        for list in [
+            // Another installation's legacy hooks.json: never redirected.
+            vec![group(legacy_command("guard_paths", &foreign))],
+            // This installation's legacy entry beside a custom one: still a conflict.
+            vec![
+                group(legacy_command("guard_paths", &skill)),
+                group(custom.clone()),
+            ],
+            vec![
+                group(custom.clone()),
+                group(legacy_command("guard_paths", &skill)),
+            ],
+        ] {
+            let original = json!({"hooks":{"PreToolUse":list}});
+            let file = settings(&root, &original);
+            for dry in [true, false] {
+                let out = install(&root, &skill, "claude", "guard_paths", dry);
+                assert!(
+                    !out.status.success()
+                        && String::from_utf8_lossy(&out.stderr).contains("conflicting"),
+                    "{original} {out:?}"
+                );
+            }
+            assert_eq!(fs::read(&file).unwrap(), original.to_string().as_bytes());
+            assert!(!skill.join(GUARD_CONFIG).exists());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}

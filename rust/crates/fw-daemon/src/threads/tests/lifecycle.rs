@@ -10,9 +10,8 @@ fn main_console_is_created_on_open_and_listed_first() {
     assert_eq!(listed[0].title, MAIN_CONSOLE_THREAD_TITLE);
     assert_eq!(listed[0].role.as_deref(), Some(MAIN_CONSOLE_ROLE));
     assert!(is_main_console(&listed[0]));
-    // Real harness defaults, never sentinel display strings.
-    assert_eq!(listed[0].provider, crate::harness_api::DEFAULT_HARNESS_TARGET);
-    assert_eq!(listed[0].model, crate::native_harness::DEFAULT_BONSAI_MODEL);
+    assert_eq!(listed[0].provider, "auto");
+    assert_eq!(listed[0].model, "auto");
     assert!(validate_model(&listed[0].model).is_ok());
 
     // A newer thread must still sort after the Main Console.
@@ -225,6 +224,8 @@ fn hundred_appends_write_under_ten_percent_of_full_rewrites() {
     }
     println!("append bytes: {written}; full rewrite bytes: {rewrite_bytes}");
     assert!(written * 10 <= rewrite_bytes);
+    // Previously 0 + 1 + ... + 99 old records were parsed.
+    assert_eq!(store.logs.lock().unwrap().parsed, 0);
     drop(store);
     let reopened = ThreadStore::open(&root).unwrap();
     assert_eq!(thread.messages.len(), 100);

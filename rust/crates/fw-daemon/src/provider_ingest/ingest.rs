@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 pub(super) const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 
-fn build_models_url(base_url: &str) -> String {
+pub(super) fn build_models_url(base_url: &str) -> String {
     let trimmed = base_url.trim_end_matches('/');
     if trimmed.ends_with("/models") {
         trimmed.to_owned()
@@ -23,7 +23,7 @@ fn build_models_url(base_url: &str) -> String {
     }
 }
 
-fn build_completion_url(kind: CustomProviderKind, base_url: &str) -> String {
+pub(super) fn build_completion_url(kind: CustomProviderKind, base_url: &str) -> String {
     let trimmed = base_url.trim_end_matches('/');
     match kind {
         CustomProviderKind::AnthropicCompatible => {
@@ -50,7 +50,7 @@ fn build_completion_url(kind: CustomProviderKind, base_url: &str) -> String {
     }
 }
 
-fn build_auth_headers(kind: CustomProviderKind, secret: Option<&str>) -> Vec<(String, String)> {
+pub(super) fn build_auth_headers(kind: CustomProviderKind, secret: Option<&str>) -> Vec<(String, String)> {
     let mut headers = Vec::new();
     match kind {
         CustomProviderKind::AnthropicCompatible => {

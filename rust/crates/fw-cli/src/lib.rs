@@ -8,11 +8,17 @@
 
 pub mod compact;
 pub mod compact_output;
+pub mod demo;
 pub mod diagnostics;
 #[cfg(feature = "host-auth")]
 mod auth;
 pub mod doctor;
+pub mod doctor_format;
+pub mod dry_run;
 mod harness;
+mod hooks;
+mod hooks_doctor;
+mod ops;
 pub mod json_strict;
 pub mod license;
 pub mod pace;
@@ -124,7 +130,9 @@ pub(crate) fn resolve_now(raw: Option<&str>) -> Result<DateTime<FixedOffset>, St
 }
 
 pub(crate) fn take_value<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, String> {
-    if *idx + 1 >= args.len() {
+    if args.get(*idx + 1)
+        .is_none_or(|v| v.trim().is_empty() || v.starts_with("--") || v == "-h")
+    {
         return Err(format!("missing value for {flag}"));
     }
     *idx += 1;
@@ -150,8 +158,12 @@ fn global_help() -> String {
            license      Verify offline signed license status\n\
            diagnostics  Inspect or export a read-only, redacted diagnostics bundle\n\
            auth         Manage local browser login and recovery codes\n\
-           doctor       Check setup readiness (config, providers, daemon, binaries); --plan previews setup\n\
+           demo         Zero-key synthetic Demo mode preview (no disk writes)\n\
+           doctor       Plain-English preflight check (`orbis doctor`); --dry-run / --plan preview setup\n\
+           hooks        Install or preview client hook registrations\n\
+           update       Inspect update state or verify an update\n\
            harness      Check native harness status or submit a prompt\n\
+           ops          Query or trigger daemon operational routes (cutover, dispatch, t3, local-llm, thread-output)\n\
            compact-output  Wrap a command or filter output with deterministic compaction\n\
            version     Print Fleet Watch version and runtime metadata\n\
          \n\
@@ -637,6 +649,7 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
     let json_hint = has_json_flag(args);
     let mut as_json = false;
     let mut plan = false;
+    let mut dry_run = false;
     let mut soak_check = false;
     let mut selected: Option<Vec<String>> = None;
     let mut skill_dir: Option<PathBuf> = None;
@@ -650,6 +663,7 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
         match args[i].as_str() {
             "--json" => as_json = true,
             "--plan" => plan = true,
+            "--dry-run" => dry_run = true,
             "--soak-check" => soak_check = true,
             "--select" => match take_value(args, &mut i, "--select").and_then(doctor::parse_selection) {
                 Ok(v) => selected = Some(v),
@@ -679,13 +693,14 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
             },
             "-h" | "--help" => {
                 return ok_out(format!(
-                    "Usage: {BINARY_NAME} doctor [--json] [--plan [--select LIST] | --soak-check] [--skill-dir DIR] [--config PATH] [--bin-dir DIR]... [--max-snapshot-age SECONDS] [--now ISO]\n\n\
-                     Read-only setup diagnostics: config validity and schema, provider auth presence (names only, never values),\n\
-                     daemon heartbeat and snapshot freshness, local-api.json and live /v1/health reachability, native binaries (fw-daemon, fw-hooks, fw-mcp) and a writable state dir.\n\
+                    "Usage: {BINARY_NAME} doctor [--json] [--dry-run | --plan [--select LIST] | --soak-check]\n\
+                     [--skill-dir DIR] [--config PATH] [--bin-dir DIR]... [--max-snapshot-age SECONDS] [--now ISO]\n\n\
+                     Plain-English preflight diagnostics (also documented as `orbis doctor`): config, provider auth names,\n\
+                     daemon heartbeat, local-api.json + /v1/health reachability, native binaries, and state dir permissions.\n\
                      Exit 0 when ready (warnings allowed), 1 when a blocking check fails.\n\
-                     --plan previews a deterministic setup plan without touching the host; --select picks optional components\n\
-                     ({}). --soak-check probes the local loopback daemon endpoints, auth gates, idle latency, and RSS bounds.\n\
-                     --bin-dir (repeatable) replaces the default binary search (beside the CLI, <skill-dir>/bin, PATH).",
+                     --dry-run previews key paths, HTTP settings, and optional hooks without modifying anything on disk.\n\
+                     --plan previews a deterministic setup plan; --select picks optional components ({}).\n\
+                     --soak-check probes local loopback endpoints, auth gates, idle latency, and RSS bounds.",
                     doctor::OPTIONAL.join(",")
                 ));
             }
@@ -694,25 +709,35 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
         i += 1;
     }
 
-    if plan && soak_check {
-        return invalid_args("--plan and --soak-check cannot be combined", json_hint);
+    if (plan && soak_check) || (dry_run && (plan || soak_check)) {
+        return invalid_args("--dry-run, --plan, and --soak-check cannot be combined", json_hint);
     }
-    if selected.is_some() && !plan {
-        return invalid_args("--select needs --plan", json_hint);
+    if selected.is_some() && !plan && !dry_run {
+        return invalid_args("--select needs --plan or --dry-run", json_hint);
     }
     let now_dt = match resolve_now(now_raw.as_deref()) {
         Ok(dt) => dt,
         Err(e) => return invalid_args(&e, json_hint),
     };
+    let skill_dir = match skill_dir {
+        Some(dir) => dir,
+        None if dry_run => match fw_core::skill_dir::default_skill_dir() {
+            Some(dir) => dir,
+            None => return invalid_args("specify --skill-dir", json_hint),
+        },
+        None => default_skill_dir(),
+    };
     let inputs = doctor::DoctorInputs {
-        skill_dir: skill_dir.unwrap_or_else(default_skill_dir),
+        skill_dir,
         config_path,
         bin_dirs,
         max_snapshot_age_s: max_snapshot_age.unwrap_or(ready::READY_DEFAULT_MAX_AGE_S),
         now: now_dt,
         selected,
     };
-    let outcome = if plan {
+    let outcome = if dry_run {
+        dry_run::run_dry_run(&inputs)
+    } else if plan {
         doctor::run_plan(&inputs)
     } else if soak_check {
         doctor::run_soak_check(&inputs)
@@ -736,7 +761,7 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
 pub fn run_args(args: &[String]) -> CliOutput {
     if args.is_empty() {
         return invalid_args(
-            "missing subcommand (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, harness, compact-output, version)",
+            "missing subcommand (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, hooks, harness, compact-output, version)",
             false,
         );
     }
@@ -762,11 +787,14 @@ pub fn run_args(args: &[String]) -> CliOutput {
         "diagnostics" => run_diagnostics_cmd(&args[1..]),
         #[cfg(feature = "host-auth")]
         "auth" => auth::run(&args[1..]),
+        "demo" => demo::run(&args[1..]),
         "doctor" => run_doctor_cmd(&args[1..]),
+        "hooks" => hooks::run(&args[1..]),
         "harness" => harness::run(&args[1..]),
+        "ops" => ops::run(&args[1..]),
         "compact-output" => compact_output::run(&args[1..]),
         other => invalid_args(
-            &format!("unknown subcommand '{other}' (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, harness, compact-output, version)"),
+            &format!("unknown subcommand '{other}' (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, hooks, harness, ops, compact-output, version)"),
             has_json_flag(args),
         ),
     }
@@ -826,20 +854,26 @@ mod tests {
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    struct TempSkill {
-        path: PathBuf,
+    pub(super) struct TempSkill {
+        pub(super) path: PathBuf,
     }
 
     impl TempSkill {
-        fn new(tag: &str) -> Self {
-            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "fw-cli-unit-{tag}-{}-{id}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(path.join("daemon")).expect("create temp skill dir");
-            Self { path }
+        pub(super) fn new(tag: &str) -> Self {
+            loop {
+                let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "fw-cli-unit-{tag}-{}-{id}", std::process::id()
+                ));
+                match fs::create_dir(&path) {
+                    Ok(()) => {
+                        fs::create_dir(path.join("daemon")).expect("create temp daemon dir");
+                        return Self { path };
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create temp skill dir: {e}"),
+                }
+            }
         }
 
         fn status_path(&self) -> PathBuf {
@@ -893,6 +927,15 @@ mod tests {
     fn run(args: &[&str]) -> CliOutput {
         let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
         run_args(&owned)
+    }
+
+    #[test]
+    fn doctor_does_not_consume_dry_run_as_an_option_value() {
+        for flag in ["--config", "--skill-dir", "--bin-dir", "--select", "--now", "--max-snapshot-age"] {
+            let out = run(&["doctor", flag, "--dry-run"]);
+            assert_eq!(out.exit_code, EXIT_INVALID_ARGS, "{flag}");
+            assert!(out.stderr.contains("missing value"), "{}", out.stderr);
+        }
     }
 
     fn status_json_health(skill: &TempSkill) -> CliOutput {

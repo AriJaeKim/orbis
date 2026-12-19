@@ -409,7 +409,7 @@ pub(crate) fn search(
         if start.elapsed() >= timeout {
             break;
         }
-        if verify_dir_no_reparse(&dir).is_err() {
+        if blocked(&dir,&excluded) || verify_dir_no_reparse(&dir).is_err() {
             continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -627,13 +627,18 @@ mod tests {
             fs::write(root.join(name).join("notes.md"), hidden).unwrap();
         }
         fs::create_dir(root.join("private-notes")).unwrap();
-        fs::write(root.join("private-notes/notes.md"), included).unwrap();
+        fs::write(
+            root.join("private-notes/notes.md"),
+            format!("{included} private-notes"),
+        )
+        .unwrap();
         fs::write(root.join("image.txt"), b"GIF89aquartzguide").unwrap();
         fs::write(root.join("sample.txt"), b"quartzguide\0data").unwrap();
         let oversized = format!("{hidden}{}", "x".repeat(MAX_FILE_BYTES));
         fs::write(root.join("oversized.md"), oversized).unwrap();
 
         let mut policy = RagPolicyConfig {
+            rag_auto_inject: true,
             pc_roots: [root, &root.join("Windows"), &root.join("private")]
                 .map(|p| p.to_str().unwrap().to_owned())
                 .to_vec(),

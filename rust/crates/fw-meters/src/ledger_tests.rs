@@ -1,4 +1,5 @@
 use super::*;
+use fw_core::turn_meter::prompt_cache::LARGE_PROMPT_TOKENS as LARGE;
 use serde_json::{Value, json};
 
 fn transcript(rows: &[Value]) -> Result<Ledger, LedgerError> {
@@ -37,6 +38,147 @@ fn legacy(last: u64, total: u64) -> Value {
 
 fn context(model: &str) -> Value {
     json!({"type":"turn_context","payload":{"model":model}})
+}
+
+fn claude_reply(id: &str, cached: u64) -> Value {
+    json!({"type":"assistant","sessionId":"s","requestId":id,
+        "message":{"id":id,"model":"m","usage":{"input_tokens":0,"output_tokens":1,
+            "cache_read_input_tokens":cached,"cache_creation_input_tokens":LARGE-cached}}})
+}
+
+fn cache_summary(rows: &[Value], format: LedgerFormat) -> Option<PromptCacheSummary> {
+    let body = rows
+        .iter()
+        .map(|row| format!("{row}\n"))
+        .collect::<String>();
+    let ledger = read_ledger(body.as_bytes(), format).unwrap();
+    assert_eq!(
+        serde_json::to_value(&ledger).unwrap(),
+        json!({"entries":ledger.entries(),"tokens":ledger.tokens()})
+    );
+    ledger.prompt_cache()
+}
+
+#[test]
+fn cache_evidence_counts_consecutive_distinct_responses_across_providers() {
+    let mut responses = Vec::new();
+    let mut snapshots = vec![context("m")];
+    let mut claude = Vec::new();
+    let mut cached_total = 0;
+    for (i, cached) in [LARGE, 0, 0, LARGE, 1, 0].into_iter().enumerate() {
+        let total = (i as u64 + 1) * LARGE;
+        let id = i.to_string();
+        let mut response = modern(&id, Some("m"), LARGE, total);
+        response["payload"]["usage"]["cached_input_tokens"] = json!(cached);
+        let mut snapshot = legacy(LARGE, total);
+        let info = &mut snapshot["payload"]["info"];
+        cached_total += cached;
+        info["last_token_usage"]["cached_input_tokens"] = json!(cached);
+        info["total_token_usage"]["cached_input_tokens"] = json!(cached_total);
+        responses.extend([response.clone(), response, snapshot.clone()]);
+        snapshots.extend([snapshot.clone(), snapshot]);
+        claude.extend([claude_reply(&id, cached), claude_reply(&id, cached)]);
+    }
+    for (rows, format) in [
+        (responses, LedgerFormat::Codex),
+        (snapshots, LedgerFormat::Codex),
+        (claude, LedgerFormat::Claude),
+    ] {
+        assert_eq!(
+            cache_summary(&rows, format),
+            Some(PromptCacheSummary {
+                repeated_misses: 1,
+                possible_invalidations: 1,
+            })
+        );
+    }
+}
+
+#[test]
+fn missing_counts_boundaries_and_replays_are_not_zero_read_evidence() {
+    let first = modern("a", Some("m"), LARGE, LARGE);
+    let last = modern("b", Some("m"), LARGE, LARGE * 2);
+    let check = |rows: &[Value]| cache_summary(rows, LedgerFormat::Codex);
+    assert_eq!(
+        check(&[first.clone(), first.clone(), legacy(LARGE, LARGE)]),
+        None
+    );
+    for (field, value) in [
+        ("model", json!("other")),
+        ("model", Value::Null),
+        ("thread_id", json!("other")),
+        ("session_id", json!("other")),
+    ] {
+        let mut changed = last.clone();
+        changed["payload"][field] = value;
+        assert_eq!(check(&[first.clone(), changed]), None);
+    }
+    let mut unknown = modern("unknown", Some("m"), LARGE, LARGE);
+    unknown["payload"]["usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cached_input_tokens");
+    for boundary in [
+        unknown,
+        json!({"type":"compacted"}),
+        json!({"type":"event_msg","payload":{"type":"context_compacted"}}),
+        json!({"type":"session_meta","payload":{"id":"next"}}),
+    ] {
+        assert_eq!(check(&[first.clone(), boundary, last.clone()]), None);
+    }
+    let mut missing = legacy(LARGE, LARGE);
+    missing["payload"]["info"]["last_token_usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cached_input_tokens");
+    assert_eq!(
+        check(&[context("m"), missing, legacy(LARGE, LARGE * 2)]),
+        None
+    );
+    assert_eq!(
+        check(&[context("m"), legacy(LARGE, LARGE * 2), legacy(LARGE, LARGE)]),
+        None
+    );
+    assert_eq!(
+        check(&[context("m"), legacy(LARGE, LARGE), legacy(LARGE, LARGE * 3)]),
+        None
+    );
+}
+
+#[test]
+fn claude_unknowns_break_pairs_and_late_stream_updates_correct_both_neighbors() {
+    let check = |rows: &[Value]| cache_summary(rows, LedgerFormat::Claude);
+    let first = claude_reply("first", 0);
+    let last = claude_reply("last", 0);
+    for field in ["cache_creation_input_tokens", "cache_read_input_tokens"] {
+        let mut incomplete = claude_reply("middle", 0);
+        incomplete["message"]["usage"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        assert_eq!(check(&[first.clone(), incomplete, last.clone()]), None);
+    }
+    let mut other = claude_reply("other", 0);
+    other["sessionId"] = json!("other");
+    for boundary in [
+        other,
+        json!({"type":"system","sessionId":"s","subtype":"compact_boundary"}),
+        json!({"type":"assistant","sessionId":"s","message":{"id":"unknown"}}),
+    ] {
+        assert_eq!(check(&[first.clone(), boundary, last.clone()]), None);
+    }
+    assert_eq!(
+        check(&[
+            first,
+            claude_reply("middle", 0),
+            last,
+            claude_reply("middle", LARGE)
+        ]),
+        Some(PromptCacheSummary {
+            repeated_misses: 0,
+            possible_invalidations: 1
+        })
+    );
 }
 
 #[test]
@@ -344,7 +486,7 @@ fn prefilter_matches_unfiltered_parse_byte_for_byte_on_mixed_streams() {
         codex_escaped_usage.to_owned(),
         String::new(),
     ];
-    assert!(can_skip_line(
+    assert!(!can_skip_line(
         codex_noise_1.to_string().as_bytes(),
         LedgerFormat::Codex
     ));
@@ -411,7 +553,7 @@ fn prefilter_matches_unfiltered_parse_byte_for_byte_on_mixed_streams() {
         claude_noise_progress.to_string().as_bytes(),
         LedgerFormat::Claude
     ));
-    assert!(can_skip_line(
+    assert!(!can_skip_line(
         claude_noise_assistant_no_usage.to_string().as_bytes(),
         LedgerFormat::Claude
     ));

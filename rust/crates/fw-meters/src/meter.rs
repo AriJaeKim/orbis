@@ -130,7 +130,7 @@ pub fn poll(source: MeterSource<'_>, now: f64, max_age: Duration) -> Result<Mete
             executable,
             timeout,
         } => {
-            let (bytes, elapsed) = process::codex(executable, timeout)?;
+            let (bytes, elapsed) = process::codex(executable, timeout, None)?;
             codex(&bytes, now + elapsed.as_secs_f64())
         }
         MeterSource::SavedCodex(bytes) => saved_codex(bytes, now, max_age),
@@ -429,7 +429,16 @@ fn saved_codex(bytes: &[u8], now: f64, max_age: Duration) -> Result<Meter, Meter
 
 /// Read the Codex app-server rate-limit reply with its original slots and metadata.
 pub fn read_codex_rate_limits(executable: &Path, timeout: Duration) -> Result<serde_json::Value, MeterError> {
-    let (bytes, _) = process::codex(executable, timeout)?;
+    read_codex_rate_limits_with_home(executable, timeout, None)
+}
+
+/// Limit an app-server probe to a caller-owned home for the lifetime of this call.
+pub fn read_codex_rate_limits_with_home(
+    executable: &Path,
+    timeout: Duration,
+    home: Option<&Path>,
+) -> Result<serde_json::Value, MeterError> {
+    let (bytes, _) = process::codex(executable, timeout, home)?;
     document(&bytes)
 }
 

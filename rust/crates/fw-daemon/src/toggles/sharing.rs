@@ -59,6 +59,9 @@ impl PeerSharingOverrides {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FleetSharingConfig {
+    /// Local projects available to authenticated read-only peer handoffs.
+    #[serde(default)]
+    pub shared_project_ids: Vec<String>,
     #[serde(default = "default_true")]
     pub local_llms: bool,
     #[serde(default = "default_true")]
@@ -78,6 +81,7 @@ pub struct FleetSharingConfig {
 impl Default for FleetSharingConfig {
     fn default() -> Self {
         Self {
+            shared_project_ids: Vec::new(),
             local_llms: true,
             rag: true,
             skills: true,
@@ -90,8 +94,33 @@ impl Default for FleetSharingConfig {
 }
 
 impl FleetSharingConfig {
+    /// A missing file uses the store's defaults. An absent or failed store never grants sharing.
+    pub(crate) fn from_store(store: Option<&ToggleStore>) -> Self {
+        store
+            .and_then(|s| s.load().ok())
+            .map(|state| state.fleet_sharing)
+            .unwrap_or_else(|| Self {
+                shared_project_ids: Vec::new(),
+                local_llms: false,
+                rag: false,
+                skills: false,
+                services: false,
+                schedules: false,
+                updates: false,
+                peers: Default::default(),
+            })
+    }
+
     /// Validate peer override count and peer keys.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        if self.shared_project_ids.len() > 64
+            || self.shared_project_ids.iter().any(|id| {
+                crate::threads::validate_project_id(id).is_err()
+                    || crate::design_docs::validate_project_id(id).is_err()
+            })
+        {
+            return Err(ToggleError::InvalidInput("invalid_shared_projects"));
+        }
         if self.peers.len() > MAX_FLEET_SHARING_PEERS {
             return Err(ToggleError::InvalidInput("too_many_peers"));
         }
@@ -172,6 +201,8 @@ pub struct PeerSharingOverridesPatch {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FleetSharingPatch {
+    #[serde(default)]
+    pub shared_project_ids: Option<Vec<String>>,
     #[serde(default)]
     pub local_llms: Option<bool>,
     #[serde(default)]

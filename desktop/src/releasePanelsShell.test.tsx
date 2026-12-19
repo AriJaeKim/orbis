@@ -157,9 +157,12 @@ describe("Safety: license card", () => {
     }
   });
 
-  it("a local paste/import is always recorded as unverified", () => {
-    expect(importedLicenseSnapshot(FIELDS)).toEqual({ fields: FIELDS, verification: "unverified" });
+  it("a local paste/import is always recorded as unverified, without its customer", () => {
+    expect(importedLicenseSnapshot(FIELDS)).toEqual({
+      fields: { ...FIELDS, customer: licenseBarrel.LICENSE_CUSTOMER_HIDDEN }, verification: "unverified",
+    });
     const html = renderView("diagnostics", { license: importedLicenseSnapshot(FIELDS) });
     expect(html).toContain('data-license-state="unverified_invalid"');
+    expect(html).not.toContain(FIELDS.customer);
   });
 });

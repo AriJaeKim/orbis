@@ -1,11 +1,10 @@
 use super::parse::{parse_lesson_array, parse_lesson_object};
-use super::snapshot::{configured_snapshot_path, sqlite_store_exists_in_dir};
+use super::snapshot::{lesson_store_path, sqlite_store_exists_in_dir};
 use super::validation::sanitize_single_line;
 use super::*;
 use crate::http::SCHEMA_VERSION;
 use crate::storage::{
-    atomic, invalid, lock, read, regular_exists_no_follow, verify_dir_no_reparse,
-    verify_parent_no_reparse,
+    atomic, invalid, lock, read, regular_exists_no_follow, verify_parent_no_reparse,
 };
 use fw_core::json::{Limits, parse_strict};
 use serde::Serialize;
@@ -65,50 +64,12 @@ pub(super) fn resolve_write_store_path(
     fw_dir: Option<&Path>,
     explicit_path: Option<&Path>,
 ) -> Result<PathBuf, CoachWriteError> {
-    if let Some(path) = explicit_path {
-        ensure_writable_json_path(path)?;
-        return Ok(path.to_path_buf());
-    }
-    let Some((daemon_dir, skill_dir)) = rw else {
-        if let Some(fw) = fw_dir
-            && sqlite_store_exists_in_dir(fw).map_err(|_| CoachWriteError::Unavailable)?
-        {
-            return Err(CoachWriteError::UnsupportedStoreFormat);
-        }
-        return Err(CoachWriteError::Unavailable);
-    };
-    verify_dir_no_reparse(skill_dir).map_err(|_| CoachWriteError::Unavailable)?;
-    if let Some(configured) =
-        configured_snapshot_path(skill_dir).map_err(|_| CoachWriteError::Unavailable)?
-    {
-        ensure_writable_json_path(&configured)?;
-        return Ok(configured);
-    }
-    verify_dir_no_reparse(daemon_dir).map_err(|_| CoachWriteError::Unavailable)?;
-    for dir in [daemon_dir, skill_dir] {
-        for name in DEFAULT_SNAPSHOT_FILES {
-            let candidate = dir.join(name);
-            if regular_exists_no_follow(&candidate).map_err(|_| CoachWriteError::Unavailable)? {
-                ensure_writable_json_path(&candidate)?;
-                return Ok(candidate);
-            }
-        }
-    }
-    for dir in [skill_dir, daemon_dir] {
-        if sqlite_store_exists_in_dir(dir).map_err(|_| CoachWriteError::Unavailable)? {
-            return Err(CoachWriteError::UnsupportedStoreFormat);
-        }
-    }
-    if let Some(fw) = fw_dir
-        && fw != skill_dir
-        && fw != daemon_dir
-        && sqlite_store_exists_in_dir(fw).map_err(|_| CoachWriteError::Unavailable)?
-    {
-        return Err(CoachWriteError::UnsupportedStoreFormat);
-    }
-    let default_path = daemon_dir.join(DEFAULT_WRITE_STORE_FILE);
-    ensure_writable_json_path(&default_path)?;
-    Ok(default_path)
+    let path = lesson_store_path(rw, fw_dir, explicit_path)
+        .map_err(|_| CoachWriteError::Unavailable)?
+        .ok_or(CoachWriteError::Unavailable)?;
+    // SQLite events require the Coach writer and its origin/rubric checks.
+    ensure_writable_json_path(&path)?;
+    Ok(path)
 }
 
 pub(super) fn is_sqlite_path(path: &Path) -> bool {
@@ -169,10 +130,9 @@ pub(super) fn mutate_json_store<T>(
         Duration::from_millis(COACH_LOCK_POLL_MS),
     )?;
 
-    // Fail closed if creating default `coach-lessons.json` would shadow an active
+    // Even an existing JSON file must never compete with an active
     // sibling `.jsonl` or sibling/nested `.sqlite3` store.
     if path.file_name() == Some(OsStr::new(DEFAULT_WRITE_STORE_FILE))
-        && !regular_exists_no_follow(path).map_err(|_| CoachWriteError::Unavailable)?
         && (regular_exists_no_follow(&parent.join(DEFAULT_JSONL_STORE_FILE))
             .map_err(|_| CoachWriteError::Unavailable)?
             || sqlite_store_exists_in_dir(parent).map_err(|_| CoachWriteError::Unavailable)?)

@@ -52,6 +52,52 @@ pub(super) fn resolve_policy(
     (effective, capacity)
 }
 
+/// Reserve the immutable system prefix before selecting or compacting history.
+pub(super) fn thread_system(
+    service: &HarnessService,
+    thread: &ThreadRecord,
+    input: &PromptBody,
+    budget: usize,
+) -> Result<Option<String>, Response> {
+    let mut system = input.system.clone().unwrap_or_default();
+    if thread.id == crate::threads::MAIN_CONSOLE_THREAD_ID {
+        crate::web_host_routes::append_workspace_grounding(
+            &mut system,
+            thread.project_id.as_deref(),
+        );
+    }
+    let core = crate::frozen_context::Core::load(
+        service.frozen_context.as_ref(),
+        thread.project_id.as_deref(),
+    )
+    .map_err(|code| error(413, code))?;
+    if let Some(prefix) = core.freeze(
+        Some(&thread.id),
+        crate::frozen_context::generation(thread),
+        &input.target,
+        Some(&input.model),
+    ) {
+        if prefix.len() + system.len() + input.prompt.len() > budget {
+            return Err(error(400, "protected_context_too_large"));
+        }
+        system.insert_str(0, &prefix);
+    }
+    if let Some(store) = service.frozen_context.as_ref() {
+        use crate::context_packet::{Audience, Packet};
+        let project = thread.project_id.as_deref();
+        let prefs = crate::project_memory::Store::new(&store.source.0)
+            .preferences(project, Some(&thread.id));
+        let block = Packet::new(Audience::Orchestrator, project, Some(&store.source), None)
+            .build(&system, 0, &[("routine", &prefs)])
+            .map_err(|code| error(413, code))?;
+        if system.len() + block.len() + input.prompt.len() > budget {
+            return Err(error(400, "protected_context_too_large"));
+        }
+        system.insert_str(0, &block);
+    }
+    Ok((!system.is_empty()).then_some(system))
+}
+
 /// Assemble bounded chronological `user`/`assistant` context from one persisted thread.
 /// Honors the thread's clear boundary (including its sanitized handoff if it fits),
 /// deduplicates the current user message if already appended, and never exceeds `budget_bytes`
@@ -264,11 +310,15 @@ pub(crate) fn recorded_history(
     store: &ThreadStore,
     thread: &ThreadRecord,
     request: &crate::web_host_routes::ResolvedPromptRequest,
+    frozen_bytes: usize,
+    generation: &mut String,
 ) -> Result<Option<Vec<ChatMessage>>, Response> {
     let policy = store
         .context_policy()
         .map_err(|_| error(500, "context_policy_unavailable"))?;
-    let mut history_budget = crate::web_host_routes::MAX_CLI_HISTORY_BYTES;
+    *generation = crate::frozen_context::generation(thread);
+    let mut history_budget =
+        crate::web_host_routes::MAX_CLI_HISTORY_BYTES.saturating_sub(frozen_bytes);
     if !policy.auto_clear_enabled && !policy.auto_compact_enabled {
         let (history, active) = thread
             .verified_history()
@@ -305,6 +355,7 @@ pub(crate) fn recorded_history(
     )?;
     assembly.messages.pop();
     if let Some(plan) = assembly.clear {
+        *generation = plan.at.to_rfc3339();
         store
             .commit_auto_clear(plan)
             .map_err(|_| error(409, "handoff_commit_failed"))?;

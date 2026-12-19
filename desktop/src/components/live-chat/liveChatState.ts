@@ -1,3 +1,4 @@
+import { modelEffort } from "../../carbon";
 import {
   MAX_ATTACHMENT_BYTES,
   type AutoDelegatePreset,
@@ -50,13 +51,15 @@ export function createInitialLiveChatState(
   threadId: string,
   overrides: Partial<Omit<LiveChatState, "threadId">> = {},
 ): LiveChatState {
+  const config = { ...DEFAULT_COMPOSER_CONFIG, ...overrides.config };
+  config.effort = modelEffort(config.model, config.effort);
   return {
     threadId,
     messages: overrides.messages ?? [],
     draft: overrides.draft ?? "",
     attachments: overrides.attachments ?? [],
     attachmentError: overrides.attachmentError ?? null,
-    config: { ...DEFAULT_COMPOSER_CONFIG, ...overrides.config },
+    config,
     autoDelegateOpen: overrides.autoDelegateOpen ?? false,
     toolsOpen: overrides.toolsOpen ?? false,
     streamingRunId: overrides.streamingRunId ?? null,
@@ -214,13 +217,13 @@ export function liveChatReducer(state: LiveChatState, action: LiveChatAction): L
     case "SET_MODEL":
       return {
         ...state,
-        config: { ...state.config, model: action.model },
+        config: { ...state.config, model: action.model, effort: modelEffort(action.model, state.config.effort) },
       };
 
     case "SET_EFFORT":
       return {
         ...state,
-        config: { ...state.config, effort: action.effort },
+        config: { ...state.config, effort: modelEffort(state.config.model, action.effort) },
       };
 
     case "TOGGLE_AUTO_DELEGATE_POPOVER": {

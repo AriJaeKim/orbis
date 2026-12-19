@@ -138,9 +138,12 @@ fn tools_are_listed_with_closed_schemas_and_mutation_annotations() {
     let tools = list_tools(&skill.0);
     for (name, read_only, destructive) in [
         ("orchestrator_capabilities", true, false),
+        ("dispatch_evaluate", true, false),
+        ("dispatch_t3", false, false),
         ("thread_list", true, false),
         ("thread_read", true, false),
         ("thread_launch", false, false),
+        ("create_threads", false, false),
         ("thread_send", false, false),
         ("thread_interrupt", false, true),
         ("thread_organize", false, false),
@@ -157,6 +160,44 @@ fn tools_are_listed_with_closed_schemas_and_mutation_annotations() {
         assert_eq!(matching[0]["annotations"]["readOnlyHint"], read_only);
         assert_eq!(matching[0]["annotations"]["destructiveHint"], destructive);
     }
+}
+
+#[test]
+fn dispatch_t3_forwards_prepare_and_replay_without_launching_a_second_task() {
+    let args = json!({"operation":"prepare","client_request_id":"r1","can_isolate":true,
+        "task_kind":"fix","risk_level":"medium","prompt":"Adjust the palette"});
+    let payload = json!({"operation":"prepare","client_request_id":"r1","can_isolate":true,
+        "evaluation":{"task_kind":"fix","risk_level":"medium","prompt":"Adjust the palette"}});
+    let plan = json!({"launch":true,"run_id":"t3-a","worktree":true});
+    let replay = json!({"launch":false,"run_id":"t3-a","phase":"submitted"});
+    let (skill, worker) = spawn_daemon(vec![
+        exchange("POST /v1/dispatch/t3", payload.clone(), 200, plan.clone()),
+        exchange("POST /v1/dispatch/t3", payload, 200, replay.clone()),
+    ]);
+    assert_eq!(assert_ok(skill.call("dispatch_t3", args.clone())),plan);
+    assert_eq!(assert_ok(skill.call("dispatch_t3", args)),replay);
+    worker.join().unwrap();
+}
+
+#[test]
+fn environment_link_posts_only_to_local_peers_and_drops_response_details() {
+    let args = json!({"url":"https://worker.test","pairing_code":"a".repeat(32)});
+    let mut body = args.clone();
+    body["action"] = json!("link");
+    let (skill, worker) = spawn_daemon(vec![
+        exchange("POST /v1/peers", body, 200, json!({"peers":["private"]})),
+    ]);
+    assert_eq!(assert_ok(skill.call("environment_link", args)), json!({"linked":true}));
+    worker.join().unwrap();
+}
+
+#[test]
+fn dispatch_preview_forwards_the_task_and_returns_the_daemon_plan() {
+    let task = json!({"task_kind":"blind_review", "author_provider":"codex", "risk_level":"medium", "touched_paths":["src/read.rs"]});
+    let plan = json!({"action":"delegate","model_family":"gemini","model_id":"gemini-4-neon","effort":"medium","eligible_fallbacks":[]});
+    let (skill, worker) = spawn_daemon(vec![exchange("POST /v1/dispatch/evaluate", task.clone(), 200, plan.clone())]);
+    assert_eq!(assert_ok(skill.call("dispatch_evaluate", task)), plan);
+    worker.join().unwrap();
 }
 
 #[test]
@@ -195,8 +236,25 @@ fn capabilities_join_provider_models_and_auth_without_returning_endpoint_or_cred
     assert!(response["providers"]["unreported"]["auth"].is_null());
     assert_eq!(response["daemon"]["version"], "1.2.3");
     assert!(response["supported_options"]["thread_launch"].is_object());
+    assert_eq!(response["supported_options"]["create_threads"]["properties"]["threads"]["maxItems"], 20);
+    assert_eq!(response["supported_options"]["thread_organize"]["properties"]["settled"]["type"], "boolean");
+    assert!(response["supported_options"].get("mcp_server_update").is_none());
     assert!(!response.to_string().contains("example.invalid"));
     assert!(!response.to_string().contains("synthetic"));
+    worker.join().unwrap();
+}
+
+#[test]
+fn thread_tools_default_retries_oversized_message_as_preview() {
+    let (skill, worker) = spawn_daemon(vec![
+        exchange("GET /v1/threads/thread-1?max_bytes=12288&cursor=abcd", Value::Null,
+            413, json!({"error":"thread_message_exceeds_page_limit"})),
+        exchange("GET /v1/threads/thread-1?preview=1&cursor=abcd", Value::Null,
+            200, json!({"preview":true,"older_cursor":"ef01"})),
+    ]);
+    let result = assert_ok(skill.call("thread_read", json!({"id":"thread-1","cursor":"abcd"})));
+    assert_eq!(result["preview"], true);
+    assert_eq!(result["older_cursor"], "ef01");
     worker.join().unwrap();
 }
 
@@ -230,6 +288,69 @@ fn thread_list_passes_filters_and_thread_read_returns_a_page() {
 }
 
 #[test]
+fn mcp_server_update_is_opt_in_for_registry_and_capabilities() {
+    let (skill, worker) = spawn_daemon(vec![
+        exchange("GET /v1/providers", Value::Null, 200, json!({"providers":{}})),
+        exchange("GET /v1/providers/auth", Value::Null, 200, json!({"providers":{}})),
+        exchange("GET /v1/health", Value::Null, 200, json!({"ok":true})),
+    ]);
+    assert!(!list_tools(&skill.0).iter().any(|t| t["name"] == "mcp_server_update"));
+    fs::write(skill.0.join("config.json"), r#"{"mcp_manager":{"mcp_tool":true}}"#).unwrap();
+    let descriptor = list_tools(&skill.0).into_iter().find(|t| t["name"] == "mcp_server_update").unwrap();
+    let response = assert_ok(skill.call("orchestrator_capabilities", json!({})));
+    assert_eq!(response["supported_options"]["mcp_server_update"], descriptor["inputSchema"]);
+    worker.join().unwrap();
+}
+
+#[test]
+fn create_threads_validates_all_items_before_connecting() {
+    let skill = SkillDir::new();
+    let row = json!({"title":"Example","provider":"test","model":"demo"});
+    for args in [
+        json!({"threads":[]}),
+        json!({"threads":vec![row.clone(); 21]}),
+        json!({"threads":[row, {"title":"Missing provider"}]}),
+        json!({"threads":[row], "extra":true}),
+        json!({"threads":[row, {"title":"X","provider":"test","model":"demo","effort":"high"}]}),
+        json!({"threads":vec![json!({"id":"duplicate","title":"X","provider":"test","model":"demo"}); 2]}),
+    ] {
+        assert!(call_tool("create_threads", args.as_object().unwrap(), &skill.0, None, 0.0).is_err());
+    }
+}
+
+#[test]
+fn create_threads_reports_partial_failure_at_batch_limit() {
+    let row = json!({"title":"Example","provider":"test","model":"demo"});
+    let steps = (0..20).map(|i| {
+        let status = if i == 3 { 409 } else { 201 };
+        exchange("POST /v1/threads", row.clone(), status, json!({"thread":{"id":format!("thread-{i}")}}))
+    }).collect();
+    let (skill, worker) = spawn_daemon(steps);
+    let result = assert_ok(skill.call("create_threads", json!({"threads":vec![row; 20]})));
+    worker.join().unwrap();
+    assert_eq!(result["ok"], false);
+    let rows = result["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 20);
+    assert_eq!(rows.iter().filter(|r| r["ok"] == true && r["thread_id"].is_string()).count(), 19);
+    assert_eq!(rows.iter().filter(|r| r["http_status"] == 409).count(), 1);
+}
+
+#[test]
+fn create_threads_preserves_id_on_prompt_failure() {
+    let row = json!({"title":"Example","provider":"test","model":"demo"});
+    let (skill, worker) = spawn_daemon(vec![
+        exchange("POST /v1/threads", row.clone(), 201, json!({"thread":thread_fixture()})),
+        exchange("POST /v1/prompt", json!({"thread_id":"thread-1","prompt":"Go","record_in_thread":true}), 503, json!({})),
+    ]);
+    let mut item = row;
+    item["prompt"] = json!("Go");
+    let result = assert_ok(skill.call("create_threads", json!({"threads":[item]})));
+    worker.join().unwrap();
+    assert_eq!(result["results"][0]["thread_id"], "thread-1");
+    assert_eq!(result["results"][0]["stage"], "dispatch");
+}
+
+#[test]
 fn thread_launch_without_prompt_only_creates_the_thread() {
     let create = json!({"title":"Example","provider":"test","model":"test-model","project_id":"sample.project"});
     let (skill, worker) = spawn_daemon(vec![exchange(
@@ -254,7 +375,7 @@ fn thread_launch_dispatches_a_recorded_prompt() {
             json!({"thread":thread_fixture()}),
         ),
         exchange(
-            "POST /api/prompt",
+            "POST /v1/prompt",
             json!({"thread_id":"thread-1","prompt":"Hello","record_in_thread":true,"effort":"high"}),
             200,
             json!({"ok":true,"reply":"World","thread_id":"thread-1"}),
@@ -272,7 +393,7 @@ fn thread_launch_dispatches_a_recorded_prompt() {
 #[test]
 fn thread_send_dispatches_a_recorded_prompt_to_the_existing_thread() {
     let (skill, worker) = spawn_daemon(vec![exchange(
-        "POST /api/prompt",
+        "POST /v1/prompt",
         json!({"thread_id":"thread-1","prompt":"Continue","record_in_thread":true}),
         200,
         json!({"ok":true,"reply":"Answer","thread_id":"thread-1"}),
@@ -292,7 +413,7 @@ fn launch_failure_returns_created_id_for_follow_up() {
             json!({"thread":thread_fixture()}),
         ),
         exchange(
-            "POST /api/prompt",
+            "POST /v1/prompt",
             json!({"thread_id":"thread-1","prompt":"Hello","record_in_thread":true}),
             503,
             json!({"error":{"message":TOKEN}}),
@@ -321,18 +442,41 @@ fn thread_interrupt_and_organize_preserve_daemon_contract() {
         ),
         exchange(
             "PATCH /v1/threads/thread-1",
-            json!({"title":"Renamed","archived":false,"pinned":true}),
+            json!({"title":"Renamed","archived":false,"pinned":true,"settled":true}),
             200,
-            json!({"thread":{"id":"thread-1","title":"Renamed","archived":false,"pinned":true}}),
+            json!({"thread":{"id":"thread-1","title":"Renamed","archived":false,"pinned":true,"settled":true}}),
         ),
     ]);
     let interrupted = skill.call("thread_interrupt", json!({"id":"thread-1"}));
     assert_eq!(assert_ok(interrupted)["interrupt_requested"], true);
     let organized = skill.call(
         "thread_organize",
-        json!({"id":"thread-1","title":"Renamed","archived":false,"pinned":true}),
+        json!({"id":"thread-1","title":"Renamed","archived":false,"pinned":true,"settled":true}),
     );
-    assert_eq!(assert_ok(organized)["thread"]["title"], "Renamed");
+    let result = assert_ok(organized);
+    assert_eq!(result["thread"]["title"], "Renamed");
+    assert_eq!(result["thread"]["settled"], true);
+    worker.join().unwrap();
+}
+
+#[test]
+fn schedule_compute_creation_replacement_and_clear() {
+    let context = json!({"phase":"audit","author_provider":"claude","blind_review":true});
+    let route = "PATCH /v1/schedules/sch-1";
+    let response = json!({"schedule":{"id":"sch-1"}});
+    let (skill, worker) = spawn_daemon(vec![
+        exchange("POST /v1/schedules", json!({"name":"Tick","prompt":"Check","compute":context,
+            "cadence":{"kind":"cron","expression":"0 * * * *"}}), 201, response.clone()),
+        exchange(route, json!({"compute":{"phase":"build"}}), 200, response.clone()),
+        exchange(route, json!({"compute":null}), 200, response),
+    ]);
+    for args in [
+        json!({"name":"Tick","prompt":"Check","cron":"0 * * * *","compute":context}),
+        json!({"schedule_id":"sch-1","compute":{"phase":"build"}}),
+        json!({"schedule_id":"sch-1","reset_compute":true}),
+    ] {
+        assert_eq!(assert_ok(skill.call("schedule_task", args))["schedule"]["id"], "sch-1");
+    }
     worker.join().unwrap();
 }
 
@@ -349,6 +493,7 @@ fn schedules_support_once_recurring_listing_and_deletion() {
         exchange(
             "POST /v1/schedules",
             json!({"name":"Recurring","prompt":"Check","status":"paused",
+            "client_request_id":"sched_req-01.v2",
             "cadence":{"kind":"cron","expression":"30 12 * * *"}}),
             201,
             json!({"schedule":{"id":"sch-2"}}),
@@ -374,7 +519,8 @@ fn schedules_support_once_recurring_listing_and_deletion() {
     assert_eq!(assert_ok(once)["schedule"]["max_iterations"], 1);
     let recurring = skill.call(
         "schedule_task",
-        json!({"name":"Recurring","prompt":"Check","cron":"30 12 * * *","status":"paused"}),
+        json!({"name":"Recurring","prompt":"Check","cron":"30 12 * * *","status":"paused",
+        "client_request_id":"sched_req-01.v2"}),
     );
     assert_eq!(assert_ok(recurring)["schedule"]["id"], "sch-2");
     let listed = skill.call("schedule_list", json!({"category":"custom"}));

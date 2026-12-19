@@ -195,7 +195,9 @@ class LlmWorkTemplateTests(unittest.TestCase):
         for field, value in (("context_window_tokens", 0), ("max_output_tokens", 2**64), ("supports_tools", 1)):
             self.check(dict(m, capabilities=dict(m["capabilities"], **{field: value})), False)
         for key, value in (("sample_count", 33), ("sample_count", 2), ("recommended_roles", ["orchestration"]),
-                           ("cache_hit_rate", 1.01), ("recommended_roles", ["review", "review"]),
+                           ("cache_hit_rate", 1.01), ("worker_success_rate", 1.01),
+                           ("worker_latency_ms_p50", -1), ("worker_502_count", 33),
+                           ("recommended_roles", ["review", "review"]),
                            ("recommended_reasoning_effort", "extreme"), ("recommended_cost_ratio_preset", "local")):
             self.check(dict(m, efficiency_profile=dict(m["efficiency_profile"], **{key: value})), False)
 

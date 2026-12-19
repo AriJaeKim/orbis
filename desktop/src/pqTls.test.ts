@@ -22,7 +22,7 @@ it("saves native TLS policy and reports only verified groups", async () => {
   mode.value = "hybrid_required";
   mode.dispatchEvent(new Event("change"));
   await vi.waitFor(() => expect(mode.disabled).toBe(false));
-  expect(fetcher).toHaveBeenCalledWith("/api/toggles", expect.objectContaining({
+  expect(fetcher).toHaveBeenCalledWith("/v1/toggles", expect.objectContaining({
     method: "POST", body: JSON.stringify({ pq_tls: "hybrid_required" })
   }));
   expect(group.textContent).toBe("X25519");

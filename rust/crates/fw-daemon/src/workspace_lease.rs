@@ -302,7 +302,7 @@ pub fn with_turn_start_reservation<R>(cwd: impl AsRef<Path>, f: impl FnOnce() ->
     GLOBAL_COORDINATOR.with_turn_start(cwd, f)
 }
 
-fn workspace_key(cwd: &Path) -> Vec<OsString> {
+pub(crate) fn workspace_key(cwd: &Path) -> Vec<OsString> {
     canonicalize_nearest_ancestor(cwd)
         .map(|canonical| workspace_path_components(&canonical))
         .unwrap_or_default()
@@ -313,9 +313,13 @@ fn path_contains(parent: &[OsString], child: &[OsString]) -> bool {
     child.starts_with(parent)
 }
 
+pub(crate) fn workspace_keys_overlap(a: &[OsString], b: &[OsString]) -> bool {
+    path_contains(a, b) || path_contains(b, a)
+}
+
 fn reservations_conflict(a: &Reservation, b: &Reservation) -> bool {
     (a.kind == ReservationKind::Restore || b.kind == ReservationKind::Restore)
-        && (path_contains(&a.cwd, &b.cwd) || path_contains(&b.cwd, &a.cwd))
+        && workspace_keys_overlap(&a.cwd, &b.cwd)
 }
 
 #[cfg(test)]

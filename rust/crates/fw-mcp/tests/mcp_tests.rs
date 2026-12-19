@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+const DEFAULT_TOOL_COUNT: usize = 42;
 static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 struct TempDir {
@@ -396,32 +397,38 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
     assert_eq!(responses[1]["id"], "p1");
     assert_eq!(responses[1]["result"], json!({}));
 
-    // 3. tools/list lists the 6 base read-only tools, request_secret, 4 delegate tools, 13 orchestration tools, and 6 device/preview tools;
-    // every tool has additionalProperties=false
+    // Check the default tool order, schema and action annotations.
     let tools = responses[2]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
-        &names[..12],
+        &names[..19],
         &[
             "usage_status",
             "queue_status",
             "usage_history",
             "pace_status",
             "rag_search",
+            "rag_document",
             "request_secret",
             "team_gate",
             "delegate_task",
             "task_status",
             "task_list",
             "task_cancel",
-            "project_rules"
+            "project_rules",
+            "dispatch_evaluate",
+            "environment_link",
+            "dispatch_t3",
+            "project_memory_list",
+            "project_memory_upsert",
+            "project_memory_delete",
         ]
     );
-    assert_eq!(names.len(), 31);
+    assert_eq!(names.len(), DEFAULT_TOOL_COUNT);
     for t in tools {
         assert_eq!(t["inputSchema"]["additionalProperties"], false);
     }
-    for t in &tools[..7] {
+    for t in &tools[..8] {
         let name = t["name"].as_str().unwrap();
         if name == "request_secret" {
             assert_eq!(t["annotations"]["readOnlyHint"], false);
@@ -436,8 +443,11 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
         "device_action",
         "preview_open",
         "preview_screenshot",
+        "html_render",
+        "theme_set",
     ];
-    for t in &tools[25..] {
+    let devices = names.iter().position(|&name| name == "device_list").unwrap();
+    for t in &tools[devices..] {
         let name = t["name"].as_str().unwrap();
         let expected_read_only = !action_tools.contains(&name);
         assert_eq!(t["annotations"]["readOnlyHint"], expected_read_only, "{name}");
@@ -1191,7 +1201,7 @@ fn test_binary_stdio_round_trip_and_clean_eof() {
         .collect();
     assert_eq!(lines.len(), 8);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "fw");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 31);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), DEFAULT_TOOL_COUNT);
     assert_eq!(lines[2]["result"]["structuredContent"]["available"], true);
     assert_eq!(lines[3]["result"]["structuredContent"]["available"], true);
     assert_eq!(lines[4]["result"]["structuredContent"]["matched"], 1);

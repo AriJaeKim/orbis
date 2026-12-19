@@ -57,7 +57,10 @@ def url_path(g, folder, spec):
     """Normalize a local URL while preserving its query and fragment for import maps."""
     pathname = spec.partition("?")[0].partition("#")[0]
     if pathname.startswith("/"):
-        folder = next((d for d in ancestors(folder) if path(d, "package.json") in g.blobs), ".")
+        # A served site root owns absolute URLs, as a package root does.
+        sites = g.policy.get("site_roots", ())
+        folder = next((d for d in ancestors(folder)
+                       if d in sites or path(d, "package.json") in g.blobs), ".")
     normalized = path("/", folder, pathname.lstrip("/"))
     if basename(pathname) in {"", ".", ".."} and normalized != "/":
         normalized += "/"

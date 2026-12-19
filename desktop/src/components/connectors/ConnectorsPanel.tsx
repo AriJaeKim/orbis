@@ -25,8 +25,9 @@ import {
 export interface ConnectorsPanelProps {
   initialConnectors?: ConnectorConfig[];
   storage?: StorageLike | null;
-  /** Called with sanitized, secret-free connector configs when the user presses Apply Changes. */
-  onApply?: (connectors: ConnectorConfig[]) => void;
+  /** Called with sanitized, secret-free connector configs when the user presses Apply Changes. A returned promise
+   *  is a host save: the changes count as saved only when it resolves `ok`, and its message is shown either way. */
+  onApply?: (connectors: ConnectorConfig[]) => void | Promise<{ ok: boolean; message: string }>;
   /** Optional host-delegated dry-run test callback (UI never opens outbound sockets). */
   onTestConnector?: (
     connector: ConnectorConfig,
@@ -41,6 +42,9 @@ export interface ConnectorsViewProps {
   onApply: () => void;
   testStatusById?: Readonly<Record<string, { ok: boolean; message: string }>>;
   onTestConnector?: (connector: ConnectorConfig) => void;
+  /** A host save in flight, and the last host save result. */
+  saving?: boolean;
+  applyStatus?: { ok: boolean; message: string } | null;
 }
 
 const KIND_LABEL: Record<ConnectorKind, string> = {
@@ -266,8 +270,12 @@ export function ConnectorsView({
   onApply,
   testStatusById,
   onTestConnector,
+  saving = false,
+  applyStatus = null,
 }: ConnectorsViewProps) {
   const dirty = stateIsDirty(state);
+  const failed = !saving && applyStatus?.ok === false;
+  const barMessage = saving ? "Saving…" : applyStatus && (failed || !dirty) ? applyStatus.message : dirty ? "Unsaved changes" : "No changes";
   const enabledCount = countEnabledConnectors(state.draft);
   const visible = useMemo(
     () => filterConnectorsByKind(state.draft, state.filter),
@@ -463,11 +471,11 @@ export function ConnectorsView({
       </div>
 
       <footer className="cn-bar">
-        <span className="cn-bar-msg">{dirty ? "Unsaved changes" : "No changes"}</span>
+        <span className={`cn-bar-msg${failed ? " cn-bad" : ""}`} role="status">{barMessage}</span>
         <button
           type="button"
           className="cn-btn"
-          disabled={!dirty}
+          disabled={!dirty || saving}
           onClick={() => dispatch({ type: "discard" })}
         >
           Discard
@@ -475,7 +483,7 @@ export function ConnectorsView({
         <button
           type="button"
           className="cn-btn cn-primary"
-          disabled={!dirty}
+          disabled={!dirty || saving}
           onClick={onApply}
         >
           Apply Changes
@@ -501,11 +509,29 @@ export function ConnectorsPanel({
     Record<string, { ok: boolean; message: string }>
   >({});
 
+  const [save, setSave] = useState<{ saving: boolean; status: { ok: boolean; message: string } | null }>({
+    saving: false,
+    status: null,
+  });
+
+  // Without a host save, Apply commits locally as before. With one, nothing is stored until the host confirms.
   const handleApply = () => {
     const next = cloneConnectors(state.draft);
-    saveConnectorsConfig(next, storage);
-    dispatch({ type: "apply" });
-    onApply?.(next);
+    const pending = onApply?.(next);
+    if (!pending) {
+      saveConnectorsConfig(next, storage);
+      return dispatch({ type: "apply" });
+    }
+    setSave({ saving: true, status: null });
+    void pending
+      .catch(() => ({ ok: false, message: "The save failed. Changes are not saved." }))
+      .then((status) => {
+        if (status.ok) {
+          saveConnectorsConfig(next, storage);
+          dispatch({ type: "applied", connectors: next });
+        }
+        setSave({ saving: false, status });
+      });
   };
 
   const handleTest = onTestConnector
@@ -532,6 +558,8 @@ export function ConnectorsPanel({
       onApply={handleApply}
       testStatusById={testStatusById}
       onTestConnector={handleTest}
+      saving={save.saving}
+      applyStatus={save.status}
     />
   );
 }

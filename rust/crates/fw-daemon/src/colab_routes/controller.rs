@@ -7,7 +7,13 @@ pub use process::StdColabProcessRunner;
 #[cfg(test)]
 pub(super) use process::runner_failure_message;
 use process::validate_colab_command_spec;
-use status::read_strict_json_object;
+pub(crate) use status::read_strict_json_object;
+
+pub(crate) fn warm_dirs(fw_dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    COLAB_PROFILE_SPECS
+        .iter()
+        .map(|spec| fw_dir.join(spec.dir_name))
+}
 
 #[derive(Clone, Copy)]
 struct ColabProfileSpec {
@@ -176,12 +182,13 @@ impl LocalColabController {
         self
     }
 
-    /// Construct a controller using `<fw_dir>/personal-live/toggles.json` and the default
+    /// Construct a controller using `<fw_dir>/daemon/toggles.json` and the default
     /// [`StdColabProcessRunner`].
     #[must_use]
     pub fn with_fw_dir(fw_dir: impl Into<PathBuf>) -> Self {
         let fw_dir = fw_dir.into();
-        let toggles_path = fw_dir.join("personal-live").join("toggles.json");
+        let toggles_path =
+            ToggleStore::new(fw_dir.join(fw_core::skill_dir::DAEMON_STATE_SUBDIR)).path();
         Self::new(fw_dir, toggles_path, Arc::new(StdColabProcessRunner))
     }
 
@@ -191,7 +198,11 @@ impl LocalColabController {
     pub fn from_home() -> Option<Self> {
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
             .or_else(|| std::env::var_os("HOME"))?;
-        Some(Self::with_fw_dir(PathBuf::from(home).join(".fleet-watch")))
+        Some(Self::new(
+            PathBuf::from(home).join(".fleet-watch"),
+            ToggleStore::new(fw_core::skill_dir::default_daemon_state_dir()?).path(),
+            Arc::new(StdColabProcessRunner),
+        ))
     }
 
     /// Override the allowlisted Python executable name or path passed to [`ColabProcessRunner`].
@@ -209,6 +220,20 @@ impl LocalColabController {
     #[must_use]
     pub fn toggles_path(&self) -> &Path {
         &self.toggles_path
+    }
+
+    fn toggle_store(&self) -> Result<ToggleStore, ColabError> {
+        let invalid = || ColabError::Unavailable("invalid toggles path".into());
+        let dir = self
+            .toggles_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .ok_or_else(invalid)?;
+        let store = ToggleStore::new(dir);
+        if store.path() != self.toggles_path {
+            return Err(invalid());
+        }
+        Ok(store)
     }
 
     fn build_command_spec(
@@ -245,10 +270,86 @@ impl LocalColabController {
         Ok(spec)
     }
 
+    fn stop_target(&self, target: Option<(&str, &str)>) -> Result<ColabStatus, ColabError> {
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (current, spec, managed) = {
+            let (current, _) = self.scan_status_unlocked();
+            let fleet = current.fleet.as_ref().ok_or(ColabError::CuBudgetUnknown)?;
+            let (tier, profile, managed) = if let Some((id, lease)) = target {
+                let r = fleet.target(id, lease)?;
+                let profile = abliterated_profile_for_tier(r.tier);
+                if profile != id {
+                    return Err(ColabError::Conflict("not a managed runtime".into()));
+                }
+                (
+                    r.tier,
+                    profile,
+                    Some((fleet.max_concurrent_runtimes, Some(lease.to_string()))),
+                )
+            } else {
+                let tier = current.gpu_tier.unwrap_or(GpuTier::L4);
+                if tier == GpuTier::T4
+                    || fleet.runtimes.iter().any(|r| {
+                        r.active()
+                            && (r.pinned
+                                || r.lease_id.is_some()
+                                || r.runtime_id != abliterated_profile_for_tier(tier))
+                    })
+                {
+                    return Err(ColabError::Conflict(
+                        "pinned or ambiguous runtime; select a worker lease".into(),
+                    ));
+                }
+                (tier, abliterated_profile_for_tier(tier), None)
+            };
+            let spec = self.build_command_spec(ColabAction::Stop, tier, profile)?;
+            (current, spec, managed)
+        };
+
+        {
+            let mut inflight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match inflight.action {
+                Some(ColabAction::Stop) if target.is_some() => {
+                    return Err(ColabError::Conflict("stop in progress".into()));
+                }
+                Some(ColabAction::Stop) => {
+                    let mut updated = current;
+                    updated.status = ColabRuntimeState::Stopping;
+                    updated.last_error = inflight.last_error.clone();
+                    return Ok(updated);
+                }
+                Some(ColabAction::Start) => {
+                    return Err(ColabError::Conflict(
+                        "colab start already in progress".into(),
+                    ));
+                }
+                None => {
+                    inflight.action = Some(ColabAction::Stop);
+                    inflight.tier = current.gpu_tier;
+                    inflight.last_error = None;
+                }
+            }
+        }
+
+        self.spawn_runner_async(spec, None, managed)?;
+
+        let mut updated = current;
+        updated.status = ColabRuntimeState::Stopping;
+        updated.last_error = None;
+        Ok(updated)
+    }
+
     fn spawn_runner_async(
         &self,
         spec: ColabCommandSpec,
         expected_daily_cap: Option<f64>,
+        managed: Option<(u8, Option<String>)>,
     ) -> Result<(), ColabError> {
         let runner = Arc::clone(&self.runner);
         let in_flight = Arc::clone(&self.in_flight);
@@ -259,7 +360,15 @@ impl LocalColabController {
                     in_flight: Arc::clone(&in_flight),
                     completed: false,
                 };
-                let outcome = runner.run_with_daily_cap(&spec, expected_daily_cap);
+                let outcome = match managed {
+                    Some((limit, label)) => runner.run_multi(
+                        &spec,
+                        expected_daily_cap.unwrap_or_default(),
+                        limit,
+                        label.as_deref(),
+                    ),
+                    None => runner.run_with_daily_cap(&spec, expected_daily_cap),
+                };
                 let mut state = in_flight
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -343,10 +452,15 @@ impl ColabController for LocalColabController {
             .clone();
         match inflight.action {
             Some(ColabAction::Start) => {
-                if matches!(
-                    st.status,
-                    ColabRuntimeState::Stopped | ColabRuntimeState::Unknown
-                ) {
+                if st
+                    .fleet
+                    .as_ref()
+                    .is_some_and(|f| f.max_concurrent_runtimes > 1)
+                    || matches!(
+                        st.status,
+                        ColabRuntimeState::Stopped | ColabRuntimeState::Unknown
+                    )
+                {
                     st.status = ColabRuntimeState::Starting;
                 }
                 if let Some(tier) = inflight.tier {
@@ -377,11 +491,11 @@ impl ColabController for LocalColabController {
         {
             return Err(ColabError::InvalidRequest("invalid_project".into()));
         }
-        let (current, tier, spec, daily_cap) = {
-            let _guard = self
-                .lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (current, tier, spec, daily_cap, limit) = {
             let (current, first_start_cap) = self.scan_status_unlocked();
             self.check_local_budget(&current, || first_start_cap)?;
             let daily_cap = current
@@ -390,8 +504,11 @@ impl ColabController for LocalColabController {
                 .ok_or(ColabError::CuBudgetUnknown)?;
             let tier = req.tier.or(current.gpu_tier).unwrap_or(GpuTier::L4);
             let profile = abliterated_profile_for_tier(tier);
+            let fleet = current.fleet.as_ref().ok_or(ColabError::CuBudgetUnknown)?;
+            fleet.admit(profile, &current)?;
+            let limit = fleet.max_concurrent_runtimes;
             let spec = self.build_command_spec(ColabAction::Start, tier, profile)?;
-            (current, tier, spec, daily_cap)
+            (current, tier, spec, daily_cap, limit)
         };
 
         {
@@ -401,6 +518,9 @@ impl ColabController for LocalColabController {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match inflight.action {
                 Some(ColabAction::Start) => {
+                    if limit > 1 && inflight.tier != Some(tier) {
+                        return Err(ColabError::Conflict("another runtime is starting".into()));
+                    }
                     let mut updated = current;
                     if matches!(
                         updated.status,
@@ -422,6 +542,7 @@ impl ColabController for LocalColabController {
                     ));
                 }
                 None => {
+                    crate::colab_clear_lock::prepare_cleared_receipts(&self.fw_dir)?;
                     inflight.action = Some(ColabAction::Start);
                     inflight.tier = Some(tier);
                     inflight.last_error = None;
@@ -429,13 +550,19 @@ impl ColabController for LocalColabController {
             }
         }
 
-        self.spawn_runner_async(spec, Some(daily_cap))?;
+        self.spawn_runner_async(
+            spec,
+            Some(daily_cap),
+            (limit > 1).then(|| (limit, req.project.clone())),
+        )?;
 
         let mut updated = current;
-        if matches!(
-            updated.status,
-            ColabRuntimeState::Stopped | ColabRuntimeState::Unknown
-        ) {
+        if limit > 1
+            || matches!(
+                updated.status,
+                ColabRuntimeState::Stopped | ColabRuntimeState::Unknown
+            )
+        {
             updated.status = ColabRuntimeState::Starting;
         }
         if updated.gpu_tier.is_none() || req.tier.is_some() {
@@ -446,53 +573,19 @@ impl ColabController for LocalColabController {
     }
 
     fn stop(&self) -> Result<ColabStatus, ColabError> {
-        let (current, spec) = {
-            let _guard = self
-                .lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (current, _) = self.scan_status_unlocked();
-            let tier = current.gpu_tier.unwrap_or(GpuTier::L4);
-            let profile = abliterated_profile_for_tier(tier);
-            let spec = self.build_command_spec(ColabAction::Stop, tier, profile)?;
-            (current, spec)
-        };
+        self.stop_target(None)
+    }
 
-        {
-            let mut inflight = self
-                .in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match inflight.action {
-                Some(ColabAction::Stop) => {
-                    let mut updated = current;
-                    updated.status = ColabRuntimeState::Stopping;
-                    updated.last_error = inflight.last_error.clone();
-                    return Ok(updated);
-                }
-                Some(ColabAction::Start) => {
-                    return Err(ColabError::Conflict(
-                        "colab start already in progress".into(),
-                    ));
-                }
-                None => {
-                    inflight.action = Some(ColabAction::Stop);
-                    inflight.tier = current.gpu_tier;
-                    inflight.last_error = None;
-                }
-            }
-        }
-
-        self.spawn_runner_async(spec, None)?;
-
-        let mut updated = current;
-        updated.status = ColabRuntimeState::Stopping;
-        updated.last_error = None;
-        Ok(updated)
+    fn stop_runtime(&self, id: &str, lease: &str) -> Result<ColabStatus, ColabError> {
+        self.stop_target(Some((id, lease)))
     }
 
     fn clear_lock(&self, _req: &ColabClearLockRequest) -> Result<ColabStatus, ColabError> {
         {
+            let _guard = self
+                .lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut inflight = self
                 .in_flight
                 .lock()
@@ -500,6 +593,16 @@ impl ColabController for LocalColabController {
             if inflight.action.is_some() {
                 return Err(ColabError::Conflict(
                     "a colab start/stop runner is still running; wait for it to finish".into(),
+                ));
+            }
+            if self
+                .scan_status_unlocked()
+                .0
+                .fleet
+                .is_some_and(|f| f.runtimes.iter().any(|r| r.lease_id.is_some()))
+            {
+                return Err(ColabError::Conflict(
+                    "managed runtime lease still present".into(),
                 ));
             }
             crate::colab_clear_lock::clear_stale_locks(
@@ -526,60 +629,18 @@ impl ColabController for LocalColabController {
             .lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let parent = self
-            .toggles_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| ColabError::Unavailable("invalid toggles path".into()))?;
-        verify_dir_no_reparse(parent)
-            .map_err(|_| ColabError::Unavailable("toggles directory redirected".into()))?;
-
-        let mut root = match read_strict_json_object(&self.toggles_path) {
-            Ok(Some((obj, _))) => obj,
-            Ok(None) => Map::new(),
-            Err(_) => {
-                return Err(ColabError::Unavailable(
-                    "toggles.json corrupt or redirected".into(),
-                ));
-            }
+        let pacing = ProviderPacingPatch {
+            max_concurrent_runtimes: req.max_concurrent_runtimes,
+            always_active: req.always_active,
+            daily_cu_cap: req.daily_cu_cap.map(Some),
+            ..Default::default()
         };
-
-        let mut pacing = match root.remove("provider_pacing") {
-            None | Some(Value::Null) => Map::new(),
-            Some(Value::Object(map)) => map,
-            Some(_) => {
-                return Err(ColabError::Unavailable(
-                    "corrupt provider_pacing in toggles.json".into(),
-                ));
-            }
+        let patch = TogglePatch {
+            provider_pacing: Some([("colab".into(), Some(pacing))].into()),
+            ..Default::default()
         };
-
-        let mut colab = match pacing.remove("colab") {
-            None | Some(Value::Null) => Map::new(),
-            Some(Value::Object(map)) => map,
-            Some(_) => {
-                return Err(ColabError::Unavailable(
-                    "corrupt provider_pacing.colab in toggles.json".into(),
-                ));
-            }
-        };
-
-        if let Some(always_active) = req.always_active {
-            colab.insert("always_active".to_owned(), Value::Bool(always_active));
-        }
-        if let Some(daily_cu_cap) = req.daily_cu_cap {
-            colab.insert("daily_cu_cap".to_owned(), json!(daily_cu_cap));
-        }
-
-        pacing.insert("colab".to_owned(), Value::Object(colab));
-        root.insert("provider_pacing".to_owned(), Value::Object(pacing));
-
-        ensure_dir_no_reparse(parent)
-            .map_err(|_| ColabError::Unavailable("failed to prepare toggles directory".into()))?;
-        let mut encoded = serde_json::to_vec_pretty(&Value::Object(root))
-            .map_err(|e| ColabError::Internal(e.to_string()))?;
-        encoded.push(b'\n');
-        atomic(&self.toggles_path, &encoded, None)
+        self.toggle_store()?
+            .apply_patch(&patch, chrono::Utc::now().timestamp_millis())
             .map_err(|_| ColabError::Unavailable("failed to persist toggles.json".into()))?;
         drop(_guard);
 

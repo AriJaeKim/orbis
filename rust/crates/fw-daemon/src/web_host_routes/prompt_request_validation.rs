@@ -1,0 +1,338 @@
+//! Validate a prompt, handle replay and finish requests that bypass direct execution.
+
+use super::*;
+
+use std::ops::ControlFlow::{self, Break, Continue};
+
+fn replay_worker(worker: &crate::threads::DelegateRun, prompt_id: Option<String>, phase: impl serde::Serialize) -> Response {
+    json_response(200, &json!({
+        "schema_version": SCHEMA_VERSION, "prompt_id": prompt_id.as_ref().unwrap_or(&worker.id),
+        "replayed": true, "run_id": worker.id, "reply": prompt_dispatch::receipt(worker),
+        "phase": phase, "ok": true,
+    }))
+}
+
+pub(super) struct ValidatedPrompt {
+    pub req: PromptRequest,
+    pub options: PromptOptions,
+}
+
+pub(super) struct PromptOptions {
+    pub delegate_mode: Option<&'static str>,
+    pub max_agents: Option<String>,
+    pub device_tier_override: Option<DeviceTier>,
+    pub prompt_id: Option<String>,
+    pub thread_id: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn validate_prompt(
+    query: Option<&str>,
+    body: &[u8],
+    snap: &Snapshot<'_>,
+    services: PromptServices<'_>,
+    ad_hoc_store: Option<&crate::ad_hoc::AdHocStore>,
+    feature_requests: Option<&crate::feature_requests::FeatureRequestStore>,
+    recovery: Option<&HeldPrompt>,
+    turn: &mut PromptTurn<'_>,
+) -> ControlFlow<Response, ValidatedPrompt> {
+    let PromptServices {
+        config,
+        auto_policy,
+        provider_eval,
+        now,
+    } = services;
+    if query.is_some_and(|q| !q.is_empty()) {
+        return Break(error(400, "unknown_query_parameter"));
+    }
+    if body.is_empty() {
+        return Break(error(400, "empty_body"));
+    }
+    let uploads_dir = config.and_then(|cfg| cfg.uploads_dir.as_deref());
+    let max_body_bytes = if uploads_dir.is_some() {
+        MAX_PROMPT_WITH_IMAGES_BODY_BYTES
+    } else {
+        MAX_PROMPT_BODY_BYTES
+    };
+    if body.len() > max_body_bytes {
+        return Break(error(413, "payload_too_large"));
+    }
+    let limits = Limits {
+        max_bytes: max_body_bytes,
+        ..Limits::default()
+    };
+    let mut parsed_value = match parse_strict(body, limits) {
+        Ok(v) => v,
+        Err(_) => return Break(error(400, "invalid_json")),
+    };
+    if let Some(Value::String(id)) = parsed_value.get_mut("thread_id") {
+        *id = id.trim().to_owned();
+    }
+    let fingerprint = parsed_value
+        .get("client_request_id")
+        .map(|_| crate::execution_journal::digest(&parsed_value));
+    // Only a caller-chosen id can be replayed, so only it needs a payload digest.
+    turn.payload_sha256 = parsed_value
+        .get("prompt_id")
+        .is_some_and(Value::is_string)
+        .then(|| durable_turn::payload_sha256(&parsed_value));
+    let mut req: PromptRequest = match serde_json::from_value(parsed_value) {
+        Ok(v) => v,
+        Err(_) => return Break(error(400, "invalid_request")),
+    };
+    normalize_request_project(&mut req.project);
+    if req.prompt.trim().is_empty() {
+        return Break(error(400, "empty_prompt"));
+    }
+    if req.prompt.len() > MAX_PROMPT_BODY_BYTES {
+        return Break(error(413, "payload_too_large"));
+    }
+    if req.core_id.is_some() && (req.ad_hoc == Some(true) || req.save_to_backlog == Some(true)) {
+        return Break(error(400, "core_requires_direct_dispatch"));
+    }
+    if recovery.is_none()
+        && let Some(key) = req.client_request_id.as_deref()
+    {
+        use crate::execution_journal::{Admission, Ticket};
+        let dir = config
+            .and_then(|c| c.prompt_threads.as_ref())
+            .and_then(|threads| {
+                threads
+                    .lock()
+                    .ok()
+                    .map(|store| store.state_dir().to_owned())
+            })
+            .or_else(|| config.and_then(|c| c.core_dir.clone()));
+        let scope = format!("prompt/{}", req.thread_id.as_deref().unwrap_or_default());
+        let (Some(dir), Some(Ok(hash)), Ok(digest)) =
+            (dir, fingerprint, crate::execution_journal::digest(&(&scope, key)))
+        else {
+            return Break(error(503, "execution_journal_unavailable"));
+        };
+        // A durable delegate can outlive its short-lived journal entry.
+        const PREFIX: &str = "prompt-";
+        let root = format!("{PREFIX}{}", &digest[..crate::threads::MAX_ID_LEN - PREFIX.len()]);
+        match Ticket::begin_submitted(&dir, &scope, key, &hash, &root, None) {
+            Ok(Admission::New(t)) => {
+                if let Some(host) = &turn.delegation {
+                    match host.sessions.get_delegate(&root) {
+                        Ok(worker) if req.thread_id.as_deref() == Some(&worker.parent_thread_id) => {
+                            // A legacy worker without a digest cannot prove this request matches.
+                            if worker.prompt_fingerprint.as_ref() != Some(&hash) {
+                                let _ = t.release();
+                                return Break(error(409, "client_request_id_conflict"));
+                            }
+                            let _ = t.confirm(200);
+                            return Break(replay_worker(&worker, req.prompt_id, "confirmed"));
+                        }
+                        Err(crate::runner::ServiceError::NotFound(_)) => {}
+                        _ => {
+                            let _ = t.release();
+                            return Break(error(503, "execution_journal_unavailable"));
+                        }
+                    }
+                }
+                turn.delegate_id = Some(root.clone());
+                turn.prompt_fingerprint = Some(hash);
+                req.prompt_id.get_or_insert(root);
+                turn.receipt = Some(t);
+            }
+            Ok(Admission::Replay(r)) => {
+                if let Some(host) = &turn.delegation
+                    && let Ok(worker) = host.sessions.get_delegate(&r.root)
+                    && req.thread_id.as_deref() == Some(&worker.parent_thread_id)
+                {
+                    if worker.prompt_fingerprint.as_ref().is_some_and(|stored| stored != &hash) {
+                        return Break(error(409, "client_request_id_conflict"));
+                    }
+                    return Break(replay_worker(&worker, req.prompt_id, r.phase));
+                }
+                return Break(json_response(
+                    r.status.unwrap_or(202),
+                    &json!({
+                        "schema_version": SCHEMA_VERSION, "prompt_id": req.prompt_id.unwrap_or(r.root),
+                        "phase":r.phase, "replayed": true
+                    }),
+                ));
+            }
+            Ok(Admission::Conflict) => return Break(error(409, "client_request_id_conflict")),
+            _ => return Break(error(503, "execution_journal_unavailable")),
+        }
+    }
+    let wants_adhoc = req.ad_hoc == Some(true);
+    let wants_backlog = req.save_to_backlog == Some(true);
+    // Validate the explicit request mode before any branch so ad-hoc and backlog sends cannot
+    // smuggle an invalid value. Ad-hoc runs have no permission-mode plumbing, so a non-default
+    // mode there is refused instead of silently ignored.
+    match resolve_claude_permission_mode(req.permission_mode.as_deref(), None) {
+        Err(()) => return Break(error(400, INVALID_PERMISSION_MODE_ERROR)),
+        Ok(Some(_)) if wants_adhoc => {
+            return Break(error(400, "permission_mode_unsupported_for_ad_hoc"));
+        }
+        Ok(_) => {}
+    }
+    // Detached jobs cannot carry structured dispatch metadata. Never drop it silently.
+    if (wants_adhoc || wants_backlog)
+        && (req.task_packet.is_some() || req.touches_ml.is_some() || req.prompt_context.is_some())
+    {
+        return Break(error(400, "invalid_request"));
+    }
+    if wants_adhoc && wants_backlog {
+        return Break(error(400, "invalid_request"));
+    }
+    if req.record_in_thread && wants_backlog {
+        return Break(error(400, "invalid_request"));
+    }
+    // Ad-Hoc always dispatches to a new detached thread, so it supersedes `record_in_thread`
+    // (recording into an existing thread) instead of rejecting the send.
+    if wants_backlog {
+        let Some(fr_store) = feature_requests else {
+            return Break(error(503, "feature_requests_unavailable"));
+        };
+        let project_id = req
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_owned();
+        return Break(crate::backlog::save_prompt(
+            &mut turn.mutated,
+            fr_store,
+            project_id,
+            req.prompt,
+            req.thread_id,
+        ));
+    }
+    if wants_adhoc {
+        let adhoc_req = crate::ad_hoc::AdHocCreateRequest {
+            prompt: req.prompt,
+            provider: req.provider,
+            model: req.model.or(req.resolved_model),
+            effort: req.effort,
+            project: req.project,
+            attachments: req.attachments,
+            touched_paths: req.touched_paths,
+            prompt_id: req.prompt_id,
+            rag_auto_inject: req.rag_auto_inject,
+            mode: req.mode,
+            device_tier: req.device_tier,
+        };
+        return Break(crate::ad_hoc::spawn_adhoc_tracked(
+            &mut turn.mutated,
+            ad_hoc_store,
+            adhoc_req,
+            snap,
+            config,
+            auto_policy,
+            provider_eval,
+            now,
+        ));
+    }
+    if req.attachments.len() > MAX_PROMPT_ATTACHMENTS {
+        return Break(error(400, "too_many_attachments"));
+    }
+    if req.attachments.iter().any(Value::is_null) {
+        return Break(error(400, "invalid_attachment"));
+    }
+    if req.touched_paths.len() > MAX_CLASSIFY_TOUCHED_PATHS {
+        return Break(error(400, "too_many_touched_paths"));
+    }
+    if req
+        .touched_paths
+        .iter()
+        .any(|p| p.len() > MAX_TOUCHED_PATH_LEN || p.bytes().any(|b| b.is_ascii_control()))
+    {
+        return Break(error(400, "invalid_touched_path"));
+    }
+
+    if let Some(env_val) = req.env.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && !valid_prompt_meta_field(env_val, MAX_PROMPT_META_FIELD_LEN)
+    {
+        return Break(error(400, "invalid_env"));
+    }
+
+    if let Some(mode_val) = req.mode.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && !valid_prompt_mode(mode_val)
+    {
+        return Break(error(400, "invalid_mode"));
+    }
+
+    let delegate_mode = match parse_delegate_mode(req.delegate_mode.as_deref()) {
+        Ok(mode) => mode,
+        Err((status, code)) => return Break(error(status, code)),
+    };
+    let max_agents = match parse_max_agents(req.max_agents.as_deref()) {
+        Ok(agents) => agents,
+        Err((status, code)) => return Break(error(status, code)),
+    };
+
+    let device_tier_override = match req
+        .device_tier
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match DeviceTier::parse(raw) {
+            Some(tier) => Some(tier),
+            None => return Break(error(400, "invalid_device_tier")),
+        },
+        None => None,
+    };
+
+    let prompt_id = match req
+        .prompt_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            if !is_valid_thread_output_id(raw) {
+                return Break(error(400, "invalid_prompt_id"));
+            }
+            Some(raw.to_owned())
+        }
+        None if req.asynchronous => match crate::storage::nonce() {
+            Ok(id) => Some(id),
+            Err(_) => return Break(error(503, "prompt_id_unavailable")),
+        },
+        None => None,
+    };
+
+    let thread_id = match req
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            if !is_valid_thread_output_id(raw) {
+                return Break(error(400, "invalid_thread_id"));
+            }
+            Some(raw.to_owned())
+        }
+        None => None,
+    };
+
+    if req.asynchronous {
+        if thread_id.is_none() {
+            return Break(error(400, "async_requires_thread"));
+        }
+        if !config.is_some_and(|cfg| cfg.journal.is_some() && cfg.accept_prompt.is_some()) {
+            return Break(error(503, "async_unavailable"));
+        }
+        if !req.record_in_thread {
+            req.log_in_thread = true;
+        }
+    }
+    Continue(ValidatedPrompt {
+        req,
+        options: PromptOptions {
+            delegate_mode,
+            max_agents,
+            device_tier_override,
+            prompt_id,
+            thread_id,
+        },
+    })
+}

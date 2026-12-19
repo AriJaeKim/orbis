@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn delegate_runner_builds_with_unlimited_timeout() {
+    for section in [
+        json!({"enabled": true}),
+        json!({"enabled": true, "timeout_ms": 0}),
+    ] {
+        let config =
+            DelegateRunnerConfig::from_config(&json!({"delegate_runner": section})).unwrap();
+        assert_eq!(config.runner.timeout_ms, 0);
+        assert!(matches!(config.build_runner(), Ok(Some(_))));
+    }
+}
+
+#[test]
 fn delegate_runner_config_defaults_off_and_validates_strictly() {
     let default_cfg = DelegateRunnerConfig::default();
     assert!(!default_cfg.enabled);
@@ -45,6 +58,12 @@ fn delegate_runner_config_defaults_off_and_validates_strictly() {
     assert_eq!(valid.runner.allowed_programs, vec!["claude", "freehand"]);
     assert!(valid.build_runner().unwrap().is_some());
 
+    let unlimited = DelegateRunnerConfig::from_config(&json!({
+        "delegate_runner": {"enabled": true, "timeout_ms": 0}
+    }))
+    .unwrap();
+    assert_eq!(unlimited.runner.timeout_ms, 0);
+
     // Fail closed on invalid bounds, unlisted shells, relative paths, and .cmd/.bat scripts.
     let batch_path = if cfg!(windows) {
         r"C:\tools\claude.cmd"
@@ -52,7 +71,7 @@ fn delegate_runner_config_defaults_off_and_validates_strictly() {
         "/usr/local/bin/claude.bat"
     };
     for bad in [
-        json!({"delegate_runner": {"enabled": true, "timeout_ms": 0}}),
+        json!({"delegate_runner": {"enabled": true, "timeout_ms": 86_400_001}}),
         json!({"delegate_runner": {"enabled": true, "max_concurrent_runs": 0}}),
         json!({"delegate_runner": {"enabled": true, "max_concurrent_runs": 65}}),
         json!({"delegate_runner": {"enabled": true, "max_capture_bytes": 0}}),
@@ -125,7 +144,7 @@ fn live_runtime_wires_subprocess_runner_from_skill_config_when_enabled() {
             &daemon_dir,
             Duration::from_millis(50),
             &stop_flag,
-            || Ok(json!({"weekly_pct": 10.0})),
+            || Ok(json!({"weekly_pct": 10.0, "session_pct": 10.0, "snapshot_at": chrono::Utc::now()})),
             &opts,
         )
     });

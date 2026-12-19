@@ -48,8 +48,6 @@ pub use tail::{
 
 /// Canonical v1 route path for reading and updating the Dynamic RAG policy.
 pub const DYNAMIC_RAG_POLICY_PATH: &str = "/v1/rag/policy";
-/// Legacy web-UI alias for [`DYNAMIC_RAG_POLICY_PATH`].
-pub const LEGACY_DYNAMIC_RAG_POLICY_PATH: &str = "/api/rag/policy";
 /// Persisted filename inside `<state_dir>` for Dynamic RAG policy.
 pub const DYNAMIC_RAG_POLICY_FILE_NAME: &str = "rag-policy.json";
 /// On-disk schema version for `rag-policy.json`.

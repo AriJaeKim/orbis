@@ -21,6 +21,50 @@ use std::{
     time::Duration,
 };
 
+mod refill;
+pub(crate) use refill::RefillRepos;
+
+/// Planning scans and claim-time rechecks have separate budgets.
+/// Missing directories never spawn Git and do not spend a probe.
+pub(crate) struct RefillChecks {
+    pub repos: RefillRepos,
+    remaining: usize,
+    time_left: Duration,
+}
+
+impl Default for RefillChecks {
+    fn default() -> Self {
+        Self { repos: Default::default(), remaining: 8, time_left: Duration::from_secs(1) }
+    }
+}
+
+impl RefillChecks {
+    #[cfg(test)]
+    pub(crate) fn remaining_probes(&self) -> usize {
+        self.remaining
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.remaining == 0 || self.time_left.is_zero()
+    }
+
+    pub(crate) fn checkout(&mut self, path: &std::path::Path) -> Option<String> {
+        if self.exhausted() {
+            return None;
+        }
+        let root = validation::validate_existing_safe_dir(path, "worktree").ok()?;
+        if !root.join(".git").exists() {
+            return None;
+        }
+        self.remaining -= 1;
+        let start = std::time::Instant::now();
+        let result = git::verify_repo_root(&root, self.time_left);
+        self.time_left = self.time_left.saturating_sub(start.elapsed());
+        result.ok()?;
+        validation::path_for_git(&root).to_str().map(str::to_owned)
+    }
+}
+
 pub(crate) mod cleanup;
 mod diff;
 mod git;

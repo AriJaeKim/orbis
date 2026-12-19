@@ -80,6 +80,7 @@ fn local_colab_start_uses_durable_balance_without_warm_ledger() {
         assert_start_refused(&ctrl, ColabError::CuBudgetUnknown);
     }
     ctrl.update_settings(&ColabSettingsRequest {
+        max_concurrent_runtimes: None,
         daily_cu_cap: Some(100.0),
         always_active: None,
     })
@@ -119,6 +120,7 @@ fn local_colab_start_positive_balance_cannot_replace_existing_spend() {
         runner.clone(),
     ));
     ctrl.update_settings(&ColabSettingsRequest {
+        max_concurrent_runtimes: None,
         daily_cu_cap: Some(100.0),
         always_active: None,
     })
@@ -260,6 +262,7 @@ fn local_colab_controller_missing_and_corrupt_files_fail_closed_never_zero() {
     assert_eq!(bad_tog_st.cap_cu, None);
     assert!(matches!(
         ctrl.update_settings(&ColabSettingsRequest {
+            max_concurrent_runtimes: None,
             always_active: Some(true),
             daily_cu_cap: None,
         }),
@@ -324,6 +327,7 @@ fn local_colab_controller_scans_profiles_and_persists_toggles_atomically() {
     // Update daily_cu_cap + always_active and verify sibling keys remain intact.
     let updated = ctrl
         .update_settings(&ColabSettingsRequest {
+            max_concurrent_runtimes: None,
             always_active: Some(true),
             daily_cu_cap: Some(325.5),
         })
@@ -334,6 +338,28 @@ fn local_colab_controller_scans_profiles_and_persists_toggles_atomically() {
 
     let saved: Value =
         serde_json::from_slice(&fs::read(&toggles_path).unwrap()).expect("valid toggles JSON");
+    let store = ToggleStore::new(toggles_path.parent().unwrap());
+    let state = store.load().unwrap();
+    assert_eq!(state.persisted_revision, 1);
+    assert!(state.provider_pacing["colab"].always_active);
+    let patch = serde_json::from_value(json!({
+        "provider_pacing":{"colab":{"always_active":false}}
+    }))
+    .unwrap();
+    store.apply_patch(&patch, state.updated_at_ms).unwrap();
+    assert!(!ctrl.status().unwrap().always_active);
+    assert_eq!(ctrl.status().unwrap().daily_cu_cap, Some(325.5));
+    let legacy = serde_json::from_value(json!({
+        "providers": {"colab": {"always_active": true, "daily_cu_cap": 125.0}}
+    }))
+    .unwrap();
+    let updated = store.apply_patch(&legacy, state.updated_at_ms).unwrap();
+    assert_eq!(updated.provider_pacing["colab"].daily_cu_cap, Some(125.0));
+    assert!(ctrl.status().unwrap().always_active);
+    let clear = serde_json::from_value(json!({"provider_pacing": {"colab": null}})).unwrap();
+    let cleared = store.apply_patch(&clear, state.updated_at_ms).unwrap();
+    assert!(!cleared.providers["colab"].always_active);
+    assert!(!ctrl.status().unwrap().always_active);
     assert_eq!(saved["grid_layout"], json!(["ov-composer"]));
     assert_eq!(saved["provider_pacing"]["claude"]["mode"], "auto");
     assert_eq!(saved["provider_pacing"]["colab"]["mode"], "burn");
@@ -344,6 +370,7 @@ fn local_colab_controller_scans_profiles_and_persists_toggles_atomically() {
     for bad_cap in [0.5, 0.0, -10.0, 3000.1, f64::NAN] {
         assert!(matches!(
             ctrl.update_settings(&ColabSettingsRequest {
+                max_concurrent_runtimes: None,
                 always_active: None,
                 daily_cu_cap: Some(bad_cap),
             }),
@@ -402,6 +429,7 @@ fn local_colab_controller_start_stop_enforces_cu_cap_and_allowlisted_commands() 
 
     // 2. Raise daily_cu_cap to 100.0 -> start invokes allowlisted python command.
     ctrl.update_settings(&ColabSettingsRequest {
+        max_concurrent_runtimes: None,
         always_active: None,
         daily_cu_cap: Some(100.0),
     })
@@ -485,6 +513,7 @@ fn local_colab_controller_rejects_redirected_fw_dir() {
 #[test]
 fn check_cu_cap_distinguishes_lifetime_settled_from_daily_cap() {
     let base = ColabStatus {
+        fleet: None,
         status: ColabRuntimeState::Stopped,
         gpu_tier: Some(GpuTier::L4),
         model: Some("qwen4-35b".into()),

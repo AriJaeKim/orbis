@@ -1,27 +1,27 @@
 import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
-import { api, isLiveTauri, isOfflineError } from "./api";
+import {
+  api, importAndReloadLicense, importedLicenseSnapshot, isLiveTauri, isOfflineError, keepSamePanels, loadReleasePanels,
+  type LiveReleasePanels, type ReleasePanelsInput, type TokenEconomicsPayload,
+} from "./api";
 import { isBrowserDaemonActive, isBrowserHostedOrigin, probeBrowserDaemon } from "./browserDaemonTransport";
 import { ErrorBanner, OfflineBanner } from "./Banners";
 import {
   CACHED_SNAPSHOT_REASON, describeCatchingUpStatus, loadCachedSnapshot, saveCachedSnapshot,
 } from "./cachedSnapshot";
 import { CollapsibleCard, GUIDE_CARD_ID, GuideBanner } from "./CollapsibleCard";
-import { SettingsGroup, SettingsPage } from "./SettingsPrimitives";
 import { AddProviderModal } from "./components/add-provider";
 import { NewProjectModal, type CreatedProjectPayload } from "./components/project-create";
+import { firstProjectPayload } from "./components/onboarding/readinessModel";
 import {
   PUBLIC_BRAND_TITLE,
   formatOrchestratorLabel,
   formatPriorityLabel,
   isDefaultUiMode,
 } from "./releaseUx";
-import { AutoTaskRoutingSettings } from "./components/auto-task-routing/AutoTaskRoutingSettings";
 import { BURN_MODE_MODELS_CARD_ID, BurnModeModelsCard } from "./components/burn-mode-models";
 import { COLAB_CONTROLS_CARD_ID, ColabControlsCard } from "./components/colab-controls";
-import { FleetMeshSharingCard } from "./components/FleetMeshSharingCard";
-import { TAILSCALE_PAIRING_CARD_ID, TailscalePairingCard } from "./components/tailscale-qr";
 import { CommandPalette, useCommandPaletteShortcut, type CommandPaletteAction } from "./components/CommandPalette";
-import { DYNAMIC_RAG_CARD_ID, DynamicRagSettingsCard } from "./components/dynamic-rag";
+import { DYNAMIC_RAG_CARD_ID } from "./components/dynamic-rag";
 import {
   applyThemeVarsToElement, loadThemeStudioState, themeTokensToCssVars, type ThemeStudioState,
 } from "./components/theme-studio/themeStudioState";
@@ -30,6 +30,7 @@ import {
   FRESHNESS_LABEL, TRANSPORT_LABEL, connectionStatus, connectionStatusText, createConnectionRuntime,
   type ConnectionSnapshot, type ConnectionStatus, type WakeTrigger,
 } from "./connectionRuntime";
+import { delegateTargets, delegateFields, type DelegateTarget } from "./delegateTargets";
 import { createDelegateDetailCoalescer } from "./delegateDetailCoalescer";
 import {
   LIVE_METERS_UNAVAILABLE_TEXT, LIVE_SNAPSHOT_TEXT, SOURCE_LABEL, cancelDaemonDelegate, changeDaemonThread, connectionOutcome,
@@ -44,9 +45,8 @@ import {
 } from "./format";
 import { ModeSwitcher } from "./ModeSwitcher";
 import { NavTabs, panelId, tabId } from "./NavTabs";
-import { LicenseCard as EditionLicenseCard, type LicenseFields, type LicenseSnapshot } from "./components/license";
-import type { OrbisDependencyNode, OrbisFlowSnapshot } from "./components/orbis-flowchart";
-import { TokenEconomicsCard, type TokenEconomicsCardProps } from "./components/token-economics";
+import { type LicenseSnapshot } from "./components/license";
+import { TokenEconomicsCard } from "./components/token-economics";
 import type { SendPromptHandler, StreamEntry } from "./components/orchestrator-page/orchestratorPageModel";
 import {
   DEFAULT_THREAD_MODEL, DEFAULT_THREAD_PROVIDER, INITIAL_DAEMON_WORKSPACE, PROMPTER_CLOSED, PROMPTER_LABEL,
@@ -58,8 +58,10 @@ import {
   togglePrompter, upsertDaemonDelegate, type DaemonWorkspaceState,
 } from "./prompterShell";
 import { ThreadsToggleButton } from "./ThreadsToggleButton";
+import { buildDelegateSwimlanes } from "./timeline/swimlanes";
 import {
   compareThreadsDesc,
+  threadPinRank,
   fromDaemonThreads,
   type ThreadFilter,
   resolveSelectedThreadId,
@@ -71,8 +73,8 @@ import { usePersistedDaemonLists } from "./usePersistedDaemonLists";
 import { changePacing } from "./providersPacing";
 import {
   countActiveHooks, getBrowserStorage, loadGuideDismissed, loadMinimizedMap, loadMode, loadOnboardingState,
-  PRO_HOOK_DEFS, saveGuideDismissed, saveMinimizedMap, saveMode, saveOnboardingState, shouldShowOnboarding,
-  toggleMinimizedId, type ExperienceMode, type OnboardingState, type ProOperatorEnvelope,
+  MODE_LABELS, PRO_HOOK_DEFS, saveGuideDismissed, saveMinimizedMap, saveMode, saveOnboardingState,
+  shouldShowOnboarding, toggleMinimizedId, type ExperienceMode, type OnboardingState, type ProOperatorEnvelope,
 } from "./shellState";
 import type {
   BurnPolicy, DashboardSnapshot, LicenseStatus, MeterRow, PacingMode, ProviderConfig, ProvidersPacingView,
@@ -82,16 +84,21 @@ import {
   TimelinePanel, preloadTimeline,
   FleetGraphPanel, preloadGraph,
   ScheduledTasksPanel, preloadSchedules,
+  ImprovementLoops, preloadLoops,
   OrbisFlowchartView, preloadFlowchart,
-  LicenseDiagnosticsPanel, preloadDiagnostics,
-  UpdatesPanel, preloadUpdates,
-  ThemeStudioPanel, preloadThemeStudio,
+  preloadDiagnostics,
+  preloadUpdates,
+  preloadThemeStudio,
   ThreadsWorkspaceDrawer, preloadThreads,
   OrchestratorPage, preloadPrompter,
   OnboardingModal, preloadOnboarding,
   SubagentInspectorDrawer, preloadSubagents,
   PanelWorkbench, preloadWorkbench,
 } from "./lazyPanels";
+import { FleetSettingsView } from "./settings/FleetSettingsView";
+import { ProvidersSettingsSection } from "./settings/ProvidersSettingsSection";
+import { SafetySettingsView } from "./settings/SafetySettingsView";
+import { useCustomThreadLayout, useThreadDensity } from "./threadDensity";
 
 export type View = "overview" | "providers" | "graph" | "flowchart" | "diagnostics" | "updates" | "schedules" | "panels";
 
@@ -101,7 +108,7 @@ const viewPreloaders: Partial<Record<View, () => void>> = {
   flowchart: preloadFlowchart,
   diagnostics: preloadDiagnostics,
   updates: () => { preloadUpdates(); preloadThemeStudio(); },
-  schedules: preloadSchedules,
+  schedules: () => { preloadSchedules(); preloadLoops(); },
   panels: preloadWorkbench,
 };
 
@@ -176,24 +183,7 @@ export const VIEWS: { id: View; label: string }[] = [
   { id: "schedules", label: "Schedules" },
   { id: "panels", label: "Panels" },
 ];
-/// Live token-economics payload as the card accepts it; `null` until a live source feeds one (renders Unknown).
-export type TokenEconomicsPayload = TokenEconomicsCardProps["payload"];
-
-/// Host-fed data for the release panels. Every field is optional and fails closed when absent:
-/// token economics reads Unknown (never 0), the license reads Perpetual Fallback (never Commercial),
-/// and the flowchart reads "Snapshot unavailable".
-export interface ReleasePanelsInput {
-  tokenEconomics?: TokenEconomicsPayload;
-  license?: LicenseSnapshot | null;
-  orbisSnapshot?: OrbisFlowSnapshot | null;
-  orbisDependencies?: readonly OrbisDependencyNode[];
-}
-
-/// A pasted license has passed only the local screen, not the Rust verifier: it stays "unverified",
-/// so the card can never show Commercial Active from an import alone.
-export function importedLicenseSnapshot(fields: LicenseFields): LicenseSnapshot {
-  return { fields, verification: "unverified" };
-}
+export { importedLicenseSnapshot, type ReleasePanelsInput, type TokenEconomicsPayload } from "./api";
 /// How often the countdowns re-render.
 const TICK_MS = 30_000;
 /// The polite live region that carries the data-source reason.
@@ -254,9 +244,11 @@ export function App(
   } = {},
 ) {
   const [view, setView] = useState<View>(initialView);
-  // A local import only ever records an unverified license; the host's verified snapshot wins when given.
+  // Panels the host leaves out come from the daemon. A pasted license shows as unverified until the daemon has
+  // persisted it and been re-read; the host's snapshot wins when given.
   const [importedLicense, setImportedLicense] = useState<LicenseSnapshot | null>(null);
-  const licenseSnapshot = releasePanels.license ?? importedLicense;
+  const [livePanels, setLivePanels] = useState<LiveReleasePanels>({});
+  const licenseSnapshot = releasePanels.license ?? importedLicense ?? livePanels.license ?? null;
   const [prompter, setPrompter] = useState(PROMPTER_CLOSED);
   const [threadsOpen, setThreadsOpen] = useState(false);
   const [subagentsOpen, setSubagentsOpen] = useState(false);
@@ -499,10 +491,16 @@ export function App(
     const id = window.setInterval(() => setNow(Date.now()), TICK_MS);
     return () => window.clearInterval(id);
   }, []);
+  useEffect(() => { // Re-read the daemon-fed release panels on every tick; the commands are Tauri-only.
+    if (!isLiveTauri()) return undefined;
+    let current = true;
+    void loadReleasePanels(releasePanels).then((next) => { if (current) setLivePanels((prev) => keepSamePanels(prev, next)); });
+    return () => { current = false; };
+  }, [now, releasePanels.tokenEconomics, releasePanels.license, releasePanels.orbisSnapshot]);
 
   const live = prompterLive(source, connStatus);
   useEffect(() => { if (live) void rehydrateSavedLists(); }, [live, rehydrateSavedLists]);
-  const defaultProvider = providers?.data?.providers[0]?.meter_source || DEFAULT_THREAD_PROVIDER;
+  const defaultProvider = DEFAULT_THREAD_PROVIDER;
   const defaultModel = DEFAULT_THREAD_MODEL;
 
   const threadChangeEpoch = useRef(0);
@@ -612,6 +610,17 @@ export function App(
         .catch((err) => setWorkspace((prev) => ({ ...prev, error: formatDaemonError(err, "Failed to load thread.") })));
     }
   }, [live]);
+
+  // Onboarding "Pick a project folder & start": the normal project save, then straight into its live thread.
+  const handleStartFirstProject = useCallback(async (workspace: string): Promise<string | null> => {
+    const id = `proj-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const outcome = handleCreateProject(firstProjectPayload(workspace, id), (saved) => {
+      handleCompleteOnboarding(mode, onboarding.proEnvelope);
+      if (saved.orchestratorThreadId) handleSelectThread(saved.orchestratorThreadId);
+    });
+    if (outcome === undefined) return "Orbis is not connected, so the project was not saved.";
+    return outcome;
+  }, [handleCreateProject, handleCompleteOnboarding, handleSelectThread, mode, onboarding.proEnvelope]);
 
   const handleLoadOlderMessages = useCallback(async () => {
     const threadId = workspace.selectedThreadId;
@@ -774,6 +783,7 @@ export function App(
     });
   }, []);
 
+  const [delegateTarget, setDelegateTarget] = useState<DelegateTarget>();
   const handleLaunchDelegate = useCallback(async (parentThreadId: string, prompt: string) => {
     if (!live) return;
     const parent = workspace.threads[parentThreadId];
@@ -785,8 +795,8 @@ export function App(
     try {
       const res = await createDaemonDelegate({
         parent_thread_id: parentThreadId,
-        provider: parent?.provider || defaultProvider,
-        model: parent?.model || defaultModel,
+        ...delegateFields(delegateTarget ?? { provider: parent?.provider || defaultProvider,
+          model: parent?.model || defaultModel, label: "Parent" }),
         prompt,
       });
       const seq = ++delegateSeqRef.current;
@@ -814,7 +824,7 @@ export function App(
         return { ...prev, [parentThreadId]: count };
       });
     }
-  }, [defaultModel, defaultProvider, live, workspace.threads]);
+  }, [defaultModel, defaultProvider, delegateTarget, live, workspace.threads]);
 
   const handleCancelDelegate = useCallback(async (delegateId: string, reportToCaller = false) => {
     if (!live) return;
@@ -841,7 +851,7 @@ export function App(
   );
   const delegateIdSet = new Set(delegateList.map((d) => d.id));
   const sortedSummaries = threadSummaries.filter((thread) => !thread.archived).sort((a, b) =>
-    Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || compareThreadsDesc(a, b),
+    threadPinRank(b) - threadPinRank(a) || compareThreadsDesc(a, b),
   );
   const sideChatItems: SideChatItem[] = sortedSummaries.length > 1 || delegateList.length > 0
     ? sortedSummaries.map((summary) => {
@@ -849,7 +859,7 @@ export function App(
         const delegate = workspace.delegates[summary.id];
         return {
           id: summary.id,
-          title: isThread ? summary.title : undefined,
+          title: summary.orchestratorProject ? "Orchestrator · " + summary.title : isThread ? summary.title : undefined,
           subtitle: !isThread ? (delegate?.summary ?? null) : null,
           kind: delegateIdSet.has(summary.id) || summary.parentThreadId !== null ? "subagent" : "thread",
           status: mapThreadRunStateToSideChatStatus(summary.runState),
@@ -910,7 +920,10 @@ export function App(
   }));
   const activeDelegateDraft = selectedThreadId ? (delegateDrafts[selectedThreadId]?.text ?? "") : "";
   const activeDelegateBusy = selectedThreadId ? (delegateBusyByThread[selectedThreadId] ?? 0) > 0 : false;
+  const [threadDensity, setThreadDensity] = useThreadDensity();
+  const [customThreadLayout, setCustomThreadLayout] = useCustomThreadLayout();
   const threadsDrawerProps = {
+    delegateTargets: delegateTargets(savedProviders), delegateTarget, onTarget: setDelegateTarget,
     open: threadsOpen,
     threads: threadSummaries,
     selectedThreadId,
@@ -931,6 +944,8 @@ export function App(
     delegateBusy: activeDelegateBusy,
     statusText: sseStatusText,
     errorText: workspace.error,
+    density: threadDensity, onDensityChange: setThreadDensity,
+    customLayout: customThreadLayout, onCustomLayoutChange: setCustomThreadLayout,
   };
 
   const selectView = (id: View) => {
@@ -1175,6 +1190,8 @@ export function App(
               <div style={{ flex: 1, minWidth: 0 }}>
                 <Suspense fallback={null}>
                   <OrchestratorPage
+                    syncDelegation={live}
+                    routeThread={live && activeThread?.role !== "project_feed" ? activeThread ?? undefined : undefined}
                     state={prompterStateFromThread(snap?.data ?? null, live, activeThread, workspace.promptInFlight)}
                     entries={activeEntries}
                     onSendPrompt={effectiveSendHandler}
@@ -1220,12 +1237,13 @@ export function App(
               guideDismissed={guideDismissed}
               onDismissGuide={handleDismissGuide}
               onRestoreGuide={handleRestoreGuide}
-              tokenEconomics={releasePanels.tokenEconomics ?? null}
+              tokenEconomics={releasePanels.tokenEconomics ?? livePanels.tokenEconomics ?? null}
               cachedSnapshotAtMs={cachedSnapshotAtMs}
               onNewProject={() => setNewProjectOpen(true)}
               projectNotice={projectNotice}
               onDismissProjectNotice={() => setProjectNotice(null)}
               createdProjects={createdProjects}
+              onOpenProject={handleSelectThread}
             />
           )}
           {view === "providers" && (
@@ -1241,38 +1259,28 @@ export function App(
                   + New Project
                 </button>
               </div>
-              <Suspense fallback={null}>
-                <TimelinePanel snapshot={snap?.data} nowMs={now} />
-              </Suspense>
-              <ProvidersPacing loaded={pacing} meters={snap?.data?.meters ?? null} busy={busy} pendingId={pendingId}
-                               actionError={pacingError} onSetMode={setPacingMode} onRefresh={refresh} />
-              <BurnModeModelsCard
-                minimized={Boolean(minimized[BURN_MODE_MODELS_CARD_ID])}
-                onToggleMinimize={handleToggleMinimize}
+              <ProjectThreads projects={createdProjects} mode={mode} onOpen={handleSelectThread} />
+              <Suspense fallback={null}><TimelinePanel snapshot={snap?.data} nowMs={now} swimlanes={{ lanes: buildDelegateSwimlanes(delegateList, now) }} /></Suspense>
+              <ProvidersSettingsSection
+                pacingCard={
+                  <ProvidersPacing loaded={pacing} meters={snap?.data?.meters ?? null} busy={busy} pendingId={pendingId}
+                                   actionError={pacingError} onSetMode={setPacingMode} onRefresh={refresh} />
+                }
+                burnModeCard={
+                  <BurnModeModelsCard
+                    minimized={Boolean(minimized[BURN_MODE_MODELS_CARD_ID])}
+                    onToggleMinimize={handleToggleMinimize}
+                  />
+                }
+                detectedProvidersCard={<Providers loaded={providers} />}
+                savedProvidersCount={savedProviders.length}
+                savedProviderNotice={savedProviderNotice}
+                onAddProvider={() => setAddProviderOpen(true)}
+                onDismissProviderNotice={() => setSavedProviderNotice(null)}
+                colabCard={
+                  <ColabControlsCard minimized={Boolean(minimized[COLAB_CONTROLS_CARD_ID])} onToggleMinimize={handleToggleMinimize} />
+                }
               />
-              <Providers loaded={providers} />
-              <div className="head-actions">
-                <button type="button" className="btn" onClick={() => setAddProviderOpen(true)}>+ Add Provider</button>
-                {savedProviders.length > 0 && (
-                  <span className="muted small" data-testid="saved-provider-count">
-                    {savedProviders.length} custom provider{savedProviders.length === 1 ? "" : "s"} saved
-                  </span>
-                )}
-              </div>
-              {savedProviderNotice && (
-                <div className="banner" role="status" data-testid="saved-provider-notice">
-                  <span>{savedProviderNotice}</span>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => setSavedProviderNotice(null)}
-                    aria-label="Dismiss saved provider notice"
-                  >
-                    Dismiss
-                  </button>
-                </div>
-              )}
-              <ColabControlsCard minimized={Boolean(minimized[COLAB_CONTROLS_CARD_ID])} onToggleMinimize={handleToggleMinimize} />
             </div>
           )}
           {view === "graph" && (
@@ -1283,88 +1291,57 @@ export function App(
           {view === "schedules" && (
             <Suspense fallback={null}>
               <ScheduledTasksPanel client={scheduleClient} />
+              <ImprovementLoops />
             </Suspense>
           )}
           {view === "panels" && <Suspense fallback={null}><PanelWorkbench sourceKind={source?.kind ?? null} live={connStatus?.live === true} /></Suspense>}
           {view === "flowchart" && (
             <Suspense fallback={null}>
               <OrbisFlowchartView
-                snapshot={releasePanels.orbisSnapshot ?? null}
+                snapshot={releasePanels.orbisSnapshot ?? livePanels.orbisSnapshot ?? null}
                 isDemo={Boolean(releasePanels.orbisSnapshot) && source?.kind === "demo"}
                 dependencyNodes={releasePanels.orbisDependencies}
               />
             </Suspense>
           )}
           {view === "diagnostics" && (
-            <SettingsPage>
-              <SettingsGroup id="license" title="License" description="Edition, entitlements and license diagnostics.">
-                <EditionLicenseCard
-                  snapshot={licenseSnapshot}
-                  nowUnixSecs={Math.floor(now / 1000)}
-                  onImport={(fields) => setImportedLicense(importedLicenseSnapshot(fields))}
-                />
-                <Suspense fallback={null}>
-                  <LicenseDiagnosticsPanel />
-                </Suspense>
-              </SettingsGroup>
-              <SettingsGroup id="safety" title="Safety" description="Limits that keep automated work inside the approved envelope.">
+            <SafetySettingsView
+              licenseSnapshot={licenseSnapshot}
+              nowUnixSecs={Math.floor(now / 1000)}
+              onImportLicense={(fields, raw) => {
+                setImportedLicense(importedLicenseSnapshot(fields));
+                // Settled either way: the pending preview goes, and the card shows a refusal or disconnection.
+                return importAndReloadLicense(raw)
+                  .then((license) => setLivePanels((prev) => ({ ...prev, license })))
+                  .finally(() => setImportedLicense(null));
+              }}
+              safetyEnvelopeCard={
                 <SafetyEnvelopeCard
                   envelope={onboarding.proEnvelope}
                   minimized={Boolean(minimized["safety-envelope"])}
                   onToggleMinimize={handleToggleMinimize}
                 />
-              </SettingsGroup>
-            </SettingsPage>
+              }
+              onOpenOnboarding={() => setOnboardingOpen(true)}
+            />
           )}
           {view === "updates" && (
-            <SettingsPage>
-              <Suspense fallback={null}>
-                <UpdatesPanel />
-              </Suspense>
-              <SettingsGroup id="fleet" title="Fleet" description="Pro envelope limits, paired hosts and mesh sharing.">
+            <FleetSettingsView
+              envelope={onboarding.proEnvelope}
+              minimized={minimized}
+              onToggleMinimize={handleToggleMinimize}
+              themeState={themeState}
+              onThemeChange={setThemeState}
+              modeLabel={MODE_LABELS[mode]}
+              onOpenOnboarding={() => setOnboardingOpen(true)}
+              fleetEnvelopeCard={
                 <FleetEnvelopeCard
                   envelope={onboarding.proEnvelope}
                   minimized={Boolean(minimized["fleet-envelope"])}
                   onToggleMinimize={handleToggleMinimize}
                 />
-                <TailscalePairingCard
-                  configuredHosts={onboarding.proEnvelope.tailscaleHosts}
-                  minimized={Boolean(minimized[TAILSCALE_PAIRING_CARD_ID])}
-                  onToggleMinimize={handleToggleMinimize}
-                />
-                <FleetMeshSharingCard
-                  minimized={Boolean(minimized["fleet-mesh-sharing"])}
-                  onToggleMinimize={handleToggleMinimize}
-                />
-              </SettingsGroup>
-              <SettingsGroup id="routing" title="Routing and knowledge" description="How tasks pick a model and which context they can retrieve.">
-                <DynamicRagSettingsCard
-                  minimized={Boolean(minimized[DYNAMIC_RAG_CARD_ID])}
-                  onToggleMinimize={handleToggleMinimize}
-                />
-                <CollapsibleCard
-                  id="auto-task-routing"
-                  title="Auto-Mode Task Routing"
-                  minimized={minimized["auto-task-routing"] ?? true}
-                  onToggleMinimize={handleToggleMinimize}
-                >
-                  <AutoTaskRoutingSettings />
-                </CollapsibleCard>
-              </SettingsGroup>
-              <SettingsGroup id="appearance" title="Appearance" description="Theme, colors and density for Dark and Light modes.">
-                <CollapsibleCard
-                  id="fleet-theme-studio"
-                  title="Theme Studio & Appearance"
-                  summary={themeState.themeName}
-                  minimized={minimized["fleet-theme-studio"] ?? true}
-                  onToggleMinimize={handleToggleMinimize}
-                >
-                  <Suspense fallback={null}>
-                    <ThemeStudioPanel onThemeChange={setThemeState} />
-                  </Suspense>
-                </CollapsibleCard>
-              </SettingsGroup>
-            </SettingsPage>
+              }
+            />
           )}
         </main>
         <nav className="bottom-nav" aria-label="Mobile navigation">
@@ -1413,6 +1390,7 @@ export function App(
             onComplete={handleCompleteOnboarding}
             onSkip={handleSkipOnboarding}
             onCancel={handleCancelOnboarding}
+            onStartProject={handleStartFirstProject}
           />
         </Suspense>
       )}
@@ -1459,6 +1437,7 @@ export function Overview(props: {
   projectNotice?: string | null;
   onDismissProjectNotice?: () => void;
   createdProjects?: readonly CreatedProjectPayload[];
+  onOpenProject?: (id: string) => void;
 }) {
   const {
     snap,
@@ -1480,6 +1459,7 @@ export function Overview(props: {
     projectNotice = null,
     onDismissProjectNotice,
     createdProjects = [],
+    onOpenProject,
   } = props;
   const s = snap?.data ?? null;
   const hasLiveData = s !== null && snap?.offline === null;
@@ -1555,15 +1535,7 @@ export function Overview(props: {
           )}
         </div>
       )}
-      {createdProjects.length > 0 && (
-        <div className="chips start" aria-label="Created projects" data-testid="created-projects-strip">
-          {createdProjects.map((project) => (
-            <span key={project.id} className="chip" data-project-priority={project.priority}>
-              {project.name} · {formatPriorityLabel(project.priority, mode)} · {formatOrchestratorLabel(project.orchestrator)}
-            </span>
-          ))}
-        </div>
-      )}
+      <ProjectThreads projects={createdProjects} mode={mode} onOpen={onOpenProject} />
       <GuideBanner
         snap={s}
         mode={mode}
@@ -1955,5 +1927,26 @@ export function LicenseCard({
         </dl>
       )}
     </article>
+  );
+}
+
+export function ProjectThreads({ projects, mode, onOpen }: {
+  projects: readonly CreatedProjectPayload[];
+  mode: ExperienceMode;
+  onOpen?: (id: string) => void;
+}) {
+  if (!projects.length) return null;
+  return (
+    <div className="chips start" aria-label="Created projects" data-testid="created-projects-strip">
+      {projects.map(({ id, name, priority, orchestrator, orchestratorThreadId }) => (
+        <span key={id} className="chip" data-project-priority={priority}>
+          {name} · {formatPriorityLabel(priority, mode)} · {formatOrchestratorLabel(orchestrator)}
+          {orchestratorThreadId && onOpen && (
+            <button type="button" className="btn" aria-label={`Open Orchestrator for ${name}`}
+              onClick={() => onOpen(orchestratorThreadId)}>Open Orchestrator</button>
+          )}
+        </span>
+      ))}
+    </div>
   );
 }

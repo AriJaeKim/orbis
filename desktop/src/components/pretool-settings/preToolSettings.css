@@ -38,5 +38,6 @@
 .pt-hit { margin: 0; font-size: 12px; overflow-wrap: anywhere; }
 .pt-bar { position: sticky; bottom: 0; display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 12px; background: var(--panel, #121826); border: 1px solid var(--line, #243049); border-radius: var(--radius, 12px); }
 .pt-bar-msg { margin-right: auto; font-size: 13px; color: var(--muted, #8b97ad); }
+.pt-bar-msg.pt-bar-bad { color: var(--bad, #f2686b); }
 .pt-btn:focus-visible, .pt-chip-x:focus-visible, .pt-root input:focus-visible, .pt-root select:focus-visible, .pt-root textarea:focus-visible { outline: 2px solid var(--info, #5aa9ff); outline-offset: 2px; }
 @media (forced-colors: active) { .pt-pill, .pt-chip, .pt-rule, .pt-card, .pt-bar { border-color: CanvasText; } .pt-primary { forced-color-adjust: none; background: ButtonFace; color: ButtonText; } }

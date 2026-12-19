@@ -1,0 +1,116 @@
+//! Detect context independently of task kind. An explicit false never masks other signals.
+use super::DispatchEvalRequest;
+
+impl DispatchEvalRequest {
+    /// Merge validated packet scope before risk, confirmation and model selection.
+    pub(crate) fn inspect_packet(&mut self, packet: &fw_contract::delegation_contract::TaskPacket) {
+        let paths = self.touched_paths.get_or_insert_default();
+        for path in &packet.scope.write_paths {
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        }
+        self.inspect_prompt(&packet.objective);
+        self.inspect_prompt(&packet.task_id);
+        for field in packet.scope.project.iter().chain(&packet.acceptance).chain(&packet.evidence_refs) {
+            self.inspect_prompt(field);
+        }
+    }
+
+    pub(crate) fn has_ml_context(&self) -> bool {
+        self.touches_ml == Some(true)
+            || self.paths().iter().any(|path| marker(path))
+            || self.prompt_context.as_deref().is_some_and(marker)
+    }
+
+    pub(crate) fn excludes_claude_endpoint(&self, provider: &str) -> bool {
+        ["claude", "claudeagent", "anthropic"]
+            .iter()
+            .any(|name| provider.trim().eq_ignore_ascii_case(name))
+            && self.has_ml_context()
+    }
+
+    // Also inspect the actual prompt without copying it into routing metadata.
+    pub(crate) fn inspect_prompt(&mut self, prompt: &str) {
+        if marker(prompt) {
+            self.touches_ml = Some(true);
+        }
+    }
+}
+
+pub(crate) fn marker(text: &str) -> bool {
+    // Split punctuation and identifier boundaries. Substrings like "storage" and
+    // "html" must not be treated as RAG or ML.
+    let mut normalized = String::with_capacity(text.len());
+    let mut previous = ' ';
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_uppercase()
+            && (previous.is_ascii_lowercase()
+                || (previous.is_ascii_uppercase()
+                    && chars.peek().is_some_and(char::is_ascii_lowercase)
+                    // A final 's' pluralizes LLMs. In MLUsage it belongs to Usage.
+                    && (chars.peek() != Some(&'s')
+                        || chars.clone().nth(1).is_some_and(|c| c.is_ascii_alphabetic()))))
+        {
+            normalized.push(' ');
+        }
+        normalized.push(ch.to_ascii_lowercase());
+        previous = ch;
+    }
+    matches_marker(&normalized)
+        || (normalized.len() != text.len() && matches_marker(&text.to_ascii_lowercase()))
+}
+
+fn matches_marker(normalized: &str) -> bool {
+    let mut prev = "";
+    for word in normalized
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+    {
+        if matches!(
+            word,
+            "ml" | "mls"
+                | "rag"
+                | "colab"
+                | "llm"
+                | "llms" | "localllm" | "localllms" | "modelroutingtasks"
+                | "embedding"
+                | "embeddings"
+                | "weights"
+                | "finetune"
+                | "finetuned"
+                | "finetuning"
+                | "training"
+                | "tokenizer"
+                | "tokenizers"
+                | "inference"
+                | "modelrouting"
+                | "modelrouter"
+                | "machinelearning"
+                | "huggingface" | "pytorch" | "onnx" | "gguf" | "gliclass"
+                | "bonsai" | "ollama" | "vllm" | "lora" | "qlora"
+                | "quantization" | "quantisation" | "quantize" | "quantized"
+                | "tensorflow" | "transformers" | "reranker" | "rerankers" | "reranking"
+                | "tokenization" | "model" | "models"
+        ) || word.starts_with("qwen")
+            || word.starts_with("llama")
+            || word.contains("gliclass")
+            || matches!(
+                (prev, word),
+                ("machine" | "deep", "learning")
+                    | ("vector", "search" | "searches" | "database" | "databases")
+                    | ("neural", "network" | "networks")
+                    | ("hugging", "face")
+                    | ("gli", "class")
+                    | ("retrieval", "augmented")
+                    | ("model", "routing" | "router")
+                    | ("fine", "tune" | "tuning" | "tuned")
+            )
+        {
+            return true;
+        }
+        prev = word;
+    }
+    false
+}

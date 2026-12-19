@@ -10,6 +10,7 @@ import {
   OPEN_PR_CAP_PRESETS, PARALLEL_RUNS_PRESETS, PRO_HOOK_DEFS, RAM_GATE_PRESETS,
   type ExperienceMode, type ProHookKey, type ProOperatorEnvelope,
 } from "./shellState";
+import { CheckComputerCard, FirstProjectCard } from "./components/onboarding/ReadinessCards";
 
 export type GateField = "ramGatePct" | "cpuGatePct" | "diskFreeGb" | "maxParallelRuns" | "openPrQueueCap";
 export type GateDrafts = Record<GateField, string>;
@@ -265,6 +266,8 @@ export interface OnboardingModalProps {
   onComplete: (mode: ExperienceMode, proEnvelope: ProOperatorEnvelope) => void;
   onSkip: () => void;
   onCancel?: () => void;
+  /** Saves a first project in the picked folder and opens its thread; resolves to an error line or null. */
+  onStartProject?: (workspace: string) => Promise<string | null>;
 }
 
 export function OnboardingModal(props: OnboardingModalProps) {
@@ -278,6 +281,7 @@ export function OnboardingModal(props: OnboardingModalProps) {
     onComplete,
     onSkip,
     onCancel,
+    onStartProject,
   } = props;
   const [selectedMode, setSelectedMode] = useState<ExperienceMode>(initialMode);
   const [step, setStep] = useState<1 | 2>(initialStep);
@@ -406,6 +410,12 @@ export function OnboardingModal(props: OnboardingModalProps) {
                     </button>
                   );
                 })}
+              </div>
+            )}
+            {step === 1 && (
+              <div className="ob-pro-stack">
+                <CheckComputerCard />
+                {onStartProject && <FirstProjectCard onStart={onStartProject} />}
               </div>
             )}
 

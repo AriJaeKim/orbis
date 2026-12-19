@@ -1,9 +1,8 @@
-//! Markdown work-queue backlog and T3 scheduled task projections.
+//! SQLite and Markdown work-queue backlog and T3 scheduled task projections.
 use super::helpers::{KIB_BYTES, has_parent_dir, truncate_chars};
 use super::prs::{CachePresence, inspect_daemon_cache_file};
 use crate::storage::{
-    read as storage_read, regular_exists_no_follow, verify_dir_no_reparse,
-    verify_parent_no_reparse,
+    read as storage_read, regular_exists_no_follow, verify_dir_no_reparse, verify_parent_no_reparse,
 };
 use fw_core::{
     json::{Limits, parse_strict},
@@ -38,7 +37,7 @@ pub struct BacklogTodoItem {
     pub tag: String,
 }
 
-/// Backlog projection for `/v1/live` and `/api/live`.
+/// Backlog projection for `/v1/live`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BacklogReport {
     pub count: usize,
@@ -49,13 +48,65 @@ pub struct BacklogReport {
     pub queue_items: Vec<BacklogTodoItem>,
 }
 
+// Markdown is an independent, read-only export. It cannot establish queue state.
+pub(super) fn live_backlog(daemon: Option<&Path>) -> Value {
+    daemon
+        .and_then(|dir| sqlite_backlog(dir).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn sqlite_backlog(dir: &Path) -> Result<Value, Box<dyn std::error::Error>> {
+    use rusqlite::{Connection, OpenFlags};
+    let path = dir.join("backlog.sqlite3");
+    if !regular_exists_no_follow(&path)? {
+        return Ok(Value::Null);
+    }
+    verify_dir_no_reparse(dir)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        regular_exists_no_follow(&dir.join(format!("backlog.sqlite3{suffix}")))?;
+    }
+    let mut db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(std::time::Duration::ZERO)?;
+    let tx = db.transaction()?;
+    let count: i64 = tx.query_row(
+        "SELECT count(*) FROM backlog_items WHERE terminal_receipt_json IS NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut stmt = tx.prepare(
+        "SELECT id,title,status,priority,repo,source FROM backlog_items
+         WHERE terminal_receipt_json IS NULL ORDER BY priority,seq LIMIT ?",
+    )?;
+    let items = stmt.query_map([i64::try_from(MAX_BACKLOG_ITEMS)?], |row| {
+        let title: String = row.get(1)?;
+        let repo = redact_string(&row.get::<_, String>(4)?);
+        let source = row.get::<_, Option<String>>(5)?.map(|s| redact_string(&s));
+        Ok(json!({
+            "id": row.get::<_, String>(0)?, "title": redact_string(&title).chars().take(120).collect::<String>(),
+            "status": row.get::<_, String>(2)?, "priority": row.get::<_, String>(3)?,
+            "repo":repo, "tag":repo, "source":source
+        }))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(
+        json!({"count":count,"queue_count":count,"staged_count":null,
+        "staged_branches":[],"todo_items":items,"queue_items":items}),
+    )
+}
+
 fn extract_backlog_status(line: &str) -> String {
     let lower = line.to_ascii_lowercase();
     let Some(idx) = lower.find("state:") else {
         return "To-Do".to_owned();
     };
     let after = &line[idx + "state:".len()..];
-    let raw = after.split(['·', '\n', '\r']).next().unwrap_or_default().trim();
+    let raw = after
+        .split(['·', '\n', '\r'])
+        .next()
+        .unwrap_or_default()
+        .trim();
     let low = raw.to_ascii_lowercase();
     if low.starts_with("done") || low.get(..24).unwrap_or(&low).contains("merged") {
         return "Done".to_owned();
@@ -81,11 +132,7 @@ fn extract_backlog_status(line: &str) -> String {
     if low.starts_with("reserved") {
         return "Reserved".to_owned();
     }
-    let short = raw
-        .split([';', '(', ','])
-        .next()
-        .unwrap_or_default()
-        .trim();
+    let short = raw.split([';', '(', ',']).next().unwrap_or_default().trim();
     if short.is_empty() {
         "To-Do".to_owned()
     } else {
@@ -138,11 +185,7 @@ fn parse_backlog_markdown(text: &str, is_active_queue: bool) -> Vec<BacklogTodoI
         {
             bold.trim()
         } else {
-            after_bullet
-                .split('·')
-                .next()
-                .unwrap_or_default()
-                .trim()
+            after_bullet.split('·').next().unwrap_or_default().trim()
         };
         if raw_title.chars().count() < 3 {
             continue;
@@ -168,35 +211,37 @@ fn parse_backlog_markdown(text: &str, is_active_queue: bool) -> Vec<BacklogTodoI
 /// (no reparse/symlink, bounded 128 KiB) into a structured [`BacklogReport`].
 #[must_use]
 pub fn read_backlog_summary(skill_dir: Option<&Path>) -> BacklogReport {
-    let Some(dir) = skill_dir else {
-        return BacklogReport::default();
-    };
+    markdown_backlog(skill_dir).unwrap_or_default()
+}
+
+fn markdown_backlog(skill_dir: Option<&Path>) -> Option<BacklogReport> {
+    let dir = skill_dir?;
     if dir.as_os_str().is_empty() || has_parent_dir(dir) || verify_dir_no_reparse(dir).is_err() {
-        return BacklogReport::default();
+        return None;
     }
     for (file_name, is_active_queue) in [("active-queue.md", true), ("work-queue.md", false)] {
         match inspect_daemon_cache_file(dir, file_name) {
             CachePresence::Missing => continue,
-            CachePresence::Invalid => return BacklogReport::default(),
+            CachePresence::Invalid => return None,
             CachePresence::Present(path) => {
                 let Ok(bytes) = storage_read(&path, MAX_BACKLOG_FILE_BYTES) else {
-                    return BacklogReport::default();
+                    return None;
                 };
                 let text = String::from_utf8_lossy(&bytes);
                 let todo_items = parse_backlog_markdown(&text, is_active_queue);
                 let queue_count = todo_items.len();
-                return BacklogReport {
+                return Some(BacklogReport {
                     count: queue_count,
                     staged_count: 0,
                     queue_count,
                     staged_branches: Vec::new(),
                     todo_items: todo_items.clone(),
                     queue_items: todo_items,
-                };
+                });
             }
         }
     }
-    BacklogReport::default()
+    None
 }
 
 /// Redacted, bounded projection of one T3 Code scheduled task.

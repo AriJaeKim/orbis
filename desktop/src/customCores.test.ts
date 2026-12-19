@@ -10,15 +10,15 @@ it("imports, saves, reloads and dispatches a Core through the live composer", as
   const requests: unknown[] = [];
   const api = async (path: string, init: RequestInit) => {
     const data = init.body && JSON.parse(String(init.body));
-    if (path === "/api/prompt") requests.push(data);
+    if (path === "/v1/prompt") requests.push(data);
     else if (path === "/v1/cores" && init.method === "POST") items.push(data);
     else expect(["/v1/cores/template","/v1/cores"]).toContain(path);
     return {ok:true, json:async () => path.endsWith("/template") ? {schema} :
-      path === "/api/prompt" ? {ok:true,reply:"Ready",model:"Example"} : {presets:[],items}};
+      path === "/v1/prompt" ? {ok:true,reply:"Ready",model:"Example"} : {presets:[],items}};
   };
   const mount = async () => {
     const doc = document.implementation.createHTMLDocument();
-    const parsed = new DOMParser().parseFromString(html.slice(html.indexOf('<details class="core-connect-card" id="userCores"'),html.indexOf('<!-- Install / Connect Your Own Core (synced')), "text/html");
+    const parsed = new DOMParser().parseFromString(html, "text/html");
     doc.body.append(parsed.getElementById("userCores")!);
     const select = doc.createElement("select");
     select.dataset.userCore = "chat";

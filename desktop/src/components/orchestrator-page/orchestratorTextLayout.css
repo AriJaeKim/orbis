@@ -1,0 +1,83 @@
+/* Text-first conversation layout for the Orchestrator page (density "text", the default). */
+
+.orch-density-text .orch-stream {
+  gap: 14px;
+  font-family: Inter, "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-size: 14px;
+  line-height: 1.6;
+}
+.orch-density-text .orch-entry {
+  width: 100%;
+  max-width: 76ch;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+/* User turns: a light tinted block on the right; assistant turns: plain text, no chrome. */
+.orch-density-text .orch-entry.orch-user {
+  width: auto;
+  max-width: min(76ch, 85%);
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--panel-2, #182032);
+  border: 0;
+}
+.orch-density-text .orch-entry.orch-system,
+.orch-density-text .orch-entry.orch-clarify {
+  font-size: 12.5px;
+  color: var(--muted, #8b97ad);
+  padding-left: 10px;
+  border-left: 2px solid var(--line, #243049);
+}
+.orch-density-text .orch-entry.orch-clarify { border-left-color: var(--warn, #f5b84b); }
+.orch-density-text .orch-msg-foot { border-top: 0; padding-top: 0; margin-top: 4px; justify-content: flex-start; opacity: 0.75; }
+.orch-density-text .orch-msg-foot:hover,
+.orch-density-text .orch-msg-foot:focus-within { opacity: 1; }
+
+/* Compact collapsible delegate/tool activity rows. */
+.orch-density-text .orch-entry.orch-activity { font-size: 12.5px; line-height: 1.45; }
+.orch-activity-row > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  list-style: none;
+  cursor: pointer;
+  color: var(--muted, #8b97ad);
+  overflow: hidden;
+  white-space: nowrap;
+}
+.orch-activity-row > summary::-webkit-details-marker { display: none; }
+.orch-activity-row > summary::before { content: "▸"; flex: none; font-size: 10px; }
+.orch-activity-row[open] > summary::before { content: "▾"; }
+.orch-activity-row > summary:focus-visible { outline: 2px solid var(--accent, #38d39f); outline-offset: 2px; border-radius: 4px; }
+.orch-activity-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--info, #5aa9ff); }
+.orch-activity-row[data-status="failed"] .orch-activity-dot,
+.orch-activity-row[data-status="error"] .orch-activity-dot { background: var(--bad, #f2686b); }
+.orch-activity-row[data-status="completed"] .orch-activity-dot,
+.orch-activity-row[data-status="ok"] .orch-activity-dot { background: var(--accent, #38d39f); }
+.orch-activity-row .orch-agent { flex: none; margin: 0; font-size: 12px; }
+.orch-activity-preview { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.orch-activity-body {
+  margin: 4px 0 2px 16px;
+  padding-left: 10px;
+  border-left: 1px solid var(--line, #243049);
+  color: var(--text, #e6ebf5);
+  white-space: normal;
+}
+
+/* Sticky compact composer. */
+.orch-density-text .orch-composer {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  gap: 6px;
+  padding-top: 6px;
+}
+.orch-density-toggle { margin-left: 4px; }
+
+@media (forced-colors: active) {
+  .orch-activity-dot { forced-color-adjust: none; background: CanvasText; }
+  .orch-density-text .orch-entry.orch-user { border: 1px solid CanvasText; }
+}

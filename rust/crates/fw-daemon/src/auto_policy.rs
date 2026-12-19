@@ -3,14 +3,17 @@
 //!
 //! Persists `<state_dir>/auto-policy.json` atomically using [`crate::storage`]
 //! no-reparse / no-follow guards and backs:
-//! - `GET` / `HEAD` / `PUT /v1/auto/policy` (and `/api/auto/policy`)
-//! - `POST /v1/auto/classify` (and `/api/auto/classify`)
+//! - `GET` / `HEAD` / `PUT /v1/auto/policy`
+//! - `POST /v1/auto/classify`
 //!
 //! Corrupt or redirected stores fail closed with [`AutoPolicyError::StoreUnavailable`]
 //! (HTTP `503`) and are never overwritten.
 //!
 //! Approval safeguards are inspired by NousResearch/hermes-agent (MIT License, see NOTICE).
 #![forbid(unsafe_code)]
+
+mod classification;
+pub(crate) use classification::AutoClassification;
 
 use crate::{
     auto_router::AutoRoutePolicy,
@@ -146,6 +149,13 @@ impl FrozenSecurityFlags {
         }
     }
 
+    pub(crate) fn requires_confirmation(&self, prompt: &str, paths: &[String]) -> Result<bool, (u16, &'static str)> {
+        let rules = self.confirmation_rules.as_deref().ok_or((503, "launch_auto_policy_unavailable"))?;
+        let lower = prompt.to_ascii_lowercase();
+        let paths: Vec<_> = paths.iter().map(|p| p.to_ascii_lowercase()).collect();
+        Ok(rules.iter().any(|rule| rule.matches(&lower, &paths)))
+    }
+
     pub const fn enforce_grants(&self) -> bool {
         self.enforce_grants
     }
@@ -161,12 +171,8 @@ impl FrozenSecurityFlags {
 
 /// Route path for reading and replacing the Auto Mode policy.
 pub const AUTO_POLICY_PATH: &str = "/v1/auto/policy";
-/// Legacy web-UI alias for [`AUTO_POLICY_PATH`].
-pub const LEGACY_AUTO_POLICY_PATH: &str = "/api/auto/policy";
 /// Route path for deterministic prompt + touched-path risk classification.
 pub const AUTO_CLASSIFY_PATH: &str = "/v1/auto/classify";
-/// Legacy web-UI alias for [`AUTO_CLASSIFY_PATH`].
-pub const LEGACY_AUTO_CLASSIFY_PATH: &str = "/api/auto/classify";
 
 /// Persisted file name for the Auto Mode policy inside `<state_dir>`.
 pub const AUTO_POLICY_FILE_NAME: &str = "auto-policy.json";
@@ -657,7 +663,7 @@ impl ClassifyPromptRequest {
     }
 }
 
-/// Response payload from deterministic prompt classification.
+/// Prompt classification with deterministic risk and an advisory category.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassifyPromptResponse {
     pub risk_level: RiskLevel,
@@ -690,6 +696,8 @@ pub struct AutoPolicyStore {
     state_dir: PathBuf,
     security: FrozenSecurityFlags,
     breaker: Arc<Mutex<ConsecutiveDenialBreaker>>,
+    #[cfg(feature = "onnx-decision")]
+    pub(crate) model: Arc<std::sync::OnceLock<crate::decision_model::OnnxGliClassClassifier>>,
 }
 
 impl AutoPolicyStore {
@@ -702,6 +710,8 @@ impl AutoPolicyStore {
             state_dir,
             security,
             breaker: Arc::default(),
+            #[cfg(feature = "onnx-decision")]
+            model: Arc::default(),
         }
     }
 
@@ -722,8 +732,9 @@ impl AutoPolicyStore {
         &self,
         session: &str,
         prompt: &str,
+        task: Option<(&crate::dispatch_eval::DispatchEvalRequest, bool)>,
         verify_active_session: impl FnOnce() -> Result<(), (u16, &'static str)>,
-    ) -> Result<(AutoRoutePolicy, AutoPolicy), (u16, &'static str)> {
+    ) -> Result<(AutoRoutePolicy, AutoPolicy, ClassifyPromptResponse), (u16, &'static str)> {
         let mut breaker = self
             .breaker
             .lock()
@@ -736,23 +747,30 @@ impl AutoPolicyStore {
         // with a decision that would put a removed session back into the table.
         verify_active_session()?;
         breaker.check(session, AUTO_DELEGATE_ACTOR)?;
-        let launch_rules = self
-            .security
-            .confirmation_rules
-            .as_deref()
-            .ok_or((503, "launch_auto_policy_unavailable"))?;
-        let routing = AutoRoutePolicy::from_policy_and_prompt(&policy, prompt, &[], None);
-        if self.security.forbid_unsafe_auto_approve()
-            && (routing.requires_action_confirmation || {
-                let lower = prompt.to_ascii_lowercase();
-                launch_rules.iter().any(|rule| rule.matches(&lower, &[]))
-            })
+        let paths = task.map_or(&[][..], |(t, _)| t.paths());
+        let launch_confirmation = self.security.requires_confirmation(prompt, paths)?;
+        let classified = policy.classify_for_auto(Some(self), prompt, paths);
+        let response = classified.response.clone();
+        let mut routing = AutoRoutePolicy::from_classification(&policy, classified, None);
+        routing.requires_action_confirmation |= launch_confirmation;
+        if let Some((task, ml)) = task {
+            routing.apply_delegate_constraints(ml, task);
+        }
+        if self.security.forbid_unsafe_auto_approve() && routing.needs_delegate_approval()
         {
             breaker.record_denial(session, AUTO_DELEGATE_ACTOR);
+            drop(breaker);
+            use crate::approval_inbox::{ApprovalError, ApprovalInboxStore};
+            ApprovalInboxStore::new(&self.state_dir)
+                .request_delegate_review(session, prompt, Utc::now().timestamp_millis())
+                .map_err(|err| match err {
+                    ApprovalError::QueueFull => (429, "approval_inbox_full"),
+                    _ => (503, "approval_inbox_unavailable"),
+                })?;
             return Err((409, "auto_delegate_requires_confirmation"));
         }
         breaker.record_allow(session, AUTO_DELEGATE_ACTOR);
-        Ok((routing, policy))
+        Ok((routing, policy, response))
     }
 
     /// Return the configured state directory.
@@ -845,9 +863,16 @@ impl AutoPolicyStore {
         &self,
         req: &ClassifyPromptRequest,
     ) -> Result<ClassifyPromptResponse, AutoPolicyError> {
+        self.classify_with_backend(req).map(|c| c.response)
+    }
+
+    fn classify_with_backend(
+        &self,
+        req: &ClassifyPromptRequest,
+    ) -> Result<AutoClassification, AutoPolicyError> {
         req.validate()?;
         let policy = self.load()?;
-        Ok(policy.classify_prompt(&req.prompt, &req.touched_paths))
+        Ok(policy.classify_for_auto(Some(self), &req.prompt, &req.touched_paths))
     }
 }
 
@@ -1257,7 +1282,7 @@ fn parse_json_object<T: serde::de::DeserializeOwned>(
     serde_json::from_value(value).map_err(|_| error(400, "invalid_request"))
 }
 
-/// Handle `GET` / `HEAD` / `PUT /v1/auto/policy` (and `/api/auto/policy`) after auth preflight.
+/// Handle `GET` / `HEAD` / `PUT /v1/auto/policy` after auth preflight.
 pub(crate) fn respond_auto_policy(
     head: &Head<'_>,
     store: Option<&AutoPolicyStore>,
@@ -1304,7 +1329,7 @@ pub(crate) fn respond_auto_policy(
     }
 }
 
-/// Handle `POST /v1/auto/classify` (and `/api/auto/classify`) after auth preflight.
+/// Handle `POST /v1/auto/classify` after auth preflight.
 pub(crate) fn respond_auto_classify(head: &Head<'_>, store: Option<&AutoPolicyStore>) -> Response {
     if head.method != "POST" {
         return error_with_allow(405, "method_not_allowed", Some("POST"));
@@ -1320,15 +1345,18 @@ pub(crate) fn respond_auto_classify(head: &Head<'_>, store: Option<&AutoPolicySt
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match store.classify(&req) {
-        Ok(result) => json_response(
+    match store.classify_with_backend(&req) {
+        Ok(classified) => json_response(
             200,
             &json!({
                 "schema_version": SCHEMA_VERSION,
-                "risk_level": result.risk_level,
-                "matched_rules": result.matched_rules,
-                "requires_action_confirmation": result.requires_action_confirmation,
-                "suggested_category": result.suggested_category,
+                "risk_level": classified.response.risk_level,
+                "matched_rules": classified.response.matched_rules,
+                "requires_action_confirmation": classified.response.requires_action_confirmation,
+                "suggested_category": classified.response.suggested_category,
+                "backend": classified.backend,
+                "confidence": classified.confidence,
+                "fallback_reason": classified.fallback_reason,
             }),
         ),
         Err(err) => map_error(err),
@@ -1336,11 +1364,11 @@ pub(crate) fn respond_auto_classify(head: &Head<'_>, store: Option<&AutoPolicySt
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         http::{BearerToken, LoopbackServer, Snapshot, route_with_auto_policy},
-        storage::tests::{RedirectFixture, temp_root},
+        storage::tests::{RedirectFixture, TempDir, temp_root},
     };
     use std::{
         io::{Read, Write},
@@ -1395,6 +1423,20 @@ mod tests {
         serde_json::from_slice(&resp.body).expect("response body is json")
     }
 
+    pub(crate) fn post_classify(store: &AutoPolicyStore, payload: &[u8]) -> Response {
+        let (status, providers) = snap_values();
+        route_with_auto_policy(
+            &req_bytes("POST", AUTO_CLASSIFY_PATH, &json_hdr(payload.len()), payload),
+            &Snapshot {
+                status: &status,
+                providers: &providers,
+            },
+            Some(store),
+            Some(&BearerToken::new(TOKEN).unwrap()),
+            Utc::now(),
+        )
+    }
+
     #[test]
     fn denial_breaker_trips_at_the_threshold_and_only_resets_explicitly() {
         let mut breaker = ConsecutiveDenialBreaker::default();
@@ -1441,6 +1483,28 @@ mod tests {
     }
 
     #[test]
+    fn managed_confirmation_is_durable_deduplicated_and_fails_closed() {
+        use crate::approval_inbox::ApprovalInboxStore;
+        let root = temp_root("auto-confirm");
+        let store = AutoPolicyStore::new(&root);
+        let inbox = ApprovalInboxStore::new(&root);
+        let risky = "Review authentication with confidential context";
+        let request = || store.authorize_auto_delegate("thread", risky, None, || Ok(()));
+        assert!(store.authorize_auto_delegate("thread", "Adjust the palette", None, || Ok(())).is_ok());
+        assert!(!inbox.path().exists());
+        for _ in 0..2 {
+            assert_eq!(request(), Err((409, "auto_delegate_requires_confirmation")));
+        }
+        let pending = ApprovalInboxStore::new(&root).list_pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].summary.contains("thread"));
+        assert!(!std::fs::read_to_string(inbox.path()).unwrap().contains("confidential"));
+        std::fs::write(inbox.path(), "{bad").unwrap();
+        assert_eq!(request(), Err((503, "approval_inbox_unavailable")));
+        assert_eq!(std::fs::read_to_string(inbox.path()).unwrap(), "{bad");
+    }
+
+    #[test]
     fn auto_policy_allow_resets_streak_and_policy_reload_preserves_launch_security() {
         const SESSION: &str = "thread";
         const RISKY: &str = "Review the authentication migration";
@@ -1454,13 +1518,13 @@ mod tests {
 
         for _ in 1..MAX_CONSECUTIVE_DENIALS {
             assert_eq!(
-                store.authorize_auto_delegate(SESSION, RISKY, || Ok(())),
+                store.authorize_auto_delegate(SESSION, RISKY, None, || Ok(())),
                 Err((409, "auto_delegate_requires_confirmation"))
             );
         }
         assert!(
             store
-                .authorize_auto_delegate(SESSION, ALLOWED, || Ok(()))
+                .authorize_auto_delegate(SESSION, ALLOWED, None, || Ok(()))
                 .is_ok()
         );
 
@@ -1478,12 +1542,12 @@ mod tests {
         );
         for _ in 0..MAX_CONSECUTIVE_DENIALS {
             assert_eq!(
-                store.authorize_auto_delegate(SESSION, RISKY, || Ok(())),
+                store.authorize_auto_delegate(SESSION, RISKY, None, || Ok(())),
                 Err((409, "auto_delegate_requires_confirmation"))
             );
         }
         assert_eq!(
-            store.authorize_auto_delegate(SESSION, ALLOWED, || Ok(())),
+            store.authorize_auto_delegate(SESSION, ALLOWED, None, || Ok(())),
             Err((409, "consecutive_denial_breaker_tripped"))
         );
         assert_eq!(
@@ -1494,7 +1558,7 @@ mod tests {
         store.release_session_denials(SESSION);
         assert!(
             store
-                .authorize_auto_delegate(SESSION, ALLOWED, || Ok(()))
+                .authorize_auto_delegate(SESSION, ALLOWED, None, || Ok(()))
                 .is_ok()
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -1512,7 +1576,7 @@ mod tests {
 
         for _ in 0..=MAX_CONSECUTIVE_DENIALS {
             assert_eq!(
-                store.authorize_auto_delegate("session", "Review authentication", || Ok(())),
+                store.authorize_auto_delegate("session", "Review authentication", None, || Ok(())),
                 Err((409, "auto_delegate_disabled"))
             );
         }
@@ -1520,7 +1584,7 @@ mod tests {
         std::fs::write(store.policy_path(), serde_json::to_vec(&policy).unwrap()).unwrap();
         assert!(
             store
-                .authorize_auto_delegate("session", "Adjust the palette", || Ok(()))
+                .authorize_auto_delegate("session", "Adjust the palette", None, || Ok(()))
                 .is_ok()
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -1554,7 +1618,7 @@ mod tests {
                 .requires_action_confirmation
         );
         assert_eq!(
-            store.authorize_auto_delegate("session", prompt, || Ok(())),
+            store.authorize_auto_delegate("session", prompt, None, || Ok(())),
             Err((409, "auto_delegate_requires_confirmation"))
         );
         std::fs::write(
@@ -1563,7 +1627,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            store.authorize_auto_delegate("session", "Review launch_only_risk", || Ok(())),
+            store.authorize_auto_delegate("session", "Review launch_only_risk", None, || Ok(())),
             Err((409, "auto_delegate_requires_confirmation"))
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -1582,7 +1646,7 @@ mod tests {
             }
         }
         let authorize =
-            |session| store.authorize_auto_delegate(session, "Adjust the palette", || Ok(()));
+            |session| store.authorize_auto_delegate(session, "Adjust the palette", None, || Ok(()));
         assert_eq!(
             authorize("new"),
             Err((503, "consecutive_denial_breaker_at_capacity"))
@@ -1803,6 +1867,105 @@ mod tests {
     }
 
     #[test]
+    fn http_classify_missing_model_reports_heuristic_and_preserves_paths() {
+        let dir = TempDir::new("classify-no-weights");
+        let store = AutoPolicyStore::new(dir.path());
+        #[cfg(feature = "onnx-decision")]
+        store
+            .model
+            .set(crate::decision_model::OnnxGliClassClassifier::load(
+                dir.path(), None, None,
+            ))
+            .unwrap();
+        let payload = br#"{"prompt":"notes","touched_paths":["src/parser.rs"]}"#;
+        let response = post_classify(&store, payload);
+        assert_eq!(response.status, 200);
+        let result = body_json(&response);
+        assert_eq!(result, body_json(&post_classify(&store.clone(), payload)));
+        assert_eq!(result["backend"], "deterministic_heuristic");
+        assert_eq!(result.get("confidence"), Some(&serde_json::Value::Null));
+        #[cfg(feature = "onnx-decision")]
+        assert_eq!(result["fallback_reason"], "model_or_runtime_unavailable");
+        #[cfg(not(feature = "onnx-decision"))]
+        assert_eq!(result["fallback_reason"], "onnx_feature_disabled");
+        assert_eq!(result["suggested_category"], CATEGORY_CODING_REFACTORING);
+        let request: ClassifyPromptRequest = serde_json::from_slice(payload).unwrap();
+        let route = AutoRoutePolicy::from_stores(
+            Some(&store),
+            None,
+            &request.prompt,
+            &request.touched_paths,
+            Utc::now(),
+        );
+        assert_eq!(result["suggested_category"], route.category);
+        assert!(!route.is_high_risk);
+    }
+
+    #[test]
+    fn http_classify_validates_before_inference() {
+        let dir = TempDir::new("classify-invalid");
+        let store = AutoPolicyStore::new(dir.path());
+        for payload in [
+            json!({"prompt": "notes", "backend": "local_onnx"}),
+            json!({"prompt": "notes", "touched_paths": ["\n"]}),
+            json!({"prompt": "x".repeat(MAX_CLASSIFY_PROMPT_LEN + 1)}),
+        ] {
+            let invalid = post_classify(&store, payload.to_string().as_bytes());
+            assert_eq!(invalid.status, 400);
+        }
+        #[cfg(feature = "onnx-decision")]
+        assert!(store.model.get().is_none());
+    }
+
+    #[cfg(feature = "onnx-decision")]
+    #[test]
+    fn http_classify_respects_model_byte_limit_before_loading_artifacts() {
+        let dir = TempDir::new("classify-model-limit");
+        let store = AutoPolicyStore::new(dir.path());
+        let prompt = "é".repeat(crate::decision_model::MAX_PROMPT_BYTES / 2 + 1);
+        let payload = json!({"prompt": prompt, "touched_paths": ["tests/parser.rs"]});
+        let response = post_classify(&store, payload.to_string().as_bytes());
+        assert_eq!(response.status, 200);
+        let result = body_json(&response);
+        assert_eq!(result["suggested_category"], CATEGORY_TESTING_VERIFICATION);
+        assert_eq!(result["fallback_reason"], "model_prompt_too_large");
+        assert_eq!(result["backend"], "deterministic_heuristic");
+        assert_eq!(result.get("confidence"), Some(&serde_json::Value::Null));
+        assert!(store.model.get().is_none());
+    }
+
+    #[test]
+    fn auto_classify_and_routing_keep_touched_path_confirmation_authoritative() {
+        let dir = TempDir::new("classify-risk");
+        let store = AutoPolicyStore::new(dir.path());
+        let request = ClassifyPromptRequest {
+            prompt: "notes".into(),
+            touched_paths: vec!["src/auth.rs".into()],
+        };
+        let classified = store.classify_with_backend(&request).unwrap();
+        let result = classified.response;
+        let route = AutoRoutePolicy::from_stores(
+            Some(&store),
+            None,
+            &request.prompt,
+            &request.touched_paths,
+            Utc::now(),
+        );
+        assert_eq!(classified.backend, crate::decision_model::DecisionBackendKind::Deterministic);
+        assert_eq!(classified.fallback_reason, Some("high_risk_policy"));
+        assert_eq!(classified.confidence, None);
+        assert_eq!(result.suggested_category, CATEGORY_HIGH_RISK_SENSITIVE);
+        assert_eq!(result.suggested_category, route.category);
+        assert_eq!(result.matched_rules, ["coder_auth"]);
+        assert_eq!(result.matched_rules, route.matched_rules);
+        assert!(result.requires_action_confirmation && route.requires_action_confirmation);
+        assert!(route.is_high_risk);
+        assert_eq!(route.allowed_providers, ["cloud"]);
+        #[cfg(feature = "onnx-decision")]
+        assert!(store.model.get().is_none(), "high risk must bypass inference");
+    }
+
+    #[test]
     fn http_policy_and_classify_auth_methods_and_fail_closed_corrupt_store() {
         let dir = temp_root("auto-policy-http");
         let store = AutoPolicyStore::new(&dir);
@@ -1852,7 +2015,7 @@ mod tests {
         );
         assert_eq!(wrong_method_classify.status, 405);
 
-        // GET & HEAD on both /v1/auto/policy and /api/auto/policy
+        // GET & HEAD on /v1/auto/policy
         let get_v1 = route_with_auto_policy(
             &req_bytes("GET", AUTO_POLICY_PATH, &auth_hdr(), b""),
             &snap,
@@ -1865,14 +2028,14 @@ mod tests {
         assert_eq!(v1_json["policy"]["categories"].as_array().unwrap().len(), 7);
         assert_eq!(v1_json["policy"]["eval_on_add_provider"], true);
 
-        let head_legacy = route_with_auto_policy(
-            &req_bytes("HEAD", LEGACY_AUTO_POLICY_PATH, &auth_hdr(), b""),
+        let head_v1 = route_with_auto_policy(
+            &req_bytes("HEAD", AUTO_POLICY_PATH, &auth_hdr(), b""),
             &snap,
             Some(&store),
             Some(&token),
             now,
         );
-        assert_eq!(head_legacy.status, 200);
+        assert_eq!(head_v1.status, 200);
 
         // PUT /v1/auto/policy updates policy & persists
         let mut policy_obj = v1_json["policy"].clone();
@@ -1895,27 +2058,22 @@ mod tests {
         // POST /v1/auto/classify classifies high-risk prompt
         let classify_body =
             br#"{"prompt":"Run production deploy via wrangler deploy","touched_paths":["deploy/prod.toml"]}"#;
-        let classify_resp = route_with_auto_policy(
-            &req_bytes(
-                "POST",
-                AUTO_CLASSIFY_PATH,
-                &json_hdr(classify_body.len()),
-                classify_body,
-            ),
-            &snap,
-            Some(&store),
-            Some(&token),
-            now,
-        );
+        let classify_resp = post_classify(&store, classify_body);
         assert_eq!(classify_resp.status, 200);
         let cjson = body_json(&classify_resp);
         assert_eq!(cjson["risk_level"], "high");
+        assert_eq!(cjson["backend"], "deterministic_heuristic");
+        assert_eq!(cjson["fallback_reason"], "high_risk_policy");
+        assert_eq!(cjson.get("confidence"), Some(&serde_json::Value::Null));
         assert_eq!(cjson["requires_action_confirmation"], true);
         assert_eq!(cjson["suggested_category"], "high_risk_sensitive");
 
         // Corrupt auto-policy.json fails closed (503) and is NEVER overwritten on PUT
         let corrupt = b"{not valid json";
         std::fs::write(store.policy_path(), corrupt).unwrap();
+        let failed = post_classify(&store, br#"{"prompt":"notes"}"#);
+        assert_eq!(failed.status, 503);
+        assert!(body_json(&failed).get("suggested_category").is_none());
 
         let corrupt_get = route_with_auto_policy(
             &req_bytes("GET", AUTO_POLICY_PATH, &auth_hdr(), b""),
@@ -1978,7 +2136,7 @@ mod tests {
             addr,
             &server,
             &snap,
-            &req_bytes("GET", LEGACY_AUTO_POLICY_PATH, &auth_hdr(), b""),
+            &req_bytes("GET", AUTO_POLICY_PATH, &auth_hdr(), b""),
         );
         assert!(buf2.starts_with("HTTP/1.1 200 OK"), "unexpected response: {buf2}");
         assert!(buf2.contains("high_risk_sensitive"));
