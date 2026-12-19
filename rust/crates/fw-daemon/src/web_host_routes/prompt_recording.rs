@@ -157,6 +157,23 @@ mod tests {
     }
 
     #[test]
+    fn prompt_completion_confirms_model_without_inventing_usage() {
+        let (_root, cfg, _) = fixture();
+        let snap = Snapshot {
+            status: &json!({}),
+            providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
+        };
+        let body = json!({"prompt":"hello","thread_id":ID,"record_in_thread":true});
+        let response = respond_api_prompt(None, body.to_string().as_bytes(), &snap, Some(&cfg), Utc::now());
+        assert_eq!(response.status, 200);
+        let rows = cfg.prompt_threads.unwrap().lock().unwrap().registry.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provider_id, "claudeAgent");
+        assert_eq!(rows[0].probe_status, crate::model_registry::Status::Observed);
+        assert_eq!(rows[0].efficiency_profile.sample_count, 0);
+    }
+
+    #[test]
     fn only_authenticated_raw_user_field_is_captured() {
         let (root, mut cfg, _) = fixture();
         let snap = Snapshot {

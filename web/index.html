@@ -21517,7 +21517,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     // Priority order when several providers are connected (first connected wins in Auto).
     providerOrder: ["claude", "codex", "gemini", "colab", "qwen4", "bonsai", "ollama"],
     // Model names match the composer MODEL_CATALOG; the server maps them to CLI ids
-    // (claude-haiku-5-5, gpt-6-luna, gemini-4-hydrogen; Colab/Qwen4/Bonsai/Ollama are local/Colab).
+    // (claude-haiku-5-5, gpt-6-luna, gemini-helium; Colab/Qwen4/Bonsai/Ollama are local/Colab).
     providers: {
       claude: { family: "Claude", label: "Claude", low: "Claude Haiku 5.5", standard: "Claude Sonnet 5.5" },
       codex: { family: "Codex", label: "Codex", low: "GPT-6 Luna", standard: "GPT-6.2 Sol" },
@@ -21986,12 +21986,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
   const GEMINI_DEFAULT_MODELS = [
     "gemini-4-neon",
+    "gemini-helium",
     "gemini-4-hydrogen",
     "gemini-4-carbon",
     "claude-opus-5-5"
   ];
   const MODEL_DISPLAY_LABELS = {
     "gemini-4-neon": "Gemini 4 Neon",
+    "gemini-helium": "Gemini Helium",
     "gemini-4-hydrogen": "Gemini 4 Hydrogen",
     "gemini-4-carbon": "Gemini 4 Carbon",
     "claude-opus-5-5": "Claude Opus 5.5",
@@ -21999,6 +22001,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     "claude-fable-5-2": "Claude Fable 5.2",
     "claude-haiku-5-5": "Claude Haiku 5.5",
     "gpt-6.2-sol": "GPT-6.2 Sol",
+    "gpt-6.3-astra": "GPT-6.3 Astra",
     "gpt-6.2-astra": "GPT-6.2 Astra",
     "gpt-6.1-terra": "GPT-6.1 Terra",
     "gpt-6-luna": "GPT-6 Luna",
@@ -22007,11 +22010,17 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   };
   const DEFAULT_T3_MODEL_CATALOG = [
     { id: "gemini-4-neon", provider: "Antigravity", provider_group: "Gemini", label: "Gemini 4 Neon", favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh"], default_effort: "high", badge: "Live" },
+    { id: "gemini-helium", provider: "Antigravity", provider_group: "Gemini", label: "Gemini Helium",
+      favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh"], default_effort: "high", badge: "Live" },
     { id: "gemini-4-hydrogen", provider: "Antigravity", provider_group: "Gemini", label: "Gemini 4 Hydrogen", favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh"], default_effort: "high", badge: "Live" },
     { id: "gemini-4-carbon", provider: "Antigravity", provider_group: "Gemini", label: "Gemini 4 Carbon",
       favorite: true, efforts: ["auto", "low", "medium", "high"], default_effort: "high", badge: "Live" },
     { id: "claude-opus-5-5", provider: "Antigravity", provider_group: "Gemini", label: "Claude Opus 5.5 (Antigravity)", favorite: true, efforts: ["auto", "low", "medium", "high"], default_effort: "medium", badge: "Live" },
     { id: "gpt-6.2-sol", provider: "Codex", provider_group: "Codex", label: "GPT-6.2 Sol", favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh", "max", "ultra"], default_effort: "low", badge: "Live" },
+    { id: "gpt-6.3-astra", provider: "Codex", provider_group: "Codex", label: "GPT-6.3 Astra",
+      favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"], default_effort: "medium", badge: "Live" },
+    { id: "gpt-6.3-astra", provider: "Codex API Key", provider_group: "Codex", label: "GPT-6.3 Astra",
+      favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"], default_effort: "low", badge: "Live" },
     { id: "gpt-6.2-astra", provider: "Codex", provider_group: "Codex", label: "GPT-6.2 Astra", favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh", "max", "ultra"], default_effort: "low", badge: "Live" },
     { id: "gpt-6.1-terra", provider: "Codex", provider_group: "Codex", label: "GPT-6.1 Terra", favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh", "max", "ultra"], default_effort: "low", badge: "Live" },
     { id: "gpt-6-luna", provider: "Codex", provider_group: "Codex", label: "GPT-6 Luna", favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh", "max"], default_effort: "medium", badge: "Live" },
@@ -22028,8 +22037,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   const MODEL_CATALOG = window.FW_MODEL_CATALOG = {
     Auto: ["Auto"],
     Claude: ["Auto", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-haiku-5-5"],
-    Codex: ["Auto", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"],
-    "Codex API Key": ["Auto", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"],
+    Codex: ["Auto", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"],
+    "Codex API Key": ["Auto", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"],
     Gemini: GEMINI_DEFAULT_MODELS.concat(["Auto"]),
     Antigravity: GEMINI_DEFAULT_MODELS.concat(["Auto"]),
     "Bonsai (Local)": ["bonsai-2.5-27b"],
@@ -22041,6 +22050,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   function formatEffortLabel(raw) {
     const k = String(raw || "").trim().toLowerCase();
     if (k === "ultrathink") return "Ultrathink";
+    if (k === "persistent") return "Persistent";
     if (k === "ultra") return "Ultra";
     if (k === "xhigh") return "XHigh";
     if (k === "max") return "Max";
@@ -22063,8 +22073,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     return MODEL_DISPLAY_LABELS[s] || (s === "Auto" ? "Auto" : s);
   };
   // Match the /v1/prompt CLI runner, including catalogs supplied by other hosts.
-  window.fwPromptEfforts = levels => {
-    const allowed = levels.filter(e => /^(auto|low|medium|high|xhigh|max)$/i.test(e));
+  window.fwPromptEfforts = (levels, model) => {
+    const allowed = levels.filter(e => /^(auto|low|medium|high|xhigh|max)$/i.test(e)
+      || (model === "gpt-6.3-astra" && /^(ultra|persistent)$/i.test(e))
+      || (model === "claude-fable-5-2" && /^ultrathink$/i.test(e)));
     return allowed.length ? allowed : ["auto"];
   };
   window.fwModelEfforts = (family, model) => {
@@ -22072,12 +22084,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const mod = String(model || "Auto").trim();
     const hit = (window.FW_T3_MODEL_CATALOG || []).find((m) => m.id === mod && (m.provider === fam || (fam === "Gemini" && m.provider === "Antigravity") || (fam === "Codex API Key" && m.provider === "Codex")));
     if (hit && Array.isArray(hit.efforts) && hit.efforts.length) {
-      return window.fwPromptEfforts(hit.efforts).map(formatEffortLabel);
+      return window.fwPromptEfforts(hit.efforts, mod).map(formatEffortLabel);
     }
     const disc = discovered[fam]?.[mod];
     if (Array.isArray(disc) && disc.length > 0) {
       const out = [];
-      window.fwPromptEfforts(disc).forEach((e) => {
+      window.fwPromptEfforts(disc, mod).forEach((e) => {
         const lbl = formatEffortLabel(e);
         if (!out.includes(lbl)) out.push(lbl);
       });
@@ -22124,9 +22136,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         return;
       }
       const levels = model.supported_effort_levels || model.efforts;
-      const efforts = Array.isArray(levels) && levels.length ? levels : ["auto"];
+      const fallback = DEFAULT_T3_MODEL_CATALOG.find(m => m.id === id && m.provider === family);
+      const efforts = Array.isArray(levels) && levels.length ? levels : fallback?.efforts || ["auto"];
+      const preferred = model.default_effort || fallback?.default_effort;
       models.set(id, { provider: family, provider_group: family, id,
-        label: model.label || model.name || id, efforts, default_effort: efforts[0] });
+        label: model.label || model.name || fallback?.label || id, efforts, default_effort: efforts.includes(preferred) ? preferred : efforts[0] });
     }
     for (const m of data.catalog || []) add(m.provider, m);
     if (Array.isArray(data.providers)) {
@@ -22718,12 +22732,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     return "Auto";
   }
 
-  function normalizeComposerEffort(raw) {
+  function normalizeComposerEffort(raw, model) {
     if (typeof raw !== "string") return "Auto";
     let cleaned = raw.trim();
     if (cleaned.indexOf("Effort: ") === 0) cleaned = cleaned.slice(8).trim();
     const formatted = formatEffortLabel(cleaned);
-    return formatEffortLabel(window.fwPromptEfforts([formatted])[0]);
+    return formatEffortLabel(window.fwPromptEfforts([formatted], model || state.composer?.model)[0]);
   }
 
   function findFamilyForModel(modelId) {
@@ -22832,7 +22846,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   function populateComposerEfforts(providerVal, modelVal, preferredEffort) {
     const effortEl = $("composerEffort");
     if (!effortEl) return;
-    const prev = normalizeComposerEffort(preferredEffort != null ? preferredEffort : effortEl.value);
+    const prev = normalizeComposerEffort(preferredEffort != null ? preferredEffort : effortEl.value, modelVal);
     const efforts = window.fwModelEfforts(providerVal, modelVal);
     setSelectOptionsSafe(effortEl, efforts.map(value => ({value, label: "Effort: " + value})));
     effortEl.value = efforts.includes(preferredEffort) ? preferredEffort : efforts.includes(prev) ? prev : "Auto";
@@ -46053,7 +46067,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
   /* ───────────────────────── model catalog ───────────────────────── */
 
-  var MODEL_CATALOG = ["claude-opus", "claude-sonnet", "codex", "gemini-neon", "gemini-hydrogen", "gemini-carbon", "local-bonsai", "ollama", "colab-t4"];
+  var MODEL_CATALOG = ["claude-opus", "claude-sonnet", "codex", "gemini-neon",
+    "gemini-helium", "gpt-6.3-astra", "claude-fable-5-2", "gemini-hydrogen", "gemini-carbon", "local-bonsai", "ollama", "colab-t4"];
 
   /* ───────────────────────── rule schemas (deterministic) ───────────────────────── */
 
@@ -46287,7 +46302,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       var fl = lc.match(/(?:below|under|floor of|floor)\D{0,6}(\d{1,3})/);
       if (trigger === "queue_below_floor") spec.floor = fl ? Number(fl[1]) : 3;
     } else if (tabId === "routing") {
-      var map = [["opus", "claude-opus"], ["sonnet", "claude-sonnet"], ["codex", "codex"], ["neon", "gemini-neon"], ["hydrogen", "gemini-hydrogen"], ["carbon", "gemini-carbon"],
+      var map = [["opus", "claude-opus"], ["sonnet", "claude-sonnet"], ["codex", "codex"], ["neon", "gemini-neon"],
+        ["helium", "gemini-helium"], ["hydrogen", "gemini-hydrogen"], ["carbon", "gemini-carbon"],
         ["bonsai", "local-bonsai"], ["ollama", "ollama"], ["colab", "colab-t4"], ["t4", "colab-t4"]];
       var found = [];
       map.forEach(function (pair) { var at = lc.indexOf(pair[0]); if (at >= 0 && found.map(function (f) { return f.m; }).indexOf(pair[1]) < 0) found.push({ at: at, m: pair[1] }); });

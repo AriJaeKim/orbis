@@ -89,6 +89,20 @@ pub(super) fn extract_models_from_response(
     Ok((out, skipped_denied))
 }
 
+pub(crate) fn catalog_capabilities(item: &Value) -> crate::model_registry::Capabilities {
+    let hint = extract_model_hint("", item);
+    let caps = &item["capabilities"];
+    let positive = |v: &Value| v.as_u64().filter(|&n| n > 0);
+    crate::model_registry::Capabilities {
+        context_window_tokens: hint.context_window.or_else(|| positive(&caps["contextWindow"])),
+        max_output_tokens: hint.max_output_tokens.or_else(|| positive(&caps["maxOutputTokens"])),
+        supports_tools: hint.supports_tools.or_else(|| caps["supportsTools"].as_bool()),
+        supports_vision: hint.supports_vision.or_else(|| caps["supportsVision"].as_bool()),
+        supports_reasoning_effort: hint.supports_reasoning_effort,
+        supports_prompt_cache: hint.supports_prompt_cache.or_else(|| caps["supportsPromptCache"].as_bool()),
+    }
+}
+
 fn extract_model_hint(id: &str, item: &Value) -> ModelDiscoveryHint {
     let context_window = item
         .get("context_window")

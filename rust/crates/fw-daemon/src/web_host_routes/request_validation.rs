@@ -85,6 +85,12 @@ pub(super) fn valid_provider_name(provider: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
+pub(super) fn model_effort(model: Option<&str>, effort: &str) -> bool {
+    valid_effort(effort) || matches!((model, effort),
+        (Some("gpt-6.3-astra"), "ultra" | "persistent")
+        | (Some("claude-fable-5-2"), "ultrathink"))
+}
+
 pub(super) fn valid_effort(effort: &str) -> bool {
     matches!(effort, "auto" | "low" | "medium" | "high" | "xhigh" | "max")
 }

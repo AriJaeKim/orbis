@@ -63,8 +63,9 @@ impl TaskTier {
                 Self::Standard => Some((ProviderKind::Codex, crate::dispatch_eval::TERRA_MODEL)),
                 // Preserve existing explicit Sol pins after the flagship upgrade.
                 Self::Complex => Some((ProviderKind::Codex, "gpt-6.2-sol")),
-                Self::Light => None,
+                Self::Light => Some((ProviderKind::Antigravity, "gemini-4-hydrogen")),
             })
+            .chain((self != Self::Light).then_some((ProviderKind::Claude, "claude-fable-5-2")))
     }
 }
 
@@ -411,6 +412,20 @@ pub(crate) fn resolve_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_pins_keep_legacy_hydrogen_and_fable() {
+        for (tier, model, provider) in [
+            (TaskTier::Light, "gemini-4-hydrogen", ProviderKind::Antigravity),
+            (TaskTier::Standard, "claude-fable-5-2", ProviderKind::Claude),
+            (TaskTier::Complex, "claude-fable-5-2", ProviderKind::Claude),
+        ] {
+            let mut rule = default_rule(tier);
+            rule.model = model.into();
+            rule.validate().unwrap();
+            assert_eq!(rule.pinned_provider(), Some(provider));
+        }
+    }
 
     #[test]
     fn pro_rules_round_trip_without_affecting_tier_selection() {

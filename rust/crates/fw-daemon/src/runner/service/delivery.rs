@@ -87,6 +87,9 @@ impl CoordinatedSink {
         let at = DateTime::parse_from_rfc3339(&run.updated_at)
             .map_err(|_| StoreError::Corrupt("invalid completion timestamp".into()))?
             .with_timezone(&Utc);
+        if run.state.succeeded() {
+            let _ = store.registry.record_completion(&run.provider, &run.model, None, at);
+        }
         let id = blake3::hash(run.id.as_bytes()).to_hex().to_string();
         let content = completion_message(event, run.worktree.as_deref());
         let message_id = match store.append_message(
@@ -326,6 +329,11 @@ mod tests {
         svc.recover_completions().unwrap();
         svc.recover_completions().unwrap();
         assert!(store.get_delegate("delivery").unwrap().state.is_terminal());
+        let rows = store.registry.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model_id, "gpt-5.3-codex");
+        assert_eq!(rows[0].probe_status, crate::model_registry::Status::Observed);
+        assert_eq!(rows[0].efficiency_profile.sample_count, 0);
         assert_eq!(recorder.events().len(), 1);
         assert_once(&svc);
     }

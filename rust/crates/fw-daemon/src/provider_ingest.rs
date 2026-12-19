@@ -24,6 +24,7 @@
 use std::time::Duration;
 
 mod discovery;
+pub(crate) use discovery::catalog_capabilities;
 mod ingest;
 mod routes;
 pub(crate) mod runtime;

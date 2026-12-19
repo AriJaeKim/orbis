@@ -150,7 +150,7 @@ test("provider form writes only daemon upsert fields and round trips kind", () =
 test("dashboard mounts the bundled panel with no legacy Colab, catalog or local-llm calls", () => {
   const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
   const panelSource = fs.readFileSync(path.join(__dirname, "../web/assets/model_catalog_panel.js"), "utf8");
-  assert.match(html, /src="assets\/model_catalog_panel.js"/);
+  assert.match(html, /src="\/assets\/model_catalog_panel.js"/);
   assert.match(html, /FWModelPanel\?\.mount\(document.getElementById\("modelCatalogPanel"\)/);
   assert.doesNotMatch(html, /["']\/api\/(?:colab|models|local-llm)\b/);
   assert.doesNotMatch(panelSource, /["']\/api\/local-llm\b/);

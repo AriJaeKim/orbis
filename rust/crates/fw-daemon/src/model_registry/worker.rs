@@ -52,7 +52,7 @@ impl Feedback {
         for model in models {
             let Some(provider) = ProviderKind::ALL
                 .into_iter()
-                .find(|p| p.as_str() == model.provider_id)
+                .find(|p| p.as_str() == model.provider_id || catalog_provider(p.as_str()) == model.provider_id)
             else {
                 continue;
             };
@@ -94,7 +94,67 @@ impl Feedback {
     }
 }
 
+fn catalog_provider(provider: &str) -> &str {
+    match provider {
+        "claude" => "claudeAgent",
+        "agy" | "gemini" => "antigravity",
+        "codex_2" => "codex_api",
+        other => other,
+    }
+}
+
+impl Document {
+    fn execution_model(&mut self, provider: &str, model: &str, at: DateTime<Utc>) -> Result<&mut Model> {
+        let provider = catalog_provider(provider);
+        let index = match self.index(model, Some(provider)) {
+            Ok(i) => i,
+            Err(Error::Missing) => {
+                self.models.push(Model::new(provider, model, at));
+                self.models.len() - 1
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(&mut self.models[index])
+    }
+}
+
 impl ModelRegistry {
+    /// A successful execution confirms identity even when no usage was returned.
+    /// Never turn wall time into TTFT or a CLI exit into an HTTP status.
+    pub(crate) fn record_completion(
+        &self,
+        provider: &str,
+        model: &str,
+        usage: Option<&Value>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let provider = catalog_provider(provider);
+        if !valid_id(provider) || !valid_id(model) || [provider, model].iter().any(|s| {
+            s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("unknown")
+        }) || crate::model_catalog_routes::is_denied_model(model) {
+            return Err(Error::Invalid);
+        }
+        let count = |key: &str| usage?.get(key)?.as_u64();
+        let input = count("input_tokens").or_else(|| count("prompt_tokens"));
+        let cached = count("cached_input_tokens").or_else(|| count("cache_read_tokens"));
+        let obs = Observation {
+            input_tokens: input,
+            output_tokens: count("output_tokens").or_else(|| count("completion_tokens")),
+            cached_tokens: cached.filter(|&n| input.is_some_and(|i| n <= i)),
+            ..Default::default()
+        };
+        self.edit(|doc| {
+            let entry = doc.execution_model(provider, model, now)?;
+            if obs.valid() {
+                entry.observe(obs);
+            } else {
+                entry.probe_status = Status::Observed;
+                entry.provenance = Provenance::Observed;
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn record_worker(
         &self,
         run: &str,
@@ -109,16 +169,7 @@ impl ModelRegistry {
         }
         let at = DateTime::from_timestamp_millis(at_ms).ok_or(Error::Invalid)?;
         self.edit(|doc| {
-            let id = provider.as_str();
-            let i = match doc.index(model, Some(id)) {
-                Ok(i) => i,
-                Err(Error::Missing) => {
-                    doc.models.push(Model::new(id, model, at));
-                    doc.models.len() - 1
-                }
-                Err(e) => return Err(e),
-            };
-            let entry = &mut doc.models[i];
+            let entry = doc.execution_model(provider.as_str(), model, at)?;
             if entry
                 .samples
                 .iter()

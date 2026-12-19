@@ -175,6 +175,14 @@ pub fn is_carbon(model: &str) -> bool {
 
 pub fn agy_effort<'a>(model: &str, effort: Option<&'a str>) -> Option<&'a str> {
     let (base, suffix) = carbon_parts(model);
+    if base.eq_ignore_ascii_case("gemini-helium") {
+        return Some(match effort {
+            Some("low") => "low",
+            Some("medium") => "medium",
+            Some("xhigh" | "max") => "xhigh",
+            _ => "high",
+        });
+    }
     if base.eq_ignore_ascii_case("gemini-4-carbon") {
         let candidate = effort.or(suffix);
         Some(
@@ -675,6 +683,14 @@ mod tests {
         else { panic!("expected CLI") };
         assert_eq!(command.get_args().last().unwrap(), "--print");
         assert_worker_packet(stdin_prompt.as_deref().unwrap(), &prompt);
+    }
+
+    #[test]
+    fn helium_thought_levels() {
+        assert_eq!(agy_effort("gemini-helium", None), Some("high"));
+        for level in ["low", "medium", "high", "xhigh"] {
+            assert_eq!(agy_effort("gemini-helium", Some(level)), Some(level));
+        }
     }
 
     #[test]

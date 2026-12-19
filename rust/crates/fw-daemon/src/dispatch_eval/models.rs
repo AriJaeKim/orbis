@@ -50,7 +50,7 @@ pub(crate) fn model_for(
             Some(("bonsai-2.5-27b", EffortLevel::Low))
         }
         (ModelTier::Lightweight, ProviderKind::Antigravity) => {
-            Some(("gemini-4-hydrogen", EffortLevel::Low))
+            Some(("gemini-helium", EffortLevel::Low))
         }
         (ModelTier::Lightweight, ProviderKind::Codex) => Some(("gpt-6-luna", EffortLevel::Low)),
         (ModelTier::Lightweight, ProviderKind::Claude) => {

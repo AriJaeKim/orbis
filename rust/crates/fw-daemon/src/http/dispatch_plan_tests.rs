@@ -14,7 +14,7 @@ fn dispatch_eval_worker_plan_matches_complexity_and_filters_held_or_author_fallb
     for (task, model, effort) in [
         (
             json!({"task_kind":"mechanical","risk_level":"low"}),
-            "gemini-4-hydrogen",
+            "gemini-helium",
             "low",
         ),
         (
