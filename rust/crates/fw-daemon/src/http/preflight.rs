@@ -135,6 +135,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::MemoryFile(_)
                 | Resource::WorkspaceTree
                 | Resource::LocalMedia
+                | Resource::T3Attachment(_)
                 | Resource::WorkspaceFile
                 | Resource::WorkspaceGit
                 | Resource::Live

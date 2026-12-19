@@ -185,6 +185,22 @@ class WebCallers(unittest.TestCase):
         self.assertFalse(web_callers("", [script.replace("v1-routes.js", "wrong.js")]))
         self.assertFalse(web_callers("", [script.replace("fetch(", "log(")]))
 
+    def test_generated_route_builder_reaches_fetch_through_thumbnail(self):
+        script = """
+            function thumbnail(parent, url) { fwPrivateFetch(url); }
+            async function show(id) {
+                const { v1Route } = await import("./assets/generated/v1-routes.js");
+                const url = v1Route("getIntegrationsT3AttachmentsId", id);
+                thumbnail(document.body, url);
+            }
+        """
+        self.assertEqual(web_callers("", [script]), {"/v1/integrations/t3/attachments/"})
+        for old, new in (("v1-routes.js", "wrong.js"), ("fwPrivateFetch(url)", "log(url)"),
+                         ('"getIntegrationsT3AttachmentsId", id', '"getIntegrationsT3AttachmentsId"'),
+                         ("getIntegrationsT3AttachmentsId", "unknownOperation")):
+            with self.subTest(old=old):
+                self.assertFalse(web_callers("", [script.replace(old, new)]))
+
 
 class DesktopCallers(unittest.TestCase):
     def test_mounted_panel_and_browser_transport(self):

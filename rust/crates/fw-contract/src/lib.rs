@@ -53,6 +53,8 @@ const RAG_QUERY: &str = "/v1/rag/query";
 const CUSTOM_SCRIPTS: &str = "/v1/custom-scripts";
 const HOOK_TIMERS: &str = "/v1/hook-timers";
 const T3_STATUS: &str = "/v1/integrations/t3";
+/// One T3 message image, served from T3 userdata by attachment ID.
+pub const T3_ATTACHMENT: &str = "/v1/integrations/t3/attachments/{id}";
 const FILE_POLICY: &str = "/v1/file-policy";
 const MEMORY_FILES: &str = "/v1/memory-files";
 const FEATURE_REQUESTS: &str = "/v1/feature-requests";
@@ -127,6 +129,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route(GET, HOOK_TIMERS, Ui, "List hook timers", true),
     route(POST, HOOK_TIMERS, Ui, "Create a hook timer", true),
     route(GET, T3_STATUS, Ui, "Read T3 bridge status", true),
+    route(GET, T3_ATTACHMENT, Ui, "Read one T3 message image attachment", true),
     route(GET, FILE_POLICY, Ui, "Read the file access policy", true),
     route(POST, FILE_POLICY, Ui, "Update the file access policy", true),
     route(GET, MEMORY_FILES, Ui, "List memory files", true),

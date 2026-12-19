@@ -22,6 +22,22 @@ const CURSOR_METADATA_BYTES: usize = 128;
 const MAX_CURSOR_BYTES: usize = HEX_CHARS_PER_BYTE * (MAX_HISTORY_ID_BYTES + CURSOR_METADATA_BYTES);
 const MAX_PAGE_ROWS: usize = 100;
 const DEFAULT_OUTPUT_ROWS: usize = 50;
+// Bound the image list one message can carry in a page.
+const MAX_MESSAGE_ATTACHMENTS: usize = 16;
+const MAX_ATTACHMENT_ID_BYTES: usize = 256;
+const ATTACHMENT_MIME_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// T3 attachment IDs are file stems. Allow no dot, separator or drive prefix.
+pub(crate) fn attachment_id(id: &str) -> bool {
+    id.len() <= MAX_ATTACHMENT_ID_BYTES
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+/// Authenticated daemon path for one validated attachment ID.
+pub(crate) fn attachment_path(id: &str) -> String {
+    fw_contract::T3_ATTACHMENT.replace("{id}", id)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Target<'a> {
@@ -274,7 +290,9 @@ fn bounded(text: &str, limit: Option<usize>) -> (String, usize, bool) {
 
 const MESSAGE_SELECT: &str =
     "SELECT thread_id,message_id,role,created_at,coalesce(json_extract(payload_json,'$.text'),''),
-    coalesce(json_extract(payload_json,'$.streaming'),0)=1
+    coalesce(json_extract(payload_json,'$.streaming'),0)=1,
+    CASE WHEN json_type(payload_json,'$.attachments')='array'
+      THEN json_extract(payload_json,'$.attachments') END
     FROM orchestration_v2_projection_messages";
 
 fn stamp(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Value> {
@@ -290,8 +308,29 @@ fn message(row: &rusqlite::Row<'_>, limit: Option<usize>) -> rusqlite::Result<Va
         json!({"thread_id":row.get::<_,String>(0)?,"message_id":row.get::<_,String>(1)?,
         "role":row.get::<_,String>(2)?,"created_at":stamp(row,3)?,
         "content":content,"total_chars":total,"truncated":truncated,
-        "streaming":row.get::<_,bool>(5)?}),
+        "streaming":row.get::<_,bool>(5)?,
+        "attachments":image_attachments(row.get::<_,Option<String>>(6)?.as_deref())}),
     )
+}
+
+// T3 stores message images as `<attachments dir>/<id>.<ext>`. Expose only image
+// metadata and the daemon route, never the host path or non-image attachments.
+fn image_attachments(raw: Option<&str>) -> Vec<Value> {
+    let Some(items) = raw.and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok()) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter(|item| item["type"] == "image")
+        .filter_map(|item| {
+            let id = item["id"].as_str().filter(|id| attachment_id(id))?;
+            let mime = item["mimeType"].as_str().filter(|m| ATTACHMENT_MIME_TYPES.contains(m));
+            let name = item["name"].as_str().map(|n| redacted_preview(n, MAX_TITLE_CHARS));
+            Some(json!({"id":id,"type":"image","name":name,"mime_type":mime,
+                "size_bytes":item["sizeBytes"].as_u64(),"url":attachment_path(id)}))
+        })
+        .take(MAX_MESSAGE_ATTACHMENTS)
+        .collect()
 }
 
 // Sort only keys from the covering (thread_id,created_at,message_id) index.

@@ -216,6 +216,7 @@ pub(super) fn representation_for(
         | Resource::MemoryFile(_)
         | Resource::WorkspaceTree
         | Resource::LocalMedia
+        | Resource::T3Attachment(_)
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
         | Resource::Live

@@ -8,11 +8,11 @@ use crate::{
 };
 use std::{
     fs,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
-const MAX_LOCAL_MEDIA_BYTES: usize = 15 * 1024 * 1024;
-const MEDIA_CACHE: &str = "private, no-store";
+pub(super) const MAX_LOCAL_MEDIA_BYTES: usize = 15 * 1024 * 1024;
+pub(super) const MEDIA_CACHE: &str = "private, no-store";
 const MEDIA_DIRS: [&str; 5] = ["media", "scratch", "reports", "artifacts", "output"];
 
 pub(super) fn respond(
@@ -81,7 +81,8 @@ pub(super) fn respond(
         .into_iter()
         .map(Path::to_path_buf)
         .chain(dirs)
-        .chain(roots.project_paths().cloned());
+        .chain(roots.project_paths().cloned())
+        .chain(project_workspaces(policy_dir));
     let Some(root) = allowed.find(|base| base.parent().is_some() && path_within_root(path, base)) else {
         return error(403, "media_denied");
     };
@@ -97,6 +98,22 @@ pub(super) fn respond(
         headers,
         body,
     }
+}
+
+// Registered project workspaces are media roots even when config.json lists no
+// workspace_roots. read_image still applies the policy, denylist and reparse checks.
+fn project_workspaces(state_dir: Option<&Path>) -> Vec<PathBuf> {
+    let Some(rows) = state_dir.and_then(|dir| super::projects::read_projects(&dir.join("projects.json")).ok())
+    else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter(|row| row["archived"] != true)
+        .filter_map(|row| row["workspace"].as_str())
+        .filter(|raw| crate::personal_rag::valid_path(raw))
+        .map(PathBuf::from)
+        .filter(|path| storage::verify_dir_no_reparse(path).is_ok() && path.is_dir())
+        .collect()
 }
 
 fn safe_relative(path: &str) -> bool {
@@ -443,5 +460,51 @@ mod tests {
         let art_resp = respond(&head, Some(&roots), Some(&web), Some(&daemon), None);
         assert_eq!(art_resp.status, 200);
         assert_eq!(art_resp.body, PNG);
+    }
+
+    #[test]
+    fn local_media_allows_registered_project_workspaces_without_workspace_roots() {
+        let dir = TempDir::new("fw-project-media");
+        let state = dir.path().join("state");
+        let project = dir.path().join("project");
+        let archived = dir.path().join("archived");
+        let outside = dir.path().join("outside");
+        for path in [&state, &project, &archived, &outside, &project.join(".git"), &project.join("docs")] {
+            fs::create_dir_all(path).unwrap();
+        }
+        for path in [
+            project.join("docs/shot.png"), project.join(".git/shot.png"),
+            archived.join("shot.png"), outside.join("shot.png"), project.join("token.png"),
+        ] {
+            fs::write(path, PNG).unwrap();
+        }
+        fs::write(project.join("docs/fake.png"), b"<svg/>").unwrap();
+        let row = |id: &str, path: &Path, archived: bool| json!({
+            "id": id, "name": id, "workspace": path.to_str().unwrap(), "archived": archived,
+        });
+        fs::write(
+            state.join("projects.json"),
+            json!([row("demo", &project, false), row("old", &archived, true)]).to_string(),
+        )
+        .unwrap();
+        let get = |path: &Path, state: Option<&Path>| {
+            let encoded = path.to_str().unwrap().replace('\\', "/").replace(' ', "%20");
+            let raw = format!("GET /v1/media/local?path={encoded} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            let head = super::super::head::parse_head(raw.as_bytes()).unwrap();
+            respond(&head, Some(&WorkspaceRoots::new()), None, None, state)
+        };
+        let shot = project.join("docs/shot.png");
+        assert_eq!(get(&shot, None).status, 403, "no registry, no root");
+        let ok = get(&shot, Some(&state));
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.body, PNG);
+        for denied in [
+            project.join(".git/shot.png"), project.join("token.png"), project.join("docs/fake.png"),
+            archived.join("shot.png"), outside.join("shot.png"), project.join("docs/../../outside/shot.png"),
+        ] {
+            assert_eq!(get(&denied, Some(&state)).status, 403, "{}", denied.display());
+        }
+        fs::write(state.join("file-policy.json"), b"{}invalid").unwrap();
+        assert_eq!(get(&shot, Some(&state)).status, 403, "invalid file policy fails closed");
     }
 }

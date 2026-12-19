@@ -52,6 +52,7 @@ export const V1_ROUTES = Object.freeze({
   getHookTimers: "/v1/hook-timers",
   postHookTimers: "/v1/hook-timers",
   getIntegrationsT3: "/v1/integrations/t3",
+  getIntegrationsT3AttachmentsId: "/v1/integrations/t3/attachments/{id}",
   getLicense: "/v1/license",
   postLicenseImport: "/v1/license/import",
   getLive: "/v1/live",

@@ -54,6 +54,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::LocalLlmStatus
         | Resource::WorkspaceTree
         | Resource::LocalMedia
+        | Resource::T3Attachment(_)
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
         | Resource::Live
