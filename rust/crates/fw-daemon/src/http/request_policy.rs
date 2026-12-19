@@ -256,7 +256,10 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::HooksToggle => MAX_HOOKS_TOGGLE_BODY_BYTES,
         Resource::HooksConfig | Resource::HooksCustom => MAX_HOOKS_EDIT_BODY_BYTES,
         Resource::Clarify => crate::clarify::MAX_CLARIFY_BODY_BYTES,
-        Resource::Attachments | Resource::Transcribe => {
+        // A photo is base64 JSON far above the plain prompt cap. Without an uploads
+        // directory the route answers 503 uploads_unavailable, never a false 413.
+        Resource::Attachments => MAX_PROMPT_WITH_IMAGES_BODY_BYTES,
+        Resource::Transcribe => {
             if web_host_uploads {
                 MAX_PROMPT_WITH_IMAGES_BODY_BYTES
             } else {
@@ -318,5 +321,30 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
             MAX_PR_WATCH_BODY_BYTES
         }
         _ => MAX_BODY_BYTES,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 1.2 MB photo as a base64 `data_url` JSON body.
+    const PHOTO_UPLOAD_BODY_BYTES: usize = 1_200_000 / 3 * 4 + 256;
+
+    #[test]
+    fn request_policy_attachment_cap_fits_a_photo_with_or_without_an_uploads_dir() {
+        for uploads in [true, false] {
+            let cap = max_body_bytes_for(Resource::Attachments, uploads);
+            assert_eq!(cap, MAX_PROMPT_WITH_IMAGES_BODY_BYTES);
+            assert!(cap > PHOTO_UPLOAD_BODY_BYTES);
+        }
+    }
+
+    #[test]
+    fn request_policy_keeps_text_only_caps_for_prompt_and_transcribe_without_uploads() {
+        for res in [Resource::WebPrompt, Resource::Transcribe] {
+            assert_eq!(max_body_bytes_for(res, false), MAX_PROMPT_BODY_BYTES);
+            assert_eq!(max_body_bytes_for(res, true), MAX_PROMPT_WITH_IMAGES_BODY_BYTES);
+        }
     }
 }
