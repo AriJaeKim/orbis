@@ -34,6 +34,23 @@ function client(t, docked) {
   return ctx;
 }
 
+test("T3 image-only turns and assistant images survive transcript refresh", async t => {
+  const ctx = client(t, false);
+  // Use the generated route builder inside the browser fixture.
+  ctx.routeModule = await import("data:text/javascript;base64," +
+    Buffer.from(read("assets/generated/v1-routes.js")).toString("base64"));
+  vm.runInContext(read("assets/thread_media.js").replace('import("./generated/v1-routes.js")', "window.routeModule"), ctx);
+  const rows = ["user", "assistant"].map((role, i) => ({
+    role, content: i ? "Done" : "", attachments: [{ type: "image", id: "pic_" + i, name: "demo.png" }]
+  }));
+  for (let i = 0; i < 2; i++) {
+    ctx.renderConversation("t3:1", {}, rows, [], true);
+    await new Promise(setImmediate);
+    assert.deepEqual(Array.from(ctx.stream.querySelectorAll("img"), img => img.getAttribute("src")),
+      rows.map(row => "/v1/integrations/t3/attachments/" + row.attachments[0].id));
+  }
+});
+
 const now = "2026-12-15T10:15:00Z";
 const messages = [
   { message_id: "u", role: "user", content: "Review", created_at: Date.parse(now) },
