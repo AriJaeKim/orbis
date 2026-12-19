@@ -151,7 +151,7 @@ Auto routing uses task tiers. Pro rules can be saved and reloaded, but dispatch 
 
 Auto classification stays in process. The loopback logprob classifier and decision receipt writer remain unused here to avoid forwarding prompts or creating a second log. Policy-only callers use the full risk and touched-path rules, since the generic heuristic predicts tiers. Dispatch uses `fw_core::routing_receipt::prepare_eligible_menu`. `revalidate_and_decide` handles provider selections, which GLiClass never makes.
 
-The T3 bridge reads SQLite projections in read-only mode and delivers messages through the installed CLI.
+The T3 bridge reads SQLite projections in read-only mode and delivers messages through the installed CLI. Native chat polls send the active thread?s ETag and skip transcript parsing and rendering on HTTP 304.
 
 Custom core verification checks an HTTP health endpoint, connects to a Unix socket or checks for an executable binary without launching it.
 

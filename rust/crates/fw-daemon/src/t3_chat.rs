@@ -192,7 +192,7 @@ pub(crate) fn respond(
         }
     }
     if head.method != "POST" {
-        return request.read(&db).unwrap_or_else(|_| error(503, "t3_state_unavailable"));
+        return request.read(&db, head).unwrap_or_else(|_| error(503, "t3_state_unavailable"));
     }
     let push: Push = match parse_json_body_with_limit(head.body, MAX_BODY) {
         Ok(p) => p,

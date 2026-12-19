@@ -222,7 +222,7 @@ impl Request {
         }
     }
 
-    pub(super) fn read(&self, db: &Connection) -> rusqlite::Result<Response> {
+    pub(super) fn read(&self, db: &Connection, head: &Head<'_>) -> rusqlite::Result<Response> {
         let data = match self {
             Self::Threads(offset) => list(db, *offset)?,
             Self::Outputs(page) => {
@@ -270,6 +270,10 @@ impl Request {
                 value
             }
         };
+        if matches!(self, Self::Thread(..)) {
+            let body = serde_json::to_vec(&data).expect("serializable T3 detail");
+            return Ok(crate::http::tagged_json(head, body, "no-store"));
+        }
         Ok(json_response(200, &data))
     }
 }

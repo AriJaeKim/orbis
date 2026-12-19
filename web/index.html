@@ -67610,11 +67610,14 @@ function fwRecentWork(host, work) {
   const t3Status = document.getElementById("t3Bridge");
   let t3Page = [], t3Next = null, t3Loading = false, t3Error = "";
   const T3_SEND_TIMEOUT_MS = 30_000; // Includes the daemon CLI deadline and network latency.
-  async function t3Request(path, body, signal) {
+  async function t3Request(path, body, signal, poll) {
     const init = { credentials: "same-origin", cache: "no-store" };
     if (body) Object.assign(init, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     if (signal) init.signal = signal;
+    if (poll?.etag) init.headers = { "If-None-Match": poll.etag };
     const response = await fetch(path, init);
+    if (poll && response.status === 304) return null;
+    if (poll) poll.etag = response.headers?.get("ETag");
     const data = await response.json();
     if (!response.ok) throw new Error(data.error?.code || data.error || "T3 unavailable");
     return data;
@@ -69359,17 +69362,25 @@ function fwRecentWork(host, work) {
     });
   }
 
-  async function refreshNativeT3(chat) {
+  async function refreshNativeT3(chat, force = false) {
     if (chat.loading) return;
     chat.loading = true;
     try {
-      const data = await t3Request(chat.path + "?max_chars=" + T3_MESSAGE_PAGE_CHARS);
+      const poll = { etag: force ? null : chat.etag };
+      const data = await t3Request(chat.path + "?max_chars=" + T3_MESSAGE_PAGE_CHARS, null, null, poll);
       if (currentT3() !== chat) return;
+      if (data === null) {
+        if (srcTagEl) srcTagEl.textContent = "T3";
+        return;
+      }
       if (!Array.isArray(data.messages)) throw new Error("Missing T3 transcript");
       const messages = data.messages.map(m => t3ExpandedMessage(chat, m));
       const snapshot = JSON.stringify([messages, data.traces || [], data.subagents || [], data.subagents_total ?? null, data.subagents_truncated === true]);
       if (srcTagEl) srcTagEl.textContent = "T3";
-      if (chat.snapshot === snapshot) return;
+      if (chat.snapshot === snapshot) {
+        chat.etag = poll.etag;
+        return;
+      }
       const stream = isDockedOrch && orchStream ? orchStream : streamEl;
       const top = stream.scrollTop;
       const follow = !chat.snapshot || top + stream.clientHeight >= stream.scrollHeight;
@@ -69382,6 +69393,7 @@ function fwRecentWork(host, work) {
       restore();
       stream.scrollTop = follow ? stream.scrollHeight : top;
       chat.snapshot = snapshot;
+      chat.etag = poll.etag;
     } catch {
       if (currentT3() !== chat) return;
       if (!chat.snapshot) {
@@ -69391,7 +69403,7 @@ function fwRecentWork(host, work) {
       } else if (srcTagEl) srcTagEl.textContent = "T3 · Refresh failed";
     } finally {
       chat.loading = false;
-      if (chat.repaint) { chat.repaint = false; refreshNativeT3(chat); }
+      if (chat.repaint) { chat.repaint = false; refreshNativeT3(chat, true); }
     }
   }
 
@@ -69415,7 +69427,7 @@ function fwRecentWork(host, work) {
       (chat.expanded ??= new Map()).set(mid, full);
       if (currentT3() !== chat) return;
       if (chat.loading) chat.repaint = true;
-      else await refreshNativeT3(chat);
+      else await refreshNativeT3(chat, true);
     } catch {
       button.disabled = false;
       button.textContent = "Couldn't load the full message. Try again";
