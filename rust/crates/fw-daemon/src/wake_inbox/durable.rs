@@ -246,13 +246,18 @@ impl InboxState {
 }
 
 impl WakeInbox {
+    #[cfg(test)]
     pub(crate) fn open(dir: &Path) -> io::Result<Self> {
+        Self::open_for_role(dir, false)
+    }
+
+    pub(crate) fn open_for_role(dir: &Path, shared_state: bool) -> io::Result<Self> {
         let disk = Disk {
             path: dir.join("completion-outbox.json"),
         };
         let _lock = disk.lock()?;
         let (mut state, _) = disk.read()?;
-        if !state.batches.is_empty() {
+        if !shared_state && !state.batches.is_empty() {
             let previous = pr_keys(&state);
             for (key, group) in std::mem::take(&mut state.batches) {
                 state.publish_batch(key, group, true);
@@ -545,7 +550,6 @@ mod tests {
     fn durable_shared_writer_preserves_pending_batch_and_flushes_once() {
         let dir = temp_root("shared-batch");
         let a = WakeInbox::open(&dir).unwrap();
-        let b = WakeInbox::open(&dir).unwrap();
         let batch = DelegateBatch::from_fields(Some("group".into()), Some(2))
             .unwrap()
             .unwrap();
@@ -554,6 +558,8 @@ mod tests {
                 .unwrap();
         }
         complete(&a, "first").unwrap();
+        let b = WakeInbox::open_for_role(&dir, true).unwrap();
+        assert!(b.poll(None, 0, 4).events.is_empty());
         assert_eq!(b.push("parent", KIND_PR_UPDATE, json!({}), "now"), 1);
         complete(&a, "second").unwrap();
         complete(&b, "first").unwrap();

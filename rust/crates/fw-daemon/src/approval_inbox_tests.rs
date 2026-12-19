@@ -398,3 +398,19 @@ fn no_eligible_receipts_returns_capacity_without_overwriting_pending() {
     assert_eq!(body_json(&response)["error"]["code"], "approval_queue_full");
     assert_eq!(std::fs::read(s.path()).unwrap(), original);
 }
+
+#[test]
+fn concurrent_peer_decision_and_enqueue_survive_reload() {
+    let a = store("approval-peer");
+    let b = a.clone();
+    let rec = a.enqueue_approval(new_approval(ApprovalRisk::High, "First"), NOW_MS).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let body = decide_body("approve", &rec.revision, "a:1");
+            assert_eq!(decide(&a, &rec.id, &body).status, HTTP_OK);
+        });
+        b.enqueue_approval(new_approval(ApprovalRisk::High, "Second"), NOW_MS).unwrap();
+    });
+    assert!(a.get(&rec.id).unwrap().decided.is_some());
+    assert_eq!(b.list_pending().unwrap()[0].title, "Second");
+}

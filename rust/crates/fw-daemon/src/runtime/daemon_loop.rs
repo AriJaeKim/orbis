@@ -491,7 +491,7 @@ where
         {
             eprintln!("warning: interrupted run recovery failed: {error}");
         }
-        let mut sessions = SessionService::with_optional_runner(store, runner);
+        let mut sessions = SessionService::for_daemon(store, runner, options.shared_state);
         sessions.project_rules = Some(rules);
         sessions.loopback_executor = shared_harness;
         sessions.delegate_logs_enabled = options.delegate_logs_enabled;

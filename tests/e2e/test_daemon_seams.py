@@ -2,6 +2,8 @@
 from contextlib import closing
 import json
 import sqlite3
+import sys
+import time
 
 if __package__:
     from .harness import LiveDaemonCase
@@ -11,6 +13,7 @@ else:
 
 # Exact paths, including the built-in console and SQLite's transient sidecars.
 STORES = {
+    "prompt-turns.lock", "approval_inbox.lock", "pr_watches.lock", "pr_watches.json", "pr-wake-outbox.json",
     "execution-journal.json", "execution-journal.lock", "completion-outbox.json", "completion-outbox.lock",
     "index/docs.sqlite3", "index/docs.sqlite3-wal", "index/docs.sqlite3-shm", "index/docs.sqlite3-journal",
     "backlog.sqlite3", "backlog.sqlite3-wal", "backlog.sqlite3-shm", "backlog.sqlite3-journal",
@@ -42,6 +45,20 @@ EXTERNAL_PROBE_PREFIXES = (
 
 class DaemonSeams(LiveDaemonCase):
     def tearDown(self):
+        # Windows kills the job immediately. Let startup replacements settle
+        # before stopping, then count any remaining scratch files as failures.
+        if sys.platform == "win32":
+            deadline = time.monotonic() + 3
+            quiet_since = time.monotonic()
+            modified = self.state.stat().st_mtime_ns
+            while time.monotonic() < deadline:
+                time.sleep(0.025)
+                current = self.state.stat().st_mtime_ns
+                if current != modified or any(self.state.glob(".fw-*.tmp")):
+                    modified = current
+                    quiet_since = time.monotonic()
+                elif time.monotonic() - quiet_since >= 0.2:
+                    break
         self.stop()
         powershell = self.root / "home/AppData/Local/Microsoft/PowerShell"
         unexpected = set()

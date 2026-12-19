@@ -8,14 +8,38 @@ use std::sync::Mutex;
 pub(crate) struct Journal(Mutex<Connection>);
 impl Journal {
     pub(crate) fn open(dir: &std::path::Path) -> rusqlite::Result<Self> {
-        let db = Connection::open(dir.join("prompt-turns.sqlite3"))?;
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS turns(
+        let path = dir.join("prompt-turns.sqlite3");
+        let unavailable = |_| rusqlite::Error::InvalidPath(path.clone());
+        crate::storage::verify_dir_no_reparse(dir).map_err(unavailable)?;
+        // Serialize the first WAL switch across both daemon processes.
+        let _init =
+            crate::storage::store_lock(&dir.join("prompt-turns.lock")).map_err(unavailable)?;
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            crate::storage::regular_exists_no_follow(
+                &dir.join(format!("prompt-turns.sqlite3{suffix}")),
+            )
+            .map_err(unavailable)?;
+        }
+        let mut connection = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        connection.execute_batch(
+            "PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF;
+             PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;",
+        )?;
+        let db = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Additive migrations only. Older peers must never lower a newer version.
+        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version == 0 {
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS turns(
                 prompt_id TEXT PRIMARY KEY, thread_id TEXT, provider TEXT, model TEXT,
                 status TEXT NOT NULL, started_at TEXT NOT NULL, updated_at TEXT NOT NULL,
                 error TEXT, reply_id TEXT, owner TEXT NOT NULL
-            )",
-        )?;
+            ); PRAGMA user_version=1;",
+            )?;
+        }
         // DEV and the primary can share a state directory. Another process
         // starting is not evidence that its peer stopped executing a turn.
         let owners = db
@@ -23,14 +47,7 @@ impl Journal {
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for encoded in owners {
-            let owner: Owner = serde_json::from_str(&encoded).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })?;
-            if owner.gone() {
+            if serde_json::from_str::<Owner>(&encoded).map_or(true, |owner| owner.gone()) {
                 db.execute(
                     "UPDATE turns SET status='interrupted', error='daemon_restarted', updated_at=?
                      WHERE status='running' AND owner=?",
@@ -38,7 +55,8 @@ impl Journal {
                 )?;
             }
         }
-        Ok(Self(Mutex::new(db)))
+        db.commit()?;
+        Ok(Self(Mutex::new(connection)))
     }
     pub(super) fn start(
         self: &Arc<Self>,
@@ -161,7 +179,7 @@ fn durable_turn_restart() {
         db.0.lock()
             .unwrap()
             .execute(
-                "INSERT INTO turns VALUES(?,'t','test','m','running','s','s',NULL,NULL,?)",
+                "INSERT INTO turns(prompt_id,thread_id,provider,model,status,started_at,updated_at,error,reply_id,owner) VALUES(?,'t','test','m','running','s','s',NULL,NULL,?)",
                 params![id, serde_json::to_string(&owner).unwrap()],
             )
             .unwrap();
@@ -172,4 +190,99 @@ fn durable_turn_restart() {
     let turn = reopened.lookup("p").unwrap();
     assert_eq!(turn["status"], "interrupted");
     assert_eq!(turn["error"], "daemon_restarted");
+}
+
+#[test]
+fn concurrent_first_open_and_terminal_updates() {
+    let root = crate::storage::tests::temp_root("turn-peers");
+    std::fs::create_dir_all(&root).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for peer in ["dev", "prod"] {
+            let (root, barrier) = (&root, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                let journal = Arc::new(Journal::open(root).unwrap());
+                let owner = serde_json::to_string(&Owner::new().unwrap()).unwrap();
+                for n in 0..32 {
+                    let id = format!("{peer}-{n}");
+                    journal
+                        .0
+                        .lock()
+                        .unwrap()
+                        .execute(
+                            "INSERT INTO turns(prompt_id,status,started_at,updated_at,owner)
+                         VALUES(?,'running','s','s',?)",
+                            params![id, owner],
+                        )
+                        .unwrap();
+                    let mut run = Running {
+                        journal: journal.clone(),
+                        id,
+                        finished: false,
+                        reply_id: None,
+                    };
+                    run.update("completed", None);
+                    assert!(run.finished);
+                }
+            });
+        }
+    });
+    let journal = Journal::open(&root).unwrap();
+    let db = journal.0.lock().unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM turns WHERE status='completed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 64);
+    assert_eq!(
+        db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
+}
+
+#[test]
+fn legacy_upgrade_isolates_corrupt_owner() {
+    let root = crate::storage::tests::temp_root("turn-legacy");
+    std::fs::create_dir_all(&root).unwrap();
+    let db = Connection::open(root.join("prompt-turns.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE turns(prompt_id TEXT PRIMARY KEY, thread_id TEXT, provider TEXT,
+        model TEXT, status TEXT NOT NULL, started_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        error TEXT, reply_id TEXT, owner TEXT NOT NULL);
+        INSERT INTO turns(prompt_id,status,started_at,updated_at,owner) VALUES
+        ('done','completed','s','s','bad'),('broken','running','s','s','{');",
+    )
+    .unwrap();
+    drop(db);
+    let journal = Journal::open(&root).unwrap();
+    assert_eq!(journal.lookup("done").unwrap()["status"], "completed");
+    assert_eq!(journal.lookup("broken").unwrap()["status"], "interrupted");
+    assert_eq!(
+        journal
+            .0
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn redirected_turn_files_fail_closed() {
+    use crate::storage::tests::{RedirectGuard, temp_root};
+    let root = temp_root("turn-link");
+    let target = temp_root("turn-target");
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let link = root.join(format!("prompt-turns.sqlite3{suffix}"));
+        let _redirect = RedirectGuard::new(link, &target);
+        assert!(Journal::open(&root).is_err());
+        assert!(!root.join("prompt-turns.sqlite3").is_file());
+    }
 }
