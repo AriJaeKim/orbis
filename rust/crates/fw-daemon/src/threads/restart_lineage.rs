@@ -129,10 +129,11 @@ impl ThreadStore {
         self.read_recorded_run(&lineage, thread_id)
     }
 
-    /// Threads whose newest run is still `Running`, legacy files included.
+    /// Threads whose newest run is still `Running` or halted (for note repair), legacy files included.
     pub(super) fn unsettled_restart_threads(&self, lineage: &Lineage) -> Result<BTreeSet<String>, StoreError> {
         let mut threads: BTreeSet<String> = self.legacy_restart_threads()?.into_iter().collect();
         threads.extend(lineage.running_threads().map_err(sqlite)?);
+        threads.extend(lineage.halted_threads().map_err(sqlite)?);
         Ok(threads)
     }
 }
