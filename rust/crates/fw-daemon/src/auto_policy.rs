@@ -227,7 +227,7 @@ pub const MIN_DISK_FREE_GB_LIMIT: f64 = 0.0;
 pub const MAX_DISK_FREE_GB_LIMIT: f64 = 100_000.0;
 
 /// Default maximum open PRs per repository before Auto-Delegate pauses new PRs.
-pub const DEFAULT_MAX_OPEN_PRS_PER_REPO: u32 = 10;
+pub const DEFAULT_MAX_OPEN_PRS_PER_REPO: u32 = 30;
 /// Minimum allowed `max_open_prs_per_repo` value.
 pub const MIN_OPEN_PRS_PER_REPO: u32 = 1;
 /// Maximum allowed `max_open_prs_per_repo` value.

@@ -7,7 +7,7 @@
 //! `outside_canonical` (an adapter script outside `<skill-dir>/hooks/`) and
 //! `missing` (the path does not exist).
 
-use crate::hooks::{host_root_for, BoxResult, MAX_CLIENT_FILE_BYTES};
+use crate::hooks::{host_root_for, option_value, BoxResult, MAX_CLIENT_FILE_BYTES};
 use crate::{default_skill_dir, invalid_args, json_strict, path_safety, CliOutput, EXIT_ERROR, EXIT_OK};
 use fw_hooks::registry::{self, Client, STATUS_LINE};
 use serde_json::{json, Value};
@@ -31,21 +31,25 @@ pub(crate) fn run(args: &[String], help: &str) -> CliOutput {
 }
 
 fn doctor(args: &[String], help: &str) -> BoxResult<Value> {
-    let (mut skill, mut home) = (None, None);
-    let mut it = args.iter();
+    let (mut skill, mut home) = (None, None::<PathBuf>);
+    let mut it = args.iter().map(String::as_str);
     while let Some(flag) = it.next() {
-        match flag.as_str() {
-            "--skill-dir" if skill.is_none() => skill = Some(PathBuf::from(it.next().ok_or(help)?)),
-            "--host-home" if home.is_none() => home = Some(PathBuf::from(it.next().ok_or(help)?)),
+        match flag {
+            "--skill-dir" if skill.is_none() => skill = Some(PathBuf::from(option_value(it.next()).ok_or(help)?)),
+            "--host-home" if home.is_none() => home = Some(PathBuf::from(option_value(it.next()).ok_or(help)?)),
             _ => return Err(help.into()),
         }
+    }
+    if home.as_ref().is_some_and(|path| !path.is_absolute() || !path.is_dir())
+    {
+        return Err("expected an existing absolute --host-home directory".into());
     }
     let skill = std::path::absolute(skill.unwrap_or_else(default_skill_dir))?;
     let hooks_dir = registry::canonical_hooks_dir(&skill);
     let mut findings = Vec::new();
     let mut checked = 0_usize;
     for client in Client::ALL {
-        let Ok(root) = host_root_for(client, home.as_deref()) else { continue };
+        let root = host_root_for(client, home.as_deref())?;
         let Some(doc) = read_client(&root.join(client.host_file().1))? else { continue };
         for (event, command) in registered_commands(&doc) {
             checked += 1;
@@ -139,6 +143,17 @@ fn classify(path: &Path, hooks_dir: &Path) -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_explicit_home_fails_doctor() {
+        for home in ["relative", "--skill-dir", ""] {
+            let args = ["--host-home", home].map(String::from);
+            assert!(doctor(&args, "usage").is_err());
+        }
+        let file = std::env::current_exe().unwrap();
+        let args = ["--host-home".into(), file.display().to_string()];
+        assert!(doctor(&args, "usage").is_err());
+    }
 
     #[test]
     fn worktree_and_non_canonical_adapters_are_reported() {

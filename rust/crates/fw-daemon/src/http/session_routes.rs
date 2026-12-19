@@ -38,6 +38,12 @@ pub(super) fn respond_session(
     let Some(svc) = sessions else {
         return error(503, "sessions_unavailable");
     };
+    if let Resource::Thread(raw) = res
+        && let Some(id) = raw.strip_prefix("t3%3A").or_else(|| raw.strip_prefix("t3:"))
+    {
+        let Ok(id) = decode_query_component(id) else { return error(400, "invalid_id") };
+        return thread_ownership::external(svc, live, head, &id);
+    }
     match (res, head.method) {
         (Resource::ContextPolicy, "GET" | "HEAD" | "PUT") => {
             let result = if head.method == "PUT" {
@@ -303,6 +309,16 @@ pub(super) fn respond_session(
             if patch.archived == Some(true) && crate::threads::ThreadStore::ensure_removable(id).is_err() {
                 return error(409, "main_console_protected");
             }
+            // Keep appointment validation and an archive transition ordered,
+            // including requests from a second daemon on the same state directory.
+            let _project_writer = if patch.archived.is_some() {
+                match thread_ownership::archive_lock(svc) {
+                    Ok(lock) => Some(lock),
+                    Err(response) => return response,
+                }
+            } else {
+                None
+            };
             let archiving = patch.archived == Some(true);
             match svc.patch_thread(id, patch) {
                 Ok(thread) => {
@@ -331,14 +347,14 @@ pub(super) fn respond_session(
             if crate::threads::ThreadStore::ensure_removable(id).is_err() {
                 return error(409, "main_console_protected");
             }
-            match svc.delete_thread(id) {
+            match thread_ownership::delete_native(svc, id) {
                 Ok(()) => {
                     if let Some(policy) = auto_policy {
                         policy.release_session_denials(id);
                     }
                     json_response(200, &json!({"schema_version": SCHEMA_VERSION, "ok": true}))
                 }
-                Err(err) => map_service_error(err),
+                Err(response) => response,
             }
         }
         (Resource::ThreadMessages(id), "POST") => {

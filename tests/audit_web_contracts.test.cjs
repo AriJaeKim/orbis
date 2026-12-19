@@ -608,9 +608,54 @@ test("RAG engine ids in the web UI are exactly the daemon's RagEngineType ids", 
   assert.doesNotMatch(html, /hybrid_fts5_bge|binary_1bit_compact|custom_http|custom_url/);
 });
 
+test("RAG controls default to SQLite and mark unsupported engines unavailable", () => {
+  assert.match(html, /<option value="fts5_keyword_only" selected>FTS5 Keyword-Only \(Default\)/);
+  for (const id of ["hybrid_bge_small", "binary_compact_1bit", "external_http"]) {
+    assert.ok(html.includes('data-rag-engine="' + id + '" disabled>'));
+    assert.ok(html.includes('<option value="' + id + '" disabled>'));
+  }
+});
+
+test("a saved unsupported engine warns on both panels and can be replaced with SQLite", async () => {
+  const els = {};
+  const calls = [];
+  const src = between("  const RAG_ENGINE_LABELS = {", "  if (ragApplyBtn) {");
+  const el = id => els[id] ||= { addEventListener() {} };
+  const select = el("fwEngineRagEngineSelect");
+  select.options = [{ value: "external_http", disabled: true }, { value: "fts5_keyword_only", disabled: false }];
+  const ctx = {
+    document: { getElementById: id => id === "fwRagEngineGrid" ? null : el(id) },
+    apiJsonLive: async () => ({ ok: true, data: { engine: "external_http" } }),
+    apiJson: async (path, opts) => {
+      const payload = JSON.parse(opts.body);
+      calls.push([path, payload]);
+      return { ok: true, data: { ok: true, ...payload } };
+    },
+    setStatus: (node, text, tone) => Object.assign(node, { text, tone }),
+    toast() {}
+  };
+  const { load, apply } = vm.runInNewContext(src + "\n({load: fetchRagEngine, apply: applyRagEngine})", ctx);
+  await load();
+  for (const prefix of ["fwRagEngine", "fwEngineRag"]) {
+    assert.equal(el(prefix + "ApplyBtn").disabled, true);
+    assert.match(el(prefix + "ActiveTag").className, /amber/);
+    assert.equal(el(prefix + "Status").tone, "is-warn");
+  }
+  await apply("external_http");
+  assert.equal(calls.length, 0);
+  await apply("fts5_keyword_only");
+  assert.deepEqual(calls, [["/v1/rag/engine", { engine: "fts5_keyword_only" }]]);
+  for (const prefix of ["fwRagEngine", "fwEngineRag"]) {
+    assert.equal(el(prefix + "ApplyBtn").disabled, false);
+    assert.match(el(prefix + "ActiveTag").className, / ok/);
+    assert.equal(el(prefix + "Status").tone, "is-ok");
+  }
+});
+
 test("RAG request body uses the daemon's field names (engine, external_url)", () => {
   assert.match(modular, /pub struct RagEngineUpdate \{\s*pub engine: String,\s*#\[serde\(default\)\]\s*pub external_url: Option<String>,/);
-  const src = between("  async function applyRagEngine(", "  if (ragEngineGrid) {");
+  const src = between("  let ragSaving = false;", "  function syncRagEngineControls()") +
+    between("  async function applyRagEngine(", "  if (ragEngineGrid) {");
   const run = async (choice, url, reply) => {
     const sent = [];
     const status = [];

@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod history;
+pub(crate) mod history;
 mod journal;
 mod mcp;
 pub(crate) use history::{Target, attachment_id};
@@ -35,7 +35,7 @@ const RUNTIME_BYTES: usize = 8192;
 pub(crate) const ACTIVE: &str = " FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
  WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL AND p.archived_at IS NULL";
 
-fn valid(id: &str) -> bool {
+pub(crate) fn valid(id: &str) -> bool {
     id.len() <= MAX_ID_BYTES
         && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && !id.contains("..")

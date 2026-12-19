@@ -115,6 +115,7 @@ impl ThreadStore {
             self.ensure_main_console_locked(Utc::now())?
         };
         out.push(ThreadMetadata::from_record(console));
+        let mut leads = super::project_assignment::NativeLeads::default();
         for entry in fs::read_dir(&self.threads_dir)? {
             let path = entry?.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -127,7 +128,8 @@ impl ThreadStore {
                 continue;
             }
             validate_id(id).map_err(|e| StoreError::Corrupt(e.to_string()))?;
-            let (row, _) = self.read_thread_record(id, &path)?;
+            let (mut row, _) = self.read_thread_record(id, &path)?;
+            leads.apply(self, &mut row)?;
             out.push(ThreadMetadata::from_record(row));
         }
         drop(lock);
@@ -146,8 +148,8 @@ impl ThreadStore {
         let mut cache =
             std::mem::take(&mut *self.listing.lock().unwrap_or_else(|e| e.into_inner()));
         let max = limit.unwrap_or(usize::MAX);
-        let matches = |row: &ThreadRecord| {
-            project.is_none_or(|p| row.project_id.as_deref() == Some(p))
+        let matches = |row: &ThreadRecord, lead: Option<&str>| {
+            project.is_none_or(|p| row.project_id.as_deref().or(lead) == Some(p))
                 && archived.is_none_or(|a| row.archived == a)
         };
         // Only archive-filtered routes have the stable pinned-first sort.
@@ -161,8 +163,9 @@ impl ThreadStore {
         };
         let mut page = BTreeMap::new();
         let safe_audit_dir = crate::storage::verify_dir_no_reparse(&self.clear_events_dir).is_ok();
+        let mut leads = super::project_assignment::NativeLeads::default();
         let console = self.ensure_main_console_locked(Utc::now())?;
-        if max > 0 && matches(&console) {
+        if max > 0 && matches(&console, None) {
             page.insert(key(&console), console);
         }
         for entry in fs::read_dir(&self.threads_dir)? {
@@ -178,7 +181,8 @@ impl ThreadStore {
             }
             validate_id(id).map_err(|e| StoreError::Corrupt(e.to_string()))?;
             let (mut row, count) = cache.read(self, id, &path)?;
-            let eligible = max > 0 && matches(&row);
+            let lead = leads.project(self, &row)?;
+            let eligible = max > 0 && matches(&row, lead);
             let outside = !eligible
                 || (page.len() == max
                     && page
@@ -205,6 +209,9 @@ impl ThreadStore {
                 row.clear_events = self.reconcile_clear(&row, None)?;
             }
             if eligible {
+                if let Some(id) = lead {
+                    row.project_id = Some(id.to_owned());
+                }
                 page.insert(key(&row), row);
                 if page.len() > max {
                     page.pop_last();

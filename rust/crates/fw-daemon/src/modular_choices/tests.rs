@@ -77,7 +77,7 @@ fn rag_engine_wire_ids_and_choices_match_spec() {
         assert_eq!(roundtrip, engine);
     }
     assert_eq!(RagEngineType::from_id("unknown_engine"), None);
-    assert!(RagEngineType::HybridBgeSmall.option().is_default);
+    assert!(RagEngineType::Fts5KeywordOnly.option().is_default);
     assert!(RagEngineType::ExternalHttp.option().requires_url);
     assert!(!RagEngineType::BinaryCompact1Bit.option().requires_url);
 }
@@ -262,7 +262,7 @@ fn atomic_persistence_roundtrips_rag_engine_and_loops_config() {
 
     // Defaults before any write.
     let default_rag = store.load_rag_engine().unwrap();
-    assert_eq!(default_rag.engine, RagEngineType::HybridBgeSmall);
+    assert_eq!(default_rag.engine, RagEngineType::Fts5KeywordOnly);
     assert_eq!(default_rag.external_url, None);
     assert!(!store.rag_engine_path().exists());
 
@@ -496,7 +496,7 @@ fn http_rag_engine_routes_enforce_auth_validation_and_persistence() {
     assert_eq!(get_default.status, 200);
     let body = parsed_body(&get_default);
     assert_eq!(body["schema_version"], SCHEMA_VERSION);
-    assert_eq!(body["engine"], "hybrid_bge_small");
+    assert_eq!(body["engine"], "fts5_keyword_only");
     assert_eq!(
         body["choices"].as_array().unwrap().len(),
         RagEngineType::ALL.len()

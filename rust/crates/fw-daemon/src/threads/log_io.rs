@@ -339,7 +339,9 @@ impl ThreadStore {
     }
 
     pub(super) fn load_thread(&self, id: &str, path: &Path) -> Result<ThreadRecord, StoreError> {
-        self.load_thread_state(id, path).map(|(thread, _)| thread)
+        let (mut thread, _) = self.load_thread_state(id, path)?;
+        super::project_assignment::NativeLeads::default().apply(self, &mut thread)?;
+        Ok(thread)
     }
 
     /// Append a message to an existing thread. Syncing the log commits the message.

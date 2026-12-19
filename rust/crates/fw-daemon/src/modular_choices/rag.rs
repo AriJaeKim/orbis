@@ -10,14 +10,14 @@ const MIN_PORT: u16 = 1;
 /// Supported RAG engine backend types.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RagEngineType {
-    /// Default: SQLite FTS5 + Local BGE-Small.
-    #[default]
+    /// SQLite FTS5 + Local BGE-Small (unavailable).
     #[serde(rename = "hybrid_bge_small")]
     HybridBgeSmall,
     /// 1-Bit Binary Quantized — Low-RAM / Smart-Glasses.
     #[serde(rename = "binary_compact_1bit")]
     BinaryCompact1Bit,
     /// Ultra-Light, Zero Embeddings.
+    #[default]
     #[serde(rename = "fts5_keyword_only")]
     Fts5KeywordOnly,
     /// Custom HTTP RAG endpoint with validated `http`/`https` URL.
@@ -82,9 +82,9 @@ impl RagEngineType {
             Self::HybridBgeSmall => RagEngineOption {
                 id: Self::HybridBgeSmall,
                 label: "Hybrid FTS5 + BGE-Small",
-                description: "Default: SQLite FTS5 + Local BGE-Small",
+                description: "Unavailable: SQLite FTS5 + Local BGE-Small",
                 requires_url: false,
-                is_default: true,
+                is_default: false,
             },
             Self::BinaryCompact1Bit => RagEngineOption {
                 id: Self::BinaryCompact1Bit,
@@ -96,9 +96,9 @@ impl RagEngineType {
             Self::Fts5KeywordOnly => RagEngineOption {
                 id: Self::Fts5KeywordOnly,
                 label: "FTS5 Keyword Only",
-                description: "Ultra-Light, Zero Embeddings",
+                description: "Default SQLite FTS5 keyword search",
                 requires_url: false,
-                is_default: false,
+                is_default: true,
             },
             Self::ExternalHttp => RagEngineOption {
                 id: Self::ExternalHttp,

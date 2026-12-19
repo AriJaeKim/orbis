@@ -1,5 +1,5 @@
 //! Deterministic per-project thread and backlog queue counts for `/v1/projects`.
-use super::SessionService;
+use super::{SessionService, thread_ownership};
 use crate::{
     backlog::{ActiveBacklogRow, Ledger},
     threads::{ThreadMetadata, ThreadStore},
@@ -7,7 +7,7 @@ use crate::{
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     sync::Mutex,
 };
@@ -20,6 +20,10 @@ pub(crate) struct ProjectCounts {
     pub threads: usize,
     pub queue: usize,
     pub daemon_threads: usize,
+    // Let a partial bridge page add only IDs outside this snapshot.
+    pub t3_thread_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inactive_thread_ids: Vec<String>,
     pub backlog_items: Option<usize>,
     pub backlog_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -32,10 +36,10 @@ struct ProjectMatcher {
     main_thread_id: Option<String>,
     exact_keys: HashSet<String>,
     name_terms: HashSet<String>,
-    manual_thread_ids: HashSet<String>,
+    linked_thread_ids: BTreeSet<String>,
+    inactive_thread_ids: BTreeSet<String>,
     manual_queue_ids: HashSet<String>,
     manual_queue_titles: HashSet<String>,
-    manual_threads_count: usize,
     manual_queue_count: usize,
 }
 
@@ -59,7 +63,47 @@ fn push_slug_variants(out: &mut HashSet<String>, raw: &str) {
     }
 }
 
-fn build_matcher(row: &Value) -> Option<ProjectMatcher> {
+pub(super) fn linked_id(row: &Value) -> Option<&str> {
+    ["thread_id", "id"]
+        .into_iter()
+        .filter_map(|key| row[key].as_str().map(str::trim))
+        .find(|id| !id.is_empty())
+}
+
+// One request-local index covers both legacy assignments and manual links.
+// A missing file is empty. An unreadable file cannot disprove a lead's ownership.
+#[derive(Default)]
+struct T3Inventory {
+    by_project: HashMap<String, Vec<String>>,
+    inactive: HashSet<String>,
+}
+
+fn read_t3_inventory(dir: &Path, overlay_manual: bool) -> Option<T3Inventory> {
+    let mut inventory = T3Inventory::default();
+    for (id, row) in thread_ownership::links(dir).ok()? {
+        if row["deleted"] == true || row["archived"] == true {
+            // Like the bridge overlay, hide manual references even after release.
+            if overlay_manual {
+                inventory.inactive.insert(format!("t3:{id}"));
+            }
+        } else if let Some(project) = row["project_id"].as_str()
+            && crate::t3_chat::valid(&id)
+        {
+            inventory
+                .by_project
+                .entry(project.to_owned())
+                .or_default()
+                .push(format!("t3:{id}"));
+        }
+    }
+    Some(inventory)
+}
+
+fn build_matcher(
+    row: &Value,
+    archived: &HashSet<&str>,
+    inventory: Option<&T3Inventory>,
+) -> Option<ProjectMatcher> {
     let id = row["id"].as_str()?.trim().to_owned();
     if id.is_empty() {
         return None;
@@ -114,23 +158,56 @@ fn build_matcher(row: &Value) -> Option<ProjectMatcher> {
         }
     }
 
-    let mut manual_thread_ids = HashSet::new();
-    let manual_threads = row["threads"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    for t in manual_threads {
-        for key in ["thread_id", "id"] {
-            if let Some(val) = t[key].as_str().filter(|s| !s.trim().is_empty()) {
-                manual_thread_ids.insert(val.trim().to_owned());
-            }
+    let mut linked_thread_ids = BTreeSet::new();
+    let mut inactive_thread_ids = BTreeSet::new();
+    for t in row["threads"].as_array().into_iter().flatten() {
+        // The row ID identifies the link, not the linked thread.
+        let Some(id) = linked_id(t) else {
+            continue;
+        };
+        if t["archived"] == true || t["deleted"] == true {
+            inactive_thread_ids.insert(id.to_owned());
+        } else {
+            linked_thread_ids.insert(id.to_owned());
         }
     }
+
+    for id in linked_thread_ids.iter().chain(&main_thread_id) {
+        if archived.contains(id.as_str()) || inventory.is_some_and(|t3| t3.inactive.contains(id)) {
+            inactive_thread_ids.insert(id.clone());
+        }
+    }
+    if let Some(inventory) = inventory {
+        let owned = inventory
+            .by_project
+            .get(&id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        // A T3 appointment always creates an ownership record. An archived
+        // appointment must not reappear via a manual link or UI placeholder.
+        if let Some(lead) = main_thread_id.as_ref()
+            && lead.starts_with("t3:")
+            && !owned.contains(lead)
+        {
+            inactive_thread_ids.insert(lead.clone());
+        }
+        linked_thread_ids.extend(owned.iter().cloned());
+    }
+    linked_thread_ids.retain(|id| !inactive_thread_ids.contains(id));
 
     let mut manual_queue_ids = HashSet::new();
     let mut manual_queue_titles = HashSet::new();
     let manual_queue = row["queue"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let mut manual_queue_count = 0usize;
     for q in manual_queue {
-        let status = q["status"].as_str().unwrap_or("queued").to_ascii_lowercase();
-        if matches!(status.as_str(), "done" | "dropped" | "cancelled" | "completed") {
+        let status = q["status"]
+            .as_str()
+            .unwrap_or("queued")
+            .to_ascii_lowercase();
+        if matches!(
+            status.as_str(),
+            "done" | "dropped" | "cancelled" | "completed"
+        ) {
             continue;
         }
         manual_queue_count += 1;
@@ -147,10 +224,10 @@ fn build_matcher(row: &Value) -> Option<ProjectMatcher> {
         main_thread_id,
         exact_keys,
         name_terms,
-        manual_thread_ids,
+        linked_thread_ids,
         manual_queue_ids,
         manual_queue_titles,
-        manual_threads_count: manual_threads.len(),
+        inactive_thread_ids,
         manual_queue_count,
     })
 }
@@ -252,7 +329,9 @@ fn read_active_backlog_rows(dir: &Path) -> Result<Vec<ActiveBacklogRow>, &'stati
         .map_err(|_| BACKLOG_UNAVAILABLE_CODE)
 }
 
-fn snapshot_thread_metadata(store_mutex: Option<&Mutex<ThreadStore>>) -> Option<Vec<ThreadMetadata>> {
+fn snapshot_thread_metadata(
+    store_mutex: Option<&Mutex<ThreadStore>>,
+) -> Option<Vec<ThreadMetadata>> {
     let store = store_mutex?.lock().ok()?;
     let threads = store.list_metadata().ok()?;
     drop(store);
@@ -264,11 +343,17 @@ pub(crate) fn compute(
     rows: &[Value],
     sessions: Option<&SessionService>,
 ) -> BTreeMap<String, ProjectCounts> {
+    if rows.is_empty() {
+        return BTreeMap::new();
+    }
     let store_mutex = sessions.map(SessionService::thread_store);
-    compute_with_lock_and_reader(store_mutex.as_deref(), rows, || read_active_backlog_rows(dir))
+    compute_with_lock_and_reader(dir, store_mutex.as_deref(), rows, || {
+        read_active_backlog_rows(dir)
+    })
 }
 
 fn compute_with_lock_and_reader<F>(
+    dir: &Path,
     store_mutex: Option<&Mutex<ThreadStore>>,
     rows: &[Value],
     read_backlog: F,
@@ -278,29 +363,44 @@ where
 {
     // Snapshot only thread metadata and release the mutex BEFORE opening SQLite.
     let threads = snapshot_thread_metadata(store_mutex);
+    let inventory = read_t3_inventory(dir, store_mutex.is_some_and(|store| !store.is_poisoned()));
     let backlog = read_backlog();
-    compute_from_snapshots(rows, threads.as_deref(), backlog)
+    compute_with_metadata(rows, threads.as_deref(), inventory.as_ref(), backlog)
 }
 
-fn compute_from_snapshots(
+fn compute_with_metadata(
     rows: &[Value],
     threads: Option<&[ThreadMetadata]>,
+    inventory: Option<&T3Inventory>,
     backlog: Result<Vec<ActiveBacklogRow>, &'static str>,
 ) -> BTreeMap<String, ProjectCounts> {
-    let matchers: Vec<ProjectMatcher> = rows
-        .iter()
-        .filter_map(build_matcher)
-        .collect();
     let (backlog_available, backlog_error, backlog_rows) = match backlog {
         Ok(items) => (true, None, Some(items)),
         Err(code) => (false, Some(code), None),
     };
+    let archived: HashSet<&str> = threads
+        .unwrap_or_default()
+        .iter()
+        .filter(|t| t.archived)
+        .map(|t| t.id.as_str())
+        .collect();
+    let matchers: Vec<ProjectMatcher> = rows
+        .iter()
+        .filter_map(|row| build_matcher(row, &archived, inventory))
+        .collect();
     let mut counts: Vec<ProjectCounts> = matchers
         .iter()
         .map(|m| ProjectCounts {
-            threads: m.manual_threads_count,
+            threads: m.linked_thread_ids.len(),
             queue: m.manual_queue_count,
             daemon_threads: 0,
+            t3_thread_ids: m
+                .linked_thread_ids
+                .iter()
+                .filter(|id| id.starts_with("t3:"))
+                .cloned()
+                .collect(),
+            inactive_thread_ids: m.inactive_thread_ids.iter().cloned().collect(),
             backlog_items: backlog_available.then_some(0),
             backlog_available,
             backlog_error,
@@ -311,7 +411,7 @@ fn compute_from_snapshots(
         for thread in threads.iter().filter(|t| !t.archived) {
             if let Some(idx) = match_thread_to_project(thread, &matchers) {
                 counts[idx].daemon_threads += 1;
-                if !matchers[idx].manual_thread_ids.contains(&thread.id) {
+                if !matchers[idx].linked_thread_ids.contains(&thread.id) {
                     counts[idx].threads += 1;
                 }
             }
@@ -342,357 +442,9 @@ fn compute_from_snapshots(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::threads::{NewMessage, NewThread};
-    use chrono::Utc;
-    use serde_json::json;
-    use std::sync::{
-        Arc, Barrier,
-        atomic::{AtomicBool, Ordering},
-    };
+#[path = "project_counts_tests.rs"]
+mod mixed_threads;
 
-    fn sample_rows() -> Vec<Value> {
-        vec![
-            json!({
-                "id": "orbis",
-                "name": "Fleet Watch / Orbis",
-                "workspace": "claude-usage-watch",
-                "repoTag": "AriJaeKim/orbis · Workspace",
-                "orchestrator_thread_id": "proj_orbis",
-                "threads": [{"id": "proj_orbis", "title": "Fleet Watch / Orbis"}],
-                "queue": [{"id": "q-1", "title": "Manual task", "status": "queued"}]
-            }),
-            json!({
-                "id": "elnath",
-                "name": "Elnath",
-                "workspace": "elnath",
-                "repoTag": "elnath · Workspace",
-                "threads": [],
-                "queue": []
-            }),
-        ]
-    }
-
-    fn seed_threads(store: &ThreadStore) {
-        let now = Utc::now();
-        store
-            .ensure_project_thread_at("orbis", Some("Fleet Watch / Orbis"), now)
-            .unwrap();
-        let extra = store
-            .create_thread(
-                NewThread {
-                    id: Some("thr_orbis_extra".into()),
-                    title: "Fix Orbis queue".into(),
-                    provider: "codex".into(),
-                    model: "auto".into(),
-                    project_id: Some("orbis".into()),
-                },
-                now,
-            )
-            .unwrap();
-        store
-            .append_message(
-                &extra.id,
-                NewMessage {
-                    id: None,
-                    role: "assistant".into(),
-                    content: "x".repeat(4096),
-                    finish_reason: None,
-                    partial: false,
-                },
-                now,
-            )
-            .unwrap();
-        store
-            .create_thread(
-                NewThread {
-                    id: Some("thr_unassigned_elnath".into()),
-                    title: "Elnath shader pass".into(),
-                    provider: "claude".into(),
-                    model: "auto".into(),
-                    project_id: None,
-                },
-                now,
-            )
-            .unwrap();
-        let archived = store
-            .create_thread(
-                NewThread {
-                    id: Some("thr_orbis_archived".into()),
-                    title: "Old Orbis thread".into(),
-                    provider: "claude".into(),
-                    model: "auto".into(),
-                    project_id: Some("orbis".into()),
-                },
-                now,
-            )
-            .unwrap();
-        store
-            .patch_thread(
-                &archived.id,
-                crate::threads::ThreadPatch {
-                    archived: Some(true),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
-
-    fn compute_with_store(
-        dir: &Path,
-        rows: &[Value],
-        store: Option<&ThreadStore>,
-    ) -> BTreeMap<String, ProjectCounts> {
-        let threads = store.and_then(|s| s.list_metadata().ok());
-        compute_from_snapshots(rows, threads.as_deref(), read_active_backlog_rows(dir))
-    }
-
-    #[test]
-    fn computes_thread_and_backlog_counts_deterministically() {
-        let dir = crate::storage::tests::temp_root("project-counts");
-        let store = ThreadStore::open(&dir).unwrap();
-        seed_threads(&store);
-
-        let mut ledger = Ledger::open(&dir).unwrap();
-        ledger
-            .upsert(&crate::backlog::Entry {
-                repo: "AriJaeKim/orbis".into(),
-                title: "Fix project counts".into(),
-                priority: Some("P2".into()),
-                status: Some("todo".into()),
-                owner: None,
-                source: Some("test".into()),
-                branch: None,
-                worktree: None,
-                pr_number: None,
-                head_sha: None,
-                notes: None,
-            })
-            .unwrap();
-        ledger
-            .upsert(&crate::backlog::Entry {
-                repo: "elnath".into(),
-                title: "Elnath map gen".into(),
-                priority: Some("P2".into()),
-                status: Some("in_progress".into()),
-                owner: None,
-                source: Some("test".into()),
-                branch: None,
-                worktree: None,
-                pr_number: None,
-                head_sha: None,
-                notes: None,
-            })
-            .unwrap();
-        drop(ledger);
-
-        let rows = sample_rows();
-        let counts = compute_with_store(&dir, &rows, Some(&store));
-        assert_eq!(counts["orbis"].daemon_threads, 2);
-        assert_eq!(counts["orbis"].threads, 2);
-        assert_eq!(counts["orbis"].backlog_items, Some(1));
-        assert!(counts["orbis"].backlog_available);
-        assert_eq!(counts["orbis"].backlog_error, None);
-        assert_eq!(counts["orbis"].queue, 2);
-
-        assert_eq!(counts["elnath"].daemon_threads, 1);
-        assert_eq!(counts["elnath"].threads, 1);
-        assert_eq!(counts["elnath"].backlog_items, Some(1));
-        assert!(counts["elnath"].backlog_available);
-        assert_eq!(counts["elnath"].backlog_error, None);
-        assert_eq!(counts["elnath"].queue, 1);
-
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn valid_empty_backlog_db_reports_available_zero() {
-        let dir = crate::storage::tests::temp_root("project-counts-empty-db");
-        let store = ThreadStore::open(&dir).unwrap();
-        seed_threads(&store);
-        let ledger = Ledger::open(&dir).unwrap();
-        drop(ledger);
-
-        let rows = sample_rows();
-        let counts = compute_with_store(&dir, &rows, Some(&store));
-        assert_eq!(counts["orbis"].daemon_threads, 2);
-        assert_eq!(counts["orbis"].threads, 2);
-        assert_eq!(counts["orbis"].backlog_items, Some(0));
-        assert!(counts["orbis"].backlog_available);
-        assert_eq!(counts["orbis"].backlog_error, None);
-        assert_eq!(counts["orbis"].queue, 1);
-
-        assert_eq!(counts["elnath"].backlog_items, Some(0));
-        assert!(counts["elnath"].backlog_available);
-        assert_eq!(counts["elnath"].queue, 0);
-
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn missing_backlog_db_propagates_unavailable_with_partial_results() {
-        let dir = crate::storage::tests::temp_root("project-counts-missing-db");
-        let store = ThreadStore::open(&dir).unwrap();
-        seed_threads(&store);
-
-        let rows = sample_rows();
-        let counts = compute_with_store(&dir, &rows, Some(&store));
-        assert_eq!(counts["orbis"].daemon_threads, 2);
-        assert_eq!(counts["orbis"].threads, 2);
-        assert_eq!(counts["orbis"].queue, 1);
-        assert_eq!(counts["orbis"].backlog_items, None);
-        assert!(!counts["orbis"].backlog_available);
-        assert_eq!(counts["orbis"].backlog_error, Some(BACKLOG_UNAVAILABLE_CODE));
-
-        assert_eq!(counts["elnath"].daemon_threads, 1);
-        assert_eq!(counts["elnath"].threads, 1);
-        assert_eq!(counts["elnath"].queue, 0);
-        assert_eq!(counts["elnath"].backlog_items, None);
-        assert!(!counts["elnath"].backlog_available);
-
-        let serialized = serde_json::to_value(&counts["orbis"]).unwrap();
-        assert!(serialized["backlog_items"].is_null());
-        assert_eq!(serialized["backlog_available"], false);
-        assert_eq!(serialized["backlog_error"], BACKLOG_UNAVAILABLE_CODE);
-
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn corrupt_backlog_db_propagates_unavailable_with_partial_results() {
-        let dir = crate::storage::tests::temp_root("project-counts-corrupt-db");
-        let store = ThreadStore::open(&dir).unwrap();
-        seed_threads(&store);
-        std::fs::write(dir.join("backlog.sqlite3"), b"not a valid sqlite database").unwrap();
-
-        let rows = sample_rows();
-        let counts = compute_with_store(&dir, &rows, Some(&store));
-        assert_eq!(counts["orbis"].daemon_threads, 2);
-        assert_eq!(counts["orbis"].threads, 2);
-        assert_eq!(counts["orbis"].queue, 1);
-        assert_eq!(counts["orbis"].backlog_items, None);
-        assert!(!counts["orbis"].backlog_available);
-        assert_eq!(counts["orbis"].backlog_error, Some(BACKLOG_UNAVAILABLE_CODE));
-
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn locked_backlog_db_propagates_unavailable_then_recovers() {
-        let dir = crate::storage::tests::temp_root("project-counts-locked-db");
-        let store = ThreadStore::open(&dir).unwrap();
-        seed_threads(&store);
-
-        let mut ledger = Ledger::open(&dir).unwrap();
-        ledger
-            .upsert(&crate::backlog::Entry {
-                repo: "AriJaeKim/orbis".into(),
-                title: "Locked backlog item".into(),
-                priority: Some("P1".into()),
-                status: Some("todo".into()),
-                owner: None,
-                source: Some("test".into()),
-                branch: None,
-                worktree: None,
-                pr_number: None,
-                head_sha: None,
-                notes: None,
-            })
-            .unwrap();
-        drop(ledger);
-
-        let locker = rusqlite::Connection::open(dir.join("backlog.sqlite3")).unwrap();
-        locker
-            .execute_batch("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE;")
-            .unwrap();
-
-        let rows = sample_rows();
-        let locked_counts = compute_with_store(&dir, &rows, Some(&store));
-        assert_eq!(locked_counts["orbis"].daemon_threads, 2);
-        assert_eq!(locked_counts["orbis"].threads, 2);
-        assert_eq!(locked_counts["orbis"].queue, 1);
-        assert_eq!(locked_counts["orbis"].backlog_items, None);
-        assert!(!locked_counts["orbis"].backlog_available);
-        assert_eq!(
-            locked_counts["orbis"].backlog_error,
-            Some(BACKLOG_UNAVAILABLE_CODE)
-        );
-
-        locker.execute_batch("ROLLBACK;").unwrap();
-        drop(locker);
-
-        let recovered = compute_with_store(&dir, &rows, Some(&store));
-        assert!(recovered["orbis"].backlog_available);
-        assert_eq!(recovered["orbis"].backlog_items, Some(1));
-        assert_eq!(recovered["orbis"].backlog_error, None);
-        assert_eq!(recovered["orbis"].queue, 2);
-
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn releases_thread_store_mutex_before_backlog_read_and_allows_concurrent_access() {
-        let dir = crate::storage::tests::temp_root("project-counts-concurrency");
-        let store = ThreadStore::open(&dir).unwrap();
-        seed_threads(&store);
-        let store_mutex = Arc::new(Mutex::new(store));
-        let rows = sample_rows();
-
-        // 1. Deterministic proof: mutex is unlocked while backlog reader executes.
-        let lock_was_free = Arc::new(AtomicBool::new(false));
-        let lock_probe = Arc::clone(&store_mutex);
-        let flag = Arc::clone(&lock_was_free);
-        let counts = compute_with_lock_and_reader(Some(&store_mutex), &rows, || {
-            let guard = lock_probe.try_lock();
-            flag.store(guard.is_ok(), Ordering::SeqCst);
-            drop(guard);
-            Err(BACKLOG_UNAVAILABLE_CODE)
-        });
-        assert!(
-            lock_was_free.load(Ordering::SeqCst),
-            "thread_store mutex must be released before opening backlog SQLite DB"
-        );
-        assert_eq!(counts["orbis"].daemon_threads, 2);
-        assert_eq!(counts["orbis"].backlog_items, None);
-        assert!(!counts["orbis"].backlog_available);
-
-        // 2. Concurrent thread access while backlog read is in flight.
-        let barrier = Arc::new(Barrier::new(2));
-        let worker_mutex = Arc::clone(&store_mutex);
-        let worker_barrier = Arc::clone(&barrier);
-        let worker = std::thread::spawn(move || {
-            worker_barrier.wait();
-            let guard = worker_mutex.lock().unwrap();
-            guard
-                .create_thread(
-                    NewThread {
-                        id: Some("thr_orbis_concurrent".into()),
-                        title: "Concurrent Orbis thread".into(),
-                        provider: "codex".into(),
-                        model: "auto".into(),
-                        project_id: Some("orbis".into()),
-                    },
-                    Utc::now(),
-                )
-                .unwrap();
-        });
-
-        let main_barrier = Arc::clone(&barrier);
-        let _ = compute_with_lock_and_reader(Some(&store_mutex), &rows, || {
-            main_barrier.wait();
-            read_active_backlog_rows(&dir)
-        });
-        worker.join().unwrap();
-
-        let after = compute_with_lock_and_reader(Some(&store_mutex), &rows, || {
-            read_active_backlog_rows(&dir)
-        });
-        assert_eq!(after["orbis"].daemon_threads, 3);
-        assert_eq!(after["orbis"].threads, 3);
-        assert_eq!(after["orbis"].backlog_items, None);
-        assert!(!after["orbis"].backlog_available);
-
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-}
+#[cfg(test)]
+#[path = "project_counts_behavior_tests.rs"]
+mod tests;

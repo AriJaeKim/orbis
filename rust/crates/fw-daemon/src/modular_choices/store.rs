@@ -70,7 +70,7 @@ impl ModularChoicesStore {
         Ok(config)
     }
 
-    /// Load persisted RAG engine config, or default (`hybrid_bge_small`) when absent.
+    /// Load persisted RAG engine config, or default (`fts5_keyword_only`) when absent.
     pub fn load_rag_engine(&self) -> Result<RagEngineConfig, ModularChoicesError> {
         let _guard = self
             .rag_lock
