@@ -9,43 +9,12 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs,
     path::Path,
-    time::SystemTime,
 };
-
-#[derive(PartialEq, Eq)]
-struct Stamp {
-    modified: SystemTime,
-    bytes: u64,
-    created: Option<SystemTime>,
-    #[cfg(unix)]
-    change: (i64, i64, u64),
-}
-
-// Missing preferences are valid. Any other uncertainty takes the strict read path.
-fn stamp(path: &Path) -> Option<Option<Stamp>> {
-    let meta = match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(None),
-        result => result.ok()?,
-    };
-    if !meta.is_file() || crate::storage::is_reparse_or_symlink(&meta) {
-        return None;
-    }
-    Some(Some(Stamp {
-        modified: meta.modified().ok()?,
-        bytes: meta.len(),
-        created: meta.created().ok(),
-        #[cfg(unix)]
-        change: {
-            use std::os::unix::fs::MetadataExt;
-            (meta.ctime(), meta.ctime_nsec(), meta.ino())
-        },
-    }))
-}
 
 struct Entry {
     seen: bool,
-    record: Stamp,
-    preferences: Option<Stamp>,
+    record: blake3::Hash,
+    preferences: Option<blake3::Hash>,
     row: ThreadRecord,
     count: Option<usize>,
 }
@@ -72,12 +41,11 @@ impl ListingCache {
         id: &str,
         path: &Path,
     ) -> Result<(ThreadRecord, Option<usize>), StoreError> {
-        let (Some(Some(record)), Some(preferences)) =
-            (stamp(path), stamp(&store.preferences_path(id)))
-        else {
-            self.entries.remove(id);
-            return store.read_thread_record(id, path);
-        };
+        // Hash the exact bytes we validate, including preference changes from peer stores.
+        let raw = ThreadStore::thread_bytes(id, path)?;
+        let prefs = store.preference_bytes(id)?;
+        let record = blake3::hash(&raw);
+        let preferences = prefs.as_deref().map(blake3::hash);
         if let Some(entry) = self.entries.get_mut(id)
             && entry.record == record
             && entry.preferences == preferences
@@ -89,7 +57,10 @@ impl ListingCache {
             }
             return Ok((entry.row.clone(), entry.count));
         }
-        let (row, count) = store.read_thread_record(id, path)?;
+        let (row, count) = ThreadStore::thread_record(
+            ThreadStore::parse_thread_file(id, &raw)?,
+            ThreadStore::parse_preferences(prefs.as_deref())?,
+        );
         // Never retain inline legacy messages, reconciled logs or clear audit data.
         const MAX_RECORDS: usize = 4096;
         self.entries.remove(id);
@@ -222,8 +193,8 @@ impl ThreadStore {
                     .len()
                     == 0
                 && safe_audit_dir
-                && stamp(&self.pending_clear_events_path(id)?) == Some(None)
-                && stamp(&self.clear_events_path(id)?) == Some(None);
+                && !crate::storage::regular_exists_no_follow(&self.pending_clear_events_path(id)?)?
+                && !crate::storage::regular_exists_no_follow(&self.clear_events_path(id)?)?;
             if let Some(count) = count.filter(|_| !empty) {
                 // A cache miss may recover a newer timestamp. Decide again after reading.
                 if outside && self.verified_unchanged(id, count)? {
@@ -282,11 +253,13 @@ mod tests {
         assert_eq!(store.listing.lock().unwrap().hits, 1);
         let path = writer.thread_path("alpha").unwrap();
         let body = fs::read_to_string(&path).unwrap();
-        fs::write(&path, body.replace("Original", "Changed title")).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, body.replace("Original", "Modified")).unwrap();
+        fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(modified).unwrap();
         create("bravo");
         let next = store.list_threads().unwrap();
         assert_eq!(next, writer.list_threads().unwrap());
-        assert!(next.iter().any(|r| r.title == "Changed title"));
+        assert!(next.iter().any(|r| r.title == "Modified"));
         assert!(next.iter().any(|r| r.id == "bravo"));
         writer
             .patch_thread(

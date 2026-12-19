@@ -147,6 +147,19 @@ fn cached_delegates_match_uncached_order_and_refresh_modified_files() {
     ).unwrap();
     assert_eq!(store.latest_delegates(1).unwrap(), vec![changed]);
     assert_eq!(store.delegate_cache.lock().unwrap().hits, 1);
+
+    // Simulate a peer preserving the timestamp and length during replacement.
+    let path = store.delegate_path("run-b").unwrap();
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let body = fs::read_to_string(&path).unwrap();
+    let replaced = body.replace("updated\"", "revised\"");
+    assert_ne!(body, replaced);
+    assert_eq!(body.len(), replaced.len());
+    fs::write(&path, replaced).unwrap();
+    fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+    let fresh = store.get_delegate("run-b").unwrap();
+    assert_eq!(store.latest_delegates(1).unwrap(), vec![fresh]);
+    assert_eq!(store.delegate_cache.lock().unwrap().hits, 1);
     let _ = fs::remove_dir_all(root);
 }
 

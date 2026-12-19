@@ -12,18 +12,23 @@ use super::{
         validate_timestamp, validate_worktree,
     },
 };
-use crate::storage::{read_bounded, regular, verify_dir_no_reparse};
+use crate::storage::{read, verify_dir_no_reparse};
 use chrono::{DateTime, Utc};
-use std::{collections::HashMap, fs, io, path::Path, sync::{Arc, Mutex}, time::SystemTime};
+use std::{
+    collections::HashMap,
+    fs, io,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 // Bound both the number of retained runs and their serialized payload.
 const MAX_CACHED_RUNS: usize = 16_384;
-const MAX_CACHED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) type DelegateCache = Arc<Mutex<Arc<Listing>>>;
 #[derive(Default)]
 pub(super) struct Listing {
-    entries: HashMap<String, (SystemTime, u64, Arc<DelegateRun>)>,
+    entries: HashMap<String, (blake3::Hash, Arc<DelegateRun>)>,
     #[cfg(test)]
     pub(super) hits: usize,
 }
@@ -76,15 +81,16 @@ impl ThreadStore {
         expected_id: &str,
         path: &Path,
     ) -> Result<StoredDelegate, StoreError> {
-        let (file, _) = regular(path, fs::OpenOptions::new().read(true))
-            .map_err(|e| delegate_error(expected_id, e))?;
-        Self::parse_delegate(expected_id, file)
+        let bytes = Self::delegate_bytes(expected_id, path)?;
+        Self::parse_delegate(expected_id, &bytes)
     }
 
-    fn parse_delegate(expected_id: &str, file: fs::File) -> Result<StoredDelegate, StoreError> {
-        let bytes = read_bounded(file, MAX_DELEGATE_FILE_BYTES)
-            .map_err(|e| delegate_error(expected_id, e))?;
-        let stored: StoredDelegate = parse_strict_record(&bytes, MAX_DELEGATE_FILE_BYTES)?;
+    fn delegate_bytes(id: &str, path: &Path) -> Result<Vec<u8>, StoreError> {
+        read(path, MAX_DELEGATE_FILE_BYTES).map_err(|e| delegate_error(id, e))
+    }
+
+    fn parse_delegate(expected_id: &str, bytes: &[u8]) -> Result<StoredDelegate, StoreError> {
+        let stored: StoredDelegate = parse_strict_record(bytes, MAX_DELEGATE_FILE_BYTES)?;
         if stored.schema_version != STORE_SCHEMA_VERSION {
             return Err(StoreError::Corrupt(format!(
                 "unsupported delegate schema_version {}",
@@ -274,28 +280,25 @@ impl ThreadStore {
         self.visit_delegate_files(
             || true,
             |id, path| {
-                let (file, meta) = regular(path, fs::OpenOptions::new().read(true))
-                    .map_err(|e| delegate_error(id, e))?;
-                let stamp = meta.modified().ok();
-                let cached = cache.entries.get(id).filter(|(time, len, _)| {
-                    limit != usize::MAX && Some(*time) == stamp && *len == meta.len()
-                });
-                let run = if let Some((_, _, run)) = cached {
+                let raw = Self::delegate_bytes(id, path)?;
+                // A peer can replace a file without changing its length or timestamp.
+                let digest = (limit != usize::MAX).then(|| blake3::hash(&raw));
+                let cached = cache.entries.get(id).filter(|(hash, _)| Some(*hash) == digest);
+                let run = if let Some((_, run)) = cached {
                     #[cfg(test)]
                     {
                         next.hits += 1;
                     }
                     Arc::clone(run)
                 } else {
-                    Arc::new(Self::parse_delegate(id, file)?.delegate)
+                    Arc::new(Self::parse_delegate(id, &raw)?.delegate)
                 };
-                if limit != usize::MAX
-                    && let Some(time) = stamp
+                if let Some(hash) = digest
                     && next.entries.len() < MAX_CACHED_RUNS
-                    && bytes + meta.len() <= MAX_CACHED_BYTES
+                    && bytes + raw.len() <= MAX_CACHED_BYTES
                 {
-                    bytes += meta.len();
-                    next.entries.insert(id.to_owned(), (time, meta.len(), Arc::clone(&run)));
+                    bytes += raw.len();
+                    next.entries.insert(id.to_owned(), (hash, Arc::clone(&run)));
                 }
                 if !matches(&run) {
                     return Ok(true);
