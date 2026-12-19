@@ -250,8 +250,8 @@ def evidence(settings, tools):
         "Add endpoints under Providers and select a worker in Web delegation settings or Desktop Threads.",
         "Interactive Codex turns send queued text through `turn/steer`. Only a matching turn "
         "acknowledgment removes the message. Unaccepted input stays available for the next turn. "
-        "Hosts sharing a queue can append while a provider receives input. If `/v1/prompt/steer` "
-        "returns 503 during acknowledgment, retry the same message IDs.",
+        "Hosts sharing a queue can append while a provider receives input. If a client gets HTTP 503 "
+        "when confirming receipt, retry the same message IDs.",
         "Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. "
         "Pro rules can be saved and reloaded, but dispatch ignores those rows.",
         "**Never hold (Live & Wired).** Select Never hold per provider in pacing settings "
