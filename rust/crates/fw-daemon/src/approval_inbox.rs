@@ -47,7 +47,7 @@ const DECIDE_METHODS: &str = "POST";
 mod routes;
 pub use routes::{respond_approval_decide, respond_approval_list};
 mod runtime;
-pub use runtime::{CancelRecord, ConsumeInput, RequestBinding, RuntimeRequestKind};
+pub use runtime::{CancelRecord, ConsumeInput, RequestBinding, RuntimeFilter, RuntimeRequestKind};
 mod runtime_routes;
 pub use runtime_routes::{
     MAX_RUNTIME_REQUEST_BODY_BYTES, RuntimeRequestAction,

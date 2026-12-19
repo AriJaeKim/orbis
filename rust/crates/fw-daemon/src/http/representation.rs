@@ -206,6 +206,7 @@ pub(super) fn representation_for(
         | Resource::PromptHistory
         | Resource::PromptTrace
         | Resource::TurnEvents
+        | Resource::TurnSettlement
         | Resource::PromptSteer
         | Resource::ThreadOutput
         | Resource::Projects

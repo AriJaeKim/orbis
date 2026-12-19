@@ -143,6 +143,7 @@ pub const V1_PROMPT_HISTORY_PATH: &str = "/v1/prompt/history";
 pub const V1_PROMPT_TRACE_PATH: &str = "/v1/prompt/trace";
 /// Canonical v1 route path for the durable turn lifecycle event cursor.
 pub const V1_TURNS_EVENTS_PATH: &str = "/v1/turns/events";
+pub const V1_TURNS_SETTLEMENT_PATH: &str = "/v1/turns/settlement";
 /// Canonical v1 route path for mid-turn prompt steer queueing and inspection.
 pub const V1_PROMPT_STEER_PATH: &str = "/v1/prompt/steer";
 /// Canonical v1 route path for bounded redacted thread output reads.

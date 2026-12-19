@@ -1292,6 +1292,37 @@
         ],
         "type": "object"
       },
+      "DependencyKind": {
+        "description": "What a parent turn waits on.",
+        "oneOf": [
+          {
+            "const": "child_delegate",
+            "description": "A delegated child thread. `dep_id` is the child thread id.",
+            "type": "string"
+          },
+          {
+            "const": "runtime_request",
+            "description": "A runtime request waiting for input. `dep_id` is the request id.",
+            "type": "string"
+          },
+          {
+            "const": "pr_watch",
+            "description": "A watched pull request. `dep_id` is the watch id.",
+            "type": "string"
+          }
+        ]
+      },
+      "DependencyStatus": {
+        "description": "`pending -> delivered -> consumed`. `cancelled` and `lost` are terminal.\n`delivered` means the result reached the parent's inbox; only `consumed`\nmeans the parent used it.",
+        "enum": [
+          "pending",
+          "delivered",
+          "consumed",
+          "cancelled",
+          "lost"
+        ],
+        "type": "string"
+      },
       "DispatchTaskKind": {
         "description": "Task categories accepted by `POST /v1/dispatch/evaluate`.",
         "enum": [
@@ -3917,6 +3948,15 @@
         ],
         "type": "object"
       },
+      "SettlementState": {
+        "description": "Whether a parent turn or thread may settle.",
+        "enum": [
+          "settled",
+          "waiting_for_dependencies",
+          "waiting_for_input"
+        ],
+        "type": "string"
+      },
       "SlotRefill": {
         "additionalProperties": false,
         "properties": {
@@ -4953,6 +4993,42 @@
         ],
         "type": "object"
       },
+      "TurnDependency": {
+        "description": "One durable dependency row. `status` already reflects reconciliation: a pending\nchild whose thread was interrupted, or one past the bounded wait, reads `lost`.",
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "dep_id": {
+            "type": "string"
+          },
+          "dep_kind": {
+            "$ref": "#/components/schemas/DependencyKind"
+          },
+          "parent_prompt_id": {
+            "type": "string"
+          },
+          "parent_thread_id": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/DependencyStatus"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "parent_thread_id",
+          "parent_prompt_id",
+          "dep_kind",
+          "dep_id",
+          "status",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
       "TurnEvent": {
         "description": "One durable event. `seq` only grows and is never reused.",
         "properties": {
@@ -5091,6 +5167,63 @@
           "events",
           "next_after_seq",
           "has_more"
+        ],
+        "type": "object"
+      },
+      "TurnSettlementResponse": {
+        "description": "Settlement of one thread, or of one prompt turn when `prompt_id` is given.",
+        "properties": {
+          "can_settle": {
+            "type": "boolean"
+          },
+          "dependencies": {
+            "items": {
+              "$ref": "#/components/schemas/TurnDependency"
+            },
+            "type": "array"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "prompt_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SettlementState"
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "truncated": {
+            "description": "More dependency rows exist than were returned. Settlement counts them all.",
+            "type": "boolean"
+          },
+          "waiting_runtime_requests": {
+            "description": "Runtime requests bound to this thread or prompt still `waiting_for_input`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ok",
+          "schema_version",
+          "thread_id",
+          "state",
+          "can_settle",
+          "dependencies",
+          "waiting_runtime_requests",
+          "truncated"
         ],
         "type": "object"
       }
@@ -8886,6 +9019,57 @@
           }
         ],
         "summary": "Read durable turn lifecycle events after a sequence cursor",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/turns/settlement": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "thread_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "prompt_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TurnSettlementResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read whether a thread or turn may settle and what it waits on",
         "x-audience": "Ui"
       }
     },

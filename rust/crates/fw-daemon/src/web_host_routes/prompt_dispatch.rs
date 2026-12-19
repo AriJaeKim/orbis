@@ -189,6 +189,15 @@ pub(super) fn delegate_turn<'a>(
     if let Some(Err(response)) = turn.durable.as_mut().map(durable_turn::Running::launch) {
         return response;
     }
+    // Register the child before launch when its id is known. A completion that
+    // lands before registration is recorded as a delivery and applied then.
+    let parent = input["parent_thread_id"].as_str().map(str::to_owned);
+    let known_child = input["id"].as_str().map(str::to_owned);
+    if let (Some(running), Some(parent), Some(child)) = (turn.durable.as_ref(), &parent, &known_child)
+        && let Err(err) = running.register_child(parent, child)
+    {
+        return err.response();
+    }
     let started = Instant::now();
     let worker = match host.launch(
         input,
@@ -202,6 +211,13 @@ pub(super) fn delegate_turn<'a>(
         Ok(worker) => worker,
         Err(response) => return response,
     };
+    if known_child.is_none()
+        && let (Some(running), Some(parent)) = (turn.durable.as_ref(), &parent)
+        && let Err(err) = running.register_child(parent, &worker.id)
+    {
+        // The child is already running; settlement then shows no wait for it.
+        eprintln!("[orbis] dependency registration failed for {}: {err:?}", worker.id);
+    }
     turn.worker = Some(worker.id.clone());
     turn.handoff_memory();
     turn.dispatched = true;
