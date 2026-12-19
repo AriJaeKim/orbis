@@ -31,6 +31,7 @@ MEDIA = {"/v1/media/local", T3 + "/attachments/{id}"}
 THREAD_READ = {
     "/v1/thread-output": {"get": ("Ui", None, "ThreadOutputResponse")},
     "/v1/threads": {"get": ("Ui", None, "ThreadListResponse")},
+    "/v1/threads/{id}/interrupt": {"post": ("Ui", "ThreadInterruptRequest", "ThreadInterruptResponse")},
     "/v1/threads/{id}/messages": {"post": ("Ui", "ThreadAppendRequest", "ThreadAppendResponse")},
     T3 + "/threads": {
         "get": ("Ui", None, "T3ThreadsResponse"),
@@ -128,7 +129,8 @@ class ContractTests(unittest.TestCase):
                     self.assertEqual("requestBody" in op, request is not None)
                     parts = [(op["responses"]["2XX"], response, "V1Responses")]
                     if request:
-                        self.assertEqual(op["requestBody"]["required"], request != "RunScheduleRequest")
+                        self.assertEqual(op["requestBody"]["required"],
+                                         request not in ("RunScheduleRequest", "ThreadInterruptRequest"))
                         parts.append((op["requestBody"], request, "V1Requests"))
                     for part, schema, table in parts:
                         ref = part["content"]["application/json"]["schema"]["$ref"]
@@ -141,7 +143,7 @@ class ContractTests(unittest.TestCase):
         for path, names in (
             ("rag/threads/search", {"q", "query", "project_id", "thread_id", "role", "limit", "include_delegates"}),
             ("threads", {"view", "include_children", "project", "archived", "limit", "cursor"}),
-            ("threads/{id}", {"max_bytes", "cursor", "full", "preview"}),
+            ("threads/{id}", {"max_bytes", "cursor", "full", "preview", "include_delegates"}),
             ("integrations/t3/threads", {"offset"}),
             ("integrations/t3/threads/{id}",
              {"limit", "max_bytes", "max_chars", "before_id", "before_seq", "before_trace_id"}),
@@ -174,6 +176,21 @@ class ContractTests(unittest.TestCase):
         for field in ("role", "content", "timestamp"):
             self.assertEqual(message["properties"][field]["type"], "string")
 
+    def test_interrupt_requires_a_matching_prompt_when_specified(self):
+        request = self.schemas["ThreadInterruptRequest"]
+        self.assertFalse(request["additionalProperties"])
+        self.assertFalse(request.get("required"))
+        expected = request["properties"]["expected_prompt_id"]
+        output = self.paths["/v1/thread-output"]["get"]["parameters"][0]["schema"]
+        for key in ("type", "minLength", "maxLength", "pattern"):
+            self.assertEqual(expected[key], output[key])
+        response = self.schemas["ThreadInterruptResponse"]
+        self.assertCountEqual(response["required"], ["thread_id", "interrupt_requested"])
+        self.assertIs(response["properties"]["interrupt_requested"]["const"], True)
+        codes = self.paths["/v1/threads/{id}/interrupt"]["post"]["responses"]
+        self.assertEqual(codes["202"]["content"], codes["2XX"]["content"])
+        self.assertEqual(codes["409"]["content"], codes["default"]["content"])
+
     def test_thread_views_and_delivery(self):
         def query(path):
             return {p["name"]: p["schema"] for p in self.paths[path]["get"]["parameters"] if p["in"] == "query"}
@@ -184,6 +201,17 @@ class ContractTests(unittest.TestCase):
         self.assertIn('"null"', json.dumps(summary["properties"]["message_count"]))
         self.assertEqual(query("/v1/threads")["view"]["enum"], ["full", "summary"])
         self.assertEqual(query("/v1/threads")["include_children"]["enum"], ["1"])
+        self.assertEqual(query("/v1/threads/{id}")["include_delegates"]["enum"], [0])
+        reads = self.schemas["ThreadResponse"]["properties"]
+        self.assertIn("/schemas/Delegate", json.dumps(reads["delegates"]))
+        self.assertIs(reads["delegates_unavailable"]["const"], True)
+        summaries = self.schemas["T3ThreadsResponse"]["properties"]["threads"]["items"]
+        self.assertCountEqual([v["$ref"].split("/")[-1] for v in summaries["anyOf"]],
+                              ["T3ThreadSummary", "T3DetachedSummary"])
+        self.assertIn("parent_thread_id", self.schemas["T3ThreadSummary"]["properties"])
+        self.assertEqual(self.schemas["T3ThreadResponse"]["properties"]["snapshot_status"]["const"], "degraded")
+        for key in ("T3ThreadsResponse", "T3ThreadResponse", "T3DetachedSummary"):
+            self.assertIs(self.schemas[key]["properties"]["detached"]["const"], True)
         child = self.schemas["ThreadListChild"]
         self.assertEqual(child["properties"]["source"]["enum"], ["t3", "delegate"])
         self.assertIn("parent_thread_id", child["required"])
@@ -216,7 +244,16 @@ class ContractTests(unittest.TestCase):
                          [("id", "path", True), ("message_id", "path", True)])
 
     def test_append_views_and_media(self):
-        plain, trace = self.schemas["ThreadAppendRequest"]["anyOf"]
+        plain, trace, tool = self.schemas["ThreadAppendRequest"]["anyOf"]
+        self.assertFalse(tool["additionalProperties"])
+        self.assertCountEqual(tool["required"], ["role", "content", "tool_result"])
+        self.assertEqual(tool["properties"]["role"]["const"], "assistant")
+        self.assertIs(tool["properties"]["partial"]["const"], False)
+        for field in ("id", "metadata", "finish_reason"):
+            self.assertNotIn(field, tool["properties"])
+        result = self.schemas["ThreadToolResult"]
+        self.assertCountEqual(result["required"], ["project_id", "tool"])
+        self.assertFalse(result["additionalProperties"])
         self.assertEqual(plain["properties"]["response_view"]["enum"], ["full", "receipt"])
         self.assertNotIn("response_view", plain["required"])
         self.assertFalse(plain["additionalProperties"])
@@ -311,7 +348,7 @@ class ContractTests(unittest.TestCase):
 
     def test_conditional_reads_have_bodyless_not_modified_responses(self):
         for resource in ("status", "providers", "delegates", "pacing", "capabilities",
-                         "live", "threads", "threads/{id}", "rag/query"):
+                         "live", "threads", "threads/{id}", "integrations/t3/threads/{id}", "rag/query"):
             responses = self.paths["/v1/" + resource]["get"]["responses"]
             self.assertNotIn("content", responses["304"])
             if resource in ("status", "providers", "delegates"):

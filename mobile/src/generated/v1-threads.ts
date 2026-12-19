@@ -28,6 +28,17 @@ export type T3CreateRequest = {
   project_id: string;
   thread_id: string;
 };
+export type T3DetachedSummary = {
+  archived?: boolean | null;
+  detached: true;
+  id: string;
+  pinned?: boolean | null;
+  project_id?: string | null;
+  source: "t3";
+  starred?: boolean | null;
+  status: "detached";
+  title: string;
+};
 export type T3Message = {
   attachments: Array<T3Attachment>;
   content: string;
@@ -82,12 +93,14 @@ export type T3Subagent = {
   updated_at: T3Timestamp;
 };
 export type T3ThreadResponse = {
+  detached?: true;
   id: string;
   messages: Array<T3Message>;
   next_before_id: string | null;
   next_before_seq: number | null;
   next_before_trace_id: string | null;
   parent_thread_id?: string | null;
+  snapshot_status?: "degraded";
   source: "t3";
   subagents: Array<T3Subagent>;
   subagents_total: number;
@@ -95,21 +108,26 @@ export type T3ThreadResponse = {
   traces: Array<T3Trace>;
 };
 export type T3ThreadSummary = {
+  archived?: boolean | null;
   id: string;
   model: string | null;
+  parent_thread_id?: string | null;
+  pinned?: boolean | null;
   preview: string | null;
   project: string | null;
   project_id: string | null;
   recent_outputs: Array<T3RecentOutput>;
   source: "t3";
+  starred?: boolean | null;
   status: string;
   subagents_count: number;
   title: string;
   updated_at: T3Timestamp;
 };
 export type T3ThreadsResponse = {
+  detached?: true;
   next_offset: number | null;
-  threads: Array<T3ThreadSummary>;
+  threads: Array<T3ThreadSummary | T3DetachedSummary>;
 };
 export type T3Timestamp = number | string;
 export type T3Trace = {
@@ -143,6 +161,12 @@ export type ThreadAppendRequest = {
   partial?: boolean;
   response_view: "receipt";
   role: "assistant";
+} | {
+  content: string;
+  partial?: false;
+  response_view?: "full" | "receipt";
+  role: "assistant";
+  tool_result: ThreadToolResult;
 };
 export type ThreadAppendResponse = {
   message: ThreadMessage;
@@ -156,6 +180,13 @@ export type ThreadAppendResponse = {
 export type ThreadAssistantTrace = {
   rag_context_preview?: string | null;
   rag_trace: unknown;
+};
+export type ThreadInterruptRequest = {
+  expected_prompt_id?: string;
+};
+export type ThreadInterruptResponse = {
+  interrupt_requested: true;
+  thread_id: string;
 };
 export type ThreadListChild = {
   delegate_id?: string | null;
@@ -207,6 +238,13 @@ export type ThreadSummary = {
   title: string;
   updated_at: string;
 };
+export type ThreadToolResult = {
+  exit_status?: number | null;
+  project_id: string;
+  stderr?: string | null;
+  tool: string;
+  verdict?: string | null;
+};
 export type TurnDependency = {
   created_at: string;
   dep_id: string;
@@ -256,7 +294,7 @@ export type V1Queries = {
   getIntegrationsT3Threads: { offset?: number; };
   getIntegrationsT3ThreadsId: { limit?: number; max_chars?: number; max_bytes?: number; before_id?: string; before_seq?: number; before_trace_id?: string; };
   getThreads: { view?: "full" | "summary"; include_children?: "1"; project?: string; archived?: boolean; limit?: number; cursor?: string; };
-  getThreadsId: { max_bytes?: number; cursor?: string; full?: 1; preview?: 1; };
+  getThreadsId: { max_bytes?: number; cursor?: string; full?: 1; preview?: 1; include_delegates?: 0; };
 };
 
 function withQuery(path: string, query?: Record<string, string | number | boolean | undefined>) {
@@ -307,6 +345,8 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
       return args[0]("GET", withQuery(V1_ROUTES.getThreads, args[1])); },
     async getThreadsId<T>(request: Request<"GET", string, T>, id: string, query?: V1Queries["getThreadsId"]) {
       return request("GET", withQuery(bind(V1_ROUTES.getThreadsId, id), query)); },
+    async postThreadsIdInterrupt<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postThreadsIdInterrupt, id)); },
     async postThreadsIdMessages<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", bind(V1_ROUTES.postThreadsIdMessages, id)); },
   };

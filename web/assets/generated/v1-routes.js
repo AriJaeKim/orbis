@@ -147,6 +147,7 @@ export const V1_ROUTES = Object.freeze({
   deleteThreadsId: "/v1/threads/{id}",
   getThreadsId: "/v1/threads/{id}",
   patchThreadsId: "/v1/threads/{id}",
+  postThreadsIdInterrupt: "/v1/threads/{id}/interrupt",
   postThreadsIdMessages: "/v1/threads/{id}/messages",
   getToggles: "/v1/toggles",
   patchToggles: "/v1/toggles",

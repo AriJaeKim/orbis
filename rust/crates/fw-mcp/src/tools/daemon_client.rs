@@ -150,6 +150,9 @@ pub(super) fn validate(descriptor: &Value, args: &Map<String, Value>) -> Result<
             Some("string") => value.as_str().is_some_and(|text| {
                 let pattern_ok = match prop["pattern"].as_str() {
                     None => true,
+                    Some(fw_contract::thread_api::OUTPUT_ID_PATTERN) => {
+                        fw_contract::thread_api::is_valid_thread_output_id(text)
+                    }
                     Some(super::delegate_tools::SAFE_ID_PATTERN) => {
                         super::delegate_tools::is_safe_id(text)
                     }

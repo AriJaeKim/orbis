@@ -4206,6 +4206,60 @@
           }
         ]
       },
+      "T3DetachedSummary": {
+        "properties": {
+          "archived": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "detached": {
+            "const": true,
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "pinned": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "const": "t3",
+            "type": "string"
+          },
+          "starred": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "status": {
+            "const": "detached",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "id",
+          "title",
+          "status",
+          "detached"
+        ],
+        "type": "object"
+      },
       "T3Message": {
         "properties": {
           "attachments": {
@@ -4501,6 +4555,11 @@
       },
       "T3ThreadResponse": {
         "properties": {
+          "detached": {
+            "const": true,
+            "default": null,
+            "type": "boolean"
+          },
           "id": {
             "type": "string"
           },
@@ -4547,6 +4606,12 @@
               "null"
             ]
           },
+          "snapshot_status": {
+            "const": "degraded",
+            "default": null,
+            "description": "The live read succeeded, but the saved copy could not be refreshed.",
+            "type": "string"
+          },
           "source": {
             "const": "t3",
             "type": "string"
@@ -4588,6 +4653,12 @@
       },
       "T3ThreadSummary": {
         "properties": {
+          "archived": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "id": {
             "type": "string"
           },
@@ -4599,6 +4670,18 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "parent_thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pinned": {
+            "type": [
+              "boolean",
+              "null"
             ]
           },
           "preview": {
@@ -4641,6 +4724,12 @@
             "const": "t3",
             "type": "string"
           },
+          "starred": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "status": {
             "type": "string"
           },
@@ -4673,6 +4762,11 @@
       },
       "T3ThreadsResponse": {
         "properties": {
+          "detached": {
+            "const": true,
+            "default": null,
+            "type": "boolean"
+          },
           "next_offset": {
             "anyOf": [
               {
@@ -4687,7 +4781,14 @@
           },
           "threads": {
             "items": {
-              "$ref": "#/components/schemas/T3ThreadSummary"
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/T3ThreadSummary"
+                },
+                {
+                  "$ref": "#/components/schemas/T3DetachedSummary"
+                }
+              ]
             },
             "type": "array"
           }
@@ -5081,6 +5182,40 @@
               "metadata"
             ],
             "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "type": "string"
+              },
+              "partial": {
+                "const": false,
+                "default": false,
+                "type": "boolean"
+              },
+              "response_view": {
+                "default": "full",
+                "enum": [
+                  "full",
+                  "receipt"
+                ],
+                "type": "string"
+              },
+              "role": {
+                "const": "assistant",
+                "type": "string"
+              },
+              "tool_result": {
+                "$ref": "#/components/schemas/ThreadToolResult"
+              }
+            },
+            "required": [
+              "role",
+              "content",
+              "tool_result"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -5184,6 +5319,36 @@
         "required": [
           "schema_version",
           "ok"
+        ],
+        "type": "object"
+      },
+      "ThreadInterruptRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_prompt_id": {
+            "default": null,
+            "description": "Only stop this accepted prompt. An empty body or {} targets the current prompt.",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^(?!\\.$)(?!.*\\.\\.)[a-zA-Z0-9:_.-]+$",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ThreadInterruptResponse": {
+        "properties": {
+          "interrupt_requested": {
+            "const": true,
+            "type": "boolean"
+          },
+          "thread_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "thread_id",
+          "interrupt_requested"
         ],
         "type": "object"
       },
@@ -5782,6 +5947,22 @@
               "null"
             ]
           },
+          "delegates": {
+            "description": "Present on full and paged reads unless preview or a delegate opt-out is requested.",
+            "items": {
+              "$ref": "#/components/schemas/Delegate"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "delegates_unavailable": {
+            "const": true,
+            "default": null,
+            "description": "True when the transcript was read but the delegate lookup failed.",
+            "type": "boolean"
+          },
           "has_more": {
             "type": [
               "boolean",
@@ -5896,6 +6077,42 @@
           "starred",
           "archived",
           "message_count"
+        ],
+        "type": "object"
+      },
+      "ThreadToolResult": {
+        "additionalProperties": false,
+        "properties": {
+          "exit_status": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "stderr": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tool": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "verdict": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "project_id",
+          "tool"
         ],
         "type": "object"
       },
@@ -7887,6 +8104,9 @@
               }
             },
             "description": "Successful operation"
+          },
+          "304": {
+            "description": "Not Modified"
           },
           "default": {
             "content": {
@@ -10555,6 +10775,18 @@
               ],
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "include_delegates",
+            "required": false,
+            "schema": {
+              "description": "Omit repeated delegate details on older pages. Requires cursor and excludes preview.",
+              "enum": [
+                0
+              ],
+              "type": "integer"
+            }
           }
         ],
         "responses": {
@@ -10651,6 +10883,85 @@
           }
         ],
         "summary": "Update thread metadata",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/threads/{id}/interrupt": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThreadInterruptRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadInterruptResponse"
+                }
+              }
+            },
+            "description": "Cancellation requested. Wait for the trace to confirm termination."
+          },
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadInterruptResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "No active prompt, or the active prompt differs from expected_prompt_id. No interruption requested."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Request interruption of the current or specified active prompt",
         "x-audience": "Ui"
       }
     },

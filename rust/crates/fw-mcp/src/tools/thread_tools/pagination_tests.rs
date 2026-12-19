@@ -7,6 +7,41 @@ fn validated(name: &str, args: Value) -> Map<String, Value> {
 }
 
 #[test]
+fn targeted_interrupt_preserves_the_accepted_prompt_and_legacy_empty_request() {
+    let name = "thread_interrupt";
+    assert_eq!(interrupt_body(&validated(name, json!({"id":"t"}))), None);
+    for prompt in ["p:1.foo-bar_2".into(), "a".repeat(128)] {
+        let args = validated(name, json!({"id":"t","expected_prompt_id":prompt}));
+        assert_eq!(interrupt_body(&args), Some(json!({"expected_prompt_id":prompt})));
+    }
+    for invalid in [
+        json!(null), json!(""), json!("."), json!(".."), json!("p%3A1"),
+        json!("a/b"), json!("a\nb"), json!("a".repeat(129)), json!(1),
+    ] {
+        let args = json!({"id":"t","expected_prompt_id":invalid});
+        assert!(validate_call(name, args.as_object().unwrap()).is_err(), "{args}");
+    }
+}
+
+#[test]
+fn summary_child_links_are_explicit_and_repeatable() {
+    let name = "thread_list";
+    let token = "a".repeat(80);
+    let mut args = json!({"view":"summary","include_children":true});
+    assert_eq!(list_route(&validated(name, args.clone())), "/v1/threads?view=summary&include_children=1");
+    args["cursor"] = json!(token);
+    assert_eq!(list_route(&validated(name, args)), format!("/v1/threads?view=summary&cursor={token}&include_children=1"));
+    let omit = json!({"view":"summary","include_children":false});
+    assert_eq!(list_route(&validated(name, omit)), "/v1/threads?view=summary");
+    for invalid in [
+        json!({"include_children":true}), json!({"view":"full","include_children":false}),
+        json!({"view":"summary","include_children":"1"}),
+    ] {
+        assert!(validate_call(name, invalid.as_object().unwrap()).is_err());
+    }
+}
+
+#[test]
 fn summary_round_trips_next_cursor_and_keeps_the_snapshot_filters() {
     let token = format!("0000000000000002{}", "ab".repeat(32));
     let mut args = json!({"project":"a.b","limit":2,"archived":false,"view":"summary"});

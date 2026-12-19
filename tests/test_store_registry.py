@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
+from runpy import run_path
 import tomllib
 import unittest
 
@@ -18,11 +18,7 @@ else:
     from test_tauri_commercial_invariants import rust_non_test_spans, strip_source
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-try:
-    from tools.ratchet_history import matches_pin
-finally:
-    sys.path.pop(0)
+matches_pin = run_path(str(ROOT / "tools" / "ratchet_history.py"))["matches_pin"]
 
 RUST = ROOT / "rust"
 DAEMON = RUST / "crates/fw-daemon/src"

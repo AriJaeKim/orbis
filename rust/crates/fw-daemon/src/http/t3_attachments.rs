@@ -46,8 +46,14 @@ pub(super) fn respond(
     Response { status: 200, headers, body }
 }
 
+struct LiveImage {
+    mime: &'static str,
+    file: std::fs::File,
+    len: u64,
+}
+
 /// Only an absent source allows a local copy. A rejected live file is authoritative.
-pub(super) fn live_image(id: &str, userdata: Option<&Path>) -> Result<Option<Image>, Response> {
+fn open_image(id: &str, userdata: Option<&Path>) -> Result<Option<LiveImage>, Response> {
     if !crate::t3_chat::attachment_id(id) {
         return Err(error(400, "invalid_id"));
     }
@@ -84,9 +90,33 @@ pub(super) fn live_image(id: &str, userdata: Option<&Path>) -> Result<Option<Ima
     let Ok(file) = storage::open_local_file(&path) else {
         return Err(error(403, "media_denied"));
     };
-    if file.metadata().map_or(true, |m| m.len() > MAX_LOCAL_MEDIA_BYTES as u64) {
+    let len = file.metadata().map_err(|_| error(413, "media_too_large"))?.len();
+    if len > MAX_LOCAL_MEDIA_BYTES as u64 {
         return Err(error(413, "media_too_large"));
     }
+    Ok(Some(LiveImage { mime, file, len }))
+}
+
+/// A projected attachment may arrive after the message. Probe its signature only,
+/// without buffering denied, incomplete or over-budget images on every poll.
+pub(super) fn ready_for_archive(id: &str, userdata: &Path, remaining: u64) -> bool {
+    use std::io::Read;
+    let Ok(Some(LiveImage { mime, mut file, len })) = open_image(id, Some(userdata)) else {
+        return false;
+    };
+    if len > remaining {
+        return false;
+    }
+    // The longest supported signature is RIFF + size + WEBP.
+    let mut header = [0_u8; 12];
+    let n = header.len().min(len as usize);
+    file.read_exact(&mut header[..n]).is_ok() && image_mime_from_bytes(&header[..n]) == Some(mime)
+}
+
+pub(super) fn live_image(id: &str, userdata: Option<&Path>) -> Result<Option<Image>, Response> {
+    let Some(LiveImage { mime, file, .. }) = open_image(id, userdata)? else {
+        return Ok(None);
+    };
     let Ok(body) = storage::read_bounded(file, MAX_LOCAL_MEDIA_BYTES) else {
         return Err(error(413, "media_too_large"));
     };

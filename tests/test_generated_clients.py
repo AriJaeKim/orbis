@@ -77,6 +77,7 @@ AUDITED_ROUTES = {
     "/v1/integrations/t3/outputs": {"GET"},
     "/v1/integrations/t3/attachments/{id}": {"GET"},
     "/v1/threads/{id}/messages": {"POST"},
+    "/v1/threads/{id}/interrupt": {"POST"},
     "/v1/thread-output": {"GET"},
     "/v1/media/local": {"GET"},
     "/v1/file-policy": {"GET", "POST"},
@@ -287,6 +288,22 @@ class GeneratedClients(unittest.TestCase):
                     V1_CLIENT.getThreads(async (_: "GET", path: "/v1/threads") => path);
                     V1_CLIENT.getThreads(request, {view: "summary", archived: false});
                     V1_CLIENT.getThreadsId(request, "t", {preview: 1});
+                    V1_CLIENT.getThreadsId(request, "t", {cursor: "ab", include_delegates: 0});
+                    // @ts-expect-error include_delegates only accepts an opt-out
+                    V1_CLIENT.getThreadsId(request, "t", {cursor: "ab", include_delegates: 1});
+                    V1_CLIENT.postThreadsIdInterrupt(request, "t");
+                    const stop: API.V1Requests["postThreadsIdInterrupt"] = {expected_prompt_id: "p:1"};
+                    // @ts-expect-error null must not turn a targeted stop into a thread-wide stop
+                    stop.expected_prompt_id = null;
+                    const cancellation: API.V1Responses["postThreadsIdInterrupt"] = {
+                        thread_id: "t", interrupt_requested: true
+                    };
+                    const detached: API.T3ThreadsResponse = {detached: true, next_offset: null,
+                        threads: [{source: "t3", id: "t", title: "Saved", status: "detached", detached: true}]};
+                    const toolOutput: API.V1Requests["postThreadsIdMessages"] = {
+                        role: "assistant", content: "ok", response_view: "receipt",
+                        tool_result: {project_id: "proj", tool: "check", exit_status: 0}
+                    };
                     V1_CLIENT.getThreadOutput(request, "a:b");
                     // @ts-expect-error the output query always requires a thread ID
                     V1_CLIENT.getThreadOutput(request);

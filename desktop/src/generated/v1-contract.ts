@@ -304,6 +304,7 @@ export type StatusSnapshot = {
 export type T3Accepted = Threads.T3Accepted;
 export type T3Attachment = Threads.T3Attachment;
 export type T3CreateRequest = Threads.T3CreateRequest;
+export type T3DetachedSummary = Threads.T3DetachedSummary;
 export type T3Message = Threads.T3Message;
 export type T3Output = Threads.T3Output;
 export type T3OutputsResponse = Threads.T3OutputsResponse;
@@ -327,6 +328,8 @@ export type ThreadAppendResponse = Threads.ThreadAppendResponse;
 export type ThreadAssistantTrace = Threads.ThreadAssistantTrace;
 export type ThreadClearEvent = Work.ThreadClearEvent;
 export type ThreadDeleted = Work.ThreadDeleted;
+export type ThreadInterruptRequest = Threads.ThreadInterruptRequest;
+export type ThreadInterruptResponse = Threads.ThreadInterruptResponse;
 export type ThreadListChild = Threads.ThreadListChild;
 export type ThreadListResponse = Threads.ThreadListResponse;
 export type ThreadMessage = Work.ThreadMessage;
@@ -342,6 +345,7 @@ export type ThreadReceipt = Threads.ThreadReceipt;
 export type ThreadRecord = Work.ThreadRecord;
 export type ThreadResponse = Work.ThreadResponse;
 export type ThreadSummary = Threads.ThreadSummary;
+export type ThreadToolResult = Threads.ThreadToolResult;
 export type TlsMode = "hybrid_preferred" | "hybrid_required" | "standard";
 export type TogglePatch = {
   ad_hoc_mode?: boolean | null;
@@ -432,6 +436,7 @@ export type V1Requests = {
   postSchedules: CreateScheduleRequest;
   postSchedulesIdRun: RunScheduleRequest;
   patchThreadsId: ThreadPatch;
+  postThreadsIdInterrupt: ThreadInterruptRequest;
   postThreadsIdMessages: ThreadAppendRequest;
   patchToggles: TogglePatch;
   postToggles: TogglePatch;
@@ -491,6 +496,7 @@ export type V1Responses = {
   deleteThreadsId: ThreadDeleted;
   getThreadsId: ThreadResponse;
   patchThreadsId: ThreadPatched;
+  postThreadsIdInterrupt: ThreadInterruptResponse;
   postThreadsIdMessages: ThreadAppendResponse;
   getToggles: TogglesResponse;
   patchToggles: TogglesResponse;

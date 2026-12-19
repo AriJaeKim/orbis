@@ -510,10 +510,13 @@ fn overlay(data: &mut Value, records: &Links) {
     }
 }
 
+fn is_thread_detail(target: t3_chat::Target) -> bool {
+    matches!(target, t3_chat::Target::Thread(raw) if !raw.contains('/'))
+}
+
 // Anchored pages and message expansions cannot establish the current tail.
 fn recent_page(head: &Head, target: t3_chat::Target) -> Option<t3_chat::history::RecentPage> {
-    if head.method != "GET" || !matches!(target, t3_chat::Target::Thread(raw) if !raw.contains('/'))
-    {
+    if head.method != "GET" || !is_thread_detail(target) {
         return None;
     }
     t3_chat::history::RecentPage::parse(head.query.unwrap_or_default())
@@ -581,7 +584,7 @@ fn refresh_history(
     let latest = data["messages"].as_array().ok_or_else(failed)?;
     if let Ok(saved) = saved_history(dir, id)
         && t3_chat::history::saved_tail_matches(&saved, data, page)
-        && !images::needs_backfill(dir, id, link, &saved)
+        && !images::needs_backfill(dir, id, link, &saved, live.and_then(|l| l.bridge_userdata.as_deref()))
     {
         let rows = saved["messages"].as_array().ok_or_else(failed)?;
         let hidden = rows.len() - latest.len();
@@ -661,6 +664,22 @@ fn detached_rows(
 }
 
 pub(super) fn bridge(
+    svc: Option<&SessionService>,
+    head: &Head,
+    target: t3_chat::Target,
+    live: Option<&LiveServices>,
+    read: impl FnOnce() -> Response,
+) -> Response {
+    // Project plain JSON first. Early compression breaks local overlays, and an
+    // early 304 skips snapshot refresh and can retain deleted child links.
+    let response = project_bridge(svc, head, target, live, read);
+    if matches!(head.method, "GET" | "HEAD") && is_thread_detail(target) && response.status == 200 {
+        return tagged_json(head, response.body, "no-store");
+    }
+    response
+}
+
+fn project_bridge(
     svc: Option<&SessionService>,
     head: &Head,
     target: t3_chat::Target,

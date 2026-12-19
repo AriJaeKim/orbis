@@ -29,10 +29,7 @@ fn sessions(dir: &Path) -> SessionService {
     )
 }
 
-#[test]
-fn browser_poll_refreshes_all_pages_and_limits_only_the_detached_response() {
-    let temp = TempDir::new("t3-poll");
-    let dir = temp.path();
+fn owned_poll_setup(dir: &Path) -> (SessionService, LiveServices, rusqlite::Connection) {
     let svc = sessions(dir);
     let mut live = LiveServices::new().with_service_prober(Arc::new(Online));
     live.bridge_userdata = Some(dir.to_owned());
@@ -48,23 +45,82 @@ fn browser_poll_refreshes_all_pages_and_limits_only_the_detached_response() {
     "#).unwrap();
     own(dir, Some(&live), "mcp:1", ThreadPatch::default(), None).unwrap();
 
-    let request = |suffix: &str| {
-        let raw = format!(
-            "GET /v1/integrations/t3/threads/mcp%3A1{suffix} HTTP/1.1\r\nHost: localhost\r\n\r\n"
-        );
-        let head = parse_head(raw.as_bytes()).unwrap();
-        let target = t3_chat::Target::Thread(head.path.rsplit_once("/threads/").unwrap().1);
-        bridge(Some(&svc), &head, target, Some(&live), || {
-            t3_chat::respond(
-                |_, _, _, _, _| panic!("unexpected delivery"),
-                &head,
-                target,
-                Some(&live),
-                None,
-                |_| panic!("unexpected export"),
-            )
-        })
-    };
+    (svc, live, db)
+}
+
+fn owned_poll(svc: &SessionService, live: &LiveServices, suffix: &str, headers: &str) -> Response {
+    let raw = format!(
+        "GET /v1/integrations/t3/threads/mcp%3A1{suffix} HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n"
+    );
+    let head = parse_head(raw.as_bytes()).unwrap();
+    let target = t3_chat::Target::Thread(head.path.rsplit_once("/threads/").unwrap().1);
+    bridge(Some(svc), &head, target, Some(live), || {
+        t3_chat::respond(
+            |_, _, _, _, _| panic!("unexpected delivery"),
+            &head,
+            target,
+            Some(live),
+            None,
+            |_| panic!("unexpected export"),
+        )
+    })
+}
+
+#[test]
+fn owned_poll_encodes_and_revalidates_only_the_final_live_or_detached_history() {
+    let temp = TempDir::new("t3-poll-revalidate");
+    let dir = temp.path();
+    let (svc, live, db) = owned_poll_setup(dir);
+    let text = "large reply ".repeat(1024);
+    db.execute(
+        "UPDATE orchestration_v2_projection_messages SET payload_json=json_object('text',?1)",
+        [&text],
+    ).unwrap();
+    let poll = |headers: &str| owned_poll(&svc, &live, "?max_chars=32768", headers);
+    let gzip = "Accept-Encoding: gzip\r\n";
+    let compressed = poll(gzip);
+    assert_eq!(compressed.status, 200);
+    assert_eq!(compressed.header("Content-Encoding"), Some("gzip"));
+    let tag = compressed.header("ETag").unwrap();
+    assert_eq!(tag, etag(&compressed.body));
+    let decoded: Value = serde_json::from_reader(
+        flate2::read::GzDecoder::new(&compressed.body[..])
+    ).unwrap();
+    assert_eq!(decoded["messages"][0]["content"], text);
+    assert_eq!(saved_history(dir, "mcp:1").unwrap()["messages"][0]["content"], text);
+    let condition = format!("If-None-Match: {tag}\r\n");
+    let revalidate = format!("{gzip}{condition}");
+    let hit = poll(&revalidate);
+    assert_eq!(hit.status, 304);
+    assert_eq!(hit.header("ETag"), Some(tag));
+    assert!(hit.body.is_empty());
+    let plain = poll(&condition);
+    assert_eq!(plain.status, 200);
+    assert_ne!(plain.header("ETag").unwrap(), tag);
+    assert_eq!(serde_json::from_slice::<Value>(&plain.body).unwrap(), decoded);
+
+    db.execute("UPDATE orchestration_v2_projection_threads SET archived_at=1", []).unwrap();
+    let offline = poll(&revalidate);
+    assert_eq!(offline.status, 200);
+    let detached_tag = offline.header("ETag").unwrap();
+    assert_ne!(detached_tag, tag);
+    let data: Value = serde_json::from_reader(flate2::read::GzDecoder::new(&offline.body[..])).unwrap();
+    assert_eq!(data["detached"], true);
+    let hit = poll(&format!("{gzip}If-None-Match: {detached_tag}\r\n"));
+    assert_eq!(hit.status, 304);
+    assert!(hit.body.is_empty());
+    db.execute("UPDATE orchestration_v2_projection_threads SET archived_at=NULL", []).unwrap();
+    let changed = poll(&format!("{gzip}If-None-Match: {detached_tag}\r\n"));
+    assert_eq!(changed.status, 200);
+    assert_eq!(changed.header("ETag"), Some(tag));
+}
+
+#[test]
+fn browser_poll_refreshes_all_pages_and_limits_only_the_detached_response() {
+    let temp = TempDir::new("t3-poll");
+    let dir = temp.path();
+    let (svc, live, db) = owned_poll_setup(dir);
+    let request = |suffix: &str| owned_poll(&svc, &live, suffix, "");
     let detail = |suffix: &str| {
         let response = request(suffix);
         assert_eq!(response.status, 200, "{suffix}");
@@ -546,6 +602,35 @@ fn offline_image_rejects_corrupt_data_and_live_denials_and_expires_removed_refer
     snapshot_now();
     assert!(!archive_path(dir).exists());
     assert_eq!(offline_asset(&svc, "photo", Some(dir)).status, 404);
+}
+
+#[test]
+fn late_attachment_is_saved_when_the_text_and_message_ids_do_not_change() {
+    let temp = TempDir::new("t3-late-image");
+    let dir = temp.path();
+    let svc = sessions(dir);
+    let (live, db) = image_fixture(dir);
+    let source = dir.join("attachments/photo.gif");
+    std::fs::remove_file(&source).unwrap();
+    own(dir, Some(&live), "t", ThreadPatch::default(), None).unwrap();
+    assert!(!archive_path(dir).exists());
+    let page = t3_chat::history::RecentPage::parse("").unwrap();
+    let poll = page.read(&db, "t");
+    let refresh = || {
+        refresh_history(dir, "t", &poll, &page, &links(dir).unwrap()["t"], Some(&live)).unwrap()
+    };
+
+    db.execute("UPDATE orchestration_v2_projection_threads SET title='Late'", []).unwrap();
+    refresh();
+    std::fs::write(&source, b"not a gif").unwrap();
+    refresh();
+    assert!(!archive_path(dir).exists());
+    assert_ne!(links(dir).unwrap()["t"]["original_title"], "Late");
+    std::fs::write(&source, RASTER).unwrap();
+    refresh();
+    std::fs::remove_file(source).unwrap();
+    assert_eq!(offline_asset(&svc, "photo", None).body, RASTER);
+    assert_eq!(offline_asset(&svc, "other", None).status, 503);
 }
 
 #[test]

@@ -3,6 +3,7 @@ use super::daemon_client::{
     WEB_PROMPT_PATH,
 };
 use super::{BadArguments, ToolOutput};
+use fw_contract::thread_api::{MAX_THREAD_ID_LEN, OUTPUT_ID_PATTERN};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
@@ -28,9 +29,9 @@ const SUMMARY_CURSOR_LEN: usize = SUMMARY_OFFSET_LEN + 64;
 
 pub(super) fn tool(name: &str) -> Value {
     match name {
-        "thread_list" => descriptor(name, "List full local threads by default. For metadata pages use view=summary, then pass next_cursor as cursor with the same view, filters and limit.",
+        "thread_list" => descriptor(name, "List full local threads by default. Use view=summary for metadata and include_children=true for child links. Pass next_cursor as cursor with the same view, filters and limit.",
             json!({"project":string(64),"limit":integer(1,1000),"archived":boolean(),
-                "view":{"type":"string","enum":["full","summary"]},
+                "view":{"type":"string","enum":["full","summary"]},"include_children":boolean(),
                 "cursor":{"type":"string","minLength":SUMMARY_CURSOR_LEN,"maxLength":SUMMARY_CURSOR_LEN}}), &[], true, false),
         "thread_read" => descriptor(name, concat!(
             "Read the newest page of a thread (default 12 KiB, oversized messages previewed). ",
@@ -48,8 +49,9 @@ pub(super) fn tool(name: &str) -> Value {
             &["title","provider","model"], false, false),
         "thread_send" => descriptor(name, "Run a prompt in an existing thread with recent history. Wait for the enabled harness to reply.",
             json!({"id":id(),"prompt":string(8192),"effort":string(64)}), &["id","prompt"], false, false),
-        "thread_interrupt" => descriptor(name, "Request interruption of the active prompt for a thread.",
-            json!({"id":id()}), &["id"], false, true),
+        "thread_interrupt" => descriptor(name, "Request interruption of the active prompt. Pass expected_prompt_id to avoid interrupting a replacement turn. Omit it to stop whatever is running.",
+            json!({"id":id(),"expected_prompt_id":{"type":"string","minLength":1,
+                "maxLength":MAX_THREAD_ID_LEN,"pattern":OUTPUT_ID_PATTERN}}), &["id"], false, true),
         "thread_organize" => descriptor(name, "Rename, pin, archive or settle a thread. Settled suppresses automatic recovery. Set false to undo. Supply at least one change.",
             json!({"id":id(),"title":string(256),"pinned":boolean(),"archived":boolean(),"settled":boolean()}), &["id"], false, false),
         _ => unreachable!("unknown thread tool"),
@@ -74,7 +76,11 @@ pub(super) fn handle_call(
             "thread_read" => read_page(&route, args, |path| client.request("GET", path, None)),
             "thread_send" => run_prompt(&client, id, args),
             "thread_launch" => launch(&client, args),
-            "thread_interrupt" => client.request("POST", &format!("{route}/interrupt"), None),
+            "thread_interrupt" => client.request(
+                "POST",
+                &format!("{route}/interrupt"),
+                interrupt_body(args).as_ref(),
+            ),
             "thread_organize" => {
                 let mut patch = args.clone();
                 patch.remove("id");
@@ -83,6 +89,11 @@ pub(super) fn handle_call(
             _ => unreachable!("unknown thread tool"),
         }
     })()))
+}
+
+fn interrupt_body(args: &Map<String, Value>) -> Option<Value> {
+    args.get("expected_prompt_id")
+        .map(|prompt| json!({"expected_prompt_id":prompt}))
 }
 
 fn list_route(args: &Map<String, Value>) -> String {
@@ -95,6 +106,9 @@ fn list_route(args: &Map<String, Value>) -> String {
                 _ => filters.push(format!("{field}={value}")),
             }
         }
+    }
+    if args.get("include_children") == Some(&Value::Bool(true)) {
+        filters.push("include_children=1".into());
     }
     let mut route = String::from("/v1/threads");
     if !filters.is_empty() {
@@ -180,6 +194,11 @@ fn validate_call(name: &str, args: &Map<String, Value>) -> Result<(), BadArgumen
     }
     // Validate the wire format here. The daemon checks the snapshot or thread generation.
     let cursor = args.get("cursor").and_then(Value::as_str);
+    if args.contains_key("include_children")
+        && args.get("view").and_then(Value::as_str) != Some("summary")
+    {
+        return Err(BadArguments("include_children requires view=summary".into()));
+    }
     if args.get("include_delegates") == Some(&Value::Bool(false)) && cursor.is_none() {
         return Err(BadArguments(
             "include_delegates=false requires a history cursor".into(),

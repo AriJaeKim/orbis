@@ -35567,8 +35567,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           wake = done;
           signal.addEventListener("abort", done, { once: true });
         });
-        // The interrupt API takes only a thread ID. Check the original prompt's
-        // durable trace immediately before posting, even after a tab switch.
+        // Recheck the durable trace after navigation. The daemon also checks
+        // the same prompt ID under the lock that signals cancellation.
         let stopping = false;
         const matchesTurn = snap => snap?.found === true && snap.turn?.thread_id === threadId
           && snap.turn.prompt_id === promptId && snap.turn.status === snap.status;
@@ -67047,7 +67047,15 @@ function fwRecentWork(host, work) {
       const revise = rows => rows.flatMap(t => "t3:" + t.id !== id ? [t] : deleting ? [] : [{ ...t, ...result.thread, id: t.id }]);
       t3Page = revise(t3Page);
       t3Snapshot = revise(t3Snapshot);
-      if (deleting) await window.FW_PROJECTS_API?.sync();
+      if (deleting) {
+        forgetT3Transcript(id.slice(3));
+        await window.FW_PROJECTS_API?.sync();
+      } else if (result.thread.title) {
+        const key = id.slice(3);
+        const cached = t3Transcripts.get(key);
+        if (cached) cached.title = result.thread.title;
+        if (currentT3()?.id === key) currentT3().thread.title = result.thread.title;
+      }
       window.__fwT3Threads = bridgeRows();
       t3Render();
     }
@@ -67873,7 +67881,7 @@ function fwRecentWork(host, work) {
     if (signal) init.signal = signal;
     if (poll?.etag) init.headers = { "If-None-Match": poll.etag };
     const response = await fetch(path, init);
-    if (poll && response.status === 304) return null;
+    if (poll?.etag && response.status === 304) return null;
     if (poll) poll.etag = response.headers?.get("ETag");
     const data = await response.json();
     if (!response.ok) {
@@ -70028,6 +70036,20 @@ function fwRecentWork(host, work) {
   const T3_TRANSCRIPT_CACHE_LIMIT = 16;
   const T3_TRANSCRIPT_CACHE_CHARS = 512 * 1024;
   const t3Transcripts = new Map();
+  function forgetT3Transcript(id) {
+    t3Transcripts.delete(id);
+    const chat = currentT3();
+    if (chat?.id !== id) return;
+    // Keep the T3 destination selected until navigation. A late pager,
+    // expansion or send must not resurrect the deleted transcript.
+    chat.removed = true;
+    chat.ranges = [];
+    chat.messages = [];
+    chat.expanded?.clear();
+    chat.etag = chat.snapshot = chat.tail = null;
+    activeChatStream().textContent = "This T3 thread was deleted or is no longer available.";
+    if (srcTagEl) srcTagEl.textContent = "T3 · Unavailable";
+  }
   function t3HistoryPage(data) {
     if (!Array.isArray(data.messages)) throw new Error("Missing T3 transcript");
     return { messages: data.messages, before: typeof data.next_before_id === "string" && data.next_before_id || null };
@@ -70059,12 +70081,12 @@ function fwRecentWork(host, work) {
   }
 
   async function loadEarlierT3(chat, before) {
-    if (currentT3() !== chat || chat.paging || chat.ranges[0].before !== before) return;
+    if (currentT3() !== chat || chat.removed || chat.paging || chat.ranges[0].before !== before) return;
     chat.paging = true;
     try {
       const url = chat.path + "?max_chars=" + T3_MESSAGE_PAGE_CHARS + "&before_id=" + encodeURIComponent(before);
       const data = await readHistory(chat.signal, signal => t3Request(url, null, signal));
-      if (currentT3() !== chat) return;
+      if (currentT3() !== chat || chat.removed) return;
       const page = t3HistoryPage(data);
       if (page.before === before) throw new Error("Stalled T3 cursor");
       const index = chat.ranges.findIndex(p => p.before === before);
@@ -70097,7 +70119,8 @@ function fwRecentWork(host, work) {
     const restoreScroll = chat.snapshot && preserveHistoryScroll(stream, prepend);
     const restore = window.fwThreadTranscript.captureOpen(stream);
     stream.querySelector(".fw-thread-older-bar")?.remove();
-    renderConversation(chat.tid, chat.thread, messages, Array.isArray(data.subagents) ? data.subagents : [], true, data.traces,
+    renderConversation(chat.tid, { ...chat.thread, source: chat.deliveryLabel || chat.sourceLabel }, messages,
+      Array.isArray(data.subagents) ? data.subagents : [], true, data.traces,
       (message, button) => expandT3Message(chat, message, button),
       { total: data.subagents_total, truncated: data.subagents_truncated === true });
     chat.messages = messages;
@@ -70109,7 +70132,7 @@ function fwRecentWork(host, work) {
     chat.snapshot = snapshot;
   }
 
-  function paintNativeT3(chat, { tail, title, model, parent_thread_id }) {
+  function paintNativeT3(chat, { tail, title, model, parent_thread_id, etag }) {
     const page = t3HistoryPage(tail);
     // An ID-only navigation still needs the original title and parent before
     // the first render. An unchanged refresh will leave those nodes in place.
@@ -70117,16 +70140,19 @@ function fwRecentWork(host, work) {
     chat.thread.model ||= model;
     chat.thread.parent_thread_id = Object.hasOwn(tail, "parent_thread_id")
       ? tail.parent_thread_id : chat.thread.parent_thread_id || parent_thread_id;
-    chat.sourceLabel = tail.detached ? "T3 · Detached · Saved history" : "T3";
+    chat.sourceLabel = tail.detached ? "T3 · Detached · Saved history"
+      : tail.snapshot_status === "degraded" ? "T3 · Saved copy may be out of date" : "T3";
     if (srcTagEl) srcTagEl.textContent = chat.deliveryLabel || chat.sourceLabel;
     chat.ranges = chat.paged || chat.paging ? mergeT3History([page, ...chat.ranges]) : [page];
     chat.tail = tail;
     paintT3History(chat);
 
-    // Cache the tail alone. Selection state, uploads and older pages stay local.
+    // Revalidate only the exact tail we painted. Older pages and expansions
+    // stay local to this selection and are never restored from the cache.
+    chat.etag = etag;
     t3Transcripts.delete(chat.id);
     if (chat.snapshot.length <= T3_TRANSCRIPT_CACHE_CHARS) {
-      t3Transcripts.set(chat.id, { ...chat.thread, tail });
+      t3Transcripts.set(chat.id, { ...chat.thread, tail, etag });
       if (t3Transcripts.size > T3_TRANSCRIPT_CACHE_LIMIT) {
         t3Transcripts.delete(t3Transcripts.keys().next().value);
       }
@@ -70134,21 +70160,26 @@ function fwRecentWork(host, work) {
   }
 
   async function refreshNativeT3(chat, force = false) {
+    if (chat.removed) return;
     if (chat.loading) { chat.repaint = true; return; }
     chat.loading = true;
     try {
       const poll = { etag: force ? null : chat.etag };
       const data = await readHistory(chat.signal, signal =>
         t3Request(chat.path + "?max_chars=" + T3_MESSAGE_PAGE_CHARS, null, signal, poll));
-      if (currentT3() !== chat) return;
-      if (data === null) {
+      if (currentT3() !== chat || chat.removed) return;
+      if (data === null && poll.etag && chat.tail) {
         if (srcTagEl) srcTagEl.textContent = chat.deliveryLabel || chat.sourceLabel || "T3";
         return;
       }
-      paintNativeT3(chat, { tail: data });
-      chat.etag = poll.etag;
-    } catch {
-      if (currentT3() !== chat) return;
+      if (data?.id != null && data.id !== chat.id) throw new Error("T3 thread changed");
+      paintNativeT3(chat, { tail: data, etag: poll.etag });
+    } catch (error) {
+      if (currentT3() !== chat || chat.removed) return;
+      if (error?.status === 404 && ["thread_deleted", "t3_thread_not_found"].includes(error.message)) {
+        forgetT3Transcript(chat.id);
+        return;
+      }
       if (!chat.snapshot) {
         const stream = isDockedOrch && orchStream ? orchStream : streamEl;
         stream.textContent = "T3 conversation unavailable. Retrying…";
@@ -70189,8 +70220,8 @@ function fwRecentWork(host, work) {
     try {
       const full = await readHistory(chat.signal, signal => t3Request(chat.path + "/messages/" + encodeURIComponent(mid), null, signal));
       if (typeof full.content !== "string") throw new Error("Missing T3 message");
+      if (currentT3() !== chat || chat.removed) return;
       (chat.expanded ??= new Map()).set(mid, full);
-      if (currentT3() !== chat) return;
       if (chat.loading) chat.repaint = true;
       else await refreshNativeT3(chat, true);
     } catch {
@@ -70321,7 +70352,7 @@ function fwRecentWork(host, work) {
   }
 
   window.__fwReplyT3 = async (chat, message, attachments = [], mode = "auto") => {
-    if (currentT3() !== chat || chat.sending || pendingT3Replies.has(chat.id) || (!message && !attachments.length)) return false;
+    if (currentT3() !== chat || chat.removed || chat.sending || pendingT3Replies.has(chat.id) || (!message && !attachments.length)) return false;
     const uploadIds = attachments.map(item => item?.upload_id);
     if (uploadIds.some(id => !id)) {
       window.alert("T3 needs uploaded files. Remove the attachment and try a smaller PNG or JPEG.");
@@ -70410,7 +70441,7 @@ function fwRecentWork(host, work) {
       pendingT3Replies.delete(chat.id);
       chat.sending = false;
     }
-    if (currentT3() === chat) {
+    if (currentT3() === chat && !chat.removed) {
       chat.deliveryLabel = label;
       if (srcTagEl) srcTagEl.textContent = label;
       refreshNativeT3(chat);

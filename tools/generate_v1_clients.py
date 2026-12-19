@@ -101,7 +101,7 @@ def contract_types(spec, routes):
     output += 'import type * as Work from "./v1-work";\n'
     output += 'import type * as Onboarding from "./v1-onboarding";\n'
     output += 'import type * as Approvals from "./v1-approvals";\n'
-    work = HEADER + 'import type { TaskPacket } from "./v1-delegation";\n'
+    work = HEADER + 'import type { Delegate, TaskPacket } from "./v1-delegation";\n'
     output += 'import type * as Threads from "./v1-threads";\n'
     threads = HEADER + 'import type { ThreadMessage, ThreadRecord } from "./v1-work";\n'
     memory = delegation = onboarding = approvals = HEADER
@@ -120,7 +120,8 @@ def contract_types(spec, routes):
             delegation += definition
             output += f"export type {name} = Delegation.{name};\n"
         elif name.startswith(("T3", "Turn", "Dependency", "Settlement", "ThreadAppend", "ThreadAssistant",
-                              "ThreadReceipt", "ThreadSummary", "ThreadList", "ThreadOutput")):
+                              "ThreadReceipt", "ThreadSummary", "ThreadList", "ThreadOutput",
+                              "ThreadInterrupt", "ThreadTool")):
             threads += definition
             output += f"export type {name} = Threads.{name};\n"
         elif name.startswith(("AdHoc", "Backlog", "Prompt", "RagEngine", "Thread")) or "Schedule" in name or name in {
@@ -309,7 +310,7 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
                 f'    if (args.length === 1) return args[0]("{verb}", V1_ROUTES.{name});\n'
                 f'    return args[0]("{verb}", withQuery(V1_ROUTES.{name}, args[1])); }},\n'
             )
-        if name in queries or name in {"getMediaLocal", "getThreadOutput", "postThreadsIdMessages"} or path.startswith("/v1/integrations/t3/threads"):
+        if name in queries or name in {"getMediaLocal", "getThreadOutput", "postThreadsIdMessages", "postThreadsIdInterrupt"} or path.startswith("/v1/integrations/t3/threads"):
             threads += "".join("  " + line for line in method.splitlines(keepends=True))
         else:
             client += method

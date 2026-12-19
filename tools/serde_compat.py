@@ -26,13 +26,10 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from runpy import run_path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-try:
-    from tools.ratchet_history import matches_pin
-finally:
-    sys.path.pop(0)
+matches_pin = run_path(str(ROOT / "tools" / "ratchet_history.py"))["matches_pin"]
 
 POLICY_PATH = "tests/fixtures/store_compat/policy.json"
 POLICY_FILE = ROOT / POLICY_PATH

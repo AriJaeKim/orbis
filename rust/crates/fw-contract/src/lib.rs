@@ -243,6 +243,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", "/v1/rag/engine", Operator, "Select the search engine", true),
     route("POST", "/v1/prompt", Ui, "Send a prompt", true),
     route("GET", "/v1/threads/{id}", Ui, "Read a thread page, preview one message or export the full thread", true),
+    route(POST, thread_api::INTERRUPT, Ui, "Request interruption of the current or specified active prompt", true),
     route(POST, thread_api::MESSAGES, Ui, "Append a message and return the thread or a receipt", true),
     route("PATCH", "/v1/threads/{id}", Ui, "Update thread metadata", true),
     route("DELETE", "/v1/threads/{id}", Ui, "Delete a thread", true),

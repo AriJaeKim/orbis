@@ -171,6 +171,68 @@ test("both Markdown renderers use authenticated media and never emit a rejected 
   assert.deepEqual(media, ["/v1/media/local?path=out%2Fplot%201.png"]);
 });
 
+test("reopening a T3 thread validates its cached tail and preserves the mounted image on a 304", async t => {
+  const etag = '"tail-a"';
+  const pending = Promise.withResolvers();
+  let reads = 0;
+  const { ctx, stream, media, ids, calls, t3, open } = await client(t, url => {
+    if (url.includes("main-console")) return main([]);
+    if (++reads === 1) return {
+      ...reply({ id: "a/b", messages: [{message_id: "m", content: image}], snapshot_status: "degraded" }),
+      headers: { get: () => etag }
+    };
+    return pending.promise;
+  });
+  await t3();
+  await tick();
+  assert.match(ctx.srcTagEl.textContent, /saved copy.*out of date/i);
+  await open();
+  const reopened = t3();
+  await tick();
+  assert.deepEqual(ids(), ["m"]);
+  const thumbnail = stream.querySelector("img");
+  assert.ok(thumbnail);
+  const readsBefore = media.length;
+  assert.equal(calls.at(-1).init.headers?.["If-None-Match"], etag);
+  pending.resolve({ status: 304, json: () => assert.fail("unexpected 304 parse") });
+  await reopened;
+  assert.equal(stream.querySelector("img"), thumbnail);
+  assert.equal(media.length, readsBefore);
+  assert.match(ctx.srcTagEl.textContent, /saved copy.*out of date/i);
+});
+
+test("a failed T3 refresh keeps the last good tail, but deletion drops it and ignores old page completions", async t => {
+  const page = Promise.withResolvers(), reopen = Promise.withResolvers();
+  let next = { ...reply({ messages: [{message_id: "live", content: "saved reply"}], next_before_id: "live" }),
+    headers: { get: () => '"latest"' } };
+  const { ctx, stream, calls, ids, older, open, t3 } = await client(t, url => {
+    if (url.includes("main-console")) return main([]);
+    return url.endsWith("before_id=live") ? page.promise : next;
+  });
+  await t3();
+  next = reply({error: {code: "t3_offline"}}, 503);
+  await ctx.refreshNativeT3(ctx.currentT3());
+  assert.deepEqual(ids(), ["live"]);
+  assert.match(ctx.srcTagEl.textContent, /Refresh failed/);
+  older().click();
+  await tick();
+  next = reply({error: {code: "thread_deleted"}}, 404);
+  await ctx.refreshNativeT3(ctx.currentT3());
+  assert.doesNotMatch(stream.textContent, /saved reply/);
+  assert.match(stream.textContent, /deleted/i);
+  page.resolve(reply({messages: [{message_id: "old", content: "old reply"}]}));
+  await tick();
+  assert.deepEqual(ids(), []);
+  await open();
+  next = reopen.promise;
+  const again = t3();
+  assert.doesNotMatch(stream.textContent, /saved reply|old reply/);
+  assert.equal(calls.at(-1).init.headers?.["If-None-Match"], undefined);
+  reopen.resolve(reply({messages: [{message_id: "new", content: "reopened"}]}));
+  await again;
+  assert.deepEqual(ids(), ["new"]);
+});
+
 test("T3 bridges a gap after more than ten new messages, then expires the old cursor without losing the poll", async t => {
   const range = (a, b) => ({ next_before_id: String(a),
     messages: Array.from({ length: b - a + 1 }, (_, i) => ({ message_id: String(a + i), content: String(a + i) })) });

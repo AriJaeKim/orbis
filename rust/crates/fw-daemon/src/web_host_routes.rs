@@ -303,7 +303,7 @@ mod prompt_budget;
 #[cfg(windows)]
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Maximum length of a `thread_id` accepted by `GET /api/thread-output`.
-pub const MAX_THREAD_ID_LEN: usize = 128;
+pub use fw_contract::thread_api::MAX_THREAD_ID_LEN;
 /// Maximum number of messages returned by `GET /api/thread-output`.
 pub const MAX_THREAD_OUTPUT_MESSAGES: usize = 200;
 /// Maximum total serialized message content bytes returned by `GET /api/thread-output`.

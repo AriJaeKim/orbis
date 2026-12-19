@@ -13,8 +13,40 @@ pub const T3_THREAD: &str = "/v1/integrations/t3/threads/{id}";
 pub const T3_SEND: &str = "/v1/integrations/t3/threads/{id}/send";
 pub const T3_MESSAGE: &str = "/v1/integrations/t3/threads/{id}/messages/{message_id}";
 pub const T3_OUTPUTS: &str = "/v1/integrations/t3/outputs";
+pub const INTERRUPT: &str = "/v1/threads/{id}/interrupt";
 pub const MESSAGES: &str = "/v1/threads/{id}/messages";
 pub const THREAD_OUTPUT: &str = "/v1/thread-output";
+pub const MAX_THREAD_ID_LEN: usize = 128;
+pub const OUTPUT_ID_PATTERN: &str = r"^(?!\.$)(?!.*\.\.)[a-zA-Z0-9:_.-]+$";
+
+/// Thread output and prompt trace IDs share the same bounded ASCII grammar.
+#[must_use]
+pub fn is_valid_thread_output_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > MAX_THREAD_ID_LEN {
+        return false;
+    }
+    if id.contains("..") || id == "." {
+        return false;
+    }
+    id.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.'))
+}
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadInterruptRequest {
+    /// Only stop this accepted prompt. An empty body or {} targets the current prompt.
+    #[serde(default)]
+    #[schemars(with = "String", extend("pattern" = OUTPUT_ID_PATTERN, "minLength" = 1, "maxLength" = MAX_THREAD_ID_LEN))]
+    pub expected_prompt_id: Option<String>,
+}
+
+#[derive(JsonSchema)]
+pub struct ThreadInterruptResponse {
+    pub thread_id: String,
+    #[schemars(extend("const" = true))]
+    pub interrupt_requested: bool,
+}
 
 #[derive(JsonSchema)]
 pub struct ThreadOutputMessage {
@@ -106,6 +138,17 @@ pub struct ThreadAssistantTrace {
 }
 
 #[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadToolResult {
+    pub project_id: String,
+    #[schemars(extend("pattern" = r"\S"))]
+    pub tool: String,
+    pub exit_status: Option<i32>,
+    pub verdict: Option<String>,
+    pub stderr: Option<String>,
+}
+
+#[derive(JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum ThreadAppendRequest {
     Plain {
@@ -130,6 +173,18 @@ pub enum ThreadAppendRequest {
         #[schemars(extend("const" = "receipt"))]
         response_view: String,
         metadata: ThreadAssistantTrace,
+    },
+    ToolOutput {
+        #[schemars(extend("const" = "assistant"))]
+        role: String,
+        content: String,
+        #[serde(default)]
+        #[schemars(extend("const" = false))]
+        partial: bool,
+        #[serde(default)]
+        #[schemars(with = "String", extend("enum" = ["full", "receipt"], "default" = "full"))]
+        response_view: Option<String>,
+        tool_result: ThreadToolResult,
     },
 }
 
@@ -230,6 +285,10 @@ pub struct T3RecentOutput {
 
 #[derive(JsonSchema)]
 pub struct T3ThreadSummary {
+    pub parent_thread_id: Option<String>,
+    pub pinned: Option<bool>,
+    pub archived: Option<bool>,
+    pub starred: Option<bool>,
     #[schemars(extend("const" = "t3"))]
     pub source: String,
     pub id: String,
@@ -245,8 +304,35 @@ pub struct T3ThreadSummary {
 }
 
 #[derive(JsonSchema)]
+pub struct T3DetachedSummary {
+    #[schemars(extend("const" = "t3"))]
+    pub source: String,
+    pub id: String,
+    pub title: String,
+    #[schemars(extend("const" = "detached"))]
+    pub status: String,
+    #[schemars(extend("const" = true))]
+    pub detached: bool,
+    pub project_id: Option<String>,
+    pub pinned: Option<bool>,
+    pub archived: Option<bool>,
+    pub starred: Option<bool>,
+}
+
+#[derive(JsonSchema)]
+#[serde(untagged)]
+#[schemars(inline)]
+pub enum T3ThreadListItem {
+    Live(T3ThreadSummary),
+    Detached(T3DetachedSummary),
+}
+
+#[derive(JsonSchema)]
 pub struct T3ThreadsResponse {
-    pub threads: Vec<T3ThreadSummary>,
+    #[serde(default)]
+    #[schemars(with = "bool", extend("const" = true))]
+    pub detached: Option<bool>,
+    pub threads: Vec<T3ThreadListItem>,
     pub next_offset: Nullable<u64>,
 }
 
@@ -300,6 +386,13 @@ pub struct T3Trace {
 
 #[derive(JsonSchema)]
 pub struct T3ThreadResponse {
+    /// The live read succeeded, but the saved copy could not be refreshed.
+    #[serde(default)]
+    #[schemars(with = "String", extend("const" = "degraded"))]
+    pub snapshot_status: Option<String>,
+    #[serde(default)]
+    #[schemars(with = "bool", extend("const" = true))]
+    pub detached: Option<bool>,
     #[schemars(extend("const" = "t3"))]
     pub source: String,
     pub id: String,
@@ -367,8 +460,8 @@ fn thread_parameters(path: &str, operation: &mut BTreeMap<&str, Value>) {
         THREAD_OUTPUT => params.push(json!({
             "name":"id", "in":"query", "required":true,
             "description":"Pass the literal thread ID. URL-encode it once.",
-            "schema":{"type":"string", "minLength":1, "maxLength":128,
-                "pattern":r"^(?!\.$)(?!.*\.\.)[a-zA-Z0-9:_.-]+$"}
+            "schema":{"type":"string", "minLength":1, "maxLength":MAX_THREAD_ID_LEN,
+                "pattern":OUTPUT_ID_PATTERN}
         })),
         "/v1/threads" => {
             operation.insert("description", concat!(
@@ -392,6 +485,10 @@ fn thread_parameters(path: &str, operation: &mut BTreeMap<&str, Value>) {
             let cursor = params.iter_mut().find(|p| p["name"] == "cursor").unwrap();
             cursor["schema"]["pattern"] = json!(hex);
             cursor["description"] = json!("Pass older_cursor unchanged, an opaque hex token for this thread.");
+            params.push(query("include_delegates", json!({
+                "type":"integer","enum":[0],
+                "description":"Omit repeated delegate details on older pages. Requires cursor and excludes preview."
+            })));
         }
         T3_THREADS => params.push(query("offset", json!({"type":"integer","minimum":0,"maximum":u32::MAX}))),
         T3_THREAD => {
@@ -439,6 +536,10 @@ pub fn describe(
             thread_parameters(route.path, operation);
             return;
         }
+        ("POST", INTERRUPT) => (
+            Some(content::<ThreadInterruptRequest>(schemas)),
+            content::<ThreadInterruptResponse>(schemas),
+        ),
         ("POST", MESSAGES) => (
             Some(content::<ThreadAppendRequest>(schemas)),
             content::<ThreadAppendResponse>(schemas),
@@ -471,11 +572,17 @@ pub fn describe(
         {"bearerAuth":[]}, {"sessionCookie":[]}, {"stagingSessionCookie":[]}
     ]));
     if let Some(body) = request {
-        operation.insert("requestBody", json!({"required":true,"content":body}));
+        operation.insert("requestBody", json!({"required":route.path != INTERRUPT,"content":body}));
     }
     let responses = operation.get_mut("responses").unwrap();
     responses["2XX"]["content"] = response;
     responses["default"] = json!({"description":"Daemon error","content":content::<ErrorEnvelope>(schemas)});
+    if route.path == INTERRUPT {
+        responses["202"] = responses["2XX"].clone();
+        responses["202"]["description"] = json!("Cancellation requested. Wait for the trace to confirm termination.");
+        responses["409"] = responses["default"].clone();
+        responses["409"]["description"] = json!("No active prompt, or the active prompt differs from expected_prompt_id. No interruption requested.");
+    }
     if route.path == MESSAGES {
         responses["201"] = responses["2XX"].clone();
         responses["201"]["description"] = json!("Message appended. Full thread by default, receipt on request.");

@@ -32,6 +32,13 @@ fn references(detail: &Value) -> impl Iterator<Item = &str> {
         .filter_map(|item| item["id"].as_str().filter(|id| t3_chat::attachment_id(id)))
 }
 
+fn candidates(detail: &Value) -> impl Iterator<Item = &str> {
+    let mut seen = std::collections::BTreeSet::new();
+    references(detail)
+        .filter(move |id| seen.insert(*id))
+        .take(MAX_IMAGES)
+}
+
 pub(super) fn public_row(link: &Value) -> Value {
     let mut row = link.clone();
     if let Some(fields) = row.as_object_mut() {
@@ -70,11 +77,7 @@ pub(super) fn prepare(
 ) -> Option<Vec<u8>> {
     let mut index = serde_json::Map::new();
     let mut data = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for id in references(detail)
-        .filter(|id| seen.insert(*id))
-        .take(MAX_IMAGES)
-    {
+    for id in candidates(detail) {
         let image = match t3_attachments::live_image(id, userdata) {
             Ok(Some(image)) => Some(image),
             Ok(None) => read_image(dir, thread, &link[INDEX][id]),
@@ -82,7 +85,7 @@ pub(super) fn prepare(
         };
         let Some((_, bytes)) = image else { continue };
         if bytes.len() > MAX_ARCHIVE_BYTES - data.len() {
-            break;
+            continue;
         }
         index.insert(
             id.to_owned(),
@@ -119,14 +122,29 @@ pub(super) fn persist(dir: &Path, thread: &str, data: &[u8]) -> std::io::Result<
     storage::atomic_private_local(&path(dir, thread), data)
 }
 
-pub(super) fn needs_backfill(dir: &Path, thread: &str, link: &Value, detail: &Value) -> bool {
-    match link.get(INDEX).and_then(Value::as_object) {
-        None => references(detail).next().is_some(),
-        Some(index) => {
-            !index.is_empty()
-                && !storage::regular_exists_no_follow(&path(dir, thread)).unwrap_or(false)
-        }
+pub(super) fn needs_backfill(
+    dir: &Path,
+    thread: &str,
+    link: &Value,
+    detail: &Value,
+    userdata: Option<&Path>,
+) -> bool {
+    let Some(index) = link.get(INDEX).and_then(Value::as_object) else {
+        return references(detail).next().is_some();
+    };
+    if !index.is_empty() && !storage::regular_exists_no_follow(&path(dir, thread)).unwrap_or(false) {
+        return true;
     }
+    let Some(source) = userdata else { return false };
+    if index.len() >= MAX_IMAGES {
+        return false;
+    }
+    let remaining = index.values().fold(MAX_ARCHIVE_BYTES as u64, |remaining, entry| {
+        remaining.saturating_sub(entry["len"].as_u64().unwrap_or(0))
+    });
+    remaining > 0 && candidates(detail).any(|id| {
+        !index.contains_key(id) && t3_attachments::ready_for_archive(id, source, remaining)
+    })
 }
 
 pub(super) fn lookup(svc: &SessionService, id: &str) -> Option<t3_attachments::Image> {

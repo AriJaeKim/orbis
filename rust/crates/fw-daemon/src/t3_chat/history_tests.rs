@@ -90,7 +90,7 @@ fn saved_expansion_recovers_40k_ending_and_matches_live_metadata() {
     assert_eq!(full["content"], text);
     assert_eq!(full["truncated"], false);
     let live_full = Request::Message(THREAD.into(), NESTED.into())
-        .read(&db, &parse_head(b"GET /t HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap())
+        .read(&db)
         .unwrap();
     assert_eq!(
         full,
