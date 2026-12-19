@@ -177,7 +177,17 @@ function fwOnReconnect(recover) {
       return origFetch(window.fwLivePath + "?demo=1", init);
     }
     const res = await origFetch(input, init);
-    if (res.status !== 401 || document.getElementById?.("fwAuthLoginOverlay")) return res;
+    function notifyProvider(response) {
+      if (response.status === 401) {
+        const target = new URL(input?.url ?? input, document.baseURI || location.origin);
+        if (target.origin === location.origin && target.pathname.startsWith("/v1/providers/")) {
+          const banner = document.getElementById?.("fwxProviderUnlock");
+          if (banner) banner.hidden = false;
+        }
+      }
+      return response;
+    }
+    if (res.status !== 401 || document.getElementById?.("fwAuthLoginOverlay")) return notifyProvider(res);
     const url = new URL(input?.url ?? input, document.baseURI || location.origin);
     // A failed login or reset consumes a credential attempt. Never replay it.
     if (url.origin !== location.origin || !/^\/(api|v1)\//.test(url.pathname) || url.pathname.startsWith("/v1/auth/")) return res;
@@ -187,7 +197,7 @@ function fwOnReconnect(recover) {
     if (fwDemoActive()) return res;
     const retry = refreshed ? await origFetch(input, init) : res;
     if (retry.status === 401 && typeof window.__fwCheckAuthGate === "function") window.__fwCheckAuthGate();
-    return retry;
+    return notifyProvider(retry);
   };
 })();
 </script>
@@ -47112,6 +47122,15 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     return /win/i.test(ua) ? "ps" : "sh";
   }
 
+  function providerErrorText(value) {
+    const detail = value?.error ?? value;
+    for (const text of [detail?.message, detail?.code, value?.message, detail]) {
+      if (typeof text === "string" && text.trim()) return text;
+    }
+    return JSON.stringify(detail) || "Unknown error";
+  }
+  root.fwProviderErrorText = providerErrorText;
+
   function runFailure(providerId, error) {
     return { ok: false, provider: providerId, status: null, steps: [], next: null, error: error };
   }
@@ -47126,9 +47145,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }).then(function (res) {
       return res.json().catch(function () { return null; }).then(function (body) {
         if (res.ok && body && Array.isArray(body.steps)) return body;
-        var code = body && body.error;
+        var code = body?.error?.code || body?.error;
         var hint = res.status === 404 ? " · restart the Fleet Watch server to load Run as Script" : "";
-        return runFailure(providerId, RUN.errors[code] || (code ? String(code) : "HTTP " + res.status) + hint);
+        return runFailure(providerId, (Object.hasOwn(RUN.errors, code) && RUN.errors[code]) || (body ? providerErrorText(body) : "HTTP " + res.status) + hint);
       });
     }, function (err) {
       return runFailure(providerId, "Server unreachable: " + (err && err.message ? err.message : String(err)));
@@ -47157,7 +47176,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     });
     var tone = r.error ? "fw4-bad" : r.ok ? "fw4-ok" : "fw4-warn";
     var parts = [];
-    if (r.error) parts.push(r.error);
+    if (r.error) parts.push(providerErrorText(r));
     else {
       parts.push(RUN.statusText[r.status] || String(r.status || "Unknown"));
       if (r.next) parts.push(r.next);
@@ -50157,10 +50176,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     if (FWX_DEMO) { authState = JSON.parse(JSON.stringify(DEMO_AUTH)); authErr = null; renderQuick(); return; }
     try {
       const res = await fetch("/v1/providers/auth", { cache: "no-store" });
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      const body = await res.json();
+      const body = await res.json().catch(() => null);
+      if (!res.ok || body?.error) throw new Error(body?.error ? window.fwProviderErrorText(body) : "HTTP " + res.status);
       if (!body || typeof body !== "object") throw new Error("bad response");
       authState = body; authErr = null;
+      if ($("fwxProviderUnlock")) $("fwxProviderUnlock").hidden = true;
     } catch (err) {
       authState = null; authErr = String(err && err.message || err);
     }
@@ -50193,8 +50213,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     } else {
       try {
         const res = await fetch("/v1/providers/test", { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider: id }) });
+        r = await res.json().catch(() => null);
+        if (r?.error) throw new Error(window.fwProviderErrorText(r));
         if (!res.ok) throw new Error("HTTP " + res.status + (res.status === 404 ? " · endpoint not on this server build" : ""));
-        r = await res.json();
       } catch (err) {
         r = { ok: false, status: null, message: "Test failed: " + (err && err.message || err) };
       }
@@ -50212,7 +50233,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     btn.disabled = false; btn.textContent = "Test Connection";
     if (out) {
       out.dataset.tone = r && r.ok ? "ok" : "bad";
-      out.textContent = (r && r.ok ? "✓ " : "✕ ") + (r && r.message ? r.message : "No response") + (r && typeof r.latency_ms === "number" ? " · " + r.latency_ms + " ms" : "");
+      out.textContent = (r && r.ok ? "✓ " : "✕ ") + (r && r.message ? window.fwProviderErrorText(r.message) : "No response") + (r && typeof r.latency_ms === "number" ? " · " + r.latency_ms + " ms" : "");
     }
   }
 
@@ -50341,6 +50362,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const shell = document.createElement("div");
     shell.id = "fwxProvShell";
     shell.innerHTML =
+      '<div id="fwxProviderUnlock" role="alert" hidden>Provider access requires authorization. <button type="button" class="mini-btn" id="fwxUnlockBtn">Sign in / Unlock</button><p>New host? Only the host owner can set up access. On that computer, run <code>fleet-watch auth status</code>. If disabled, supply a password through redirected standard input to <code>fleet-watch auth init</code>, save the recovery codes privately, then refresh and sign in as owner. Remote registration is unavailable.</p></div>' +
       '<div class="segmented fwx-subtabs" role="tablist" aria-label="Providers view">' +
       '<button class="seg-btn" type="button" role="tab" id="fwxTabQuick" aria-controls="fwxPaneQuick" data-fwx-subtab="quick">Quick Connect</button>' +
       '<button class="seg-btn" type="button" role="tab" id="fwxTabAdv" aria-controls="fwxPaneAdv" data-fwx-subtab="advanced">Advanced Granularity</button></div>' +
@@ -50375,6 +50397,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     shell.addEventListener("click", (ev) => {
       const t = ev.target.closest("button"); if (!t || !shell.contains(t)) return;
       if (t.dataset.fwxSubtab) return setSub(t.dataset.fwxSubtab);
+      if (t.id === "fwxUnlockBtn") {
+        $("closeSettingsBtn").click();
+        window.__fwCheckAuthGate?.();
+        $("fwAuthLoginOverlay")?.querySelector("input")?.focus();
+        return;
+      }
       if (t.id === "fwxQuickRefresh") return loadAuth();
       if (t.dataset.apiAction) return saveApiProfile(t);
       if (t.dataset.fwxTest) return testProvider(t.dataset.fwxTest, t);
