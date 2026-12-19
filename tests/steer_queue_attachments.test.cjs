@@ -1,180 +1,366 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const fs = require("node:fs");
-const path = require("node:path");
+const { html, section, makeEl, activeReceipt, mountComposer, nativeQueue } = require("./steer_queue_fixture.cjs");
 
-const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
-const MODE_KEY = "fw_send_mode_v1";
-const QUEUE_KEY = "fw_followup_queue_v1";
+test("native follow-ups keep each enqueue route and pause FIFO until the original controls are restored", async () => {
+  const m = nativeQueue();
+  m.setDraft("first");
+  m.submit();
+  const route = m.win.__fwComposerSnapshot(true).route;
+  m.state.clarify = true;
+  m.setDraft("second");
+  m.submit();
+  const [first, second] = m.storedItems();
+  assert.equal(first.intent.route, route);
+  assert.notEqual(first.intent.route, second.intent.route);
+  assert.equal(m.qList.children[1].children[1].children[0].disabled, true);
+  m.ctx.running = false;
+  await m.queue.tryDrain();
+  assert.equal(m.qResume.hidden, false);
+  m.state.clarify = false;
+  for (const [owner, key] of [[m.fields, "composerFamily"], [m.fields, "composerModel"],
+    [m.fields, "composerEffort"], [m.state.delegation, "agentCount"], [m.state.delegation, "mode"]]) {
+    const original = owner[key];
+    owner[key] = "changed";
+    m.qResume.click();
+    await m.fireTimers();
+    assert.equal(m.calls.dispatches.length, 0, key);
+    owner[key] = original;
+  }
+  m.qResume.click();
+  await m.fireTimers();
+  assert.deepEqual(m.calls.dispatches.map(d => d.text), ["first"]);
+  assert.equal(m.calls.dispatches[0].opts.targetThreadId, "t1");
+  assert.equal(m.calls.dispatches[0].opts.route, route);
+  await m.fireTimers();
+  await m.queue.tryDrain();
+  assert.deepEqual(m.storedItems().map(i => i.id), [second.id]);
+  m.state.clarify = true;
+  m.qResume.click();
+  await m.fireTimers();
+  await m.queue.tryDrain();
+  assert.deepEqual(m.calls.dispatches.map(d => d.text), ["first", "second"]);
+});
 
-function section(startMarker, endMarker) {
-  const s = html.indexOf(startMarker);
-  const e = html.indexOf(endMarker, s);
-  assert.ok(s >= 0 && e > s, `missing section: ${startMarker}`);
-  return html.slice(s, e);
-}
-
-function steerQueueSource() {
-  return html.split('<script id="fwSteerQueueScript">')[1].split("</script>")[0];
-}
-
-function makeEl(tag = "div") {
-  const listeners = {};
-  const attrs = {};
-  const classes = new Set();
-  const el = {
-    tag, children: [], dataset: {}, hidden: false, disabled: false,
-    title: "", textContent: "", innerHTML: "", value: "", id: "", type: "",
-    classList: {
-      toggle(name, on) { if (on === undefined ? !classes.has(name) : on) classes.add(name); else classes.delete(name); },
-      add(...names) { names.forEach((n) => classes.add(n)); },
-      remove(...names) { names.forEach((n) => classes.delete(n)); },
-      contains(name) { return classes.has(name); }
-    },
-    set className(v) { classes.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
-    get className() { return [...classes].join(" "); },
-    setAttribute(k, v) { attrs[k] = String(v); },
-    getAttribute(k) { return k in attrs ? attrs[k] : null; },
-    append(...nodes) { el.children.push(...nodes); },
-    appendChild(node) { el.children.push(node); return node; },
-    replaceChildren(...nodes) { el.children = nodes; },
-    insertBefore(node, ref) {
-      const i = el.children.indexOf(ref);
-      assert.ok(i >= 0, "insertBefore reference must be a direct child");
-      el.children.splice(i, 0, node);
-    },
-    addEventListener(type, fn, capture) { (listeners[type] = listeners[type] || []).push({ fn, capture: Boolean(capture) }); },
-    dispatchEvent(ev) { (listeners[ev.type] || []).forEach((l) => l.fn(ev)); return true; },
-    click() { el.dispatchEvent({ type: "click" }); },
-    querySelector(sel) { return sel === ".orch-compose-card" ? el.card || null : null; }
+test("30 thread queues drain independently and preserve FIFO across navigation and rerenders", async () => {
+  const m = nativeQueue({ running: false });
+  const keys = Array.from({ length: 30 }, (_, i) => "t" + i);
+  const pending = new Map();
+  const sent = [];
+  m.win.__fwOrchDispatchPrompt = (text, { targetThreadId, promptId }) => {
+    sent.push([targetThreadId, text]);
+    const receipt = { ok: true, thread_id: targetThreadId, prompt_id: promptId };
+    if (text === "second") return receipt;
+    const gate = Promise.withResolvers();
+    pending.set(targetThreadId, () => gate.resolve(receipt));
+    return gate.promise;
   };
-  el.listeners = listeners;
-  return el;
-}
-
-function mountComposer({ savedMode = "auto", initialQueue = null, running = true, thread = "t1" } = {}) {
-  const local = new Map(savedMode ? [[MODE_KEY, savedMode]] : []);
-  const session = new Map(initialQueue ? [[QUEUE_KEY, JSON.stringify(initialQueue)]] : []);
-  const form = makeEl("form");
-  const card = makeEl();
-  form.card = card;
-  form.children.push(card);
-  const draft = makeEl("textarea");
-  const send = makeEl("button");
-  const stopInlineBtn = makeEl("button");
-  stopInlineBtn.hidden = true;
-  const byId = { orchCompose: form, orchDraft: draft, orchSend: send, orchStopInlineBtn: stopInlineBtn };
-
-  const state = { attachments: [], attachmentUploads: 0 };
-  const calls = { steer: [], toasts: [], dispatches: [], revoked: [], submitted: 0 };
-  const timers = new Map();
-
-  const win = {
-    ...makeEl(),
-    __fwActiveChatThreadId: thread,
-    __fwOrchRunningThreadId: thread,
-    __fwOrchIsRunning: () => ctx.running,
-    __fwOrchIsRunningHere: () => ctx.running,
-    __fwCurrentT3: () => null,
-    __fwOrchSteer: (text) => { calls.steer.push(text); return true; },
-    __fwOrchDispatchPrompt: async (text, opts) => {
-      calls.dispatches.push({ text, opts });
-      return { ok: true };
-    },
-    showToast: (msg) => calls.toasts.push(msg),
-    clearTimeout(fn) { timers.delete(fn); },
-    setTimeout(fn, ms) { timers.set(fn, ms); return fn; }
-  };
-
-  const syncButtonsSrc = section("function syncRunningComposerButtons()", "// `threadId` names the thread");
-  const attachHelpersSrc = section(
-    "window.__fwHasComposerAttachments =",
-    "function renderAttachments()"
-  ) + "\nfunction renderAttachments() { window.__fwSyncComposerButtons?.(); window.__fwSteerQueue?.render?.(); }\n";
-
-  const ctx = vm.createContext({
-    window: win,
-    document: { getElementById: (id) => byId[id] || null, createElement: makeEl },
-    localStorage: { getItem: (k) => (local.has(k) ? local.get(k) : null), setItem: (k, v) => local.set(k, String(v)) },
-    sessionStorage: {
-      getItem: (k) => (session.has(k) ? session.get(k) : null),
-      setItem: (k, v) => session.set(k, String(v)),
-      removeItem: (k) => session.delete(k)
-    },
-    URL: { revokeObjectURL: (u) => calls.revoked.push(u) },
-    Event: function (type) { this.type = type; },
-    fwVisibleInterval() {},
-    fwOnReconnect() {},
-    fwTimedRequest(ms, run) { return run(); },
-    running,
-    demoRunning: false,
-    liveRunning: () => ctx.running,
-    send,
-    stopInlineBtn,
-    draft,
-    state
-  });
-
-  vm.runInContext(
-    syncButtonsSrc + "\nwindow.__fwSyncComposerButtons = syncRunningComposerButtons;\n" + attachHelpersSrc,
-    ctx
-  );
-  vm.runInContext(steerQueueSource(), ctx);
-  draft.addEventListener("input", () => win.__fwSyncComposerButtons());
-  win.__fwSyncComposerButtons();
-
-  const bar = form.children[0];
-  const qHead = bar.children[0];
-  const qTitle = qHead.children[0];
-  const qResume = qHead.children[1];
-  const qList = bar.children[1];
-  const row = bar.children[2];
-  const hint = row.children[1];
-  const altBtn = row.children[2];
-
-  function setDraft(text) {
-    draft.value = text;
-    draft.dispatchEvent({ type: "input" });
+  for (const key of keys) {
+    m.win.__fwActiveChatThreadId = key;
+    m.queue.addFollowUp(key, "first");
+    m.queue.addFollowUp(key, "second");
+    m.queue.onStateChange();
   }
-  function setAttachments(items) {
-    state.attachments = items.slice();
-    ctx.renderAttachments();
+  for (const key of keys) {
+    m.win.__fwActiveChatThreadId = key;
+    m.queue.render();
+    m.queue.onStateChange();
   }
-  function setUploading(count) {
-    state.attachmentUploads = count;
-    win.__fwSyncComposerButtons();
+  assert.deepEqual(sent, keys.map(key => [key, "first"]));
+  for (const key of keys.toReversed()) {
+    const before = sent.length;
+    pending.get(key)();
+    await new Promise(setImmediate);
+    m.win.__fwActiveChatThreadId = key;
+    await m.queue.tryDrain();
+    assert.equal(sent.length, before, "wait for this thread's settle timer");
+    await m.fireTimers();
+    await m.queue.tryDrain();
+    assert.equal(sent.length, before + 1);
   }
-  function submit() {
-    const ev = {
-      type: "submit", defaultPrevented: false, stopped: false,
-      preventDefault() { this.defaultPrevented = true; },
-      stopImmediatePropagation() { this.stopped = true; }
+  assert.deepEqual(sent.slice(keys.length), keys.toReversed().map(key => [key, "second"]));
+  assert.equal(m.storedRaw(), "");
+});
+
+test("a pending Ad-Hoc status check survives rerender and releases after navigation", async () => {
+  const m = nativeQueue({ running: false, thread: "adhoc_1" });
+  const status = Promise.withResolvers();
+  let probes = 0;
+  m.ctx.fetch = () => { probes++; return status.promise; };
+  m.queue.addFollowUp("adhoc_1", "note", { sideId: "note1" });
+  const first = m.queue.tryDrain();
+  m.queue.onStateChange();
+  assert.equal(probes, 1);
+  m.win.__fwActiveChatThreadId = "t2";
+  status.resolve({ ok: true, json: async () => ({ ok: true, thread: { id: "adhoc_1", status: "completed" } }) });
+  await first;
+  assert.equal(m.calls.dispatches.length, 0);
+  await m.fireTimers();
+  m.win.__fwActiveChatThreadId = "adhoc_1";
+  await m.queue.tryDrain();
+  assert.equal(probes, 2);
+  assert.deepEqual(m.calls.dispatches.map(d => d.text), ["note"]);
+});
+
+test("late native steer keeps the originating intent across a switch and reports queued, never sent", async () => {
+  const m = nativeQueue({ savedMode: "steer" });
+  const route = m.win.__fwComposerSnapshot(true).route;
+  const label = {};
+  m.ctx.addEntry = () => ({ steerStateEl: label });
+  const response = Promise.withResolvers();
+  m.ctx.fetch = async (_, opts) => opts.method ? response.promise : { ok: true, json: async () => ({ steers: [] }) };
+  const pending = m.win.__fwOrchSteer("message", "request");
+  m.win.__fwActiveChatThreadId = "t2";
+  m.state.clarify = true;
+  response.resolve({ ok: true, json: async () => ({ ok: true, delivery: "next_turn", steer: { id: "late", target_id: "p1", requestId: "request" } }) });
+  await pending;
+  assert.match(label.textContent, /queued/i);
+  assert.doesNotMatch(label.textContent, /sent|steered/i);
+  assert.deepEqual(m.storedItems()[0].intent, { thread: "t1", route });
+  m.ctx.running = false;
+  await m.queue.tryDrain();
+  m.win.__fwActiveChatThreadId = "t1";
+  await m.queue.tryDrain();
+  assert.equal(m.calls.dispatches.length, 0);
+});
+
+test("native admission waits for acceptance and sweep recovers the original request settings", async () => {
+  const m = nativeQueue();
+  const label = {};
+  const route = m.win.__fwComposerSnapshot(true).route;
+  m.ctx.addEntry = (_, __, ___, opts) => ({ steerStateEl: Object.assign(label, { textContent: opts.steerState }) });
+  const steer = { message: "hello", id: "s", target_id: "p1", requestId: "request" };
+  m.ctx.fetch = async (_, opts) => ({ ok: true, json: async () => opts.method
+    ? { ok: true, delivery: "active_turn", steer } : { steers: [steer] } });
+  await m.win.__fwOrchSteer("hello", "request");
+  assert.match(label.textContent, /waiting/i);
+  m.state.delegation.enabled = false;
+  await m.queue.sweep("p1", "t1");
+  assert.equal(m.storedItems()[0].intent.route, route);
+  m.ctx.running = false;
+  await m.queue.tryDrain();
+  assert.equal(m.calls.dispatches.length, 0);
+});
+
+test("unconfirmed native delivery blocks later messages through unrelated turn ends and reload", async () => {
+  for (const result of [null, { ok: true, thread_id: "t2" }, { ok: true, prompt_id: "wrong" }, { ok: true, detached: true }]) {
+    const m = nativeQueue();
+    m.queue.addFollowUp("t1", "once");
+    m.queue.addFollowUp("t1", "later");
+    let attempts = 0;
+    m.win.__fwOrchDispatchPrompt = async () => {
+      attempts++;
+      if (!result) throw Error("response lost");
+      return result;
     };
-    for (const l of form.listeners.submit || []) {
-      if (!ev.stopped) l.fn(ev);
-    }
-    if (!ev.stopped) calls.submitted += 1;
-    return ev;
+    m.ctx.running = false;
+    await m.queue.tryDrain();
+    const ended = { type: "fw:orch-turn-ended", detail: { threadKey: "t1" } };
+    m.win.dispatchEvent(ended);
+    await m.fireTimers();
+    await m.queue.tryDrain();
+    assert.equal(attempts, 1);
+    assert.deepEqual(m.storedItems().map(i => i.text), ["once", "later"]);
+    const restored = nativeQueue({ running: false, initialQueue: JSON.parse(m.storedRaw()) });
+    restored.win.dispatchEvent(ended);
+    await restored.queue.tryDrain();
+    assert.equal(restored.calls.dispatches.length, 0);
   }
-  async function fireTimers() {
-    for (const [fn] of [...timers]) {
-      timers.delete(fn);
-      await fn();
-    }
-  }
-  const storedRaw = () => session.get(QUEUE_KEY) || "";
-  const storedItems = () => {
-    const parsed = JSON.parse(storedRaw() || "null");
-    return parsed?.threads?.[thread]?.items || [];
-  };
+});
 
-  return {
-    ctx, win, state, calls, timers, send, stopInlineBtn, draft,
-    bar, qHead, qTitle, qResume, qList, hint, altBtn,
-    setDraft, setAttachments, setUploading, submit, fireTimers, storedRaw, storedItems
+test("late steers append in FIFO order and a converted head keeps its slot exactly once", async () => {
+  const m = nativeQueue();
+  m.queue.addFollowUp("t1", "first");
+  m.queue.addFollowUp("t1", "second");
+  const [head] = m.storedItems();
+  m.ctx.fetch = async (_, opts) => ({ ok: true, json: async () => opts.method
+    ? { ok: true, delivery: "next_turn", steer: { id: "converted", target_id: "p1", requestId: head.id } }
+    : { steers: [] } });
+  m.qList.children[0].children[1].children[0].click();
+  await new Promise(setImmediate);
+  await m.queue.sweep("p1", "t1", [
+    { id: "converted", message: "first", requestId: head.id },
+    { id: "another", message: "third", requestId: "other" }
+  ]);
+  assert.deepEqual(m.storedItems().map(i => i.text), ["first", "second", "third"]);
+  assert.equal(m.storedItems()[0].steerId, "converted");
+  assert.deepEqual(m.storedItems()[0].intent, head.intent);
+});
+
+test("a confirmed active steer removes only the matching head", async () => {
+  const m = nativeQueue();
+  m.queue.addFollowUp("t1", "first");
+  m.queue.addFollowUp("t1", "second");
+  const [, second] = m.storedItems();
+  m.qList.children[0].children[1].children[0].click();
+  await new Promise(setImmediate);
+  assert.deepEqual(m.calls.steer, ["first"]);
+  assert.deepEqual(m.storedItems(), [second]);
+});
+
+test("unconfirmed steer receipts pause the original head and never advance FIFO", async () => {
+  for (const delivery of ["active_turn", "next_turn", undefined, "unknown"]) {
+    const invalidFields = !delivery || delivery === "unknown" ? [{}] : [
+      { target_id: undefined }, { target_id: "t1" }, { requestId: undefined },
+      { requestId: "" }, { requestId: "another" }, { id: " " }, { id: 1 }
+    ];
+    for (const invalid of invalidFields) {
+      const m = nativeQueue();
+      m.queue.addFollowUp("t1", "first");
+      m.queue.addFollowUp("t1", "second");
+      const ids = m.storedItems().map(i => i.id);
+      const label = {};
+      m.ctx.addEntry = () => ({ steerStateEl: label });
+      m.ctx.fetch = async (_, opts) => ({ ok: true, json: async () => ({
+        ok: true, delivery, steer: { ...activeReceipt(JSON.parse(opts.body)).steer, ...invalid }
+      }) });
+      m.qList.children[0].children[1].children[0].click();
+      await new Promise(setImmediate);
+      assert.match(label.textContent, /unknown/i);
+      assert.deepEqual(m.storedItems().map(i => i.id), ids);
+      assert.equal(m.storedItems()[0].failed, true);
+      assert.equal(JSON.parse(m.storedRaw()).threads.t1.paused, true);
+      m.ctx.running = false;
+      await m.queue.tryDrain();
+      assert.equal(m.calls.dispatches.length, 0);
+    }
+  }
+});
+
+test("composer input callbacks cannot redirect a follow-up being enqueued", async () => {
+  const m = nativeQueue();
+  m.setDraft("stay on t1");
+  m.draft.addEventListener("input", () => { m.win.__fwActiveChatThreadId = "t2"; });
+  m.submit();
+  assert.equal(m.storedItems()[0].intent.thread, "t1");
+  m.ctx.running = false;
+  await m.queue.tryDrain();
+  assert.equal(m.calls.dispatches.length, 0);
+});
+
+test("preparing a second thread queues here without taking the global prompt", () => {
+  const m = mountComposer({ savedMode: "steer" });
+  m.win.__fwActivePromptId = "other-prompt";
+  m.win.__fwWorkingTurn = null;
+  m.win.__fwOrchIsPreparingHere = () => true;
+  m.setDraft("stay here");
+  assert.equal(m.submit().stopped, true);
+  assert.deepEqual(m.storedItems().map(i => i.text), ["stay here"]);
+  assert.deepEqual(m.calls.steer, []);
+});
+
+test("two submits share one steer until the draft or target changes", async () => {
+  const m = mountComposer();
+  const requests = [];
+  m.ctx.fetch = (_, opts) => new Promise(resolve => {
+    const body = JSON.parse(opts.body);
+    requests.push({ body, finish: () => resolve({ ok: true, json: async () => activeReceipt(body) }) });
+  });
+  m.setDraft("same");
+  const enter = () => m.draft.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+  enter();
+  enter();
+  assert.equal(requests.length, 1);
+  m.setDraft("new");
+  m.submit();
+  assert.equal(requests.length, 2);
+  assert.notEqual(requests[0].body.requestId, requests[1].body.requestId);
+  requests[0].finish();
+  await new Promise(setImmediate);
+  assert.equal(m.draft.value, "new");
+  m.win.__fwActiveChatThreadId = "t2";
+  m.win.__fwWorkingTurn = { threadId: "t2", promptId: "p2" };
+  m.submit();
+  assert.equal(requests[2].body.prompt_id, "p2");
+  requests[1].finish();
+  await new Promise(setImmediate);
+  assert.equal(m.draft.value, "new");
+  requests[2].finish();
+  await new Promise(setImmediate);
+  assert.equal(m.draft.value, "");
+});
+
+test("a later edit back to the submitted text is a new intent", async () => {
+  const m = mountComposer();
+  m.setDraft("first");
+  m.submit();
+  m.setDraft("edited");
+  m.setDraft("first");
+  await new Promise(setImmediate);
+  assert.equal(m.draft.value, "first");
+  m.submit();
+  assert.deepEqual(m.calls.steer, ["first", "first"]);
+});
+
+test("a rolled-back 503 retains the draft, allows retry, and leaves uploads untouched", async () => {
+  const m = mountComposer();
+  const sent = [];
+  m.ctx.fetch = async (_, opts) => {
+    sent.push(JSON.parse(opts.body));
+    return { ok: false, status: 503, json: async () => ({ error: { code: "steer_store_unavailable" } }) };
   };
-}
+  m.setDraft("do not lose");
+  m.submit();
+  await new Promise(setImmediate);
+  assert.equal(m.draft.value, "do not lose");
+  assert.deepEqual(m.storedItems(), []);
+  m.setUploading(1);
+  m.submit();
+  m.altBtn.click();
+  assert.equal(sent.length, 1);
+  assert.equal(m.state.attachmentUploads, 1);
+  m.setUploading(0);
+  m.setAttachments([{ name: "shot.png" }]);
+  m.altBtn.click();
+  await new Promise(setImmediate);
+  assert.equal(sent.length, 2);
+  assert.equal(m.draft.value, "do not lose");
+  assert.equal(m.state.attachments.length, 1);
+  assert.deepEqual(m.storedItems(), []);
+});
+
+test("a lost queued steer response reconciles by prompt and request, before or after drain", async () => {
+  for (const drainFirst of [false, true]) {
+    const m = mountComposer({ savedMode: "queue" });
+    for (let i = 0; i < 2; i++) {
+      m.setDraft("identical");
+      m.submit();
+    }
+    const [source, other] = m.storedItems();
+    let loseResponse;
+    const ackSnapshots = [];
+    const claim = { id: "server-id", message: "identical", requestId: source.id };
+    m.ctx.fetch = async (_, opts) => {
+      if (!opts.method) return { ok: true, json: async () => ({ steers: [claim], ack_required: true }) };
+      const body = JSON.parse(opts.body);
+      if (body.ack_ids) {
+        ackSnapshots.push(m.storedItems().map(i => i.steerId || i.id));
+        return { ok: true };
+      }
+      assert.equal(body.requestId, source.id);
+      return new Promise((_, reject) => { loseResponse = () => reject(Error("lost")); });
+    };
+    m.qList.children[0].children[1].children[0].click();
+    if (!drainFirst) {
+      loseResponse();
+      await new Promise(setImmediate);
+    }
+    const save = m.ctx.sessionStorage.setItem;
+    m.ctx.sessionStorage.setItem = () => { throw Error("quota"); };
+    await m.win.__fwSteerQueue.sweep("p1", "t1", [claim], true);
+    assert.deepEqual(ackSnapshots, []);
+    assert.deepEqual(m.storedItems().map(i => i.id), [source.id, other.id]);
+    m.ctx.sessionStorage.setItem = save;
+    await m.win.__fwSteerQueue.sweep("p1", "t1");
+    if (drainFirst) {
+      loseResponse();
+      await new Promise(setImmediate);
+    }
+    assert.deepEqual(ackSnapshots, [["server-id", other.id]]);
+    assert.deepEqual(m.storedItems().map(i => i.steerId || i.id), ["server-id", other.id]);
+  }
+});
 
 test("running turn + empty composer keeps Stop button and hides inline Stop", () => {
   const m = mountComposer({ running: true });
@@ -260,6 +446,7 @@ test("running turn + text + attachments offers 'Steer text only ↪' and queues 
 
   // Alt button steers only text and leaves attachments in the composer.
   m.altBtn.click();
+  await new Promise(setImmediate);
   assert.deepEqual(m.calls.steer, ["Check these two"]);
   assert.equal(m.draft.value, "");
   assert.equal(m.state.attachments.length, 2);

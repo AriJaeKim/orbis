@@ -31,7 +31,7 @@ class CoauthorTests(unittest.TestCase):
 
     def check(self, head, expected):
         result = subprocess.run(
-            [sys.executable, "-I", "-c",
+            [sys.executable, "-I", "-B", "-c",
              "import sys; sys.path.insert(0, sys.argv.pop(1)); import check_coauthors; "
              "check_coauthors.FOUNDER = '123456+owner-example@users.noreply.github.com'; "
              "sys.exit(check_coauthors.main())", str(GUARD.parent), "--base-sha", self.base, "--head-sha", head],
@@ -75,5 +75,5 @@ if (os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
                     event["repository"]["clone_url"], base, head,
                 ], cwd=repo, check=True, timeout=120)
                 subprocess.run([
-                    sys.executable, "-I", str(GUARD), "--base-sha", base, "--head-sha", head,
+                    sys.executable, "-I", "-B", str(GUARD), "--base-sha", base, "--head-sha", head,
                 ], cwd=repo, check=True)

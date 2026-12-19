@@ -96,11 +96,27 @@ pub(super) fn respond(
             if head.query.is_some_and(|q| !q.is_empty()) {
                 return Some(error(400, "unknown_query_parameter"));
             }
-            if let Err(response) = require_empty_run_body(head.body) {
-                return Some(response);
-            }
+            // Empty bodies and {} keep the original thread-scoped API for
+            // clients that explicitly stop whatever is active in this thread.
+            let expected = if head.body.is_empty() {
+                None
+            } else {
+                match parse_json_body_with_limit::<Value>(head.body, MAX_SCHEDULE_RUN_BODY_BYTES) {
+                    Ok(Value::Object(fields)) if fields.is_empty() => None,
+                    Ok(Value::Object(fields)) if fields.len() == 1 => {
+                        let Some(prompt) = fields.get("expected_prompt_id").and_then(Value::as_str)
+                            .filter(|id| crate::web_host_routes::is_valid_thread_output_id(id))
+                        else {
+                            return Some(error(400, "invalid_request"));
+                        };
+                        Some(prompt.to_owned())
+                    }
+                    Ok(_) => return Some(error(400, "invalid_request")),
+                    Err(response) => return Some(response),
+                }
+            };
             match web_host {
-                Some(config) => config.interrupt_thread_prompt(id),
+                Some(config) => config.interrupt_thread_prompt(id, expected.as_deref()),
                 None => error(503, "prompt_executor_unavailable"),
             }
         }

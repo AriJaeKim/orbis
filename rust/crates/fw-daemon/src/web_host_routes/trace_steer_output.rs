@@ -156,6 +156,8 @@ pub(super) struct PromptSteerRequest {
     pub(super) text: Option<String>,
     #[serde(rename = "requestId")]
     pub(super) request_id: Option<String>,
+    #[serde(default, rename = "expectedRequestId", deserialize_with = "crate::http::client_request_id")]
+    pub(super) expected_request_id: Option<String>,
     pub(super) ack_ids: Option<Vec<String>>,
     #[serde(default, rename = "whenIdle")]
     pub(super) when_idle: IdleDispatchMode,
@@ -306,6 +308,7 @@ pub fn respond_prompt_steer(
                     || req.prompt.is_some()
                     || req.text.is_some()
                     || req.request_id.is_some()
+                    || req.expected_request_id.is_some()
                     || req.when_idle != IdleDispatchMode::Queue
                 {
                     return error(400, "invalid_steer_ack");
@@ -332,6 +335,9 @@ pub fn respond_prompt_steer(
                 Err((status, code)) => return error(status, code),
             };
             let reject_when_idle = req.when_idle == IdleDispatchMode::RejectWhenIdle;
+            if req.expected_request_id.is_some() && (!reject_when_idle || req.request_id.is_none()) {
+                return error(400, "invalid_request");
+            }
             if reject_when_idle
                 && req
                     .thread_id
@@ -372,10 +378,16 @@ pub fn respond_prompt_steer(
                     .active_thread_prompts
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let running = active
-                    .get(target_id)
-                    .is_some_and(|state| state.signal.load(Ordering::Acquire) == PROMPT_RUNNING);
-                enqueue(running)
+                let running = active.get(target_id)
+                    .filter(|state| state.signal.load(Ordering::Acquire) == PROMPT_RUNNING);
+                let mismatch = running.is_some_and(|state| req.expected_request_id.as_deref()
+                    .is_some_and(|expected| state.client_request_id.as_deref() != Some(expected)));
+                // Keep deduplication ahead of rejection. Otherwise a repeated
+                // request after a turn changed could start a second prompt.
+                match enqueue(running.is_some() && !mismatch) {
+                    Err((409, "thread_idle")) if mismatch => Err((409, "steer_turn_mismatch")),
+                    other => other,
+                }
             } else {
                 enqueue(false)
             };
@@ -421,7 +433,7 @@ pub fn respond_prompt_steer(
     }
 }
 
-pub(super) fn parse_thread_output_query(query: Option<&str>) -> Result<&str, &'static str> {
+pub(super) fn parse_thread_output_query(query: Option<&str>) -> Result<String, &'static str> {
     let query = query.unwrap_or_default();
     if query.is_empty() {
         return Err("missing_thread_id");
@@ -441,7 +453,8 @@ pub(super) fn parse_thread_output_query(query: Option<&str>) -> Result<&str, &'s
     let Some(id) = thread_id else {
         return Err("missing_thread_id");
     };
-    if !is_valid_thread_output_id(id) {
+    let id = crate::http::decode_query_component(id)?;
+    if !is_valid_thread_output_id(&id) {
         return Err("invalid_thread_id");
     }
     Ok(id)
@@ -484,6 +497,7 @@ pub fn respond_thread_output(
         Ok(id) => id,
         Err(code) => return error(400, code),
     };
+    let thread_id = thread_id.as_str();
     let messages = if let Some(reader) = config.and_then(|cfg| cfg.thread_output_reader.as_deref()) {
         match reader.read_thread_output(
             thread_id,
@@ -528,4 +542,53 @@ pub fn respond_thread_output(
             "messages": bounded,
         }),
     )
+}
+
+#[cfg(test)]
+mod follow_up_tests {
+    use super::*;
+
+    #[test]
+    fn thread_output_decodes_exactly_one_id_before_validation() {
+        for id in ["id=t3:abc.1", "id=t3%3Aabc.1", "id=t3%3aabc%2E1"] {
+            assert_eq!(parse_thread_output_query(Some(id)).unwrap(), "t3:abc.1");
+        }
+        for id in ["id=a%253Ab", "id=a%2Fb", "id=a%00b", "id=a%26id%3Db",
+                   "id=a%2eb%2e%2e", "id=a%ZZ", "id=a&id=b", "id=t%FF", "id=a%2"] {
+            assert!(parse_thread_output_query(Some(id)).is_err(), "{id}");
+        }
+    }
+
+    #[test]
+    fn steer_requires_the_matching_admitted_parent_but_duplicates_take_precedence() {
+        let cfg = WebHostConfig::new();
+        let post = |parent: Value, id: &str, when: &str| {
+            let body = json!({"thread_id":"thread", "message":"correction", "requestId":id,
+                "whenIdle":when, "expectedRequestId": parent});
+            let response = respond_prompt_steer(
+                "POST", None, body.to_string().as_bytes(), Some(&cfg), Utc::now(),
+            );
+            serde_json::from_slice::<Value>(&response.body).unwrap()
+        };
+        assert_eq!(post(json!("my-parent"), "item", "reject")["error"]["code"], "thread_idle");
+        let remote = cfg.begin_thread_prompt("thread").unwrap();
+        assert_eq!(post(json!("my-parent"), "item", "reject")["error"]["code"], "steer_turn_mismatch");
+        remote.bind_request(Some("other".into()), None);
+        assert_eq!(post(json!("my-parent"), "item", "reject")["error"]["code"], "steer_turn_mismatch");
+        assert!(cfg.prompt_steer_queue.list("thread").is_empty());
+        drop(remote);
+        let mine = cfg.begin_thread_prompt("thread").unwrap();
+        mine.bind_request(Some("my-parent".into()), None);
+        for invalid in [json!(""), json!("abc/xyz"), Value::Null] {
+            assert_eq!(post(invalid, "item", "reject")["error"]["code"], "invalid_request");
+        }
+        assert_eq!(post(json!("my-parent"), "item", "queue")["error"]["code"], "invalid_request");
+        assert_eq!(post(json!("my-parent"), "item", "reject")["ok"], true);
+        assert_eq!(cfg.prompt_steer_queue.drain("thread").len(), 1);
+        drop(mine);
+        let next = cfg.begin_thread_prompt("thread").unwrap();
+        next.bind_request(Some("different".into()), None);
+        assert_eq!(post(json!("my-parent"), "item", "reject")["error"]["code"], "duplicate_request_id");
+        assert!(cfg.prompt_steer_queue.list("thread").is_empty());
+    }
 }

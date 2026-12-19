@@ -153,7 +153,7 @@ pub(super) fn delegate_turn<'a>(
     };
     let mut resolved = ResolvedPromptRequest {
         prompt: req.prompt.clone(),
-        provider: "auto".into(),
+        provider: req.provider.unwrap_or_else(|| "auto".into()),
         model: None,
         project: req.project,
         history,

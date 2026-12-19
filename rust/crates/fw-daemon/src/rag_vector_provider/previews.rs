@@ -14,6 +14,28 @@ pub(super) struct Preview {
     pub tokens_est: i64,
 }
 
+fn preview_sql(domain: Domain, table: &str, cols: &[String], marks: &str) -> Option<String> {
+    let source = first_col(
+        cols,
+        if domain == Domain::Docs {
+            &["root", "repo", "source"]
+        } else {
+            &["repo"]
+        },
+    )?;
+    let file = first_col(cols, &["file", "path"])?;
+    let start = first_col(cols, &["start_line"]).unwrap_or("NULL");
+    let end = first_col(cols, &["end_line"]).unwrap_or("NULL");
+    let tokens = first_col(cols, &["token_estimate"]).unwrap_or("NULL");
+    // Shard keys are nonempty. Spell out the partial index predicate so
+    // SQLite can use it for bound IN lists, including on NOCASE columns.
+    Some(format!(
+        "SELECT embed_digest, {source}, {file}, {start}, {end}, {tokens}
+         FROM {table} WHERE embed_digest COLLATE BINARY IN ({marks})
+           AND embed_digest COLLATE BINARY <> ''"
+    ))
+}
+
 impl CompactCollectionVectorProvider {
     // Key by rank to preserve the complete collection key and stable tie ordering.
     pub(super) fn previews(
@@ -42,24 +64,7 @@ impl CompactCollectionVectorProvider {
                 if cols.is_empty() {
                     continue;
                 }
-                let source = first_col(
-                    &cols,
-                    if domain == Domain::Docs {
-                        &["root", "repo", "source"]
-                    } else {
-                        &["repo"]
-                    },
-                )?;
-                let file = first_col(&cols, &["file", "path"])?;
-                let start = first_col(&cols, &["start_line"]).unwrap_or("NULL");
-                let end = first_col(&cols, &["end_line"]).unwrap_or("NULL");
-                let tokens = first_col(&cols, &["token_estimate"]).unwrap_or("NULL");
-                // One bounded batch per table. Match the row's project in Rust so even
-                // NOCASE indexes cannot alias distinct projects or digests.
-                let sql = format!(
-                    "SELECT embed_digest, {source}, {file}, {start}, {end}, {tokens}
-                     FROM {table} WHERE embed_digest COLLATE BINARY IN ({marks})"
-                );
+                let sql = preview_sql(domain, table, &cols, &marks)?;
                 let mut stmt = conn.prepare(&sql).ok()?;
                 let mut rows = stmt
                     .query(rusqlite::params_from_iter(
@@ -72,6 +77,7 @@ impl CompactCollectionVectorProvider {
                     }
                     let digest: String = row.get(0).ok()?;
                     let source: String = row.get(1).ok()?;
+                    // Enforce exact project identity even on NOCASE sources.
                     for &(index, hit) in &candidates {
                         if hit.digest != digest
                             || found.contains_key(&index)
@@ -105,5 +111,45 @@ impl CompactCollectionVectorProvider {
             }
         }
         Some(found)
+    }
+}
+
+#[test]
+fn preview_batches_seek_binary_digests_after_rebuild() {
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    let tx = db.transaction().unwrap();
+    for (domain, table, source) in [
+        (Domain::Symbols, "symbols", "repo"),
+        (Domain::Docs, "chunks", "root"),
+    ] {
+        tx.execute_batch(&format!(
+            "CREATE TABLE {table}({source} TEXT, file TEXT, embed_digest TEXT COLLATE NOCASE);
+             INSERT INTO {table} VALUES ('a','first','key'),('b','second','key'),
+                ('a','wrong','KEY'),('a','empty',''),('a','missing',NULL);"
+        ))
+        .unwrap();
+        let sql = preview_sql(domain, table, &load_table_columns(&tx, table), "?,?").unwrap();
+        let matches = || {
+            tx.prepare(&sql)
+                .unwrap()
+                .query_map(["key", "absent"], |r| r.get::<_, String>(2))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(matches(), ["first", "second"]);
+        crate::rag_rebuild::index_previews(&tx, table).unwrap();
+        assert_eq!(matches(), ["first", "second"]);
+        let plan: String = tx
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {sql}"),
+                ["absent", "miss"],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains(&format!("SEARCH {table} USING INDEX {table}_embed_digest")),
+            "{plan}"
+        );
     }
 }

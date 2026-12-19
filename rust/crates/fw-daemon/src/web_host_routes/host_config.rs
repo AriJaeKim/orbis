@@ -74,6 +74,8 @@ impl WebHostConfig {
         let signal = Arc::new(AtomicU8::new(PROMPT_RUNNING));
         self.active_prompt_count.fetch_add(1, Ordering::Release);
         entry.insert(ThreadPromptState {
+            client_request_id: None,
+            prompt_id: None,
             signal: Arc::clone(&signal),
             recorded: false,
         });
@@ -175,7 +177,7 @@ impl WebHostConfig {
         Ok(())
     }
 
-    pub(crate) fn interrupt_thread_prompt(&self, id: &str) -> Response {
+    pub(crate) fn interrupt_thread_prompt(&self, id: &str, expected_prompt_id: Option<&str>) -> Response {
         let mut active = self
             .active_thread_prompts
             .lock()
@@ -183,6 +185,11 @@ impl WebHostConfig {
         let Some(state) = active.get_mut(id) else {
             return error(409, "no_active_thread_prompt");
         };
+        // Check the accepted identity while holding the same lock that protects
+        // cancellation. A replacement turn cannot slip between lookup and signal.
+        if expected_prompt_id.is_some_and(|expected| state.prompt_id.as_deref() != Some(expected)) {
+            return error(409, "interrupt_turn_mismatch");
+        }
         if state.signal.load(Ordering::Acquire) == PROMPT_FINISHING {
             return error(409, "no_active_thread_prompt");
         }

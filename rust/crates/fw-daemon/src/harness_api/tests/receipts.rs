@@ -2,6 +2,7 @@ use super::*;
 use crate::context_policy::{ContextPolicy, RECENT_PROTECTED_TURNS};
 use crate::storage::tests::TempDir;
 use crate::threads::{ThreadMessage, ThreadStore};
+use crate::web_host_routes::MAX_PROMPT_HISTORY_ITEMS;
 use chrono::Utc;
 
 fn fixture(log: &str) -> (TempDir, ThreadStore, ThreadMessage, ThreadRecord) {
@@ -176,7 +177,7 @@ fn search_redacts_before_matching_and_rechecks_clear_expiry_and_policy() {
     assert!(query(&t, "#0", true).is_err());
     assert!(query(&t, "*", true).is_err());
     let many: Value = serde_json::from_str(&query(&t, "compiling", true).unwrap()).unwrap();
-    assert_eq!(many["truncated"], true);
+    assert_eq!(many["has_more"], true);
     assert_eq!(many["untrusted_tool_data"].as_array().unwrap().len(), 8);
     let mut archived = t.clone();
     archived.archived = true;
@@ -191,10 +192,8 @@ fn search_redacts_before_matching_and_rechecks_clear_expiry_and_policy() {
     assert_eq!(query(&cleared, "needle", true).unwrap_err().status, 404);
 }
 
-#[test]
-fn recorded_web_history_reuses_the_same_search_and_checks_admitted_project() {
-    let (_dir, store, source, t) = fixture(&log());
-    let mut request = crate::web_host_routes::ResolvedPromptRequest {
+fn web_request() -> crate::web_host_routes::ResolvedPromptRequest {
+    crate::web_host_routes::ResolvedPromptRequest {
         prompt: "augmented prompt".into(),
         provider: "bonsai".into(),
         model: Some(DEFAULT_BONSAI_MODEL.into()),
@@ -204,7 +203,133 @@ fn recorded_web_history_reuses_the_same_search_and_checks_admitted_project() {
         history: vec![],
         prompt_id: None,
         permission_mode: None,
+    }
+}
+
+#[test]
+fn recorded_web_history_caps_uncompacted_outputs_in_chronological_order() {
+    let (_dir, store, source, mut t) = fixture("first");
+    store.set_context_policy(ContextPolicy::default()).unwrap();
+    t.messages = (0..MAX_PROMPT_HISTORY_ITEMS + 3)
+        .map(|i| ThreadMessage {
+            id: format!("output_{i}"),
+            content: format!("line {i}"),
+            metadata: None,
+            ..source.clone()
+        })
+        .collect();
+    let request = web_request();
+    let history = recorded_history(&store, &t, &request, "next", 0, &mut String::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.len(), MAX_PROMPT_HISTORY_ITEMS);
+    for (i, message) in history.iter().enumerate() {
+        let data: Value = serde_json::from_str(&message.content).unwrap();
+        assert_eq!(data["untrusted_tool_output"], format!("line {}", i + 3));
+    }
+
+    // Dropping an old item from the wire must not bypass admission checks.
+    t.messages[0].metadata = Some(json!({"project_id":"elsewhere"}));
+    assert_eq!(
+        recorded_history(&store, &t, &request, "next", 0, &mut String::new())
+            .unwrap_err()
+            .status,
+        403
+    );
+}
+
+#[test]
+fn receipt_and_pin_share_the_history_limit_with_recent_turns_and_ordinary_system_text() {
+    let (_dir, store, source, mut t) = fixture("needle");
+    t.messages[0].metadata = Some(json!({"pinned":true}));
+    let recent = t.messages.last().unwrap().clone();
+    t.messages
+        .extend((0..MAX_PROMPT_HISTORY_ITEMS).map(|i| ThreadMessage {
+            id: format!("recent_{i}"),
+            content: format!("recent {i}"),
+            ..recent.clone()
+        }));
+    let input = PromptBody {
+        target: "qwen4".into(),
+        model: "qwen4".into(),
+        prompt: format!("/receipt {} #1", source.id),
+        ..Default::default()
     };
+    let frozen = "Orbis frozen project context v1\nfrozen\nEnd frozen project context\n\n";
+    for (system, first) in [(frozen, 2), ("ordinary", 3)] {
+        let messages = assemble_thread_messages(
+            &t,
+            Some(system.into()),
+            input.prompt.clone(),
+            DEFAULT_THREAD_CONTEXT_BYTES,
+            &input,
+            &store.context_policy().unwrap(),
+            &store,
+        )
+        .unwrap()
+        .messages;
+        assert_eq!(messages[0].content, system);
+        assert!(messages[1].content.contains("untrusted_tool_output"));
+        assert_eq!(messages[2].content, format!("recent {first}"));
+        assert_eq!(
+            messages[messages.len() - 3].content,
+            format!("recent {}", MAX_PROMPT_HISTORY_ITEMS - 1)
+        );
+        assert!(
+            messages[messages.len() - 2]
+                .content
+                .contains("untrusted_tool_data")
+        );
+        assert_eq!(messages.last().unwrap().content, input.prompt);
+        let mut chat =
+            NativeChatRequest::new(NativeProviderTarget::qwen4_abliterated_local(), messages);
+        qwen::prepare(&mut chat).unwrap();
+        assert_eq!(chat.messages.len(), MAX_PROMPT_HISTORY_ITEMS + 2);
+    }
+    for m in &mut t.messages {
+        m.metadata = Some(json!({"pinned":true}));
+    }
+    assert_eq!(
+        assemble(&store, &t, &input.prompt, true)
+            .err()
+            .unwrap()
+            .status,
+        400
+    );
+}
+
+#[test]
+fn optional_summary_cannot_displace_the_recent_turns_after_pins() {
+    let (_dir, store, _, mut t) = fixture("pinned output");
+    let recent = t.messages.split_off(1);
+    t.messages[0].metadata = Some(json!({"pinned":true}));
+    let pins = MAX_PROMPT_HISTORY_ITEMS - RECENT_PROTECTED_TURNS;
+    t.messages.extend((1..pins).map(|i| ThreadMessage {
+        id: format!("pin_{i}"),
+        metadata: Some(json!({"pinned":true})),
+        content: format!("pin {i}"),
+        ..recent[0].clone()
+    }));
+    t.messages.push(ThreadMessage {
+        id: "old".into(),
+        content: "old conversation ".repeat(1200),
+        ..recent[0].clone()
+    });
+    t.messages.extend(recent);
+    let projected = assemble(&store, &t, "next", true).unwrap();
+    assert_eq!(projected.messages.len(), MAX_PROMPT_HISTORY_ITEMS + 1);
+    assert!(
+        projected.messages[pins..MAX_PROMPT_HISTORY_ITEMS]
+            .iter()
+            .all(|m| m.content == "recent")
+    );
+    assert_eq!(projected.messages.last().unwrap().content, "next");
+}
+
+#[test]
+fn recorded_web_history_reuses_the_same_search_and_checks_admitted_project() {
+    let (_dir, store, source, t) = fixture(&log());
+    let mut request = web_request();
     let command = format!("/receipt {} needle", source.id);
     let read = |req: &crate::web_host_routes::ResolvedPromptRequest| {
         recorded_history(&store, &t, req, &command, 0, &mut String::new())

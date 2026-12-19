@@ -254,16 +254,10 @@ fn place_admitted_delegate(
     let implicit_portable = !implicit_link || (requested_link && peer_export::filter(&mut input.clone()).is_ok());
     let mut local_rules = balance.prepared_project.is_some();
     if balance.prepared_project.is_none() && !explicit_text && input.text_only != Some(true) {
-        local_rules = svc.packet(&input.parent_thread_id, isolation.as_ref(), input.worktree.as_deref(),
-            &mut input.prompt, None).map_err(map_service_error)?;
-        if !balance.prompt_history.is_empty() {
-            let grounded = crate::web_host_routes::format_cli_prompt_with_history(
-                &input.prompt, balance.prompt_history,
-            );
-            if grounded.len() <= packet_prompt.len() + crate::context_packet::Audience::Delegate.bytes() {
-                input.prompt = grounded;
-            }
-        }
+        local_rules = svc.packet_with_history(
+            &input.parent_thread_id, isolation.as_ref(), input.worktree.as_deref(),
+            &mut input.prompt, None, balance.prompt_history,
+        ).map_err(map_service_error)?;
     }
     if input.prompt.len() > crate::runner::MAX_PROMPT_BYTES {
         return Err(error(400, "invalid_prompt"));

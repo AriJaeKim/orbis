@@ -255,6 +255,17 @@ impl ThreadStore {
         Ok(runs.into_values().collect())
     }
 
+    /// Delegate history identifies its parent by ID alone, even after deletion.
+    /// Call under the thread lock before assigning a deterministic or supplied ID.
+    pub(super) fn ensure_no_delegate_history(&self, id: &str) -> Result<(), StoreError> {
+        if !self.all_delegates(|| true, |run| run.parent_thread_id != id)? {
+            return Err(StoreError::AlreadyExists(format!(
+                "retained delegate history for thread {id} prevents ID reuse"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn latest_delegates_for_parent(
         &self,
         parent_thread_id: &str,

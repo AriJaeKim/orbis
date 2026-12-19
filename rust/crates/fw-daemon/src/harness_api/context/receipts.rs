@@ -143,8 +143,10 @@ pub(super) fn lookup(
         .filter(|m| enabled && allowed(thread, m) && fresh(m, now))
         .ok_or_else(missing)?;
     let hits = search(&m.content, sql, &arg).map_err(|_| error(503, "receipt_search_failed"))?;
+    // This is model input. Keep metadata distinct from the SQL TRUNCATE
+    // keyword so the policy checks the selected lines without a false alarm.
     let mut result =
-        json!({"receipt":id, "untrusted_tool_data":[], "truncated": hits.len() > MAX_LINES});
+        json!({"receipt":id, "untrusted_tool_data":[], "has_more": hits.len() > MAX_LINES});
     for hit in hits.into_iter().take(MAX_LINES) {
         let lines = result["untrusted_tool_data"].as_array_mut().unwrap();
         lines.push(hit);
@@ -153,7 +155,7 @@ pub(super) fn lookup(
             if result["untrusted_tool_data"].as_array().unwrap().is_empty() {
                 return Err(error(413, "receipt_line_too_large"));
             }
-            result["truncated"] = json!(true);
+            result["has_more"] = json!(true);
             break;
         }
     }

@@ -15,9 +15,24 @@ const STEER_IDLE_TTL: Duration = Duration::from_secs(3600);
 pub struct PromptSteerItem {
     pub id: String,
     pub target_id: String,
+    #[serde(default, rename = "requestId", skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub message: String,
     pub status: String,
     pub created_at: String,
+}
+
+impl PromptSteerItem {
+    // New opaque IDs are steer_<random nonce>_<admission number>. The nonce
+    // keeps exact acks safe across restarts. Old IDs have no number and sort
+    // before new admissions, preserving their existing per-target order.
+    fn arrival(&self) -> u64 {
+        self.id
+            .strip_prefix("steer_")
+            .and_then(|id| id.split_once('_'))
+            .and_then(|(_, number)| number.parse().ok())
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -52,6 +67,7 @@ impl SteerBucket {
 pub(super) struct SteerQueueInner {
     buckets: BTreeMap<String, SteerBucket>,
     submissions: SubmissionDeduplicator,
+    last_arrival: u64,
 }
 
 impl SteerQueueInner {
@@ -79,7 +95,12 @@ impl SteerQueueInner {
             .filter(|(_, bucket)| bucket.len() != 0)
             .map(|(target, bucket)| SteerTargetSnapshot {
                 target_id: target.clone(),
-                pending: bucket.in_flight.iter().chain(&bucket.items).cloned().collect(),
+                pending: {
+                    // A carry-over may have brought in items older than a reservation.
+                    let mut pending: Vec<_> = bucket.in_flight.iter().chain(&bucket.items).cloned().collect();
+                    pending.sort_by_key(PromptSteerItem::arrival);
+                    pending
+                },
                 delivered: bucket.awaiting_ack.iter().cloned().collect(),
             })
             .collect()
@@ -109,6 +130,9 @@ impl PromptSteerQueue {
             Ok(targets) => {
                 let now = Instant::now();
                 for target in targets {
+                    for item in target.pending.iter().chain(&target.delivered) {
+                        inner.last_arrival = inner.last_arrival.max(item.arrival());
+                    }
                     let bucket = inner.buckets.entry(target.target_id).or_default();
                     bucket.items = target.pending.into();
                     bucket.awaiting_ack = target.delivered.into();
@@ -165,14 +189,7 @@ impl PromptSteerQueue {
         message: &str,
         now: DateTime<Utc>,
     ) -> Result<(PromptSteerItem, usize), (u16, &'static str)> {
-        self.enqueue_submission(
-            target_id,
-            message,
-            now,
-            None,
-            IdleDispatchMode::Queue,
-            false,
-        )
+        self.enqueue_submission(target_id, message, now, None, IdleDispatchMode::Queue, false)
     }
 
     pub(super) fn enqueue_submission(
@@ -215,12 +232,25 @@ impl PromptSteerQueue {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let admitted_at = Instant::now();
-        if request_id.is_some_and(|id| inner.submissions.contains(target_id, id, admitted_at)) {
+        // The short-lived deduplication cache is empty after a restart. A retry of
+        // an outstanding item must still resolve to the original delivery.
+        if request_id.is_some_and(|id| {
+            inner.submissions.contains(target_id, id, admitted_at)
+                || inner.buckets.get(target_id).is_some_and(|bucket| {
+                    bucket.items.iter()
+                        .chain(&bucket.in_flight)
+                        .chain(&bucket.awaiting_ack)
+                        .any(|item| item.request_id.as_deref() == Some(id))
+                })
+        }) {
             return Err((409, "duplicate_request_id"));
         }
         if when_idle.rejects(target_active) {
             return Err((409, "thread_idle"));
         }
+        let Some(arrival) = inner.last_arrival.checked_add(1) else {
+            return Err((500, "steer_id_failed"));
+        };
         if !inner.make_room(target_id) {
             return Err((429, "steer_queue_full"));
         }
@@ -248,9 +278,9 @@ impl PromptSteerQueue {
             return Err((500, "steer_id_failed"));
         };
         let item = PromptSteerItem {
-            // An acknowledgement from a prior daemon lifetime must never match a new item.
-            id,
+            id: format!("{id}_{arrival}"),
             target_id: target_id.to_owned(),
+            request_id: request_id.map(str::to_owned),
             message: bounded_msg,
             status: "waiting".to_owned(),
             created_at: now.to_rfc3339(),
@@ -258,6 +288,7 @@ impl PromptSteerQueue {
         bucket.items.push_back(item.clone());
         bucket.last_activity = Some(Instant::now());
         let count = bucket.len();
+        inner.last_arrival = arrival;
         if !self.persist(&inner) {
             if let Some(bucket) = inner.buckets.get_mut(target_id) {
                 bucket.items.pop_back();
@@ -349,11 +380,20 @@ impl PromptSteerQueue {
         acked
     }
 
-    pub(super) fn reserve_live(self: &Arc<Self>, target: &str) -> Option<SteerReservation> {
+    pub(super) fn reserve_live(
+        self: &Arc<Self>,
+        prompt: &str,
+        thread: Option<&str>,
+    ) -> Option<SteerReservation> {
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Select and reserve under one lock, scoped to this execution's two targets.
+        let (_, target) = std::iter::once(prompt)
+            .chain(thread)
+            .filter_map(|id| Some((inner.buckets.get(id)?.items.front()?.arrival(), id)))
+            .min_by_key(|&(arrival, _)| arrival)?;
         let bucket = inner.buckets.get_mut(target)?;
         let item = bucket.items.pop_front()?;
-        bucket.reserved += 1;
+        bucket.in_flight.push(item.clone());
         Some(SteerReservation {
             queue: Arc::clone(self),
             target: target.to_owned(),
@@ -462,7 +502,7 @@ impl PromptSteerQueue {
         (reservation, applied_wakes)
     }
 
-    /// Move the oldest steers that fit from `from` to the front of `to`, keeping FIFO order.
+    /// Merge the oldest steers that fit into `to` in global admission order.
     ///
     /// CLI executors cannot read stdin mid-turn, so steers that arrive while a turn runs are
     /// carried to the thread's queue and applied by its next turn instead of being dropped.
@@ -499,6 +539,7 @@ impl PromptSteerQueue {
             to.clone_into(&mut item.target_id);
         }
         moved.extend(bucket.items.drain(..));
+        moved.make_contiguous().sort_by_key(PromptSteerItem::arrival);
         bucket.items = moved;
         bucket.last_activity = Some(Instant::now());
         self.persist(&inner);
@@ -536,11 +577,12 @@ impl SteerReservation {
             .in_flight
             .retain(|held| !self.items.iter().any(|item| item.id == held.id));
         if restore {
-            // Order on disk is unchanged: in-flight items were persisted first.
+            // Restore the same order as the durable pending snapshot.
             bucket.last_activity = Some(Instant::now());
             for item in self.items.drain(..).rev() {
                 bucket.items.push_front(item);
             }
+            bucket.items.make_contiguous().sort_by_key(PromptSteerItem::arrival);
         } else {
             self.queue.persist(&inner);
         }
@@ -671,7 +713,7 @@ mod tests {
         let second = queue.enqueue("source", "second", now).unwrap().0;
         let third = queue.enqueue("source", "third", now).unwrap().0;
         assert_eq!(queue.carry_over("source", "thread"), 1);
-        assert_eq!(queue.list("thread")[0].id, first.id);
+        assert_eq!(queue.list("thread").last().unwrap().id, first.id);
         assert_eq!(queue.carry_over("source", "thread"), 0);
         assert_eq!(queue.list("source"), vec![second, third]);
         drop(reservation);

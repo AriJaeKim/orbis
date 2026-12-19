@@ -48,7 +48,7 @@ function harness(initial = {}) {
     window, AbortSignal, Date: class extends Date { static now() { return now; } },
     CustomEvent: class { constructor(type, { detail }) { Object.assign(this, { type, detail }); } },
     document: { createElement: element, createTextNode: String, hidden: true },
-    fwReadThread: async () => ({ ok: false }),
+    fwReadThread: async () => ({ ok: false }), budgetConfirmedHistory() {},
     stream, orchStream: stream, isDockedOrch: true, activeThreadId: "a", MAIN_CONSOLE_ID: "main", MAIN_CONSOLE_TITLE: "Main",
     titleEl: {}, orchTitleEl: {}, srcTagEl: {}, allThreads: [], archivedThreads: [], allSchedules: [], localThreadsCache: new Map(),
     isMainConsoleThread: () => false, renderThreadList() {}, setDrawerOpen() {},

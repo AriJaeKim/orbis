@@ -186,6 +186,8 @@ impl PromptError {
 /// clients (including the mobile chat) explain *why* a prompt failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BackendFailure {
+    /// Replaying the initial request would discard an acknowledged mid-turn correction.
+    SteeredTurnFailed,
     /// The provider finished but produced no reply text.
     EmptyReply,
     /// The cloud CLI exited unsuccessfully (non-zero exit or error on stderr).
@@ -210,6 +212,7 @@ impl BackendFailure {
     pub(super) fn classify(msg: &str) -> Self {
         match msg {
             CLI_EMPTY_OUTPUT | AGY_EMPTY_OUTPUT | AGY_EMPTY_REPLY => Self::EmptyReply,
+            "steered_turn_failed" => Self::SteeredTurnFailed,
             "cli_output_too_large" => Self::OutputTooLarge,
             "cli_wait_failed"
             | "cli_stdout_unavailable"
@@ -228,6 +231,7 @@ impl BackendFailure {
 
     pub(super) fn reason(self) -> &'static str {
         match self {
+            Self::SteeredTurnFailed => "steered_turn_failed",
             Self::EmptyReply => "empty_reply",
             Self::CliFailed => "cli_failed",
             Self::CliIo => "cli_io_error",
@@ -242,6 +246,9 @@ impl BackendFailure {
 
     pub(super) fn message(self) -> &'static str {
         match self {
+            Self::SteeredTurnFailed => {
+                "The turn failed after accepting your correction. Check the thread before retrying. The original prompt was not resent."
+            }
             Self::EmptyReply => {
                 "The model finished without a reply. Try again or pick another model."
             }
@@ -314,6 +321,7 @@ pub(super) fn cli_error_response(status: u16, mut error: Value, raw: &str) -> Re
 pub(crate) fn is_backend_failure_reason(reason: &str) -> bool {
     use BackendFailure::*;
     [
+        SteeredTurnFailed,
         EmptyReply,
         CliFailed,
         CliIo,

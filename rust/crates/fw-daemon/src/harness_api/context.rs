@@ -293,28 +293,48 @@ pub(super) fn assemble_thread_messages(
         ContextAction::None => {}
     }
 
-    // Reserve protected history before spending the remaining budget on recent messages.
-    let mut selected = vec![false; eligible.len()];
-    for (index, (msg, protected, _)) in eligible.iter().enumerate() {
-        if *protected
-            && (action == ContextAction::ClearWithHandoff || lookup.is_some())
-            && msg.content.len() > remaining_history_bytes
-        {
-            return Err(error(400, "protected_context_too_large"));
-        }
-        if *protected && msg.content.len() <= remaining_history_bytes {
-            remaining_history_bytes -= msg.content.len();
-            selected[index] = true;
-        }
-    }
+    // Match loopback and Qwen: the frozen prefix and current prompt are outside
+    // the history limit. An ordinary system message and a lookup each use a slot.
     let mut messages = Vec::new();
     if let Some(sys) = system {
         messages.push(ChatMessage::system(sys));
     }
+    let mut remaining_history_items = crate::web_host_routes::MAX_PROMPT_HISTORY_ITEMS
+        - crate::frozen_context::split_cli(&messages).1.len()
+        - usize::from(lookup.is_some());
+
+    // Reserve protected history before spending either budget on recent messages.
+    let mut selected = vec![false; eligible.len()];
+    for (index, (msg, protected, _)) in eligible.iter().enumerate() {
+        if !protected {
+            continue;
+        }
+        if msg.content.len() > remaining_history_bytes {
+            if action == ContextAction::ClearWithHandoff || lookup.is_some() {
+                return Err(error(400, "protected_context_too_large"));
+            }
+            continue;
+        }
+        remaining_history_items = remaining_history_items
+            .checked_sub(1)
+            .ok_or_else(|| error(400, "protected_context_too_large"))?;
+        remaining_history_bytes -= msg.content.len();
+        selected[index] = true;
+    }
+    // A fallback is optional. Never spend the last slots reserved for the
+    // compactor's recent turns on a summary of older ones.
+    let recent_slots = eligible
+        .iter()
+        .rev()
+        .take(RECENT_PROTECTED_TURNS)
+        .filter(|(_, protected, _)| !protected)
+        .count();
     let summarized = if let Some((msg, turns)) = summary
+        && remaining_history_items > recent_slots
         && msg.content.len() <= remaining_history_bytes
     {
         outcome = "compact";
+        remaining_history_items -= 1;
         remaining_history_bytes -= msg.content.len();
         messages.push(msg);
         Some(turns)
@@ -330,9 +350,10 @@ pub(super) fn assemble_thread_messages(
         {
             continue;
         }
-        if msg.content.len() > remaining_history_bytes {
+        if remaining_history_items == 0 || msg.content.len() > remaining_history_bytes {
             break;
         }
+        remaining_history_items -= 1;
         remaining_history_bytes -= msg.content.len();
         selected[index] = true;
     }
