@@ -1,0 +1,44 @@
+name: Refresh generated references
+
+on:
+  push:
+    branches: [dev]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: refresh-dev-references
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: dev
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.12'
+      - name: Regenerate and check deterministic output
+        run: |
+          python -I -B -X utf8 tools/generate_architecture_map.py
+          python -I -B -X utf8 tools/generate_feature_catalog.py
+          python -I -B -X utf8 tools/generate_architecture_map.py --check
+          python -I -B -X utf8 tools/generate_feature_catalog.py --check
+      - name: Commit only changed references
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add -- docs/ARCHITECTURE_MAP.md docs/FEATURE_CATALOG.md
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git commit -m "docs: refresh generated references [skip ci]" -- docs/ARCHITECTURE_MAP.md docs/FEATURE_CATALOG.md
+          gh auth setup-git
+          git push origin HEAD:dev
