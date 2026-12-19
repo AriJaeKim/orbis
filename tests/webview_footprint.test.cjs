@@ -412,7 +412,7 @@ test("running T3 rows replace the empty running note", t => {
 test("pinned threads render above recent T3 threads in All and Running views and stay ordered on re-poll", t => {
   const ctx = page(t, '<div id="threads"></div>');
   const allThreads = [
-    { id: "normal-1", title: "Regular Chat", status: "completed", updated_at: "2026-12-17T08:00:00Z" },
+    { id: "normal-1", title: "Regular Chat", status: "completed", updated_at: new Date().toISOString() },
     { id: "pinned-1", title: "Pinned Chat", status: "completed", pinned: true, updated_at: "2026-12-17T07:00:00Z" },
     { id: "orch-1", title: "Project Feed", role: "project_feed", status: "idle", updated_at: "2026-12-17T06:00:00Z" },
   ];
@@ -464,6 +464,13 @@ test("pinned threads render above recent T3 threads in All and Running views and
   ctx.t3Recent();
   assert.equal(ctx.listEl.querySelector("[data-t3-recent]"), t3Node);
   assert.deepEqual(titles(), ["Subs", "Project Feed", "Pinned Chat", "T3 Alpha", "T3 Beta", "Regular Chat"]);
+
+  // Only unpinned inactive rows age out. A dated fixture must not turn the
+  // ordering assertion above into a test of today's wall clock.
+  allThreads[0].updated_at = new Date(0).toISOString();
+  ctx.renderThreadList(allThreads, false);
+  assert.deepEqual(titles().filter(Boolean), ["Subs", "Project Feed", "Pinned Chat", "T3 Alpha", "T3 Beta"]);
+  assert.match(ctx.$("fwToggleOlderThreadsBtn").textContent, /Show 1 older ephemeral/);
 
   // Running filter also keeps Pinned rows above running T3 rows.
   ctx.activeFilter = "running";
