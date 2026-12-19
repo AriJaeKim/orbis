@@ -78,7 +78,29 @@ test("composer settings expose exactly the allow-listed modes and the prompt bod
   }
   assert.match(html, /<span class="fw-perm-label">Permission Mode<\/span>/);
   const body = section("let promptBody = JSON.stringify({", "const postBody = (body)");
-  assert.match(body, /\.\.\.promptPayload,\s*\.\.\.\(liveTurn\?\.recoverReply[\s\S]*?\{ async: true \} : \{\}\),\s*\.\.\.\(window\.fwClaudePermissionMode \? window\.fwClaudePermissionMode\.promptFields\(\{\s*provider: promptPayload\.provider,\s*adHoc: promptPayload\.ad_hoc === true,\s*backlog: promptPayload\.save_to_backlog === true/);
+  const { api } = permContext({ [PERM_KEY]: "acceptEdits" });
+  function send(payload, recoverReply = true) {
+    const promptPayload = { provider: "claude", log_in_thread: true, ...payload };
+    return JSON.parse(vm.runInNewContext(body + "\npromptBody", {
+      window: { fwClaudePermissionMode: api },
+      promptPayload,
+      liveTurn: { recoverReply, threadId: "thread", promptId: "prompt" },
+      replyThreadId: "thread",
+      activePromptId: "prompt"
+    }));
+  }
+  assert.deepEqual(send({}), {
+    provider: "claude", log_in_thread: true, async: true, permission_mode: "acceptEdits"
+  });
+  assert.deepEqual(send({}, false), {
+    provider: "claude", log_in_thread: true, permission_mode: "acceptEdits"
+  });
+  assert.equal(send({ provider: "codex" }).permission_mode, undefined);
+  for (const flag of ["ad_hoc", "save_to_backlog"]) {
+    const serialized = send({ [flag]: true });
+    assert.equal(serialized.permission_mode, undefined);
+    assert.equal(serialized.async, undefined);
+  }
 });
 
 function routeContext() {
