@@ -72,11 +72,11 @@ fn saved_expansion_recovers_40k_ending_and_matches_live_metadata() {
         full,
         serde_json::from_slice::<Value>(&live_full.body).unwrap()
     );
-    let latest = live["messages"].as_array().unwrap();
-    assert!(saved_tail_matches(saved, latest, MESSAGE_CHARS));
+    let page = RecentPage::parse("").unwrap();
+    assert!(saved_tail_matches(&saved, &live, &page));
     // Pre-upgrade rows are still readable but should be replaced on a live poll.
     assert_eq!(detached(&recent, EXPAND), *row);
-    assert!(!saved_tail_matches(recent, latest, MESSAGE_CHARS));
+    assert!(!saved_tail_matches(&recent, &live, &page));
 }
 
 #[test]
@@ -118,9 +118,9 @@ fn utf8_expansion_cap_and_exact_serialized_storage_budget() {
     assert_eq!(full["total_chars"], MAX_MESSAGE_BYTES);
     let latest = detached(&saved, "?max_chars=2");
     assert!(saved_tail_matches(
-        saved.clone(),
-        latest["messages"].as_array().unwrap(),
-        2
+        &saved,
+        &latest,
+        &RecentPage::parse("max_chars=2").unwrap()
     ));
     let one = serde_json::to_vec(&saved).unwrap().len();
     assert!(saved_detail(&db, THREAD, one - 1).unwrap().is_none());
@@ -169,12 +169,10 @@ fn a_same_length_edit_beyond_the_preview_and_an_empty_tail_both_refresh_the_snap
     let saved = saved_detail(&db, THREAD, 100_000).unwrap().unwrap();
     db.execute("DELETE FROM orchestration_v2_projection_messages", [])
         .unwrap();
-    assert!(!saved_tail_matches(saved.clone(), &[], MESSAGE_CHARS));
-    assert!(saved_tail_matches(
-        json!({"messages":[]}),
-        &[],
-        MESSAGE_CHARS
-    ));
+    let page = RecentPage::parse("").unwrap();
+    let empty = page.read(&db, THREAD);
+    assert!(!saved_tail_matches(&saved, &empty, &page));
+    assert!(saved_tail_matches(&empty, &empty, &page));
     insert(&db, NESTED, 1, &format!("{}NEW!", "abc ".repeat(9_999)));
     let poll = detail(&db, THREAD, &Page::default()).unwrap();
     let latest = poll["messages"].as_array().unwrap();
@@ -182,7 +180,7 @@ fn a_same_length_edit_beyond_the_preview_and_an_empty_tail_both_refresh_the_snap
         detached(&saved, "")["messages"][0]["content"],
         latest[0]["content"]
     );
-    assert!(!saved_tail_matches(saved, latest, MESSAGE_CHARS));
+    assert!(!saved_tail_matches(&saved, &poll, &page));
     let fresh = saved_detail(&db, THREAD, 100_000).unwrap().unwrap();
     assert!(
         detached(&fresh, EXPAND)["content"]
@@ -190,5 +188,67 @@ fn a_same_length_edit_beyond_the_preview_and_an_empty_tail_both_refresh_the_snap
             .unwrap()
             .ends_with("NEW!")
     );
-    assert!(saved_tail_matches(fresh, latest, MESSAGE_CHARS));
+    assert!(saved_tail_matches(&fresh, &poll, &page));
+}
+
+#[test]
+fn saved_tail_needs_the_same_page_boundary_even_when_all_visible_rows_match() {
+    let db = fixture();
+    for at in 0..11 {
+        insert(&db, &format!("m{at}"), at, "\u{65e5}\u{1f331}abc");
+    }
+    let saved = saved_detail(&db, THREAD, 64 * 1024).unwrap().unwrap();
+    for query in ["", "limit=1", "max_chars=2&limit=1", "max_bytes=2"] {
+        let page = RecentPage::parse(query).unwrap();
+        let mut poll = page.read(&db, THREAD);
+        assert!(saved_tail_matches(&saved, &poll, &page));
+        if query == "max_bytes=2" {
+            assert_eq!(poll["messages"][0]["content"], "");
+            assert_eq!(poll["messages"][0]["truncated"], true);
+        }
+        poll["has_more"] = json!(false);
+        assert!(!saved_tail_matches(&saved, &poll, &page));
+        poll["has_more"] = json!(true);
+        poll["next_before_id"] = json!("wrong");
+        assert!(!saved_tail_matches(&saved, &poll, &page));
+    }
+    for query in ["before_id=m5", "before_seq=1", "limit=0", "max_bytes=0"] {
+        assert!(RecentPage::parse(query).is_none());
+    }
+    let page = RecentPage::parse("").unwrap();
+    let before = page.read(&db, THREAD);
+    db.execute("DELETE FROM orchestration_v2_projection_messages WHERE message_id='m0'", [])
+        .unwrap();
+    let after = page.read(&db, THREAD);
+    assert_eq!(before["messages"], after["messages"]);
+    assert!(after["next_before_id"].is_null());
+    assert!(!saved_tail_matches(&saved, &after, &page));
+    let fresh = saved_detail(&db, THREAD, 64 * 1024).unwrap().unwrap();
+    assert!(saved_tail_matches(&fresh, &after, &page));
+    assert!(!saved_tail_matches(&fresh, &before, &page));
+    assert_eq!(detached(&fresh, "")["messages"], after["messages"]);
+}
+
+#[test]
+fn bounded_prefix_sweep_detects_interior_changes_without_relying_on_event_timestamps() {
+    let db = fixture();
+    for at in 0..32 {
+        insert(&db, &format!("m{at}"), at, "old");
+    }
+    let saved = saved_detail(&db, THREAD, 64 * 1024).unwrap().unwrap();
+    let rows = saved["messages"].as_array().unwrap();
+    let check = |end| check_saved_prefix(&db, THREAD, rows, end).unwrap();
+    assert_eq!(check(22), Some(12));
+    assert_eq!(check(12), Some(2));
+    assert_eq!(check(2), Some(0));
+    db.execute(
+        "UPDATE orchestration_v2_projection_messages
+         SET payload_json=json_set(payload_json,'$.text','new') WHERE message_id='m5'",
+        [],
+    ).unwrap();
+    assert_eq!(check(22), Some(12));
+    assert_eq!(check(12), None);
+    db.execute("DELETE FROM orchestration_v2_projection_messages WHERE message_id='m0'", [])
+        .unwrap();
+    assert_eq!(check(22), None);
 }

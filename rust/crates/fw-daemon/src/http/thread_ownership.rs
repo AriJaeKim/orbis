@@ -8,6 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod images;
+
 type Links = BTreeMap<String, Value>;
 type Result<T> = std::result::Result<T, Response>;
 const LINKS: &str = "t3-thread-links.json";
@@ -82,17 +84,40 @@ const INTENT_LIMIT: usize = 2 * MAX_BYTES + 4096;
 pub(super) struct Change {
     records: Links,
     history: Option<(String, Value)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remove_history: Option<String>,
+    // Never put image bytes or the source directory in the recovery journal.
+    #[serde(skip)]
+    image_data: Option<Vec<u8>>,
 }
 
 impl Change {
-    fn apply(&self, dir: &Path) -> Result<()> {
+    fn apply(mut self, dir: &Path) -> Result<()> {
+        if let Some(id) = self.remove_history.as_deref()
+            && (self.history.is_some() || !t3_chat::valid(id)
+                || self.records.get(id).is_none_or(|row| row["deleted"] != true))
+        {
+            return Err(failed());
+        }
         if let Some((id, detail)) = &self.history {
             if !t3_chat::valid(id) || detail["id"] != *id || !detail["messages"].is_array() {
                 return Err(failed());
             }
             save(&snapshot(dir, id), detail)?;
+            if let Some(bytes) = &self.image_data
+                && images::persist(dir, id, bytes).is_err()
+                && let Some(row) = self.records.get_mut(id)
+            {
+                // An unavailable cache must not prevent text recovery.
+                *row = images::public_row(row);
+            }
         }
-        save(&dir.join(LINKS), &self.records)
+        save(&dir.join(LINKS), &self.records)?;
+        if let Some(id) = self.remove_history.as_deref() {
+            storage::remove_if_present(&snapshot(dir, id)).map_err(|_| failed())?;
+            images::persist(dir, id, &[]).map_err(|_| failed())?;
+        }
+        Ok(())
     }
 }
 
@@ -104,17 +129,21 @@ struct Intent {
 }
 
 fn registry_digest(dir: &Path) -> Result<String> {
+    // T3 conversations can be owned locally without any project registry.
+    if !storage::regular_exists_no_follow(&dir.join("projects.json")).map_err(|_| failed())? {
+        return Ok("absent".to_owned());
+    }
     let bytes =
         storage::read(&dir.join("projects.json"), projects::STORE_LIMIT).map_err(|_| failed())?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
-fn stage(dir: &Path, bytes: &[u8], change: Change) -> Result<Intent> {
-    let intent = Intent {
-        before: registry_digest(dir)?,
-        after: blake3::hash(bytes).to_hex().to_string(),
-        change,
-    };
+fn stage(dir: &Path, bytes: Option<&[u8]>, change: Change) -> Result<Intent> {
+    let before = registry_digest(dir)?;
+    // For a standalone deletion, publishing the marker commits the operation.
+    // A restart then finishes both the tombstone and the snapshot removal.
+    let after = bytes.map_or_else(|| before.clone(), |data| blake3::hash(data).to_hex().to_string());
+    let intent = Intent { before, after, change };
     // A replay must fit each independent store, even when the intent fits.
     if serde_json::to_vec(&intent.change.records)
         .map_err(|_| failed())?
@@ -164,7 +193,7 @@ pub(super) fn commit_project(
     let Some(change) = change else {
         return write().map_err(|_| write_error());
     };
-    let intent = stage(dir, bytes, change)?;
+    let intent = stage(dir, Some(bytes), change)?;
     if write().is_err() {
         // On some filesystems the replacement can precede a failed sync.
         recover_appointment(dir)?;
@@ -197,6 +226,8 @@ fn clear_t3(dir: &Path, project: &Value) -> Result<Option<Change>> {
             return Ok(Some(Change {
                 records,
                 history: None,
+                remove_history: None,
+                image_data: None,
             }));
         }
     }
@@ -280,12 +311,15 @@ fn prepare(
     if let Some(project) = project {
         row["project_id"] = project["id"].clone()
     }
-    let mut result = row.clone();
+    let image_data = history.as_ref().and_then(|(_, detail)| {
+        images::prepare(dir, id, row, detail, live.and_then(|l| l.bridge_userdata.as_deref()))
+    });
+    let mut result = images::public_row(row);
     result["id"] = json!(format!("t3:{id}"));
     if result["title"].is_null() {
         result["title"] = result["original_title"].clone()
     }
-    Ok((result, Change { records, history }))
+    Ok((result, Change { records, history, remove_history: None, image_data }))
 }
 
 pub(super) fn appoint(
@@ -426,15 +460,20 @@ pub(super) fn external(
             "DELETE" => {
                 let mut records = links(&dir)?;
                 records.insert(id.to_owned(), json!({"deleted":true}));
-                let change = Change { records, history: None };
+                let change = Change {
+                    records,
+                    history: None,
+                    remove_history: Some(id.to_owned()),
+                    image_data: None,
+                };
                 if let Some(bytes) = prepare_unlink(&dir, &format!("t3:{id}"))? {
                     commit_project(&dir, &bytes, Some(change), || {
                         storage::atomic(&dir.join("projects.json"), &bytes, None)
                     })?;
                 } else {
-                    change.apply(&dir)?;
+                    let intent = stage(&dir, None, change)?;
+                    settle(&dir, intent, true)?;
                 }
-                storage::remove_if_present(&snapshot(&dir, id)).map_err(|_| failed())?;
                 Ok(json_response(200, &json!({"ok":true})))
             }
             _ => Err(error(400, "use_t3_history")),
@@ -471,20 +510,13 @@ fn overlay(data: &mut Value, records: &Links) {
     }
 }
 
-// respond() validates the history query before checking bridge or database availability.
-// Only a bare detail read or a per-message display cap is a recent poll.
-fn recent_chars(head: &Head, target: t3_chat::Target) -> Option<usize> {
+// Anchored pages and message expansions cannot establish the current tail.
+fn recent_page(head: &Head, target: t3_chat::Target) -> Option<t3_chat::history::RecentPage> {
     if head.method != "GET" || !matches!(target, t3_chat::Target::Thread(raw) if !raw.contains('/'))
     {
         return None;
     }
-    match head.query {
-        None | Some("") => Some(t3_chat::history::MESSAGE_CHARS),
-        Some(query) => decode_query_component(query.strip_prefix("max_chars=")?)
-            .ok()?
-            .parse()
-            .ok(),
-    }
+    t3_chat::history::RecentPage::parse(head.query.unwrap_or_default())
 }
 
 fn saved_history(dir: &Path, id: &str) -> Result<Value> {
@@ -501,35 +533,75 @@ fn saved_history(dir: &Path, id: &str) -> Result<Value> {
     Ok(data)
 }
 
-// Refresh only on new or changed messages. Recheck ownership under the
-// writer lock so a late bridge response cannot undo a concurrent delete.
+// Keep only an index into each saved transcript. Losing a cursor just
+// restarts a sweep. Never hold this mutex during SQLite or filesystem I/O.
+fn prefix_matches(
+    dir: &Path,
+    id: &str,
+    rows: &[Value],
+    hidden: usize,
+    live: Option<&LiveServices>,
+) -> Result<bool> {
+    use std::sync::Mutex;
+
+    const MAX_SWEEPS: usize = 128;
+    static SWEEPS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+    let key = snapshot(dir, id);
+    let previous = SWEEPS.lock().map_err(|_| failed())?.get(&key).copied();
+    let end = previous.unwrap_or(hidden).min(hidden);
+    let path = live.and_then(|l| l.bridge_userdata.as_deref()).ok_or_else(failed)?;
+    let db = t3_chat::open(path).map_err(|_| failed())?;
+    let next = t3_chat::history::check_saved_prefix(&db, id, rows, end).map_err(|_| failed())?;
+    let mut sweeps = SWEEPS.lock().map_err(|_| failed())?;
+    if let Some(start) = next.filter(|&start| start > 0) {
+        if sweeps.len() >= MAX_SWEEPS && !sweeps.contains_key(&key) {
+            sweeps.pop_first();
+        }
+        sweeps.insert(key, start);
+    } else {
+        sweeps.remove(&key);
+    }
+    Ok(next.is_some())
+}
+
+pub(super) fn saved_image(svc: &SessionService, id: &str) -> Option<t3_attachments::Image> {
+    images::lookup(svc, id)
+}
+
+// Recheck ownership under the writer lock so a late bridge response
+// cannot undo a concurrent delete.
 fn refresh_history(
     dir: &Path,
     id: &str,
     data: &Value,
-    max_chars: usize,
+    page: &t3_chat::history::RecentPage,
+    link: &Value,
     live: Option<&LiveServices>,
 ) -> Result<()> {
     let latest = data["messages"].as_array().ok_or_else(failed)?;
-    let up_to_date = || -> Result<bool> {
-        Ok(t3_chat::history::saved_tail_matches(
-            saved_history(dir, id)?,
-            latest,
-            max_chars,
-        ))
-    };
-    if up_to_date().unwrap_or(false) {
-        return Ok(());
+    if let Ok(saved) = saved_history(dir, id)
+        && t3_chat::history::saved_tail_matches(&saved, data, page)
+        && !images::needs_backfill(dir, id, link, &saved)
+    {
+        let rows = saved["messages"].as_array().ok_or_else(failed)?;
+        let hidden = rows.len() - latest.len();
+        if hidden == 0 || prefix_matches(dir, id, rows, hidden, live)? {
+            return Ok(());
+        }
     }
     let _guard = projects::lock_writer(dir)?;
     if links(dir)?.get(id).is_none_or(|row| row["deleted"] == true) {
         return Err(error(404, "thread_deleted"));
     }
-    // Re-read every page via saved_detail, never persist the browser's preview.
-    own(dir, live, id, ThreadPatch::default(), None)?;
-    // own also accepts local edits when the projection disappears between reads.
-    // In that case a successful link write does not mean the chat was saved.
-    if !up_to_date()? {
+    // A disappearing projection permits local edits but cannot repair a
+    // stale prefix. Require a fresh, size-checked saved_detail before writing.
+    let (_, change) = prepare(dir, live, id, ThreadPatch::default(), None)?;
+    if change.history.is_none() {
+        return Err(failed());
+    }
+    change.apply(dir)?;
+
+    if !t3_chat::history::saved_tail_matches(&saved_history(dir, id)?, data, page) {
         return Err(failed());
     }
     Ok(())
@@ -576,7 +648,7 @@ fn detached_rows(
         if saved_history(dir, id).is_err() {
             continue;
         }
-        let mut row = link.clone();
+        let mut row = images::public_row(link);
         row["id"] = json!(id);
         row["source"] = json!("t3");
         row["detached"] = json!(true);
@@ -630,7 +702,7 @@ pub(super) fn bridge(
     let owned = id
         .as_deref()
         .filter(|id| records.get(*id).is_some_and(|link| owns_history(id, link)));
-    let recent = recent_chars(head, target);
+    let recent = recent_page(head, target);
     let first_page = matches!(head.method, "GET" | "HEAD")
         && target == t3_chat::Target::Threads
         && matches!(head.query, None | Some("" | "offset=0"));
@@ -659,11 +731,11 @@ pub(super) fn bridge(
     let Ok(mut data) = serde_json::from_slice::<Value>(&resp.body) else {
         return failed();
     };
-    if let Some(max_chars) = recent
+    if let Some(page) = recent
         && let Some(id) = owned
         && data["id"] == id
         && data["messages"].is_array()
-        && let Err(response) = refresh_history(&dir, id, &data, max_chars, live)
+        && let Err(response) = refresh_history(&dir, id, &data, &page, &records[id], live)
     {
         if response.status == 404 {
             return response;

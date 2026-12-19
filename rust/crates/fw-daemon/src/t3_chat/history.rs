@@ -455,13 +455,48 @@ fn project_saved(row: &mut Value, limit: Option<usize>) {
     }
 }
 
-/// Compare like-for-like previews, but refresh old snapshots missing expandable text
-/// even when the live preview hasn't changed. A byte-capped UTF-8 row may be short
-/// by up to three bytes.
-pub(crate) fn saved_tail_matches(mut data: Value, latest: &[Value], max_chars: usize) -> bool {
-    let Some(rows) = data.get_mut("messages").and_then(Value::as_array_mut) else {
+/// Only unanchored message pages describe the current tail. Reuse the same
+/// validation and byte budget for browser polls and explicit limits.
+pub(crate) struct RecentPage(Page);
+
+impl RecentPage {
+    pub(crate) fn parse(query: &str) -> Option<Self> {
+        let page = Page::parse(query, false).ok()?;
+        (page.before_id.is_none() && page.before_seq.is_none()).then_some(Self(page))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read(&self, db: &Connection, id: &str) -> Value {
+        detail(db, id, &self.0).unwrap()
+    }
+}
+
+/// Compare the same projection as detail(), including the exclusive cursor.
+/// A matching suffix alone cannot distinguish 11 messages from the last 10.
+pub(crate) fn saved_tail_matches(data: &Value, poll: &Value, page: &RecentPage) -> bool {
+    let (Some(rows), Some(latest)) = (data["messages"].as_array(), poll["messages"].as_array())
+    else {
         return false;
     };
+    let Some(start) = rows.len().checked_sub(latest.len()) else {
+        return false;
+    };
+    let more = start > 0;
+    if poll.get("has_more").is_some_and(|v| v.as_bool() != Some(more)) {
+        return false;
+    }
+    if more {
+        if latest.is_empty()
+            || !poll["next_before_id"].is_string()
+            || poll["next_before_id"] != latest[0]["message_id"]
+        {
+            return false;
+        }
+    } else if !poll["next_before_id"].is_null() {
+        return false;
+    }
+    // Upgrade preview-only snapshots. A byte-capped UTF-8 row can be short
+    // by up to three bytes.
     if rows.iter().any(|row| {
         row["truncated"] == true
             && row["content"]
@@ -470,17 +505,57 @@ pub(crate) fn saved_tail_matches(mut data: Value, latest: &[Value], max_chars: u
     }) {
         return false;
     }
-    if latest.is_empty() {
-        return rows.is_empty();
+    let mut remaining = page.0.byte_budget();
+    for (i, (saved, live)) in rows[start..].iter().zip(latest).rev().enumerate() {
+        let mut projected = saved.clone();
+        project_saved(&mut projected, Some(page.0.max_chars.unwrap_or(MESSAGE_CHARS)));
+        if !fits_page(&mut projected, &mut remaining, i == 0) || &projected != live {
+            return false;
+        }
     }
-    let Some(start) = rows.len().checked_sub(latest.len()) else {
-        return false;
+    true
+}
+
+/// Check the oldest row and one moving window before the visible tail.
+/// Seek by the saved boundary, never OFFSET. Compare full saved projections
+/// (including content_revision), independent of unrelated DB or trace writes.
+/// None means stale. Zero restarts the sweep on the next poll.
+pub(crate) fn check_saved_prefix(
+    db: &Connection,
+    id: &str,
+    rows: &[Value],
+    end: usize,
+) -> rusqlite::Result<Option<usize>> {
+    let Some(anchor) = rows.get(end).and_then(|row| row["message_id"].as_str()) else {
+        return Ok(None);
     };
-    let tail = &mut rows[start..];
-    for row in tail.iter_mut() {
-        project_saved(row, Some(max_chars));
+    if end > DEFAULT_MESSAGE_ROWS {
+        let sql = format!("{MESSAGE_SELECT} WHERE thread_id=?1 ORDER BY created_at,message_id LIMIT 1");
+        let first = db.query_row(&sql, [id], |row| message(row, None)).optional()?;
+        if first.as_ref() != rows.first() {
+            return Ok(None);
+        }
     }
-    tail == latest
+    let mut stmt = db.prepare(&format!(
+        "{MESSAGE_SELECT} WHERE thread_id=?1 AND (created_at,message_id) < (
+            SELECT created_at,message_id FROM orchestration_v2_projection_messages
+            WHERE thread_id=?1 AND message_id=?2)
+         ORDER BY created_at DESC,message_id DESC LIMIT ?3"
+    ))?;
+    let mut live = stmt.query(params![id, anchor, DEFAULT_MESSAGE_ROWS as i64 + 1])?;
+    let start = end.saturating_sub(DEFAULT_MESSAGE_ROWS);
+    for expected in rows[start..end].iter().rev() {
+        let Some(row) = live.next()? else {
+            return Ok(None);
+        };
+        if &message(row, None)? != expected {
+            return Ok(None);
+        }
+    }
+    if start == 0 && live.next()?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(start))
 }
 
 /// Read an owned snapshot after applying local overlays. A live message-level 404

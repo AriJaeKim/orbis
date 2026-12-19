@@ -109,7 +109,7 @@ fn interrupted_appointment_is_replayed_only_after_registry_replacement() {
                 "two".into(),
                 json!({"id":"two","messages":[{"content":"new"}]}),
             ));
-            stage(dir, &bytes, change).unwrap();
+            stage(dir, Some(&bytes), change).unwrap();
             if committed {
                 save(&dir.join("projects.json"), &candidate).unwrap();
             }
@@ -226,6 +226,8 @@ fn first_appointment_rejection_publishes_neither_link_nor_history() {
     let before = json!([{"id":"project","name":"Project","revision":1}]);
     save(&dir.join("projects.json"), &before).unwrap();
     let change = Change {
+        remove_history: None,
+        image_data: None,
         records: Links::from([(
             "one".into(),
             json!({"original_title":"One","project_id":"project"}),
@@ -330,4 +332,64 @@ fn rejected_t3_unlink_preserves_appointment_and_snapshot() {
     assert!(
         projects::read_projects(&dir.join("projects.json")).unwrap()[0]["mainThreadId"].is_null()
     );
+}
+
+#[test]
+fn interrupted_t3_deletion_removes_only_committed_history() {
+    for (linked, committed) in [(true, false), (true, true), (false, true)] {
+        let temp = TempDir::new("t3-delete-replay");
+        let dir = temp.path();
+        if linked {
+            seed(dir);
+        }
+        let saved = json!({"id":"one","messages":[{"content":"stored"}]});
+        save(&snapshot(dir, "one"), &saved).unwrap();
+        let other = json!({"id":"other","messages":[]});
+        save(&snapshot(dir, "other"), &other).unwrap();
+        {
+            let _lock = projects::lock_writer(dir).unwrap();
+            let bytes = prepare_unlink(dir, "t3:one").unwrap();
+            assert_eq!(bytes.is_some(), linked);
+            let mut records = links(dir).unwrap();
+            records.insert("one".into(), json!({"deleted":true}));
+            let change = Change { records, image_data: None, history: None, remove_history: Some("one".into()) };
+            let pending = stage(dir, bytes.as_deref(), change).unwrap();
+            if committed {
+                if let Some(bytes) = bytes {
+                    storage::atomic(&dir.join("projects.json"), &bytes, None).unwrap();
+                }
+                // Simulate power loss after unlink and tombstone but before removing data.
+                save(&dir.join(LINKS), &pending.change.records).unwrap();
+            }
+        }
+        for _ in 0..2 {
+            let records = links(dir).unwrap();
+            assert_eq!(records["one"]["deleted"] == true, committed);
+            assert_eq!(snapshot(dir, "one").exists(), !committed);
+            if !committed {
+                assert_eq!(saved_history(dir, "one").unwrap(), saved);
+            }
+            assert_eq!(saved_history(dir, "other").unwrap(), other);
+            assert_eq!(dir.join("projects.json").exists(), linked);
+            assert!(!dir.join(APPOINTMENT).exists());
+        }
+    }
+}
+
+#[test]
+fn removal_without_a_matching_tombstone_is_rejected_before_any_write() {
+    let temp = TempDir::new("t3-delete-wrong-owner");
+    let dir = temp.path();
+    seed(dir);
+    let saved = json!({"id":"one","messages":[{"content":"stored"}]});
+    save(&snapshot(dir, "one"), &saved).unwrap();
+    let change = Change {
+        records: Links::from([("two".into(), json!({"deleted":true}))]),
+        history: None,
+        remove_history: Some("one".into()),
+        image_data: None,
+    };
+    assert_eq!(change.apply(dir).unwrap_err().status, 500);
+    unchanged(dir);
+    assert_eq!(saved_history(dir, "one").unwrap(), saved);
 }

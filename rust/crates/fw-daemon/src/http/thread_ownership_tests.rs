@@ -40,8 +40,8 @@ fn browser_poll_refreshes_all_pages_and_limits_only_the_detached_response() {
     db.execute_batch(r#"
         CREATE TABLE projection_projects(project_id,deleted_at,archived_at);
         INSERT INTO projection_projects VALUES('p',NULL,NULL);
-        CREATE TABLE orchestration_v2_projection_threads(thread_id,title,project_id,archived_at,deleted_at);
-        INSERT INTO orchestration_v2_projection_threads VALUES('mcp:1','Title','p',NULL,NULL);
+        CREATE TABLE orchestration_v2_projection_threads(thread_id,title,project_id,archived_at,deleted_at,payload_json);
+        INSERT INTO orchestration_v2_projection_threads VALUES('mcp:1','Title','p',NULL,NULL,'{}');
         CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,role,created_at,payload_json);
         CREATE TABLE orchestration_v2_projection_subagents(subagent_id,thread_id,status,updated_at,payload_json,child_thread_id,completed_at);
         INSERT INTO orchestration_v2_projection_messages VALUES('first','mcp:1','user',0,'{"text":"original"}');
@@ -370,4 +370,199 @@ fn clearing_a_manual_lead_releases_only_the_local_project_override() {
     let mut stale = [json!({"id":"q","mainThreadId":"t3:two"})];
     set(&mut stale, Value::Null);
     assert_eq!(project_thread_ids(dir, "p").unwrap(), ["t3:two"]);
+}
+
+#[test]
+fn refresh_drops_deleted_prefix_and_updates_older_edits_before_detaching() {
+    let temp = crate::storage::tests::TempDir::new("t3-prefix");
+    let dir = temp.path();
+    let mut live = LiveServices::new();
+    live.bridge_userdata = Some(dir.to_owned());
+    let db = projection(dir);
+    for at in 0..11 {
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_messages
+             VALUES(?1,'t','user',?2,json_object('text','old'))",
+            rusqlite::params![format!("m{at}"), at],
+        ).unwrap();
+    }
+    own(dir, Some(&live), "t", ThreadPatch::default(), None).unwrap();
+    let poll = |query: &str| {
+        let raw = format!("GET /t?{query} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let head = parse_head(raw.as_bytes()).unwrap();
+        let page = recent_page(&head, t3_chat::Target::Thread("t")).unwrap();
+        let data = page.read(&db, "t");
+        refresh_history(dir, "t", &data, &page, &links(dir).unwrap()["t"], Some(&live)).unwrap();
+        saved_history(dir, "t").unwrap()
+    };
+    db.execute(
+        "UPDATE orchestration_v2_projection_messages SET payload_json=json_object('text','new')
+         WHERE message_id='m0'",
+        [],
+    ).unwrap();
+    assert_eq!(poll("limit=1")["messages"][0]["content"], "new");
+    db.execute("DELETE FROM orchestration_v2_projection_messages WHERE message_id='m0'", []).unwrap();
+    let saved = poll("max_chars=2");
+    assert_eq!(saved["messages"].as_array().unwrap().len(), 10);
+    assert_eq!(saved["messages"][0]["message_id"], "m1");
+    let head = parse_head(b"GET /t/messages/m0 HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let missing = t3_chat::history::saved_response(
+        &head,
+        t3_chat::Target::Thread("t/messages/m0"),
+        &error(503, "t3_offline"),
+        saved,
+    ).unwrap();
+    assert_eq!(missing.status, 404);
+    db.execute("DELETE FROM orchestration_v2_projection_messages", []).unwrap();
+    assert_eq!(poll("limit=1")["messages"], json!([]));
+}
+
+fn projection(dir: &Path) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(dir.join("statev2.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE projection_projects(project_id,deleted_at,archived_at);
+         INSERT INTO projection_projects VALUES('p',NULL,NULL);
+         CREATE TABLE orchestration_v2_projection_threads(thread_id,title,project_id,archived_at,deleted_at,payload_json);
+         INSERT INTO orchestration_v2_projection_threads VALUES('t','Title','p',NULL,NULL,'{}');
+         CREATE TABLE orchestration_v2_projection_subagents(subagent_id,thread_id,status,updated_at,payload_json,child_thread_id,completed_at);
+         CREATE TABLE orchestration_v2_projection_messages(message_id TEXT PRIMARY KEY,thread_id,role,created_at,payload_json);
+         CREATE INDEX by_thread ON orchestration_v2_projection_messages(thread_id,created_at,message_id);",
+    ).unwrap();
+    db
+}
+
+const RASTER: &[u8] = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;";
+
+fn image_fixture(dir: &Path) -> (LiveServices, rusqlite::Connection) {
+    let mut live = LiveServices::new();
+    live.bridge_userdata = Some(dir.to_owned());
+    let db = projection(dir);
+    std::fs::create_dir(dir.join("attachments")).unwrap();
+    std::fs::write(dir.join("attachments/photo.gif"), RASTER).unwrap();
+    std::fs::write(dir.join("attachments/other.gif"), RASTER).unwrap();
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_messages VALUES('m','t','user',1,?1)",
+        [json!({"text":"![not an attachment](/v1/integrations/t3/attachments/other)",
+            "attachments":[
+                {"id":"photo","type":"image","mimeType":"image/gif"},
+                {"id":"other","type":"document"},
+                {"id":"../outside","type":"image"}
+            ]}).to_string()],
+    ).unwrap();
+    (live, db)
+}
+
+fn offline_asset(svc: &SessionService, id: &str, source: Option<&Path>) -> Response {
+    let raw = format!("GET /v1/integrations/t3/attachments/{id} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let head = parse_head(raw.as_bytes()).unwrap();
+    t3_attachments::respond(&head, id, source, Some(svc))
+}
+
+fn archive_path(dir: &Path) -> PathBuf {
+    dir.join(format!("t3-images-{}.bin", blake3::hash(b"t")))
+}
+
+#[test]
+fn committed_appointment_restores_only_projected_images_after_restart_and_purges_on_delete() {
+    let temp = TempDir::new("offline-photo");
+    let dir = temp.path();
+    let (live, db) = image_fixture(dir);
+    let before = [json!({"id":"p","name":"Photos","revision":1,"threads":[]})];
+    let project = json!([{"id":"p","name":"Photos","revision":2,"orchestrator_thread_id":"t3:t","threads":[]}]);
+    assert!(projects::valid_store(project.as_array().unwrap()));
+    let after = serde_json::to_vec(&project).unwrap();
+    let svc = sessions(dir);
+    {
+        let _guard = projects::lock_writer(dir).unwrap();
+        let plan = || appoint(dir, Some(&live), &svc, &before, 0, &json!("t3:t")).unwrap();
+        let err = commit_project(dir, &after, plan(), || Err(std::io::Error::other("reject")));
+        assert_eq!(err.unwrap_err().status, 500);
+        assert!(!archive_path(dir).exists());
+        let change = plan().unwrap();
+        assert!(!serde_json::to_string(&change).unwrap().contains("image_data"));
+        commit_project(dir, &after, Some(change), || {
+            storage::atomic(&dir.join("projects.json"), &after, None)
+        }).unwrap();
+    }
+    drop(db);
+    drop(svc);
+    let svc = sessions(dir);
+    assert!(archive_path(dir).exists(), "private file missing");
+    assert_eq!(saved_history(dir, "t").unwrap()["messages"][0]["attachments"][0]["id"], "photo");
+    assert_eq!(links(dir).unwrap()["t"]["_saved_images"]["photo"]["len"], RASTER.len());
+    let response = offline_asset(&svc, "photo", None);
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, RASTER);
+    assert_eq!(response.header("Content-Type"), Some("image/gif"));
+    assert_eq!(response.header("Cache-Control"), Some("private, no-store"));
+    assert_eq!(offline_asset(&svc, "other", None).status, 503);
+    assert_eq!(offline_asset(&svc, "../outside", None).status, 400);
+    let mut rows = vec![];
+    detached_rows(dir, &links(dir).unwrap(), &mut rows, None);
+    assert_eq!(rows[0]["id"], "t");
+    assert!(!rows[0].to_string().contains("_saved_images"));
+    let edited = own(dir, None, "t", ThreadPatch::default(), None).unwrap();
+    assert!(!edited.to_string().contains("_saved_images"));
+    let delete = parse_head(b"DELETE /v1/threads/t3:t HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let removed = external(&svc, None, &delete, "t");
+    assert_eq!(removed.status, 200, "{}", String::from_utf8_lossy(&removed.body));
+    let projects = projects::read_projects(&dir.join("projects.json")).unwrap();
+    assert!(projects[0]["orchestrator_thread_id"].is_null());
+    assert_eq!(offline_asset(&svc, "photo", None).status, 503);
+    assert!(!archive_path(dir).exists());
+    assert!(!snapshot(dir, "t").exists());
+}
+
+#[test]
+fn offline_image_rejects_corrupt_data_and_live_denials_and_expires_removed_references() {
+    let temp = TempDir::new("offline-validate");
+    let dir = temp.path();
+    let svc = sessions(dir);
+    let (live, db) = image_fixture(dir);
+    let snapshot_now = || own(dir, Some(&live), "t", ThreadPatch::default(), None).unwrap();
+    snapshot_now();
+    let source = dir.join("attachments/photo.gif");
+    std::fs::write(&source, b"not a gif").unwrap();
+    assert_eq!(offline_asset(&svc, "photo", Some(dir)).status, 415);
+    std::fs::write(&source, b"GIF87alive").unwrap();
+    assert_eq!(offline_asset(&svc, "photo", Some(dir)).body, b"GIF87alive");
+    std::fs::remove_file(&source).unwrap();
+    assert_eq!(offline_asset(&svc, "photo", Some(dir)).body, RASTER);
+    snapshot_now();
+    assert_eq!(offline_asset(&svc, "photo", None).body, RASTER);
+    let mut corrupt = RASTER.to_vec();
+    corrupt[7] ^= 1;
+    std::fs::write(archive_path(dir), corrupt).unwrap();
+    assert_eq!(offline_asset(&svc, "photo", None).status, 503);
+    std::fs::write(&source, RASTER).unwrap();
+    snapshot_now();
+    assert_eq!(offline_asset(&svc, "photo", None).body, RASTER);
+    std::fs::remove_file(&source).unwrap();
+    save(&snapshot(dir, "t"), &json!({"id":"t","messages":[]})).unwrap();
+    assert_eq!(offline_asset(&svc, "photo", None).status, 503);
+    db.execute(
+        "UPDATE orchestration_v2_projection_messages SET payload_json='{}'", [],
+    ).unwrap();
+    snapshot_now();
+    assert!(!archive_path(dir).exists());
+    assert_eq!(offline_asset(&svc, "photo", Some(dir)).status, 404);
+}
+
+#[test]
+fn recovery_backfills_missing_media_without_journaling_binary_content() {
+    let temp = TempDir::new("offline-replay");
+    let dir = temp.path();
+    let svc = sessions(dir);
+    let (live, db) = image_fixture(dir);
+    let (_, prepared) = prepare(dir, Some(&live), "t", ThreadPatch::default(), None).unwrap();
+    let bytes = b"[]";
+    stage(dir, Some(bytes), prepared).unwrap();
+    storage::atomic(&dir.join("projects.json"), bytes, None).unwrap();
+    recover_appointment(dir).unwrap();
+    assert!(!archive_path(dir).exists());
+    assert_eq!(offline_asset(&svc, "photo", None).status, 503);
+    let page = t3_chat::history::RecentPage::parse("").unwrap();
+    let poll = page.read(&db, "t");
+    refresh_history(dir, "t", &poll, &page, &links(dir).unwrap()["t"], Some(&live)).unwrap();
+    assert_eq!(offline_asset(&svc, "photo", None).body, RASTER);
 }

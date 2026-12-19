@@ -63,9 +63,39 @@ pub(super) fn check_explicit(
     Ok(())
 }
 
-/// Only interactive, unpinned Auto turns with an existing parent can launch
-/// a worker. Recovery, schedules, attachments and explicit overrides stay inline.
-pub(super) fn automatic_delegate(
+pub(super) enum PromptRoute<'a> {
+    Worker(Value),
+    ReadOnlyConsole(Option<&'a ToggleState>),
+    Refused,
+}
+
+/// None authorizes normal inline dispatch, which has no read-only contract.
+/// A restored pin is just as binding as an explicit one. Never erase either
+/// to qualify for Auto, or fall through when the worker is unavailable.
+pub(super) fn automatic_delegate<'a>(
+    req: &PromptRequest,
+    options: &PromptOptions,
+    is_auto: bool,
+    state: Option<&'a ToggleState>,
+    services: PromptServices<'_>,
+    turn: &PromptTurn<'_>,
+) -> Option<PromptRoute<'a>> {
+    if let Some(input) = worker_input(req, options, is_auto, state, services, turn) {
+        return Some(PromptRoute::Worker(input));
+    }
+    if req.read_only != Some(true) {
+        return None;
+    }
+    if options.thread_id.is_none() && is_auto && req.core_id.is_none()
+        && req.attachments.is_empty() && req.permission_mode.is_none()
+        && req.task_packet.is_none() && services.config.is_some_and(|cfg| !cfg.scheduled_turn)
+    {
+        return Some(PromptRoute::ReadOnlyConsole(state));
+    }
+    Some(PromptRoute::Refused)
+}
+
+fn worker_input(
     req: &PromptRequest,
     options: &PromptOptions,
     is_auto: bool,
@@ -133,6 +163,69 @@ pub(super) fn automatic_delegate(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
+// An unthreaded Auto console has no parent for a worker. Use the existing
+// loopback admission and preparation, but never retry on a tool-capable CLI.
+fn read_only_console<'a>(
+    mut req: PromptRequest,
+    options: &PromptOptions,
+    admission: &prompt_thread_admission::ThreadAdmission<'_>,
+    config: Option<&'a WebHostConfig>,
+    services: PromptServices<'_>,
+    snap: &Snapshot<'_>,
+    turn: &mut PromptTurn<'a>,
+    state: Option<&ToggleState>,
+) -> Result<PromptExecution, Response> {
+    let denied = || error(409, "read_only_unavailable");
+    let cfg = config.ok_or_else(denied)?;
+    if cfg.schedule_auto || admission.assignment.as_ref().is_some_and(|ids| !ids.is_empty())
+        || (cfg.task_routing_toggles.is_some() && state.is_none())
+    {
+        return Err(denied());
+    }
+    let executor = cfg.prompt_executor.as_deref()
+        .filter(|exec| exec.supports_local_auto_fallback()).ok_or_else(denied)?;
+    let managed = crate::managed::load(config).map_err(|_| error(503, crate::managed::UNAVAILABLE))?;
+    let context = prompt_context::apply_context(&mut req, config)?;
+    let selection = select_provider(&req, model_preferences(&req)?, services, ProviderContext {
+        snap, managed: managed.as_ref(), toggle_state: state, raw_provider: Some("auto"),
+        executor: Some(executor), has_harness: false, has_image: false,
+        local_auto_fallback: true, orchestrator: false,
+    })?;
+    let mut policy = selection.auto_route_policy.ok_or_else(denied)?;
+    if selection.target.provider != "auto" || policy.is_high_risk || selection.target.effort.is_some()
+        || selection.requested_model != selection.target.resolved_model
+    {
+        return Err(denied());
+    }
+    // No cloud tier or task-rule fallback may run after a failed loopback.
+    policy.allowed_providers.retain(|p| is_local_provider(p) || p == COLAB_PROVIDER);
+    let touched_paths = req.touched_paths.clone();
+    let (mut resolved, mut augmentation) = prepare_prompt(
+        req, services, &context.raw_prompt, (context.core.len() > 0).then_some(context.original_len),
+        options, Some(&policy), selection.target, context.history_messages,
+    )?;
+    let user_message = prompt_recording::record_prompt(
+        admission, None, &context.raw_prompt, &mut resolved, context.core, false, config,
+        services.now, None, turn, None,
+    )?;
+    if resolved.provider != "auto" || !resolved.attachments.is_empty() {
+        return Err(denied());
+    }
+    let outcome = dispatch(Dispatch {
+        touched_paths: &touched_paths, explicit: None, executor, snap, managed: managed.as_ref(),
+        assignment: None, toggle_state: state.cloned(), toggle_unavailable: false,
+        orchestrator: false, has_image: false, local_auto_fallback: true,
+        requested_model: selection.requested_model, cloud_risk: selection.cloud_risk,
+        configured_rule: None,
+    }, &mut resolved, Some(&policy), services, turn, &mut augmentation)?;
+    Ok(PromptExecution {
+        result: outcome.result, attempts: outcome.attempts, resolved,
+        augmentation: Some(augmentation), auto_route_policy: Some(policy),
+        started: outcome.started, evidence: false, has_image: false, user_message,
+    })
+}
+
 pub(super) fn receipt(worker: &crate::threads::DelegateRun) -> String {
     format!(
         "Delegated to {} ({}). Track run {} in Workers.",
@@ -142,7 +235,7 @@ pub(super) fn receipt(worker: &crate::threads::DelegateRun) -> String {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn delegate_turn<'a>(
-    mut input: Value,
+    route: PromptRoute<'_>,
     req: PromptRequest,
     options: &PromptOptions,
     admission: &prompt_thread_admission::ThreadAdmission<'_>,
@@ -151,6 +244,16 @@ pub(super) fn delegate_turn<'a>(
     snap: &Snapshot<'_>,
     turn: &mut PromptTurn<'a>,
 ) -> Response {
+    let mut input = match route {
+        PromptRoute::Worker(input) => input,
+        PromptRoute::Refused => return error(409, "read_only_unavailable"),
+        PromptRoute::ReadOnlyConsole(state) => {
+            return match read_only_console(req, options, admission, config, services, snap, turn, state) {
+                Ok(execution) => execution_response(execution, options, services, snap, None, None, turn),
+                Err(response) => response,
+            };
+        }
+    };
     let now = services.now;
     let history = match validate_and_extract_prompt_history(req.history) {
         Ok(messages) => messages,

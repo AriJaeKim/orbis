@@ -59,11 +59,12 @@ test("a manual T3 link remains after the project releases its lead", () => {
   assert.deepEqual(page(counts, [], links, null), { ids: ["t3:lead", "one"], count: 4 });
 });
 
-for (const linked of [false, true]) {
-  test("clearing an off-page T3 lead updates both counts with manual link = " + linked, async () => {
+for (const linked of [false, true]) for (const cached of [false, true]) {
+  test("clearing a T3 lead updates both counts, linked=" + linked + ", cached=" + cached, async () => {
     const counts = { threads: 4, daemon_threads: 3, t3_thread_ids: ["t3:lead"] };
     const manual = linked ? [{ id: "link", thread_id: " t3:lead " }] : [];
-    const { ctx, project } = mountPage(counts, [], manual);
+    const bridge = cached ? [{ id: "t3:lead", project_id: "work", title: "Saved" }] : [];
+    const { ctx, project } = mountPage(counts, bridge, manual);
     const list = () => ctx.projectThreadCount(project);
     const detail = () => ctx.projectThreadCount(project, ctx.projectLiveThreads(project).length);
     const rendered = [];
@@ -80,6 +81,8 @@ for (const linked of [false, true]) {
     vm.runInNewContext(html.slice(html.indexOf("function appoint(project, id)"), html.indexOf("window.FW_PROJECTS_API = {")), ctx);
     assert.deepEqual([list(), detail()], [4, 4]);
     await ctx.appoint(project, null);
+    if (cached) assert.deepEqual(bridge, [{ id: "t3:lead", title: "Saved" }]);
+    assert.deepEqual(Array.from(ctx.projectLiveThreads(project), t => t.id), linked ? ["t3:lead", "one"] : ["one"]);
     const expected = linked ? 4 : 3;
     assert.deepEqual([list(), detail()], [expected, expected]);
     assert.deepEqual(rendered, [expected, expected]);
@@ -94,3 +97,48 @@ test("manual IDs use the trimmed target, falling back to the row ID on empty lin
   const bridge = [{ id: "t3:extra", project_id: "work" }];
   assert.deepEqual(page(undefined, bridge, manual, null), { ids: ["t3:extra", "one"], count: 2 });
 });
+
+test("replacing a lead releases only this project's prior T3 assignment across page rebuilds", async () => {
+  const snapshot = [{ id: "lead", project_id: "work" }, { id: "keep", project_id: "work" }];
+  const older = [{ id: "lead", project_id: "work" }, { id: "other", project_id: "elsewhere" }];
+  const { ctx, project } = mountPage(undefined);
+  Object.assign(ctx, {
+    t3Snapshot: snapshot, t3Page: older, allThreads: [], renderThreadList() {}, t3Render() {},
+    activeProjectId: null, serialize: job => job(), cacheProjects() {}, renderOverviewPinned() {}, renderHub() {},
+    requestProject: async () => ({ project: { mainThreadId: "t3:new", orchestrator_thread_id: "t3:new", revision: 2 } })
+  });
+  vm.runInNewContext(html.slice(html.indexOf("function bridgeRows()"), html.indexOf("async function t3Monitor()")), ctx);
+  vm.runInNewContext(html.slice(html.indexOf("window.__fwRefreshAppointment ="), html.indexOf("function t3Row(")), ctx);
+  vm.runInNewContext(html.slice(html.indexOf("function appoint(project, id)"), html.indexOf("window.FW_PROJECTS_API = {")), ctx);
+  ctx.window.__fwT3Threads = ctx.bridgeRows();
+  const reassigned = { id: "t3:lead", project_id: "elsewhere" };
+  ctx.window.__fwT3Threads.push(reassigned);
+  await ctx.appoint(project, "t3:new");
+  assert.equal(reassigned.project_id, "elsewhere");
+  assert.equal(snapshot[0].project_id, undefined);
+  assert.equal(older[0].project_id, undefined);
+  ctx.window.__fwT3Threads = ctx.bridgeRows();
+  assert.deepEqual(Array.from(ctx.projectLiveThreads(project), t => t.id), ["t3:new", "one", "t3:keep"]);
+  assert.equal(older[1].project_id, "elsewhere");
+});
+
+for (const owner of ["work", "elsewhere"]) {
+  test("unlink trims the target, preserves a colliding row ID and respects ownership by " + owner, () => {
+    const counts = { threads: 5, daemon_threads: 3, t3_thread_ids: ["t3:extra", "t3:keep"] };
+    const keep = { id: "t3:extra", thread_id: "t3:keep" };
+    const bridge = [{ id: "t3:extra", project_id: owner }];
+    const { ctx, project } = mountPage(counts, bridge, [{ id: "link", thread_id: " t3:extra " }, keep], null);
+    let click, saves = 0;
+    const button = { getAttribute: () => "t3:extra", addEventListener: (_, fn) => { click = fn; } };
+    const list = { querySelectorAll: selector => selector === "[data-th-del]" ? [button] : [] };
+    Object.assign(ctx, { p: project, esc: String, byId: id => id === "fwProjThreadsList" ? list : null,
+      saveProjects() { saves++; }, renderDetail() {} });
+    const start = html.indexOf('const thList = byId("fwProjThreadsList")');
+    vm.runInNewContext(html.slice(start, html.indexOf("    // Prompter", start)), ctx);
+    click();
+    assert.equal(saves, 1);
+    assert.deepEqual(project.threads, [keep]);
+    assert.equal(bridge[0].project_id, owner);
+    assert.equal(ctx.projectThreadCount(project), owner === "work" ? 5 : 4);
+  });
+}

@@ -56875,6 +56875,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     return result;
   }
 
+  function removeUnlinkedT3Count(p, id) {
+    const counts = projectCounts[p.id];
+    if (!id.startsWith("t3:") || !Array.isArray(counts?.t3_thread_ids) || !counts.t3_thread_ids.includes(id)) return;
+    if (id === (p.orchestrator_thread_id || p.mainThreadId)
+        || p.threads?.some(t => !t.archived && !t.deleted && projectThreadKey(t) === id)
+        || window.__fwT3Threads?.some(t => t.project_id === p.id && projectThreadKey(t) === id)) return;
+    counts.t3_thread_ids = counts.t3_thread_ids.filter(tid => tid !== id);
+    counts.threads = Math.max(0, counts.threads - 1);
+  }
+
   function projectThreadCount(p, liveCount = projectLiveThreads(p).length) {
     const counts = projectCounts?.[p.id];
     if (!counts) return liveCount;
@@ -56991,19 +57001,20 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       });
       const previous = project.orchestrator_thread_id || project.mainThreadId;
       Object.assign(project, { mainThreadId: saved.mainThreadId, orchestrator_thread_id: saved.orchestrator_thread_id, revision: saved.revision });
-      const counts = projectCounts[project.id];
-      // The PATCH releases the old T3 owner but leaves manual links in the project.
-      if (previous?.startsWith("t3:") && previous !== (project.orchestrator_thread_id || project.mainThreadId)
-          && Array.isArray(counts?.t3_thread_ids) && counts.t3_thread_ids.includes(previous)
-          && !project.threads?.some(t => !t.archived && !t.deleted && projectThreadKey(t) === previous)) {
-        counts.t3_thread_ids = counts.t3_thread_ids.filter(tid => tid !== previous);
-        counts.threads = Math.max(0, counts.threads - 1);
+      const released = previous?.startsWith("t3:") && previous !== (project.orchestrator_thread_id || project.mainThreadId)
+        ? previous : null;
+      if (released) {
+        // Clear only the appointment override before ordering and counting the cached rows.
+        for (const row of window.__fwT3Threads || []) {
+          if (row.project_id === project.id && projectThreadKey(row) === released) delete row.project_id;
+        }
+        removeUnlinkedT3Count(project, released);
       }
       cacheProjects();
       renderOverviewPinned();
       if (!activeProjectId) renderHub();
       else if (activeProjectId === project.id) renderDetail();
-      window.__fwRefreshAppointment?.();
+      window.__fwRefreshAppointment?.(project.id, released);
     });
   }
   window.FW_PROJECTS_API = {
@@ -58025,7 +58036,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           const id = b.getAttribute("data-th-del");
           const thread = associated.find(t => t.id === id);
           if (!thread || id === p.mainThreadId || thread.autoMatched) return;
-          p.threads = p.threads.filter((x) => (x.thread_id || x.id) !== id);
+          p.threads = p.threads.filter(x => projectThreadKey(x) !== id);
+          removeUnlinkedT3Count(p, id);
           saveProjects();
           renderDetail();
         });
@@ -68000,7 +68012,16 @@ function fwRecentWork(host, work) {
     return button;
   }
   const T3_RECENT_ROWS = 3;
-  window.__fwRefreshAppointment = () => { renderThreadList(allThreads, false); t3Render(); };
+  window.__fwRefreshAppointment = (projectId, released) => {
+    // bridgeRows() rebuilds the inventory from both caches, including older pages.
+    if (released) {
+      for (const row of [...t3Snapshot, ...t3Page]) {
+        if (row.project_id === projectId && "t3:" + row.id === released) delete row.project_id;
+      }
+    }
+    renderThreadList(allThreads, false);
+    t3Render();
+  };
   function t3Row(thread) {
     const row = t3Button("", () => loadThread("t3:" + thread.id, null, thread));
     const id = "t3:" + thread.id;

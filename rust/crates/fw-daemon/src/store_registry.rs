@@ -58,6 +58,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("t3_appointment_intent", "t3-appointment.pending.json", LockOrLog, "http::thread_ownership", None),
     store!("t3_thread_links", "t3-thread-links.json", CanonicalJson, "http::thread_ownership", None),
     store!("t3_thread_history", "t3-history-*.json", CanonicalJson, "http::thread_ownership", None),
+    store!("t3_thread_images", "t3-images-*.bin", StagedMedia, "http::thread_ownership", None),
     store!("projects", "projects.json", CanonicalJson, "http::projects", None),
     store!("projects_lock", "projects.json.lock", LockOrLog, "http::projects", None),
     store!("project_delete_intent", "projects.json.deleting", LockOrLog, "http::projects", None),

@@ -819,7 +819,7 @@ fn respond_preflighted(
     }
     if let Resource::T3Attachment(id) = res {
         let dir = live_services.and_then(|s| s.bridge_userdata.as_deref());
-        return t3_attachments::respond(head, id, dir);
+        return t3_attachments::respond(head, id, dir, sessions);
     }
     if let Some(response) = workspace_routes::respond(
         res, head, design_docs, sessions, workspace_roots, policy_dir, token, now, live_services,
