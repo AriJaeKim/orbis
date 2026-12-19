@@ -2,6 +2,9 @@
 
 use super::{WEB_UI_CONTENT_TYPE_CSS, WEB_UI_CONTENT_TYPE_JS};
 
+/// Served only at the dashboard entry point, never through the asset allowlist.
+pub(super) const EMBEDDED_WEB_UI_INDEX: &[u8] = include_bytes!("../../../../../../web/index.html");
+
 /// Bundled dashboard assets embedded for single-file installs without a separate `ui_dir/assets/`.
 /// Every entry must remain strictly allowlisted and pass [`super::parse_safe_asset_segments`].
 pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[

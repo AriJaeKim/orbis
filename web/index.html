@@ -69969,14 +69969,17 @@ function fwRecentWork(host, work) {
     return window.fwThreadTranscript.subagentCard(d, subStatusLabel(d), info.tone, subagentOpener(d, isT3), isInlineSubagent(d));
   }
   // The tray groups by the same status buckets the inline cards use.
+  function describeTrayAgent(d) {
+    const info = classifySubStatus(d);
+    return { label: subStatusLabel(d), tone: info.tone, running: info.bucket === "in_progress", idle: info.bucket === "waiting" };
+  }
+  function openT3Subthread(d) { return subagentOpener(d, true); }
+  function openNativeSubthread(d) { return subagentOpener(d, false); }
   function subthreadTrayOptions(isT3, subMeta = {}) {
     return {
       total: subMeta.total, truncated: subMeta.truncated === true,
-      describe: (d) => {
-        const info = classifySubStatus(d);
-        return { label: subStatusLabel(d), tone: info.tone, running: isInlineSubagent(d), idle: info.bucket === "waiting" };
-      },
-      open: (d) => subagentOpener(d, isT3),
+      describe: describeTrayAgent,
+      open: isT3 ? openT3Subthread : openNativeSubthread,
     };
   }
 

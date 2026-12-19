@@ -410,6 +410,8 @@ pub struct WebHostConfig {
     pub(crate) journal: Option<Arc<durable_turn::Journal>>,
     pub(crate) accept_prompt: Option<Arc<dyn Fn(Response) + Send + Sync>>,
     pub(crate) demo_mode: bool,
+    /// Explicitly enabled with no configured or discovered disk bundle.
+    pub(crate) bundled_web_ui: bool,
     pub web_ui_index_path: Option<PathBuf>,
     pub ui_dir: Option<PathBuf>,
     pub max_web_ui_bytes: usize,

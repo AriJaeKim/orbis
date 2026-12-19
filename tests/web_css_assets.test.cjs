@@ -10,6 +10,31 @@ const embeddedAssetsRs = readFileSync(
   "utf8",
 );
 
+test("the embedded dashboard includes every local stylesheet, script and dynamic import", () => {
+  const source = join(ROOT, "rust", "crates", "fw-daemon", "src", "web_host_routes", "web_ui");
+  const index = embeddedAssetsRs.match(/EMBEDDED_WEB_UI_INDEX:\s*&\[u8\]\s*=\s*include_bytes!\(\s*"([^"]+)"/);
+  assert.ok(index, "missing embedded entry page");
+  assert.equal(join(source, index[1]), join(ROOT, "web", "index.html"));
+
+  // Check complete tuples so a test-only string or a mismatched include cannot satisfy coverage.
+  const tuple = /\(\s*"([^"]+)",\s*WEB_UI_CONTENT_TYPE_(JS|CSS),\s*include_bytes!\(\s*"([^"]+)"\s*\),?\s*\)/g;
+  const assets = new Map();
+  for (const [, name, type, file] of embeddedAssetsRs.matchAll(tuple)) {
+    assert.ok(!assets.has(name), 'duplicate asset ' + name);
+    assets.set(name, { type, file: join(source, file) });
+  }
+  const refs = new Set([...html.matchAll(/["'](?:\.?\/)?assets\/([^"']+)["']/g)].map(m => m[1]));
+  for (const name of ["peer_nodes.js", "generated/v1-routes.js", "styles/projects-overhaul.css"]) {
+    assert.ok(refs.has(name), "expected dashboard dependency " + name);
+  }
+  for (const name of refs) {
+    const file = join(ROOT, "web", "assets", name);
+    const type = name.split(".").at(-1).toUpperCase();
+    assert.deepEqual(assets.get(name), { type, file }, "incorrect or missing embedded asset " + name);
+    assert.ok(readFileSync(file).length > 0, "empty asset " + name);
+  }
+});
+
 test("every linked web/assets/styles/*.css exists, respects 600-line cap, and is embedded in web_ui/embedded_assets.rs", () => {
   const links = [...html.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*href="assets\/(styles\/[^"]+)"[^>]*>/g)]
     .map((m) => m[1]);
