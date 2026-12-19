@@ -183,6 +183,37 @@ mod t3_chat_pagination {
         }
     }
 
+    /// Authenticated chat keeps local home paths readable (copy-paste, local images) while
+    /// every credential shape is still scrubbed.
+    #[test]
+    fn messages_keep_home_paths_and_scrub_secrets() {
+        let f = Fixture::new();
+        let user = ["sam", "ple"].concat();
+        let win = format!("C:{}Users{}{user}{}Documents{}shot.png", '\\', '\\', '\\', '\\');
+        let win_fwd = format!("C:/Users/{user}/Documents/Yura/a.png");
+        let mac = format!("/Users/{user}/repo/x.rs");
+        let linux = format!("/home/{user}/repo/y.rs");
+        let file_url = format!("file:///C:/Users/{user}/Pictures/b.png");
+        let ghp = ["ghp_", &"A".repeat(36)].concat();
+        let sk = ["sk-", &"b".repeat(32)].concat();
+        let text = format!(
+            "see {win} {win_fwd} ![i]({file_url}) {mac} {linux} token {ghp} key {sk} \
+             Authorization: Bearer opaquevalue123"
+        );
+        f.insert("t2", "paths", STAMP, &text);
+        let message = f.json("/v1/integrations/t3/threads/t2/messages/paths");
+        let clean = message["content"].as_str().unwrap();
+        for path in [&win, &win_fwd, &mac, &linux, &file_url] {
+            assert!(clean.contains(path.as_str()), "{path} missing from {clean}");
+        }
+        assert!(!clean.contains("%USERPROFILE%") && !clean.contains("~/repo"), "{clean}");
+        for secret in [ghp.as_str(), sk.as_str(), "opaquevalue123"] {
+            assert!(!clean.contains(secret), "{secret} leaked in {clean}");
+        }
+        let preview = f.json("/v1/integrations/t3/threads")["threads"][0]["preview"].clone();
+        assert!(preview.as_str().unwrap().contains(&win), "{preview}");
+    }
+
     #[test]
     fn messages_expose_only_valid_image_attachments_as_daemon_routes() {
         let f = Fixture::new();

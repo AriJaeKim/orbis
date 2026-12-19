@@ -390,17 +390,32 @@ fn apply_regex<'a>(out: &mut Cow<'a, str>, re: &Regex, replacement: &str) {
     }
 }
 
+fn scrub_secret_rules(out: &mut Cow<'_, str>, sig: u16) {
+    for (gate, rule, replacement) in RULES.iter() {
+        if gate.may_match(out, sig) {
+            apply_regex(out, rule, replacement);
+        }
+    }
+    if may_contain_token(out, sig) {
+        apply_regex(out, &TOKEN, "<redacted>");
+    }
+}
+
+/// Scrub credentials, auth headers, session ids and emails exactly like
+/// [`scrub_for_export_cow`], but keep local home-directory paths as written. Only for
+/// authenticated local display; exports, telemetry and anything that leaves the machine use
+/// [`scrub_for_export_cow`].
+pub fn scrub_secrets_only_cow(text: &str) -> Cow<'_, str> {
+    let sig = scan_signals(text.as_bytes());
+    let mut out = Cow::Borrowed(text);
+    scrub_secret_rules(&mut out, sig);
+    out
+}
+
 pub fn scrub_for_export_cow<'a>(text: &'a str, home: Option<&str>) -> Cow<'a, str> {
     let sig = scan_signals(text.as_bytes());
     let mut out = Cow::Borrowed(text);
-    for (gate, rule, replacement) in RULES.iter() {
-        if gate.may_match(&out, sig) {
-            apply_regex(&mut out, rule, replacement);
-        }
-    }
-    if may_contain_token(&out, sig) {
-        apply_regex(&mut out, &TOKEN, "<redacted>");
-    }
+    scrub_secret_rules(&mut out, sig);
     if let Some(h) = home
         .map(|s| s.trim_end_matches(['\\', '/']))
         .filter(|h| h.len() >= MIN_HOME_LEN)

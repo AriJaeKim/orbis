@@ -275,7 +275,7 @@ impl Request {
 }
 
 fn bounded(text: &str, limit: Option<usize>) -> (String, usize, bool) {
-    let mut clean = redact_text(text);
+    let mut clean = redact_secrets_only(text);
     let total = clean.chars().count();
     let bytes = match limit {
         Some(n) => clean
