@@ -28,6 +28,12 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+try:
+    from tools.ratchet_history import matches_pin
+finally:
+    sys.path.pop(0)
+
 POLICY_PATH = "tests/fixtures/store_compat/policy.json"
 POLICY_FILE = ROOT / POLICY_PATH
 # SHA-256 of the allowlist the policy was adopted with (allowlist_sha256). It stands in for the base only on
@@ -399,7 +405,7 @@ def base_policy(root=ROOT, ref=None):
         raise AuditError("cannot read the tree of %s" % base.strip())
     if not listed.strip():
         # A rollup can adopt and then shrink the policy before it lands on the base.
-        # Only the original digest may establish a baseline from the PR history.
+        # Only a pinned historical inventory may establish the starting point.
         code, commits = git("log", "--format=%H", "HEAD", "--", POLICY_PATH)
         if code:
             raise AuditError("cannot read policy history")
@@ -407,7 +413,7 @@ def base_policy(root=ROOT, ref=None):
             code, text = git("show", "%s:%s" % (commit, POLICY_PATH))
             if not code:
                 initial = _policy(text)
-                if allowlist_sha256(initial) == INITIAL_SHA256:
+                if matches_pin(commit, POLICY_PATH, allowlist_sha256(initial), INITIAL_SHA256):
                     return initial
         return None
     code, text = git("show", "%s:%s" % (base.strip(), POLICY_PATH))
