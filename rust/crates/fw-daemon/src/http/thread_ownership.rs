@@ -32,6 +32,50 @@ fn links(dir: &Path) -> Result<Links> {
     serde_json::from_slice(&storage::read(&path, MAX_BYTES).map_err(|_| failed())?)
         .map_err(|_| failed())
 }
+
+/// Active local T3 assignments, using the same IDs as project thread rows.
+pub(super) fn project_thread_ids(dir: &Path, project: &str) -> Result<Vec<String>> {
+    Ok(links(dir)?
+        .into_iter()
+        .filter(|(id, row)| {
+            row["project_id"] == project
+                && row["deleted"] != true
+                && row["archived"] != true
+                && t3_chat::valid(id)
+        })
+        .map(|(id, _)| format!("t3:{id}"))
+        .collect())
+}
+
+fn previous_t3(project: &Value) -> Option<&str> {
+    project["orchestrator_thread_id"]
+        .as_str()
+        .or_else(|| project["mainThreadId"].as_str())?
+        .strip_prefix("t3:")
+}
+
+// A manual link belongs to projects.json. Only the appointment owns this
+// override, so releasing it must leave the snapshot and local edits intact.
+fn release(records: &mut Links, id: &str, project: &Value) -> bool {
+    if let Some(row) = records.get_mut(id)
+        && row["project_id"] == project["id"]
+        && let Some(fields) = row.as_object_mut()
+    {
+        return fields.remove("project_id").is_some();
+    }
+    false
+}
+
+fn clear_t3(dir: &Path, project: &Value) -> Result<()> {
+    if let Some(previous) = previous_t3(project) {
+        let mut records = links(dir)?;
+        if release(&mut records, previous, project) {
+            save(&dir.join(LINKS), &records)?;
+        }
+    }
+    Ok(())
+}
+
 fn save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(value).map_err(|_| failed())?;
     if bytes.len() > MAX_BYTES {
@@ -47,12 +91,17 @@ fn own(
     live: Option<&LiveServices>,
     id: &str,
     patch: ThreadPatch,
-    project: Option<&str>,
+    project: Option<&Value>,
 ) -> Result<Value> {
     if !t3_chat::valid(id) {
         return Err(error(400, "invalid_id"));
     }
     let mut records = links(dir)?;
+    if let Some(project) = project
+        && let Some(previous) = previous_t3(project)
+    {
+        release(&mut records, previous, project);
+    }
     let row = records.entry(id.to_owned()).or_insert(json!({}));
     if row["deleted"] == true {
         return Err(error(404, "thread_deleted"));
@@ -89,7 +138,7 @@ fn own(
         }
     }
     if let Some(project) = project {
-        row["project_id"] = json!(project)
+        row["project_id"] = project["id"].clone()
     }
     let mut result = row.clone();
     result["id"] = json!(format!("t3:{id}"));
@@ -109,7 +158,7 @@ pub(super) fn appoint(
     value: &Value,
 ) -> Result<()> {
     if value.is_null() {
-        return Ok(());
+        return clear_t3(dir, &rows[i]);
     }
     let invalid = || error(400, "invalid_orchestrator");
     let tid = value.as_str().ok_or_else(invalid)?;
@@ -131,16 +180,31 @@ pub(super) fn appoint(
                 archived: Some(false),
                 ..Default::default()
             },
-            Some(project),
+            Some(&rows[i]),
         )?;
     } else {
         let thread = svc.get_thread(tid).map_err(|_| invalid())?;
-        if thread.archived || thread.project_id.as_deref().is_some_and(|p| p != project) {
+        // The project write commits the appointment. ThreadStore resolves it
+        // on read, so a failed PATCH cannot leave a second, partial binding.
+        if thread.archived
+            || crate::threads::is_main_console(&thread)
+            || !matches!(thread.role.as_deref(), None | Some(crate::threads::PROJECT_FEED_ROLE))
+            || thread.project_id.as_deref().is_some_and(|p| p != project)
+            || rows
+                .iter()
+                .enumerate()
+                .any(|(j, p)| j != i && p["mainThreadId"] == tid)
+        {
             return Err(invalid());
         }
+        clear_t3(dir, &rows[i])?;
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "native_appointment_tests.rs"]
+mod native_appointment_tests;
 
 fn unlink(dir: &Path, tid: &str) -> Result<()> {
     let path = dir.join("projects.json");
@@ -232,22 +296,68 @@ fn overlay(data: &mut Value, records: &Links) {
     }
 }
 
+// respond() validates the history query before returning either 200 or 404.
+// Only a bare detail read or a per-message display cap is a recent poll.
+fn recent_chars(head: &Head, target: t3_chat::Target) -> Option<usize> {
+    if head.method != "GET" || !matches!(target, t3_chat::Target::Thread(raw) if !raw.contains('/'))
+    {
+        return None;
+    }
+    match head.query {
+        None | Some("") => Some(usize::MAX),
+        Some(query) => decode_query_component(query.strip_prefix("max_chars=")?)
+            .ok()?
+            .parse()
+            .ok(),
+    }
+}
+
+fn saved_history(dir: &Path, id: &str) -> Result<Value> {
+    let bytes = storage::read(&snapshot(dir, id), MAX_BYTES).map_err(|_| failed())?;
+    serde_json::from_slice(&bytes).map_err(|_| failed())
+}
+
+// Project only the in-memory copy. Keep total_chars and any prior truncation.
+fn limit_messages(rows: &mut [Value], max_chars: usize) {
+    if max_chars == usize::MAX {
+        return;
+    }
+    for row in rows {
+        if let Some(Value::String(text)) = row.get_mut("content")
+            && text.len() > max_chars
+            && let Some((end, _)) = text.char_indices().nth(max_chars)
+        {
+            text.truncate(end);
+            row["truncated"] = json!(true);
+        }
+    }
+}
+
 // Refresh only on new or changed messages. Recheck ownership under the
 // writer lock so a late bridge response cannot undo a concurrent delete.
-fn refresh_history(dir: &Path, id: &str, data: &Value, live: Option<&LiveServices>) -> Result<()> {
-    let bytes = storage::read(&snapshot(dir, id), MAX_BYTES).map_err(|_| failed())?;
-    let saved: Value = serde_json::from_slice(&bytes).map_err(|_| failed())?;
+fn refresh_history(
+    dir: &Path,
+    id: &str,
+    data: &Value,
+    max_chars: usize,
+    live: Option<&LiveServices>,
+) -> Result<()> {
+    let mut saved = saved_history(dir, id)?;
     let latest = data["messages"].as_array().ok_or_else(failed)?;
-    if saved["messages"]
-        .as_array()
-        .is_some_and(|rows| rows.ends_with(latest))
+    if let Some(rows) = saved.get_mut("messages").and_then(Value::as_array_mut)
+        && let Some(start) = rows.len().checked_sub(latest.len())
     {
-        return Ok(());
+        let tail = &mut rows[start..];
+        limit_messages(tail, max_chars);
+        if tail == latest.as_slice() {
+            return Ok(());
+        }
     }
     let _guard = projects::lock_writer(dir)?;
     if links(dir)?.get(id).is_none_or(|row| row["deleted"] == true) {
         return Err(error(404, "thread_deleted"));
     }
+    // Re-read every page via saved_detail, never persist the browser's preview.
     own(dir, live, id, ThreadPatch::default(), None)?;
     Ok(())
 }
@@ -290,18 +400,19 @@ pub(super) fn bridge(
     if head.method == "POST" {
         return resp;
     }
+    let recent = recent_chars(head, target);
     if resp.status == 404
         && let Some(id) = id.as_deref()
         && link.is_some()
-        && head.query.is_none()
-        && matches!(target,t3_chat::Target::Thread(raw) if !raw.contains('/'))
+        && let Some(max_chars) = recent
     {
-        let Some(mut data) = storage::read(&snapshot(&dir, id), MAX_BYTES)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        else {
+        let Ok(mut data) = saved_history(&dir, id) else {
             return failed();
         };
+        let Some(messages) = data.get_mut("messages").and_then(Value::as_array_mut) else {
+            return failed();
+        };
+        limit_messages(messages, max_chars);
         data["detached"] = json!(true);
         for key in ["next_before_id", "next_before_seq", "next_before_trace_id"] {
             data[key] = Value::Null
@@ -315,13 +426,12 @@ pub(super) fn bridge(
     let Ok(mut data) = serde_json::from_slice::<Value>(&resp.body) else {
         return failed();
     };
-    if head.method == "GET"
-        && head.query.is_none()
+    if let Some(max_chars) = recent
         && link.is_some()
         && let Some(id) = id.as_deref()
         && data["id"] == id
         && data["messages"].is_array()
-        && let Err(response) = refresh_history(&dir, id, &data, live)
+        && let Err(response) = refresh_history(&dir, id, &data, max_chars, live)
     {
         return response;
     }
@@ -355,3 +465,7 @@ pub(super) fn bridge(
     }
     json_response(200, &data)
 }
+
+#[cfg(test)]
+#[path = "thread_ownership_tests.rs"]
+mod tests;

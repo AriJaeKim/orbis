@@ -76,6 +76,30 @@ test("project detail combines live, manual, ad-hoc and T3 rows without making au
   assert.equal(project.threads[0].id, "local-link");
 });
 
+test("Project Prompter only clears the unchanged input for the submitted project", async () => {
+  const html = fs.readFileSync(require.resolve("../web/index.html"), "utf8");
+  const start = html.indexOf('const sendBtn = byId("fwProjPrompterSendBtn")');
+  const code = html.slice(start, html.indexOf('// Re-wire "Levers"', start));
+  for (const change of ["none", "edit", "switch", "return"]) {
+    let click, accept;
+    const input = { value: "first" }, status = {};
+    const send = { addEventListener: (_, fn) => { click = fn; } };
+    const ctx = { projects: [{ id: "a", mainThreadId: "t3:lead" }], activeProjectId: "a",
+      byId: id => ({ fwProjPrompterSendBtn: send, fwProjPrompterInput: input, fwProjPrompterStatus: status })[id],
+      window: { fwSubmitProjectPrompt: () => new Promise(resolve => { accept = resolve; }) },
+      renderDetail() {} };
+    vm.runInNewContext(code, ctx);
+    const pending = click();
+    if (change === "return" || change === "switch") ctx.activeProjectId = "b";
+    if (change !== "none") input.value = "second";
+    if (change === "return") ctx.activeProjectId = "a";
+    accept({ ok: true, accepted: true });
+    await pending;
+    assert.equal(input.value, change === "none" ? "" : "second", change);
+    assert.equal(send.disabled, false);
+  }
+});
+
 test("appointed T3 preview and send use the literal bridge id", async () => {
   const window = { V1_ROUTES: { getIntegrationsT3: "/v1/integrations/t3" } };
   const calls = [];
@@ -87,6 +111,7 @@ test("appointed T3 preview and send use the literal bridge id", async () => {
   const log = element();
   await window.fwProjectOrchestrator.preview(log, "t3:mcp:1");
   assert.equal(log.children[0].children[1].textContent, "Saved");
+  await assert.rejects(window.fwProjectOrchestrator.send("t3:mcp:1", "Hi", [{ name: "local.png" }]), /uploaded files/);
   assert.equal((await window.fwProjectOrchestrator.send("t3:mcp:1", "Hi")).accepted, true);
   assert.deepEqual(calls, [["/v1/integrations/t3/threads/mcp%3A1", undefined],
     ["/v1/integrations/t3/threads/mcp%3A1/send", '{"message":"Hi"}']]);

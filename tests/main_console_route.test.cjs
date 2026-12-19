@@ -262,6 +262,83 @@ for (const origin of ["sky", "main-console"]) {
   });
 }
 
+function mountT3Picker(ctx, calls) {
+  const { window } = ctx;
+  mountProjectPicker(ctx)([{ id: "SkySeas", name: "Sky Seas", orchestrator_thread_id: "t3:mcp:1", mainThreadId: "old" }]);
+  window.V1_ROUTES = { getIntegrationsT3: "/v1/integrations/t3" };
+  window.__fwShowDestination = id => calls.push("link " + id);
+  vm.runInContext(require("node:fs").readFileSync(require.resolve("../web/assets/project_orchestrator.js"), "utf8") +
+    section("window.fwSubmitProjectPrompt =", "async function submitComposer("), ctx);
+}
+
+for (const origin of ["main-console", "sky", "t3:other"]) {
+  test("Existing T3 project sends once from " + origin + " and preserves edits during acceptance", async () => {
+    const { ctx, window, calls } = setup();
+    window.__fwActiveChatThreadId = origin;
+    mountT3Picker(ctx, calls);
+    const picture = { upload_id: "att-a" };
+    ctx.state.attachments = [picture];
+    ctx.inline.value = ctx.draft.value = "first";
+    let accept;
+    ctx.fetch = async (url, init) => {
+      calls.push([init.method, url, JSON.parse(init.body)]);
+      await new Promise(resolve => { accept = resolve; });
+      return { ok: true, json: async () => ({ accepted: true }) };
+    };
+    if (origin === "t3:other") {
+      window.__fwCurrentT3 = () => ({ id: "other" });
+      ctx.$ = () => ctx.inline;
+      vm.runInContext(section("async function submitComposer(", "const onboardingDraft ="), ctx);
+      window.__fwOrchDispatchPrompt = ctx.dispatchLiveOrchPrompt;
+    }
+    const send = () => origin === "t3:other" ? ctx.submitComposer()
+      : ctx.dispatchLiveOrchPrompt("first", { attachments: [picture] });
+    const pending = send();
+    await new Promise(setImmediate);
+    assert.deepEqual(calls, [["POST", "/v1/integrations/t3/threads/mcp%3A1/send", { message: "first", upload_ids: ["att-a"] }]]);
+    assert.equal((await send()).duplicate, true);
+    ctx.state.attachments.push({ upload_id: "next" });
+    if (origin !== "main-console") ctx.inline.value = ctx.draft.value = "next";
+    accept();
+    assert.equal((await pending).accepted, true);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1], "link t3:mcp:1");
+    assert.equal(window.__fwPromptRouting.existingProject, "SkySeas");
+    assert.equal(window.FW_PROJECT_CREATE.pendingChoice(), null);
+    assert.equal(ctx.draft.value, origin === "main-console" ? "" : "next");
+    assert.equal(ctx.inline.value, ctx.draft.value);
+    assert.deepEqual(ctx.state.attachments, [{ upload_id: "next" }]);
+  });
+}
+
+test("T3 acceptance leaves a later picker choice and its draft intact", async () => {
+  const { ctx, window, calls } = setup();
+  mountT3Picker(ctx, calls);
+  ctx.inline.value = ctx.draft.value = "same text";
+  ctx.fetch = async () => ({ ok: true, json: async () => ({ accepted: true }) });
+  const pending = ctx.dispatchLiveOrchPrompt("same text");
+  vm.runInContext("existingSel.value = 'api-service'; existingSel.change();", ctx);
+  const next = window.FW_PROJECT_CREATE.pendingChoice();
+  assert.ok(next);
+  assert.equal((await pending).accepted, true);
+  assert.equal(window.FW_PROJECT_CREATE.pendingChoice(), next);
+  assert.equal(window.__fwPromptRouting.existingProject, "api-service");
+  assert.equal(ctx.inline.value, "same text");
+});
+
+test("unconfirmed T3 project keeps the choice and draft without native fallback", async () => {
+  const { ctx, window, calls } = setup();
+  window.__fwActiveChatThreadId = "sky";
+  mountT3Picker(ctx, calls);
+  const choice = window.FW_PROJECT_CREATE.pendingChoice();
+  ctx.inline.value = ctx.draft.value = "retry";
+  const result = await ctx.dispatchLiveOrchPrompt("retry");
+  assert.equal(result.ok, false);
+  assert.deepEqual(calls, ["POST /v1/integrations/t3/threads/mcp%3A1/send"]);
+  assert.equal(window.FW_PROJECT_CREATE.pendingChoice(), choice);
+  assert.equal(ctx.draft.value, "retry");
+});
+
 test("unappointed project immediately links its new ad-hoc thread on acceptance", async () => {
   const { ctx, calls, window } = setup();
   mountProjectPicker(ctx);

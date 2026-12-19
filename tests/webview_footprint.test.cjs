@@ -472,6 +472,25 @@ test("pinned threads render above recent T3 threads in All and Running views and
   assert.deepEqual(titles().filter(Boolean), ["Subs", "Project Feed", "Pinned Chat", "T3 Alpha", "T3 Beta"]);
   assert.match(ctx.$("fwToggleOlderThreadsBtn").textContent, /Show 1 older ephemeral/);
 
+  // The bridge snapshot also feeds project detail and archives. Only pinned
+  // and appointed T3 rows belong in the native list ahead of recent cards.
+  ctx.window.FW_PROJECTS_API = { forThread: id => id === "t3:lead" ? { name: "Project" } : null };
+  ctx.t3Page = [
+    { id: "lead", title: "Linked", pinned: true },
+    { id: "archived", title: "Archived", archived: true },
+    { id: "pin", title: "T3 Pin", pinned: true },
+    ...ctx.t3Page, { id: "third", title: "Third" }, { id: "older", title: "Older" }
+  ];
+  ctx.window.__fwT3Threads = ctx.t3Page.map(t => ({ ...t, id: "t3:" + t.id }));
+  const linked = { thread_id: "t3:lead", title: "Local copy" };
+  ctx.renderThreadList([...allThreads, linked], false);
+  assert.deepEqual(titles().filter(Boolean), ["Linked", "Subs", "Project Feed", "Pinned Chat", "T3 Pin", "T3 Alpha", "T3 Beta", "Third"]);
+  const cards = () => Array.from(ctx.listEl.querySelectorAll("[data-t3-recent]"), n => n.dataset.chatTid);
+  assert.deepEqual(cards(), ["t3:t3-1", "t3:t3-2", "t3:third"]);
+  ctx.renderThreadList(allThreads, false);
+  assert.equal(ctx.listEl.querySelectorAll('[data-chat-tid="t3:lead"]').length, 1);
+  assert.deepEqual(cards(), ["t3:t3-1", "t3:t3-2", "t3:third"]);
+
   // Running filter also keeps Pinned rows above running T3 rows.
   ctx.activeFilter = "running";
   ctx.renderThreadList(allThreads, false);

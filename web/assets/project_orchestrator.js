@@ -40,10 +40,12 @@
     const routes = window.V1_ROUTES || (await import("./generated/v1-routes.js")).V1_ROUTES;
     return routes.getIntegrationsT3 + "/threads/" + encodeURIComponent(id.slice(3));
   }
-  async function send(id, message) {
+  async function send(id, message, attachments = []) {
+    const upload_ids = attachments.map(item => item?.upload_id);
+    if (upload_ids.some(id => !id)) throw new Error("T3 needs uploaded files. Remove and reattach the file before sending.");
     const response = await fetch((await bridgePath(id)) + "/send", {
       method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message })
+      body: JSON.stringify(upload_ids.length ? { message, upload_ids } : { message })
     });
     if (!response.ok || (await response.json()).accepted !== true) throw new Error("T3 did not confirm delivery.");
     return { ok: true, accepted: true, provider: "T3" };

@@ -149,6 +149,18 @@ impl ThreadStore {
         max_rows: usize,
         before_id: Option<&str>,
     ) -> Result<ThreadTailPage, StoreError> {
+        let mut page = self.read_tail_page(id, max_bytes, max_rows, before_id)?;
+        super::project_assignment::NativeLeads::default().apply(self, &mut page.thread)?;
+        Ok(page)
+    }
+
+    fn read_tail_page(
+        &self,
+        id: &str,
+        max_bytes: usize,
+        max_rows: usize,
+        before_id: Option<&str>,
+    ) -> Result<ThreadTailPage, StoreError> {
         if max_bytes < MIN_TAIL_PAGE_MAX_BYTES {
             return Err(StoreError::InvalidInput(
                 "max_bytes must be at least 1".into(),

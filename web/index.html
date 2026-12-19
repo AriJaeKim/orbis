@@ -36940,14 +36940,38 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const destination = !opts?.targetThreadId && !opts?.sideChat && !createdProject
         ? window.__fwSelectedDestination?.() : undefined;
       if (destination) {
+        const finishChoice = window.FW_PROJECT_CREATE?.pendingChoice?.();
+        const submittedDraft = inline.value;
         if (typeof getAskClarify === "function" && getAskClarify()) {
           await window.__fwLoadChatThread?.(destination.mainThreadId);
           if (window.__fwActiveChatThreadId !== destination.mainThreadId) {
             return { ok: false, error: "Project thread unavailable" };
           }
         }
+        if (destination.mainThreadId.startsWith("t3:")) {
+          // A bridge thread cannot be submitted to the native prompt endpoint.
+          let result;
+          try {
+            result = await window.fwSubmitProjectPrompt(destination, promptText, attachments);
+          } catch (err) {
+            window.showToast?.(err.message);
+            return { ok: false, error: err.message };
+          }
+          if (!result?.accepted) return { ok: false, error: "T3 did not confirm delivery." };
+          const sameChoice = finishChoice === window.FW_PROJECT_CREATE?.pendingChoice?.();
+          finishChoice?.();
+          if (!opts?.queued && attachments.length) removeAttachments(attachments, initialDraft || state);
+          if (String(window.__fwActiveChatThreadId || "") === initialThread) {
+            if (!opts?.queued && !opts?.fromOrbit && sameChoice && submittedDraft?.trim() === String(message).trim()
+                && inline.value === submittedDraft && draft.value === submittedDraft) {
+              inline.value = draft.value = "";
+              updateGoalClarity();
+            }
+            window.__fwShowDestination?.(destination.mainThreadId, "Project orchestrator \u00b7 " + destination.name);
+          }
+          return result;
+        }
         createdProject = destination;
-        const finishChoice = window.FW_PROJECT_CREATE?.pendingChoice?.();
         finishChoice?.();
       }
       if (!opts?.targetThreadId && !opts?.sideChat && !createdProject && window.__fwPromptRouting?.projectMode === "create") {
@@ -37428,7 +37452,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         showToast("Wait for the attachments to finish uploading");
         return;
       }
-      const t3 = window.__fwCurrentT3?.();
+      const destination = window.__fwSelectedDestination?.();
+      const t3 = destination === undefined && window.__fwCurrentT3?.();
       if (t3) {
         if (await sendT3Draft(t3, message) && window.__fwCurrentT3() === t3 && draft.value.trim() === message) {
           draft.value = inline.value = "";
@@ -37439,7 +37464,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       // With Ad-Hoc on, a send while a prompt runs starts its own thread instead of steering it.
       const isLiveRunningHere = typeof liveRunning === "function" ? liveRunning() : Boolean(liveRunning);
       const adhocWhileRunning = isLiveRunningHere && !demo && isAdhocRoutingActive();
-      if ((isLiveRunningHere || demoRunning) && !adhocWhileRunning) {
+      if ((isLiveRunningHere || demoRunning) && !adhocWhileRunning && !destination?.mainThreadId.startsWith("t3:")) {
         if (state.attachments.length) {
           showToast("Wait for this turn to finish before sending files");
           return;
@@ -38348,8 +38373,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     return true;
   }
 
-  window.fwSubmitProjectPrompt = (project, prompt) => project.mainThreadId?.startsWith("t3:")
-    ? window.fwProjectOrchestrator.send(project.mainThreadId, prompt)
+  window.fwSubmitProjectPrompt = (project, prompt, attachments) => project.mainThreadId?.startsWith("t3:")
+    ? window.fwProjectOrchestrator.send(project.mainThreadId, prompt, attachments)
     : submitComposer(prompt, {
     project, attachments: [], history: [], skipNlRoute: true, skipEnsureThread: true
   });
@@ -38364,7 +38389,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       return { ok: false, error: "side_chat_attachments_unsupported" };
     }
     const sentAttachments = submitOpts?.sideChat ? [] : (submitOpts?.attachments ?? state.attachments.slice(0, 8));
-    const t3 = !submitOpts?.skipEnsureThread && window.__fwCurrentT3?.();
+    const destination = submitOpts?.skipEnsureThread ? undefined : window.__fwSelectedDestination?.();
+    const t3 = !submitOpts?.skipEnsureThread && destination === undefined && window.__fwCurrentT3?.();
     if (!submitOpts?.skipEnsureThread && state.attachmentUploads) {
       showToast("Wait for the attachments to finish uploading");
       return { ok: false, error: "attachment_upload_pending" };
@@ -38394,10 +38420,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         prompt = routed.trailingPrompt;
       }
     }
-    if ((!fromOrbit || window.__fwSelectedDestination?.() !== undefined) &&
+    if ((!fromOrbit || destination !== undefined) &&
         !submitOpts?.skipEnsureThread && !/^\/(ui|cmd)\b/i.test(prompt) && window.__fwOrchDispatchPrompt) {
       const result = await window.__fwOrchDispatchPrompt?.(prompt, {
-        overview: true, skipNlRoute: true, promptId: activePromptId, attachments: sentAttachments
+        overview: true, fromOrbit, skipNlRoute: true, promptId: activePromptId, attachments: sentAttachments
       });
       if (fromOrbit && result?.ok && $("orbitPromptInput")?.value.trim() === prompt) $("orbitPromptInput").value = "";
       return result;
@@ -56763,15 +56789,21 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     return null;
   }
 
+  function projectThreadKey(item) {
+    return String(item?.thread_id || "").trim() || String(item?.id || "").trim();
+  }
+
   function projectLiveThreads(p) {
     const manual = Array.isArray(p.threads) ? p.threads : [];
+    const inactive = new Set(projectCounts?.[p.id]?.inactive_thread_ids || []);
     const seen = new Set();
     const result = [];
     const pushUnique = (item) => {
-      const key = String(item.thread_id || item.id || "").trim();
-      if (!key || seen.has(key)) return;
+      const key = projectThreadKey(item);
+      if (item.archived || item.deleted) inactive.add(key);
+      if (!key || seen.has(key) || inactive.has(key)) return;
       seen.add(key);
-      result.push(item);
+      result.push((item.thread_id || item.id) === key ? item : { ...item, thread_id: key });
     };
     if (p.mainThreadId) {
       pushUnique({ id: p.mainThreadId, title: p.name, role: "Orchestrator", status: "linked", isMain: true });
@@ -56782,7 +56814,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       ...(Array.isArray(window.__fwAllAdhocThreads) ? window.__fwAllAdhocThreads : [])
     ];
     for (const row of liveSources) {
-      if (!row || row.archived) continue;
+      if (!row) continue;
+      if (row.archived || row.deleted) {
+        inactive.add(projectThreadKey(row));
+        continue;
+      }
       if (matchLiveRowToProject(row, projects) === p.id) {
         pushUnique({
           id: row.thread_id || row.id,
@@ -56794,10 +56830,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         });
       }
     }
-    return window.fwProjectOrchestrator?.ordered?.(p, [
+    const inventory = [
       ...(Array.isArray(window.__fwAllThreads) ? window.__fwAllThreads : []),
       ...(Array.isArray(window.__fwT3Threads) ? window.__fwT3Threads : [])
-    ], result) ?? result;
+    ];
+    for (const row of inventory) {
+      if (row?.archived || row?.deleted) inactive.add(projectThreadKey(row));
+    }
+    const ordered = window.fwProjectOrchestrator?.ordered?.(p, inventory, result) ?? result;
+    // ordered() also creates a placeholder for an off-page lead.
+    return inactive.size ? ordered.filter(t => !inactive.has(projectThreadKey(t))) : ordered;
   }
 
   function projectLiveQueue(p) {
@@ -56828,8 +56870,27 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
 
   function projectThreadCount(p, liveCount = projectLiveThreads(p).length) {
-    const daemonCount = Number(projectCounts?.[p.id]?.threads || 0);
-    return Math.max(liveCount, daemonCount);
+    const counts = projectCounts?.[p.id];
+    if (!counts) return liveCount;
+    const total = Number(counts.threads || 0);
+    const counted = counts.t3_thread_ids;
+    const ids = new Set(counted || []);
+    const lead = p.orchestrator_thread_id || p.mainThreadId;
+    if (lead?.startsWith("t3:")) ids.add(lead);
+    for (const t of p.threads || []) {
+      const id = projectThreadKey(t);
+      if (id.startsWith("t3:") && !t.archived && !t.deleted) ids.add(id);
+    }
+    for (const t of window.__fwT3Threads || []) {
+      const id = projectThreadKey(t);
+      if (!id.startsWith("t3:")) continue;
+      if (t.archived || t.deleted) ids.delete(id);
+      else if (t.project_id === p.id) ids.add(id);
+    }
+    for (const id of counts.inactive_thread_ids || []) ids.delete(id);
+    // Keep the full native/manual total even when the browser has just one page.
+    if (Array.isArray(counted)) return Math.max(liveCount, total - counted.length + ids.size);
+    return Math.max(liveCount, total, Number(counts.daemon_threads || 0) + ids.size);
   }
 
   function projectQueueCount(p) {
@@ -58239,7 +58300,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   const sendBtn = byId("fwProjPrompterSendBtn");
   if (sendBtn) sendBtn.addEventListener("click", async () => {
     const p = projects.find((x) => x.id === activeProjectId);
-    const text = (byId("fwProjPrompterInput")?.value || "").trim();
+    const input = byId("fwProjPrompterInput");
+    const submitted = input?.value || "";
+    const text = submitted.trim();
     if (!p || !text) return;
     const statusEl = byId("fwProjPrompterStatus");
     if (statusEl) statusEl.textContent = "Running live prompt…";
@@ -58247,24 +58310,22 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     try {
       if (!p.mainThreadId) throw new Error("Project thread unavailable");
       const data = await window.fwSubmitProjectPrompt(p, text);
+      if (activeProjectId !== p.id) return;
       if (data?.accepted) {
-        if (activeProjectId === p.id) {
-          byId("fwProjPrompterInput").value = "";
-          if (statusEl) statusEl.textContent = "Sent to T3";
-        }
+        if (statusEl) statusEl.textContent = "Sent to T3";
       } else if (data?.ok && data.reply) {
         const sec = data.latency_ms ? (data.latency_ms / 1000).toFixed(1) + "s" : "ok";
-        const input = byId("fwProjPrompterInput");
-        if (activeProjectId === p.id && input.value.trim() === text) input.value = "";
         if (statusEl) statusEl.textContent = "Answered via " + (data.model || data.provider) + " (" + sec + ")";
       } else {
         const rawErr = data && data.error;
         const err = (rawErr && typeof rawErr === "object") ? (rawErr.message || rawErr.code || JSON.stringify(rawErr)) : (rawErr || "Prompt failed");
         if (statusEl) statusEl.textContent = "Error: " + err;
         if (typeof showToast === "function") showToast(`Prompt failed: ${err}`);
+        return;
       }
+      if (input.value === submitted) input.value = "";
     } catch (err) {
-      if (statusEl) statusEl.textContent = "Network error";
+      if (activeProjectId === p.id && statusEl) statusEl.textContent = err.message || "Network error";
     } finally {
       sendBtn.disabled = false;
       renderDetail();
@@ -67949,13 +68010,12 @@ function fwRecentWork(host, work) {
     if (!searchInput.value && activeFilter === "running") {
       const shown = new Set(Array.from(listEl.querySelectorAll("[data-chat-tid]:not([data-t3-recent])"),
         row => row.dataset.chatTid.replace(/^delegate:/, "").replace(/^t3:/, "")));
-      recent = t3RunningThreads().filter(t => !shown.has(t.id));
+      recent = t3RunningThreads().filter(t => !t.archived && !shown.has(t.id));
       if (recent.length) listEl.querySelector(".live-empty-note")?.remove();
     } else if (!searchInput.value && activeFilter === "all") {
       const shown = new Set(Array.from(listEl.querySelectorAll("[data-chat-tid]:not([data-t3-recent])"), row => row.dataset.chatTid));
-      recent = t3Page.filter(t => !shown.has("t3:" + t.id)).slice(0, T3_RECENT_ROWS);
+      recent = t3Page.filter(t => !t.archived && !shown.has("t3:" + t.id)).slice(0, T3_RECENT_ROWS);
     }
-    recent = recent.filter(t => !t.archived);
     const versions = recent.map(t => JSON.stringify([t.id, t.title, t.preview, t.project, t.status,
       t.model, t.provider, t.subagents_count, t.pinned, t.starred, t.openRun, isScheduledThreadRecord(t)]));
     if (previous.length === recent.length && versions.every((v, i) => previous[i]._fwVersion === v)) {
@@ -68061,11 +68121,17 @@ function fwRecentWork(host, work) {
     const runningIds = collectRunningIdSet();
     const viewingArchive = activeFilter === "archived";
     const external = window.__fwT3Threads || [];
-    if (!isSearch && activeFilter === "all") items = (items || []).concat(external);
+    if (!isSearch && (activeFilter === "all" || viewingArchive)) {
+      // Ordinary bridge conversations have their own recent cards and T3 tab.
+      // A linked thread may also be present in the native response.
+      const base = viewingArchive ? archivedThreads : (items || []);
+      const shown = new Set(base.map(t => t?.thread_id || t?.id));
+      items = base.concat(external.filter(t => !shown.has(t.id) &&
+        (viewingArchive || t.pinned || window.FW_PROJECTS_API?.forThread(t.id))));
+    }
     const persistedById = new Map(
       allThreads.concat(archivedThreads, external).map((thread) => [String(thread.thread_id || thread.id || ""), thread])
     );
-    if (!isSearch && viewingArchive) items = archivedThreads.concat(external);
     let filtered;
     if (!isSearch && activeFilter === "scheduled") {
       filtered = collectScheduledItems();
@@ -68115,11 +68181,14 @@ function fwRecentWork(host, work) {
       }
     }
     const useScheduledSort = !isSearch && activeFilter === "scheduled";
+    const rank = (item) => {
+      const id = String(item.thread_id || item.id || "");
+      const record = persistedById.get(id) || item;
+      if (window.FW_PROJECTS_API?.forThread(id)) return 4;
+      if (id === "subs-console") return 3;
+      return record.role === "project_feed" ? 2 : Number(!!record.pinned);
+    };
     filtered.sort((a, b) => {
-      const pinned = (item) => Boolean((persistedById.get(String(item.thread_id || item.id || "")) || item).pinned);
-      const isSubs = (item) => String(item.thread_id || item.id || "") === "subs-console";
-      const rank = (item) => window.FW_PROJECTS_API?.forThread(item.thread_id || item.id) ? 4 :
-        isSubs(item) ? 3 : Number(pinned(item));
       const rankDiff = rank(b) - rank(a);
       if (rankDiff !== 0) return rankDiff;
       if (useScheduledSort && typeof compareScheduledItems === "function") return compareScheduledItems(a, b, scheduledSortMode);
@@ -68138,6 +68207,7 @@ function fwRecentWork(host, work) {
         const isSticky = tid === "subs-console"
           || (tid && tid === activeThreadId)
           || window.FW_PROJECTS_API?.forThread(tid)
+          || rec.role === "project_feed"
           || Boolean(rec.pinned)
           || Boolean(rec.starred)
           || isRunningStatus(normStatus(item))
@@ -68205,7 +68275,7 @@ function fwRecentWork(host, work) {
         : ' data-chat-is-sched="1" data-run-schedule="' + esc(scheduleId) + '" title="Hold to run now"';
       const isDelAttr = t._isDelegateEntry ? ' data-chat-is-delegate="1" data-chat-delegate-id="' + esc(t._delegateId || "") + '" data-chat-delegate-tid="' + esc(t._delegateThreadId || "") + '"' : '';
       const isActAttr = t._isActivePrompt ? ' data-chat-is-active-prompt="1"' : '';
-      const pinnedAttr = (isSubs || (record?.role || t.role) === "project_feed" || Boolean(flags.pinned)) ? ' data-chat-pinned="1"' : '';
+      const pinnedAttr = (owner || isSubs || (record?.role || t.role) === "project_feed" || Boolean(flags.pinned)) ? ' data-chat-pinned="1"' : '';
       const updatedAttr = ' data-chat-updated="' + esc(String((record && (record.updated_at || record.created_at)) || t.updated_at || t.created_at || "")) + '"';
       return (
         '<button class="fw-chats-thread-item' + activeCls +
