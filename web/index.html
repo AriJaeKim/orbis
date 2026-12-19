@@ -15156,6 +15156,14 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
   }
 }
 </style>
+<style>
+.fw-proj-row.fw-project-lead,.fw-chats-thread-item.fw-project-lead {
+  border:1px solid var(--accent,#66baff);border-inline-start-width:4px;
+  background:color-mix(in srgb,var(--accent,#66baff) 14%,var(--surface,#151b26));
+  border-radius:12px;font-weight:650;
+}
+.fw-project-lead .tag,.fw-project-lead .fw-proj-row-sub {color:var(--accent,#66baff);font-weight:700}
+</style>
 </head>
 <body>
   <div class="fw-bg-backdrop" id="fwBgBackdrop" aria-hidden="true">
@@ -17331,20 +17339,35 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             </div>
             <p class="section-sub" style="margin:0 0 10px;">Choose how Fleet Watch indexes and recalls local threads, docs, and project context via <code class="mono">/v1/rag/engine</code>.</p>
             <div class="fw-rag-engine-grid" id="fwRagEngineGrid" role="radiogroup" aria-label="RAG Engine Type">
-              <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="hybrid_bge_small">
-                <span class="fw-rag-opt-title"><span>Hybrid FTS5 + Local BGE-Small</span><span class="tag ok">Default</span></span>
+              <button class="fw-rag-opt" type="button" role="radio"
+                aria-checked="false" data-rag-engine="hybrid_bge_small" disabled>
+                <span class="fw-rag-opt-title">
+                  <span>Hybrid FTS5 + Local BGE-Small</span>
+                  <span class="tag">Unavailable</span>
+                </span>
                 <span class="fw-rag-opt-desc">Full semantic + keyword recall on local CPU/GPU (~180 MB RAM)</span>
               </button>
-              <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="binary_compact_1bit">
-                <span class="fw-rag-opt-title"><span>1-Bit Binary Compact</span><span class="tag accent">Low-RAM / Smart-Glasses</span></span>
+              <button class="fw-rag-opt" type="button" role="radio"
+                aria-checked="false" data-rag-engine="binary_compact_1bit" disabled>
+                <span class="fw-rag-opt-title">
+                  <span>1-Bit Binary Compact</span>
+                  <span class="tag">Unavailable</span>
+                </span>
                 <span class="fw-rag-opt-desc">32× smaller quantized vectors built for constrained &amp; wearable devices</span>
               </button>
               <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="fts5_keyword_only">
-                <span class="fw-rag-opt-title"><span>FTS5 Keyword-Only</span><span class="tag">Ultra-Light</span></span>
+                <span class="fw-rag-opt-title">
+                  <span>FTS5 Keyword-Only</span>
+                  <span class="tag ok">Default</span>
+                </span>
                 <span class="fw-rag-opt-desc">Pure SQLite FTS5 lexical search · zero embedding model · instant startup</span>
               </button>
-              <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="external_http">
-                <span class="fw-rag-opt-title"><span>Custom HTTP / External</span><span class="tag">BYO Endpoint</span></span>
+              <button class="fw-rag-opt" type="button" role="radio"
+                aria-checked="false" data-rag-engine="external_http" disabled>
+                <span class="fw-rag-opt-title">
+                  <span>Custom HTTP / External</span>
+                  <span class="tag">Unavailable</span>
+                </span>
                 <span class="fw-rag-opt-desc">Delegate retrieval to an external Qdrant, Chroma, or custom HTTP RAG service</span>
               </button>
               <button class="fw-rag-opt" type="button" role="radio" aria-checked="false" data-rag-engine="tree_index">
@@ -17454,6 +17477,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                 <span id="fwPersonalRagStatus" class="fw-wave-status" role="status"></span>
               </div>
             </form>
+          </details>
+
+          <details class="panel" id="fwApprovalInbox">
+            <summary class="panel-head">Runtime Approval Inbox</summary>
+            <div class="panel-body">
+              <button type="button" class="keycap-btn" id="fwApprovalRefresh">Refresh</button>
+              <span class="fw-wave-status" role="status" id="fwApprovalStatus"></span>
+              <div id="fwApprovalRequests" style="overflow-wrap:anywhere"></div>
+            </div>
           </details>
 
           <details class="panel" id="fwStandingGrants">
@@ -19520,10 +19552,10 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
             <div class="setting-desc">Synced with Fleet → RAG &amp; Stores via <code class="mono">/v1/rag/engine</code>.</div>
             <div class="settings-prompt-row" style="margin-top:6px;">
               <select class="tool-select" id="fwEngineRagEngineSelect" aria-label="RAG Engine Type">
-                <option value="hybrid_bge_small">Hybrid FTS5 + Local BGE-Small (Default)</option>
-                <option value="binary_compact_1bit">1-Bit Binary Compact (Low-RAM / Smart-Glasses)</option>
-                <option value="fts5_keyword_only">FTS5 Keyword-Only (Ultra-Light)</option>
-                <option value="external_http">Custom HTTP / External</option>
+                <option value="hybrid_bge_small" disabled>Hybrid FTS5 + Local BGE-Small (Unavailable)</option>
+                <option value="binary_compact_1bit" disabled>1-Bit Binary Compact (Unavailable)</option>
+                <option value="fts5_keyword_only" selected>FTS5 Keyword-Only (Default)</option>
+                <option value="external_http" disabled>Custom HTTP / External (Unavailable)</option>
                 <option value="tree_index">Markdown Tree Index</option>
                 <option value="hybrid">Hybrid Tree + Keyword</option>
                 <option value="off">Off</option>
@@ -21944,6 +21976,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="/assets/backlog_panel.js" defer></script>
 <script src="/assets/oss_onboarding.js" defer></script>
 <script src="/assets/connect_onboarding.js" defer></script>
+<script src="/assets/runtime_approvals.js" defer></script>
 <script src="/assets/pairing_approval.js" defer></script>
 <script src="/assets/onboarding_cards.js" defer></script>
 <script type="module" src="/assets/auth_init_card.js"></script>
@@ -36795,9 +36828,22 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       handleStopRequest();
     });
     stopInlineBtn?.addEventListener("click", handleStopRequest);
+    function selectedDestination() {
+      const route = window.__fwPromptRouting;
+      if (route?.projectMode !== "existing" || !route.existingProject || window.__fwSaveBacklogOn) return;
+      const current = window.__fwActiveChatThreadId;
+      if (current && current !== "main-console" && !window.FW_PROJECT_CREATE?.pendingChoice?.()) return;
+      const project = window.FW_PROJECTS_API?.list?.().find(p => !p.archived && p.id === route.existingProject);
+      const mainThreadId = project?.orchestrator_thread_id || project?.mainThreadId;
+      return mainThreadId ? { ...project, mainThreadId } : null;
+    }
+    window.__fwSelectedDestination = selectedDestination;
+
     function isAdhocRoutingActive() {
       try {
         if (window.__fwSaveBacklogOn) return false;
+        const destination = window.__fwSelectedDestination?.();
+        if (destination !== undefined) return destination === null;
         const r = window.__fwPromptRouting;
         if (r && typeof r.adhocMode === "string") return r.adhocMode === "adhoc";
         const am = localStorage.getItem("fw_orch_adhoc_mode_v1") || "auto";
@@ -36829,6 +36875,17 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
     // Surfaces a detached Ad-Hoc thread in the sidebar without leaving the Main Console, so the
     // user can keep sending; on failure the prompt goes back into an empty composer.
+    window.__fwShowDestination = (id, label) => {
+      if (!id) return;
+      const entry = addEntry("system", "Thread", "");
+      const link = document.createElement("button");
+      link.type = "button";
+      link.className = "mini-btn";
+      link.textContent = label;
+      link.addEventListener("click", () => window.__fwLoadChatThread?.(id));
+      entry.row.append(link);
+      jumpToLatest();
+    };
     function finishAdhocDispatch(result, promptText, canRestoreDraft) {
       if (result && result.ok && result.handled) {
         addEntry("system", "Fleet Watch", result.reply || "Done.");
@@ -36843,7 +36900,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           model: result.model || ""
         };
         if (typeof window.__fwRegisterAdhocThread === "function") {
-          window.__fwRegisterAdhocThread(ahThread, false);
+          window.__fwRegisterAdhocThread(ahThread, typeof getAskClarify === "function" && getAskClarify());
+          window.__fwShowDestination?.(ahThread.id || result.thread_id, "Open new thread \u00b7 " + promptText.slice(0, 48));
         }
         if (!(typeof liveRunning === "function" ? liveRunning() : liveRunning)) setStatus("Ad-Hoc thread started", "ok", result.model || result.provider || "ad-hoc", "live");
         return result;
@@ -36879,11 +36937,49 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const initialThread = String(window.__fwActiveChatThreadId || "");
       const initialDraft = window.__fwAttachmentDraft?.();
       let createdProject = opts?.project;
+      const destination = !opts?.targetThreadId && !opts?.sideChat && !createdProject
+        ? window.__fwSelectedDestination?.() : undefined;
+      if (destination) {
+        const finishChoice = window.FW_PROJECT_CREATE?.pendingChoice?.();
+        const submittedDraft = inline.value;
+        if (typeof getAskClarify === "function" && getAskClarify()) {
+          await window.__fwLoadChatThread?.(destination.mainThreadId);
+          if (window.__fwActiveChatThreadId !== destination.mainThreadId) {
+            return { ok: false, error: "Project thread unavailable" };
+          }
+        }
+        if (destination.mainThreadId.startsWith("t3:")) {
+          // A bridge thread cannot be submitted to the native prompt endpoint.
+          let result;
+          try {
+            result = await window.fwSubmitProjectPrompt(destination, promptText, attachments);
+          } catch (err) {
+            window.showToast?.(err.message);
+            return { ok: false, error: err.message };
+          }
+          if (!result?.accepted) return { ok: false, error: "T3 did not confirm delivery." };
+          const sameChoice = finishChoice === window.FW_PROJECT_CREATE?.pendingChoice?.();
+          finishChoice?.();
+          if (!opts?.queued && attachments.length) removeAttachments(attachments, initialDraft || state);
+          if (String(window.__fwActiveChatThreadId || "") === initialThread) {
+            if (!opts?.queued && !opts?.fromOrbit && sameChoice && submittedDraft?.trim() === String(message).trim()
+                && inline.value === submittedDraft && draft.value === submittedDraft) {
+              inline.value = draft.value = "";
+              updateGoalClarity();
+            }
+            window.__fwShowDestination?.(destination.mainThreadId, "Project orchestrator \u00b7 " + destination.name);
+          }
+          return result;
+        }
+        createdProject = destination;
+        finishChoice?.();
+      }
       if (!opts?.targetThreadId && !opts?.sideChat && !createdProject && window.__fwPromptRouting?.projectMode === "create") {
         try { createdProject = await window.FW_PROJECT_CREATE?.preparePrompt?.(promptText); }
         catch (err) { return { ok: false, error: err.message }; }
       }
-      const adhocSend = !opts?.targetThreadId && !opts?.sideChat && !createdProject && !window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId) && isAdhocRoutingActive();
+      const adhocSend = !opts?.targetThreadId && !opts?.sideChat && !createdProject &&
+        (destination === null || (!window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId) && isAdhocRoutingActive()));
       const promptId = opts?.promptId || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
       window.__fwLastPromptText = promptText;
       let detachedAttachments = [];
@@ -37012,6 +37108,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         return false;
       };
       if (adhocSend) {
+        const finishChoice = window.FW_PROJECT_CREATE?.pendingChoice?.();
         if (!opts?.queued) {
           inline.value = "";
           draft.value = "";
@@ -37044,6 +37141,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
                 window.__fwReleaseAttachments?.(attachments);
               }
             }
+            if (result?.ok && finishChoice) finishChoice();
             return finishAdhocDispatch(result, promptText, restored || composerIdle);
           });
       }
@@ -37098,6 +37196,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       };
       let stayTargetId = opts?.targetThreadId || createdProject?.mainThreadId || "";
       let stayInConsole = false;
+      if (destination) {
+        window.__fwShowDestination?.(stayTargetId, "Project orchestrator \u00b7 " + destination.name);
+      }
       if (!createdProject && !opts?.skipEnsureThread) {
         try {
           const target = await window.__fwEnsureConversationThread?.(promptText, userEntry.row, afterSendPaint, attachments.length > 0, displayText);
@@ -37351,7 +37452,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         showToast("Wait for the attachments to finish uploading");
         return;
       }
-      const t3 = window.__fwCurrentT3?.();
+      const destination = window.__fwSelectedDestination?.();
+      const t3 = destination === undefined && window.__fwCurrentT3?.();
       if (t3) {
         if (await sendT3Draft(t3, message) && window.__fwCurrentT3() === t3 && draft.value.trim() === message) {
           draft.value = inline.value = "";
@@ -37362,7 +37464,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       // With Ad-Hoc on, a send while a prompt runs starts its own thread instead of steering it.
       const isLiveRunningHere = typeof liveRunning === "function" ? liveRunning() : Boolean(liveRunning);
       const adhocWhileRunning = isLiveRunningHere && !demo && isAdhocRoutingActive();
-      if ((isLiveRunningHere || demoRunning) && !adhocWhileRunning) {
+      if ((isLiveRunningHere || demoRunning) && !adhocWhileRunning && !destination?.mainThreadId.startsWith("t3:")) {
         if (state.attachments.length) {
           showToast("Wait for this turn to finish before sending files");
           return;
@@ -38271,7 +38373,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     return true;
   }
 
-  window.fwSubmitProjectPrompt = (project, prompt) => submitComposer(prompt, {
+  window.fwSubmitProjectPrompt = (project, prompt, attachments) => project.mainThreadId?.startsWith("t3:")
+    ? window.fwProjectOrchestrator.send(project.mainThreadId, prompt, attachments)
+    : submitComposer(prompt, {
     project, attachments: [], history: [], skipNlRoute: true, skipEnsureThread: true
   });
   async function submitComposer(promptOverride, submitOpts) {
@@ -38285,7 +38389,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       return { ok: false, error: "side_chat_attachments_unsupported" };
     }
     const sentAttachments = submitOpts?.sideChat ? [] : (submitOpts?.attachments ?? state.attachments.slice(0, 8));
-    const t3 = !submitOpts?.skipEnsureThread && window.__fwCurrentT3?.();
+    const destination = submitOpts?.skipEnsureThread ? undefined : window.__fwSelectedDestination?.();
+    const t3 = !submitOpts?.skipEnsureThread && destination === undefined && window.__fwCurrentT3?.();
     if (!submitOpts?.skipEnsureThread && state.attachmentUploads) {
       showToast("Wait for the attachments to finish uploading");
       return { ok: false, error: "attachment_upload_pending" };
@@ -38315,8 +38420,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         prompt = routed.trailingPrompt;
       }
     }
-    if (!fromOrbit && !submitOpts?.skipEnsureThread && !/^\/(ui|cmd)\b/i.test(prompt) && window.__fwOrchDispatchPrompt) {
-      return window.__fwOrchDispatchPrompt?.(prompt, { overview: true, skipNlRoute: true, promptId: activePromptId, attachments: sentAttachments });
+    if ((!fromOrbit || destination !== undefined) &&
+        !submitOpts?.skipEnsureThread && !/^\/(ui|cmd)\b/i.test(prompt) && window.__fwOrchDispatchPrompt) {
+      const result = await window.__fwOrchDispatchPrompt?.(prompt, {
+        overview: true, fromOrbit, skipNlRoute: true, promptId: activePromptId, attachments: sentAttachments
+      });
+      if (fromOrbit && result?.ok && $("orbitPromptInput")?.value.trim() === prompt) $("orbitPromptInput").value = "";
+      return result;
     }
     let project = submitOpts?.project;
     let stayTargetId = String(submitOpts?.targetThreadId || project?.mainThreadId || "");
@@ -38553,6 +38663,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
               return extra;
             } catch (_) { return {}; }
           })()),
+          ...(adhocDispatch ? { ad_hoc: true } : {}),
           ...(project?.mainThreadId ? { project: project.ragProjectId || project.id, thread_id: project.mainThreadId,
             record_in_thread: true, ad_hoc: false } : {}),
           // Ordinary chats: the daemon saves the prompt and its reply or error in the thread.
@@ -38628,6 +38739,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (!data.ad_hoc && !data.detached) window.chatContext?.finish(activePromptId, data);
       if (data && data.ok && (data.ad_hoc || data.detached)) {
         const ahId = String(data.thread_id || (data.thread && data.thread.id) || "");
+        if (!adhocDispatch && ahId) {
+          window.__fwRegisterAdhocThread?.(data.thread || { id: ahId, prompt_preview: prompt, status: data.status }, clarifyOn);
+          window.__fwShowDestination?.(ahId, "Open new thread \u00b7 " + prompt.slice(0, 48));
+        }
         $("composerOutputMeta").textContent = "Ad-Hoc Thread · " + (data.thread?.status || data.status || "unknown");
         $("composerOutputBody").textContent = ahId
           ? ("Started separate Ad-Hoc thread (" + ahId + ").")
@@ -49768,12 +49883,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           '<span class="fwx-routing-summary-left">' +
             '<span class="setting-group-label" style="margin:0;">Pro Routing Rules</span>' +
             '<span class="tag mono" id="fwxRoutingCount"></span>' +
+            '<span class="tag amber">Inactive &middot; saved only</span>' +
           '</span>' +
           '<span class="fwx-routing-chev" aria-hidden="true">▾</span>' +
         '</summary>' +
         '<div class="fwx-routing-body">' +
           '<div class="setting-desc">Match a task, pick its primary model, the fallback chain to try next, and an optional offload target. ' +
-            'Rules run top to bottom. Apply saves them to the daemon; dispatch keeps using the Auto Routing tiers until it supports Pro rules.</div>' +
+            'Apply saves these rules to the daemon. Automatic dispatch keeps using the Auto Routing tiers until it supports Pro rules.</div>' +
           '<div id="fwxRoutingList"></div>' +
           '<button class="keycap-btn fwx-rule-add" type="button" id="fwxRoutingAdd">+ Add Rule</button>' +
         '</div>' +
@@ -56673,15 +56789,21 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     return null;
   }
 
+  function projectThreadKey(item) {
+    return String(item?.thread_id || "").trim() || String(item?.id || "").trim();
+  }
+
   function projectLiveThreads(p) {
     const manual = Array.isArray(p.threads) ? p.threads : [];
+    const inactive = new Set(projectCounts?.[p.id]?.inactive_thread_ids || []);
     const seen = new Set();
     const result = [];
     const pushUnique = (item) => {
-      const key = String(item.thread_id || item.id || "").trim();
-      if (!key || seen.has(key)) return;
+      const key = projectThreadKey(item);
+      if (item.archived || item.deleted) inactive.add(key);
+      if (!key || seen.has(key) || inactive.has(key)) return;
       seen.add(key);
-      result.push(item);
+      result.push((item.thread_id || item.id) === key ? item : { ...item, thread_id: key });
     };
     if (p.mainThreadId) {
       pushUnique({ id: p.mainThreadId, title: p.name, role: "Orchestrator", status: "linked", isMain: true });
@@ -56692,7 +56814,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       ...(Array.isArray(window.__fwAllAdhocThreads) ? window.__fwAllAdhocThreads : [])
     ];
     for (const row of liveSources) {
-      if (!row || row.archived) continue;
+      if (!row) continue;
+      if (row.archived || row.deleted) {
+        inactive.add(projectThreadKey(row));
+        continue;
+      }
       if (matchLiveRowToProject(row, projects) === p.id) {
         pushUnique({
           id: row.thread_id || row.id,
@@ -56704,7 +56830,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         });
       }
     }
-    return result;
+    const inventory = [
+      ...(Array.isArray(window.__fwAllThreads) ? window.__fwAllThreads : []),
+      ...(Array.isArray(window.__fwT3Threads) ? window.__fwT3Threads : [])
+    ];
+    for (const row of inventory) {
+      if (row?.archived || row?.deleted) inactive.add(projectThreadKey(row));
+    }
+    const ordered = window.fwProjectOrchestrator?.ordered?.(p, inventory, result) ?? result;
+    // ordered() also creates a placeholder for an off-page lead.
+    return inactive.size ? ordered.filter(t => !inactive.has(projectThreadKey(t))) : ordered;
   }
 
   function projectLiveQueue(p) {
@@ -56734,10 +56869,28 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     return result;
   }
 
-  function projectThreadCount(p) {
-    const liveCount = projectLiveThreads(p).length;
-    const daemonCount = Number(projectCounts?.[p.id]?.threads || 0);
-    return Math.max(liveCount, daemonCount);
+  function projectThreadCount(p, liveCount = projectLiveThreads(p).length) {
+    const counts = projectCounts?.[p.id];
+    if (!counts) return liveCount;
+    const total = Number(counts.threads || 0);
+    const counted = counts.t3_thread_ids;
+    const ids = new Set(counted || []);
+    const lead = p.orchestrator_thread_id || p.mainThreadId;
+    if (lead?.startsWith("t3:")) ids.add(lead);
+    for (const t of p.threads || []) {
+      const id = projectThreadKey(t);
+      if (id.startsWith("t3:") && !t.archived && !t.deleted) ids.add(id);
+    }
+    for (const t of window.__fwT3Threads || []) {
+      const id = projectThreadKey(t);
+      if (!id.startsWith("t3:")) continue;
+      if (t.archived || t.deleted) ids.delete(id);
+      else if (t.project_id === p.id) ids.add(id);
+    }
+    for (const id of counts.inactive_thread_ids || []) ids.delete(id);
+    // Keep the full native/manual total even when the browser has just one page.
+    if (Array.isArray(counted)) return Math.max(liveCount, total - counted.length + ids.size);
+    return Math.max(liveCount, total, Number(counts.daemon_threads || 0) + ids.size);
   }
 
   function projectQueueCount(p) {
@@ -56825,7 +56978,19 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     });
   }
 
+  function appoint(project, id) {
+    return serialize(async () => {
+      const { project: saved } = await requestProject("PATCH", project.id, {
+        expectedRevision: project.revision, orchestrator_thread_id: id
+      });
+      Object.assign(project, { mainThreadId: saved.mainThreadId, orchestrator_thread_id: saved.orchestrator_thread_id, revision: saved.revision });
+      cacheProjects();
+      if (activeProjectId === project.id) renderDetail();
+      window.__fwRefreshAppointment?.();
+    });
+  }
   window.FW_PROJECTS_API = {
+    appoint,
     resolved(p, provider) {
       resolvedProjects.set(p.id, provider);
       const label = projectProviderLabel(p, provider);
@@ -57820,22 +57985,30 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     // Threads
     const thList = byId("fwProjThreadsList");
     const associated = projectLiveThreads(p);
-    if (byId("fwProjThreadsCount")) byId("fwProjThreadsCount").textContent = projectThreadCount(p) + " threads";
+    if (byId("fwProjThreadsCount")) byId("fwProjThreadsCount").textContent = projectThreadCount(p, associated.length) + " threads";
     if (thList) {
       thList.innerHTML = associated.length
         ? associated.map((t) => `
-          <div class="fw-proj-row">
+          <div class="fw-proj-row ${t.id === p.mainThreadId ? "fw-project-lead" : ""}">
             <div class="fw-proj-row-main">
               <div class="fw-proj-row-title">${esc(t.title)}</div>
               <div class="fw-proj-row-sub mono">${esc(t.role || "Thread")} · ${esc((t.status || "waiting").toUpperCase())}</div>
             </div>
+            <button class="mini-btn" type="button" data-th-open="${esc(t.id)}">Open</button>
+            <button class="mini-btn" type="button" data-th-appoint="${esc(t.id)}">${t.id === p.mainThreadId ? "Clear" : "Appoint as Project Orchestrator"}</button>
             <button class="mini-btn" type="button" data-th-del="${esc(t.id)}" aria-label="Unlink thread" ${(t.id === p.mainThreadId || t.autoMatched) ? "hidden disabled" : ""}>×</button>
           </div>
         `).join("")
         : '<div class="live-empty-note">No associated threads yet.</div>';
+      thList.querySelectorAll("[data-th-open]").forEach(b => b.onclick = () => window.__fwLoadChatThread?.(b.dataset.thOpen));
+      thList.querySelectorAll("[data-th-appoint]").forEach(b => b.onclick = () =>
+        appoint(p, b.dataset.thAppoint === p.mainThreadId ? null : b.dataset.thAppoint).catch(() => {}));
       thList.querySelectorAll("[data-th-del]").forEach((b) => {
         b.addEventListener("click", () => {
-          p.threads = p.threads.filter((x) => x.id !== b.getAttribute("data-th-del"));
+          const id = b.getAttribute("data-th-del");
+          const thread = associated.find(t => t.id === id);
+          if (!thread || id === p.mainThreadId || thread.autoMatched) return;
+          p.threads = p.threads.filter((x) => (x.thread_id || x.id) !== id);
           saveProjects();
           renderDetail();
         });
@@ -58105,7 +58278,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const title = (byId("fwProjThreadTitle")?.value || "").trim();
     if (!p || !title) return;
     p.threads = p.threads || [];
-    const threads = [...(window.__fwAllThreads || []), ...(window.__fwAllAdhocThreads || [])];
+    const threads = [...(window.__fwAllThreads || []), ...(window.__fwAllAdhocThreads || []), ...(window.__fwT3Threads || [])];
     const match = threads.find(t => (t.thread_id || t.id) === title);
     const byTitle = threads.filter(t => t.title === title);
     const linked = match || (byTitle.length === 1 ? byTitle[0] : null);
@@ -58127,7 +58300,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   const sendBtn = byId("fwProjPrompterSendBtn");
   if (sendBtn) sendBtn.addEventListener("click", async () => {
     const p = projects.find((x) => x.id === activeProjectId);
-    const text = (byId("fwProjPrompterInput")?.value || "").trim();
+    const input = byId("fwProjPrompterInput");
+    const submitted = input?.value || "";
+    const text = submitted.trim();
     if (!p || !text) return;
     const statusEl = byId("fwProjPrompterStatus");
     if (statusEl) statusEl.textContent = "Running live prompt…";
@@ -58135,19 +58310,22 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     try {
       if (!p.mainThreadId) throw new Error("Project thread unavailable");
       const data = await window.fwSubmitProjectPrompt(p, text);
-      if (data?.ok && data.reply) {
+      if (activeProjectId !== p.id) return;
+      if (data?.accepted) {
+        if (statusEl) statusEl.textContent = "Sent to T3";
+      } else if (data?.ok && data.reply) {
         const sec = data.latency_ms ? (data.latency_ms / 1000).toFixed(1) + "s" : "ok";
-        const input = byId("fwProjPrompterInput");
-        if (activeProjectId === p.id && input.value.trim() === text) input.value = "";
         if (statusEl) statusEl.textContent = "Answered via " + (data.model || data.provider) + " (" + sec + ")";
       } else {
         const rawErr = data && data.error;
         const err = (rawErr && typeof rawErr === "object") ? (rawErr.message || rawErr.code || JSON.stringify(rawErr)) : (rawErr || "Prompt failed");
         if (statusEl) statusEl.textContent = "Error: " + err;
         if (typeof showToast === "function") showToast(`Prompt failed: ${err}`);
+        return;
       }
+      if (input.value === submitted) input.value = "";
     } catch (err) {
-      if (statusEl) statusEl.textContent = "Network error";
+      if (activeProjectId === p.id && statusEl) statusEl.textContent = err.message || "Network error";
     } finally {
       sendBtn.disabled = false;
       renderDetail();
@@ -63145,8 +63323,10 @@ function subsCardPreview(item) {
    try { tip.showPopover(); } catch (_) {}
    const r = e.getBoundingClientRect(), b = tip.getBoundingClientRect();
    tip.style.left = Math.max(6, Math.min(innerWidth - b.width - 6, r.left + (r.width - b.width) / 2)) + "px";
+   const pill = e.id === "orchDraft" && document.getElementById("orchPipelineTogglePill")?.getBoundingClientRect();
+   const top = pill?.height ? Math.min(r.top, pill.top) : r.top;
    tip.style.top = Math.max(6, Math.min(innerHeight - b.height - 6,
-    r.top > b.height + 10 ? r.top - b.height - 6 : r.bottom + 6)) + "px";
+    top > b.height + 10 ? top - b.height - 6 : r.bottom + 6)) + "px";
   };
   if (immediate) { renderTip(); } else { timer = setTimeout(renderTip, HOVER_TOOLTIP_DELAY_MS); }
  }
@@ -66629,7 +66809,7 @@ function fwRecentWork(host, work) {
   }
 
   function openThreadActions(row, coords) {
-    let item = renderedThreads.get(row.dataset.chatTid);
+    let item = row._fwThreadAction || renderedThreads.get(row.dataset.chatTid);
     if (row === mainConsoleBtn) {
       const thread = allThreads.find(isMainConsoleThread);
       item = {
@@ -66747,7 +66927,21 @@ function fwRecentWork(host, work) {
         button(item.starred ? "Unstar" : "Star", () => run(() => updateThreadAction(item.id, { starred: !item.starred })));
         if (item.id !== MAIN_CONSOLE_ID) button(item.archived ? "Unarchive" : "Archive", () => run(() => updateThreadAction(item.id, { archived: !item.archived })));
       }
-      if (item.persisted) button("Export Handoff", () => run(async () => {
+      if (item.persisted && item.id !== MAIN_CONSOLE_ID) {
+        const api = window.FW_PROJECTS_API;
+        const owner = api?.forThread(item.id);
+        if (owner) button("Clear Project Orchestrator", () => run(() => api.appoint(owner, null)));
+        else if (!item.archived && api) {
+          const select = document.createElement("select");
+          select.setAttribute("aria-label", "Project");
+          for (const p of api.list().filter(p => !p.archived)) select.add(new Option(p.name, p.id));
+          if (select.options.length) {
+            buttons.appendChild(select);
+            button("Appoint as Project Orchestrator", () => run(() => api.appoint(api.list().find(p => p.id === select.value), item.id)));
+          }
+        }
+      }
+      if (item.persisted && !item.id.startsWith("t3:")) button("Export Handoff", () => run(async () => {
         const response = await fetch("/v1/threads/" + encodeURIComponent(item.id) + "/handoff", {
           method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: "{}"
         });
@@ -66794,6 +66988,15 @@ function fwRecentWork(host, work) {
     if (deleting ? result.ok !== true : !result.thread || result.thread.id !== id) {
       throw new Error("The daemon returned an invalid thread update.");
     }
+    if (id.startsWith("t3:")) {
+      const revise = rows => rows.flatMap(t => "t3:" + t.id !== id ? [t] : deleting ? [] : [{ ...t, ...result.thread, id: t.id }]);
+      t3Page = revise(t3Page);
+      t3Snapshot = revise(t3Snapshot);
+      if (deleting) await window.FW_PROJECTS_API?.sync();
+      window.__fwT3Threads = bridgeRows();
+      t3Render();
+    }
+    if (deleting && !id.startsWith("t3:")) window.FW_PROJECTS_API?.sync();
     threadPolls.clear();
     const matches = (thread) => String(thread.thread_id || thread.id || "") === id;
     const existing = allThreads.find(matches) || archivedThreads.find(matches);
@@ -67151,9 +67354,9 @@ function fwRecentWork(host, work) {
     const out = [];
     const seen = new Set();
 
-    // 1. Active prompt thread (when orchestrator prompt is live)
-    if (window.__fwOrchPromptActive) {
-      const curTid = String(window.__fwWorkingTurn?.threadId || window.__fwOrchRunningThreadId || MAIN_CONSOLE_ID);
+    // A failed foreground send can leave other threads working. Use their own IDs.
+    for (const turn of window.__fwWorkingTurns?.values() || []) {
+      const curTid = String(turn.threadId || MAIN_CONSOLE_ID);
       const matched = curTid ? (allThreads || []).find((t) => String(t && (t.thread_id || t.id) || "") === curTid) : null;
       if (matched) {
         const tid = String(matched.thread_id || matched.id || "");
@@ -67166,9 +67369,7 @@ function fwRecentWork(host, work) {
       } else {
         const activeKey = curTid || "active-prompt";
         seen.add("id:" + bareSubagentId(activeKey));
-        const liveTitle = (orchTitleEl && orchTitleEl.textContent && orchTitleEl.textContent.trim())
-          || (titleEl && titleEl.textContent && titleEl.textContent.trim())
-          || "Main Console";
+        const liveTitle = curTid === MAIN_CONSOLE_ID ? "Main Console" : curTid;
         out.push({
           id: activeKey,
           thread_id: curTid || "",
@@ -67704,6 +67905,14 @@ function fwRecentWork(host, work) {
     });
   }
   let t3Pending;
+  function bridgeRows() {
+    const rows = new Map([...t3Snapshot, ...t3Page].map(t => [t.id, { ...t, id: "t3:" + t.id, source: "T3" }]));
+    for (const p of window.FW_PROJECTS_API?.list() || []) {
+      const id = p.orchestrator_thread_id;
+      if (id?.startsWith("t3:") && !rows.has(id.slice(3))) rows.set(id.slice(3), { id, title: p.name, source: "T3" });
+    }
+    return Array.from(rows.values());
+  }
   async function t3Monitor() {
     if (t3Pending) return t3Pending;
     t3Pending = Promise.all([
@@ -67744,6 +67953,7 @@ function fwRecentWork(host, work) {
         snapshot.set(id, { id, openRun: true, status });
       }
       t3Snapshot = Array.from(snapshot.values());
+      window.__fwT3Threads = bridgeRows();
       const chat = typeof currentT3 === "function" ? currentT3() : null, live = chat && snapshot.get(chat.id);
       if (chat && (live || Array.isArray(leases))) {
         chat.work = live || {};
@@ -67771,13 +67981,19 @@ function fwRecentWork(host, work) {
     return button;
   }
   const T3_RECENT_ROWS = 3;
+  window.__fwRefreshAppointment = () => { renderThreadList(allThreads, false); t3Render(); };
   function t3Row(thread) {
     const row = t3Button("", () => loadThread("t3:" + thread.id, null, thread));
-    row.className = "fw-chats-thread-item" + (isScheduledThreadRecord(thread) ? " is-scheduled" : "");
+    const id = "t3:" + thread.id;
+    row.dataset.chatTid = id;
+    row._fwThreadAction = { ...thread, id, thread, persisted: true, running: thread.openRun || thread.status === "running" };
+    const owner = window.FW_PROJECTS_API?.forThread(id);
+    row.className = "fw-chats-thread-item" + (owner ? " fw-project-lead" : "") + (isScheduledThreadRecord(thread) ? " is-scheduled" : "");
     row.innerHTML = '<div class="fw-chats-thread-row1"><span class="tag">T3</span><span class="fw-chats-thread-title">' +
       esc(thread.title || thread.id) + '</span></div><div class="fw-chats-thread-snippet">' +
       esc(thread.preview || "") + '</div><div class="fw-chats-thread-meta">' +
       esc([thread.project, thread.status, thread.model || thread.provider, Number.isInteger(thread.subagents_count) && thread.subagents_count + " agents"].filter(Boolean).join(" / ")) + '</div>';
+    if (owner) row.querySelector(".tag").textContent = owner.name + " · Project Orchestrator";
     return row;
   }
   function t3Recent() {
@@ -67792,15 +68008,16 @@ function fwRecentWork(host, work) {
     };
     let recent = [];
     if (!searchInput.value && activeFilter === "running") {
-      const shown = new Set(Array.from(listEl.querySelectorAll("[data-chat-tid]"),
-        row => bareSubagentId(row.dataset.chatTid)));
-      recent = t3RunningThreads().filter(t => !shown.has(t.id));
+      const shown = new Set(Array.from(listEl.querySelectorAll("[data-chat-tid]:not([data-t3-recent])"),
+        row => row.dataset.chatTid.replace(/^delegate:/, "").replace(/^t3:/, "")));
+      recent = t3RunningThreads().filter(t => !t.archived && !shown.has(t.id));
       if (recent.length) listEl.querySelector(".live-empty-note")?.remove();
     } else if (!searchInput.value && activeFilter === "all") {
-      recent = t3Page.slice(0, T3_RECENT_ROWS);
+      const shown = new Set(Array.from(listEl.querySelectorAll("[data-chat-tid]:not([data-t3-recent])"), row => row.dataset.chatTid));
+      recent = t3Page.filter(t => !t.archived && !shown.has("t3:" + t.id)).slice(0, T3_RECENT_ROWS);
     }
     const versions = recent.map(t => JSON.stringify([t.id, t.title, t.preview, t.project, t.status,
-      t.model, t.provider, t.subagents_count, isScheduledThreadRecord(t)]));
+      t.model, t.provider, t.subagents_count, t.pinned, t.starred, t.openRun, isScheduledThreadRecord(t)]));
     if (previous.length === recent.length && versions.every((v, i) => previous[i]._fwVersion === v)) {
       // The click must still open the latest thread metadata.
       recent.forEach((thread, i) => { previous[i].onclick = () => loadThread("t3:" + thread.id, null, thread); });
@@ -67822,7 +68039,8 @@ function fwRecentWork(host, work) {
     const scroll = listEl.scrollTop;
     listEl.replaceChildren(t3Button(t3Loading ? "Loading..." : "Refresh T3", () => t3Load()));
     if (t3Error) listEl.append(t3Error);
-    for (const thread of t3Page) {
+    const rank = t => window.FW_PROJECTS_API?.forThread("t3:" + t.id) ? 2 : Number(!!t.pinned);
+    for (const thread of t3Page.filter(t => !t.archived).sort((a,b) => rank(b) - rank(a))) {
       if (query && ![thread.title, thread.project, thread.preview].join(" ").toLowerCase().includes(query)) continue;
       listEl.append(t3Row(thread));
     }
@@ -67839,6 +68057,7 @@ function fwRecentWork(host, work) {
       const page = await t3Request(T3_THREADS + "?offset=" + offset);
       t3Page = offset ? Array.from(new Map(t3Page.concat(page.threads).map(t => [t.id, t])).values()) : page.threads;
       t3Next = page.next_offset;
+      window.__fwT3Threads = bridgeRows();
     } catch (e) {
       t3Error = "T3 unavailable: " + e.message;
       t3Page = [];
@@ -67901,10 +68120,18 @@ function fwRecentWork(host, work) {
     renderedThreads.clear();
     const runningIds = collectRunningIdSet();
     const viewingArchive = activeFilter === "archived";
+    const external = window.__fwT3Threads || [];
+    if (!isSearch && (activeFilter === "all" || viewingArchive)) {
+      // Ordinary bridge conversations have their own recent cards and T3 tab.
+      // A linked thread may also be present in the native response.
+      const base = viewingArchive ? archivedThreads : (items || []);
+      const shown = new Set(base.map(t => t?.thread_id || t?.id));
+      items = base.concat(external.filter(t => !shown.has(t.id) &&
+        (viewingArchive || t.pinned || window.FW_PROJECTS_API?.forThread(t.id))));
+    }
     const persistedById = new Map(
-      allThreads.concat(archivedThreads).map((thread) => [String(thread.thread_id || thread.id || ""), thread])
+      allThreads.concat(archivedThreads, external).map((thread) => [String(thread.thread_id || thread.id || ""), thread])
     );
-    if (!isSearch && viewingArchive) items = archivedThreads;
     let filtered;
     if (!isSearch && activeFilter === "scheduled") {
       filtered = collectScheduledItems();
@@ -67954,11 +68181,14 @@ function fwRecentWork(host, work) {
       }
     }
     const useScheduledSort = !isSearch && activeFilter === "scheduled";
+    const rank = (item) => {
+      const id = String(item.thread_id || item.id || "");
+      const record = persistedById.get(id) || item;
+      if (window.FW_PROJECTS_API?.forThread(id)) return 4;
+      if (id === "subs-console") return 3;
+      return record.role === "project_feed" ? 2 : Number(!!record.pinned);
+    };
     filtered.sort((a, b) => {
-      const pinned = (item) => Boolean((persistedById.get(String(item.thread_id || item.id || "")) || item).pinned);
-      const isSubs = (item) => String(item.thread_id || item.id || "") === "subs-console";
-      const rank = (item) => isSubs(item) ? 3 :
-        (persistedById.get(String(item.thread_id || item.id || "")) || item).role === "project_feed" ? 2 : Number(pinned(item));
       const rankDiff = rank(b) - rank(a);
       if (rankDiff !== 0) return rankDiff;
       if (useScheduledSort && typeof compareScheduledItems === "function") return compareScheduledItems(a, b, scheduledSortMode);
@@ -67976,6 +68206,7 @@ function fwRecentWork(host, work) {
         const rec = persistedById.get(tid) || item;
         const isSticky = tid === "subs-console"
           || (tid && tid === activeThreadId)
+          || window.FW_PROJECTS_API?.forThread(tid)
           || rec.role === "project_feed"
           || Boolean(rec.pinned)
           || Boolean(rec.starred)
@@ -68029,7 +68260,8 @@ function fwRecentWork(host, work) {
         thread: flags,
         pinned: flags.pinned, starred: flags.starred, archived: flags.archived
       });
-      const markers = ((record?.role || t.role) === "project_feed" ? '<span class="tag">Orchestrator</span>' : '')
+      const owner = window.FW_PROJECTS_API?.forThread(tid);
+      const markers = (owner ? '<span class="tag">' + esc(owner.name) + ' · Project Orchestrator</span>' : '')
         + (isMain ? '<span class="tag">Main</span>' : '')
         + (isSubs ? '<span class="tag">Subs</span>' : '')
         + (flags.pinned && !isMain && !isSubs ? '<span class="tag">Pinned</span>' : '')
@@ -68037,13 +68269,13 @@ function fwRecentWork(host, work) {
       const led = (isRunningStatus(st) || st === "scheduled") ? "accent" : (isFailedStatus(st) ? "danger" : (st === "paused" ? "warn" : "ok"));
       const src = formatThreadSource(t);
       const snippet = t.snippet || t.preview || "";
-      const activeCls = (tid && tid === activeThreadId ? " is-active" : "") + (useScheduledSort || isScheduledThreadRecord(t) ? " is-scheduled" : "");
+      const activeCls = (owner ? " fw-project-lead" : "") + (tid && tid === activeThreadId ? " is-active" : "") + (useScheduledSort || isScheduledThreadRecord(t) ? " is-scheduled" : "");
       const scheduleId = t._scheduleObj ? t.schedule_id : t.schedule_id && allSchedules.find(s => s?.id === t.schedule_id)?.id;
       const isSchedAttr = t._t3Task ? ' data-t3-task="1"' : !scheduleId ? ""
         : ' data-chat-is-sched="1" data-run-schedule="' + esc(scheduleId) + '" title="Hold to run now"';
       const isDelAttr = t._isDelegateEntry ? ' data-chat-is-delegate="1" data-chat-delegate-id="' + esc(t._delegateId || "") + '" data-chat-delegate-tid="' + esc(t._delegateThreadId || "") + '"' : '';
       const isActAttr = t._isActivePrompt ? ' data-chat-is-active-prompt="1"' : '';
-      const pinnedAttr = (isSubs || (record?.role || t.role) === "project_feed" || Boolean(flags.pinned)) ? ' data-chat-pinned="1"' : '';
+      const pinnedAttr = (owner || isSubs || (record?.role || t.role) === "project_feed" || Boolean(flags.pinned)) ? ' data-chat-pinned="1"' : '';
       const updatedAttr = ' data-chat-updated="' + esc(String((record && (record.updated_at || record.created_at)) || t.updated_at || t.created_at || "")) + '"';
       return (
         '<button class="fw-chats-thread-item' + activeCls +
@@ -68074,6 +68306,7 @@ function fwRecentWork(host, work) {
     }
 
     listEl.querySelectorAll("[data-chat-tid]").forEach((btn) => {
+      if (btn.dataset.t3Recent) return;
       btn.addEventListener("click", () => {
         if (btn.dataset.t3Task) {
           const task = renderedThreads.get(btn.dataset.chatTid)?.thread, id = task?._targetThreadId;
@@ -68485,10 +68718,12 @@ function fwRecentWork(host, work) {
     const firstLine = String(promptText || "").trim().split(/\r?\n/)[0].trim().replace(/\s+/g, " ");
     const autoTitle = firstLine.length > 48 ? (firstLine.slice(0, 47).trimEnd() + "\u2026") : (firstLine || "New Chat");
     const route = cur === MAIN_CONSOLE_ID && window.__fwMainConsoleRoute;
+    // Clarification answers belong in an open conversation, never a side-chat draft.
+    const clarify = document.getElementById("orchClarify")?.getAttribute?.("aria-checked") === "true";
     const mode = !finishChoice && route && route.get();
-    const stay = cur === MAIN_CONSOLE_ID && route?.stayInConsole?.() === true;
+    const stay = !clarify && cur === MAIN_CONSOLE_ID && route?.stayInConsole?.() === true;
     const STAY_NOTE = " \u00b7 staying in Main Console";
-    if (mode === "auto_thread" || (mode === "auto_side_chat" && !hasAttachments)) {
+    if (mode === "auto_thread" || (mode === "auto_side_chat" && !hasAttachments && !clarify)) {
       const match = route.matchThread(promptText, allThreads, { project_id });
       if (match) {
         const threadId = String(match.thread_id || match.id);
@@ -68556,7 +68791,7 @@ function fwRecentWork(host, work) {
     if (initialMessage) createBody.initial_message = initialMessage;
     let createdThread = null;
     // An explicit choice needs a confirmed project thread before the prompt can run.
-    const isSlowLink = !finishChoice && typeof window.__fwIsSlowConnection === "function" && window.__fwIsSlowConnection();
+    const isSlowLink = !clarify && !finishChoice && typeof window.__fwIsSlowConnection === "function" && window.__fwIsSlowConnection();
     const requestThreadCreate = (clientId) => {
       const payload = clientId ? Object.assign({ id: clientId }, createBody) : createBody;
       return fetch("/v1/threads", {
@@ -68592,7 +68827,7 @@ function fwRecentWork(host, work) {
           const t = (data && (data.thread || data)) || null;
           if (t && (t.id || t.thread_id)) {
             createdThread = Object.assign(
-              { title: autoTitle, project_id, status: "running", source: "Native", persisted: true, messages: [] },
+              { title: autoTitle, project_id, status: "idle", source: "Native", persisted: true, messages: [] },
               t
             );
           } else {
@@ -68618,7 +68853,7 @@ function fwRecentWork(host, work) {
         thread_id: localId,
         project_id,
         title: autoTitle,
-        status: "running",
+        status: "idle",
         source: "Native",
         persisted: false,
         updated_at: new Date().toISOString(),
@@ -69368,7 +69603,7 @@ function fwRecentWork(host, work) {
       if (!Array.isArray(data.messages)) throw new Error("Missing T3 transcript");
       const messages = data.messages.map(m => t3ExpandedMessage(chat, m));
       const snapshot = JSON.stringify([messages, data.traces || [], data.subagents || [], data.subagents_total ?? null, data.subagents_truncated === true]);
-      if (srcTagEl) srcTagEl.textContent = "T3";
+      if (srcTagEl) srcTagEl.textContent = data.detached ? "T3 · Detached · Saved history" : "T3";
       if (chat.snapshot === snapshot) return;
       const stream = isDockedOrch && orchStream ? orchStream : streamEl;
       const top = stream.scrollTop;
@@ -72585,10 +72820,10 @@ function openServerOrigin(raw) {
   // WAVE B: RAG Engine Type Selector + Improvement & Autopilot Loops
   // ═══════════════════════════════════════════════════════════════
   const RAG_ENGINE_LABELS = {
-    hybrid_bge_small: "Hybrid FTS5 + BGE-Small",
-    binary_compact_1bit: "1-Bit Binary Compact",
+    hybrid_bge_small: "Hybrid FTS5 + BGE-Small (Unavailable)",
+    binary_compact_1bit: "1-Bit Binary Compact (Unavailable)",
     fts5_keyword_only: "FTS5 Keyword-Only",
-    external_http: "Custom HTTP / External",
+    external_http: "Custom HTTP / External (Unavailable)",
     tree_index: "Markdown Tree Index",
     hybrid: "Hybrid Tree + Keyword",
     off: "Off"
@@ -72612,18 +72847,28 @@ function openServerOrigin(raw) {
   const engRagApplyBtn = document.getElementById("fwEngineRagApplyBtn");
   const engRagStatus = document.getElementById("fwEngineRagStatus");
 
+  let ragSaving = false;
+  function ragEngineUnavailable(engine) {
+    if (!engine) return false;
+    if (!Object.hasOwn(RAG_ENGINE_LABELS, engine)) return true;
+    return Array.from(engRagSelect?.options || []).some(option => option.value === engine && option.disabled);
+  }
   function syncRagEngineControls() {
+    const warn = activeRagEngine === "off" || ragEngineUnavailable(activeRagEngine);
+    const cannotApply = ragSaving || ragEngineUnavailable(selectedRagEngine);
+    if (ragApplyBtn) ragApplyBtn.disabled = cannotApply;
+    if (engRagApplyBtn) engRagApplyBtn.disabled = cannotApply;
     const activeLabel = activeRagEngine ? (RAG_ENGINE_LABELS[activeRagEngine] || activeRagEngine) : "—";
     if (ragActiveTag) {
       ragActiveTag.textContent = activeLabel;
-      ragActiveTag.className = "tag mono" + (activeRagEngine ? (activeRagEngine === "off" ? " amber" : " ok") : "");
+      ragActiveTag.className = "tag mono" + (activeRagEngine ? (warn ? " amber" : " ok") : "");
     }
     if (engRagActiveTag) {
       engRagActiveTag.textContent = activeLabel;
-      engRagActiveTag.className = "tag mono" + (activeRagEngine ? (activeRagEngine === "off" ? " amber" : " ok") : "");
+      engRagActiveTag.className = "tag mono" + (activeRagEngine ? (warn ? " amber" : " ok") : "");
     }
     if (ragEngineLed) {
-      ragEngineLed.className = "led " + (!activeRagEngine ? "" : (activeRagEngine === "off" ? "amber" : "ok"));
+      ragEngineLed.className = "led " + (!activeRagEngine ? "" : (warn ? "amber" : "ok"));
     }
     if (ragEngineGrid) {
       ragEngineGrid.querySelectorAll("[data-rag-engine]").forEach((btn) => {
@@ -72660,11 +72905,14 @@ function openServerOrigin(raw) {
         if (ragCustomUrl) ragCustomUrl.value = customUrl;
         if (engRagCustomUrl) engRagCustomUrl.value = customUrl;
       }
-      const msg = activeRagEngine
-        ? ("Active engine: " + (RAG_ENGINE_LABELS[activeRagEngine] || activeRagEngine))
-        : "Active engine: —";
-      setStatus(ragStatus, msg, activeRagEngine ? "is-ok" : "");
-      setStatus(engRagStatus, msg, activeRagEngine ? "is-ok" : "");
+      const label = RAG_ENGINE_LABELS[activeRagEngine] || activeRagEngine || "—";
+      const unavailable = ragEngineUnavailable(activeRagEngine);
+      const msg = unavailable
+        ? "Saved engine " + label + " cannot run queries. Choose an available engine."
+        : "Active engine: " + label;
+      const tone = unavailable ? "is-warn" : activeRagEngine ? "is-ok" : "";
+      setStatus(ragStatus, msg, tone);
+      setStatus(engRagStatus, msg, tone);
     } else {
       activeRagEngine = null;
       const msg = (res.status === 404 || res.status === 405 || res.status === 501)
@@ -72677,11 +72925,12 @@ function openServerOrigin(raw) {
   }
 
   async function applyRagEngine(engineChoice, customEndpoint) {
-    const engine = engineChoice || selectedRagEngine || (engRagSelect && engRagSelect.value) || "hybrid_bge_small";
+    const engine = engineChoice || selectedRagEngine ||
+      (engRagSelect && engRagSelect.value) || "fts5_keyword_only";
+    if (ragSaving || ragEngineUnavailable(engine)) return;
     selectedRagEngine = engine;
+    ragSaving = true;
     syncRagEngineControls();
-    if (ragApplyBtn) ragApplyBtn.disabled = true;
-    if (engRagApplyBtn) engRagApplyBtn.disabled = true;
     setStatus(ragStatus, "Applying RAG engine via POST /v1/rag/engine…", "");
     setStatus(engRagStatus, "Applying RAG engine…", "");
     try {
@@ -72690,7 +72939,7 @@ function openServerOrigin(raw) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(engine === "external_http" ? { engine, external_url: String(customEndpoint || "").trim() } : { engine })
       });
-      if (res.ok && res.data && res.data.ok === true && RAG_ENGINE_LABELS[res.data.engine]) {
+      if (res.ok && res.data && res.data.ok === true && res.data.engine === engine) {
         activeRagEngine = res.data.engine;
         const okMsg = "Active RAG engine updated: " + (RAG_ENGINE_LABELS[activeRagEngine] || activeRagEngine);
         setStatus(ragStatus, okMsg, "is-ok");
@@ -72707,8 +72956,7 @@ function openServerOrigin(raw) {
         setStatus(engRagStatus, "Apply failed: " + detail, "is-err");
       }
     } finally {
-      if (ragApplyBtn) ragApplyBtn.disabled = false;
-      if (engRagApplyBtn) engRagApplyBtn.disabled = false;
+      ragSaving = false;
       syncRagEngineControls();
     }
   }
@@ -72716,7 +72964,7 @@ function openServerOrigin(raw) {
   if (ragEngineGrid) {
     ragEngineGrid.addEventListener("click", (ev) => {
       const btn = ev.target && ev.target.closest ? ev.target.closest("[data-rag-engine]") : null;
-      if (!btn) return;
+      if (!btn || btn.disabled) return;
       selectedRagEngine = btn.getAttribute("data-rag-engine");
       syncRagEngineControls();
     });
@@ -76615,7 +76863,7 @@ function openServerOrigin(raw) {
     const guards = policy.resource_guards || {
       max_ram_pct: 90,
       min_disk_free_gb: 25,
-      max_open_prs_per_repo: 10,
+      max_open_prs_per_repo: 30,
       max_concurrent_local_requests: 1
     };
 

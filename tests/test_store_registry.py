@@ -148,6 +148,8 @@ class StoreRegistry(unittest.TestCase):
             ("restart_runs", "sessions/restart-runs/*", "CanonicalJson", "threads::store"),
             ("clear_events", "sessions/clear-events/*", "CanonicalJson", "threads::store"),
             ("context_policy", "sessions/context-policy.json", "CanonicalJson", "threads::store"),
+            ("t3_thread_links", "t3-thread-links.json", "CanonicalJson", "http::thread_ownership"),
+            ("t3_thread_history", "t3-history-*.json", "CanonicalJson", "http::thread_ownership"),
             ("projects", "projects.json", "CanonicalJson", "http::projects"),
             ("projects_lock", "projects.json.lock", "LockOrLog", "http::projects"),
             ("project_delete_intent", "projects.json.deleting", "LockOrLog", "http::projects"),

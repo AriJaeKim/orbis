@@ -11,7 +11,7 @@ function section(start, end) {
 }
 const script = id => section('<script id="' + id + '">', "</script>").replace(/^[^>]+>/, "");
 const ensure = require("./chat_thread_selection.cjs")(html) + section("async function ensureConversationThread(", "window.__fwEnsureConversationThread =");
-const live = section("function isAdhocRoutingActive()", "window.__fwOrchAddEntry =");
+const live = section("function selectedDestination()", "window.__fwOrchAddEntry =");
 const noop = () => {};
 const topic = { thread_id: "sky", title: "Ocean shaders", project_id: "SkySeas" };
 
@@ -245,21 +245,139 @@ function mountProjectPicker(ctx, selectExisting = true) {
 }
 
 for (const origin of ["sky", "main-console"]) {
-  test("explicit Existing selection creates once from " + origin + " despite a matching topic", async () => {
+  test("explicit Existing selection routes to the appointed orchestrator from " + origin, async () => {
     const { ctx, route, calls, window } = setup();
     ctx.activeThreadId = window.__fwActiveChatThreadId = origin;
     route.set("auto_thread");
-    const refresh = mountProjectPicker(ctx);
-    refresh();
-    assert.deepEqual(calls, []);
+    mountProjectPicker(ctx)([{ id: "SkySeas", name: "Sky Seas", orchestrator_thread_id: "lead", mainThreadId: "old" }]);
+    window.__fwPromptRouting.adhocMode = "adhoc";
+    window.__fwShowDestination = id => calls.push("link " + id);
+    ctx.submitComposer = async (_, opts) => {
+      calls.push("prompt " + opts.project.mainThreadId);
+      assert.equal(opts.targetThreadId, "lead");
+      return { ok: true, aborted: true };
+    };
     await ctx.dispatchLiveOrchPrompt("Ocean shaders");
-    assert.deepEqual(calls, ["POST /v1/threads", "prompt fresh"]);
-    assert.equal(ctx.allThreads[0].project_id, "SkySeas");
-    refresh();
-    assert.equal((await ctx.ensureConversationThread("next")).threadId, "fresh");
-    assert.equal(calls.length, 2);
+    assert.deepEqual(calls, ["link lead", "prompt lead"]);
   });
 }
+
+function mountT3Picker(ctx, calls) {
+  const { window } = ctx;
+  mountProjectPicker(ctx)([{ id: "SkySeas", name: "Sky Seas", orchestrator_thread_id: "t3:mcp:1", mainThreadId: "old" }]);
+  window.V1_ROUTES = { getIntegrationsT3: "/v1/integrations/t3" };
+  window.__fwShowDestination = id => calls.push("link " + id);
+  vm.runInContext(require("node:fs").readFileSync(require.resolve("../web/assets/project_orchestrator.js"), "utf8") +
+    section("window.fwSubmitProjectPrompt =", "async function submitComposer("), ctx);
+}
+
+for (const origin of ["main-console", "sky", "t3:other"]) {
+  test("Existing T3 project sends once from " + origin + " and preserves edits during acceptance", async () => {
+    const { ctx, window, calls } = setup();
+    window.__fwActiveChatThreadId = origin;
+    mountT3Picker(ctx, calls);
+    const picture = { upload_id: "att-a" };
+    ctx.state.attachments = [picture];
+    ctx.inline.value = ctx.draft.value = "first";
+    let accept;
+    ctx.fetch = async (url, init) => {
+      calls.push([init.method, url, JSON.parse(init.body)]);
+      await new Promise(resolve => { accept = resolve; });
+      return { ok: true, json: async () => ({ accepted: true }) };
+    };
+    if (origin === "t3:other") {
+      window.__fwCurrentT3 = () => ({ id: "other" });
+      ctx.$ = () => ctx.inline;
+      vm.runInContext(section("async function submitComposer(", "const onboardingDraft ="), ctx);
+      window.__fwOrchDispatchPrompt = ctx.dispatchLiveOrchPrompt;
+    }
+    const send = () => origin === "t3:other" ? ctx.submitComposer()
+      : ctx.dispatchLiveOrchPrompt("first", { attachments: [picture] });
+    const pending = send();
+    await new Promise(setImmediate);
+    assert.deepEqual(calls, [["POST", "/v1/integrations/t3/threads/mcp%3A1/send", { message: "first", upload_ids: ["att-a"] }]]);
+    assert.equal((await send()).duplicate, true);
+    ctx.state.attachments.push({ upload_id: "next" });
+    if (origin !== "main-console") ctx.inline.value = ctx.draft.value = "next";
+    accept();
+    assert.equal((await pending).accepted, true);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1], "link t3:mcp:1");
+    assert.equal(window.__fwPromptRouting.existingProject, "SkySeas");
+    assert.equal(window.FW_PROJECT_CREATE.pendingChoice(), null);
+    assert.equal(ctx.draft.value, origin === "main-console" ? "" : "next");
+    assert.equal(ctx.inline.value, ctx.draft.value);
+    assert.deepEqual(ctx.state.attachments, [{ upload_id: "next" }]);
+  });
+}
+
+test("T3 acceptance leaves a later picker choice and its draft intact", async () => {
+  const { ctx, window, calls } = setup();
+  mountT3Picker(ctx, calls);
+  ctx.inline.value = ctx.draft.value = "same text";
+  ctx.fetch = async () => ({ ok: true, json: async () => ({ accepted: true }) });
+  const pending = ctx.dispatchLiveOrchPrompt("same text");
+  vm.runInContext("existingSel.value = 'api-service'; existingSel.change();", ctx);
+  const next = window.FW_PROJECT_CREATE.pendingChoice();
+  assert.ok(next);
+  assert.equal((await pending).accepted, true);
+  assert.equal(window.FW_PROJECT_CREATE.pendingChoice(), next);
+  assert.equal(window.__fwPromptRouting.existingProject, "api-service");
+  assert.equal(ctx.inline.value, "same text");
+});
+
+test("unconfirmed T3 project keeps the choice and draft without native fallback", async () => {
+  const { ctx, window, calls } = setup();
+  window.__fwActiveChatThreadId = "sky";
+  mountT3Picker(ctx, calls);
+  const choice = window.FW_PROJECT_CREATE.pendingChoice();
+  ctx.inline.value = ctx.draft.value = "retry";
+  const result = await ctx.dispatchLiveOrchPrompt("retry");
+  assert.equal(result.ok, false);
+  assert.deepEqual(calls, ["POST /v1/integrations/t3/threads/mcp%3A1/send"]);
+  assert.equal(window.FW_PROJECT_CREATE.pendingChoice(), choice);
+  assert.equal(ctx.draft.value, "retry");
+});
+
+test("unappointed project immediately links its new ad-hoc thread on acceptance", async () => {
+  const { ctx, calls, window } = setup();
+  mountProjectPicker(ctx);
+  let link;
+  ctx.document.createElement = () => ({ addEventListener: (_, fn) => { link = fn; } });
+  window.__fwLoadChatThread = ctx.loadThread;
+  window.__fwRegisterAdhocThread = t => calls.push("register " + t.id);
+  ctx.liveRunning = () => false;
+  ctx.submitComposer = async (_, opts) => {
+    assert.equal(opts.adhoc, true);
+    return { ok: true, ad_hoc: true, thread: { id: "worker", status: "running" } };
+  };
+  await ctx.dispatchLiveOrchPrompt("Ocean shaders");
+  assert.deepEqual(calls, ["register worker"]);
+  link();
+  assert.deepEqual(calls, ["register worker", "load worker"]);
+});
+
+test("failed send leaves a saved idle thread and clears the live turn", async () => {
+  const { ctx, calls } = setup();
+  ctx.setOrchSendRunning = (active, _, id) => calls.push([active, id]);
+  ctx.submitComposer = async () => ({ ok: false, error: "rejected" });
+  assert.equal((await ctx.dispatchLiveOrchPrompt("New task")).ok, false);
+  assert.deepEqual(calls, ["POST /v1/threads", [true, "fresh"], [false, "fresh"]]);
+  assert.equal(ctx.allThreads[0].status, "idle");
+  assert.equal(ctx.allThreads[0].persisted, true);
+});
+
+test("Clarify persists and selects the conversation despite Stay and side-chat routing", async () => {
+  const { ctx, calls, window, route } = setup();
+  route.set("auto_side_chat");
+  route.setStayInConsole(true);
+  window.__fwIsSlowConnection = () => true;
+  ctx.document.getElementById = id => id === "orchClarify" ? { getAttribute: () => "true" } : null;
+  await ctx.dispatchLiveOrchPrompt("Ocean shaders");
+  assert.deepEqual(calls, ["POST /v1/threads", "prompt fresh"]);
+  assert.equal(window.__fwActiveChatThreadId, "fresh");
+  assert.equal(ctx.allThreads[0].persisted, true);
+});
 
 test("an archived selection cannot silently route a prompt", async () => {
   const { ctx, calls } = setup();
@@ -281,18 +399,18 @@ test("a rejected project create preserves the choice for retry even on a slow li
   await assert.rejects(ctx.ensureConversationThread("retry", { isConnected: true }), /Could not create/);
   assert.equal(window.__fwActiveChatThreadId, "sky");
   ctx.fetch = create;
-  await ctx.dispatchLiveOrchPrompt("retry");
-  assert.deepEqual(calls, ["POST /v1/threads", "prompt fresh"]);
+  await ctx.ensureConversationThread("retry");
+  assert.deepEqual(calls, ["POST /v1/threads"]);
 });
 
 test("a project change during creation stops dispatch and preserves the new choice", async () => {
   const { ctx, calls } = setup();
   mountProjectPicker(ctx);
-  const send = ctx.dispatchLiveOrchPrompt("Ocean shaders");
+  const send = ctx.ensureConversationThread("Ocean shaders");
   vm.runInContext("existingSel.value = 'api-service'; existingSel.change();", ctx);
-  assert.equal((await send).ok, false);
+  await assert.rejects(send, /Project changed/);
   assert.deepEqual(calls, ["POST /v1/threads"]);
-  await ctx.dispatchLiveOrchPrompt("try again");
+  await ctx.ensureConversationThread("try again");
   assert.equal(ctx.allThreads[0].project_id, "api-service");
 });
 
@@ -381,4 +499,28 @@ test("a new thread finishes creation in the background without selecting it", as
   ctx.setActiveChatThread("B");
   assert.equal((await pending).threadId, "fresh");
   assert.equal(window.__fwActiveChatThreadId, "B");
+});
+
+test("draft tooltip clears the pipeline pill and ordinary controls keep their offset", () => {
+  const show = section("function show(e, immediate) {", 'document.addEventListener("pointerover"');
+  const tip = { style: {}, showPopover: noop, getBoundingClientRect: () => ({ width: 60, height: 24 }) };
+  const ctx = { tip, hide: noop, describe: () => "Prompt", innerHeight: 600, innerWidth: 800,
+    document: { getElementById: () => ({ getBoundingClientRect: () => ({ top: 460, height: 32 }) }) } };
+  vm.runInNewContext("let active;" + show, ctx);
+  const rect = () => ({ top: 500, bottom: 540, left: 300, width: 200 });
+  ctx.show({ id: "orchDraft", isConnected: true, getBoundingClientRect: rect }, true);
+  assert.equal(tip.style.top, "430px");
+  ctx.show({ id: "other", isConnected: true, getBoundingClientRect: rect }, true);
+  assert.equal(tip.style.top, "470px");
+});
+
+test("a failed foreground turn cannot manufacture a running Main Console row", () => {
+  const turns = new Map([["other", { threadId: "other" }], ["failed", { threadId: "failed" }]]);
+  const ctx = { window: { __fwWorkingTurns: turns, __fwOrchPromptActive: true },
+    MAIN_CONSOLE_ID: "main-console", allThreads: [], bareSubagentId: id => id };
+  const source = section("function collectRunningItems()", "for (const d of collectSubagentEntries())");
+  vm.runInNewContext(source + "return out; }", ctx);
+  assert.equal(ctx.collectRunningItems().length, 2);
+  turns.delete("failed");
+  assert.deepEqual(Array.from(ctx.collectRunningItems(), t => t.thread_id), ["other"]);
 });

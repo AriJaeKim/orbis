@@ -16,6 +16,11 @@ pub(crate) struct PromptDelegation<'a> {
 }
 
 impl PromptDelegation<'_> {
+    pub(crate) fn at_pr_limit(&self, policy: &crate::auto_policy::AutoPolicy, now: DateTime<Utc>) -> bool {
+        self.live.and_then(|live| delegate_guards::open_count(live, now))
+            .is_some_and(|count| count >= policy.resource_guards.max_open_prs_per_repo)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn launch(
         &self, input: Value, history: &[crate::native_harness::ChatMessage],

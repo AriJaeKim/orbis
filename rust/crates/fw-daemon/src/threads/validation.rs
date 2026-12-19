@@ -100,7 +100,7 @@ pub fn validate_model(model: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-pub(super) fn validate_title(title: &str) -> Result<String, StoreError> {
+pub(crate) fn validate_title(title: &str) -> Result<String, StoreError> {
     let trimmed = title.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_TITLE_LEN {
         return Err(StoreError::InvalidInput(

@@ -179,7 +179,9 @@ test("authoritative refresh removes unavailable and disappeared providers, model
   assert.equal(window.FW_T3_MODEL_CATALOG.some(m => ["old","obsolete","stale"].includes(m.id)), false);
   vm.runInContext(section("  function formatEffortLabel(", "  const modelAliases ="), ctx);
   assert.deepEqual([...window.fwPromptEfforts(["auto","high","max","persistent","ultrathink","ultra"])], ["auto","high","max"]);
-  assert.ok(!window.fwModelEfforts("Claude", "claude-opus-5-5").includes("Ultrathink"));
+  assert.ok(window.fwModelEfforts("Claude", "claude-opus-5-5").includes("Ultrathink"));
+  assert.ok(!window.fwModelEfforts("Claude", "gone-model").includes("Ultrathink"));
+  assert.deepEqual([...window.fwPromptEfforts(["auto", "ultrathink"], "gpt-6.3-astra")], ["auto"]);
 });
 
 test("Auto omits preview fields and preserves explicit and custom intent", () => {
