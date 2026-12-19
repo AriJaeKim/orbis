@@ -30,11 +30,13 @@ export const V1_ROUTES = Object.freeze({
   getDashboardSnapshot: "/v1/dashboard/snapshot",
   getDelegates: "/v1/delegates",
   postDelegates: "/v1/delegates",
+  getDelegatesId: "/v1/delegates/{id}",
   getDelegationBalance: "/v1/delegation/balance",
   putDelegationBalancePolicy: "/v1/delegation/balance/policy",
   postDiagnosticsExport: "/v1/diagnostics/export",
   postDispatchEvaluate: "/v1/dispatch/evaluate",
   postDispatchT3: "/v1/dispatch/t3",
+  getEventsStream: "/v1/events/stream",
   getFeatureRequests: "/v1/feature-requests",
   postFeatureRequests: "/v1/feature-requests",
   getFilePolicy: "/v1/file-policy",
@@ -209,6 +211,8 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getDelegates); },
   async postDelegates<T>(request: Request<"POST", typeof V1_ROUTES.postDelegates, T>) {
     return request("POST", V1_ROUTES.postDelegates); },
+  async getDelegatesId<T>(request: Request<"GET", string, T>, id: string) {
+    return request("GET", bind(V1_ROUTES.getDelegatesId, id)); },
   async getDelegationBalance<T>(request: Request<"GET", typeof V1_ROUTES.getDelegationBalance, T>) {
     return request("GET", V1_ROUTES.getDelegationBalance); },
   async putDelegationBalancePolicy<T>(request: Request<"PUT", typeof V1_ROUTES.putDelegationBalancePolicy, T>) {
@@ -219,6 +223,8 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postDispatchEvaluate); },
   async postDispatchT3<T>(request: Request<"POST", typeof V1_ROUTES.postDispatchT3, T>) {
     return request("POST", V1_ROUTES.postDispatchT3); },
+  async getEventsStream<T>(request: Request<"GET", typeof V1_ROUTES.getEventsStream, T>) {
+    return request("GET", V1_ROUTES.getEventsStream); },
   async getFeatureRequests<T>(request: Request<"GET", typeof V1_ROUTES.getFeatureRequests, T>) {
     return request("GET", V1_ROUTES.getFeatureRequests); },
   async postFeatureRequests<T>(request: Request<"POST", typeof V1_ROUTES.postFeatureRequests, T>) {

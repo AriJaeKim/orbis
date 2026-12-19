@@ -75,7 +75,10 @@ function nativeChat(fetch) {
     section("async function submitComposer(", "    if (!(submitOpts && submitOpts.skipNlRoute)") +
     "throw Error('Unexpected overview dispatch'); }" +
     "async function submit() {" + section("let message = draft.value.trim();", "// With Ad-Hoc on") +
-    "throw Error('Unexpected local dispatch'); }", ctx);
+    "throw Error('Unexpected local dispatch'); }", ctx, {
+    // Generated route constants load by dynamic import, relative to the page.
+    filename: require("node:path").join(__dirname, "../web/index.html"),
+    importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER });
   return ctx;
 }
 
@@ -422,6 +425,13 @@ test("a delegate event adds the spawned run's card to its open parent chat and i
   assert.equal(card.dataset.subagentId, "run-1");
   assert.equal(card.children[2].textContent, "Running");
   assert.equal(card.children[2].className, "fw-chat-subagent-status is-accent");
+  const clock = node => node.children[3].children.find(child => child.className === "fw-chat-subagent-elapsed");
+  assert.ok(clock(card).dataset.startedMs, "a running card ticks");
+  for (const [state, ticks] of [["queued", true], ["completed", false], ["mystery", false]]) {
+    delegate.state = state;
+    await ctx.refreshNativeDelegateCard("run-1");
+    assert.equal(Boolean(clock(ctx.orchStream.children.at(-1)).dataset.startedMs), ticks, state);
+  }
   delegate.parent_thread_id = "thr-other";
   const before = ctx.orchStream.children.length;
   assert.equal(await ctx.refreshNativeDelegateCard("run-1"), false);

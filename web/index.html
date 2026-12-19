@@ -69388,14 +69388,15 @@ function fwRecentWork(host, work) {
     }
   }
 
-  // Live delegate events (/v1/events/stream) name the run that changed. The
+  // Live delegate events (the daemon SSE stream) name the run that changed. The
   // card and strip are then re-read from the canonical /v1 routes.
   const SUBAGENT_CLOCK_TICK_MS = 1000;
   const activeChatStream = () => (isDockedOrch && orchStream) ? orchStream : streamEl;
   async function refreshNativeDelegateCard(taskId) {
     const tid = activeThreadId;
     if (!tid || currentT3() || String(tid).startsWith("t3:")) return false;
-    const response = await fetch("/v1/delegates/" + encodeURIComponent(taskId), { credentials: "same-origin", cache: "no-store" });
+    const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
+    const response = await fetch(V1_ROUTES.getDelegatesId.replace("{id}", encodeURIComponent(taskId)), { credentials: "same-origin", cache: "no-store" });
     if (!response.ok) return false;
     const delegate = (await response.json()).delegate;
     if (!delegate || delegate.parent_thread_id !== tid || activeThreadId !== tid) return false;
@@ -69413,7 +69414,10 @@ function fwRecentWork(host, work) {
   }
   window.__fwOnDelegateEvents = onDelegateEvents;
   if (!window.FW_DEMO && window.fwDelegateEvents) {
-    window.__fwDelegateEventStream = window.fwDelegateEvents.connect({ onChange: onDelegateEvents });
+    (async () => {
+      const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
+      window.__fwDelegateEventStream = window.fwDelegateEvents.connect({ url: V1_ROUTES.getEventsStream, onChange: onDelegateEvents });
+    })().catch(() => {});
   }
   if (typeof fwVisibleInterval === "function") {
     fwVisibleInterval(() => window.fwThreadTranscript.tickElapsed(activeChatStream()), SUBAGENT_CLOCK_TICK_MS);
@@ -69840,13 +69844,13 @@ function fwRecentWork(host, work) {
       targetStream.scrollTop = targetStream.scrollHeight;
   }
 
-  // A running card counts up. A finished one shows its final duration.
+  // Only a running or waiting card counts up. Any other status shows its last known duration.
   function chatSubagentCard(d, isT3) {
     const open = isT3 && d.child_thread_id
       ? () => loadThread("t3:" + d.child_thread_id, null, { id: d.child_thread_id, title: d.title, model: d.model })
       : openInspector;
     const info = classifySubStatus(d);
-    return window.fwThreadTranscript.subagentCard(d, subStatusLabel(d), info.tone, open, info.bucket !== "done");
+    return window.fwThreadTranscript.subagentCard(d, subStatusLabel(d), info.tone, open, info.bucket === "in_progress" || info.bucket === "waiting");
   }
 
   window.__fwLoadChatThread = loadThread;

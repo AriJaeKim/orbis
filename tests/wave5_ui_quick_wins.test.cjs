@@ -80,7 +80,7 @@ function eventClient() {
   vm.runInContext(eventsJs, ctx);
   const api = ctx.fwDelegateEvents;
   const batches = [];
-  const client = api.connect({ EventSource: FakeSource, onChange: changes => batches.push(changes),
+  const client = api.connect({ url: "/v1/events/stream", EventSource: FakeSource, onChange: changes => batches.push(changes),
     setTimeout: (fn, ms) => timers.push({ fn, ms }) - 1, clearTimeout: id => { timers[id] = null; } });
   const run = () => { const due = timers.splice(0); for (const t of due) t?.fn(); };
   return { api, client, sources, timers, batches, run };
@@ -117,7 +117,9 @@ test("a closed event stream reconnects with backoff and close stops everything",
   client.close();
   run();
   assert.equal(sources.length, 2);
-  assert.equal(api.connect({ EventSource: undefined, onChange() {} }), null);
+  assert.equal(api.connect({ url: "/v1/events/stream", EventSource: undefined, onChange() {} }), null);
+  assert.equal(api.connect({ EventSource: sources[0].constructor, onChange() {} }), null, "no route, no stream");
+  assert.equal(sources.length, 2);
 });
 
 test("the page loads the event client and wires it to the strip, the open chat and the card clock", () => {
@@ -127,6 +129,11 @@ test("the page loads the event client and wires it to the strip, the open chat a
   assert.match(wiring, /refreshNativeT3\(chat\)/);
   assert.match(wiring, /refreshNativeDelegateCard\(change\.task_id\)/);
   assert.match(wiring, /!window\.FW_DEMO && window\.fwDelegateEvents/);
+  assert.match(wiring, /connect\(\{ url: V1_ROUTES\.getEventsStream, onChange: onDelegateEvents \}\)/);
+  assert.match(html, /fetch\(V1_ROUTES\.getDelegatesId\.replace\("\{id\}", encodeURIComponent\(taskId\)\)/);
+  const routes = fs.readFileSync(path.join(ROOT, "web/assets/generated/v1-routes.js"), "utf8");
+  assert.match(routes, /getEventsStream: "\/v1\/events\/stream"/);
+  assert.match(routes, /getDelegatesId: "\/v1\/delegates\/\{id\}"/);
   assert.match(wiring, /tickElapsed\(activeChatStream\(\)\), SUBAGENT_CLOCK_TICK_MS/);
   assert.ok(html.includes("window.__fwRefreshOrchSubagentStrip = refreshOrchSubagentStrip;"));
   const assets = fs.readFileSync(path.join(ROOT,

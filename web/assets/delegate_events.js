@@ -1,9 +1,9 @@
-// Live delegate updates from the daemon event stream (GET /v1/events/stream).
+// Live delegate updates from the daemon event stream. The caller passes the
+// generated route (V1_ROUTES.getEventsStream) as options.url.
 // The stream only says which delegate changed. Callers re-read the canonical
 // /v1 lists, so a missed event costs one poll interval and nothing else.
 (function (root) {
   "use strict";
-  const STREAM_PATH = "/v1/events/stream";
   const EVENT_NAME = "delegate_state_changed";
   // Bursts (a batch spawn, a cancel cascade) collapse into one refresh.
   const COALESCE_MS = 250;
@@ -25,7 +25,7 @@
     const EventSource = options.EventSource ?? root.EventSource;
     const setTimer = options.setTimeout ?? root.setTimeout;
     const clearTimer = options.clearTimeout ?? root.clearTimeout;
-    if (typeof EventSource !== "function" || typeof options.onChange !== "function") return null;
+    if (typeof EventSource !== "function" || typeof options.onChange !== "function" || !options.url) return null;
     let source = null, flushTimer = null, retryTimer = null, retryMs = RETRY_MIN_MS, closed = false;
     let pending = new Map();
     const flush = () => {
@@ -46,7 +46,7 @@
     const open = () => {
       retryTimer = null;
       if (closed) return;
-      source = new EventSource(options.url ?? STREAM_PATH);
+      source = new EventSource(options.url);
       source.addEventListener(EVENT_NAME, onEvent);
       source.onopen = () => { retryMs = RETRY_MIN_MS; };
       source.onerror = () => {
@@ -69,5 +69,5 @@
     };
   }
 
-  root.fwDelegateEvents = { connect, parse, STREAM_PATH, EVENT_NAME, COALESCE_MS, RETRY_MIN_MS, RETRY_MAX_MS };
+  root.fwDelegateEvents = { connect, parse, EVENT_NAME, COALESCE_MS, RETRY_MIN_MS, RETRY_MAX_MS };
 })(globalThis);
