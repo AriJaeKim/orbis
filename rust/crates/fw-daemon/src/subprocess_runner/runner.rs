@@ -2,9 +2,9 @@ use super::{
     CANCEL_WAIT_DEADLINE_MS, MAX_CAPTURE_BYTES, OUTPUT_QUEUE_CHUNKS, PIPE_DRAIN_GRACE_MS,
     build_std_command,
     capture::{
-        ExitReason, MonitorCompletionGuard, OutputDispatchGuard, StreamCapture, StreamOutput,
-        count_in_flight, format_failure_summary, format_success_summary, format_timeout_summary,
-        truncate_summary, truncate_utf8_str,
+        ExitReason, MonitorCompletionGuard, OutputDispatchGuard, ProviderSuccessOutcome,
+        StreamCapture, StreamOutput, count_in_flight, extract_provider_success_output,
+        format_failure_summary, format_timeout_summary, truncate_summary, truncate_utf8_str,
     },
     config::{ActiveRun, ControlState, RunOutput, has_persisted_session_id},
     env::{effective_stdin_prompt, normalized_plan_env, validate_plan_for_spawn},
@@ -450,13 +450,14 @@ impl AgentRunner for SubprocessAgentRunner {
                 drop(guard);
                 drop(monitor_workspace);
 
-                let (state, exit_code, timed_out, cancelled, summary) = match reason {
+                let (state, exit_code, timed_out, cancelled, summary, reply_source) = match reason {
                     ExitReason::Cancelled => (
                         DelegateState::Cancelled,
                         None,
                         false,
                         true,
                         Some("cancelled".to_owned()),
+                        String::new(),
                     ),
                     ExitReason::IdleReaped(idle_secs) => (
                         DelegateState::Cancelled,
@@ -464,10 +465,11 @@ impl AgentRunner for SubprocessAgentRunner {
                         false,
                         true,
                         Some(format!("idle reaped after {idle_secs}s")),
+                        String::new(),
                     ),
                     ExitReason::TimedOut => {
                         let detail = format_timeout_summary(timeout_ms, &stderr);
-                        (DelegateState::Failed, None, true, false, Some(detail))
+                        (DelegateState::Failed, None, true, false, Some(detail), String::new())
                     }
                     ExitReason::WaitError(err) => (
                         DelegateState::Failed,
@@ -475,17 +477,36 @@ impl AgentRunner for SubprocessAgentRunner {
                         false,
                         false,
                         Some(truncate_summary(&format!("wait failed: {err}"))),
+                        String::new(),
                     ),
                     ExitReason::Exited(status) => {
                         let code = status.code();
                         if status.success() {
-                            let summary = format_success_summary(&stdout, stdout_truncated);
-                            let state = if stdout_truncated {
-                                DelegateState::Completed
-                            } else {
-                                sink.successful_state(program, &stdout)
-                            };
-                            (state, code, false, false, Some(summary))
+                            match extract_provider_success_output(
+                                program,
+                                &stdout,
+                                stdout_truncated,
+                            ) {
+                                ProviderSuccessOutcome::Reply {
+                                    summary,
+                                    reply_text,
+                                } => {
+                                    let state = if stdout_truncated {
+                                        DelegateState::Completed
+                                    } else {
+                                        sink.successful_state(program, &reply_text)
+                                    };
+                                    (state, code, false, false, Some(summary), reply_text)
+                                }
+                                ProviderSuccessOutcome::Failed(reason) => (
+                                    DelegateState::Failed,
+                                    code,
+                                    false,
+                                    false,
+                                    Some(reason),
+                                    String::new(),
+                                ),
+                            }
                         } else {
                             let summary = if run_id.starts_with("sched-") {
                                 // Pass actual stdout so cli_exit_failure refuses replay after output.
@@ -495,14 +516,14 @@ impl AgentRunner for SubprocessAgentRunner {
                             } else {
                                 format_failure_summary(code, &stderr, &stdout)
                             };
-                            (DelegateState::Failed, code, false, false, Some(summary))
+                            (DelegateState::Failed, code, false, false, Some(summary), String::new())
                         }
                     }
                 };
 
                 // wait_and_snapshot already redacted stdout. Keep the normal
                 // 32 KiB delegate summary independent of scheduled output.
-                let reply = scheduled_reply(&run_id, state, &stdout);
+                let reply = scheduled_reply(&run_id, state, &reply_source);
                 let run_output = RunOutput {
                     run_id: run_id.clone(),
                     state,
