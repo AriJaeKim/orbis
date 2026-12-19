@@ -54,6 +54,7 @@ test("BL-0015 wave 3 stylesheets (ui-polish-pass2 deferred: its removal makes th
 test("Waves 4 through 6 keep the original IDs, synchronous scripts and embedded dashboard assets", () => {
   const assets = [
     ["paceGoalScript", "pace_goal.js"],
+    ["fwAiRoutingScript", "ai_routing.js"],
     ["fwNotifyBubblePrefs", "notify_bubble_prefs.js"],
     ["fwModelSheetAndMobileFixCss", "styles/model-sheet-and-mobile-fix.css"],
     ["fwPinnedBlocksScript", "pinned_blocks.js"],
@@ -75,7 +76,9 @@ test("Waves 4 through 6 keep the original IDs, synchronous scripts and embedded 
     const attr = id ? ` id="${id}"` : "";
     const tag = file.endsWith(".css")
       ? `<link${attr} rel="stylesheet" href="assets/${file}">`
-      : `<script${attr} src="assets/${file}"></script>`;
+      : id === "fwAiRoutingScript"
+        ? '<script id="fwAiRoutingScript" src="/assets/ai_routing.js" data-auth-url="/v1/providers/auth" data-prompt-url="/v1/prompt"></script>'
+        : `<script${attr} src="assets/${file}"></script>`;
     assert.equal(html.split(tag).length, 2, tag);
     assert.ok(html.indexOf(tag) > previous, tag);
     previous = html.indexOf(tag);
