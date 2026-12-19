@@ -1291,6 +1291,124 @@
         ],
         "type": "string"
       },
+      "DoctorCli": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "status": {
+            "description": "`found`, `missing` or `unknown`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "status"
+        ],
+        "type": "object"
+      },
+      "DoctorDaemon": {
+        "properties": {
+          "environment": {
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "`ready`, `not_ready` or `unknown`.",
+            "type": "string"
+          },
+          "status": {
+            "description": "`connected` whenever the daemon answers.",
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "version",
+          "environment",
+          "snapshot"
+        ],
+        "type": "object"
+      },
+      "DoctorResource": {
+        "properties": {
+          "available_bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`ok`, `low` or `unknown`.",
+            "type": "string"
+          },
+          "total_bytes": {
+            "description": "`null` when the host could not report it. Never `0` for unknown.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "used_percent": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "type": "object"
+      },
+      "DoctorResponse": {
+        "properties": {
+          "daemon": {
+            "$ref": "#/components/schemas/DoctorDaemon"
+          },
+          "disk": {
+            "$ref": "#/components/schemas/DoctorResource"
+          },
+          "memory": {
+            "$ref": "#/components/schemas/DoctorResource"
+          },
+          "os": {
+            "type": "string"
+          },
+          "provider_clis": {
+            "items": {
+              "$ref": "#/components/schemas/DoctorCli"
+            },
+            "type": "array"
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "os",
+          "daemon",
+          "provider_clis",
+          "memory",
+          "disk"
+        ],
+        "type": "object"
+      },
       "EngineLimits": {
         "additionalProperties": false,
         "properties": {
@@ -1784,6 +1902,183 @@
           "model",
           "tier",
           "burn_mode"
+        ],
+        "type": "object"
+      },
+      "PairingApproveRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "grant_id": {
+            "type": "string"
+          },
+          "remember": {
+            "description": "Overrides the remember choice made at `begin`.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "grant_id"
+        ],
+        "type": "object"
+      },
+      "PairingApproved": {
+        "properties": {
+          "expires_at": {
+            "description": "Unix seconds. `null` for a remembered connection.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "origin": {
+            "type": "string"
+          },
+          "remembered": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "token": {
+            "description": "Shown once. The daemon keeps only its SHA-256 digest.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token",
+          "session_id",
+          "origin",
+          "remembered"
+        ],
+        "type": "object"
+      },
+      "PairingBeginRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "origin": {
+            "description": "Exact browser origin, for example `https://app.example.com`.",
+            "type": "string"
+          },
+          "remember": {
+            "default": false,
+            "description": "Ask for a connection that survives daemon restarts.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "origin"
+        ],
+        "type": "object"
+      },
+      "PairingDisconnectRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "description": "Omit to disconnect the token that sent the request.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PairingDisconnected": {
+        "properties": {
+          "disconnected": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "disconnected"
+        ],
+        "type": "object"
+      },
+      "PairingGrant": {
+        "properties": {
+          "expires_at": {
+            "description": "Unix seconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "grant_id": {
+            "type": "string"
+          },
+          "origin": {
+            "type": "string"
+          },
+          "remember": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "grant_id",
+          "origin",
+          "remember",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "PairingSession": {
+        "properties": {
+          "created_at": {
+            "description": "Unix seconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expires_at": {
+            "description": "Unix seconds. `null` for a remembered connection.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "origin": {
+            "type": "string"
+          },
+          "remembered": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "origin",
+          "remembered",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "PairingSessions": {
+        "properties": {
+          "pending": {
+            "description": "Requests waiting for approval. Empty for a paired browser.",
+            "items": {
+              "$ref": "#/components/schemas/PairingGrant"
+            },
+            "type": "array"
+          },
+          "sessions": {
+            "items": {
+              "$ref": "#/components/schemas/PairingSession"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "sessions",
+          "pending"
         ],
         "type": "object"
       },
@@ -5271,6 +5566,39 @@
         "x-audience": "Operator"
       }
     },
+    "/v1/doctor": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DoctorResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Check provider CLIs, memory, disk and daemon readiness on this computer",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/events/stream": {
       "get": {
         "responses": {
@@ -5917,6 +6245,164 @@
           }
         ],
         "summary": "Read usage pacing",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/pairing/approve": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PairingApproveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairingApproved"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Approve a pending pairing request and issue its origin-bound token",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/pairing/begin": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PairingBeginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairingGrant"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [],
+        "summary": "Ask to pair one browser origin with this daemon",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/pairing/disconnect": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PairingDisconnectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairingDisconnected"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Revoke a paired browser token immediately",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/pairing/sessions": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairingSessions"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List paired browser origins and pending requests without tokens",
         "x-audience": "Ui"
       }
     },

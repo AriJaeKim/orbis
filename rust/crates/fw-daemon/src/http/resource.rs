@@ -42,6 +42,7 @@ pub(super) enum Resource<'a> {
     DelegationBalance,
     DelegationBalancePolicy,
     TailscaleStatus,
+    Doctor,
     StandaloneCutover,
     CoachLessons,
     CoachLessonsPropose,

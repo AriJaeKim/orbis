@@ -156,6 +156,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/peers" => Some(Resource::Peers),
         "/v1/delegation/balance" => Some(Resource::DelegationBalance),
         "/v1/delegation/balance/policy" => Some(Resource::DelegationBalancePolicy),
+        fw_contract::DOCTOR => Some(Resource::Doctor),
         crate::tailscale::TAILSCALE_STATUS_PATH => Some(Resource::TailscaleStatus),
         crate::standalone_cutover_route::STANDALONE_CUTOVER_PATH => Some(Resource::StandaloneCutover),
         COACH_LESSONS_PATH => Some(Resource::CoachLessons),

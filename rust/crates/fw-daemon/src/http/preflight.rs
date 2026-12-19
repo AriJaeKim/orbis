@@ -92,6 +92,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::DelegationBalance
                 | Resource::DelegationBalancePolicy
                 | Resource::TailscaleStatus
+                | Resource::Doctor
                 | Resource::StandaloneCutover
                 | Resource::CoachLessons
                 | Resource::CoachLessonsPropose

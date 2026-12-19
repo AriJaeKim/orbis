@@ -76,6 +76,7 @@ pub mod modular_choices;
 pub mod native_harness;
 mod oss_harvest;
 mod pace;
+pub mod pairing;
 pub mod pairing_auth;
 mod file_policy;
 pub mod memory_files;

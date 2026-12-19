@@ -7,16 +7,16 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Surface | Count |
 | --- | --- |
 | Workspace crates | 7 |
-| API route families | 64 |
-| API paths | 235 |
-| API operations (excluding HEAD) | 306 |
+| API route families | 65 |
+| API paths | 240 |
+| API operations (excluding HEAD) | 311 |
 | MCP tools | 63 |
 | CLI commands | 15 |
 | Web tabs | 5 |
 | Settings groups | 56 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 408 |
+| Test suites (files) | 410 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -26,11 +26,11 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **196 of 209** distinct literals or dynamic prefixes across the full API. **31 of 31** desktop panels have reachable mounts before behavioral overrides. The scorecard uses registered, called successors for /api/(root), /api/hooks, /api/local-llm. The legacy URLs have no callers. Static checks determine **309** entries. Manifest overrides determine **9** entries.
+Found client requests for **201 of 214** distinct literals or dynamic prefixes across the full API. **31 of 31** desktop panels have reachable mounts before behavioral overrides. The scorecard uses registered, called successors for /api/(root), /api/hooks, /api/local-llm. The legacy URLs have no callers. Static checks determine **310** entries. Manifest overrides determine **9** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
-| API route families | 59 | 1 | 4 | 0 | 64 |
+| API route families | 60 | 1 | 4 | 0 | 65 |
 | MCP tools | 63 | 0 | 0 | 0 | 63 |
 | CLI commands | 15 | 0 | 0 | 0 | 15 |
 | Web tabs | 5 | 0 | 0 | 0 | 5 |
@@ -41,13 +41,13 @@ Found client requests for **196 of 209** distinct literals or dynamic prefixes a
 | Hook modes | 12 | 0 | 0 | 0 | 12 |
 | Curated loops | 16 | 0 | 0 | 0 | 16 |
 | Mobile shells and screens | 6 | 1 | 0 | 0 | 7 |
-| **Total** | 307 | 3 | 8 | 0 | 318 |
+| **Total** | 308 | 3 | 8 | 0 | 319 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
 | Surface | Status | Entries |
 | --- | --- | --- |
-| API route families | Live & Wired | `api/(root)`, `api/hooks`, `api/local-llm`, `v1/adhoc`, `v1/approvals`, `v1/auth`, `v1/auto`, `v1/backlog`, `v1/coach`, `v1/colab`, `v1/connectors`, `v1/cores`, `v1/custom-scripts`, `v1/cutover`, `v1/dashboard`, `v1/delegates`, `v1/delegation`, `v1/devices`, `v1/diagnostics`, `v1/dispatch`, `v1/events`, `v1/experiments`, `v1/export`, `v1/feature-requests`, `v1/file-policy`, `v1/fleet`, `v1/glasses`, `v1/hook-modules`, `v1/hook-timers`, `v1/hooks`, `v1/import`, `v1/integrations`, `v1/license`, `v1/local-llm`, `v1/mcp`, `v1/media`, `v1/memory-files`, `v1/models`, `v1/packs`, `v1/peers`, `v1/preview`, `v1/projects`, `v1/prompt`, `v1/prs`, `v1/rag`, `v1/regression`, `v1/review-process`, `v1/reviews`, `v1/secrets`, `v1/standalone`, `v1/tailscale`, `v1/team`, `v1/telemetry`, `v1/threads`, `v1/ui`, `v1/updater`, `v1/wake`, `v1/workspace`, `v1/worktrees` |
+| API route families | Live & Wired | `api/(root)`, `api/hooks`, `api/local-llm`, `v1/adhoc`, `v1/approvals`, `v1/auth`, `v1/auto`, `v1/backlog`, `v1/coach`, `v1/colab`, `v1/connectors`, `v1/cores`, `v1/custom-scripts`, `v1/cutover`, `v1/dashboard`, `v1/delegates`, `v1/delegation`, `v1/devices`, `v1/diagnostics`, `v1/dispatch`, `v1/events`, `v1/experiments`, `v1/export`, `v1/feature-requests`, `v1/file-policy`, `v1/fleet`, `v1/glasses`, `v1/hook-modules`, `v1/hook-timers`, `v1/hooks`, `v1/import`, `v1/integrations`, `v1/license`, `v1/local-llm`, `v1/mcp`, `v1/media`, `v1/memory-files`, `v1/models`, `v1/packs`, `v1/pairing`, `v1/peers`, `v1/preview`, `v1/projects`, `v1/prompt`, `v1/prs`, `v1/rag`, `v1/regression`, `v1/review-process`, `v1/reviews`, `v1/secrets`, `v1/standalone`, `v1/tailscale`, `v1/team`, `v1/telemetry`, `v1/threads`, `v1/ui`, `v1/updater`, `v1/wake`, `v1/workspace`, `v1/worktrees` |
 | API route families | Built / Unwired | `v1/harness` |
 | API route families | Partially Wired / Drifted | `v1/(root)`, `v1/loops`, `v1/providers`, `v1/schedules` |
 | MCP tools | Live & Wired | `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `create_threads`, `delegate_task`, `device_action`, `device_list`, `device_screenshot`, `dispatch_evaluate`, `dispatch_t3`, `environment_link`, `html_preview`, `html_render`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `mcp_server_update`, `orchestrator_capabilities`, `pace_status`, `pr_list`, `pr_unwatch`, `pr_watch`, `preview_open`, `preview_screenshot`, `preview_status`, `project_memory_delete`, `project_memory_list`, `project_memory_upsert`, `project_rules`, `queue_status`, `rag_document`, `rag_search`, `request_secret`, `roster_status`, `schedule_delete`, `schedule_list`, `schedule_task`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `theme_set`, `thread_interrupt`, `thread_launch`, `thread_list`, `thread_organize`, `thread_read`, `thread_send`, `unwatch_pull_request`, `usage_history`, `usage_status`, `watch_pull_request`, `worktree_create`, `worktree_list`, `worktree_remove` |
@@ -88,7 +88,8 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | --- | --- |
 | Attachments & transcription | `/v1/attachments`, `/v1/transcribe` |
 | Authentication & sessions | `/v1/auth/init`, `/v1/auth/login`, `/v1/auth/logout`, `/v1/auth/reset`, `/v1/auth/status`, `/v1/devices`, `/v1/devices/{id}/action`, `/v1/devices/{id}/screenshot` |
-| Diagnostics & health | `/v1/diagnostics/export`, `/v1/health`, `/v1/ready`, `/v1/status`, `/v1/telemetry/resources` |
+| Browser pairing (origin-bound) | `/v1/pairing/approve`, `/v1/pairing/begin`, `/v1/pairing/disconnect`, `/v1/pairing/sessions` |
+| Diagnostics & health | `/v1/diagnostics/export`, `/v1/doctor`, `/v1/health`, `/v1/ready`, `/v1/status`, `/v1/telemetry/resources` |
 | Feature requests & backlog | `/v1/backlog`, `/v1/backlog/bookmarks`, `/v1/backlog/status-summary`, `/v1/backlog/{id}/close`, `/v1/feature-requests`, `/v1/feature-requests/{id}` |
 | Fleet & dashboard | `/v1/dashboard`, `/v1/dashboard/snapshot`, `/v1/fleet/peers`, `/v1/live` |
 | Import & export | `/v1/export/configs-md`, `/v1/export/info`, `/v1/import/service` |
@@ -221,10 +222,10 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Suite | Files | Discovery |
 | --- | --- | --- |
 | Python | 70 | `tests/test_*.py` |
-| Web | 106 | `tests/*.test.*` |
+| Web | 107 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
 | Rust integration | 50 | `rust/crates/*/tests/*.rs` |
-| Desktop | 172 | `desktop/src/**/*.test.*` |
+| Desktop | 173 | `desktop/src/**/*.test.*` |
 | Mobile | 1 | `mobile/tests/*.test.*` |
 | Android Java | 7 | `android/*/test/**/*Test.java` |
 | Android JS | 1 | `android/*/test/*.test.js` |
@@ -286,7 +287,7 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 | components/license | `LicenseCard` |
 | components/live-chat | `LiveChatComposerPanel`, `LiveChatDensityFrame` |
 | components/miro-flowchart | `MiroFlowchartCanvas` |
-| components/onboarding | `CohortFeedbackModal`, `ProviderConnectCard` |
+| components/onboarding | `CohortFeedbackModal`, `ProviderConnectCard`, `ReadinessCards` |
 | components/operator-controls | `ContextWindowPanel`, `HardwareResourceGatesPanel`, `ProSafetyHooksPanel` |
 | components/orbis-flowchart | `OrbisFlowchartView` |
 | components/orbit | `OrbitAndFleetGuideModal`, `OrbitConstellationPanel` |

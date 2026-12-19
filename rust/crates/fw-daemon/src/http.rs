@@ -43,6 +43,8 @@ mod head;
 mod hook_timer_routes;
 mod interaction_routes;
 mod live_rag_routes;
+mod pairing_routes;
+mod doctor_route;
 mod prompt_routes;
 pub(crate) use prompt_routes::PromptDelegation;
 mod web_delivery;
@@ -842,6 +844,9 @@ fn respond_preflighted(
             Arc::new(crate::token_economics::unavailable_value())
         };
         return json_response(200, &value);
+    }
+    if res == Resource::Doctor {
+        return doctor_route::respond(snap, environment, host_memory, panel_dir(), now);
     }
     if res == Resource::TailscaleStatus {
         let default_probe = crate::tailscale::SystemTailscaleProbe;

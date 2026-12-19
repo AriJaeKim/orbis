@@ -4,7 +4,7 @@
 
 use fw_contract::{
     AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, Route, operations::*,
-    payload::*, project_memory::*, settings::*, work::*,
+    pairing::*, payload::*, project_memory::*, settings::*, work::*,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::json;
@@ -90,6 +90,20 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<SessionResponse>(schemas),
         ),
         ("POST", AUTH_LOGOUT) => read(content::<SessionResponse>(schemas)),
+        ("POST", PAIRING_BEGIN) => write(
+            content::<PairingBeginRequest>(schemas),
+            content::<PairingGrant>(schemas),
+        ),
+        ("POST", PAIRING_APPROVE) => write(
+            content::<PairingApproveRequest>(schemas),
+            content::<PairingApproved>(schemas),
+        ),
+        ("POST", PAIRING_DISCONNECT) => write(
+            content::<PairingDisconnectRequest>(schemas),
+            content::<PairingDisconnected>(schemas),
+        ),
+        ("GET", PAIRING_SESSIONS) => read(content::<PairingSessions>(schemas)),
+        ("GET", DOCTOR) => read(content::<DoctorResponse>(schemas)),
         ("GET", "/v1/providers") => read(content::<ProvidersResponse>(schemas)),
         ("GET", "/v1/providers/auth") => read(content::<ProviderAuthResponse>(schemas)),
         ("POST", "/v1/providers/pacing-mode") => write(

@@ -238,6 +238,10 @@ pub(super) fn authorized(head: &Head<'_>, token: &BearerToken, cookie_auth_enabl
     if let auth::Browser::Peer(hash, _) = &token.browser {
         return auth::peer_id(head).is_some_and(|id| bearer::digest_eq(hash, id.as_bytes()));
     }
+    if let auth::Browser::Paired(hash) = &token.browser {
+        return pairing_routes::bearer_credential(head.authorization)
+            .is_some_and(|credential| bearer::digest_eq(hash, credential.as_bytes()));
+    }
     if head.authorization.is_some() {
         return token.authorizes(head.authorization);
     }

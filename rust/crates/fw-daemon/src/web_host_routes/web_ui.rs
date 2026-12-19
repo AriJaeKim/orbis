@@ -655,7 +655,8 @@ mod embedded_tests {
             assert!(not_mod.body.is_empty());
         }
         for asset in ["oss_onboarding.js", "schedule-compute.js", "thread_media.js", "styles/thread_media.css",
-                      "safety_guardrails_panel.js", "rich_text_markdown.js", "mcp_servers_panel.js"] {
+                      "safety_guardrails_panel.js", "rich_text_markdown.js", "mcp_servers_panel.js",
+                      "connect_onboarding.js", "pairing_approval.js", "onboarding_cards.js"] {
             assert!(seen.contains(asset), "missing embedded asset {asset}");
         }
         let css = "styles/projects-overhaul.css";

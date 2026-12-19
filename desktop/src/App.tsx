@@ -11,6 +11,7 @@ import {
 import { CollapsibleCard, GUIDE_CARD_ID, GuideBanner } from "./CollapsibleCard";
 import { AddProviderModal } from "./components/add-provider";
 import { NewProjectModal, type CreatedProjectPayload } from "./components/project-create";
+import { firstProjectPayload } from "./components/onboarding/readinessModel";
 import {
   PUBLIC_BRAND_TITLE,
   formatOrchestratorLabel,
@@ -609,6 +610,17 @@ export function App(
         .catch((err) => setWorkspace((prev) => ({ ...prev, error: formatDaemonError(err, "Failed to load thread.") })));
     }
   }, [live]);
+
+  // Onboarding "Pick a project folder & start": the normal project save, then straight into its live thread.
+  const handleStartFirstProject = useCallback(async (workspace: string): Promise<string | null> => {
+    const id = `proj-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const outcome = handleCreateProject(firstProjectPayload(workspace, id), (saved) => {
+      handleCompleteOnboarding(mode, onboarding.proEnvelope);
+      if (saved.orchestratorThreadId) handleSelectThread(saved.orchestratorThreadId);
+    });
+    if (outcome === undefined) return "Orbis is not connected, so the project was not saved.";
+    return outcome;
+  }, [handleCreateProject, handleCompleteOnboarding, handleSelectThread, mode, onboarding.proEnvelope]);
 
   const handleLoadOlderMessages = useCallback(async () => {
     const threadId = workspace.selectedThreadId;
@@ -1378,6 +1390,7 @@ export function App(
             onComplete={handleCompleteOnboarding}
             onSkip={handleSkipOnboarding}
             onCancel={handleCancelOnboarding}
+            onStartProject={handleStartFirstProject}
           />
         </Suspense>
       )}

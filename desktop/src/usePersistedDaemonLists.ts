@@ -38,7 +38,9 @@ export function usePersistedDaemonLists(describeProject: (project: CreatedProjec
     else if (!isOfflineError(providers.reason)) setSavedProviderNotice(`Could not load saved providers: ${saveErrorText(providers.reason)}`);
   }, []);
 
-  const createProject = useCallback((project: CreatedProjectPayload): SaveOutcome => {
+  const createProject = useCallback((
+    project: CreatedProjectPayload, onSaved?: (saved: CreatedProjectPayload) => void,
+  ): SaveOutcome => {
     if (!hasDaemon()) {
       setCreatedProjects((prev) => [project, ...prev]);
       setProjectNotice(`${describeProject(project)} Demo only — not saved to the daemon.`);
@@ -48,6 +50,7 @@ export function usePersistedDaemonLists(describeProject: (project: CreatedProjec
       (saved) => {
         setCreatedProjects((prev) => [saved, ...prev.filter((p) => p.id !== saved.id)]);
         setProjectNotice(describeProject(saved));
+        onSaved?.(saved);
         return null;
       },
       (error: unknown) => `Project was not saved: ${saveErrorText(error)}`,
