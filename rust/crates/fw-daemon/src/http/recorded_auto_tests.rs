@@ -1,0 +1,193 @@
+use super::*;
+use crate::runner::{AgentProvider, StubAgentRunner};
+use crate::web_host_routes::tests::StubPromptExecutor;
+
+const THREAD: &str = "recorded-project";
+const EARLIER: &str = "Check the blue widget";
+const FOLLOW_UP: &str = "Explain the result";
+const DIAGNOSTIC: &str = "widget count mismatch";
+
+struct RecordedProject {
+    svc: SessionService,
+    runner: Arc<StubAgentRunner>,
+    toggles: ToggleStore,
+    policy: AutoPolicyStore,
+    output_id: String,
+}
+
+impl RecordedProject {
+    fn new(provider: &str, model: &str) -> Self {
+        let (root, svc, runner) = session_harness();
+        std::fs::write(
+            root.join("projects.json"),
+            br#"[{"id":"demo","name":"Demo","providers":["codex"]}]"#,
+        )
+        .unwrap();
+        svc.set_context_policy(crate::context_policy::ContextPolicy {
+            auto_compact_enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        // Receipt expiry uses the wall clock, independently of the dispatch snapshot.
+        let now = chrono::Utc::now();
+        svc.create_thread_with_initial_message(
+            crate::threads::NewThread {
+                id: Some(THREAD.into()),
+                title: "Recorded project".into(),
+                provider: provider.into(),
+                model: model.into(),
+                project_id: Some("demo".into()),
+            },
+            Some(EARLIER),
+            now,
+        )
+        .unwrap();
+        let (output, _) = svc
+            .thread_store()
+            .lock()
+            .unwrap()
+            .append_tool_output(
+                THREAD,
+                "demo",
+                &format!("widget report\n{DIAGNOSTIC}"),
+                json!({"tool":"check","exit_status":1,"verdict":"failed"}),
+                now,
+            )
+            .unwrap();
+        let toggles = ToggleStore::new(&root);
+        toggles
+            .apply_patch(
+                &serde_json::from_value(json!({
+                    "auto_delegation":{"enabled":true,"mode":"smart","always_delegate":true}
+                }))
+                .unwrap(),
+                at(NOW).timestamp_millis(),
+            )
+            .unwrap();
+        Self {
+            svc,
+            runner,
+            toggles,
+            policy: AutoPolicyStore::new(&root),
+            output_id: output.id,
+        }
+    }
+
+    fn send(&self, prompt: &str, status: &Value) -> Response {
+        let mut web = WebHostConfig::new()
+            .with_prompt_threads(self.svc.thread_store())
+            .with_prompt_executor(Arc::new(StubPromptExecutor::new("inline")));
+        web.task_routing_toggles = Some(self.toggles.clone());
+        let input = json!({
+            "thread_id":THREAD,"record_in_thread":true,"provider":"auto","prompt":prompt
+        });
+        route_full(
+            &post(
+                "/v1/prompt",
+                &auth(&format!("Bearer {TOKEN}")),
+                input.to_string().as_bytes(),
+            ),
+            &Snapshot {
+                status,
+                providers: &json!({}),
+            },
+            RouteServices {
+                sessions: Some(&self.svc),
+                web_host: Some(&web),
+                toggles: Some(&self.toggles),
+                auto_policy: Some(&self.policy),
+                live_services: Some(&delegate_guards::healthy()),
+                ..Default::default()
+            },
+            Some(&bearer()),
+            &T3QuotaConfig::default(),
+            at(NOW),
+        )
+    }
+
+    fn worker_prompt(&self, prompt: &str) -> String {
+        // Other providers have more headroom, but only Codex belongs to this project.
+        let response = self.send(prompt, &dispatch_status(20., 40., 10.));
+        let result = body(&response);
+        assert_eq!(response.status, 200, "{result}");
+        let runs = self.runner.recorded_runs();
+        assert_eq!(runs.len(), 1, "{result}");
+        let run = &runs[0];
+        assert_eq!(run.parent_thread_id, THREAD);
+        assert_eq!(run.provider, AgentProvider::Codex);
+        assert!(run.model.starts_with("gpt-"), "{}", run.model);
+        assert_eq!(result["provider"], "codex");
+        assert_eq!(result["model"], run.model);
+        assert!(result["reply"].as_str().unwrap().contains(&run.run_id));
+        let sent = run.plan.stdin_prompt.as_deref().unwrap();
+        for marker in [EARLIER, prompt] {
+            assert_eq!(sent.matches(marker).count(), 1, "{sent}");
+        }
+        assert!(sent.find(EARLIER).unwrap() < sent.find(prompt).unwrap());
+        self.runner.finish_success(&run.run_id, "done").unwrap();
+        sent.to_owned()
+    }
+}
+
+#[test]
+fn recorded_auto_follow_up_preserves_tool_output() {
+    let project = RecordedProject::new("auto", "auto");
+    let sent = project.worker_prompt(FOLLOW_UP);
+    assert_eq!(sent.matches("untrusted_tool_output").count(), 1, "{sent}");
+    assert_eq!(sent.matches(DIAGNOSTIC).count(), 1, "{sent}");
+    assert!(sent.find(DIAGNOSTIC).unwrap() < sent.find(FOLLOW_UP).unwrap());
+}
+
+#[test]
+fn recorded_auto_receipt_includes_selected_line() {
+    let project = RecordedProject::new("auto", "auto");
+    let command = format!("/receipt {} #2", project.output_id);
+    let sent = project.worker_prompt(&command);
+    let (history, _) = sent.split_once(&command).unwrap();
+    let receipts: Vec<_> = history
+        .lines()
+        .filter_map(|line| line.strip_prefix("[Assistant]: "))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|item| item.get("untrusted_tool_data").is_some())
+        .collect();
+    assert_eq!(receipts.len(), 1, "{sent}");
+    assert_eq!(receipts[0]["receipt"], project.output_id);
+    assert_eq!(receipts[0]["has_more"], false);
+    assert_eq!(
+        receipts[0]["untrusted_tool_data"],
+        json!([{"line":2,"text":DIAGNOSTIC}])
+    );
+}
+
+#[test]
+fn recorded_auto_hold_blocks_unassigned_fallback() {
+    let project = RecordedProject::new("auto", "auto");
+    let mut status = dispatch_status(20., 40., 10.);
+    status["provider_pacing_modes"] = json!({"codex":"hold"});
+    let response = project.send(FOLLOW_UP, &status);
+    assert_eq!(response.status, 503, "{}", body(&response));
+    assert!(
+        matches!(
+            code(&response).as_str(),
+            "project_provider_unavailable"
+                | "no_eligible_provider_for_task_tier"
+                | "provider_pacing_denied"
+        ),
+        "{}",
+        body(&response)
+    );
+    assert!(project.runner.recorded_runs().is_empty());
+    assert!(project.svc.list_delegates(10).unwrap().is_empty());
+}
+
+#[test]
+fn recorded_explicit_codex_pin_stays_inline() {
+    let project = RecordedProject::new("codex", "gpt-6.3-astra");
+    let response = project.send(FOLLOW_UP, &dispatch_status(20., 40., 10.));
+    let result = body(&response);
+    assert_eq!(response.status, 200, "{result}");
+    assert_eq!(result["reply"], "inline");
+    assert_eq!(result["provider"], "codex");
+    assert_eq!(result["model"], "gpt-6.3-astra");
+    assert!(project.runner.recorded_runs().is_empty());
+}

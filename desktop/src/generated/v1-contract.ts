@@ -339,6 +339,8 @@ export type TogglePatch = {
   gate_queue_enabled?: boolean | null;
   maximize_usage?: unknown;
   multi_family_approval?: unknown;
+  oss_reuse_check?: boolean;
+  oss_reuse_licenses?: Array<string>;
   pace_goal?: unknown;
   pq_tls?: TlsMode;
   prefer_local_colab_mesh_delegates?: boolean | null;
@@ -357,6 +359,8 @@ export type ToggleSettings = {
   auto_restore: boolean;
   engine_settings?: EngineSettings | null;
   gate_queue_enabled: boolean;
+  oss_reuse_check?: boolean;
+  oss_reuse_licenses?: Array<string>;
   pq_tls: string;
   providers: Record<string, ProviderSettings>;
   schema_version: number;

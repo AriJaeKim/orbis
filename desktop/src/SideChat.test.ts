@@ -46,7 +46,12 @@ function add(text = "follow up") {
 }
 const chip = () => el("#sideNotes span").textContent;
 const steer = () => el("#sideNotes button:last-child").click();
-const accepted = { ok: true, json: async () => ({ ok: true, steer: { id: "s1" }, delivery: "active_turn" }) };
+const accepted = (_url: string, init: RequestInit) => {
+  const { requestId, prompt_id, thread_id } = JSON.parse(String(init.body));
+  return { ok: true, json: async () => ({
+    ok: true, steer: { id: "s1", target_id: prompt_id || thread_id, requestId }, delivery: "active_turn"
+  }) };
+};
 
 it.each([390, 1280])("toggles and reloads private drafts at %i px", width => {
   mount(width);
@@ -101,7 +106,9 @@ it("waits for a steer receipt, retries rejection and targets the running prompt"
   mount();
   el("#sideToggle").click();
   add();
-  post.mockResolvedValueOnce({ ok: true, json: async () => ({ ok: false }) }).mockResolvedValueOnce(accepted);
+  const turn = { threadId: "adhoc_one", promptId: "p1", steerLabels: new Map<string, () => void>() };
+  vi.stubGlobal("__fwWorkingTurns", new Map([[turn.threadId, turn]]));
+  post.mockResolvedValueOnce({ ok: true, json: async () => ({ ok: false }) }).mockImplementationOnce(accepted);
   steer();
   expect(chip()).toBe("Sending");
   await vi.advanceTimersByTimeAsync(0);
@@ -109,6 +116,8 @@ it("waits for a steer receipt, retries rejection and targets the running prompt"
   expect(el("#sideNotes button").textContent).toBe("Retry");
   el("#sideNotes button").click();
   await vi.advanceTimersByTimeAsync(0);
+  expect(chip()).toBe("Sent");
+  turn.steerLabels.get("s1")!();
   expect(chip()).toBe("Steered");
   expect(JSON.parse(post.mock.calls[1][1].body)).toEqual({
     prompt_id: "p1",
@@ -122,7 +131,7 @@ it("addresses a detached Ad-Hoc thread even while another prompt runs", async ()
   vi.stubGlobal("__fwOrchRunningThreadId", "other");
   el("#sideToggle").click();
   add();
-  post.mockResolvedValueOnce(accepted);
+  post.mockImplementationOnce(accepted);
   steer();
   await vi.advanceTimersByTimeAsync(0);
   expect(JSON.parse(post.mock.calls[0][1].body)).toEqual({
@@ -130,5 +139,42 @@ it("addresses a detached Ad-Hoc thread even while another prompt runs", async ()
     message: "follow up",
     requestId: expect.stringMatching(/^side_/)
   });
+  expect(chip()).toBe("Sent");
+});
+
+it("does not use the most recent global prompt while another thread is active", async () => {
+  mount();
+  vi.stubGlobal("__fwWorkingTurns", new Map([
+    ["other", { threadId: "other", promptId: "p1" }],
+    ["adhoc_one", { threadId: "adhoc_one", promptId: "p2", acceptedSteers: new Set(["s1"]) }]
+  ]));
+  post.mockImplementationOnce(accepted);
+  el("#sideToggle").click();
+  add();
+  steer();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(JSON.parse(post.mock.calls[0][1].body).prompt_id).toBe("p2");
   expect(chip()).toBe("Steered");
+});
+
+it.each(["target", "request", "missing", "delivery", "lost"])("keeps uncertain side notes for %s receipts", async kind => {
+  mount();
+  el("#sideToggle").click();
+  add();
+  post.mockImplementationOnce(async (url: string, init: RequestInit) => {
+    if (kind === "lost") throw new Error("offline");
+    const data = await accepted(url, init).json();
+    if (kind === "target") data.steer.target_id = "other";
+    if (kind === "request") data.steer.requestId = "wrong";
+    if (kind === "missing") delete data.steer.requestId;
+    if (kind === "delivery") data.delivery = "unknown";
+    return { ok: true, json: async () => data };
+  });
+  steer();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(chip()).toBe("Delivery unknown · check thread");
+  expect(el("#sideNotes p").textContent).toBe("follow up");
+  expect(el("#sideNotes button").hasAttribute("disabled")).toBe(true);
+  expect(JSON.parse(post.mock.calls[0][1].body).prompt_id).toBe("p1");
+  expect(post).toHaveBeenCalledTimes(1);
 });

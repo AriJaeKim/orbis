@@ -238,7 +238,7 @@ test("bounded page with has_more renders Load older messages and prepends dedupl
   await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual(urls, [
     "/v1/threads/thr_big?max_bytes=786432",
-    "/v1/threads/thr_big?max_bytes=786432&cursor=aabbcc",
+    "/v1/threads/thr_big?max_bytes=786432&cursor=aabbcc&include_delegates=0",
   ]);
   assert.equal(rendered.length, 2);
   assert.deepEqual(rendered[1].msgs.map((m) => m.id), ["m1", "m2"]);
@@ -279,7 +279,7 @@ test("expired cursor (HTTP 409) on Load older messages refreshes latest page", a
   await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual(urls, [
     "/v1/threads/thr_exp?max_bytes=786432",
-    "/v1/threads/thr_exp?max_bytes=786432&cursor=deadbeef",
+    "/v1/threads/thr_exp?max_bytes=786432&cursor=deadbeef&include_delegates=0",
     "/v1/threads/thr_exp?max_bytes=786432",
   ]);
   assert.equal(rendered.at(-1).msgs[0].content, "Fresh");
@@ -375,4 +375,59 @@ test("T3 evicts the least recently viewed thread after 16 entries", async () => 
   assert.equal(rendered.length, count + 1);
   await miss;
   assert.equal(rendered.length, count + 2);
+});
+
+test("an older daemon can reject the opt-out without losing the cursor or the next page", async () => {
+  const calls = [];
+  const { ctx, stream, rendered } = createHarness(async (url, init) => {
+    calls.push({ url, signal: init.signal });
+    if (calls.length === 1) {
+      return { ok: false, status: 400, json: async () => ({ error: { code: "unknown_query_parameter" } }) };
+    }
+    return { ok: true, json: async () => ({
+      thread: { id: "thr_old", messages: [{ id: "m1", content: "Older" }] },
+      has_more: true, older_cursor: "another",
+    }) };
+  });
+  await ctx.loadThread("thr_old", null, null, {
+    cursor: "abc+123", maxBytes: 4096, prependTo: [{ id: "m2", content: "Latest" }],
+  });
+  const path = "/v1/threads/thr_old?max_bytes=4096&cursor=abc%2B123";
+  assert.deepEqual(calls.map(c => c.url), [path + "&include_delegates=0", path]);
+  assert.equal(calls[0].signal, calls[1].signal);
+  assert.deepEqual(rendered[0].msgs.map(m => m.id), ["m1", "m2"]);
+  assert.ok(stream.querySelector(".fw-thread-older-btn"));
+});
+
+test("other cursor errors stay visible and do not trigger a legacy retry", async () => {
+  const calls = [];
+  const { ctx, stream, rendered } = createHarness(async url => {
+    calls.push(url);
+    return { ok: false, status: 400, json: async () => ({ error: { code: "invalid_thread_page_cursor" } }) };
+  });
+  await ctx.loadThread("thr_bad", null, null, { cursor: "bad" });
+  assert.equal(calls.length, 1);
+  assert.equal(rendered.length, 0);
+  assert.match(stream.querySelector(".fw-thread-load-error").children[0].textContent, /HTTP 400/);
+  assert.ok(stream.querySelector(".fw-thread-retry-btn"));
+});
+
+test("a superseded cursor read cannot retry when its legacy error body arrives late", async () => {
+  const calls = [];
+  const reading = Promise.withResolvers();
+  const problem = Promise.withResolvers();
+  const { ctx, rendered } = createHarness(async url => {
+    calls.push(url);
+    if (url.includes("cursor=")) {
+      return { ok: false, status: 400, json() { reading.resolve(); return problem.promise; } };
+    }
+    return { ok: true, json: async () => ({ thread: { id: "b", messages: [] } }) };
+  });
+  const pending = ctx.loadThread("a", null, null, { cursor: "prev" });
+  await reading.promise;
+  await ctx.loadThread("b");
+  problem.resolve({ error: { code: "unknown_query_parameter" } });
+  await pending;
+  assert.equal(calls.length, 2);
+  assert.deepEqual(rendered.map(item => item.tid), ["b"]);
 });

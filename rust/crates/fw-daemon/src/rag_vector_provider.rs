@@ -8,7 +8,7 @@ use crate::{
         CompactQuery, RagHitItem, RagVectorProvider, VECTOR_STAGE_TIMEOUT_MS, VectorFallbackReason,
         VectorSearch, extract_query_terms,
     },
-    rag_collections::{ShardSearchError, search_sharded_until},
+    rag_collections::{Domain, ShardSearchError, ShardSelection, search_sharded_until},
     rag_sqlite::{self, MAX_QUERY_TOP_K},
 };
 use serde::Deserialize;
@@ -378,91 +378,8 @@ fn truncate_at_char_boundary(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-/// Time left before `deadline`, or [`EmbedError::Timeout`] once it has passed.
-fn time_left(deadline: Instant) -> Result<Duration, EmbedError> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|left| !left.is_zero())
-        .ok_or(EmbedError::Timeout)
-}
-
-fn map_io_error(error: io::Error) -> EmbedError {
-    match error.kind() {
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => EmbedError::Timeout,
-        _ => EmbedError::Unavailable,
-    }
-}
-
-/// `(header_len, content_length)` once the status line and headers are complete and the
-/// reply is a plain `200`; `None` while the head is still partial.
-fn parse_response_head(buf: &[u8]) -> Result<Option<(usize, Option<usize>)>, EmbedError> {
-    let mut headers = [httparse::EMPTY_HEADER; MAX_RESPONSE_HEADERS];
-    let mut response = httparse::Response::new(&mut headers);
-    let header_len = match response.parse(buf) {
-        Ok(httparse::Status::Complete(len)) => len,
-        Ok(httparse::Status::Partial) => return Ok(None),
-        Err(_) => return Err(EmbedError::Unavailable),
-    };
-    if response.code != Some(200) {
-        return Err(EmbedError::Unavailable);
-    }
-    let mut content_length = None;
-    for header in response.headers.iter() {
-        if header.name.eq_ignore_ascii_case("transfer-encoding") {
-            return Err(EmbedError::Unavailable);
-        }
-        if header.name.eq_ignore_ascii_case("content-length") {
-            content_length = Some(
-                std::str::from_utf8(header.value)
-                    .ok()
-                    .and_then(|text| text.trim().parse::<usize>().ok())
-                    .ok_or(EmbedError::Unavailable)?,
-            );
-        }
-    }
-    Ok(Some((header_len, content_length)))
-}
-
-/// Read a `200` reply body within `deadline`, never holding more than
-/// [`MAX_EMBED_RESPONSE_BYTES`] of the raw response.
-fn read_response_body(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, EmbedError> {
-    let mut buf: Vec<u8> = Vec::with_capacity(READ_CHUNK_BYTES);
-    let mut chunk = [0_u8; READ_CHUNK_BYTES];
-    let mut head: Option<(usize, Option<usize>)> = None;
-    loop {
-        if head.is_none() {
-            head = parse_response_head(&buf)?;
-        }
-        if let Some((header_len, Some(content_length))) = head {
-            let total = header_len.saturating_add(content_length);
-            if total > MAX_EMBED_RESPONSE_BYTES {
-                return Err(EmbedError::Unavailable);
-            }
-            if buf.len() >= total {
-                return Ok(buf[header_len..total].to_vec());
-            }
-        }
-        stream
-            .set_read_timeout(Some(time_left(deadline)?))
-            .map_err(map_io_error)?;
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(read) => {
-                buf.extend_from_slice(&chunk[..read]);
-                if buf.len() > MAX_EMBED_RESPONSE_BYTES {
-                    return Err(EmbedError::Unavailable);
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(map_io_error(error)),
-        }
-    }
-    // Connection closed: a body without Content-Length ends at EOF; a short one is truncated.
-    match head {
-        Some((header_len, None)) => Ok(buf[header_len..].to_vec()),
-        _ => Err(EmbedError::Unavailable),
-    }
-}
+mod response;
+use response::{map_io_error, read_response_body, time_left};
 
 /// [`RagVectorProvider`] over `<fw_dir>/index/vectors` compact shards.
 pub struct CompactCollectionVectorProvider {
@@ -472,15 +389,10 @@ pub struct CompactCollectionVectorProvider {
     cross_project: bool,
 }
 
-struct ChunkPreview {
-    source: String,
-    file: String,
-    lines: i64,
-    tokens_est: i64,
-}
+mod previews;
 
 impl CompactCollectionVectorProvider {
-    /// `chunk_dbs` hold the `chunks(embed_digest, file, ...)` rows the shard digests refer to.
+    /// `chunk_dbs` hold the symbols and document chunks referenced by the shards.
     #[must_use]
     pub fn new(
         vectors_root: impl Into<PathBuf>,
@@ -525,73 +437,6 @@ impl CompactCollectionVectorProvider {
         self.cross_project = enabled;
         self
     }
-
-    fn previews(
-        &self,
-        digests: &[String],
-        project: Option<&str>,
-        deadline: Instant,
-    ) -> Option<HashMap<String, ChunkPreview>> {
-        let mut found = HashMap::new();
-        if digests.is_empty() {
-            return Some(found);
-        }
-        let marks = vec!["?"; digests.len()].join(",");
-        let mut checked = false;
-        for db in &self.chunk_dbs {
-            let conn = rag_sqlite::open_readonly_sqlite(db, deadline)?;
-            // A symbols-only index has no chunks table.
-            let mut schema = conn
-                .prepare("SELECT name FROM pragma_table_info('chunks')")
-                .ok()?;
-            let columns = schema
-                .query_map([], |row| row.get::<_, String>(0))
-                .ok()?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .ok()?;
-            if columns.is_empty() {
-                continue;
-            }
-            let scope = ["repo", "root", "source"].into_iter().find(|name| {
-                columns
-                    .iter()
-                    .any(|column| column.eq_ignore_ascii_case(name))
-            })?;
-            let sql = format!(
-                "SELECT embed_digest, file, start_line, end_line, token_estimate, {scope}
-                 FROM chunks WHERE embed_digest IN ({marks}) AND (?{param} IS NULL OR {scope} COLLATE BINARY = ?{param})",
-                param = digests.len() + 1
-            );
-            let mut stmt = conn.prepare(&sql).ok()?;
-            let mut rows = stmt
-                .query(rusqlite::params_from_iter(
-                    digests.iter().map(|d| Some(d.as_str())).chain([project]),
-                ))
-                .ok()?;
-            while let Some(row) = rows.next().ok()? {
-                if Instant::now() >= deadline {
-                    return None;
-                }
-                let digest = row.get::<_, String>(0).ok()?;
-                let file = row.get::<_, String>(1).ok()?;
-                let start = row.get::<_, Option<i64>>(2).ok()?.unwrap_or(1);
-                let end = row.get::<_, Option<i64>>(3).ok()?.unwrap_or(start);
-                let lines = end.saturating_sub(start).saturating_add(1).max(1);
-                let tokens_est = row
-                    .get::<_, Option<i64>>(4)
-                    .ok()?
-                    .unwrap_or_else(|| lines.saturating_mul(FALLBACK_TOKENS_PER_LINE));
-                found.entry(digest).or_insert(ChunkPreview {
-                    source: row.get(5).ok()?,
-                    file,
-                    lines,
-                    tokens_est,
-                });
-            }
-            checked = true;
-        }
-        checked.then_some(found)
-    }
 }
 
 impl RagVectorProvider for CompactCollectionVectorProvider {
@@ -629,7 +474,7 @@ impl RagVectorProvider for CompactCollectionVectorProvider {
             return VectorSearch::Fallback(Reason::StageTimeout);
         };
         let clean = fw_core::secrets::redact_rule(text);
-        let text=clean.as_str();
+        let text = clean.as_str();
         let embedding = match self.embedder.embed(
             text,
             left.min(Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS)),
@@ -646,8 +491,11 @@ impl RagVectorProvider for CompactCollectionVectorProvider {
             .min(MAX_QUERY_TOP_K);
         let shard_hits = match search_sharded_until(
             &self.vectors_root,
-            project,
-            self.cross_project,
+            ShardSelection {
+                project,
+                cross_project: self.cross_project,
+                domains: &[Domain::Docs, Domain::Symbols, Domain::MemoryPatterns],
+            },
             &embedding.scope,
             &embedding.vector,
             fetch,
@@ -660,42 +508,44 @@ impl RagVectorProvider for CompactCollectionVectorProvider {
             }
             Err(ShardSearchError::Failed) => return VectorSearch::Fallback(Reason::SearchFailed),
         };
-        let digests: Vec<String> = shard_hits.iter().filter(|h|!h.pattern).map(|hit| hit.digest.clone()).collect();
         if shard_hits.is_empty() {
             return VectorSearch::Hits(Vec::new());
         }
-        let Some(previews) =
-            self.previews(&digests, project, deadline)
-        else {
+        let Some(mut previews) = self.previews(&shard_hits, deadline) else {
             return VectorSearch::Fallback(if Instant::now() >= deadline {
                 Reason::StageTimeout
             } else {
                 Reason::SearchFailed
             });
         };
-        let stale = shard_hits
-            .iter()
-            .filter(|h| !h.pattern && !previews.contains_key(&h.digest))
-            .count();
         let terms = extract_query_terms(text);
+        let candidates = shard_hits.len();
         let mut hits: Vec<RagHitItem> = shard_hits
             .into_iter()
-            .filter_map(|hit| {
-                if hit.pattern {
-                    return Some(RagHitItem{source:"memory_patterns".into(),path_or_id:hit.digest.clone(),
-                        kind:"pattern".into(),score:f64::from(hit.score),snippet:hit.digest})
+            .enumerate()
+            .filter_map(|(index, hit)| {
+                // Sanitized patterns are self-contained and have no backing SQLite preview.
+                if hit.key.domain == Domain::MemoryPatterns {
+                    return Some(RagHitItem {
+                        source: "memory_patterns".into(),
+                        path_or_id: hit.digest.clone(),
+                        kind: "pattern".into(),
+                        score: f64::from(hit.score),
+                        snippet: hit.digest,
+                    });
                 }
-                let chunk = previews.get(&hit.digest)?;
+                let chunk = previews.remove(&index)?;
                 let weight = rag_sqlite::path_weight(&chunk.file, &terms);
                 Some(RagHitItem {
-                    source: chunk.source.clone(),
-                    path_or_id: chunk.file.clone(),
-                    kind: "chunk".to_owned(),
+                    source: chunk.source,
+                    path_or_id: chunk.file,
+                    kind: chunk.kind.to_owned(),
                     score: f64::from(hit.score) * weight,
                     snippet: format!("lines={} est_tokens={}", chunk.lines, chunk.tokens_est),
                 })
             })
             .collect();
+        let stale = candidates - hits.len();
         hits.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
@@ -1231,6 +1081,195 @@ mod tests {
             Some(&fw_dir.join("symbols.sqlite3")),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn vector_preview_resolves_shared_digests_by_domain_and_project() {
+        let root = temp_root("vector-identity");
+        fixture(&root);
+        let docs = Connection::open(root.join("docs.sqlite3")).unwrap();
+        docs.execute_batch(
+            "INSERT INTO chunks VALUES (3,'other','other.md',1,8,'text',42,'d-auth');",
+        )
+        .unwrap();
+        let symbols = Connection::open(root.join("symbols.sqlite3")).unwrap();
+        symbols
+            .execute_batch(
+                "CREATE TABLE symbols(repo TEXT COLLATE NOCASE, file TEXT, start_line INTEGER,
+                end_line INTEGER, embed_digest TEXT COLLATE NOCASE);
+             INSERT INTO symbols VALUES ('ORBIS','wrong-project.rs',1,2,'d-auth'),
+                ('orbis','wrong-digest.rs',1,2,'D-AUTH'), ('orbis','lib.rs',5,7,'d-auth');",
+            )
+            .unwrap();
+        let vector = [1.0, 0.0, 0.0, 0.0];
+        for (project, domain) in [
+            (PROJECT, "symbols"),
+            ("other", "docs"),
+            ("other", "symbols"),
+            (PROJECT, "threads"),
+        ] {
+            put_for_test(
+                &root.join(VECTORS_SUBDIR),
+                Some(project),
+                domain,
+                MODEL,
+                "d-auth",
+                &vector,
+            );
+        }
+        let server = MockServer::start(vec![ok_reply(&vector)], Duration::ZERO);
+        let provider = provider(&root, server.embedder()).with_cross_project(true);
+        let result =
+            provider.search_until(QUERY, Some(PROJECT), true, 10, Instant::now() + OK_BUDGET);
+        let VectorSearch::Verified { hits, stale } = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(
+            stale, 0,
+            "other projects' documents and symbols are out of scope"
+        );
+        let mut rows: Vec<_> = hits
+            .iter()
+            .map(|hit| {
+                (
+                    hit.source.as_str(),
+                    hit.kind.as_str(),
+                    hit.path_or_id.as_str(),
+                )
+            })
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(
+            rows,
+            [
+                (PROJECT, "chunk", "docs/auth.md"),
+                (PROJECT, "chunk", "docs/billing.md"),
+                (PROJECT, "symbol", "lib.rs"),
+            ]
+        );
+        let symbol = hits.iter().find(|hit| hit.kind == "symbol").unwrap();
+        assert_eq!(symbol.snippet, "lines=3 est_tokens=30");
+
+        let result =
+            provider.search_until(QUERY, Some("other"), true, 10, Instant::now() + OK_BUDGET);
+        let VectorSearch::Verified { hits, stale } = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(
+            stale, 1,
+            "other has a document but no symbol with this digest"
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source, "other");
+        assert_eq!(hits[0].kind, "chunk");
+        assert_eq!(hits[0].path_or_id, "other.md");
+        assert_eq!(hits[0].snippet, "lines=8 est_tokens=42");
+    }
+
+    #[test]
+    fn sanitized_patterns_need_no_preview_and_do_not_mask_stale_documents() {
+        const PATTERN: &str = "sanitized:atomic-write";
+        const VECTOR: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
+        struct Fixed;
+        impl QueryEmbedder for Fixed {
+            fn embed(&self, _: &str, _: Duration) -> Result<QueryEmbedding, EmbedError> {
+                Ok(QueryEmbedding {
+                    scope: MODEL.to_owned(),
+                    vector: VECTOR.to_vec(),
+                })
+            }
+        }
+
+        let root = temp_root("vector-patterns");
+        let vectors = root.join(VECTORS_SUBDIR);
+        put_for_test(
+            &vectors,
+            Some("other"),
+            "memory_patterns",
+            MODEL,
+            PATTERN,
+            &VECTOR,
+        );
+        let search = |provider: &CompactCollectionVectorProvider| {
+            provider.search_until(QUERY, Some(PROJECT), true, 2, Instant::now() + OK_BUDGET)
+        };
+        let provider = CompactCollectionVectorProvider::new(&vectors, Arc::new(Fixed), vec![]);
+        assert_eq!(
+            search(&provider),
+            VectorSearch::Fallback(VectorFallbackReason::NoCollection)
+        );
+        let pattern = RagHitItem {
+            source: "memory_patterns".into(),
+            path_or_id: PATTERN.into(),
+            kind: "pattern".into(),
+            score: 1.0,
+            snippet: PATTERN.into(),
+        };
+        assert_eq!(
+            search(&provider.with_cross_project(true)),
+            VectorSearch::Verified {
+                hits: vec![pattern.clone()],
+                stale: 0
+            }
+        );
+
+        fixture(&root);
+        put_for_test(&vectors, Some(PROJECT), "docs", MODEL, PATTERN, &VECTOR);
+        let provider = CompactCollectionVectorProvider::new(
+            vectors,
+            Arc::new(Fixed),
+            vec![root.join("docs.sqlite3")],
+        )
+        .with_cross_project(true);
+        let result = search(&provider);
+        let VectorSearch::Verified { hits, stale } = result else {
+            panic!("{result:?}")
+        };
+        // One missing preview. The lower-ranked billing document is fresh but truncated.
+        assert_eq!(stale, 1);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].path_or_id, "docs/auth.md");
+        assert_eq!(hits[0].snippet, "lines=20 est_tokens=80");
+        assert_eq!(hits[1], pattern);
+    }
+
+    #[test]
+    fn vector_preview_verifies_global_symbols_without_a_chunks_table() {
+        let root = temp_root("vector-symbols-only");
+        let vector = [1.0, 0.0];
+        put_for_test(
+            &root.join(VECTORS_SUBDIR),
+            None,
+            "symbols",
+            MODEL,
+            "s",
+            &vector,
+        );
+        let db = Connection::open(root.join("symbols.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE symbols(repo TEXT, file TEXT, embed_digest TEXT);
+             INSERT INTO symbols VALUES ('demo','main.rs','s');",
+        )
+        .unwrap();
+        let server = MockServer::start(vec![ok_reply(&vector)], Duration::ZERO);
+        let provider = provider(&root, server.embedder());
+        let run = || provider.search_until(QUERY, None, false, 1, Instant::now() + OK_BUDGET);
+        let result = run();
+        let VectorSearch::Verified { hits, stale: 0 } = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source, "demo");
+        assert_eq!(hits[0].path_or_id, "main.rs");
+        db.execute(
+            "ALTER TABLE symbols RENAME COLUMN embed_digest TO unavailable",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            run(),
+            VectorSearch::Fallback(VectorFallbackReason::SearchFailed)
+        );
     }
 
     #[test]

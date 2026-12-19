@@ -1,4 +1,4 @@
-//! Read T3's v2 projections. Only the installed T3 client writes to its server.
+//! Read T3's v2 projections. Writes go through the installed T3 client or its local MCP API.
 use crate::harness_api::redact_secrets_only;
 use crate::{
     http::{Head, Response, error, json_response, parse_json_body_with_limit},
@@ -17,6 +17,8 @@ use std::{
 };
 
 mod history;
+mod journal;
+mod mcp;
 pub(crate) use history::{Target, attachment_id};
 
 pub(crate) const MAX_BODY: usize = 64 * 1024;
@@ -161,10 +163,47 @@ struct Push {
     upload_ids: Vec<String>,
     project_id: Option<String>,
     thread_id: Option<String>,
+    mode: Option<DeliveryMode>,
+    client_request_id: Option<String>,
+    #[serde(default)]
+    retry_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DeliveryMode {
+    #[default]
+    Auto,
+    Queue,
+    Steer,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Delivery<'a> {
+    port: u16,
+    mode: DeliveryMode,
+    request_id: Option<&'a str>,
+    retry_only: bool,
+    waiting: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DeliveryError {
+    Unavailable,
+    RuntimeChanged,
+    Unconfirmed,
+    Runtime,
+    NotSendable,
+}
+
+impl From<std::io::Error> for DeliveryError {
+    fn from(_: std::io::Error) -> Self {
+        Self::Unconfirmed
+    }
 }
 
 pub(crate) fn respond(
-    deliver: impl FnOnce(&Path, &str, &str, Vec<u8>) -> std::io::Result<()>,
+    deliver: impl FnOnce(&Path, &str, &str, Vec<u8>, Delivery<'_>) -> Result<Value, DeliveryError>,
     head: &Head<'_>,
     target: Target<'_>,
     live: Option<&LiveServices>,
@@ -201,6 +240,30 @@ pub(crate) fn respond(
     let push: Push = match parse_json_body_with_limit(head.body, MAX_BODY) {
         Ok(p) => p,
         Err(r) => return r,
+    };
+    if id.is_none() && (push.mode.is_some() || push.client_request_id.is_some()) {
+        return error(400, "invalid_request");
+    }
+    let request_id = push.client_request_id.as_deref();
+    if (push.retry_only && request_id.is_none())
+        || request_id.is_some_and(|value| crate::threads::validate_id(value).is_err())
+    {
+        return error(400, "invalid_request_id");
+    }
+    // Preserve the installed CLI's question-answer behavior. A plain
+    // t3_thread_send must not be mistaken for an answer to a pending question.
+    // A newer queued turn does not supersede an active question. Never guess
+    // whether the user's reply should answer a question after a failed read.
+    let waiting = match id {
+        Some(thread) => match active_question(&db, thread) {
+            Ok(waiting) => waiting,
+            Err(_) => return error(503, "t3_state_unavailable"),
+        },
+        None => false,
+    };
+    let options = Delivery {
+        port: service.port, mode: push.mode.unwrap_or_default(),
+        request_id, retry_only: push.retry_only, waiting,
     };
     let (verb, target, input) = match (id, push.project_id, push.message, push.thread_id) {
         (Some(id), None, Some(mut m), None)
@@ -254,10 +317,19 @@ pub(crate) fn respond(
     if !local_runtime(dir, service.port) {
         return error(503, "t3_local_runtime_unavailable");
     }
-    match deliver(dir, verb, &target, input) {
-        Ok(()) => json_response(200, &json!({"accepted":true,"source":"t3"})),
-        Err(_) => error(503, "t3_delivery_unconfirmed"),
-    }
+    let state = live.and_then(|service| service.daemon_dir.as_deref());
+    journal::once(state, &target, input, options, |bytes| {
+        deliver(dir, verb, &target, bytes, options)
+    })
+}
+
+fn active_question(db: &Connection, id: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
+         WHERE thread_id=?1 AND completed_at IS NULL AND status='waiting')",
+        [id],
+        |row| row.get(0),
+    )
 }
 
 fn local_runtime(dir: &Path, port: u16) -> bool {
@@ -268,7 +340,30 @@ fn local_runtime(dir: &Path, port: u16) -> bool {
     runtime.is_some_and(|r| r["port"] == port && r["origin"] == format!("http://127.0.0.1:{port}"))
 }
 
-pub(crate) fn deliver(dir: &Path, verb: &str, target: &str, input: Vec<u8>) -> std::io::Result<()> {
+pub(crate) fn deliver(
+    dir: &Path, verb: &str, target: &str, input: Vec<u8>, options: Delivery<'_>,
+) -> Result<Value, DeliveryError> {
+    if options.waiting && options.mode == DeliveryMode::Steer {
+        return Err(DeliveryError::NotSendable);
+    }
+    if verb == "send" && !(options.waiting && options.mode == DeliveryMode::Auto) {
+        let message = std::str::from_utf8(&input).map_err(std::io::Error::other)?;
+        match mcp::send(dir, target, message, options) {
+            Ok(receipt) => return Ok(receipt),
+            // A legacy sender has no retry identity. Use the previous queue-only
+            // path only if no tool call could have been sent. Never retry a send.
+            Err(DeliveryError::Unavailable)
+                if options.mode == DeliveryMode::Auto && options.request_id.is_none() => {}
+            Err(failure) => return Err(failure),
+        }
+    }
+    let mut cmd = client(dir).map_err(|_| DeliveryError::Unavailable)?;
+    cmd.args(["thread", verb, target, "-", "--json"]);
+    run(&mut cmd, input)?;
+    Ok(json!({"accepted":true, "source":"t3", "delivery":"accepted"}))
+}
+
+fn client(dir: &Path) -> std::io::Result<Command> {
     let home = dir
         .parent()
         .ok_or_else(|| std::io::Error::other("missing home"))?;
@@ -301,10 +396,8 @@ pub(crate) fn deliver(dir: &Path, verb: &str, target: &str, input: Vec<u8>) -> s
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.current_dir(home)
-        .env("T3CODE_HOME", home)
-        .args(["thread", verb, target, "-", "--json"]);
-    run(&mut cmd, input)
+    cmd.current_dir(home).env("T3CODE_HOME", home);
+    Ok(cmd)
 }
 fn run(cmd: &mut Command, input: Vec<u8>) -> std::io::Result<()> {
     let mut child = cmd
@@ -336,6 +429,21 @@ fn run(cmd: &mut Command, input: Vec<u8>) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn active_question_is_not_masked_by_queued_or_resolved_work() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        assert!(super::active_question(&db, "one").is_err());
+        db.execute_batch("
+            CREATE TABLE orchestration_v2_projection_runs(thread_id,ordinal,status,completed_at);
+            INSERT INTO orchestration_v2_projection_runs VALUES
+                ('one',1,'waiting',NULL), ('one',2,'queued',NULL),
+                ('two',1,'waiting',123), ('three',1,'running',NULL);
+        ").unwrap();
+        assert!(super::active_question(&db, "one").unwrap());
+        assert!(!super::active_question(&db, "two").unwrap());
+        assert!(!super::active_question(&db, "three").unwrap());
+    }
+
     use super::*;
     use crate::{
         http::parse_head,
@@ -364,11 +472,13 @@ mod tests {
     #[test]
     fn projects_threads_messages_and_push_over_local_bridge() {
         let fix = TempGitFixture::new("t3-chat");
+        let state = crate::storage::tests::TempDir::new("t3-chat-state");
         let dir = &fix.outside;
         let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = server.local_addr().unwrap();
         let mut live = LiveServices::new().with_service_prober(Arc::new(Probe(addr.port())));
         live.bridge_userdata = Some(dir.clone());
+        live.daemon_dir = Some(state.path().to_owned());
         std::fs::write(
             dir.join("server-runtime.json"),
             json!({"port":addr.port(),"origin":format!("http://{addr}")}).to_string(),
@@ -396,7 +506,7 @@ mod tests {
         let read = |id| {
             let head = parse_head(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
             respond(
-                |_, _, _, _| panic!(),
+                |_, _, _, _, _| panic!(),
                 &head,
                 id,
                 Some(&live),
@@ -453,6 +563,42 @@ mod tests {
         });
         let image = dir.join("att-photo.png");
         std::fs::write(&image, b"photo").unwrap();
+        for (target, body, expected) in [
+            (id, json!({"message":"follow up","mode":"steer","client_request_id":"ui-1","upload_ids":["att-photo.png"]}), 200),
+            (id, json!({"message":"keep","mode":"queue","client_request_id":"ui-2"}), 503),
+            (id, json!({"message":"wrong","mode":"restart"}), 400),
+            (id, json!({"message":"wrong","client_request_id":"../bad"}), 400),
+            (Target::Threads, json!({"project_id":"p","message":"new","mode":"steer"}), 400),
+        ] {
+            let body = body.to_string();
+            let raw = format!("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+            let head = parse_head(raw.as_bytes()).unwrap();
+            let response = respond(
+                |_, verb, thread, input, options| {
+                    assert_eq!(verb, "send");
+                    assert_eq!(thread, "mcp:launch:1");
+                    if expected == 503 {
+                        assert_eq!(options.mode, DeliveryMode::Queue);
+                        assert_eq!(options.request_id, Some("ui-2"));
+                        return Err(DeliveryError::Unconfirmed);
+                    }
+                    assert_eq!(expected, 200);
+                    assert_eq!(options.port, addr.port());
+                    assert_eq!(options.mode, DeliveryMode::Steer);
+                    assert_eq!(options.request_id, Some("ui-1"));
+                    assert_eq!(input, format!("follow up\nAttached file: {}", image.display()).as_bytes());
+                    Ok(json!({"accepted":true,"source":"t3","delivery":"steered"}))
+                }, &head, target, Some(&live), Some(dir), |_| panic!(),
+            );
+            assert_eq!(response.status, expected);
+            let receipt = serde_json::from_slice::<Value>(&response.body).unwrap();
+            if expected == 200 {
+                assert_eq!(receipt["delivery"], "steered");
+            } else {
+                assert_ne!(receipt["accepted"], true);
+                assert!(!receipt.to_string().contains("fixture"));
+            }
+        }
         for (message, upload, status) in [
             ("", "att-photo.png", 200),
             ("Look", "att-photo.png", 200),
@@ -466,7 +612,7 @@ mod tests {
             );
             let head = parse_head(raw.as_bytes()).unwrap();
             let response = respond(
-                |_, verb, _, input| {
+                |_, verb, _, input, _| {
                     assert_eq!(status, 200);
                     assert_eq!(verb, "send");
                     let prefix = if message.is_empty() { "" } else { "Look\n" };
@@ -474,7 +620,7 @@ mod tests {
                         input,
                         format!("{prefix}Attached file: {}", image.display()).as_bytes()
                     );
-                    Ok(())
+                    Ok(json!({"accepted":true,"source":"t3"}))
                 },
                 &head,
                 id,
@@ -494,7 +640,9 @@ mod tests {
             );
             let head = parse_head(raw.as_bytes()).unwrap();
             let response = respond(
-                |_, verb, target, input| {
+                |_, verb, target, input, options| {
+                    assert_eq!(options.port, addr.port());
+                    assert_eq!(options.mode, DeliveryMode::Auto);
                     let mut s = TcpStream::connect(addr)?;
                     s.set_read_timeout(Some(Duration::from_secs(2)))?;
                     write!(
@@ -507,7 +655,7 @@ mod tests {
                     let mut reply = String::new();
                     s.read_to_string(&mut reply)?;
                     assert!(reply.starts_with("HTTP/1.1 200"));
-                    Ok(())
+                    Ok(json!({"accepted":true,"source":"t3"}))
                 },
                 &head,
                 target,
@@ -525,7 +673,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             respond(
-                |_, _, _, _| panic!(),
+                |_, _, _, _, _| panic!(),
                 &send,
                 id,
                 Some(&live),

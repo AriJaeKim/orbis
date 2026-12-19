@@ -134,6 +134,7 @@ fn valid(targets: &[SteerTargetSnapshot]) -> bool {
                     item.target_id == target.target_id
                         && !item.id.is_empty()
                         && item.id.len() <= MAX_STEER_ID_LEN
+                        && item.request_id.as_deref().is_none_or(|id| super::validate_id(id).is_ok())
                         && !item.message.trim().is_empty()
                         && item.message.len() <= MAX_STEER_MESSAGE_BYTES
                         && ids.insert(item.id.clone())

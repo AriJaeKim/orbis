@@ -106,6 +106,7 @@ pub use transport::{
     LoopbackHttpTransport,
 };
 pub(crate) use transport::read_loopback_health;
+pub(crate) use http_wire::exchange_loopback_http;
 
 #[cfg(test)]
 mod tests;

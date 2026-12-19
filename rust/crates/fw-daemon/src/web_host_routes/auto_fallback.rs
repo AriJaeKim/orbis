@@ -132,6 +132,7 @@ pub(crate) fn dispatch_auto(
         };
         let attempt_elapsed_ms = elapsed_millis_u64(attempt_started);
 
+        let steered = exec_res.is_err() && cli_prompt_runner::live::was_steered(trace_pid);
         match exec_res {
             Ok(out) => {
                 if is_forbidden_model(&out.model) {
@@ -206,7 +207,14 @@ pub(crate) fn dispatch_auto(
                     attempts,
                 });
             }
-            Err(err @ (PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_))) => {
+            Err(err) if matches!(&err, PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_))
+                || steered =>
+            {
+                let err = if steered {
+                    PromptError::Backend(BackendFailure::SteeredTurnFailed.reason().to_owned())
+                } else {
+                    err
+                };
                 let reason = retry_trace_detail(&err);
                 let rec = PromptAttemptRecord {
                     attempt: attempt_num,

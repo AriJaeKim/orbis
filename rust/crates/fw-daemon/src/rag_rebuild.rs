@@ -114,7 +114,27 @@ fn sibling_docs_path(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn rebuild_docs(path: &Path, deadline: Instant) -> Result<usize, &'static str> {
+// Only explicit rebuilds create these indexes. Older lexical inventories lack
+// embed_digest. Keep the key digest-only so shared digests retain rowid order.
+pub(crate) fn index_previews(
+    tx: &rusqlite::Transaction<'_>,
+    table: &'static str,
+) -> rusqlite::Result<()> {
+    let columns = crate::rag_sqlite::load_table_columns(tx, table);
+    if crate::rag_sqlite::first_col(&columns, &["embed_digest"]).is_some() {
+        tx.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS {table}_embed_digest
+             ON {table}(embed_digest COLLATE BINARY) WHERE embed_digest COLLATE BINARY <> ''"
+        ))?;
+    }
+    Ok(())
+}
+
+fn rebuild_docs(
+    path: &Path,
+    deadline: Instant,
+    previews_only: bool,
+) -> Result<usize, &'static str> {
     write_immediate(path, deadline, "rebuild_timeout", false, |tx| {
         let supported: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='chunks_fts'
@@ -124,6 +144,10 @@ fn rebuild_docs(path: &Path, deadline: Instant) -> Result<usize, &'static str> {
         )?;
         if !supported {
             return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        index_previews(tx, "chunks")?;
+        if previews_only {
+            return Ok(0);
         }
         tx.execute("DELETE FROM chunks_fts", [])?;
         let rows = tx.execute(
@@ -144,7 +168,7 @@ fn rebuild_docs(path: &Path, deadline: Instant) -> Result<usize, &'static str> {
 
 fn project_symbols(path: &Path) -> Result<usize, &'static str> {
     let deadline = Instant::now() + REBUILD_TIMEOUT;
-    write_immediate(path, deadline, "rebuild_timeout", true, |tx| {
+    let rows = write_immediate(path, deadline, "rebuild_timeout", true, |tx| {
         // Keep the same rowids and token fields used by the symbol producer.
         tx.execute("DELETE FROM symbols_fts", [])?;
         let rows = tx.execute("INSERT INTO symbols_fts(rowid,name,signature,doc_summary,path)
@@ -156,8 +180,18 @@ fn project_symbols(path: &Path) -> Result<usize, &'static str> {
             "INSERT INTO symbols_fts(symbols_fts) VALUES('integrity-check')",
             [],
         )?;
+        index_previews(tx, "symbols")?;
         Ok(rows)
-    })
+    })?;
+    // A successful symbol projection normally bypasses the docs fallback.
+    // Use only the remaining budget and keep an optional, busy or unsupported
+    // sibling from failing an already committed symbol rebuild.
+    if let Some(docs) = sibling_docs_path(path)
+        && Instant::now() < deadline
+    {
+        let _ = rebuild_docs(&docs, deadline, true);
+    }
+    Ok(rows)
 }
 
 fn rebuild(
@@ -182,7 +216,7 @@ fn rebuild(
         return Err("policy_unavailable");
     }
     let docs = sibling_docs_path(path).ok_or("empty_symbol_inventory")?;
-    rebuild_docs(&docs, Instant::now() + REBUILD_TIMEOUT).map(|n| (0, n))
+    rebuild_docs(&docs, Instant::now() + REBUILD_TIMEOUT, false).map(|n| (0, n))
 }
 
 pub(crate) fn write_immediate<T>(
@@ -535,10 +569,34 @@ mod tests {
         )
         .unwrap();
         let store = RagPolicyStore::new(&dir);
+        let docs = Connection::open(dir.join("docs.sqlite3")).unwrap();
+        docs.execute_batch(
+            "CREATE TABLE chunks(file TEXT, root TEXT, embed_digest TEXT);
+             CREATE VIRTUAL TABLE chunks_fts USING fts5(heading,body,path);
+             INSERT INTO chunks_fts(body) VALUES('retained');",
+        )
+        .unwrap();
         for force in [true, false] {
             db.execute("DELETE FROM symbols", []).unwrap();
             assert_eq!(rebuild(&path, Some(&store), Some(&dir), force), Ok((1, 0)));
             assert_eq!(fts_rows(&path), 1);
+            for (conn, index) in [
+                (&db, "symbols_embed_digest"),
+                (&docs, "chunks_embed_digest"),
+            ] {
+                assert!(
+                    conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?)",
+                        [index],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .unwrap()
+                );
+            }
+            let body: String = docs
+                .query_row("SELECT body FROM chunks_fts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(body, "retained");
         }
     }
 

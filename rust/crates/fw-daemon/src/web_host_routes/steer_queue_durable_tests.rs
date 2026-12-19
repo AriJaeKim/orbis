@@ -6,6 +6,72 @@ fn ids(items: &[PromptSteerItem]) -> Vec<String> {
 }
 
 #[test]
+fn mixed_targets_poll_by_admission_and_retry_only_within_the_execution() {
+    let queue = Arc::new(PromptSteerQueue::new());
+    let now = Utc::now();
+    let separate = queue.enqueue("other_thread", "unrelated", now).unwrap().0;
+    let a = queue.enqueue("thread", "A", now).unwrap().0;
+    let b = queue.enqueue("prompt", "B", now).unwrap().0;
+    let c = queue.enqueue("thread", "C", now).unwrap().0;
+    let poll = || queue.reserve_live("prompt", Some("thread")).unwrap();
+    let rejected = poll();
+    assert_eq!(rejected.items, vec![a.clone()]);
+    assert_eq!(poll().commit(), vec![b]);
+    drop(rejected);
+    assert!(queue.reserve_live("prompt", None).is_none());
+    assert_eq!(poll().commit(), vec![a]);
+    assert_eq!(poll().commit(), vec![c]);
+    assert!(queue.reserve_live("prompt", Some("thread")).is_none());
+    assert_eq!(queue.list("other_thread"), vec![separate]);
+}
+
+#[test]
+fn mixed_targets_survive_restart_rejection_and_carry_over_in_admission_order() {
+    let root = temp_root("steer-mixed-order");
+    let now = Utc::now();
+    let queue = PromptSteerQueue::durable(&root);
+    let a = queue.enqueue("thread", "A", now).unwrap().0;
+    let b = queue.enqueue("prompt", "B", now).unwrap().0;
+    let c = queue.enqueue("thread", "C", now).unwrap().0;
+    drop(queue);
+
+    let queue = Arc::new(PromptSteerQueue::durable(&root));
+    let rejected = queue.reserve_live("prompt", Some("thread")).unwrap();
+    assert_eq!(rejected.items, vec![a.clone()]);
+    // The clock may even step backwards between admissions.
+    let earlier = now - chrono::Duration::seconds(1);
+    let d = queue.enqueue("prompt", "D", earlier).unwrap().0;
+    drop(rejected);
+    assert_eq!(queue.carry_over("prompt", "thread"), 2);
+    assert!(queue.list("prompt").is_empty());
+    drop(queue);
+
+    let queue = Arc::new(PromptSteerQueue::durable(&root));
+    let mut prompt = String::new();
+    let (batch, _) = queue.apply_to_prompt("thread", &WakeInbox::new(), &mut prompt);
+    assert!(prompt.ends_with("- A\n- B\n- C\n- D\n"));
+    assert!(batch.items.iter().all(|item| item.target_id == "thread"));
+    assert_eq!(ids(&batch.commit()), [a.id, b.id, c.id, d.id]);
+}
+
+#[test]
+fn mixed_targets_carry_over_while_reserved_restores_the_same_fifo_as_restart() {
+    let root = temp_root("steer-carry-held");
+    let queue = Arc::new(PromptSteerQueue::durable(&root));
+    let now = Utc::now();
+    let mut a = queue.enqueue("prompt", "A", now).unwrap().0;
+    let b = queue.enqueue("thread", "B", now).unwrap().0;
+    let (held, _) = queue.apply_to_prompt("thread", &WakeInbox::new(), &mut String::new());
+    let c = queue.enqueue("thread", "C", now).unwrap().0;
+    assert_eq!(queue.carry_over("prompt", "thread"), 1);
+    a.target_id = "thread".into();
+    let expected = vec![a, b, c];
+    assert_eq!(PromptSteerQueue::durable(&root).list("thread"), expected);
+    drop(held);
+    assert_eq!(queue.list("thread"), expected);
+}
+
+#[test]
 fn queued_steers_survive_restart_in_order() {
     let root = temp_root("steer-durable-restart");
     let queue = PromptSteerQueue::durable(&root);
@@ -56,6 +122,53 @@ fn reserved_steers_persist_until_commit() {
     );
     assert_eq!(reservation.commit(), vec![item]);
     assert_eq!(PromptSteerQueue::durable(&root).list("thread_a"), vec![later]);
+}
+
+#[test]
+fn live_reservation_counts_toward_capacity_and_survives_until_ack() {
+    let root = temp_root("steer-live-reservation");
+    let queue = Arc::new(PromptSteerQueue::durable(&root));
+    let first = queue.enqueue("prompt_live", "first", Utc::now()).unwrap().0;
+    let live = queue.reserve_live("prompt_live", None).unwrap();
+    assert_eq!(live.items, vec![first.clone()]);
+    for _ in 1..MAX_QUEUED_STEERS {
+        queue.enqueue("prompt_live", "later", Utc::now()).unwrap();
+    }
+    assert_eq!(
+        queue.enqueue("prompt_live", "excess", Utc::now()),
+        Err((429, "steer_queue_full"))
+    );
+    let restored = PromptSteerQueue::durable(&root).list("prompt_live");
+    assert_eq!(restored.len(), MAX_QUEUED_STEERS);
+    assert_eq!(restored[0], first);
+    assert_eq!(live.commit(), vec![first]);
+    assert_eq!(PromptSteerQueue::durable(&root).list("prompt_live"), restored[1..]);
+    queue.enqueue("prompt_live", "space", Utc::now()).unwrap();
+}
+
+#[test]
+fn retry_of_durable_request_never_enqueues_a_second_copy() {
+    let root = temp_root("steer-live-request-id");
+    let submit = |queue: &PromptSteerQueue| {
+        queue.enqueue_submission(
+            "prompt_live", "once", Utc::now(), Some("request_123"), IdleDispatchMode::Queue, true,
+        )
+    };
+    let first = submit(&PromptSteerQueue::durable(&root)).unwrap().0;
+    let queue = Arc::new(PromptSteerQueue::durable(&root));
+    let duplicate = Err((409, "duplicate_request_id"));
+    assert_eq!(submit(&queue), duplicate);
+    let live = queue.reserve_live("prompt_live", None).unwrap();
+    assert_eq!(submit(&queue), duplicate);
+    drop(live);
+    let delivered = queue.claim("prompt_live");
+    assert_eq!(delivered, vec![first]);
+    assert_eq!(serde_json::to_value(&delivered).unwrap()[0]["requestId"], "request_123");
+    let reopened = PromptSteerQueue::durable(&root);
+    assert_eq!(submit(&reopened), duplicate);
+    assert_eq!(reopened.claim("prompt_live"), delivered);
+    let legacy = reopened.enqueue("prompt_live", "old client", Utc::now()).unwrap().0;
+    assert!(serde_json::to_value(legacy).unwrap().get("requestId").is_none());
 }
 
 #[test]

@@ -153,7 +153,7 @@ pub(super) fn delegate_turn<'a>(
     };
     let mut resolved = ResolvedPromptRequest {
         prompt: req.prompt.clone(),
-        provider: "auto".into(),
+        provider: req.provider.unwrap_or_else(|| "auto".into()),
         model: None,
         project: req.project,
         history,
@@ -309,6 +309,11 @@ pub(super) fn dispatch(
     }
     let started = Instant::now();
     let prompt_id = resolved.prompt_id.clone();
+    let _live = cli_prompt_runner::live::Scope::enter(
+        config.filter(|cfg| !cfg.scheduled_turn),
+        turn.active.as_ref().map(|active| active.id.clone()),
+        prompt_id.clone(),
+    );
     let mut handoff = || {
         if !turn.dispatched {
             turn.dispatched = true;

@@ -5,6 +5,7 @@ fn item(id: &str, target: &str) -> PromptSteerItem {
     PromptSteerItem {
         id: id.to_owned(),
         target_id: target.to_owned(),
+        request_id: None,
         message: "hello".to_owned(),
         status: "waiting".to_owned(),
         created_at: "2026-12-18T00:00:00+00:00".to_owned(),
@@ -27,6 +28,14 @@ fn snapshot_round_trips_and_missing_file_is_empty() {
 #[test]
 fn invalid_snapshots_disable_writes() {
     for targets in [
+        vec![SteerTargetSnapshot {
+            target_id: "prompt_a".to_owned(),
+            pending: vec![PromptSteerItem {
+                request_id: Some("bad request".to_owned()),
+                ..item("steer_1", "prompt_a")
+            }],
+            delivered: Vec::new(),
+        }],
         // Item filed under another target.
         vec![SteerTargetSnapshot {
             target_id: "prompt_a".to_owned(),

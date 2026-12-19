@@ -303,7 +303,31 @@ fn inline_unknown(r: &Receipt) -> bool {
     r.phase == Phase::OutcomeUnknown && !r.delegate && r.peer.is_none() && r.worker.is_none()
 }
 
+// Lookup never creates a new claim. An explicit recovery attempt can read a
+// receipt beyond its normal retention window if it has not been pruned yet.
+fn previous(
+    dir: &Path, rows: &[Receipt], key: &str, fingerprint: &str,
+) -> io::Result<Option<Admission>> {
+    let row = rows.iter().find(|row| row.key == key).cloned()
+        .map_or_else(|| archived(dir, key), |row| Ok(Some(row)))?;
+    Ok(row.map(|row| {
+        if row.fingerprint == fingerprint {
+            Admission::Replay(Box::new(row))
+        } else {
+            Admission::Conflict
+        }
+    }))
+}
+
 impl Ticket {
+    pub(crate) fn prior_receipt(
+        dir: &Path, scope: &str, id: &str, payload: &impl Serialize,
+    ) -> io::Result<Option<Admission>> {
+        let key = digest(&(scope, id))?;
+        let fingerprint = digest(payload)?;
+        mutate(dir, |rows, _| Ok((previous(dir, rows, &key, &fingerprint)?, false)))
+    }
+
     /// Lock covers both comparison and reservation across daemon instances.
     /// Never evict an active claim or an unexpired idempotency guarantee.
     pub fn begin_submitted(
@@ -326,17 +350,8 @@ impl Ticket {
                     || r.worker.as_ref().is_some_and(|w| !w.projected)
                     || r.finished_ms.is_none_or(|time| now.saturating_sub(time) < TTL_MS)
             });
-            if let Some(r) = rows.iter().find(|r| r.key == key).cloned().map_or_else(
-                || archived(dir, &key), |row| Ok(Some(row)),
-            )? {
-                return Ok((
-                    if r.fingerprint == fingerprint {
-                        Admission::Replay(Box::new(r))
-                    } else {
-                        Admission::Conflict
-                    },
-                    false,
-                ));
+            if let Some(prior) = previous(dir, rows, &key, &fingerprint)? {
+                return Ok((prior, false));
             }
             if scope == worker::SCOPE
                 && let Some(row) = rows.iter().find(|r| {

@@ -160,6 +160,22 @@ def evidence(settings, tools):
         "Full Fleet with mesh preference also supports implicit auto placement. "
         "Choose shared projects on the receiver. Hand off a read-only task or view a worker result on its peer card. See [peer setup](PEER_NODES.md)."
     )
+    receipt_wiring = (
+        ("http/session_routes.rs", "store.append_tool_output"),
+        ("harness_api/context.rs", "receipts::lookup("),
+        ("harness_api.rs", "assemble_thread_messages("),
+        ("web_host_routes/prompt_recording.rs", "harness_api::recorded_history("),
+    )
+    wired = all(token in "".join(atlas.production(DAEMON / path).split())
+                for path, token in receipt_wiring)
+    status = "Live & Wired" if wired else "Partially Wired / Drifted"
+    details[KNOWLEDGE].append(
+        f"**Search pruned tool output** \u00b7 {status}. With auto-compaction enabled, "
+        "use `/receipt <message_id> <phrase>` or `/receipt <message_id> #12` in the same "
+        "project thread. Native and recorded web prompts receive up to eight redacted lines "
+        "as quoted data. Lookup expires 24 hours after the output was recorded and stops "
+        "at clear or deletion. [Input and limits](tool-receipts.md)."
+    )
     delegation_wiring = (
         ("web/index.html", "persistDelegationToDaemon({ always_delegate:"),
         ("desktop/src/components/streamSettings.tsx", "always_delegate: change.always"),
@@ -170,10 +186,43 @@ def evidence(settings, tools):
         ("rust/crates/fw-daemon/src/web_host_routes/prompt_dispatch.rs", "settings.always_delegate"),
         ("rust/crates/fw-daemon/src/http/prompt_routes.rs", "place_delegate("),
     )
-    delegation_status = "Live & Wired" if all(
-        token in atlas.read(ROOT / path) for path, token in delegation_wiring
-    ) else "Partially Wired / Drifted"
+    def wiring_status(checks):
+        return "Live & Wired" if all(
+            token in atlas.read(ROOT / path) for path, token in checks
+        ) else "Partially Wired / Drifted"
+
+    delegation_status = wiring_status(delegation_wiring)
+    daemon = "rust/crates/fw-daemon/src"
+    classification_status = wiring_status((
+        (f"{daemon}/auto_policy.rs", "store.classify_with_backend(&req)"),
+        (f"{daemon}/auto_policy.rs", "policy.classify_for_auto(Some(self)"),
+        (f"{daemon}/auto_policy/classification.rs", "get_or_init(OnnxGliClassClassifier::configured)"),
+        (f"{daemon}/auto_policy/classification.rs", "model.classify(&[question], &policy)"),
+        (f"{daemon}/decision_model/onnx_gliclass.rs", "impl Backend for OnnxGliClassClassifier"),
+    ))
     details[ROUTING].extend([
+        f"**Auto classification** \u00b7 {classification_status}. "
+        "`POST /v1/auto/classify` uses local GLiClass when built with "
+        "`onnx-decision` and started with `FW_DECISION_MODEL_DIR` and `ORT_DYLIB_PATH`. "
+        "The model directory contains `model.onnx` and `tokenizer.json`. "
+        "High-risk prompts bypass inference. Missing or incompatible models and uncertain predictions "
+        "keep the policy category and report `fallback_reason` with null confidence.",
+    ])
+    reuse_wiring = (
+        ("web/index.html", 'bindDaemonSwitch($("ossReuseCheck"), "oss_reuse_check"'),
+        ("rust/crates/fw-daemon/src/toggles/store.rs", "next.oss_reuse_check = enabled"),
+        ("rust/crates/fw-daemon/src/http/dispatch_evaluate.rs", "plan.oss_reuse_check = reuse"),
+        ("rust/crates/fw-daemon/src/delegate_placement.rs", "crate::oss_reuse::append"),
+        ("rust/crates/fw-daemon/src/web_host_routes/prompt_preparation.rs", "crate::oss_reuse::append"),
+    )
+    reuse_status = wiring_status(reuse_wiring)
+    details[ROUTING].extend([
+        f"**OSS reuse check** \u00b7 {reuse_status}. Settings > General saves `oss_reuse_check` (default on) "
+        "through /v1/toggles. Implementation and fix workers receive a pre-build search directive. "
+        "Workers perform the search, locally only in air-gap mode. The daemon does not download code. "
+        "Set `oss_reuse_licenses` to a nonempty subset of MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, "
+        "ISC and Unlicense. The [attribution helper](../rust/crates/fw-daemon/src/oss_reuse.rs) "
+        "returns THANKS.md and NOTICE metadata for exact matches only.",
         "The [Model Drift panel](../web/assets/model_drift_panel.js) reads health, saves thresholds, "
         "records observed turns and probes models. Alert acknowledgments last for the browser tab.",
         f"**Always delegate while on** \u00b7 {delegation_status}. Web and Desktop save `auto_delegation.always_delegate` "
@@ -184,6 +233,10 @@ def evidence(settings, tools):
         "loopback HTTP providers receive bounded text only. Text-only requests never fall back to a CLI. "
         "Custom CLIs need a loopback text bridge. "
         "Add endpoints under Providers and select a worker in Web delegation settings or Desktop Threads.",
+        "Interactive Codex turns send queued text through `turn/steer`. Only a matching turn "
+        "acknowledgment removes the message. Unaccepted input stays available for the next turn.",
+        "Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. "
+        "Pro rules can be saved and reloaded, but dispatch ignores those rows.",
         "**Never hold (Live & Wired).** Select Never hold per provider in pacing settings "
         "(`never_hold` via `POST /v1/providers/pacing-mode` or `provider_pacing` in `POST /v1/toggles`). "
         "Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. "
@@ -197,7 +250,6 @@ def evidence(settings, tools):
         "Blind reviews require `author_provider` and `reviewer_family`. ML work is restricted to Astra 6.3 and Neon. "
         "Auto delegates check ranked alternatives before launch. The `routing` receipt records the selected "
         "provider, model, effort, node, mode, reason and failed candidates.",
-        "Auto routing uses task tiers. Pro rules can be saved and reloaded, but dispatch ignores those rows.",
         "**Auto classification (Live & Wired).** `POST /v1/auto/classify`, "
         "Auto prompts, dispatch and slot refill share [category "
         "selection](../rust/crates/fw-daemon/src/auto_policy/classification.rs). "
@@ -261,6 +313,11 @@ def evidence(settings, tools):
         details[KNOWLEDGE].append("SQLite FTS5 supports lexical lookup.")
     if "int8" in atlas.production(DAEMON / "rag_vector_provider.rs") and "HybridRrf" in dynamic:
         details[KNOWLEDGE].append("Hybrid RRF combines ranked results with compact int8 vector search.")
+    if "start_thread_search(" in dynamic:
+        details[KNOWLEDGE].append(
+            "Hybrid retrieval searches conversations and the code index concurrently. "
+            "Slow conversation scans yield to indexed results within the existing stage budget."
+        )
     if "orchestrator_thread_id" in atlas.production(DAEMON / "http/projects.rs") and (
         "fwProjectOrchestrator" in atlas.read(ROOT / "web/index.html")
         and "orchestratorThreadId" in atlas.read(ROOT / "desktop/src/App.tsx")

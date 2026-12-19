@@ -18069,6 +18069,16 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         <div class="settings-page is-active" id="settingsPageGeneral" role="tabpanel" aria-labelledby="settingsTabGeneral" data-settings-page-panel="general">
 
           <div class="fw-settings-tier-head">Everyday</div>
+          <div class="setting-group">
+            <div class="setting-group-label">OSS reuse</div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-name" id="ossReuseLabel">Check OSS projects before building (permissive licenses only)</div>
+                <div class="setting-desc" id="ossReuseHelp">Ask workers to look for reusable code, verify licenses and credit sources before implementation.</div>
+              </div>
+              <button type="button" class="hw-toggle" id="ossReuseCheck" role="switch" aria-checked="true" aria-labelledby="ossReuseLabel" aria-describedby="ossReuseHelp" disabled></button>
+            </div>
+          </div>
           <!-- Experience Tier (4-in-row) -->
           <div class="setting-group" data-settings-open
             data-settings-subtitle="Quick presets for how Orbis looks and behaves.">
@@ -25364,45 +25374,48 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
 
   const delegatePreference = $("fleetDelegatePreference");
-  const delegatePreferenceKey = "prefer_local_colab_mesh_delegates";
-  let delegateRevision = 0;
-
-  function renderDelegatePreference(enabled) {
-    delegatePreference.setAttribute("aria-checked", String(enabled));
-    delegatePreference.querySelector(".hw-toggle").setAttribute("aria-checked", String(enabled));
-  }
-
-  function hydrateDelegatePreference(settings, revision = delegateRevision) {
-    const enabled = settings?.[delegatePreferenceKey];
-    if (typeof enabled !== "boolean" || delegatePreference.disabled || revision !== delegateRevision) return;
-    renderDelegatePreference(enabled);
-  }
-
-  delegatePreference.addEventListener("click", async () => {
-    if (delegatePreference.disabled) return;
-    const enabled = delegatePreference.getAttribute("aria-checked") !== "true";
-    delegateRevision++;
-    delegatePreference.disabled = true;
-    renderDelegatePreference(enabled);
-    try {
-      const response = await fetch("/v1/toggles", {
-        method: "PATCH", credentials: "same-origin", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ [delegatePreferenceKey]: enabled }),
-        signal: window.AbortSignal?.timeout?.(4000)
-      });
-      if (!response.ok || (await response.json()).toggles?.[delegatePreferenceKey] !== enabled) throw Error();
-    } catch {
-      renderDelegatePreference(!enabled);
-      showToast("Could not save the delegate preference. Restored the previous setting.");
-    } finally {
-      delegatePreference.disabled = false;
+  function bindDaemonSwitch(button, key, label) {
+    let revision = 0, saving = false;
+    function render(enabled) {
+      button.setAttribute("aria-checked", String(enabled));
+      button.querySelector(".hw-toggle")?.setAttribute("aria-checked", String(enabled));
     }
-  });
+    function hydrate(settings, expected = revision) {
+      const enabled = settings?.[key];
+      if (typeof enabled !== "boolean" || saving || expected !== revision) return;
+      render(enabled);
+      button.disabled = false;
+    }
+    button.addEventListener("click", async () => {
+      if (button.disabled || saving) return;
+      const enabled = button.getAttribute("aria-checked") !== "true";
+      revision++;
+      saving = button.disabled = true;
+      render(enabled);
+      try {
+        const response = await fetch("/v1/toggles", {
+          method: "PATCH", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ [key]: enabled }),
+          signal: window.AbortSignal?.timeout?.(4000)
+        });
+        if (!response.ok || (await response.json()).toggles?.[key] !== enabled) throw Error();
+      } catch {
+        render(!enabled);
+        showToast("Could not save " + label + ". Restored the previous setting.");
+      } finally {
+        saving = button.disabled = false;
+      }
+    });
+    return { hydrate, revision: () => revision };
+  }
+  const delegateSwitch = bindDaemonSwitch(delegatePreference, "prefer_local_colab_mesh_delegates", "the delegate preference");
+  const hydrateDelegatePreference = delegateSwitch.hydrate;
+  const ossSwitch = bindDaemonSwitch($("ossReuseCheck"), "oss_reuse_check", "the OSS reuse check");
 
   async function hydrateLiveMaximizeUsage() {
     if (!maxUsageLive()) return;
     const revision = maxUsageRevision;
-    const preferenceRevision = delegateRevision;
+    const preferenceRevision = delegateSwitch.revision(), ossRevision = ossSwitch.revision();
     try {
       const response = await fetch("/v1/toggles", {
         cache: "no-store",
@@ -25412,6 +25425,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (!response.ok) return;
       const settings = (await response.json()).toggles;
       hydrateDelegatePreference(settings, preferenceRevision);
+      ossSwitch.hydrate(settings, ossRevision);
       const saved = settings?.maximize_usage;
       if (revision !== maxUsageRevision || typeof saved?.enabled !== "boolean") return;
       state.maximizeUsage.enabled = saved.enabled;
@@ -35648,6 +35662,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         const evId = String(raw.call_id ?? raw.tool_call_id ?? raw.id ?? raw.event_id ?? "");
         const toolFrame = window.PromptTraceStore?.traceToolFrame(turn, traceEvents, raw, kind, evId, kind === "tool_result") || {};
         if (kind === "tool_call" && status === "active") status = "running";
+        if (title === "Steer accepted" && kind === "status" && status === "ok") {
+          (turn.acceptedSteers ??= new Set()).add(detail);
+          turn.steerLabels?.get(detail)?.("accepted by Codex");
+          detail = "";
+        }
+        if (kind === "tool_result") detail = window.fwThreadMedia?.shellText?.(title, detail) ?? detail;
         if (kind === "rag") {
           const outcome = String(raw.rag_status || detail.match(/\bstatus=(\w+)/i)?.[1] || status).toLowerCase();
           status = ["ok", "running", "timeout"].includes(outcome) ? outcome : "warn";
@@ -35659,9 +35679,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           const key = JSON.stringify([status, title, detail]);
           if (completionKeys.has(key)) return;
           completionKeys.add(key);
-          const previous = traceEvents.at(-1);
-          if (previous?.kind === "delta" && (previous.detail === detail ||
-              traceEvents.filter(e => e.kind === "delta" && e.title === "Response").map(e => e.detail).join("") === detail)) detail = "";
+          const responses = traceEvents.filter(e => e.kind === "delta" && e.title === "Response").map(e => e.detail);
+          if (responses.at(-1) === detail || responses.join("") === detail || responses.join("\n") === detail) detail = "";
         }
         if (kind === "tool_call" || kind === "tool_result") {
           const exit = title.match(/ \(exit (-?\d+)\)$/);
@@ -35834,9 +35853,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         return snap;
       }
 
+      const threadPath = "/v1/threads/" + encodeURIComponent(threadId);
       async function readTurnMessages(signal = AbortSignal.timeout(TRACE_TIMEOUT_MS)) {
-        const res = await fetch("/v1/threads/" + encodeURIComponent(threadId),
-          { cache: "no-store", signal });
+        const res = await fetch(threadPath, { cache: "no-store", signal });
         if (!res.ok) return null;
         const data = await res.json();
         const msgs = data?.messages || data?.thread?.messages;
@@ -35862,7 +35881,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       };
 
       // A dropped POST does not cancel a daemon turn. Never enqueue a confirmed run again.
-      turn.recoverReply = async (prompt, signal) => {
+      turn.recoverReply = async (prompt, signal, receipt) => {
         const RETRY_MS = 1000;
         const DISCONNECT_LIMIT_MS = 30000;
         const SAVE_GRACE_MS = 5000;
@@ -35911,6 +35930,44 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           wake = done;
           signal.addEventListener("abort", done, { once: true });
         });
+        // The interrupt API takes only a thread ID. Check the original prompt's
+        // durable trace immediately before posting, even after a tab switch.
+        let stopping = false;
+        const matchesTurn = snap => snap?.found === true && snap.turn?.thread_id === threadId
+          && snap.turn.prompt_id === promptId && snap.turn.status === snap.status;
+        const stillRecovering = () => current() && turn.requestInterrupt === requestInterrupt && !signal.aborted;
+        const reportStop = message => {
+          if (receipt) receipt.textContent = message;
+          if (window.__fwWorkingTurn === turn) showToast(message);
+        };
+        async function requestInterrupt() {
+          if (stopping || !stillRecovering()) return;
+          stopping = true;
+          reportStop("Requesting stop…");
+          try {
+            const snap = await pollPromptTrace(true);
+            if (!stillRecovering()) return;
+            if (traceDone || !matchesTurn(snap) || snap.done !== false || !["accepted", "running"].includes(snap.status)) {
+              throw new Error("Active prompt not confirmed");
+            }
+            const response = await fetch(threadPath + "/interrupt", {
+              method: "POST", credentials: "same-origin", redirect: "error",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ expected_prompt_id: promptId }),
+              signal: AbortSignal.timeout(TRACE_TIMEOUT_MS)
+            });
+            if (response.status !== 202) throw new Error("HTTP " + response.status);
+            const ack = await response.json();
+            if (ack?.thread_id !== threadId || ack.interrupt_requested !== true) throw new Error("Unexpected stop receipt");
+            if (stillRecovering()) reportStop("Stop requested. Waiting for confirmation…");
+          } catch (_) {
+            stopping = false;
+            if (stillRecovering()) reportStop("Stop unconfirmed. Still checking the turn. You can retry Stop.");
+          } finally {
+            wake?.();
+          }
+        }
+        turn.requestInterrupt = requestInterrupt;
         page?.addEventListener("visibilitychange", visibilityChanged);
         try {
           while (current() && !signal.aborted) {
@@ -35925,7 +35982,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             if (!current() || signal.aborted) break;
             if (page?.hidden || resumed) continue;
             if (snap?.found) lastSeen = Date.now();
-            if (snap?.status === "failed" || snap?.status === "interrupted") {
+            if (snap?.status === "interrupted" && snap.done === true && matchesTurn(snap)
+                && snap.turn.error === "prompt_interrupted") {
+              return { ok: false, aborted: true, error: "stopped" };
+            }
+            if (snap?.status === "failed" || snap?.status === "interrupted" || snap?.status === "cancelled") {
               return { ok: false, error: snap.turn?.error === "daemon_restarted"
                 ? "The daemon restarted and interrupted this turn." : snap.turn?.error || snap.status };
             }
@@ -35946,6 +36007,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             await wait();
           }
         } finally {
+          if (turn.requestInterrupt === requestInterrupt) delete turn.requestInterrupt;
           page?.removeEventListener("visibilitychange", visibilityChanged);
         }
         return { ok: false, error: "Lost connection to the running turn. Check the thread before retrying." };
@@ -36808,7 +36870,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       stream.focus({ preventScroll: true });
       jumpToLatest();
     });
-    draft.addEventListener("input", () => {
+    draft.addEventListener("input", (event) => {
+      const turn = window.__fwWorkingTurn;
+      if (turn?.pendingDraftSteer && (event.isTrusted || turn.pendingDraftSteer.text !== draft.value)) {
+        delete turn.pendingDraftSteer;
+      }
       inline.value = draft.value;
       updateGoalClarity();
       syncRunningComposerButtons();
@@ -37176,7 +37242,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           return fail(err.message || "Could not create thread");
         }
       }
-      if (opts?.route && opts.route !== window.__fwComposerSnapshot().route && !createdProject) {
+      if (opts?.followUp && (stayTargetId !== window.__fwActiveChatThreadId || window.__fwCurrentT3?.())) {
+        return fail("Thread changed. Review the queued prompt.");
+      }
+      if (opts?.route && opts.route !== window.__fwComposerSnapshot(opts.followUp).route && !createdProject) {
         return fail("Destination changed. Review the queued prompt.");
       }
       const originThreadId = String(stayTargetId || window.__fwActiveChatThreadId || "");
@@ -37205,7 +37274,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       return Promise.resolve(submitComposer(undefined, {
         promptId, skipNlRoute: true, skipEnsureThread: true, livePrompt: promptText, displayText: userEntry.row.dataset?.rawMessage, receipt,
         sideChat: opts?.sideChat, afterSendPaint, project: createdProject,
-        targetThreadId: stayTargetId || undefined, attachments,
+        targetThreadId: stayTargetId || undefined, attachments, followUp: opts?.followUp,
       })).then((result) => {
         if (result?.ok || result?.aborted) {
           receipt.textContent = result.aborted ? "Stopped" : "Sent";
@@ -37315,10 +37384,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     window.__fwOrchDispatchPrompt = dispatchLiveOrchPrompt;
     // Any thread busy (background pollers back off) vs. the thread on screen (composer, follow-up queue).
     window.__fwOrchIsRunning = () => Boolean(window.__fwWorkingTurns?.size || demoRunning || liveDispatchKeys.size);
+    window.__fwOrchIsPreparingHere = () => liveDispatchKeys.has(_fwViewedTurnKey()) && !window.__fwWorkingTurn;
     window.__fwOrchIsRunningHere = () => Boolean((typeof liveRunning === "function" ? liveRunning() : liveRunning) || demoRunning || liveDispatchKeys.has(_fwViewedTurnKey()));
 
     const STEER_STATE_WAITING = "waiting to be read";
-    const STEER_STATE_FOLLOW_UP = "turn ended · sent next";
+    const STEER_STATE_FOLLOW_UP = "turn ended · queued";
     const STEER_STATE_UNSENT = "not delivered · kept in queue";
     // Steer the running turn via POST /v1/prompt/steer. The CLI reads steers between turns,
     // so any steer the turn could not read is returned to the follow-up queue, never dropped.
@@ -37344,10 +37414,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (steerEntry && steerEntry.steerStateEl) steerEntry.steerStateEl.textContent = label;
       };
       const sq = window.__fwSteerQueue;
+      const intent = sq?.rememberSteer?.(promptId, threadKey, requestId);
       const keepAsFollowUp = (label, steerId) => {
         setSteerState(label);
-        if (steerId) sq?.addLateSteer(promptId, threadKey, text, steerId);
-        else sq?.addFollowUp(threadKey, text, { front: true });
+        if (steerId) sq?.addLateSteer(promptId, threadKey, text, steerId, undefined, requestId);
+        else sq?.addFollowUp(threadKey, text, { recovered: true, intent });
       };
       if (demo) return true;
       if (!promptId) {
@@ -37364,9 +37435,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ prompt_id: promptId, message: text, requestId })
       }).then(async (resp) => {
-        const data = resp && resp.ok ? await resp.json().catch(() => null) : null;
-        if (!data || !data.ok || !data.steer) {
-          if (resp?.status === 409 || resp?.status === 413) {
+        const data = await resp?.json?.().catch(() => null);
+        const steer = data?.steer;
+        if (steer && !sq?.matchesReceipt?.(data, promptId, requestId)) return uncertain();
+        if (!resp?.ok || data?.ok !== true || !steer) {
+          const rolledBack = resp?.status === 503 && data?.error?.code === "steer_store_unavailable";
+          if (rolledBack || resp?.status === 409 || resp?.status === 413) {
             const retainedInComposer = typeof opts?.onRetainDraft === "function" || !queuedId;
             setSteerState(resp.status === 413
               ? (retainedInComposer ? "not delivered · message too large · kept in composer" : "Not sent · message too large")
@@ -37386,14 +37460,44 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           return false;
         }
         if (data.delivery === "next_turn") {
-          keepAsFollowUp(STEER_STATE_FOLLOW_UP, data.steer.id);
+          keepAsFollowUp(STEER_STATE_FOLLOW_UP, steer.id);
           return true;
         }
-        if (sq) sq.trackSteer(promptId, threadKey, data.steer.id);
+        if (turn?.acceptedSteers?.has(steer.id)) setSteerState("accepted by Codex");
+        else if (turn) (turn.steerLabels ??= new Map()).set(steer.id, setSteerState);
+        if (sq) sq.trackSteer(promptId, threadKey, steer.id);
         return true;
       }).catch(uncertain);
     }
-    window.__fwOrchSteer = steerActiveTurn;
+    window.__fwOrchSteer = (message, queuedId) => queuedId
+      ? steerActiveTurn(message, queuedId)
+      : steerComposerDraft(message);
+
+    // The composer stays editable until the daemon answers. Only its original turn
+    // and unchanged draft may clear it, even after a switch or a second Enter.
+    async function steerComposerDraft(message) {
+      const turn = window.__fwWorkingTurn;
+      const thread = window.__fwActiveChatThreadId;
+      const submitted = draft.value;
+      if (turn?.pendingDraftSteer?.text === submitted) return;
+      const intent = { text: submitted };
+      if (turn) turn.pendingDraftSteer = intent;
+      let retain = false;
+      try {
+        const accepted = await steerActiveTurn(message, undefined, { onRetainDraft: () => { retain = true; } });
+        const currentTurn = window.__fwWorkingTurn;
+        if (!retain && draft.value === submitted && window.__fwActiveChatThreadId === thread
+            && (!turn || turn.pendingDraftSteer === intent) && (!currentTurn || currentTurn === turn)
+            && !window.__fwCurrentT3?.()) {
+          draft.value = inline.value = "";
+          updateGoalClarity();
+          syncRunningComposerButtons();
+        }
+        return accepted;
+      } finally {
+        if (turn?.pendingDraftSteer === intent) delete turn.pendingDraftSteer;
+      }
+    }
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -37404,10 +37508,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
       const t3 = window.__fwCurrentT3?.();
       if (t3) {
-        if (await sendT3Draft(t3, message) && window.__fwCurrentT3() === t3 && draft.value.trim() === message) {
-          draft.value = inline.value = "";
-          updateGoalClarity();
-        }
+        await sendT3Draft(t3, message, undefined, [draft, inline]);
         return;
       }
       // With Ad-Hoc on, a send while a prompt runs starts its own thread instead of steering it.
@@ -37419,7 +37520,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           return;
         }
         if (!message) return;
-        const submittedDraft = message;
         if (typeof window.__fwHandleNlModelRoute === "function") {
           const rActive = window.__fwHandleNlModelRoute(message);
           if (rActive && rActive.matched) {
@@ -37434,17 +37534,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             message = rActive.trailingPrompt;
           }
         }
-        let retainDraft = false;
-        await steerActiveTurn(message, undefined, {
-          onRetainDraft: () => { retainDraft = true; }
-        });
-        const currentDraft = draft.value.trim();
-        if (!retainDraft && currentDraft === submittedDraft) {
-          draft.value = "";
-          inline.value = "";
-          updateGoalClarity();
-          syncRunningComposerButtons();
-        }
+        await steerComposerDraft(message);
         return;
       }
       if (!message && (demo || !state.attachments.length)) return;
@@ -37609,24 +37699,41 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     renderAttachments();
   });
 
-  window.__fwComposerSnapshot = () => ({
+  window.__fwComposerSnapshot = (followUp = false) => ({
     thread: String(window.__fwActiveChatThreadId || ""),
     route: JSON.stringify([window.__fwMainConsoleRoute?.get?.(), window.__fwMainConsoleRoute?.stayInConsole?.(),
       window.__fwPromptRouting, window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId)?.id,
-      composerIntent(), $("composerEnv")?.value, $("orchDecision")?.value, state.delegation]),
+      composerIntent(), $("composerEnv")?.value, $("orchDecision")?.value, state.delegation,
+      ...(followUp ? [getAskClarify(), state.mode, !!window.__fwSaveBacklogOn,
+        window.FW_PROJECTS_API?.forThread?.(window.__fwActiveChatThreadId)?.target] : [])]),
     uploads: state.attachmentUploads,
     attachments: state.attachments.slice()
   });
   window.__fwHasComposerAttachments = () => Boolean(state.attachmentUploads || state.attachments.length);
 
-  async function sendT3Draft(chat, message, attachments) {
+  async function sendT3Draft(chat, message, attachments, inputs = []) {
     const owner = window.__fwAttachmentDraft?.() || state;
     const sent = (attachments ?? owner.attachments).slice();
-    let ok = false;
-    try { ok = Boolean(await window.__fwReplyT3(chat, message, sent)); }
-    catch (_) { return false; }
-    if (ok && sent.length) removeAttachments(sent, owner);
-    return ok;
+    const pref = window.__fwSteerQueuePref?.();
+    const mode = pref === "queue" || pref === "steer" ? pref : "auto";
+    const submitted = inputs.map(input => input.value);
+    // A user can retype the same text before the receipt arrives.
+    let edited = false;
+    const markEdited = () => { edited = true; };
+    for (const input of inputs) input.addEventListener?.("input", markEdited);
+    try {
+      if (await window.__fwReplyT3(chat, message, sent, mode) !== true) return false;
+    } catch (_) { return false; }
+    finally {
+      for (const input of inputs) input.removeEventListener?.("input", markEdited);
+    }
+    if (sent.length) removeAttachments(sent, owner);
+    if (!edited && submitted[0]?.trim() === message && window.__fwCurrentT3()?.id === chat.id
+        && inputs.every((input, i) => input.value === submitted[i])) {
+      for (const input of inputs) input.value = "";
+      updateGoalClarity();
+    }
+    return true;
   }
 
   window.__fwAttachmentsUploading = () => Boolean(state.attachmentUploads);
@@ -38315,6 +38422,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   let activePromptAbort = null;
   // A live turn owns its abort controller, so stopping one thread never cancels another thread's request.
   function stopActivePrompt(turn) {
+    if (turn?.requestInterrupt) {
+      void turn.requestInterrupt();
+      return true;
+    }
     const controller = turn ? turn.abortController : activePromptAbort;
     if (!controller || (!turn && controller.ownerThread !== String(window.__fwActiveChatThreadId || ""))) return false;
     try { controller.abort(); } catch (_) {}
@@ -38347,11 +38458,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
     if (t3) {
       const input = fromOrbit ? $("orbitPromptInput") : ta;
-      const ok = await sendT3Draft(t3, prompt, sentAttachments);
-      if (ok && window.__fwCurrentT3() === t3 && input?.value.trim() === prompt) {
-        input.value = "";
-        updateGoalClarity();
-      }
+      const ok = await sendT3Draft(t3, prompt, sentAttachments, input ? [input] : []);
       return { ok, handled: true };
     }
     if (!prompt) prompt = "Review the attached files.";
@@ -38399,6 +38506,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const env = $("composerEnv").value;
     if (!submitOpts?.adhoc) {
       project ??= window.FW_PROJECTS_API?.forThread?.(stayTargetId || window.__fwActiveChatThreadId);
+    }
+    if (submitOpts?.followUp && project?.mainThreadId && project.mainThreadId !== stayTargetId) {
+      return { ok: false, error: "Project thread changed. Review the queued prompt." };
     }
     let sel = project?.target ? { ...project.target, resolvedModel: project.target.model }
       : project?.mainThreadId ? { provider: "Auto", model: "Auto", effort: "Auto" } : resolveComposerSelection();
@@ -38452,6 +38562,15 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const sendBtn = adhocDispatch ? null : $("composerSendBtn");
     const liveTurn = adhocDispatch ? null : liveTurnFor(activePromptId);
     const ac = liveTurn?.abortController || new AbortController();
+    function stoppedResult() {
+      if (ownsView()) {
+        $("composerOutputMeta").textContent = "Live Prompter · Stopped";
+        $("composerOutputBody").textContent = "Stopped by user.";
+        showToast("Prompt stopped");
+      }
+      if (typeof pcAppendLog === "function") pcAppendLog("INFO", "events", "Live prompt stopped by user");
+      return { ok: false, aborted: true, error: "stopped" };
+    }
     if (!adhocDispatch && !liveTurn) {
       ac.ownerThread = String(replyThreadId || "");
       activePromptAbort = ac;
@@ -38609,7 +38728,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           // Ordinary chats: the daemon saves the prompt and its reply or error in the thread.
           ...(submitOpts?.livePrompt && replyThreadId && !project?.mainThreadId && !submitOpts?.sideChat
             ? { log_in_thread: true } : {}),
-          ...(submitOpts?.sideChat ? { ad_hoc: false, save_to_backlog: false } : {}),
+          ...(submitOpts?.sideChat || submitOpts?.followUp ? { ad_hoc: false, save_to_backlog: false } : {}),
           attachments: attachmentsPayload,
         };
       // Auto previews are informational. Only a saved custom route pins the preview.
@@ -38648,7 +38767,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           if (accepted.prompt_id !== activePromptId || accepted.thread_id !== replyThreadId) throw new Error("Unexpected turn receipt");
           liveTurn.accepted = true;
         }
-        const data = await liveTurn.recoverReply(prompt, ac.signal);
+        const data = await liveTurn.recoverReply(prompt, ac.signal, submitOpts?.receipt);
         if (ac.signal.aborted) throw ac.signal.reason;
         return { resp: { ok: data.ok }, data };
       };
@@ -38661,6 +38780,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         // exception, change the user's default or re-read the current composer.
         promptBody = inlinePromptBody(promptBody);
       }, recover);
+      if (data?.ok === false && data.aborted === true) return stoppedResult();
       if (!resp.ok || !data.ok) {
         const rawErr = data && data.error;
         const errMsg = (rawErr && typeof rawErr === "object")
@@ -38725,15 +38845,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       return Object.assign({}, data, { prompt_id: data.prompt_id || activePromptId, replyProjectId,
         routedFromAuto: promptPayload.provider === "auto" });
     } catch (err) {
-      if (err && err.name === "AbortError") {
-        if (ownsView()) {
-          $("composerOutputMeta").textContent = "Live Prompter · Stopped";
-          $("composerOutputBody").textContent = "Stopped by user.";
-          showToast("Prompt stopped");
-        }
-        if (typeof pcAppendLog === "function") pcAppendLog("INFO", "events", "Live prompt stopped by user");
-        return { ok: false, aborted: true, error: "stopped" };
-      }
+      if (err?.name === "AbortError" && ac.signal.aborted) return stoppedResult();
       const msg = err && err.message ? err.message : "network_error";
       if (ownsView()) {
         $("composerOutputMeta").textContent = "Live Prompter · Offline";
@@ -44255,6 +44367,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   function hydrateFromLive(data, opts) {
     if (fwDemoActive() || fwSyntheticSnapshot(data)) return;
     hydrateDelegatePreference(data?.toggles);
+    ossSwitch.hydrate(data?.toggles);
     renderFallbackModels(data);
     const forceRender = !!(opts && opts.force);
     if (!forceRender && shouldSkipBackgroundHydrate()) {
@@ -58897,7 +59010,14 @@ function delegatePreview(value, skipTelemetry = false) {
   if (text.startsWith("{")) {
     try {
       const data = JSON.parse(text);
+      const obj = data && typeof data.result === "object" && data.result !== null ? data.result : data;
       if (typeof data.result === "string" && data.result.trim()) return data.result.trim();
+      if (obj && typeof obj.response === "string") {
+        if (obj.response.trim()) return obj.response.trim();
+        if ("status" in obj || "usage" in obj || "conversation_id" in obj) {
+          return skipTelemetry ? "" : "Empty response";
+        }
+      }
       if (skipTelemetry && ("duration_api_ms" in data || "stop_reason" in data)) return "";
     } catch (_) {
       if (skipTelemetry && /^\{\s*"(duration_api_ms|stop_reason)"\s*:/.test(text)) return "";
@@ -59469,16 +59589,36 @@ function subsCardPreview(item) {
       if (output?.ok) return output;
     }
     const fallback = await fwReadThread(threadId);
-    if (!fallback.ok) return null;
-    const data = await fallback.json();
-    const t = data.thread || data;
+    if (fallback.ok) {
+      const data = await fallback.json();
+      const t = data.thread || data;
+      return {
+        ...t, ok: true, thread_id: t.thread_id || t.id || threadId,
+        title: t.title || fallbackThread?.title || threadId,
+        status: t.status || "unknown", children: t.children || [],
+        messages: (data.messages || t.messages || []).map(m => ({
+          role: m.role || "assistant", time: m.created_at || m.time || null, content: m.text || m.content || ""
+        }))
+      };
+    }
+    const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
+    const delRes = await fetch(V1_ROUTES.getDelegatesId.replace("{id}", encodeURIComponent(threadId)), {
+      credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(4000)
+    }).catch(() => null);
+    if (!delRes || !delRes.ok) return null;
+    const delData = await delRes.json();
+    const d = delData.delegate || delData;
+    const summary = delegatePreview(d.summary);
     return {
-      ...t, ok: true, thread_id: t.thread_id || t.id || threadId,
-      title: t.title || fallbackThread?.title || threadId,
-      status: t.status || "unknown", children: t.children || [],
-      messages: (data.messages || t.messages || []).map(m => ({
-        role: m.role || "assistant", time: m.created_at || m.time || null, content: m.text || m.content || ""
-      }))
+      ...d, ok: true, thread_id: d.id || threadId,
+      parent_thread_id: d.parent_thread_id || fallbackThread?.parent_thread_id,
+      title: d.title || d.role || fallbackThread?.title || d.id || threadId,
+      status: agentStatus(d),
+      summary,
+      started_at: d.started_at || d.created_at || fallbackThread?.started_at,
+      completed_at: d.updated_at || fallbackThread?.completed_at,
+      children: [],
+      messages: summary ? [{ role: "assistant", time: d.updated_at || null, content: summary }] : []
     };
   }
 
@@ -64769,6 +64909,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         const tid = threadMatch[1];
         return '<button type="button" class="fw-md-thread-chip" data-fw-thread-id="' + escHtml(tid) + '" title="Open thread ' + escHtml(tid) + '">' + label + '</button>';
       }
+      if (window.fwThreadMedia?.parseDocument?.(href.replace(/&amp;/g, "&"))) {
+        return '<button type="button" class="fw-md-file-chip" data-fw-doc="' + href + '">' + label + '</button>';
+      }
       if (/^file:\/\//i.test(href)) {
         return '<span class="fw-md-file-chip" title="' + href + '">' + label + '</span>';
       }
@@ -64939,13 +65082,48 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     for (const item of t.items) if (item?.steerId) seenSteerIds.add(item.steerId);
   }
   const pendingSweeps = new Map();
+  // Steer receipts and turn-end drains can arrive in either order, after navigation.
+  const steerIntents = new Map();
+  function captureIntent() {
+    const snapshot = window.__fwComposerSnapshot?.(true);
+    return { thread: snapshot?.thread ?? String(window.__fwActiveChatThreadId || ""), route: snapshot?.route };
+  }
+  function matchesReceipt(data, target, requestId) {
+    const steer = data?.steer;
+    return !!target && !!requestId && steer?.target_id === target && steer.requestId === requestId &&
+      typeof steer.id === "string" && !!steer.id.trim() && ["active_turn", "next_turn"].includes(data.delivery);
+  }
+  function rememberSteer(promptId, key, requestId) {
+    const intent = captureIntent();
+    if (promptId && requestId && threadKeyOf(intent.thread) === threadKeyOf(key)) {
+      steerIntents.set(requestId, { promptId, intent });
+      if (steerIntents.size > MAX_TRACKED_PROMPTS * MAX_QUEUED_FOLLOWUPS) {
+        steerIntents.delete(steerIntents.keys().next().value);
+      }
+    }
+    return intent;
+  }
+  function matchesIntent(key, item) {
+    const now = captureIntent();
+    if (window.__fwCurrentT3?.() || !now.thread || now.thread !== key ||
+        item.intent?.thread !== now.thread || item.intent.route !== now.route) {
+      const t = bucket(key);
+      t.paused = true;
+      t.pauseReason = "route";
+      persist();
+      refresh();
+      toast("Queue paused. Restore the original thread and composer settings before resuming.");
+      return false;
+    }
+    return true;
+  }
   const SWEEP_REQUEST_MS = 12000;
   const SWEEP_RETRY_MS = 1000;
   const MAX_SWEEP_RETRY_MS = 30000;
   const MAX_STEER_ACK_IDS = 16;
   const endedPrompts = new Set();
   let itemSeq = 0;
-  let draining = false;
+  const drainingThreads = new Set();
   const delivering = new Set();
   const queuedAttachments = new Map();
   let lastRenderSig = "";
@@ -65011,7 +65189,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
   // Effective action for a message sent while a turn runs: "steer" or "queue".
   function effectiveMode(text) {
-    if (!isRunHere()) return "queue";
+    if (!isRunHere() || window.__fwOrchIsPreparingHere?.()) return "queue";
     if (hasAttachmentsNow()) return "queue";
     if (sendMode !== "auto") return sendMode;
     if (typeof window.__fwOrchSteer !== "function") return "queue";
@@ -65090,8 +65268,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const hasAttach = hasAttachmentsNow();
     const uploading = attachmentsUploadingNow();
     const effective = effectiveMode();
+    const preparing = window.__fwOrchIsPreparingHere?.();
     const sig = [
-      key, running, runHere, hasText, hasAttach, uploading, sendMode, effective,
+      key, running, runHere, preparing, hasText, hasAttach, uploading, sendMode, effective,
       t.paused, t.pauseReason || "",
       t.items.map((i) => i.id + ":" + (delivering.has(i.id) ? 1 : 0) + ":" + (hasMissingAttachments(i) ? 1 : 0)).join(",")
     ].join("|");
@@ -65114,6 +65293,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       hint.textContent = hasAttach
         ? "Another thread is running · attachments queue here"
         : "Another thread is running · Enter queues here";
+    } else if (preparing) {
+      hint.textContent = "Starting turn ? Enter queues here";
     } else if (hasAttach) {
       hint.textContent = uploading
         ? "Uploading attachments…"
@@ -65125,16 +65306,16 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         ? "Enter steers the running turn"
         : "Enter queues after this turn";
     }
-    const canSteerFn = typeof window.__fwOrchSteer === "function";
+    const canSteerFn = typeof window.__fwOrchSteer === "function" && !preparing;
     if (hasAttach) {
-      const canSteerTextOnly = runHere && hasText && canSteerFn;
+      const canSteerTextOnly = runHere && hasText && canSteerFn && !uploading;
       altBtn.hidden = !canSteerTextOnly;
       altBtn.textContent = "Steer text only ↪";
       altBtn.title = "Send only the text into the running turn and keep attachments in the composer";
       altBtn.disabled = !canSteerTextOnly;
     } else {
       const altSteers = runHere && effective === "queue" && canSteerFn;
-      altBtn.hidden = !runHere;
+      altBtn.hidden = !runHere || preparing;
       altBtn.textContent = altSteers ? "Steer now ↪" : "Queue instead";
       altBtn.title = altSteers ? "Send this message into the running turn" : "Run this message after the turn finishes";
       altBtn.disabled = !hasText;
@@ -65142,8 +65323,11 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
     qHead.hidden = !t.items.length;
     const needsReattach = t.pauseReason === "reattach" || t.items.some(hasMissingAttachments);
+    const reason = needsReattach ? "re-attach file before resuming"
+      : t.pauseReason === "route" ? "restore original thread and composer settings"
+      : t.items.some(i => i.failed) ? "delivery unconfirmed · check thread before resuming" : "paused";
     qTitle.textContent = t.paused
-      ? ("Queued messages (" + t.items.length + ") · " + (needsReattach ? "re-attach file before resuming" : "paused after stop"))
+      ? ("Queued messages (" + t.items.length + ") · " + reason)
       : "Queued messages (" + t.items.length + ")";
     qResume.hidden = !t.paused;
     qList.replaceChildren();
@@ -65164,7 +65348,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       sendNow.className = "fw-sq-mini";
       const hasEntryAttach = Boolean(entry.attachmentMeta?.length);
       sendNow.textContent = (runHere && !hasEntryAttach) ? "Send now (Steer)" : "Send now";
-      sendNow.disabled = delivering.has(entry.id) || missing || (running && (!runHere || hasEntryAttach));
+      sendNow.disabled = idx !== 0 || delivering.has(entry.id) || missing || (running && (preparing || !runHere || hasEntryAttach));
       if (delivering.has(entry.id)) sendNow.textContent = "Sending…";
       sendNow.addEventListener("click", () => sendItemNow(key, entry.id));
       const rm = document.createElement("button");
@@ -65214,34 +65398,48 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       toast("Finish the attachment draft before sending a queued message");
       return;
     }
-    const picked = bucket(key).items.find(item => item.id === itemId);
-    if (!picked || delivering.has(itemId) || key !== currentKey()) return;
+    const picked = bucket(key).items[0];
+    if (picked?.id !== itemId || delivering.has(itemId) || key !== currentKey() || !matchesIntent(key, picked)) return;
     if (hasMissingAttachments(picked)) {
       toast("Re-attach file before resuming");
       return;
     }
     if (!isRunActive()) return runFollowUp(key, picked);
     if (!isRunHere() || picked.attachmentMeta?.length) return;
-    if (picked.sideId) window.__fwSideChat?.steer(key, picked.sideId);
+    if (window.__fwOrchIsPreparingHere?.()) return;
+    // A turn-end drain can beat the POST response. Keep the exact target on
+    // the original item until either response accounts for this operation.
+    picked.steerPromptId = window.__fwWorkingTurn?.promptId;
+    delivering.add(itemId);
+    persist();
+    refresh();
+    let accepted;
+    try {
+      accepted = picked.sideId
+        ? await window.__fwSideChat?.steer(key, picked.sideId)
+        : await window.__fwOrchSteer?.(picked.text, picked.id);
+    } catch { accepted = false; }
+    finally { delivering.delete(itemId); }
+    if (!bucket(key).items.includes(picked)) return;
+    if (accepted) takeItem(key, itemId);
     else {
-      delivering.add(itemId);
-      refresh();
-      let accepted;
-      try { accepted = await window.__fwOrchSteer?.(picked.text, picked.id); }
-      catch { accepted = false; }
-      finally { delivering.delete(itemId); }
-      if (!accepted) {
-        picked.failed = true;
-        bucket(key).paused = true;
-        persist();
-        refresh();
-        return;
-      }
+      picked.failed = true;
+      bucket(key).paused = true;
+      persist();
     }
-    takeItem(key, itemId);
     refresh();
   }
 
+  // Both the POST and drain can recover the same queued steer. Keep its exact
+  // position, and append unrelated steers behind messages already waiting.
+  function placeFollowUp(t, entry, promptId, requestId) {
+    const source = promptId ? t.items.findIndex(i => i.steerPromptId === promptId &&
+      (i.id === requestId || (entry.sideId && i.sideId === entry.sideId))) : -1;
+    if (source >= 0) {
+      entry.intent = t.items[source].intent ?? entry.intent;
+      t.items[source] = entry;
+    } else t.items.push(entry);
+  }
   function addFollowUp(threadKey, text, opts) {
     const clean = String(text || "").trim();
     const attachments = Array.isArray(opts?.attachments) ? opts.attachments.slice() : [];
@@ -65250,22 +65448,19 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (steerId && seenSteerIds.has(steerId)) return true;
     const t = bucket(threadKey);
     // Recovered steers bypass the cap: a user's steering message is never dropped.
-    if (!steerId && !(opts && opts.front) && t.items.length >= MAX_QUEUED_FOLLOWUPS) return false;
+    if (!steerId && !opts?.recovered && t.items.length >= MAX_QUEUED_FOLLOWUPS) return false;
     const meta = attachments.map((a) => ({
       name: String((typeof a === "string" ? a : a?.name) || "file"),
       size: Number(a?.size || 0)
     }));
     const entry = newItem(clean, steerId, meta);
+    entry.intent = steerId ? opts?.intent : opts?.intent ?? captureIntent();
     if (opts?.sideId) entry.sideId = opts.sideId;
     if (attachments.length) queuedAttachments.set(entry.id, attachments);
-    if (opts && opts.front) {
-      const firstPlain = t.items.findIndex((i) => !i.steerId);
-      t.items.splice(firstPlain < 0 ? t.items.length : firstPlain, 0, entry);
-    } else {
-      t.items.push(entry);
-    }
+    const original = steerId && t.items.slice();
+    placeFollowUp(t, entry, opts?.promptId, opts?.requestId);
     if (!persist() && steerId) {
-      t.items.splice(t.items.indexOf(entry), 1);
+      t.items = original;
       queuedAttachments.delete(entry.id);
       seenSteerIds.delete(steerId);
       return false;
@@ -65274,10 +65469,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     scheduleDrain();
     return true;
   }
-  function addLateSteer(promptId, threadKey, text, steerId, sideId) {
-    const saved = addFollowUp(threadKey, text, { front: true, steerId, sideId });
+  function addLateSteer(promptId, threadKey, text, steerId, sideId, requestId) {
+    const original = steerIntents.get(requestId);
+    const intent = original?.promptId === promptId ? original.intent : undefined;
+    const saved = addFollowUp(threadKey, text, { steerId, sideId, requestId, promptId, intent });
     // Keep the message across empty drains. Only the daemon can request an acknowledgement.
-    return sweep(promptId, threadKey, saved ? [] : [{ id: steerId, message: text }]);
+    return sweep(promptId, threadKey, saved ? [] : [{ id: steerId, message: text, requestId }]);
   }
   function trackSteer(promptId, threadKey, steerId) {
     if (!promptId || !steerId) return;
@@ -65287,7 +65484,11 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   function collect(state, steers, requiresAck) {
     for (const steer of steers) {
       if (!steer?.id || !steer.message) continue;
-      state.found.set(steer.id, steer.message);
+      const requestId = steer.requestId || steer.request_id || state.found.get(steer.id)?.requestId;
+      const original = steerIntents.get(requestId);
+      const intent = state.found.get(steer.id)?.intent ??
+        (original?.promptId === state.promptId ? original.intent : undefined);
+      state.found.set(steer.id, { message: steer.message, requestId, intent });
       if (requiresAck) state.ackIds.add(steer.id);
     }
   }
@@ -65295,7 +65496,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (!promptId) return;
     let state = pendingSweeps.get(promptId);
     if (!state) {
-      state = { threadKey: threadKeyOf(threadKey), found: new Map(), ackIds: new Set(), delay: SWEEP_RETRY_MS };
+      state = { promptId, threadKey: threadKeyOf(threadKey), found: new Map(), ackIds: new Set(), delay: SWEEP_RETRY_MS };
       pendingSweeps.set(promptId, state);
     }
     if (Array.isArray(drained)) collect(state, drained, ackRequired);
@@ -65350,18 +65551,18 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (!found.size && !ackIds.size) return drained;
     const t = bucket(threadKey);
     const entries = [];
-    for (const [id, message] of found) {
+    const original = t.items.slice();
+    for (const [id, { message, requestId, intent }] of found) {
       if (seenSteerIds.has(id)) continue;
+      const sideId = window.__fwSideChat?.recover(threadKey, id, requestId, promptId);
       const item = newItem(String(message), id);
-      const sideId = window.__fwSideChat?.recover(threadKey, id);
+      item.intent = intent;
       if (sideId) item.sideId = sideId;
+      placeFollowUp(t, item, promptId, requestId);
       entries.push(item);
     }
-    const firstPlain = t.items.findIndex((i) => !i.steerId);
-    const at = firstPlain < 0 ? t.items.length : firstPlain;
-    t.items.splice(at, 0, ...entries);
     if (!persist()) {
-      t.items.splice(at, entries.length);
+      t.items = original;
       for (const item of entries) seenSteerIds.delete(item.steerId);
       if (state.delay === SWEEP_RETRY_MS) toast("Could not save queued steers. Retrying.");
       return false;
@@ -65369,7 +65570,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     found.clear();
     if (entries.length) {
       refresh();
-      toast("Steer arrived after the turn ended · sending it next");
+      toast("Steer arrived after the turn ended · queued");
       scheduleDrain();
     }
     // Only acknowledge the snapshot persisted above. New arrivals wait for the next sweep.
@@ -65388,7 +65589,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
 
   async function runFollowUp(key, item) {
-    if (delivering.has(item.id) || key !== currentKey()) return;
+    if (delivering.has(item.id) || key !== currentKey() || bucket(key).items[0] !== item) return;
+    if (typeof matchesIntent === "function" && !matchesIntent(key, item)) return;
     const attachments = typeof queuedAttachments !== "undefined" ? (queuedAttachments.get(item.id) || []) : [];
     if (item.attachmentMeta?.length && !attachments.length) {
       const t = bucket(key);
@@ -65407,11 +65609,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     try {
       result = await window.__fwOrchDispatchPrompt?.(item.text, {
         sideChat: !!side, queued: true, skipEnsureThread: true, skipNlRoute: true,
-        targetThreadId: window.__fwActiveChatThreadId, attachments, promptId: item.id
+        targetThreadId: key, followUp: true, route: item.intent?.route, attachments, promptId: item.id
       });
     } catch { result = null; }
     delivering.delete(item.id);
-    if (result?.ok === true && !result.aborted) {
+    if (result?.ok === true && !result.aborted && !result.networkError && !result.detached && !result.ad_hoc
+        && (!result.thread_id || result.thread_id === key) && (!result.prompt_id || result.prompt_id === item.id)) {
       takeItem(key, item.id);
       if (typeof queuedAttachments !== "undefined") {
         const released = queuedAttachments.get(item.id);
@@ -65434,9 +65637,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   async function tryDrain() {
     const key = currentKey();
     const t = store.threads[key];
-    if (!t || !t.items.length || t.paused || draining || isRunActive() || window.__fwHasComposerAttachments?.()) return;
+    if (!t || !t.items.length || t.paused || drainingThreads.has(key) || isRunActive() || window.__fwHasComposerAttachments?.()) return;
     if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-    draining = true;
+    drainingThreads.add(key);
     let delay = DRAIN_SETTLE_MS;
     const head = t.items[0];
     try {
@@ -65471,7 +65674,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         refresh();
       }
     } finally {
-      window.setTimeout(() => { draining = false; }, delay);
+      window.setTimeout(() => drainingThreads.delete(key), delay);
     }
   }
   function scheduleDrain() {
@@ -65509,6 +65712,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       refresh();
       return;
     }
+    // A restored legacy item or an unattributed daemon recovery needs explicit consent.
+    for (const item of t.items) item.intent ??= captureIntent();
+    if (t.items.length && !matchesIntent(currentKey(), t.items[0])) return;
     t.paused = false;
     t.pauseReason = t.items.some(hasMissingAttachments) ? "reattach" : "";
     persist();
@@ -65522,9 +65728,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     draft.dispatchEvent(new Event("input", { bubbles: true }));
     return text;
   }
-  function queueDraft(text, attachments) {
-    if (addFollowUp(currentKey(), text, attachments?.length ? { attachments } : undefined)) {
-      toast("Queued (#" + bucket(currentKey()).items.length + ") · sends when the turn finishes");
+  function queueDraft(intent, text, attachments) {
+    const key = threadKeyOf(intent.thread);
+    if (addFollowUp(key, text, { attachments, intent })) {
+      toast("Queued (#" + bucket(key).items.length + ")");
       return;
     }
     if (text) {
@@ -65534,24 +65741,18 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     toast("Queue is full (" + MAX_QUEUED_FOLLOWUPS + ") · message kept in the composer");
   }
   altBtn.addEventListener("click", () => {
-    if (hasAttachmentsNow()) {
-      if (!isRunHere() || typeof window.__fwOrchSteer !== "function") return;
-      const text = takeDraft();
-      if (!text) return;
-      window.__fwOrchSteer(text);
-      refresh();
-      return;
-    }
-    const steersNow = effectiveMode() === "queue" && isRunHere() && typeof window.__fwOrchSteer === "function";
-    const text = takeDraft();
+    if (attachmentsUploadingNow()) return;
+    const text = draft.value.trim();
     if (!text) return;
-    if (steersNow) window.__fwOrchSteer(text);
-    else queueDraft(text);
+    if (effectiveMode() === "queue" && isRunHere() && typeof window.__fwOrchSteer === "function"
+        && !window.__fwOrchIsPreparingHere?.()) {
+      window.__fwOrchSteer(text);
+    } else if (!hasAttachmentsNow()) queueDraft(captureIntent(), takeDraft());
     refresh();
   });
 
   form.addEventListener("submit", (ev) => {
-    if (!isRunActive()) return;
+    if (!isRunActive() || window.__fwCurrentT3?.()) return;
     const hasAttach = hasAttachmentsNow();
     const hasText = Boolean((draft.value || "").trim());
     if (!hasText && !hasAttach) return;
@@ -65569,11 +65770,12 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       toast("Queue is full (" + MAX_QUEUED_FOLLOWUPS + ") · message kept in the composer");
       return;
     }
+    const intent = captureIntent();
     const attachments = hasAttach && typeof window.__fwTakeComposerAttachments === "function"
       ? window.__fwTakeComposerAttachments()
       : [];
     if (!hasText && !attachments.length) return;
-    queueDraft(takeDraft(), attachments);
+    queueDraft(intent, takeDraft(), attachments);
   }, true);
   draft.addEventListener("input", render);
 
@@ -65594,9 +65796,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     if (d.stopped) {
       bucket(key).paused = true;
       bucket(key).pauseReason = "";
-    } else if (!d.offline && store.threads[key] && !store.threads[key].items.some(i => i.failed || hasMissingAttachments(i))) {
-      store.threads[key].paused = false;
-      store.threads[key].pauseReason = "";
     }
     persist();
     refresh();
@@ -65651,7 +65850,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   window.__fwSteerQueueMode = () => effectiveMode();
   window.__fwSteerQueuePref = () => sendMode;
   window.__fwSteerQueue = {
-    addFollowUp, addLateSteer, trackSteer, sweep, currentKey, isRunHere,
+    addFollowUp, addLateSteer, rememberSteer, matchesReceipt, trackSteer, sweep, currentKey, isRunHere,
     render: () => { render(); if (needsActivePoll()) scheduleRunPoll(); else stopRunPoll(); },
     tryDrain, onStateChange, isPolling: () => runPollTimer !== null
   };
@@ -65793,7 +65992,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const notes = Array.isArray(data?.notes) ? data.notes.filter(n =>
         typeof n?.text === "string" && typeof n.id === "string") : [];
       for (const n of notes) {
-        if (n.state === "Running" || n.state === "Sending") n.state = "Failed";
+        if (n.state === "Running" || n.state === "Sending") {
+          n.state = n.action === "Steer" ? "Delivery unknown · check thread" : "Failed";
+        }
       }
       threads.set(key, { notes, draft: typeof data?.draft === "string" ? data.draft : "" });
     }
@@ -65823,6 +66024,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const cleanId = String(note.id || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
       note.requestId = "side_" + (cleanId || Date.now().toString(36));
     }
+    let awaitingReceipt = false;
     update(key, note.id, "Sending");
     try {
       if (action === "Queue") {
@@ -65830,22 +66032,55 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         update(key, note.id, "Queued");
         return;
       }
-      const prompt = queue.isRunHere() && (window.__fwWorkingTurn?.promptId || window.__fwActivePromptId);
+      const turn = window.__fwWorkingTurns ? window.__fwWorkingTurns.get(key) : window.__fwWorkingTurn;
+      const sameTurn = queue.isRunHere() && (!turn?.threadId || turn.threadId === key);
+      const legacy = !window.__fwWorkingTurns && !turn && window.__fwOrchRunningThreadId === key;
+      const prompt = sameTurn && (turn?.promptId || (legacy && window.__fwActivePromptId));
       if (!prompt && !window.__fwActiveChatThreadId) throw Error();
+      note.steerPromptId = prompt || "";
+      save("thread:" + key, thread(key));
+      awaitingReceipt = true;
+      queue.rememberSteer?.(prompt, key, note.requestId);
       const target = prompt ? { prompt_id: prompt } : { thread_id: key };
       const response = await fetch("/v1/prompt/steer", {
         method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...target, message: note.text, requestId: note.requestId })
       });
-      const data = response.ok && await response.json();
-      if (data?.ok !== true || !data.steer?.id) throw Error();
-      note.steerId = data.steer.id;
-      if (prompt && data.delivery === "next_turn") {
-        queue.addLateSteer(prompt, key, note.text, data.steer.id, note.id);
-      } else if (prompt) queue.trackSteer(prompt, key, data.steer.id);
-      update(key, note.id, data.delivery === "next_turn" ? "Queued" : "Steered");
-    } catch { update(key, note.id, "Failed"); }
+      const data = await response.json().catch(() => null);
+      if (!response.ok || data?.ok !== true) {
+        awaitingReceipt = !(data?.ok === false || [400, 403, 404, 409, 413, 422, 429].includes(response.status) ||
+          (response.status === 503 && data?.error?.code === "steer_store_unavailable"));
+        throw Error();
+      }
+      if (!queue.matchesReceipt(data, prompt || key, note.requestId)) throw Error();
+      const id = data.steer.id;
+      // A turn-end drain may already have moved this note back into the queue.
+      if (note.state !== "Sending") return note.steerId === id;
+      note.steerId = id;
+      if (data.delivery === "next_turn") {
+        if (prompt) queue.addLateSteer(prompt, key, note.text, id, note.id, note.requestId);
+        update(key, note.id, "Queued");
+      } else {
+        // Queue admission and provider acknowledgement are separate events.
+        update(key, note.id, "Sent");
+        if (prompt && turn?.promptId === prompt) {
+          const accepted = () => {
+            if (note.steerId === id && note.state === "Sent") update(key, note.id, "Steered");
+          };
+          if (turn.acceptedSteers?.has(id)) accepted();
+          else (turn.steerLabels ??= new Map()).set(id, accepted);
+        }
+        if (prompt) queue.trackSteer(prompt, key, id);
+      }
+      return true;
+    } catch {
+      if (note.state === "Sending") {
+        update(key, note.id, awaitingReceipt ? "Delivery unknown · check thread" : "Failed");
+        if (note.steerPromptId) queue.trackSteer(note.steerPromptId, key, note.requestId);
+      }
+      return false;
+    }
   }
   function render() {
     const key = active;
@@ -65918,13 +66153,17 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     addNote(text);
     list.scrollTop = list.scrollHeight;
     return true;
-  }, recover(key, steerId) {
-    const note = thread(key).notes.find(n => n.steerId === steerId);
-    if (note) update(key, note.id, "Queued");
+  }, recover(key, steerId, requestId, promptId) {
+    const note = thread(key).notes.find(n => n.steerId === steerId ||
+      (requestId && n.requestId === requestId && n.steerPromptId === promptId));
+    if (note) {
+      note.steerId = steerId;
+      update(key, note.id, "Queued");
+    }
     return note?.id;
   }, steer(key, id) {
     const note = thread(key).notes.find(n => n.id === id);
-    if (note) deliver(key, note, "Steer");
+    if (note && note.state !== "Sending") return deliver(key, note, "Steer");
   }};
   sync();
   open(read("open") === true);
@@ -67671,7 +67910,11 @@ function fwRecentWork(host, work) {
     if (poll && response.status === 304) return null;
     if (poll) poll.etag = response.headers?.get("ETag");
     const data = await response.json();
-    if (!response.ok) throw new Error(data.error?.code || data.error || "T3 unavailable");
+    if (!response.ok) {
+      const error = new Error(data?.error?.code || data?.error || "T3 unavailable");
+      error.status = response.status;
+      throw error;
+    }
     return data;
   }
   function t3List(id, labels, empty) {
@@ -69541,14 +69784,14 @@ function fwRecentWork(host, work) {
       const data = await t3Request(chat.path + "?max_chars=" + T3_MESSAGE_PAGE_CHARS, null, chat.signal, poll);
       if (currentT3() !== chat) return;
       if (data === null) {
-        if (srcTagEl) srcTagEl.textContent = "T3";
+        if (srcTagEl) srcTagEl.textContent = chat.deliveryLabel || "T3";
         return;
       }
       if (!Array.isArray(data.messages)) throw new Error("Missing T3 transcript");
       chat.thread.parent_thread_id = data.parent_thread_id || chat.thread.parent_thread_id;
       const messages = data.messages.map(m => t3ExpandedMessage(chat, m));
       const snapshot = JSON.stringify([messages, data.traces || [], data.subagents || [], data.subagents_total ?? null, data.subagents_truncated === true, chat.thread.parent_thread_id]);
-      if (srcTagEl) srcTagEl.textContent = "T3";
+      if (srcTagEl) srcTagEl.textContent = chat.deliveryLabel || "T3";
       if (chat.snapshot !== snapshot) {
         paintNativeT3(chat, {
           messages, snapshot, traces: data.traces,
@@ -69652,8 +69895,64 @@ function fwRecentWork(host, work) {
   }
 
   window.__fwCurrentT3 = currentT3;
-  window.__fwReplyT3 = async (chat, message, attachments = []) => {
-    if (currentT3() !== chat || chat.sending || (!message && !attachments.length)) return false;
+  // Keep only the digest and opaque request identity between reloads.
+  // A lost response is always followed by a receipt lookup, never a new send.
+  const pendingT3Replies = new Set();
+  const uncertainT3Replies = new Map();
+  const MAX_UNCERTAIN_T3_REPLIES = 32;
+  const T3_RECEIPTS = "orbis.t3.pending.v1";
+  let restoredT3Receipts = false;
+  function restoreT3Receipts() {
+    if (restoredT3Receipts) return;
+    try {
+      const entries = JSON.parse(sessionStorage.getItem(T3_RECEIPTS) || "[]");
+      if (Array.isArray(entries)) for (const pair of entries.slice(-MAX_UNCERTAIN_T3_REPLIES)) {
+        if (!Array.isArray(pair)) continue;
+        const [digest, row] = pair;
+        if (typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest)
+            && typeof row?.id === "string" && /^[a-f0-9-]{32,36}$/.test(row.id)
+            && typeof row.legacy === "boolean" && !uncertainT3Replies.has(digest)) {
+          const scope = typeof row.scope === "string" && /^[a-f0-9]{64}$/.test(row.scope) ? row.scope : undefined;
+          uncertainT3Replies.set(digest, { id: row.id, legacy: row.legacy, scope });
+        }
+      }
+      restoredT3Receipts = true;
+    } catch { /* Restricted webviews keep their receipts in memory. */ }
+  }
+  function rememberT3Receipt(key, receipt) {
+    if (receipt) uncertainT3Replies.set(key, receipt);
+    else uncertainT3Replies.delete(key);
+    try {
+      const entries = [...uncertainT3Replies].filter(([id]) => /^[a-f0-9]{64}$/.test(id));
+      if (entries.length) sessionStorage.setItem(T3_RECEIPTS, JSON.stringify(entries));
+      else sessionStorage.removeItem(T3_RECEIPTS);
+    } catch { /* No prompt text or upload names go to storage. */ }
+  }
+  async function t3ReceiptDigest(value) {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+  function checkUnconfirmedT3(key) {
+    const notice = "Delivery unconfirmed. Check T3 before retrying. Only clear this receipt if you have checked the conversation. Your draft will stay here.";
+    if (typeof window.confirm !== "function") window.alert(notice);
+    else if (window.confirm(notice + " Clear the receipt without sending?")) rememberT3Receipt(key, null);
+    return false;
+  }
+  function t3DeliveryLabel(result, id) {
+    if (result?.accepted !== true || (result.source !== undefined && result.source !== "t3")
+        || (result.thread_id !== undefined && result.thread_id !== id)) return "";
+    if (result.delivery === undefined || result.delivery === "accepted") return "T3 · Accepted";
+    if (result.source !== "t3" || result.thread_id !== id) return "";
+    switch (result.delivery) {
+      case "steered": return "T3 · Steered";
+      case "queued": return "T3 · Queued";
+      case "started": return "T3 · Started";
+      default: return "";
+    }
+  }
+
+  window.__fwReplyT3 = async (chat, message, attachments = [], mode = "auto") => {
+    if (currentT3() !== chat || chat.sending || pendingT3Replies.has(chat.id) || (!message && !attachments.length)) return false;
     const uploadIds = attachments.map(item => item?.upload_id);
     if (uploadIds.some(id => !id)) {
       window.alert("T3 needs uploaded files. Remove the attachment and try a smaller PNG or JPEG.");
@@ -69663,22 +69962,91 @@ function fwRecentWork(host, work) {
       window.alert("Wait for the T3 conversation to load before replying.");
       return false;
     }
+    pendingT3Replies.add(chat.id);
     chat.sending = true;
+    chat.deliveryLabel = "";
+    if (srcTagEl) srcTagEl.textContent = "T3";
+    let key, receipt, retry, label;
     try {
-      const payload = uploadIds.length ? { message, upload_ids: uploadIds } : { message };
-      const result = await t3Request(chat.path + "/send", payload, AbortSignal.timeout(T3_SEND_TIMEOUT_MS));
-      if (result.accepted !== true) throw new Error("unconfirmed");
-      if (currentT3() === chat) {
-        if (srcTagEl) srcTagEl.textContent = "T3 · Sent";
-        refreshNativeT3(chat);
+      key = JSON.stringify([chat.id, mode, message, uploadIds]);
+      // Reload may restore the words but lose the original uploads or send mode.
+      // Retain the original receipt when explicitly sending a different version.
+      let scope = JSON.stringify([chat.id, message]);
+      if (typeof TextEncoder === "function" && crypto.subtle?.digest) {
+        [key, scope] = await Promise.all([t3ReceiptDigest(key), t3ReceiptDigest(scope)]);
+        if (currentT3() !== chat) return false;
+        restoreT3Receipts();
       }
-      return true;
+      retry = uncertainT3Replies.get(key);
+      if (retry?.legacy) return checkUnconfirmedT3(key);
+      if (!retry && [...uncertainT3Replies.values()].some(row => row.scope === scope)) {
+        const notice = "A delivery with the same text and a different send mode or attachment is unconfirmed. Check T3 first.";
+        if (typeof window.confirm !== "function") {
+          window.alert(notice);
+          return false;
+        }
+        if (!window.confirm(notice + " Send this version as a new message?") || currentT3() !== chat) return false;
+      }
+      if (!retry && uncertainT3Replies.size >= MAX_UNCERTAIN_T3_REPLIES) {
+        window.alert("There are 32 unconfirmed T3 sends. Check an earlier draft before sending more.");
+        return false;
+      }
+      receipt = retry || {
+        id: crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint8Array(16)),
+          byte => byte.toString(16).padStart(2, "0")).join(""),
+        legacy: false, scope,
+      };
+      rememberT3Receipt(key, receipt);
+      const payload = uploadIds.length ? { message, upload_ids: uploadIds } : { message };
+      const send = body => t3Request(chat.path + "/send", body, AbortSignal.timeout(T3_SEND_TIMEOUT_MS));
+      let result;
+      try {
+        result = await send({ ...payload, mode, client_request_id: receipt.id, ...(retry ? { retry_only: true } : {}) });
+      } catch (err) {
+        // A legacy daemon rejects unknown fields before dispatch. It cannot
+        // deduplicate an uncertain submission, including after a reload.
+        if (mode !== "auto" || retry || err.status !== 400 || err.message !== "invalid_request") throw err;
+        receipt.legacy = true;
+        rememberT3Receipt(key, receipt);
+        result = await send(payload);
+      }
+      label = t3DeliveryLabel(result, chat.id);
+      if (!label) throw new Error("unconfirmed");
+      rememberT3Receipt(key, null);
     } catch (err) {
-      if (currentT3() === chat) window.alert(/^(attachment_not_found|invalid_attachment|uploads_forbidden|uploads_unavailable)$/.test(err?.message)
-        ? "T3 couldn't access the upload. Remove and reattach the file before sending."
-        : "Delivery unconfirmed. Check T3 before retrying.");
+      const badUpload = /^(attachment_not_found|invalid_attachment|uploads_forbidden|uploads_unavailable)$/.test(err?.message);
+      const rejected = err?.status === 400 && err.message === "invalid_request";
+      const refusal = {
+        t3_runtime_restricted: "T3 declined this thread’s access level. Send from the thread in T3.",
+        t3_thread_not_sendable: "T3 cannot accept this send mode right now. Check for a pending question, or choose Auto or Queue.",
+        t3_send_unavailable: "T3 could not start the send. Check the local T3 connection and try again.",
+        t3_local_runtime_unavailable: "The local T3 connection changed. Reconnect and try again.",
+        t3_state_unavailable: "Orbis could not check for an open T3 question. Reconnect and try again.",
+        t3_send_journal_unavailable: "Orbis could not record this send. Check local storage and T3 before retrying.",
+        t3_request_conflict: "The saved request belongs to a different message. Check T3 before sending again.",
+      };
+      const reason = Object.hasOwn(refusal, err?.message) ? refusal[err.message] : "";
+      if (!retry && receipt && (badUpload || rejected || reason)) rememberT3Receipt(key, null);
+      if (currentT3() === chat) {
+        if (retry && (err?.message === "t3_receipt_missing" || err?.message === "t3_delivery_unconfirmed"
+            || err?.message === "t3_request_conflict" || rejected || badUpload)) return checkUnconfirmedT3(key);
+        window.alert(reason || (badUpload
+          ? "T3 couldn't access the upload. Remove and reattach the file before sending."
+          : rejected ? "T3 rejected this request. Check the send mode and draft."
+          : "Delivery unconfirmed. Check T3 before retrying."));
+      }
       return false;
-    } finally { chat.sending = false; }
+    } finally {
+      pendingT3Replies.delete(chat.id);
+      chat.sending = false;
+    }
+    if (currentT3() === chat) {
+      chat.deliveryLabel = label;
+      if (srcTagEl) srcTagEl.textContent = label;
+      refreshNativeT3(chat);
+      try { window.showToast?.(label); } catch { /* A display failure cannot undo acceptance. */ }
+    }
+    return true;
   };
 
   const adhocViewKey = (a) => [a.id, a.status, a.updated_at_ms || ""].join("|");
@@ -69846,7 +70214,14 @@ function fwRecentWork(host, work) {
     try {
       const threadUrl = "/v1/threads/" + encodeURIComponent(tid) + "?max_bytes=" + maxBytes + (cursor ? "&cursor=" + encodeURIComponent(cursor) : "");
       const fetchInit = ctrl ? { credentials: "same-origin", signal: ctrl.signal } : { credentials: "same-origin" };
-      const resp = await fetch(threadUrl, fetchInit);
+      let resp = await fetch(cursor ? threadUrl + "&include_delegates=0" : threadUrl, fetchInit);
+      if (cursor && resp.status === 400) {
+        // Older daemons reject unknown keys. Retry only that error with the same page and deadline.
+        const problem = await resp.json().catch(() => null);
+        if (activeThreadId !== tid || (ctrl && loadThread._abort !== ctrl)) return;
+        if (timedOut) throw new Error("timeout");
+        if (problem?.error?.code === "unknown_query_parameter") resp = await fetch(threadUrl, fetchInit);
+      }
       if (ctrl && loadThread._abort !== ctrl) return;
       if (!resp.ok) {
         if (cursor && resp.status === 409) {
@@ -69880,10 +70255,15 @@ function fwRecentWork(host, work) {
         (window.__fwThreadClearEpoch = window.__fwThreadClearEpoch || new Map()).set(String(tid), marker);
         if (!msgs.length && known) { known.snippet = ""; known.preview = ""; }
       }
-      const delegates = Array.isArray(data.delegates) ? data.delegates : [];
+      const unavailable = data.delegates_unavailable === true || data.subagents_unavailable === true;
+      const delegates = Array.isArray(data.delegates) ? data.delegates
+        : Array.isArray(data.subagents) ? data.subagents : null;
+      // A cursor page can omit the parent snapshot. An explicit [] is authoritative.
+      const keepDelegates = prevTid === tid && (unavailable || (!!cursor && !delegates));
       work = { ...(thread.status || thread.state ? thread : work), messages: msgs };
       last = msgs.at(-1);
-      renderConversation(tid, thread, msgs, delegates, false, data.traces || thread.traces);
+      renderConversation(tid, thread, msgs, unavailable ? [] : delegates || [], false, data.traces || thread.traces,
+        null, { keepDelegates, unavailable });
       const olderCursor = data.has_more === true && typeof data.older_cursor === "string" && data.older_cursor ? data.older_cursor : null;
       if (olderCursor && tsDirect && typeof document !== "undefined" && typeof document.createElement === "function") {
         const olderBar = document.createElement("div");
@@ -69909,7 +70289,8 @@ function fwRecentWork(host, work) {
       if (!cursor && localThreadsCache.has(String(tid))) {
         const localThr = (allThreads || []).find((t) => String(t && (t.thread_id || t.id) || "") === String(tid));
         const localMsgs = localThreadsCache.get(String(tid)) || [];
-        if (ts) renderConversation(tid, localThr || {}, localMsgs, []);
+        if (ts) renderConversation(tid, localThr || {}, localMsgs, [], false, localThr?.traces, null,
+          { keepDelegates: prevTid === tid, unavailable: true });
         return;
       }
       if (!cursor) {
@@ -70044,7 +70425,12 @@ function fwRecentWork(host, work) {
       if (orchTitleEl) orchTitleEl.textContent = loadedIsMain ? MAIN_CONSOLE_TITLE : (thread.title || thread.name || MAIN_CONSOLE_TITLE);
       if (srcTagEl) srcTagEl.textContent = thread.source || thread.connector || "Native";
       const targetStream = (isDockedOrch && orchStream) ? orchStream : streamEl;
-      if (!msgs.length && !delegates.length) {
+      // Reuse the live nodes, including any delegate events received since the last page.
+      const existing = subMeta.keepDelegates && targetStream.querySelector(":scope > .fw-subthreads-tray");
+      const priorTray = existing && existing.dataset.threadId === String(tid) ? existing : null;
+      const priorCards = priorTray ? targetStream.querySelectorAll(":scope > .fw-chat-subagent-card") : [];
+      const unavailable = subMeta.unavailable || (priorTray && targetStream.querySelector(":scope > .fw-delegates-unavailable"));
+      if (!msgs.length && !delegates.length && !priorTray && !unavailable) {
         if (loadedIsMain) { restoreMainConsoleView(); return; }
         window.fwSubthreadsTray?.render(targetStream, tid, [], subthreadTrayOptions(isT3, subMeta));
         targetStream.innerHTML = '<div class="fw-gemini-empty"><div class="fw-gemini-sub">' + esc(thread.title || "Thread") + '</div><div class="live-empty-note">No messages recorded yet.</div></div>';
@@ -70052,7 +70438,7 @@ function fwRecentWork(host, work) {
       }
       bindT3WakeLinks(targetStream);
       // Built before the stream is cleared so a focused filter keeps its caret.
-      const tray = window.fwSubthreadsTray?.render(targetStream, tid, delegates, subthreadTrayOptions(isT3, subMeta));
+      const tray = priorTray || window.fwSubthreadsTray?.render(targetStream, tid, delegates, subthreadTrayOptions(isT3, subMeta));
       targetStream.replaceChildren();
       window.fwSubthreadsTray?.mount(targetStream, tray);
       if (isT3 && thread.parent_thread_id) {
@@ -70077,7 +70463,16 @@ function fwRecentWork(host, work) {
         if (m.expandable && onExpand) row.appendChild(window.fwThreadTranscript.expandControl(m, onExpand));
         targetStream.appendChild(row);
       });
-      delegates.filter(isInlineSubagent).forEach(d => targetStream.appendChild(chatSubagentCard(d, isT3)));
+      if (unavailable) {
+        const note = document.createElement("div");
+        note.className = "live-empty-note fw-delegates-unavailable";
+        note.setAttribute("role", "status");
+        note.textContent = priorTray && !priorTray.hidden
+          ? "Subthreads unavailable. Showing last known activity." : "Subthreads unavailable.";
+        targetStream.appendChild(note);
+      }
+      if (priorTray) targetStream.append(...priorCards);
+      else delegates.filter(isInlineSubagent).forEach(d => targetStream.appendChild(chatSubagentCard(d, isT3)));
       for (const rec of window.__fwFailedAttachmentRecoveries?.values() || []) {
         if (rec.threadKey !== String(tid) || !rec.message) continue;
         const row = window.__fwCreateChatEntry(targetStream, "system", "Send failed", rec.message, {}, { main: loadedIsMain });
@@ -70089,6 +70484,10 @@ function fwRecentWork(host, work) {
 
   // Only a running or waiting card counts up. Any other status shows its last known duration.
   function subagentOpener(d, isT3) {
+    const delegateId = d.id || d.run_id || d.thread_id;
+    if (!isT3 && delegateId && typeof window.__fwOpenSubagentInspector === "function") {
+      return () => window.__fwOpenSubagentInspector(delegateId);
+    }
     return isT3 && d.child_thread_id
       ? () => loadThread("t3:" + d.child_thread_id, null, { id: d.child_thread_id, title: d.title, model: d.model })
       : openInspector;

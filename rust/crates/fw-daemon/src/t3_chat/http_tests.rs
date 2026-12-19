@@ -53,7 +53,7 @@ mod t3_chat_pagination {
                 CREATE TABLE orchestration_v2_projection_messages(
                     message_id TEXT PRIMARY KEY,thread_id,role,created_at TEXT,payload_json);
                 CREATE INDEX thread_created ON orchestration_v2_projection_messages(thread_id,created_at,message_id);
-                CREATE TABLE orchestration_v2_projection_runs(thread_id,ordinal,status);
+                CREATE TABLE orchestration_v2_projection_runs(thread_id,ordinal,status,completed_at);
                 CREATE TABLE orchestration_v2_projection_subagents(
                     subagent_id,thread_id,status,updated_at,payload_json,child_thread_id,completed_at);
                 CREATE TABLE orchestration_v2_projection_turn_items(

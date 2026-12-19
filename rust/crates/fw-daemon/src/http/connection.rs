@@ -307,8 +307,14 @@ impl LoopbackServer {
                 return;
             }
             if res == Resource::WebPrompt {
-                let Some(slot) = try_acquire_slot(&self.active_web_prompts, MAX_CONCURRENT_WEB_PROMPTS)
-                else {
+                let limit = match server::web_prompt_limit(self.toggles.as_ref()) {
+                    Ok(limit) => limit,
+                    Err(code) => {
+                        write_response(&mut stream, error(503, code));
+                        return;
+                    }
+                };
+                let Some(slot) = try_acquire_slot(&self.active_web_prompts, limit) else {
                     write_response(&mut stream, error(429, "prompt_busy"));
                     return;
                 };
@@ -318,7 +324,7 @@ impl LoopbackServer {
                         write_response(&mut stream, error(503, "threads_unavailable"));
                         return;
                     };
-                    match guard.try_lock_console_slot(MAX_CONCURRENT_WEB_PROMPTS) {
+                    match guard.try_lock_console_slot(limit) {
                         Ok(Some(lock)) => Some(lock),
                         Ok(None) => {
                             write_response(&mut stream, error(429, "prompt_busy"));

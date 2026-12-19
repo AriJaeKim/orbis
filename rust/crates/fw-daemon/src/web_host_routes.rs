@@ -665,12 +665,30 @@ fn respond_api_prompt_inner<'a>(
     let toggle_state = toggles.ok().flatten();
 
     turn.capture(config, submitted.as_deref(), req.project.as_deref(), &options);
+    let select_project_provider = |ids: &[String], requested: Option<&str>| {
+        crate::threads::project_assignment::select(ids, requested, |id| {
+            !toggle_unavailable
+                && (orchestrator || !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), id))
+                && (!config.is_some_and(|cfg| cfg.schedule_auto)
+                    || schedule_runner::admission::scheduled_allowed(id, managed.as_ref()))
+                && schedule_runner::admission::project_available(snap, id, orchestrator, now)
+        })
+    };
     // Decide before applying inline context, selecting an inline provider or requiring
     // an inline executor. Thread admission has already restored persisted pins.
     let is_auto = req.provider.as_deref().is_none_or(|p| p.trim().eq_ignore_ascii_case("auto"));
     if recovery.is_none() && let Some(input) = prompt_dispatch::automatic_delegate(
         &req, &options, is_auto, toggle_state.as_ref(), services, turn,
     ) {
+        // History assembly must authorize a concrete member of a restricted
+        // project. Keep the worker request Auto so placement still applies its
+        // own quotas, assignment checks and permitted fallbacks at launch.
+        if let Some(ids) = assignment {
+            req.provider = match select_project_provider(ids, req.provider.as_deref()) {
+                Ok(provider) => Some(provider),
+                Err(code) => return error(503, code),
+            };
+        }
         return prompt_dispatch::delegate_turn(input, req, &options, &admission, config, services, snap, turn);
     }
 
@@ -682,13 +700,7 @@ fn respond_api_prompt_inner<'a>(
     };
 
     if let Some(ids) = assignment {
-        let provider = match crate::threads::project_assignment::select(ids, req.provider.as_deref(), |id| {
-            !toggle_unavailable
-                && (orchestrator || !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), id))
-                && (!config.is_some_and(|cfg| cfg.schedule_auto)
-                    || schedule_runner::admission::scheduled_allowed(id, managed.as_ref()))
-                && schedule_runner::admission::project_available(snap, id, orchestrator, now)
-        }) {
+        let provider = match select_project_provider(ids, req.provider.as_deref()) {
             Ok(id) => id,
             Err(code) => return error(503, code),
         };
@@ -798,6 +810,7 @@ fn respond_api_prompt_inner<'a>(
         return vision_error_response(&vision_unavailable());
     }
 
+    let client_request_id = req.client_request_id.clone();
     turn.asynchronous = req.asynchronous;
     let touched_paths = req.touched_paths.clone();
     let (mut resolved, mut augmentation) = match prepare_prompt(
@@ -806,7 +819,7 @@ fn respond_api_prompt_inner<'a>(
         &raw_prompt,
         (core.len() > 0).then_some(original_len),
         &options,
-        auto_route_policy.as_ref(),
+        auto_route_policy.as_ref(), toggle_state.as_ref(),
         target,
         history_messages,
     ) {
@@ -827,6 +840,9 @@ fn respond_api_prompt_inner<'a>(
         Ok(message) => message,
         Err(response) => return response,
     };
+    if let Some(active) = turn.active.as_ref() {
+        active.bind_request(client_request_id, options.prompt_id.clone());
+    }
     if turn.asynchronous {
         if user_message.is_none() && turn.log.is_none() {
             return error(503, "thread_message_unavailable");
@@ -1168,15 +1184,26 @@ pub(crate) mod tests {
             &auth);
 
         let keyed = http_post("/v1/prompt",
-            br#"{"prompt":"ping","thread_id":" thread-1 ","record_in_thread":true,"client_request_id":"interrupt"}"#,
+            br#"{"prompt":"ping","thread_id":" thread-1 ","record_in_thread":true,"client_request_id":"interrupt","prompt_id":"pa"}"#,
             &auth);
         thread::scope(|scope| {
             let worker = scope.spawn(|| run(&keyed));
             ready.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(run(&prompt).status, 409);
+            let steer = http_post("/v1/prompt/steer",
+                br#"{"thread_id":"thread-1","message":"follow up","requestId":"correction","expectedRequestId":"interrupt","whenIdle":"reject"}"#, &auth);
+            assert_eq!(run(&steer).status, 200);
+            assert_eq!(config.prompt_steer_queue.drain("thread-1").len(), 1);
             assert_eq!(run(&http_post("/v1/threads/thread-1/interrupt", b"", "")).status, 401);
             assert_eq!(run(&http_post("/v1/threads/thread-2/interrupt", b"", &auth)).status, 409);
-            let interrupt = http_post("/v1/threads/thread-1/interrupt", b"", &auth);
+            let stop = |body| http_post("/v1/threads/thread-1/interrupt", body, &auth);
+            for invalid in [r#"{"expected_prompt_id":null}"#, r#"{"unknown":1}"#, r#"{"expected_prompt_id":"bad id"}"#] {
+                assert_eq!(run(&stop(invalid.as_bytes())).status, 400);
+            }
+            let stale = run(&stop(br#"{"expected_prompt_id":"previous"}"#));
+            assert_eq!(stale.status, 409);
+            assert_eq!(serde_json::from_slice::<Value>(&stale.body).unwrap()["error"]["code"], "interrupt_turn_mismatch");
+            let interrupt = stop(br#"{"expected_prompt_id":"pa"}"#);
             assert_eq!(run(&interrupt).status, 202);
             resume.send(()).unwrap();
             let response = worker.join().unwrap();
@@ -1187,7 +1214,7 @@ pub(crate) mod tests {
             );
             assert_eq!(run(&interrupt).status, 409);
             let retry = run(&http_post("/v1/prompt",
-                br#"{"prompt":"ping","thread_id":"thread-1","record_in_thread":true,"client_request_id":"interrupt"}"#,
+                br#"{"prompt":"ping","thread_id":"thread-1","record_in_thread":true,"client_request_id":"interrupt","prompt_id":"pa"}"#,
                 &auth));
             assert_eq!(retry.status, 409);
             assert_eq!(serde_json::from_slice::<Value>(&retry.body).unwrap()["replayed"], true);
@@ -6838,7 +6865,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         assert_eq!(queue.carry_over("pr_carry", "thr_carry"), 2);
         let carried = queue.list("thr_carry");
         let messages: Vec<&str> = carried.iter().map(|s| s.message.as_str()).collect();
-        assert_eq!(messages, ["first mid-turn", "second mid-turn", "thread steer"]);
+        assert_eq!(messages, ["thread steer", "first mid-turn", "second mid-turn"]);
         assert!(carried.iter().all(|s| s.target_id == "thr_carry"));
         assert!(queue.list("pr_carry").is_empty());
 

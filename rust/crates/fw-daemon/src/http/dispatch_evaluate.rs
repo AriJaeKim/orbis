@@ -37,6 +37,8 @@ enum Action {
 struct DispatchPlan {
     schema_version: u8,
     action: Action,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oss_reuse_check: Option<Value>,
     worker_role: &'static str,
     model_family: Option<ModelFamily>,
     model_id: Option<String>,
@@ -106,6 +108,7 @@ impl DispatchPlan {
             schema_version: SCHEMA_VERSION,
             action,
             worker_role,
+            oss_reuse_check: None,
             loopback_endpoint: None,
             model_family: decision.provider.map(family),
             model_id: decision.model.clone(),
@@ -234,13 +237,14 @@ pub(super) fn respond_dispatch_evaluate(
             Ok(policy) => policy.unwrap_or_default(),
             Err(_) => return Err(error(503, "auto_policy_unavailable")),
         };
-        let classified = admitted.classify_for_auto(store, &input.prompt, task.paths());
+        let risk_text = task.risk_text(&input.prompt, input.task_packet.as_ref());
+        let classified = admitted.classify_for_dispatch(store, &input.prompt, &risk_text, task.paths());
         let classification = classified.response.clone();
         let mut policy = AutoRoutePolicy::from_classification(&admitted, classified, None);
         if let Some(store) = store {
             match store
                 .frozen_security_flags()
-                .requires_confirmation(&input.prompt, task.paths())
+                .requires_confirmation(&risk_text, task.paths())
             {
                 Ok(confirm) => policy.requires_action_confirmation |= confirm,
                 Err((status, code)) => return Err(error(status, code)),
@@ -260,16 +264,16 @@ pub(super) fn respond_dispatch_evaluate(
         policy.apply_delegate_constraints(ml, &task);
         policy.task = Some(task.clone());
         let mut status = snap.status.clone();
-        let (rules, prefer) = match toggles.map(ToggleStore::load).transpose() {
-            Ok(Some(state)) => {
-                crate::runtime::overlay_persisted_pacing_modes(&mut status, &Value::Null, Some(&state));
-                policy.claude_ml_context_isolation = state.safety_guardrails.claude_ml_context_isolation;
-                (state.auto_routing_rules, state.prefer_local_colab_mesh_delegates)
-            }
-            Ok(None) => (crate::auto_task_routing::default_rules(), false),
-            Err(_) => return Err(error(503, "auto_routing_unavailable")),
-        };
+        let settings = toggles.map(ToggleStore::load).transpose()
+            .map_err(|_| error(503, "auto_routing_unavailable"))?.unwrap_or_default();
+        if toggles.is_some() {
+            crate::runtime::overlay_persisted_pacing_modes(&mut status, &Value::Null, Some(&settings));
+        }
         let snap = &Snapshot { status: &status, providers: snap.providers };
+        let reuse = crate::oss_reuse::directive(&settings, task.task_kind.requires_worktree(input.text_only));
+        policy.claude_ml_context_isolation = settings.safety_guardrails.claude_ml_context_isolation;
+        let rules = settings.auto_routing_rules;
+        let prefer = settings.prefer_local_colab_mesh_delegates;
         let rule = crate::auto_task_routing::resolve_task(&rules, &input.prompt, &policy);
         let mut decision = crate::web_host_routes::evaluate_worker(
             snap,
@@ -319,6 +323,7 @@ pub(super) fn respond_dispatch_evaluate(
             }
         }
         let mut plan = DispatchPlan::new(decision, &policy, &task, input.text_only);
+        plan.oss_reuse_check = reuse;
         plan.loopback_endpoint = endpoint;
         if matches!(plan.action, Action::Delegate) && let Err(denial) = admission {
             plan.hold_for(&denial);

@@ -254,16 +254,10 @@ fn place_admitted_delegate(
     let implicit_portable = !implicit_link || (requested_link && peer_export::filter(&mut input.clone()).is_ok());
     let mut local_rules = balance.prepared_project.is_some();
     if balance.prepared_project.is_none() && !explicit_text && input.text_only != Some(true) {
-        local_rules = svc.packet(&input.parent_thread_id, isolation.as_ref(), input.worktree.as_deref(),
-            &mut input.prompt, None).map_err(map_service_error)?;
-        if !balance.prompt_history.is_empty() {
-            let grounded = crate::web_host_routes::format_cli_prompt_with_history(
-                &input.prompt, balance.prompt_history,
-            );
-            if grounded.len() <= packet_prompt.len() + crate::context_packet::Audience::Delegate.bytes() {
-                input.prompt = grounded;
-            }
-        }
+        local_rules = svc.packet_with_history(
+            &input.parent_thread_id, isolation.as_ref(), input.worktree.as_deref(),
+            &mut input.prompt, None, balance.prompt_history,
+        ).map_err(map_service_error)?;
     }
     if input.prompt.len() > crate::runner::MAX_PROMPT_BYTES {
         return Err(error(400, "invalid_prompt"));
@@ -276,6 +270,7 @@ fn place_admitted_delegate(
     {
         return Err(error(409, "claude_ml_context_excluded"));
     }
+    let mut build = input.task_kind.is_some_and(|kind| kind.requires_worktree(false));
     let mut pinned = None;
     let text_only = packet_allowed && isolation.is_none() && input.worktree.is_none()
         && matches!(input.permission_mode, None | Some(PermissionMode::ReadOnly));
@@ -304,8 +299,9 @@ fn place_admitted_delegate(
                 .authorized_delegate_mode(&input.parent_thread_id, Some(mode), None)
                 .map_err(map_service_error)?;
         }
+        let risk_text = task.risk_text(&input.prompt, input.task_packet.as_ref());
         let (mut route_policy, admitted, classification) = policy
-            .authorize_auto_delegate(&input.parent_thread_id, &input.prompt, Some((&task, ml)), || {
+            .authorize_auto_delegate(&input.parent_thread_id, &input.prompt, Some((&task, &risk_text)), || {
                 let parent = svc
                     .get_thread(&input.parent_thread_id)
                     .map_err(|err| match err {
@@ -319,6 +315,7 @@ fn place_admitted_delegate(
             })
             .map_err(|(status, code)| error(status, code))?;
         if input.task_kind.is_none() {
+            build = crate::oss_reuse::is_build(&route_policy.category, &packet_prompt);
             task.task_kind = DispatchEvalRequest::inferred(&route_policy.category, task.paths()).task_kind;
         }
         if admitted.auto_adjust_capabilities {
@@ -665,6 +662,12 @@ fn place_admitted_delegate(
             "isolation": {"mode": "none"},
             "target_node": "local",
         }))));
+    }
+    if build && mode != PermissionMode::ReadOnly && input.text_only != Some(true)
+        && let Some(store) = toggles
+    {
+        let settings = store.load().map_err(|_| error(503, "auto_routing_unavailable"))?;
+        crate::oss_reuse::append(&mut input.prompt, &settings);
     }
     if let Some(paths) = input.touched_paths.as_deref().filter(|paths| !paths.is_empty()) {
         input.prompt.push_str("\nFile ownership (only these paths): ");

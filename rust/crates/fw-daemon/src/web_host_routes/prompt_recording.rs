@@ -73,6 +73,7 @@ pub(super) fn record_prompt<'a>(
                         store,
                         &thread,
                         resolved,
+                        raw_prompt,
                         frozen_bytes,
                         &mut generation,
                     ) {
@@ -372,7 +373,7 @@ mod tests {
     fn interrupted_admission_and_rejected_append_leave_history_unchanged() {
         let (root, cfg, _) = fixture();
         let active = cfg.begin_thread_prompt(ID).unwrap();
-        assert_eq!(cfg.interrupt_thread_prompt(ID).status, 202);
+        assert_eq!(cfg.interrupt_thread_prompt(ID, None).status, 202);
         assert_eq!(
             active
                 .record_run("never sent", Utc::now(), &mut false, |_| Ok(()))

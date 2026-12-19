@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub(super) mod live;
+
 impl StdCliPromptRunner {
     fn provider_auth(&self, program: &str) -> Result<Option<crate::t3_provider::Auth>, PromptError> {
         let quota = match (&self.path_override, self.codex_api_dir.as_deref()) {
@@ -71,6 +73,7 @@ impl CliPromptRunner for StdCliPromptRunner {
         let program;
         let mut resolved_model_override: Option<String> = None;
 
+        let live = live::current(request, effective_trace);
         let mut api_key = None;
         let mut auth = None;
         let (mut cmd, stdin_prompt): (Command, Option<String>) = if let Some(id) =
@@ -172,6 +175,9 @@ impl CliPromptRunner for StdCliPromptRunner {
             let (provider_program, mut direct_args) = build_cli_command_spec_for_mode(request, stream_json)?;
             program = provider_program;
             auth = self.provider_auth(program)?;
+            if live.is_some() {
+                direct_args = vec!["app-server".to_owned()];
+            }
             let scheduled_claude = self.scheduled && program == "claude";
             if scheduled_claude {
                 // Check once before selecting direct, Node, or Windows stdin shim arguments.
@@ -200,6 +206,9 @@ impl CliPromptRunner for StdCliPromptRunner {
                 ResolvedCliTarget::CmdShim(cmd_path) => {
                     let (_, mut stdin_args, stdin_prompt) =
                         build_cli_stdin_command_spec_for_mode(request, stream_json)?;
+                    if live.is_some() {
+                        stdin_args = direct_args;
+                    }
                     if scheduled_claude {
                         stdin_args.splice(..0, SCHEDULED_CLAUDE_ARGS.map(str::to_owned));
                     }
@@ -210,7 +219,11 @@ impl CliPromptRunner for StdCliPromptRunner {
             }
         };
 
-        prompt_budget::validate(&cmd, stdin_prompt.as_deref())?;
+        let live_prompt = live.as_ref().map(|_| format_cli_prompt_with_history(&request.prompt, &request.history));
+        prompt_budget::validate(&cmd, live_prompt.as_deref().or(stdin_prompt.as_deref()))?;
+        if live.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
 
         // Image references for providers without a native image flag are relative to
         // the upload directory. Attachment preparation stores them in one directory.
@@ -302,7 +315,7 @@ impl CliPromptRunner for StdCliPromptRunner {
 
         // An argv prompt is delivered by spawn. A piped prompt remains
         // recoverable until a writer can start sending it.
-        if stdin_prompt.is_none() {
+        if live.is_none() && stdin_prompt.is_none() {
             // Deliver EOF immediately, before waiting for provider output.
             drop(child.child_mut().stdin.take());
             handoff();
@@ -328,6 +341,9 @@ impl CliPromptRunner for StdCliPromptRunner {
             "status", &format!("Running {} CLI", request.provider), "", "running", 0,
         ).with_execution(route));
 
+        if let (Some(session), Some(prompt), Some(store)) = (live, live_prompt, effective_trace) {
+            return session.run(self, &mut child, request, prompt, store, started, handoff, image_base);
+        }
         let input = if let Some(prompt) = stdin_prompt {
             Some(write_input(child.child_mut().stdin.take(), prompt, handoff)?)
         } else {
@@ -703,97 +719,4 @@ fn activity_deadline(started: Instant, idle: Duration) -> Option<Instant> {
 }
 
 #[cfg(test)]
-mod input_tests {
-    use super::*;
-
-    #[test]
-    fn interactive_gemini_has_no_default_silence_or_activity_deadline() {
-        let started = Instant::now();
-        let runner = StdCliPromptRunner {
-            agy_timeout: resolve_cli_prompt_timeout(Duration::ZERO, None),
-            ..StdCliPromptRunner::new()
-        };
-        let default = runner.output_timeout("gemini");
-        assert_eq!(runner.output_timeout("agy"), default);
-        assert!(!runner.output_timeout("codex").is_zero());
-        assert_eq!(activity_deadline(started, default), None);
-        let explicit = StdCliPromptRunner::new().with_timeout(Duration::from_secs(180));
-        assert_eq!(explicit.output_timeout("agy"), Duration::from_secs(180));
-        assert!(activity_deadline(started, explicit.output_timeout("agy")).is_some());
-        assert!(activity_deadline(started, StdCliPromptRunner::for_scheduled().agy_timeout).is_some());
-    }
-
-    fn timeout(code: &'static str) -> PromptError {
-        PromptError::Timeout(code.into())
-    }
-
-    #[test]
-    fn missing_stdin_does_not_take_ownership() {
-        let result = write_input(None::<io::Sink>, "prompt".into(), &mut || panic!("no writer"));
-        assert!(matches!(result, Err(PromptError::Backend(code)) if code == "cli_stdin_unavailable"));
-    }
-
-    #[test]
-    fn partial_write_then_broken_pipe_cannot_report_success() {
-        struct ShortPipe(bool);
-        impl Write for ShortPipe {
-            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                if std::mem::replace(&mut self.0, true) {
-                    return Err(io::ErrorKind::BrokenPipe.into());
-                }
-                Ok(1)
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let wait = || Some(("cli_timeout", Duration::from_secs(2)));
-        let mut handed_off = false;
-        let input = write_input(Some(ShortPipe(false)), "complete prompt".into(), &mut || {
-            handed_off = true;
-        }).unwrap();
-        assert!(handed_off);
-        assert!(matches!(confirm_input(input, wait, timeout),
-            Err(PromptError::Backend(code)) if code == "cli_stdin_write_failed"));
-        let input = write_input(Some(io::sink()), "complete prompt".into(), &mut || {}).unwrap();
-        assert!(confirm_input(input, wait, timeout).is_ok());
-    }
-
-    #[test]
-    fn zero_exit_and_nonempty_output_do_not_hide_closed_stdin() {
-        // The test harness prints help and exits without reading stdin. No provider runs.
-        let mut cmd = Command::new(std::env::current_exe().unwrap());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = cmd
-            .arg("--help")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdin = child.stdin.take().unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success());
-        assert!(!output.stdout.is_empty());
-        let input = write_input(Some(stdin), "unread".into(), &mut || {}).unwrap();
-        let wait = || Some(("cli_timeout", Duration::from_secs(2)));
-        assert!(matches!(confirm_input(input, wait, timeout),
-            Err(PromptError::Backend(code)) if code == "cli_stdin_write_failed"));
-    }
-
-    #[test]
-    fn input_confirmation_obeys_deadline_and_interrupt() {
-        let (_tx, rx) = mpsc::sync_channel(1);
-        assert!(matches!(confirm_input(rx, || None, timeout),
-            Err(PromptError::Timeout(code)) if code == "cli_idle_timeout"));
-        let cfg = WebHostConfig::new();
-        let _active = cfg.begin_thread_prompt("interrupt").unwrap();
-        assert_eq!(cfg.interrupt_thread_prompt("interrupt").status, 202);
-        let (_tx, rx) = mpsc::sync_channel(1);
-        assert!(matches!(confirm_input(rx, || None, timeout),
-            Err(PromptError::InvalidInput(code)) if code == "prompt_interrupted"));
-    }
-}
+mod input_tests;

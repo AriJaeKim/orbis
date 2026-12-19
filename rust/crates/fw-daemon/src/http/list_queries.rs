@@ -15,18 +15,22 @@ pub(super) struct ThreadPageQuery {
     pub(super) max_rows: usize,
     pub(super) cursor: Option<String>,
     pub(super) preview: bool,
+    pub(super) include_delegates: bool,
 }
 
 pub(super) fn thread_page_query(query: Option<&str>) -> Result<Option<ThreadPageQuery>, &'static str> {
     let query = query.unwrap_or_default();
     if query == "full=1" { return Ok(None); }
     let mut preview = false;
+    let mut include_delegates = true;
     let mut max_bytes = None;
     let mut cursor = None;
     for pair in query.split('&').filter(|_| !query.is_empty()) {
         let Some((key, value)) = pair.split_once('=') else { return Err("invalid_query_parameter") };
         match key {
             "preview" if value == "1" && !preview => preview = true,
+            "include_delegates" if value == "0" && include_delegates => include_delegates = false,
+            "include_delegates" => return Err("invalid_query_parameter"),
             "max_bytes" => {
                 let parsed = value.parse::<usize>().map_err(|_| "invalid_thread_page_limit")?;
                 if !(1..=THREAD_PAGE_MAX_BYTES).contains(&parsed) || max_bytes.replace(parsed).is_some() {
@@ -41,13 +45,16 @@ pub(super) fn thread_page_query(query: Option<&str>) -> Result<Option<ThreadPage
             _ => return Err("unknown_query_parameter"),
         }
     }
+    if !include_delegates && (preview || cursor.is_none()) {
+        return Err("invalid_query_parameter");
+    }
     let (max_bytes, max_rows) = match (preview, max_bytes) {
         (true, Some(_)) => return Err("invalid_query_parameter"),
         (true, None) => (usize::MAX, 1),
         (false, Some(bytes)) => (bytes, usize::MAX),
         (false, None) => (THREAD_PAGE_MAX_BYTES, 20),
     };
-    Ok(Some(ThreadPageQuery { max_bytes, max_rows, cursor, preview }))
+    Ok(Some(ThreadPageQuery { max_bytes, max_rows, cursor, preview, include_delegates }))
 }
 
 pub(super) fn thread_tail_query(query: Option<&str>) -> Result<(usize, Option<String>), &'static str> {

@@ -113,7 +113,7 @@ fn prompt_dispatch_serve_one_unconfigured_inline_isolates_text_and_keeps_cli_his
     let server = LoopbackServer::bind(0, Some(bearer()))
         .unwrap()
         .with_web_host(web)
-        .with_toggle_store(toggles)
+        .with_toggle_store(toggles.clone())
         .with_auto_policy(AutoPolicyStore::new(&root))
         .with_live_services(delegate_guards::healthy());
     let (executor, transport) =
@@ -229,5 +229,17 @@ fn prompt_dispatch_serve_one_unconfigured_inline_isolates_text_and_keeps_cli_his
         "Summarize the notes",
     ] {
         assert_eq!(prompt.matches(marker).count(), 1, "{prompt}");
+    }
+    assert!(!prompt.contains("oss_reuse_check"));
+    for enabled in [true, false] {
+        toggles.apply_patch(&serde_json::from_value(json!({
+            "oss_reuse_check":enabled, "oss_reuse_licenses":["ISC"]
+        })).unwrap(), at(NOW).timestamp_millis()).unwrap();
+        send(false, if enabled { "build-on" } else { "build-off" }, "Implement a parser", 200);
+        let runs = stub.recorded_runs();
+        let plan = &runs.last().unwrap().plan;
+        let prompt = format!("{:?} {:?}", plan.stdin_prompt, plan.args);
+        assert_eq!(prompt.contains("oss_reuse_check"), enabled, "{prompt}");
+        assert_eq!(prompt.contains("ISC"), enabled, "{prompt}");
     }
 }

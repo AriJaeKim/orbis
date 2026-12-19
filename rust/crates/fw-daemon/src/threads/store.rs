@@ -390,6 +390,7 @@ impl ThreadStore {
         messages: Vec<ThreadMessage>,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, StoreError> {
+        let explicit_id = input.id.is_some();
         let id = match input.id {
             Some(id) => {
                 validate_id(&id)?;
@@ -407,6 +408,9 @@ impl ThreadStore {
         validate_model(&input.model)?;
         if let Some(project_id) = input.project_id.as_deref() {
             validate_project_id(project_id)?;
+        }
+        if explicit_id {
+            self.ensure_no_delegate_history(&id)?;
         }
         verify_dir_no_reparse(&self.clear_events_dir)?;
         // Drop orphaned clear state left by an earlier thread with this ID.
@@ -466,6 +470,7 @@ impl ThreadStore {
             Some(raw) => validate_title(raw)?,
             None => format!("Project: {project_id}"),
         };
+        self.ensure_no_delegate_history(&id)?;
         verify_dir_no_reparse(&self.clear_events_dir)?;
         for orphan in [
             self.clear_events_path(&id)?,

@@ -177,8 +177,8 @@
   }
   function parseDocument(raw) {
     let path = raw;
-    if (/^file:\/\/\//i.test(path)) {
-      try { path = decodeURIComponent(path.slice(7)); } catch { return null; }
+    if (/^file:\/\/\//i.test(path) || /^\/?[a-z]:\//i.test(path)) {
+      try { path = decodeURIComponent(path.replace(/^file:\/\//i, "")); } catch { return null; }
     }
     path = path.replace(/^\/(?=[a-z]:\/)/i, "");
     const match = /:([1-9]\d{0,7})$/.exec(path);
@@ -248,5 +248,26 @@
     parent.appendChild(button);
     return true;
   }
-  window.fwThreadMedia = Object.freeze({ append, documentLink, standalone, withUploads, appendInlineUploads, t3Attachments });
+  document.addEventListener?.("click", event => {
+    const button = event.target?.closest?.("button[data-fw-doc]");
+    if (!button) return;
+    const doc = parseDocument(button.dataset.fwDoc);
+    if (doc) viewDocument(button, doc);
+  });
+
+  // Only repair complete UTF-8 sequences misdecoded by Windows PowerShell.
+  // Keep valid Unicode and unrelated command output unchanged.
+  function shellText(command, text) {
+    if (!/\bpowershell(?:\.exe)?\b/i.test(command) || !/[\u00c3\u00c2\u00e2\u00f0]/.test(text)) return text;
+    const high = "\u20ac\u0081\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\u008d\u017d\u008f" +
+      "\u0090\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\u009d\u017e\u0178";
+    const sequence = /[\u00c3\u00c2\u00e2\u00f0][\x80-\xbf\u0152\u0153\u0160\u0161\u0178\u017d\u017e\u0192\u02c6\u02dc\u2013-\u2026\u2030\u2039\u203a\u20ac\u2122]{1,3}/g;
+    return text.replace(sequence, seq => {
+      const bytes = Array.from(seq, c => high.includes(c) ? 128 + high.indexOf(c) : c.charCodeAt(0));
+      try { return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(bytes)); }
+      catch { return seq; }
+    });
+  }
+
+  window.fwThreadMedia = Object.freeze({ append, documentLink, shellText, parseDocument, standalone, withUploads, appendInlineUploads, t3Attachments });
 })();
