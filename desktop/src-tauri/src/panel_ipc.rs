@@ -8,6 +8,8 @@
 use serde_json::Value;
 
 mod settings_put;
+mod monitoring;
+use monitoring::{EVENTS, SETTLEMENT, WATCH};
 
 use crate::daemon_client::{
     encode_json_body, request_object_client_deadline, DIAGNOSTICS_IO_DEADLINE, IO_DEADLINE, DaemonClientError, DaemonErrorCode, LocalApi,
@@ -51,6 +53,7 @@ fn memory_id(id: &str) -> bool {
 }
 
 fn matches_route(pattern: &str, route: &str) -> bool {
+    if matches!(pattern, EVENTS | SETTLEMENT) { return monitoring::turn_route(pattern, route); }
     let Some(id) = route_param(pattern, route) else { return pattern == route };
     match pattern {
         DECIDE | RUNTIME_CANCEL => id.starts_with("apr-") && id.len() > 4 && valid_identifier(id),
@@ -63,6 +66,10 @@ fn matches_route(pattern: &str, route: &str) -> bool {
 
 /// Every route a desktop panel may reach, with whether the reply stamps `schema_version`.
 pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
+    ("GET", EVENTS, true),
+    ("GET", SETTLEMENT, true),
+    ("GET", WATCH, true),
+    ("PATCH", WATCH, true),
     ("GET", "/v1/loops/catalog", true),
     ("POST", "/v1/loops/toggle", true),
     ("GET", "/v1/rag/contents", false),
@@ -272,6 +279,9 @@ pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, Da
         return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
     };
     let body = match (method, request.body) {
+        ("PATCH", Some(ref payload)) if route == WATCH && monitoring::watch_patch(payload) => {
+            Some(encode_json_body(payload)?)
+        }
         ("GET" | "DELETE", None) => None,
         ("PUT", Some(ref payload)) if route == AGENT_MEMORY => {
             let encoded = encode_json_body(payload)?;

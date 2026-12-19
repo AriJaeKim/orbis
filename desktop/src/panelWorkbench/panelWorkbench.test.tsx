@@ -53,7 +53,9 @@ describe("registry coverage of audit Gap #5", () => {
       const mounted = registrySource.includes(`<${name} `) || registrySource.includes(`<${name}\n`);
       expect(mounted || consolidated.has(name), name).toBe(true);
     }
-    expect(WORKBENCH_PANELS.length + WORKBENCH_CONSOLIDATED.length).toBe(AUDIT_UNMOUNTED.length);
+    const additions = WORKBENCH_PANELS.filter(p => ["turn-events", "account-watch"].includes(p.id));
+    expect(additions).toHaveLength(2);
+    expect(WORKBENCH_PANELS.length - additions.length + WORKBENCH_CONSOLIDATED.length).toBe(AUDIT_UNMOUNTED.length);
     for (const c of WORKBENCH_CONSOLIDATED) {
       expect(WORKBENCH_PANELS.some((p) => p.id === c.reachableVia), c.component).toBe(true);
       expect(c.reason.length).toBeGreaterThan(10);

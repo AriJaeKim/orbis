@@ -179,6 +179,10 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
               <ContextWindowPanel initialConfig={config} effectiveConfig={config} storage={null} onChange={save} />} />
             : <fieldset disabled><ContextWindowPanel storage={null} /></fieldset>} />,
       }))),
+  def("turn-events", "Turn Events & Settlement", "agents", "Inspect lifecycle events and open dependencies by thread.",
+    () => import("./TurnEvents")),
+  def("account-watch", "Account Watch", "operator", "Manage public feeds and check delivery status.",
+    () => import("./AccountWatch")),
   def("hardware-gates", "Hardware gates", "operator", "Disk, concurrency, PR and Tailscale settings.",
     () => import("../components/operator-controls/HardwareResourceGatesPanel")
       .then(({ HardwareResourceGatesPanel }) => ({
