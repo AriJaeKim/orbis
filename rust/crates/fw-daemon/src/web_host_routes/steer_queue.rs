@@ -5,6 +5,9 @@
 use super::steer_journal::{SteerJournal, SteerTargetSnapshot};
 use super::*;
 
+mod transaction;
+use transaction::{QueueResult, UNAVAILABLE};
+
 // A late retry can recover the original IDs until space is needed.
 // Polling alone never renews a lease.
 const STEER_CLAIM_LEASE: Duration = Duration::from_secs(300);
@@ -41,6 +44,7 @@ pub(super) struct SteerBucket {
     // Reserved items count against both bounds until the executor takes ownership.
     // They stay persisted as pending so a crash before the turn starts keeps them.
     in_flight: Vec<PromptSteerItem>,
+    lease: Option<Arc<crate::storage::FileLock>>,
     awaiting_ack: VecDeque<PromptSteerItem>,
     claimed_at: Option<Instant>,
     last_activity: Option<Instant>,
@@ -68,10 +72,13 @@ pub(super) struct SteerQueueInner {
     buckets: BTreeMap<String, SteerBucket>,
     submissions: SubmissionDeduplicator,
     last_arrival: u64,
+    last_read: Option<(Instant, crate::storage::FileStamp)>,
+    // Provider-confirmed IDs whose removal still needs a durable write.
+    pending_removals: std::collections::HashSet<String>,
 }
 
 impl SteerQueueInner {
-    fn make_room(&mut self, target: &str) -> bool {
+    fn make_room(&mut self, target: &str, queue: &PromptSteerQueue) -> bool {
         if self.buckets.contains_key(target) || self.buckets.len() < MAX_STEER_QUEUES {
             return true;
         }
@@ -79,7 +86,7 @@ impl SteerQueueInner {
         let Some(victim) = self
             .buckets
             .iter()
-            .filter(|(_, bucket)| bucket.reclaimable(now))
+            .filter(|(id, bucket)| bucket.reclaimable(now) && !queue.blocked(id, bucket))
             .min_by_key(|(_, bucket)| (bucket.len() != 0, bucket.last_activity))
             .map(|(id, _)| id.clone())
         else {
@@ -124,52 +131,18 @@ impl PromptSteerQueue {
     /// never acknowledged replay with their original IDs until an exact ack.
     #[must_use]
     pub fn durable(state_dir: impl Into<std::path::PathBuf>) -> Self {
-        let journal = SteerJournal::new(state_dir.into());
-        let mut inner = SteerQueueInner::default();
-        match journal.load() {
-            Ok(targets) => {
-                let now = Instant::now();
-                for target in targets {
-                    for item in target.pending.iter().chain(&target.delivered) {
-                        inner.last_arrival = inner.last_arrival.max(item.arrival());
-                    }
-                    let bucket = inner.buckets.entry(target.target_id).or_default();
-                    bucket.items = target.pending.into();
-                    bucket.awaiting_ack = target.delivered.into();
-                    bucket.claimed_at = (!bucket.awaiting_ack.is_empty()).then_some(now);
-                    bucket.last_activity = Some(now);
-                }
-            }
-            Err(err) => eprintln!("[web-host] {err}"),
-        }
         Self {
-            inner: Mutex::new(inner),
-            journal: Some(journal),
+            inner: Mutex::new(SteerQueueInner::default()),
+            journal: Some(SteerJournal::new(state_dir.into())),
         }
-    }
-
-    // Called with the queue mutex held: mutex, then sidecar lock.
-    fn persist(&self, inner: &SteerQueueInner) -> bool {
-        let Some(journal) = &self.journal else {
-            return true;
-        };
-        journal
-            .save(&inner.snapshot())
-            .inspect_err(|err| eprintln!("[web-host] steer queue persist failed: {err}"))
-            .is_ok()
     }
 
     /// Hand steers queued under a finished prompt to its thread at startup, so the
     /// thread's next turn applies them. Returns how many moved.
     pub(crate) fn reconcile_finished(&self, journal: &durable_turn::Journal) -> usize {
         let targets: Vec<String> = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .buckets
-            .keys()
-            .cloned()
-            .collect();
+            .transact(false, |inner| Ok(inner.buckets.keys().cloned().collect()))
+            .unwrap_or_default();
         targets
             .iter()
             .filter_map(|target| {
@@ -227,157 +200,128 @@ impl PromptSteerQueue {
             redacted
         };
 
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let admitted_at = Instant::now();
-        // The short-lived deduplication cache is empty after a restart. A retry of
-        // an outstanding item must still resolve to the original delivery.
-        if request_id.is_some_and(|id| {
-            inner.submissions.contains(target_id, id, admitted_at)
-                || inner.buckets.get(target_id).is_some_and(|bucket| {
-                    bucket.items.iter()
-                        .chain(&bucket.in_flight)
-                        .chain(&bucket.awaiting_ack)
-                        .any(|item| item.request_id.as_deref() == Some(id))
-                })
-        }) {
-            return Err((409, "duplicate_request_id"));
-        }
-        if when_idle.rejects(target_active) {
-            return Err((409, "thread_idle"));
-        }
-        let Some(arrival) = inner.last_arrival.checked_add(1) else {
-            return Err((500, "steer_id_failed"));
-        };
-        if !inner.make_room(target_id) {
-            return Err((429, "steer_queue_full"));
-        }
-        let bucket = inner.buckets.entry(target_id.to_owned()).or_default();
-        let cleared_claim =
-            if bucket.len() >= MAX_QUEUED_STEERS && bucket.expired_claim(admitted_at) {
-                let prev_ack = std::mem::take(&mut bucket.awaiting_ack);
-                let prev_claimed_at = bucket.claimed_at.take();
-                Some((prev_ack, prev_claimed_at))
-            } else {
-                None
+        self.transact(true, |inner| {
+            let admitted_at = Instant::now();
+            // The short-lived deduplication cache is empty after a restart. A retry of
+            // an outstanding item must still resolve to the original delivery.
+            if request_id.is_some_and(|id| {
+                inner.submissions.contains(target_id, id, admitted_at)
+                    || inner.buckets.get(target_id).is_some_and(|bucket| {
+                        bucket.items.iter()
+                            .chain(&bucket.in_flight)
+                            .chain(&bucket.awaiting_ack)
+                            .any(|item| item.request_id.as_deref() == Some(id))
+                    })
+            }) {
+                return Err((409, "duplicate_request_id"));
+            }
+            if when_idle.rejects(target_active) {
+                return Err((409, "thread_idle"));
+            }
+            let Some(arrival) = inner.last_arrival.checked_add(1) else {
+                return Err((500, "steer_id_failed"));
             };
-        if bucket.len() >= MAX_QUEUED_STEERS {
-            if let Some((prev_ack, prev_claimed_at)) = cleared_claim {
-                bucket.awaiting_ack = prev_ack;
-                bucket.claimed_at = prev_claimed_at;
+            if !inner.make_room(target_id, self) {
+                return Err((429, "steer_queue_full"));
             }
-            return Err((429, "steer_queue_full"));
-        }
-        let Ok(id) = crate::threads::generate_id("steer") else {
-            if let Some((prev_ack, prev_claimed_at)) = cleared_claim {
-                bucket.awaiting_ack = prev_ack;
-                bucket.claimed_at = prev_claimed_at;
-            }
-            return Err((500, "steer_id_failed"));
-        };
-        let item = PromptSteerItem {
-            id: format!("{id}_{arrival}"),
-            target_id: target_id.to_owned(),
-            request_id: request_id.map(str::to_owned),
-            message: bounded_msg,
-            status: "waiting".to_owned(),
-            created_at: now.to_rfc3339(),
-        };
-        bucket.items.push_back(item.clone());
-        bucket.last_activity = Some(Instant::now());
-        let count = bucket.len();
-        inner.last_arrival = arrival;
-        if !self.persist(&inner) {
-            if let Some(bucket) = inner.buckets.get_mut(target_id) {
-                bucket.items.pop_back();
+            let bucket = inner.buckets.entry(target_id.to_owned()).or_default();
+            let cleared_claim =
+                if bucket.len() >= MAX_QUEUED_STEERS && bucket.expired_claim(admitted_at) {
+                    let prev_ack = std::mem::take(&mut bucket.awaiting_ack);
+                    let prev_claimed_at = bucket.claimed_at.take();
+                    Some((prev_ack, prev_claimed_at))
+                } else {
+                    None
+                };
+            if bucket.len() >= MAX_QUEUED_STEERS {
                 if let Some((prev_ack, prev_claimed_at)) = cleared_claim {
                     bucket.awaiting_ack = prev_ack;
                     bucket.claimed_at = prev_claimed_at;
                 }
+                return Err((429, "steer_queue_full"));
             }
-            return Err((503, "steer_store_unavailable"));
-        }
-        if let Some(id) = request_id {
-            inner
-                .submissions
-                .record_accepted(target_id, id, admitted_at);
-        }
-        Ok((item, count))
+            let Ok(id) = crate::threads::generate_id("steer") else {
+                if let Some((prev_ack, prev_claimed_at)) = cleared_claim {
+                    bucket.awaiting_ack = prev_ack;
+                    bucket.claimed_at = prev_claimed_at;
+                }
+                return Err((500, "steer_id_failed"));
+            };
+            let item = PromptSteerItem {
+                id: format!("{id}_{arrival}"),
+                target_id: target_id.to_owned(),
+                request_id: request_id.map(str::to_owned),
+                message: bounded_msg,
+                status: "waiting".to_owned(),
+                created_at: now.to_rfc3339(),
+            };
+            bucket.items.push_back(item.clone());
+            bucket.last_activity = Some(Instant::now());
+            let count = bucket.len();
+            inner.last_arrival = arrival;
+            if let Some(id) = request_id {
+                inner
+                    .submissions
+                    .record_accepted(target_id, id, admitted_at);
+            }
+            Ok((item, count))
+        })
     }
 
-    /// Snapshot queued steers for `target_id` without draining them.
+    /// Return the latest pending list, including changes made by another host.
+    pub(super) fn try_list(&self, target: &str) -> QueueResult<Vec<PromptSteerItem>> {
+        self.transact(false, |inner| Ok(inner.buckets.get(target)
+            .map(|b| b.items.iter().cloned().collect()).unwrap_or_default()))
+    }
+
     #[must_use]
-    pub fn list(&self, target_id: &str) -> Vec<PromptSteerItem> {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner
-            .buckets
-            .get(target_id)
-            .map(|b| b.items.iter().cloned().collect())
-            .unwrap_or_default()
+    pub fn list(&self, target: &str) -> Vec<PromptSteerItem> {
+        self.try_list(target).unwrap_or_default()
     }
 
-    /// Drain all queued steers for `target_id` in FIFO order.
+    /// Never expose a drained item until its removal is durable.
     #[must_use]
-    pub fn drain(&self, target_id: &str) -> Vec<PromptSteerItem> {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(bucket) = inner.buckets.get_mut(target_id) else {
-            return Vec::new();
-        };
-        let drained: Vec<_> = bucket.items.drain(..).collect();
-        if !drained.is_empty() {
-            self.persist(&inner);
-        }
-        drained
+    pub fn drain(&self, target: &str) -> Vec<PromptSteerItem> {
+        self.transact(true, |inner| {
+            let Some(bucket) = inner.buckets.get_mut(target) else { return Ok(Vec::new()) };
+            if self.blocked(target, bucket) {
+                return Ok(Vec::new());
+            }
+            Ok(bucket.items.drain(..).collect())
+        }).unwrap_or_default()
     }
 
-    /// Transfer delivery to the client. Repeat the same IDs until persistence is acknowledged.
-    /// While outstanding, a thread turn must not also consume these messages.
-    pub(super) fn claim(&self, target_id: &str) -> Vec<PromptSteerItem> {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(bucket) = inner.buckets.get_mut(target_id) else {
-            return Vec::new();
-        };
-        let moved = !bucket.items.is_empty();
-        if moved {
-            bucket.claimed_at = Some(Instant::now());
-            bucket.awaiting_ack.append(&mut bucket.items);
-        }
-        let claimed = bucket.awaiting_ack.iter().cloned().collect();
-        if moved {
-            self.persist(&inner);
-        }
-        claimed
+    /// Repeat the same IDs until the client confirms persistent receipt.
+    pub(super) fn try_claim(&self, target: &str) -> QueueResult<Vec<PromptSteerItem>> {
+        self.transact(true, |inner| {
+            let Some(bucket) = inner.buckets.get_mut(target) else { return Ok(Vec::new()) };
+            if !bucket.items.is_empty() && !self.blocked(target, bucket) {
+                bucket.claimed_at = Some(Instant::now());
+                bucket.awaiting_ack.append(&mut bucket.items);
+            }
+            Ok(bucket.awaiting_ack.iter().cloned().collect())
+        })
     }
 
-    pub(super) fn acknowledge(&self, target_id: &str, ids: &[String]) -> usize {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(bucket) = inner.buckets.get_mut(target_id) else {
-            return 0;
-        };
-        let before = bucket.awaiting_ack.len();
-        bucket.awaiting_ack.retain(|item| !ids.contains(&item.id));
-        if bucket.awaiting_ack.is_empty() {
-            bucket.claimed_at = None;
-        }
-        let acked = before - bucket.awaiting_ack.len();
-        if acked > 0 {
-            self.persist(&inner);
-        }
-        acked
+    pub(super) fn claim(&self, target: &str) -> Vec<PromptSteerItem> {
+        self.try_claim(target).unwrap_or_default()
+    }
+
+    pub(super) fn try_acknowledge(&self, target: &str, ids: &[String]) -> QueueResult<usize> {
+        self.transact(true, |inner| {
+            let Some(bucket) = inner.buckets.get_mut(target) else { return Ok(0) };
+            let before = bucket.awaiting_ack.len();
+            bucket.awaiting_ack.retain(|item| !ids.contains(&item.id));
+            if bucket.awaiting_ack.is_empty() {
+                bucket.claimed_at = None;
+            }
+            Ok(before - bucket.awaiting_ack.len())
+        })
+    }
+
+    #[cfg(test)]
+    fn acknowledge(&self, target: &str, ids: &[String]) -> usize {
+        self.try_acknowledge(target, ids).unwrap()
     }
 
     pub(super) fn reserve_live(
@@ -385,15 +329,21 @@ impl PromptSteerQueue {
         prompt: &str,
         thread: Option<&str>,
     ) -> Option<SteerReservation> {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Select and reserve under one lock, scoped to this execution's two targets.
-        let (_, target) = std::iter::once(prompt)
-            .chain(thread)
-            .filter_map(|id| Some((inner.buckets.get(id)?.items.front()?.arrival(), id)))
-            .min_by_key(|&(arrival, _)| arrival)?;
-        let bucket = inner.buckets.get_mut(target)?;
-        let item = bucket.items.pop_front()?;
-        bucket.in_flight.push(item.clone());
+        if self.live_idle(prompt, thread) {
+            return None;
+        }
+        let (target, item) = self.transact(false, |inner| {
+            let best = std::iter::once(prompt)
+                .chain(thread)
+                .filter_map(|id| Some((inner.buckets.get(id)?.items.front()?.arrival(), id)))
+                .min_by_key(|&(arrival, _)| arrival);
+            let Some((_, target)) = best else { return Ok(None) };
+            let bucket = inner.buckets.get_mut(target).ok_or(UNAVAILABLE)?;
+            self.pin(target, bucket)?;
+            let item = bucket.items.pop_front().ok_or(UNAVAILABLE)?;
+            bucket.in_flight.push(item.clone());
+            Ok(Some((target, item)))
+        }).ok()??;
         Some(SteerReservation {
             queue: Arc::clone(self),
             target: target.to_owned(),
@@ -401,34 +351,28 @@ impl PromptSteerQueue {
         })
     }
 
-    /// Append queued input in delivery order and return the steers applied to this turn.
-    /// The active-thread guard serializes turns for the same thread.
+    #[cfg(test)]
     pub(super) fn apply_to_prompt(
+        self: &Arc<Self>,
+        thread: &str,
+        inbox: &WakeInbox,
+        prompt: &mut String,
+    ) -> (SteerReservation, std::collections::HashSet<u64>) {
+        self.try_apply_to_prompt(thread, inbox, prompt).unwrap()
+    }
+
+    /// The active-thread guard serializes turns for the same thread locally.
+    pub(super) fn try_apply_to_prompt(
         self: &Arc<Self>,
         thread_id: &str,
         inbox: &WakeInbox,
         prompt: &mut String,
-    ) -> (SteerReservation, std::collections::HashSet<u64>) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut reservation = SteerReservation {
+    ) -> QueueResult<(SteerReservation, std::collections::HashSet<u64>)> {
+        let reservation = SteerReservation {
             queue: Arc::clone(self),
             target: thread_id.to_owned(),
-            items: Vec::new(),
+            items: self.take_pending(thread_id)?,
         };
-        let steers = inner
-            .buckets
-            .get_mut(thread_id)
-            .map(|bucket| {
-                let taken = std::mem::take(&mut bucket.items);
-                bucket.in_flight.extend(taken.iter().cloned());
-                taken
-            })
-            .unwrap_or_default();
-        drop(inner);
-        reservation.items = steers.into_iter().collect();
         let wakes = inbox.pending_for_prompt(thread_id);
         let requested_at_ms = |timestamp: &str| {
             DateTime::parse_from_rfc3339(timestamp).map_or(0, |time| time.timestamp_millis())
@@ -460,7 +404,7 @@ impl PromptSteerQueue {
             }))
             .collect();
         if runs.is_empty() {
-            return (reservation, std::collections::HashSet::new());
+            return Ok((reservation, std::collections::HashSet::new()));
         }
 
         prompt.push_str(if wakes.is_empty() {
@@ -499,7 +443,7 @@ impl PromptSteerQueue {
                 applied_wakes.insert(wake.sequence);
             }
         }
-        (reservation, applied_wakes)
+        Ok((reservation, applied_wakes))
     }
 
     /// Merge the oldest steers that fit into `to` in global admission order.
@@ -511,39 +455,39 @@ impl PromptSteerQueue {
         if from == to {
             return 0;
         }
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(source) = inner.buckets.get(from) else {
-            return 0;
-        };
-        let occupied = inner.buckets.get(to).map_or(0, SteerBucket::len);
-        let count = source.items.len().min(MAX_QUEUED_STEERS.saturating_sub(occupied));
-        if count == 0 {
-            return 0;
-        }
-        let mut moved = if count == source.len() {
-            inner.buckets.remove(from).unwrap().items
-        } else {
-            // Overflow, a client claim or an in-flight reservation pins the source bucket.
-            // Leave the rest recoverable under the original ID if all slots are in use.
-            inner.buckets.get_mut(from).unwrap().last_activity = Some(Instant::now());
-            if !inner.make_room(to) {
-                return 0;
+        self.transact(true, |inner| {
+            let Some(source) = inner.buckets.get(from) else {
+                return Ok(0);
+            };
+            if self.blocked(from, source) {
+                return Ok(0);
             }
-            inner.buckets.get_mut(from).unwrap().items.drain(..count).collect()
-        };
-        let bucket = inner.buckets.entry(to.to_owned()).or_default();
-        for item in &mut moved {
-            to.clone_into(&mut item.target_id);
-        }
-        moved.extend(bucket.items.drain(..));
-        moved.make_contiguous().sort_by_key(PromptSteerItem::arrival);
-        bucket.items = moved;
-        bucket.last_activity = Some(Instant::now());
-        self.persist(&inner);
-        count
+            let occupied = inner.buckets.get(to).map_or(0, SteerBucket::len);
+            let count = source.items.len().min(MAX_QUEUED_STEERS.saturating_sub(occupied));
+            if count == 0 {
+                return Ok(0);
+            }
+            let mut moved = if count == source.len() {
+                inner.buckets.remove(from).unwrap().items
+            } else {
+                // Overflow, a client claim or an in-flight reservation pins the source bucket.
+                // Leave the rest recoverable under the original ID if all slots are in use.
+                inner.buckets.get_mut(from).unwrap().last_activity = Some(Instant::now());
+                if !inner.make_room(to, self) {
+                    return Ok(0);
+                }
+                inner.buckets.get_mut(from).unwrap().items.drain(..count).collect()
+            };
+            let bucket = inner.buckets.entry(to.to_owned()).or_default();
+            for item in &mut moved {
+                to.clone_into(&mut item.target_id);
+            }
+            moved.extend(bucket.items.drain(..));
+            moved.make_contiguous().sort_by_key(PromptSteerItem::arrival);
+            bucket.items = moved;
+            bucket.last_activity = Some(Instant::now());
+            Ok(count)
+        }).unwrap_or(0)
     }
 }
 
@@ -556,44 +500,53 @@ pub(super) struct SteerReservation {
 
 impl SteerReservation {
     pub(super) fn commit(mut self) -> Vec<PromptSteerItem> {
-        self.release(false);
+        if self.items.is_empty() {
+            return Vec::new();
+        }
+        let committed = self.queue.transact(true, |inner| {
+            let bucket = inner.buckets.get_mut(&self.target).ok_or(UNAVAILABLE)?;
+            self.unpin(bucket);
+            Ok(())
+        });
+        if committed.is_err() {
+            // The provider already owns these messages. Keep the lease and
+            // retry only the disk removal on the next queue access. Returning
+            // accepted input to the queue here would resend it in this turn.
+            let mut local = self.queue.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            local.pending_removals.extend(self.items.iter().map(|item| item.id.clone()));
+        }
         std::mem::take(&mut self.items)
     }
 
-    fn release(&mut self, restore: bool) {
-        if self.items.is_empty() {
-            return;
-        }
-        let mut inner = self
-            .queue
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let bucket = inner
-            .buckets
-            .get_mut(&self.target)
-            .expect("reserved bucket is pinned");
-        bucket
-            .in_flight
-            .retain(|held| !self.items.iter().any(|item| item.id == held.id));
-        if restore {
-            // Restore the same order as the durable pending snapshot.
-            bucket.last_activity = Some(Instant::now());
-            for item in self.items.drain(..).rev() {
-                bucket.items.push_front(item);
-            }
-            bucket.items.make_contiguous().sort_by_key(PromptSteerItem::arrival);
-        } else {
-            self.queue.persist(&inner);
+    fn unpin(&self, bucket: &mut SteerBucket) {
+        bucket.in_flight.retain(|held| !self.items.iter().any(|item| item.id == held.id));
+        if bucket.in_flight.is_empty() {
+            bucket.lease = None;
         }
     }
 }
 
 impl Drop for SteerReservation {
     fn drop(&mut self) {
-        self.release(true);
+        // Reservations stay pending on disk. Returning them is local-only,
+        // including when the disk or journal lock has become unavailable.
+        if self.items.is_empty() {
+            return;
+        }
+        let mut inner = self.queue.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bucket = inner.buckets.get_mut(&self.target).expect("reserved bucket is pinned");
+        self.unpin(bucket);
+        bucket.last_activity = Some(Instant::now());
+        for item in self.items.drain(..).rev() {
+            bucket.items.push_front(item);
+        }
+        bucket.items.make_contiguous().sort_by_key(PromptSteerItem::arrival);
     }
 }
+
+#[cfg(test)]
+#[path = "steer_queue_shared_tests.rs"]
+mod shared_tests;
 
 #[cfg(test)]
 #[path = "steer_queue_durable_tests.rs"]

@@ -100,15 +100,41 @@ impl SteerJournal {
         }
     }
 
-    /// Replace the snapshot atomically under the sidecar lock.
-    pub(super) fn save(&self, targets: &[SteerTargetSnapshot]) -> Result<(), String> {
+    /// Keep this guard across reload, edit and replacement, in that order.
+    pub(super) fn begin(&self) -> Result<fw_core::storage::SidecarLock, String> {
         if self.disabled.load(Ordering::SeqCst) {
             return Err("steer queue store disabled".to_owned());
         }
         ensure_dir_no_reparse(&self.state_dir).map_err(|err| err.to_string())?;
+        crate::storage::store_lock(&self.path().with_extension("lock"))
+            .map_err(|err| err.to_string())
+    }
+
+    /// A provider handoff can outlast the queue transaction. A separate OS
+    /// lock pins just this target, and is released automatically after a crash.
+    /// Never use the user-provided target itself as a filename.
+    pub(super) fn reservation_path(&self, target: &str) -> PathBuf {
+        let key = blake3::hash(target.as_bytes()).to_hex();
+        self.state_dir.join(format!("steer-reservation-{key}.lock"))
+    }
+
+    pub(super) fn stamp(&self) -> Option<crate::storage::FileStamp> {
+        crate::storage::file_stamp(&self.path())
+    }
+
+    pub(super) fn has_snapshot(&self) -> bool {
+        !matches!(regular_exists_no_follow(&self.path()), Ok(false))
+    }
+
+    pub(super) fn save(
+        &self,
+        _guard: &fw_core::storage::SidecarLock,
+        targets: &[SteerTargetSnapshot],
+    ) -> Result<(), String> {
+        if self.disabled.load(Ordering::SeqCst) || !valid(targets) {
+            return Err("invalid or disabled steer queue".to_owned());
+        }
         let path = self.path();
-        let _guard = crate::storage::store_lock(&path.with_extension("lock"))
-            .map_err(|err| err.to_string())?;
         regular_exists_no_follow(&path).map_err(|err| err.to_string())?;
         let bytes = serde_json::to_vec(&SteerQueueFile {
             schema_version: STEER_QUEUE_SCHEMA_VERSION,

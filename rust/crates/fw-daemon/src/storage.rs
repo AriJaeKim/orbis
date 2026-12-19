@@ -32,6 +32,8 @@ const DEFAULT_NEW_FILE_MODE: u32 = 0o600;
 #[cfg(unix)]
 const UNIX_PERM_MASK: u32 = 0o777;
 
+mod file_stamp;
+pub(crate) use file_stamp::{FileStamp, file_stamp};
 mod private_file;
 pub(crate) use private_file::private_dir;
 mod local_paths;
@@ -308,6 +310,7 @@ pub(crate) fn regular(path: &Path, options: &mut OpenOptions) -> io::Result<(Fil
 /// Exclusive OS file lock guard that explicitly unlocks on drop so Unix
 /// `flock(2)` releases immediately even when a sibling thread is mid-`fork()`.
 #[must_use = "keep this lock guard alive for the duration of the critical section"]
+#[derive(Debug)]
 pub(crate) struct FileLock(File);
 
 impl Drop for FileLock {

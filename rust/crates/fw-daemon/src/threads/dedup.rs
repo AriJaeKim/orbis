@@ -27,7 +27,7 @@ impl IdleDispatchMode {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct RecordedSubmission {
     thread_id: String,
     request_id: String,
@@ -36,7 +36,7 @@ pub(super) struct RecordedSubmission {
 
 /// A process-local FIFO of accepted follow-ups. Callers synchronize lookup, enqueue
 /// and recording under the same lock so a retry cannot submit the same action twice.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct SubmissionDeduplicator {
     pub(super) accepted: VecDeque<RecordedSubmission>,
 }

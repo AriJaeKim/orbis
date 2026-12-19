@@ -245,10 +245,14 @@ pub fn respond_prompt_steer(
                 Err(code) => return error(400, code),
             };
             let drain = drain && method == "GET";
-            let steers = if drain {
-                cfg.prompt_steer_queue.claim(target_id)
+            let result = if drain {
+                cfg.prompt_steer_queue.try_claim(target_id)
             } else {
-                cfg.prompt_steer_queue.list(target_id)
+                cfg.prompt_steer_queue.try_list(target_id)
+            };
+            let steers = match result {
+                Ok(items) => items,
+                Err((status, code)) => return error(status, code),
             };
             json_response(
                 200,
@@ -313,7 +317,10 @@ pub fn respond_prompt_steer(
                 {
                     return error(400, "invalid_steer_ack");
                 }
-                let acknowledged = cfg.prompt_steer_queue.acknowledge(target_id, &ids);
+                let acknowledged = match cfg.prompt_steer_queue.try_acknowledge(target_id, &ids) {
+                    Ok(count) => count,
+                    Err((status, code)) => return error(status, code),
+                };
                 return json_response(
                     200,
                     &json!({

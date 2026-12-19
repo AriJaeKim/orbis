@@ -95,9 +95,9 @@ pub(super) fn prepare_prompt(
     }
 
     let (reservation, applied_wakes) = if let Some((tid, cfg)) = thread_id.zip(config) {
-        let (batch, wakes) =
-            cfg.prompt_steer_queue
-                .apply_to_prompt(tid, &cfg.prompt_wake_inbox, &mut prompt_text);
+        let (batch, wakes) = cfg.prompt_steer_queue
+            .try_apply_to_prompt(tid, &cfg.prompt_wake_inbox, &mut prompt_text)
+            .map_err(|(status, code)| error(status, code))?;
         if let Some(journal) = cfg.journal.as_deref() && !wakes.is_empty() {
             let events = cfg.prompt_wake_inbox.events_for(tid);
             let children = super::durable_turn::completed_children(

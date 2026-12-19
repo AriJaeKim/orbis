@@ -1,24 +1,17 @@
 //! One bounded lexical result per backend. Never cache permission decisions,
 //! rendered responses, vector candidates, or the outcome of an embedding check.
 use super::{RawRagProbeHit, SQLITE_SIDECAR_SUFFIXES, query_scoped_terms};
-use crate::storage::{is_reparse_or_symlink, regular_exists_no_follow};
+use crate::storage::{FileStamp, file_stamp, regular_exists_no_follow};
 use std::{
     path::Path,
     sync::Mutex,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 const TTL: Duration = Duration::from_millis(750);
 const MAX_TEXT: usize = 128 * 1024;
 
-#[derive(PartialEq)]
-struct Stamp {
-    len: u64,
-    modified: SystemTime,
-    created: Option<SystemTime>,
-}
-
-fn stamp(path: &Path) -> Option<Stamp> {
+fn stamp(path: &Path) -> Option<FileStamp> {
     // WAL and rollback journals can contain committed changes without a
     // corresponding main-file timestamp change. Let SQLite handle them.
     for suffix in SQLITE_SIDECAR_SUFFIXES {
@@ -28,18 +21,10 @@ fn stamp(path: &Path) -> Option<Stamp> {
             return None;
         }
     }
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || is_reparse_or_symlink(&meta) {
-        return None;
-    }
-    Some(Stamp {
-        len: meta.len(),
-        modified: meta.modified().ok()?,
-        created: meta.created().ok(),
-    })
+    file_stamp(path)
 }
 
-type Generation = (Stamp, Option<Stamp>);
+type Generation = (FileStamp, Option<FileStamp>);
 
 fn generation(index: &Path, docs: Option<&Path>) -> Option<Generation> {
     let docs = match docs {
