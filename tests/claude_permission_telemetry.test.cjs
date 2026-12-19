@@ -77,7 +77,8 @@ test("composer settings expose exactly the allow-listed modes and the prompt bod
     assert.match(menu, /Bypass Permissions/);
   }
   assert.match(html, /<span class="fw-perm-label">Permission Mode<\/span>/);
-  assert.match(html, /\.\.\.promptPayload,\s*\.\.\.\(window\.fwClaudePermissionMode \? window\.fwClaudePermissionMode\.promptFields\(\{\s*provider: promptPayload\.provider,\s*adHoc: promptPayload\.ad_hoc === true,\s*backlog: promptPayload\.save_to_backlog === true/);
+  const body = section("let promptBody = JSON.stringify({", "const postBody = (body)");
+  assert.match(body, /\.\.\.promptPayload,\s*\.\.\.\(liveTurn\?\.recoverReply[\s\S]*?\{ async: true \} : \{\}\),\s*\.\.\.\(window\.fwClaudePermissionMode \? window\.fwClaudePermissionMode\.promptFields\(\{\s*provider: promptPayload\.provider,\s*adHoc: promptPayload\.ad_hoc === true,\s*backlog: promptPayload\.save_to_backlog === true/);
 });
 
 function routeContext() {
@@ -133,8 +134,8 @@ test("live trace ingestion and the finished reply footer both apply the executed
   const footer = section("function createReplyActivityDetails(snap, meta) {", "const extraThink");
   assert.match(footer, /fwApplyRouteToTelemetryLines\(/);
   assert.match(footer, /meta\.provider \|\| meta\.model/);
-  // Each new working bubble starts from an unresolved route.
-  assert.match(html, /if \(turn\.wrap\) return;\s*fwResolvedRoute = null;/);
+  // A background turn must not clear the route displayed for the selected chat.
+  assert.match(html, /if \(turn\.wrap\) return;\s*if \(key === fwViewedTurnKey\(\)\) \{\s*fwResolvedRoute = null;/);
 });
 
 function fakeResponse(status, body) {

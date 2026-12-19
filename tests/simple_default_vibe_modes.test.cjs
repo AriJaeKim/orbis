@@ -182,6 +182,7 @@ function feed({ running = [], saved = null, finished = [] } = {}) {
     localStorage: { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = v; } },
     collectRunningItems: () => running.map(it => ({ ...it })),
     t3RunningThreads: () => [], collectOrchestratorOutputItems: () => [], t3Outputs: () => [],
+    optimisticSideChats: new Map(),
     isRunningStatus: s => s === "running", loadThread() {}, t3Open() {}, allThreads: [], localThreadsCache: new Map(), window: win
   });
   const render = vm.runInContext(section("let lastMainFeedSig =", "function restoreMainConsoleView") + "renderMainConsoleLiveFeed", ctx);
