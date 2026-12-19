@@ -287,6 +287,16 @@ pub(super) fn respond_session(
             if patch.archived == Some(true) && crate::threads::ThreadStore::ensure_removable(id).is_err() {
                 return error(409, "main_console_protected");
             }
+            // Keep appointment validation and an archive transition ordered,
+            // including requests from a second daemon on the same state directory.
+            let _project_writer = if patch.archived.is_some() {
+                match thread_ownership::archive_lock(svc) {
+                    Ok(lock) => Some(lock),
+                    Err(response) => return response,
+                }
+            } else {
+                None
+            };
             let archiving = patch.archived == Some(true);
             match svc.patch_thread(id, patch) {
                 Ok(thread) => {

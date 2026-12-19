@@ -96,6 +96,15 @@ fn ml_isolation_dispatch_eval_and_delegates_exclude_claude_on_ml_prompt_or_path(
 
 #[test]
 fn prompt_dispatch_serve_one_unconfigured_inline_isolates_text_and_keeps_cli_history() {
+    check_text_only_routing(0);
+}
+
+#[test]
+fn read_only_chat_at_pr_capacity_still_uses_the_text_only_worker() {
+    check_text_only_routing(30);
+}
+
+fn check_text_only_routing(open_prs: usize) {
     let (root, mut svc, stub) = session_harness();
     let toggles = ToggleStore::new(&root);
     toggles
@@ -115,7 +124,7 @@ fn prompt_dispatch_serve_one_unconfigured_inline_isolates_text_and_keeps_cli_his
         .with_web_host(web)
         .with_toggle_store(toggles)
         .with_auto_policy(AutoPolicyStore::new(&root))
-        .with_live_services(delegate_guards::healthy());
+        .with_live_services(delegate_guards::sample(Some(20.), Some(200.), Some(open_prs)));
     let (executor, transport) =
         crate::web_host_routes::tests::captured_text_executor(true, false, false);
     svc.loopback_executor = Some(executor);
@@ -209,6 +218,11 @@ fn prompt_dispatch_serve_one_unconfigured_inline_isolates_text_and_keeps_cli_his
         json!({"role":"user","content":expected.prompt})
     );
     drop(captured);
+    if open_prs != 0 {
+        // This fixture intentionally has no inline executor.
+        assert!(stub.recorded_runs().is_empty());
+        return;
+    }
     let first = send(false, "cli", original, 200);
     assert!(first.get("rag_trace").is_none());
     // Simulate pruning all expired receipts without waiting five minutes.

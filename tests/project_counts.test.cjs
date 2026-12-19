@@ -7,12 +7,17 @@ const html = fs.readFileSync(require.resolve("../web/index.html"), "utf8");
 const functions = html.slice(html.indexOf("function projectMatchKeys("), html.indexOf("function projectQueueCount("));
 const ordering = fs.readFileSync(require.resolve("../web/assets/project_orchestrator.js"), "utf8");
 
-function page(counts, bridge = [], manual = [], lead = "t3:lead") {
+function mountPage(counts, bridge = [], manual = [], lead = "t3:lead") {
   const project = { id: "work", name: "Work", threads: manual, mainThreadId: lead, orchestrator_thread_id: lead };
   const ctx = { window: { __fwAllThreads: [{ id: "one", project_id: "work" }], __fwT3Threads: bridge },
     liveQueueData: null, projects: [project], projectCounts: { work: counts } };
   vm.runInNewContext(ordering, ctx);
   vm.runInNewContext(functions, ctx);
+  return { ctx, project };
+}
+
+function page(...args) {
+  const { ctx, project } = mountPage(...args);
   const rows = ctx.projectLiveThreads(project);
   const count = ctx.projectThreadCount(project);
   assert.equal(ctx.projectThreadCount(project, rows.length), count, "list and detail totals agree");
@@ -53,6 +58,35 @@ test("a manual T3 link remains after the project releases its lead", () => {
   const links = [{ id: "manual", thread_id: "t3:lead" }];
   assert.deepEqual(page(counts, [], links, null), { ids: ["t3:lead", "one"], count: 4 });
 });
+
+for (const linked of [false, true]) {
+  test("clearing an off-page T3 lead updates both counts with manual link = " + linked, async () => {
+    const counts = { threads: 4, daemon_threads: 3, t3_thread_ids: ["t3:lead"] };
+    const manual = linked ? [{ id: "link", thread_id: " t3:lead " }] : [];
+    const { ctx, project } = mountPage(counts, [], manual);
+    const list = () => ctx.projectThreadCount(project);
+    const detail = () => ctx.projectThreadCount(project, ctx.projectLiveThreads(project).length);
+    const rendered = [];
+    Object.assign(ctx, {
+      activeProjectId: project.id, serialize: job => job(), cacheProjects() {},
+      renderOverviewPinned: () => rendered.push(list()), renderDetail: () => rendered.push(detail()),
+      requestProject: async (method, id, body) => {
+        assert.equal(method, "PATCH");
+        assert.equal(id, project.id);
+        assert.equal(body.orchestrator_thread_id, null);
+        return { project: { mainThreadId: null, orchestrator_thread_id: null, revision: 2 } };
+      }
+    });
+    vm.runInNewContext(html.slice(html.indexOf("function appoint(project, id)"), html.indexOf("window.FW_PROJECTS_API = {")), ctx);
+    assert.deepEqual([list(), detail()], [4, 4]);
+    await ctx.appoint(project, null);
+    const expected = linked ? 4 : 3;
+    assert.deepEqual([list(), detail()], [expected, expected]);
+    assert.deepEqual(rendered, [expected, expected]);
+    assert.equal(ctx.projectCounts.work.threads, expected);
+    assert.deepEqual(Array.from(ctx.projectCounts.work.t3_thread_ids), linked ? ["t3:lead"] : []);
+  });
+}
 
 test("manual IDs use the trimmed target, falling back to the row ID on empty links", () => {
   const manual = [{ id: "m", thread_id: " t3:extra " }, { id: "m2", thread_id: "t3:extra" },

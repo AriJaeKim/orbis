@@ -101,10 +101,9 @@ fn compute_with_store(
 ) -> BTreeMap<String, ProjectCounts> {
     let threads = store.and_then(|s| s.list_metadata().ok());
     compute_with_metadata(
-        dir,
         rows,
         threads.as_deref(),
-        &HashSet::new(),
+        read_t3_inventory(dir, store.is_some()).as_ref(),
         read_active_backlog_rows(dir),
     )
 }
@@ -310,13 +309,12 @@ fn releases_thread_store_mutex_before_backlog_read_and_allows_concurrent_access(
     let lock_was_free = Arc::new(AtomicBool::new(false));
     let lock_probe = Arc::clone(&store_mutex);
     let flag = Arc::clone(&lock_was_free);
-    let counts =
-        compute_with_lock_and_reader(&dir, Some(&store_mutex), &rows, &HashSet::new(), || {
-            let guard = lock_probe.try_lock();
-            flag.store(guard.is_ok(), Ordering::SeqCst);
-            drop(guard);
-            Err(BACKLOG_UNAVAILABLE_CODE)
-        });
+    let counts = compute_with_lock_and_reader(&dir, Some(&store_mutex), &rows, || {
+        let guard = lock_probe.try_lock();
+        flag.store(guard.is_ok(), Ordering::SeqCst);
+        drop(guard);
+        Err(BACKLOG_UNAVAILABLE_CODE)
+    });
     assert!(
         lock_was_free.load(Ordering::SeqCst),
         "thread_store mutex must be released before opening backlog SQLite DB"
@@ -347,17 +345,15 @@ fn releases_thread_store_mutex_before_backlog_read_and_allows_concurrent_access(
     });
 
     let main_barrier = Arc::clone(&barrier);
-    let _ =
-        compute_with_lock_and_reader(&dir, Some(&store_mutex), &rows, &HashSet::new(), || {
-            main_barrier.wait();
-            read_active_backlog_rows(&dir)
-        });
+    let _ = compute_with_lock_and_reader(&dir, Some(&store_mutex), &rows, || {
+        main_barrier.wait();
+        read_active_backlog_rows(&dir)
+    });
     worker.join().unwrap();
 
-    let after =
-        compute_with_lock_and_reader(&dir, Some(&store_mutex), &rows, &HashSet::new(), || {
-            read_active_backlog_rows(&dir)
-        });
+    let after = compute_with_lock_and_reader(&dir, Some(&store_mutex), &rows, || {
+        read_active_backlog_rows(&dir)
+    });
     assert_eq!(after["orbis"].daemon_threads, 3);
     assert_eq!(after["orbis"].threads, 3);
     assert_eq!(after["orbis"].backlog_items, None);

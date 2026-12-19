@@ -262,6 +262,102 @@ for (const origin of ["sky", "main-console"]) {
   });
 }
 
+function mountNativeSubmit(ctx) {
+  const output = { textContent: "B draft", classList: { add: noop, remove: noop }, setAttribute: noop };
+  Object.assign(ctx, {
+    AbortController, activePromptAbort: null, apiProfiles: new Map(), $: () => output,
+    resolveComposerSelection: () => ({ provider: "Auto", model: "Auto" }),
+    getAskClarify: noop, getDelegationSummary: noop,
+  });
+  ctx.document.documentElement = { getAttribute: noop };
+  ctx.window.fwReplySettings = { projectFor: noop, notify: noop };
+  vm.runInContext(section("async function submitComposer(", "const onboardingDraft ="), ctx);
+  return output;
+}
+
+function runningComposer(origin, target) {
+  const { ctx, window, calls } = setup();
+  ctx.activeThreadId = window.__fwActiveChatThreadId = origin;
+  mountProjectPicker(ctx)([{ id: "SkySeas", name: "Sky Seas", orchestrator_thread_id: target, mainThreadId: "old" }]);
+  window.__fwWorkingTurns = new Map([[origin, { threadId: origin, promptId: "running-" + origin }]]);
+  window.__fwShowDestination = noop;
+  window.__fwSteerQueue.trackSteer = noop;
+  mountNativeSubmit(ctx);
+  const saved = [];
+  window.__fwRecordLocalThreadMessage = (id, role, text) => saved.push([id, role, text]);
+  let submit, capture;
+  Object.assign(ctx, {
+    demo: false, demoRunning: false, liveRunning: () => true, syncRunningComposerButtons: noop,
+    form: { addEventListener(_, fn, early) { if (early) capture = fn; else submit = fn; } },
+    isRunActive: () => true, isRunHere: () => true, hasAttachmentsNow: () => false,
+    effectiveMode: () => "steer",
+    fetch: async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (url === "/v1/prompt") {
+        calls.push([url, body.thread_id, body.project, body.prompt]);
+        return { ok: true, json: async () => ({ ok: true, reply: "answer" }) };
+      }
+      calls.push([url, body.prompt_id, body.message]);
+      return { ok: true, json: async () => ({ ok: true, steer: { id: "s" } }) };
+    }
+  });
+  ctx.inline.value = ctx.draft.value = "first";
+  vm.runInContext(section("const STEER_STATE_WAITING =", 'clarify.addEventListener("click"') +
+    section('form.addEventListener("submit", (ev) => {', 'draft.addEventListener("input", render);'), ctx);
+  const send = () => {
+    const event = { preventDefault: noop, stopImmediatePropagation: () => assert.fail("queued on " + origin) };
+    capture(event);
+    return submit(event);
+  };
+  return { ctx, window, calls, saved, send };
+}
+
+for (const [origin, target] of [["a", "b"], ["b", "a"], ["a", "a"]]) {
+  test("running native " + origin + " sends once to selected " + target, async () => {
+    const { ctx, window, calls, saved, send } = runningComposer(origin, target);
+    const pending = send();
+    ctx.inline.value = ctx.draft.value = "next";
+    await pending;
+    await new Promise(setImmediate);
+    assert.deepEqual(calls, origin === target
+      ? [["/v1/prompt/steer", "running-" + target, "first"]]
+      : [["/v1/prompt", target, "SkySeas", "first"]]);
+    assert.deepEqual(saved, origin === target ? [] : [[target, "user", "first"], [target, "assistant", "answer"]]);
+    assert.equal(window.FW_PROJECT_CREATE.pendingChoice(), null);
+    assert.equal(ctx.draft.value, "next");
+    assert.equal(ctx.inline.value, "next");
+  });
+}
+
+test("a different project bypasses the running thread's queue capture", async () => {
+  const { ctx, calls, send } = runningComposer("a", "b");
+  ctx.effectiveMode = () => "queue";
+  await send();
+  assert.deepEqual(calls, [["/v1/prompt", "b", "SkySeas", "first"]]);
+});
+
+test("a later project choice keeps its identical draft while a matching steer finishes", async () => {
+  const { ctx, window, send } = runningComposer("a", "a");
+  const pending = send();
+  vm.runInContext("existingSel.value = 'api-service'; existingSel.change();", ctx);
+  const next = window.FW_PROJECT_CREATE.pendingChoice();
+  assert.ok(next);
+  await pending;
+  assert.equal(window.FW_PROJECT_CREATE.pendingChoice(), next);
+  assert.equal(ctx.draft.value, "first");
+  assert.equal(ctx.inline.value, "first");
+});
+
+test("a rejected matching steer keeps the project choice and draft", async () => {
+  const { ctx, window, send } = runningComposer("a", "a");
+  const choice = window.FW_PROJECT_CREATE.pendingChoice();
+  ctx.fetch = async () => ({ ok: false, status: 409 });
+  await send();
+  assert.equal(window.FW_PROJECT_CREATE.pendingChoice(), choice);
+  assert.equal(ctx.draft.value, "first");
+  assert.equal(ctx.inline.value, "first");
+});
+
 function mountT3Picker(ctx, calls) {
   const { window } = ctx;
   mountProjectPicker(ctx)([{ id: "SkySeas", name: "Sky Seas", orchestrator_thread_id: "t3:mcp:1", mainThreadId: "old" }]);
@@ -457,15 +553,7 @@ for (const file of [false, true]) {
       assert.equal(ctx.state.attachments[0].upload_id, "upload-A");
     }
     window.__fwRecordLocalThreadMessage = (id, role, text) => saved.push([id, role, text]);
-    const output = { textContent: "B draft", classList: { add: noop, remove: noop }, setAttribute: noop };
-    Object.assign(ctx, {
-      AbortController, activePromptAbort: null, apiProfiles: new Map(), $: () => output,
-      resolveComposerSelection: () => ({ provider: "Auto", model: "Auto" }),
-      getAskClarify: noop, getDelegationSummary: noop,
-    });
-    ctx.document.documentElement = { getAttribute: noop };
-    window.fwReplySettings = { projectFor: noop, notify: noop };
-    vm.runInContext(section("async function submitComposer(", "const onboardingDraft ="), ctx);
+    const output = mountNativeSubmit(ctx);
     ctx.fetch = async (url, init) => {
       assert.equal(url, "/v1/prompt");
       request = JSON.parse(init.body);

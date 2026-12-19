@@ -415,6 +415,11 @@ impl ScheduleService {
                 }
                 self.dispatcher.dispatch(run)
             }));
+            // Anchor retry backoff to the dispatch result. Releasing the durable
+            // receipt and settling the claim can each block on filesystem I/O.
+            let failed_at_ms = now_ms.saturating_add(
+                i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+            );
             self.lock_retries().running.remove(&run.occurrence_id);
             let mut journal_release_failed = false;
             if let Some(ticket) = ticket
@@ -452,9 +457,6 @@ impl ScheduleService {
                     (OccurrenceStatus::Succeeded, receipt.append_to(text))
                 }
                 Ok(Err(reason)) => {
-                    let failed_at_ms = now_ms.saturating_add(
-                        i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
-                    );
                     if is_deferrable_admission(effective_mode, &reason) {
                         // Admission failed before recording or submitting a turn.
                         let mut release_ok = !journal_release_failed;

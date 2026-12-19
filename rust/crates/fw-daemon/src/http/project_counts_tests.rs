@@ -26,10 +26,9 @@ fn counts(links: Value, row: Value) -> ProjectCounts {
         native("old", true),
     ];
     compute_with_metadata(
-        temp.path(),
         &[row],
         Some(&threads),
-        &HashSet::new(),
+        read_t3_inventory(temp.path(), true).as_ref(),
         Ok(vec![]),
     )
     .remove("work")
@@ -113,4 +112,60 @@ fn manual_only_t3_links_respect_local_archives_without_a_bridge_page() {
     assert_eq!(result["work"].threads, 2);
     assert_eq!(result["work"].t3_thread_ids, ["t3:kept", "t3:remote"]);
     assert_eq!(result["work"].inactive_thread_ids, ["t3:gone", "t3:past"]);
+}
+
+#[test]
+fn all_projects_and_manual_links_use_one_inventory_until_the_next_request() {
+    let temp = TempDir::new("project-counts-snapshot");
+    let store = Mutex::new(ThreadStore::open(temp.path()).unwrap());
+    let path = temp.path().join("t3-thread-links.json");
+    let mut links = json!({"old": {"archived": true}, "bad/id": {"project_id": "p0"}});
+    let rows: Vec<_> = (0..128)
+        .map(|i| {
+            let project = format!("p{i}");
+            links[format!("legacy{i}")] = json!({"project_id": project});
+            links[format!("lead{i}")] = json!({"project_id": project});
+            json!({
+                "id": project, "mainThreadId": format!("t3:lead{i}"),
+                "threads": [{"id": "t3:old"}, {"thread_id": format!("t3:legacy{i}")}]
+            })
+        })
+        .collect();
+    std::fs::write(&path, serde_json::to_vec(&links).unwrap()).unwrap();
+    let counts = compute_with_lock_and_reader(temp.path(), Some(&store), &rows, || {
+        // Any matcher reopening the file will lose its lead and the archive flag.
+        std::fs::write(&path, b"{}").unwrap();
+        Ok(vec![])
+    });
+    assert_eq!(counts.len(), rows.len());
+    for i in 0..rows.len() {
+        let result = &counts[&format!("p{i}")];
+        assert_eq!(result.threads, 2);
+        assert_eq!(
+            result.t3_thread_ids,
+            [format!("t3:lead{i}"), format!("t3:legacy{i}")]
+        );
+        assert_eq!(result.inactive_thread_ids, ["t3:old"]);
+    }
+    let refreshed = compute_with_lock_and_reader(temp.path(), Some(&store), &rows, || Ok(vec![]));
+    assert_eq!(refreshed["p0"].t3_thread_ids, ["t3:legacy0", "t3:old"]);
+    assert_eq!(refreshed["p0"].inactive_thread_ids, ["t3:lead0"]);
+}
+
+#[test]
+fn unreadable_inventory_does_not_disprove_a_manually_linked_lead() {
+    let temp = TempDir::new("project-counts-unreadable");
+    let svc = SessionService::without_runner(ThreadStore::open(temp.path()).unwrap());
+    let rows = [json!({
+        "id": "work", "orchestrator_thread_id": "t3:lead",
+        "threads": [{"thread_id": "t3:lead"}, {"id": "t3:manual"}, {"id": "old", "deleted": true}]
+    })];
+    let missing = compute(temp.path(), &rows, Some(&svc));
+    assert_eq!(missing["work"].t3_thread_ids, ["t3:manual"]);
+    assert_eq!(missing["work"].inactive_thread_ids, ["old", "t3:lead"]);
+
+    std::fs::write(temp.path().join("t3-thread-links.json"), b"{").unwrap();
+    let corrupt = compute(temp.path(), &rows, Some(&svc));
+    assert_eq!(corrupt["work"].t3_thread_ids, ["t3:lead", "t3:manual"]);
+    assert_eq!(corrupt["work"].inactive_thread_ids, ["old"]);
 }

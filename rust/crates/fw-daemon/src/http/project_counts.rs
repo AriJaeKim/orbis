@@ -7,7 +7,7 @@ use crate::{
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     sync::Mutex,
 };
@@ -63,46 +63,47 @@ fn push_slug_variants(out: &mut HashSet<String>, raw: &str) {
     }
 }
 
-fn linked_id(row: &Value) -> Option<&str> {
+pub(super) fn linked_id(row: &Value) -> Option<&str> {
     ["thread_id", "id"]
         .into_iter()
         .filter_map(|key| row[key].as_str().map(str::trim))
         .find(|id| !id.is_empty())
 }
 
-// A manual link can outlive its appointment. Project the referenced IDs through
-// the local inventory overlay once, even if no T3 page has loaded. The overlay
-// removes deleted records and marks archived ones, leaving unowned links intact.
-fn inactive_manual_links(svc: &SessionService, rows: &[Value]) -> HashSet<String> {
-    let mut ids: HashSet<_> = rows
-        .iter()
-        .filter_map(|p| p["threads"].as_array())
-        .flatten()
-        .filter_map(linked_id)
-        .filter_map(|id| id.strip_prefix("t3:"))
-        .collect();
-    if ids.is_empty() {
-        return HashSet::new();
-    }
-    let threads: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
-    let response = thread_ownership::inventory(Some(svc), serde_json::json!({"threads": threads}));
-    let Ok(data) = serde_json::from_slice::<Value>(&response.body) else {
-        return HashSet::new();
-    };
-    let Some(overlaid) = data["threads"].as_array() else {
-        return HashSet::new();
-    };
-    for t in overlaid {
-        if t["archived"] != true
-            && let Some(id) = t["id"].as_str()
-        {
-            ids.remove(id);
-        }
-    }
-    ids.into_iter().map(|id| format!("t3:{id}")).collect()
+// One request-local index covers both legacy assignments and manual links.
+// A missing file is empty. An unreadable file cannot disprove a lead's ownership.
+#[derive(Default)]
+struct T3Inventory {
+    by_project: HashMap<String, Vec<String>>,
+    inactive: HashSet<String>,
 }
 
-fn build_matcher(dir: &Path, row: &Value, archived: &HashSet<&str>) -> Option<ProjectMatcher> {
+fn read_t3_inventory(dir: &Path, overlay_manual: bool) -> Option<T3Inventory> {
+    let mut inventory = T3Inventory::default();
+    for (id, row) in thread_ownership::links(dir).ok()? {
+        if row["deleted"] == true || row["archived"] == true {
+            // Like the bridge overlay, hide manual references even after release.
+            if overlay_manual {
+                inventory.inactive.insert(format!("t3:{id}"));
+            }
+        } else if let Some(project) = row["project_id"].as_str()
+            && crate::t3_chat::valid(&id)
+        {
+            inventory
+                .by_project
+                .entry(project.to_owned())
+                .or_default()
+                .push(format!("t3:{id}"));
+        }
+    }
+    Some(inventory)
+}
+
+fn build_matcher(
+    row: &Value,
+    archived: &HashSet<&str>,
+    inventory: Option<&T3Inventory>,
+) -> Option<ProjectMatcher> {
     let id = row["id"].as_str()?.trim().to_owned();
     if id.is_empty() {
         return None;
@@ -172,11 +173,16 @@ fn build_matcher(dir: &Path, row: &Value, archived: &HashSet<&str>) -> Option<Pr
     }
 
     for id in linked_thread_ids.iter().chain(&main_thread_id) {
-        if archived.contains(id.as_str()) {
+        if archived.contains(id.as_str()) || inventory.is_some_and(|t3| t3.inactive.contains(id)) {
             inactive_thread_ids.insert(id.clone());
         }
     }
-    if let Ok(owned) = thread_ownership::project_thread_ids(dir, &id) {
+    if let Some(inventory) = inventory {
+        let owned = inventory
+            .by_project
+            .get(&id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         // A T3 appointment always creates an ownership record. An archived
         // appointment must not reappear via a manual link or UI placeholder.
         if let Some(lead) = main_thread_id.as_ref()
@@ -185,7 +191,7 @@ fn build_matcher(dir: &Path, row: &Value, archived: &HashSet<&str>) -> Option<Pr
         {
             inactive_thread_ids.insert(lead.clone());
         }
-        linked_thread_ids.extend(owned);
+        linked_thread_ids.extend(owned.iter().cloned());
     }
     linked_thread_ids.retain(|id| !inactive_thread_ids.contains(id));
 
@@ -337,11 +343,11 @@ pub(crate) fn compute(
     rows: &[Value],
     sessions: Option<&SessionService>,
 ) -> BTreeMap<String, ProjectCounts> {
+    if rows.is_empty() {
+        return BTreeMap::new();
+    }
     let store_mutex = sessions.map(SessionService::thread_store);
-    let inactive = sessions
-        .map(|svc| inactive_manual_links(svc, rows))
-        .unwrap_or_default();
-    compute_with_lock_and_reader(dir, store_mutex.as_deref(), rows, &inactive, || {
+    compute_with_lock_and_reader(dir, store_mutex.as_deref(), rows, || {
         read_active_backlog_rows(dir)
     })
 }
@@ -350,7 +356,6 @@ fn compute_with_lock_and_reader<F>(
     dir: &Path,
     store_mutex: Option<&Mutex<ThreadStore>>,
     rows: &[Value],
-    inactive: &HashSet<String>,
     read_backlog: F,
 ) -> BTreeMap<String, ProjectCounts>
 where
@@ -358,15 +363,15 @@ where
 {
     // Snapshot only thread metadata and release the mutex BEFORE opening SQLite.
     let threads = snapshot_thread_metadata(store_mutex);
+    let inventory = read_t3_inventory(dir, store_mutex.is_some_and(|store| !store.is_poisoned()));
     let backlog = read_backlog();
-    compute_with_metadata(dir, rows, threads.as_deref(), inactive, backlog)
+    compute_with_metadata(rows, threads.as_deref(), inventory.as_ref(), backlog)
 }
 
 fn compute_with_metadata(
-    dir: &Path,
     rows: &[Value],
     threads: Option<&[ThreadMetadata]>,
-    inactive: &HashSet<String>,
+    inventory: Option<&T3Inventory>,
     backlog: Result<Vec<ActiveBacklogRow>, &'static str>,
 ) -> BTreeMap<String, ProjectCounts> {
     let (backlog_available, backlog_error, backlog_rows) = match backlog {
@@ -378,11 +383,10 @@ fn compute_with_metadata(
         .iter()
         .filter(|t| t.archived)
         .map(|t| t.id.as_str())
-        .chain(inactive.iter().map(String::as_str))
         .collect();
     let matchers: Vec<ProjectMatcher> = rows
         .iter()
-        .filter_map(|row| build_matcher(dir, row, &archived))
+        .filter_map(|row| build_matcher(row, &archived, inventory))
         .collect();
     let mut counts: Vec<ProjectCounts> = matchers
         .iter()
@@ -442,5 +446,5 @@ fn compute_with_metadata(
 mod mixed_threads;
 
 #[cfg(test)]
-#[path = "project_counts_behavior.rs"]
+#[path = "project_counts_behavior_tests.rs"]
 mod tests;

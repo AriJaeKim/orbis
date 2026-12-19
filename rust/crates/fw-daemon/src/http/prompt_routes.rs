@@ -16,9 +16,18 @@ pub(crate) struct PromptDelegation<'a> {
 }
 
 impl PromptDelegation<'_> {
-    pub(crate) fn at_pr_limit(&self, policy: &crate::auto_policy::AutoPolicy, now: DateTime<Utc>) -> bool {
+    pub(crate) fn at_pr_limit(
+        &self,
+        policy: &crate::auto_policy::AutoPolicy,
+        state: &crate::toggles::ToggleState,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let policy_cap = policy.resource_guards.max_open_prs_per_repo;
+        let cap = state.engine_settings.as_ref()
+            .and_then(|settings| settings.limits.max_open_prs)
+            .map_or(policy_cap, |limit| policy_cap.min(limit.get()));
         self.live.and_then(|live| delegate_guards::open_count(live, now))
-            .is_some_and(|count| count >= policy.resource_guards.max_open_prs_per_repo)
+            .is_some_and(|count| count >= cap)
     }
 
     #[allow(clippy::too_many_arguments)]

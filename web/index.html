@@ -37464,7 +37464,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       // With Ad-Hoc on, a send while a prompt runs starts its own thread instead of steering it.
       const isLiveRunningHere = typeof liveRunning === "function" ? liveRunning() : Boolean(liveRunning);
       const adhocWhileRunning = isLiveRunningHere && !demo && isAdhocRoutingActive();
-      if ((isLiveRunningHere || demoRunning) && !adhocWhileRunning && !destination?.mainThreadId.startsWith("t3:")) {
+      const steerHere = !destination || (destination.mainThreadId === window.__fwActiveChatThreadId
+        && !destination.mainThreadId.startsWith("t3:"));
+      if ((isLiveRunningHere || demoRunning) && !adhocWhileRunning && steerHere) {
         if (state.attachments.length) {
           showToast("Wait for this turn to finish before sending files");
           return;
@@ -37486,11 +37488,15 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           }
         }
         let retainDraft = false;
-        await steerActiveTurn(message, undefined, {
+        const finishChoice = destination ? window.FW_PROJECT_CREATE?.pendingChoice?.() : null;
+        const delivered = await steerActiveTurn(message, undefined, {
           onRetainDraft: () => { retainDraft = true; }
         });
+        const sameChoice = !destination || (destination.mainThreadId === window.__fwActiveChatThreadId
+          && finishChoice === window.FW_PROJECT_CREATE?.pendingChoice?.());
+        if (delivered) finishChoice?.();
         const currentDraft = draft.value.trim();
-        if (!retainDraft && currentDraft === submittedDraft) {
+        if (!retainDraft && sameChoice && currentDraft === submittedDraft) {
           draft.value = "";
           inline.value = "";
           updateGoalClarity();
@@ -56983,9 +56989,20 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const { project: saved } = await requestProject("PATCH", project.id, {
         expectedRevision: project.revision, orchestrator_thread_id: id
       });
+      const previous = project.orchestrator_thread_id || project.mainThreadId;
       Object.assign(project, { mainThreadId: saved.mainThreadId, orchestrator_thread_id: saved.orchestrator_thread_id, revision: saved.revision });
+      const counts = projectCounts[project.id];
+      // The PATCH releases the old T3 owner but leaves manual links in the project.
+      if (previous?.startsWith("t3:") && previous !== (project.orchestrator_thread_id || project.mainThreadId)
+          && Array.isArray(counts?.t3_thread_ids) && counts.t3_thread_ids.includes(previous)
+          && !project.threads?.some(t => !t.archived && !t.deleted && projectThreadKey(t) === previous)) {
+        counts.t3_thread_ids = counts.t3_thread_ids.filter(tid => tid !== previous);
+        counts.threads = Math.max(0, counts.threads - 1);
+      }
       cacheProjects();
-      if (activeProjectId === project.id) renderDetail();
+      renderOverviewPinned();
+      if (!activeProjectId) renderHub();
+      else if (activeProjectId === project.id) renderDetail();
       window.__fwRefreshAppointment?.();
     });
   }
@@ -65681,6 +65698,8 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 
   form.addEventListener("submit", (ev) => {
     if (!isRunActive()) return;
+    const destination = window.__fwSelectedDestination?.();
+    if (destination && destination.mainThreadId !== window.__fwActiveChatThreadId) return;
     const hasAttach = hasAttachmentsNow();
     const hasText = Boolean((draft.value || "").trim());
     if (!hasText && !hasAttach) return;

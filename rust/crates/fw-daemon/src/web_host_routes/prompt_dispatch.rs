@@ -73,7 +73,8 @@ pub(super) fn automatic_delegate(
     services: PromptServices<'_>,
     turn: &PromptTurn<'_>,
 ) -> Option<Value> {
-    let settings = state?.auto_delegation.as_ref()?;
+    let state = state?;
+    let settings = state.auto_delegation.as_ref()?;
     let parent = options.thread_id.as_deref()?;
     let host = turn.delegation.as_ref()?;
     if !settings.enabled
@@ -101,9 +102,10 @@ pub(super) fn automatic_delegate(
     }
     let store = services.auto_policy?;
     let policy = store.load().ok()?;
-    // Keep a chat inline at capacity. The worker admission rules still apply to every launch.
+    // Read-only turns need the isolated text-only worker even at PR capacity.
+    // Normal chats fall back inline at either cap. All launches still go through admission.
     if policy.auto_delegate_mode == crate::auto_policy::AutoDelegateMode::Off
-        || host.at_pr_limit(&policy, services.now)
+        || (req.read_only != Some(true) && host.at_pr_limit(&policy, state, services.now))
     {
         return None;
     }

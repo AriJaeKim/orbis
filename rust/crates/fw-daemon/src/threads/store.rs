@@ -385,7 +385,7 @@ impl ThreadStore {
         if crate::storage::regular_exists_no_follow(&path)? {
             return Err(StoreError::AlreadyExists(format!("thread {id}")));
         }
-        self.finish_pending_delete(&id)?;
+        self.check_not_deleting(&id)?;
         let title = validate_title(&input.title)?;
         let provider = validate_thread_provider_name(&input.provider)?;
         validate_model(&input.model)?;
@@ -445,7 +445,7 @@ impl ThreadStore {
             }
             return Ok(existing);
         }
-        self.finish_pending_delete(&id)?;
+        self.check_not_deleting(&id)?;
         let resolved_title = match title {
             Some(raw) => validate_title(raw)?,
             None => format!("Project: {project_id}"),
@@ -645,12 +645,31 @@ impl ThreadStore {
     /// Remove one thread and its transcript under the same lock used by append and clear.
     /// Rename metadata first so a failed or interrupted cleanup cannot expose a partial record.
     pub fn delete_thread(&self, id: &str) -> Result<(), StoreError> {
+        self.delete_with_unlink(id, false, || Ok(()))
+    }
+
+    fn check_not_deleting(&self, id: &str) -> Result<(), StoreError> {
+        if crate::storage::regular_exists_no_follow(&self.deleting_thread_path(id))? {
+            return Err(StoreError::AlreadyExists(format!("pending thread deletion {id}")));
+        }
+        Ok(())
+    }
+
+    /// The caller holds the project writer lock before entering this method.
+    /// Never reuse a pending ID until its references and logs are both gone.
+    pub(crate) fn delete_with_unlink(
+        &self,
+        id: &str,
+        has_reference: bool,
+        unlink: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(), StoreError> {
         Self::ensure_removable(id)?;
         let path = self.thread_path(id)?;
         let _guard = self.thread_lock()?;
         let deleting = self.deleting_thread_path(id);
         if !crate::storage::regular_exists_no_follow(&deleting)? {
-            if !crate::storage::regular_exists_no_follow(&path)? {
+            let present = crate::storage::regular_exists_no_follow(&path)?;
+            if !present && !has_reference {
                 return Err(StoreError::NotFound(format!("thread {id}")));
             }
             if self.list_delegates()?.iter().any(|run| {
@@ -658,8 +677,13 @@ impl ThreadStore {
             }) {
                 return Err(StoreError::AlreadyExists("thread has active delegates".into()));
             }
+            if !present {
+                // Repair only the stale references left by an earlier daemon.
+                return unlink().map_err(StoreError::Io);
+            }
             fs::rename(path, &deleting)?;
         }
+        unlink()?;
         self.finish_pending_delete(id)
     }
 

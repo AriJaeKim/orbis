@@ -24,7 +24,12 @@ fn root(svc: &SessionService) -> Result<PathBuf> {
 fn failed() -> Response {
     error(500, "thread_ownership_failed")
 }
-fn links(dir: &Path) -> Result<Links> {
+pub(super) fn links(dir: &Path) -> Result<Links> {
+    // This check runs outside the thread mutex. Writers have already
+    // reconciled the marker when they acquired the project sidecar.
+    if storage::regular_exists_no_follow(&dir.join(APPOINTMENT)).map_err(|_| failed())? {
+        let _guard = projects::lock_writer(dir)?;
+    }
     let path = dir.join(LINKS);
     if !storage::regular_exists_no_follow(&path).map_err(|_| failed())? {
         return Ok(Links::new());
@@ -34,6 +39,7 @@ fn links(dir: &Path) -> Result<Links> {
 }
 
 /// Active local T3 assignments, using the same IDs as project thread rows.
+#[cfg(test)]
 pub(super) fn project_thread_ids(dir: &Path, project: &str) -> Result<Vec<String>> {
     Ok(links(dir)?
         .into_iter()
@@ -66,14 +72,135 @@ fn release(records: &mut Links, id: &str, project: &Value) -> bool {
     false
 }
 
-fn clear_t3(dir: &Path, project: &Value) -> Result<()> {
+// The project registry is the commit point. A crash before its replacement
+// discards the prepared changes. A crash after it replays them under the
+// same sidecar lock before another writer or ownership read can proceed.
+const APPOINTMENT: &str = "t3-appointment.pending.json";
+const INTENT_LIMIT: usize = 2 * MAX_BYTES + 4096;
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(super) struct Change {
+    records: Links,
+    history: Option<(String, Value)>,
+}
+
+impl Change {
+    fn apply(&self, dir: &Path) -> Result<()> {
+        if let Some((id, detail)) = &self.history {
+            if !t3_chat::valid(id) || detail["id"] != *id || !detail["messages"].is_array() {
+                return Err(failed());
+            }
+            save(&snapshot(dir, id), detail)?;
+        }
+        save(&dir.join(LINKS), &self.records)
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Intent {
+    before: String,
+    after: String,
+    change: Change,
+}
+
+fn registry_digest(dir: &Path) -> Result<String> {
+    let bytes =
+        storage::read(&dir.join("projects.json"), projects::STORE_LIMIT).map_err(|_| failed())?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
+fn stage(dir: &Path, bytes: &[u8], change: Change) -> Result<Intent> {
+    let intent = Intent {
+        before: registry_digest(dir)?,
+        after: blake3::hash(bytes).to_hex().to_string(),
+        change,
+    };
+    // A replay must fit each independent store, even when the intent fits.
+    if serde_json::to_vec(&intent.change.records)
+        .map_err(|_| failed())?
+        .len()
+        > MAX_BYTES
+    {
+        return Err(error(413, "thread_store_full"));
+    }
+    let data = serde_json::to_vec(&intent).map_err(|_| failed())?;
+    if data.len() > INTENT_LIMIT {
+        return Err(error(413, "thread_store_full"));
+    }
+    storage::atomic(&dir.join(APPOINTMENT), &data, None).map_err(|_| failed())?;
+    Ok(intent)
+}
+
+fn settle(dir: &Path, intent: Intent, committed: bool) -> Result<()> {
+    if committed {
+        intent.change.apply(dir)?;
+    }
+    storage::remove_if_present(&dir.join(APPOINTMENT)).map_err(|_| failed())?;
+    Ok(())
+}
+
+pub(super) fn recover_appointment(dir: &Path) -> Result<()> {
+    let marker = dir.join(APPOINTMENT);
+    if !storage::regular_exists_no_follow(&marker).map_err(|_| failed())? {
+        return Ok(());
+    }
+    let raw = storage::read(&marker, INTENT_LIMIT).map_err(|_| failed())?;
+    let intent: Intent = serde_json::from_slice(&raw).map_err(|_| failed())?;
+    let actual = registry_digest(dir)?;
+    if actual != intent.before && actual != intent.after {
+        return Err(error(503, "project_appointment_pending"));
+    }
+    let committed = actual == intent.after;
+    settle(dir, intent, committed)
+}
+
+pub(super) fn commit_project(
+    dir: &Path,
+    bytes: &[u8],
+    change: Option<Change>,
+    write: impl FnOnce() -> std::io::Result<()>,
+) -> Result<()> {
+    let write_error = || error(500, "project_write_failed");
+    let Some(change) = change else {
+        return write().map_err(|_| write_error());
+    };
+    let intent = stage(dir, bytes, change)?;
+    if write().is_err() {
+        // On some filesystems the replacement can precede a failed sync.
+        recover_appointment(dir)?;
+        return Err(write_error());
+    }
+    settle(dir, intent, true)
+}
+
+pub(super) fn forget_project(dir: &Path, project: &str) -> Result<()> {
+    let mut records = links(dir)?;
+    let mut changed = false;
+    for row in records.values_mut() {
+        if row["project_id"] == project
+            && let Some(fields) = row.as_object_mut()
+        {
+            fields.remove("project_id");
+            changed = true;
+        }
+    }
+    if changed {
+        save(&dir.join(LINKS), &records)?;
+    }
+    Ok(())
+}
+
+fn clear_t3(dir: &Path, project: &Value) -> Result<Option<Change>> {
     if let Some(previous) = previous_t3(project) {
         let mut records = links(dir)?;
         if release(&mut records, previous, project) {
-            save(&dir.join(LINKS), &records)?;
+            return Ok(Some(Change {
+                records,
+                history: None,
+            }));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
@@ -93,6 +220,18 @@ fn own(
     patch: ThreadPatch,
     project: Option<&Value>,
 ) -> Result<Value> {
+    let (result, change) = prepare(dir, live, id, patch, project)?;
+    change.apply(dir)?;
+    Ok(result)
+}
+
+fn prepare(
+    dir: &Path,
+    live: Option<&LiveServices>,
+    id: &str,
+    patch: ThreadPatch,
+    project: Option<&Value>,
+) -> Result<(Value, Change)> {
     if !t3_chat::valid(id) {
         return Err(error(400, "invalid_id"));
     }
@@ -102,6 +241,7 @@ fn own(
     {
         release(&mut records, previous, project);
     }
+    let mut history = None;
     let row = records.entry(id.to_owned()).or_insert(json!({}));
     if row["deleted"] == true {
         return Err(error(404, "thread_deleted"));
@@ -118,7 +258,7 @@ fn own(
         let detail = t3_chat::history::saved_detail(&db, id, MAX_BYTES)
             .map_err(|_| failed())?
             .ok_or_else(|| error(413, "thread_history_too_large"))?;
-        save(&snapshot(dir, id), &detail)?;
+        history = Some((id.to_owned(), detail));
         let title:String=db.query_row("SELECT coalesce(substr(title,1,160),'') FROM orchestration_v2_projection_threads WHERE thread_id=?1",[id],|r|r.get(0)).map_err(|_|failed())?;
         row["original_title"] = json!(crate::harness_api::redact_text(&title));
     } else if row["original_title"].is_null() {
@@ -145,8 +285,7 @@ fn own(
     if result["title"].is_null() {
         result["title"] = result["original_title"].clone()
     }
-    save(&dir.join(LINKS), &records)?;
-    Ok(result)
+    Ok((result, Change { records, history }))
 }
 
 pub(super) fn appoint(
@@ -156,7 +295,7 @@ pub(super) fn appoint(
     rows: &[Value],
     i: usize,
     value: &Value,
-) -> Result<()> {
+) -> Result<Option<Change>> {
     if value.is_null() {
         return clear_t3(dir, &rows[i]);
     }
@@ -164,15 +303,14 @@ pub(super) fn appoint(
     let tid = value.as_str().ok_or_else(invalid)?;
     let project = rows[i]["id"].as_str().ok_or_else(invalid)?;
     if tid == crate::threads::MAIN_CONSOLE_THREAD_ID
-        || rows
-            .iter()
-            .enumerate()
-            .any(|(j, p)| j != i && p["orchestrator_thread_id"] == tid)
+        || rows.iter().enumerate().any(|(j, p)| {
+            j != i && (p["orchestrator_thread_id"] == tid || p["mainThreadId"] == tid)
+        })
     {
         return Err(invalid());
     }
     if let Some(id) = tid.strip_prefix("t3:") {
-        own(
+        let (_, change) = prepare(
             dir,
             live,
             id,
@@ -182,38 +320,41 @@ pub(super) fn appoint(
             },
             Some(&rows[i]),
         )?;
+        Ok(Some(change))
     } else {
         let thread = svc.get_thread(tid).map_err(|_| invalid())?;
         // The project write commits the appointment. ThreadStore resolves it
         // on read, so a failed PATCH cannot leave a second, partial binding.
         if thread.archived
             || crate::threads::is_main_console(&thread)
-            || !matches!(thread.role.as_deref(), None | Some(crate::threads::PROJECT_FEED_ROLE))
+            || !matches!(
+                thread.role.as_deref(),
+                None | Some(crate::threads::PROJECT_FEED_ROLE)
+            )
             || thread.project_id.as_deref().is_some_and(|p| p != project)
-            || rows
-                .iter()
-                .enumerate()
-                .any(|(j, p)| j != i && p["mainThreadId"] == tid)
         {
             return Err(invalid());
         }
-        clear_t3(dir, &rows[i])?;
+        clear_t3(dir, &rows[i])
     }
-    Ok(())
 }
+
+#[cfg(test)]
+#[path = "appointment_recovery_tests.rs"]
+mod appointment_recovery_tests;
 
 #[cfg(test)]
 #[path = "native_appointment_tests.rs"]
 mod native_appointment_tests;
 
-fn unlink(dir: &Path, tid: &str) -> Result<()> {
+fn prepare_unlink(dir: &Path, tid: &str) -> Result<Option<Vec<u8>>> {
     let path = dir.join("projects.json");
     let mut rows = projects::read_projects(&path)?;
     let mut changed = false;
     for p in &mut rows {
         let before = p["threads"].as_array().map(Vec::len);
         if let Some(items) = p["threads"].as_array_mut() {
-            items.retain(|t| t["id"] != tid && t["thread_id"] != tid)
+            items.retain(|t| project_counts::linked_id(t) != Some(tid))
         }
         let appointed = p["orchestrator_thread_id"] == tid || p["mainThreadId"] == tid;
         if appointed {
@@ -225,16 +366,44 @@ fn unlink(dir: &Path, tid: &str) -> Result<()> {
             changed = true;
         }
     }
-    if changed {
-        save(&path, &rows)?
+    if !changed {
+        return Ok(None);
     }
-    Ok(())
+    let bytes = serde_json::to_vec(&rows).map_err(|_| failed())?;
+    if bytes.len() > projects::STORE_LIMIT
+        || rows
+            .iter()
+            .any(|row| row.to_string().len() > projects::LIMIT)
+    {
+        return Err(error(413, "project_too_large"));
+    }
+    Ok(Some(bytes))
 }
-pub(super) fn delete_native(svc: &SessionService, id: &str) -> Result<()> {
+
+pub(crate) fn delete_native(svc: &SessionService, id: &str) -> Result<()> {
+    delete_with(svc, id, |path, bytes| storage::atomic(path, bytes, None))
+}
+
+fn delete_with(
+    svc: &SessionService,
+    id: &str,
+    write: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>,
+) -> Result<()> {
     let dir = root(svc)?;
     let _guard = projects::lock_writer(&dir)?;
-    svc.delete_thread(id).map_err(map_service_error)?;
-    unlink(&dir, id)
+    let bytes = prepare_unlink(&dir, id)?;
+    let store = svc.thread_store();
+    let store = store.lock().map_err(|_| error(500, "thread_lock"))?;
+    store
+        .delete_with_unlink(id, bytes.is_some(), || match bytes {
+            Some(bytes) => write(&dir.join("projects.json"), &bytes),
+            None => Ok(()),
+        })
+        .map_err(|err| map_service_error(err.into()))
+}
+
+pub(super) fn archive_lock(svc: &SessionService) -> Result<fw_core::storage::SidecarLock> {
+    projects::lock_writer(&root(svc)?)
 }
 pub(super) fn external(
     svc: &SessionService,
@@ -257,8 +426,14 @@ pub(super) fn external(
             "DELETE" => {
                 let mut records = links(&dir)?;
                 records.insert(id.to_owned(), json!({"deleted":true}));
-                save(&dir.join(LINKS), &records)?;
-                unlink(&dir, &format!("t3:{id}"))?;
+                let change = Change { records, history: None };
+                if let Some(bytes) = prepare_unlink(&dir, &format!("t3:{id}"))? {
+                    commit_project(&dir, &bytes, Some(change), || {
+                        storage::atomic(&dir.join("projects.json"), &bytes, None)
+                    })?;
+                } else {
+                    change.apply(&dir)?;
+                }
                 storage::remove_if_present(&snapshot(&dir, id)).map_err(|_| failed())?;
                 Ok(json_response(200, &json!({"ok":true})))
             }
@@ -296,7 +471,7 @@ fn overlay(data: &mut Value, records: &Links) {
     }
 }
 
-// respond() validates the history query before returning either 200 or 404.
+// respond() validates the history query before checking bridge or database availability.
 // Only a bare detail read or a per-message display cap is a recent poll.
 fn recent_chars(head: &Head, target: t3_chat::Target) -> Option<usize> {
     if head.method != "GET" || !matches!(target, t3_chat::Target::Thread(raw) if !raw.contains('/'))
@@ -304,7 +479,7 @@ fn recent_chars(head: &Head, target: t3_chat::Target) -> Option<usize> {
         return None;
     }
     match head.query {
-        None | Some("") => Some(usize::MAX),
+        None | Some("") => Some(t3_chat::history::MESSAGE_CHARS),
         Some(query) => decode_query_component(query.strip_prefix("max_chars=")?)
             .ok()?
             .parse()
@@ -314,23 +489,16 @@ fn recent_chars(head: &Head, target: t3_chat::Target) -> Option<usize> {
 
 fn saved_history(dir: &Path, id: &str) -> Result<Value> {
     let bytes = storage::read(&snapshot(dir, id), MAX_BYTES).map_err(|_| failed())?;
-    serde_json::from_slice(&bytes).map_err(|_| failed())
-}
-
-// Project only the in-memory copy. Keep total_chars and any prior truncation.
-fn limit_messages(rows: &mut [Value], max_chars: usize) {
-    if max_chars == usize::MAX {
-        return;
+    let data: Value = serde_json::from_slice(&bytes).map_err(|_| failed())?;
+    let messages = data["messages"].as_array().ok_or_else(failed)?;
+    if data["id"] != id
+        || messages
+            .iter()
+            .any(|row| !row.is_object() || row.get("thread_id").is_some_and(|thread| thread != id))
+    {
+        return Err(failed());
     }
-    for row in rows {
-        if let Some(Value::String(text)) = row.get_mut("content")
-            && text.len() > max_chars
-            && let Some((end, _)) = text.char_indices().nth(max_chars)
-        {
-            text.truncate(end);
-            row["truncated"] = json!(true);
-        }
-    }
+    Ok(data)
 }
 
 // Refresh only on new or changed messages. Recheck ownership under the
@@ -342,16 +510,16 @@ fn refresh_history(
     max_chars: usize,
     live: Option<&LiveServices>,
 ) -> Result<()> {
-    let mut saved = saved_history(dir, id)?;
     let latest = data["messages"].as_array().ok_or_else(failed)?;
-    if let Some(rows) = saved.get_mut("messages").and_then(Value::as_array_mut)
-        && let Some(start) = rows.len().checked_sub(latest.len())
-    {
-        let tail = &mut rows[start..];
-        limit_messages(tail, max_chars);
-        if tail == latest.as_slice() {
-            return Ok(());
-        }
+    let up_to_date = || -> Result<bool> {
+        Ok(t3_chat::history::saved_tail_matches(
+            saved_history(dir, id)?,
+            latest,
+            max_chars,
+        ))
+    };
+    if up_to_date().unwrap_or(false) {
+        return Ok(());
     }
     let _guard = projects::lock_writer(dir)?;
     if links(dir)?.get(id).is_none_or(|row| row["deleted"] == true) {
@@ -359,6 +527,11 @@ fn refresh_history(
     }
     // Re-read every page via saved_detail, never persist the browser's preview.
     own(dir, live, id, ThreadPatch::default(), None)?;
+    // own also accepts local edits when the projection disappears between reads.
+    // In that case a successful link write does not mean the chat was saved.
+    if !up_to_date()? {
+        return Err(failed());
+    }
     Ok(())
 }
 
@@ -372,6 +545,49 @@ pub(super) fn inventory(svc: Option<&SessionService>, mut data: Value) -> Respon
     json_response(200, &data)
 }
 
+// own records the original title even when it is empty. A manual project
+// reference alone does not establish ownership of a saved conversation.
+fn owns_history(id: &str, link: &Value) -> bool {
+    t3_chat::valid(id) && link["original_title"].is_string() && link["deleted"] != true
+}
+
+fn detached_rows(
+    dir: &Path,
+    records: &Links,
+    rows: &mut Vec<Value>,
+    db: Option<&rusqlite::Connection>,
+) {
+    // A live page may omit active threads on later pages. Only a failed
+    // list request can use local history alone to determine membership.
+    let sql = format!("SELECT 1{} AND t.thread_id=?1", t3_chat::ACTIVE);
+    let mut active = match db.map(|db| db.prepare(&sql)).transpose() {
+        Ok(statement) => statement,
+        Err(_) => return,
+    };
+    for (id, link) in records {
+        if !owns_history(id, link) || (db.is_some() && rows.iter().any(|t| t["id"] == *id)) {
+            continue;
+        }
+        if let Some(stmt) = &mut active
+            && !matches!(stmt.exists([id]), Ok(false))
+        {
+            continue;
+        }
+        if saved_history(dir, id).is_err() {
+            continue;
+        }
+        let mut row = link.clone();
+        row["id"] = json!(id);
+        row["source"] = json!("t3");
+        row["detached"] = json!(true);
+        row["status"] = json!("detached");
+        if row["title"].is_null() {
+            row["title"] = row["original_title"].clone()
+        }
+        rows.push(row);
+    }
+}
+
 pub(super) fn bridge(
     svc: Option<&SessionService>,
     head: &Head,
@@ -381,44 +597,61 @@ pub(super) fn bridge(
 ) -> Response {
     let Some(svc) = svc else { return read() };
     let Ok(dir) = root(svc) else { return failed() };
-    let Ok(records) = links(&dir) else {
-        return failed();
-    };
-    if records.is_empty() {
-        return read();
-    }
     let id = if let t3_chat::Target::Thread(raw) = target {
         decode_query_component(raw.split('/').next().unwrap_or_default()).ok()
     } else {
         None
     };
-    let link = id.as_ref().and_then(|id| records.get(id));
-    if link.is_some_and(|r| r["deleted"] == true) {
-        return error(404, "thread_deleted");
+    // Guard sends before delivery. For reads, resolve ownership after the
+    // bridge returns so a delete during a slow read takes precedence.
+    let current_links = || {
+        let records = links(&dir)?;
+        if id
+            .as_ref()
+            .and_then(|id| records.get(id))
+            .is_some_and(|r| r["deleted"] == true)
+        {
+            return Err(error(404, "thread_deleted"));
+        }
+        Ok(records)
+    };
+    if head.method == "POST" {
+        return match current_links() {
+            Ok(_) => read(),
+            Err(response) => response,
+        };
     }
     let resp = read();
-    if head.method == "POST" {
-        return resp;
-    }
+    let records = match current_links() {
+        Ok(records) if records.is_empty() => return resp,
+        Ok(records) => records,
+        Err(response) => return response,
+    };
+    let owned = id
+        .as_deref()
+        .filter(|id| records.get(*id).is_some_and(|link| owns_history(id, link)));
     let recent = recent_chars(head, target);
-    if resp.status == 404
-        && let Some(id) = id.as_deref()
-        && link.is_some()
-        && let Some(max_chars) = recent
-    {
-        let Ok(mut data) = saved_history(&dir, id) else {
-            return failed();
-        };
-        let Some(messages) = data.get_mut("messages").and_then(Value::as_array_mut) else {
-            return failed();
-        };
-        limit_messages(messages, max_chars);
-        data["detached"] = json!(true);
-        for key in ["next_before_id", "next_before_seq", "next_before_trace_id"] {
-            data[key] = Value::Null
+    let first_page = matches!(head.method, "GET" | "HEAD")
+        && target == t3_chat::Target::Threads
+        && matches!(head.query, None | Some("" | "offset=0"));
+    if matches!(resp.status, 404 | 503) && head.method == "GET" && first_page {
+        let mut rows = Vec::new();
+        detached_rows(&dir, &records, &mut rows, None);
+        if rows.is_empty() {
+            return resp;
         }
+        return json_response(
+            200,
+            &json!({"threads":rows,"next_offset":null,"detached":true}),
+        );
+    }
+    if matches!(resp.status, 404 | 503)
+        && head.method == "GET"
+        && let Some(id) = owned
+        && let Ok(mut data) = saved_history(&dir, id)
+    {
         overlay(&mut data, &records);
-        return json_response(200, &data);
+        return t3_chat::history::saved_response(head, target, &resp, data).unwrap_or(resp);
     }
     if resp.status != 200 {
         return resp;
@@ -427,41 +660,24 @@ pub(super) fn bridge(
         return failed();
     };
     if let Some(max_chars) = recent
-        && link.is_some()
-        && let Some(id) = id.as_deref()
+        && let Some(id) = owned
         && data["id"] == id
         && data["messages"].is_array()
         && let Err(response) = refresh_history(&dir, id, &data, max_chars, live)
     {
-        return response;
+        if response.status == 404 {
+            return response;
+        }
+        data["snapshot_status"] = json!("degraded");
     }
     overlay(&mut data, &records);
-    if target == t3_chat::Target::Threads
-        && head.query.is_none_or(|q| q == "offset=0")
+    if first_page
         && let Some(db) = live
             .and_then(|l| l.bridge_userdata.as_deref())
             .and_then(|p| t3_chat::open(p).ok())
         && let Some(rows) = data["threads"].as_array_mut()
     {
-        for (id, link) in &records {
-            if link["deleted"] == true || rows.iter().any(|t| t["id"] == *id) {
-                continue;
-            }
-            if let Ok(false) = db
-                .prepare(&format!("SELECT 1{} AND t.thread_id=?1", t3_chat::ACTIVE))
-                .and_then(|mut s| s.exists([id]))
-            {
-                let mut row = link.clone();
-                row["id"] = json!(id);
-                row["source"] = json!("t3");
-                row["detached"] = json!(true);
-                row["status"] = json!("detached");
-                if row["title"].is_null() {
-                    row["title"] = row["original_title"].clone()
-                }
-                rows.push(row);
-            }
-        }
+        detached_rows(&dir, &records, rows, Some(&db));
     }
     json_response(200, &data)
 }

@@ -55,6 +55,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("pr_wake_events", "pr-wake-events.json", CanonicalJson, "wake_inbox::durable", None),
     store!("completion_lock", "completion-outbox.lock", LockOrLog, "wake_inbox::durable", None),
     store!("completion_outbox", "completion-outbox.json", CanonicalJson, "wake_inbox::durable", None),
+    store!("t3_appointment_intent", "t3-appointment.pending.json", LockOrLog, "http::thread_ownership", None),
     store!("t3_thread_links", "t3-thread-links.json", CanonicalJson, "http::thread_ownership", None),
     store!("t3_thread_history", "t3-history-*.json", CanonicalJson, "http::thread_ownership", None),
     store!("projects", "projects.json", CanonicalJson, "http::projects", None),

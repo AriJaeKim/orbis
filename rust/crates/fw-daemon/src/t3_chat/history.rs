@@ -8,7 +8,7 @@ const DEFAULT_MESSAGE_ROWS: usize = 10;
 const DEFAULT_TRACE_ROWS: usize = 30;
 const TRACE_SUMMARY_CHARS: i64 = 240;
 // A default page shows whole replies. Longer ones expand by message ID.
-const MESSAGE_CHARS: usize = 32 * 1024;
+pub(crate) const MESSAGE_CHARS: usize = 32 * 1024;
 const DEFAULT_HISTORY_BYTES: usize = 256 * 1024;
 // Completed children stay listed for the Subthreads tray. The cap keeps one parent's list
 // bounded (about 100 x 0.5 KiB); `subagents_total` reports how many exist past it.
@@ -274,18 +274,27 @@ impl Request {
     }
 }
 
-fn bounded(text: &str, limit: Option<usize>) -> (String, usize, bool) {
-    let mut clean = redact_secrets_only(text);
-    let total = clean.chars().count();
+fn trim_content(clean: &mut String, limit: Option<usize>) -> bool {
     let bytes = match limit {
+        Some(n) if n >= clean.len() => return false,
         Some(n) => clean
             .char_indices()
             .nth(n)
             .map_or(clean.len(), |(idx, _)| idx),
-        None => truncate_utf8_bytes(&clean, MAX_MESSAGE_BYTES).len(),
+        None => truncate_utf8_bytes(clean, MAX_MESSAGE_BYTES).len(),
     };
     let truncated = bytes < clean.len();
     clean.truncate(bytes);
+    truncated
+}
+
+fn bounded(text: &str, limit: Option<usize>) -> (String, usize, bool) {
+    bound_redacted(redact_secrets_only(text), limit)
+}
+
+fn bound_redacted(mut clean: String, limit: Option<usize>) -> (String, usize, bool) {
+    let total = clean.chars().count();
+    let truncated = trim_content(&mut clean, limit);
     (clean, total, truncated)
 }
 
@@ -304,11 +313,14 @@ fn stamp(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Value> {
 }
 
 fn message(row: &rusqlite::Row<'_>, limit: Option<usize>) -> rusqlite::Result<Value> {
-    let (content, total, truncated) = bounded(&row.get::<_, String>(4)?, limit);
+    let clean = redact_secrets_only(&row.get::<_, String>(4)?);
+    // Page and expansion must agree even when their UTF-8 cutoffs differ.
+    let revision = blake3::hash(clean.as_bytes()).to_hex().to_string();
+    let (content, total, truncated) = bound_redacted(clean, limit);
     Ok(
         json!({"thread_id":row.get::<_,String>(0)?,"message_id":row.get::<_,String>(1)?,
         "role":row.get::<_,String>(2)?,"created_at":stamp(row,3)?,
-        "content":content,"total_chars":total,"truncated":truncated,
+        "content":content,"content_revision":revision,"total_chars":total,"truncated":truncated,
         "streaming":row.get::<_,bool>(5)?,
         "attachments":image_attachments(row.get::<_,Option<String>>(6)?.as_deref())}),
     )
@@ -402,40 +414,188 @@ pub(super) fn outputs(
     }
 }
 
-// before_id anchors the message tuple. before_seq anchors the trace ordinal,
-// with before_trace_id disambiguating equal ordinals. Advance either or both.
-/// Store every redacted message page or fail before claiming ownership.
-pub(crate) fn saved_detail(db: &Connection, id: &str, max_bytes: usize) -> rusqlite::Result<Option<Value>> {
-    let mut page = Page::default();
-    let mut data = detail(db, id, &page)?;
+/// Scan once in display order, retaining the same redacted rows as /messages/{id}.
+/// Charge the exact serialized size, including JSON escaping and array separators.
+pub(crate) fn saved_detail(
+    db: &Connection,
+    id: &str,
+    max_bytes: usize,
+) -> rusqlite::Result<Option<Value>> {
+    let mut data = detail_metadata(db, id, &Page::default())?;
     let mut bytes = data.to_string().len();
-    let mut chunks = Vec::new();
-    while let Some(anchor) = data["next_before_id"].as_str() {
-        page.before_id = Some(anchor.to_owned());
-        let mut older = detail(db, id, &page)?;
-        bytes = bytes.saturating_add(older["messages"].to_string().len());
-        if bytes > max_bytes { return Ok(None) }
-        chunks.push(older["messages"].take());
-        data["next_before_id"] = older["next_before_id"].take();
+    if bytes > max_bytes {
+        return Ok(None);
     }
+    let mut statement = db.prepare(&format!(
+        "{MESSAGE_SELECT} WHERE thread_id=?1 ORDER BY created_at,message_id"
+    ))?;
+    let mut rows = statement.query([id])?;
     let mut messages = Vec::new();
-    for chunk in chunks.iter_mut().rev().chain(std::iter::once(&mut data["messages"])) {
-        if let Some(rows) = chunk.as_array_mut() { messages.append(rows); }
+    while let Some(row) = rows.next()? {
+        let item = message(row, None)?;
+        bytes = bytes
+            .saturating_add(usize::from(!messages.is_empty()))
+            .saturating_add(item.to_string().len());
+        if bytes > max_bytes {
+            return Ok(None);
+        }
+        messages.push(item);
     }
     data["messages"] = Value::Array(messages);
     Ok(Some(data))
 }
 
+// Snapshots are already redacted. Preserve total_chars and any prior truncation,
+// including a preview-only reply written by an older daemon.
+fn project_saved(row: &mut Value, limit: Option<usize>) {
+    if let Some(Value::String(content)) = row.get_mut("content")
+        && trim_content(content, limit)
+    {
+        row["truncated"] = json!(true);
+    }
+}
+
+/// Compare like-for-like previews, but refresh old snapshots missing expandable text
+/// even when the live preview hasn't changed. A byte-capped UTF-8 row may be short
+/// by up to three bytes.
+pub(crate) fn saved_tail_matches(mut data: Value, latest: &[Value], max_chars: usize) -> bool {
+    let Some(rows) = data.get_mut("messages").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    if rows.iter().any(|row| {
+        row["truncated"] == true
+            && row["content"]
+                .as_str()
+                .is_some_and(|s| s.len() < MAX_MESSAGE_BYTES - 3)
+    }) {
+        return false;
+    }
+    if latest.is_empty() {
+        return rows.is_empty();
+    }
+    let Some(start) = rows.len().checked_sub(latest.len()) else {
+        return false;
+    };
+    let tail = &mut rows[start..];
+    for row in tail.iter_mut() {
+        project_saved(row, Some(max_chars));
+    }
+    tail == latest
+}
+
+/// Read an owned snapshot after applying local overlays. A live message-level 404
+/// is authoritative, even if the saved thread still contains that message.
+pub(crate) fn saved_response(
+    head: &Head<'_>,
+    target: Target<'_>,
+    fallback: &Response,
+    mut data: Value,
+) -> Option<Response> {
+    if head.method != "GET" || !matches!(fallback.status, 404 | 503) {
+        return None;
+    }
+    if fallback.status == 404
+        && serde_json::from_slice::<Value>(&fallback.body).ok()?["error"]["code"]
+            != "t3_thread_not_found"
+    {
+        return None;
+    }
+    let request = Request::parse(target, head).ok()?;
+    let id = request.thread_id()?;
+    if data["id"] != id {
+        return None;
+    }
+    let page = match request {
+        Request::Message(_, mid) => {
+            let rows = data.get_mut("messages")?.as_array_mut()?;
+            let Some(row) = rows.iter_mut().find(|row| row["message_id"] == mid) else {
+                return Some(error(404, "t3_message_not_found"));
+            };
+            project_saved(row, None);
+            return Some(json_response(200, row));
+        }
+        Request::Thread(_, page) if page.before_seq.is_none() => page,
+        _ => return None,
+    };
+    let rows = data.get_mut("messages")?.as_array_mut()?;
+    let chars = page.max_chars.unwrap_or(MESSAGE_CHARS);
+    // The detached browser poll displays the entire saved transcript.
+    // Explicit pages use the live row, byte and exclusive anchor rules.
+    if page.limit.is_none() && page.before_id.is_none() && page.max_bytes.is_none() {
+        for row in rows {
+            project_saved(row, Some(chars));
+        }
+        data["next_before_id"] = Value::Null;
+    } else {
+        if let Some(anchor) = &page.before_id {
+            let Some(end) = rows.iter().position(|row| row["message_id"] == *anchor) else {
+                return Some(error(409, "cursor_expired"));
+            };
+            rows.truncate(end);
+        }
+        let mut remaining = page.byte_budget();
+        let end = rows.len();
+        let mut start = end;
+        let limit = page.limit.unwrap_or(DEFAULT_MESSAGE_ROWS);
+        for row in rows.iter_mut().rev().take(limit) {
+            project_saved(row, Some(chars));
+            if !fits_page(row, &mut remaining, start == end) {
+                break;
+            }
+            start -= 1;
+        }
+        rows.drain(..start);
+        let next = (start > 0).then(|| rows[0]["message_id"].clone());
+        data["next_before_id"] = next.unwrap_or(Value::Null);
+        if page.before_id.is_some() {
+            data["traces"] = json!([]);
+        } else if let Some(limit) = page.limit
+            && let Some(traces) = data["traces"].as_array_mut()
+        {
+            traces.drain(..traces.len().saturating_sub(limit));
+        }
+    }
+    // Only the newest trace batch is persisted.
+    data["next_before_seq"] = Value::Null;
+    data["next_before_trace_id"] = Value::Null;
+    data["detached"] = json!(true);
+    Some(json_response(200, &data))
+}
+
+impl Page {
+    fn byte_budget(&self) -> usize {
+        self.max_bytes.unwrap_or(if self.max_chars.is_some() {
+            MAX_MESSAGE_BYTES
+        } else {
+            DEFAULT_HISTORY_BYTES
+        })
+    }
+}
+
+// Never split a later row across pages. Only the newest row can be clipped.
+fn fits_page(item: &mut Value, remaining: &mut usize, first: bool) -> bool {
+    let content = item["content"].as_str().unwrap_or_default();
+    if *remaining == 0 || (!first && content.len() > *remaining) {
+        return false;
+    }
+    if content.len() > *remaining {
+        item["content"] = json!(truncate_utf8_bytes(content, *remaining));
+        item["truncated"] = json!(true);
+        *remaining = 0;
+    } else {
+        *remaining -= content.len();
+    }
+    true
+}
+
+// before_id anchors the message tuple. before_seq anchors the trace ordinal,
+// with before_trace_id disambiguating equal ordinals. Advance either or both.
 pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result<Value> {
     let limit = page.limit.unwrap_or(DEFAULT_MESSAGE_ROWS);
     let mut messages = Vec::new();
     let mut more = false;
     // Budget the redacted UTF-8 content across messages, newest first.
-    let mut remaining = page.max_bytes.unwrap_or(if page.max_chars.is_some() {
-        MAX_MESSAGE_BYTES
-    } else {
-        DEFAULT_HISTORY_BYTES
-    });
+    let mut remaining = page.byte_budget();
     if page.before_id.is_some() || page.before_seq.is_none() {
         let sql = format!(
             "{MESSAGE_SELECT} WHERE thread_id=?1 AND
@@ -451,23 +611,23 @@ pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result
                 break;
             }
             let mut item = message(row, Some(page.max_chars.unwrap_or(MESSAGE_CHARS)))?;
-            let content = item["content"].as_str().unwrap_or_default();
-            if content.len() > remaining {
-                if !messages.is_empty() {
-                    more = true;
-                    break;
-                }
-                item["content"] = json!(truncate_utf8_bytes(content, remaining));
-                item["truncated"] = json!(true);
-                remaining = 0;
-            } else {
-                remaining -= content.len();
+            if !fits_page(&mut item, &mut remaining, messages.is_empty()) {
+                more = true;
+                break;
             }
             messages.push(item);
         }
     }
     messages.reverse();
-    let next_id = more.then(|| messages[0]["message_id"].clone());
+    let mut data = detail_metadata(db, id, page)?;
+    if more {
+        data["next_before_id"] = messages[0]["message_id"].clone();
+    }
+    data["messages"] = Value::Array(messages);
+    Ok(data)
+}
+
+fn detail_metadata(db: &Connection, id: &str, page: &Page) -> rusqlite::Result<Value> {
     let mut agents = rows(
         db,
         "SELECT json_object('id',subagent_id,'title',substr(json_extract(payload_json,'$.title'),1,?3),\
@@ -548,9 +708,13 @@ pub(super) fn detail(db: &Connection, id: &str, page: &Page) -> rusqlite::Result
         redact_field(&mut trace["summary"], TRACE_SUMMARY_CHARS);
     }
     Ok(
-        json!({"source":"t3","id":id,"messages":messages,"subagents":agents,
+        json!({"source":"t3","id":id,"messages":[],"subagents":agents,
         "subagents_total":subagents_total,"subagents_truncated":subagents_truncated,"traces":traces,
-        "next_before_id":next_id,"next_before_seq":more.then(||&traces[0]["seq"]),
+        "next_before_id":null,"next_before_seq":more.then(||&traces[0]["seq"]),
         "next_before_trace_id":more.then(||&traces[0]["id"])}),
     )
 }
+
+#[cfg(test)]
+#[path = "history_tests.rs"]
+mod tests;
