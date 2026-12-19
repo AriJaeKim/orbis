@@ -273,20 +273,31 @@ impl ModelRegistry {
         if !valid_id(provider) {
             return Err(Error::Invalid);
         }
+        self.ingest_catalog(models.into_iter().map(|(id, caps)| (provider, id, caps)), now)
+    }
+
+    pub(crate) fn ingest_catalog<'a, I: AsRef<str>>(
+        &self,
+        models: impl IntoIterator<Item = (&'a str, I, Capabilities)>,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
         self.edit(|doc| {
             let before = doc.models.len();
             let mut positions: std::collections::HashMap<_, _> = doc
                 .models
                 .iter()
                 .enumerate()
-                .filter(|(_, m)| m.provider_id == provider)
-                .map(|(i, m)| (m.model_id.clone(), i))
+                .map(|(i, m)| ((m.provider_id.clone(), m.model_id.clone()), i))
                 .collect();
-            for (id, caps) in models {
+            for (provider, id, caps) in models {
+                if !valid_id(provider) {
+                    return Err(Error::Invalid);
+                }
+                let id = id.as_ref();
                 if !valid_id(id) || !caps.valid() {
                     continue;
                 }
-                let i = *positions.entry(id.into()).or_insert_with(|| {
+                let i = *positions.entry((provider.into(), id.into())).or_insert_with(|| {
                     doc.models.push(Model::new(provider, id, now));
                     doc.models.len() - 1
                 });

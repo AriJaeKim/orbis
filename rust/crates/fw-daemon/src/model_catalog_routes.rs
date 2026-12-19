@@ -530,7 +530,8 @@ pub(crate) fn discover(
             _ => return error(400, "invalid_request"),
         }
     }
-    let mut failed = false;
+    let mut discovered = Vec::new();
+    let mut invalid_provider = false;
     let providers: Vec<Value> = ids
         .iter()
         .map(|provider| {
@@ -542,27 +543,23 @@ pub(crate) fn discover(
                         .into_iter()
                         .filter(|m| !is_denied_model(&m.id))
                         .collect();
-                    if let Some(store) = models
-                        && !allowed_models.is_empty()
-                    {
-                        failed |= store
-                            .ingest_discovered_models(
-                                provider,
-                                allowed_models.iter().map(|m| {
-                                    let mut caps = m.capabilities.clone();
-                                    if provider == "antigravity" && m.id == "gemini-helium" {
-                                        caps.context_window_tokens.get_or_insert(1_000_000);
-                                        caps.max_output_tokens.get_or_insert(65_536);
-                                        caps.supports_vision.get_or_insert(true);
-                                    }
-                                    if !m.supported_effort_levels.is_empty() {
-                                        caps.supports_reasoning_effort.get_or_insert(true);
-                                    }
-                                    (m.id.as_str(), caps)
-                                }),
-                                now,
-                            )
-                            .is_err();
+                    if models.is_some() && !allowed_models.is_empty() {
+                        if !crate::model_registry::valid_id(provider) {
+                            invalid_provider = true;
+                        } else {
+                            discovered.extend(allowed_models.iter().map(|m| {
+                                let mut caps = m.capabilities.clone();
+                                if provider == "antigravity" && m.id == "gemini-helium" {
+                                    caps.context_window_tokens.get_or_insert(1_000_000);
+                                    caps.max_output_tokens.get_or_insert(65_536);
+                                    caps.supports_vision.get_or_insert(true);
+                                }
+                                if !m.supported_effort_levels.is_empty() {
+                                    caps.supports_reasoning_effort.get_or_insert(true);
+                                }
+                                (provider.as_str(), m.id.clone(), caps)
+                            }));
+                        }
                     }
                     json!({
                         "provider": provider,
@@ -586,7 +583,10 @@ pub(crate) fn discover(
             }
         })
         .collect();
-    if failed {
+    // Commit valid discoveries even when a different provider was invalid.
+    let failed = !discovered.is_empty()
+        && models.is_some_and(|store| store.ingest_catalog(discovered, now).is_err());
+    if failed || invalid_provider {
         return error(503, "model_registry_unavailable");
     }
     // Refresh can spend at most one registry probe. Cached GETs never invoke
