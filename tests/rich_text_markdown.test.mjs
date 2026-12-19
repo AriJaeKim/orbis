@@ -14,6 +14,8 @@ function createMockDocument() {
       this.nodeType = type;
       this.childNodes = [];
     }
+    append(...nodes) { this.childNodes.push(...nodes); }
+    addEventListener() {}
     appendChild(child) {
       this.childNodes.push(child);
       return child;
