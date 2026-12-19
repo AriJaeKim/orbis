@@ -24,6 +24,7 @@
 use std::time::Duration;
 
 mod discovery;
+pub(crate) use discovery::catalog_capabilities;
 mod ingest;
 mod routes;
 pub(crate) mod runtime;
@@ -80,8 +81,17 @@ pub const MAX_TRANSPORT_RESPONSE_BYTES: usize = 512 * 1024;
 /// Default timeout for each bounded HTTP probe call.
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Canonical five-tier Fleet Watch effort scale mapped per model.
-pub const CANONICAL_EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// Canonical Fleet Watch effort scale mapped per model.
+pub const CANONICAL_EFFORT_LEVELS: [&str; 8] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+    "ultrathink",
+];
 
 const MAX_PROBE_ERROR_LEN: usize = 256;
 

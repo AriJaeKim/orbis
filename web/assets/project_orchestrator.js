@@ -10,8 +10,8 @@
       const response = typeof window.fwReadThread === "function"
         ? await window.fwReadThread(id)
         : await (async () => {
-            const routes = window.V1_ROUTES || (await import("./generated/v1-routes.js")).V1_ROUTES;
-            return fetch(routes.getThreads + "/" + encodeURIComponent(id), { credentials: "same-origin" });
+            const { V1_ROUTES } = window.V1_ROUTES ? { V1_ROUTES: window.V1_ROUTES } : await import("./generated/v1-routes.js");
+            return fetch(V1_ROUTES.getThreads + "/" + encodeURIComponent(id), { credentials: "same-origin" });
           })();
       if (!response.ok) throw new Error("Thread unavailable");
       const data = await response.json();

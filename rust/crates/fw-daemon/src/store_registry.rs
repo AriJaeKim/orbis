@@ -39,8 +39,20 @@ macro_rules! store {
 // Also consumed by tests/test_store_registry.py against the daemon seam inventory.
 #[rustfmt::skip]
 pub const STORES: &[StoreSpec] = &[
+    // Acquire the init lock before BEGIN IMMEDIATE. Never wait for a
+    // sidecar while holding a SQLite write transaction.
+    store!("prompt_turns_lock", "prompt-turns.lock", LockOrLog, "web_host_routes::durable_turn", None),
+    store!("prompt_turns", "prompt-turns.sqlite3", CanonicalSqlite, "web_host_routes::durable_turn", None),
+    store!("pairing", "pairing.json", CanonicalJson, "pairing", None),
+    store!("pairing_lock", "pairing.json.lock", LockOrLog, "pairing", None),
+    store!("execution_unknown", "execution-unknown-*.json", CanonicalJson, "execution_journal", None),
     store!("execution_journal", "execution-journal.json", CanonicalJson, "execution_journal", None),
     store!("execution_lock", "execution-journal.lock", LockOrLog, "execution_journal", None),
+    store!("pr_watches", "pr_watches.json", CanonicalJson, "pr_watch", None),
+    store!("pr_watches_lock", "pr_watches.lock", LockOrLog, "pr_watch", None),
+    // The PR outbox shares the completion lock and sequence.
+    store!("pr_wake_outbox", "pr-wake-outbox.json", CanonicalJson, "wake_inbox::durable", None),
+    store!("pr_wake_events", "pr-wake-events.json", CanonicalJson, "wake_inbox::durable", None),
     store!("completion_lock", "completion-outbox.lock", LockOrLog, "wake_inbox::durable", None),
     store!("completion_outbox", "completion-outbox.json", CanonicalJson, "wake_inbox::durable", None),
     store!("projects", "projects.json", CanonicalJson, "http::projects", None),
@@ -52,12 +64,21 @@ pub const STORES: &[StoreSpec] = &[
     store!("toggles", "toggles.json", CanonicalJson, "toggles::store", None),
     store!("schedule_submit", "schedule-submit.lock", LockOrLog, "schedules::store", None),
     store!("schedules", "schedules.json", CanonicalJson, "schedules::store", None),
+    store!("approval_lock", "approval_inbox.lock", LockOrLog, "approval_inbox", None),
     store!("approval_inbox", "approval_inbox.json", CanonicalJson, "approval_inbox", None),
+    store!("steer_queue_lock", "steer_queue.lock", LockOrLog, "web_host_routes::steer_journal", None),
+    store!("steer_queue", "steer_queue.json", CanonicalJson, "web_host_routes::steer_journal", None),
     store!("balance_input", "balance_input.json", ProjectionReadOnly, "balance_input", None),
     store!("local_api", "local-api.json", ProjectionReadOnly, "api", None),
     store!("status", "status.json", ProjectionReadOnly, "runtime::daemon_loop", None),
     store!("daemon_lock", "daemon.lock", LockOrLog, "runtime::daemon_loop", None),
     store!("daemon_log", "daemon.log", LockOrLog, "runtime::daemon_loop", None),
+    store!("delegates", "sessions/delegates/*", CanonicalJson, "threads::store", None),
+    // Import source only since 0.4.0. Lineage lives in prompt-turns.sqlite3. A file left by an
+    // older binary wins over the database row, is imported and then removed.
+    store!("restart_runs", "sessions/restart-runs/*", CanonicalJson, "threads::store", None),
+    store!("clear_events", "sessions/clear-events/*", CanonicalJson, "threads::store", None),
+    store!("context_policy", "sessions/context-policy.json", CanonicalJson, "threads::store", None),
     store!("threads", "sessions/threads/*", CanonicalJson, "threads::store", None),
     store!("ceilings", "sessions/permission-ceilings/*", CanonicalJson, "threads::store", None),
     store!("team_collab", "team_collab.json", CanonicalJson, "team_collab", None),
@@ -67,11 +88,15 @@ pub const STORES: &[StoreSpec] = &[
     store!("hook_toggles", "hooks_toggles.json", CanonicalJson, "web_host_routes::hooks_toggle", None),
     store!("agent_rules", "<fw>/SHARED_AGENT_RULES.md", ExternalText, "agent_rules", None),
     store!("agent_rules_lock", "<fw>/agent-rules.lock", LockOrLog, "agent_rules", None),
+    store!("x_watch_config", "<fw>/x-watch-config.json", ExternalJson, "x_watch", None),
+    store!("x_watch_lock", "<fw>/x-watch-config.json.lock", LockOrLog, "x_watch", None),
     store!("generated_media", "media/*.png", StagedMedia, "storage::local_paths", None),
+    store!("backlog_queue", "<fw>/backlog-queue.json", ExternalJson, "backlog::queue", None),
     store!("hook_config", "<fw>/hooks-config.json", ExternalJson, "web_host_routes::hooks_toggle", None),
     store!("skill_config", "<skill>/config.json", ExternalJson, "web_host_routes::hooks_toggle", None),
     store!("warm_budget", "<fw>/<warm-profile>/budget.json", ExternalJson, "colab_clear_lock", None),
     store!("warm_result", "<fw>/<warm-profile>/last-result.json", ExternalJson, "colab_clear_lock", None),
+    store!("mcp_provider_configs", "<home>/<provider-mcp-config>", ExternalJson, "mcp_manager::config", None),
     store!("config", "config.json", BootstrapOnly, "runtime::config", None),
 ];
 

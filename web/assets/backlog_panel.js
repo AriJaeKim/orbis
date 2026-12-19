@@ -149,7 +149,7 @@
       event.preventDefault();
       return save(root + "/" + encodeURIComponent(item.id) + "/close", {
         status: done ? "done" : "dropped",
-        receipt: { kind: done ? "merged_pr" : "dropped_by_ariel", at: new Date().toISOString(),
+        receipt: { kind: done ? "merged_pr" : "dropped_by_owner", at: new Date().toISOString(),
           reference: reference.value.trim(), note: note.value.trim() }
       });
     };

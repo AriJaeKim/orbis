@@ -1,6 +1,6 @@
 // Shared layout toggle (and optional custom layout editor) for thread surfaces.
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   CUSTOM_THREAD_LAYOUT_NAME_MAX_CHARS,
   DEFAULT_CUSTOM_THREAD_LAYOUT,
@@ -32,6 +32,12 @@ export function ThreadDensityToggle({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<CustomThreadLayout>(activeCustom);
 
+  const editButton = useRef<HTMLButtonElement>(null);
+  function closeEditor() {
+    setEditing(false);
+    editButton.current?.focus();
+  }
+
   const toggleBtn = (
     <button
       type="button"
@@ -56,6 +62,8 @@ export function ThreadDensityToggle({
         className="btn threads-density-toggle threads-layout-edit-btn"
         data-action="edit-thread-layout"
         data-custom-active={density === "custom" ? "true" : "false"}
+        ref={editButton}
+        aria-expanded={editing}
         aria-label="Edit custom thread layout"
         title={`Edit custom layout (${activeCustom.name})`}
         onClick={() => {
@@ -69,6 +77,13 @@ export function ThreadDensityToggle({
         <form
           className="threads-layout-editor"
           aria-label="Custom thread layout"
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              event.stopPropagation();
+              closeEditor();
+            }
+          }}
           onSubmit={(event) => {
             event.preventDefault();
             const saved: CustomThreadLayout = {
@@ -77,10 +92,11 @@ export function ThreadDensityToggle({
             };
             onCustomLayoutChange(saved);
             onChange("custom");
-            setEditing(false);
+            closeEditor();
           }}
         >
           <input
+            autoFocus
             type="text"
             aria-label="Layout name"
             maxLength={CUSTOM_THREAD_LAYOUT_NAME_MAX_CHARS}
@@ -120,7 +136,7 @@ export function ThreadDensityToggle({
             Show meta
           </label>
           <button type="submit" className="btn">Save layout</button>
-          <button type="button" className="btn" onClick={() => setEditing(false)}>Cancel</button>
+          <button type="button" className="btn" onClick={closeEditor}>Cancel</button>
         </form>
       )}
     </span>

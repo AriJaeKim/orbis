@@ -52,13 +52,22 @@ test("Qwen4 shows independent host and commit measurements and keeps port in foo
 
 function nativeChat(fetch) {
   const stream = { children: [], appendChild(node) { this.children.push(node); }, querySelector() { return null; },
-    replaceChildren() { this.children = []; }, querySelectorAll() { return []; }, addEventListener() {} };
+    replaceChildren() { this.children = []; }, addEventListener() {},
+    // Class selectors only, enough for the inline subagent card upsert/remove helpers.
+    querySelectorAll(sel) {
+      const cls = sel.startsWith(".") ? sel.slice(1) : null;
+      return this.children.filter(node => cls && node.className === cls).map(node => Object.assign(node, {
+        remove: () => { this.children = this.children.filter(child => child !== node); },
+        replaceWith: next => { this.children = this.children.map(child => child === node ? next : child); },
+      }));
+    } };
   const ctx = vm.createContext({
     fetch, AbortSignal, URL, state: { attachments: [] }, renderAttachments() {},
     window: {}, createReplyActivityDetails() { return null; }, activeThreadId: null, MAIN_CONSOLE_ID: "main-console",
     allThreads: [], titleEl: {}, orchTitleEl: {}, srcTagEl: {}, isDockedOrch: true, orchStream: stream,
     document: { getElementById() {}, createElement: () => ({
-      dataset: {}, style: {}, children: [],
+      dataset: {}, style: {}, children: [], listeners: {},
+      addEventListener(type, fn) { this.listeners[type] = fn; },
       append(...children) { this.children.push(...children); },
       appendChild(child) { this.append(child); return child; }
     }) },
@@ -74,7 +83,10 @@ function nativeChat(fetch) {
     section("async function submitComposer(", "    if (!(submitOpts && submitOpts.skipNlRoute)") +
     "throw Error('Unexpected overview dispatch'); }" +
     "async function submit() {" + section("let message = draft.value.trim();", "// With Ad-Hoc on") +
-    "throw Error('Unexpected local dispatch'); }", ctx);
+    "throw Error('Unexpected local dispatch'); }", ctx, {
+    // Generated route constants load by dynamic import, relative to the page.
+    filename: require("node:path").join(__dirname, "../web/index.html"),
+    importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER });
   return ctx;
 }
 
@@ -91,7 +103,7 @@ test("native composer reads and replies to the same encoded T3 thread", async ()
   ctx.draft.value = "Continue";
   await ctx.submit();
   const path = "/v1/integrations/t3/threads/a%2Fb";
-  assert.equal(requests[0].url, path);
+  assert.equal(requests[0].url, path + "?max_chars=32768");
   assert.equal(requests[1].url, path + "/send");
   assert.equal(requests[1].init.method, "POST");
   assert.deepEqual(JSON.parse(requests[1].init.body), { message: "Continue" });
@@ -357,4 +369,83 @@ test("delegate wake link renders in the docked stream and binds the stream once"
   await ctx.loadThread("t3:events", null, { id: "events" });
   assert.equal(binds, 2); // one wake handler and one copy handler, across both loads
   assert.match(ctx.orchStream.children[0].children.find(el => el.className === "fw-md").innerHTML, /class="fw-t3-wake-link"/);
+});
+
+test("a cut T3 reply expands in place from the single-message route and stays expanded across polls", async () => {
+  const requests = [];
+  const page = { messages: [{ message_id: "m/1", role: "assistant", content: "Head", truncated: true, total_chars: 9 }] };
+  const ctx = nativeChat(async url => {
+    requests.push(url);
+    return { ok: true, json: async () => url.includes("/messages/")
+      ? { message_id: "m/1", content: "Head tail", total_chars: 9, truncated: false } : page };
+  });
+  await ctx.loadThread("t3:work", null, { id: "work" });
+  const row = ctx.orchStream.children[0];
+  assert.equal(row.dataset.rawMessage, "Head");
+  const button = row.children.find(child => child.className === "fw-chat-expand-message");
+  assert.equal(button.textContent, "Expand full message (9 characters)");
+  await button.listeners.click();
+  const path = "/v1/integrations/t3/threads/work";
+  assert.deepEqual(requests, [path + "?max_chars=32768", path + "/messages/m%2F1", path + "?max_chars=32768"]);
+  const expanded = ctx.orchStream.children[0];
+  assert.equal(expanded.dataset.rawMessage, "Head tail");
+  assert.equal(expanded.children.some(child => child.className === "fw-chat-expand-message"), false);
+  await ctx.refreshNativeT3(ctx.window.__fwCurrentT3());
+  assert.equal(ctx.orchStream.children[0].dataset.rawMessage, "Head tail");
+  // An edited message no longer matches the expanded copy and shows its preview again.
+  page.messages[0] = { ...page.messages[0], content: "Head2", total_chars: 20 };
+  await ctx.refreshNativeT3(ctx.window.__fwCurrentT3());
+  assert.equal(ctx.orchStream.children[0].dataset.rawMessage, "Head2");
+});
+
+test("a failed expand keeps the preview and lets the reader retry", async () => {
+  let fail = true;
+  const ctx = nativeChat(async url => url.includes("/messages/")
+    ? { ok: !fail, json: async () => fail ? { error: "message_not_found" } : { content: "Head tail", total_chars: 9 } }
+    : { ok: true, json: async () => ({ messages: [{ message_id: "m1", role: "assistant", content: "Head", truncated: true, total_chars: 9 }] }) });
+  await ctx.loadThread("t3:work", null, { id: "work" });
+  const button = ctx.orchStream.children[0].children.find(child => child.className === "fw-chat-expand-message");
+  await button.listeners.click();
+  assert.equal(button.disabled, false);
+  assert.match(button.textContent, /Try again/);
+  assert.equal(ctx.orchStream.children[0].dataset.rawMessage, "Head");
+  fail = false;
+  await button.listeners.click();
+  assert.equal(ctx.orchStream.children[0].dataset.rawMessage, "Head tail");
+});
+
+test("a delegate event adds the spawned run's card to its open parent chat and ignores other threads", async () => {
+  const requests = [];
+  const delegate = { id: "run-1", parent_thread_id: "thr-1", provider: "codex", model: "gpt-6.3-astra",
+    state: "running", started_at: "2026-12-18T01:00:00Z", updated_at: "2026-12-18T01:00:00Z" };
+  const ctx = nativeChat(async url => {
+    requests.push(url);
+    return { ok: true, json: async () => ({ delegate }) };
+  });
+  vm.runInContext(section("function classifySubStatus(", "// Aliases bridge") +
+    "function openInspector() {} activeThreadId = 'thr-1';", ctx);
+  let strip = 0;
+  ctx.window.__fwRefreshOrchSubagentStrip = () => strip++;
+  assert.equal(await ctx.refreshNativeDelegateCard("run-1"), true);
+  assert.deepEqual(requests, ["/v1/delegates/run-1"]);
+  const card = ctx.orchStream.children.at(-1);
+  assert.equal(card.className, "fw-chat-subagent-card");
+  assert.equal(card.dataset.subagentId, "run-1");
+  assert.equal(card.children[2].textContent, "Running");
+  assert.equal(card.children[2].className, "fw-chat-subagent-status is-accent");
+  const clock = node => node.children[3].children.find(child => child.className === "fw-chat-subagent-elapsed");
+  assert.ok(clock(card).dataset.startedMs, "a running card ticks");
+  const inlineCards = () => ctx.orchStream.children.filter(child => child.className === "fw-chat-subagent-card");
+  // Idle, queued and finished runs leave the stream and live only in the Subthreads tray.
+  for (const state of ["idle", "queued", "waiting", "completed", "mystery"]) {
+    delegate.state = state;
+    assert.equal(await ctx.refreshNativeDelegateCard("run-1"), true, state);
+    assert.equal(inlineCards().length, 0, state);
+  }
+  delegate.parent_thread_id = "thr-other";
+  const before = ctx.orchStream.children.length;
+  assert.equal(await ctx.refreshNativeDelegateCard("run-1"), false);
+  assert.equal(ctx.orchStream.children.length, before);
+  ctx.window.__fwOnDelegateEvents([{ task_id: "run-1", state: "completed" }]);
+  assert.equal(strip, 1);
 });

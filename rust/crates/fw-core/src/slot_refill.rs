@@ -65,6 +65,9 @@ pub struct SlotRefillPolicy {
     pub max_active_streams: Option<usize>,
     pub max_ram_pct: f64,
     pub max_heavy_local: usize,
+    /// Open PR ceiling for automatic slot refill, populated from `engine_settings.limits.max_open_prs` when finite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_open_prs: Option<u32>,
     /// Total worker slots by eligible offload host.
     pub remote_hosts: BTreeMap<String, usize>,
 }
@@ -78,6 +81,7 @@ impl Default for SlotRefillPolicy {
             max_active_streams: None,
             max_ram_pct: DEFAULT_MAX_RAM_PCT,
             max_heavy_local: 2,
+            max_open_prs: None,
             remote_hosts: BTreeMap::new(),
         }
     }
@@ -106,6 +110,8 @@ pub struct SlotSnapshot {
     pub provider_gates: BTreeMap<String, ProviderGateDecision>,
     pub burn_mode_providers: BTreeSet<String>,
     pub active_conflict_keys: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_prs_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +168,11 @@ pub fn plan_refills(
 ) -> RefillPlan {
     let mut plan = RefillPlan::default();
     if !policy.enabled || !policy.allows_ram(snapshot.current_ram_pct) {
+        return plan;
+    }
+    if let Some(limit) = policy.max_open_prs
+        && snapshot.open_prs_count.is_none_or(|open| open >= limit)
+    {
         return plan;
     }
 
@@ -266,6 +277,7 @@ mod tests {
             provider_gates: BTreeMap::from([("codex".into(), ProviderGateDecision::Allow)]),
             burn_mode_providers: BTreeSet::new(),
             active_conflict_keys: BTreeSet::new(),
+            open_prs_count: None,
         }
     }
 
@@ -524,6 +536,46 @@ mod tests {
         assert_eq!(
             task_ids(&plan_refills(&policy, &snapshot(), &queue)),
             ["duplicate"]
+        );
+    }
+
+    #[test]
+    fn open_prs_cap_blocks_refills_when_at_or_above_limit() {
+        let mut policy = policy();
+        policy.max_open_prs = Some(5);
+        let queue = [candidate("ready", 1)];
+        let mut snapshot = snapshot();
+
+        snapshot.open_prs_count = Some(4);
+        assert_eq!(task_ids(&plan_refills(&policy, &snapshot, &queue)), ["ready"]);
+
+        for open in [5, 6] {
+            snapshot.open_prs_count = Some(open);
+            assert!(
+                plan_refills(&policy, &snapshot, &queue)
+                    .assignments
+                    .is_empty(),
+                "expected refill blocked at open_prs_count={open}"
+            );
+        }
+
+        policy.max_open_prs = None;
+        snapshot.open_prs_count = Some(100);
+        assert_eq!(task_ids(&plan_refills(&policy, &snapshot, &queue)), ["ready"]);
+    }
+
+    #[test]
+    fn open_prs_cap_fails_closed_when_count_is_unknown() {
+        let mut policy = policy();
+        policy.max_open_prs = Some(30);
+        let queue = [candidate("ready", 1)];
+        let mut snapshot = snapshot();
+        snapshot.open_prs_count = None;
+        assert!(
+            plan_refills(&policy, &snapshot, &queue)
+                .assignments
+                .is_empty(),
+            "expected refill blocked when max_open_prs is set and open_prs_count is unknown"
         );
     }
 }

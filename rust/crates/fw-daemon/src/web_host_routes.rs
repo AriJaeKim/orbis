@@ -27,7 +27,7 @@ use crate::{
     },
     auto_task_routing::{AutoRoutingRule, TaskTier, resolve_rule},
     colab_routes::{
-        ColabController, ColabRuntimeState, LocalColabController, StdColabProcessRunner,
+        ColabController,
         check_cu_cap,
     },
     dispatch_eval::{
@@ -141,6 +141,9 @@ const MAX_HOOKS_CONFIG_FILE_BYTES: usize = 256 * 1024;
 pub const V1_PROMPT_HISTORY_PATH: &str = "/v1/prompt/history";
 /// Canonical v1 route path for live prompt trace polling and SSE streaming.
 pub const V1_PROMPT_TRACE_PATH: &str = "/v1/prompt/trace";
+/// Canonical v1 route path for the durable turn lifecycle event cursor.
+pub const V1_TURNS_EVENTS_PATH: &str = "/v1/turns/events";
+pub const V1_TURNS_SETTLEMENT_PATH: &str = "/v1/turns/settlement";
 /// Canonical v1 route path for mid-turn prompt steer queueing and inspection.
 pub const V1_PROMPT_STEER_PATH: &str = "/v1/prompt/steer";
 /// Canonical v1 route path for bounded redacted thread output reads.
@@ -252,11 +255,11 @@ pub const MAX_CLI_PROMPT_TIMEOUT_SECS: u64 = 1800;
 /// Environment variable overriding the default cloud CLI prompt timeout (in seconds, clamped to
 /// `[MIN_CLI_PROMPT_TIMEOUT_SECS, MAX_CLI_PROMPT_TIMEOUT_SECS]`).
 pub const CLI_PROMPT_TIMEOUT_ENV: &str = "FW_CLI_PROMPT_TIMEOUT_SECS";
-/// Bounded inactivity (idle) timeout for interactive cloud CLI prompt execution (`claude`, `codex`, `gemini`, `agy`).
+/// Bounded inactivity (idle) timeout for interactive cloud CLI prompt execution (`claude`, `codex`).
 /// Resets whenever stdout or stderr emits output/traces; active runs may continue up to [`cli_activity_hard_ceiling`].
 pub const CLI_PROMPT_TIMEOUT: Duration = Duration::from_secs(180);
-/// Interactive agy may stay silent during long reasoning and tool calls.
-const AGY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Bound pipe draining after an unlimited Gemini process exits.
+const GEMINI_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(300);
 /// Extended bounded inactivity timeout for scheduled autopilot cloud CLI prompt runs.
 pub const SCHEDULED_CLI_PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
 /// Multiplier mapping an idle timeout to its activity-extended hard safety ceiling.
@@ -349,6 +352,7 @@ pub use prompt_trace_events::*;
 mod prompt_trace_store;
 pub use prompt_trace_store::*;
 
+mod steer_journal;
 mod steer_queue;
 pub use steer_queue::*;
 
@@ -403,6 +407,8 @@ pub(crate) use held_prompt::*;
 /// Configuration and injectable backends for the Stage-1 web host routes.
 #[derive(Clone)]
 pub struct WebHostConfig {
+    pub(crate) journal: Option<Arc<durable_turn::Journal>>,
+    pub(crate) accept_prompt: Option<Arc<dyn Fn(Response) + Send + Sync>>,
     pub(crate) demo_mode: bool,
     pub web_ui_index_path: Option<PathBuf>,
     pub ui_dir: Option<PathBuf>,
@@ -422,9 +428,11 @@ pub struct WebHostConfig {
     pub prompt_steer_queue: Arc<PromptSteerQueue>,
     active_thread_prompts: Arc<Mutex<BTreeMap<String, ThreadPromptState>>>,
     active_prompt_count: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) authenticated_user: bool,
     scheduled_turn: bool,
     pub(crate) schedule_orchestrator: bool,
     pub(crate) schedule_auto: bool,
+    pub(crate) schedule_pinned_quota_fallback: bool,
     pub(crate) scheduled_compute: Option<Arc<crate::http::schedule_dispatch::ScheduledConsole>>,
     held_prompts: Option<Arc<Mutex<BTreeMap<String, HeldPrompt>>>>,
     prompt_threads: Option<Arc<Mutex<ThreadStore>>>,
@@ -509,6 +517,9 @@ pub(crate) use auto_fallback::*;
 /// and, for `log_in_thread` sends, the turn being saved in that thread.
 #[derive(Default)]
 struct PromptTurn<'a> {
+    durable: Option<durable_turn::Running>,
+    payload_sha256: Option<String>,
+    asynchronous: bool,
     delegation: Option<crate::http::PromptDelegation<'a>>,
     unthreaded: Option<UnthreadedPrompt<'a>>,
     active: Option<ActiveThreadPrompt<'a>>,
@@ -518,33 +529,36 @@ struct PromptTurn<'a> {
     prompt_fingerprint: Option<String>,
     dispatched: bool,
     mutated: bool,
+    preference: Option<crate::project_memory::routine::Capture>,
+    worker: Option<String>,
+    steer_carry_over: Option<(Arc<PromptSteerQueue>, String, String)>,
+    pending_wakes: Option<PendingWakeConsumption>,
 }
 
-impl PromptTurn<'_> {
-    /// Saves the logged turn's outcome while the thread's prompt slot is
-    /// still held, then releases the slot.
-    fn finish(self, response: &Response) {
-        let Self { active, log, receipt, dispatched, mutated, .. } = self;
-        if let Some(ticket) = receipt {
-            let saved = match response.status {
-                400..=599 if !dispatched && !mutated => ticket.release(),
-                500.. => ticket.unknown(),
-                status => ticket.confirm(status),
-            };
-            if let Err(e) = saved {
-                eprintln!("prompt receipt persistence failed: {e}");
-            }
+struct PendingWakeConsumption {
+    journal: Option<Arc<durable_turn::Journal>>,
+    inbox: Arc<WakeInbox>,
+    thread_id: Option<String>,
+    applied_wakes: std::collections::HashSet<u64>,
+}
+
+impl PendingWakeConsumption {
+    fn consume(self) {
+        if let (Some(journal), Some(tid)) = (self.journal.as_deref(), self.thread_id.as_deref()) {
+            let events = self.inbox.events_for(tid);
+            let children = durable_turn::completed_children(
+                events.iter().filter(|e| self.applied_wakes.contains(&e.sequence)),
+            );
+            let _ = journal.consume_children(tid, &children);
         }
-        if let Some(log) = log {
-            log.finish(response);
-        }
-        drop(active);
+        self.inbox.mark_applied_to_prompt(&self.applied_wakes);
     }
 }
 
-
+pub(crate) mod routine;
 mod prompt_thread_admission;
 mod prompt_context;
+pub(crate) mod durable_turn;
 mod prompt_recording;
 mod prompt_dispatch;
 mod prompt_request_validation;
@@ -601,6 +615,15 @@ fn respond_api_prompt_inner<'a>(
     }
     req.touches_ml = Some(context_task.has_ml_context());
     let thread_id = &options.thread_id;
+    // A retry of an attempt that is still open gets its receipt, not the busy
+    // error the first attempt would cause.
+    if recovery.is_none()
+        && let Some(journal) = config.and_then(|cfg| cfg.journal.as_ref())
+        && let Some((id, sent)) = options.prompt_id.as_deref().zip(turn.payload_sha256.as_deref())
+        && let Some(response) = journal.open_replay(id, thread_id.as_deref(), sent)
+    {
+        return response;
+    }
     turn.active = match thread_id.as_deref().zip(config) {
         Some((id, config)) => match config.begin_thread_prompt_with_lock(id, prompt_lock) {
             Some(active) => Some(active),
@@ -620,6 +643,9 @@ fn respond_api_prompt_inner<'a>(
         Ok(policy) => policy,
         Err(_) => return error(503, crate::managed::UNAVAILABLE),
     };
+    // Snapshot just the submitted field before thread history, attachments or retrieval.
+    let submitted = config.filter(|c|c.authenticated_user && !c.scheduled_turn && !c.demo_mode && recovery.is_none())
+        .map(|_|req.prompt.clone());
     let admission = match prompt_thread_admission::admit_thread(
         &mut req, thread_id.as_deref(), snap, services, recovery, managed.as_ref(),
     ) {
@@ -636,6 +662,7 @@ fn respond_api_prompt_inner<'a>(
     let toggle_unavailable = toggles.is_err();
     let toggle_state = toggles.ok().flatten();
 
+    turn.capture(config, submitted.as_deref(), req.project.as_deref(), &options);
     // Decide before applying inline context, selecting an inline provider or requiring
     // an inline executor. Thread admission has already restored persisted pins.
     let is_auto = req.provider.as_deref().is_none_or(|p| p.trim().eq_ignore_ascii_case("auto"));
@@ -769,6 +796,7 @@ fn respond_api_prompt_inner<'a>(
         return vision_error_response(&vision_unavailable());
     }
 
+    turn.asynchronous = req.asynchronous;
     let touched_paths = req.touched_paths.clone();
     let (mut resolved, mut augmentation) = match prepare_prompt(
         req,
@@ -797,6 +825,16 @@ fn respond_api_prompt_inner<'a>(
         Ok(message) => message,
         Err(response) => return response,
     };
+    if turn.asynchronous {
+        if user_message.is_none() && turn.log.is_none() {
+            return error(503, "thread_message_unavailable");
+        }
+        if let Some(accept) = config.and_then(|cfg| cfg.accept_prompt.as_ref()) {
+            accept(json_response(202, &json!({
+                "ok":true, "accepted":true, "prompt_id":options.prompt_id, "thread_id":thread_id
+            })));
+        }
+    }
     let dispatch = prompt_dispatch::Dispatch {
         touched_paths: &touched_paths, explicit,
         executor, snap, managed: managed.as_ref(), assignment: assignment.as_deref(),
@@ -1015,10 +1053,9 @@ pub(crate) mod tests {
         let cfg = WebHostConfig::new()
             .with_prompt_threads(Arc::new(Mutex::new(store.clone())))
             .with_prompt_executor(executor.clone());
-        let providers =
-            json!({"bonsai":{"enabled":true,"models":[crate::native_harness::DEFAULT_BONSAI_MODEL]}});
+        let (status, providers) = cloud_snapshot_for_test()().unwrap();
         let snap = Snapshot {
-            status: &json!({}),
+            status: &status,
             providers: &providers,
         };
         for prompt in ["next", "again"] {
@@ -1040,7 +1077,14 @@ pub(crate) mod tests {
     fn context_policy_recorded_turn_clears_before_dispatch_and_restores_on_followup() {
         let root = temp_dir("recorded-lifecycle");
         let store = ThreadStore::open(&root).unwrap();
-        let id = crate::threads::MAIN_CONSOLE_THREAD_ID;
+        let id = "recorded-lifecycle";
+        store.create_thread(crate::threads::NewThread {
+            id: Some(id.into()),
+            title: "Context lifecycle".into(),
+            provider: "codex".into(),
+            model: crate::dispatch_eval::ASTRA_MODEL.into(),
+            project_id: None,
+        }, fixed_now()).unwrap();
         store.set_context_policy(crate::context_policy::ContextPolicy {
             auto_clear_enabled: true,
             auto_clear_threshold_tokens: Some(4000),
@@ -1052,7 +1096,7 @@ pub(crate) mod tests {
         let cfg = WebHostConfig::new()
             .with_prompt_threads(Arc::new(Mutex::new(store.clone())))
             .with_prompt_executor(executor.clone());
-        let providers = json!({"bonsai":{"enabled":true,"models":[crate::native_harness::DEFAULT_BONSAI_MODEL]}});
+        let providers = json!({"codex":{"enabled":true,"models":[crate::dispatch_eval::ASTRA_MODEL]}});
         let snap = Snapshot { status: &json!({}), providers: &providers };
         for prompt in ["next", "again"] {
             let body = json!({"prompt":prompt,"thread_id":id,"record_in_thread":true});
@@ -1169,6 +1213,8 @@ pub(crate) mod tests {
         let thread = store.lock().unwrap().get_thread("thread-1").unwrap();
         assert!(thread.messages[5].partial);
         assert_eq!(thread.messages[5].content.len(), MAX_MESSAGE_CONTENT_BYTES - 2);
+        // The store keeps its lineage database open. Windows refuses to delete an open file.
+        drop((config, store));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1224,7 +1270,7 @@ pub(crate) mod tests {
         serde_json::from_slice(&resp.body).expect("valid JSON response")
     }
 
-    fn send_loopback_request(
+    pub(super) fn send_loopback_request(
         server: &LoopbackServer,
         snap: &Snapshot<'_>,
         raw_request: &[u8],
@@ -4104,8 +4150,9 @@ pub(crate) mod tests {
         let prod_cookie = pair(&plain);
         let cookie = format!("Set-Cookie: {prod_cookie}; HttpOnly; SameSite=Strict; Path=/");
         assert!(plain.contains(&format!("{cookie}\r\n")));
-        let https = get(&prod, "/", "X-Forwarded-Proto: https\r\n");
-        assert!(https.contains(&format!("{cookie}; Secure\r\n")));
+        // With auth disabled, only direct loopback requests receive a legacy cookie.
+        let forwarded = get(&prod, "/", "X-Forwarded-Proto: https\r\n");
+        assert!(!forwarded.contains("Set-Cookie: "));
         let reply = get(&stage, "/", "");
         let stage_cookie = pair(&reply);
         assert!(prod_cookie.starts_with("fw_session="));
@@ -5414,6 +5461,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         assert_eq!(model, "gemini-4-hydrogen");
         assert!(args.contains(&"--output-format".to_owned()));
         assert!(args.contains(&"json".to_owned()));
+        assert_eq!(args.iter().any(|arg| arg == "--no-server"), cfg!(windows));
         assert!(args.contains(&"--disable-slash-commands".to_owned()));
         assert!(args.contains(&"4792s".to_owned()));
         assert!(args.contains(&"gemini-4-hydrogen".to_owned()));
@@ -5613,6 +5661,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             prompt_id: None,
             permission_mode: None,
         };
+        let (unlimited, _) = build_agy_command_args(&req, Duration::ZERO).unwrap();
+        assert!(unlimited.windows(2).any(|pair| pair == ["--print-timeout", "0s"]));
         let (interactive_args, _) = build_agy_command_args(&req, CLI_PROMPT_TIMEOUT).unwrap();
         assert!(interactive_args.contains(&"14392s".to_owned()));
         let (scheduled_args, _) =
@@ -5659,7 +5709,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
 
         // 4. Scheduled runner and schedule dispatcher wire SCHEDULED_CLI_PROMPT_TIMEOUT.
         let expected_interactive = effective_cli_prompt_timeout(CLI_PROMPT_TIMEOUT);
-        assert_eq!(StdCliPromptRunner::new().agy_timeout, effective_cli_prompt_timeout(AGY_IDLE_TIMEOUT));
+        assert_eq!(StdCliPromptRunner::new().agy_timeout, effective_cli_prompt_timeout(Duration::ZERO));
         assert_eq!(StdCliPromptRunner::new().with_timeout(MIN_CLI_RUNNER_TIMEOUT).agy_timeout, MIN_CLI_RUNNER_TIMEOUT);
         let expected_scheduled = effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT);
         assert_eq!(StdCliPromptRunner::new().timeout(), expected_interactive);
@@ -7347,7 +7397,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         assert_eq!(response.status, 201);
         let failed = rx.recv_timeout(WAIT_FOR_COMPLETION).unwrap();
         assert_eq!(failed.state, DelegateState::Failed);
-        assert_eq!(failed.summary.as_deref(), Some("qwen4_unavailable"));
+        // Generic I/O failure cannot establish whether the request was submitted.
+        assert_eq!(failed.summary.as_deref(), Some("loopback_response_failed"));
         assert!(stub.recorded_runs().is_empty());
     }
 
@@ -8743,7 +8794,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
 
         // 1. Category allowed_tiers: "research_analysis" allows ["colab", "cloud"] (skips local).
         let research_body = serde_json::to_vec(&json!({
-            "prompt": "Research and compare vector database architectures",
+            "prompt": "Research and compare relational database architectures",
             "provider": "auto"
         }))
         .unwrap();
@@ -9574,7 +9625,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
                 status: &status_t2,
                 providers: &providers_t2,
             };
-            let body = serde_json::to_vec(&json!({"prompt": "auto to colab", "provider": "auto"})).unwrap();
+            let body = serde_json::to_vec(&json!({"prompt": "Summarize this note", "provider": "auto"})).unwrap();
             route_with_web_host(&http_post("/v1/prompt", &body, ""), &snap, &cfg_t2, None, fixed_now())
         });
         colab_entered.recv_timeout(Duration::from_secs(3)).expect("t2 should skip busy local and enter colab");
@@ -9588,7 +9639,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         assert_eq!(status_both_json["provider_slots"]["colab_in_flight"], 1);
 
         //    - Concurrent explicit "colab" fails fast with 429 provider_busy + Retry-After.
-        let colab_body = serde_json::to_vec(&json!({"prompt": "second colab", "provider": "colab"})).unwrap();
+        let colab_body = serde_json::to_vec(&json!({"prompt": "Summarize another note", "provider": "colab"})).unwrap();
         let r_colab_busy = route_with_web_host(&http_post("/v1/prompt", &colab_body, ""), &cloud_snap, &cfg, None, fixed_now());
         assert_eq!(r_colab_busy.status, 429);
         assert_eq!(
@@ -9906,7 +9957,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
                 providers: &providers_t2,
             };
             let body = serde_json::to_vec(&json!({
-                "prompt": "auto with local hint to colab",
+                "prompt": "Summarize the meeting notes",
                 "provider": "auto",
                 "model": DEFAULT_QWEN4_LOCAL_MODEL
             }))

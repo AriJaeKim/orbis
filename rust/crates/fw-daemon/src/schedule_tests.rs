@@ -142,7 +142,8 @@ mod schedule_routes {
             result
         };
         assert!(run().contains("codex gpt-6.3-astra high"));
-        assert_eq!(svc.get_thread("main-console").unwrap().messages.len(), 2);
+        assert_eq!(svc.get_thread(&crate::threads::scheduled_work_thread_id(id)).unwrap().messages.len(), 2);
+        assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
         assert_eq!(patch(&access, id, json!({"execution_mode":"delegate","compute":{"merge_conflict":true}})).status, 200);
         run();
         assert_eq!(stub.recorded_runs()[0].model, "gpt-6.3-astra");
@@ -156,7 +157,7 @@ mod schedule_routes {
         mode: &str,
         rule: &str,
         providers: Value,
-        status: u16,
+        response: Result<u16, &str>,
     ) -> (String, Vec<String>, Arc<SessionService>) {
         struct Cloud(crate::project_rules::Source);
         impl PromptExecutor for Cloud {
@@ -207,7 +208,7 @@ mod schedule_routes {
             .with_live_services(delegate_guards::healthy())
             .with_auto_policy(AutoPolicyStore::new(&dir));
         let (dispatcher, requests) = crate::web_host_routes::tests::schedule_test_harness(
-            status,
+            response,
             Arc::new(delegate_snapshot),
         );
         server.attach_schedule_routes(&dispatcher.routes, svc.clone(), None);
@@ -230,11 +231,8 @@ mod schedule_routes {
             .unwrap()
             .last_outcome
             .unwrap();
-        assert_eq!(
-            report.succeeded,
-            usize::from(status != 403),
-            "{mode}: {result}"
-        );
+        let expected = usize::from(!matches!(response, Ok(403 | 503)));
+        assert_eq!(report.succeeded, expected, "{mode}: {result}");
         (result, requests(), svc)
     }
 
@@ -244,11 +242,11 @@ mod schedule_routes {
             "console",
             "Deploy to production per the project rule",
             json!([]),
-            200,
+            Ok(200),
         );
         assert!(out.contains("codex gpt-6.3-astra 1"), "{out}");
         assert!(local.is_empty());
-        let (_, local, _) = run_project_tick("console", "Follow the project rule", json!([]), 200);
+        let (_, local, _) = run_project_tick("console", "Follow the project rule", json!([]), Ok(200));
         assert_eq!(local.len(), 1);
         assert_eq!(local[0].matches("the project rule").count(), 1);
     }
@@ -257,7 +255,7 @@ mod schedule_routes {
     fn schedule_compute_filters_local_and_cloud_before_ranking() {
         for mode in ["console", "delegate"] {
             let (out, local, svc) =
-                run_project_tick(mode, "Follow the project rule", json!(["claude"]), 200);
+                run_project_tick(mode, "Follow the project rule", json!(["claude"]), Ok(200));
             assert!(local.is_empty());
             if mode == "console" {
                 assert!(out.contains("claude ") && out.ends_with(" 1"), "{out}");
@@ -276,7 +274,7 @@ mod schedule_routes {
                 mode,
                 "Follow the project rule",
                 json!(["qwen4", "claude"]),
-                503,
+                Err("failed to connect to 127.0.0.1"),
             );
             assert_eq!(local.len(), 1);
             assert_eq!(local[0].matches("the project rule").count(), 1);
@@ -301,15 +299,18 @@ mod schedule_routes {
 
     #[test]
     fn schedule_compute_never_retries_a_loopback_refusal() {
-        for mode in ["console", "delegate"] {
-            let (out, local, svc) =
-                run_project_tick(mode, "Follow the project rule", json!([]), 403);
-            assert_eq!(local.len(), 1);
-            if mode == "console" {
-                assert!(out.contains("forbidden_model"), "{out}");
-            } else {
-                assert!(out.contains("loopback_request_rejected"), "{out}");
-                assert_eq!(svc.list_delegates(10).unwrap().len(), 1);
+        for (status, console, delegate) in [
+            (403, "forbidden_model", "loopback_request_rejected"),
+            (503, "prompt_executor_unavailable", "loopback_response_failed"),
+        ] {
+            for mode in ["console", "delegate"] {
+                let (out, local, svc) = run_project_tick(
+                    mode, "Follow the project rule", json!(["qwen4", "claude"]), Ok(status),
+                );
+                assert_eq!(local.len(), 1);
+                let expected = if mode == "console" { console } else { delegate };
+                assert!(out.contains(expected), "{out}");
+                assert_eq!(svc.list_delegates(10).unwrap().len(), usize::from(mode == "delegate"));
             }
         }
     }
@@ -350,8 +351,9 @@ mod schedule_routes {
             }
             service.request_run(id, 1).unwrap();
             assert_eq!(service.drain_pending(1).succeeded, 1);
+            assert_eq!(svc.get_thread(&crate::threads::scheduled_work_thread_id(id)).unwrap().messages.len(), 2);
         }
-        assert_eq!(svc.get_thread("main-console").unwrap().messages.len(), 6);
+        assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
     }
 
     fn schedule_fixture(exec: Arc<dyn PromptExecutor>) -> PromptExecutorScheduleDispatcher {
@@ -758,15 +760,15 @@ mod schedule_routes {
         assert!(!std::fs::read_to_string(dir.join("schedules.json")).unwrap().contains("output\":"));
         assert_eq!(patch(&access, id, json!({"target_thread_id":"second"})).status, 200);
         run();
-        for thread in ["main-console", "second"] {
+        let sched_tid = crate::threads::scheduled_work_thread_id(id);
+        for thread in [sched_tid.as_str(), "second"] {
             let messages = svc.get_thread(thread).unwrap().messages;
             assert_eq!(messages.len(), 2);
-            assert!(messages[0].content.contains("Scheduled: daily"));
-            assert!(messages[0].content.contains("sweep the queue"));
+            assert!(messages[0].content.contains("Scheduled: daily") && messages[0].content.contains("sweep the queue"));
             assert_eq!(messages[1].content, text);
         }
-        let first_msg = &svc.get_thread("main-console").unwrap().messages[0].content;
-        assert!(first_msg.contains(&queued.run_history[0].occurrence_id));
+        assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
+        assert!(svc.get_thread(&sched_tid).unwrap().messages[0].content.contains(&queued.run_history[0].occurrence_id));
         stub.set_behavior(crate::runner::StubBehavior::CompleteImmediately {
             summary: "delegate\nreply".into(),
         });

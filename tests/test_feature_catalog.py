@@ -313,11 +313,11 @@ class FeatureCatalogTests(unittest.TestCase):
         sources = {
             "protocol.rs": "list_tools_with_context(); call_tool_with_context();",
             "mod.rs": "ops::descriptors(); ops::handle_call();",
-            "ops.rs": 'fn handle_call() { match name { "connected" => run(), _ => error() } }',
+            "ops.rs": 'fn handle_call() { match name { "alias" | "connected" => run(), _ => error() } }',
         }
         with patch.object(reality, "rust", side_effect=lambda path: sources[path.name]):
-            modules = {"ops.rs": ["connected", "unused"]}
-            self.assertEqual(reality.mcp(modules), {"connected": reality.LIVE, "unused": reality.BUILT})
+            modules = {"ops.rs": ["alias", "connected", "unused"]}
+            self.assertEqual(reality.mcp(modules), {"alias": reality.LIVE, "connected": reality.LIVE, "unused": reality.BUILT})
             sources["mod.rs"] = "ops::descriptors();"
             self.assertEqual(set(reality.mcp(modules).values()), {reality.BUILT})
 

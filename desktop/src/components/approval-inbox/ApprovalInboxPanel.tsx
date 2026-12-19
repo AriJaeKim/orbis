@@ -30,6 +30,15 @@ import {
 } from "./approvalInboxModel";
 import "./approvalInbox.css";
 
+/// Per-request cancel progress. A failed cancel leaves the request open.
+export type CancelState = "working" | "failed" | "cancelled";
+const CANCEL_LABELS: Record<CancelState | "idle", string> = {
+  idle: "Cancel request",
+  working: "Cancelling…",
+  failed: "Cancel failed. Retry",
+  cancelled: "Cancelled",
+};
+
 export interface ApprovalInboxPanelViewProps {
   /// `null` = unavailable (fail closed): no list, no actions.
   items: readonly ApprovalRequest[] | null;
@@ -46,6 +55,9 @@ export interface ApprovalInboxPanelViewProps {
   onFilterChange: (filter: ApprovalFilter) => void;
   onDecide: (id: string, decision: ApprovalDecision, revision?: string) => void;
   onReconcile?: (id: string, revision?: string) => void;
+  /// Closes a waiting request so it can never be decided or executed. Omitted: no cancel action.
+  onCancel?: (id: string) => void;
+  cancelStates?: ReadonlyMap<string, CancelState>;
 }
 
 /// Pure view for deterministic SSR testing and the stateful panel.
@@ -60,6 +72,8 @@ export function ApprovalInboxPanelView(props: ApprovalInboxPanelViewProps) {
     onFilterChange,
     onDecide,
     onReconcile,
+    onCancel,
+    cancelStates,
   } = props;
 
   if (items === null) {
@@ -211,6 +225,22 @@ export function ApprovalInboxPanelView(props: ApprovalInboxPanelViewProps) {
                         {busy ? "Working…" : DECISION_LABELS[decision]}
                       </button>
                     ))}
+                    {onCancel && (() => {
+                      const cancel = cancelStates?.get(item.id);
+                      return (
+                        <button
+                          type="button"
+                          className="ai-action"
+                          data-action="cancel"
+                          disabled={busy || cancel === "working" || cancel === "cancelled"}
+                          aria-busy={cancel === "working"}
+                          aria-label={`${CANCEL_LABELS.idle}: ${item.title}`}
+                          onClick={() => onCancel(item.id)}
+                        >
+                          {CANCEL_LABELS[cancel ?? "idle"]}
+                        </button>
+                      );
+                    })()}
                   </div>
                 )}
               </li>
@@ -233,6 +263,8 @@ export interface ApprovalInboxPanelProps {
   /// Optional caller-owned decision controller. When omitted, the panel uses a controller backed by the
   /// module-level decision store so unconfirmed/confirmed guards survive remounts.
   controller?: DecisionController;
+  /// Cancels a waiting request on the host. A rejected promise leaves the request open.
+  onCancel?: (id: string) => Promise<unknown>;
 }
 
 export function ApprovalInboxPanel({
@@ -240,9 +272,20 @@ export function ApprovalInboxPanel({
   onDecision,
   reconcileDecision,
   controller: externalController,
+  onCancel,
 }: ApprovalInboxPanelProps) {
   const items = useMemo(() => normalizeApprovalRequests(requests), [requests]);
   const [filter, setFilter] = useState<ApprovalFilter>("all");
+  const [cancelStates, setCancelStates] = useState<ReadonlyMap<string, CancelState>>(new Map());
+  const onCancelRef = useRef(onCancel);
+  onCancelRef.current = onCancel;
+  const handleCancel = useCallback((id: string) => {
+    const handler = onCancelRef.current;
+    if (!handler) return;
+    const mark = (state: CancelState) => setCancelStates((prev) => new Map(prev).set(id, state));
+    mark("working");
+    handler(id).then(() => mark("cancelled"), () => mark("failed"));
+  }, []);
 
   const onDecisionRef = useRef(onDecision);
   onDecisionRef.current = onDecision;
@@ -324,6 +367,8 @@ export function ApprovalInboxPanel({
       onFilterChange={(value) => setFilter(isApprovalFilter(value) ? value : "all")}
       onDecide={handleDecide}
       onReconcile={handleReconcile}
+      onCancel={onCancel ? handleCancel : undefined}
+      cancelStates={cancelStates}
     />
   );
 }

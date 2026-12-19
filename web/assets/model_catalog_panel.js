@@ -241,9 +241,10 @@
     async function health(explicit) {
       const errors = [];
       const safe = promise => promise.catch(e => { errors.push(e.message); return null; });
+      const { V1_ROUTES } = await import("./generated/v1-routes.js");
       const [status, report, local] = await Promise.all([
         safe(explicit ? request("/v1/colab/probe") : request("/v1/colab/status")),
-        safe(request("/v1/colab/pacing")), safe(request("/api/local-llm/status"))
+        safe(request("/v1/colab/pacing")), safe(request(V1_ROUTES.getLocalLlmStatus))
       ]);
       updateWarm(status);
       runtime.textContent = [summary(status, report, local), ...errors].join("\n");

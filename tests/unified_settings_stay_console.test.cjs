@@ -109,7 +109,7 @@ test("default behavior still switches into the new thread", async () => {
   await ctx.dispatchLiveOrchPrompt("unrelated payroll");
   assert.deepEqual(calls, ["POST /v1/threads"]);
   assert.equal(ctx.window.__fwActiveChatThreadId, "fresh");
-  assert.deepEqual(prompts, [{ active: "fresh", target: undefined }]);
+  assert.deepEqual(prompts, [{ active: "fresh", target: "fresh" }]);
   assert.deepEqual(toasts, []);
 });
 

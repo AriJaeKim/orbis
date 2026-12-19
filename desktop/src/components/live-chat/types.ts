@@ -3,7 +3,16 @@ import type { RagTraceData } from "../rag-trace";
 
 export type ProviderFamily = "auto" | "claude" | "codex" | "codex_api" | "gemini" | "antigravity" | "openrouter";
 
-export type EffortLevel = "auto" | "low" | "medium" | "high" | "xhigh";
+export type EffortLevel =
+  | "auto"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | "ultra"
+  | "persistent"
+  | "ultrathink";
 
 export type AutoDelegatePreset = 2 | 4 | 8 | 16 | "auto" | "unlimited";
 
@@ -19,6 +28,7 @@ export const PROVIDER_FAMILIES: readonly { value: ProviderFamily; label: string 
 
 const CODEX_MODELS = [
   { value: "auto", label: "Auto" },
+  { value: "gpt-6.3-astra", label: "GPT-6.3 Astra" },
   { value: "gpt-5.3-codex", label: "GPT-5.3 Codex" },
   { value: "gpt-5.2-codex", label: "GPT-5.2 Codex" },
 ] as const;
@@ -27,6 +37,7 @@ export const MODELS_BY_FAMILY: Readonly<Record<ProviderFamily, readonly { value:
   auto: [{ value: "auto", label: "Auto" }],
   claude: [
     { value: "auto", label: "Auto" },
+    { value: "claude-fable-5-2", label: "Claude Fable 5.2" },
     { value: "claude-opus-4-6", label: "Opus 4.6" },
     { value: "claude-sonnet-4-6", label: "Sonnet 4.6" },
     { value: "claude-haiku-4-5", label: "Haiku 4.5" },
@@ -40,6 +51,7 @@ export const MODELS_BY_FAMILY: Readonly<Record<ProviderFamily, readonly { value:
   ],
   antigravity: [
     { value: "auto", label: "Auto" },
+    { value: "gemini-helium", label: "Gemini Helium" },
     { value: "gemini-4-neon", label: "Gemini 4 Neon" },
     CARBON,
   ],
@@ -55,6 +67,10 @@ export const EFFORT_LEVELS: readonly { value: EffortLevel; label: string }[] = [
   { value: "medium", label: "Medium" },
   { value: "high", label: "High" },
   { value: "xhigh", label: "XHigh" },
+  { value: "max", label: "Max" },
+  { value: "ultra", label: "Ultra" },
+  { value: "persistent", label: "Persistent" },
+  { value: "ultrathink", label: "Ultrathink" },
 ] as const;
 
 export type ClarifyMode = "off" | "quick" | "deep";

@@ -77,6 +77,7 @@ pub use rag::{
     RagContentsReport, RagProbeHit, RagProbeReport, RagSqliteProbeRunner, RagSqliteStats,
     RawRagProbeHit, extract_rag_terms,
 };
+pub(crate) use probes::find_on_path;
 pub(crate) use rag::scrub_rag_probe_field;
 #[allow(unused_imports)]
 pub(crate) use rag_vectors::scan_vector_collections;

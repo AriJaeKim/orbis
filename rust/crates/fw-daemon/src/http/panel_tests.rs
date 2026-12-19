@@ -25,8 +25,12 @@ fn panel_routes_auth_and_persisted_round_trips() {
     for path in [
         "/v1/approvals",
         "/v1/approvals/apr-x/decide",
+        "/v1/runtime-requests",
+        "/v1/runtime-requests/apr-x/cancel",
+        "/v1/runtime-requests/apr-x/consume",
         "/v1/backlog/bookmarks",
         "/v1/skills",
+        "/v1/ui/theme",
         "/v1/rag/telemetry",
         "/v1/team/roster",
         "/v1/team/invite",
@@ -79,10 +83,42 @@ fn panel_routes_auth_and_persisted_round_trips() {
     assert_eq!(confirmed.status, "confirmed");
     assert_eq!(write("POST", &path, decision)["attemptId"], "attempt");
     assert_eq!(read("/v1/approvals")["count"], 0);
+    let input = json!({
+        "kind": "clarification", "category": "prod_deploy", "risk": "low",
+        "title": "Which branch?", "requested_by": "run-worker", "run_id": "run-1",
+    });
+    let created = send(json_request(
+        "POST",
+        "/v1/runtime-requests",
+        &hdr,
+        input.to_string().as_bytes(),
+    ));
+    assert_eq!(created.status, 201, "{:?}", body(&created));
+    let request: fw_contract::payload::RuntimeRequestResponse =
+        serde_json::from_value(body(&created)).unwrap();
+    assert_eq!(request.request.state.as_deref(), Some("waiting_for_input"));
+    assert_eq!(read("/v1/runtime-requests?run_id=run-1")["count"], 1);
+    assert_eq!(read("/v1/runtime-requests?run_id=run-2")["count"], 0);
+    let cancel = format!("/v1/runtime-requests/{}/cancel", request.request.id);
+    assert_eq!(write("POST", &cancel, json!({"reason": "run_cancelled"}))["request"]["state"], "cancelled");
     let list = json!({"bookmarks":[{"id":"b","title":"docs","url":"https://example.org","track":"docs","verdict":"bookmark","summary":"","tags":[]}]});
     let saved = write("PUT", "/v1/backlog/bookmarks", list.clone());
     assert_eq!(saved["bookmarks"], list["bookmarks"]);
     assert_eq!(read("/v1/backlog/bookmarks"), saved);
+    let ui_theme_default = read("/v1/ui/theme");
+    assert_eq!(ui_theme_default["theme_preset"], "obsidian");
+    assert_eq!(ui_theme_default["interface_style"], "glass");
+    let ui_theme_patch = json!({
+        "theme_preset": "midnight-neon",
+        "interface_style": "instrument",
+        "sidebar_rows": { "density": "compact", "show_snippet": false }
+    });
+    let ui_theme_saved = write("PATCH", "/v1/ui/theme", ui_theme_patch);
+    assert_eq!(ui_theme_saved["theme_preset"], "midnight-neon");
+    assert_eq!(ui_theme_saved["interface_style"], "instrument");
+    assert_eq!(ui_theme_saved["sidebar_rows"]["density"], "compact");
+    assert_eq!(ui_theme_saved["sidebar_rows"]["show_snippet"], false);
+    assert_eq!(read("/v1/ui/theme"), ui_theme_saved);
     let skills = "/v1/skills";
     assert_eq!(read(skills)["configured"], false);
     let entry = json!({"id":"skill-a","name":"a","path":".agents/skills/a/SKILL.md","triggerDescription":"A","enabled":true});
@@ -156,8 +192,11 @@ fn panel_engine_limits_block_growth_and_allow_updates() {
         .apply_patch(&patch, Utc::now().timestamp_millis())
         .unwrap();
     let requests = FeatureRequestStore::new(&dir);
+    let mut usage = dispatch_status(10., 10., 10.);
+    usage["meters"]["codex"]["as_of"] = json!(Utc::now());
+    usage["snapshot_at"] = usage["meters"]["codex"]["as_of"].clone();
     let snapshot = Snapshot {
-        status: &status(),
+        status: &usage,
         providers: &providers(),
     };
     let hdr = auth(&format!("Bearer {TOKEN}"));

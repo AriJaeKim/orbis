@@ -64,14 +64,18 @@
       while (next < timed.length && (timed[next].at < at || (role !== "user" && timed[next].at === at))) {
         pending.push(timed[next++].entry);
       }
-      const content = String(m.content ?? m.text ?? "") + (m.truncated ? " [truncated]" : "");
-      const wake = isT3 && wakeMarkup?.(content);
+      const text = String(m.content ?? m.text ?? "");
+      const marked = text + (m.truncated ? " [truncated]" : "");
+      const wake = isT3 && wakeMarkup?.(marked);
       if (!wake && (activityRoles.has(role) || (isT3 && !["assistant", "user", "delegate"].includes(role)))) {
-        pending.push(event(m, role, content, "message-" + index));
+        pending.push(event(m, role, marked, "message-" + index));
         continue;
       }
       if (role !== "assistant") flush();
-      const row = { ...m, role, content, wake, activityOnly: false, activity: undefined };
+      // A cut T3 message with an ID gets an expand control instead of a text marker.
+      const expandable = Boolean(isT3 && m.truncated && (m.message_id ?? m.id) != null && m.message_id !== "");
+      const row = { ...m, role, content: expandable ? text : marked, wake, expandable,
+        activityOnly: false, activity: undefined };
       if (pending.length) row.activity = pending;
       pending = [];
       rows.push(row);
@@ -99,21 +103,83 @@
       }
     };
   }
-  function subagentCard(agent, status, tone, open) {
+  function expandControl(message, expand) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "fw-chat-expand-message";
+    const total = Number(message.total_chars);
+    button.textContent = "Expand full message" +
+      (Number.isFinite(total) && total > 0 ? " (" + total.toLocaleString("en-US") + " characters)" : "");
+    button.addEventListener("click", () => expand(message, button));
+    return button;
+  }
+
+  const SECOND_MS = 1000, MINUTE_MS = 60 * SECOND_MS, HOUR_MS = 60 * MINUTE_MS;
+  function duration(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return "";
+    if (ms < MINUTE_MS) return Math.floor(ms / SECOND_MS) + "s";
+    if (ms < HOUR_MS) return Math.floor(ms / MINUTE_MS) + "m " + Math.floor(ms % MINUTE_MS / SECOND_MS) + "s";
+    return Math.floor(ms / HOUR_MS) + "h " + Math.floor(ms % HOUR_MS / MINUTE_MS) + "m";
+  }
+  // A running agent counts up to now. A finished one stops at its completion time.
+  // A missing start or end reads "elapsed unknown", never 0s.
+  function elapsed(agent, active, now = Date.now()) {
+    const start = time(agent.started_at ?? agent.created_at);
+    const end = active ? now : [agent.completed_at, agent.updated_at].map(time).find(Number.isFinite);
+    return duration(end - start) || "elapsed unknown";
+  }
+  function subagentCard(agent, status, tone, open, active = false, now = Date.now()) {
     const card = document.createElement("button");
     card.type = "button";
     card.className = "fw-chat-subagent-card";
+    card.dataset.subagentId = String(agent.id ?? agent.subagent_id ?? "");
     const led = document.createElement("span");
     led.className = "led " + tone;
     const name = document.createElement("span");
+    name.className = "fw-chat-subagent-title";
     name.textContent = agent.role || agent.title || agent.id || "Subagent";
+    const badge = document.createElement("span");
+    badge.className = "fw-chat-subagent-status is-" + tone;
+    badge.textContent = status || "Unknown";
     const tag = document.createElement("span");
     tag.className = "tag mono";
-    tag.textContent = [agent.model, status].filter(Boolean).join(" · ");
-    card.append(led, name, tag);
+    const model = document.createElement("span");
+    model.textContent = agent.model ? agent.model + " · " : "";
+    const clock = document.createElement("span");
+    clock.className = "fw-chat-subagent-elapsed";
+    clock.textContent = elapsed(agent, active, now);
+    const start = time(agent.started_at ?? agent.created_at);
+    if (active && Number.isFinite(start)) clock.dataset.startedMs = String(start);
+    tag.append(model, clock);
+    card.append(led, name, badge, tag);
     card.addEventListener("click", open);
     return card;
   }
+  // Advance the clocks of running cards between transcript refreshes.
+  function tickElapsed(stream, now = Date.now()) {
+    for (const clock of stream?.querySelectorAll?.(".fw-chat-subagent-elapsed[data-started-ms]") ?? []) {
+      clock.textContent = duration(now - Number(clock.dataset.startedMs)) || "elapsed unknown";
+    }
+  }
+  // Insert or replace one card in place, keeping scroll and the other rows.
+  function upsertSubagentCard(stream, card) {
+    const id = card.dataset.subagentId;
+    const old = id && [...stream.querySelectorAll(".fw-chat-subagent-card")]
+      .find(el => el.dataset.subagentId === id);
+    if (old) old.replaceWith(card);
+    else stream.appendChild(card);
+    return !old;
+  }
 
-  root.fwThreadTranscript = { project, time, captureOpen, subagentCard };
+  // Drops the inline card for a subagent id; returns true when one was removed.
+  function removeSubagentCard(stream, id) {
+    const key = String(id ?? "");
+    const old = key && [...stream.querySelectorAll(".fw-chat-subagent-card")]
+      .find(el => el.dataset.subagentId === key);
+    if (old) old.remove();
+    return !!old;
+  }
+
+  root.fwThreadTranscript = { project, time, captureOpen, subagentCard, expandControl, elapsed,
+    tickElapsed, upsertSubagentCard, removeSubagentCard };
 })(globalThis);

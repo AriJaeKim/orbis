@@ -4,7 +4,7 @@ import { loadHostAgentBrainState } from "../components/agent-brain/agentBrainSta
 import { lazyPanel } from "../lazyPanels";
 import { LiveFeed } from "./LiveFeed";
 import {
-  decideApproval, inviteTeammate, loadApprovals, loadHud, loadQueue, loadRagSnapshot, loadTeam, reconcileApproval,
+  cancelRuntimeRequest, decideApproval, inviteTeammate, loadApprovals, loadHud, loadQueue, loadRagSnapshot, loadTeam, reconcileApproval,
   saveBookmarks, updateRole,
   loadAirGap, loadContextPolicy, loadHardware, loadProviderAuth, loadRagFeed,
   loadRefill, loadRouting, type Setting,
@@ -256,7 +256,8 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
     () => import("../components/approval-inbox/ApprovalInboxPanel")
       .then(({ ApprovalInboxPanel }) => ({
         default: () => <LiveFeed source="Approval inbox" load={loadApprovals}
-          render={requests => <ApprovalInboxPanel requests={requests} onDecision={decideApproval} reconcileDecision={reconcileApproval} />} />,
+          render={requests => <ApprovalInboxPanel requests={requests} onDecision={decideApproval} reconcileDecision={reconcileApproval}
+            onCancel={cancelRuntimeRequest} />} />,
       }))),
 
   def("agent-brain", "Agent brain", "agents", "Agent rules, skills and MCP server drafts.",

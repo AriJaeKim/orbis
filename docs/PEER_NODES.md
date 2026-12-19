@@ -1,0 +1,59 @@
+﻿# Peer computers
+
+1. Enable Orbis login on each receiving daemon. Use a private HTTPS origin with a certificate
+   trusted by the web PKI and a DNS name that resolves to an RFC 1918 or Tailscale IPv4 address.
+   Tailscale Serve can use its MagicDNS name. For other LAN names, configure the existing
+   HTTPS reverse proxy to forward to the loopback daemon with a loopback Host header.
+   The daemon still rejects arbitrary Host headers. No firewall or listener changes are automatic.
+2. Keep fleet service sharing enabled. In Parallel Work Lanes → Peer computers → Allow incoming read-only work, select the
+   installed providers you want this machine to offer and save. Configure the same capabilities
+   on the sender to let its local node compete for those jobs.
+3. On the signed-in receiver, open Settings > General > Peer Nodes and select Generate pairing code.
+   On the sender, open Parallel Work Lanes > Peer computers, enter the receiver's private HTTPS URL
+   and paste the code. Select Link computer. The username and password remain an alternative.
+   Each code works once for five minutes. Regenerating it or signing out invalidates the unused code.
+   The receiver uses POST /v1/peers/pairing-code. The sender uses POST /v1/peers with action
+   `link`, `url` and `pairing_code`. The MCP tool `environment_link` accepts those last two fields.
+   Use a client that keeps tool inputs private. Never paste the code into chat or logs.
+   Use a trusted computer only. The receiving daemon can see the original prompt and supplied task
+   metadata. A peer can see IDs, providers, models, states and update times for its own workers.
+   Repeat on the other computer for two-way placement. Existing Tailscale discovery remains
+   separate. LAN pairing uses an explicit address and does not scan the subnet.
+4. Check the peer's RAM, active jobs, provider capabilities and workers. A fresh link may
+   briefly appear offline. Unknown capacity excludes a node. Model lists come from discovery
+   caches and may be unavailable. An advertised model list limits placement to its entries.
+5. To disconnect, choose Unlink. This removes the outgoing link and requests remote logout.
+   An unreachable peer cannot confirm logout. The credential expires under the receiving
+   daemon's session policy. Account reset also revokes sessions. Sign in again after a sender
+   restart. Unlinking does not cancel work already accepted by another machine.
+
+The sender exchanges the password once over verified TLS for a scoped session. It retains
+only the session in memory. There is no fallback to a local API token. A peer session can
+read the local report, fetch its own worker results, list shared projects, submit read-only
+work and sign out. It cannot manage links, relay work, request worktrees or browse threads.
+Each worker has a dedicated parent on the receiver. Signing in again starts a new session
+without access to previous results. Cancel work on the receiver.
+
+## Send work
+
+For automatic placement, use a project-free parent, a portable task such as research,
+an explicit read-only permission and a stable client request ID. Set the target node to
+auto to compare eligible computers. With Full Fleet, an eligible peer role and mesh
+preference enabled, an auto provider can also use a healthy linked worker without an
+explicit target. Unknown, stale and saturated samples cannot win.
+
+For project handoff, choose **Allow incoming read-only work** on the receiver. Select
+the projects to share and save. The list starts empty. All authenticated peer sessions
+can see the selected active projects and submit tasks to them. On the sender, choose a
+worker model on the peer card, enter a task and click **Hand off** beside the project.
+The current thread supplies the parent ID. Its history stays local. The sender posts to
+`/v1/delegates` with a named target node and `remote_project_id`. An unavailable target
+fails the request. The daemon never retries the work on a different computer.
+
+## Check results
+
+Choose **View result** for a worker on its peer card or use
+`GET /v1/delegates/{node}:{remote_id}`. The report lists up to 128 workers for this
+session. Direct lookup also works for older workers. Each summary, receipt summary and
+optional delegate log is filtered and limited to 8 KiB. Logs require capture on the
+receiver. Numeric exit codes are unknown when the runner only records terminal state.

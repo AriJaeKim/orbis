@@ -5,6 +5,16 @@ use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
+fn helium_catalog_defaults() {
+    let model = build_model(&Value::Null, "gemini-helium", "", [], None).unwrap();
+    assert_eq!(model.label, "Gemini Helium");
+    assert_eq!(model.supported_effort_levels, ["low", "medium", "high", "xhigh"]);
+    let mut row = json!(model);
+    crate::model_registry::apply_model_options(&model.id, &mut row);
+    assert_eq!(row["default_effort"], "high");
+}
+
+#[test]
 fn carbon_catalog_and_registry_limit_thought_level() {
     let discovery = project_t3(&json!({
         "enabled": true, "installed": true, "status": "ready",
@@ -45,6 +55,7 @@ impl ModelCatalogProbe for FakeProbe {
                     "slug": "observed",
                     "name": "Observed",
                     "tier": "high",
+                    "context_window": 123456,
                     "capabilities": {
                         "optionDescriptors": [
                             {"id": "reasoningEffort", "options": [{"id": "medium"}, {"id": "medium"}, {"id": "high"}]}
@@ -158,12 +169,14 @@ fn denylist_enforced_even_if_custom_probe_returns_forbidden_model() {
             Some(ProviderDiscovery {
                 models: vec![
                     DiscoveredModel {
+                        capabilities: Default::default(),
                         id: "gemini-4-blocked".to_owned(),
                         label: "Blocked".to_owned(),
                         supported_effort_levels: vec!["high".to_owned()],
                         tier: Some("flagship".to_owned()),
                     },
                     DiscoveredModel {
+                        capabilities: Default::default(),
                         id: "gemini-4-neon".to_owned(),
                         label: "Allowed".to_owned(),
                         supported_effort_levels: vec!["medium".to_owned()],
@@ -414,7 +427,33 @@ fn model_registry_receives_only_allowed_catalog_entries() {
     let rows = r.list().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].model_id, "observed");
+    assert_eq!(rows[0].probe_status, crate::model_registry::Status::Observed);
+    assert_eq!(rows[0].capabilities.context_window_tokens, Some(123456));
+    assert_eq!(rows[0].capabilities.supports_tools, None);
+    assert_eq!(rows[0].efficiency_profile.sample_count, 0);
+    assert_eq!(rows[0].efficiency_profile.cache_hit_rate, None);
     assert_eq!(rows[0].capabilities.supports_reasoning_effort, Some(true));
+}
+
+#[test]
+fn invalid_provider_reports_failure_but_keeps_other_discoveries() {
+    struct Mixed;
+    impl ModelCatalogProbe for Mixed {
+        fn providers(&self) -> Vec<String> {
+            vec!["first".into(), "invalid provider".into(), "last".into()]
+        }
+
+        fn discover(&self, _: &str, refresh: bool) -> Option<ProviderDiscovery> {
+            FakeProbe::default().discover("codex", refresh)
+        }
+    }
+    let root = crate::storage::tests::temp_root("catalog-partial");
+    let registry = crate::model_registry::ModelRegistry::new(root);
+    assert_eq!(discover(&Mixed, false, b"", Some(&registry), Utc::now()).status, 503);
+    let rows = registry.list().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| row.provider_id == "first"));
+    assert!(rows.iter().any(|row| row.provider_id == "last"));
 }
 
 #[test]

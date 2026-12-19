@@ -76,23 +76,58 @@ pub(crate) fn provider_name_aliases(provider: &str) -> &'static [&'static str] {
     }
 }
 
+/// Only an operator mode may override a meter's pacing recommendation.
+pub(crate) fn never_hold(status: &Value, toggles: Option<&ToggleState>, provider: &str) -> bool {
+    pacing_override(status, toggles, provider, &["never_hold", "never_hold_slow"])
+}
+
+pub(crate) fn never_hold_slow(status: &Value, toggles: Option<&ToggleState>, provider: &str) -> bool {
+    pacing_override(status, toggles, provider, &["never_hold_slow"])
+}
+
+fn pacing_override(status: &Value, toggles: Option<&ToggleState>, provider: &str, modes: &[&str]) -> bool {
+    let mut keys = std::iter::once(provider).chain(provider_name_aliases(provider).iter().copied());
+    if let Some(state) = toggles {
+        let mut explicit = keys.clone().filter_map(|key| state.provider_pacing.get(key)?.mode.as_deref()).peekable();
+        if explicit.peek().is_some() {
+            return explicit.all(|mode| modes.contains(&mode));
+        }
+    }
+    keys.any(|key| status["provider_pacing_modes"][key].as_str().is_some_and(|mode| modes.contains(&mode)))
+}
+
 pub(crate) fn endpoint_is_held(
     status: &Value,
     providers: &Value,
     toggles: Option<&ToggleState>,
     provider: &str,
 ) -> bool {
+    held_with_modes(status, providers, toggles, provider, status)
+}
+
+pub(crate) fn held_with_modes(
+    status: &Value,
+    providers: &Value,
+    toggles: Option<&ToggleState>,
+    provider: &str,
+    effective_modes: &Value,
+) -> bool {
     let aliases = provider_name_aliases(provider);
+    let has_toggle = toggles.is_some_and(|t| {
+        std::iter::once(provider).chain(aliases.iter().copied())
+            .any(|key| t.provider_pacing.get(key).is_some_and(|p| p.mode.is_some()))
+    });
     let check_name = |k: &str| {
-        if let Some(modes) = status.get("provider_pacing_modes").and_then(Value::as_object)
-            && modes.get(k).is_some_and(value_is_hold_mode)
+        if value_is_hold_mode(&effective_modes["provider_pacing_modes"][k])
+            || (!has_toggle && value_is_hold_mode(&status["provider_pacing_modes"][k]))
         {
             return true;
         }
         if let Some(meters) = status.get("meters").and_then(Value::as_object)
             && meters.get(k).is_some_and(|m| {
                 m.get("hold") == Some(&Value::Bool(true))
-                    || m.get("pacing_mode").is_some_and(value_is_hold_mode)
+                    || (m.get("pacing_mode").is_some_and(value_is_hold_mode)
+                        && !never_hold(effective_modes, toggles, provider))
             })
         {
             return true;
@@ -129,6 +164,17 @@ pub(super) fn providers_with_hold_overlay(status: &Value, providers: &Value) -> 
     providers_with_effective_holds(status, providers, None)
 }
 
+#[test]
+fn qwen_hold_disables_all_local_aliases() {
+    let result = providers_with_effective_holds(
+        &serde_json::json!({"provider_pacing_modes":{"qwen4":"hold"}}),
+        &serde_json::json!({}), None,
+    );
+    for alias in provider_name_aliases("qwen4") {
+        assert_eq!(result[*alias]["enabled"], false);
+    }
+}
+
 pub(super) fn providers_with_effective_holds(
     status: &Value,
     providers: &Value,
@@ -140,6 +186,7 @@ pub(super) fn providers_with_effective_holds(
         ProviderKind::Codex,
         ProviderKind::Antigravity,
         ProviderKind::Bonsai,
+        ProviderKind::Qwen4,
     ] {
         if endpoint_is_held(status, providers, toggles, provider.as_str()) {
             for &alias in provider_aliases(provider) {

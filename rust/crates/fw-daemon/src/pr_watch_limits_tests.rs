@@ -106,3 +106,97 @@ fn engine_limit_counts_distinct_pull_requests() {
         "open_pr_limit_reached"
     );
 }
+
+#[test]
+fn conflict_and_repeat_review_wake_only_the_owner_across_restart() {
+    let root = temp_root("pr-conflict");
+    let gh = Arc::new(FakeGh::default());
+    let mut current = view("OPEN", "a", pending(), "");
+    current["latestReviews"] = json!([{
+        "author":{"login":"octo"}, "state":"COMMENTED", "id":"R1"
+    }]);
+    gh.push_view(URL, Ok(current.clone()));
+    current["mergeStateStatus"] = json!("DIRTY");
+    current["latestReviews"][0]["id"] = json!("R2");
+    gh.push_view(URL, Ok(current));
+    let inbox = Arc::new(WakeInbox::new());
+    let first = PrWatcher::new(gh.clone(), inbox.clone(), Some(&root)).unwrap();
+    first.watch(URL, Some("thr_parent"), now()).unwrap();
+    drop(first);
+    let resumed = PrWatcher::new(gh, inbox.clone(), Some(&root)).unwrap();
+    assert_eq!(resumed.tick(now()).wakes, 2);
+    assert_eq!(resumed.tick(now()).wakes, 0);
+    let events = inbox.events_for("thr_parent");
+    assert_eq!(events[0].payload["event"], "conflict");
+    assert_eq!(events[0].payload["merge_state"], "DIRTY");
+    assert_eq!(events[1].payload["event"], "review_changed");
+    assert!(inbox.events_for("thr_other").is_empty());
+    drop(resumed);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn watches_persist_across_restarts() {
+    let root = temp_root("pr-watch");
+    let gh = Arc::new(FakeGh::default());
+    gh.push_view(URL, Ok(view("OPEN", "a", pending(), "")));
+    let inbox = Arc::new(WakeInbox::new());
+    let first = PrWatcher::new(gh.clone(), inbox.clone(), Some(&root)).unwrap();
+    let id = first.watch(URL, Some("thr_parent"), now()).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reopened = PrWatcher::new(gh.clone(), inbox.clone(), Some(&root)).unwrap();
+    assert_eq!(reopened.len(), 1);
+    assert_eq!(reopened.list()["watches"][0]["id"], id.as_str());
+    reopened.unwatch(&id).unwrap();
+    assert!(PrWatcher::new(gh, inbox, Some(&root)).unwrap().is_empty());
+    std::fs::write(root.join(STATE_FILE), b"{not json").unwrap();
+    assert!(PrWatcher::new(Arc::new(FakeGh::default()), Arc::new(WakeInbox::new()), Some(&root)).is_err());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn failed_state_replace_preserves_live_watches() {
+    let root = temp_root("watch-write-failure");
+    let gh = Arc::new(FakeGh::default());
+    let watcher = PrWatcher::new(gh.clone(), Arc::new(WakeInbox::new()), Some(&root)).unwrap();
+    gh.push_view(URL, Ok(view("OPEN", "a", pending(), "")));
+    gh.push_view(URL, Ok(view("MERGED", "a", passing(), "")));
+    let path = root.join(STATE_FILE);
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(watcher.watch(URL, None, now()).unwrap_err().status, 503);
+    assert_eq!(*lock(&gh.view_calls), 0);
+    assert!(watcher.is_empty());
+    std::fs::remove_dir(&path).unwrap();
+    let created = watcher.watch(URL, None, now()).unwrap();
+    let before = watcher.list();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(watcher.unwatch(created["id"].as_str().unwrap()).unwrap_err().status, 503);
+    let report = watcher.tick(now());
+    assert_eq!((report.errors, report.unwatched), (1, 0));
+    assert_eq!(watcher.list(), before);
+    std::fs::remove_dir(&path).unwrap();
+    assert_eq!(watcher.tick(now()).unwatched, 1);
+    assert!(watcher.is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn concurrent_persistent_watchers_keep_both_updates() {
+    let root = crate::storage::tests::temp_root("pr-peer");
+    std::fs::create_dir_all(&root).unwrap();
+    let create = || {
+        let gh = Arc::new(FakeGh::default());
+        gh.push_view(URL, Ok(view("OPEN", "a", passing(), "")));
+        PrWatcher::new(gh, Arc::new(WakeInbox::new()), Some(&root)).unwrap()
+    };
+    let (a, b) = (create(), create());
+    std::thread::scope(|scope| {
+        scope.spawn(|| a.watch(URL, Some("first"), now()).unwrap());
+        b.watch(URL, Some("second"), now()).unwrap();
+    });
+    assert_eq!(create().len(), 2);
+    assert_eq!(a.list()["count"], 2);
+}

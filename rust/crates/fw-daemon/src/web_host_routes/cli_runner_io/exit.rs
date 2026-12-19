@@ -35,6 +35,7 @@ const MARKERS: &[(&str, &[&str])] = &[
     (
         "permission_denied",
         &[
+            "createprocesssecurityenvironment",
             "permission denied",
             "access denied",
             "not permitted",
@@ -141,6 +142,9 @@ impl CliExit {
     }
 
     pub(crate) fn actionable_message(&self) -> Option<&'static str> {
+        if self.diagnostic == "createprocesssecurityenvironment" {
+            return Some("Windows could not create the CLI command sandbox. Check the daemon account permissions or select another provider.");
+        }
         if !matches!(self.failure_category.as_str(), "authentication" | "auth_error") {
             return None;
         }
@@ -277,6 +281,19 @@ mod tests {
             cli_exit_failure("codex", Some(2), b"request timed out", b""),
             PromptError::Timeout(_)
         ));
+    }
+
+    #[test]
+    fn windows_sandbox_failure_is_actionable_and_redacted() {
+        for program in ["agy", "gemini"] {
+            let err = cli_exit_failure(program, Some(1),
+                b"CreateProcessSecurityEnvironment: Access is denied. SECRET", b"");
+            let response = prompt_backend_error_response(&err.to_string());
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["error"]["failure_category"], "permission_denied");
+            assert!(body["error"]["message"].as_str().unwrap().contains("sandbox"));
+            assert!(!body.to_string().contains("SECRET"));
+        }
     }
 
     #[test]

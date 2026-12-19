@@ -3,9 +3,9 @@
 //! Delegate completions and PR/CI watch transitions push structured wake events here so a
 //! parent orchestrator thread wakes up with the child's (or PR's) status without polling the
 //! underlying resource. Consumers read with `GET /v1/wake/inbox?thread_id=..&since=..`.
-//! The inbox is in-memory and bounded to [`MAX_INBOX_EVENTS`]; the oldest event is dropped
-//! first and `discarded_through` reports the highest dropped sequence so a reader can detect
-//! a gap.
+//! Unacknowledged terminal PR wakes are exempt from the history limit.
+//! History drops oldest first. `discarded_through` reports the highest dropped
+//! sequence so a reader can detect a gap.
 //! Grouped result delivery inspired by NousResearch/hermes-agent
 //! (tools/delegate_task_tool.py, MIT). See NOTICE.
 #![forbid(unsafe_code)]
@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Maximum events retained across all threads.
+/// Maximum history events retained across all threads.
 pub const MAX_INBOX_EVENTS: usize = 512;
 /// Default and maximum events returned by one [`WakeInbox::poll`].
 pub const DEFAULT_POLL_LIMIT: usize = 50;
@@ -40,6 +40,8 @@ pub const KIND_DELEGATE_COMPLETION: &str = "delegate_completion";
 pub const KIND_DELEGATE_COMPLETION_BATCH: &str = "delegate_completion_batch";
 /// Wake kind emitted when a watched PR's checks, reviews or lifecycle change.
 pub const KIND_PR_UPDATE: &str = "pr_update";
+/// Wake kind emitted for a new item from a watched account's sanctioned feed.
+pub const KIND_ACCOUNT_WATCH_ITEM: &str = "account_watch_item";
 
 /// One structured wake event addressed to a thread.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,9 +144,6 @@ impl InboxState {
         completed_batch_runs: Vec<String>,
     ) -> u64 {
         self.sequence = self.sequence.saturating_add(1);
-        if self.events.len() >= MAX_INBOX_EVENTS {
-            self.evict_oldest();
-        }
         self.events.push_back(RetainedEvent {
             event: InboxEvent {
                 sequence: self.sequence,
@@ -156,16 +155,32 @@ impl InboxState {
             applied_to_prompt: false,
             completed_batch_runs,
         });
+        self.trim_history();
         self.sequence
     }
 
-    fn evict_oldest(&mut self) {
-        if let Some(evicted) = self.events.pop_front() {
-            self.discarded_through = evicted.event.sequence;
-            for id in evicted.completed_batch_runs {
-                self.completed_batch_runs.remove(&id);
-            }
+    fn trim_history(&mut self) {
+        // Unapplied non-terminal PR wakes beyond their cap always go, oldest first.
+        let overflow = durable::pr_event_overflow(&self.events);
+        if self.events.len() <= MAX_INBOX_EVENTS && overflow.is_empty() {
+            return;
         }
+        let history = |row: &RetainedEvent| row.applied_to_prompt || !durable::is_durable(row);
+        let count = self.events.iter().filter(|row| history(row)).count();
+        let mut excess = count.saturating_sub(MAX_INBOX_EVENTS);
+        self.events.retain(|row| {
+            if !overflow.contains(&row.event.sequence) {
+                if excess == 0 || !history(row) {
+                    return true;
+                }
+                excess -= 1;
+            }
+            self.discarded_through = self.discarded_through.max(row.event.sequence);
+            for id in &row.completed_batch_runs {
+                self.completed_batch_runs.remove(id);
+            }
+            false
+        });
     }
 
     fn publish_batch(&mut self, key: (String, String), group: BatchGroup, timed_out: bool) {
@@ -432,6 +447,7 @@ impl WakeInbox {
                     record.applied_to_prompt = true;
                 }
             }
+            state.trim_history();
         }) {
             eprintln!("completion acknowledgement persistence failed: {e}");
         }
@@ -516,6 +532,26 @@ mod tests {
 
     fn complete(inbox: &WakeInbox, thread: &str, run: &str) {
         inbox.complete_delegate(thread, run, json!({"run_id": run}), "now".into()).unwrap();
+    }
+
+    #[test]
+    fn pending_batch_survives_history_pressure_until_applied() {
+        let inbox = WakeInbox::new();
+        let group = batch("pressure", 2);
+        for id in ["one", "two"] {
+            register(&inbox, "parent", &group, id).unwrap();
+        }
+        for id in ["one", "two"] {
+            complete(&inbox, "parent", id);
+        }
+        for _ in 0..=MAX_INBOX_EVENTS {
+            inbox.push("other", KIND_PR_UPDATE, json!({}), "now");
+        }
+        let pending = inbox.pending_for_prompt("parent");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].kind, KIND_DELEGATE_COMPLETION_BATCH);
+        inbox.mark_applied_to_prompt(&HashSet::from([pending[0].sequence]));
+        assert!(inbox.events_for("parent").is_empty());
     }
 
     #[test]

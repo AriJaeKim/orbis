@@ -26,7 +26,7 @@ test("Subs scroll arrow follows the threshold and scrolls the active list smooth
   const stream = Object.assign(element(), { scrollHeight: 900, clientHeight: 300, scrollTop: 48,
     scrollTo(options) { this.options = options; } });
   const window = { ...element(), __fwActiveChatThreadId: "subs-console" };
-  const nodes = { fwSubsScrollTopBtn: top, fwScrollBottomBtn: bottom, orchStream: stream };
+  const nodes = { fwSubsScrollTopBtn: top, fwScrollBottomBtn: bottom, chatsMessageStream: stream };
   new Function("window", "document", between("(function initFwPolishBatch10Items()", "</script>"))(
     window, { getElementById: id => nodes[id] });
   assert.equal(top.hidden, true);
@@ -145,3 +145,23 @@ for (const [state, label, tone] of [
     assert.equal(summary.textContent, "Final result");
   });
 }
+test("bottom button follows docking with no optional Subs button", () => {
+  const node = () => ({ addEventListener(name, handler) { this[name] = handler; },
+    scrollHeight: 700, clientHeight: 200, scrollTop: 0 });
+  let docked = false;
+  const nodes = { orchPage: { classList: { contains: () => docked } },
+    orchStream: node(), chatsMessageStream: node(), fwScrollBottomBtn: node() };
+  const win = { ...node(), setTimeout(fn) { fn(); } };
+  new Function("window", "document", between("function getActiveStream()", "if (document.readyState") + "initScrollBottom();")(
+    win, { getElementById: id => nodes[id] });
+  const click = () => nodes.fwScrollBottomBtn.click({ preventDefault() {} });
+  click();
+  assert.equal(nodes.chatsMessageStream.scrollTop, 700);
+  assert.equal(nodes.orchStream.scrollTop, 0);
+  assert.equal(nodes.fwScrollBottomBtn.hidden, true);
+  docked = true;
+  win.__fwSyncScrollBottomBtn();
+  assert.equal(nodes.fwScrollBottomBtn.hidden, false);
+  click();
+  assert.equal(nodes.orchStream.scrollTop, 700);
+});

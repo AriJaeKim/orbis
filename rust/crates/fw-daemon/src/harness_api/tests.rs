@@ -18,6 +18,21 @@ const SYSTEM_TEXT: &str = "SYSTEM-MARKER be brief";
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const HEAD_END: &[u8] = b"\r\n\r\n";
 
+#[test]
+fn schedule_dispatch_harness_distinguishes_connect_from_response_failure() {
+    for (message, retry) in [
+        ("failed to connect to localhost: connection refused", true),
+        ("failed to read HTTP response: connection reset", false),
+        ("failed to write HTTP request: broken pipe", false),
+    ] {
+        let err = NativeHarnessError::TransportIo(message.into());
+        let failure = classify(&err, Duration::ZERO, Duration::from_secs(1));
+        assert_eq!(failure.status, 502);
+        let prompt = crate::web_host_routes::PromptError::Backend(failure.code.into());
+        assert_eq!(crate::web_host_routes::schedule_can_fail_over(&prompt), retry);
+    }
+}
+
 /// A fake key that trips the redactor; split so the OSS privacy guard never sees a
 /// contiguous credential-shaped literal in source.
 fn fake_key() -> String {
@@ -377,6 +392,23 @@ fn redact_text_scrubs_only_secret_words() {
     assert!(out.ends_with(" done"), "{out}");
     assert!(out.contains(REDACTED), "{out}");
     assert_eq!(redact_text("plain pong\n"), "plain pong\n");
+}
+
+/// `redact_secrets_only` scrubs the same credentials as `redact_text` but keeps home paths;
+/// `redact_text` (exports, events) still rewrites them.
+#[test]
+fn redact_secrets_only_keeps_home_paths_and_redact_text_does_not() {
+    let key = fake_key();
+    let user = ["sam", "ple"].concat();
+    let path = format!("C:/Users/{user}/Documents/a.png");
+    let unix = format!("/home/{user}/b.rs");
+    let text = format!("{path} {unix} {key} Bearer {key} password={key}");
+    let local = redact_secrets_only(&text);
+    assert!(local.starts_with(&format!("{path} {unix} ")), "{local}");
+    assert!(!local.contains(&key), "{local}");
+    let export = redact_text(&text);
+    assert!(!export.contains(&user) && export.contains("%USERPROFILE%"), "{export}");
+    assert!(!export.contains(&key), "{export}");
 }
 
 /// An opaque credential with no known prefix, so only context (a scheme or an
@@ -1597,7 +1629,7 @@ fn standalone_prompt_without_thread_id_unchanged_and_bad_thread_id_fails_closed(
 fn main_console_history_only_loads_when_named_and_default_target_accepts_it() {
     let dir = temp_sessions_dir("main-console-privacy");
     let store = crate::threads::ThreadStore::open(&dir).unwrap();
-    let main = store.ensure_main_console().unwrap();
+    assert_eq!(store.ensure_main_console().unwrap().provider, "auto");
     store
         .append_message(
             crate::threads::MAIN_CONSOLE_THREAD_ID,
@@ -1629,10 +1661,10 @@ fn main_console_history_only_loads_when_named_and_default_target_accepts_it() {
         .contains("PRIVATE_MAIN_CONSOLE_TURN")));
     assert_eq!(msgs.len(), 2);
 
-    // The Main Console's own stored target/model must be accepted by the default harness config.
+    // The native harness takes a concrete target even when the console routes automatically.
     let body = json!({
-        "target": main.provider,
-        "model": main.model,
+        "target": DEFAULT_HARNESS_TARGET,
+        "model": DEFAULT_BONSAI_MODEL,
         "prompt": "follow up",
         "thread_id": "main-console"
     })

@@ -17,8 +17,10 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
+mod cancel_intent;
 mod dispatch;
 mod delivery;
+mod packet;
 
 /// Per-subscriber bounded queue capacity for live [`OutputChunk`] fan-out.
 /// Slow or permanently blocking subscribers drop excess chunks rather than
@@ -68,11 +70,19 @@ impl SubscriberSlot {
 pub(super) struct CoordinatedSink {
     managed_policy_path: PathBuf,
     store: Arc<Mutex<ThreadStore>>,
+    retries: Arc<Mutex<delivery::Retries>>,
     wakeups: Arc<Mutex<Vec<CompletionEvent>>>,
     subscribers: Arc<Mutex<Vec<SubscriberSlot>>>,
     cancel_reasons: Arc<Mutex<HashMap<String, String>>>,
     inbox: Arc<WakeInbox>,
+    retry: std::sync::Weak<SyncSender<()>>,
+    delivered: Option<DeliveryHook>,
 }
+
+/// Called with a delegate run id once its completion is in the parent's wake inbox,
+/// after the inbox lock is released and while the thread store lock is held.
+/// It must not take the thread store lock.
+pub(crate) type DeliveryHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl CompletionSink for CoordinatedSink {
     fn intentional_exits_enabled(&self) -> bool {
@@ -117,23 +127,9 @@ impl CompletionSink for CoordinatedSink {
         {
             event.summary = Some(reason);
         }
-        match self.deliver(&mut event) {
-            Ok(delivery::Delivery::Saved) => self.remember(event.clone()),
-            Ok(delivery::Delivery::Duplicate) => return,
-            // A verified terminal run can still wake its live waiters.
-            Ok(delivery::Delivery::Pending(e)) => eprintln!("completion pending retry: {e}"),
-            Err(e) => {
-                eprintln!("delegate completion delivery failed: {e}");
-                return;
-            }
-        }
-        let slots = self
-            .subscribers
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        for slot in slots {
-            slot.sink.emit_with_reply(event.clone(), reply);
+        if let Err(e) = self.attempt(event, reply) {
+            self.request_retry();
+            eprintln!("completion pending retry: {e}");
         }
     }
 
@@ -162,10 +158,14 @@ pub struct SessionService {
     pub(crate) verify_endpoint_enabled: bool,
     runner: Option<Arc<dyn AgentRunner>>,
     pub(super) managed_policy_path: PathBuf,
+    retries: Arc<Mutex<delivery::Retries>>,
     wakeups: Arc<Mutex<Vec<CompletionEvent>>>,
     subscribers: Arc<Mutex<Vec<SubscriberSlot>>>,
     cancel_reasons: Arc<Mutex<HashMap<String, String>>>,
+    cancel_scan: Mutex<cancel_intent::Scan>,
     inbox: Arc<WakeInbox>,
+    delivered: Option<DeliveryHook>,
+    retry: delivery::RetryWorker,
     worktrees: Option<Arc<dyn DelegateWorktrees>>,
     pr_watcher: std::sync::OnceLock<Arc<crate::pr_watch::PrWatcher>>,
     pub(crate) pr_watch_config: Option<PathBuf>,
@@ -187,11 +187,23 @@ impl SessionService {
 
     /// Create a [`SessionService`] with an optional [`AgentRunner`].
     pub fn with_optional_runner(store: ThreadStore, runner: Option<Arc<dyn AgentRunner>>) -> Self {
-        let inbox = WakeInbox::open(store.state_dir()).unwrap_or_else(|e| {
+        Self::for_daemon(store, runner, false, None)
+    }
+
+    /// `delivered` runs for every completion that reaches the wake inbox, including
+    /// the completions recovered here, before this returns.
+    pub(crate) fn for_daemon(
+        store: ThreadStore,
+        runner: Option<Arc<dyn AgentRunner>>,
+        shared_state: bool,
+        delivered: Option<DeliveryHook>,
+    ) -> Self {
+        let inbox = WakeInbox::open_for_role(store.state_dir(), shared_state).unwrap_or_else(|e| {
             eprintln!("completion outbox unavailable: {e}");
             WakeInbox::unavailable()
         });
-        let service = Self {
+        let (retry, requests) = delivery::RetryWorker::new();
+        let mut service = Self {
             delegate_registry: crate::provider_ingest::CustomProviderStore::new(store.state_dir()),
             project_memory: crate::project_memory::Store::new(store.state_dir()),
             store: Arc::new(Mutex::new(store)),
@@ -201,16 +213,22 @@ impl SessionService {
             verify_endpoint_enabled: false,
             runner,
             managed_policy_path: managed_policy_path(PolicyPlatform::current()),
+            retries: Arc::default(),
             wakeups: Arc::new(Mutex::new(Vec::new())),
             subscribers: Arc::new(Mutex::new(Vec::new())),
             cancel_reasons: Arc::new(Mutex::new(HashMap::new())),
+            cancel_scan: Mutex::default(),
             loopback_cancels: Arc::default(),
             inbox: Arc::new(inbox),
+            delivered,
+            retry,
             worktrees: None,
             pr_watcher: Default::default(),
             pr_watch_config: None,
             pr_watch_enabled: Default::default(),
         };
+        let sink = service.coordinated_sink();
+        service.retry.start(requests, sink);
         if let Err(e) = service.recover_completions() {
             eprintln!("completion recovery failed: {e}");
         }
@@ -331,10 +349,13 @@ impl SessionService {
         Arc::new(CoordinatedSink {
             managed_policy_path: self.managed_policy_path.clone(),
             store: self.store.clone(),
+            retries: self.retries.clone(),
             wakeups: self.wakeups.clone(),
             subscribers: self.subscribers.clone(),
             cancel_reasons: self.cancel_reasons.clone(),
             inbox: self.inbox.clone(),
+            retry: self.retry.sender(),
+            delivered: self.delivered.clone(),
         })
     }
 
@@ -342,7 +363,7 @@ impl SessionService {
         self.list_thread_page(None, None, None)
     }
 
-    fn read_store(&self) -> Result<ThreadStore, ServiceError> {
+    pub(crate) fn read_store(&self) -> Result<ThreadStore, ServiceError> {
         self.store
             .lock()
             .map(|store| store.clone())
@@ -418,11 +439,15 @@ impl SessionService {
         max_bytes: usize,
         before_id: Option<&str>,
     ) -> Result<crate::threads::ThreadTailPage, ServiceError> {
-        let store = self
-            .store
-            .lock()
+        self.thread_history(id, max_bytes, usize::MAX, before_id)
+    }
+
+    pub(crate) fn thread_history(
+        &self, id: &str, max_bytes: usize, max_rows: usize, before_id: Option<&str>,
+    ) -> Result<crate::threads::ThreadTailPage, ServiceError> {
+        let store = self.store.lock()
             .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
-        Ok(store.get_thread_tail_page(id, max_bytes, before_id)?)
+        Ok(store.get_thread_tail_limited(id, max_bytes, max_rows, before_id)?)
     }
 
     pub(crate) fn thread_store(&self) -> Arc<Mutex<ThreadStore>> {
@@ -512,11 +537,24 @@ impl SessionService {
     }
 
     pub fn list_delegates(&self, limit: usize) -> Result<Vec<DelegateRun>, ServiceError> {
-        let mut runs = self.read_store()?.latest_delegates(limit)?;
+        let runs = self.read_store()?.latest_delegates(limit)?;
+        Ok(Self::redact_delegates(runs))
+    }
+
+    pub(crate) fn list_peer_delegates(
+        &self,
+        limit: usize,
+        owner: &str,
+    ) -> Result<Vec<DelegateRun>, ServiceError> {
+        let runs = self.read_store()?.latest_peer_delegates(limit, owner)?;
+        Ok(Self::redact_delegates(runs))
+    }
+
+    fn redact_delegates(mut runs: Vec<DelegateRun>) -> Vec<DelegateRun> {
         for run in &mut runs {
             run.summary = run.summary.as_deref().map(crate::harness_api::redact_text);
         }
-        Ok(runs)
+        runs
     }
 }
 

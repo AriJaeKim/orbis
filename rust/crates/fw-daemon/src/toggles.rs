@@ -42,7 +42,7 @@ pub(crate) use providers::validate_pacing_mode;
 pub use providers::{
     ProviderPacingPatch, ProviderPacingSettings, ProviderTogglePatch, ProviderToggleSettings,
 };
-pub(crate) use routes::{pace_models, respond_toggles};
+pub(crate) use routes::{map_toggle_error, pace_models, respond_toggles};
 pub use safety_guardrails::{SafetyGuardrailsConfig, SafetyGuardrailsPatch};
 pub use sharing::{
     FleetCapability, FleetSharingConfig, FleetSharingPatch, PeerSharingOverrides,

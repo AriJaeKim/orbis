@@ -12,6 +12,7 @@ mod t3_chat_pagination {
     const STAMP: &str = "2026-01-01T00:00:00.123456Z";
     const PREVIEW_CHARS: usize = 1_200;
     const DETAIL_CHARS: usize = 16_384;
+    const DEFAULT_CHARS: usize = 32 * 1024;
     const FULL_BYTES: usize = 256 * 1024;
 
     struct Online;
@@ -182,6 +183,69 @@ mod t3_chat_pagination {
         }
     }
 
+    /// Authenticated chat keeps local home paths readable (copy-paste, local images) while
+    /// every credential shape is still scrubbed.
+    #[test]
+    fn messages_keep_home_paths_and_scrub_secrets() {
+        let f = Fixture::new();
+        let user = ["sam", "ple"].concat();
+        let win = format!("C:{}Users{}{user}{}Documents{}shot.png", '\\', '\\', '\\', '\\');
+        let win_fwd = format!("C:/Users/{user}/Documents/Yura/a.png");
+        let mac = format!("/Users/{user}/repo/x.rs");
+        let linux = format!("/home/{user}/repo/y.rs");
+        let file_url = format!("file:///C:/Users/{user}/Pictures/b.png");
+        let ghp = ["ghp_", &"A".repeat(36)].concat();
+        let sk = ["sk-", &"b".repeat(32)].concat();
+        let text = format!(
+            "see {win} {win_fwd} ![i]({file_url}) {mac} {linux} token {ghp} key {sk} \
+             Authorization: Bearer opaquevalue123"
+        );
+        f.insert("t2", "paths", STAMP, &text);
+        let message = f.json("/v1/integrations/t3/threads/t2/messages/paths");
+        let clean = message["content"].as_str().unwrap();
+        for path in [&win, &win_fwd, &mac, &linux, &file_url] {
+            assert!(clean.contains(path.as_str()), "{path} missing from {clean}");
+        }
+        assert!(!clean.contains("%USERPROFILE%") && !clean.contains("~/repo"), "{clean}");
+        for secret in [ghp.as_str(), sk.as_str(), "opaquevalue123"] {
+            assert!(!clean.contains(secret), "{secret} leaked in {clean}");
+        }
+        let preview = f.json("/v1/integrations/t3/threads")["threads"][0]["preview"].clone();
+        assert!(preview.as_str().unwrap().contains(&win), "{preview}");
+    }
+
+    #[test]
+    fn messages_expose_only_valid_image_attachments_as_daemon_routes() {
+        let f = Fixture::new();
+        let items = serde_json::json!([
+            {"type":"image","id":"t2-img-1","name":"shot KEY=hiddenvalue.png","mimeType":"image/png","sizeBytes":68},
+            {"type":"image","id":"t2-img-2","name":"raw.svg","mimeType":"image/svg+xml"},
+            {"type":"file","id":"t2-doc","name":"notes.txt","mimeType":"text/plain"},
+            {"type":"image","id":"../escape","name":"x.png","mimeType":"image/png"},
+            {"type":"image","id":"C:\\Windows\\x.png","mimeType":"image/png"}
+        ]);
+        f.db.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES('m','t2','user',?1,json_object('text','see','attachments',json(?2)))",
+            params![STAMP, items.to_string()],
+        )
+        .unwrap();
+        f.insert("t2", "plain", STAMP, "no images");
+        let base = "/v1/integrations/t3/threads/t2";
+        let detail = f.json(base);
+        let one = f.json(&format!("{base}/messages/m"));
+        for attachments in [&detail["messages"][0]["attachments"], &one["attachments"]] {
+            let list = attachments.as_array().unwrap();
+            assert_eq!(list.len(), 2, "{attachments}");
+            assert_eq!(list[0]["url"], "/v1/integrations/t3/attachments/t2-img-1");
+            assert_eq!(list[0]["mime_type"], "image/png");
+            assert_eq!(list[0]["size_bytes"], 68);
+            assert!(!list[0]["name"].as_str().unwrap().contains("hiddenvalue"));
+            assert_eq!(list[1]["id"], "t2-img-2");
+            assert!(list[1]["mime_type"].is_null());
+        }
+        assert_eq!(detail["messages"][1]["attachments"], serde_json::json!([]));
+    }
+
     #[test]
     fn outputs_span_old_threads_filter_hidden_rows_and_keep_exact_cursor_order() {
         let f = Fixture::new();
@@ -290,7 +354,15 @@ mod t3_chat_pagination {
         assert_eq!(items[1]["truncated"], true);
         assert_eq!(items[1]["total_chars"], DETAIL_CHARS + 1);
         assert_eq!(items[1]["preview"], "\u{1f333}".repeat(PREVIEW_CHARS));
-        let detail = f.json(THREAD);
+        let preview_page = f.json(THREAD);
+        assert_eq!(preview_page["messages"][2]["content"], long);
+        assert_eq!(preview_page["messages"][2]["truncated"], false);
+        assert_eq!(preview_page["messages"][3]["truncated"], true);
+        assert_eq!(preview_page["messages"][3]["content"], "a".repeat(DEFAULT_CHARS));
+        let small = f.json(&format!("{THREAD}?before_id=d&max_bytes=7"));
+        assert_eq!(small["messages"][0]["content"], "\u{1f333}");
+        assert_eq!(small["next_before_id"], "c:1");
+        let detail = f.json(&format!("{THREAD}?max_chars={DETAIL_CHARS}"));
         assert_eq!(detail["messages"][1]["truncated"], false);
         assert_eq!(detail["messages"][2]["truncated"], true);
         assert_eq!(detail["messages"][2]["content"], exact);
@@ -319,6 +391,70 @@ mod t3_chat_pagination {
     }
 
     #[test]
+    fn default_page_keeps_long_replies_streaming_state_and_completed_children() {
+        let f = Fixture::new();
+        // Longer than the old 768-character preview and the old 12 KiB page budget.
+        let long = "x".repeat(20_000);
+        f.insert("t:1", "long", STAMP, &long);
+        f.db.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES('live','t:1','assistant',?1,\
+             json_object('text','partial','streaming',json('true')))",
+            [STAMP],
+        )
+        .unwrap();
+        f.db.execute_batch(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES
+             ('done','t:1','completed',5,json_object('title','Finished','model','sol',
+               'startedAt','2026-02-01T00:00:00Z'),'child-done','2026-02-01T00:05:00Z'),
+             ('run','t:1','running',1,json_object('title','Active'),'child-run',NULL);",
+        )
+        .unwrap();
+        let page = f.json(THREAD);
+        let [live, whole] = &page["messages"].as_array().unwrap()[..] else { panic!("{page}") };
+        assert_eq!(live["message_id"], "live");
+        assert_eq!(live["streaming"], true);
+        assert_eq!(whole["content"], long);
+        assert_eq!(whole["truncated"], false);
+        assert_eq!(whole["streaming"], false);
+        let single = f.json(&format!("{THREAD}/messages/live"));
+        assert_eq!(single["streaming"], true);
+        // Active children sort first. Finished ones remain with their timing fields.
+        let [active, finished] = &page["subagents"].as_array().unwrap()[..] else { panic!("{page}") };
+        assert_eq!(active["id"], "run");
+        assert_eq!(active["completed_at"], Value::Null);
+        assert_eq!(active["started_at"], Value::Null);
+        assert_eq!(finished["id"], "done");
+        assert_eq!(finished["status"], "completed");
+        assert_eq!(finished["child_thread_id"], "child-done");
+        assert_eq!(finished["model"], "sol");
+        assert_eq!(finished["started_at"], "2026-02-01T00:00:00Z");
+        assert_eq!(finished["completed_at"], "2026-02-01T00:05:00Z");
+        assert_eq!(page["subagents_total"], 2);
+        assert_eq!(page["subagents_truncated"], false);
+    }
+
+    #[test]
+    fn subthread_list_caps_at_one_hundred_and_reports_the_total() {
+        const CHILDREN: usize = 101;
+        let f = Fixture::new();
+        f.db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+             INSERT INTO orchestration_v2_projection_subagents
+                 SELECT printf('s%03d',i),'t:1','completed',i,json_object('title','Child'),
+                        printf('c%03d',i),'2026-02-01T00:05:00Z' FROM n",
+            [CHILDREN as i64],
+        )
+        .unwrap();
+        let page = f.json(THREAD);
+        let agents = page["subagents"].as_array().unwrap();
+        assert_eq!(agents.len(), 100);
+        // Newest first: the oldest child is the one past the cap.
+        assert_eq!(agents[0]["id"], "s101");
+        assert_eq!(page["subagents_total"], CHILDREN);
+        assert_eq!(page["subagents_truncated"], true);
+    }
+
+    #[test]
     fn default_pages_continue_past_both_legacy_caps_and_accept_long_imported_ids() {
         let f = Fixture::new();
         f.db.execute_batch("
@@ -330,10 +466,18 @@ mod t3_chat_pagination {
                 SELECT printf('s%02d',i),'t:1',i,'reasoning','completed',i,'{}' FROM n;
         ").unwrap();
         let first = f.json(THREAD);
-        assert_eq!(first["messages"].as_array().unwrap().len(), 50);
+        assert_eq!(first["messages"].as_array().unwrap().len(), 10);
+        assert_eq!(first["next_before_id"], "m42");
         assert_eq!(first["traces"].as_array().unwrap().len(), 30);
-        assert_eq!(first["next_before_id"], "m02");
         assert_eq!(first["next_before_seq"], 2);
+        let budget = f.json(&format!("{THREAD}?max_bytes=12"));
+        assert_eq!(budget["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(budget["next_before_id"], "m50");
+        let first = f.json(&format!("{THREAD}?limit=50"));
+        assert_eq!(first["messages"].as_array().unwrap().len(), 50);
+        assert_eq!(first["traces"].as_array().unwrap().len(), 31);
+        assert_eq!(first["next_before_id"], "m02");
+        assert!(first["next_before_seq"].is_null());
         let last = f.json(&format!("{THREAD}?before_id=m02&before_seq=2"));
         assert_eq!(last["messages"].as_array().unwrap().len(), 1);
         assert_eq!(last["messages"][0]["message_id"], "m01");

@@ -6,8 +6,12 @@ use super::*;
 pub(super) enum Resource<'a> {
     Approvals,
     ApprovalDecide(&'a str),
+    RuntimeRequests,
+    RuntimeRequestCancel(&'a str),
+    RuntimeRequestConsume(&'a str),
     Bookmarks,
     Skills,
+    UiTheme,
     RagTelemetry,
     TeamRoster,
     TeamInvite,
@@ -37,9 +41,11 @@ pub(super) enum Resource<'a> {
     RegressionSummary,
     TokenEconomics,
     TelemetryResources,
+    Peers,
     DelegationBalance,
     DelegationBalancePolicy,
     TailscaleStatus,
+    Doctor,
     StandaloneCutover,
     CoachLessons,
     CoachLessonsPropose,
@@ -138,6 +144,8 @@ pub(super) enum Resource<'a> {
     Clarify,
     PromptHistory,
     PromptTrace,
+    TurnEvents,
+    TurnSettlement,
     PromptSteer,
     ThreadOutput,
     Projects,
@@ -153,6 +161,7 @@ pub(super) enum Resource<'a> {
     FileSession,
     WorkspaceTree,
     LocalMedia,
+    T3Attachment(&'a str),
     WorkspaceFile,
     WorkspaceGit,
     Live,
@@ -174,6 +183,8 @@ pub(super) enum Resource<'a> {
     CoreVerify,
     Grants,
     AgentRules,
+    /// `GET|HEAD|PATCH /v1/x-watch`
+    XWatch,
     LoopsCatalog,
     LoopsToggle,
     AutoPolicy,
@@ -222,6 +233,10 @@ pub(super) enum Resource<'a> {
     PrWatchCreate,
     /// `DELETE /v1/prs/watch/{id}`.
     PrUnwatch(&'a str),
+    /// `POST /v1/prs/links`.
+    PrLinkCreate,
+    /// `DELETE /v1/prs/links/{id}`.
+    PrUnlink(&'a str),
     /// `GET /v1/prs/{id}/ci-logs`.
     PrCiLogs(&'a str),
     /// `POST /v1/prs/{id}/ci-rerun`.

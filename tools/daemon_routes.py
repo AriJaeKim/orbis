@@ -310,8 +310,23 @@ def helper_operations(root, dispatch, constants):
             yield verb, prefix + "/{id}" + suffix
 
 
+def contract_operations(root, http):
+    """Browser pairing and readiness paths are declared once, in fw-contract."""
+    contract = root.parent.parent / "fw-contract/src/pairing.rs"
+    if not contract.is_file():
+        return
+    paths = dict(re.findall(r'pub const (\w+): &str = "(' + ROUTE + r')";', rust(contract)))
+    if "fw_contract::DOCTOR => Some(Resource::Doctor)" in http:
+        yield "GET", paths["DOCTOR"]
+    if "pairing_routes::is_route(" in http:
+        for name, path in paths.items():
+            if name.startswith("PAIRING_"):
+                yield ("GET" if name == "PAIRING_SESSIONS" else "POST"), path
+
+
 def operations(root, http):
     result = set()
+    result.update(contract_operations(root, http))
     if "fn resource(" in http:
         constants = route_constants(root, http)
         dispatch = http.split("fn resource(", 1)[1].split("\\n}", 1)[0]

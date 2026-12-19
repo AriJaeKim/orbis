@@ -121,11 +121,6 @@ impl AgentRunner for SubprocessAgentRunner {
         sink: Arc<dyn CompletionSink>,
         mut permit: RunnerPermit,
     ) -> Result<RunHandle, RunnerError> {
-        if self.config.timeout_ms == 0 {
-            return Err(RunnerError::InvalidInput(
-                "timeout_ms must be greater than 0".into(),
-            ));
-        }
         validate_id(&request.run_id).map_err(|e| RunnerError::InvalidInput(e.to_string()))?;
         plan.verify_agy(request)?;
         let plan_env = normalized_plan_env(&plan.env)?;
@@ -434,7 +429,8 @@ impl AgentRunner for SubprocessAgentRunner {
                     max_retained_finished_runs,
                 };
 
-                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                let deadline = (timeout_ms > 0)
+                    .then(|| Instant::now() + Duration::from_millis(timeout_ms));
                 let reason = monitor_child(&monitor_entry, deadline);
 
                 let drain_deadline = Instant::now() + Duration::from_millis(PIPE_DRAIN_GRACE_MS);

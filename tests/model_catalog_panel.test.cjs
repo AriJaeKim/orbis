@@ -47,7 +47,7 @@ function fixtures() {
     "GET /v1/models/registry": {models: []},
     "GET /v1/colab/status": {status:"unknown"},
     "GET /v1/colab/pacing": {coverage_complete:false,remaining_cu:0},
-    "GET /api/local-llm/status": {status:"stopped"}
+    "GET /v1/local-llm/status": {status:"stopped"}
   };
 }
 
@@ -114,16 +114,25 @@ test("refresh is explicit and discovery failure does not mask registry data", as
 test("runtime check uses the daemon, shows partial failure and preserves measured zero", async t => {
   const routes = fixtures();
   routes["GET /v1/colab/probe"] = {status:"running", endpoint_url:"http://localhost", endpoint_health:"unverified", daily_settled_cu:0};
-  routes["GET /api/local-llm/status"] = {error:"local_llm_busy"};
+  routes["GET /v1/local-llm/status"] = {error:"local_llm_busy"};
   const calls = server(t, routes);
   const {root, get, elements} = dom();
   panel.mount(root, () => {});
   await get("Check notebook runtime").onclick();
-  const output = elements.find(e => e.style.whiteSpace === "pre-line").textContent;
+  const runtimeEl = elements.find(e => e.style.whiteSpace === "pre-line");
+  const output = runtimeEl.textContent;
   assert.match(output, /localhost.*unverified/);
   assert.match(output, /Planning balance · unknown · today 0 CU/);
   assert.match(output, /local_llm_busy/);
   assert.equal(calls.length, 3);
+  assert.ok(calls.some(c => c.key === "GET /v1/local-llm/status"));
+  assert.ok(calls.every(c => !c.key.includes("/api/local-llm/")));
+  // Recover on subsequent check when /v1/local-llm/status succeeds.
+  routes["GET /v1/local-llm/status"] = {status:"running", model_name:"qwen4", port:8081};
+  await get("Check notebook runtime").onclick();
+  assert.match(runtimeEl.textContent, /Local LLM · running · qwen4 · port 8081/);
+  assert.doesNotMatch(runtimeEl.textContent, /local_llm_busy/);
+  assert.ok(calls.every(c => !c.key.includes("/api/local-llm/")));
   assert.equal(panel.pacing({coverage_complete:false,remaining_cu:0}), null);
   assert.equal(panel.pacing({remaining_cu:0}).remaining_cu, 0);
   assert.equal(panel.pacing({remaining_cu:0}).daily_used_pct, null);
@@ -138,11 +147,13 @@ test("provider form writes only daemon upsert fields and round trips kind", () =
   }
 });
 
-test("dashboard mounts the bundled panel with no legacy Colab or catalog calls", () => {
+test("dashboard mounts the bundled panel with no legacy Colab, catalog or local-llm calls", () => {
   const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
-  assert.match(html, /src="assets\/model_catalog_panel.js"/);
+  const panelSource = fs.readFileSync(path.join(__dirname, "../web/assets/model_catalog_panel.js"), "utf8");
+  assert.match(html, /src="\/assets\/model_catalog_panel.js"/);
   assert.match(html, /FWModelPanel\?\.mount\(document.getElementById\("modelCatalogPanel"\)/);
-  assert.doesNotMatch(html, /["']\/api\/(?:colab|models)\b/);
+  assert.doesNotMatch(html, /["']\/api\/(?:colab|models|local-llm)\b/);
+  assert.doesNotMatch(panelSource, /["']\/api\/local-llm\b/);
 });
 test("24/7 requires a confirmed PATCH and leaves failed state visible", async t => {
   const routes = fixtures();
@@ -162,9 +173,12 @@ test("24/7 requires a confirmed PATCH and leaves failed state visible", async t 
   assert.equal(warm.textContent, "24/7 on");
 });
 
-test("local runtime sends the scoped bearer only for managed actions", async () => {
+test("local runtime uses /v1/local-llm/* with scoped bearer headers and recovers from failures", async () => {
+  const { V1_ROUTES } = await import("../web/assets/generated/v1-routes.js");
   const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
-  const source = html.slice(html.indexOf("function initLocalLlmControls()"), html.indexOf("function renderLiveTailscaleStatus"));
+  const source = html
+    .slice(html.indexOf("function initLocalLlmControls()"), html.indexOf("function renderLiveTailscaleStatus"))
+    .replaceAll('import("./assets/generated/v1-routes.js")', "Promise.resolve({ V1_ROUTES: routes })");
   const controls = new Map(), calls = [];
   function byId(id) {
     if (!controls.has(id)) controls.set(id, {
@@ -176,30 +190,86 @@ test("local runtime sends the scoped bearer only for managed actions", async () 
     return controls.get(id);
   }
   let managed = false;
-  const fetch = async (url, options) => {
-    calls.push([url, options.method, options.headers?.Authorization]);
-    if (url.endsWith("/start")) managed = true;
-    if (url.endsWith("/stop")) managed = false;
-    return {ok:true, headers:{get:() => "scoped"}, json:async () => ({
+  let pollFn = null;
+  let nextStatusError = null;
+  let nextStartError = null;
+  let busyOnce = false;
+  let bearerValue = "scoped";
+  const fetch = async (url, options = {}) => {
+    calls.push([url, options.method, options.headers?.Authorization, options.headers?.["Content-Type"]]);
+    if (busyOnce) {
+      busyOnce = false;
+      return {ok:false, status:503, headers:{get:() => null}, json:async () => ({error:{code:"local_llm_busy"}})};
+    }
+    if (url === V1_ROUTES.getLocalLlmStatus && nextStatusError) {
+      const err = nextStatusError;
+      nextStatusError = null;
+      return {ok:false, status:503, headers:{get:() => null}, json:async () => ({message:err})};
+    }
+    if (url === V1_ROUTES.postLocalLlmStart) {
+      if (nextStartError) {
+        const err = nextStartError;
+        nextStartError = null;
+        return {ok:false, status:500, headers:{get:() => null}, json:async () => ({message:err})};
+      }
+      managed = true;
+    }
+    if (url === V1_ROUTES.postLocalLlmStop) managed = false;
+    return {ok:true, status:200, headers:{get:name => name === "X-Orbis-Local-LLM-Bearer" ? bearerValue : null}, json:async () => ({
       status:managed ? "running" : "stopped", managed_pid:managed ? 1 : null
     })};
   };
   const form = byId("localLlmForm");
   form.elements = Object.fromEntries(["binary_path","model_path","host","port","alias","extra_args"].map(k => [k,{value:""}]));
   require("node:vm").runInNewContext(source + ";initLocalLlmControls()", {
-    $:byId, document:{hidden:false}, fetch, buildAuxFetchInit:() => ({}), fwVisibleInterval() {}
+    $:byId, routes:V1_ROUTES, document:{hidden:false}, fetch,
+    buildAuxFetchInit:() => ({cache:"no-store", credentials:"same-origin"}),
+    fwVisibleInterval(fn) { pollFn = fn; },
+    setTimeout(fn) { fn(); }
   });
   const settle = () => new Promise(resolve => setImmediate(resolve));
   await settle();
+  assert.deepEqual(calls.at(-1), ["/v1/local-llm/status", undefined, undefined, undefined]);
   for (const action of ["start", "stop"]) {
     await byId("localLlmToggle").click();
     await settle();
-    assert.deepEqual(calls.at(-2), ["/api/local-llm/" + action, "POST", "Bearer scoped"]);
+    assert.deepEqual(calls.at(-2), ["/v1/local-llm/" + action, "POST", "Bearer scoped", undefined]);
+    assert.deepEqual(calls.at(-1), ["/v1/local-llm/status", undefined, undefined, undefined]);
   }
   form.submit({preventDefault() {}});
   await settle();
-  assert.deepEqual(calls.at(-2), ["/api/local-llm/config", "PUT", "Bearer scoped"]);
-  assert.deepEqual(calls.at(-1), ["/api/local-llm/status", undefined, undefined]);
+  assert.deepEqual(calls.at(-2), ["/v1/local-llm/config", "PUT", "Bearer scoped", "application/json"]);
+  assert.deepEqual(calls.at(-1), ["/v1/local-llm/status", undefined, undefined, undefined]);
+
+  // Status poll failure clears bearer and disables controls; next poll recovers.
+  nextStatusError = "daemon restarting";
+  pollFn();
+  await settle();
+  assert.equal(byId("localLlmStatus").textContent, "Unknown");
+  assert.equal(byId("localLlmToggle").disabled, true);
+  assert.equal(byId("save").disabled, true);
+
+  bearerValue = "scoped-2";
+  busyOnce = true;
+  pollFn();
+  await settle();
+  await settle();
+  assert.equal(byId("localLlmStatus").textContent, "Stopped");
+  assert.equal(byId("localLlmToggle").disabled, false);
+
+  // Managed action failure shows feedback, resets busy, and recovers on retry.
+  nextStartError = "spawn failed";
+  await byId("localLlmToggle").click();
+  await settle();
+  assert.equal(byId("localLlmFeedback").textContent, "spawn failed");
+  assert.equal(byId("localLlmFeedback").hidden, false);
+  assert.equal(byId("localLlmToggle").disabled, false);
+
+  await byId("localLlmToggle").click();
+  await settle();
+  assert.deepEqual(calls.at(-2), ["/v1/local-llm/start", "POST", "Bearer scoped-2", undefined]);
+  assert.equal(byId("localLlmStatus").textContent, "Running");
+  assert.ok(calls.every(([url]) => !url.includes("/api/local-llm/")));
 });
 
 test("Colab balances and allocations stay independent", () => {

@@ -261,6 +261,10 @@ impl CliPromptRunner for StdCliPromptRunner {
         #[cfg(windows)]
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
+            // Node and agy expect a readable handle even with an argv prompt.
+            if matches!(program, "agy" | "gemini") && stdin_prompt.is_none() {
+                cmd.stdin(Stdio::piped());
+            }
         }
 
         let push_trace = |ev: PromptTraceEvent| {
@@ -312,6 +316,8 @@ impl CliPromptRunner for StdCliPromptRunner {
         // An argv prompt is delivered by spawn. A piped prompt remains
         // recoverable until a writer can start sending it.
         if live.is_none() && stdin_prompt.is_none() {
+            // Deliver EOF immediately, before waiting for provider output.
+            drop(child.child_mut().stdin.take());
             handoff();
         }
 
@@ -324,7 +330,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             args.find(|arg| *arg == "--effort")
                 .and_then(|_| normalize_agy_effort(args.next()?.to_str()))
         } else if matches!(request.provider.as_str(), "codex" | "claude") || api_key.is_some() {
-            request.effort.as_deref().filter(|s| valid_effort(s) && *s != "auto")
+            request.effort.as_deref().filter(|s| super::request_validation::model_effort(request.model.as_deref(), s) && *s != "auto")
         } else {
             None
         };
@@ -385,7 +391,13 @@ impl CliPromptRunner for StdCliPromptRunner {
             let _ = out_tx.send(StdoutMsg::Done(capture));
         });
         let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
-        let err_activity = Arc::clone(&last_activity_ms);
+        // Background server diagnostics do not constitute interactive Gemini progress.
+        let interactive_gemini = !self.scheduled && matches!(program, "agy" | "gemini");
+        let err_activity = if interactive_gemini {
+            Arc::default()
+        } else {
+            Arc::clone(&last_activity_ms)
+        };
         let err_auth = Arc::clone(&saw_stderr_auth);
         thread::spawn(move || {
             let mut out = Vec::with_capacity(MAX_CLI_STDERR_BYTES);
@@ -411,9 +423,9 @@ impl CliPromptRunner for StdCliPromptRunner {
                 elapsed_millis_u64(started),
             ));
         };
-        let idle_timeout = if is_agy_json { self.agy_timeout } else { self.timeout };
+        let idle_timeout = self.output_timeout(program);
         let idle_timeout_ms = u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX);
-        let hard_deadline = started + cli_activity_hard_ceiling(idle_timeout);
+        let hard_deadline = activity_deadline(started, idle_timeout);
         let timeout_err = |code: &'static str| {
             push_trace(PromptTraceEvent::new(
                 "error",
@@ -457,10 +469,10 @@ impl CliPromptRunner for StdCliPromptRunner {
                         }
                         let now_ms = elapsed_millis_u64(started);
                         let idle_ms = now_ms.saturating_sub(last_activity_ms.load(Ordering::Acquire));
-                        if idle_ms >= idle_timeout_ms {
+                        if hard_deadline.is_some() && idle_ms >= idle_timeout_ms {
                             return Err(timeout_err("cli_idle_timeout"));
                         }
-                        if Instant::now() >= hard_deadline {
+                        if hard_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                             return Err(timeout_err("cli_timeout"));
                         }
                         thread::sleep(Duration::from_millis(20));
@@ -478,7 +490,11 @@ impl CliPromptRunner for StdCliPromptRunner {
                 }
             };
 
+            // Bound pipe cleanup after process exit even for unlimited turns.
             let remaining_wait = || -> Option<(&'static str, Duration)> {
+                let Some(hard_deadline) = hard_deadline else {
+                    return Some(("cli_timeout", GEMINI_PIPE_DRAIN_TIMEOUT));
+                };
                 let now_ms = elapsed_millis_u64(started);
                 let idle_ms = now_ms.saturating_sub(last_activity_ms.load(Ordering::Acquire));
                 if idle_ms >= idle_timeout_ms {
@@ -698,9 +714,30 @@ impl<R: Read> Read for NonWsTracker<R> {
     }
 }
 
+fn activity_deadline(started: Instant, idle: Duration) -> Option<Instant> {
+    (!idle.is_zero()).then(|| started + cli_activity_hard_ceiling(idle))
+}
+
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[test]
+    fn interactive_gemini_has_no_default_silence_or_activity_deadline() {
+        let started = Instant::now();
+        let runner = StdCliPromptRunner {
+            agy_timeout: resolve_cli_prompt_timeout(Duration::ZERO, None),
+            ..StdCliPromptRunner::new()
+        };
+        let default = runner.output_timeout("gemini");
+        assert_eq!(runner.output_timeout("agy"), default);
+        assert!(!runner.output_timeout("codex").is_zero());
+        assert_eq!(activity_deadline(started, default), None);
+        let explicit = StdCliPromptRunner::new().with_timeout(Duration::from_secs(180));
+        assert_eq!(explicit.output_timeout("agy"), Duration::from_secs(180));
+        assert!(activity_deadline(started, explicit.output_timeout("agy")).is_some());
+        assert!(activity_deadline(started, StdCliPromptRunner::for_scheduled().agy_timeout).is_some());
+    }
 
     fn timeout(code: &'static str) -> PromptError {
         PromptError::Timeout(code.into())

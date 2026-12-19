@@ -89,14 +89,17 @@ impl<'a> PassiveThreadLog<'a> {
     }
 
     /// Saves the outcome of the prompt, stamped with the completion time.
-    pub(super) fn finish(self, response: &Response) {
+    pub(super) fn finish(self, response: &Response) -> Option<String> {
         let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
         let code = body["error"]["code"].as_str().unwrap_or_default();
+        // A confirmation is still the same user turn. Leaving the prompt last
+        // lets begin() reuse it when the user chooses to continue inline.
+        if response.status == 409 && code == "auto_delegate_requires_confirmation" {
+            return None;
+        }
         let (role, content) = if (200..300).contains(&response.status) {
-            match body["reply"].as_str().filter(|r| !r.trim().is_empty()) {
-                Some(reply) => ("assistant", reply.to_owned()),
-                None => return,
-            }
+            let reply = body["reply"].as_str().filter(|r| !r.trim().is_empty())?;
+            ("assistant", reply.to_owned())
         } else if code == INTERRUPTED_CODE {
             (NOTE_ROLE, "Prompt stopped.".to_owned())
         } else {
@@ -111,26 +114,30 @@ impl<'a> PassiveThreadLog<'a> {
             }
             Value::Object(fields)
         });
-        self.append(role, &stored_text(&content), metadata, Utc::now());
+        self.append(role, &stored_text(&content), metadata, Utc::now())
     }
 
-    fn append(&self, role: &str, content: &str, metadata: Option<Value>, now: DateTime<Utc>) {
+    fn append(&self, role: &str, content: &str, metadata: Option<Value>, now: DateTime<Utc>) -> Option<String> {
         if content.trim().is_empty() {
-            return;
+            return None;
         }
-        let Ok(threads) = self.store.lock() else { return };
+        let Ok(threads) = self.store.lock() else { return None };
         // The thread may have been archived, deleted, replaced or cleared while the provider ran.
         match threads.get_thread(&self.thread_id) {
             Ok(thread)
                 if thread.created_at == self.created_at
                     && clear_generation(&thread) == self.clear_generation
                     && is_ordinary_chat(&thread) => {}
-            _ => return,
+            _ => return None,
         }
-        if let Err(error) = super::prompt_inputs::append_prompt_with_metadata(
+        match super::prompt_inputs::append_prompt_with_metadata(
             &threads, &self.thread_id, role, content, metadata, now,
         ) {
-            eprintln!("warning: failed to save prompt outcome in thread: {error}");
+            Ok(message) => Some(message.id),
+            Err(error) => {
+                eprintln!("warning: failed to save prompt outcome in thread: {error}");
+                None
+            }
         }
     }
 }
@@ -166,6 +173,7 @@ mod tests {
         Fail(fn() -> PromptError),
         /// The user stops the prompt while the provider is running.
         Stopped,
+        Wait(Mutex<std::sync::mpsc::Receiver<()>>),
     }
 
     impl PromptExecutor for Reply {
@@ -173,6 +181,10 @@ mod tests {
             let reply = match self {
                 Self::Ok(reply) => reply.to_string(),
                 Self::Fail(make) => return Err(make()),
+                Self::Wait(rx) => {
+                    rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                    "saved".into()
+                }
                 Self::Stopped => {
                     PROMPT_INTERRUPT.with_borrow(|signal| {
                         signal.as_ref().unwrap().store(PROMPT_INTERRUPTED, Ordering::Release);
@@ -237,6 +249,57 @@ mod tests {
     }
 
     #[test]
+    fn durable_turn_accepted_before_provider_finishes() {
+        use crate::http::{BearerToken, LoopbackServer};
+        use super::super::{durable_turn::Journal, tests::send_loopback_request};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (store, mut config) = setup("async", Reply::Wait(Mutex::new(rx)));
+        let journal = Arc::new(Journal::open(store.lock().unwrap().state_dir()).unwrap());
+        config.journal = Some(journal.clone());
+        let token = "0123456789abcdef0123456789abcdef";
+        let server = LoopbackServer::bind(0, Some(BearerToken::new(token).unwrap())).unwrap().with_web_host(config);
+        let snap = Snapshot { status: &json!({}), providers: &json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}) };
+        let body = json!({"prompt":"hello","provider":"claude","thread_id":"thr_chat","prompt_id":"p1","async":true}).to_string();
+        let request = format!("POST /v1/prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+        let raw = send_loopback_request(&server,&snap,request.as_bytes());
+        assert!(raw.starts_with("HTTP/1.1 202 Accepted"), "{raw}");
+        assert_eq!(serde_json::from_str::<Value>(raw.split_once("\r\n\r\n").unwrap().1).unwrap(),
+            json!({"ok":true,"accepted":true,"thread_id":"thr_chat","prompt_id":"p1"}));
+        assert_eq!(turns(&thread(&store)),vec![pair("user","hello")]);
+        // The receipt is durable before launch: `accepted`, then `running` once dispatched.
+        let open = |journal: &Journal| super::super::durable_turn::open_status(&journal.lookup("p1").unwrap()["status"]);
+        assert!(open(&journal));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while journal.lookup("p1").unwrap()["status"] != "running" {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // The same request again replays the receipt and starts nothing.
+        let raw = send_loopback_request(&server,&snap,request.as_bytes());
+        assert!(raw.starts_with("HTTP/1.1 202 Accepted"), "{raw}");
+        let replay: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!((&replay["replayed"], &replay["phase"], &replay["ok"]), (&json!(true), &json!("running"), &json!(true)));
+        // The same id with other content is a conflict, not a busy thread.
+        let other = body.replace("hello", "jello");
+        let raw = send_loopback_request(&server,&snap,request.replace(&body, &other).as_bytes());
+        assert!(raw.starts_with("HTTP/1.1 409") && raw.contains("prompt_id_conflict"), "{raw}");
+        assert_eq!(turns(&thread(&store)),vec![pair("user","hello")]);
+        tx.send(()).unwrap();
+        while open(&journal) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut reader = WebHostConfig::new();
+        reader.journal = Some(journal);
+        let trace = super::super::respond_prompt_trace(Some("id=p1"), Some(&reader));
+        let payload: Value = serde_json::from_slice(&trace.body).unwrap();
+        assert_eq!(payload["status"], "completed");
+        assert_eq!(payload["turn"]["reply_id"], thread(&store).messages[1].id);
+        assert_eq!(payload["done"], true);
+        assert_eq!(turns(&thread(&store)),vec![pair("user","hello"),pair("assistant","saved")]);
+    }
+
+    #[test]
     fn successful_prompt_saves_user_and_reply() {
         let (store, config) = setup("ok", Reply::Ok("hi there"));
         let response = send(&config, logged("hello"));
@@ -245,6 +308,40 @@ mod tests {
         let saved = thread(&store);
         assert!(saved.messages[0].metadata.is_none());
         assert_eq!(saved.messages[1].metadata.as_ref().unwrap()["provider"], "claude");
+    }
+
+    #[test]
+    fn confirmed_inline_retry_records_one_user_turn_and_no_failure_note() {
+        let (store, config) = setup("confirm", Reply::Ok("done"));
+        let text = "Send email";
+        let log = PassiveThreadLog::begin(Some("thr_chat"), text, Some(&config), now()).unwrap();
+        log.finish(&crate::http::error(409, "auto_delegate_requires_confirmation"));
+        let mut request = logged(text);
+        request["delegate_mode"] = json!("off");
+        assert_eq!(send(&config, request).status, 200);
+        assert_eq!(turns(&thread(&store)), vec![pair("user", text), pair("assistant", "done")]);
+    }
+
+    #[test]
+    fn inline_photos_persist_daemon_ids_without_local_paths_or_image_bytes() {
+        let (store, config) = setup("photos", Reply::Ok("seen"));
+        let uploads = store.lock().unwrap().state_dir().join("uploads");
+        std::fs::create_dir_all(&uploads).unwrap();
+        let id = "att-one.png";
+        std::fs::write(uploads.join(id), b"fixture").unwrap();
+        let mut body = logged("look");
+        body["attachments"] = json!([
+            {"upload_id":id,"name":"untrusted)](/escape.png"},
+            {"saved_path":"att-forged.png"},
+            {"data_url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}
+        ]);
+        let result = send(&config.with_uploads_dir(uploads), body);
+        assert_eq!(result.status, 200, "{}", String::from_utf8_lossy(&result.body));
+        let saved = thread(&store);
+        let text = &saved.messages[0].content;
+        assert!(text.starts_with("look\n\n![Attached image](/v1/uploads/att-one.png)"));
+        assert_eq!(text.matches("![Attached image](/v1/uploads/att-").count(), 2);
+        assert!(!text.contains("base64") && !text.contains("forged") && !text.contains("escape"));
     }
 
     #[test]
@@ -338,7 +435,7 @@ mod tests {
     fn archived_thread_is_not_logged() {
         let (store, config) = setup("archived", Reply::Ok("hi there"));
         store.lock().unwrap().patch_thread("thr_chat", ThreadPatch {
-            title: None, pinned: None, starred: None, archived: Some(true),
+            archived: Some(true), ..Default::default()
         }).unwrap();
         send(&config, logged("hello"));
         assert!(thread(&store).messages.is_empty());
@@ -361,7 +458,7 @@ mod tests {
         let (store, config) = setup("archived-later", Reply::Ok("hi there"));
         let log = PassiveThreadLog::begin(Some("thr_chat"), "hello", Some(&config), now()).unwrap();
         store.lock().unwrap().patch_thread("thr_chat", ThreadPatch {
-            title: None, pinned: None, starred: None, archived: Some(true),
+            archived: Some(true), ..Default::default()
         }).unwrap();
         log.finish(&Response { status: 200, headers: Vec::new(), body: br#"{"reply":"hi there"}"#.to_vec() });
         assert_eq!(turns(&thread(&store)), vec![pair("user", "hello")]);

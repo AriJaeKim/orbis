@@ -85,8 +85,8 @@ def ts_type(schema):
 
 DELEGATION_TYPES = {
     "AuthorProvider", "DispatchTaskKind", "RiskLevel", "ScopeSize",
-    "CapabilityGrant", "CheckStatus", "Delegate", "DelegateRequest", "DelegateResponse",
-    "DelegatesResponse", "ExecutionRole", "PermissionMode", "ReceiptCheck", "ReceiptStatus",
+    "CapabilityGrant", "CheckStatus", "Delegate", "DelegateRequest", "DelegateResponse", "DelegateRouting",
+    "DelegatesResponse", "ExecutionRole", "PeerReceipt", "PermissionMode", "ReceiptCheck", "ReceiptStatus",
     "ResultReceipt", "TaskBudget", "TaskConstraints", "TaskIsolation", "TaskKind", "TaskPacket",
     "TaskScope",
 }
@@ -95,15 +95,31 @@ DELEGATION_TYPES = {
 def contract_types(spec, routes):
     output = HEADER + 'import type * as Memory from "./v1-project-memory";\n'
     output += 'import type * as Delegation from "./v1-delegation";\n'
-    memory = delegation = HEADER
+    output += 'import type * as Work from "./v1-work";\n'
+    output += 'import type * as Onboarding from "./v1-onboarding";\n'
+    output += 'import type * as Approvals from "./v1-approvals";\n'
+    work = HEADER + 'import type { TaskPacket } from "./v1-delegation";\n'
+    memory = delegation = onboarding = approvals = HEADER
     for name, schema in sorted(spec["components"]["schemas"].items()):
         definition = f"export type {name} = {ts_type(schema)};\n"
         if "ProjectMemory" in name:
             memory += definition
             output += f"export type {name} = Memory.{name};\n"
+        elif name.startswith(("Approval", "Decision", "PendingApproval", "RuntimeRequest")):
+            approvals += definition
+            output += f"export type {name} = Approvals.{name};\n"
+        elif name.startswith(("Doctor", "Pairing")):
+            onboarding += definition
+            output += f"export type {name} = Onboarding.{name};\n"
         elif name in DELEGATION_TYPES:
             delegation += definition
             output += f"export type {name} = Delegation.{name};\n"
+        elif name.startswith(("AdHoc", "Backlog", "Prompt", "RagEngine", "Thread")) or "Schedule" in name or name in {
+            "ActionsMode", "CloseBacklogRequest", "CloseStatus", "ExecutionMode", "ReceiptKind",
+            "RunRoute", "TerminalReceipt",
+        }:
+            work += definition
+            output += f"export type {name} = Work.{name};\n"
         else:
             output += definition
     requests, responses = {}, {}
@@ -117,13 +133,13 @@ def contract_types(spec, routes):
         output += f"\nexport type {name} = {{\n"
         output += "".join(f"  {op}: {value};\n" for op, value in table.items())
         output += "};\n"
-    return output, memory, delegation
+    return output, memory, delegation, work, onboarding, approvals
 
 
 def generate(root):
     spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
     routes = operations(spec)
-    payloads, memory, delegation = contract_types(spec, routes)
+    payloads, memory, delegation, work, onboarding, approvals = contract_types(spec, routes)
     entries = "".join(f'  {name}: "{path}",\n' for name, (_, path) in routes.items())
     shared = HEADER + "export const V1_ROUTES = Object.freeze({\n" + entries
     web = shared + """});
@@ -152,37 +168,40 @@ export function v1Route(operation, id, itemId) {
 export type { V1Requests, V1Responses, ErrorEnvelope } from "./v1-contract";
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 
+const bind = (path: string, id: string, project = false): string => {
+  const valid = project ? /^[a-z0-9][a-z0-9_-]{0,63}$/ : /^[a-zA-Z0-9_-]+$/;
+  if (!id || !valid.test(id)) throw new Error(project ? "Invalid project identifier" : "Invalid resource identifier");
+  return path.replace(project ? "{project_id}" : "{id}", id);
+};
 export const V1_CLIENT = Object.freeze({
 """
     for name, (verb, path) in routes.items():
-        if "{project_id}" in path:
-            item = "{id}" in path
-            signature = ", id: string" if item else ""
-            client += f'''  async {name}<T>(request: Request<"{verb}", string, T>, projectId: string{signature}) {{
-    if (!projectId || !/^[a-z0-9][a-z0-9_-]{{0,63}}$/.test(projectId)) throw new Error("Invalid project identifier");
-    const path = V1_ROUTES.{name}.replace("{{project_id}}", projectId);
-'''
-            if item:
-                client += '''    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
-'''
-            target = 'path.replace("{id}", id)' if item else 'path'
-            client += f'''    return request("{verb}", {target});
-  }},
-'''
+        if "{project_id}" in path or "{id}" in path:
+            target = f"V1_ROUTES.{name}"
+            parameters = ""
+            if "{project_id}" in path:
+                target = f"bind({target}, projectId, true)"
+                parameters += ", projectId: string"
+            if "{id}" in path:
+                target = f"bind({target}, id)"
+                parameters += ", id: string"
+            client += (
+                f'  async {name}<T>(request: Request<"{verb}", string, T>{parameters}) {{\n'
+                f'    return request("{verb}", {target}); }},\n'
+            )
             continue
-        if "{id}" in path:
-            client += f'''  async {name}<T>(request: Request<"{verb}", string, T>, id: string) {{
-    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
-    return request("{verb}", V1_ROUTES.{name}.replace("{{id}}", id));
-  }},
-'''
-            continue
-        client += f'''  async {name}<T>(request: Request<"{verb}", typeof V1_ROUTES.{name}, T>) {{
-    return request("{verb}", V1_ROUTES.{name});
-  }},
-'''
+        client += (
+            f'  async {name}<T>(request: Request<"{verb}", typeof V1_ROUTES.{name}, T>) {{\n'
+            f'    return request("{verb}", V1_ROUTES.{name}); }},\n'
+        )
     client += "});\n"
     for target, content in (
+        ("desktop/src/generated/v1-approvals.ts", approvals),
+        ("mobile/src/generated/v1-approvals.ts", approvals),
+        ("desktop/src/generated/v1-onboarding.ts", onboarding),
+        ("mobile/src/generated/v1-onboarding.ts", onboarding),
+        ("desktop/src/generated/v1-work.ts", work),
+        ("mobile/src/generated/v1-work.ts", work),
         ("desktop/src/generated/v1-delegation.ts", delegation),
         ("mobile/src/generated/v1-delegation.ts", delegation),
         ("desktop/src/generated/v1-project-memory.ts", memory),

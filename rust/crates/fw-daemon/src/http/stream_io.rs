@@ -73,7 +73,56 @@ pub(super) fn read_request_body(
     Ok(())
 }
 
+const MAX_CONCURRENT_PEER_DISPATCHES: usize = 2;
+
 impl LoopbackServer {
+    // Share the outbound worker budget with dispatch. DNS and TLS can block.
+    pub(super) fn serve_peer_change(
+        &self,
+        stream: &mut crate::tls::HttpStream,
+        conn_slot: ActiveSlotGuard,
+        raw: Vec<u8>,
+    ) {
+        let Some(balancer) = self.workload_balancer.clone() else {
+            write_response(stream, error(503, "balance_unavailable"));
+            return;
+        };
+        let live = self.live_services.clone();
+        let Some(slot) =
+            try_acquire_slot(&self.active_peer_dispatches, MAX_CONCURRENT_PEER_DISPATCHES)
+        else {
+            write_response(stream, error(429, "peer_dispatch_busy"));
+            return;
+        };
+        let Ok(mut reply) = stream.try_clone() else {
+            write_response(stream, error(503, "peer_dispatch_unavailable"));
+            return;
+        };
+        if std::thread::Builder::new()
+            .name("fw-peer-change".into())
+            .spawn(move || {
+                let _guards = (conn_slot, slot);
+                let response = parse_head(&raw).map(|head| {
+                    let mut response = if let Some(id) = head.path.strip_prefix("/v1/delegates/") {
+                        peers::remote_result(&balancer, id)
+                    } else {
+                        peers::change(head.body, &balancer).unwrap_or_else(|err| err)
+                    };
+                    if head.method == "POST" && (200..300).contains(&response.status) && let Some(live) = live {
+                        live.invalidate_live_cache();
+                    }
+                    encode_api_json(&head, &mut response);
+                    if head.method == "HEAD" { response.body.clear(); }
+                    response
+                }).unwrap_or_else(|err| err);
+                write_response(&mut reply, response);
+            })
+            .is_err()
+        {
+            write_response(stream, error(503, "peer_dispatch_unavailable"));
+        }
+    }
+
     pub(super) fn serve_peer_dispatch(
         &self,
         stream: &mut crate::tls::HttpStream,
@@ -83,7 +132,6 @@ impl LoopbackServer {
         input: CreateDelegateBody,
         mut pending: PendingPeer,
     ) {
-        const MAX_CONCURRENT_PEER_DISPATCHES: usize = 2;
         let Some(slot) =
             try_acquire_slot(&self.active_peer_dispatches, MAX_CONCURRENT_PEER_DISPATCHES)
         else {
@@ -107,6 +155,7 @@ impl LoopbackServer {
             return;
         };
         let node = endpoint.name.clone();
+        let routing = input.routing.clone();
         let live = self.live_services.clone();
         let worker = std::thread::Builder::new()
             .name("fw-peer-dispatch".into())
@@ -118,9 +167,14 @@ impl LoopbackServer {
                 let response = if lookup_only {
                     crate::tailnet_dispatch::lookup(&store, &endpoint, &id, &input.parent_thread_id)
                 } else {
-                    crate::tailnet_dispatch::dispatch(&store, &endpoint, &id, &input.parent_thread_id, &input, || {
+                    let parent=input.parent_thread_id.clone();
+                    let input=match peer_export::Export::checked(input) {
+                        Ok(input)=>input,
+                        Err(response)=>{write_response(&mut reply_stream,response);return;}
+                    };
+                    crate::tailnet_dispatch::dispatch(&store, &endpoint, &id, &parent, &input, || {
                         let claim = pending.claim.as_ref().ok_or_else(|| error(503, "missing_peer_claim"))?;
-                        claim.bind_peer(&node, endpoint.config.port)
+                        claim.bind_peer(&node, endpoint.config.port, routing.clone())
                             .map_err(|_| error(503, "execution_journal_unavailable"))?;
                         balancer.check_remote_claim(&id, Some(&node), Utc::now())?;
                         ticket = pending.start();
@@ -129,6 +183,10 @@ impl LoopbackServer {
                     })
                 };
                 drop(pending);
+                let response = crate::workload_balancer::routed_response(response, routing);
+                if response.status == 401 {
+                    balancer.reject_session(&endpoint);
+                }
                 if let Some(ticket) = ticket && !(lookup_only && response.status == 502) {
                     let result = if response.status == 502 {
                         ticket.unknown()

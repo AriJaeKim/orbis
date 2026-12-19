@@ -99,6 +99,12 @@ pub fn respond_prompt_trace(query: Option<&str>, config: Option<&WebHostConfig>)
         "events": snap.events,
         "next_index": snap.next_index,
     });
+    if let Some(turn) = config.and_then(|cfg| cfg.journal.as_ref()).and_then(|j| j.lookup(parsed.id)) {
+        payload["found"] = json!(true);
+        payload["done"] = json!(!durable_turn::open_status(&turn["status"]));
+        payload["status"] = turn["status"].clone();
+        payload["turn"] = turn;
+    }
     if !snap.attempts.is_empty()
         && let Some(obj) = payload.as_object_mut()
         && let Ok(attempts_val) = serde_json::to_value(&snap.attempts)
@@ -333,6 +339,21 @@ pub fn respond_prompt_steer(
                     .is_none_or(|id| id.trim().is_empty())
             {
                 return error(400, "thread_id_required_for_when_idle");
+            }
+            // A finished prompt never reads its queue again. Refuse rather than strand
+            // the steer, and point the caller at the thread whose next turn would.
+            if req.thread_id.is_none()
+                && let Some(row) = cfg.journal.as_ref().and_then(|j| j.lookup(target_id))
+                && !durable_turn::open_status(&row["status"])
+            {
+                return json_response(
+                    409,
+                    &json!({
+                        "schema_version": SCHEMA_VERSION, "ok": false,
+                        "error": {"code": "run_finished"},
+                        "id": target_id, "status": row["status"], "thread_id": row["thread_id"],
+                    }),
+                );
             }
             let enqueue = |target_active| {
                 cfg.prompt_steer_queue.enqueue_submission(

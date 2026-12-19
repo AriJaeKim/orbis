@@ -1,11 +1,64 @@
 //! Select a page under the file lock. Never skip validation of discarded rows.
 use super::{
-    StoreError, ThreadRecord, ThreadStore, is_main_console, is_main_console_id, validate_id,
+    MAIN_CONSOLE_THREAD_ID, StoreError, ThreadRecord, ThreadStore, is_main_console,
+    is_main_console_id, validate_id,
 };
 use chrono::Utc;
 use std::{cmp::Reverse, collections::BTreeMap, fs};
 
+/// Lightweight thread metadata snapshot for callers that do not need message payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ThreadMetadata {
+    pub id: String,
+    pub title: String,
+    pub project_id: Option<String>,
+    pub archived: bool,
+    pub updated_at: String,
+}
+
+impl ThreadMetadata {
+    fn from_record(row: ThreadRecord) -> Self {
+        Self {
+            id: row.id,
+            title: row.title,
+            project_id: row.project_id,
+            archived: row.archived,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
 impl ThreadStore {
+    /// Snapshot only thread metadata under the file lock without reading `.jsonl` message logs.
+    pub(crate) fn list_metadata(&self) -> Result<Vec<ThreadMetadata>, StoreError> {
+        let lock = self.thread_lock()?;
+        let mut out = Vec::new();
+        let main_path = self.thread_path(MAIN_CONSOLE_THREAD_ID)?;
+        let console = if crate::storage::regular_exists_no_follow(&main_path)? {
+            self.read_thread_record(MAIN_CONSOLE_THREAD_ID, &main_path)?.0
+        } else {
+            self.ensure_main_console_locked(Utc::now())?
+        };
+        out.push(ThreadMetadata::from_record(console));
+        for entry in fs::read_dir(&self.threads_dir)? {
+            let path = entry?.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                return Err(StoreError::Corrupt("non-UTF-8 thread filename".into()));
+            };
+            let Some(id) = name.strip_suffix(".json") else {
+                continue;
+            };
+            if is_main_console_id(id) {
+                continue;
+            }
+            validate_id(id).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+            let (row, _) = self.read_thread_record(id, &path)?;
+            out.push(ThreadMetadata::from_record(row));
+        }
+        drop(lock);
+        Ok(out)
+    }
+
     pub(crate) fn list_page(
         &self,
         project: Option<&str>,

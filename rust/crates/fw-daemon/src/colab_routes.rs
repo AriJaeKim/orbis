@@ -69,18 +69,34 @@ const COLAB_OUTPUT_CAPTURE_LIMIT: usize = 64 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 mod controller;
+pub(crate) fn project_fleet(value: &mut Value, controller: Option<&Arc<dyn ColabController>>) {
+    if let Some(controller) = controller {
+        let status = controller.status().ok();
+        value["fleet"] = json!(status.as_ref().and_then(|s| s.fleet.as_ref()));
+        if !status
+            .as_ref()
+            .is_some_and(|s| s.fleet.as_ref().is_some_and(|f| f.has_headroom(s)))
+        {
+            value["dispatch_recommended"] = json!(false);
+        }
+    }
+}
+
+mod fleet;
+pub use fleet::{RuntimeFleet, RuntimeInfo};
 mod handlers;
 mod model;
 mod probe;
-pub(crate) use probe::t4_server_health;
+pub(crate) use probe::{cached_runtime_health, t4_server_health};
 
 #[cfg(test)]
 use controller::runner_failure_message;
 pub use controller::{LocalColabController, StdColabProcessRunner};
 pub(crate) use controller::{read_strict_json_object, warm_dirs};
 pub(crate) use handlers::{
-    colab_no_controller, map_colab_error, reject_query, respond_colab_settings,
-    respond_colab_start, respond_colab_status, respond_colab_stop, status_json_response,
+    apply_live_runtime_probes, colab_no_controller, map_colab_error, reject_query,
+    respond_colab_settings, respond_colab_start, respond_colab_status, respond_colab_stop,
+    status_json_response,
 };
 pub use model::*;
 

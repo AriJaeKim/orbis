@@ -139,14 +139,29 @@ class StoreRegistry(unittest.TestCase):
         paths = {path for _, path, authority, _ in stores() if authority not in {"BootstrapOnly", "ExternalJson"}}
         # The isolated seam run never creates projects, blind receipts, external rules or images.
         # Require explicit owners without permitting these files in a blank profile.
+        self.assertIn(("backlog_queue", "<fw>/backlog-queue.json", "ExternalJson", "backlog::queue"), stores())
+        # The account watch never creates its config; a PATCH from the operator does.
+        self.assertIn(("x_watch_config", "<fw>/x-watch-config.json", "ExternalJson", "x_watch"), stores())
         for entry in (
+            ("execution_unknown", "execution-unknown-*.json", "CanonicalJson", "execution_journal"),
+            ("delegates", "sessions/delegates/*", "CanonicalJson", "threads::store"),
+            ("restart_runs", "sessions/restart-runs/*", "CanonicalJson", "threads::store"),
+            ("clear_events", "sessions/clear-events/*", "CanonicalJson", "threads::store"),
+            ("context_policy", "sessions/context-policy.json", "CanonicalJson", "threads::store"),
             ("projects", "projects.json", "CanonicalJson", "http::projects"),
             ("projects_lock", "projects.json.lock", "LockOrLog", "http::projects"),
             ("project_delete_intent", "projects.json.deleting", "LockOrLog", "http::projects"),
             ("blind_review_receipts", "blind-review-receipts.json", "CanonicalJson", "review_process_routes::receipts"),
             ("agent_rules", "<fw>/SHARED_AGENT_RULES.md", "ExternalText", "agent_rules"),
             ("agent_rules_lock", "<fw>/agent-rules.lock", "LockOrLog", "agent_rules"),
+            ("x_watch_lock", "<fw>/x-watch-config.json.lock", "LockOrLog", "x_watch"),
             ("generated_media", "media/*.png", "StagedMedia", "storage::local_paths"),
+            # Written on the first remembered browser approval only.
+            ("pairing", "pairing.json", "CanonicalJson", "pairing"),
+            ("pairing_lock", "pairing.json.lock", "LockOrLog", "pairing"),
+            # Written on the first accepted steer only.
+            ("steer_queue", "steer_queue.json", "CanonicalJson", "web_host_routes::steer_journal"),
+            ("steer_queue_lock", "steer_queue.lock", "LockOrLog", "web_host_routes::steer_journal"),
         ):
             self.assertIn(entry, stores())
             paths.remove(entry[1])
@@ -157,7 +172,7 @@ class StoreRegistry(unittest.TestCase):
                       "sessions/threads/main-console.messages.jsonl",
                       "sessions/permission-ceilings/main-console.json",
                       "schedules.json.lock", "schedules.worker.lock"})
-        for database in ("backlog.sqlite3", "index/docs.sqlite3"):
+        for database in ("backlog.sqlite3", "index/docs.sqlite3", "prompt-turns.sqlite3"):
             paths.update(database + suffix for suffix in ("-wal", "-shm", "-journal"))
         self.assertEqual(paths, expected)
 

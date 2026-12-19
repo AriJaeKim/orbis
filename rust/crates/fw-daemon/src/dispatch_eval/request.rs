@@ -15,6 +15,7 @@ impl DispatchEvalRequest {
             touched_paths: Some(paths.to_vec()),
             touches_ml: None,
             prompt_context: None,
+            reviewer_family: None,
             author_provider: None,
         }
     }

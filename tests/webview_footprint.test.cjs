@@ -408,3 +408,65 @@ test("running T3 rows replace the empty running note", t => {
   assert.match(ctx.listEl.textContent, /Task A/);
   assert.equal(ctx.listEl.querySelector(".live-empty-note"), null);
 });
+
+test("pinned threads render above recent T3 threads in All and Running views and stay ordered on re-poll", t => {
+  const ctx = page(t, '<div id="threads"></div>');
+  const allThreads = [
+    { id: "normal-1", title: "Regular Chat", status: "completed", updated_at: "2026-12-17T08:00:00Z" },
+    { id: "pinned-1", title: "Pinned Chat", status: "completed", pinned: true, updated_at: "2026-12-17T07:00:00Z" },
+    { id: "orch-1", title: "Project Feed", role: "project_feed", status: "idle", updated_at: "2026-12-17T06:00:00Z" },
+  ];
+  Object.assign(ctx, {
+    activeFilter: "all",
+    activeThreadId: "",
+    allThreads,
+    archivedThreads: [],
+    allSchedules: [],
+    t3Page: [{ id: "t3-1", title: "T3 Alpha", status: "running" }, { id: "t3-2", title: "T3 Beta", status: "idle" }],
+    t3RunningThreads: () => [{ id: "t3-run", title: "T3 Running", status: "running" }],
+    searchInput: { value: "" },
+    listEl: ctx.$("threads"),
+    pendingThreadPress: null,
+    renderedThreads: new Map(),
+    collectRunningIdSet: () => new Set(),
+    collectSubagentEntries: () => [],
+    collectRunningItems: () => allThreads.filter(item => item.pinned).map(item => ({ ...item, status: "running" })),
+    classifySubStatus: () => ({ bucket: "idle" }),
+    isRunningStatus: st => st === "running",
+    isFailedStatus: () => false,
+    isMainConsoleThread: () => false,
+    isScheduledThreadRecord: () => false,
+    normStatus: item => item.status || "completed",
+    formatThreadSource: () => "orbis",
+    bareSubagentId: id => String(id || ""),
+    loadThread: (_, __, record) => { ctx.opened = record; },
+    THREAD_LIST_LIMIT: 50,
+    esc: String,
+  });
+  vm.runInNewContext(
+    section("function t3Button(", "function t3Render()") +
+    section("let lastThreadMarkup =", "function openScheduleAsThread"),
+    ctx,
+  );
+
+  ctx.renderThreadList(allThreads, false);
+  const titles = () => Array.from(ctx.listEl.children, el => el.querySelector(".fw-chats-thread-title")?.textContent);
+  assert.deepEqual(titles(), ["Subs", "Project Feed", "Pinned Chat", "T3 Alpha", "T3 Beta", "Regular Chat"]);
+
+  // Identical re-poll preserves existing T3 nodes below Pinned.
+  const t3Node = ctx.listEl.querySelector("[data-t3-recent]");
+  ctx.renderThreadList(allThreads, false);
+  assert.equal(ctx.listEl.querySelector("[data-t3-recent]"), t3Node);
+  assert.deepEqual(titles(), ["Subs", "Project Feed", "Pinned Chat", "T3 Alpha", "T3 Beta", "Regular Chat"]);
+
+  // Displaced T3 row above Pinned is repositioned below Pinned without losing node identity.
+  ctx.listEl.prepend(t3Node);
+  ctx.t3Recent();
+  assert.equal(ctx.listEl.querySelector("[data-t3-recent]"), t3Node);
+  assert.deepEqual(titles(), ["Subs", "Project Feed", "Pinned Chat", "T3 Alpha", "T3 Beta", "Regular Chat"]);
+
+  // Running filter also keeps Pinned rows above running T3 rows.
+  ctx.activeFilter = "running";
+  ctx.renderThreadList(allThreads, false);
+  assert.deepEqual(titles(), ["Subs", "Pinned Chat", "T3 Running"]);
+});

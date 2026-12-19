@@ -81,15 +81,17 @@ pub(super) fn classify(error: NativeHarnessError) -> PromptError {
             status: 400 | 413 | 422,
             ..
         } => PromptError::InvalidInput("loopback_invalid_request".into()),
-        NativeHarnessError::TransportIo(msg) => {
+        NativeHarnessError::TransportIo(ref msg) => {
             let lower = msg.to_ascii_lowercase();
             if lower.contains("deadline")
                 || lower.contains("timed out")
                 || lower.contains("timeout")
             {
                 PromptError::Timeout("loopback_timeout".into())
+            } else if error.connect_failed() {
+                PromptError::Unavailable("upstream_connect_failed".into())
             } else {
-                PromptError::Unavailable("loopback_unreachable".into())
+                PromptError::Unavailable("loopback_io_failed".into())
             }
         }
         NativeHarnessError::HttpStatus {

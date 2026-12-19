@@ -166,7 +166,9 @@ fn read_budget_files_with_commitments(paths: &[&Path]) -> (f64, usize, f64, bool
     )
 }
 
-const COLAB_WARM_DIRS: [&str; 9] = [
+const COLAB_WARM_DIRS: [&str; 11] = [
+    "qwen4-colab-h100-warm",
+    "qwen4-colab-g4-warm",
     "qwen4-colab-warm",
     "qwen4-colab-a100-warm",
     "qwen4-colab-t4-warm",
@@ -484,12 +486,45 @@ fn active_commitment_cu(active: &serde_json::Value) -> Option<f64> {
     })
 }
 
+fn round1(v: f64) -> f64 {
+    if v.abs() <= f64::MAX / 10.0 {
+        (v * 10.0).round() / 10.0
+    } else {
+        v
+    }
+}
+
 fn round2(v: f64) -> f64 {
     if v.abs() <= f64::MAX / 100.0 {
         (v * 100.0).round() / 100.0
     } else {
         v
     }
+}
+
+/// Populate `total_cu`, `day_elapsed_pct`, `daily_used_cu`, and `daily_used_pct`
+/// on a serialized [`ColabPacingReport`] JSON object so `/v1/colab/pacing` and
+/// `/v1/live` expose identical plan/meter totals.
+pub(crate) fn insert_daily_and_total_cu_fields(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    report: &ColabPacingReport,
+    now: DateTime<Utc>,
+) {
+    let day_elapsed_pct = round1((f64::from(now.num_seconds_from_midnight()) / 86_400.0) * 100.0);
+    let daily_used_cu = if report.used_cu > 0.0 {
+        round2(report.used_cu.min(report.daily_target_cu))
+    } else {
+        0.0
+    };
+    let daily_used_pct = if report.daily_target_cu > 0.0 {
+        round1(((daily_used_cu / report.daily_target_cu) * 100.0).min(100.0))
+    } else {
+        0.0
+    };
+    obj.insert("total_cu".into(), serde_json::json!(report.banked_cu));
+    obj.insert("day_elapsed_pct".into(), serde_json::json!(day_elapsed_pct));
+    obj.insert("daily_used_cu".into(), serde_json::json!(daily_used_cu));
+    obj.insert("daily_used_pct".into(), serde_json::json!(daily_used_pct));
 }
 
 #[cfg(test)]
@@ -505,11 +540,19 @@ mod tests {
     #[test]
     fn dec7_low_usage_reports_under_pace_and_daily_target() {
         let cfg = ColabPacingConfig::default();
-        let report = evaluate_colab_pacing(1.58, 0, &cfg, utc("2026-12-07T23:26:00Z"));
+        let now = utc("2026-12-07T23:26:00Z");
+        let report = evaluate_colab_pacing(1.58, 0, &cfg, now);
         assert_eq!(report.pace_level, ColabPaceLevel::UnderPace);
         assert!(report.gap_pts < -20.0);
         assert!(report.daily_target_cu > 120.0 && report.daily_target_cu < 130.0);
         assert_eq!(report.remaining_cu, 2972.42);
+
+        let mut map = serde_json::Map::new();
+        insert_daily_and_total_cu_fields(&mut map, &report, now);
+        assert_eq!(map["total_cu"], serde_json::json!(2974.0));
+        assert_eq!(map["daily_used_cu"], serde_json::json!(1.58));
+        assert!(map["daily_used_pct"].as_f64().unwrap() > 0.0);
+        assert!(map["day_elapsed_pct"].as_f64().unwrap() > 95.0);
     }
 
     #[test]

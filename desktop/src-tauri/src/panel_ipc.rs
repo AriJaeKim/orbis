@@ -14,6 +14,7 @@ use crate::daemon_client::{
 };
 
 const DECIDE: &str = "/v1/approvals/{id}/decide";
+const RUNTIME_CANCEL: &str = "/v1/runtime-requests/{id}/cancel";
 const WORKTREE: &str = "/v1/worktrees/{id}";
 const AGENT_MEMORY: &str = "/v1/memory-files/global__agent__{id}";
 const CONNECTOR_TEST: &str = "/v1/connectors/{id}/test";
@@ -52,7 +53,7 @@ fn memory_id(id: &str) -> bool {
 fn matches_route(pattern: &str, route: &str) -> bool {
     let Some(id) = route_param(pattern, route) else { return pattern == route };
     match pattern {
-        DECIDE => id.starts_with("apr-") && id.len() > 4 && valid_identifier(id),
+        DECIDE | RUNTIME_CANCEL => id.starts_with("apr-") && id.len() > 4 && valid_identifier(id),
         WORKTREE => item_id(id) && id != "prune",
         CONNECTOR_TEST => item_id(id),
         AGENT_MEMORY => memory_id(id),
@@ -77,6 +78,8 @@ pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("GET", "/v1/backlog", false),
     ("GET", "/v1/approvals", true),
     ("POST", DECIDE, true),
+    ("GET", "/v1/runtime-requests", true),
+    ("POST", RUNTIME_CANCEL, true),
     ("GET", "/v1/backlog/bookmarks", true),
     ("PUT", "/v1/backlog/bookmarks", true),
     ("GET", "/v1/rag/telemetry", true),
@@ -89,6 +92,7 @@ pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("POST", "/v1/mcp/servers", true),
     ("POST", "/v1/providers/test", false),
     ("GET", "/v1/health", true),
+    ("GET", "/v1/doctor", true),
     ("POST", "/v1/diagnostics/export", true),
     ("GET", "/v1/token-economics", true),
     ("POST", "/v1/worktrees/prune", false),
@@ -237,6 +241,7 @@ fn valid_post(route: &str, payload: &Value) -> bool {
         DECIDE => fields(&["decision", "revision", "attemptId", "actor"])
             && matches!(payload["decision"].as_str(), Some("approve" | "reject"))
             && payload["actor"] == "desktop",
+        RUNTIME_CANCEL => fields(&["reason"]) && payload["reason"] == "operator_cancelled",
         "/v1/team/invite" => fields(&["name", "handle", "role"]),
         "/v1/team/role" => fields(&["id", "role"]),
         "/v1/loops/toggle" => valid_loop_change(body),
@@ -298,7 +303,7 @@ pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, Da
         ("PUT", Some(payload @ Value::Object(_))) => Some(encode_json_body(&payload)?),
         ("POST", Some(payload)) if valid_post(route, &payload) => {
             let encoded = encode_json_body(&payload)?;
-            let small = matches!(route, "/v1/loops/toggle" | DECIDE | "/v1/team/invite" | "/v1/team/role" | "/v1/hooks/safety" | CONNECTOR_TEST);
+            let small = matches!(route, "/v1/loops/toggle" | DECIDE | RUNTIME_CANCEL | "/v1/team/invite" | "/v1/team/role" | "/v1/hooks/safety" | CONNECTOR_TEST);
             let limit = if small { 4096 } else { 64 * 1024 };
             if encoded.len() > limit {
                 return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
@@ -352,6 +357,14 @@ mod tests {
             "body":{"actor":"desktop","decision":"approve","revision":"r1","attemptId":"a1"}}));
         daemon_request(&api(port), req).unwrap();
         assert!(handle.join().unwrap().starts_with("POST /v1/approvals/apr-x/decide HTTP/1.1"));
+        for path in [RUNTIME_CANCEL, "/v1/runtime-requests/x/cancel", "/v1/runtime-requests/apr-x/../cancel"] {
+            assert!(!matches_route(RUNTIME_CANCEL, path));
+        }
+        let (port, handle) = serve_once(ok_reply(r#"{"schema_version":1,"ok":true}"#));
+        let req = request(json!({"method":"POST","route":"/v1/runtime-requests/apr-x/cancel",
+            "body":{"reason":"operator_cancelled"}}));
+        daemon_request(&api(port), req).unwrap();
+        assert!(handle.join().unwrap().starts_with("POST /v1/runtime-requests/apr-x/cancel HTTP/1.1"));
     }
 
     #[test]
@@ -516,6 +529,9 @@ mod tests {
             json!({"method":"POST","route":"/v1/loops/toggle","body":[1]}),
             json!({"method":"PUT","route":"/v1/grants","body":{"content":"x"}}),
             json!({"method":"POST","route":"/v1/approvals/apr-x/../decide","body":{}}),
+            json!({"method":"POST","route":"/v1/runtime-requests/apr-x/cancel","body":{"reason":"expired"}}),
+            json!({"method":"POST","route":"/v1/runtime-requests/apr-x/consume","body":{}}),
+            json!({"method":"POST","route":"/v1/runtime-requests","body":{}}),
             json!({"method":"PUT","route":"/v1/backlog/bookmarks","body":{}}),
             json!({"method":"POST","route":"/v1/worktrees/prune"}),
             json!({"method":"DELETE","route":"/v1/worktrees/wt-1","body":{}}),

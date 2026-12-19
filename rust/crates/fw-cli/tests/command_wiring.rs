@@ -20,6 +20,27 @@ fn documented_commands_reach_the_binary() {
     );
 }
 #[test]
+fn install_refuses_worktree_skill_dir_and_doctor_is_wired() {
+    let base = std::env::temp_dir().join(format!("fw-hooks-wt-refuse-{}", std::process::id()));
+    let skill = base.join("lane-wt").join(".fleet-watch");
+    fs::create_dir_all(&skill).unwrap();
+    let out = cli()
+        .args(["hooks", "install", "--client", "codex", "--dry-run", "--host-home"])
+        .arg(&base)
+        .arg("--skill-dir")
+        .arg(&skill)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ephemeral worktree"), "{out:?}");
+    assert!(!base.join(".codex").exists(), "refusal writes nothing");
+    let out = cli().args(["hooks", "doctor", "--host-home"]).arg(&base).arg("--skill-dir").arg(&skill).output().unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "worktree skill dir fails the doctor");
+    assert_eq!(report["skill_dir_worktree"], base.join("lane-wt").display().to_string());
+    let _ = fs::remove_dir_all(&base);
+}
+#[test]
 fn install_preview_backup_verify_and_repeat() {
     let home = std::env::temp_dir().join(format!(
         "fw-hooks-{}-{}",

@@ -3,6 +3,7 @@ use crate::dispatch_mode_limit::{
     DispatchModes, InteractionMode, RuntimeMode, exceeded_dispatch_mode_limit,
 };
 use crate::threads::{validate_id, validate_model};
+use fw_contract::tool_profile;
 use fw_core::family_adapter::{ModelFamily, WorkerPacket, agy_print};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -82,6 +83,17 @@ impl From<fw_contract::work::PermissionMode> for PermissionMode {
             Wire::Auto => Self::Auto,
             Wire::FullAccess => Self::FullAccess,
         }
+    }
+}
+
+/// `fw-mcp` catalog scope for a worker: a read-only run gets the read-only catalog.
+fn mcp_tool_profile(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::ReadOnly => tool_profile::RESEARCH,
+        PermissionMode::Supervised
+        | PermissionMode::AutoAcceptEdits
+        | PermissionMode::Auto
+        | PermissionMode::FullAccess => tool_profile::IMPLEMENTATION,
     }
 }
 
@@ -362,6 +374,10 @@ pub(super) fn build_command_plan_with_effort(
     env.insert(
         "FW_PERMISSION_MODE".into(),
         request.permission_mode.as_str().into(),
+    );
+    env.insert(
+        tool_profile::TOOL_PROFILE_ENV.into(),
+        mcp_tool_profile(request.permission_mode).into(),
     );
 
     Ok(CommandPlan {

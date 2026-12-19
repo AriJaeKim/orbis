@@ -12,34 +12,40 @@ use super::{
         validate_timestamp, validate_worktree,
     },
 };
-use crate::storage::{atomic, read, verify_dir_no_reparse};
+use crate::storage::{read, verify_dir_no_reparse};
 use chrono::{DateTime, Utc};
 use std::{fs, io, path::Path};
 
 impl ThreadStore {
+    /// Mark a terminal run's completion as still owed, as a crash before
+    /// acknowledgement leaves it.
+    #[cfg(test)]
+    pub(crate) fn set_delivery_pending_for_test(&self, id: &str) {
+        let run = self.get_delegate(id).unwrap();
+        self.write_delegate(&run, true).unwrap();
+    }
+
     pub(super) fn write_delegate(
         &self,
         delegate: &DelegateRun,
         pending_delivery: bool,
     ) -> Result<(), StoreError> {
         let path = self.delegate_path(&delegate.id)?;
-        let envelope = StoredDelegate {
+        // Every rewrite keeps a recorded cancel intent. Callers serialize on `thread_lock`.
+        let cancel_intent = match self.read_delegate_file(&delegate.id, &path) {
+            Ok(stored) => stored.cancel_intent,
+            Err(StoreError::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
+        self.write_stored(&path, &StoredDelegate {
             pending_delivery,
+            cancel_intent,
             schema_version: STORE_SCHEMA_VERSION,
             delegate: delegate.clone(),
-        };
-        let bytes = serde_json::to_vec(&envelope)
-            .map_err(|e| StoreError::Io(io::Error::other(e.to_string())))?;
-        if bytes.len() > MAX_DELEGATE_FILE_BYTES {
-            return Err(StoreError::InvalidInput(
-                "delegate record exceeds maximum storage size".into(),
-            ));
-        }
-        atomic(&path, &bytes, None)?;
-        Ok(())
+        })
     }
 
-    fn read_delegate_file(
+    pub(super) fn read_delegate_file(
         &self,
         expected_id: &str,
         path: &Path,
@@ -73,6 +79,12 @@ impl ThreadStore {
             validate_timestamp(start)?;
         }
         validate_timestamp(&delegate.updated_at)?;
+        if let Some(intent) = &stored.cancel_intent {
+            validate_timestamp(&intent.cancel_requested_at)?;
+            if intent.reason.len() > MAX_SUMMARY_BYTES {
+                return Err(StoreError::Corrupt("cancel reason exceeds maximum size".into()));
+            }
+        }
         super::delegate_lineage::validate_stored(delegate)?;
         Ok(stored)
     }
@@ -207,10 +219,29 @@ impl ThreadStore {
     }
 
     pub(crate) fn latest_delegates(&self, limit: usize) -> Result<Vec<DelegateRun>, StoreError> {
+        self.latest_matching_delegates(limit, |_| true)
+    }
+
+    pub(crate) fn latest_peer_delegates(
+        &self,
+        limit: usize,
+        owner: &str,
+    ) -> Result<Vec<DelegateRun>, StoreError> {
+        self.latest_matching_delegates(limit, |run| crate::workload_balancer::linked::owned(owner, run))
+    }
+
+    fn latest_matching_delegates(
+        &self,
+        limit: usize,
+        matches: impl Fn(&DelegateRun) -> bool,
+    ) -> Result<Vec<DelegateRun>, StoreError> {
         let mut runs = std::collections::BTreeMap::new();
         self.all_delegates(
             || true,
             |run| {
+                if !matches(&run) {
+                    return true;
+                }
                 runs.insert(
                     (std::cmp::Reverse(run.updated_at.clone()), run.id.clone()),
                     run,
@@ -307,6 +338,9 @@ impl ThreadStore {
         }
         run.updated_at = now.to_rfc3339();
         self.write_delegate(&run, next.is_terminal())?;
+        if next.is_terminal() && crate::project_memory::Store::new(self.state_dir()).archive_task(id).is_err() {
+            eprintln!("task archive unavailable");
+        }
         Ok(run)
     }
 }

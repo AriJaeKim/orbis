@@ -235,7 +235,7 @@ pub fn descriptor() -> Value {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": MAX_FILTER_BYTES,
-                    "description": "Optional project filter for thread search."
+                    "description": "Optional project filter for thread and local search."
                 },
                 "thread_id": {
                     "type": "string",
@@ -552,7 +552,31 @@ pub fn execute_search(
     let started = Instant::now();
     let deadline = started + timeout;
 
-    let engine = fetch_engine(endpoint, deadline);
+    // Metadata is best effort. Never spend the search budget before starting retrieval.
+    let (engine, threads, probe) = std::thread::scope(|scope| {
+        let engine = scope.spawn(|| {
+            const ENGINE_BUDGET_MS: u64 = 150;
+            let cutoff = started + Duration::from_millis(ENGINE_BUDGET_MS);
+            timed(|| fetch_engine(endpoint, deadline.min(cutoff)))
+        });
+        let threads = args.scope.includes_threads().then(|| {
+            scope.spawn(|| {
+                let body = thread_body(args);
+                timed(|| loopback_request(endpoint, "POST", RAG_THREADS_SEARCH_PATH, &body, deadline))
+            })
+        });
+        let probe = args.scope.includes_docs().then(|| {
+            let route = probe_route(args);
+            timed(|| loopback_request(endpoint, "GET", &route, "", deadline))
+        });
+        (
+            engine.join().expect("engine worker"),
+            threads.map(|job| job.join().expect("thread search worker")),
+            probe,
+        )
+    });
+    let (engine, engine_ms) = engine;
+    let mut timings = json!({(RAG_ENGINE_PATH): engine_ms});
 
     let mut endpoints_queried: Vec<&'static str> = Vec::new();
     let mut endpoints_available: Vec<&'static str> = Vec::new();
@@ -562,28 +586,10 @@ pub fn execute_search(
     let mut last_error: Option<DaemonError> = None;
     let mut any_daemon_response = engine.is_some();
 
-    if args.scope.includes_threads() {
+    if let Some((result, ms)) = threads {
         endpoints_queried.push(RAG_THREADS_SEARCH_PATH);
-        let mut body_map = Map::new();
-        body_map.insert("query".to_owned(), Value::String(args.query.clone()));
-        body_map.insert("limit".to_owned(), json!(args.limit));
-        if let Some(ref project_id) = args.project_id {
-            body_map.insert("project_id".to_owned(), Value::String(project_id.clone()));
-        }
-        if let Some(ref thread_id) = args.thread_id {
-            body_map.insert("thread_id".to_owned(), Value::String(thread_id.clone()));
-        }
-        if let Some(ref role) = args.role {
-            body_map.insert("role".to_owned(), Value::String(role.clone()));
-        }
-        if let Some(include_delegates) = args.include_delegates {
-            body_map.insert(
-                "include_delegates".to_owned(),
-                Value::Bool(include_delegates),
-            );
-        }
-        let body = Value::Object(body_map).to_string();
-        match loopback_request(endpoint, "POST", RAG_THREADS_SEARCH_PATH, &body, deadline) {
+        timings[RAG_THREADS_SEARCH_PATH] = json!(ms);
+        match result {
             Ok(resp) => {
                 any_daemon_response = true;
                 endpoints_available.push(RAG_THREADS_SEARCH_PATH);
@@ -599,10 +605,10 @@ pub fn execute_search(
         }
     }
 
-    if args.scope.includes_docs() {
+    if let Some((result, ms)) = probe {
         endpoints_queried.push(RAG_PROBE_PATH);
-        let route = format!("{RAG_PROBE_PATH}?q={}", percent_encode(&args.query));
-        match loopback_request(endpoint, "GET", &route, "", deadline) {
+        timings[RAG_PROBE_PATH] = json!(ms);
+        match result {
             Ok(resp) => {
                 any_daemon_response = true;
                 let probe_available = resp.get("available").and_then(Value::as_bool);
@@ -631,6 +637,7 @@ pub fn execute_search(
         let reason = last_error.map_or("daemon_unreachable", DaemonError::reason);
         let mut payload =
             unavailable_payload(args, reason, engine, elapsed_ms, endpoints_queried);
+        payload["provenance"]["endpoint_elapsed_ms"] = timings;
         if let Some(ref fields) = args.fields {
             payload = project_payload(payload, fields);
         }
@@ -643,6 +650,7 @@ pub fn execute_search(
     hits.truncate(args.limit);
 
     let mut provenance = Map::new();
+    provenance.insert("endpoint_elapsed_ms".to_owned(), timings);
     provenance.insert(
         "transport".to_owned(),
         Value::String("loopback_http".to_owned()),
@@ -725,6 +733,55 @@ fn unavailable_payload(
         },
         "hits": []
     })
+}
+
+fn timed<T>(request: impl FnOnce() -> T) -> (T, f64) {
+    let start = Instant::now();
+    let result = request();
+    (result, round_latency_ms(start.elapsed()))
+}
+
+fn probe_route(args: &RagSearchArgs) -> String {
+    let mut route = format!("{RAG_PROBE_PATH}?q={}", percent_encode(&args.query));
+    if let Some(project) = &args.project_id {
+        route.push_str("&project=");
+        route.push_str(&percent_encode(project));
+    }
+    route
+}
+
+#[test]
+fn rag_search_project_scopes_local_and_thread_routes() {
+    let args = parse_args(
+        json!({"query":"code","project_id":"a&b"})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(probe_route(&args), "/v1/rag/probe?q=code&project=a%26b");
+    assert!(thread_body(&args).contains("a&b"));
+}
+
+fn thread_body(args: &RagSearchArgs) -> String {
+    let mut body_map = Map::new();
+    body_map.insert("query".to_owned(), Value::String(args.query.clone()));
+    body_map.insert("limit".to_owned(), json!(args.limit));
+    if let Some(ref project_id) = args.project_id {
+        body_map.insert("project_id".to_owned(), Value::String(project_id.clone()));
+    }
+    if let Some(ref thread_id) = args.thread_id {
+        body_map.insert("thread_id".to_owned(), Value::String(thread_id.clone()));
+    }
+    if let Some(ref role) = args.role {
+        body_map.insert("role".to_owned(), Value::String(role.clone()));
+    }
+    if let Some(include_delegates) = args.include_delegates {
+        body_map.insert(
+            "include_delegates".to_owned(),
+            Value::Bool(include_delegates),
+        );
+    }
+    Value::Object(body_map).to_string()
 }
 
 fn fetch_engine(endpoint: &LocalApiEndpoint, deadline: Instant) -> Option<String> {

@@ -371,11 +371,11 @@ test("an uncertain prompt stays out of the offline queue and retries once in its
   ctx.dispatchEvent(new Event("online"));
   ctx.dispatchEvent(new Event("fw:live-connected"));
   await tick();
-  assert.deepEqual(sent, [["same-id", undefined]]);
+  assert.deepEqual(sent, [["same-id", "one"]]);
   receipt.retry.dispatchEvent(new Event("click"));
   receipt.retry.dispatchEvent(new Event("click"));
   await tick();
-  assert.deepEqual(sent, [["same-id", undefined], ["same-id", "one"]]);
+  assert.deepEqual(sent, [["same-id", "one"], ["same-id", "one"]]);
   assert.equal(receipt.textContent, "Sent");
 });
 
@@ -393,4 +393,25 @@ test("a successful response from before a thread edit cannot undo the edit", asy
   await first;
   assert.match(ctx.listEl.innerHTML, /Edited/);
   assert.doesNotMatch(ctx.listEl.innerHTML, /Old title/);
+});
+
+test("Overview distinguishes open from recent PRs and queue totals from previews", () => {
+  const elements = { ragQueryText: {}, backlogSummaryText: {}, backlogQueueLabel: {},
+    backlogBranchesList: {}, backlogQueueList: { appendChild() {} } };
+  const ctx = vm.createContext({ $: id => elements[id], document: { createElement: () => ({}) }, escapeHtml: String });
+  vm.runInContext(between("  const STALE_PR_WINDOW_MS", "  function buildCompanionLocalReply") +
+    between("  function renderLiveOverviewStream", "  function applySwimlaneZoom"), ctx);
+  ctx.renderLiveOverviewStream({ open_prs: { ok: true, count: 1, items: [{ updatedAt: "2020-01-01" }] },
+    backlog: { staged_count: null, staged_branches: [], queue_count: 75, queue_items: [{ title: "preview" }] } });
+  assert.match(elements.ragQueryText.textContent, /1 open PR · 0 recent/);
+  assert.equal(elements.backlogSummaryText.textContent, "Backlog · Unknown staged · 75 queued");
+  assert.match(elements.backlogQueueLabel.textContent, /75/);
+  assert.match(elements.backlogBranchesList.innerHTML, /unavailable/);
+  ctx.renderLiveOverviewStream({ open_prs: { ok: true, count: 2, items: [] }, backlog: null });
+  assert.match(elements.ragQueryText.textContent, /unavailable/);
+  assert.doesNotMatch(elements.backlogSummaryText.textContent, /0/);
+  assert.match(elements.backlogQueueList.innerHTML, /unavailable/);
+  ctx.renderLiveOverviewStream({ open_prs: { ok: true, items: [] }, backlog: { staged_count: 0, queue_count: 0 } });
+  assert.match(elements.ragQueryText.textContent, /0 open PRs/);
+  assert.match(elements.backlogSummaryText.textContent, /0 staged · 0 queued/);
 });

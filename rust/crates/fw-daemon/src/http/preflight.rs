@@ -21,6 +21,8 @@ pub(super) fn preflight_head<'a>(
         }
         None => return Err(error(404, "not_found")),
     };
+    // A paired browser token is confined to its allowlist before any other auth rule.
+    pairing_routes::check_paired_route(token, res, head.method)?;
     // Configuration and control routes require the private local API bearer even when
     // this listener also accepts browser cookies. Selected dashboard GETs are allowed
     // over authenticated browser sessions; writes remain strictly bearer-only.
@@ -88,9 +90,11 @@ pub(super) fn preflight_head<'a>(
             Resource::T3Threads | Resource::T3Read(_) | Resource::T3Send(_) | Resource::IntegrationStatus
                 | Resource::TokenEconomics
                 | Resource::TelemetryResources
+                | Resource::Peers
                 | Resource::DelegationBalance
                 | Resource::DelegationBalancePolicy
                 | Resource::TailscaleStatus
+                | Resource::Doctor
                 | Resource::StandaloneCutover
                 | Resource::CoachLessons
                 | Resource::CoachLessonsPropose
@@ -131,6 +135,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::MemoryFile(_)
                 | Resource::WorkspaceTree
                 | Resource::LocalMedia
+                | Resource::T3Attachment(_)
                 | Resource::WorkspaceFile
                 | Resource::WorkspaceGit
                 | Resource::Live
@@ -196,13 +201,19 @@ pub(super) fn preflight_head<'a>(
                 | Resource::WakeInbox
                 | Resource::PrWatches
                 | Resource::PrWatchSettings
+                | Resource::XWatch
                 | Resource::PrWatchCreate
                 | Resource::PrUnwatch(_)
+                | Resource::PrLinkCreate
+                | Resource::PrUnlink(_)
                 | Resource::PrCiLogs(_)
                 | Resource::PrCiRerun(_)
                 | Resource::Approvals
                 | Resource::ApprovalDecide(_)
-                | Resource::Bookmarks | Resource::Skills
+                | Resource::RuntimeRequests
+                | Resource::RuntimeRequestCancel(_)
+                | Resource::RuntimeRequestConsume(_)
+                | Resource::Bookmarks | Resource::Skills | Resource::UiTheme
                 | Resource::RagTelemetry
                 | Resource::TeamRoster
                 | Resource::TeamInvite
@@ -213,6 +224,11 @@ pub(super) fn preflight_head<'a>(
             || token.is_some_and(|token| !authorized(head, token, web_host_cookie_auth)))
     {
         return Err(error(401, "unauthorized"));
+    }
+    if res == Resource::Peers && head.query.is_some()
+        && !matches!(token.map(|t| &t.browser), Some(auth::Browser::Peer(..)))
+    {
+        return Err(error(403, "peer_session_required"));
     }
     // Scoped browser bearers also rely on the session cookie. Only the
     // primary API bearer can authorize a mutation independently of Origin.

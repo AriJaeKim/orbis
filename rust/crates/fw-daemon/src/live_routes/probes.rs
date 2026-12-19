@@ -344,7 +344,7 @@ pub(super) fn probe_cli_presence(
     }
 }
 
-fn find_on_path(bin: &str) -> bool {
+pub(crate) fn find_on_path(bin: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };

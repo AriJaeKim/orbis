@@ -55,11 +55,15 @@ pub(crate) fn dispatch(
     endpoint: &PeerEndpoint,
     id: &str,
     parent: &str,
-    input: &impl serde::Serialize,
+    input: &crate::http::peer_export::Export,
     before_send: impl FnOnce() -> Result<(), Response>,
 ) -> Response {
     let mut admission = None;
-    let result = request(store, endpoint, "/v1/delegates", Some(input), || {
+    let path = if input.handoff() {
+        if endpoint.session.is_none() { return dispatch_error(403, "peer_session_required", endpoint, id); }
+        "/v1/peers?scope=handoff"
+    } else { "/v1/delegates" };
+    let result = request(store, endpoint, path, Some(input), || {
         admission = Some(before_send());
         admission.as_ref()?.as_ref().ok().copied()
     });
@@ -80,6 +84,10 @@ fn reconcile_dispatch(
 
 /// Ambiguous writes are reconciled only by GET on the original authenticated peer.
 pub(crate) fn lookup(store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, id: &str, parent: &str) -> Response {
+    if endpoint.session.is_some() {
+        return crate::workload_balancer::linked::lookup(store, endpoint, id, parent)
+            .unwrap_or_else(|| dispatch_error(502, "peer_dispatch_outcome_unknown", endpoint, id));
+    }
     let result = request::<()>(store, endpoint, &format!("/v1/delegates/{id}"), None, || Some(()));
     lookup_response(result, endpoint, id, parent)
 }
@@ -89,10 +97,10 @@ fn lookup_response(result: Option<(u16, Vec<u8>)>, endpoint: &PeerEndpoint, id: 
         && let Ok(data) = serde_json::from_slice::<Value>(&bytes)
         && data["schema_version"] == SCHEMA_VERSION
         && data["delegate"]["id"] == id && data["delegate"]["parent_thread_id"] == parent {
-        return json_response(HTTPS_OK, &json!({
-            "schema_version":SCHEMA_VERSION, "delegate":data["delegate"],
-            "target_node":endpoint.name, "replayed":true
-        }));
+        let mut safe=crate::http::peer_export::receipt(&data);
+        safe["target_node"]=json!(endpoint.name);
+        safe["replayed"]=json!(true);
+        return json_response(HTTPS_OK,&safe);
     }
     dispatch_error(502, "peer_dispatch_outcome_unknown", endpoint, id)
 }
@@ -120,7 +128,7 @@ fn map_dispatch_response(
         return dispatch_error(502, "peer_dispatch_outcome_unknown", endpoint, id);
     }
     // Older peers may still serialize their private runner packet.
-    response["command_plan"] = Value::Null;
+    response = crate::http::peer_export::receipt(&response);
     response["target_node"] = json!(endpoint.name);
     response["routing_reason"] = json!("prefer_mesh_peer");
     json_response(HTTPS_CREATED, &response)
@@ -161,10 +169,58 @@ fn request<T: serde::Serialize>(
     payload: Option<&T>,
     before_send: impl FnOnce() -> Option<()>,
 ) -> Option<(u16, Vec<u8>)> {
+    if let Some(token) = &endpoint.session {
+        if path != "/v1/auth/logout" && !crate::toggles::FleetSharingConfig::from_store(Some(store))
+            .effective(&[&endpoint.name], crate::toggles::FleetCapability::Services) {
+            return Some((403, Vec::new()));
+        }
+        let path = if path == "/v1/delegates" { "/v1/peers?scope=delegate" } else { path };
+        return exchange(store, endpoint, path, payload, before_send, Some(("Peer", token)));
+    }
     let token = BearerToken::new(
         &std::env::var(credential_env(&endpoint.name, endpoint.config.port)).ok()?,
-    )
-    .ok()?;
+    ).ok()?;
+    exchange(store, endpoint, path, payload, before_send, Some(("Bearer", &token)))
+}
+
+pub(crate) fn login(
+    store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, payload: &Value,
+) -> Result<BearerToken, Response> {
+    let unavailable = || crate::http::error(502, "peer_login_unavailable");
+    let (status, body) = exchange(store, endpoint, "/v1/auth/login", Some(payload), || Some(()), None)
+        .ok_or_else(unavailable)?;
+    match status {
+        200 => {
+            let value: Value = serde_json::from_slice(&body).map_err(|_| unavailable())?;
+            let remote = value["instance"].as_str().ok_or_else(unavailable)?;
+            if remote == crate::workload_balancer::linked::instance().ok_or_else(unavailable)? {
+                return Err(crate::http::error(409, "peer_is_self"));
+            }
+            BearerToken::new(value["peer_session"].as_str().ok_or_else(unavailable)?).map_err(|_| unavailable())
+        }
+        401 | 429 => Err(crate::http::error(403, "peer_login_denied")),
+        _ => Err(unavailable()),
+    }
+}
+
+pub(crate) fn logout(store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint) -> bool {
+    matches!(request(store, endpoint, "/v1/auth/logout", Some(&json!({})), || Some(())), Some((200, _)))
+}
+
+pub(crate) fn result(store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, id: &str) -> Option<(u16, Vec<u8>)> {
+    endpoint.session.as_ref()?;
+    crate::threads::validate_id(id).ok()?;
+    request::<()>(store, endpoint, &format!("/v1/peers?scope=result&id={id}"), None, || Some(()))
+}
+
+pub(crate) fn report(store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint) -> Option<(u16, Vec<u8>)> {
+    request::<()>(store, endpoint, "/v1/peers?scope=local", None, || Some(()))
+}
+
+fn exchange<T: serde::Serialize>(
+    store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, path: &str, payload: Option<&T>,
+    before_send: impl FnOnce() -> Option<()>, authorization: Option<(&str, &BearerToken)>,
+) -> Option<(u16, Vec<u8>)> {
     let mode = store.load().ok()?.pq_tls;
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let config = mode.client(roots).ok()?;
@@ -187,10 +243,12 @@ fn request<T: serde::Serialize>(
         None => ("GET", Vec::new()),
     };
     let mut request = format!(
-        "{method} {path} HTTP/1.0\r\nHost: {}:{port}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n",
+        "{method} {path} HTTP/1.0\r\nHost: {}:{port}\r\nConnection: close\r\n",
         endpoint.name,
-        token.raw_token()
     );
+    if let Some((scheme, token)) = authorization {
+        request.push_str(&format!("Authorization: {scheme} {}\r\n", token.raw_token()));
+    }
     if payload.is_some() {
         request.push_str(&format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
@@ -271,6 +329,7 @@ mod tests {
 
     fn test_endpoint() -> PeerEndpoint {
         PeerEndpoint {
+            session: None,
             name: "mac-mini.tail1234.ts.net".into(),
             ip: "100.64.0.12".into(),
             config: PeerConfig { port: 8444 },

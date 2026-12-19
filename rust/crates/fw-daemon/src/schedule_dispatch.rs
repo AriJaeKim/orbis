@@ -264,40 +264,54 @@ fn delegate_can_fail_over(summary: &str) -> bool {
 }
 
 fn scheduled_prompt(run: &DueScheduleRun, prompt: &str) -> String {
-    format!(
-        "[Scheduled: {} | {}]\n{}",
-        run.name, run.occurrence_id, prompt
-    )
+    scheduled_text(&run.name, &run.occurrence_id, prompt)
+}
+
+/// The name and prompt repeat on every run of a schedule. The occurrence does not,
+/// so it trails them and consecutive runs share their leading bytes.
+fn scheduled_text(name: &str, occurrence_id: &str, prompt: &str) -> String {
+    format!("[Scheduled: {name}]\n{prompt}\n\n[Scheduled occurrence: {occurrence_id}]")
 }
 
 impl ScheduleRoutes {
+    fn ensure_work_thread(&self, run: &DueScheduleRun) -> Result<String, String> {
+        let threads = self.sessions.thread_store();
+        let store = threads.lock().map_err(|_| "work_thread_unavailable")?;
+        crate::threads::ensure_scheduled_work_thread(
+            &store,
+            &run.schedule_id,
+            &run.name,
+            run.provider.as_deref(),
+            run.model.as_deref(),
+            chrono::Utc::now(),
+        )
+        .map_err(|_| "work_thread_unavailable".to_owned())
+    }
+
     fn target_thread(&self, run: &DueScheduleRun) -> Result<String, String> {
+        // Scheduled runs never target main-console so they cannot inject into
+        // Main Console's timeline or block interactive user prompts.
         if run.routing.route == crate::schedules::RunRoute::WorkThread {
-            // A work-thread schedule owns its thread; it never borrows main-console.
-            let threads = self.sessions.thread_store();
-            let store = threads.lock().map_err(|_| "work_thread_unavailable")?;
-            return crate::threads::ensure_scheduled_work_thread(
-                &store,
-                &run.schedule_id,
-                &run.name,
-                run.provider.as_deref(),
-                run.model.as_deref(),
-                chrono::Utc::now(),
-            )
-            .map_err(|_| "work_thread_unavailable".to_owned());
+            return self.ensure_work_thread(run);
         }
-        let mut thread = run
+        let Some(thread) = run
             .target_thread_id
             .as_deref()
+            .map(str::trim)
             .filter(|t| !t.is_empty())
-            .unwrap_or(crate::threads::MAIN_CONSOLE_THREAD_ID);
+        else {
+            return self.ensure_work_thread(run);
+        };
+        if crate::threads::is_main_console_id(thread) {
+            return self.ensure_work_thread(run);
+        }
         if run.legacy_target
             && matches!(
                 self.sessions.get_thread(thread),
                 Err(ServiceError::NotFound(_))
             )
         {
-            thread = crate::threads::MAIN_CONSOLE_THREAD_ID;
+            return self.ensure_work_thread(run);
         }
         crate::threads::validate_id(thread).map_err(|_| "invalid_target_thread")?;
         Ok(thread.to_owned())
@@ -380,10 +394,17 @@ impl ScheduleRoutes {
                     "prompt_id":id,"rag_auto_inject":true,"ad_hoc":false,"effort":req.effort});
                 let mut configured = self.web.clone();
                 configured.schedule_orchestrator = is_orchestrator;
+                let blind_review = run.compute.is_some_and(|c| c.blind_review);
                 let ml_auto_fallback =
                     requested_auto && run.use_schedule_provider && req.provider == "auto" && !computed;
                 configured.schedule_auto =
                     requested_auto && (!run.use_schedule_provider || ml_auto_fallback) && !computed;
+                configured.schedule_pinned_quota_fallback = allow_pinned_console_quota_fallback(
+                    computed,
+                    requested_auto,
+                    run.use_schedule_provider,
+                    blind_review,
+                );
                 if computed {
                     body["provider"] = json!(req.provider);
                     body["model"] = json!(req.model);
@@ -415,13 +436,14 @@ impl ScheduleRoutes {
                     self.eval.as_ref(),
                     Utc::now(),
                 );
-                if should_fallback_ml_auto(
+                let ml_fallback = should_fallback_ml_auto(
                     computed,
                     run.use_schedule_provider,
-                    run.compute.is_some_and(|c| c.blind_review),
+                    blind_review,
                     response.status,
                     &response.body,
-                ) {
+                );
+                if ml_fallback {
                     configured.schedule_auto = true;
                     body["provider"] = json!("auto");
                     if let Some(obj) = body.as_object_mut() {
@@ -455,7 +477,9 @@ impl ScheduleRoutes {
             }
             ExecutionMode::Delegate => {
                 let exec = attempts.local;
+                let selected = std::cell::RefCell::new(None);
                 let attempt = |child: &str, provider: &str, model: Option<&str>, effort, exec, providers: &Value| {
+                    selected.replace((provider != "auto").then(|| provider.to_owned()));
                     let body = json!({"id":child,"parent_thread_id":thread,"prompt":prompt,
                         "provider":provider,"model":model,"text_only": (child != id).then_some(false)});
                     self.delegate(
@@ -467,19 +491,19 @@ impl ScheduleRoutes {
                             schedule_loopback: exec,
                             schedule_effort: effort,
                             prepared_project: computed.then_some(req.project.as_deref()),
+                            scheduled_selection: Some(&selected),
+                            scheduled_request_bytes: Some(run.prompt.len()),
                             inherited_auto: requested_auto && provider != "auto",
-                            // The child is a new worker run: use its role, not the
-                            // requester's (see engine_limits_gate::admit_agent).
-                            is_orchestrator: false,
                             ..Default::default()
                         },
                     )
                 };
-                let effort = req
-                    .effort
-                    .as_deref()
-                    .filter(|_| computed)
-                    .and_then(crate::dispatch_eval::EffortLevel::parse);
+                let effort = delegate_schedule_effort(
+                    computed,
+                    requested_auto,
+                    &req.provider,
+                    req.effort.as_deref(),
+                );
                 let mut remaining = if requested_auto && !computed {
                     let managed = crate::managed::load(Some(&self.web))
                         .map_err(|_| crate::managed::UNAVAILABLE)?;
@@ -489,17 +513,21 @@ impl ScheduleRoutes {
                 } else {
                     snap.providers.clone()
                 };
-                let mut event = attempt(&id, &req.provider, req.model.as_deref(), effort, exec, &remaining)?;
+                let blind_review = run.compute.is_some_and(|c| c.blind_review);
+                let mut result = attempt(&id, &req.provider, req.model.as_deref(), effort, exec, &remaining);
                 let mut alternatives = attempts.alternatives.iter();
-                // Re-enter placement for each child. Classified runs can only use their
-                // admitted alternatives. An Astra-only decision has none.
                 for index in 1..=crate::web_host_routes::SCHEDULE_TOOL_CAPABLE_PROVIDERS.len() {
-                    if !requested_auto || event.state != crate::threads::DelegateState::Failed
-                        || !event.summary.as_deref().is_some_and(delegate_can_fail_over)
-                    {
-                        break;
+                    let Some(rejected) = delegate_retry_provider(
+                        &result, selected.take(), requested_auto, blind_review,
+                    ) else { break };
+                    if !requested_auto && index == 1 {
+                        let managed = crate::managed::load(Some(&self.web))
+                            .map_err(|_| crate::managed::UNAVAILABLE)?;
+                        remaining = delegate_auto_fallback_providers(snap, managed.as_ref(), &rejected);
+                    } else {
+                        crate::web_host_routes::disable_provider_in_map(&mut remaining, &rejected);
                     }
-                    crate::web_host_routes::disable_provider_in_map(&mut remaining, &event.provider);
+                    // Classified schedules may only use their admitted routes.
                     let (provider, model, effort) = if computed {
                         let Some(route) = alternatives.next() else { break };
                         (route.provider.as_str(), Some(route.model.as_str()), Some(route.effort))
@@ -507,14 +535,15 @@ impl ScheduleRoutes {
                         ("auto", None, None)
                     };
                     let child_id = format!("{id}-cloud-{index}");
-                    match attempt(&child_id, provider, model, effort, None, &remaining) {
-                        Ok(next) => event = next,
-                        // Preserve the last provider receipt when Auto has no route left.
-                        Err(reason) if reason.ends_with(": no_eligible_provider_for_task_tier") => break,
-                        Err(reason) => return Err(reason),
+                    let next = attempt(&child_id, provider, model, effort, None, &remaining);
+                    if matches!(&next, Err(reason) if reason.contains("no_eligible_provider")
+                        || reason.contains("no_tool_capable_provider"))
+                    {
+                        break;
                     }
+                    result = next;
                 }
-                delegate_outcome(event)
+                delegate_outcome(result?)
             }
             ExecutionMode::Direct => unreachable!("direct CLI is handled before console routing"),
         }
@@ -608,6 +637,68 @@ fn should_fallback_ml_auto(
                 Some("ml_provider_excluded" | "claude_ml_context_excluded")
             )
         })
+}
+
+fn delegate_retry_provider(
+    result: &Result<CompletionEvent, String>,
+    selected: Option<String>,
+    requested_auto: bool,
+    blind_review: bool,
+) -> Option<String> {
+    if blind_review {
+        return None;
+    }
+    match result {
+        Err(err) if is_prelaunch_delegate_quota_exhausted(err) => selected,
+        Ok(event) if requested_auto && event.state == crate::threads::DelegateState::Failed
+            && event.summary.as_deref().is_some_and(delegate_can_fail_over) =>
+        {
+            Some(event.provider.clone())
+        }
+        _ => None,
+    }
+}
+
+fn is_prelaunch_delegate_quota_exhausted(err: &str) -> bool {
+    matches!(
+        err,
+        "schedule dispatch HTTP 503: quota_exhausted"
+            | "schedule dispatch HTTP 503: hard_cap"
+            | "schedule dispatch HTTP 503: provider_pacing_denied"
+    )
+}
+
+fn delegate_auto_fallback_providers(
+    snap: &Snapshot<'_>,
+    managed: Option<&fw_core::managed_policy::ManagedPolicy>,
+    pinned_provider: &str,
+) -> Value {
+    let mut remaining = crate::web_host_routes::schedule_runner::admission::auto_providers(
+        snap, None, false, false, managed,
+    );
+    crate::web_host_routes::disable_provider_in_map(&mut remaining, pinned_provider);
+    remaining
+}
+
+fn delegate_schedule_effort(
+    computed: bool,
+    requested_auto: bool,
+    provider: &str,
+    effort: Option<&str>,
+) -> Option<crate::dispatch_eval::EffortLevel> {
+    effort
+        .filter(|_| computed || (!requested_auto && provider != "auto"))
+        .map(str::trim)
+        .and_then(crate::dispatch_eval::EffortLevel::parse)
+}
+
+fn allow_pinned_console_quota_fallback(
+    computed: bool,
+    requested_auto: bool,
+    use_schedule_provider: bool,
+    blind_review: bool,
+) -> bool {
+    !computed && !requested_auto && use_schedule_provider && !blind_review
 }
 
 #[cfg(test)]

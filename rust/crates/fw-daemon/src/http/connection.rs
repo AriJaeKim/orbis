@@ -18,7 +18,7 @@ impl LoopbackServer {
         let root = self.rw_options.as_ref().map(|rw| rw.daemon_dir.as_path())
             .or(self.web_host.core_dir.as_deref());
         let source = peer.ip().to_string();
-        let seconds = Utc::now().timestamp().max(0) as u64;
+        let peer_ip = source.clone();
         let mut parsed = parse_head(&raw);
         if let Ok(head) = &mut parsed {
             head.secure_cookie |= secure;
@@ -26,6 +26,33 @@ impl LoopbackServer {
         }
         if let Ok(head) = &parsed && self.web_host.demo_mode && !demo_read(head) {
             reject_from_head(&mut stream, &error(403, "demo_read_only"));
+            return;
+        }
+        if let Ok(head) = &parsed {
+            let seconds = Utc::now().timestamp().max(0) as u64;
+            stream.response_headers.extend(pairing_routes::cors_headers(root, head, &raw, &source, seconds));
+        }
+        if let Ok(head) = &parsed && pairing_routes::is_route(head) {
+            let length = match pairing_routes::preflight(head) {
+                Ok(n) => n,
+                Err(response) => {
+                    reject_from_head(&mut stream, &response);
+                    return;
+                }
+            };
+            let start = head.body_start;
+            let until = Instant::now() + IO_DEADLINE;
+            if read_request_body(&mut stream, &mut raw, start, length, until).is_ok() {
+                let caller = pairing_routes::Caller {
+                    root,
+                    source: &source,
+                    now: Utc::now().timestamp().max(0) as u64,
+                    tls: secure,
+                    token: self.token.as_ref(),
+                    cookie_ui: self.web_host.has_web_ui(),
+                };
+                write_response(&mut stream, pairing_routes::respond(&raw, &caller));
+            }
             return;
         }
         if let Ok(head) = &parsed && auth::is_route(head.path) {
@@ -39,16 +66,47 @@ impl LoopbackServer {
             let start = head.body_start;
             let until = Instant::now() + IO_DEADLINE;
             if read_request_body(&mut stream, &mut raw, start, length, until).is_ok() {
+                let source = match peer_source::resolve(&raw, &source, self.live_services.as_ref()) {
+                    Ok(source) => source,
+                    Err(response) => {
+                        write_response(&mut stream, response);
+                        return;
+                    }
+                };
+                let seconds = Utc::now().timestamp().max(0) as u64;
                 let response = auth::respond(
-                    &raw, root, &source, seconds, secure, self.environment,
+                    &raw, root, &source, seconds, secure, self.environment, self.token.as_ref(),
                 );
                 write_response(&mut stream, response);
             }
             return;
         }
-        let scoped = self.token.as_ref().and_then(|token| {
-            auth::scoped(token, root, parsed.as_ref().ok()?, &source, seconds)
-        });
+        let source = match parsed.as_ref() {
+            Ok(head) if auth::peer_id(head).is_some() => {
+                match peer_source::from_headers(&raw[..head.body_start], &source, self.live_services.as_ref()) {
+                    Ok(source) => source,
+                    Err(response) => {
+                        reject_from_head(&mut stream, &response);
+                        return;
+                    }
+                }
+            }
+            _ => source,
+        };
+        let seconds = Utc::now().timestamp().max(0) as u64;
+        let paired = match parsed.as_ref() {
+            Ok(head) => match pairing_routes::scope(self.token.as_ref(), root, head, &raw, &peer_ip, seconds) {
+                Ok(paired) => paired,
+                Err(response) => {
+                    reject_from_head(&mut stream, &response);
+                    return;
+                }
+            },
+            Err(_) => None,
+        };
+        let scoped = paired.or_else(|| self.token.as_ref().and_then(|token| {
+            auth::scoped(token, root, parsed.as_ref().ok()?, &raw, &source, seconds)
+        }));
         let request_token = scoped.as_ref().or(self.token.as_ref());
         let (need_body, body_start, is_head) = match parsed {
             Ok(head) => match preflight_head(
@@ -71,10 +129,19 @@ impl LoopbackServer {
                         reject_from_head(&mut stream, &response);
                         return;
                     }
+                    let stream_session = || match (root, scoped.as_ref()) {
+                        (Some(root), Some(BearerToken {
+                            browser: auth::Browser::Session(hash), environment, ..
+                        })) => {
+                            Some(crate::auth_store::StreamSession::new(root, *environment, *hash))
+                        }
+                        _ => None,
+                    };
                     if res == Resource::EventsStream && head.method == "GET" {
                         let last_event_id = crate::sse::request_cursor(head.last_event_id);
                         match self.events.subscribe(last_event_id) {
-                            Ok(subscription) => {
+                            Ok(mut subscription) => {
+                                subscription.session = stream_session();
                                 let config = self.sse_config;
                                 let shutdown = Arc::clone(&self.shutdown);
                                 let _ = std::thread::Builder::new()
@@ -111,6 +178,7 @@ impl LoopbackServer {
                                 if let Some(slot) =
                                     try_acquire_slot(&self.active_trace_sse, MAX_CONCURRENT_TRACE_SSE)
                                 {
+                                    let session = stream_session();
                                     let prompt_id = parsed.id.to_owned();
                                     let after = parsed.after;
                                     let store = Arc::clone(&self.web_host.prompt_trace_store);
@@ -124,6 +192,7 @@ impl LoopbackServer {
                                                 stream,
                                                 &prompt_id,
                                                 after,
+                                                session,
                                                 Some(&shutdown),
                                             );
                                         })
@@ -266,6 +335,7 @@ impl LoopbackServer {
                 let status_owned = snap.status.clone();
                 let providers_owned = snap.providers.clone();
                 let mut web_host_owned = self.web_host.clone();
+                web_host_owned.authenticated_user = prompt_routes::user_input(&head, request_token);
                 web_host_owned.core_dir = self.modular_choices.as_ref().map(|s|s.state_dir().to_owned());
                 if request_token.is_some_and(|t| t.authorizes(head.authorization)) {
                     web_host_owned.harness_dir = self.custom_providers.as_ref()
@@ -288,6 +358,14 @@ impl LoopbackServer {
                         let _conn_slot = conn_slot;
                         let _slot = slot;
                         let _shared_slot = shared_slot;
+                        // Retain admission slots after handing the socket back early.
+                        let socket = Arc::new(std::sync::Mutex::new(Some(stream)));
+                        let early = socket.clone();
+                        web_host_owned.accept_prompt = Some(Arc::new(move |response| {
+                            if let Some(mut stream) = early.lock().unwrap().take() {
+                                write_response(&mut stream, response);
+                            }
+                        }));
                         let response = match parse_head(&raw_owned) {
                             Ok(parsed_head) => {
                                 let worker_snap = Snapshot {
@@ -310,7 +388,9 @@ impl LoopbackServer {
                             }
                             Err(err_resp) => err_resp,
                         };
-                        write_response(&mut stream, response);
+                        if let Some(mut stream) = socket.lock().unwrap().take() {
+                            write_response(&mut stream, response);
+                        }
                     })
                     .is_err()
                 {
@@ -539,6 +619,11 @@ impl LoopbackServer {
                 }
                 return;
             }
+            if (res == Resource::Peers && head.method == "POST" && head.query.is_none())
+                || matches!(res, Resource::Delegate(id) if id.contains(':') && self.token.is_some() && sessions.is_some()) {
+                self.serve_peer_change(&mut stream, conn_slot, raw);
+                return;
+            }
             if res == Resource::Delegates && head.method == "POST" {
                 let response = match sessions {
                     Some(svc) => place_delegate(
@@ -560,6 +645,7 @@ impl LoopbackServer {
                         self.serve_peer_dispatch(&mut stream, conn_slot, endpoint, id, *input, pending);
                     }
                     Ok(DelegatePlacement::Local(response)) | Err(response) => {
+                        crate::delegate_events::publish_created(&self.events, &response);
                         if (200..300).contains(&response.status)
                             && let Some(live) = self.live_services.as_ref()
                         {
@@ -582,7 +668,7 @@ impl LoopbackServer {
                 None
             };
             let mut response = if matches!(res, Resource::CodexApiSettings | Resource::ProviderPacingMode | Resource::ProviderAuth) {
-                rw_options_response(res, &head, self.rw_options.as_ref())
+                rw_options_response(res, &head, self.rw_options.as_ref(), self.toggles.as_ref())
             } else if matches!(
                 res,
                 Resource::WakeStatus | Resource::WakePoll | Resource::WakeDelivery

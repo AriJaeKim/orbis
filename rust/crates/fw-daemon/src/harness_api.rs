@@ -36,7 +36,7 @@ use crate::{
 };
 use fw_core::{
     json::{Limits, parse_strict},
-    redact::scrub_for_export,
+    redact::{scrub_for_export, scrub_secrets_only_cow},
     secrets::{REDACTED, has_url_credentials, looks_like_raw_secret, strip_url_credentials},
 };
 use serde::Deserialize;
@@ -477,6 +477,8 @@ fn classify(err: &NativeHarnessError, elapsed: Duration, timeout: Duration) -> F
         NativeHarnessError::TransportIo(msg) => {
             if msg.contains("deadline exceeded") || elapsed >= timeout {
                 f(504, "upstream_timeout")
+            } else if err.connect_failed() {
+                f(502, "upstream_connect_failed")
             } else {
                 f(502, "upstream_unavailable")
             }
@@ -505,7 +507,18 @@ fn elapsed_ms(d: Duration) -> u64 {
 /// scrubbed next; then any single word that still looks like a key or a URL with
 /// userinfo is replaced by [`REDACTED`].
 pub fn redact_text(text: &str) -> String {
-    let scrubbed = redact_inline_auth_schemes(&scrub_for_export(text, None));
+    redact_secret_words(&redact_inline_auth_schemes(&scrub_for_export(text, None)))
+}
+
+/// Same credential scrubbing as [`redact_text`], but local home-directory paths
+/// (`C:\Users\<name>`, `/Users/<name>`, `/home/<name>`) stay as written, so they can be copied
+/// and their images resolved. Only for authenticated local display (T3 chat history); exports,
+/// telemetry and events keep [`redact_text`].
+pub fn redact_secrets_only(text: &str) -> String {
+    redact_secret_words(&redact_inline_auth_schemes(&scrub_secrets_only_cow(text)))
+}
+
+fn redact_secret_words(scrubbed: &str) -> String {
     let mut out = String::with_capacity(scrubbed.len());
     let mut word_start = None;
     let flush = |out: &mut String, word: &str| {

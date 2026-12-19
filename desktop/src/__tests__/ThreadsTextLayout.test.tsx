@@ -107,6 +107,17 @@ describe("keyboard navigation", () => {
     expect(document.activeElement).toBe(rows[1]);
   });
 
+  it("focuses the local search only for an unmodified slash on a row", () => {
+    render(<ThreadsWorkspaceDrawer threads={threads} selectedThreadId={null} nowEpochS={NOW}
+      onSearchChange={vi.fn()} onSelectThread={vi.fn()} onCreateThread={vi.fn()} />);
+    const row = document.querySelector<HTMLButtonElement>("button[data-thread-id]")!;
+    row.focus();
+    expect(fireEvent.keyDown(row, { key: "/", ctrlKey: true })).toBe(true);
+    expect(document.activeElement).toBe(row);
+    expect(fireEvent.keyDown(row, { key: "/" })).toBe(false);
+    expect(document.activeElement).toBe(screen.getByLabelText("Search threads"));
+  });
+
   it("clears the quick filter on Escape", () => {
     const onSearch = vi.fn();
     render(<ThreadsWorkspaceDrawer threads={threads} selectedThreadId={null} nowEpochS={NOW} searchQuery="abc"
@@ -222,11 +233,23 @@ describe("text-first conversation layout", () => {
     expect(drawer.querySelector(".threads-row-unread")).toBeNull();
     expect(drawer.querySelector(".threads-row-meta")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit custom thread layout" }));
+    const edit = screen.getByRole("button", { name: "Edit custom thread layout" });
+    fireEvent.click(edit);
+    expect(edit.getAttribute("aria-expanded")).toBe("true");
+    const name = screen.getByLabelText("Layout name");
+    expect(document.activeElement).toBe(name);
+    fireEvent.change(name, { target: { value: "Discard" } });
+    fireEvent.keyDown(name, { key: "Escape" });
+    expect(onCustom).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(edit);
+    expect(edit.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(edit);
+    expect(screen.getByDisplayValue("Compact Focus")).toBe(document.activeElement);
     fireEvent.change(screen.getByLabelText("Layout name"), { target: { value: "Review Cards" } });
     fireEvent.change(screen.getByLabelText("Base density"), { target: { value: "cards" } });
     fireEvent.click(screen.getByLabelText("Show meta"));
     fireEvent.click(screen.getByRole("button", { name: "Save layout" }));
+    expect(document.activeElement).toBe(edit);
     expect(onCustom).toHaveBeenCalledWith({
       name: "Review Cards", base: "cards", showAge: false, showUnread: false, showMeta: true,
     });
@@ -270,5 +293,27 @@ describe("text-first conversation layout", () => {
     expect(childBtn?.querySelector("[data-message-count]")).toBeNull();
     expect(childBtn?.querySelector("[data-relative-age]")?.textContent).toBe("2m");
     expect(childBtn?.querySelector(".thread-unread-pill")?.getAttribute("data-unread-count")).toBe("2");
+  });
+
+  it("renders pinned threads above newer T3 threads in DOM order across layouts", () => {
+    const ordered = [
+      thread("t3-newest", { title: "T3 Newest", provider: "t3", model: "codex", updatedAtEpochS: NOW - 5 }),
+      thread("pinned-older", { title: "Pinned Older", pinned: true, updatedAtEpochS: NOW - 500 }),
+      thread("regular-mid", { title: "Regular Mid", updatedAtEpochS: NOW - 100 }),
+    ];
+    render(
+      <ThreadsWorkspaceDrawer
+        threads={ordered}
+        selectedThreadId={null}
+        nowEpochS={NOW}
+        onSelectThread={() => undefined}
+        onCreateThread={() => undefined}
+      />,
+    );
+    const rows = Array.from(document.querySelectorAll<HTMLButtonElement>("button[data-thread-id]"));
+    expect(rows.map((row) => row.dataset.threadId)).toEqual(["pinned-older", "t3-newest", "regular-mid"]);
+    rows[0].focus();
+    fireEvent.keyDown(rows[0], { key: "ArrowDown" });
+    expect(document.activeElement).toBe(rows[1]);
   });
 });

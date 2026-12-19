@@ -77,7 +77,7 @@ function setup(width: number, overview: boolean, initialPrompt = "hello", initia
     section("function setActiveChatThread(", "mainConsoleBtn.addEventListener("),
     section("async function ensureConversationThread(", "window.__fwEnsureConversationThread = ensureConversationThread;"),
     "window.__fwEnsureConversationThread = ensureConversationThread;",
-    section("async function submitComposer(", "const onboardingDraft ="),
+    section("function stopActivePrompt(", "const onboardingDraft ="),
     section("function removeAttachments(", "function renderAttachments("),
     section('$("composerSendBtn").addEventListener("click"', '$("composerTextarea").addEventListener("input"'),
   ].join("\n"))(win, $, fetch);
@@ -154,7 +154,7 @@ it("retries thread creation without losing the prompt or sending to the console"
   const { stream, requests } = setup(390, true);
   const row = stream.querySelector('[data-kind="user"]')!;
   requests[0].reject(new Error("unavailable"));
-  await vi.waitFor(() => expect(row.textContent).toContain("Could not create thread"));
+  await vi.waitFor(() => expect(row.textContent).toContain("unavailable"));
   row.querySelector<HTMLButtonElement>(".orch-send-state button")!.click();
   expect(requests[1].url).toBe("/v1/threads");
   requests[1].resolve({ thread_id: "recovered" });

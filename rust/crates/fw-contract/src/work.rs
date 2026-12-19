@@ -488,6 +488,10 @@ pub struct DelegateRequest {
     pub scope_size: Option<ScopeSize>,
     #[serde(alias = "author", skip_serializing_if = "Option::is_none")]
     pub author_provider: Option<AuthorProvider>,
+    #[serde(alias = "reviewer_provider", skip_serializing_if = "Option::is_none")]
+    pub reviewer_family: Option<AuthorProvider>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub touched_paths: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -526,6 +530,9 @@ pub struct DelegateRequest {
     pub permission_mode: Option<PermissionMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_node: Option<String>,
+    /// Shared receiver project. Requires a named linked node and read-only permission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_project_id: Option<String>,
     #[serde(default)]
     pub required_capabilities: Vec<String>,
     /// Run that asked for this delegate; refused past `MAX_DELEGATION_DEPTH`.
@@ -543,8 +550,31 @@ pub struct DelegateRequest {
     pub task_packet: Option<TaskPacket>,
 }
 
+/// Projection for linked workers. Local evidence and paths stay on the receiver.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PeerReceipt {
+    pub status: crate::delegation_contract::ReceiptStatus,
+    pub summary: String,
+    pub duration_ms: Option<u64>,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct Delegate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_receipt: Option<PeerReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     pub id: String,
     pub parent_thread_id: String,
     pub provider: String,
@@ -586,4 +616,16 @@ pub struct DelegateResponse {
     pub isolation: Option<Value>,
     pub target_node: Option<String>,
     pub routing_reason: Option<String>,
+    pub routing: Option<DelegateRouting>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DelegateRouting {
+    pub mode: String,
+    pub provider: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub target_node: String,
+    pub reason: String,
+    pub fallbacks_attempted: Vec<String>,
 }

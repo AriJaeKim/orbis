@@ -1,0 +1,284 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+
+function section(start, end) {
+  const i = html.indexOf(start);
+  const j = html.indexOf(end, i);
+  assert.ok(i >= 0 && j > i, start);
+  return html.slice(i, j);
+}
+
+function makeEl(tag = "div") {
+  const el = {
+    tagName: tag.toUpperCase(),
+    className: "",
+    textContent: "",
+    dataset: {},
+    style: {},
+    attrs: {},
+    children: [],
+    listeners: {},
+    disabled: false,
+    setAttribute(k, v) { this.attrs[k] = v; },
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    click() { for (const fn of this.listeners.click || []) fn(); },
+    set innerHTML(v) { this._innerHTML = v; this.children = []; },
+    get innerHTML() { return this._innerHTML || ""; },
+    append(...nodes) { this.children.push(...nodes); },
+    appendChild(node) { this.children.push(node); return node; },
+    prepend(...nodes) { this.children.unshift(...nodes); },
+    replaceChildren(...nodes) { this.children = [...nodes]; },
+    remove() { this.removed = true; },
+    querySelector(sel) {
+      const cls = sel.startsWith(".") ? sel.slice(1) : null;
+      for (const child of this.children) {
+        if (!child || typeof child !== "object") continue;
+        if (cls && String(child.className || "").split(/\s+/).includes(cls)) return child;
+        const found = child.querySelector?.(sel);
+        if (found) return found;
+      }
+      return null;
+    },
+  };
+  return el;
+}
+
+function createHarness(fetchImpl, { allThreads = [] } = {}) {
+  const stream = makeEl("div");
+  const rendered = [];
+  const window = { __fwActiveChatThreadId: "main-console" };
+  const ctx = vm.createContext({
+    window,
+    document: {
+      createElement: makeEl,
+      getElementById: () => null,
+    },
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    fetch: fetchImpl,
+    MAIN_CONSOLE_ID: "main-console",
+    MAIN_CONSOLE_TITLE: "Main Console",
+    activeThreadId: "main-console",
+    isDockedOrch: true,
+    orchStream: stream,
+    streamEl: stream,
+    titleEl: { textContent: "" },
+    orchTitleEl: { textContent: "" },
+    srcTagEl: { textContent: "" },
+    allThreads,
+    archivedThreads: [],
+    allSchedules: [],
+    localThreadsCache: new Map(),
+    setDrawerOpen() {},
+    saveMainConsoleSnapshot() {},
+    restoreMainConsoleView() {},
+    renderThreadList() {},
+    reattachWorkingTurn() {},
+    openScheduleAsThread() {},
+    refreshNativeT3() {},
+    formatThreadSource: (t) => t.source || "Native",
+    fwPickThreadMessages: (serverMsgs) => serverMsgs,
+    fwSyncThreadCache: (cache, tid, msgs) => cache.set(String(tid), msgs),
+    budgetConfirmedHistory() {},
+    renderConversation(tid, thread, msgs) {
+      rendered.push({ tid, thread, msgs });
+      stream.replaceChildren(...msgs.map((m) => Object.assign(makeEl("article"), { textContent: m.content })));
+    },
+    console,
+  });
+  const src = require("./chat_thread_selection.cjs")(html)
+    + section("  function esc(s) {", "  function setDrawerOpen(open) {")
+    + "let nativeT3 = null;\n"
+    + section("  async function loadThread(", "  // Only local turns own a trace")
+    + "\nthis.loadThread = loadThread;";
+  vm.runInContext(src, ctx);
+  return { ctx, stream, rendered };
+}
+
+test("loadThread sends bounded max_bytes query and AbortSignal", async () => {
+  const calls = [];
+  const { ctx, rendered } = createHarness(async (url, init) => {
+    calls.push({ url, init });
+    return {
+      ok: true,
+      json: async () => ({
+        thread: { id: "thr_old", title: "Old chat", messages: [{ id: "m1", role: "assistant", content: "Hello" }] },
+        has_more: false,
+        older_cursor: null,
+      }),
+    };
+  });
+  await ctx.loadThread("thr_old");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/v1/threads/thr_old?max_bytes=786432");
+  assert.equal(calls[0].init.credentials, "same-origin");
+  assert.ok(calls[0].init.signal instanceof AbortSignal);
+  assert.equal(rendered.length, 1);
+  assert.equal(rendered[0].msgs[0].content, "Hello");
+});
+
+test("hanging thread load times out via AbortController and Retry recovers", async () => {
+  let attempt = 0;
+  let abortedReason = null;
+  const { ctx, stream, rendered } = createHarness((url, init) => {
+    attempt += 1;
+    if (attempt === 1) {
+      return new Promise((_, reject) => {
+        init.signal.addEventListener("abort", () => {
+          abortedReason = init.signal.reason;
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        }, { once: true });
+      });
+    }
+    return Promise.resolve({
+      ok: true,
+      json: async () => ({
+        thread: { id: "thr_hang", title: "Older chat", messages: [{ id: "m2", role: "assistant", content: "Loaded!" }] },
+        has_more: false,
+        older_cursor: null,
+      }),
+    });
+  }, { allThreads: [{ id: "thr_hang", title: "Older chat", snippet: "Cached preview" }] });
+
+  await ctx.loadThread("thr_hang", null, null, { timeoutMs: 25 });
+  assert.equal(abortedReason, "timeout");
+  const errBox = stream.querySelector(".fw-thread-load-error");
+  assert.ok(errBox, "renders error alert instead of staying stuck on Loading conversation...");
+  assert.equal(errBox.attrs.role, "alert");
+  assert.match(errBox.children[0].textContent, /Timed out loading conversation/);
+  const retryBtn = stream.querySelector(".fw-thread-retry-btn");
+  assert.ok(retryBtn, "renders Retry button even for known sidebar threads");
+
+  retryBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(attempt, 2);
+  assert.equal(stream.querySelector(".fw-thread-load-error"), null);
+  assert.equal(rendered.length, 1);
+  assert.equal(rendered[0].msgs[0].content, "Loaded!");
+});
+
+test("switching threads aborts the superseded in-flight request", async () => {
+  const signals = {};
+  let resolveSlow;
+  const { ctx, rendered } = createHarness((url, init) => {
+    if (url.includes("thr_slow")) {
+      signals.slow = init.signal;
+      return new Promise((resolve, reject) => {
+        resolveSlow = resolve;
+        init.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    }
+    signals.fast = init.signal;
+    return Promise.resolve({
+      ok: true,
+      json: async () => ({
+        thread: { id: "thr_fast", title: "Fast", messages: [{ id: "f1", role: "user", content: "Fast msg" }] },
+        has_more: false,
+        older_cursor: null,
+      }),
+    });
+  });
+
+  const slowPromise = ctx.loadThread("thr_slow", null, null, { timeoutMs: 5000 });
+  await ctx.loadThread("thr_fast", null, null, { timeoutMs: 5000 });
+  await slowPromise;
+  assert.equal(signals.slow.aborted, true);
+  assert.equal(signals.slow.reason, "superseded");
+  assert.equal(signals.fast.aborted, false);
+  assert.equal(rendered.length, 1);
+  assert.equal(rendered[0].tid, "thr_fast");
+  assert.equal(typeof resolveSlow, "function");
+});
+
+test("bounded page with has_more renders Load older messages and prepends deduplicated history", async () => {
+  const urls = [];
+  const { ctx, stream, rendered } = createHarness(async (url) => {
+    urls.push(url);
+    if (!url.includes("cursor=")) {
+      return {
+        ok: true,
+        json: async () => ({
+          thread: { id: "thr_big", title: "Big", messages: [{ id: "m2", role: "assistant", content: "Newer" }] },
+          has_more: true,
+          older_cursor: "aabbcc",
+        }),
+      };
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        thread: {
+          id: "thr_big",
+          title: "Big",
+          messages: [
+            { id: "m1", role: "user", content: "Older" },
+            { id: "m2", role: "assistant", content: "Newer" },
+          ],
+        },
+        has_more: false,
+        older_cursor: null,
+      }),
+    };
+  });
+
+  await ctx.loadThread("thr_big");
+  const olderBtn = stream.querySelector(".fw-thread-older-btn");
+  assert.ok(olderBtn, "shows Load older messages button when has_more is true");
+  olderBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(urls, [
+    "/v1/threads/thr_big?max_bytes=786432",
+    "/v1/threads/thr_big?max_bytes=786432&cursor=aabbcc",
+  ]);
+  assert.equal(rendered.length, 2);
+  assert.deepEqual(rendered[1].msgs.map((m) => m.id), ["m1", "m2"]);
+  assert.equal(stream.querySelector(".fw-thread-older-btn"), null);
+});
+
+test("expired cursor (HTTP 409) on Load older messages refreshes latest page", async () => {
+  const urls = [];
+  let calls = 0;
+  const { ctx, stream, rendered } = createHarness(async (url) => {
+    urls.push(url);
+    calls += 1;
+    if (calls === 1) {
+      return {
+        ok: true,
+        json: async () => ({
+          thread: { id: "thr_exp", title: "Exp", messages: [{ id: "m2", role: "assistant", content: "V1" }] },
+          has_more: true,
+          older_cursor: "deadbeef",
+        }),
+      };
+    }
+    if (calls === 2) {
+      return { ok: false, status: 409, json: async () => ({ error: "cursor_expired" }) };
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        thread: { id: "thr_exp", title: "Exp", messages: [{ id: "m3", role: "assistant", content: "Fresh" }] },
+        has_more: false,
+        older_cursor: null,
+      }),
+    };
+  });
+
+  await ctx.loadThread("thr_exp");
+  stream.querySelector(".fw-thread-older-btn").click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(urls, [
+    "/v1/threads/thr_exp?max_bytes=786432",
+    "/v1/threads/thr_exp?max_bytes=786432&cursor=deadbeef",
+    "/v1/threads/thr_exp?max_bytes=786432",
+  ]);
+  assert.equal(rendered.at(-1).msgs[0].content, "Fresh");
+});

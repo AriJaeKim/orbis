@@ -179,7 +179,7 @@ test('sendPrompt uses log_in_thread for ordinary chats, record_in_thread for rol
   );
 });
 
-test('backlog quick-view, approve, and close match canonical /v1/backlog routes and reject unkeyed upserts', async () => {
+test('backlog quick-view, approve, and close match canonical /v1/backlog routes for an unkeyed todo', async () => {
   let called = 0;
   const api = createDaemonClient(connection, async (url, init) => {
     called += 1;
@@ -189,22 +189,21 @@ test('backlog quick-view, approve, and close match canonical /v1/backlog routes 
       return response({
         items: [{
           id: 'BL-0001', repo: 'org/orbis', title: 'Ship console parity',
-          priority: 'P1', status: 'todo', branch: 'feat/console', pr_number: 42, notes: null,
+          priority: 'P1', status: 'todo', branch: null, pr_number: null, notes: null,
         }],
         counts: { total: 1 },
       });
     }
     if (parsed.pathname === '/v1/backlog' && init.method === 'POST') {
       assert.deepEqual(JSON.parse(init.body!), {
-        repo: 'org/orbis', title: 'Ship console parity', status: 'in_progress',
-        priority: 'P1', branch: 'feat/console', pr_number: 42,
+        id: 'BL-0001', action: 'approve',
       });
-      return response({ ok: true, backlogged: true, id: 'BL-0001' });
+      return response({ ok: true, id: 'BL-0001' });
     }
     if (parsed.pathname === '/v1/backlog/BL-0001/close' && init.method === 'POST') {
       const payload = JSON.parse(init.body!) as { status: string; receipt: { kind: string; note: string } };
       assert.equal(payload.status, 'dropped');
-      assert.equal(payload.receipt.kind, 'dropped_by_ariel');
+      assert.equal(payload.receipt.kind, 'dropped_by_owner');
       assert.equal(payload.receipt.note, 'Superseded');
       return response({ ok: true, id: 'BL-0001' });
     }
@@ -214,15 +213,31 @@ test('backlog quick-view, approve, and close match canonical /v1/backlog routes 
   const snapshot = await api.fetchBacklog();
   assert.equal(snapshot.total, 1);
   assert.equal(snapshot.items[0].id, 'BL-0001');
-  assert.deepEqual(await api.approveBacklogItem(snapshot.items[0]), { id: 'BL-0001' });
+  assert.deepEqual(await api.approveBacklogItem(snapshot.items[0].id), { id: 'BL-0001' });
   assert.deepEqual(await api.closeBacklogItem('BL-0001', 'Superseded'), { id: 'BL-0001' });
 
-  const callsBefore = called;
-  await assert.rejects(
-    api.approveBacklogItem({ id: 'BL-0002', repo: 'org/orbis', title: 'Unkeyed todo', branch: null, prNumber: null }),
-    error => error instanceof DaemonError && /no branch or PR key/.test(error.message),
-  );
-  assert.equal(called, callsBefore);
+  assert.equal(called, 3);
+});
+
+test('duplicate approval and stale or terminal items surface 409 without retrying', async () => {
+  const ids: string[] = [];
+  const api = createDaemonClient(connection, async (url, init) => {
+    assert.equal(new URL(url).pathname, '/v1/backlog');
+    assert.equal(init.method, 'POST');
+    const body = JSON.parse(init.body!);
+    assert.deepEqual(body, { id: body.id, action: 'approve' });
+    ids.push(body.id);
+    return ids.length === 1
+      ? response({ ok: true, id: body.id })
+      : response({ error: 'backlog_conflict' }, 409);
+  });
+
+  await api.approveBacklogItem('BL-0001');
+  for (const id of ['BL-0001', 'BL-0002', 'BL-0003']) {
+    await assert.rejects(api.approveBacklogItem(id), error =>
+      error instanceof DaemonError && error.status === 409 && error.code === 'backlog_conflict');
+  }
+  assert.deepEqual(ids, ['BL-0001', 'BL-0001', 'BL-0002', 'BL-0003']);
 });
 
 test('schedules status and run-now preserve unknown counts and real error codes', async () => {
@@ -263,11 +278,10 @@ test('schedules status and run-now preserve unknown counts and real error codes'
   );
 });
 
-test('approval refuses to report success when upsert updates another item', async () => {
+test('approval refuses to report success when the daemon returns another ID', async () => {
   const api = createDaemonClient(connection, async () => response({ ok: true, id: 'BL-0002' }));
-  await assert.rejects(api.approveBacklogItem({
-    id: 'BL-0001', repo: 'org/orbis', title: 'Fix', branch: 'fix',
-  }), error => error instanceof DaemonError && /BL-0002 instead of BL-0001/.test(error.message));
+  await assert.rejects(api.approveBacklogItem('BL-0001'),
+    error => error instanceof DaemonError && /BL-0002 instead of BL-0001/.test(error.message));
 });
 
 test('thread drafts survive switching, console approval and clearing a sent prompt', () => {

@@ -86,6 +86,40 @@ fn scoped_reads_skip_unchanged_unrelated_parses_but_detect_corruption() {
 }
 
 #[test]
+fn peer_delegates_filter_before_limiting() {
+    let root = temp_root("peer-top-k");
+    let store = ThreadStore::open(&root).unwrap();
+    let now = Utc::now();
+    use crate::workload_balancer::linked::remote_parent;
+    let parents = [
+        remote_parent("a", "run-0", "old"),
+        remote_parent("a", "run-1", "recent"),
+        remote_parent("b", "run-2", "recent"),
+        "local".into(),
+    ];
+    for (offset, parent) in parents.iter().map(String::as_str).enumerate() {
+        new_thread(&store, parent);
+        store
+            .create_delegate(
+                NewDelegate {
+                    id: Some(format!("run-{offset}")),
+                    parent_thread_id: parent.into(),
+                    provider: "codex".into(),
+                    model: "m".into(),
+                    worktree: None,
+                },
+                now + chrono::Duration::seconds(offset as i64),
+            )
+            .unwrap();
+    }
+    assert_eq!(store.latest_delegates(1).unwrap()[0].id, "run-3");
+    let page = store.latest_peer_delegates(1, "a").unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].id, "run-1");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn globally_limited_delegates_validate_every_file() {
     let root = temp_root("delegate-top-k");
     let store = ThreadStore::open(&root).unwrap();
@@ -111,4 +145,20 @@ fn globally_limited_delegates_validate_every_file() {
     fs::write(store.delegates_dir.join("run-c.json"), b"bad").unwrap();
     assert!(store.latest_delegates(1).is_err());
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn settlement_controls_limit_recovery_across_reopen() {
+    let root = temp_root("threads-settled");
+    let store = ThreadStore::open(&root).unwrap();
+    new_thread(&store, "example");
+    for settled in [true, false] {
+        store.patch_thread("example", ThreadPatch {
+            settled: Some(settled),
+            ..Default::default()
+        }).unwrap();
+        let reopened = ThreadStore::open(&root).unwrap();
+        assert_eq!(reopened.allows_limit_recovery("example", 0), !settled);
+    }
+    fs::remove_dir_all(root).unwrap();
 }

@@ -62,10 +62,11 @@ test("Carbon quick switch, schedule presets and stale discovery use the same mod
     assert.equal(target.model, "gemini-4-carbon");
     assert.equal(target.provider, "Antigravity");
   }
-  const presets = vm.runInContext(section("    const geminiPresets =", "    const modelSel =") + "FWS_MODEL_PRESETS", ctx);
+  ctx.mergeModelCatalog({providers: [{provider:"antigravity", available:true, models:[{id:"gemini-4-carbon"}]}]});
   for (const family of ["gemini", "auto"]) {
-    assert.ok(presets[family].some(([id, label]) => id === "gemini-4-carbon" && label === "Gemini 4 Carbon"));
+    assert.equal(window.fwScheduleModels(family).get("gemini-4-carbon"), "Gemini 4 Carbon");
   }
+  assert.deepEqual([...window.fwScheduleModels("codex")].map(pair => [...pair]), [["", "Auto"]]);
   ctx.mergeModelCatalog({providers: [{provider: "antigravity", available: true,
     models: [
       {id: "gemini-4-carbon", supported_effort_levels: ["xhigh"]},
@@ -201,4 +202,23 @@ test("classifier feedback includes a zero confidence and the fallback reason", a
     fetch:async () => ({ok:true,json:async () => ({suggested_category:"docs",backend:"rules",confidence:0,fallback_reason:"low_confidence"})})
   });
   assert.match(messages[0], /docs .*rules.*confidence 0.*fallback: low_confidence/);
+});
+
+test("Helium and Astra keep provider defaults and supported effort choices", () => {
+  const { window, ctx } = setup();
+  for (const family of ["Gemini", "Antigravity"]) {
+    assert.ok(window.FW_MODEL_CATALOG[family].includes("gemini-helium"));
+    assert.deepEqual([...window.fwModelEfforts(family, "gemini-helium")], ["Auto","Low","Medium","High","XHigh"]);
+  }
+  for (const [provider, level] of [["Codex","medium"], ["Codex API Key","low"]]) {
+    assert.ok(window.FW_MODEL_CATALOG[provider].includes("gpt-6.3-astra"));
+    assert.equal(window.FW_T3_MODEL_CATALOG.find(m => m.provider === provider && m.id === "gpt-6.3-astra").default_effort, level);
+    assert.ok(window.fwModelEfforts(provider, "gpt-6.3-astra").includes("Persistent"));
+  }
+  ctx.mergeModelCatalog({providers:[{provider:"codex",available:true,models:[
+    {id:"gpt-6.3-astra",supported_effort_levels:["low","medium","persistent"]},
+    {id:"future-model",supported_effort_levels:["medium"]}
+  ]}]});
+  assert.ok(window.fwModelEfforts("Codex", "gpt-6.3-astra").includes("Persistent"));
+  assert.ok(window.FW_MODEL_CATALOG.Codex.includes("future-model"));
 });

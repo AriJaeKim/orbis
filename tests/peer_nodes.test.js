@@ -1,0 +1,246 @@
+﻿const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+function mount(hasBackdrop = true) {
+  const calls = [];
+  const controls = {pairing_code:{value:""}, url: {value: "https://peer.test:8444"}, username: {value: "worker"}, password: {value: "test-only"}};
+  const form = {elements: controls};
+  const status = {};
+  const boxes = [{value:"codex", checked:false}, {value:"agy", checked:false}];
+  const share = {querySelectorAll: () => boxes, querySelector: () => ({})};
+  const make = () => ({
+    selectedIndex: 0, setAttribute(k,v) { this[k] = v; }, children: [], append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; },
+  });
+  const panel = make();
+  const settings = make();
+  const button = {}, output = {};
+  const backdrop = {classList:{contains:()=>false}};
+  class MutationObserver { constructor(fn) { backdrop.close = fn; } observe() {} }
+  const list = make();
+  const options = make();
+  const projectForm = {querySelector: key => key === "button" ? {} : options};
+  const selectors = {"[data-options]":options, "[data-projects]":projectForm, "[data-output]":output, "form":form, "[role=status]":status, "[data-share]":share, "[data-linked]":list};
+  const section = {querySelector: key => selectors[key], open:true};
+  const document = {
+    getElementById: id => ({overviewParallelLanesPanel:panel,settingsPageGeneral:settings,settingsBackdrop:hasBackdrop ? backdrop : null})[id],
+    createElement: tag => tag === "details" ? section : {...make(),querySelector:key=>({button,output})[key]}
+  };
+  const window = {
+    __fwActiveChatThreadId:"source", crypto:{randomUUID:() => "uuid"},
+    addEventListener(){}, clearTimeout(){},
+    setTimeout(fn,ms){this.expire=fn;this.ttl=ms;}, setInterval(fn) { this.poll = fn; }
+  };
+  let peers = [];
+  const fetch = async (url, opts) => {
+    calls.push({url,opts});
+    return {ok:true, json:async () => ({
+      pairing_code:"a".repeat(32), expires_in_s:300,
+      projects:[{id:"one",name:"One"},{id:"two",name:"Two"},{id:"old",archived:true}],
+      toggles:{fleet_sharing:{shared_project_ids:["one"]}},
+      delegate:{id:"office.test:worker",state:"completed",summary:"<img>",peer_receipt:{summary:"verified"},transcript:"done"},
+      peers, revoked:false, policy:{local_capabilities:["os:linux","provider:codex"], max_heavy_jobs:2}})};
+  };
+  const filename = path.resolve(__dirname, "../web/assets/peer_nodes.js");
+  vm.runInNewContext(fs.readFileSync(filename, "utf8"), {window, document, fetch, MutationObserver}, {
+    filename, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
+  });
+  assert.equal(panel.children[0],section);
+  return {button, output, backdrop, calls, options, projectForm, status, form, share, boxes, window, section, list, set: rows => {peers = rows;}};
+}
+test("settings without a backdrop skip the close observer", () => {
+  assert.equal(mount(false).backdrop.close, undefined);
+});
+const event = {preventDefault() {}};
+
+test("receiver generates locally and clears on expiry or settings close", async () => {
+  const {button,output,window,calls,backdrop} = mount();
+  await button.onclick();
+  assert.equal(calls[0].url, "/v1/peers/pairing-code");
+  assert.equal(calls[0].opts.method, "POST");
+  assert.equal(output.textContent, "a".repeat(32));
+  assert.equal(window.ttl, 300000);
+  window.expire();
+  assert.equal(output.textContent, "");
+  const pending = button.onclick();
+  backdrop.close();
+  await pending;
+  assert.equal(output.textContent, "");
+});
+test("sender clears the code immediately and omits password credentials", async () => {
+  const {form,calls} = mount();
+  form.elements.pairing_code.value = "b".repeat(32);
+  const pending = form.onsubmit(event);
+  assert.equal(form.elements.pairing_code.value, "");
+  await pending;
+  assert.deepEqual(JSON.parse(calls[0].opts.body), {
+    action:"link", url:"https://peer.test:8444", pairing_code:"b".repeat(32)
+  });
+});
+test("peer login stays on the local API and clears the password immediately", async () => {
+  const {form,calls} = mount();
+  const pending = form.onsubmit(event);
+  assert.equal(form.elements.password.value, "");
+  await pending;
+  assert.equal(calls[0].url, "/v1/peers");
+  assert.equal(calls[0].opts.redirect, "error");
+  assert.deepEqual(JSON.parse(calls[0].opts.body), {action:"link", url:"https://peer.test:8444", username:"worker", password:"test-only"});
+});
+test("live peer data is text only, and offline nodes drop stale workers", async () => {
+  const {window,list,set,calls,status} = mount();
+  const peer = {node_id:"office",port:8444,status:"online",capacity:{ram_pct:22,active_heavy_jobs:1,capabilities:["provider:codex"]},
+    agents:[{id:"<unsafe>",state:"working",model:"model-a"}]};
+  set([peer]);
+  await window.poll();
+  const row = list.children[0];
+  assert.equal(row.children[3].textContent, "<unsafe> · model-a · working");
+  assert.equal(row.children[3].innerHTML, undefined);
+  set([{node_id:"office", status:"login_required"}]);
+  await window.poll();
+  assert.match(list.children[0].children[0].textContent,/Sign in again/);
+  assert.doesNotMatch(JSON.stringify(list),/unsafe/);
+  await list.children[0].children.at(-1).onclick();
+  assert.deepEqual(JSON.parse(calls.at(-1).opts.body),{action:"unlink",node_id:"office"});
+  assert.match(status.textContent, /Remote sign-out unconfirmed/);
+});
+test("sharing sends a partial local_capabilities patch without clobbering unrelated fields", async () => {
+  const {section,share,boxes,calls} = mount();
+  await section.ontoggle();
+  assert.equal(boxes[0].checked,true);
+  boxes[1].checked = true;
+  await share.onsubmit(event);
+  assert.equal(calls.at(-1).url, "/v1/delegation/balance/policy");
+  assert.deepEqual(JSON.parse(calls.at(-1).opts.body),{local_capabilities:["os:linux","provider:codex","provider:agy"]});
+});
+
+test("disabling provider:codex then editing RAM 80->79 keeps provider:codex disabled", async () => {
+  const {section,share,boxes,calls} = mount();
+  await section.ontoggle();
+  assert.equal(boxes[0].checked, true);
+  // Disable provider:codex
+  boxes[0].checked = false;
+  await share.onsubmit(event);
+  const disablePatch = JSON.parse(calls.at(-1).opts.body);
+  assert.deepEqual(disablePatch, {local_capabilities:["os:linux"]});
+
+  // Verify web/index.html persistProEnvPolicyToDaemon sends only gate fields (no local_capabilities)
+  const indexHtml = fs.readFileSync(path.resolve(__dirname, "../web/index.html"), "utf8");
+  const match = indexHtml.match(/async function persistProEnvPolicyToDaemon\(\)[\s\S]*?\n    \}/);
+  assert.ok(match, "persistProEnvPolicyToDaemon must exist in web/index.html");
+  assert.doesNotMatch(match[0], /\.\.\._proEnvPolicyCache/, "must not spread stale full policy cache");
+  assert.match(match[0], /max_ram_pct/, "must patch max_ram_pct");
+  assert.doesNotMatch(match[0], /local_capabilities/, "RAM edit must not overwrite local_capabilities");
+
+  // Simulate daemon merge of both patches in sequence
+  let policy = {max_ram_pct: 80, max_cpu_pct: 85, max_heavy_jobs: 2, local_capabilities: ["os:linux", "provider:codex"]};
+  policy = {...policy, ...disablePatch};
+  const ramPatch = {max_ram_pct: 79, max_cpu_pct: 85, max_heavy_jobs: 2};
+  policy = {...policy, ...ramPatch};
+  assert.equal(policy.max_ram_pct, 79);
+  assert.deepEqual(policy.local_capabilities, ["os:linux"]);
+});
+
+test("read-only handoff and results stay on the local daemon", async () => {
+  const {set, window, list, output, calls} = mount();
+  set([{node_id:"office.test", status:"online", results:true, models:{codex:["model-a"]},
+    capacity:{capabilities:["provider:codex"]},projects:[{id:"one",name:"Library",repoTag:"books"}],
+    agents:[{id:"worker",model:"model-a",state:"completed"}]}]);
+  await window.poll();
+  const nodes = list.children[0].children;
+  assert.ok(nodes.some(el => el.textContent === "Library · books"));
+  await nodes.find(el => el.textContent === "View result").onclick();
+  assert.equal(calls.at(-1).url, "/v1/delegates/office.test:worker");
+  assert.match(output.textContent, /<img>/);
+  assert.match(output.textContent, /done/);
+  assert.match(output.textContent, /verified/);
+  assert.equal(output.innerHTML, undefined);
+  nodes.find(el => el.placeholder).value = "Summarize";
+  await nodes.find(el => el.textContent === "Hand off to Library").onclick();
+  assert.equal(calls.at(-1).url, "/v1/delegates");
+  assert.deepEqual(JSON.parse(calls.at(-1).opts.body), {
+    id:"del_uuid", parent_thread_id:"source", prompt:"Summarize", provider:"codex",
+    model:"model-a", target_node:"office.test", remote_project_id:"one",
+    task_kind:"research",permission_mode:"read_only"
+  });
+});
+
+test("receiver explicitly selects active projects and can revoke all", async () => {
+  const {section, projectForm, options, calls} = mount();
+  await section.ontoggle();
+  const boxes = options.children.map(label => label.children[0]);
+  assert.deepEqual(boxes.map(b => b.checked), [true, false]);
+  boxes[0].checked = false;
+  await projectForm.onsubmit(event);
+  assert.equal(calls.at(-1).url, "/v1/toggles");
+  assert.equal(calls.at(-1).opts.method, "PATCH");
+  assert.deepEqual(JSON.parse(calls.at(-1).opts.body), {fleet_sharing:{shared_project_ids:[]}});
+});
+
+test("polling stops when Peer Nodes is collapsed or the tab is hidden", async () => {
+  const calls = [];
+  const docListeners = {};
+  const panel = {children: [], append(...nodes) { this.children.push(...nodes); }};
+  const make = () => ({
+    selectedIndex: 0, setAttribute(k, v) { this[k] = v; }, children: [],
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; },
+  });
+  const form = {elements: {pairing_code: {value: ""}, password: {value: ""}, url: {value: ""}, username: {value: ""}}};
+  const share = {querySelectorAll: () => [], querySelector: () => ({})};
+  const projectForm = {querySelector: key => key === "button" ? {} : make()};
+  const selectors = {
+    "[data-options]": make(), "[data-projects]": projectForm, "[data-output]": {},
+    "form": form, "[role=status]": {}, "[data-share]": share, "[data-linked]": make(),
+  };
+  const section = {querySelector: key => selectors[key], open: false};
+  const document = {
+    hidden: false,
+    addEventListener(type, fn) { docListeners[type] = fn; },
+    getElementById: id => ({overviewParallelLanesPanel: panel})[id],
+    createElement: tag => tag === "details" ? section : make(),
+  };
+  let started = 0;
+  let stopped = 0;
+  let activeTick = null;
+  const window = {
+    addEventListener() {},
+    clearTimeout() {},
+    fwVisibleInterval(fn) { started++; activeTick = fn; return {fn}; },
+    fwStopInterval() { stopped++; activeTick = null; },
+  };
+  const fetch = async url => {
+    calls.push(url);
+    return {ok: true, json: async () => ({peers: [], projects: [], toggles: {fleet_sharing: {shared_project_ids: []}}, policy: {local_capabilities: []}})};
+  };
+  const filename = path.resolve(__dirname, "../web/assets/peer_nodes.js");
+  vm.runInNewContext(fs.readFileSync(filename, "utf8"), {window, document, fetch}, {
+    filename, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+  });
+  assert.equal(started, 0, "collapsed section must not start polling on mount");
+
+  section.open = true;
+  await section.ontoggle();
+  assert.equal(started, 1);
+  assert.equal(stopped, 0);
+  const peerCallsBeforeHidden = calls.filter(u => u === "/v1/peers").length;
+  assert.equal(peerCallsBeforeHidden, 1);
+
+  document.hidden = true;
+  docListeners.visibilitychange();
+  assert.equal(stopped, 1, "hiding tab must stop polling");
+  assert.equal(activeTick, null);
+
+  document.hidden = false;
+  docListeners.visibilitychange();
+  assert.equal(started, 2, "restoring visible tab while open must resume polling");
+  await activeTick();
+  assert.equal(calls.filter(u => u === "/v1/peers").length, 2);
+
+  section.open = false;
+  await section.ontoggle();
+  assert.equal(stopped, 2, "collapsing section must stop polling");
+  assert.equal(activeTick, null);
+});

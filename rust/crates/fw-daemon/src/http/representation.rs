@@ -88,7 +88,8 @@ pub(super) fn representation_for(
                 )
             }
         }
-        Resource::Approvals | Resource::ApprovalDecide(_) | Resource::Bookmarks | Resource::Skills | Resource::RagTelemetry
+        Resource::Approvals | Resource::ApprovalDecide(_) | Resource::RuntimeRequests
+        | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::Bookmarks | Resource::Skills | Resource::UiTheme | Resource::RagTelemetry
         | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud
         | Resource::DashboardSnapshot
         | Resource::Ready
@@ -104,9 +105,11 @@ pub(super) fn representation_for(
         | Resource::ColabSettings
         | Resource::TokenEconomics
         | Resource::TelemetryResources
+        | Resource::Peers
         | Resource::DelegationBalance
         | Resource::DelegationBalancePolicy
         | Resource::TailscaleStatus
+        | Resource::Doctor
         | Resource::StandaloneCutover
         | Resource::CoachLessons
         | Resource::CoachLessonsPropose
@@ -170,6 +173,8 @@ pub(super) fn representation_for(
         | Resource::PrWatchSettings
         | Resource::PrWatchCreate
         | Resource::PrUnwatch(_)
+        | Resource::PrLinkCreate
+        | Resource::PrUnlink(_)
         | Resource::PrCiLogs(_)
         | Resource::PrCiRerun(_)
         | Resource::SchedulePreview
@@ -200,6 +205,8 @@ pub(super) fn representation_for(
         | Resource::Transcribe
         | Resource::PromptHistory
         | Resource::PromptTrace
+        | Resource::TurnEvents
+        | Resource::TurnSettlement
         | Resource::PromptSteer
         | Resource::ThreadOutput
         | Resource::Projects
@@ -210,6 +217,7 @@ pub(super) fn representation_for(
         | Resource::MemoryFile(_)
         | Resource::WorkspaceTree
         | Resource::LocalMedia
+        | Resource::T3Attachment(_)
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
         | Resource::Live
@@ -232,6 +240,7 @@ pub(super) fn representation_for(
         | Resource::CoreVerify
         | Resource::Grants
         | Resource::AgentRules
+        | Resource::XWatch
         | Resource::LoopsCatalog
         | Resource::LoopsToggle
         | Resource::AutoPolicy

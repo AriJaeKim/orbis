@@ -1,0 +1,419 @@
+//! Journal schema, replay and fencing tests.
+use super::*;
+
+#[test]
+fn durable_turn_restart() {
+    let root = crate::storage::tests::temp_root("turn-restart");
+    std::fs::create_dir_all(&root).unwrap();
+    let db = Journal::open(&root).unwrap();
+    let mut owner = Owner::new().unwrap();
+    for id in ["live", "p"] {
+        if id == "p" {
+            // Simulate a recycled PID from a prior daemon.
+            owner.start_s = Some(1);
+        }
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO turns(prompt_id,thread_id,provider,model,status,started_at,updated_at,error,reply_id,owner) VALUES(?,'t','test','m','running','s','s',NULL,NULL,?)",
+                params![id, serde_json::to_string(&owner).unwrap()],
+            )
+            .unwrap();
+    }
+    drop(db);
+    let reopened = Journal::open(&root).unwrap();
+    assert_eq!(reopened.lookup("live").unwrap()["status"], "running");
+    let turn = reopened.lookup("p").unwrap();
+    assert_eq!(turn["status"], "interrupted");
+    assert_eq!(turn["error"], "daemon_restarted");
+}
+
+#[test]
+fn concurrent_first_open_and_terminal_updates() {
+    let root = crate::storage::tests::temp_root("turn-peers");
+    std::fs::create_dir_all(&root).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for peer in ["dev", "prod"] {
+            let (root, barrier) = (&root, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                let journal = Arc::new(Journal::open(root).unwrap());
+                let owner = serde_json::to_string(&Owner::new().unwrap()).unwrap();
+                for n in 0..32 {
+                    let id = format!("{peer}-{n}");
+                    journal
+                        .0
+                        .lock()
+                        .unwrap()
+                        .execute(
+                            "INSERT INTO turns(prompt_id,status,started_at,updated_at,owner)
+                         VALUES(?,'running','s','s',?)",
+                            params![id, owner],
+                        )
+                        .unwrap();
+                    let mut run = Running {
+                        journal: journal.clone(),
+                        id,
+                        owner: owner.clone(),
+                        finished: false,
+                        reply_id: None,
+                    };
+                    run.update("completed", None);
+                    assert!(run.finished);
+                }
+            });
+        }
+    });
+    let journal = Journal::open(&root).unwrap();
+    let db = journal.0.lock().unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM turns WHERE status='completed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 64);
+    assert_eq!(
+        db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
+}
+
+#[test]
+fn legacy_upgrade_isolates_corrupt_owner() {
+    let root = crate::storage::tests::temp_root("turn-legacy");
+    std::fs::create_dir_all(&root).unwrap();
+    let db = Connection::open(root.join("prompt-turns.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE turns(prompt_id TEXT PRIMARY KEY, thread_id TEXT, provider TEXT,
+        model TEXT, status TEXT NOT NULL, started_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        error TEXT, reply_id TEXT, owner TEXT NOT NULL);
+        INSERT INTO turns(prompt_id,status,started_at,updated_at,owner) VALUES
+        ('done','completed','s','s','bad'),('broken','running','s','s','{');",
+    )
+    .unwrap();
+    drop(db);
+    let journal = Journal::open(&root).unwrap();
+    assert_eq!(journal.lookup("done").unwrap()["status"], "completed");
+    assert_eq!(journal.lookup("broken").unwrap()["status"], "interrupted");
+    assert_eq!(
+        journal
+            .0
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        TURNS_USER_VERSION
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn redirected_turn_files_fail_closed() {
+    use crate::storage::tests::{RedirectGuard, temp_root};
+    let root = temp_root("turn-link");
+    let target = temp_root("turn-target");
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let link = root.join(format!("prompt-turns.sqlite3{suffix}"));
+        let _redirect = RedirectGuard::new(link, &target);
+        assert!(Journal::open(&root).is_err());
+        assert!(!root.join("prompt-turns.sqlite3").is_file());
+    }
+}
+
+#[cfg(test)]
+mod attempt_tests {
+    use super::*;
+
+    fn journal(name: &str) -> (std::path::PathBuf, Arc<Journal>) {
+        let root = crate::storage::tests::temp_root(name);
+        std::fs::create_dir_all(&root).unwrap();
+        let journal = Arc::new(Journal::open(&root).unwrap());
+        (root, journal)
+    }
+
+    fn request() -> ResolvedPromptRequest {
+        ResolvedPromptRequest {
+            prompt: "hello".into(),
+            provider: "test".into(),
+            model: Some("m".into()),
+            effort: None,
+            project: None,
+            attachments: Vec::new(),
+            history: Vec::new(),
+            prompt_id: None,
+            permission_mode: None,
+        }
+    }
+
+    fn status(journal: &Journal, id: &str) -> (String, Option<String>) {
+        let turn = journal.lookup(id).unwrap();
+        (
+            turn["status"].as_str().unwrap().to_owned(),
+            turn["error"].as_str().map(str::to_owned),
+        )
+    }
+
+    fn body(response: &Response) -> Value {
+        serde_json::from_slice(&response.body).unwrap()
+    }
+
+    #[test]
+    fn accepted_then_running_then_each_terminal_state_is_final() {
+        let (_root, journal) = journal("turn-states");
+        for (id, code, terminal) in [
+            ("ok", None, "completed"),
+            ("bad", Some("prompt_failed"), "failed"),
+            ("stop", Some("prompt_cancelled"), "cancelled"),
+        ] {
+            let mut run = journal.start(id, Some("t"), &request(), None).unwrap();
+            assert_eq!(status(&journal, id).0, "accepted");
+            assert!(open_status(&journal.lookup(id).unwrap()["status"]));
+            run.launch().unwrap();
+            assert_eq!(status(&journal, id).0, "running");
+            // A second launch has no accepted row to move.
+            assert_eq!(run.launch().unwrap_err().status, 409);
+            let response = match code {
+                None => json_response(200, &json!({"ok":true})),
+                Some(code) => error(500, code),
+            };
+            let late = Running {
+                journal: journal.clone(),
+                id: id.into(),
+                owner: run.owner.clone(),
+                finished: false,
+                reply_id: Some("late".into()),
+            };
+            run.finish(&response, false);
+            assert_eq!(status(&journal, id), (terminal.into(), code.map(str::to_owned)));
+            assert!(!open_status(&journal.lookup(id).unwrap()["status"]));
+            // The same owner writing again after a terminal state changes nothing.
+            let mut late = late;
+            late.update("completed", None);
+            assert!(!late.finished);
+            late.update("failed", Some("worker_aborted"));
+            late.finished = true;
+            let turn = journal.lookup(id).unwrap();
+            assert_eq!(turn["status"], terminal);
+            assert_eq!(turn["reply_id"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn replay_of_an_attempt_that_ended_without_a_result_is_not_ok() {
+        let (_root, journal) = journal("turn-replay-failed");
+        let sent = payload_sha256(&json!({"prompt":"hello","prompt_id":"p"}));
+        let mut run = journal.start("p", Some("t"), &request(), Some(&sent)).unwrap();
+        // Open attempts answer the early check. Closed ones do not.
+        let open = journal.open_replay("p", Some("t"), &sent).unwrap();
+        assert_eq!((open.status, body(&open)["ok"].clone()), (202, json!(true)));
+        assert_eq!(journal.open_replay("p", Some("t"), "other").unwrap().status, 409);
+        assert!(journal.open_replay("absent", Some("t"), &sent).is_none());
+        run.launch().unwrap();
+        run.finish(&error(502, "provider_failed"), false);
+        assert_eq!(status(&journal, "p").0, "failed");
+        assert!(journal.open_replay("p", Some("t"), &sent).is_none());
+        let refused = journal.start("p", Some("t"), &request(), Some(&sent)).err().unwrap();
+        assert!(!refused.duplicate);
+        let replay = body(&refused.response);
+        assert_eq!((&replay["ok"], &replay["phase"], &replay["replayed"]), (&json!(false), &json!("failed"), &json!(true)));
+    }
+
+    #[test]
+    fn same_payload_replays_and_different_payload_conflicts() {
+        let (_root, journal) = journal("turn-replay");
+        let first = payload_sha256(&json!({"prompt":"hello","prompt_id":"p","thread_id":"t"}));
+        // Key order is not part of the payload.
+        let same = payload_sha256(&json!({"thread_id":"t","prompt_id":"p","prompt":"hello"}));
+        let other = payload_sha256(&json!({"prompt":"bye","prompt_id":"p","thread_id":"t"}));
+        assert_eq!(first, same);
+        assert_ne!(first, other);
+        assert_eq!(first.len(), 64);
+        let refused = |thread, payload| journal.start("p", thread, &request(), payload).err().unwrap();
+
+        let mut run = journal.start("p", Some("t"), &request(), Some(&first)).unwrap();
+        let replay = journal.start("p", Some("t"), &request(), Some(&same)).err().unwrap().response;
+        assert_eq!(replay.status, 202);
+        assert_eq!(
+            body(&replay),
+            json!({"schema_version":SCHEMA_VERSION,"ok":true,"accepted":true,"replayed":true,"prompt_id":"p","thread_id":"t","phase":"accepted"})
+        );
+        // The replay did not launch or re-own the attempt.
+        assert_eq!(status(&journal, "p").0, "accepted");
+        run.launch().unwrap();
+        run.finish(&json_response(200, &json!({"ok":true})), false);
+        let replay = journal.start("p", Some("t"), &request(), Some(&first)).err().unwrap().response;
+        assert_eq!((replay.status, body(&replay)["phase"].clone()), (202, json!("completed")));
+
+        for (thread, payload, code) in [
+            (Some("t"), Some(other.as_str()), "prompt_id_conflict"),
+            (Some("u"), Some(first.as_str()), "prompt_id_conflict"),
+            (Some("t"), None, "prompt_id_already_used"),
+        ] {
+            let conflict = journal.start("p", thread, &request(), payload).err().unwrap().response;
+            assert_eq!(conflict.status, 409);
+            assert_eq!(body(&conflict)["error"]["code"], code);
+        }
+        assert_eq!(status(&journal, "p").0, "completed");
+        // After a completed attempt every caller is refused. After a failed one a
+        // synchronous caller may retry, as before.
+        assert!(refused(Some("t"), Some(&first)).duplicate);
+        assert!(refused(Some("t"), Some(&other)).duplicate);
+        assert!(!refused(Some("t"), None).duplicate);
+        drop(journal.start("lost", Some("t"), &request(), Some(&first)).unwrap());
+        assert_eq!(status(&journal, "lost"), ("failed".into(), Some("worker_aborted".into())));
+        let retry = journal.start("lost", Some("t"), &request(), Some(&first)).err().unwrap();
+        assert_eq!((retry.response.status, retry.duplicate), (202, false));
+        // A row stored without a digest cannot prove a match.
+        drop(journal.start("bare", Some("t"), &request(), None).unwrap());
+        let conflict = journal.start("bare", Some("t"), &request(), Some(&first)).err().unwrap().response;
+        assert_eq!(body(&conflict)["error"]["code"], "prompt_id_conflict");
+    }
+
+    #[test]
+    fn stale_owner_cannot_launch_or_finish_another_owners_attempt() {
+        let (_root, journal) = journal("turn-fence");
+        let mut run = journal.start("p", Some("t"), &request(), None).unwrap();
+        let stale = |journal: &Arc<Journal>| Running {
+            journal: journal.clone(),
+            id: "p".into(),
+            owner: serde_json::to_string(&Owner::new().unwrap()).unwrap(),
+            finished: false,
+            reply_id: Some("stale".into()),
+        };
+        let mut other = stale(&journal);
+        assert_eq!(other.launch().unwrap_err().status, 409);
+        other.update("completed", None);
+        assert!(!other.finished);
+        other.finished = true;
+        assert_eq!(status(&journal, "p").0, "accepted");
+        run.launch().unwrap();
+        // Dropping a stale handle must not fail the live owner's attempt.
+        drop(stale(&journal));
+        assert_eq!(status(&journal, "p").0, "running");
+        run.finish(&json_response(200, &json!({"ok":true})), false);
+        let turn = journal.lookup("p").unwrap();
+        assert_eq!((turn["status"].clone(), turn["reply_id"].clone()), (json!("completed"), Value::Null));
+    }
+
+    #[test]
+    fn startup_keeps_live_owners_and_closes_dead_ones() {
+        let (root, journal) = journal("turn-reconcile");
+        let live = serde_json::to_string(&Owner::new().unwrap()).unwrap();
+        let mut gone = Owner::new().unwrap();
+        gone.start_s = Some(1);
+        let gone = serde_json::to_string(&gone).unwrap();
+        for (id, state, owner) in [
+            ("live-accepted", "accepted", &live),
+            ("live-running", "running", &live),
+            ("dead-accepted", "accepted", &gone),
+            ("dead-running", "running", &gone),
+            ("dead-completed", "completed", &gone),
+            ("dead-cancelled", "cancelled", &gone),
+        ] {
+            journal.0.lock().unwrap().execute(
+                "INSERT INTO turns(prompt_id,status,started_at,updated_at,owner) VALUES(?,?,'s','s',?)",
+                params![id, state, owner],
+            ).unwrap();
+        }
+        drop(journal);
+        let journal = Journal::open(&root).unwrap();
+        for (id, state, code) in [
+            ("live-accepted", "accepted", None),
+            ("live-running", "running", None),
+            ("dead-accepted", "interrupted", Some("pre_launch_abandoned")),
+            ("dead-running", "interrupted", Some("daemon_restarted")),
+            ("dead-completed", "completed", None),
+            ("dead-cancelled", "cancelled", None),
+        ] {
+            assert_eq!(status(&journal, id), (state.into(), code.map(str::to_owned)), "{id}");
+        }
+    }
+
+    /// Statements copied from the v1 binary: its table, insert, update and read.
+    const V1_CREATE: &str = "CREATE TABLE turns(prompt_id TEXT PRIMARY KEY, thread_id TEXT,
+        provider TEXT, model TEXT, status TEXT NOT NULL, started_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL, error TEXT, reply_id TEXT, owner TEXT NOT NULL);
+        PRAGMA user_version=1;";
+    const V1_INSERT: &str = "INSERT INTO turns(prompt_id, thread_id, provider, model, status, started_at, updated_at, owner)
+        VALUES(?1,?2,?3,?4,'running',?5,?5,?6) ON CONFLICT(prompt_id) DO NOTHING";
+    const V1_UPDATE: &str = "UPDATE turns SET status=?, error=?, reply_id=?, updated_at=?
+        WHERE prompt_id=? AND status='running'";
+
+    #[test]
+    fn v1_database_upgrades_additively_and_v1_statements_still_work() {
+        let root = crate::storage::tests::temp_root("turn-v1-upgrade");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("prompt-turns.sqlite3");
+        let live = serde_json::to_string(&Owner::new().unwrap()).unwrap();
+        let v1 = Connection::open(&path).unwrap();
+        v1.execute_batch(V1_CREATE).unwrap();
+        v1.execute(V1_INSERT, params!["old", "t", "test", "m", "s", live]).unwrap();
+        drop(v1);
+
+        let journal = Arc::new(Journal::open(&root).unwrap());
+        {
+            let db = journal.0.lock().unwrap();
+            let columns: Vec<String> = db
+                .prepare("SELECT name FROM pragma_table_info('turns')").unwrap()
+                .query_map([], |row| row.get(0)).unwrap()
+                .collect::<rusqlite::Result<_>>().unwrap();
+            assert_eq!(
+                columns,
+                ["prompt_id", "thread_id", "provider", "model", "status", "started_at",
+                 "updated_at", "error", "reply_id", "owner", "payload_sha256", "launched_at"]
+            );
+            assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), TURNS_USER_VERSION);
+        }
+        // The v1 row survives with empty new columns and stays running for its live owner.
+        assert_eq!(status(&journal, "old").0, "running");
+        let mut new = journal.start("new", Some("t"), &request(), Some("digest")).unwrap();
+        new.launch().unwrap();
+        drop(journal);
+
+        // A v1 binary opens the upgraded file: it skips creation, writes with its
+        // own column list, reads by name and never lowers the version.
+        let old = Connection::open(&path).unwrap();
+        let version: i64 = old.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_ne!(version, 0);
+        assert_eq!(old.execute(V1_INSERT, params!["v1", "t", "test", "m", "s", live]).unwrap(), 1);
+        assert_eq!(old.execute(V1_UPDATE, params!["completed", None::<String>, "r", "u", "v1"]).unwrap(), 1);
+        assert_eq!(old.execute(V1_UPDATE, params!["completed", None::<String>, "r", "u", "old"]).unwrap(), 1);
+        let read: (String, Option<String>) = old
+            .query_row("SELECT * FROM turns WHERE prompt_id='new'", [], |row| {
+                Ok((row.get("status")?, row.get("error")?))
+            })
+            .unwrap();
+        assert_eq!(read, ("running".into(), None));
+        drop(old);
+
+        // Reopening with the current binary keeps the version and every row.
+        let journal = Journal::open(&root).unwrap();
+        assert_eq!(status(&journal, "v1").0, "completed");
+        assert_eq!(status(&journal, "old").0, "completed");
+        let db = journal.0.lock().unwrap();
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), TURNS_USER_VERSION);
+        assert_eq!(db.query_row("SELECT count(*) FROM turns", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
+        drop(db);
+        drop(new);
+    }
+
+    #[test]
+    fn newer_version_is_never_lowered() {
+        let root = crate::storage::tests::temp_root("turn-newer");
+        std::fs::create_dir_all(&root).unwrap();
+        drop(Journal::open(&root).unwrap());
+        let db = Connection::open(root.join("prompt-turns.sqlite3")).unwrap();
+        db.execute_batch("ALTER TABLE turns ADD COLUMN future TEXT; PRAGMA user_version=7;").unwrap();
+        drop(db);
+        let journal = Arc::new(Journal::open(&root).unwrap());
+        assert_eq!(
+            journal.0.lock().unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(),
+            7
+        );
+        journal.start("p", None, &request(), None).unwrap().launch().unwrap();
+    }
+}

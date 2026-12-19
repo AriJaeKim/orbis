@@ -50,20 +50,29 @@ fn dashboard_engine_apply_round_trips_and_rejects_form_data() {
         ("max_ram_pct", json!(96)),
         ("max_ram_pct", json!(80.5)),
         ("max_ram_pct", json!("80")),
+        ("max_open_prs", json!(30)),
     ] {
         let mut bad = body.clone();
         bad["engine_settings"]["slot_refill"][key] = value;
         assert_eq!(send(&bad).status, 400);
         assert_eq!(store.load().unwrap(), saved);
     }
-    for (max, ram) in [(json!(2), 10), (json!(100_000), 95), (Value::Null, 90)] {
+    for (max, ram, open_prs) in [
+        (json!(2), 10, json!(1)),
+        (json!(100_000), 95, json!(30)),
+        (json!(4), 85, json!(100)),
+        (Value::Null, 90, Value::Null),
+    ] {
+        body["engine_settings"]["limits"]["max_open_prs"] = open_prs.clone();
         let refill = &mut body["engine_settings"]["slot_refill"];
         refill["max_active_streams"] = max.clone();
         refill["max_ram_pct"] = json!(ram);
         assert_eq!(send(&body).status, 200);
-        let loaded = json!(store.load().unwrap().engine_settings.unwrap().slot_refill);
+        let saved_engine = store.load().unwrap().engine_settings.unwrap();
+        let loaded = json!(saved_engine.slot_refill);
         assert_eq!(loaded["max_active_streams"], max);
         assert_eq!(loaded["max_ram_pct"], ram);
+        assert_eq!(json!(saved_engine.limits.max_open_prs), open_prs);
     }
     body["engine_settings"]["disk_free_gb"] = Value::Null;
     assert_eq!(send(&body).status, 200);
@@ -269,6 +278,7 @@ fn maximize_usage_pacing_routes_compute_glide_and_preserve_unknown() {
             "{plan}"
         );
         let rows = view["pace_models"].as_array().unwrap();
+        assert!(rows.iter().any(|r| r["provider"] == "qwen4" && r["tier"] == "light"));
         let burn = |id: &str| rows.iter().find(|r| r["model"] == id).unwrap()["burn_mode"].clone();
         assert_eq!(burn("gpt-6.2-sol"), false);
         assert_eq!(burn("gpt-6-luna"), true);

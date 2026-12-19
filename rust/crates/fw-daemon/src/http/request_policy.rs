@@ -4,9 +4,12 @@ use super::*;
 
 pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
     match res {
-        Resource::ApprovalDecide(_) | Resource::TeamInvite | Resource::TeamRole => "POST",
+        Resource::ApprovalDecide(_) | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::TeamInvite | Resource::TeamRole => "POST",
+        Resource::RuntimeRequests => "GET, HEAD, POST",
         Resource::Bookmarks | Resource::Skills => "GET, HEAD, PUT",
+        Resource::UiTheme => "GET, HEAD, PATCH",
         Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => ALLOW,
+        Resource::Peers => "GET, POST",
         Resource::DelegationBalancePolicy => "PUT",
         Resource::Health
         | Resource::Capabilities
@@ -24,6 +27,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::TelemetryResources
         | Resource::DelegationBalance
         | Resource::TailscaleStatus
+        | Resource::Doctor
         | Resource::StandaloneCutover
         | Resource::CoachLessons
         | Resource::ModelCatalog
@@ -44,11 +48,14 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::Healthz
         | Resource::PromptHistory
         | Resource::PromptTrace
+        | Resource::TurnEvents
+        | Resource::TurnSettlement
         | Resource::ThreadOutput
         | Resource::ThreadTail(_)
         | Resource::LocalLlmStatus
         | Resource::WorkspaceTree
         | Resource::LocalMedia
+        | Resource::T3Attachment(_)
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
         | Resource::Live
@@ -99,7 +106,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::LocalLlmConfig => "PUT",
         Resource::McpConfigs => "GET",
         Resource::McpServers => "POST",
-        Resource::McpServer(_) => "DELETE",
+        Resource::McpServer(_) => "PATCH, DELETE",
         Resource::DispatchLedger => DISPATCH_LEDGER_ALLOW,
         Resource::FilePolicy => "GET, POST",
         Resource::FileSession => "GET",
@@ -190,8 +197,9 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::HookTimerLogs(_) | Resource::ScheduleArtifact(..) => ALLOW,
         Resource::WakeInbox | Resource::PrWatches | Resource::PrCiLogs(_) => ALLOW,
         Resource::PrWatchSettings => "PUT",
-        Resource::PrWatchCreate | Resource::PrCiRerun(_) => "POST",
-        Resource::PrUnwatch(_) => "DELETE",
+        Resource::XWatch => "GET, HEAD, PATCH",
+        Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_) => "POST",
+        Resource::PrUnwatch(_) | Resource::PrUnlink(_) => "DELETE",
     }
 }
 
@@ -204,8 +212,13 @@ pub(super) fn method_carries_body(method: &str) -> bool {
 pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
     match res {
         Resource::ApprovalDecide(_) => crate::approval_inbox::MAX_APPROVAL_DECIDE_BODY_BYTES,
+        Resource::RuntimeRequests | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) => {
+            crate::approval_inbox::MAX_RUNTIME_REQUEST_BODY_BYTES
+        }
         Resource::TeamInvite | Resource::TeamRole => crate::team_collab::MAX_BODY_BYTES,
         Resource::Bookmarks => crate::backlog_bookmarks::MAX_BODY_BYTES,
+        Resource::UiTheme => crate::ui_theme::MAX_BODY_BYTES,
+        Resource::Peers => MAX_BODY_BYTES,
         Resource::DelegationBalancePolicy => crate::workload_balancer::MAX_POLICY_BYTES,
         Resource::ModelRefresh => crate::model_catalog_routes::MAX_MODEL_REFRESH_BODY_BYTES,
         Resource::DispatchEvaluate | Resource::DispatchT3 => MAX_DISPATCH_EVAL_BODY_BYTES,
@@ -237,7 +250,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::T3Threads | Resource::T3Send(_) => crate::t3_chat::MAX_BODY,
         Resource::ThreadHandoff(_) => MAX_HANDOFF_EXPORT_BODY_BYTES,
         Resource::ImportHandoff => crate::handoff_budget::HANDOFF_BYTE_CAP as usize,
-        Resource::McpServers => crate::mcp_manager::MAX_BODY_BYTES,
+        Resource::McpServers | Resource::McpServer(_) => crate::mcp_manager::MAX_BODY_BYTES,
         Resource::LocalLlmConfig => crate::local_llm::MAX_CONFIG_BYTES,
         Resource::LocalLlmStatus | Resource::LocalLlmStart | Resource::LocalLlmStop => 0,
         Resource::WebPrompt => {
@@ -252,7 +265,10 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::HooksToggle => MAX_HOOKS_TOGGLE_BODY_BYTES,
         Resource::HooksConfig | Resource::HooksCustom => MAX_HOOKS_EDIT_BODY_BYTES,
         Resource::Clarify => crate::clarify::MAX_CLARIFY_BODY_BYTES,
-        Resource::Attachments | Resource::Transcribe => {
+        // A photo is base64 JSON far above the plain prompt cap. Without an uploads
+        // directory the route answers 503 uploads_unavailable, never a false 413.
+        Resource::Attachments => MAX_PROMPT_WITH_IMAGES_BODY_BYTES,
+        Resource::Transcribe => {
             if web_host_uploads {
                 MAX_PROMPT_WITH_IMAGES_BODY_BYTES
             } else {
@@ -292,6 +308,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::Cores => crate::cores::LIMIT,
         Resource::Grants => crate::grants::MAX_BODY_BYTES,
         Resource::AgentRules => crate::agent_rules::MAX_BODY_BYTES,
+        Resource::XWatch => crate::x_watch::MAX_BODY_BYTES,
         Resource::LoopsToggle => MAX_LOOPS_TOGGLE_BODY_BYTES,
         Resource::AutoPolicy => MAX_AUTO_POLICY_BODY_BYTES,
         Resource::AutoClassify => MAX_AUTO_CLASSIFY_BODY_BYTES,
@@ -310,9 +327,37 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::DeviceScreenshot(_) | Resource::DeviceAction(_) => MAX_DEVICE_BODY_BYTES,
         Resource::PreviewOpen | Resource::PreviewScreenshot => MAX_PREVIEW_BODY_BYTES,
         Resource::PreviewHtmlValidate => crate::html_render_safety::MAX_PAGE_BYTES as usize,
-        Resource::PrWatchSettings | Resource::PrWatchCreate | Resource::PrCiRerun(_) => {
+        Resource::PrWatchSettings
+        | Resource::PrWatchCreate
+        | Resource::PrLinkCreate
+        | Resource::PrCiRerun(_) => {
             MAX_PR_WATCH_BODY_BYTES
         }
         _ => MAX_BODY_BYTES,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 1.2 MB photo as a base64 `data_url` JSON body.
+    const PHOTO_UPLOAD_BODY_BYTES: usize = 1_200_000 / 3 * 4 + 256;
+
+    #[test]
+    fn request_policy_attachment_cap_fits_a_photo_with_or_without_an_uploads_dir() {
+        for uploads in [true, false] {
+            let cap = max_body_bytes_for(Resource::Attachments, uploads);
+            assert_eq!(cap, MAX_PROMPT_WITH_IMAGES_BODY_BYTES);
+            assert!(cap > PHOTO_UPLOAD_BODY_BYTES);
+        }
+    }
+
+    #[test]
+    fn request_policy_keeps_text_only_caps_for_prompt_and_transcribe_without_uploads() {
+        for res in [Resource::WebPrompt, Resource::Transcribe] {
+            assert_eq!(max_body_bytes_for(res, false), MAX_PROMPT_BODY_BYTES);
+            assert_eq!(max_body_bytes_for(res, true), MAX_PROMPT_WITH_IMAGES_BODY_BYTES);
+        }
     }
 }

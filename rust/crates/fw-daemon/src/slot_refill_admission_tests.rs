@@ -3,6 +3,29 @@ use crate::runner::{AgentRunner, SessionService, StubAgentRunner, StubBehavior};
 use crate::threads::ThreadStore;
 use std::sync::Arc;
 
+#[test]
+fn never_hold_skips_only_meter_pacing_across_aliases() {
+    for mode in ["never_hold", "never_hold_slow"] {
+        check_meter_bypass(mode);
+    }
+}
+
+fn check_meter_bypass(mode: &str) {
+    let bypass = json!({"provider_pacing_modes":{"openai":mode}});
+    let mut paced = normal();
+    paced["meters"]["codex"]["pacing_mode"] = json!("slow");
+    assert_eq!(pacing_gate(&paced, &json!({}), "codex"), ProviderGateDecision::StepDown);
+    assert_eq!(pacing_gate(&paced, &bypass, "codex"), ProviderGateDecision::Allow);
+    paced["meters"]["codex"]["pacing_mode"] = json!("hold");
+    assert_eq!(pacing_gate(&paced, &bypass, "codex"), ProviderGateDecision::Allow);
+    paced["meters"]["codex"]["hold"] = json!(true);
+    assert_eq!(pacing_gate(&paced, &bypass, "codex"), ProviderGateDecision::Hold);
+    assert_eq!(pacing_gate(&json!({}), &bypass, "codex"), ProviderGateDecision::Hold);
+    paced["meters"]["codex"]["hold"] = json!(false);
+    paced["provider_pacing_modes"]["codex"] = json!("hold");
+    assert_eq!(pacing_gate(&paced, &bypass, "codex"), ProviderGateDecision::Hold);
+}
+
 fn queued(dir: &Path) -> (crate::backlog::Ledger, Connection, String, String) {
     let mut ledger = crate::backlog::Ledger::open(dir).unwrap();
     let id = ledger
@@ -126,7 +149,7 @@ fn slot_refill_routes_before_git_and_shares_probe_limit_across_refresh() {
     t.default_schedule_model = Some("unknown-model".into());
     let mut denied = Routes::new(&dir, &t, &status, None);
     let scan = |routes: &mut Routes| {
-        local(&dir, &t, &json!({}), &status, Some(0), Some(40.), routes)
+        local(&dir, &t, &json!({}), &status, Some(0), Some(40.), None, routes)
             .unwrap()
             .candidates
     };
@@ -143,6 +166,7 @@ fn slot_refill_routes_before_git_and_shares_probe_limit_across_refresh() {
         &status,
         Some(0),
         Some(40.),
+        None,
         &mut allowed,
     )
     .unwrap();
@@ -158,6 +182,7 @@ fn slot_refill_routes_before_git_and_shares_probe_limit_across_refresh() {
         &status,
         Some(0),
         Some(40.),
+        None,
         &mut allowed,
     )
     .unwrap();
@@ -353,7 +378,12 @@ fn slot_refill_reloads_policy_before_approving_prepared_prompt() {
 
 #[test]
 fn slot_refill_rechecks_locked_concurrency_and_ram_limits() {
-    for expected in ["stream_limit", "ram_guard"] {
+    use crate::execution_journal::{Admission, Ticket, tests::t3_assignment, worker};
+    for (expected, slow, journal) in [
+        ("stream_limit", false, false), ("ram_guard", false, false),
+        ("stream_limit", true, false), ("stream_limit", true, true),
+        ("occupancy_unavailable", true, true),
+    ] {
         let root = crate::storage::tests::TempDir::new("refill-tighten");
         let dir = root.path().join("daemon");
         let (_ledger, _, _, _) = queued(&dir);
@@ -372,14 +402,30 @@ fn slot_refill_rechecks_locked_concurrency_and_ram_limits() {
         tick(&dir, &normal(), Some(epoch_now()), || {
             samples += 1;
             if samples == 2 {
-                if expected == "stream_limit" {
+                if slow {
+                    let patch = serde_json::from_value(json!({"provider_pacing":{
+                        "codex":{"mode":"never_hold_slow"}, "claude":{"mode":"never_hold_slow"},
+                        "gemini":{"mode":"never_hold_slow"}
+                    }})).unwrap();
+                    store.apply_patch(&patch, 456).unwrap();
+                } else if expected == "stream_limit" {
                     engine["limits"]["max_concurrent_agents"] = json!(1);
                 } else {
                     engine["slot_refill"]["max_ram_pct"] = json!(35);
                 }
                 apply(&engine);
+                if journal {
+                    if expected == "stream_limit" {
+                        let Admission::New(ticket) = Ticket::begin_submitted(
+                            &dir, worker::SCOPE, "busy", &"review", "busy", None,
+                        ).unwrap() else { panic!("expected new worker") };
+                        assert!(ticket.assign(t3_assignment(false)).unwrap());
+                    } else {
+                        fs::write(dir.join("execution-journal.json"), b"{").unwrap();
+                    }
+                }
             }
-            Some(1)
+            Some(usize::from(!journal))
         }, Some(&svc), || Some(40.)).unwrap();
         let doc: Value = serde_json::from_slice(&fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
         assert_eq!(doc["summary"]["dispatch_status"], expected);
@@ -448,6 +494,7 @@ fn slot_refill_configured_disable_overrides_healthy_meter() {
             crate::auto_policy::AutoPolicyStore::new(&dir),
             json!({"codex":{"enabled":enabled}}),
         );
+        runtime.sample_heavy = || Some(0);
         super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(0),
             Some(&svc), || Some(40.)).unwrap();
         assert_eq!(runner.recorded_runs().len(), usize::from(enabled));

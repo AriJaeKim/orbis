@@ -7,11 +7,7 @@
 //! Safety invariants:
 //! - **Fail-closed telemetry:** missing, `ok: false`, stale, expired, demo, or
 //!   out-of-range meters are never coerced to `0%`.
-//! - **5-hour 85% review reserve:** non-review tasks (`implementation`, `fix`,
-//!   `mechanical`, `research`) hold any metered provider with `session_pct >= 85%`
-//!   (`session_review_reserve`); review-class tasks can use the reserve. A verified
-//!   pre-reset burn window lifts the default reserve and 99% cap. Configured hard
-//!   caps, explicit holds and 100% exhaustion still block work.
+//! - Workers stop at 85% on either window, including reviews and burn windows.
 //! - **Blind review isolation:** when `task_kind == blind_review`,
 //!   `author_provider` is required (held with `missing_author_provider` when
 //!   omitted or `null`), and `author_provider` is never recommended or used as
@@ -54,9 +50,8 @@ use serde_json::Value;
 /// Maximum JSON request body size accepted by `POST /v1/dispatch/evaluate` (16 KiB).
 pub const MAX_DISPATCH_EVAL_BODY_BYTES: usize = 16 * 1024;
 
-/// 5-hour session utilization percent at or above which non-review tasks hold a
-/// metered provider to preserve headroom for reviews and verification.
-pub const SESSION_REVIEW_RESERVE_PCT: f64 = 85.0;
+/// Worker quota is independent of the requesting session.
+pub const WORKER_CAP_PCT: f64 = 85.0;
 
 /// Hard session/weekly utilization cap matching Fleet Watch's 99% hold ceiling.
 pub const HARD_CAP_PCT: f64 = 99.0;
@@ -116,6 +111,8 @@ pub struct DispatchEvalRequest {
     pub scope_size: Option<ScopeSize>,
     #[serde(default, alias = "author")]
     pub author_provider: Option<ProviderKind>,
+    #[serde(default, alias = "reviewer_provider", skip_serializing_if = "Option::is_none")]
+    pub reviewer_family: Option<ProviderKind>,
     #[serde(default)]
     pub touched_paths: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -696,7 +693,7 @@ fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) 
         return MeterReading::Unusable("unknown_telemetry");
     }
 
-    let limit_reached = meter
+    let limit_reached = meter["limit_reached"] == true || meter
         .get("limit_reached")
         .and_then(Value::as_str)
         .map(str::trim)
@@ -707,6 +704,25 @@ fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) 
         weekly: weekly_pct,
         limit_reached,
     }
+}
+
+fn worker_caps(providers: &Value, provider: ProviderKind) -> (f64, f64) {
+    let (session, weekly) = provider_caps(providers, provider);
+    let effective = |cap: Option<f64>| cap.unwrap_or(WORKER_CAP_PCT).min(WORKER_CAP_PCT);
+    (effective(session), effective(weekly))
+}
+
+pub(crate) fn worker_capped(status: &Value, providers: &Value, name: &str, now: DateTime<Utc>) -> bool {
+    ProviderKind::ALL.into_iter().filter(|p| p.has_weekly_quota())
+        .find(|p| crate::web_host_routes::provider_name_aliases(p.as_str()).contains(&name))
+        .is_some_and(|kind| is_demo_object(status) || match read_cloud_meter(status, kind, now) {
+            MeterReading::Unusable(_) => true,
+            MeterReading::Known { session, weekly, limit_reached } => {
+                let (five_cap, week_cap) = worker_caps(providers, kind);
+                limit_reached || session.is_some_and(|w| w.pct >= five_cap)
+                    || weekly.is_some_and(|w| w.pct >= week_cap)
+            }
+        })
 }
 
 pub(crate) fn known_quota_exhausted(
@@ -979,15 +995,14 @@ pub(crate) fn evaluate_for_tier(
     let missing_author_provider =
         req.task_kind == TaskKind::BlindReview && req.author_provider.is_none();
 
-    let exclude_claude = selection.policy.is_none_or(|p| p.claude_ml_context_isolation)
-        && (req.has_ml_context()
-            || selection.policy.and_then(|p| p.task.as_ref()).is_some_and(DispatchEvalRequest::has_ml_context));
+    let ml = req.has_ml_context() || selection.policy.is_some_and(|p| p.ml_isolation());
+    let exclude_claude = ml && selection.policy.is_none_or(|p| p.claude_ml_context_isolation);
     let mut considerations = Vec::with_capacity(ProviderKind::ALL.len());
     let mut route_candidates = Vec::with_capacity(ProviderKind::ALL.len());
     let mut ranked = Vec::new();
 
     for provider in ProviderKind::ALL {
-        let model_pair = worker_model(provider, tier, req, selection.rule, selection.policy.is_some_and(|p| p.ml_isolation()));
+        let model_pair = worker_model(provider, tier, req, selection.rule, ml);
         let (model_name, effort) = match model_pair {
             Some((m, e)) => (Some(m.to_owned()), Some(e)),
             None => (None, None),
@@ -1019,6 +1034,15 @@ pub(crate) fn evaluate_for_tier(
         } else if req.task_kind == TaskKind::BlindReview && req.author_provider == Some(provider) {
             within_quota = false;
             reject_reason = Some("blind_review_same_provider");
+        } else if req.task_kind == TaskKind::BlindReview
+            && (req.reviewer_family != Some(provider) || !provider.has_weekly_quota())
+        {
+            enabled = false;
+            reject_reason = Some(if req.reviewer_family.is_none() {
+                "missing_reviewer_family"
+            } else {
+                "reviewer_family_mismatch"
+            });
         } else if model_pair.is_none() {
             within_budget = false;
             reject_reason = Some("tier_mismatch");
@@ -1059,30 +1083,17 @@ pub(crate) fn evaluate_for_tier(
                 } => {
                     session_pct = session.map(|w| w.pct);
                     weekly_pct = weekly.map(|w| w.pct);
-                    let (cfg_five_cap, cfg_week_cap) = provider_caps(providers, provider);
-                    let ceiling = if auto_burn {
-                        QUOTA_EXHAUSTED_PCT
-                    } else {
-                        HARD_CAP_PCT
-                    };
-                    let hard_session = cfg_five_cap.map_or(ceiling, |cap| cap.min(ceiling));
-                    let hard_week = cfg_week_cap.map_or(ceiling, |cap| cap.min(ceiling));
+                    let (hard_session, hard_week) = worker_caps(providers, provider);
 
                     if provider.has_weekly_quota() && weekly_pct.is_none() {
                         login_valid = false;
                         reject_reason = Some("unknown_telemetry");
-                    } else if !selection.is_orchestrator && (limit_reached
+                    } else if limit_reached
                         || session_pct.is_some_and(|s| s >= hard_session)
-                        || weekly_pct.is_some_and(|w| w >= hard_week))
+                        || weekly_pct.is_some_and(|w| w >= hard_week)
                     {
                         within_quota = false;
                         reject_reason = Some("hard_cap");
-                    } else if !selection.is_orchestrator && !auto_burn
-                        && !req.task_kind.is_review_class()
-                        && session_pct.is_some_and(|s| s >= SESSION_REVIEW_RESERVE_PCT)
-                    {
-                        within_quota = false;
-                        reject_reason = Some("session_review_reserve");
                     }
                 }
             }
@@ -1275,23 +1286,16 @@ fn summarize_hold_reason(
         .filter(|c| {
             !matches!(
                 c.reason.as_str(),
-                "tier_mismatch" | "local_ram_unavailable" | "qwen4_offline" | "bonsai_offline" | "blind_review_same_provider"
+                "tier_mismatch" | "local_ram_unavailable" | "qwen4_offline" | "bonsai_offline" | "blind_review_same_provider" | "reviewer_family_mismatch"
             )
         })
         .map(|c| c.reason.as_str())
         .collect();
-    if !relevant.is_empty() && relevant.iter().all(|r| *r == "session_review_reserve") {
-        return "session_review_reserve";
+    if relevant.contains(&"missing_reviewer_family") {
+        return "missing_reviewer_family";
     }
     if !relevant.is_empty() && relevant.iter().all(|r| *r == "hard_cap") {
         return "hard_cap";
-    }
-    if !relevant.is_empty()
-        && relevant
-            .iter()
-            .all(|r| matches!(*r, "session_review_reserve" | "hard_cap"))
-    {
-        return "session_review_reserve";
     }
     if !relevant.is_empty()
         && relevant.iter().all(|r| {
@@ -1351,10 +1355,31 @@ mod tests {
             risk_level,
             scope_size: None,
             author_provider: None,
+            reviewer_family: None,
             touched_paths: None,
             touches_ml: None,
             prompt_context: None,
         }
+    }
+
+    #[test]
+    fn never_hold_only_skips_meter_pacing() {
+        let request = req(TaskKind::Implementation, RiskLevel::Medium);
+        let reason = |snapshot: &Value| {
+            evaluate_at(&request, snapshot, &json!({}), None, now())
+                .considered_providers.into_iter()
+                .find(|row| row.provider == ProviderKind::Claude).unwrap().reason
+        };
+        let mut snapshot = healthy_meters(20.0, 10.0, 10.0);
+        snapshot["meters"]["claude"]["pacing_mode"] = json!("hold");
+        assert_eq!(reason(&snapshot), "provider_pacing_hold");
+        snapshot["provider_pacing_modes"] = json!({"anthropic":"never_hold"});
+        assert_eq!(reason(&snapshot), "eligible");
+        snapshot["meters"]["claude"]["hold"] = json!(true);
+        assert_eq!(reason(&snapshot), "provider_pacing_hold");
+        let mut capped = healthy_meters(85.0, 10.0, 10.0);
+        capped["provider_pacing_modes"] = json!({"claude":"never_hold"});
+        assert_eq!(reason(&capped), "hard_cap");
     }
 
     #[test]
@@ -1386,7 +1411,7 @@ mod tests {
             )
         };
 
-        let active = window(99.5);
+        let active = window(84.5);
         assert_eq!(
             inspect(&active),
             (Some(ProviderKind::Claude), "eligible".into(), json!(true))
@@ -1397,7 +1422,7 @@ mod tests {
         assert_ne!(provider, Some(ProviderKind::Claude));
         assert_eq!(
             (reason.as_str(), status),
-            ("session_review_reserve", json!(false))
+            ("hard_cap", json!(false))
         );
 
         let mut disabled = window(90.0);
@@ -1405,7 +1430,7 @@ mod tests {
         let (_, reason, status) = inspect(&disabled);
         assert_eq!(
             (reason.as_str(), status),
-            ("session_review_reserve", json!(false))
+            ("hard_cap", json!(false))
         );
 
         let mut missing = window(90.0);
@@ -1413,13 +1438,13 @@ mod tests {
         let (_, reason, status) = inspect(&missing);
         assert_eq!(
             (reason.as_str(), status),
-            ("session_review_reserve", Value::Null)
+            ("hard_cap", Value::Null)
         );
 
         let mut conflicting_reset = window(90.0);
         conflicting_reset["meters"]["claude"]["five_hour"]["resets_at"] = json!(at_s + deadline_s + 2);
         let (_, reason, status) = inspect(&conflicting_reset);
-        assert_eq!((reason.as_str(), status), ("session_review_reserve", Value::Null));
+        assert_eq!((reason.as_str(), status), ("hard_cap", Value::Null));
 
         let mut stale = window(90.0);
         stale["meters"]["claude"]["stale"] = json!(true);
@@ -1515,7 +1540,7 @@ mod tests {
         assert!(decision.allowed);
         assert!(!decision.escalated_risk);
         assert_eq!(decision.provider, Some(ProviderKind::Antigravity));
-        assert_eq!(decision.model.as_deref(), Some("gemini-4-hydrogen"));
+        assert_eq!(decision.model.as_deref(), Some("gemini-helium"));
         assert_eq!(decision.effort, Some(EffortLevel::Low));
         assert_eq!(
             decision.fallback,
@@ -1569,55 +1594,19 @@ mod tests {
     }
 
     #[test]
-    fn five_hour_85_review_reserve_holds_non_review_and_allows_review() {
-        let snap = healthy_meters(85.0, 91.0, 88.5);
-
-        for non_review in [
-            TaskKind::Implementation,
-            TaskKind::Fix,
-            TaskKind::Mechanical,
-            TaskKind::Research,
-        ] {
-            let d = evaluate_at(
-                &req(non_review, RiskLevel::Medium),
-                &snap,
-                &json!({}),
-                None,
-                now(),
-            );
-            assert!(!d.allowed, "{non_review:?} must be held at >= 85%");
-            assert_eq!(d.reason, "session_review_reserve");
-            assert!(d.provider.is_none());
-            for c in &d.considered_providers {
-                if c.provider.has_weekly_quota() {
-                    assert!(!c.eligible);
-                    assert_eq!(c.reason, "session_review_reserve");
-                }
+    fn worker_cap_applies_to_orchestrators_reviews_and_both_windows() {
+        for kind in [TaskKind::Review, TaskKind::Implementation, TaskKind::Verification] {
+            for window in ["five_hour", "seven_day"] {
+                let mut snap = healthy_meters(5., 10., 15.);
+                snap["meters"]["claude"][window]["pct"] = json!(85.);
+                let d = evaluate_for_tier(&req(kind, RiskLevel::Medium), &snap, &json!({}),
+                    None, now(), TierSelection { is_orchestrator: true, ..Default::default() }, |_| true);
+                assert!(d.allowed);
+                assert_ne!(d.provider, Some(ProviderKind::Claude));
+                assert!(d.eligible_fallbacks.iter().all(|f| f.provider != ProviderKind::Claude));
+                assert_eq!(d.considered_providers[0].reason, "hard_cap");
             }
         }
-
-        // Review, blind_review, and verification are allowed up to 99%.
-        for review_kind in [
-            TaskKind::Review,
-            TaskKind::BlindReview,
-            TaskKind::Verification,
-        ] {
-            let mut r_review = req(review_kind, RiskLevel::Medium);
-            if review_kind == TaskKind::BlindReview {
-                r_review.author_provider = Some(ProviderKind::Antigravity);
-            }
-            let d = evaluate_at(&r_review, &snap, &json!({}), None, now());
-            assert!(d.allowed, "{review_kind:?} must be allowed in 85..99%");
-            assert_eq!(d.provider, Some(ProviderKind::Claude)); // 85% < 88.5% < 91%
-        }
-
-        // At 99% hard_cap, even blind_review is held.
-        let capped = healthy_meters(99.0, 99.5, 100.0);
-        let mut r_capped = req(TaskKind::BlindReview, RiskLevel::High);
-        r_capped.author_provider = Some(ProviderKind::Codex);
-        let d_capped = evaluate_at(&r_capped, &capped, &json!({}), None, now());
-        assert!(!d_capped.allowed);
-        assert_eq!(d_capped.reason, "hard_cap");
     }
 
     #[test]
@@ -1626,6 +1615,8 @@ mod tests {
         let snap = healthy_meters(5.0, 60.0, 70.0);
         let mut r = req(TaskKind::BlindReview, RiskLevel::Medium);
         r.author_provider = Some(ProviderKind::Claude);
+        assert!(!evaluate_at(&r, &snap, &json!({}), None, now()).allowed);
+        r.reviewer_family = Some(ProviderKind::Codex);
 
         let d = evaluate_at(&r, &snap, &json!({}), None, now());
         assert!(d.allowed);
@@ -1633,10 +1624,8 @@ mod tests {
         assert_eq!(d.provider, Some(ProviderKind::Codex));
         assert_eq!(d.model.as_deref(), Some("gpt-6.2-sol"));
         assert_eq!(d.effort, Some(EffortLevel::Medium));
-        assert_eq!(
-            d.fallback.as_ref().map(|f| f.provider),
-            Some(ProviderKind::Antigravity)
-        );
+        assert!(d.fallback.is_none());
+        assert!(d.eligible_fallbacks.is_empty());
         let claude = d
             .considered_providers
             .iter()
@@ -1685,18 +1674,16 @@ mod tests {
             );
         }
 
-        // Same fixture with author_provider = "claude" -> Codex primary, Antigravity fallback, zero Claude routes.
+        // Same fixture with author_provider = "claude" -> only the assigned Codex family.
         let r_claude: DispatchEvalRequest = serde_json::from_str(
-            r#"{"task_kind":"blind_review","risk_level":"medium","author_provider":"claude"}"#,
+            r#"{"task_kind":"blind_review","risk_level":"medium","author_provider":"claude","reviewer_family":"codex"}"#,
         )
         .unwrap();
         let d_claude = evaluate_at(&r_claude, &snap, &json!({}), None, now());
         assert!(d_claude.allowed);
         assert_eq!(d_claude.provider, Some(ProviderKind::Codex));
-        assert_eq!(
-            d_claude.fallback.as_ref().map(|f| f.provider),
-            Some(ProviderKind::Antigravity)
-        );
+        assert!(d_claude.fallback.is_none());
+        assert!(d_claude.eligible_fallbacks.is_empty());
         let claude = d_claude
             .considered_providers
             .iter()
@@ -1814,6 +1801,7 @@ mod tests {
                         risk_level,
                         scope_size: Some(scope),
                         author_provider: None,
+                        reviewer_family: None,
                         touched_paths: None,
                         touches_ml: None,
                         prompt_context: None,

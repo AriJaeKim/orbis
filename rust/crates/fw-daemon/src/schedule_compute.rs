@@ -88,7 +88,7 @@ impl PromptExecutorScheduleDispatcher {
             // Use the same fresh meters, hold, host, cap and reserve checks as
             // other CLI dispatches. Astra needs Codex itself to be eligible.
             let cloud = evaluate_for_tier(
-                &admission::request(context),
+                &admission::request(context, ProviderKind::Codex),
                 &status,
                 &providers,
                 memory,

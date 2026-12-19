@@ -1,5 +1,8 @@
 //! Bounded queue of mid-turn steer messages behind `/v1/prompt/steer`.
+//! A daemon queue persists pending and delivered-but-unacked steers through
+//! `steer_journal`; tests and helpers use the in-memory `new()`.
 
+use super::steer_journal::{SteerJournal, SteerTargetSnapshot};
 use super::*;
 
 // A late retry can recover the original IDs until space is needed.
@@ -21,7 +24,8 @@ pub struct PromptSteerItem {
 pub(super) struct SteerBucket {
     items: VecDeque<PromptSteerItem>,
     // Reserved items count against both bounds until the executor takes ownership.
-    reserved: usize,
+    // They stay persisted as pending so a crash before the turn starts keeps them.
+    in_flight: Vec<PromptSteerItem>,
     awaiting_ack: VecDeque<PromptSteerItem>,
     claimed_at: Option<Instant>,
     last_activity: Option<Instant>,
@@ -33,14 +37,14 @@ impl SteerBucket {
     }
 
     fn reclaimable(&self, now: Instant) -> bool {
-        self.reserved == 0
+        self.in_flight.is_empty()
             && (self.awaiting_ack.is_empty() || self.expired_claim(now))
             && (self.items.is_empty()
                 || self.last_activity.is_some_and(|last| now.duration_since(last) >= STEER_IDLE_TTL))
     }
 
     fn len(&self) -> usize {
-        self.items.len() + self.reserved + self.awaiting_ack.len()
+        self.items.len() + self.in_flight.len() + self.awaiting_ack.len()
     }
 }
 
@@ -68,18 +72,90 @@ impl SteerQueueInner {
         self.buckets.remove(&victim);
         true
     }
+
+    fn snapshot(&self) -> Vec<SteerTargetSnapshot> {
+        self.buckets
+            .iter()
+            .filter(|(_, bucket)| bucket.len() != 0)
+            .map(|(target, bucket)| SteerTargetSnapshot {
+                target_id: target.clone(),
+                pending: bucket.in_flight.iter().chain(&bucket.items).cloned().collect(),
+                delivered: bucket.awaiting_ack.iter().cloned().collect(),
+            })
+            .collect()
+    }
 }
 
-/// Thread-safe, bounded in-memory mid-turn steer queue keyed by `prompt_id` or `thread_id`.
+/// Thread-safe, bounded mid-turn steer queue keyed by `prompt_id` or `thread_id`.
 #[derive(Debug, Default)]
 pub struct PromptSteerQueue {
     inner: Mutex<SteerQueueInner>,
+    journal: Option<SteerJournal>,
 }
 
 impl PromptSteerQueue {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Queue backed by `<state_dir>/steer_queue.json`. Delivered steers that were
+    /// never acknowledged replay with their original IDs until an exact ack.
+    #[must_use]
+    pub fn durable(state_dir: impl Into<std::path::PathBuf>) -> Self {
+        let journal = SteerJournal::new(state_dir.into());
+        let mut inner = SteerQueueInner::default();
+        match journal.load() {
+            Ok(targets) => {
+                let now = Instant::now();
+                for target in targets {
+                    let bucket = inner.buckets.entry(target.target_id).or_default();
+                    bucket.items = target.pending.into();
+                    bucket.awaiting_ack = target.delivered.into();
+                    bucket.claimed_at = (!bucket.awaiting_ack.is_empty()).then_some(now);
+                    bucket.last_activity = Some(now);
+                }
+            }
+            Err(err) => eprintln!("[web-host] {err}"),
+        }
+        Self {
+            inner: Mutex::new(inner),
+            journal: Some(journal),
+        }
+    }
+
+    // Called with the queue mutex held: mutex, then sidecar lock.
+    fn persist(&self, inner: &SteerQueueInner) -> bool {
+        let Some(journal) = &self.journal else {
+            return true;
+        };
+        journal
+            .save(&inner.snapshot())
+            .inspect_err(|err| eprintln!("[web-host] steer queue persist failed: {err}"))
+            .is_ok()
+    }
+
+    /// Hand steers queued under a finished prompt to its thread at startup, so the
+    /// thread's next turn applies them. Returns how many moved.
+    pub(crate) fn reconcile_finished(&self, journal: &durable_turn::Journal) -> usize {
+        let targets: Vec<String> = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .buckets
+            .keys()
+            .cloned()
+            .collect();
+        targets
+            .iter()
+            .filter_map(|target| {
+                let row = journal.lookup(target)?;
+                if durable_turn::open_status(&row["status"]) {
+                    return None;
+                }
+                Some(self.carry_over(target, row["thread_id"].as_str()?))
+            })
+            .sum()
     }
 
     /// Validate, secret-redact, and enqueue one steer message for `target_id`.
@@ -149,16 +225,31 @@ impl PromptSteerQueue {
             return Err((429, "steer_queue_full"));
         }
         let bucket = inner.buckets.entry(target_id.to_owned()).or_default();
-        if bucket.len() >= MAX_QUEUED_STEERS && bucket.expired_claim(admitted_at) {
-            bucket.awaiting_ack.clear();
-            bucket.claimed_at = None;
-        }
+        let cleared_claim =
+            if bucket.len() >= MAX_QUEUED_STEERS && bucket.expired_claim(admitted_at) {
+                let prev_ack = std::mem::take(&mut bucket.awaiting_ack);
+                let prev_claimed_at = bucket.claimed_at.take();
+                Some((prev_ack, prev_claimed_at))
+            } else {
+                None
+            };
         if bucket.len() >= MAX_QUEUED_STEERS {
+            if let Some((prev_ack, prev_claimed_at)) = cleared_claim {
+                bucket.awaiting_ack = prev_ack;
+                bucket.claimed_at = prev_claimed_at;
+            }
             return Err((429, "steer_queue_full"));
         }
+        let Ok(id) = crate::threads::generate_id("steer") else {
+            if let Some((prev_ack, prev_claimed_at)) = cleared_claim {
+                bucket.awaiting_ack = prev_ack;
+                bucket.claimed_at = prev_claimed_at;
+            }
+            return Err((500, "steer_id_failed"));
+        };
         let item = PromptSteerItem {
             // An acknowledgement from a prior daemon lifetime must never match a new item.
-            id: crate::threads::generate_id("steer").map_err(|_| (500, "steer_id_failed"))?,
+            id,
             target_id: target_id.to_owned(),
             message: bounded_msg,
             status: "waiting".to_owned(),
@@ -167,6 +258,16 @@ impl PromptSteerQueue {
         bucket.items.push_back(item.clone());
         bucket.last_activity = Some(Instant::now());
         let count = bucket.len();
+        if !self.persist(&inner) {
+            if let Some(bucket) = inner.buckets.get_mut(target_id) {
+                bucket.items.pop_back();
+                if let Some((prev_ack, prev_claimed_at)) = cleared_claim {
+                    bucket.awaiting_ack = prev_ack;
+                    bucket.claimed_at = prev_claimed_at;
+                }
+            }
+            return Err((503, "steer_store_unavailable"));
+        }
         if let Some(id) = request_id {
             inner
                 .submissions
@@ -199,7 +300,11 @@ impl PromptSteerQueue {
         let Some(bucket) = inner.buckets.get_mut(target_id) else {
             return Vec::new();
         };
-        bucket.items.drain(..).collect()
+        let drained: Vec<_> = bucket.items.drain(..).collect();
+        if !drained.is_empty() {
+            self.persist(&inner);
+        }
+        drained
     }
 
     /// Transfer delivery to the client. Repeat the same IDs until persistence is acknowledged.
@@ -212,11 +317,16 @@ impl PromptSteerQueue {
         let Some(bucket) = inner.buckets.get_mut(target_id) else {
             return Vec::new();
         };
-        if !bucket.items.is_empty() {
+        let moved = !bucket.items.is_empty();
+        if moved {
             bucket.claimed_at = Some(Instant::now());
             bucket.awaiting_ack.append(&mut bucket.items);
         }
-        bucket.awaiting_ack.iter().cloned().collect()
+        let claimed = bucket.awaiting_ack.iter().cloned().collect();
+        if moved {
+            self.persist(&inner);
+        }
+        claimed
     }
 
     pub(super) fn acknowledge(&self, target_id: &str, ids: &[String]) -> usize {
@@ -232,7 +342,11 @@ impl PromptSteerQueue {
         if bucket.awaiting_ack.is_empty() {
             bucket.claimed_at = None;
         }
-        before - bucket.awaiting_ack.len()
+        let acked = before - bucket.awaiting_ack.len();
+        if acked > 0 {
+            self.persist(&inner);
+        }
+        acked
     }
 
     pub(super) fn reserve_live(self: &Arc<Self>, target: &str) -> Option<SteerReservation> {
@@ -268,8 +382,9 @@ impl PromptSteerQueue {
             .buckets
             .get_mut(thread_id)
             .map(|bucket| {
-                bucket.reserved += bucket.items.len();
-                std::mem::take(&mut bucket.items)
+                let taken = std::mem::take(&mut bucket.items);
+                bucket.in_flight.extend(taken.iter().cloned());
+                taken
             })
             .unwrap_or_default();
         drop(inner);
@@ -386,6 +501,7 @@ impl PromptSteerQueue {
         moved.extend(bucket.items.drain(..));
         bucket.items = moved;
         bucket.last_activity = Some(Instant::now());
+        self.persist(&inner);
         count
     }
 }
@@ -416,12 +532,17 @@ impl SteerReservation {
             .buckets
             .get_mut(&self.target)
             .expect("reserved bucket is pinned");
-        bucket.reserved -= self.items.len();
+        bucket
+            .in_flight
+            .retain(|held| !self.items.iter().any(|item| item.id == held.id));
         if restore {
+            // Order on disk is unchanged: in-flight items were persisted first.
             bucket.last_activity = Some(Instant::now());
             for item in self.items.drain(..).rev() {
                 bucket.items.push_front(item);
             }
+        } else {
+            self.queue.persist(&inner);
         }
     }
 }
@@ -431,6 +552,10 @@ impl Drop for SteerReservation {
         self.release(true);
     }
 }
+
+#[cfg(test)]
+#[path = "steer_queue_durable_tests.rs"]
+mod durable_tests;
 
 #[cfg(test)]
 mod tests {

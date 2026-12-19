@@ -14,7 +14,7 @@ fn dispatch_eval_worker_plan_matches_complexity_and_filters_held_or_author_fallb
     for (task, model, effort) in [
         (
             json!({"task_kind":"mechanical","risk_level":"low"}),
-            "gemini-4-hydrogen",
+            "gemini-helium",
             "low",
         ),
         (
@@ -72,7 +72,7 @@ fn dispatch_eval_worker_plan_matches_complexity_and_filters_held_or_author_fallb
     }
     let blind = preview(
         &status,
-        json!({"task_kind":"blind_review","risk_level":"medium","author":"codex"}),
+        json!({"task_kind":"blind_review","risk_level":"medium","author":"codex","reviewer_family":"claude"}),
     );
     assert_eq!(blind["model_family"], "anthropic");
     assert_eq!(blind["worker_role"], "reviewer");
@@ -128,7 +128,7 @@ fn dispatch_eval_preview_and_auto_delegate_use_the_same_path_and_author_constrai
         )
     };
     let mut task = json!({"task_kind":"blind_review", "risk_level":"medium",
-        "author_provider":"gemini","prompt":"Review the change","touched_paths":["src/reader.rs"]});
+        "author_provider":"gemini","reviewer_family":"codex","prompt":"Review the change","touched_paths":["src/reader.rs"]});
     let preview = body(&request("/v1/dispatch/evaluate", &task));
     assert_eq!(preview["model_id"], "gpt-6.2-sol");
     let delegate = |task: &Value| {
@@ -142,9 +142,16 @@ fn dispatch_eval_preview_and_auto_delegate_use_the_same_path_and_author_constrai
         };
         request("/v1/delegates", &input)
     };
+    let mut unassigned = task.clone();
+    unassigned.as_object_mut().unwrap().remove("reviewer_family");
+    assert_eq!(code(&delegate(&unassigned)), "missing_reviewer_family");
     let response = delegate(&task);
     assert_eq!(response.status, 201, "{}", body(&response));
     assert_eq!(body(&response)["delegate"]["model"], preview["model_id"]);
+    assert_eq!(body(&response)["routing"], json!({
+        "provider":"codex","model":preview["model_id"],"effort":preview["effort"],
+        "target_node":"local","mode":"auto","reason":"ranked_selection","fallbacks_attempted":[]
+    }));
     assert!(
         body(&response)["command_plan"]
             .get("stdin_prompt")
@@ -384,6 +391,27 @@ fn delegate_placement_always_toggle_changes_real_prompt_dispatch_and_honors_off(
         assert_eq!(result.status, 200, "{}", body(&result));
         assert_eq!(stub.recorded_runs().len(), expected);
         if always && mode != "off" {
+            let photo = "It looks like we still can't see photos in Orbis when the agent generates or I send them";
+            let current = policy.load().unwrap().classify_prompt(photo, &[]);
+            assert!(current.matched_rules.is_empty());
+            assert!(!policy.frozen_security_flags().requires_confirmation(photo, &[]).unwrap());
+            let send_chat = |prompt: &str, mode: &str| {
+                let payload = json!({
+                    "thread_id":"main-console", "provider":"auto", "delegate_mode":mode,
+                    "prompt":prompt, "history":[{"role":"assistant","content":"Earlier: update the login page"}]
+                });
+                request(&post("/v1/prompt", &hdr, payload.to_string().as_bytes()))
+            };
+            for text in [photo, "when I send photos"] {
+                let result = send_chat(text, "smart");
+                assert_eq!(body(&result)["reply"], "inline", "{}", body(&result));
+            }
+            let sensitive = "Send email to all customers";
+            let denied = send_chat(sensitive, "smart");
+            assert_eq!(denied.status, 409);
+            assert_eq!(code(&denied), "auto_delegate_requires_confirmation");
+            assert_eq!(body(&send_chat(sensitive, "off"))["reply"], "inline");
+            assert_eq!(stub.recorded_runs().len(), expected);
             let protected =
                 br#"{"id":"protected","title":"Protected","provider":"claude","model":"claude-sonnet-4-5"}"#;
             assert_eq!(request(&post("/v1/threads", &hdr, protected)).status, 201);

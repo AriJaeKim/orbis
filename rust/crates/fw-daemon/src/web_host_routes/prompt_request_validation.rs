@@ -71,6 +71,11 @@ pub(super) fn validate_prompt(
     let fingerprint = parsed_value
         .get("client_request_id")
         .map(|_| crate::execution_journal::digest(&parsed_value));
+    // Only a caller-chosen id can be replayed, so only it needs a payload digest.
+    turn.payload_sha256 = parsed_value
+        .get("prompt_id")
+        .is_some_and(Value::is_string)
+        .then(|| durable_turn::payload_sha256(&parsed_value));
     let mut req: PromptRequest = match serde_json::from_value(parsed_value) {
         Ok(v) => v,
         Err(_) => return Break(error(400, "invalid_request")),
@@ -287,6 +292,10 @@ pub(super) fn validate_prompt(
             }
             Some(raw.to_owned())
         }
+        None if req.asynchronous => match crate::storage::nonce() {
+            Ok(id) => Some(id),
+            Err(_) => return Break(error(503, "prompt_id_unavailable")),
+        },
         None => None,
     };
 
@@ -305,6 +314,17 @@ pub(super) fn validate_prompt(
         None => None,
     };
 
+    if req.asynchronous {
+        if thread_id.is_none() {
+            return Break(error(400, "async_requires_thread"));
+        }
+        if !config.is_some_and(|cfg| cfg.journal.is_some() && cfg.accept_prompt.is_some()) {
+            return Break(error(503, "async_unavailable"));
+        }
+        if !req.record_in_thread {
+            req.log_in_thread = true;
+        }
+    }
     Continue(ValidatedPrompt {
         req,
         options: PromptOptions {

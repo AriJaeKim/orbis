@@ -91,6 +91,13 @@ pub(super) fn prepare_prompt(
         let (batch, wakes) =
             cfg.prompt_steer_queue
                 .apply_to_prompt(tid, &cfg.prompt_wake_inbox, &mut prompt_text);
+        if let Some(journal) = cfg.journal.as_deref() && !wakes.is_empty() {
+            let events = cfg.prompt_wake_inbox.events_for(tid);
+            let children = super::durable_turn::completed_children(
+                events.iter().filter(|e| wakes.contains(&e.sequence)),
+            );
+            super::durable_turn::record_child_deliveries(journal, &children);
+        }
         (Some(batch), wakes)
     } else {
         (None, Default::default())

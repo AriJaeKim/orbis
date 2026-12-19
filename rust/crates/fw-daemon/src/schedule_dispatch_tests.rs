@@ -252,3 +252,252 @@ fn pinned_console_model_only_forwards_compatible_promoted_models() {
         None
     );
 }
+
+#[test]
+fn schedule_quota_auto_fallback_guard_checks_mode_pin_and_blind_review() {
+    assert!(allow_pinned_console_quota_fallback(false, false, true, false));
+    assert!(!allow_pinned_console_quota_fallback(false, true, true, false));
+    assert!(!allow_pinned_console_quota_fallback(false, false, true, true));
+    assert!(!allow_pinned_console_quota_fallback(true, false, true, false));
+    assert!(!allow_pinned_console_quota_fallback(false, false, false, false));
+}
+
+#[test]
+fn pinned_console_quota_fallback_records_single_user_and_assistant_turn() {
+    use crate::threads::{NewThread, ThreadStore};
+    use crate::web_host_routes::{
+        PromptError, PromptExecutionOutput, PromptExecutor, ResolvedPromptRequest, WebHostConfig,
+        respond_api_prompt_with_stores,
+    };
+    use std::sync::Mutex;
+
+    struct QuotaFallbackExecutor {
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl PromptExecutor for QuotaFallbackExecutor {
+        fn execute(
+            &self,
+            req: &ResolvedPromptRequest,
+        ) -> Result<PromptExecutionOutput, PromptError> {
+            self.calls.lock().unwrap().push(req.provider.clone());
+            if req.provider == "codex" {
+                return Err(PromptError::QuotaExhausted("quota_exhausted".into()));
+            }
+            Ok(PromptExecutionOutput {
+                reply: "fallback-ok".into(),
+                provider: req.provider.clone(),
+                model: req
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| "claude-sonnet-5-5".into()),
+                latency_ms: Some(1),
+            })
+        }
+    }
+
+    let dir = crate::storage::tests::temp_root("sched-pinned-console-quota-fallback");
+    let now = Utc::now();
+    let store = ThreadStore::open(&dir).unwrap();
+    let thread = store
+        .create_thread(
+            NewThread {
+                id: Some("thr-pinned-quota".into()),
+                title: "pinned quota".into(),
+                provider: "codex".into(),
+                model: "auto".into(),
+                project_id: None,
+            },
+            now,
+        )
+        .unwrap();
+    let threads = Arc::new(Mutex::new(store));
+    let exec = Arc::new(QuotaFallbackExecutor {
+        calls: Mutex::new(Vec::new()),
+    });
+    let mut cfg = WebHostConfig::new()
+        .with_prompt_threads(Arc::clone(&threads))
+        .with_prompt_executor(exec.clone())
+        .for_schedule();
+    cfg.schedule_pinned_quota_fallback =
+        allow_pinned_console_quota_fallback(false, false, true, false);
+
+    let as_of = now.to_rfc3339();
+    let reset = (now + chrono::Duration::hours(4)).to_rfc3339();
+    let status = json!({
+        "snapshot_at": as_of,
+        "provider_pacing_modes": {},
+        "meters": {
+            "codex": {
+                "ok": true,
+                "as_of": as_of,
+                "five_hour": { "pct": 10.0, "resets_at": reset },
+                "weekly": { "pct": 10.0, "window_min": 10080, "resets_at": reset }
+            },
+            "claude": {
+                "ok": true,
+                "as_of": as_of,
+                "five_hour": { "pct": 20.0, "resets_at": reset },
+                "weekly": { "pct": 20.0, "window_min": 10080, "resets_at": reset }
+            }
+        }
+    });
+    let providers = json!({
+        "codex": { "enabled": true, "available": true, "installed": true, "authenticated": true },
+        "claude": { "enabled": true, "available": true, "installed": true, "authenticated": true }
+    });
+    let body = json!({
+        "thread_id": thread.id,
+        "prompt": "scheduled check",
+        "record_in_thread": true,
+        "prompt_id": "sched-pinned-quota-1",
+        "provider": "codex",
+        "ad_hoc": false
+    });
+    let response = respond_api_prompt_with_stores(
+        None,
+        body.to_string().as_bytes(),
+        &Snapshot {
+            status: &status,
+            providers: &providers,
+        },
+        Some(&cfg),
+        None,
+        None,
+        now,
+    );
+    assert_eq!(
+        response.status,
+        200,
+        "expected fallback 200, got {}",
+        String::from_utf8_lossy(&response.body)
+    );
+    let resp_json: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(resp_json["reply"], "fallback-ok");
+    let calls = exec.calls.lock().unwrap();
+    assert_eq!(calls.as_slice(), &["codex", "claude"]);
+
+    let recorded = threads.lock().unwrap().get_thread(&thread.id).unwrap();
+    let roles: Vec<&str> = recorded.messages.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(
+        roles,
+        vec!["user", "assistant"],
+        "thread must record exactly 1 user turn and 1 assistant reply"
+    );
+    assert_eq!(recorded.messages[0].content, "scheduled check");
+    assert_eq!(recorded.messages[1].content, "fallback-ok");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delegate_quota_fallback_trigger_rejects_post_launch_cli_exit_and_loose_errors() {
+    let prelaunch = failure(json_response(
+        503,
+        &json!({"error": {"code": "quota_exhausted"}}),
+    ));
+    assert!(is_prelaunch_delegate_quota_exhausted(&prelaunch));
+
+    let post_launch = failure(json_response(
+        503,
+        &json!({
+            "error": {
+                "code": "quota_exhausted",
+                "provider": "codex",
+                "exit_code": 1,
+                "failure_category": "quota_exhausted",
+                "diagnostic": "usage limit"
+            }
+        }),
+    ));
+    assert!(!is_prelaunch_delegate_quota_exhausted(&post_launch));
+    assert!(!is_prelaunch_delegate_quota_exhausted("runner failed: quota_exhausted"));
+}
+
+#[test]
+fn scheduled_auto_fallback_excludes_actual_placement_on_quota_but_preserves_blind_pin() {
+    for code in ["quota_exhausted", "hard_cap"] {
+        let result = Err(format!("schedule dispatch HTTP 503: {code}"));
+        let retry = |blind| delegate_retry_provider(&result, Some("agy".into()), true, blind);
+        assert_eq!(retry(true), None);
+        assert_eq!(delegate_retry_provider(&result, None, true, false), None);
+        let mut providers = json!({"agy":{"enabled":true},"antigravity":{"enabled":true},
+            "codex":{"enabled":true}});
+        crate::web_host_routes::disable_provider_in_map(&mut providers, &retry(false).unwrap());
+        assert_eq!(providers["agy"]["enabled"], false);
+        assert_eq!(providers["antigravity"]["enabled"], false);
+        assert_eq!(providers["codex"]["enabled"], true);
+    }
+}
+
+#[test]
+fn delegate_auto_fallback_providers_filters_bonsai_ineligible_and_pinned() {
+    let status = json!({
+        "ok": true,
+        "stale": false,
+        "meters": {
+            "codex": { "ok": true },
+            "claude": { "ok": true, "auth_ok": false },
+            "antigravity": { "ok": true }
+        }
+    });
+    let providers = json!({
+        "bonsai": { "enabled": true, "available": true, "installed": true, "authenticated": true },
+        "codex": { "enabled": true, "available": true, "installed": true, "authenticated": true },
+        "claude": { "enabled": true, "available": true, "installed": true, "authenticated": true },
+        "antigravity": { "enabled": true, "available": true, "installed": true, "authenticated": true },
+        "agy": { "enabled": true, "available": true, "installed": true, "authenticated": true }
+    });
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let filtered = delegate_auto_fallback_providers(&snap, None, "codex");
+    assert_eq!(filtered["bonsai"]["enabled"], false);
+    assert_eq!(filtered["codex"]["enabled"], false);
+    assert_eq!(filtered["claude"]["enabled"], false);
+    assert_eq!(filtered["antigravity"]["enabled"], true);
+}
+
+#[test]
+fn delegate_schedule_effort_preserves_pinned_and_computed_effort() {
+    use crate::dispatch_eval::EffortLevel;
+
+    // Pinned (non-computed) delegates preserve explicitly configured reasoning effort.
+    assert_eq!(
+        delegate_schedule_effort(false, false, "codex", Some("high")),
+        Some(EffortLevel::High)
+    );
+    assert_eq!(
+        delegate_schedule_effort(false, false, "claude", Some(" low ")),
+        Some(EffortLevel::Low)
+    );
+    assert_eq!(
+        delegate_schedule_effort(false, false, "agy", Some("medium")),
+        Some(EffortLevel::Medium)
+    );
+    // Computed delegates preserve their computed effort.
+    assert_eq!(
+        delegate_schedule_effort(true, true, "codex", Some("high")),
+        Some(EffortLevel::High)
+    );
+    // Non-computed auto delegates defer effort selection to delegate_placement,
+    // including when they inherit a concrete default provider.
+    assert_eq!(delegate_schedule_effort(false, true, "auto", Some("high")), None);
+    assert_eq!(delegate_schedule_effort(false, true, "codex", Some("high")), None);
+    assert_eq!(delegate_schedule_effort(false, false, "auto", Some("high")), None);
+    // Missing or unsupported effort values yield None.
+    assert_eq!(delegate_schedule_effort(false, false, "codex", None), None);
+    assert_eq!(delegate_schedule_effort(false, false, "codex", Some("turbo")), None);
+}
+
+#[test]
+fn scheduled_runs_share_a_stable_prefix_and_end_with_the_occurrence() {
+    let prompt = "Summarize open pull requests.";
+    let first = scheduled_text("Daily review", "occ-2026-12-18T09:00:00+09:00", prompt);
+    let second = scheduled_text("Daily review", "occ-2026-12-19T09:00:00+09:00", prompt);
+    let stable = format!("[Scheduled: Daily review]\n{prompt}");
+    assert!(first.starts_with(&stable) && second.starts_with(&stable));
+    assert_ne!(first, second);
+    assert!(first.ends_with("[Scheduled occurrence: occ-2026-12-18T09:00:00+09:00]"));
+    assert!(second.ends_with("[Scheduled occurrence: occ-2026-12-19T09:00:00+09:00]"));
+}

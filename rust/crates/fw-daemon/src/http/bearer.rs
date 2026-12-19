@@ -22,7 +22,7 @@ pub(super) fn digest_eq(expected: &[u8; 32], presented: &[u8]) -> bool {
 /// OR-accumulator pass through [`std::hint::black_box`], so LLVM cannot see that the
 /// result is decided once the accumulator is non-zero and turn the fold into an
 /// early-exit branch. The loop always visits all 32 bytes.
-pub(super) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut acc = 0u8;
     for (x, y) in a.iter().zip(b.iter()) {
         acc = std::hint::black_box(acc | std::hint::black_box(x ^ y));
@@ -109,7 +109,7 @@ impl BearerToken {
                         Sha256::digest(self.legacy_browser_cookie().as_bytes()).into();
                     digest_eq(&expected, credential.as_bytes())
                 }
-                auth::Browser::Denied => false,
+                auth::Browser::Denied | auth::Browser::Peer(..) | auth::Browser::Paired(_) => false,
                 auth::Browser::Session(hash) => digest_eq(hash, credential.as_bytes()),
             }
     }

@@ -10,19 +10,25 @@ use std::{
 const HELP: &str = concat!(
     "Usage: fleet-watch hooks install --client claude|codex|antigravity ",
     "[--dry-run] [--module NAME] [--skill-dir DIR] [--host-home DIR]\n",
+    "       fleet-watch hooks doctor [--skill-dir DIR] [--host-home DIR]\n",
     "Defaults to usage_hook. Registers every event the module and client support.\n",
     "Guards read <skill-dir>/hooks-config.json; legacy hooks.json registrations are migrated.\n",
+    "Skill dirs inside ephemeral worktrees are refused; adapters belong in <skill-dir>/hooks/.\n",
+    "doctor exits 1 when a registered hook points into a worktree, outside that folder, or at a missing file.\n",
     "Install fw-hook-shim on PATH before enabling."
 );
 const DEFAULT_MODULE: &str = "usage_hook";
 /// Upper bound on an existing client hook file read before editing (2 MB).
-const MAX_CLIENT_FILE_BYTES: usize = 2_000_000;
+pub(crate) const MAX_CLIENT_FILE_BYTES: usize = 2_000_000;
 /// Characters a command path may not contain inside the quoted shim argument.
 const UNSAFE_PATH_CHARS: &str = "\"$\u{60}%!";
 
 pub(crate) fn run(args: &[String]) -> CliOutput {
     if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
         return ok_out(HELP.into());
+    }
+    if args.first().map(String::as_str) == Some("doctor") {
+        return crate::hooks_doctor::run(&args[1..], HELP);
     }
     match install(args) {
         Ok(s) => ok_out(s),
@@ -43,7 +49,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
+pub(crate) type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 struct Request {
     client: Client,
@@ -219,9 +225,9 @@ fn legacy_config_copy(skill: &Path) -> BoxResult<Option<(PathBuf, Vec<u8>)>> {
     Ok(Some((target, bytes)))
 }
 
-fn host_root(req: &Request) -> BoxResult<PathBuf> {
-    let (dir, _, key) = req.client.host_file();
-    let root = match &req.home {
+pub(crate) fn host_root_for(client: Client, home: Option<&Path>) -> BoxResult<PathBuf> {
+    let (dir, _, key) = client.host_file();
+    let root = match home {
         Some(h) => h.join(dir),
         None => key
             .and_then(env::var_os)
@@ -235,8 +241,19 @@ fn host_root(req: &Request) -> BoxResult<PathBuf> {
     Ok(root)
 }
 
+fn host_root(req: &Request) -> BoxResult<PathBuf> {
+    host_root_for(req.client, req.home.as_deref())
+}
+
 fn install(args: &[String]) -> BoxResult<String> {
     let req = parse(args)?;
+    if let Some(worktree) = registry::ephemeral_worktree_root(&std::path::absolute(&req.skill)?) {
+        return Err(format!(
+            "skill dir is inside ephemeral worktree {}; pass --skill-dir with the canonical ~/.fleet-watch",
+            worktree.display()
+        )
+        .into());
+    }
     let root = host_root(&req)?;
     let (path, exists) =
         path_safety::prepare_safe_path(&root.join(req.client.host_file().1), false)

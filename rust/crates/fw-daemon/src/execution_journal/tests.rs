@@ -281,7 +281,7 @@ fn peer_unknown_survives_restart_and_ttl_without_another_write() {
     let dir = temp_root("peer-restart");
     let claim = || Ticket::begin_submitted(&dir, "delegate/parent", "client", &"edit", "child", None).unwrap();
     let Admission::New(ticket) = claim() else {panic!()};
-    ticket.bind_peer("worker.test.ts.net", 8444).unwrap();
+    ticket.bind_peer("worker.test.ts.net", 8444, None).unwrap();
     let writes = std::cell::Cell::new(1);
     mutate(&dir, |rows, now| {
         let row = &mut rows[0];
@@ -311,7 +311,7 @@ fn peer_unknown_survives_restart_and_ttl_without_another_write() {
     assert_eq!(writes.get(),1);
     assert!(matches!(claim(),Admission::Replay(row) if row.phase == Phase::Confirmed));
 }
-fn t3_assignment(probe: bool) -> worker::Assignment {
+pub(crate) fn t3_assignment(probe: bool) -> worker::Assignment {
     worker::Assignment {
         provider: crate::dispatch_eval::ProviderKind::Codex,
         model: "gpt-6.2-sol".into(),

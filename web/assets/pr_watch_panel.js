@@ -21,6 +21,13 @@
     label.append(url);
     form.append(label, el("button", "Watch PR", "tool-btn"));
     const rows = el("div");
+    const linkForm = el("form"), linkUrl = el("input", null, "tool-select"), linkThread = el("input", null, "tool-select");
+    linkUrl.type = "url";
+    linkUrl.required = linkThread.required = true;
+    linkUrl.placeholder = "GitHub pull request URL";
+    linkThread.placeholder = "Thread ID";
+    linkForm.append(el("strong", "Thread PR links"), linkUrl, linkThread, el("button", "Link PR", "tool-btn"));
+    const links = el("div");
     const capability = el("p");
     form.hidden = true;
     let enabled;
@@ -32,11 +39,37 @@
       return next ? "PR Watch enabled" : "PR Watch disabled";
     }));
     toggle.hidden = true;
-    content.append(capability, toggle, form, rows);
+    content.append(capability, toggle, form, rows, linkForm, links);
+    linkForm.addEventListener("submit", event => {
+      event.preventDefault();
+      run(async () => {
+        const result = await request(V1_ROUTES.postPrsLinks, "POST",
+          {url: linkUrl.value.trim(), thread_id: linkThread.value.trim()});
+        linkUrl.value = "";
+        await refresh();
+        return "Linked " + result.url + " to " + result.thread_id;
+      });
+    });
+    function linkRow(link) {
+      const id = link.id;
+      if (!/^prl_[a-f0-9]+$/.test(id)) throw new Error("Invalid link identifier");
+      const name = link.repository + " #" + link.number;
+      const row = el("p", [name, link.title, link.thread_id, link.state || "state unknown",
+        link.last_event && "last " + link.last_event, link.watching ? "watching" : "not watching"]
+        .filter(Boolean).join(" · "));
+      row.append(button("Remove link", () => run(async () => {
+        if (!host.confirm("Remove the link from " + link.thread_id + " to " + name + "?")) return "Link kept";
+        await request(V1_ROUTES.deletePrsLinksId.replace("{id}", encodeURIComponent(id)), "DELETE");
+        await refresh();
+        return "Removed link to " + name;
+      })));
+      return row;
+    }
     form.addEventListener("submit", event => {
       event.preventDefault();
       run(async () => {
-        const result = await request(V1_ROUTES.postPrsWatch, "POST", {url: url.value.trim()});
+        const result = await request(V1_ROUTES.postPrsWatch, "POST",
+          host.FWOperatorPanel.prWatchBody(url.value.trim()));
         url.value = "";
         await refresh();
         return result.watching ? "Watching " + result.url : "PR is already closed or merged";
@@ -99,8 +132,10 @@
       capability.textContent = prs?.setup_hint || (prs?.status === "active" ?
         "Daemon polling active" : "Polling status unknown");
       form.hidden = disabled;
+      linkForm.hidden = disabled;
       if (disabled) {
         rows.replaceChildren();
+        links.replaceChildren();
         cards.clear();
         return;
       }
@@ -123,6 +158,9 @@
         cards.get(row.id).update(row);
       }
       if (!cards.size) rows.append(el("p", "No pull requests watched."));
+      const linked = Array.isArray(data.links) ? data.links : [];
+      links.replaceChildren(...linked.map(linkRow));
+      if (!linked.length) links.append(el("p", "No thread PR links."));
     }
     return refresh;
   });

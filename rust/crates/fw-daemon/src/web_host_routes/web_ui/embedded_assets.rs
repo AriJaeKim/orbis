@@ -71,6 +71,16 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/eight_item_polish.js"),
     ),
     (
+        "settings_sections.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/settings_sections.js"),
+    ),
+    (
+        "remote_access_status.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/remote_access_status.js"),
+    ),
+    (
         "collapsible_bottom_nav.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/collapsible_bottom_nav.js"),
@@ -91,6 +101,26 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/oss_onboarding.js"),
     ),
     (
+        "connect_onboarding.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/connect_onboarding.js"),
+    ),
+    (
+        "pairing_approval.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/pairing_approval.js"),
+    ),
+    (
+        "onboarding_cards.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/onboarding_cards.js"),
+    ),
+    (
+        "auth_init_card.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/auth_init_card.js"),
+    ),
+    (
         "backlog_panel.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/backlog_panel.js"),
@@ -104,6 +134,16 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "thread_transcript.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/thread_transcript.js"),
+    ),
+    (
+        "subthreads_tray.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/subthreads_tray.js"),
+    ),
+    (
+        "delegate_events.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/delegate_events.js"),
     ),
     (
         "chats_delegate_recovery.js",
@@ -151,6 +191,16 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/pr_watch_panel.js"),
     ),
     (
+        "x_watch_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/x_watch_panel.js"),
+    ),
+    (
+        "turn_events_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/turn_events_panel.js"),
+    ),
+    (
         "styles/operator-panels.css",
         WEB_UI_CONTENT_TYPE_CSS,
         include_bytes!("../../../../../../web/assets/styles/operator-panels.css"),
@@ -194,6 +244,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "schedule-run.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/schedule-run.js"),
+    ),
+    (
+        "dispatch_preview.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/dispatch_preview.js"),
     ),
     (
         "schedule-compute.js",
@@ -311,6 +366,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/styles/t3-markdown-subagents.css"),
     ),
     (
+        "styles/subthreads-tray.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/subthreads-tray.css"),
+    ),
+    (
         "styles/fleet-mesh.css",
         WEB_UI_CONTENT_TYPE_CSS,
         include_bytes!("../../../../../../web/assets/styles/fleet-mesh.css"),
@@ -364,6 +424,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "styles/polish-batch-8items.css",
         WEB_UI_CONTENT_TYPE_CSS,
         include_bytes!("../../../../../../web/assets/styles/polish-batch-8items.css"),
+    ),
+    (
+        "styles/settings-overhaul.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/settings-overhaul.css"),
     ),
     (
         "styles/routing-rules-glass.css",
@@ -480,11 +545,33 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/t3_text_threads.js"),
     ),
+    (
+        "mcp_servers_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/mcp_servers_panel.js"),
+    ),
+    (
+        "peer_nodes.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/peer_nodes.js"),
+    ),
+    (
+        "ui_theme_sync.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/ui_theme_sync.js"),
+    ),
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_assets_include_dispatch_preview() {
+        assert!(EMBEDDED_WEB_UI_ASSETS.iter().any(|(path, mime, bytes)|
+            *path == "dispatch_preview.js" && *mime == WEB_UI_CONTENT_TYPE_JS && !bytes.is_empty()
+        ));
+    }
 
     #[test]
     fn embedded_assets_include_rich_text_markdown_js() {
@@ -494,5 +581,19 @@ mod tests {
             .expect("rich_text_markdown.js must be registered in EMBEDDED_WEB_UI_ASSETS");
         assert_eq!(entry.1, WEB_UI_CONTENT_TYPE_JS);
         assert!(!entry.2.is_empty());
+    }
+
+    #[test]
+    fn embedded_assets_include_peer_nodes_and_ui_theme_sync_js() {
+        for asset in ["peer_nodes.js", "ui_theme_sync.js"] {
+            let entry = EMBEDDED_WEB_UI_ASSETS
+                .iter()
+                .find(|(path, _, _)| *path == asset)
+                .unwrap_or_else(|| {
+                    panic!("{asset} must be registered in EMBEDDED_WEB_UI_ASSETS")
+                });
+            assert_eq!(entry.1, WEB_UI_CONTENT_TYPE_JS);
+            assert!(!entry.2.is_empty());
+        }
     }
 }

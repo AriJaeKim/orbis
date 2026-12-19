@@ -22,27 +22,31 @@ pub(super) fn rank_hits(hits: &mut [RagHitItem]) {
         b.score
             .total_cmp(&a.score)
             .then_with(|| a.path_or_id.cmp(&b.path_or_id))
+            .then_with(|| a.source.cmp(&b.source))
     });
 }
 
-// Each list contributes once per unique ID. Repeated chunks may improve the
-// preview, but neither vote again nor consume another rank.
+// Each list contributes once per unique (source, path_or_id) key. Repeated
+// chunks may improve the preview, but neither vote again nor consume another
+// rank. Scoping by source prevents identical relative paths across distinct
+// repositories from combining scores or misattributing snippets.
 pub(super) fn fuse(lexical: Vec<RagHitItem>, vectors: Vec<RagHitItem>) -> Vec<RagHitItem> {
     if vectors.is_empty() {
         return lexical;
     }
-    // Move each path into the map and restore it when collecting the winners.
+    // Move each (source, path) into the map and restore it when collecting the winners.
     // Lists are processed consecutively, so only the last voting list matters.
     use std::collections::btree_map::Entry;
-    let mut merged: BTreeMap<String, (RagHitItem, Option<usize>)> = BTreeMap::new();
+    let mut merged: BTreeMap<(String, String), (RagHitItem, Option<usize>)> = BTreeMap::new();
     for (list_id, (list, weight)) in [(lexical, BM25_WEIGHT), (vectors, VECTOR_WEIGHT)]
         .into_iter()
         .enumerate()
     {
         let mut rank = 0usize;
         for mut hit in list {
+            let source = std::mem::take(&mut hit.source);
             let path = std::mem::take(&mut hit.path_or_id);
-            let (old, last_vote) = match merged.entry(path) {
+            let (old, last_vote) = match merged.entry((source, path)) {
                 Entry::Vacant(entry) => {
                     hit.score = ZERO_SCORE;
                     entry.insert((hit, None))
@@ -52,9 +56,6 @@ pub(super) fn fuse(lexical: Vec<RagHitItem>, vectors: Vec<RagHitItem>) -> Vec<Ra
                     let old = &mut pair.0;
                     if hit.snippet.trim().len() > old.snippet.trim().len() {
                         old.snippet = hit.snippet;
-                    }
-                    if old.source.is_empty() {
-                        old.source = hit.source;
                     }
                     if old.kind.is_empty() {
                         old.kind = hit.kind;
@@ -71,7 +72,11 @@ pub(super) fn fuse(lexical: Vec<RagHitItem>, vectors: Vec<RagHitItem>) -> Vec<Ra
     }
     let mut hits: Vec<_> = merged
         .into_iter()
-        .map(|(path_or_id, (hit, _))| RagHitItem { path_or_id, ..hit })
+        .map(|((source, path_or_id), (hit, _))| RagHitItem {
+            source,
+            path_or_id,
+            ..hit
+        })
         .collect();
     rank_hits(&mut hits);
     hits
@@ -202,6 +207,13 @@ pub struct RagStageTimings {
     pub vector_mode: Option<VectorMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector_fallback_reason: Option<VectorFallbackReason>,
+    /// True when thread retrieval errored during a hybrid search and was omitted so other sources could still contribute.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub threads_degraded: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl RagStageTimings {

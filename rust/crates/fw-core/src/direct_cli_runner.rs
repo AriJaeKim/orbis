@@ -26,7 +26,8 @@ pub enum Provider {
 }
 
 pub const CLI_TIMEOUT: Duration = Duration::from_secs(300);
-pub const BONSAI_CHAT_URL: &str = "http://127.0.0.1:8089/v1/chat/completions";
+mod bonsai;
+pub use bonsai::DEFAULT_BONSAI_BASE_URL;
 pub const BONSAI_TIMEOUT: Duration = Duration::from_secs(75);
 pub const MAX_MODEL_BYTES: usize = 256;
 pub const MAX_PROMPT_BYTES: usize = 128 * 1024;
@@ -121,7 +122,7 @@ pub enum DirectRequest {
     },
     /// POST the UTF-8 body as application/json without credentials or redirects.
     Http {
-        url: &'static str,
+        url: String,
         body: String,
         timeout: Duration,
     },
@@ -174,6 +175,14 @@ pub fn is_carbon(model: &str) -> bool {
 
 pub fn agy_effort<'a>(model: &str, effort: Option<&'a str>) -> Option<&'a str> {
     let (base, suffix) = carbon_parts(model);
+    if base.eq_ignore_ascii_case("gemini-helium") {
+        return Some(match effort {
+            Some("low") => "low",
+            Some("medium") => "medium",
+            Some("xhigh" | "max") => "xhigh",
+            _ => "high",
+        });
+    }
     if base.eq_ignore_ascii_case("gemini-4-carbon") {
         let candidate = effort.or(suffix);
         Some(
@@ -186,7 +195,16 @@ pub fn agy_effort<'a>(model: &str, effort: Option<&'a str>) -> Option<&'a str> {
     }
 }
 
-const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+const EFFORTS: [&str; 8] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+    "ultrathink",
+];
 
 const CLAUDE_AUTH_ENV: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
@@ -212,6 +230,28 @@ const BASELINE_ENV_KEYS: &[&str] = &[
     "SSL_CERT_DIR",
 ];
 
+fn effort_allowed_for_model(model: &str, effort: &str) -> bool {
+    if !EFFORTS.contains(&effort) {
+        return false;
+    }
+    let lower = model.to_ascii_lowercase();
+    match effort {
+        "ultra" => matches!(
+            lower.as_str(),
+            "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-terra"
+        ),
+        "persistent" => lower == "gpt-6.3-astra",
+        "ultrathink" => matches!(
+            lower.as_str(),
+            "claude-opus-5-5"
+                | "claude-sonnet-5-5"
+                | "claude-haiku-5-5"
+                | "claude-fable-5-2"
+        ),
+        _ => true,
+    }
+}
+
 fn validate_model_and_effort(model: &str, effort: Option<&str>) -> io::Result<()> {
     if model.is_empty()
         || model.len() > MAX_MODEL_BYTES
@@ -222,7 +262,7 @@ fn validate_model_and_effort(model: &str, effort: Option<&str>) -> io::Result<()
     {
         return Err(invalid("invalid provider model identifier"));
     }
-    if effort.is_some_and(|level| !EFFORTS.contains(&level)) {
+    if effort.is_some_and(|level| !effort_allowed_for_model(model, level)) {
         return Err(invalid("unsupported reasoning effort"));
     }
     Ok(())
@@ -337,7 +377,7 @@ fn build_request_with_env(
                 json_string(prompt)
             );
             return Ok(DirectRequest::Http {
-                url: BONSAI_CHAT_URL,
+                url: bonsai::chat_url(env_lookup("BONSAI_BASE_URL"))?,
                 body,
                 timeout: BONSAI_TIMEOUT,
             });
@@ -677,6 +717,14 @@ mod tests {
     }
 
     #[test]
+    fn helium_thought_levels() {
+        assert_eq!(agy_effort("gemini-helium", None), Some("high"));
+        for level in ["low", "medium", "high", "xhigh"] {
+            assert_eq!(agy_effort("gemini-helium", Some(level)), Some(level));
+        }
+    }
+
+    #[test]
     fn carbon_thought_levels() {
         for (model, expected_base, expected_effort) in [
             ("gemini-4-carbon-xhigh", "gemini-4-carbon", "high"),
@@ -755,23 +803,6 @@ mod tests {
     }
 
     #[test]
-    fn bonsai_posts_escaped_chat_to_loopback() {
-        let prompt = format!("{PROMPT}\\\t\u{7}\r");
-        let DirectRequest::Http { url, body, timeout } =
-            build_request(Provider::Bonsai, "bonsai-2.5-27b", None, &prompt).unwrap()
-        else {
-            panic!("expected HTTP")
-        };
-        assert_eq!(url, "http://127.0.0.1:8089/v1/chat/completions");
-        assert_eq!(timeout, Duration::from_secs(75));
-        let json = parse_strict(body.as_bytes(), Limits::default()).unwrap();
-        assert_eq!(json["model"], "bonsai-2.5-27b");
-        assert_eq!(json["messages"][0]["content"], prompt);
-        assert_eq!(json["messages"][0]["role"], "user");
-        assert_eq!(json["stream"], false);
-    }
-
-    #[test]
     fn rejects_invalid_inputs_before_building() {
         for provider in [
             Provider::Claude,
@@ -789,6 +820,29 @@ mod tests {
                 assert!(build_request(provider, "model", None, prompt).is_err());
             }
             assert!(build_request(provider, "model", Some("bad\"=true"), "hello").is_err());
+        }
+    }
+
+    #[test]
+    fn accepts_extended_effort_levels() {
+        for (provider, model, effort) in [
+            (Provider::Codex, "gpt-6.3-astra", "ultra"),
+            (Provider::Codex, "gpt-6.3-astra", "persistent"),
+            (Provider::Claude, "claude-opus-5-5", "ultrathink"),
+        ] {
+            let DirectRequest::Cli { command, .. } =
+                build_request(provider, model, Some(effort), PROMPT).unwrap()
+            else {
+                panic!("expected CLI")
+            };
+            let args: Vec<_> = command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.iter().any(|arg| arg.contains(effort)),
+                "expected effort {effort} in args {args:?}"
+            );
         }
     }
 
@@ -1009,5 +1063,57 @@ mod tests {
         assert!(is_claude_resume_args(&["-p", "-c"]));
         assert!(!is_claude_resume_args(&["-p", "--model", "opus"]));
         assert!(!is_claude_resume_args(&["-p", "--", "--resume", "abc"]));
+    }
+
+    #[test]
+    fn validate_model_and_effort_enforces_per_model_extended_tiers() {
+        for model in [
+            "gpt-6.3-astra",
+            "GPT-6.3-ASTRA",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+        ] {
+            assert!(
+                validate_model_and_effort(model, Some("ultra")).is_ok(),
+                "{model} ultra"
+            );
+        }
+        assert!(validate_model_and_effort("gpt-6-luna", Some("ultra")).is_err());
+        assert!(validate_model_and_effort("gemini-4-neon", Some("ultra")).is_err());
+
+        assert!(validate_model_and_effort("gpt-6.3-astra", Some("persistent")).is_ok());
+        assert!(validate_model_and_effort("GPT-6.3-ASTRA", Some("persistent")).is_ok());
+        assert!(validate_model_and_effort("gpt-6.2-astra", Some("persistent")).is_err());
+        assert!(validate_model_and_effort("gpt-6-luna", Some("persistent")).is_err());
+
+        for model in [
+            "claude-opus-5-5",
+            "CLAUDE-OPUS-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+        ] {
+            assert!(
+                validate_model_and_effort(model, Some("ultrathink")).is_ok(),
+                "{model} ultrathink"
+            );
+        }
+        assert!(validate_model_and_effort("gemini-4-neon", Some("ultrathink")).is_err());
+        assert!(validate_model_and_effort("gpt-6.3-astra", Some("ultrathink")).is_err());
+        assert!(
+            build_request_with_env(Provider::Codex, "gpt-6-luna", Some("ultra"), "hi", |_| None)
+                .is_err()
+        );
+        assert!(
+            build_request_with_env(
+                Provider::Agy,
+                "gemini-4-neon",
+                Some("ultrathink"),
+                "hi",
+                |_| None
+            )
+            .is_err()
+        );
     }
 }

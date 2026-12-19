@@ -13,6 +13,10 @@ describe("carbon model normalization and effort clamp", () => {
     ]) {
       expect(isCarbon(id)).toBe(true);
       expect(modelEffort(id, "xhigh")).toBe("high");
+      expect(modelEffort(id, "max")).toBe("high");
+      expect(modelEffort(id, "ultra")).toBe("high");
+      expect(modelEffort(id, "persistent")).toBe("high");
+      expect(modelEffort(id, "ultrathink")).toBe("high");
       expect(modelEffort(id, "auto")).toBe("high");
       expect(modelEffort(id, "low")).toBe("low");
       expect(modelEffort(id, "medium")).toBe("medium");
@@ -23,6 +27,10 @@ describe("carbon model normalization and effort clamp", () => {
   it("leaves non-Carbon models unclamped", () => {
     expect(isCarbon("gemini-4-neon:latest")).toBe(false);
     expect(modelEffort("gemini-4-neon:latest", "xhigh")).toBe("xhigh");
+    expect(modelEffort("gemini-4-neon:latest", "max")).toBe("max");
+    expect(modelEffort("gemini-4-neon:latest", "ultra")).toBe("ultra");
+    expect(modelEffort("gemini-4-neon:latest", "persistent")).toBe("persistent");
+    expect(modelEffort("gemini-4-neon:latest", "ultrathink")).toBe("ultrathink");
     expect(modelEffort("gemini-4-neon:latest", "auto")).toBe("auto");
   });
 });

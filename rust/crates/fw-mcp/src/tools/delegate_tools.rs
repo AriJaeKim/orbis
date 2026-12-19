@@ -77,8 +77,8 @@ pub const MIN_LIST_LIMIT: u64 = 1;
 /// Largest accepted `task_list` `limit`.
 pub const MAX_LIST_LIMIT: u64 = 100;
 /// Bounds for group membership on the fw-daemon delegate API.
-const MIN_DELEGATE_BATCH_SIZE: u64 = 2;
-const MAX_DELEGATE_BATCH_SIZE: u64 = 16;
+pub(super) const MIN_DELEGATE_BATCH_SIZE: u64 = 2;
+pub(super) const MAX_DELEGATE_BATCH_SIZE: u64 = 16;
 /// Largest accepted id (`task_id`, `parent_thread_id`, `client_request_id`) length in bytes.
 pub const MAX_ID_BYTES: usize = 128;
 /// JSON Schema regex matching safe path/idempotency identifiers (`is_safe_id`).
@@ -313,7 +313,7 @@ fn delegate_task_descriptor() -> Value {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": MAX_MODEL_BYTES,
-                    "description": "Optional model id."
+                    "description": "Optional model id. Codex defaults to the Orbis Astra model."
                 },
                 "batch_group_id": {
                     "type": "string",
@@ -349,6 +349,7 @@ fn delegate_task_descriptor() -> Value {
         super::delegate_lineage::schema_properties(),
     ) {
         props.extend(extra);
+        props.insert(super::delegate_batch::ITEMS.to_owned(), super::delegate_batch::schema_property());
     }
     let mut properties = super::dispatch_evaluate::task_properties();
     properties["isolation"] = json!({"type":"string","enum":["worktree","none"]});
@@ -574,7 +575,7 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
                 return Err(BadArguments("unknown argument".into()));
             }
             let mut task = Map::new();
-            for key in ["task_kind", "risk_level", "scope_size", "author_provider", "touched_paths",
+            for key in ["task_kind", "risk_level", "scope_size", "author_provider", "reviewer_family", "touched_paths",
                 "touches_ml", "prompt_context", "text_only", "isolation"] {
                 if let Some(value) = args.get(key) {
                     task.insert(key.into(), value.clone());
@@ -716,6 +717,9 @@ pub fn handle_call_in(
     args: &Map<String, Value>,
     daemon_dir: &Path,
 ) -> Result<ToolOutput, BadArguments> {
+    if name == DELEGATE_TASK && super::delegate_batch::is_batch(args) {
+        return super::delegate_batch::handle_call_in(args, daemon_dir);
+    }
     let request = parse_request(name, args)?;
     let endpoint = match load_endpoint(daemon_dir) {
         Ok(endpoint) => endpoint,
@@ -1160,7 +1164,7 @@ mod tests {
     #[test]
     fn dispatch_eval_blind_review_submission_preserves_scope() {
         let input = json!({"prompt":"compare", "task_kind":"blind_review","risk_level":"low",
-            "author_provider":"codex","scope_size":"small","touched_paths":["lib.rs"],"text_only":true,
+            "author_provider":"codex","reviewer_family":"gemini","scope_size":"small","touched_paths":["lib.rs"],"text_only":true,
             "touches_ml":true,"prompt_context":"model routing",
             "execution_role":"worker","seat_id":"reviewer-1"});
         let request = parse_request(DELEGATE_TASK, &args(input.clone())).unwrap();

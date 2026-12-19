@@ -73,5 +73,10 @@
       }, REFRESH_MS);
     });
   }
-  host.FWOperatorPanel = {el, button, request, mount};
+  function prWatchBody(url) {
+    const id = host.__fwActiveChatThreadId;
+    return typeof id === "string" && id !== "subs-console" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id)
+      ? {url, thread_id: id} : {url};
+  }
+  host.FWOperatorPanel = {el, button, request, mount, prWatchBody};
 })(window);

@@ -4,7 +4,7 @@ use super::*;
 
 // The dispatch classifier has three tiers. Explicit CLI choices also support xhigh and max.
 fn append_prompt_effort(request: &ResolvedPromptRequest, args: &mut Vec<String>) {
-    let Some(level) = request.effort.as_deref().filter(|s| valid_effort(s) && *s != "auto") else {
+    let Some(level) = request.effort.as_deref().filter(|s| super::request_validation::model_effort(request.model.as_deref(), s) && *s != "auto") else {
         return;
     };
     match request.provider.as_str() {
@@ -279,6 +279,22 @@ pub(crate) fn build_cli_stdin_command_spec_for_mode(
             "no cli fallback for provider {}",
             request.provider
         ))),
+    }
+}
+
+#[test]
+fn prompt_effort_extended_levels_are_model_specific() {
+    for (provider, model, level) in [
+        ("codex", "gpt-6.3-astra", "persistent"),
+        ("claude", "claude-fable-5-2", "ultrathink"),
+    ] {
+        let request = ResolvedPromptRequest {
+            prompt: "hello".into(), provider: provider.into(), model: Some(model.into()),
+            effort: Some(level.into()), project: None, attachments: vec![],
+            history: vec![], prompt_id: None, permission_mode: None,
+        };
+        let (_, args) = build_cli_command_spec_for_mode(&request, false).unwrap();
+        assert!(args.iter().any(|arg| arg.contains(level)));
     }
 }
 
