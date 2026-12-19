@@ -98,7 +98,30 @@ fn redact_field(field: &mut Value, limit: i64) {
     }
 }
 
+mod children;
+pub(crate) use children::recent_children;
+
 fn list(db: &Connection, offset: u32) -> rusqlite::Result<Value> {
+    // Match history::attachment_id before LIMIT so invalid images cannot crowd out
+    // older replies. Bound the intermediate JSON to history's 16 images per message.
+    let valid_images = "SELECT value AS item, json_extract(value,'$.id') AS image_id
+        FROM json_each(payload_json,'$.attachments')
+        WHERE type='object' AND json_extract(value,'$.type')='image'
+          AND json_type(value,'$.id')='text' AND length(image_id) BETWEEN 1 AND 256
+          AND image_id GLOB '[A-Za-z0-9]*' AND image_id NOT GLOB '*[^A-Za-z0-9_-]*'
+          AND instr(image_id,char(0))=0";
+    let images = format!(
+        "CASE WHEN json_type(payload_json,'$.attachments')='array' THEN (
+        SELECT json_group_array(json_object(
+          'type','image','id',image_id,
+          'name',CASE WHEN json_type(item,'$.name')='text'
+            AND json_extract(item,'$.name') NOT GLOB '*[/:\\]*'
+            THEN substr(json_extract(item,'$.name'),1,?4) END,
+          'mimeType',substr(json_extract(item,'$.mimeType'),1,32),
+          'sizeBytes',CASE WHEN json_type(item,'$.sizeBytes')='integer'
+            THEN json_extract(item,'$.sizeBytes') END))
+        FROM ({valid_images} LIMIT 16)) END"
+    );
     let sql = format!(
         "SELECT json_object(\
          'source','t3','id',t.thread_id,'title',substr(t.title,1,?4),\
@@ -114,12 +137,16 @@ fn list(db: &Connection, offset: u32) -> rusqlite::Result<Value> {
            WHERE thread_id=t.thread_id ORDER BY created_at DESC,message_id DESC LIMIT 1),\
          'recent_outputs',json(coalesce((\
            SELECT json_group_array(json_object(\
-             'id',message_id,'text',text,'created_at',created_at,'streaming',streaming)) \
-           FROM (SELECT message_id,substr(json_extract(payload_json,'$.text'),1,?5) AS text,\
-             created_at,coalesce(json_extract(payload_json,'$.streaming'),0) AS streaming \
+             'id',message_id,'text',text,'created_at',created_at,'streaming',streaming,\
+             'images',images || '','link_row',link_row)) \
+           FROM (SELECT message_id,coalesce(substr(json_extract(payload_json,'$.text'),1,?5),'') AS text,\
+             CASE WHEN instr(json_extract(payload_json,'$.text'),'](')>0 THEN rowid END AS link_row,\
+             created_at,coalesce(json_extract(payload_json,'$.streaming'),0) AS streaming,\
+             {images} AS images \
              FROM orchestration_v2_projection_messages \
              WHERE thread_id=t.thread_id AND role='assistant' \
-               AND trim(coalesce(json_extract(payload_json,'$.text'),''),char(9,10,13,32))<>'' \
+               AND (trim(coalesce(json_extract(payload_json,'$.text'),''),char(9,10,13,32))<>'' \
+                 OR (json_type(payload_json,'$.attachments')='array' AND EXISTS ({valid_images}))) \
              ORDER BY created_at DESC,message_id DESC LIMIT ?6)),'[]'))) \
          {ACTIVE} ORDER BY t.updated_at DESC,t.thread_id LIMIT ?2 OFFSET ?3"
     );
@@ -137,13 +164,43 @@ fn list(db: &Connection, offset: u32) -> rusqlite::Result<Value> {
     )?;
     let next = (threads.len() > PAGE).then_some(u64::from(offset) + PAGE as u64);
     threads.truncate(PAGE);
+    // The read transaction pins rowids. Keep full replies out of the page aggregate:
+    // only fetch one at a time for selected Markdown rows beyond the SQL lookahead.
+    let mut linked_text = db.prepare(
+        "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages
+         WHERE rowid=?1",
+    )?;
     for thread in &mut threads {
         redact_field(&mut thread["title"], MAX_TITLE_CHARS);
         redact_field(&mut thread["project"], MAX_TITLE_CHARS);
         redact_field(&mut thread["preview"], PREVIEW_CHARS);
         if let Some(outputs) = thread["recent_outputs"].as_array_mut() {
             for output in outputs {
-                redact_field(&mut output["text"], OUTPUT_PREVIEW_CHARS);
+                let link_row = output
+                    .as_object_mut()
+                    .and_then(|obj| obj.remove("link_row"));
+                let raw = output.as_object_mut().and_then(|obj| obj.remove("images"));
+                let images = history::image_attachments(raw.as_ref().and_then(Value::as_str));
+                if !images.is_empty() {
+                    output["attachments"] = Value::Array(images);
+                }
+                let Some(text) = output["text"].as_str() else {
+                    continue;
+                };
+                let clean = redact_secrets_only(text);
+                let preview: String = clean.chars().take(OUTPUT_PREVIEW_CHARS as usize).collect();
+                if let Some(rowid) = link_row.and_then(|v| v.as_i64()) {
+                    let sql_limit = (OUTPUT_PREVIEW_CHARS + REDACTION_LOOKAHEAD) as usize;
+                    let clean = if text.chars().nth(sql_limit - 1).is_some() {
+                        linked_text.query_row([rowid], |row| {
+                            Ok(redact_secrets_only(&row.get::<_, String>(0)?))
+                        })?
+                    } else {
+                        clean
+                    };
+                    history::add_image_refs(output, &clean, &preview);
+                }
+                output["text"] = Value::String(preview);
             }
         }
     }
@@ -535,11 +592,8 @@ mod tests {
         assert_eq!(read(id).status, 503);
     }
 
-    #[test]
-    fn list_projects_intermediate_assistant_outputs_and_detail_includes_traces() {
-        let fix = TempGitFixture::new("t3-outputs-traces");
-        let dir = &fix.outside;
-        let db = Connection::open(dir.join("statev2.sqlite")).unwrap();
+    fn list_fixture() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE projection_projects(project_id,title,workspace_root,deleted_at,archived_at);
              INSERT INTO projection_projects VALUES('p','Demo','root',NULL,NULL);
@@ -571,6 +625,103 @@ mod tests {
                subagent_id,thread_id,status,updated_at,payload_json,child_thread_id,completed_at);",
         )
         .unwrap();
+        db
+    }
+
+    #[test]
+    fn clipped_markdown_images_survive_all_three_preview_limits() {
+        let db = list_fixture();
+        let media = format!("{}?path=media%2Fplot.png", fw_contract::ROUTE_MEDIA_LOCAL);
+        let t3 = history::attachment_path("photo-2");
+        let first = format!("{}![plot]({media})", "界".repeat(1198));
+        let text = format!("{first}{}[photo]({t3})", "x".repeat(32_768));
+        db.execute(
+            "UPDATE orchestration_v2_projection_messages SET payload_json=?1 WHERE message_id='m4'",
+            [json!({"text":text,"attachments":[{"type":"image","id":"other"}]}).to_string()],
+        )
+        .unwrap();
+        let listed = list(&db, 0).unwrap();
+        let recent = &listed["threads"][0]["recent_outputs"][0];
+        let outputs = history::outputs(&db, &Default::default(), None).unwrap();
+        let output = &outputs["outputs"][0];
+        assert_eq!(recent["text"], format!("{}![", "界".repeat(1198)));
+        assert_eq!(recent["text"], output["preview"]);
+        assert!(recent.get("link_row").is_none());
+        for item in [recent, output] {
+            assert_eq!(item["image_refs"], json!([media, t3]));
+            assert_eq!(item["attachments"][0]["id"], "other");
+        }
+        let page = history::detail(&db, "mcp:launch:2", &Default::default()).unwrap();
+        let item = &page["messages"][5];
+        assert_eq!(item["message_id"], "m4");
+        assert_eq!(item["content"].as_str().unwrap().chars().count(), 32_768);
+        assert_eq!(item["image_refs"], json!([t3]));
+        assert_eq!(item["attachments"], recent["attachments"]);
+    }
+
+    #[test]
+    fn list_counts_only_displayable_replies_and_bounds_image_metadata() {
+        let db = list_fixture();
+        let image = json!({"type":"image","id":"pic_1","name":"shot KEY=hiddenvalue.png",
+            "mimeType":"image/png","sizeBytes":68,"url":"file:///private","path":"private"});
+        let invalid = json!([null, "bad", {"type":"file","id":"doc"},
+            {"type":"image","id":"../private"},{"type":"image","id":42},
+            {"type":"image","id":"_bad"},{"type":"image","id":"x".repeat(257)}]);
+        let mut batch = vec![json!({"type":"image","id":"../bad"}); 17];
+        batch.extend((0..20).map(|i| json!({"type":"image","id":format!("img-{i}")})));
+        for (id, role, payload) in [
+            ("z", "user", json!({"attachments":[image]})),
+            ("y", "assistant", json!({"attachments":invalid})),
+            ("x", "assistant", json!({"attachments":{"nested":image}})),
+            (
+                "w",
+                "assistant",
+                json!({"attachments":[image],"streaming":true}),
+            ),
+            ("v", "assistant", json!({"text":" \t","attachments":batch})),
+            (
+                "u",
+                "assistant",
+                json!({"text":"caption KEY=hiddenvalue","attachments":[
+                    {"type":"image","id":"img","name":"C:\\private\\x","mimeType":"private"},
+                    {"type":"image","id":"pic","name":"/private/x"}]}),
+            ),
+            (
+                "t",
+                "assistant",
+                json!({"text":"text only","attachments":invalid}),
+            ),
+        ] {
+            db.execute(
+                "INSERT INTO orchestration_v2_projection_messages
+                 VALUES(?1,'mcp:launch:2',?2,'2026-12-15T00:00:00Z',?3)",
+                params![id, role, payload.to_string()],
+            )
+            .unwrap();
+        }
+        let listed = list(&db, 0).unwrap();
+        let outputs = listed["threads"][0]["recent_outputs"].as_array().unwrap();
+        let ids: Vec<_> = outputs.iter().map(|o| o["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["w", "v", "u", "t", "m4", "m3"]);
+        assert_eq!(outputs[0]["text"], "");
+        assert_eq!(outputs[0]["streaming"], 1);
+        let expected = history::image_attachments(Some(&json!([image]).to_string()));
+        assert_eq!(outputs[0]["attachments"], Value::Array(expected));
+        let images = outputs[1]["attachments"].as_array().unwrap();
+        assert_eq!(images.len(), 16);
+        assert_eq!(images[15]["url"], "/v1/integrations/t3/attachments/img-15");
+        assert!(outputs[2]["text"].as_str().unwrap().starts_with("caption"));
+        assert!(outputs[2]["attachments"][0]["name"].is_null());
+        assert!(outputs[2]["attachments"][1]["name"].is_null());
+        assert!(outputs[3..].iter().all(|o| o.get("attachments").is_none()));
+        assert!(outputs.iter().all(|o| o.get("images").is_none()));
+        assert!(!listed.to_string().contains("private"));
+        assert!(!listed.to_string().contains("hiddenvalue"));
+    }
+
+    #[test]
+    fn list_projects_intermediate_assistant_outputs_and_detail_includes_traces() {
+        let db = list_fixture();
         // Fail-open when orchestration_v2_projection_turn_items does not exist.
         let det_no_table = history::detail(&db, "mcp:launch:2", &Default::default()).unwrap();
         assert_eq!(det_no_table["traces"].as_array().unwrap().len(), 0);

@@ -1,6 +1,9 @@
+import { useChatLayoutEffect } from "./useChatLayoutEffect";
+import { PendingAttachment, useAttachmentStore, useLiveChatAttachments, type AttachmentStore } from "./LiveChatAttachments";
+import { COMPOSER_FILE_ACCEPT } from "../../composerUploads";
 import { modelEffort } from "../../carbon";
 import { type ReplyToggle, useReplyDisclosure } from "../ReplyDisclosure";
-import { useEffect, useId, useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
+import { useId, useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
 import "./live-chat.css";
 import { ActivityCard, ChatMessageContent } from "../ChatMessageContent";
 import "../orchestrator-page/orchestratorPage.css";
@@ -32,7 +35,6 @@ import {
   type EffortLevel,
   type LiveChatState,
   type ProviderFamily,
-  type SafeAttachment,
   type ToolCallCard,
 } from "./types";
 
@@ -41,7 +43,9 @@ export type { LiveChatComposerPanelProps } from "./useLiveChatComposer";
 export interface LiveChatComposerViewProps {
   state: LiveChatState;
   dispatch: (action: LiveChatAction) => void;
-  onSend?: () => void;
+  recordedThread?: boolean;
+  attachmentStore?: AttachmentStore;
+  onSend?: (files?: readonly File[]) => void;
   onCancelRun?: () => void;
   cancellingRun?: boolean;
   onApproveTool?: (messageId: string, cardId: string) => void;
@@ -49,6 +53,7 @@ export interface LiveChatComposerViewProps {
   pendingToolIds?: ReadonlySet<string>;
   onCompactNow?: () => void;
   onRestoreSubmission?: (messageId: string) => void;
+  onResumeFollowUps?: () => void;
   onClearWithHandoff?: () => void;
   onToggleVoice?: () => void;
   /** Active UI mode: Default/Creative/Vibe locks Orchestrator to Automatic. */
@@ -78,41 +83,11 @@ function toolStatusLabel(status: ToolCallCard["status"]): string {
   }
 }
 
-function PendingAttachment({ attachment, file, remove }: {
-  attachment: SafeAttachment;
-  file?: File;
-  remove: () => void;
-}) {
-  // Desktop allows data: images. Keep preview bytes out of chat history and requests.
-  const [preview, setPreview] = useState("");
-  useEffect(() => {
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => setPreview(String(reader.result));
-    reader.readAsDataURL(file);
-    return () => reader.abort();
-  }, [file]);
-
-  const { filename, sizeBytes } = attachment;
-  const size = formatBytes(sizeBytes);
-  return (
-    <span className={preview ? "lc-thumb" : "lc-file-chip"} title={filename + " (" + size + ")"}>
-      {preview ? <img src={preview} alt={filename} onError={() => setPreview("")} /> : (
-        <>
-          <span className="lc-file-name">{filename}</span>
-          <span className="lc-file-size">{size}</span>
-        </>
-      )}
-      <button type="button" className="lc-chip-remove" aria-label={"Remove " + filename} onClick={remove}>
-        ×
-      </button>
-    </span>
-  );
-}
-
 export function LiveChatComposerView({
   state,
   dispatch,
+  recordedThread,
+  attachmentStore,
   onSend,
   onCancelRun,
   cancellingRun = false,
@@ -121,6 +96,7 @@ export function LiveChatComposerView({
   pendingToolIds,
   onCompactNow,
   onRestoreSubmission,
+  onResumeFollowUps,
   onClearWithHandoff,
   onToggleVoice,
   experienceMode,
@@ -128,15 +104,9 @@ export function LiveChatComposerView({
   const baseId = useId();
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const seqRef = useRef(1);
-  const pendingImages = useRef(new Map<string, File>());
-  useEffect(() => {
-    for (const id of pendingImages.current.keys()) {
-      if (!state.attachments.some((item) => item.id === id)) pendingImages.current.delete(id);
-    }
-  });
+  const { attachFiles, selectedFiles, fileFor } = useLiveChatAttachments(state, dispatch, recordedThread, attachmentStore);
   const lockedAuto = experienceMode !== undefined && isOrchestratorLockedAutomatic(experienceMode);
-  const showModelPicker = experienceMode === undefined || isModelPickerVisibleInComposer(experienceMode);
+  const showModelPicker = !recordedThread && (experienceMode === undefined || isModelPickerVisibleInComposer(experienceMode));
 
   const api = showModelPicker ? loadProviderConnectConfigs().codex_api : null;
   const apiEnabled = api?.enabled && validateProviderConfig(api).length === 0;
@@ -151,37 +121,20 @@ export function LiveChatComposerView({
   }
 
   function handleSend() {
-    if (!onSend || isStreaming || state.context.clearing) return;
+    if (!onSend || cancellingRun || state.context.clearing) return;
     if (!state.draft.trim() && state.attachments.length === 0) return;
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto";
     }
-    onSend();
+    if (recordedThread) onSend(selectedFiles());
+    else onSend();
   }
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     const native = e.nativeEvent as { isComposing?: boolean };
     if (shouldSendOnKeyDown(e.key, e.shiftKey, native.isComposing === true)) {
       e.preventDefault();
-      handleSend();
-    }
-  }
-
-  function attachFiles(files: FileList) {
-    for (const file of Array.from(files)) {
-      const id = "att-" + seqRef.current++;
-      if (file.type.startsWith("image/") || /\.(avif|bmp|gif|heic|heif|jpe?g|png|svg|webp)$/i.test(file.name)) {
-        pendingImages.current.set(id, file);
-      }
-      dispatch({
-        type: "ADD_ATTACHMENT",
-        candidate: {
-          id,
-          filename: file.name,
-          sizeBytes: file.size,
-          mimeType: file.type || undefined,
-        },
-      });
+      if (!e.repeat) handleSend();
     }
   }
 
@@ -218,7 +171,7 @@ export function LiveChatComposerView({
           <button
             type="button"
             className="lc-btn"
-            disabled={state.context.compacting || state.context.clearing}
+            disabled={!onCompactNow || state.context.compacting || state.context.clearing}
             onClick={() => onCompactNow?.()}
           >
             {state.context.compacting ? "Compacting…" : "Compact Now"}
@@ -237,7 +190,7 @@ export function LiveChatComposerView({
       <div className="lc-feed" role="log" aria-live="polite" aria-label="Thread messages">
         {state.messages.length === 0 ? (
           <div className="lc-empty">
-            Describe your goal to start a live thread. Press Enter to send, Shift+Enter for a newline.
+            {!recordedThread && "Describe your goal to start a live thread. "}Press Enter to send, Shift+Enter for a newline.
           </div>
         ) : (
           state.messages.map((msg) => (
@@ -255,6 +208,12 @@ export function LiveChatComposerView({
         )}
       </div>
 
+      {onResumeFollowUps && (
+        <div className="lc-status" role="status">
+          Follow-ups paused. Check the previous message before continuing.
+          <button type="button" className="lc-restore-btn" onClick={onResumeFollowUps}>Resume queued messages</button>
+        </div>
+      )}
       {state.error && (
         <div className="lc-error" role="alert" aria-live="assertive">
           {state.error}
@@ -291,7 +250,7 @@ export function LiveChatComposerView({
               <PendingAttachment
                 key={att.id}
                 attachment={att}
-                file={pendingImages.current.get(att.id)}
+                file={fileFor(att.id)}
                 remove={() => dispatch({ type: "REMOVE_ATTACHMENT", id: att.id })}
               />
             ))}
@@ -329,6 +288,7 @@ export function LiveChatComposerView({
               <input
                 ref={fileInputRef}
                 type="file"
+                accept={recordedThread ? COMPOSER_FILE_ACCEPT : undefined}
                 multiple
                 className="lc-file-input"
                 tabIndex={-1}
@@ -337,7 +297,7 @@ export function LiveChatComposerView({
               />
 
               <div className="lc-delegate-wrap">
-                {lockedAuto ? (
+                {recordedThread ? <span>Thread routing</span> : lockedAuto ? (
                   <span
                     className="lc-btn lc-tools-btn"
                     data-testid="lc-orchestrator-auto"
@@ -429,6 +389,7 @@ export function LiveChatComposerView({
                 <button
                   type="button"
                   className="lc-btn"
+                  disabled={recordedThread}
                   aria-haspopup="dialog"
                   aria-expanded={state.toolsOpen}
                   aria-controls={`${baseId}-tools-popover`}
@@ -496,16 +457,17 @@ export function LiveChatComposerView({
                 <span className="sr-only">{voiceLabel(state.voice)}</span>
               </button>
 
-              {isStreaming ? (
+              {isStreaming && (
                 <button
                   type="button"
                   className="lc-btn lc-btn-danger"
                   disabled={cancellingRun}
                   onClick={onCancelRun}
                 >
-                  {cancellingRun ? "Stopping…" : "Stop / Cancel Run"}
+                  {cancellingRun ? "Stopping…" : recordedThread ? "Stop waiting" : "Stop / Cancel Run"}
                 </button>
-              ) : (
+              )}
+              {(!isStreaming || onSend) && (
                 <button
                   type="button"
                   className="lc-btn lc-btn-primary"
@@ -519,7 +481,9 @@ export function LiveChatComposerView({
           </div>
 
           {!onSend && !isStreaming && (
-            <p className="lc-status">Live sending is unavailable. You can still draft a prompt.</p>
+            <p className="lc-status">{recordedThread
+              ? "Draft only. Connect and select an active thread to send."
+              : "Live sending is unavailable. You can still draft a prompt."}</p>
           )}
 
           {!lockedAuto && state.autoDelegateOpen && (
@@ -576,7 +540,7 @@ function MessageItem({ message, disclosure, onToggleCard, onApprove, onReject, p
         {message.streaming && <span className="lc-streaming-pill">Streaming</span>}
       </div>
 
-      <ChatMessageContent kind={kind}
+      <ChatMessageContent kind={kind} images={message.images}
         text={message.text} createdAt={message.createdAt} ragTrace={message.ragTrace} disclosure={disclosure} />
 
       {message.attachments && message.attachments.length > 0 && (
@@ -590,6 +554,10 @@ function MessageItem({ message, disclosure, onToggleCard, onApprove, onReject, p
         </div>
       )}
 
+      {message.delivery === "waiting" && <div className="lc-delivery" role="status">Queued for next turn</div>}
+      {message.delivery === "steering" && <div className="lc-delivery" role="status">Sending follow-up?</div>}
+      {message.delivery === "queued" && <div className="lc-delivery" role="status">Queued for current turn</div>}
+      {message.delivery === "pending" && <div className="lc-delivery" role="status">Pending</div>}
       {message.delivery === "rejected" && (
         <div className="lc-delivery lc-delivery-rejected" role="status">
           <span>Not sent{message.deliveryReason ? `: ${message.deliveryReason}` : "."}</span>
@@ -602,6 +570,9 @@ function MessageItem({ message, disclosure, onToggleCard, onApprove, onReject, p
       {message.delivery === "unknown" && (
         <div className="lc-delivery lc-delivery-unknown" role="status">
           Delivery unknown: the host may have received this. It was not resent automatically.
+          {message.clientRequestId && onRestore && !message.restored && (
+            <button type="button" className="lc-restore-btn" onClick={onRestore}>Restore for retry</button>
+          )}
         </div>
       )}
       {message.interrupted && (
@@ -654,9 +625,44 @@ function MessageItem({ message, disclosure, onToggleCard, onApprove, onReject, p
 }
 
 export function LiveChatComposerPanel(props: LiveChatComposerPanelProps) {
+  if (props.recordedThread) return <RecordedComposers {...props} />;
   return <ThreadLiveChatComposer key={props.threadId} {...props} />;
 }
 
 function ThreadLiveChatComposer(props: LiveChatComposerPanelProps) {
   return <LiveChatComposerView {...useLiveChatComposer(props)} />;
+}
+
+// Keep controllers with local work alive during selection changes. Only the
+// selected view mounts DOM, loads media or receives history and routing props.
+function RecordedComposers(props: LiveChatComposerPanelProps) {
+  const [retained] = useState(() => new Set<string>());
+  const ids = new Set(retained);
+  ids.add(props.threadId);
+  return <>{Array.from(ids, id => (
+    <RecordedComposer key={id} retained={retained} writable={!!props.onSend}
+      selected={id === props.threadId} props={id === props.threadId ? props : { threadId: id, recordedThread: true }} />
+  ))}</>;
+}
+
+function RecordedComposer({ props, selected, retained, writable }: {
+  props: LiveChatComposerPanelProps; selected: boolean; retained: Set<string>; writable: boolean;
+}) {
+  // A different selection cannot attest that an archived thread is writable
+  // or that a remote-only stream has ended. Wait for this thread's next page.
+  const canContinue = useRef(false);
+  const page = props.recordedMessages;
+  const tail = page?.[page.length - 1];
+  useChatLayoutEffect(() => {
+    if (selected) canContinue.current = writable && !tail?.streaming;
+  }, [selected, writable, tail?.streaming]);
+  const view = useLiveChatComposer(props, !selected, writable && (selected || canContinue.current));
+  const store = useAttachmentStore(view.state);
+  const { draft, attachments, messages } = view.state;
+  useChatLayoutEffect(() => {
+    if (!selected) return;
+    if (draft || attachments.length || messages.some(msg => msg.delivery)) retained.add(props.threadId);
+    else retained.delete(props.threadId);
+  }, [retained, props.threadId, selected, draft, attachments, messages]);
+  return selected ? <LiveChatComposerView {...view} attachmentStore={store} /> : null;
 }

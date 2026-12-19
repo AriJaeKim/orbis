@@ -1,4 +1,6 @@
 import type { DaemonThreadMessage, DaemonThreadRecord } from "./daemonThreads";
+import { checkedImageSource, type DaemonImageSource, MANAGED_UPLOAD_PREFIX } from "./daemonMedia";
+import { isObj } from "./daemonValues";
 import "../../web/assets/thread_transcript.js";
 
 export interface TranscriptStep {
@@ -10,10 +12,41 @@ export interface TranscriptStep {
 
 type ProjectedMessage = DaemonThreadMessage & {
   message_id?: string;
+  attachments?: unknown;
   activity?: TranscriptStep[];
   streaming?: boolean;
   status?: string;
 };
+
+export interface TranscriptMedia {
+  images?: readonly DaemonImageSource[];
+}
+
+/** Keep daemon IDs separate from the original message used for copy and replay. */
+export function indexedImages(message: Pick<ProjectedMessage, "metadata" | "attachments">): DaemonImageSource[] {
+  const images: DaemonImageSource[] = [];
+  function add(source: DaemonImageSource) {
+    try {
+      images.push(checkedImageSource(source));
+    } catch {
+      // A malformed attachment should not hide the rest of a message.
+    }
+  }
+  const uploads = message.metadata?.upload_ids;
+  if (Array.isArray(uploads)) {
+    for (const id of uploads.slice(0, 16)) {
+      if (typeof id === "string") add({ kind: "local", value: MANAGED_UPLOAD_PREFIX + id });
+    }
+  }
+  if (Array.isArray(message.attachments)) {
+    for (const item of message.attachments.slice(0, 16)) {
+      if (isObj(item) && item.type === "image" && typeof item.id === "string") {
+        add({ kind: "t3", value: item.id });
+      }
+    }
+  }
+  return images;
+}
 
 interface Transcript {
   project(messages: DaemonThreadMessage[], traces: unknown, isT3: boolean): ProjectedMessage[];

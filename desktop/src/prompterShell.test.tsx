@@ -4,10 +4,13 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => false, invoke: vi.fn() }));
 
 import { App } from "./App";
+import * as uploads from "./composerUploads";
+import * as hashing from "./sha256Hex";
 import { OrchestratorPage } from "./components/orchestrator-page";
 import { escapeAction, formatStatusPill } from "./components/orchestrator-page/orchestratorPageModel";
 import { DEMO_SNAPSHOT } from "./demo";
 import {
+  applyDaemonLiveEvent, INITIAL_DAEMON_WORKSPACE, updateLocalPromptCount,
   PROMPTER_CLOSED, PROMPTER_MODEL_UNKNOWN, closePrompter, formatDaemonError, openPrompter, prompterLive,
   prompterSendHandler, prompterStateFromSnapshot, selectViewClosingPrompter, sendPromptToDaemonThread,
   createStreamSelector, threadMessagesToStreamEntries, togglePrompter,
@@ -16,6 +19,33 @@ import {
 import type { AppendThreadMessageRequest, DaemonThreadRecord, HarnessPromptResponse } from "./daemonApi";
 
 describe("prompter shell state", () => {
+  it("keeps deletion blocked until the last distinct prompt finishes, including replayed events", () => {
+    const start = (request_id: string) => ({
+      type: "harness_prompt_started" as const, request_id, target: "test", model: "model",
+    });
+    const finish = (request_id: string) => ({
+      ...start(request_id), type: "harness_prompt_finished" as const, outcome: "ok", elapsed_ms: 5,
+    });
+    const a = applyDaemonLiveEvent(INITIAL_DAEMON_WORKSPACE, start("a"));
+    const both = applyDaemonLiveEvent(applyDaemonLiveEvent(a, start("a")), start("b"));
+    const remaining = applyDaemonLiveEvent(both, finish("b"), "4");
+    expect(remaining).toMatchObject({ promptInFlight: true, lastEventId: "4" });
+    const replay = applyDaemonLiveEvent(remaining, finish("b"));
+    expect(replay.promptInFlight).toBe(true);
+    expect(applyDaemonLiveEvent(replay, finish("a")).promptInFlight).toBe(false);
+    const sending = updateLocalPromptCount(updateLocalPromptCount(a, 1), 1);
+    const done = applyDaemonLiveEvent(sending, finish("a"));
+    const one = updateLocalPromptCount(done, -1);
+    expect(one.promptInFlight).toBe(true);
+    expect(updateLocalPromptCount(one, -1).promptInFlight).toBe(false);
+    expect(updateLocalPromptCount(updateLocalPromptCount(a, 1), -1).promptInFlight).toBe(true);
+    const reset = { type: "stream_reset" as const, reason: "epoch_mismatch" };
+    expect(applyDaemonLiveEvent(sending, reset).promptInFlight).toBe(true);
+    expect(applyDaemonLiveEvent(remaining, reset)).toMatchObject({ promptInFlight: false, lastEventId: null });
+    const local = { ...INITIAL_DAEMON_WORKSPACE, promptInFlight: true };
+    expect(applyDaemonLiveEvent(local, finish("unknown")).promptInFlight).toBe(true);
+  });
+
   it("reuses unchanged stream rows across parent renders and replaces deltas and completed replies", () => {
     const select = createStreamSelector();
     const thread: DaemonThreadRecord = {
@@ -153,7 +183,6 @@ describe("prompter shell state", () => {
       message: "timed out",
     });
     const deps: DaemonClientDeps = {
-      listThreads: vi.fn(),
       listDelegates: vi.fn(),
       createThread: vi.fn(),
       getThread: vi.fn(),
@@ -190,7 +219,6 @@ describe("prompter shell state", () => {
       const appendCalls: AppendThreadMessageRequest[] = [];
       const harnessPrompt = vi.fn(async () => reply);
       const deps: DaemonClientDeps = {
-        listThreads: vi.fn(async () => [structuredClone(persisted)]),
         listDelegates: vi.fn(async () => []),
         createThread: vi.fn(),
         getThread: vi.fn(async () => structuredClone(persisted)),
@@ -311,14 +339,15 @@ it("honors a thread pin despite stale always and reuses the daemon key on receip
   const webPrompt = vi.fn().mockResolvedValue({ ok: true, replayed: true, run_id: "worker", reply: "Run worker" });
   const appendMessage = vi.fn().mockResolvedValue({ thread });
   const deps: DaemonClientDeps = {
-    listThreads: vi.fn(), listDelegates: vi.fn(), createThread: vi.fn(), getThread: vi.fn().mockResolvedValue(thread),
+    listDelegates: vi.fn(), createThread: vi.fn(), getThread: vi.fn().mockResolvedValue(thread),
     appendMessage, getDelegate: vi.fn(), cancelDelegate: vi.fn(), webPrompt, createDelegate: vi.fn(),
     harnessPrompt: vi.fn().mockResolvedValue({ content: "inline" }),
   };
   const request = { text: "Summarize", clarify: false, delegate: { mode: "smart", streams: "auto", always: true } } as const;
   await sendPromptToDaemonThread({ thread, request }, deps);
-  expect(deps.harnessPrompt).toHaveBeenCalledWith(expect.objectContaining({ target: "codex" }));
-  expect(webPrompt).not.toHaveBeenCalled();
+  expect(deps.harnessPrompt).not.toHaveBeenCalled();
+  expect(webPrompt).toHaveBeenCalledWith(expect.objectContaining({ provider: "codex", delegate_mode: "smart" }));
+  webPrompt.mockClear();
   thread.provider = "auto";
   appendMessage.mockRejectedValueOnce(new Error("receipt failed"));
   const send = () => sendPromptToDaemonThread({ thread, request: { ...request,
@@ -331,17 +360,20 @@ it("honors a thread pin despite stale always and reuses the daemon key on receip
   expect(webPrompt.mock.calls[1][0]).toEqual(first);
   expect(appendMessage).toHaveBeenLastCalledWith(thread.id, {
     id: first.client_request_id, role: "assistant", content: "Run worker",
-  });
+  }, thread);
   expect(deps.createDelegate).not.toHaveBeenCalled();
   await send();
   expect(webPrompt.mock.calls[2][0].client_request_id).not.toBe(first.client_request_id);
+  await sendPromptToDaemonThread({ thread, request: { ...request, clarify: true,
+    delegate: { mode: "smart", streams: 4 } } }, deps);
+  expect(webPrompt.mock.calls[3][0]).toMatchObject({ clarify: true, max_agents: "4" });
 });
 
 it.each(["auto", "unavailable"])("keeps the harness send when default effort is %s", async (mode) => {
   const thread = { id: "pinned", title: "Pinned", provider: "codex", model: "auto",
     created_at: "", updated_at: "", messages: [] };
   const deps: DaemonClientDeps = {
-    listThreads: vi.fn(), listDelegates: vi.fn(), createThread: vi.fn(), getThread: vi.fn(),
+    listDelegates: vi.fn(), createThread: vi.fn(), getThread: vi.fn(),
     appendMessage: vi.fn().mockResolvedValue({ thread }), getDelegate: vi.fn(), cancelDelegate: vi.fn(),
     webPrompt: vi.fn(), createDelegate: vi.fn(), harnessPrompt: vi.fn().mockResolvedValue({ content: "ok" }),
     providerDefaults: mode === "auto" ? vi.fn().mockResolvedValue({ model: "gpt-6-luna", effort: "auto" })
@@ -356,12 +388,104 @@ it.each(["auto", "unavailable"])("keeps the harness send when default effort is 
   expect(deps.webPrompt).not.toHaveBeenCalled();
 });
 
+describe("pinned prompt admission", () => {
+  const thread = { id: "pin", title: "Pinned", provider: "codex", model: "gpt-6.2-sol",
+    created_at: "", updated_at: "", messages: [] };
+  const request = { text: "Review", clarify: false, delegate: { mode: "off", streams: "auto" } } as const;
+  function fixtures() {
+    return {
+      listDelegates: vi.fn(), createThread: vi.fn().mockResolvedValue(thread), getThread: vi.fn().mockResolvedValue(thread),
+      appendMessage: vi.fn().mockResolvedValue({ thread }), getDelegate: vi.fn(), cancelDelegate: vi.fn(),
+      createDelegate: vi.fn(), harnessPrompt: vi.fn(), webPrompt: vi.fn().mockResolvedValue({ ok: true }),
+      providerDefaults: vi.fn().mockRejectedValue(new Error("defaults unavailable")),
+    } satisfies DaemonClientDeps;
+  }
+
+  it.each([
+    { clarify: true, mode: "off", expected: "off" },
+    { clarify: false, mode: "smart", expected: "smart" },
+    { clarify: true, mode: "all", expected: "full" },
+  ] as const)("records Clarify=$clarify and delegation=$mode without effort", async ({ clarify, mode, expected }) => {
+    const deps = fixtures();
+    await sendPromptToDaemonThread({ thread, request: { ...request, model: "other", clarify,
+      delegate: { mode, streams: 4 } } }, deps);
+    expect(deps.webPrompt).toHaveBeenCalledTimes(1);
+    expect(deps.webPrompt.mock.calls[0][0]).toEqual({
+      provider: thread.provider, model: thread.model, thread_id: thread.id, prompt: request.text,
+      record_in_thread: true, delegate_mode: expected, max_agents: "4", ...(clarify && { clarify }),
+      client_request_id: expect.any(String),
+    });
+    expect(deps.appendMessage).not.toHaveBeenCalled();
+    expect(deps.harnessPrompt).not.toHaveBeenCalled();
+  });
+
+  it("uses the recorded request ID for steering even with all controls off and automatic effort", async () => {
+    const deps = fixtures();
+    deps.providerDefaults.mockResolvedValue({ model: "default-model", effort: "auto" });
+    const onRequestId = vi.fn();
+    await sendPromptToDaemonThread({ thread: { ...thread, model: "auto" }, request: { ...request, onRequestId } }, deps);
+    expect(onRequestId).toHaveBeenCalledTimes(1);
+    expect(deps.webPrompt).toHaveBeenCalledWith(expect.objectContaining({
+      provider: thread.provider, model: "default-model", client_request_id: onRequestId.mock.calls[0][0],
+    }));
+    expect(onRequestId.mock.invocationCallOrder[0]).toBeLessThan(deps.webPrompt.mock.invocationCallOrder[0]);
+    expect(deps.harnessPrompt).not.toHaveBeenCalled();
+  });
+
+  it.each(["upload", "creation", "defaults", "hash", "hash with steer", "append"])("stops a stale send during %s", async stage => {
+    const deps = fixtures();
+    let current = true;
+    const invalidate = <T,>(value: T) => { current = false; return value; };
+    const onRequestId = vi.fn();
+    const upload = vi.spyOn(uploads, "uploadComposerFiles");
+    const hash = vi.spyOn(hashing, "sha256Hex");
+    try {
+      if (stage === "upload") upload.mockImplementationOnce(async () => invalidate([{ upload_id: "photo" }]));
+      if (stage === "creation") deps.createThread.mockImplementationOnce(async () => invalidate(thread));
+      if (stage === "defaults") deps.providerDefaults.mockImplementationOnce(async () => invalidate({}));
+      if (stage.startsWith("hash")) hash.mockImplementationOnce(async () => invalidate("test-fingerprint"));
+      if (stage === "append") deps.appendMessage.mockImplementationOnce(async () => invalidate({ thread }));
+      const sending = sendPromptToDaemonThread({
+        thread: stage === "upload" || stage === "creation" ? null : thread,
+        request: { ...request, clarify: stage.startsWith("hash"), ...(stage === "hash with steer" && { onRequestId }),
+          ...(stage === "upload" && { files: [new File(["abc"], "a.png")] }) },
+        isCurrent: () => current,
+      }, deps);
+      await expect(sending).rejects.toThrow("Prompt not sent");
+      expect(current).toBe(false);
+      expect(deps.createThread).toHaveBeenCalledTimes(stage === "creation" ? 1 : 0);
+      expect(deps.appendMessage).toHaveBeenCalledTimes(stage === "append" ? 1 : 0);
+      expect(onRequestId).not.toHaveBeenCalled();
+      expect(deps.webPrompt).not.toHaveBeenCalled();
+      expect(deps.harnessPrompt).not.toHaveBeenCalled();
+    } finally {
+      upload.mockRestore();
+      hash.mockRestore();
+    }
+  });
+
+  it("finishes recording an admitted reply even if the connection changes after dispatch", async () => {
+    const deps = fixtures();
+    let current = true;
+    deps.webPrompt.mockImplementationOnce(async () => {
+      current = false;
+      return { ok: true };
+    });
+    const result = await sendPromptToDaemonThread({
+      thread, request: { ...request, clarify: true }, isCurrent: () => current,
+    }, deps);
+    expect(result).toEqual({ accepted: true, thread });
+    expect(deps.getThread).toHaveBeenCalledWith(thread.id);
+    expect(deps.webPrompt).toHaveBeenCalledTimes(1);
+  });
+});
+
 it("sends daemon defaults and prioritizes thread model and effort on recorded turns", async () => {
   const thread = { id: "pinned", title: "Pinned", provider: "codex", model: "auto",
     created_at: "", updated_at: "", messages: [] };
   const webPrompt = vi.fn().mockResolvedValue({ ok: true });
   const deps: DaemonClientDeps = {
-    listThreads: vi.fn(), listDelegates: vi.fn(), createThread: vi.fn(), getThread: vi.fn().mockResolvedValue(thread),
+    listDelegates: vi.fn(), createThread: vi.fn(), getThread: vi.fn().mockResolvedValue(thread),
     appendMessage: vi.fn(), getDelegate: vi.fn(), cancelDelegate: vi.fn(), webPrompt, createDelegate: vi.fn(),
     harnessPrompt: vi.fn(), providerDefaults: vi.fn().mockResolvedValue({ model: "gpt-6-luna", effort: "medium" }),
   };
@@ -372,4 +496,52 @@ it("sends daemon defaults and prioritizes thread model and effort on recorded tu
   await sendPromptToDaemonThread({ thread: { ...thread, model: "gpt-6.2-sol", effort: "high" }, request }, deps);
   expect(webPrompt.mock.calls[1][0]).toMatchObject({ model: "gpt-6.2-sol", effort: "high" });
   expect(deps.harnessPrompt).not.toHaveBeenCalled();
+});
+
+it("records pinned image-only turns without effort, preserving receipts across uncertain results", async () => {
+  const thread: DaemonThreadRecord = { id: "photos", provider: "codex", model: "auto", title: "Photos",
+    created_at: "", updated_at: "", messages: [] };
+  const saved = { ...thread, messages: [{ id: "user", role: "user", content: "Review the attached files.",
+    created_at: "", metadata: { upload_ids: ["att-a.png"], extra: true } }] };
+  const webPrompt = vi.fn().mockRejectedValueOnce(new Error("timeout"))
+    .mockResolvedValueOnce({ replayed: true, phase: "pending" })
+    .mockResolvedValue({ replayed: true, phase: "confirmed" });
+  const deps: DaemonClientDeps = {
+    listDelegates: vi.fn(), createThread: vi.fn().mockResolvedValue(thread),
+    getThread: vi.fn().mockRejectedValueOnce(new Error("refresh failed")).mockResolvedValue(saved),
+    appendMessage: vi.fn(), getDelegate: vi.fn(), cancelDelegate: vi.fn(), webPrompt, createDelegate: vi.fn(),
+    harnessPrompt: vi.fn(), providerDefaults: vi.fn().mockResolvedValueOnce({ model: "gpt-6-luna" })
+      .mockRejectedValue(new Error("defaults unavailable")),
+  };
+  const file = new File(["abc"], "a.png", { type: "image/png" });
+  const upload = vi.spyOn(uploads, "uploadComposerFiles").mockResolvedValue([{ upload_id: "att-a.png" }]);
+  const request = { text: " ", files: [file], clarify: true, onThreadCreated: vi.fn(),
+    delegate: { mode: "all", streams: 4 } } as const;
+  const retry = () => sendPromptToDaemonThread({ thread, request }, deps);
+  try {
+    upload.mockRejectedValueOnce(new Error("upload failed"));
+    await expect(sendPromptToDaemonThread({ thread: null, request }, deps)).rejects.toThrow("upload failed");
+    expect(deps.createThread).not.toHaveBeenCalled();
+    expect(webPrompt).not.toHaveBeenCalled();
+    await expect(sendPromptToDaemonThread({ thread: null, request }, deps)).rejects.toThrow("timeout");
+    expect(request.onThreadCreated).toHaveBeenCalledWith("photos");
+    await expect(retry()).rejects.toThrow("Turn pending");
+    await expect(retry()).rejects.toThrow("refresh failed");
+    const result = await retry();
+    expect(result.thread).toBe(saved);
+    const first = webPrompt.mock.calls[0][0];
+    expect(first).toEqual({
+      thread_id: "photos", record_in_thread: true, prompt: "Review the attached files.",
+      provider: "codex", model: "gpt-6-luna", delegate_mode: "full", max_agents: "4", clarify: true,
+      attachments: [{ upload_id: "att-a.png" }], client_request_id: expect.any(String),
+    });
+    for (const [body] of webPrompt.mock.calls) expect(body).toEqual(first);
+    await retry();
+    expect(webPrompt.mock.calls[4][0].client_request_id).not.toBe(first.client_request_id);
+    expect(webPrompt.mock.calls[4][0]).not.toHaveProperty("model");
+    expect(deps.appendMessage).not.toHaveBeenCalled();
+    expect(deps.harnessPrompt).not.toHaveBeenCalled();
+  } finally {
+    upload.mockRestore();
+  }
 });

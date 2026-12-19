@@ -3,6 +3,13 @@
 // Fails closed to unreachable/unauthorized/malformed errors and bounds 401 cookie-refresh retries to 1.
 
 import { V1_ROUTES } from "./generated/v1-client";
+import { isObj } from "./daemonValues";
+import { checkSummaryCursor, parseSummaryPage, readSummaryJson, type DaemonThreadSummaryPage } from "./daemonThreadSummaries";
+import {
+  imageRequestPath, readRasterResponse, uploadReceipt,
+  type DaemonImageSource, type UploadedAttachment,
+} from "./daemonMedia";
+export type { UploadedAttachment } from "./daemonMedia";
 import type {
   AppendThreadMessageRequest,
   AppendThreadMessageResponse,
@@ -14,6 +21,7 @@ import type {
   DaemonErrorCode,
   DaemonLiveView,
   DaemonNextAction,
+  DaemonThreadMessage,
   DaemonThreadPage,
   DaemonThreadRecord,
   HarnessPromptRequest,
@@ -61,7 +69,7 @@ export const ROUTE_SCHEDULES = "/v1/schedules";
 export const ROUTE_SCHEDULES_PREVIEW = "/v1/schedules/preview";
 
 const RESOURCE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
-const HEX_CURSOR_PATTERN = /^[0-9a-fA-F]+$/;
+const HEX_CURSOR_PATTERN = /^(?:[0-9a-fA-F]{2}){1,512}$/;
 const WINDOWS_RESERVED_NAMES = new Set([
   "CON", "PRN", "AUX", "NUL",
   "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
@@ -85,6 +93,7 @@ export interface DaemonDashboardSnapshotResponse {
 
 export interface WebPromptRequest {
   prompt: string;
+  attachments?: { upload_id: string }[];
   thread_id?: string;
   provider?: string;
   model?: string;
@@ -99,10 +108,6 @@ export interface BrowserScheduleRequest {
 }
 
 type JsonObject = Record<string, unknown>;
-
-function isObj(v: unknown): v is JsonObject {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
 
 export function isValidResourceId(id: string): boolean {
   if (!id || id.length > MAX_RESOURCE_ID_LEN || !RESOURCE_ID_PATTERN.test(id)) {
@@ -193,17 +198,16 @@ interface BrowserJsonRequestOptions {
 }
 
 /**
- * Execute one same-origin cookie-authenticated JSON request against fw-daemon.
+ * Execute one same-origin cookie-authenticated request against fw-daemon.
  * On HTTP 401, refreshes the session cookie via `GET /` (`credentials: "same-origin"`)
  * and retries at most `BROWSER_AUTH_REFRESH_MAX_RETRIES` (1) time.
  */
-export async function browserDaemonFetchJson(options: BrowserJsonRequestOptions): Promise<JsonObject> {
+async function authenticatedRequest(options: BrowserJsonRequestOptions, media = false): Promise<Response> {
   const {
     method,
     path,
     body,
     timeoutMs = BROWSER_FETCH_TIMEOUT_MS,
-    requireSchemaVersion = true,
     allowAuthRefresh = true,
   } = options;
 
@@ -211,7 +215,9 @@ export async function browserDaemonFetchJson(options: BrowserJsonRequestOptions)
     throw makeClientError("unreachable", "check_status", "Browser fetch API is unavailable.");
   }
 
-  const headers: Record<string, string> = { Accept: "application/json" };
+  const headers: Record<string, string> = { Accept: media ? "image/png,image/jpeg,image/gif,image/webp" : "application/json" };
+  const privacy: RequestInit = media || path === V1_ROUTES.postAttachments
+    ? { mode: "same-origin", redirect: "error", cache: "no-store" } : {};
   let serializedBody: string | undefined;
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -232,6 +238,7 @@ export async function browserDaemonFetchJson(options: BrowserJsonRequestOptions)
         {
           method,
           headers,
+          ...privacy,
           ...(serializedBody !== undefined ? { body: serializedBody } : {}),
         },
         timeoutMs,
@@ -245,7 +252,7 @@ export async function browserDaemonFetchJson(options: BrowserJsonRequestOptions)
       try {
         await fetchWithTimeout(
           ROUTE_COOKIE_REFRESH,
-          { method: "GET" },
+          { method: "GET", ...privacy },
           BROWSER_COOKIE_REFRESH_TIMEOUT_MS,
         );
       } catch {
@@ -264,17 +271,31 @@ export async function browserDaemonFetchJson(options: BrowserJsonRequestOptions)
   if (response.status === HTTP_STATUS_UNAUTHORIZED) {
     throw makeClientError("unauthorized", "configure", "The Fleet Watch daemon refused this session.");
   }
+  return response;
+}
 
-  let parsed: unknown = null;
+export async function browserDaemonFetchJson(options: BrowserJsonRequestOptions): Promise<JsonObject> {
+  const { requireSchemaVersion = true } = options;
+  const response = await authenticatedRequest(options);
+  return validateDaemonJson(response, await readDaemonJson(response), requireSchemaVersion);
+}
+
+async function readDaemonJson(
+  response: Response,
+  readJson?: (response: Response, timeoutMs: number) => Promise<unknown>,
+): Promise<unknown> {
   try {
-    parsed = await response.json();
-  } catch {
+    return readJson ? await readJson(response, BROWSER_FETCH_TIMEOUT_MS) : await response.json();
+  } catch (error) {
+    if (readJson && isObj(error) && (error.code === "response_too_large" || error.code === "unreachable")) throw error;
     if (!response.ok) {
       throw makeClientError("http_error", "check_status", `The Fleet Watch daemon reported HTTP ${response.status}.`);
     }
     throw makeClientError("malformed_response", "check_status", "The Fleet Watch daemon returned unreadable data.");
   }
+}
 
+function validateDaemonJson(response: Response, parsed: unknown, requireSchemaVersion: boolean): JsonObject {
   if (!response.ok) {
     const daemonCode = extractDaemonCode(parsed);
     throw makeClientError(
@@ -474,6 +495,23 @@ export async function browserListThreads(): Promise<DaemonThreadRecord[]> {
   return obj.threads as DaemonThreadRecord[];
 }
 
+export async function browserListThreadSummaries(cursor?: string): Promise<DaemonThreadSummaryPage> {
+  checkSummaryCursor(cursor);
+  const base = V1_ROUTES.getThreads + "?view=summary";
+  const suffix = cursor === undefined ? "" : "&cursor=" + cursor;
+  const request = async (path: string) => {
+    const response = await authenticatedRequest({ method: "GET", path });
+    return { response, body: await readDaemonJson(response, readSummaryJson) };
+  };
+  let { response, body } = await request(base + "&include_children=1" + suffix);
+  // Older daemons reject the option. Retry only this page, keeping its snapshot cursor.
+  if (response.status === 400 && isObj(body) && isObj(body.error) && body.error.code === "unknown_query_parameter") {
+    ({ response, body } = await request(base + suffix));
+  }
+  const obj = validateDaemonJson(response, body, true);
+  return parseSummaryPage(obj, cursor, isValidResourceId);
+}
+
 /** `POST /v1/threads` -> creates a thread and returns the thread object. */
 export async function browserCreateThread(payload: CreateThreadRequest): Promise<DaemonThreadRecord> {
   const obj = await browserDaemonFetchJson({
@@ -482,10 +520,11 @@ export async function browserCreateThread(payload: CreateThreadRequest): Promise
     body: payload,
     requireSchemaVersion: true,
   });
-  if (!isObj(obj.thread)) {
-    throw makeClientError("malformed_response", "check_status", "Malformed created thread payload.");
+  if (!isObj(obj.thread) || typeof obj.thread.id !== "string" || !isValidResourceId(obj.thread.id)
+    || !validThread(obj.thread, payload.id ?? obj.thread.id)) {
+    throw makeClientError("malformed_response", "verify_outcome", "Malformed created thread payload.");
   }
-  return obj.thread as unknown as DaemonThreadRecord;
+  return obj.thread;
 }
 
 export async function browserChangeThread(id: string, change: ThreadChange): Promise<unknown> {
@@ -501,6 +540,41 @@ export async function browserChangeThread(id: string, change: ThreadChange): Pro
   return change.type === "update" ? obj.thread : obj;
 }
 
+function validMessage(row: unknown): row is DaemonThreadMessage {
+  if (!isObj(row) || typeof row.id !== "string" || !isValidResourceId(row.id)
+    || typeof row.role !== "string" || !["assistant", "user", "delegate", "system"].includes(row.role)
+    || typeof row.content !== "string" || typeof row.created_at !== "string" || !row.created_at
+    || (row.partial !== undefined && typeof row.partial !== "boolean")
+    || (row.finish_reason != null && typeof row.finish_reason !== "string")
+    || (row.rag_context_preview != null && typeof row.rag_context_preview !== "string")) return false;
+  if (row.metadata == null) return true;
+  if (!isObj(row.metadata)) return false;
+  const ids = row.metadata.upload_ids;
+  return ids === undefined || (Array.isArray(ids) && ids.every(id => typeof id === "string"));
+}
+
+function validThread(row: unknown, id: string): row is DaemonThreadRecord {
+  if (!isObj(row) || row.id !== id || !Array.isArray(row.messages)
+    || !["title", "provider", "model", "created_at", "updated_at"].every(key =>
+      typeof row[key] === "string" && row[key].length > 0)
+    || !["role", "effort", "source"].every(key => row[key] === undefined || typeof row[key] === "string")
+    || !["pinned", "starred", "archived", "settled"].every(key =>
+      row[key] === undefined || typeof row[key] === "boolean")
+    || (row.project_id != null && typeof row.project_id !== "string")
+    || (row.traces !== undefined && !Array.isArray(row.traces))
+    || (row.message_count != null && (typeof row.message_count !== "number"
+      || !Number.isSafeInteger(row.message_count) || row.message_count < row.messages.length))) return false;
+  const seen = new Set<string>();
+  for (const msg of row.messages) {
+    if (!validMessage(msg) || seen.has(msg.id)) return false;
+    seen.add(msg.id);
+  }
+  return row.clear_events === undefined || (Array.isArray(row.clear_events) && row.clear_events.every(event =>
+    isObj(event) && typeof event.cleared_at === "string" && typeof event.handoff_message_id === "string"
+    && isValidResourceId(event.handoff_message_id) && typeof event.cleared_count === "number"
+    && Number.isSafeInteger(event.cleared_count) && event.cleared_count >= 0));
+}
+
 /** `GET /v1/threads/{id}` -> returns the thread object. */
 export async function browserGetThread(id: string): Promise<DaemonThreadRecord> {
   if (!isValidResourceId(id)) {
@@ -511,10 +585,11 @@ export async function browserGetThread(id: string): Promise<DaemonThreadRecord> 
     path: `${ROUTE_THREADS}/${encodeURIComponent(id)}`,
     requireSchemaVersion: true,
   });
-  if (!isObj(obj.thread)) {
+  if ("older_cursor" in obj || "has_more" in obj) return checkedThreadPage(obj, id, null).thread;
+  if (!validThread(obj.thread, id)) {
     throw makeClientError("malformed_response", "check_status", "Malformed thread payload.");
   }
-  return obj.thread as unknown as DaemonThreadRecord;
+  return obj.thread;
 }
 
 /** `GET /v1/threads/{id}?max_bytes=...(&cursor=...)` -> returns one bounded transcript page. */
@@ -537,41 +612,74 @@ export async function browserGetThreadPage(
     path,
     requireSchemaVersion: true,
   });
+  return checkedThreadPage(obj, id, cursor);
+}
+
+function checkedThreadPage(obj: JsonObject, id: string, cursor: string | null): DaemonThreadPage {
   if (
-    !isObj(obj.thread) ||
-    (obj.older_cursor !== null && typeof obj.older_cursor !== "string") ||
-    typeof obj.has_more !== "boolean"
+    !validThread(obj.thread, id) ||
+    typeof obj.has_more !== "boolean" || obj.has_more !== (obj.older_cursor !== null) ||
+    (obj.older_cursor !== null && (typeof obj.older_cursor !== "string" ||
+      !HEX_CURSOR_PATTERN.test(obj.older_cursor) || obj.thread.messages.length === 0 ||
+      obj.older_cursor.toLowerCase() === cursor?.toLowerCase()))
   ) {
     throw makeClientError("malformed_response", "check_status", "Malformed thread page payload.");
   }
   return {
-    thread: obj.thread as unknown as DaemonThreadRecord,
-    older_cursor: obj.older_cursor as string | null,
+    thread: obj.thread,
+    older_cursor: obj.older_cursor,
     has_more: obj.has_more,
   };
+}
+
+export function appendRequest(
+  id: string, payload: AppendThreadMessageRequest, current?: DaemonThreadRecord,
+): AppendThreadMessageRequest & { response_view?: "receipt" } {
+  if (!isValidResourceId(id) || (current && current.id !== id)) {
+    throw makeClientError("invalid_input", "configure", "Invalid thread identifier.");
+  }
+  return current ? { ...payload, response_view: "receipt" } : payload;
+}
+
+/** Reconcile both transports with the loaded transcript. Pagination remains owned by the caller. */
+export function checkedAppendResponse(
+  raw: unknown, id: string, payload: AppendThreadMessageRequest, current?: DaemonThreadRecord,
+): AppendThreadMessageResponse {
+  const malformed = makeClientError("malformed_response", "verify_outcome",
+    "Invalid append acknowledgement. Check the thread before sending again.");
+  if (!isObj(raw) || !validMessage(raw.message) || raw.message.role !== payload.role
+    || (payload.id !== undefined && payload.id !== raw.message.id)) throw malformed;
+  const { message, receipt } = raw;
+  if (receipt === undefined) {
+    if (!validThread(raw.thread, id)) throw malformed;
+    return { message, thread: raw.thread };
+  }
+  if (!current || current.id !== id || !isObj(receipt) || receipt.thread_id !== id
+    || typeof receipt.updated_at !== "string" || !receipt.updated_at
+    || typeof receipt.message_count !== "number" || !Number.isSafeInteger(receipt.message_count)
+    || receipt.message_count < 1 || "thread" in raw) throw malformed;
+  const messages = [...current.messages];
+  const index = messages.findIndex(row => row.id === message.id);
+  if (index < 0) messages.push(message);
+  else messages[index] = message;
+  return { message, thread: { ...current, messages,
+    updated_at: receipt.updated_at, message_count: receipt.message_count } };
 }
 
 /** `POST /v1/threads/{id}/messages` -> appends a message and returns `{ message, thread }`. */
 export async function browserAppendThreadMessage(
   id: string,
   payload: AppendThreadMessageRequest,
+  current?: DaemonThreadRecord,
 ): Promise<AppendThreadMessageResponse> {
-  if (!isValidResourceId(id)) {
-    throw makeClientError("invalid_input", "configure", "Invalid thread identifier.");
-  }
+  const body = appendRequest(id, payload, current);
   const obj = await browserDaemonFetchJson({
     method: "POST",
     path: `${ROUTE_THREADS}/${encodeURIComponent(id)}/messages`,
-    body: payload,
+    body,
     requireSchemaVersion: true,
   });
-  if (!isObj(obj.message) || !isObj(obj.thread)) {
-    throw makeClientError("malformed_response", "check_status", "Malformed append message payload.");
-  }
-  return {
-    message: obj.message as unknown as AppendThreadMessageResponse["message"],
-    thread: obj.thread as unknown as DaemonThreadRecord,
-  };
+  return checkedAppendResponse(obj, id, payload, current);
 }
 
 /** `GET /v1/delegates` -> returns the delegates array. */
@@ -650,12 +758,12 @@ export async function browserSendWebPrompt(payload: WebPromptRequest): Promise<J
   });
 }
 
-export interface UploadedAttachment {
-  upload_id: string;
-  saved_path: string;
-  name: string;
-  ext: string;
-  size: number;
+export async function browserReadImage(source: DaemonImageSource): Promise<string> {
+  const response = await authenticatedRequest({ method: "GET", path: imageRequestPath(source) }, true);
+  if (!response.ok) {
+    throw makeClientError("http_error", "check_status", `The Fleet Watch daemon reported HTTP ${response.status}.`);
+  }
+  return readRasterResponse(response, BROWSER_FETCH_TIMEOUT_MS);
 }
 
 /** Save a base64 `data_url` and return an `upload_id` for the prompt. */
@@ -667,10 +775,7 @@ export async function browserUploadAttachment(dataUrl: string, name?: string): P
     timeoutMs: BROWSER_PROMPT_TIMEOUT_MS,
     requireSchemaVersion: false,
   });
-  if (typeof obj.upload_id !== "string") {
-    throw makeClientError("malformed_response", "check_status", "Malformed attachment upload payload.");
-  }
-  return obj as unknown as UploadedAttachment;
+  return uploadReceipt(obj);
 }
 
 /** Return transcript text. Rejects with the daemon error when no backend is configured. */

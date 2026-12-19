@@ -20,6 +20,7 @@ import {
   browserGetDashboardSnapshot,
   browserGetHealth,
   browserGetThread,
+  browserGetThreadPage,
   browserListSchedules,
   browserListThreads,
   browserPatchSchedule,
@@ -48,6 +49,12 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+const timestamp = "2026-12-19T00:00:00Z";
+const detail = {
+  id: "thr_1", title: "Main", provider: "codex", model: "test",
+  created_at: timestamp, updated_at: timestamp, messages: [],
+};
+
 function setBrowserLocation(protocol: string | null) {
   if (protocol === null) {
     vi.unstubAllGlobals();
@@ -72,6 +79,35 @@ describe("browserDaemonTransport", () => {
   afterEach(() => {
     resetBrowserDaemonProbeCache();
     vi.unstubAllGlobals();
+  });
+
+  it("validates full and paginated details before exposing a transcript", async () => {
+    const message = { id: "m", role: "user", content: "one", created_at: timestamp };
+    const thread = { ...detail, messages: [message] };
+    const page = { schema_version: 1, thread, older_cursor: "aa22", has_more: true };
+    fetchMock.mockResolvedValueOnce(jsonResponse(page));
+    expect(await browserGetThreadPage(detail.id)).toEqual({ thread, older_cursor: "aa22", has_more: true });
+    for (const change of [
+      { id: "another" }, { messages: undefined }, { messages: {} }, { messages: [message, message] },
+      { messages: [{ ...message, role: "invalid" }] }, { messages: [{ ...message, content: [] }] },
+      { messages: [{ ...message, partial: 1 }] }, { messages: [{ ...message, metadata: { upload_ids: 2 } }] },
+      { messages: [{ ...message, id: "" }] }, { messages: [{ ...message, created_at: null }] },
+      { title: {} }, { model: undefined }, { provider: null }, { updated_at: 1 }, { pinned: "true" },
+      { clear_events: [{}] },
+    ]) {
+      const bad = { ...thread, ...change };
+      fetchMock.mockResolvedValueOnce(jsonResponse({ ...page, thread: bad }))
+        .mockResolvedValueOnce(jsonResponse({ schema_version: 1, thread: bad }));
+      await expect(browserGetThreadPage(detail.id)).rejects.toMatchObject({ code: "malformed_response" });
+      await expect(browserGetThread(detail.id)).rejects.toMatchObject({ code: "malformed_response" });
+    }
+    for (const change of [
+      { older_cursor: null }, { older_cursor: "AA00" }, { older_cursor: "" }, { older_cursor: "12z5" },
+      { older_cursor: "abc" }, { older_cursor: undefined }, { has_more: false }, { thread: detail },
+    ]) {
+      fetchMock.mockResolvedValueOnce(jsonResponse({ ...page, ...change }));
+      await expect(browserGetThreadPage(detail.id, "aa00")).rejects.toMatchObject({ code: "malformed_response" });
+    }
   });
 
   it("detects http:/https: origins and verifies live fw-daemon via GET /v1/health", async () => {
@@ -111,10 +147,14 @@ describe("browserDaemonTransport", () => {
 
   it("uploads attachments and transcribes audio via same-origin POST routes", async () => {
     fetchMock
-      .mockResolvedValueOnce(jsonResponse({ ok: true, upload_id: "20261210T000000Z_abc.png", saved_path: "x", name: "a.png", ext: "png", size: 3 }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true, schema_version: 1, upload_id: "att-abc.png", name: "a.png", mime: "image/png", bytes: 3 }))
       .mockResolvedValueOnce(jsonResponse({ ok: true, text: "hello world" }));
     const up = await browserUploadAttachment("data:image/png;base64,AAAA", "a.png");
-    expect(up.upload_id).toBe("20261210T000000Z_abc.png");
+    expect(up).toEqual({ upload_id: "att-abc.png", name: "a.png", mime: "image/png", bytes: 3 });
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({
+      body: JSON.stringify({ data_url: "data:image/png;base64,AAAA", name: "a.png" }),
+      credentials: "same-origin", redirect: "error", mode: "same-origin",
+    });
     expect(await browserTranscribeAudio("data:audio/webm;base64,AAAA")).toBe("hello world");
     expect(fetchMock.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
       [V1_ROUTES.postAttachments, "POST"],
@@ -139,7 +179,7 @@ describe("browserDaemonTransport", () => {
         }),
       )
       .mockResolvedValueOnce(jsonResponse({ schema_version: 1, threads: [{ id: "thr_1", title: "Main" }] }))
-      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, thread: { id: "thr_1", title: "Main", messages: [] } }))
+      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, thread: detail }))
       .mockResolvedValueOnce(jsonResponse({ ok: true, reply: "pong" }))
       .mockResolvedValueOnce(jsonResponse({ schema_version: 1, schedules: [] }))
       .mockResolvedValueOnce(jsonResponse({ schema_version: 1, schedule: { id: "sched_1" } }, 201))
@@ -262,7 +302,7 @@ describe("browserDaemonTransport", () => {
         }),
       )
       .mockResolvedValueOnce(jsonResponse({ schema_version: 1, threads: [{ id: "thr_web" }] }))
-      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, thread: { id: "thr_web", messages: [] } }))
+      .mockResolvedValueOnce(jsonResponse({ schema_version: 1, thread: { ...detail, id: "thr_web" } }))
       .mockResolvedValueOnce(
         jsonResponse({
           schema_version: 1,

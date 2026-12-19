@@ -65,21 +65,21 @@ Build or install Orbis for my platform using docs/SETUP.md. Show me the chosen a
 
 ## Launch the Local GUI
 
-Install the Tauri desktop package or mobile companion directly from GitHub Releases, or build from source ([Desktop](desktop/README.md) · [Android](android/README.md) · [iOS](ios/README.md)).
+Choose a desktop installer or a mobile build below when available. For source builds, see [Desktop](desktop/README.md), [Android](android/README.md) or [iOS](ios/README.md). The Android downloads are the native Orbis app (`com.fleetwatch.app`). The [legacy Remote into desktop companion](android/README.md#legacy-companion) is a separate app.
 
 | Platform | Latest Stable | Rolling Preview (`main`) | Notes |
 | --- | --- | --- | --- |
-| **Android (APK)** | [Orbis-android.apk](https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-android.apk) | [Orbis-android-preview.apk](https://github.com/AriJaeKim/orbis/releases/download/preview/Orbis-android-preview.apk) | Unsigned APK; sideload or `adb install` |
-| **iOS (IPA)** | [Orbis-ios-unsigned.ipa](https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-ios-unsigned.ipa) | [Orbis-ios-unsigned-preview.ipa](https://github.com/AriJaeKim/orbis/releases/download/preview/Orbis-ios-unsigned-preview.ipa) | Unsigned IPA; sideload via AltStore, SideStore, or Xcode |
+| **Android (APK)** | [Orbis-android.apk](https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-android.apk) | [Orbis-android-preview.apk](https://github.com/AriJaeKim/orbis/releases/download/preview/Orbis-android-preview.apk) | Unsigned APK. Sign before installing, including with `adb install`. |
+| **iOS (IPA)** | [Orbis-ios-unsigned.ipa](https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-ios-unsigned.ipa) | [Orbis-ios-unsigned-preview.ipa](https://github.com/AriJaeKim/orbis/releases/download/preview/Orbis-ios-unsigned-preview.ipa) | Sign and install via AltStore, SideStore or Xcode |
 | **macOS (Apple Silicon)** | [Orbis-macos-arm64.dmg](https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-macos-arm64.dmg) | [Orbis-macos-arm64-preview.dmg](https://github.com/AriJaeKim/orbis/releases/download/preview/Orbis-macos-arm64-preview.dmg) | Open DMG and drag Orbis to Applications |
 | **Windows (x64)** | [Orbis-windows-x64-setup.exe](https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-windows-x64-setup.exe) | — | NSIS installer (`.msi` also attached on Releases) |
 | **Linux (x86_64)** | [Orbis-linux-x86_64.AppImage](https://github.com/AriJaeKim/orbis/releases/latest/download/Orbis-linux-x86_64.AppImage) | — | AppImage (`.deb` also attached on Releases) |
 
-Verify any download against [`SHA256SUMS.txt`](https://github.com/AriJaeKim/orbis/releases/latest/download/SHA256SUMS.txt) (or [`SHA256SUMS-preview.txt`](https://github.com/AriJaeKim/orbis/releases/download/preview/SHA256SUMS-preview.txt) for previews).
+Before signing or installing, verify the original download against [`SHA256SUMS.txt`](https://github.com/AriJaeKim/orbis/releases/latest/download/SHA256SUMS.txt) (or [`SHA256SUMS-preview.txt`](https://github.com/AriJaeKim/orbis/releases/download/preview/SHA256SUMS-preview.txt) for previews).
 
 ## Quick setup (5 minutes)
 
-Install the latest checksum-verified prebuilt binaries for your platform:
+For prebuilt binaries, use the installer for your platform when a matching release is available.
 
 **Windows (PowerShell):**
 ```powershell
@@ -97,7 +97,7 @@ Or build the binaries from the repository root:
 cargo build --release --locked --manifest-path rust/Cargo.toml --workspace
 ```
 
-Run `fw-daemon --run` in one terminal. In another, run `fw-daemon --status --json` and `fleet-watch doctor` (also referred to as `orbis doctor`; add `--json` for machine-readable output). [Setup and service options](docs/SETUP.md)
+For a source build, add `rust/target/release/` to your `PATH` or use full paths. Run `fw-daemon --run` in one terminal. In another, run `fw-daemon --status --json` and `fleet-watch doctor --json`. [Setup and service options](docs/SETUP.md)
 
 Want to try Orbis with **zero API keys** or preview what it touches before changing anything?
 - **Zero-key Demo mode:** run `fleet-watch demo` or `fw-daemon --run --demo` (or open the Web UI with `?demo=1` / **Try Demo Mode**). Demo mode serves deterministic synthetic telemetry unmistakably badged `DEMO MODE — Synthetic Data` and never writes to your real user stores.
@@ -111,7 +111,7 @@ Orbis is local-first with **zero hidden telemetry**: no analytics, no crash-repo
 - Requests to configured providers such as Claude, Codex, Gemini, OpenRouter, Groq, DeepSeek, Vertex, OpenAI-compatible endpoints and Colab can include prompts, conversation history, workspace context and retrieved RAG excerpts. The daemon checks configured provider meters on its polling interval.
 - Optional Slack and Discord webhooks receive notifications. Tailscale can provide private remote access and dispatch tasks to peers.
 - GitHub actions and optional PR monitoring can contact GitHub.
-- **fleet-watch update** verifies the manifest and signature offline. Optional daemon update checks contact GitHub Releases when **repo_updater** is enabled or you trigger **POST /v1/updater/check**.
+- The daemon can contact GitHub Releases for scheduled or manual checks (`POST /v1/updater/check`). GitHub assets have SHA-256 checksums. For the separate [signed update channel](docs/UPDATES.md), `fleet-watch update --verify-manifest MANIFEST --pubkey PUBLIC_KEY` verifies a local manifest offline. Add `--artifact` to check the package too.
 
 ## Core concepts
 
@@ -180,7 +180,7 @@ From a clean checkout, run `python -I -B -X utf8 tools/verify.py --suite core`. 
 ## Repository map
 
 - [Rust workspace](rust/) and [desktop app](desktop/)
-- [Android companion](android/README.md), [Android Orbis app](android/fw-app/) and [iOS source](ios/)
+- [Android apps and tests](android/README.md), [iOS source](ios/) and [Expo app](mobile/README.md)
 - [Examples](examples/) and [wire contracts](docs/contracts/v1/)
 - [Release workflow](.github/workflows/release.yml) and [CI checks](.github/workflows/ci.yml)
 

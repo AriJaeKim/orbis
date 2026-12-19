@@ -12,14 +12,17 @@ HEADER = """// GENERATED — DO NOT EDIT
 
 
 def method_name(verb, path):
-    return verb + "".join(part.capitalize() for part in re.split(r"[/_-]", path.removeprefix(V1_PREFIX).replace("{id}", "id").replace("{project_id}", "project_id")))
+    bare = path.removeprefix(V1_PREFIX).replace("{", "").replace("}", "")
+    return verb + "".join(part.capitalize() for part in re.split(r"[/_-]", bare))
 
 
 def operations(spec):
     result = {}
     for path, item in sorted(spec["paths"].items()):
-        if not re.fullmatch(V1_PREFIX + r"[a-z0-9_-]+(?:/(?:[a-z0-9_-]+|\{id\}|\{project_id\}))*", path):
+        if not re.fullmatch(V1_PREFIX + r"[a-z0-9_-]+(?:/(?:[a-z0-9_-]+|\{id\}|\{project_id\}|\{message_id\}))*", path):
             raise ValueError(f"Unsupported route (check parameter encoding): {path}")
+        if "{message_id}" in path and path != "/v1/integrations/t3/threads/{id}/messages/{message_id}":
+            raise ValueError(f"Unsupported message path: {path}")
         for verb in sorted(item):
             if verb in {"parameters", "summary", "description", "servers", "$ref"} or verb.startswith("x-"):
                 continue
@@ -99,6 +102,8 @@ def contract_types(spec, routes):
     output += 'import type * as Onboarding from "./v1-onboarding";\n'
     output += 'import type * as Approvals from "./v1-approvals";\n'
     work = HEADER + 'import type { TaskPacket } from "./v1-delegation";\n'
+    output += 'import type * as Threads from "./v1-threads";\n'
+    threads = HEADER + 'import type { ThreadMessage, ThreadRecord } from "./v1-work";\n'
     memory = delegation = onboarding = approvals = HEADER
     for name, schema in sorted(spec["components"]["schemas"].items()):
         definition = f"export type {name} = {ts_type(schema)};\n"
@@ -114,6 +119,10 @@ def contract_types(spec, routes):
         elif name in DELEGATION_TYPES:
             delegation += definition
             output += f"export type {name} = Delegation.{name};\n"
+        elif name.startswith(("T3", "Turn", "Dependency", "Settlement", "ThreadAppend", "ThreadAssistant",
+                              "ThreadReceipt", "ThreadSummary", "ThreadList", "ThreadOutput")):
+            threads += definition
+            output += f"export type {name} = Threads.{name};\n"
         elif name.startswith(("AdHoc", "Backlog", "Prompt", "RagEngine", "Thread")) or "Schedule" in name or name in {
             "ActionsMode", "CloseBacklogRequest", "CloseStatus", "ExecutionMode", "ReceiptKind",
             "RunRoute", "TerminalReceipt",
@@ -128,41 +137,117 @@ def contract_types(spec, routes):
         for table, part in ((requests, operation.get("requestBody", {})),
                             (responses, operation["responses"]["2XX"])):
             if "content" in part:
-                table[name] = ts_type(part["content"]["application/json"]["schema"])
+                content = part["content"]
+                if "application/json" in content:
+                    table[name] = ts_type(content["application/json"]["schema"])
+                elif table is responses and content and all(
+                    mime.startswith("image/") and value["schema"].get("format") == "binary"
+                    for mime, value in content.items()
+                ):
+                    table[name] = "Uint8Array"
+                else:
+                    raise ValueError(f"Unsupported media for {name}: {list(content)}")
     for name, table in (("V1Requests", requests), ("V1Responses", responses)):
         output += f"\nexport type {name} = {{\n"
         output += "".join(f"  {op}: {value};\n" for op, value in table.items())
         output += "};\n"
-    return output, memory, delegation, work, onboarding, approvals
+    return output, memory, delegation, work, onboarding, approvals, threads
+
+
+QUERY_PATHS = {
+    "/v1/threads", "/v1/threads/{id}", "/v1/integrations/t3/threads",
+    "/v1/integrations/t3/threads/{id}", "/v1/integrations/t3/outputs",
+}
+
+
+def query_types(spec, routes):
+    result = {}
+    for name, (method, path) in routes.items():
+        if method != "GET" or path not in QUERY_PATHS:
+            continue
+        fields = [p for p in spec["paths"][path]["get"].get("parameters", []) if p["in"] == "query"]
+        if fields:
+            result[name] = "{ " + " ".join(
+                f'{p["name"]}{"" if p["required"] else "?"}: {ts_type(p["schema"])};' for p in fields
+            ) + " }"
+    return result
+
+
+def route_helpers(typescript):
+    """Share URL encoding between browser JS and both TypeScript clients."""
+    query = "Record<string, string | number | boolean | undefined>"
+    signature = (
+        f"function withQuery(path: string, query?: {query})" if typescript else
+        "/** @param {string} path @param {" + query + "} [query] */\nfunction withQuery(path, query)"
+    )
+    identifier = (
+        "function t3Id(id: string, message = false)" if typescript else
+        "/** @param {string | undefined} id */\nfunction t3Id(id, message = false)"
+    )
+    output_path = (
+        "function threadOutputPath(path: string, id: string)" if typescript else
+        "/** @param {string} path @param {string | undefined} id */\nfunction threadOutputPath(path, id)"
+    )
+    return "\n" + signature + """ {
+  const pairs = Object.entries(query ?? {}).filter(([, value]) => value !== undefined);
+  if (!pairs.length) return path;
+  return path + "?" + pairs.map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(String(value))).join("&");
+}
+
+""" + output_path + """ {
+  if (typeof id !== "string" || !id || id.length > 128 || id === "." || id.includes("..") || /[^a-zA-Z0-9:_.-]/.test(id))
+    throw new Error("Invalid thread output identifier");
+  return withQuery(path, { id });
+}
+
+""" + identifier + """ {
+  const valid = message ? /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%[0-9a-fA-F]{2})*$/ : /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%3A)*$/;
+  if (!id || id.length > (message ? 1024 : 256) || id.includes("..") || !valid.test(id)) throw new Error("Invalid T3 identifier");
+  return encodeURIComponent(id);
+}
+"""
 
 
 def generate(root):
     spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
     routes = operations(spec)
-    payloads, memory, delegation, work, onboarding, approvals = contract_types(spec, routes)
+    payloads, memory, delegation, work, onboarding, approvals, threads = contract_types(spec, routes)
+    queries = query_types(spec, routes)
     entries = "".join(f'  {name}: "{path}",\n' for name, (_, path) in routes.items())
     shared = HEADER + "export const V1_ROUTES = Object.freeze({\n" + entries
-    web = shared + """});
-
+    web = shared + "});\n" + route_helpers(False) + """
 /**
  * @param {keyof typeof V1_ROUTES} operation
- * @param {string} [id] First path parameter
+ * @param {string} [id] First path parameter, required thread output ID or local media path
  * @param {string} [itemId] Optional second path parameter
+ * @param {Record<string, string | number | boolean | undefined>} [query] Optional paging parameters
  */
-export function v1Route(operation, id, itemId) {
+export function v1Route(operation, id, itemId, query) {
   /** @type {string} */
   let path = V1_ROUTES[operation];
+  if (operation === "getThreadOutput") return threadOutputPath(path, id);
+  if (operation === "getMediaLocal") {
+    if (!id) throw new Error("Missing media path");
+    return withQuery(path, { path: id });
+  }
+  if (path.startsWith("/v1/integrations/t3/threads/")) {
+    path = path.replace("{id}", t3Id(id));
+    if (path.includes("{message_id}")) path = path.replace("{message_id}", t3Id(itemId, true));
+    return withQuery(path, query);
+  }
   if (path.includes("{project_id}")) {
     if (!id || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid project identifier");
     path = path.replace("{project_id}", id);
     id = itemId;
   }
-  if (!path.includes("{id}")) return path;
+  if (!path.includes("{id}")) return withQuery(path, query);
   if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
-  return path.replace("{id}", id);
+  return withQuery(path.replace("{id}", id), query);
 }
 """
-    client = shared + """} as const);
+    client = HEADER + 'import { threadClient } from "./v1-threads";\n'
+    client += 'export type { V1Queries } from "./v1-threads";\n'
+    client += shared.removeprefix(HEADER) + """} as const);
 
 // Callers own authentication, body encoding and runtime validation.
 export type { V1Requests, V1Responses, ErrorEnvelope } from "./v1-contract";
@@ -173,29 +258,66 @@ const bind = (path: string, id: string, project = false): string => {
   if (!id || !valid.test(id)) throw new Error(project ? "Invalid project identifier" : "Invalid resource identifier");
   return path.replace(project ? "{project_id}" : "{id}", id);
 };
-export const V1_CLIENT = Object.freeze({
+"""
+    threads += "\nexport type V1Queries = {\n" + "".join(
+        f"  {name}: {value};\n" for name, value in queries.items()
+    ) + "};\n"
+    threads += route_helpers(True) + """
+type Request<M, P, T> = (method: M, path: P) => Promise<T>;
+export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, bind: (path: string, id: string) => string) {
+  return {
+"""
+    client += """export const V1_CLIENT = Object.freeze({
+  ...threadClient(V1_ROUTES, bind),
 """
     for name, (verb, path) in routes.items():
-        if "{project_id}" in path or "{id}" in path:
-            target = f"V1_ROUTES.{name}"
-            parameters = ""
-            if "{project_id}" in path:
-                target = f"bind({target}, projectId, true)"
-                parameters += ", projectId: string"
-            if "{id}" in path:
+        target = f"V1_ROUTES.{name}"
+        parameters = ""
+        if "{project_id}" in path:
+            target = f"bind({target}, projectId, true)"
+            parameters += ", projectId: string"
+        if "{id}" in path:
+            if path.startswith("/v1/integrations/t3/threads/"):
+                target += '.replace("{id}", t3Id(id))'
+            else:
                 target = f"bind({target}, id)"
-                parameters += ", id: string"
-            client += (
-                f'  async {name}<T>(request: Request<"{verb}", string, T>{parameters}) {{\n'
-                f'    return request("{verb}", {target}); }},\n'
-            )
-            continue
-        client += (
-            f'  async {name}<T>(request: Request<"{verb}", typeof V1_ROUTES.{name}, T>) {{\n'
-            f'    return request("{verb}", V1_ROUTES.{name}); }},\n'
+            parameters += ", id: string"
+        if "{message_id}" in path:
+            target += '.replace("{message_id}", t3Id(messageId, true))'
+            parameters += ", messageId: string"
+        guard = ""
+        if name == "getMediaLocal":
+            parameters += ", path: string"
+            guard = '    if (!path) throw new Error("Missing media path");\n'
+            target = f"withQuery({target}, {{ path }})"
+        elif name == "getThreadOutput":
+            parameters += ", id: string"
+            target = f"threadOutputPath({target}, id)"
+        elif name in queries:
+            target = f"withQuery({target}, query)"
+            parameters += f', query?: V1Queries["{name}"]'
+        path_type = "string" if parameters else f"typeof V1_ROUTES.{name}"
+        method = (
+            f'  async {name}<T>(request: Request<"{verb}", {path_type}, T>{parameters}) {{\n'
+            f'{guard}    return request("{verb}", {target}); }},\n'
         )
+        if name in queries and "{id}" not in path:
+            # Keep callbacks constrained to the literal path usable for unpaged calls.
+            method = (
+                f'  async {name}<T>(...args: [request: Request<"{verb}", typeof V1_ROUTES.{name}, T>] |\n'
+                f'    [request: Request<"{verb}", string, T>, query: V1Queries["{name}"] | undefined]) {{\n'
+                f'    if (args.length === 1) return args[0]("{verb}", V1_ROUTES.{name});\n'
+                f'    return args[0]("{verb}", withQuery(V1_ROUTES.{name}, args[1])); }},\n'
+            )
+        if name in queries or name in {"getMediaLocal", "getThreadOutput", "postThreadsIdMessages"} or path.startswith("/v1/integrations/t3/threads"):
+            threads += "".join("  " + line for line in method.splitlines(keepends=True))
+        else:
+            client += method
+    threads += "  };\n}\n"
     client += "});\n"
     for target, content in (
+        ("desktop/src/generated/v1-threads.ts", threads),
+        ("mobile/src/generated/v1-threads.ts", threads),
         ("desktop/src/generated/v1-approvals.ts", approvals),
         ("mobile/src/generated/v1-approvals.ts", approvals),
         ("desktop/src/generated/v1-onboarding.ts", onboarding),

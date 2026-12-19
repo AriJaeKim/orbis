@@ -2,6 +2,15 @@
 
 use super::*;
 
+#[path = "child_links.rs"]
+mod child_links;
+use child_links::{child_links, ThreadEntry, ThreadPage};
+
+mod thread_summary;
+
+#[cfg(test)]
+mod receipt_tests;
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn respond_session(
     live: Option<&crate::live_routes::LiveServices>,
@@ -104,26 +113,30 @@ pub(super) fn respond_session(
             }
         }
         (Resource::Threads, "GET" | "HEAD") => {
-            let ThreadsListQuery { project, limit, archived } = match threads_list_query(head.query) {
+            let query = match threads_list_query(head.query) {
                 Ok(parsed) => parsed,
                 Err(code) => return error(400, code),
             };
-            #[derive(serde::Serialize)]
-            struct Page<'a> {
-                schema_version: u8,
-                threads: &'a [crate::threads::ThreadRecord],
+            if query.summary {
+                return thread_summary::respond(head, svc, &query, || child_links(live, svc));
             }
-            let listed = svc.list_thread_page(project.as_deref(), archived, limit);
+            let listed = svc.list_thread_page(query.project.as_deref(), query.archived, query.limit);
             match listed {
-                Ok(threads) => tagged_json(
-                    head,
-                    serde_json::to_vec(&Page {
-                        schema_version: SCHEMA_VERSION,
-                        threads: &threads,
-                    })
-                    .expect("serializable thread list"),
-                    "private, no-cache",
-                ),
+                Ok(threads) => {
+                    let mut page: Vec<_> = threads.iter().map(ThreadEntry::Native).collect();
+                    if query.project.is_none() && query.archived != Some(true) && query.limit.is_none() {
+                        page.extend(child_links(live, svc).into_iter().map(ThreadEntry::Child));
+                    }
+                    tagged_json(
+                        head,
+                        serde_json::to_vec(&ThreadPage {
+                            schema_version: SCHEMA_VERSION,
+                            threads: page,
+                        })
+                        .expect("serializable thread list"),
+                        "private, no-cache",
+                    )
+                }
                 Err(e) => map_service_error(e),
             }
         }
@@ -327,17 +340,40 @@ pub(super) fn respond_session(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            match svc.append_message(
-                id,
-                NewMessage {
-                    id: input.id,
-                    role: input.role,
-                    content: input.content,
-                    finish_reason: input.finish_reason,
-                    partial: input.partial,
-                },
-                now,
-            ) {
+            let compact = input.response_view == MessageResponseView::Receipt;
+            let message = NewMessage {
+                id: input.id,
+                role: input.role,
+                content: input.content,
+                finish_reason: input.finish_reason,
+                partial: input.partial,
+            };
+            let result = if let Some(trace) = input.metadata {
+                if !compact || message.role != "assistant" {
+                    return error(400, "invalid_request");
+                }
+                let store = svc.thread_store();
+                let Ok(store) = store.lock() else {
+                    return crate::http_guards::internal_error_response();
+                };
+                store.append_message_with_metadata(id, message, Some(json!(trace)), now)
+                    .map_err(ServiceError::from)
+            } else {
+                svc.append_message(id, message, now)
+            };
+            match result {
+                Ok((message, thread)) if compact => json_response(
+                    201,
+                    &json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "message": message,
+                        "receipt": {
+                            "thread_id": thread.id,
+                            "updated_at": thread.updated_at,
+                            "message_count": thread.messages.len(),
+                        },
+                    }),
+                ),
                 Ok((message, thread)) => json_response(
                     201,
                     &json!({

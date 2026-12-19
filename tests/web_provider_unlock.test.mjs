@@ -18,10 +18,15 @@ test("provider errors use message, code, string or JSON", () => {
 test("only same-host provider 401 reveals unlock", () => {
   const banner = {hidden:true};
   const ctx = {URL, input:"/v1/providers/test", document:{getElementById:()=>banner},location:{origin:"https://peer"}};
-  vm.runInNewContext(block("function notifyProvider(", "if (res.status !== 401"), ctx);
+  ctx.window = {};
+  vm.runInNewContext(block("window.fwCustomProvidersPath =", "function fwDemoActive(") +
+    block("function notifyProvider(", "if (res.status !== 401"), ctx);
   ctx.notifyProvider({status:403});
   assert.ok(banner.hidden);
   ctx.input = "https://other/v1/providers/test";
+  ctx.notifyProvider({status:401});
+  assert.ok(banner.hidden);
+  ctx.input = "/v1/providers-extra/script";
   ctx.notifyProvider({status:401});
   assert.ok(banner.hidden);
   ctx.input = "/v1/providers/script";

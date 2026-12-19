@@ -9,6 +9,7 @@ pub mod pairing;
 pub mod payload;
 pub mod project_memory;
 pub mod settings;
+pub mod thread_api;
 pub mod tool_profile;
 pub mod turn_events;
 pub mod turn_settlement;
@@ -56,6 +57,7 @@ const HOOK_TIMERS: &str = "/v1/hook-timers";
 const T3_STATUS: &str = "/v1/integrations/t3";
 /// One T3 message image, served from T3 userdata by attachment ID.
 pub const T3_ATTACHMENT: &str = "/v1/integrations/t3/attachments/{id}";
+pub const ROUTE_MEDIA_LOCAL: &str = "/v1/media/local";
 const FILE_POLICY: &str = "/v1/file-policy";
 const MEMORY_FILES: &str = "/v1/memory-files";
 const FEATURE_REQUESTS: &str = "/v1/feature-requests";
@@ -130,7 +132,14 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route(GET, HOOK_TIMERS, Ui, "List hook timers", true),
     route(POST, HOOK_TIMERS, Ui, "Create a hook timer", true),
     route(GET, T3_STATUS, Ui, "Read T3 bridge status", true),
+    route(GET, thread_api::T3_THREADS, Ui, "List T3 threads and recent outputs", true),
+    route(POST, thread_api::T3_THREADS, Ui, "Start a T3 thread with a message or a thread handoff", true),
+    route(GET, thread_api::T3_THREAD, Ui, "Read T3 messages, subagents and traces", true),
+    route(POST, thread_api::T3_SEND, Ui, "Send a message to a T3 thread", true),
+    route(GET, thread_api::T3_MESSAGE, Ui, "Expand one T3 message", true),
+    route(GET, thread_api::T3_OUTPUTS, Ui, "Page through recent T3 outputs", true),
     route(GET, T3_ATTACHMENT, Ui, "Read one T3 message image attachment", true),
+    route(GET, ROUTE_MEDIA_LOCAL, Ui, "Read a local raster image by path", true),
     route(GET, FILE_POLICY, Ui, "Read the file access policy", true),
     route(POST, FILE_POLICY, Ui, "Update the file access policy", true),
     route(GET, MEMORY_FILES, Ui, "List memory files", true),
@@ -234,6 +243,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", "/v1/rag/engine", Operator, "Select the search engine", true),
     route("POST", "/v1/prompt", Ui, "Send a prompt", true),
     route("GET", "/v1/threads/{id}", Ui, "Read a thread page, preview one message or export the full thread", true),
+    route(POST, thread_api::MESSAGES, Ui, "Append a message and return the thread or a receipt", true),
     route("PATCH", "/v1/threads/{id}", Ui, "Update thread metadata", true),
     route("DELETE", "/v1/threads/{id}", Ui, "Delete a thread", true),
     route("POST", "/v1/backlog/{id}/close", Operator, "Close a backlog item with a terminal receipt", true),

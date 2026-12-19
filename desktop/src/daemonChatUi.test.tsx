@@ -13,6 +13,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 import { App, refreshLoadedThreadPage } from "./App";
+import { coalesceSnapshots, readWorkspaceSummaries } from "./workspaceSnapshots";
 import type {
   DaemonDelegateRun,
   DaemonLiveView,
@@ -75,6 +76,14 @@ function makeProviders(): ProviderConfig {
 
 function makePacing() {
   return DEMO_PROVIDERS_PACING;
+}
+
+function summaryPage(...threads: DaemonThreadRecord[]) {
+  return {
+    schema_version: 1, has_more: false, next_cursor: null,
+    threads: threads.map(({ messages, clear_events: _clear, ...metadata }) =>
+      ({ ...metadata, message_count: messages.length })),
+  };
 }
 
 function makeThread(overrides: Partial<DaemonThreadRecord> = {}): DaemonThreadRecord {
@@ -168,7 +177,7 @@ describe("prompterShell daemon helpers", () => {
         case "get_daemon_live_view": return makeLiveView();
         case "get_providers": return makeProviders();
         case "get_providers_pacing": return makePacing();
-        case "daemon_list_threads": return [thread];
+        case "daemon_list_thread_summaries": return summaryPage(thread);
         case "daemon_list_delegates": return [];
         case "daemon_get_thread_page": {
           latestRequests += 1;
@@ -249,7 +258,6 @@ describe("prompterShell daemon helpers", () => {
     };
 
     const deps: DaemonClientDeps = {
-      listThreads: vi.fn(),
       listDelegates: vi.fn(),
       createThread: vi.fn(async () => created),
       getThread: vi.fn(),
@@ -318,7 +326,6 @@ describe("prompterShell daemon helpers", () => {
       elapsed_ms: 95,
     };
     const deps: DaemonClientDeps = {
-      listThreads: vi.fn(),
       listDelegates: vi.fn(),
       createThread: vi.fn(),
       getThread: vi.fn(),
@@ -416,6 +423,8 @@ describe("prompterShell daemon helpers", () => {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
+  sessionStorage.clear();
   localStorage.clear();
 });
 
@@ -473,13 +482,146 @@ describe("ThreadsWorkspaceDrawer delegate controls", () => {
 });
 
 describe("App live daemon threads, prompt, delegates, and SSE integration", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    const { webcrypto } = await vi.importActual<{ webcrypto: Crypto }>("node:crypto");
+    vi.stubGlobal("crypto", webcrypto);
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("No network")));
     localStorage.setItem(
       "fw_desktop_onboarding_v1",
       JSON.stringify({ completed: true, skipped: false, mode: "vibe" }),
     );
     tauriMocks.isTauri.mockReturnValue(true);
     tauriMocks.invoke.mockReset();
+  });
+
+  it("retains all rows before a cursor cycle and never retries an already visited cursor", async () => {
+    const next = ["a", "b", "a"];
+    tauriMocks.invoke.mockImplementation(async (_cmd, args) => ({
+      ...summaryPage(makeThread({ id: String(args?.cursor ?? "first") })),
+      has_more: true, next_cursor: next.shift(),
+    }));
+    const result = await readWorkspaceSummaries(() => true);
+    expect(result.error).toBeTruthy();
+    expect(result.rows.map(row => row.id)).toEqual(["first", "a", "b"]);
+    expect(tauriMocks.invoke).toHaveBeenCalledTimes(3);
+  });
+
+  it("coalesces a burst into one trailing read and drops queued reads after disposal", async () => {
+    let active = true;
+    let resolve!: () => void;
+    const read = vi.fn(() => new Promise<void>(done => { resolve = done; }));
+    const request = coalesceSnapshots(read, () => active);
+    const running = request();
+    await request();
+    await request();
+    expect(read).toHaveBeenCalledTimes(1);
+    resolve();
+    await Promise.resolve();
+    expect(read).toHaveBeenCalledTimes(2);
+    await request();
+    active = false;
+    resolve();
+    await running;
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("hydrates the active page before opening the drawer, keeps history across a partial reset and isolates delegate errors", async () => {
+    const host = makeThread({ id: "thr-active", title: "Active host" });
+    const other = makeThread({ id: "thr-other", title: "Inactive host" });
+    const latest = { id: "last", role: "assistant", content: "Latest text", created_at: host.updated_at };
+    const older = { ...latest, id: "first", content: "Earlier text" };
+    let reset!: (value: SsePollResult) => void;
+    let scans = 0;
+    const pages: string[] = [];
+    tauriMocks.invoke.mockImplementation(async (cmd, args) => {
+      switch (cmd) {
+        case "get_daemon_live_view": return makeLiveView();
+        case "get_providers": return makeProviders();
+        case "get_providers_pacing": return makePacing();
+        case "daemon_list_thread_summaries":
+          if (++scans === 1) return summaryPage(host, other);
+          if (args?.cursor) throw new Error("Summary cursor expired");
+          return { ...summaryPage(other), next_cursor: "more", has_more: true };
+        case "daemon_list_delegates": throw new Error("Delegates unavailable");
+        case "daemon_get_thread_page":
+          pages.push(String(args?.id));
+          if (args?.cursor) return { thread: { ...host, messages: [older] }, older_cursor: null, has_more: false };
+          return { thread: { ...host, messages: scans === 1 ? [latest] : [latest,
+            { ...latest, id: "recovered", content: "Recovered after reset" }] }, older_cursor: "old", has_more: true };
+        case "daemon_poll_events": return new Promise<SsePollResult>(resolve => { reset = resolve; });
+        default: return null;
+      }
+    });
+    render(<App />);
+    await waitFor(() => expect(pages).toEqual([host.id]));
+    fireEvent.click(await screen.findByRole("button", { name: /Prompter/i }));
+    expect(await screen.findByText("Latest text")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }));
+    expect(await screen.findByText("Earlier text")).toBeTruthy();
+    reset({ frames: [{ id: "10", event: "stream_reset", data: JSON.stringify({ reason: "replay_gap" }) }],
+      last_event_id: "10", eof: false });
+    expect(await screen.findByText("Recovered after reset")).toBeTruthy();
+    expect(screen.getByText("Earlier text")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Load older messages" })).toBeNull();
+    expect(pages).toEqual([host.id, host.id, host.id]);
+    expect(tauriMocks.invoke.mock.calls.some(([cmd]) => cmd === "daemon_list_threads")).toBe(false);
+  });
+
+  it.each(["switch", "delete"])("ignores a late first page after %s", async (action) => {
+    const a = makeThread({ id: "thr-first", title: "First host" });
+    const b = makeThread({ id: "thr-second", title: "Second host" });
+    let resolveA!: (page: unknown) => void;
+    let rejectA!: (error: Error) => void;
+    tauriMocks.invoke.mockImplementation(async (cmd, args) => {
+      switch (cmd) {
+        case "get_daemon_live_view": return makeLiveView();
+        case "get_providers": return makeProviders();
+        case "get_providers_pacing": return makePacing();
+        case "daemon_list_thread_summaries": return summaryPage(a, b);
+        case "daemon_list_delegates": return [];
+        case "daemon_change_thread": return { ok: true };
+        case "daemon_get_thread_page":
+          if (args?.id === a.id) return new Promise((resolve, reject) => { resolveA = resolve; rejectA = reject; });
+          return { thread: { ...b, messages: [
+            { id: "b", role: "assistant", content: "Second history", created_at: b.updated_at },
+          ] }, older_cursor: null, has_more: false };
+        case "daemon_poll_events": return new Promise(() => undefined);
+        default: return null;
+      }
+    });
+    render(<App />);
+    await waitFor(() => expect(rejectA).toBeTypeOf("function"));
+    fireEvent.click(await screen.findByRole("button", { name: /Threads/i }));
+    if (action === "delete") {
+      // JSDOM does not implement the native thread action dialog.
+      const dialog = HTMLDialogElement.prototype;
+      const stub = typeof dialog.showModal !== "function";
+      if (stub) {
+        dialog.showModal = function () { this.open = true; };
+        dialog.close = function () { this.open = false; };
+      }
+      try {
+        fireEvent.contextMenu(await screen.findByText(a.title), { button: 2 });
+        fireEvent.click(await screen.findByText("Delete"));
+        fireEvent.click(await screen.findByText("Delete permanently"));
+        await waitFor(() => expect(screen.queryByText(a.title)).toBeNull());
+      } finally {
+        if (stub) {
+          Reflect.deleteProperty(dialog, "showModal");
+          Reflect.deleteProperty(dialog, "close");
+        }
+      }
+      await waitFor(() => expect(tauriMocks.invoke).toHaveBeenCalledWith("daemon_get_thread_page", { id: b.id, cursor: null }));
+    }
+    fireEvent.click(await screen.findByText(b.title));
+    expect(await screen.findByText("Second history")).toBeTruthy();
+    await act(async () => {
+      if (action === "delete") resolveA({ thread: a, older_cursor: null, has_more: false });
+      else rejectA(new Error("Obsolete first page"));
+    });
+    if (action === "delete") expect(screen.queryByText(a.title)).toBeNull();
+    expect(screen.queryByText("Obsolete first page")).toBeNull();
+    expect(screen.getByText("Second history")).toBeTruthy();
   });
 
   it("refreshes a healthy dashboard before expiry without restarting chat", async () => {
@@ -489,7 +631,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
         case "get_daemon_live_view": return makeLiveView();
         case "get_providers": return makeProviders();
         case "get_providers_pacing": return makePacing();
-        case "daemon_list_threads":
+        case "daemon_list_thread_summaries": return summaryPage();
         case "daemon_list_delegates": return [];
         case "daemon_poll_events": return new Promise(() => undefined);
         default: return null;
@@ -520,11 +662,6 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
       messages: [{ id: "m-0", role: "user", content: "Initial question", created_at: "2026-12-07T18:00:00Z" }],
     });
     const createdThread = makeThread({ id: "thr-2", title: "New Thread" });
-    const afterUser = makeThread({
-      id: "thr-2",
-      title: "New Thread",
-      messages: [{ id: "m-1", role: "user", content: "Check status", created_at: "2026-12-07T18:02:00Z" }],
-    });
     const afterAssistant = makeThread({
       id: "thr-2",
       title: "New Thread",
@@ -534,6 +671,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
       ],
     });
 
+    let savedThread = createdThread;
     let pollCount = 0;
     tauriMocks.invoke.mockImplementation(async (cmd, args) => {
       switch (cmd) {
@@ -543,32 +681,18 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
           return makeProviders();
         case "get_providers_pacing":
           return makePacing();
-        case "daemon_list_threads":
-          return [initialThread];
+        case "daemon_list_thread_summaries": return summaryPage(initialThread);
         case "daemon_list_delegates":
           return [];
         case "daemon_create_thread":
           return createdThread;
         case "daemon_get_thread_page":
-          return { thread: (args as { id: string }).id === "thr-1" ? initialThread : afterAssistant, older_cursor: null, has_more: false };
-        case "daemon_append_thread_message": {
-          const p = (args as { payload: { role: string } }).payload;
-          return p.role === "user"
-            ? { message: afterUser.messages[0], thread: afterUser }
-            : { message: afterAssistant.messages[1], thread: afterAssistant };
-        }
+          return { thread: args?.id === initialThread.id ? initialThread : savedThread, older_cursor: null, has_more: false };
         case "daemon_get_toggles":
           return { toggles: { provider_granularity: {} } };
-        case "daemon_harness_prompt":
-          return {
-            request_id: "req-1",
-            target: "claude",
-            model: "claude-sonnet-4-6",
-            content: "All systems green.",
-            finish_reason: "stop",
-            usage: { prompt_tokens: 12, completion_tokens: 6, total_tokens: 18 },
-            elapsed_ms: 42,
-          };
+        case "daemon_web_prompt":
+          savedThread = afterAssistant;
+          return { ok: true };
         case "daemon_poll_events": {
           pollCount += 1;
           if (pollCount === 1) {
@@ -630,6 +754,9 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     await waitFor(() => {
       expect(screen.getByText("All systems green.")).toBeTruthy();
     });
+    expect(tauriMocks.invoke).toHaveBeenCalledWith("daemon_web_prompt", {
+      payload: expect.objectContaining({ thread_id: createdThread.id, record_in_thread: true, prompt: "Check status" }),
+    });
 
     view.unmount();
   });
@@ -644,7 +771,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
         case "get_daemon_live_view": return makeLiveView();
         case "get_providers": return makeProviders();
         case "get_providers_pacing": return makePacing();
-        case "daemon_list_threads": return [thread];
+        case "daemon_list_thread_summaries": return summaryPage(thread);
         case "daemon_list_delegates": return [];
         case "daemon_get_thread_page": {
           const request = args as { id: string; cursor: string | null };
@@ -684,7 +811,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
         case "get_daemon_live_view": return makeLiveView();
         case "get_providers": return makeProviders();
         case "get_providers_pacing": return makePacing();
-        case "daemon_list_threads": return [thread];
+        case "daemon_list_thread_summaries": return summaryPage(thread);
         case "daemon_list_delegates": return [];
         case "daemon_get_thread_page": {
           const request = args as { id: string; cursor: string | null };
@@ -732,7 +859,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
         case "get_daemon_live_view": return makeLiveView();
         case "get_providers": return makeProviders();
         case "get_providers_pacing": return makePacing();
-        case "daemon_list_threads": return [thread];
+        case "daemon_list_thread_summaries": return summaryPage(thread);
         case "daemon_list_delegates": return [];
         case "daemon_get_thread_page": {
           const request = args as { id: string; cursor: string | null };
@@ -801,7 +928,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
         case "get_daemon_live_view": return makeLiveView();
         case "get_providers": return makeProviders();
         case "get_providers_pacing": return makePacing();
-        case "daemon_list_threads": return [thread];
+        case "daemon_list_thread_summaries": return summaryPage(thread);
         case "daemon_list_delegates": return [];
         case "daemon_get_thread_page": {
           const request = args as { id: string; cursor: string | null };
@@ -838,7 +965,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
         case "get_daemon_live_view": return makeLiveView();
         case "get_providers": return makeProviders();
         case "get_providers_pacing": return makePacing();
-        case "daemon_list_threads": return [thread];
+        case "daemon_list_thread_summaries": return summaryPage(thread);
         case "daemon_list_delegates": return [];
         case "daemon_get_thread_page": {
           const request = args as { id: string; cursor: string | null };
@@ -886,10 +1013,10 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
           return makeProviders();
         case "get_providers_pacing":
           return makePacing();
-        case "daemon_list_threads":
-          return [thread];
+        case "daemon_list_thread_summaries": return summaryPage(thread);
         case "daemon_list_delegates":
           return [];
+        case "daemon_get_thread_page": return { thread, older_cursor: null, has_more: false };
         case "daemon_poll_events":
           throw new Error("daemon HTTP disabled");
         case "daemon_create_delegate":
@@ -932,6 +1059,82 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     });
   });
 
+  it("keeps a queued follow-up across Prompter close and reopen, then drains it only to its original thread", async () => {
+    const origin = makeThread({ id: "thr-origin", title: "Original thread" });
+    const other = makeThread({
+      id: "thr-other", title: "Other thread", provider: "codex", model: "auto",
+      messages: [{ id: "other", role: "assistant", content: "Other history", created_at: origin.updated_at }],
+    });
+    let release!: () => void;
+    const firstTurn = new Promise<void>(resolve => { release = resolve; });
+    const sent: unknown[] = [];
+    let saved = origin;
+    tauriMocks.invoke.mockImplementation(async (cmd, args) => {
+      switch (cmd) {
+        case "get_daemon_live_view": return makeLiveView();
+        case "get_providers": return makeProviders();
+        case "get_providers_pacing": return makePacing();
+        case "daemon_list_thread_summaries": return summaryPage(origin, other);
+        case "daemon_list_delegates": return [];
+        case "daemon_get_toggles": return { toggles: { provider_granularity: {} } };
+        case "daemon_poll_events": return new Promise(() => undefined);
+        case "daemon_get_thread_page":
+          return { thread: args?.id === other.id ? other : saved, older_cursor: null, has_more: false };
+        case "daemon_web_prompt": {
+          const turn = sent.push(args?.payload);
+          if (turn === 1) await firstTurn;
+          saved = { ...saved, messages: [...saved.messages, {
+            id: "reply-" + turn, role: "assistant", content: "Origin reply " + turn, created_at: origin.updated_at,
+          }] };
+          return { ok: true };
+        }
+        default: return null;
+      }
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /Threads/i }));
+    fireEvent.click(await screen.findByText(origin.title));
+    const input = await screen.findByRole("textbox", { name: "Prompt" });
+    const submit = (value: string) => {
+      fireEvent.change(input, { target: { value } });
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    };
+    submit("Start the report");
+    await waitFor(() => expect(sent).toHaveLength(1));
+    // Multiline prompts queue as a separate turn instead of steering the current one.
+    const followUp = "Summarize the report.\nInclude the totals.";
+    submit(followUp);
+    const queued = "1 queued locally for this thread.";
+    expect(await screen.findByText(queued)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Back$/ }));
+    expect(screen.queryByRole("textbox", { name: "Prompt" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Prompter/i }));
+    expect(await screen.findByText(queued)).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "Prompt" })).toBeTruthy();
+    fireEvent.click(screen.getByText(other.title));
+    expect(await screen.findByText("Other history")).toBeTruthy();
+    expect(screen.queryByText(queued)).toBeNull();
+    const otherInput = screen.getByRole("textbox", { name: "Prompt" });
+    expect(otherInput).toHaveProperty("value", "");
+    fireEvent.change(otherInput, { target: { value: "Other draft" } });
+    expect(sent).toHaveLength(1);
+
+    await act(async () => { release(); });
+    const route = { thread_id: origin.id, record_in_thread: true, provider: origin.provider, model: origin.model };
+    await waitFor(() => expect(sent).toEqual([
+      expect.objectContaining({ ...route, prompt: "Start the report" }),
+      expect.objectContaining({ ...route, prompt: followUp }),
+    ]));
+    expect(screen.getByRole("textbox", { name: "Prompt" })).toHaveProperty("value", "Other draft");
+    expect(screen.queryByText(/Origin reply/)).toBeNull();
+    fireEvent.click(screen.getByText(origin.title));
+    expect(await screen.findByText("Origin reply 2")).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "Prompt" })).toHaveProperty("value", "");
+    expect(screen.queryByText(queued)).toBeNull();
+    expect(sent).toHaveLength(2);
+  });
+
   it("surfaces prompt errors cleanly without losing the draft", async () => {
     const thread = makeThread({ id: "thr-1", title: "Error Thread" });
     tauriMocks.invoke.mockImplementation(async (cmd) => {
@@ -942,20 +1145,14 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
           return makeProviders();
         case "get_providers_pacing":
           return makePacing();
-        case "daemon_list_threads":
-          return [thread];
+        case "daemon_list_thread_summaries": return summaryPage(thread);
         case "daemon_list_delegates":
           return [];
         case "daemon_get_thread_page":
           return { thread, older_cursor: null, has_more: false };
-        case "daemon_append_thread_message":
-          return {
-            message: { id: "m-1", role: "user", content: "Fail me", created_at: "2026-12-07T18:00:00Z" },
-            thread,
-          };
         case "daemon_get_toggles":
           return { toggles: { provider_granularity: {} } };
-        case "daemon_harness_prompt":
+        case "daemon_web_prompt":
           throw {
             code: "http_error",
             daemon_code: "upstream_unavailable",
@@ -975,7 +1172,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     const threadsBtn = await screen.findByRole("button", { name: /Threads/i });
     await waitFor(() => expect(threadsBtn.textContent).toContain("1"));
     fireEvent.click(threadsBtn);
-    fireEvent.click(screen.getByText("Error Thread"));
+    fireEvent.click(await screen.findByText("Error Thread"));
 
     const textarea = await screen.findByLabelText("Prompt");
     fireEvent.change(textarea, { target: { value: "Fail me" } });
@@ -985,7 +1182,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
       expect(screen.getAllByText(/The model provider was unavailable after dispatch/).length).toBeGreaterThan(0);
     });
     expect(document.body.textContent).not.toMatch(/TEST_PROVIDER_SECRET|upstreamHandler/);
-    expect((textarea as HTMLTextAreaElement).value).toBe("Fail me");
+    expect(screen.getByRole("textbox", { name: "Prompt" })).toHaveProperty("value", "Fail me");
   });
 });
 
@@ -1026,8 +1223,7 @@ describe("App delegate draft binding to parent thread", () => {
           return makeProviders();
         case "get_providers_pacing":
           return makePacing();
-        case "daemon_list_threads":
-          return [threadA, threadB];
+        case "daemon_list_thread_summaries": return summaryPage(threadA, threadB);
         case "daemon_list_delegates":
           return [];
         case "daemon_get_thread_page": {
@@ -1251,8 +1447,7 @@ describe("App delegate roster recovery", () => {
           return makeProviders();
         case "get_providers_pacing":
           return makePacing();
-        case "daemon_list_threads":
-          return [threadA, threadB];
+        case "daemon_list_thread_summaries": return summaryPage(threadA, threadB);
         case "daemon_list_delegates": {
           listDelegatesCall += 1;
           if (listDelegatesCall === 1) {

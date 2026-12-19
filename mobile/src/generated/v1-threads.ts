@@ -1,0 +1,313 @@
+// GENERATED — DO NOT EDIT
+// Source: docs/openapi.v1.json via tools/generate_v1_clients.py
+import type { ThreadMessage, ThreadRecord } from "./v1-work";
+export type DependencyKind = "child_delegate" | "runtime_request" | "pr_watch";
+export type DependencyStatus = "pending" | "delivered" | "consumed" | "cancelled" | "lost";
+export type SettlementState = "settled" | "waiting_for_dependencies" | "waiting_for_input";
+export type T3Accepted = {
+  accepted: true;
+  delivery?: "accepted" | "steered" | "queued" | "started";
+  message_id?: string | null;
+  run_id?: string | null;
+  source: "t3";
+  status?: string | null;
+  thread_id?: string | null;
+};
+export type T3Attachment = {
+  id: string;
+  mime_type: string | null;
+  name: string | null;
+  size_bytes: number | null;
+  type: "image";
+  url: string;
+};
+export type T3CreateRequest = {
+  message: string;
+  project_id: string;
+} | {
+  project_id: string;
+  thread_id: string;
+};
+export type T3Message = {
+  attachments: Array<T3Attachment>;
+  content: string;
+  content_revision: string;
+  created_at: T3Timestamp;
+  image_refs?: Array<string>;
+  message_id: string;
+  role: string;
+  streaming: boolean;
+  thread_id: string;
+  total_chars: number;
+  truncated: boolean;
+};
+export type T3Output = {
+  attachments?: Array<T3Attachment>;
+  created_at_ms: number;
+  image_refs?: Array<string>;
+  message_id: string;
+  preview: string;
+  thread_id: string;
+  thread_title: string;
+  total_chars: number;
+  truncated: boolean;
+};
+export type T3OutputsResponse = {
+  next_cursor: string | null;
+  outputs: Array<T3Output>;
+};
+export type T3RecentOutput = {
+  attachments?: Array<T3Attachment>;
+  created_at: T3Timestamp;
+  id: string;
+  image_refs?: Array<string>;
+  streaming: number;
+  text: string;
+};
+export type T3SendRequest = {
+  client_request_id?: string;
+  message: string;
+  mode?: "auto" | "queue" | "steer";
+  retry_only?: boolean;
+  upload_ids?: Array<string>;
+};
+export type T3Subagent = {
+  child_thread_id: string | null;
+  completed_at: T3Timestamp | null;
+  id: string;
+  model: string | null;
+  started_at: string | null;
+  status: string;
+  title: string | null;
+  updated_at: T3Timestamp;
+};
+export type T3ThreadResponse = {
+  id: string;
+  messages: Array<T3Message>;
+  next_before_id: string | null;
+  next_before_seq: number | null;
+  next_before_trace_id: string | null;
+  parent_thread_id?: string | null;
+  source: "t3";
+  subagents: Array<T3Subagent>;
+  subagents_total: number;
+  subagents_truncated: boolean;
+  traces: Array<T3Trace>;
+};
+export type T3ThreadSummary = {
+  id: string;
+  model: string | null;
+  preview: string | null;
+  project: string | null;
+  project_id: string | null;
+  recent_outputs: Array<T3RecentOutput>;
+  source: "t3";
+  status: string;
+  subagents_count: number;
+  title: string;
+  updated_at: T3Timestamp;
+};
+export type T3ThreadsResponse = {
+  next_offset: number | null;
+  threads: Array<T3ThreadSummary>;
+};
+export type T3Timestamp = number | string;
+export type T3Trace = {
+  child_thread_id?: string | null;
+  elapsed_ms?: number | null;
+  exit_code?: number | null;
+  id: string;
+  model?: string | null;
+  output?: string | null;
+  provider?: string | null;
+  seq: number;
+  status: string | null;
+  stderr?: string | null;
+  summary: string | null;
+  title?: string | null;
+  type: string;
+  updated_at: T3Timestamp;
+};
+export type ThreadAppendRequest = {
+  content: string;
+  finish_reason?: string | null;
+  id?: string | null;
+  partial?: boolean;
+  response_view?: "full" | "receipt";
+  role: string;
+} | {
+  content: string;
+  finish_reason?: string | null;
+  id?: string | null;
+  metadata: ThreadAssistantTrace;
+  partial?: boolean;
+  response_view: "receipt";
+  role: "assistant";
+};
+export type ThreadAppendResponse = {
+  message: ThreadMessage;
+  schema_version: number;
+  thread: ThreadRecord;
+} | {
+  message: ThreadMessage;
+  receipt: ThreadReceipt;
+  schema_version: number;
+};
+export type ThreadAssistantTrace = {
+  rag_context_preview?: string | null;
+  rag_trace: unknown;
+};
+export type ThreadListChild = {
+  delegate_id?: string | null;
+  id: string;
+  model: string | null;
+  parent_thread_id: string;
+  provider: string | null;
+  source: "t3" | "delegate";
+  status?: string | null;
+  title: string;
+  updated_at: T3Timestamp;
+};
+export type ThreadListResponse = {
+  schema_version: number;
+  threads: Array<ThreadRecord | ThreadListChild>;
+} | {
+  has_more: boolean;
+  next_cursor: string | null;
+  schema_version: number;
+  threads: Array<ThreadSummary | ThreadListChild>;
+};
+export type ThreadOutputMessage = {
+  content: string;
+  role: string;
+  timestamp?: string;
+};
+export type ThreadOutputResponse = {
+  messages: Array<ThreadOutputMessage>;
+  ok: true;
+  thread_id: string;
+};
+export type ThreadReceipt = {
+  message_count: number;
+  thread_id: string;
+  updated_at: string;
+};
+export type ThreadSummary = {
+  archived: boolean;
+  created_at: string;
+  id: string;
+  message_count: number | null;
+  model: string;
+  pinned: boolean;
+  project_id: string | null;
+  provider: string;
+  role: string | null;
+  settled: boolean;
+  starred: boolean;
+  title: string;
+  updated_at: string;
+};
+export type TurnDependency = {
+  created_at: string;
+  dep_id: string;
+  dep_kind: DependencyKind;
+  parent_prompt_id: string;
+  parent_thread_id: string;
+  status: DependencyStatus;
+  updated_at: string;
+};
+export type TurnEvent = {
+  created_at: string;
+  kind: TurnEventKind;
+  payload?: TurnEventPayload | null;
+  prompt_id?: string | null;
+  seq: number;
+  thread_id?: string | null;
+};
+export type TurnEventKind = "accepted" | "running" | "completed" | "failed" | "cancelled" | "interrupted" | "continuation_scheduled" | "continuation_halted";
+export type TurnEventPayload = {
+  consecutive_restarts?: number | null;
+  error?: string | null;
+  provider?: string | null;
+  quota_pct?: number | null;
+  reason?: string | null;
+};
+export type TurnEventsResponse = {
+  events: Array<TurnEvent>;
+  has_more: boolean;
+  next_after_seq: number;
+  ok: boolean;
+  schema_version: number;
+};
+export type TurnSettlementResponse = {
+  can_settle: boolean;
+  dependencies: Array<TurnDependency>;
+  ok: boolean;
+  prompt_id?: string | null;
+  schema_version: number;
+  state: SettlementState;
+  thread_id: string;
+  truncated: boolean;
+  waiting_runtime_requests: Array<string>;
+};
+
+export type V1Queries = {
+  getIntegrationsT3Outputs: { limit?: number; cursor?: string; };
+  getIntegrationsT3Threads: { offset?: number; };
+  getIntegrationsT3ThreadsId: { limit?: number; max_chars?: number; max_bytes?: number; before_id?: string; before_seq?: number; before_trace_id?: string; };
+  getThreads: { view?: "full" | "summary"; include_children?: "1"; project?: string; archived?: boolean; limit?: number; cursor?: string; };
+  getThreadsId: { max_bytes?: number; cursor?: string; full?: 1; preview?: 1; };
+};
+
+function withQuery(path: string, query?: Record<string, string | number | boolean | undefined>) {
+  const pairs = Object.entries(query ?? {}).filter(([, value]) => value !== undefined);
+  if (!pairs.length) return path;
+  return path + "?" + pairs.map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(String(value))).join("&");
+}
+
+function threadOutputPath(path: string, id: string) {
+  if (typeof id !== "string" || !id || id.length > 128 || id === "." || id.includes("..") || /[^a-zA-Z0-9:_.-]/.test(id))
+    throw new Error("Invalid thread output identifier");
+  return withQuery(path, { id });
+}
+
+function t3Id(id: string, message = false) {
+  const valid = message ? /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%[0-9a-fA-F]{2})*$/ : /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%3A)*$/;
+  if (!id || id.length > (message ? 1024 : 256) || id.includes("..") || !valid.test(id)) throw new Error("Invalid T3 identifier");
+  return encodeURIComponent(id);
+}
+
+type Request<M, P, T> = (method: M, path: P) => Promise<T>;
+export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, bind: (path: string, id: string) => string) {
+  return {
+    async getIntegrationsT3Outputs<T>(...args: [request: Request<"GET", typeof V1_ROUTES.getIntegrationsT3Outputs, T>] |
+      [request: Request<"GET", string, T>, query: V1Queries["getIntegrationsT3Outputs"] | undefined]) {
+      if (args.length === 1) return args[0]("GET", V1_ROUTES.getIntegrationsT3Outputs);
+      return args[0]("GET", withQuery(V1_ROUTES.getIntegrationsT3Outputs, args[1])); },
+    async getIntegrationsT3Threads<T>(...args: [request: Request<"GET", typeof V1_ROUTES.getIntegrationsT3Threads, T>] |
+      [request: Request<"GET", string, T>, query: V1Queries["getIntegrationsT3Threads"] | undefined]) {
+      if (args.length === 1) return args[0]("GET", V1_ROUTES.getIntegrationsT3Threads);
+      return args[0]("GET", withQuery(V1_ROUTES.getIntegrationsT3Threads, args[1])); },
+    async postIntegrationsT3Threads<T>(request: Request<"POST", typeof V1_ROUTES.postIntegrationsT3Threads, T>) {
+      return request("POST", V1_ROUTES.postIntegrationsT3Threads); },
+    async getIntegrationsT3ThreadsId<T>(request: Request<"GET", string, T>, id: string, query?: V1Queries["getIntegrationsT3ThreadsId"]) {
+      return request("GET", withQuery(V1_ROUTES.getIntegrationsT3ThreadsId.replace("{id}", t3Id(id)), query)); },
+    async getIntegrationsT3ThreadsIdMessagesMessageId<T>(request: Request<"GET", string, T>, id: string, messageId: string) {
+      return request("GET", V1_ROUTES.getIntegrationsT3ThreadsIdMessagesMessageId.replace("{id}", t3Id(id)).replace("{message_id}", t3Id(messageId, true))); },
+    async postIntegrationsT3ThreadsIdSend<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", V1_ROUTES.postIntegrationsT3ThreadsIdSend.replace("{id}", t3Id(id))); },
+    async getMediaLocal<T>(request: Request<"GET", string, T>, path: string) {
+      if (!path) throw new Error("Missing media path");
+      return request("GET", withQuery(V1_ROUTES.getMediaLocal, { path })); },
+    async getThreadOutput<T>(request: Request<"GET", string, T>, id: string) {
+      return request("GET", threadOutputPath(V1_ROUTES.getThreadOutput, id)); },
+    async getThreads<T>(...args: [request: Request<"GET", typeof V1_ROUTES.getThreads, T>] |
+      [request: Request<"GET", string, T>, query: V1Queries["getThreads"] | undefined]) {
+      if (args.length === 1) return args[0]("GET", V1_ROUTES.getThreads);
+      return args[0]("GET", withQuery(V1_ROUTES.getThreads, args[1])); },
+    async getThreadsId<T>(request: Request<"GET", string, T>, id: string, query?: V1Queries["getThreadsId"]) {
+      return request("GET", withQuery(bind(V1_ROUTES.getThreadsId, id), query)); },
+    async postThreadsIdMessages<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postThreadsIdMessages, id)); },
+  };
+}

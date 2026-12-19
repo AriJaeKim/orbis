@@ -108,15 +108,68 @@ function threadSummary(value: unknown): ThreadSummary {
     role: optionalString(data.role),
   };
 }
+export function parseThreadListPage(value: unknown) {
+  const page = envelope(value);
+  const rows = list(page.threads);
+  const nextCursor = optionalString(page.next_cursor);
+  if ((nextCursor !== null && (!/^[A-Za-z0-9_-]{1,4096}$/.test(nextCursor) || !rows.length))
+      || (page.has_more !== undefined && page.has_more !== (nextCursor !== null))) {
+    throw new InvalidDaemonResponse();
+  }
+  const threads = rows.filter(row => object(row).archived !== true).map(threadSummary);
+  return { threads, nextCursor };
+}
 export function parseThreads(value: unknown): ThreadSummary[] {
-  return list(envelope(value).threads).map(threadSummary);
+  return parseThreadListPage(value).threads;
+}
+
+export interface ThreadMessage {
+  id: string; role: string; content: string;
+  metadata?: { upload_ids: string[]; t3_image_ids?: string[]; image_refs?: string[] };
+}
+export interface ThreadPage { messages: ThreadMessage[]; olderCursor: string | null }
+
+const MAX_PROMPT_ATTACHMENTS = 8;
+// Match t3_chat::history. Image URLs supplied by a message are never trusted.
+const MAX_T3_ATTACHMENTS = 16;
+export function isT3ImageId(id: unknown): id is string {
+  return typeof id === 'string' && /^[a-z0-9][a-z0-9_-]{0,255}$/i.test(id);
+}
+export function t3ImageIds(attachments: unknown): string[] {
+  if (!Array.isArray(attachments)) return [];
+  return attachments.slice(0, MAX_T3_ATTACHMENTS).flatMap(item =>
+    item?.type === 'image' && isT3ImageId(item.id) ? [item.id] : []);
+}
+
+export function parseThreadPage(value: unknown): ThreadPage {
+  const page = envelope(value);
+  const data = object(page.thread);
+  const messages = list(data.messages).map(message => {
+    const item = object(message);
+    const parsed: ThreadMessage = { id: string(item.id), role: string(item.role), content: string(item.content) };
+    const metadata = item.metadata as JsonObject | null;
+    const ids = metadata?.upload_ids;
+    const images = t3ImageIds(item.attachments ?? metadata?.attachments);
+    const refs = Array.isArray(item.image_refs) ? item.image_refs.slice(0, MAX_T3_ATTACHMENTS)
+      .filter((ref): ref is string => typeof ref === 'string' && ref.length <= 4096) : [];
+    // ThreadHistory compares metadata when only the attachments change.
+    if (Array.isArray(ids) || images.length || refs.length) {
+      parsed.metadata = { upload_ids: Array.isArray(ids) ? ids.slice(0, MAX_PROMPT_ATTACHMENTS)
+        .filter((id): id is string => typeof id === 'string') : [] };
+      if (images.length) parsed.metadata.t3_image_ids = images;
+      if (refs.length) parsed.metadata.image_refs = refs;
+    }
+    return parsed;
+  });
+  const olderCursor = optionalString(page.older_cursor);
+  if ((olderCursor !== null && (!olderCursor || olderCursor.length > 4096 || !messages.length))
+      || (page.has_more !== undefined && page.has_more !== (olderCursor !== null))) {
+    throw new InvalidDaemonResponse();
+  }
+  return { messages, olderCursor };
 }
 export function parseThread(value: unknown) {
-  const data = object(envelope(value).thread);
-  return list(data.messages).map(message => {
-    const item = object(message);
-    return { id: string(item.id), role: string(item.role), content: string(item.content) };
-  });
+  return parseThreadPage(value).messages;
 }
 
 export type Grants =
@@ -144,6 +197,8 @@ export type PromptResult =
 
 export function daemonErrorCode(value: unknown): string | null {
   if (!value || typeof value !== 'object' || !('error' in value)) return null;
+  if (('ok' in value && value.ok !== false)
+      || ('schema_version' in value && value.schema_version !== DAEMON_SCHEMA_VERSION)) return null;
   const error = value.error;
   if (typeof error === 'string') return error;
   return error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
@@ -155,6 +210,17 @@ export function parsePrompt(value: unknown): PromptResult {
   if (data.ok === true) return { ok: true, reply: string(data.reply) };
   if (data.ok === false) return { ok: false, code: daemonErrorCode(data) };
   throw new InvalidDaemonResponse();
+}
+
+export function parseSteer(value: unknown, threadId: string, requestId: string) {
+  const data = envelope(value);
+  const item = object(data.steer);
+  const count = data.queued_count;
+  if (data.ok !== true || data.target_active !== true || data.delivery !== 'active_turn'
+      || typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1 || count > 16
+      || item.target_id !== threadId || item.requestId !== requestId || item.status !== 'waiting'
+      || !/^steer_[a-zA-Z0-9_.-]+$/.test(string(item.id))) throw new InvalidDaemonResponse();
+  return { status: 'queued' as const, steerId: string(item.id) };
 }
 
 export interface BacklogItem {

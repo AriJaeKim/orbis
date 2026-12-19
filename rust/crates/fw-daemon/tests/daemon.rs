@@ -30,6 +30,19 @@ impl State {
         fs::create_dir(&dir).unwrap();
         Self(dir)
     }
+
+    // The daemon treats the parent of its state directory as the skill root.
+    // Give each CLI test a private configuration and avoid real provider polling.
+    fn cli_state(&self) -> Self {
+        fs::write(
+            self.0.join("config.json"),
+            br#"{"meters":[],"limits_only":true}"#,
+        )
+        .unwrap();
+        let dir = self.0.join("daemon");
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
 }
 impl Drop for State {
     fn drop(&mut self) {
@@ -49,7 +62,12 @@ fn cli(dir: &Path, action: &str) -> (bool, Value) {
 }
 fn cli_code(dir: &Path, action: &str) -> (Option<i32>, Value) {
     let mut cmd = Command::new(binary());
-    cmd.args([action, "--json", "--state-dir"]).arg(dir);
+    cmd.env("USERPROFILE", dir)
+        .env("HOME", dir)
+        .env_remove("ORBIS_WATCH_LAUNCHER_PID")
+        .env_remove("ORBIS_WATCH_LAUNCHER")
+        .args([action, "--json", "--state-dir"])
+        .arg(dir);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     thread::spawn(move || {
         let _ = tx.send(cmd.output());
@@ -106,13 +124,15 @@ fn macos_install_registers_one_valid_agent_without_starting_it() {
 
 #[test]
 fn cli_start_duplicate_status_stop_and_explicit_restart() {
-    let d = State::new();
+    let root = State::new();
+    let d = root.cli_state();
     let (ok, first) = cli(&d.0, "--start");
     assert!(ok, "{first}");
-    assert_eq!(first["outcome"], "ready");
+    assert_eq!(first["outcome"], "ready", "{first}");
     assert_eq!(first["daemon"]["running"], true);
-    let (_, second) = cli(&d.0, "--start");
-    assert_eq!(second["outcome"], "already_running");
+    let (ok, second) = cli(&d.0, "--start");
+    assert!(ok, "{second}");
+    assert_eq!(second["outcome"], "already_running", "{second}");
     let pid = &first["daemon"]["pid"];
     assert_eq!(pid, &second["daemon"]["pid"]);
     let (ok, status) = cli(&d.0, "--status");
@@ -123,7 +143,9 @@ fn cli_start_duplicate_status_stop_and_explicit_restart() {
     let before = fs::read(d.0.join("status.json")).unwrap();
     assert!(cli(&d.0, "--run").0);
     assert_eq!(before, fs::read(d.0.join("status.json")).unwrap());
-    assert_eq!(cli(&d.0, "--start").1["outcome"], "ready");
+    let (ok, restarted) = cli(&d.0, "--start");
+    assert!(ok, "{restarted}");
+    assert_eq!(restarted["outcome"], "ready", "{restarted}");
     assert!(!d.0.join("stopped.json").exists());
 }
 
@@ -288,8 +310,10 @@ fn live_probe_rejects_reused_port_stale_future_or_pidless_heartbeat() {
 #[test]
 fn api_refuses_uncredentialed_local_clients() {
     use std::io::{Read, Write};
-    let d = State::new();
-    assert!(cli(&d.0, "--start").0);
+    let root = State::new();
+    let d = root.cli_state();
+    let (ok, start) = cli(&d.0, "--start");
+    assert!(ok, "{start}");
     let ep: Value = serde_json::from_slice(&fs::read(d.0.join("local-api.json")).unwrap()).unwrap();
     let mut c =
         std::net::TcpStream::connect(("127.0.0.1", ep["port"].as_u64().unwrap() as u16)).unwrap();
@@ -680,9 +704,10 @@ fn cli_run_reads_daemon_http_switch_from_skill_config() {
     assert!(!daemon.join("local-api.json").exists());
     // Switched on correctly, the detached runner publishes http_port.
     let mut f = fs::File::create(d.0.join("config.json")).unwrap();
-    f.write_all(br#"{"daemon_http":{"enabled":true}}"#).unwrap();
+    f.write_all(br#"{"meters":[],"limits_only":true,"daemon_http":{"enabled":true}}"#).unwrap();
     drop(f);
-    assert!(cli(&daemon, "--start").0);
+    let (ok, start) = cli(&daemon, "--start");
+    assert!(ok, "{start}");
     let ep: Value =
         serde_json::from_slice(&fs::read(daemon.join("local-api.json")).unwrap()).unwrap();
     let port = ep["http_port"].as_u64().unwrap() as u16;

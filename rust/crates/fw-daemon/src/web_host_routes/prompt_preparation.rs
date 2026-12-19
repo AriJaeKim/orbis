@@ -13,8 +13,14 @@ pub(super) struct PromptAugmentation {
 }
 
 impl PromptAugmentation {
-    pub(super) fn handoff(&mut self, config: Option<&WebHostConfig>, prompt_id: Option<&str>) {
+    /// Retain the staged batch independently of provider submission. A recorded
+    /// image can already be visible to a reader before steers are consumed.
+    pub(super) fn commit_uploads(&mut self) {
         self.uploads.commit();
+    }
+
+    pub(super) fn handoff(&mut self, config: Option<&WebHostConfig>, prompt_id: Option<&str>) {
+        self.commit_uploads();
         let Some(reservation) = self.reservation.take() else {
             return;
         };

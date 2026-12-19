@@ -1,10 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { View } from 'react-native';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { AppState, Image, View } from 'react-native';
 import type { ThreadSummary } from '../api/contracts';
 import { DaemonError, type DaemonClient } from '../api/daemonClient';
 import { UNKNOWN } from '../api/formatters';
+import { imageGroups } from '../api/threadImages';
+import { ThreadHistory } from './threadHistory';
+import { latestReply, PREVIEW_HEIGHT, ThreadPreviews } from './threadPreviews';
 import { Button, Card, Copy, Field, Metric, Page, errorText, styles, useReading } from '../ui';
-import { editDraft, type Drafts } from './consoleDrafts';
+import { ThreadOutbox } from './threadOutbox';
 
 const SCHEDULER_LABELS: Record<string, string> = {
   executing: 'Executing',
@@ -17,113 +20,164 @@ function formatCount(value: number | null | undefined): string {
   return typeof value === 'number' && Number.isFinite(value) ? String(value) : UNKNOWN;
 }
 
-export function ConsoleScreen({ client, active = true }: { client: DaemonClient; active?: boolean }) {
-  const threads = useReading(client.fetchThreads);
-  const backlog = useReading(client.fetchBacklog);
-  const schedules = useReading(client.fetchSchedules);
+export function ConsoleScreen({ client, active: selectedTab = true }: { client: DaemonClient; active?: boolean }) {
+  const [foreground, setForeground] = useState(AppState.currentState === 'active');
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', state => setForeground(state === 'active'));
+    setForeground(AppState.currentState === 'active');
+    return () => subscription.remove();
+  }, []);
+  const active = selectedTab && foreground;
+  const [partialThreads, setPartialThreads] = useState<ThreadSummary[]>();
+  const readThreads = useMemo(() => (signal: AbortSignal) => {
+    setPartialThreads(undefined);
+    return client.fetchThreads(signal, setPartialThreads);
+  }, [client]);
+  const listing = useReading(readThreads, undefined, active);
+  // Keep the previous selection usable during refresh, even if it lives on a later page.
+  const threads = { ...listing, data: listing.data ?? partialThreads };
+  const readBacklog = useMemo(() => (signal: AbortSignal) => client.fetchBacklog(undefined, signal), [client]);
+  const backlog = useReading(readBacklog, undefined, active);
+  const schedules = useReading(client.fetchSchedules, undefined, active);
   const [selected, setSelected] = useState<string>();
-  const [sending, setSending] = useState(false);
-  const [drafts, setDrafts] = useState<Drafts>(() => new Map());
+  const outboxes = useMemo(() => new Map<string, ThreadOutbox>(), [client]);
+  useLayoutEffect(() => {
+    outboxes.forEach(box => box.setEnabled(true));
+    return () => outboxes.forEach(box => box.setEnabled(false));
+  }, [outboxes]);
   const activeThread = threads.data?.find(thread => thread.id === selected) ?? threads.data?.[0];
+  const threadId = activeThread?.id;
+  const outbox = useMemo(() => threadId ? outboxes.get(threadId) ?? new ThreadOutbox(client, threadId) : undefined,
+    [client, outboxes, threadId]);
+  useLayoutEffect(() => {
+    if (threadId && outbox) outboxes.set(threadId, outbox);
+  }, [outboxes, threadId, outbox]);
+  const previews = useMemo(() => new ThreadPreviews(client.fetchThreadImage), [client, activeThread?.id]);
   const refreshThread = useRef<() => void>(undefined);
-  const wasActive = useRef(active);
+  const shiftScroll = useRef<((delta: number) => void) | null>(null);
 
   const refreshAll = () => {
-    if (sending) return;
     void threads.refresh();
     void backlog.refresh();
     void schedules.refresh();
     refreshThread.current?.();
   };
 
-  useEffect(() => {
-    const returning = active && !wasActive.current;
-    wasActive.current = active;
-    if (returning && !sending) {
-      void threads.refresh();
-      void backlog.refresh();
-      void schedules.refresh();
-      refreshThread.current?.();
-    }
-  }, [active, sending, threads.refresh, backlog.refresh, schedules.refresh]);
-
-  return <Page title="Console" busy={threads.busy || backlog.busy || schedules.busy} refresh={refreshAll}>
+  return <Page title="Console" busy={threads.busy || backlog.busy || schedules.busy} refresh={refreshAll}
+    onViewport={previews.viewport} shiftScroll={shiftScroll}>
     {!!threads.error && <Copy tone="error">{threads.error}</Copy>}
     {threads.data?.length === 0 && <Copy tone="muted">No active threads.</Copy>}
     {!!threads.data?.length && <Card title="Threads">
       {threads.data.map(thread => <Button key={thread.id} label={thread.title}
-        selected={thread.id === activeThread?.id} disabled={sending}
+        selected={thread.id === activeThread?.id}
         onPress={() => setSelected(thread.id)} />)}
     </Card>}
-    {activeThread && <Conversation key={activeThread.id} client={client} thread={activeThread}
-      refreshThread={refreshThread} sending={sending} setSending={setSending}
-      prompt={drafts.get(activeThread.id) ?? ''} setPrompt={text => {
-        setDrafts(current => editDraft(current, activeThread.id, text));
-      }} />}
-    <BacklogCard client={client} backlog={backlog} disabled={sending} />
+    {activeThread && outbox && <Conversation key={activeThread.id} client={client} thread={activeThread} active={active}
+      shiftScroll={delta => shiftScroll.current?.(delta)}
+      previews={previews} refreshThread={refreshThread} outbox={outbox} />}
+    <BacklogCard client={client} backlog={backlog} />
     <SchedulesCard client={client} schedules={schedules} />
   </Page>;
 }
 
-function Conversation({ client, thread, refreshThread, sending, setSending, prompt, setPrompt }: {
+function ImageGroup({ previews, id, count }: { previews: ThreadPreviews; id: string; count: number }) {
+  const rows = useSyncExternalStore(previews.subscribe, () => previews.snapshot(id));
+  return <View style={{ height: count * PREVIEW_HEIGHT }}
+    onLayout={event => previews.layout(id, 'images', event.nativeEvent.layout.y)}>
+    {rows?.map(({ index, reference, result }) =>
+      <View key={reference} style={{ position: 'absolute', top: index * PREVIEW_HEIGHT,
+        width: '100%', height: PREVIEW_HEIGHT, justifyContent: 'center' }}>
+        {!result ? <Copy tone="muted">Loading image…</Copy>
+          : 'failed' in result ? <Button label="Image unavailable. Retry" onPress={() => previews.retry(reference)} />
+          : <Image source={{ uri: result.uri }} resizeMode="contain" resizeMethod="resize" style={styles.fill}
+            accessible accessibilityLabel={reference} onError={() => previews.decodeFailed(reference, result)} />}
+      </View>)}
+  </View>;
+}
+
+function Conversation({ client, thread, active, previews, refreshThread, shiftScroll, outbox }: {
+  shiftScroll: (delta: number) => void;
+  active: boolean;
+  previews: ThreadPreviews;
   client: DaemonClient; thread: ThreadSummary; refreshThread: React.RefObject<(() => void) | undefined>;
-  sending: boolean; setSending: (value: boolean) => void;
-  prompt: string; setPrompt: (value: string) => void;
+  outbox: ThreadOutbox;
 }) {
-  const reader = useMemo(() => () => client.fetchThread(thread.id), [client, thread.id]);
-  const messages = useReading(reader);
-  const [reply, setReply] = useState<string>();
-  const [error, setError] = useState('');
-  const sendLock = useRef(false);
-  const refresh = messages.refresh;
+  const history = useMemo(() => new ThreadHistory(client.fetchThreadPage, thread.id), [client, thread.id]);
+  const messages = useSyncExternalStore(history.subscribe, history.snapshot);
+  const data = messages.page?.messages;
+  const { draft, revision, prompt, steering, queue, notices, reply, held } =
+    useSyncExternalStore(outbox.subscribe, outbox.snapshot);
+  useLayoutEffect(() => {
+    if (!active) return;
+    refreshThread.current = history.refresh;
+    void history.start();
+    return () => {
+      refreshThread.current = undefined;
+      history.pause();
+    };
+  }, [active, history, refreshThread]);
   useEffect(() => {
-    refreshThread.current = () => { setReply(undefined); void refresh(); };
-    return () => { refreshThread.current = undefined; };
-  }, [refresh, refreshThread]);
+    if (reply) void history.refresh();
+  }, [history, reply]);
 
-  async function send() {
-    const text = prompt.trim();
-    if (!text || sendLock.current) return;
-    sendLock.current = true;
-    setSending(true);
-    setError('');
-    setReply(undefined);
-    try {
-      const answer = await client.sendPrompt(thread.id, text, { role: thread.role });
-      setPrompt('');
-      await messages.refresh();
-      setReply(answer);
-    } catch (failure) {
-      setError(errorText(failure) + ' Pull to refresh before sending again.');
-      void messages.refresh();
-    } finally {
-      sendLock.current = false;
-      setSending(false);
-    }
+  const latest = latestReply(reply, data?.at(-1));
+  useEffect(() => {
+    if (reply && latest === undefined) outbox.clearReply(reply);
+  }, [latest, reply, outbox]);
+  const groups = useMemo(() => imageGroups(data ?? [], latest).map((group, index) => ({
+    ...group, id: data?.[index] ? 'message:' + data[index].id : 'latest',
+    content: data?.[index]?.content ?? latest,
+  })), [data, latest]);
+  useLayoutEffect(() => () => previews.pause(), [previews]);
+  useLayoutEffect(() => {
+    if (active) previews.show(groups);
+    else previews.pause();
+  }, [active, groups, previews]);
+  function messageCard(index: number, title: string, content: string) {
+    const { id, images } = groups[index];
+    return <Card key={id} title={title} onLayout={event => {
+      const y = event.nativeEvent.layout.y;
+      if (images.length) previews.layout(id, 'card', y);
+      const delta = history.anchor.layout(id, index === 0, y);
+      if (delta) shiftScroll(delta);
+    }}>
+      <Copy>{content}</Copy>
+      {images.length > 0 && <ImageGroup id={id} previews={previews} count={images.length} />}
+    </Card>;
   }
-
-  const lastMessage = messages.data?.at(-1);
-  return <Card title="Conversation">
+  return <Card title="Conversation" onLayout={event => previews.conversation(event.nativeEvent.layout.y)}>
     {!!messages.error && <Copy tone="error">{messages.error}</Copy>}
-    {messages.busy && <Copy tone="muted">Loading messages…</Copy>}
-    {messages.data?.length === 0 && <Copy tone="muted">No recent messages.</Copy>}
-    {messages.data?.map(message => <Card key={message.id}
-      title={message.role === 'user' ? 'You' : message.role === 'assistant' ? 'Assistant' : message.role}>
-      <Copy>{message.content}</Copy>
-    </Card>)}
-    {reply !== undefined && (lastMessage?.role !== 'assistant' || lastMessage.content !== reply)
-      && <Card title="Latest reply"><Copy>{reply}</Copy></Card>}
-    {!!error && <Copy tone="error">{error}</Copy>}
-    <Field label="Prompt" multiline value={prompt} onChangeText={setPrompt} editable={!sending} />
-    <Button label={sending ? 'Waiting for reply…' : 'Send prompt'} selected
-      disabled={sending || messages.busy || !prompt.trim()} onPress={send} />
+    {messages.busy && !data && <Copy tone="muted">Loading messages…</Copy>}
+    {messages.page?.olderCursor && <Button label={messages.busy ? 'Loading…' : 'Load older messages'}
+      disabled={messages.busy} onPress={history.older} />}
+    {data?.length === 0 && <Copy tone="muted">No recent messages.</Copy>}
+    {data?.map((message, index) => messageCard(index,
+      message.role === 'user' ? 'You' : message.role === 'assistant' ? 'Assistant' : message.role, message.content))}
+    {latest !== undefined && messageCard(groups.length - 1, 'Latest reply', latest)}
+    {prompt && <Copy tone="muted">Waiting for reply · {prompt.text}</Copy>}
+    {notices.map(item => <View key={item.id}>
+      <Copy tone={item.error ? 'error' : 'muted'}>
+        {item.error ?? 'Queued by daemon. Read status unknown.'} · {item.text}
+      </Copy>
+      {item.error && <Button label="Copy text to draft" disabled={!!draft} onPress={() => outbox.copyToDraft(item.id)} />}
+      <Button label="Dismiss" onPress={() => outbox.dismiss(item.id)} />
+    </View>)}
+    {steering && <Copy tone="muted">Sending follow-up · {steering.text}</Copy>}
+    {queue.map(item => <Copy key={item.id} tone="muted">Queued on this device · {item.text}</Copy>)}
+    {held && <View>
+      <Copy tone="muted">{held === 'busy' ? 'Thread busy. Continue when the turn ends.'
+        : 'Queue paused. Check history before continuing.'}</Copy>
+      <Button label="Continue queued turns" disabled={!!prompt || !!steering} onPress={outbox.resume} />
+    </View>}
+    <Field label="Prompt" multiline value={draft} onChangeText={outbox.edit} />
+    <Button label={prompt || steering || queue.length ? 'Send follow-up' : 'Send prompt'} selected
+      disabled={!draft.trim()} onPress={() => outbox.submit(revision, data?.at(-1)?.id)} />
   </Card>;
 }
 
-function BacklogCard({ client, backlog, disabled }: {
+function BacklogCard({ client, backlog }: {
   client: DaemonClient;
   backlog: ReturnType<typeof useReading<Awaited<ReturnType<DaemonClient['fetchBacklog']>>>>;
-  disabled: boolean;
 }) {
   const [busyId, setBusyId] = useState<string>();
   const [notice, setNotice] = useState<{ text: string; failed: boolean }>();
@@ -150,7 +204,7 @@ function BacklogCard({ client, backlog, disabled }: {
     {notice && <Copy tone={notice.failed ? 'error' : 'muted'}>{notice.text}</Copy>}
     {backlog.data?.items.length === 0 && <Copy tone="muted">No backlog items.</Copy>}
     {backlog.data?.items.map(item => {
-      const canAct = item.status === 'todo' && !busyId && !disabled;
+      const canAct = item.status === 'todo' && !busyId;
       return <Card key={item.id} title={[item.priority ?? UNKNOWN, item.id, item.repo].join(' · ')}>
         <Copy>{item.title}</Copy>
         <Metric label="Status" value={item.status ?? UNKNOWN} />

@@ -285,7 +285,7 @@ test("chat lists and backticked host paths preview through local media", () => {
     "Inline path `artifacts/render.png` in text.",
   ].join("\n"));
   assert.deepEqual(container.querySelectorAll("img").map(img => img.src), [
-    "/v1/uploads/att-example.jpg",
+    "/v1/media/local?path=%2Fv1%2Fuploads%2Fatt-example.jpg",
     "/v1/media/local?path=output%2Fchart.png",
     "/v1/media/local?path=media%2Fframe.webp",
     "/v1/media/local?path=C%3A%2Fworkspace%2Fframe%2001.png",
@@ -293,4 +293,88 @@ test("chat lists and backticked host paths preview through local media", () => {
   ]);
   assert.match(container.textContent, /notes\.txt/);
   assert.match(container.textContent, /private\.png/);
+});
+
+test("an explicit output folder resolves image filenames in this message only", () => {
+  const doc = createMockDocument();
+  const render = loadWebRenderRichText(doc, true);
+  const root = doc.createElement("div");
+  render(root, [
+    "- **Output directory:**", "  `C:/workspace/Batch 3/`", "",
+    "- `model.blend` (scene)",
+    "- `five angles.png` (0°, 35° and 90°)",
+    "- wire.webp", "- `../another.png`", "- `frame.svg`",
+    "- `C:/renders/frame.png`", "",
+    "**Output folder:** `workspace://art/views`", "- `left.jpg`",
+    "## More", "- `no-folder.png`",
+    "**Output directory:** `https://example.org`", "- `remote.jpg`",
+    "```", "Output folder: C:/repo", "```", "- `not-an-output.jpg`"
+  ].join("\n"));
+  assert.deepEqual(root.querySelectorAll("img").map(img => img.src), [
+    "C:/workspace/Batch 3/five angles.png", "C:/workspace/Batch 3/wire.webp",
+    "C:/renders/frame.png", "workspace://art/views/left.jpg"
+  ].map(path => "/v1/media/local?path=" + encodeURIComponent(path)));
+  assert.match(root.textContent, /model\.blend/);
+  assert.match(root.textContent, /35°/);
+  render(root, "`five angles.png`");
+  assert.equal(root.querySelectorAll("img").length, 0);
+});
+
+test("output directories qualify relative raster references once across Markdown and lists", () => {
+  const doc = createMockDocument();
+  const render = loadWebRenderRichText(doc, true);
+  const root = doc.createElement("div");
+  render(root, [
+    "Output directory: `C:\\shots\\set%20(2)\\`",
+    "- ![front](./angles/front%20view.png) and [rear](angles%2Frear.jpg)",
+    "- See `side\\left.webp` and \"side/right.gif\".",
+    "- 'details/50%25%20size.png'",
+    "- fine%20detail/sub%2520dir/test.png",
+    "- ./a/b/c.png",
+    "- Attached file: sub/actual.png",
+    "- [document](notes/readme.md)",
+    "- uploads/att-photo.png",
+    "- ![Generated image](/v1/uploads/att-generated.png)",
+    "- ![Generated image](C:/state/media/abc.png)",
+    "- `%USERPROFILE%/pics/original.png`",
+    "Output folder: workspace://art/views",
+    "1. [Angle](nested/render%20B.png)",
+    "2. ![image](one.png)",
+    "Output folder: %USERPROFILE%/renders",
+    "\"first/face.jpg\"",
+    "Output directory: ./my%20shots",
+    "new/frame.png",
+  ].join("\n"));
+  const local = path => "/v1/media/local?path=" + encodeURIComponent(path);
+  const images = root.querySelectorAll("img");
+  assert.deepEqual(images.map(img => img.src), [
+    ...["angles/front view.png", "angles/rear.jpg", "side/left.webp", "side/right.gif",
+      "details/50% size.png", "fine detail/sub%20dir/test.png", "a/b/c.png", "sub/actual.png"]
+      .map(path => local("C:/shots/set (2)/" + path)),
+    local("/v1/uploads/att-photo.png"), local("/v1/uploads/att-generated.png"),
+    local("C:/state/media/abc.png"), local("%USERPROFILE%/pics/original.png"),
+    local("workspace://art/views/nested/render B.png"), local("workspace://art/views/one.png"),
+    local("%USERPROFILE%/renders/first/face.jpg"), local("my shots/new/frame.png"),
+  ]);
+  assert.deepEqual(images.slice(0, 2).map(img => img.alt), ["front", "rear"]);
+  assert.match(root.textContent, /notes\/readme\.md/);
+  assert.match(root.textContent, /See .* and .*\./);
+});
+
+test("output folders keep traversal, unsafe URLs, malformed escapes and non-images out", () => {
+  const doc = createMockDocument();
+  const root = doc.createElement("div");
+  loadWebRenderRichText(doc, true)(root, [
+    "Output directory: C:/shots",
+    "- ![bad](foo/%2e%2e/escape.png)", "- [bad](..\\escape.jpg)",
+    "- \"sub%5C..%5Cescape.png\"", "- `foo/%00bad.png`", "- malformed%xx.png",
+    "- `//server/other.png`", "- `%2F%2Fserver/other.png`", "- `https://example.org/x.png`",
+    "- [remote](https://example.org/x.png)", "- ![bad](data:image/png;base64,x.png)",
+    "- [note](subfolder/doc.txt)", "- `next/test.svg`", "- [blocked](/v1/private.png)",
+    "- \"file://host/other.png\"", "- [no](sub:folder/path.png)",
+    "Output directory: C:/shots/%2e%2e",
+    "foo/no.png", "Output directory: https://example.org", "`nested/no.png`",
+  ].join("\n"));
+  assert.equal(root.querySelectorAll("img").length, 0);
+  assert.deepEqual(root.querySelectorAll("a").map(a => a.href), ["https://example.org/x.png"]);
 });

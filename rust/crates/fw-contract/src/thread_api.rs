@@ -1,0 +1,483 @@
+//! OpenAPI additions for the daemon's thread and T3 projections.
+use crate::{
+    ROUTE_MEDIA_LOCAL, Route, T3_ATTACHMENT,
+    operations::{ThreadMessage, ThreadRecord},
+    payload::ErrorEnvelope,
+};
+use schemars::{JsonSchema, SchemaGenerator};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+pub const T3_THREADS: &str = "/v1/integrations/t3/threads";
+pub const T3_THREAD: &str = "/v1/integrations/t3/threads/{id}";
+pub const T3_SEND: &str = "/v1/integrations/t3/threads/{id}/send";
+pub const T3_MESSAGE: &str = "/v1/integrations/t3/threads/{id}/messages/{message_id}";
+pub const T3_OUTPUTS: &str = "/v1/integrations/t3/outputs";
+pub const MESSAGES: &str = "/v1/threads/{id}/messages";
+pub const THREAD_OUTPUT: &str = "/v1/thread-output";
+
+#[derive(JsonSchema)]
+pub struct ThreadOutputMessage {
+    pub role: String,
+    pub content: String,
+    #[serde(default)]
+    #[schemars(with = "String")]
+    pub timestamp: Option<String>,
+}
+
+#[derive(JsonSchema)]
+pub struct ThreadOutputResponse {
+    #[schemars(extend("const" = true))]
+    pub ok: bool,
+    pub thread_id: String,
+    #[schemars(extend("maxItems" = 200))]
+    pub messages: Vec<ThreadOutputMessage>,
+}
+
+// These keys are always present. An unknown count is null, never an inferred zero.
+#[derive(JsonSchema)]
+#[schemars(inline)]
+#[serde(untagged)]
+pub enum Nullable<T> {
+    Present(T),
+    Null(()),
+}
+
+#[derive(JsonSchema)]
+pub struct ThreadSummary {
+    pub id: String,
+    pub title: String,
+    pub provider: String,
+    pub model: String,
+    pub role: Nullable<String>,
+    pub project_id: Nullable<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub pinned: bool,
+    pub settled: bool,
+    pub starred: bool,
+    pub archived: bool,
+    pub message_count: Nullable<usize>,
+}
+
+#[derive(JsonSchema)]
+#[serde(untagged)]
+#[schemars(inline)]
+pub enum ThreadListItem<T> {
+    Native(T),
+    Child(ThreadListChild),
+}
+
+#[derive(JsonSchema)]
+pub struct ThreadListChild {
+    pub id: String,
+    #[schemars(extend("enum" = ["t3", "delegate"]))]
+    pub source: String,
+    pub parent_thread_id: String,
+    pub delegate_id: Option<String>,
+    pub title: String,
+    pub provider: Nullable<String>,
+    pub model: Nullable<String>,
+    pub updated_at: T3Timestamp,
+    pub status: Option<String>,
+}
+
+#[derive(JsonSchema)]
+#[serde(untagged)]
+pub enum ThreadListResponse {
+    Full {
+        schema_version: u8,
+        threads: Vec<ThreadListItem<ThreadRecord>>,
+    },
+    Summary {
+        schema_version: u8,
+        threads: Vec<ThreadListItem<ThreadSummary>>,
+        #[schemars(extend("pattern" = "^[0-9a-f]{80}$"))]
+        next_cursor: Nullable<String>,
+        has_more: bool,
+    },
+}
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadAssistantTrace {
+    pub rag_trace: Value,
+    pub rag_context_preview: Option<String>,
+}
+
+#[derive(JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ThreadAppendRequest {
+    Plain {
+        id: Option<String>,
+        role: String,
+        content: String,
+        finish_reason: Option<String>,
+        #[serde(default)]
+        partial: bool,
+        #[serde(default)]
+        #[schemars(with = "String", extend("enum" = ["full", "receipt"], "default" = "full"))]
+        response_view: Option<String>,
+    },
+    WithTrace {
+        id: Option<String>,
+        #[schemars(extend("const" = "assistant"))]
+        role: String,
+        content: String,
+        finish_reason: Option<String>,
+        #[serde(default)]
+        partial: bool,
+        #[schemars(extend("const" = "receipt"))]
+        response_view: String,
+        metadata: ThreadAssistantTrace,
+    },
+}
+
+#[derive(JsonSchema)]
+pub struct ThreadReceipt {
+    pub thread_id: String,
+    pub updated_at: String,
+    pub message_count: usize,
+}
+
+#[derive(JsonSchema)]
+#[serde(untagged)]
+pub enum ThreadAppendResponse {
+    Full {
+        schema_version: u8,
+        message: ThreadMessage,
+        thread: ThreadRecord,
+    },
+    Compact {
+        schema_version: u8,
+        message: ThreadMessage,
+        receipt: ThreadReceipt,
+    },
+}
+
+#[derive(JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum T3CreateRequest {
+    Message { project_id: String, message: String },
+    Handoff { project_id: String, thread_id: String },
+}
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct T3SendRequest {
+    /// Required even for an upload-only send, when it can be empty.
+    pub message: String,
+    #[serde(default)]
+    #[schemars(extend("maxItems" = 8))]
+    pub upload_ids: Vec<String>,
+    #[serde(default)]
+    #[schemars(with = "String", extend("enum" = ["auto", "queue", "steer"], "default" = "auto"))]
+    pub mode: Option<String>,
+    #[serde(default)]
+    #[schemars(with = "String", extend("pattern" = "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"))]
+    pub client_request_id: Option<String>,
+    /// Check an existing receipt without sending again. Requires client_request_id when true.
+    #[serde(default)]
+    pub retry_only: bool,
+}
+
+#[derive(JsonSchema)]
+pub struct T3Accepted {
+    #[schemars(extend("const" = true))]
+    pub accepted: bool,
+    #[schemars(extend("const" = "t3"))]
+    pub source: String,
+    #[serde(default)]
+    #[schemars(with = "String", extend("enum" = ["accepted", "steered", "queued", "started"]))]
+    pub delivery: Option<String>,
+    pub thread_id: Option<String>,
+    pub message_id: Option<String>,
+    pub run_id: Option<String>,
+    pub status: Option<String>,
+}
+
+#[derive(JsonSchema)]
+#[serde(untagged)]
+pub enum T3Timestamp {
+    Millis(i64),
+    Text(String),
+}
+
+#[derive(JsonSchema)]
+pub struct T3Attachment {
+    pub id: String,
+    #[serde(rename = "type")]
+    #[schemars(extend("const" = "image"))]
+    pub kind: String,
+    pub name: Nullable<String>,
+    pub mime_type: Nullable<String>,
+    pub size_bytes: Nullable<u64>,
+    pub url: String,
+}
+
+#[derive(JsonSchema)]
+pub struct T3RecentOutput {
+    #[serde(default)]
+    #[schemars(extend("maxItems" = 16))]
+    pub image_refs: Vec<String>,
+    pub id: String,
+    pub text: String,
+    pub created_at: T3Timestamp,
+    pub streaming: u8,
+    #[serde(default)]
+    pub attachments: Vec<T3Attachment>,
+}
+
+#[derive(JsonSchema)]
+pub struct T3ThreadSummary {
+    #[schemars(extend("const" = "t3"))]
+    pub source: String,
+    pub id: String,
+    pub title: String,
+    pub project: Nullable<String>,
+    pub project_id: Nullable<String>,
+    pub status: String,
+    pub model: Nullable<String>,
+    pub updated_at: T3Timestamp,
+    pub subagents_count: usize,
+    pub preview: Nullable<String>,
+    pub recent_outputs: Vec<T3RecentOutput>,
+}
+
+#[derive(JsonSchema)]
+pub struct T3ThreadsResponse {
+    pub threads: Vec<T3ThreadSummary>,
+    pub next_offset: Nullable<u64>,
+}
+
+#[derive(JsonSchema)]
+pub struct T3Message {
+    #[serde(default)]
+    #[schemars(extend("maxItems" = 16))]
+    pub image_refs: Vec<String>,
+    pub thread_id: String,
+    pub message_id: String,
+    pub role: String,
+    pub created_at: T3Timestamp,
+    pub content: String,
+    pub content_revision: String,
+    pub total_chars: usize,
+    pub truncated: bool,
+    pub streaming: bool,
+    pub attachments: Vec<T3Attachment>,
+}
+
+#[derive(JsonSchema)]
+pub struct T3Subagent {
+    pub id: String,
+    pub title: Nullable<String>,
+    pub status: String,
+    pub child_thread_id: Nullable<String>,
+    pub model: Nullable<String>,
+    pub started_at: Nullable<String>,
+    pub updated_at: T3Timestamp,
+    pub completed_at: Nullable<T3Timestamp>,
+}
+
+#[derive(JsonSchema)]
+pub struct T3Trace {
+    pub id: String,
+    pub seq: i64,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub status: Nullable<String>,
+    pub updated_at: T3Timestamp,
+    pub summary: Nullable<String>,
+    pub elapsed_ms: Option<i64>,
+    pub exit_code: Option<i64>,
+    pub output: Option<String>,
+    pub stderr: Option<String>,
+    pub title: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub child_thread_id: Option<String>,
+}
+
+#[derive(JsonSchema)]
+pub struct T3ThreadResponse {
+    #[schemars(extend("const" = "t3"))]
+    pub source: String,
+    pub id: String,
+    pub parent_thread_id: Option<String>,
+    pub messages: Vec<T3Message>,
+    pub subagents: Vec<T3Subagent>,
+    pub subagents_total: usize,
+    pub subagents_truncated: bool,
+    pub traces: Vec<T3Trace>,
+    pub next_before_id: Nullable<String>,
+    pub next_before_seq: Nullable<i64>,
+    pub next_before_trace_id: Nullable<String>,
+}
+
+#[derive(JsonSchema)]
+pub struct T3Output {
+    #[serde(default)]
+    #[schemars(extend("maxItems" = 16))]
+    pub image_refs: Vec<String>,
+    pub message_id: String,
+    pub thread_id: String,
+    pub thread_title: String,
+    pub created_at_ms: i64,
+    pub preview: String,
+    pub total_chars: usize,
+    pub truncated: bool,
+    #[serde(default)]
+    pub attachments: Vec<T3Attachment>,
+}
+
+#[derive(JsonSchema)]
+pub struct T3OutputsResponse {
+    pub outputs: Vec<T3Output>,
+    #[schemars(extend("pattern" = "^([0-9a-f]{2})+$", "maxLength" = 2304))]
+    pub next_cursor: Nullable<String>,
+}
+
+fn content<T: JsonSchema>(schemas: &mut SchemaGenerator) -> Value {
+    json!({"application/json": {"schema": schemas.subschema_for::<T>()}})
+}
+
+fn query(name: &str, schema: Value) -> Value {
+    json!({"in": "query", "name": name, "required": false, "schema": schema})
+}
+
+fn history_id() -> Value {
+    json!({"type":"string", "maxLength":1024,
+        "pattern":"^(?!.*\\.\\.)[a-zA-Z0-9]([a-zA-Z0-9:_.-]|%[a-fA-F0-9]{2})*$"})
+}
+
+fn thread_parameters(path: &str, operation: &mut BTreeMap<&str, Value>) {
+    let limit = || query("limit", json!({"type":"integer","minimum":1,"maximum":100}));
+    let bytes = || json!({"type":"integer","minimum":1,"maximum":262144});
+    let hex = "^([0-9a-fA-F]{2})+$";
+    let mut params = match operation.remove("parameters") {
+        Some(Value::Array(params)) => params,
+        None => vec![],
+        _ => unreachable!(),
+    };
+    if matches!(path, T3_THREAD | T3_MESSAGE | T3_SEND) {
+        params[0]["schema"] = json!({"type":"string", "maxLength":256,
+            "pattern":"^(?!.*\\.\\.)[a-zA-Z0-9]([a-zA-Z0-9:_.-]|%3A)*$"});
+    }
+    match path {
+        THREAD_OUTPUT => params.push(json!({
+            "name":"id", "in":"query", "required":true,
+            "description":"Pass the literal thread ID. URL-encode it once.",
+            "schema":{"type":"string", "minLength":1, "maxLength":128,
+                "pattern":r"^(?!\.$)(?!.*\.\.)[a-zA-Z0-9:_.-]+$"}
+        })),
+        "/v1/threads" => {
+            operation.insert("description", concat!(
+                "The default full view returns thread records. Use view=summary for metadata ",
+                "only. Set include_children=1 in the summary view to mix in read-only T3 and ",
+                "delegate links. The unpaged full view includes them by default. Child links ",
+                "are omitted for project filters or archived-only queries. Pass next_cursor ",
+                "unchanged with view=summary and the same filters. ",
+                "Restart from page one on 409. A null message_count means unknown."
+            ).into());
+            params.extend([
+                query("view", json!({"type":"string","enum":["full","summary"],"default":"full"})),
+                query("include_children", json!({"type":"string","enum":["1"]})),
+                query("project", json!({"type":"string"})),
+                query("archived", json!({"type":"boolean"})),
+                query("limit", json!({"type":"integer","minimum":1,"maximum":1000})),
+                query("cursor", json!({"type":"string","pattern":"^[0-9a-f]{80}$"})),
+            ]);
+        }
+        "/v1/threads/{id}" => {
+            let cursor = params.iter_mut().find(|p| p["name"] == "cursor").unwrap();
+            cursor["schema"]["pattern"] = json!(hex);
+            cursor["description"] = json!("Pass older_cursor unchanged, an opaque hex token for this thread.");
+        }
+        T3_THREADS => params.push(query("offset", json!({"type":"integer","minimum":0,"maximum":u32::MAX}))),
+        T3_THREAD => {
+            operation.insert("description", concat!(
+                "Use next_before_id for older messages. For traces pass next_before_seq ",
+                "and next_before_trace_id together. IDs are literal keys, URL-encoded once."
+            ).into());
+            params.extend([
+                limit(),
+                query("max_chars", bytes()),
+                query("max_bytes", bytes()),
+                query("before_id", history_id()),
+                query("before_seq", json!({"type":"integer","minimum":0,"maximum":i64::MAX})),
+                query("before_trace_id", history_id()),
+            ]);
+        }
+        T3_MESSAGE => params.push(json!({
+            "name":"message_id","in":"path","required":true,"schema":history_id()
+        })),
+        T3_OUTPUTS => params.extend([
+            limit(),
+            query("cursor", json!({"type":"string","pattern":hex,"maxLength":2304,
+                "description":"Pass the opaque hex next_cursor unchanged."})),
+        ]),
+        T3_ATTACHMENT => {
+            params[0]["schema"] = json!({"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,255}$"});
+        }
+        _ => {}
+    }
+    if !params.is_empty() {
+        operation.insert("parameters", Value::Array(params));
+    }
+}
+
+/// Called once per operation after the common path and query parameters are set.
+pub fn describe(
+    route: &Route,
+    operation: &mut BTreeMap<&str, Value>,
+    schemas: &mut SchemaGenerator,
+) {
+    let (request, response) = match (route.method, route.path) {
+        ("GET", THREAD_OUTPUT) => (None, content::<ThreadOutputResponse>(schemas)),
+        ("GET", "/v1/threads") => (None, content::<ThreadListResponse>(schemas)),
+        ("GET", "/v1/threads/{id}") => {
+            thread_parameters(route.path, operation);
+            return;
+        }
+        ("POST", MESSAGES) => (
+            Some(content::<ThreadAppendRequest>(schemas)),
+            content::<ThreadAppendResponse>(schemas),
+        ),
+        ("GET", T3_THREADS) => (None, content::<T3ThreadsResponse>(schemas)),
+        ("POST", T3_THREADS) => (
+            Some(content::<T3CreateRequest>(schemas)),
+            content::<T3Accepted>(schemas),
+        ),
+        ("GET", T3_THREAD) => (None, content::<T3ThreadResponse>(schemas)),
+        ("GET", T3_MESSAGE) => (None, content::<T3Message>(schemas)),
+        ("POST", T3_SEND) => (
+            Some(content::<T3SendRequest>(schemas)),
+            content::<T3Accepted>(schemas),
+        ),
+        ("GET", T3_OUTPUTS) => (None, content::<T3OutputsResponse>(schemas)),
+        ("GET", T3_ATTACHMENT | ROUTE_MEDIA_LOCAL) => {
+            let mut media = json!({});
+            for mime in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
+                media[mime] = json!({"schema":{"type":"string","format":"binary"}});
+            }
+            (None, media)
+        }
+        _ => return,
+    };
+    if route.method == "GET" || route.path == T3_SEND {
+        thread_parameters(route.path, operation);
+    }
+    operation.insert("security", json!([
+        {"bearerAuth":[]}, {"sessionCookie":[]}, {"stagingSessionCookie":[]}
+    ]));
+    if let Some(body) = request {
+        operation.insert("requestBody", json!({"required":true,"content":body}));
+    }
+    let responses = operation.get_mut("responses").unwrap();
+    responses["2XX"]["content"] = response;
+    responses["default"] = json!({"description":"Daemon error","content":content::<ErrorEnvelope>(schemas)});
+    if route.path == MESSAGES {
+        responses["201"] = responses["2XX"].clone();
+        responses["201"]["description"] = json!("Message appended. Full thread by default, receipt on request.");
+    }
+}

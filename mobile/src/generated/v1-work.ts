@@ -372,8 +372,10 @@ export type ThreadRecord = {
   updated_at: string;
 };
 export type ThreadResponse = {
+  content_truncated?: boolean | null;
   has_more?: boolean | null;
   older_cursor?: string | null;
+  preview?: boolean | null;
   schema_version: number;
   thread: ThreadRecord;
 };

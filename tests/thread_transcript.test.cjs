@@ -34,20 +34,136 @@ function client(t, docked) {
   return ctx;
 }
 
-test("T3 image-only turns and assistant images survive transcript refresh", async t => {
+async function mediaClient(t) {
   const ctx = client(t, false);
   // Use the generated route builder inside the browser fixture.
   ctx.routeModule = await import("data:text/javascript;base64," +
     Buffer.from(read("assets/generated/v1-routes.js")).toString("base64"));
   vm.runInContext(read("assets/thread_media.js").replace('import("./generated/v1-routes.js")', "window.routeModule"), ctx);
+  // jsdom has no modal methods. Keep the real DOM and MutationObserver.
+  ctx.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  ctx.HTMLDialogElement.prototype.close = function () {
+    if (!this.open) return;
+    this.open = false;
+    this.dispatchEvent(new ctx.Event("close"));
+  };
+  return ctx;
+}
+
+test("recorded upload IDs and passive Markdown render once per message without changing copy text", async t => {
+  const ctx = await mediaClient(t);
+  const legacy = "Look\n\n![Front](/v1/uploads/att-front.png)";
+  const rows = [
+    { role: "user", id: "photo", content: "", metadata: { upload_ids: ["att-front.png"] } },
+    { role: "user", id: "mixed", content: legacy, metadata: { upload_ids: ["att-front.png", "att-back.jpg", "att-back.jpg"] } },
+    { role: "user", id: "legacy", content: "![Old](uploads/att-old.gif)" },
+  ];
+  const route = "/v1/media/local?path=%2Fv1%2Fuploads%2F";
+  let first;
+  for (let poll = 0; poll < 2; poll++) {
+    ctx.renderConversation("chat", {}, rows, []);
+    assert.deepEqual([...ctx.stream.querySelectorAll("img")].map(img => img.src),
+      ["att-front.png", "att-front.png", "att-back.jpg", "att-old.gif"].map(id => route + id));
+    assert.deepEqual([...ctx.stream.querySelectorAll(".orch-entry")].map(row => row.dataset.rawMessage),
+      ["", legacy, rows[2].content]);
+    assert.equal(ctx.stream.querySelectorAll(".fw-media-download").length, 4);
+    const current = ctx.stream.querySelector("img");
+    if (first) assert.equal(current, first);
+    first = current;
+  }
+  rows[0].metadata.upload_ids = ["att-replaced.webp"];
+  ctx.renderConversation("chat", {}, rows, []);
+  assert.equal(ctx.stream.querySelector("img").src, route + "att-replaced.webp");
+  assert.equal(first.isConnected, false);
+});
+
+test("T3 image-only turns and assistant images survive transcript refresh", async t => {
+  const ctx = await mediaClient(t);
   const rows = ["user", "assistant"].map((role, i) => ({
-    role, content: i ? "Done" : "", attachments: [{ type: "image", id: "pic_" + i, name: "demo.png" }]
+    role, message_id: "row-" + i, content: i ? "Done" : "", attachments: [{ type: "image", id: "pic_" + i, name: "demo.png" }]
   }));
+  let first;
   for (let i = 0; i < 2; i++) {
     ctx.renderConversation("t3:1", {}, rows, [], true);
     await new Promise(setImmediate);
     assert.deepEqual(Array.from(ctx.stream.querySelectorAll("img"), img => img.getAttribute("src")),
       rows.map(row => "/v1/integrations/t3/attachments/" + row.attachments[0].id));
+    const current = ctx.stream.querySelector("img");
+    if (first) assert.equal(current, first);
+    first = current;
+  }
+  first.closest("article").querySelector("button").focus();
+  const previous = ctx.document.activeElement;
+  rows[1].attachments[0].id = "changed";
+  ctx.renderConversation("t3:1", {}, rows, [], true);
+  await new Promise(setImmediate);
+  assert.equal(ctx.stream.querySelector("img"), first);
+  assert.equal(ctx.document.activeElement, previous);
+  assert.match(ctx.stream.querySelectorAll("img")[1].src, /attachments\/changed$/);
+  ctx.renderConversation("t3:2", {}, rows.slice(0, 1), [], true);
+  await new Promise(setImmediate);
+  assert.notEqual(ctx.stream.querySelector("img"), first);
+  assert.equal(ctx.stream.querySelectorAll("img").length, 1);
+});
+
+test("image-only zoom survives reorder and closes on removal, replacement and thread switches", async t => {
+  const ctx = await mediaClient(t);
+  const photo = { role: "user", message_id: "photo", content: "", attachments: [{ type: "image", id: "pic" }] };
+  const reply = { role: "assistant", message_id: "reply", content: "Done" };
+  const render = async (tid, rows) => {
+    ctx.renderConversation(tid, {}, rows, [], true);
+    await new Promise(setImmediate);
+  };
+  for (const [tid, rows] of [
+    ["t3:1", [reply]],
+    ["t3:1", [{ ...photo, attachments: [{ type: "image", id: "new" }] }]],
+    ["t3:2", [photo]],
+    ["t3:empty", []],
+  ]) {
+    await render("t3:1", [reply, photo]);
+    const thumb = ctx.stream.querySelector(".fw-media-thumb");
+    const image = thumb.querySelector("img");
+    thumb.click();
+    const dialog = ctx.document.querySelector("dialog");
+    await render("t3:1", [photo, reply]);
+    assert.equal(dialog.open, true);
+    assert.equal(dialog.querySelector("img"), image);
+    assert.equal(ctx.stream.querySelector(".fw-media-thumb"), thumb);
+    await render(tid, rows);
+    assert.equal(dialog.open, false, tid);
+    assert.equal(ctx.document.querySelector("dialog"), null);
+  }
+});
+
+test("replacing the first row leaves the unchanged tail mounted", t => {
+  const ctx = client(t, false);
+  const rows = ["a", "b", "c"].map(id => ({ role: "assistant", id, content: id }));
+  ctx.renderConversation("t3:1", {}, rows, [], true);
+  const observer = new ctx.MutationObserver(() => {});
+  observer.observe(ctx.stream, { childList: true });
+  rows[0].content = "edited";
+  ctx.renderConversation("t3:1", {}, rows, [], true);
+  const removed = Array.from(observer.takeRecords()).flatMap(record => [...record.removedNodes]);
+  observer.disconnect();
+  assert.deepEqual(removed.map(row => row.dataset.replyId), ["a"]);
+  assert.equal(ctx.stream.firstChild.dataset.rawMessage, "edited");
+});
+
+test("a focused Copy stays mounted across earlier edits, removal and reorder", t => {
+  const ctx = client(t, true);
+  const rows = ["a", "b", "c", "d"].map(id => ({ role: "assistant", id, content: id }));
+  const [a, b, c, d] = rows;
+  const render = list => ctx.renderConversation("t3:1", {}, list, [], true);
+  render(rows);
+  const copy = ctx.stream.querySelector('[data-reply-id="c"] .fw-md-copy');
+  copy.focus();
+  let blurs = 0;
+  copy.addEventListener("blur", () => blurs++);
+  for (const list of [[{ ...a, content: "edited" }, b, c, d], [b, c, d], [c, d, b], [b, d, c]]) {
+    render(list);
+    assert.deepEqual(Array.from(ctx.stream.children, row => row.dataset.replyId), list.map(m => m.id));
+    assert.equal(ctx.document.activeElement, copy);
+    assert.equal(blurs, 0);
   }
 });
 

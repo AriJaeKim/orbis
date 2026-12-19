@@ -1,34 +1,33 @@
 # Orbis Release Checklist
 
-Concise maintainer checklist for cutting a cross-platform Orbis release (Windows, macOS, Linux, plus mobile artifacts) via [release.yml](../.github/workflows/release.yml) and [ci.yml](../.github/workflows/ci.yml).
+Use [CI](../.github/workflows/ci.yml) and the [release workflow](../.github/workflows/release.yml) for the target commit. Run commands from the repository root unless indicated.
 
 ## 1. Pre-Tag Verification
 
-1. **Align version numbers** across all manifests before tagging `vX.Y.Z`:
-   - [VERSION](../VERSION)
-   - [desktop/package.json](../desktop/package.json)
-   - [desktop/src-tauri/tauri.conf.json](../desktop/src-tauri/tauri.conf.json)
-   - [desktop/src-tauri/Cargo.toml](../desktop/src-tauri/Cargo.toml)
-   - Workspace crates under [rust/Cargo.toml](../rust/Cargo.toml) (`fw-core`, `fw-hooks`, `fw-meters`, `fw-cli`, `fw-daemon`, `fw-mcp`)
-2. **Run local static and privacy checks** on a clean working tree:
+1. Match the proposed `vX.Y.Z` tag to [VERSION](../VERSION), the [README badge](../README.md) and [changelog notes](../CHANGELOG.md). Check the same version in these files.
+   - [Rust workspace](../rust/Cargo.toml) and all seven members (`fw-contract`, `fw-core`, `fw-hooks`, `fw-meters`, `fw-cli`, `fw-daemon`, `fw-mcp`).
+   - `desktop/` and `mobile/` each have `package.json` and `package-lock.json`. Check both the top-level and root package versions in each lockfile.
+   - [Tauri config](../desktop/src-tauri/tauri.conf.json), [desktop host](../desktop/src-tauri/Cargo.toml) and [Expo config](../mobile/app.json). Native Android and iOS versions are separate from Expo.
+2. Run the offline checks with Python 3.11+ on a clean checkout. Substitute the proposed tag for `vX.Y.Z`.
    ```bash
-   python -I -X utf8 tools/check_docs_links.py
-   python -I -X utf8 -m unittest discover -s tests -p test_oss_privacy_guard.py -v
-   python -I -X utf8 -m unittest discover -s tests -p test_release_workflow.py -v
+   python -I -B -X utf8 tools/check_release_docs.py --strict-release --tag vX.Y.Z
+   python -I -B -X utf8 tools/check_docs_links.py
+   python -I -B -X utf8 -m unittest discover -s tests -p "test_oss_*.py" -v
+   python -I -B -X utf8 -m unittest discover -s tests -p test_release_workflow.py -v
    ```
-3. **Verify Rust lints and tests** (and confirm CI `smoke`, `rust-linux`, and `rust-macos` are green on the target commit):
+3. Run Rust checks and confirm the applicable CI jobs pass on the target commit. Review `changes` and the `smoke` matrix, then check `Rust (Linux)` (`rust-linux`), `Desktop Rust and frontend` (`desktop`) and `macOS compatibility` (`macos-compat`) where selected.
    ```bash
    cargo clippy --manifest-path rust/Cargo.toml --workspace --locked --all-targets -- -D warnings
    cargo test --manifest-path rust/Cargo.toml --workspace --locked
    ```
-4. **Dry-run the release workflow** via `workflow_dispatch` on [release.yml](../.github/workflows/release.yml) with an optional test label (or blank for `v0.0.0-<sha>`). Confirm all platform jobs upload artifacts and `publish-release` verifies `SHA256SUMS.txt` without publishing a GitHub Release.
-5. **Confirm legal and notice files** (`LICENSE`, `NOTICE`, and [LICENSING.md](LICENSING.md)) are present and current.
+4. Dry-run `release.yml` via `workflow_dispatch`. The optional tag labels artifacts and defaults to `v0.0.0-<short-sha>`. Check `docs`, `linux`, `windows`, `macos`, `android-apk` and `ios-ipa`. Confirm `publish-release` verifies `SHA256SUMS.txt` and uploads `release-bundle`. Only a `v*` tag push publishes a GitHub Release.
+5. Review [LICENSE](../LICENSE), [NOTICE](../NOTICE) and [LICENSING.md](LICENSING.md).
 
 ## 2. Binary Build & Checksum Commands
 
 ### Native Rust Binaries
 
-All four native CLI/daemon binaries are built from the workspace with locked dependencies:
+For a local build with locked dependencies, run the following command. Release jobs use [the Cargo runner](../tools/release-cargo.cjs) with `cargo-auditable` 0.7.8 for both native binaries and Tauri bundles. Windows uses [the command wrapper](../tools/release-cargo.cmd) for Tauri.
 
 ```bash
 cargo build --manifest-path rust/Cargo.toml --release --locked \
@@ -46,34 +45,31 @@ Expected outputs in `rust/target/release/` (with `.exe` suffix on Windows):
 
 ### Tauri v2 Desktop Bundles
 
-From `desktop/` (after `npm ci`):
+From `desktop/`, run `npm ci` with Node.js 22. For a local build, pass `--locked` through to Cargo.
 
-- **Linux:** `npm run tauri -- build --bundles deb,appimage`
-- **Windows:** `npm run tauri -- build --bundles msi,nsis`
-- **macOS:** `npm run tauri -- build --bundles dmg`
+- Linux — `npm run tauri -- build --bundles deb,appimage -- --locked`
+- Windows — `npm run tauri -- build --bundles msi,nsis -- --locked`
+- macOS (Apple Silicon) — `npm run tauri -- build --bundles dmg --target aarch64-apple-darwin -- --locked`
+
+### Mobile artifacts
+
+- [Android](../android/README.md) — `android-apk` runs `python3 -I -B -X utf8 android/fw-app/build_fw_apk.py --unsigned`. Check `Orbis-android.apk` and `fleet-watch.apk` against the same digest. Both require signing before installation. The legacy companion uses `android/build_apk.py`.
+- [iOS](../ios/README.md) — `ios-ipa` builds the unsigned archive and IPA from `ios/FleetWatchApp/project.yml` when present. Sign the IPA before installation.
 
 ### Checksum Generation & Verification
 
-Generate and verify per-artifact and aggregate checksums (`SHA256SUMS.txt`):
+Each platform job writes a `.sha256` file per asset. In the extracted `release-bundle` directory, verify all original files before signing or installing.
 
 ```bash
-# Linux / Git Bash
-sha256sum <artifact> > <artifact>.sha256
-sha256sum -c SHA256SUMS.txt
-
-# macOS
-shasum -a 256 <artifact> > <artifact>.sha256
-shasum -a 256 -c SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt          # Linux or Git Bash
+shasum -a 256 -c SHA256SUMS.txt     # macOS
 ```
 
-```powershell
-# Windows PowerShell
-Get-FileHash -Algorithm SHA256 <artifact>
-```
+In PowerShell, compare `Get-FileHash -Algorithm SHA256 -LiteralPath .\Orbis-android.apk` with its entry in `SHA256SUMS.txt`. A signed copy needs a new digest.
 
 ## 3. Signing & Notarization Prerequisites
 
-Unsigned CI artifacts are suitable for internal testing and dry runs. Before distributing commercial builds to end users, configure the following out-of-band secrets (never commit keys or certificates to the repository):
+Use unsigned mobile artifacts for build verification. Before commercial distribution, arrange platform signing outside the repository. Keep keys and certificates out of source control.
 
 - **macOS (`.dmg`, `.app`, and native binaries):**
   - Apple Developer ID Application certificate (`.p12`) and certificate password.
@@ -83,18 +79,19 @@ Unsigned CI artifacts are suitable for internal testing and dry runs. Before dis
 - **Linux (`.deb`, `.AppImage`, `.tar.gz`):**
   - Publish `SHA256SUMS.txt` (and optional detached GPG/Ed25519 signature) alongside the release assets.
 - **Android / iOS:**
-  - Android: release upload keystore (CI builds unsigned APKs via `android/fw-app/build_fw_apk.py --unsigned`).
-  - iOS: Apple Distribution certificate and provisioning profile (CI builds unsigned `.xcarchive`/`.ipa` with `CODE_SIGNING_ALLOWED=NO`).
-- **Signed package updates:**
-  - Owner Ed25519 signing key matching `rust/assets/update_key.pub` (see [UPDATES.md](UPDATES.md)).
+  - Android requires the app signing key for direct APK distribution.
+  - iOS requires an Apple Distribution certificate and provisioning profile for distribution.
+
+### Separate signed update channel
+
+GitHub asset checksums cover the downloaded files. The [signed update channel](UPDATES.md) uses `tools/release.py` and an Ed25519 key matching `rust/assets/update_key.pub`. Verify its output with `python -I -B -X utf8 tools/release.py verify --out OUTPUT`. The CLI checks a signed manifest offline with `fleet-watch update --verify-manifest MANIFEST --pubkey PUBLIC_KEY --artifact PACKAGE`.
 
 ## 4. Rollback Procedure
 
 1. **Published GitHub Release defect:**
    - Do **not** overwrite or re-tag an already published `vX.Y.Z` tag.
    - Mark the faulty GitHub Release as a pre-release (or note the known issue in its release body) and cut a forward patch release (`vX.Y.(Z+1)`) once the fix is verified.
-2. **Installed Python/skill package rollback:**
-   - Restore the previously verified native archive or desktop installer. Preserve the state directory and confirm daemon status after restart. See [Updates](UPDATES.md).
-3. **Native binaries & desktop app rollback:**
-   - Stop any running `fw-daemon` process and desktop app.
-   - Re-download the previous known-good release archive/installer, verify its digest against that release's `SHA256SUMS.txt`, and reinstall (see [SETUP.md](SETUP.md)).
+2. **Native binaries and desktop app**
+   - Stop the daemon and desktop app. Preserve the state directory.
+   - Verify the previous known-good archive or installer against its own `SHA256SUMS.txt` and reinstall it using [Setup](SETUP.md).
+   - Restart the daemon and check `fw-daemon --status --json` and `fleet-watch doctor --json`.

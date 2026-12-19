@@ -65,6 +65,49 @@ describe("dialogs wait for the daemon before closing", () => {
 });
 
 describe("usePersistedDaemonLists", () => {
+  it.each(["success", "error"])("preserves confirmed saves and notices across late rehydration (%s)", async (status) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    tauriMocks.invoke.mockImplementation(async (command: string) => {
+      if (command === "daemon_save_project") return { project: { ...project, priority: 2 } };
+      if (command === "daemon_save_custom_provider") {
+        return { provider: { id: provider.providerId, display_name: provider.name, base_url: provider.hosts[0] } };
+      }
+      await gate;
+      if (status === "error") throw { code: "unreachable", message: "stale error" };
+      if (command === "daemon_list_projects") return {
+        projects: [{ id: project.id, name: "Old" }, { id: "another", name: "Other" }],
+      };
+      return { providers: [{ id: "another", display_name: "Other", base_url: "https://other.example.test" }] };
+    });
+    const { result } = renderHook(() => usePersistedDaemonLists(describeProject));
+    const loading = result.current.rehydrate();
+    await act(async () => {
+      expect(await result.current.createProject(project)).toBeNull();
+      expect(await result.current.saveProvider(provider)).toBeNull();
+    });
+    await act(async () => { release(); await loading; });
+    const others = status === "success" ? ["Other"] : [];
+    expect(result.current.createdProjects.map((p) => p.name)).toEqual([project.name, ...others]);
+    expect(result.current.savedProviders.map((p) => p.name)).toEqual([...others, provider.name]);
+    expect(result.current.projectNotice).toBe(describeProject(project));
+    expect(result.current.savedProviderNotice).toContain('Saved provider "My LM"');
+  });
+
+  it("lets a newer reload replace the list and ignores an older reload's errors", async () => {
+    let reject!: (reason: Error) => void;
+    const stale = new Promise<never>((_, fail) => { reject = fail; });
+    tauriMocks.invoke.mockReturnValueOnce(stale).mockReturnValueOnce(stale)
+      .mockResolvedValueOnce({ projects: [project] }).mockResolvedValueOnce({ providers: [] });
+    const { result } = renderHook(() => usePersistedDaemonLists(describeProject));
+    const first = result.current.rehydrate();
+    await act(async () => { await result.current.rehydrate(); });
+    await act(async () => { reject(new Error("stale")); await first; });
+    expect(result.current.createdProjects.map((p) => p.id)).toEqual([project.id]);
+    expect(result.current.projectNotice).toBeNull();
+    expect(result.current.savedProviderNotice).toBeNull();
+  });
+
   it("adds a project to the list only after the daemon saved it", async () => {
     tauriMocks.invoke.mockResolvedValueOnce({ project: { id: "proj-1", name: "Launch", priority: 2 } });
     const { result } = renderHook(() => usePersistedDaemonLists(describeProject));

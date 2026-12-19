@@ -123,7 +123,10 @@ test("markdown image fallback renders /v1/uploads/ PNGs even if thread_media.js 
   const fig = root.children[0].children[0];
   assert.equal(fig.className, "fw-md-media");
   assert.equal(fig.children[0].tag, "img");
-  assert.equal(fig.children[0].src, "/v1/uploads/att-demo_1.png");
+  const expected = "/v1/media/local?path=%2Fv1%2Fuploads%2Fatt-demo_1.png";
+  assert.equal(fig.children[0].src, expected);
+  vm.runInContext(section('<script id="fwT3MarkdownRendererScript">', "</script>").replace(/^[^>]+>/, ""), ctx);
+  assert.ok(ctx.window.renderFwMarkdown("![Photo](/api/uploads/att-demo_1.png)").includes('src="' + expected + '"'));
 });
 
 test("ensureConversationThread surfaces real POST /v1/threads error instead of generic message", async () => {
