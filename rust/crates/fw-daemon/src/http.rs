@@ -49,7 +49,7 @@ mod live_rag_routes;
 mod pairing_routes;
 mod doctor_route;
 mod prompt_routes;
-pub(crate) use prompt_routes::PromptDelegation;
+pub(crate) use prompt_routes::{PromptDelegation, confirm_restore};
 mod web_delivery;
 mod local_media;
 mod t3_attachments;

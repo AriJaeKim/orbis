@@ -159,5 +159,8 @@ pub(super) fn lookup(
             break;
         }
     }
-    Ok(Some(ChatMessage::assistant(result.to_string())))
+    Ok(Some(ChatMessage {
+        pinned: true,
+        ..ChatMessage::assistant(result.to_string())
+    }))
 }

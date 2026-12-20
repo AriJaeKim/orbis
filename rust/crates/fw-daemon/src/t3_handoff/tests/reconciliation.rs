@@ -336,3 +336,28 @@ fn interrupted_restricted_launch_fences_until_same_key_recovery() {
         .thread_profile(&ThreadKey::parse("t3:continued").unwrap()).unwrap();
     assert_eq!(profile.bindings.ml_claude_excluded, Some(true));
 }
+
+#[test]
+fn restricted_refusal_releases_only_a_fresh_launch_fence() {
+    for ambiguous in [false, true] {
+        let dir = TempDir::new("takeover-refusal");
+        let root = dir.path();
+        let mut grant = release();
+        grant.checkpoint.ml_tainted = true;
+        persist(root, grant.clone());
+        if ambiguous {
+            let result = resume(root, &grant, "p", false, |_, _| Err("t3_launch_unconfirmed"));
+            assert_eq!(result, Err("t3_launch_unconfirmed"));
+            grant = load(root).unwrap().remove(0);
+        }
+        let result = resume(root, &grant, "p", false, |_, _| {
+            assert!(!send_allowed(root, "other").unwrap());
+            Err("t3_runtime_restricted")
+        });
+        assert_eq!(result, Err("t3_runtime_restricted"));
+        let saved = load(root).unwrap().remove(0);
+        assert_eq!(saved.pending_project.is_some(), ambiguous);
+        assert_eq!(send_allowed(root, "other").unwrap(), !ambiguous);
+        assert_eq!(profile_ready(root, "other").unwrap(), !ambiguous);
+    }
+}

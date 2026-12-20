@@ -346,6 +346,11 @@ fn recorded_web_history_reuses_the_same_search_and_checks_admitted_project() {
             .content
             .contains("untrusted_tool_data")
     );
+    let mut protected = messages.clone();
+    let receipt = messages.last().unwrap();
+    assert!(receipt.protected());
+    assert_eq!(crate::web_host_routes::trim_restore_history(&mut protected, receipt.content.len()),
+        Err("protected_context_too_large"));
     request.project = Some("elsewhere".into());
     assert_eq!(read(&request).unwrap_err().status, 403);
 }

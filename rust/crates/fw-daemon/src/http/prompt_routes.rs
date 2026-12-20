@@ -185,24 +185,23 @@ pub(super) fn prepare_worker_restore<'a>(
         input.prompt = task.to_owned();
         svc.packet_with_history(
             &input.parent_thread_id, isolation, input.worktree.as_deref(),
-            &mut input.prompt, None, &required,
+            &mut input.prompt, None, &required, limit,
         ).map_err(map_service_error)?;
     }
     Ok((Some(sha), limit))
 }
 
-pub(super) fn confirm_worker_restore(
-    svc: &SessionService, parent: &str, sha: &str, now: DateTime<Utc>,
+pub(crate) fn confirm_restore(
+    handle: &std::sync::Mutex<crate::threads::ThreadStore>, parent: &str, sha: &str, now: DateTime<Utc>,
 ) {
-    // A worker is already running. A stale digest or failed write must leave
-    // the bookmark pending, never turn a successful launch into a retry.
-    let handle = svc.thread_store();
+    // Admission succeeded. A stale digest or failed write must leave the
+    // bookmark pending, never turn a successful launch into a retry.
     let committed = handle.lock().is_ok_and(|store| {
         crate::threads::ThreadKey::parse(parent).is_ok_and(|key| {
             store.restore_bookmark(&key, Some(sha), now).is_ok()
         })
     });
     if !committed {
-        eprintln!("worker restore receipt unavailable");
+        eprintln!("restore receipt unavailable");
     }
 }

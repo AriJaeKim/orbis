@@ -79,6 +79,11 @@ impl Packet {
         }
     }
 
+    pub(crate) fn bounded(mut self, limit: usize) -> Self {
+        self.limit = self.limit.min(limit);
+        self
+    }
+
     /// Mandatory and already assembled bytes are charged but stay in their original
     /// transport slots (including the system prefix and any protected history).
     pub(crate) fn build(

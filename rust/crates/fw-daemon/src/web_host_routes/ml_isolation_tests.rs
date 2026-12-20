@@ -352,3 +352,68 @@ fn recorded_restore_trims_optional_turns_after_image_reservation() {
     assert!(!req.history.iter().any(|m| m.content.contains("xxxx")), "{:?} {:?}", req.model, req.history);
     assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_some());
 }
+
+#[test]
+fn ml_isolation_inline_auto_late_promotion_preserves_pending_bookmark() {
+    use crate::threads::{NewMessage, ThreadKey, bookmark::ThreadBookmarkSaveRequest};
+    let root = crate::storage::tests::TempDir::new("late-model-restore");
+    let store = ThreadStore::open(root.path()).unwrap();
+    let id = "late";
+    store.create_thread(crate::threads::NewThread {
+        id: Some(id.into()), title: "Test".into(), provider: "auto".into(),
+        model: "auto".into(), project_id: None,
+    }, fixed_now()).unwrap();
+    let key = ThreadKey::parse(id).unwrap();
+    let input: ThreadBookmarkSaveRequest =
+        serde_json::from_value(json!({"summary":"saved progress ".repeat(180)})).unwrap();
+    store.save_bookmark(&key, input.into(), fixed_now()).unwrap();
+    // The marker is outside recent_thread_history. Only recorded assembly recovers the pin.
+    for (content, pinned) in [("review embeddings".into(), true), ("notes ".repeat(2200), false)] {
+        store.append_message_with_metadata(id, NewMessage {
+            id: None, role: "assistant".into(), content, partial: false, finish_reason: None,
+        }, Some(json!({"pinned":pinned})), fixed_now()).unwrap();
+    }
+    store.registry.ingest_discovered_models("codex", [("gpt-6.3-astra", crate::model_registry::Capabilities {
+        context_window_tokens: Some(4096), ..Default::default()
+    })], fixed_now()).unwrap();
+    let exec = Arc::new(StubPromptExecutor::new("done"));
+    let cfg = WebHostConfig::new().with_prompt_threads(Arc::new(Mutex::new(store.clone())))
+        .with_prompt_executor(exec.clone());
+    let snap = Snapshot {
+        status: &quota_status_with_meters(60., 60., 5., 5., 40., 40., json!({})),
+        providers: &json!({"codex":{"enabled":true},"antigravity":{"enabled":false},"bonsai":{"enabled":false}}),
+    };
+    let body = json!({"prompt":"Continue","thread_id":id,"provider":"auto",
+        "record_in_thread":true,"model":"gpt-6.2-sol"});
+    let req = http_post("/v1/prompt", &serde_json::to_vec(&body).unwrap(), "");
+    let resp = route_with_web_host(&req, &snap, &cfg, None, fixed_now());
+    assert_eq!(resp.status, 413, "{}", parse_json_body(&resp));
+    assert!(exec.recorded.lock().unwrap().is_empty());
+    assert_eq!(store.get_thread(id).unwrap().messages.last().unwrap().content, "Continue");
+    assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
+}
+
+#[test]
+fn recorded_restore_frozen_packet_preserves_pins_and_handoff_before_optional_history() {
+    let root = crate::storage::tests::TempDir::new("frozen-protected");
+    let mut config = WebHostConfig::new();
+    config.frozen_context = Some(crate::frozen_context::Store::new(
+        crate::project_rules::Source(root.path().into(), Default::default()),
+    ));
+    let mut request = ResolvedPromptRequest {
+        provider: "codex".into(), model: None, prompt: "next".into(), project: None,
+        attachments: vec![], prompt_id: None, effort: None, permission_mode: None, agy_mode: Default::default(),
+        history: vec![
+            ChatMessage { verified_handoff: true, ..ChatMessage::assistant("handoff") },
+            ChatMessage { pinned: true, ..ChatMessage::user("pin") },
+            ChatMessage::assistant("x".repeat(22 * 1024)),
+            ChatMessage::assistant("latest"),
+        ],
+    };
+    routine::assemble(config.frozen_context.as_ref().unwrap(), &mut Default::default(),
+        &mut request, "next", Some("test")).unwrap();
+    let history = &request.history;
+    assert_eq!(history.len(), 3);
+    assert!(history[0].verified_handoff && history[1].pinned);
+    assert_eq!(history[2].content, "latest");
+}

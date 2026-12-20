@@ -245,6 +245,9 @@ pub(super) fn execution_response(
             }
             json_response(200, &Value::Object(body_obj))
         }
+        Err(PromptError::InvalidInput(code)) if code == "protected_context_too_large" => {
+            error(413, "protected_context_too_large")
+        }
         Err(PromptError::InvalidInput(_)) => error(400, "invalid_request"),
         Err(PromptError::ForbiddenModel(_)) => error(400, "forbidden_model"),
         Err(PromptError::QuotaExhausted(raw)) => {

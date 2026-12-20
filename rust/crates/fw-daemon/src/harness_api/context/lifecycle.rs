@@ -23,20 +23,21 @@ pub(crate) enum Pending {
 
 impl Pending {
     pub(crate) fn commit(self, store: &ThreadStore) -> Result<(), Response> {
-        self.commit_with_user(store, None)
+        self.commit_with_user(store, None).map(|_| ())
     }
 
     pub(crate) fn commit_with_user(
         self,
         store: &ThreadStore,
         user: Option<crate::threads::ThreadMessage>,
-    ) -> Result<(), Response> {
+    ) -> Result<Option<(String, u64)>, Response> {
         match self {
             Self::Clear(mut plan) => {
                 plan.user_turn = user;
+                let window = plan.defer_restore.then_some(plan.window_tokens);
                 store
                     .commit_auto_clear(*plan)
-                    .map(|_| ())
+                    .map(|bundle| window.map(|limit| (bundle.content_sha256, limit)))
                     .map_err(|_| error(409, "handoff_commit_failed"))
             }
             Self::Projection {
@@ -51,6 +52,7 @@ impl Pending {
             } => store
                 .commit_projection(&id, revision, &global, tail.as_deref(), compact,
                     restore_receipt.map(|(sha, _)| sha), rearm, user, at)
+                .map(|_| None)
                 .map_err(|_| error(409, "lifecycle_commit_failed")),
         }
     }

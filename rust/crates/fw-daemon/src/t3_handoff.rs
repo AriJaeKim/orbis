@@ -203,17 +203,21 @@ fn update<T>(root: &Path, f: impl FnOnce(&mut Vec<Record>) -> Result<T>) -> Resu
         .ok_or("t3_busy")?;
     let mut rows = load(root)?;
     let result = f(&mut rows)?;
+    save_rows(root, &mut rows)?;
+    Ok(result)
+}
+
+fn save_rows(root: &Path, rows: &mut Vec<Record>) -> Result<()> {
     let cutoff = chrono::Utc::now().timestamp() - FINISHED_TTL_SECS;
     rows.retain(|r| {
         r.profile_pending || r.checkpoint.resumed_thread_id.is_none() || r.checkpoint.updated_at_secs >= cutoff
     });
-    validate(&rows)?;
-    let bytes = serde_json::to_vec(&rows).map_err(|_| UNAVAILABLE)?;
+    validate(rows)?;
+    let bytes = serde_json::to_vec(rows).map_err(|_| UNAVAILABLE)?;
     if bytes.len() > MAX_BYTES {
         return Err("t3_checkpoint_capacity");
     }
-    storage::atomic_private(&root.join(FILE), &bytes).map_err(|_| UNAVAILABLE)?;
-    Ok(result)
+    storage::atomic_private(&root.join(FILE), &bytes).map_err(|_| UNAVAILABLE)
 }
 
 // Before the launch result is durably recorded its thread ID is unknown.
@@ -383,14 +387,17 @@ fn resume(
             return Err("t3_resume_fenced");
         }
         r.pending_project = Some(project.to_owned());
-        Ok(())
-    })?;
-    update(root, |rows| {
+        // Persist under the same lock as launch. A refusal on a recovery
+        // attempt cannot disprove submission of an earlier ambiguous call.
+        save_rows(root, rows)?;
         let r = find(rows, &c.source_node, &c.source_thread_id, c.epoch)?;
-        if r.pending_project.as_deref() != Some(project) || &r.checkpoint != c {
-            return Err(STALE);
-        }
-        let id = launch(c, &key)?;
+        let id = match launch(c, &key) {
+            Err(code @ "t3_runtime_restricted") if expected.pending_project.is_none() => {
+                r.pending_project = None;
+                return Ok(Err(code));
+            }
+            result => result?,
+        };
         if !identifier(&id) { return Err("t3_launch_unconfirmed"); }
         r.checkpoint.epoch = epoch;
         r.checkpoint.active_node.clone_from(&r.standby);
@@ -398,8 +405,8 @@ fn resume(
         r.checkpoint.updated_at_secs = chrono::Utc::now().timestamp();
         r.pending_project = None;
         r.profile_pending = needs_profile;
-        Ok(id)
-    }).inspect(|_| {
+        Ok(Ok(id))
+    })?.inspect(|_| {
         if needs_profile {
             // Opening the store also drains pending receipts after a restart.
             let _ = crate::threads::ThreadStore::open(root);

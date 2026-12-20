@@ -231,3 +231,27 @@ fn restore_never_consumes_receipt_by_displacing_a_fitting_pin() {
             .is_none()
     );
 }
+
+#[test]
+fn corrupt_registry_cannot_expand_pending_native_restore() {
+    use crate::threads::{ThreadKey, bookmark::ThreadBookmarkSaveRequest};
+    let dir = crate::storage::tests::TempDir::new("restore-registry");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let (_, thread) = store.append_project_output("demo", "note", "previous", None).unwrap();
+    let key = ThreadKey::parse(&thread.id).unwrap();
+    let now = chrono::Utc::now();
+    let save: ThreadBookmarkSaveRequest = serde_json::from_value(json!({"summary":"saved"})).unwrap();
+    store.save_bookmark(&key, save.into(), now).unwrap();
+    let assemble = || assemble_thread_messages(
+        &thread, None, "continue".into(), 8192,
+        &PromptBody {
+            target: "codex".into(), model: "unknown".into(), model_max_tokens: Some(512000),
+            prompt: "continue".into(), ..Default::default()
+        },
+        &store.context_policy().unwrap(), &store, now,
+    );
+    assert!(assemble().is_ok());
+    std::fs::write(dir.path().join("model_registry.json"), "{").unwrap();
+    assert_eq!(assemble().err().unwrap().status, 503);
+    assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
+}

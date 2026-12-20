@@ -4,6 +4,9 @@ use super::*;
 
 pub(super) fn map_service_error(err: ServiceError) -> Response {
     match err {
+        ServiceError::InvalidInput(code) if code == "protected_context_too_large" => {
+            error(413, "protected_context_too_large")
+        }
         ServiceError::InvalidInput(_) => error(400, "invalid_request"),
         ServiceError::NotFound(_) => error(404, "not_found"),
         ServiceError::Conflict(_) => error(409, "conflict"),

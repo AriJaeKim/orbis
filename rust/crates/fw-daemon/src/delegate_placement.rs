@@ -261,7 +261,7 @@ fn place_admitted_delegate(
     if include_history {
         local_rules = svc.packet_with_history(
             &input.parent_thread_id, isolation.as_ref(), input.worktree.as_deref(),
-            &mut input.prompt, None, balance.recorded.history,
+            &mut input.prompt, None, balance.recorded.history, crate::context_packet::Audience::Delegate.bytes(),
         ).map_err(map_service_error)?;
     }
     if input.prompt.len() > crate::runner::MAX_PROMPT_BYTES {
@@ -734,7 +734,7 @@ fn place_admitted_delegate(
     ) {
         Ok((delegate, command_plan, provisioned)) => {
             if let Some(sha) = restore {
-                prompt_routes::confirm_worker_restore(svc, &delegate.parent_thread_id, sha, now);
+                prompt_routes::confirm_restore(&svc.thread_store(), &delegate.parent_thread_id, sha, now);
             }
             *local_route = Some(receipt.clone());
             if let Some(balancer) = balance.balancer {

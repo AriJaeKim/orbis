@@ -426,7 +426,6 @@ pub(super) fn dispatch(
         policy
     });
     let explicit = explicit.unwrap_or_default();
-    // The attempt is durable as `accepted`. Mark it running before any provider can start.
     if let Some(running) = turn.durable.as_mut() {
         running.launch()?;
     }
@@ -445,6 +444,11 @@ pub(super) fn dispatch(
     let mut handoff = || {
         if !turn.dispatched {
             turn.dispatched = true;
+            if let Some(sha) = turn.deferred_restore.take()
+                && let Some(source) = &restore
+            {
+                crate::http::confirm_restore(&source.store, &source.id, &sha, now);
+            }
             turn.handoff_memory();
             augmentation.handoff(config, prompt_id.as_deref());
         }

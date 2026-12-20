@@ -254,3 +254,26 @@ fn restricted_direct_send_requires_writable_profile_before_transport() {
         }
     });
 }
+
+#[test]
+fn receipt_only_lookup_never_restricts_the_thread() {
+    with_bridge(|dir, live, db, check, profiles| {
+        db.execute_batch("UPDATE orchestration_v2_projection_runs SET provider='codex',provider_instance_id='codex',
+            payload_json=(SELECT payload_json FROM orchestration_v2_projection_threads)").unwrap();
+        check(Target::Thread("one"), json!({"message":"hello","client_request_id":"prior"}), "", true);
+        for (id, code) in [("absent", "t3_receipt_missing"), ("prior", "t3_request_conflict")] {
+            let body = json!({"message":"review embeddings","client_request_id":id,"retry_only":true}).to_string();
+            let raw = format!("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let head = crate::http::parse_head(raw.as_bytes()).unwrap();
+            let response = respond(
+                |_, _, _, _, _| panic!("receipt lookup attempted delivery"),
+                &head, Target::Thread("one"), Some(live), Some(dir), Some(profiles), |_| panic!(),
+            );
+            assert_eq!(response.status, 409);
+            assert!(String::from_utf8_lossy(&response.body).contains(code));
+            let key = ThreadKey::parse("t3:one").unwrap();
+            let profile = profiles.lock().unwrap().thread_profile(&key).unwrap();
+            assert_ne!(profile.bindings.ml_claude_excluded, Some(true));
+        }
+    });
+}

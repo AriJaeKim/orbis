@@ -16,7 +16,7 @@ pub(super) fn record_prompt<'a>(
     recovery: Option<&HeldPrompt>,
     turn: &mut PromptTurn<'a>,
     explicit: Option<&mut AutoRoutePolicy>,
-    worker_restore: Option<&mut Option<(String, u64)>>,
+    mut deferred: Option<&mut Option<(String, u64)>>,
 ) -> Result<Option<ThreadMessage>, Response> {
     let frozen_bytes = core.len();
     // Finish assembly inside the pre-write hook, before either log can persist the turn.
@@ -78,7 +78,7 @@ pub(super) fn record_prompt<'a>(
                 .active
                 .as_ref()
                 .expect("recording requires an active thread prompt");
-            Some(
+            let (message, cleared) =
                 active.record_run(raw_prompt, &image_ids, now, &mut turn.mutated, |store| {
                     let Ok(thread) = store.get_thread(id) else {
                         return Err(error(500, "thread_read_failed"));
@@ -106,10 +106,15 @@ pub(super) fn record_prompt<'a>(
                         Err(response) => return Err(response),
                     }
                     prepare(resolved, generation, pending.as_ref())?;
-                    // Placement may refuse the turn or send only the raw task.
-                    // Keep compaction and the user write atomic, but publish the
-                    // restore digest only after a context-bearing worker starts.
-                    if let Some(slot) = worker_restore
+                    // Placement may send only the raw task, or late model validation may fail.
+                    // Keep compaction and the user write atomic while deferring the
+                    // restore receipt until admission with the protected history.
+                    if deferred.is_some()
+                        && let Some(crate::harness_api::Pending::Clear(plan)) = &mut pending
+                    {
+                        plan.defer_restore = true;
+                    }
+                    if let Some(slot) = deferred.as_deref_mut()
                         && let Some(crate::harness_api::Pending::Projection {
                             restore_receipt, compact, rearm, ..
                         }) = &mut pending
@@ -120,8 +125,12 @@ pub(super) fn record_prompt<'a>(
                         }
                     }
                     Ok(pending)
-                })?,
-            )
+                })?;
+            // A clear creates a new digest inside the audited write.
+            if let Some(slot) = deferred && cleared.is_some() {
+                *slot = cleared;
+            }
+            Some(message)
         }
         None => {
             // Only a request that passed validation and owns the thread's

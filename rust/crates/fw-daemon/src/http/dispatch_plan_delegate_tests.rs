@@ -230,15 +230,20 @@ fn read_only_console_never_retries_a_failed_loopback_on_cloud() {
 
 #[test]
 fn prompt_dispatch_serve_one_unconfigured_inline_isolates_text_and_keeps_cli_history() {
-    check_text_only_routing(0);
+    check_text_only_routing(0, false);
 }
 
 #[test]
 fn read_only_chat_at_pr_capacity_still_uses_the_text_only_worker() {
-    check_text_only_routing(30);
+    check_text_only_routing(30, false);
 }
 
-fn check_text_only_routing(open_prs: usize) {
+#[test]
+fn read_only_chat_at_pr_capacity_leaves_automatic_clear_pending() {
+    check_text_only_routing(30, true);
+}
+
+fn check_text_only_routing(open_prs: usize, clear: bool) {
     let (root, mut svc, stub) = session_harness();
     let toggles = ToggleStore::new(&root);
     toggles
@@ -292,7 +297,9 @@ fn check_text_only_routing(open_prs: usize) {
         meter["as_of"] = json!(now);
     }
     let bookmark_key = crate::threads::ThreadKey::parse("automatic").unwrap();
-    if open_prs != 0 {
+    if clear {
+        trigger_next_auto_clear(&svc, "automatic");
+    } else if open_prs != 0 {
         let input: crate::threads::bookmark::ThreadBookmarkSaveRequest =
             serde_json::from_value(json!({"summary":"Private bookmark"})).unwrap();
         svc.thread_store().lock().unwrap().save_bookmark(&bookmark_key, input.into(), at(NOW)).unwrap();
@@ -360,8 +367,10 @@ fn check_text_only_routing(open_prs: usize) {
     );
     drop(captured);
     if open_prs != 0 {
-        assert!(svc.thread_store().lock().unwrap().thread_profile(&bookmark_key).unwrap()
-            .runtime.restored_bookmark_sha.is_none());
+        let runtime = svc.thread_store().lock().unwrap().thread_profile(&bookmark_key).unwrap().runtime;
+        assert!(runtime.last_bookmark_sha.is_some());
+        assert!(runtime.restored_bookmark_sha.is_none());
+        assert!(!sent.to_string().contains("Private checkpoint"));
         // This fixture intentionally has no inline executor.
         assert!(stub.recorded_runs().is_empty());
         return;

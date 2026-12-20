@@ -28,6 +28,8 @@ impl ThreadMessage {
 }
 
 pub(crate) struct PendingClear {
+    pub(crate) defer_restore: bool,
+    pub(crate) window_tokens: u64,
     pub(crate) user_turn: Option<ThreadMessage>,
     pub(crate) expected: Option<(u64, Box<crate::context_policy::ContextPolicy>)>,
     thread_id: String,
@@ -116,6 +118,8 @@ impl ThreadRecord {
         let rendered = std::str::from_utf8(&data).map_err(io::Error::other)?;
         let summary = sanitize_handoff(&crate::harness_api::redact_text(rendered))?;
         Ok(PendingClear {
+            defer_restore: false,
+            window_tokens: crate::handoff_budget::DEFAULT_CONTEXT_WINDOW,
             user_turn: None,
             expected: None,
             thread_id: self.id.clone(),
@@ -358,7 +362,7 @@ impl ThreadStore {
         }
 
         // Only prompt clears include the verified handoff in protected history.
-        let restored = plan.expected.is_some();
+        let restored = plan.expected.is_some() && !plan.defer_restore;
         let verified = tx.finish(self, &key, plan.at, restored);
         if restored {
             Ok(verified.restore_bundle(

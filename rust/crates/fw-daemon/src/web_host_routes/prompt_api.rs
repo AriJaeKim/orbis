@@ -18,6 +18,7 @@ pub(super) struct PromptTurn<'a> {
     pub(super) receipt: Option<crate::execution_journal::Ticket>,
     pub(super) delegate_id: Option<String>,
     pub(super) prompt_fingerprint: Option<String>,
+    pub(super) deferred_restore: Option<String>,
     pub(super) dispatched: bool,
     pub(super) mutated: bool,
     pub(super) preference: Option<crate::project_memory::routine::Capture>,
@@ -297,13 +298,16 @@ pub(super) fn respond_api_prompt_inner<'a>(
     let cli_arguments = executor.uses_cli_arguments(
         &resolved, auto_route_policy.as_ref().is_some_and(|p| p.task_routing_applied),
     );
+    let mut deferred = None;
     let user_message = match prompt_recording::record_prompt(
         &admission, thread_id.as_deref(), &raw_prompt, &mut resolved, core,
-        harness.is_some(), cli_arguments, config, now, recovery, turn, explicit.as_mut(), None,
+        harness.is_some(), cli_arguments, config, now, recovery, turn, explicit.as_mut(),
+        (auto_route_policy.is_some() || config.is_some_and(|cfg| cfg.schedule_auto)).then_some(&mut deferred),
     ) {
         Ok(message) => message,
         Err(response) => return response,
     };
+    turn.deferred_restore = deferred.map(|(sha, _)| sha);
     // The durable user message now owns these uploads, even if the provider
     // is interrupted or the asynchronous acknowledgement never arrives.
     if user_message.as_ref()

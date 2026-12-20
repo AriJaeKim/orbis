@@ -351,7 +351,7 @@ fn registry_recommendation_respects_provider_and_manual_policy() {
     }
     let mut input: PromptBody = serde_json::from_slice(&body(8500)).unwrap();
     let resolve = |p: &ContextPolicy, i: &PromptBody| {
-        context::resolve_policy(p, i, &store.registry)
+        context::resolve_policy(p, i, &store.registry, false).unwrap()
             .0
             .auto_compact_threshold_tokens
     };

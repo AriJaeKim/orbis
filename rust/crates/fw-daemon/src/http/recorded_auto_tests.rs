@@ -76,6 +76,9 @@ impl RecordedProject {
         let mut web = WebHostConfig::new()
             .with_prompt_threads(self.svc.thread_store())
             .with_prompt_executor(Arc::new(StubPromptExecutor::new("inline")));
+        if let Some(source) = self.svc.project_rules.clone() {
+            web.frozen_context = Some(crate::frozen_context::Store::new(source));
+        }
         web.task_routing_toggles = Some(self.toggles.clone());
         let input = json!({
             "thread_id":THREAD,"record_in_thread":true,"provider":"auto","prompt":prompt
@@ -337,4 +340,145 @@ fn recorded_auto_worker_refusal_or_small_window_keeps_bookmark_pending() {
         assert!(project.runner.recorded_runs().is_empty());
         assert!(handle.lock().unwrap().thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
     }
+}
+
+#[test]
+fn delegate_turn_frozen_prefix_cannot_mask_dropped_bookmark() {
+    use crate::threads::{ThreadKey, NewMessage, bookmark::ThreadBookmarkSaveRequest};
+    let mut project = RecordedProject::new("auto", "auto");
+    let key = ThreadKey::parse(THREAD).unwrap();
+    let handle = project.svc.thread_store();
+    {
+        let store = handle.lock().unwrap();
+        let root = store.state_dir();
+        let rules = vec![json!({"enabled":true,"text":"rule ".repeat(94)}); 14];
+        std::fs::write(root.join("projects.json"), json!([{
+            "id":"demo","name":"Demo","providers":["codex"],"rules":rules,
+        }]).to_string()).unwrap();
+        project.svc.project_rules = Some(crate::project_rules::Source(root.into(), Default::default()));
+        store.append_message_with_metadata(THREAD, NewMessage {
+            id: None, role: "assistant".into(), content: "pinned ".repeat(1500), partial: false, finish_reason: None,
+        }, Some(json!({"pinned":true})), at(NOW)).unwrap();
+        let save: ThreadBookmarkSaveRequest = serde_json::from_value(json!({"summary":"checkpoint"})).unwrap();
+        store.save_bookmark(&key, save.into(), at(NOW)).unwrap();
+    }
+    let response = project.send(FOLLOW_UP, &dispatch_status(20., 40., 10.));
+    assert_eq!(response.status, 413, "{}", body(&response));
+    assert_eq!(body(&response)["error"]["code"], "protected_context_too_large");
+    assert!(project.runner.recorded_runs().is_empty());
+    let store = handle.lock().unwrap();
+    assert_eq!(store.get_thread(THREAD).unwrap().messages.last().unwrap().content, FOLLOW_UP);
+    assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
+}
+
+#[test]
+fn recorded_auto_small_worker_keeps_receipt_and_omits_optional_project_memory() {
+    use crate::threads::{ThreadKey, bookmark::ThreadBookmarkSaveRequest};
+    let project = RecordedProject::new("auto", "auto");
+    let key = ThreadKey::parse(THREAD).unwrap();
+    let handle = project.svc.thread_store();
+    let command = format!("/receipt {} #2", project.output_id);
+    project.svc.project_memory.create("demo", serde_json::from_value(json!({
+        "key":"receipt", "category":"build", "content":"optional receipt details ".repeat(95),
+        "evidence_ref":"src/lib.rs:8","commit_sha":"a".repeat(40)
+    })).unwrap(), at(NOW).timestamp_millis()).unwrap();
+    let mut full = command.clone();
+    project.svc.prepare_delegate_prompt(THREAD, None, None, &mut full).unwrap();
+    assert!(full.contains("optional receipt details"));
+    {
+        let store = handle.lock().unwrap();
+        let save: ThreadBookmarkSaveRequest =
+            serde_json::from_value(json!({"summary":"review embeddings"})).unwrap();
+        store.save_bookmark(&key, save.into(), at(NOW)).unwrap();
+        store.registry.ingest_discovered_models("codex", [("gpt-6.3-astra", crate::model_registry::Capabilities {
+            context_window_tokens: Some(4096), ..Default::default()
+        })], at(NOW)).unwrap();
+    }
+    let request = crate::web_host_routes::ResolvedPromptRequest {
+        prompt: command.clone(), provider: "codex".into(), model: Some("gpt-6.3-astra".into()),
+        project: Some("demo".into()), attachments: vec![], history: vec![], prompt_id: None,
+        permission_mode: None, effort: None, agy_mode: Default::default(),
+    };
+    let mut pending = None;
+    let history = {
+        let store = handle.lock().unwrap();
+        crate::harness_api::recorded_history(
+            &store, &store.get_thread(THREAD).unwrap(), &request, &command,
+            0, &mut String::new(), &mut pending, at(NOW),
+        ).unwrap().unwrap()
+    };
+    let Some(crate::harness_api::Pending::Projection { restore_receipt, .. }) = pending else { panic!() };
+    let mut input: CreateDelegateBody = serde_json::from_value(json!({
+        "parent_thread_id":THREAD,"provider":"codex","prompt":full
+    })).unwrap();
+    let recorded = prompt_routes::RecordedPrompt { history: &history, restore: restore_receipt.as_ref() };
+    let (sha, limit) = prompt_routes::prepare_worker_restore(
+        &project.svc, recorded, &mut input, None, "codex", "gpt-6.3-astra", &command,
+    ).unwrap();
+    let sent = &input.prompt;
+    assert!(sha.is_some() && sent.len() <= command.len() + limit);
+    assert!(sent.contains("review embeddings") && sent.contains(DIAGNOSTIC), "{sent}");
+    assert!(!sent.contains("optional receipt details"));
+}
+
+#[test]
+fn balance_tests_auto_clear_stays_pending_through_refusal_and_remote_placement() {
+    let (root, svc, stub) = session_harness();
+    let policy = AutoPolicyStore::new(&root);
+    let toggles = ToggleStore::new(&root);
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
+    balancer.simulated_link();
+    let patch = json!({"auto_delegation":{"enabled":true,"mode":"smart","always_delegate":true}});
+    toggles.apply_patch(&serde_json::from_value(patch).unwrap(), at(NOW).timestamp_millis()).unwrap();
+    let mut web = WebHostConfig::new();
+    web.task_routing_toggles = Some(toggles.clone());
+    let id = "main-console";
+    let key = crate::threads::ThreadKey::parse(id).unwrap();
+    trigger_next_auto_clear(&svc, id);
+    let snap = Snapshot { status: &dispatch_status(20., 40., 10.), providers: &json!({}) };
+    let task = "Summarize the notes";
+    let request = json!({"provider":"auto","thread_id":id,"record_in_thread":true,"prompt":task});
+    // The generated snapshot contains a session label and requires confirmation.
+    let refused = route_full(
+        &post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), request.to_string().as_bytes()),
+        &snap, RouteServices {
+            sessions:Some(&svc), web_host:Some(&web), toggles:Some(&toggles),
+            auto_policy:Some(&policy), live_services:Some(&delegate_guards::healthy()),
+            ..Default::default()
+        }, Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
+    );
+    assert_eq!(code(&refused), "auto_delegate_requires_confirmation", "{}", body(&refused));
+    let handle = svc.thread_store();
+    let runtime = || handle.lock().unwrap().thread_profile(&key).unwrap().runtime;
+    let sha = runtime().last_bookmark_sha.expect("automatic clear");
+    assert!(runtime().restored_bookmark_sha.is_none());
+    assert!(stub.recorded_runs().is_empty());
+
+    // Retry the actual saved snapshot on an explicitly selected worker.
+    let thread = handle.lock().unwrap().get_thread(id).unwrap();
+    let (post_clear, active) = thread.verified_history().unwrap();
+    assert!(active);
+    let history = [crate::native_harness::ChatMessage {
+        verified_handoff: true,
+        ..crate::native_harness::ChatMessage::assistant(post_clear[0].content.clone())
+    }];
+    let restore = (sha.clone(), crate::handoff_budget::DEFAULT_CONTEXT_WINDOW);
+    let place = |target: &str, telemetry| {
+        let input = json!({"id":format!("retry-{target}"),"parent_thread_id":id,"provider":"codex",
+            "model":"gpt-6.3-astra","permission_mode":"read_only","task_kind":"research",
+            "target_node":target,"prompt":task});
+        place_delegate(input.to_string().as_bytes(), &svc, &snap, None, None, BalanceContext {
+            recorded: prompt_routes::RecordedPrompt { history: &history, restore: Some(&restore) },
+            authenticated:true, balancer:Some(&balancer), telemetry, ..Default::default()
+        }, at(NOW)).unwrap_or_else(|err| panic!("{}", body(&err)))
+    };
+    let DelegatePlacement::Remote { input, .. } = place("auto", None) else { panic!("expected peer") };
+    assert_eq!(input.prompt, task);
+    assert!(runtime().restored_bookmark_sha.is_none());
+    let healthy = local_codex_capacity(&balancer);
+    assert!(matches!(place("local", Some(&healthy)), DelegatePlacement::Local(_)));
+    let runs = stub.recorded_runs();
+    assert!(runs[0].plan.stdin_prompt.as_deref().unwrap().contains("Private checkpoint"));
+    assert_eq!(runtime().restored_bookmark_sha, Some(sha));
+    stub.finish_success(&runs[0].run_id, "done").unwrap();
 }

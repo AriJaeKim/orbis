@@ -18,16 +18,19 @@ pub(super) fn resolve_policy(
     policy: &ContextPolicy,
     input: &PromptBody,
     registry: &crate::model_registry::ModelRegistry,
-) -> (ContextPolicy, u64) {
+    pending_restore: bool,
+) -> Result<(ContextPolicy, u64), Response> {
     let profile = (policy.auto_compact_enabled || policy.auto_clear_enabled || policy.auto_restore_enabled)
-        .then(|| {
-            registry
-                .list()
-                .ok()?
-                .into_iter()
-                .find(|m| m.provider_id == crate::model_registry::catalog_provider(&input.target) && m.model_id == input.model)
+        .then(|| match registry.list() {
+            Err(_) if !pending_restore => Ok(Vec::new()),
+            result => result,
         })
-        .flatten();
+        .transpose()
+        .map_err(|_| error(503, "registry_unavailable"))?
+        .and_then(|models| {
+            models.into_iter()
+                .find(|m| m.provider_id == crate::model_registry::catalog_provider(&input.target) && m.model_id == input.model)
+        });
     let registered = profile.as_ref().and_then(|m| m.capabilities.context_window_tokens);
     let capacity = match (input.model_max_tokens, registered) {
         (Some(requested), Some(limit)) => requested.min(limit),
@@ -57,7 +60,7 @@ pub(super) fn resolve_policy(
     {
         effective.auto_compact_threshold_tokens = Some(limit);
     }
-    (effective, capacity)
+    Ok((effective, capacity))
 }
 
 /// Reserve the immutable system prefix before selecting or compacting history.
@@ -207,7 +210,8 @@ pub(super) fn assemble_thread_messages(
         remaining_history_bytes = remaining_history_bytes.checked_sub(text.len() + usize::from(handoff_active))
             .ok_or_else(|| error(413, "protected_context_too_large"))?;
     }
-    let (effective, capacity) = resolve_policy(&inherited, input, &store.registry);
+    let (effective, capacity) = resolve_policy(&inherited, input, &store.registry, needs_restore)?;
+    let window = effective.effective_window_tokens(capacity).unwrap_or(capacity).min(capacity);
     use crate::handoff_budget::estimate_text_tokens;
     let restore_tokens = restore.as_deref().map_or(0, estimate_text_tokens);
     let used = input.used_tokens.unwrap_or_else(|| {
@@ -300,6 +304,7 @@ pub(super) fn assemble_thread_messages(
                 {
                     return Err(error(409, "restore_too_large"));
                 }
+                plan.window_tokens = window;
                 plan.expected = Some((profile.revision, Box::new(policy.clone())));
                 if handoff_active {
                     eligible.remove(0);
@@ -455,10 +460,7 @@ pub(super) fn assemble_thread_messages(
             .filter_map(|((msg, _, _), keep)| keep.then_some(msg)),
     );
     messages.extend(lookup);
-    let restore_receipt = restore_sha.map(|sha| {
-        let window = effective.effective_window_tokens(capacity).unwrap_or(capacity).min(capacity);
-        (sha, window)
-    });
+    let restore_receipt = restore_sha.map(|sha| (sha, window));
     if let Some((_, window)) = &restore_receipt {
         // A restore receipt is committed before dispatch. Check the complete
         // framed history here, even when clear and compaction are disabled.
