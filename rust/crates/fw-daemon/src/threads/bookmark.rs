@@ -78,6 +78,14 @@ pub struct VerifiedBookmark {
 }
 
 impl VerifiedBookmark {
+    pub(crate) fn is_summary_only(&self) -> bool {
+        self.bookmark.active_goals.is_empty()
+            && self.bookmark.pending_tasks.is_empty()
+            && self.bookmark.open_files.is_empty()
+            && self.bookmark.key_decisions.is_empty()
+            && self.bookmark.next_step.is_none()
+    }
+
     pub fn paths(&self) -> BookmarkPaths {
         BookmarkPaths {
             json_path: self.json_path.to_string_lossy().into_owned(),

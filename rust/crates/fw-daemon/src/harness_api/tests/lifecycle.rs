@@ -275,7 +275,7 @@ fn missing_handoff_and_stale_tail_never_dispatch_or_clear() {
 }
 
 #[test]
-fn oversized_pin_is_skipped_with_policy_off_but_blocks_an_unsafe_clear() {
+fn oversized_pin_blocks_dispatch_with_policy_off_and_before_unsafe_clear() {
     let dir = temp_sessions_dir("oversized-pin");
     let store = ThreadStore::open(&dir).unwrap();
     let (_, thread) = store
@@ -301,18 +301,15 @@ fn oversized_pin_is_skipped_with_policy_off_but_blocks_an_unsafe_clear() {
     })
     .to_string();
     let post = || post_with_sessions(&service, Some(&sessions), prompt.as_bytes());
-    assert_eq!(action(post()), "hold");
-    assert_eq!(
-        upstream_messages(&upstream, 0),
-        vec![
-            json!({"role":"assistant","content":"recent work"}),
-            json!({"role":"user","content":"continue"}),
-        ]
-    );
+    let assert_blocked = || {
+        let blocked = post();
+        assert_eq!(blocked.status, 400);
+        assert!(String::from_utf8_lossy(&blocked.body).contains("protected_context_too_large"));
+        assert!(upstream.requests.lock().unwrap().is_empty());
+    };
+    assert_blocked();
     store.set_context_policy(policy()).unwrap();
-    let blocked = post();
-    assert_eq!(blocked.status, 400);
-    assert!(String::from_utf8_lossy(&blocked.body).contains("protected_context_too_large"));
+    assert_blocked();
     assert!(
         store
             .get_thread(&thread.id)
@@ -320,7 +317,6 @@ fn oversized_pin_is_skipped_with_policy_off_but_blocks_an_unsafe_clear() {
             .clear_events
             .is_empty()
     );
-    assert_eq!(upstream.requests.lock().unwrap().len(), 1);
 }
 
 #[test]

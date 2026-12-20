@@ -264,6 +264,75 @@ fn auto_fallback_does_not_repeat_verified_clear_summary() {
 }
 
 #[test]
+fn fallback_keeps_structured_bookmark_when_snapshot_mentions_summary() {
+    use crate::threads::{ThreadKey, bookmark::ThreadBookmarkSaveRequest};
+    let dir = crate::storage::tests::TempDir::new("structured-restore");
+    let (source, _) = source(&dir, 4096);
+    let input: ThreadBookmarkSaveRequest = serde_json::from_value(json!({
+        "summary":"prior progress", "active_goals":["ship the fix"], "pending_tasks":["run checks"]
+    })).unwrap();
+    source.store.lock().unwrap().save_bookmark(
+        &ThreadKey::parse(&source.id).unwrap(), input.into(), fixed_now(),
+    ).unwrap();
+    let mut req = request();
+    req.provider = "codex".into();
+    req.model = Some("gpt-6.3-astra".into());
+    let snapshot = ChatMessage {
+        verified_handoff: true,
+        ..ChatMessage::assistant("clear snapshot: prior progress")
+    };
+    req.history = vec![snapshot.clone()];
+    for _ in 0..2 {
+        req.history.push(ChatMessage::user("old ".repeat(3000)));
+        source.prepare(&mut req, &mut context(true).policy).unwrap();
+        assert_eq!(req.history.len(), 2);
+        assert_eq!(req.history[0], snapshot);
+        assert!(req.history[1].content.contains("ship the fix"));
+        assert!(req.history[1].content.contains("run checks"));
+    }
+}
+
+fn history_with_pin(pin: String) -> Result<Option<Vec<ChatMessage>>, crate::http::Response> {
+    use crate::threads::{NewMessage, NewThread};
+    let dir = crate::storage::tests::TempDir::new("persisted-pin");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    store.set_context_policy(crate::context_policy::ContextPolicy {
+        auto_clear_enabled: false, auto_compact_enabled: false, auto_restore_enabled: false,
+        ..Default::default()
+    }).unwrap();
+    store.create_thread(NewThread {
+        id: Some("example".into()), title: "Test".into(), provider: "auto".into(),
+        model: "auto".into(), project_id: None,
+    }, fixed_now()).unwrap();
+    for (role, content, meta) in [
+        ("system", "keep this instruction".into(), None),
+        ("assistant", pin, Some(json!({"pinned":true}))),
+    ] {
+        store.append_message_with_metadata("example", NewMessage {
+            id: None, role: role.into(), content, finish_reason: None, partial: false,
+        }, meta, fixed_now()).unwrap();
+    }
+    let req = request();
+    crate::harness_api::recorded_history(&store, &store.get_thread("example").unwrap(),
+        &req, &req.prompt, 0, &mut String::new(), &mut None, fixed_now())
+}
+
+#[test]
+fn oversized_persisted_pin_rejected_with_lifecycle_off() {
+    let err = history_with_pin("x".repeat(13 * 1024)).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert!(String::from_utf8_lossy(&err.body).contains("protected_context_too_large"));
+}
+
+#[test]
+fn persisted_pin_preserves_system_role_with_lifecycle_off() {
+    let history = history_with_pin("keep tests".into()).unwrap().unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0], ChatMessage::system("keep this instruction"));
+    assert!(history[1].pinned && history[1].content == "keep tests");
+}
+
+#[test]
 fn auto_fallback_retains_persisted_pin_with_clear_and_compaction_off() {
     use crate::threads::{NewThread, NewMessage};
     let dir = crate::storage::tests::TempDir::new("fallback-off");

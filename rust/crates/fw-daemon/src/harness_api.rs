@@ -372,7 +372,7 @@ struct PromptBody {
     #[serde(skip)]
     frozen_tokens: u64,
     #[serde(skip)]
-    deferred_placement: bool,
+    recorded_web: bool,
     #[serde(default)]
     task_handoff_complete: bool,
 }

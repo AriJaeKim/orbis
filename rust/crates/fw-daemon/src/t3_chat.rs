@@ -343,21 +343,25 @@ pub(crate) fn respond(
     };
     let mode = push.mode.unwrap_or_default();
     let address = id.map(|v| format!("t3:{v}")).or_else(|| push.thread_id.clone());
+    if push.upload_ids.len() > crate::web_host_routes::MAX_PROMPT_ATTACHMENTS {
+        return error(400, "too_many_attachments");
+    }
+    let mut paths = Vec::new();
+    for upload in &push.upload_ids {
+        let Some(root) = uploads else {
+            return error(503, "uploads_unavailable");
+        };
+        match crate::attachments_routes::resolve_upload_id(root, upload) {
+            Ok(path) => paths.push(path),
+            Err(response) => return response,
+        }
+    }
+    let restricted_uploads = || paths.iter().any(|path| binding::restricted_upload(path));
     let (verb, target, input) = match (id, push.project_id, push.message, push.thread_id) {
         (Some(id), None, Some(mut m), None)
             if !m.trim().is_empty() || !push.upload_ids.is_empty() =>
         {
-            if push.upload_ids.len() > crate::web_host_routes::MAX_PROMPT_ATTACHMENTS {
-                return error(400, "too_many_attachments");
-            }
-            for upload in push.upload_ids {
-                let Some(root) = uploads else {
-                    return error(503, "uploads_unavailable");
-                };
-                let path = match crate::attachments_routes::resolve_upload_id(root, &upload) {
-                    Ok(path) => path,
-                    Err(response) => return response,
-                };
+            for path in &paths {
                 if !m.is_empty() {
                     m.push('\n');
                 }
@@ -368,7 +372,14 @@ pub(crate) fn respond(
             }
             ("send", id.to_owned(), m.into_bytes())
         }
-        (None, Some(project), message, source) if valid(&project) && push.upload_ids.is_empty() => {
+        (None, Some(project), message, source) if valid(&project) => {
+            // The project-start contract has no attachments or pinned recipient.
+            if restricted_uploads() {
+                return error(409, "claude_ml_context_excluded");
+            }
+            if !paths.is_empty() {
+                return error(400, "invalid_request");
+            }
             let project_sql = "SELECT 1 FROM projection_projects
                 WHERE project_id=?1 AND deleted_at IS NULL AND archived_at IS NULL";
             match db
@@ -394,7 +405,8 @@ pub(crate) fn respond(
     drop(db);
     let marked = std::str::from_utf8(&input).map_or(true, crate::dispatch_eval::ml_isolation::marker);
     let allowed = || {
-        let restricted = marked || address.as_deref().is_some_and(|key| {
+        // Read again at transport recheck in case a file changed during initialization.
+        let restricted = marked || restricted_uploads() || address.as_deref().is_some_and(|key| {
             profiles.is_none_or(|store| crate::wake_inbox::delivery_adapter::profile_excluded(store, key))
         });
         // Project starts use the CLI default and cannot pin a model.

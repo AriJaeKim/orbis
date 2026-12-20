@@ -2,6 +2,19 @@
 use super::{ACTIVE, DeliveryMode, Path, open};
 use crate::wake_inbox::mailbox::verified_binding;
 
+// Opaque upload names reveal nothing about their content. Use the bridge
+// message limit per file and never classify a truncated prefix as clean.
+pub(super) fn restricted_upload(path: &Path) -> bool {
+    let Ok(bytes) = crate::storage::read(path, super::MAX_BODY) else {
+        return true;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return true;
+    };
+    text.chars().any(|c| c.is_control() && !c.is_whitespace())
+        || crate::dispatch_eval::ml_isolation::marker(text)
+}
+
 pub(crate) fn thread_binding(dir: &Path, id: &str, mode: DeliveryMode) -> Option<(String, String)> {
     let db = open(dir).ok()?;
     let sql = format!("SELECT t.payload_json {ACTIVE} AND t.thread_id=?1");

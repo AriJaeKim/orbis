@@ -85,8 +85,11 @@ impl RestoreSource {
         let mut required: Vec<_> = history.iter().filter(|m| m.protected()).cloned().collect();
         let summary = verified.bookmark.summary.trim();
         if !required.iter().any(|m| {
-            m.verified_handoff && (m.content.contains(&text)
-                || (!summary.is_empty() && m.content.contains(summary)))
+            m.verified_handoff
+                && (m.content.contains(&text)
+                    || (verified.is_summary_only()
+                        && !summary.is_empty()
+                        && m.content.contains(summary)))
         }) {
             required.push(ChatMessage {
                 verified_handoff: true,

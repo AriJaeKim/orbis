@@ -138,12 +138,15 @@ pub(super) fn assemble_thread_messages(
         .chain(newer)
         .enumerate()
         .filter(|(_, m)| {
-            (m.role == "user" || m.role == "assistant")
+            // Match ordinary web history without promoting stored messages
+            // to system instructions on the native harness endpoint.
+            (matches!(m.role.as_str(), "user" | "assistant")
+                || (input.recorded_web && m.role == "system"))
                 && !m.content.is_empty()
                 && !m.content.bytes().any(|b| b == 0)
         })
         .map(|(i, m)| {
-            let protected = pinned(m) || (handoff_active && i == 0);
+            let protected = pinned(m) || m.role == "system" || (handoff_active && i == 0);
             let output = receipts::is_output(m).then_some(m);
             let content = if output.is_some() {
                 if !authorized {
@@ -157,6 +160,7 @@ pub(super) fn assemble_thread_messages(
                 m.content.clone()
             };
             let mut message = match m.role.as_str() {
+                "system" => ChatMessage::system(content),
                 "user" => ChatMessage::user(content),
                 _ => ChatMessage::assistant(content),
             };
@@ -363,16 +367,12 @@ pub(super) fn assemble_thread_messages(
         if !protected {
             continue;
         }
-        if msg.content.len() > remaining_history_bytes {
-            if restore_sha.is_some() || action == ContextAction::ClearWithHandoff || (handoff_active && index == 0) || lookup.is_some() {
-                return Err(error(400, "protected_context_too_large"));
-            }
-            continue;
-        }
+        remaining_history_bytes = remaining_history_bytes
+            .checked_sub(msg.content.len())
+            .ok_or_else(|| error(400, "protected_context_too_large"))?;
         remaining_history_items = remaining_history_items
             .checked_sub(1)
             .ok_or_else(|| error(400, "protected_context_too_large"))?;
-        remaining_history_bytes -= msg.content.len();
         selected[index] = true;
     }
     // A fallback is optional. Never spend the last slots reserved for the
@@ -445,7 +445,8 @@ pub(super) fn assemble_thread_messages(
     messages.push(ChatMessage::user(prompt));
     // Auto is an intermediate placement request. Its worker or inline
     // dispatch enforces the concrete target after selection.
-    if !input.deferred_placement && (profile.bindings.ml_claude_excluded == Some(true)
+    let deferred_placement = input.recorded_web && input.target == "auto";
+    if !deferred_placement && (profile.bindings.ml_claude_excluded == Some(true)
         || messages.iter().any(|m| m.verified_handoff && crate::dispatch_eval::ml_isolation::marker(&m.content)))
         // Local runners replay their own audited snapshots (which contain
         // provider names like "bonsai"). A new bundle requires an ML binding.
@@ -485,11 +486,7 @@ fn snapshot_covers(
     snapshot.is_some_and(|m| {
         v.bookmark.message_id.as_ref() == Some(&m.id)
             && v.bookmark.summary == m.content
-            && v.bookmark.active_goals.is_empty()
-            && v.bookmark.pending_tasks.is_empty()
-            && v.bookmark.open_files.is_empty()
-            && v.bookmark.key_decisions.is_empty()
-            && v.bookmark.next_step.is_none()
+            && v.is_summary_only()
     })
 }
 
@@ -572,7 +569,7 @@ pub(crate) fn recorded_history(
     let input = PromptBody {
         prompt: raw_prompt.into(),
         target: request.provider.clone(),
-        deferred_placement: request.provider == "auto",
+        recorded_web: true,
         frozen_tokens: (frozen_bytes as u64).div_ceil(crate::handoff_budget::BYTES_PER_TOKEN),
         model: request
             .model
