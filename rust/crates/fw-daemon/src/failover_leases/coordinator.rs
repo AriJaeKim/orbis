@@ -338,6 +338,7 @@ impl WorkloadBalancer {
             .name("lease-handoff".into())
             .spawn(move || {
                 let _ = b.fence.send(&peer, Some(&next));
+                drop(b);
                 let _ = done.send(());
             })
             .ok()?;

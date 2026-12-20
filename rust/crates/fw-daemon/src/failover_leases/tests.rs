@@ -157,6 +157,7 @@ fn undelivered_drain_rejoins_same_epoch_takeover_without_duplicate_runs() {
         assert!(current(&a).draining);
         assert_eq!(current(&b), old);
         let root = a.fence.root.clone();
+        *b.fence.remote.lock().unwrap() = Some(std::sync::Weak::new());
         drop(a);
         assert!(poll(&b).is_none());
         expire(&b);
