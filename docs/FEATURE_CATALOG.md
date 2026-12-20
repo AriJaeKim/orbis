@@ -376,14 +376,15 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 
 ## How Continuous Updates Work
 
-Run from the repository root and commit the regenerated catalog with the source change.
+To preview the catalog, run from the repository root.
 
 ```sh
 python -I -B -X utf8 tools/generate_feature_catalog.py
 python -I -B -X utf8 tools/generate_feature_catalog.py --check
 ```
 
-Python test discovery checks the committed bytes. Update the shared scanners when declaration
+PR tests validate fresh output. Pushes to the development branch refresh both references.
+Update the shared scanners when declaration
 formats change. New route topics appear under Other API surfaces until categorized.
 
 For a daily scheduler, use `--out <registered-root>/docs/FEATURE_CATALOG.md` and verify that
