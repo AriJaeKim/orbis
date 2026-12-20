@@ -1,6 +1,20 @@
 #![forbid(unsafe_code)]
 
-use std::{fs, io, path::Path};
+use std::{fs, io, path::{Path, PathBuf}};
+
+// Both daemons and hook repair write the same host provider files.
+pub(crate) static PROVIDER_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn provider_backup_root(home: &Path) -> PathBuf {
+    home.join(".fleet-watch/backups/token-efficiency")
+}
+
+pub(crate) fn lock_provider_files(home: &Path) -> io::Result<super::FileLock> {
+    verify_local_path(home, false)?;
+    let dir = provider_backup_root(home);
+    super::ensure_dir_no_reparse(&dir)?;
+    super::lock(&dir.join("provider.lock"))?.ok_or_else(|| io::ErrorKind::WouldBlock.into())
+}
 
 #[cfg(windows)]
 const DRIVE_FIXED: u32 = 3;
@@ -156,6 +170,17 @@ pub(crate) fn remove_local(path: &Path, expected: &[u8]) -> io::Result<()> {
 }
 
 pub(crate) fn atomic_private_local(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_private_local_checked(path, bytes, || Ok(()), &mut false)
+}
+
+/// Validate after staging and before every rename. Publication precedes directory sync.
+pub(crate) fn atomic_private_local_checked(
+    path: &Path,
+    bytes: &[u8],
+    validate: impl FnMut() -> io::Result<()>,
+    published: &mut bool,
+) -> io::Result<()> {
+    *published = false;
     verify_local_path(path, false)?;
     let parent = path.parent().ok_or_else(|| super::invalid("missing parent"))?;
     #[cfg(windows)]
@@ -185,12 +210,14 @@ pub(crate) fn atomic_private_local(path: &Path, bytes: &[u8]) -> io::Result<()> 
         super::replace_with(path, policy.permissions(), Some(&policy), |file| {
             drop(guard);
             file.write_all(bytes)
-        })
+        }, validate)?;
+        *published = true;
+        Ok(())
     }
     #[cfg(unix)]
     {
         let name = path.file_name().ok_or_else(|| super::invalid("missing file"))?;
-        crate::unix_dir::atomic_private(parent, name, bytes)
+        crate::unix_dir::atomic_private_checked(parent, name, bytes, validate, published)
     }
     #[cfg(not(any(unix, windows)))]
     Err(super::invalid("unsupported filesystem"))

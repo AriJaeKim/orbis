@@ -34,6 +34,9 @@ impl Plan {
         original: Option<&[u8]>,
         target: &Fields,
     ) -> Result<Self> {
+        if original.is_some_and(|bytes| bytes.starts_with(b"\xef\xbb\xbf")) {
+            return Err(invalid());
+        }
         let mut plan = Self {
             current: Fields::new(),
             diff: vec![],

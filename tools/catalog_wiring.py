@@ -468,5 +468,7 @@ def token_efficiency(wiring_status):
         "[fleet-watch token-efficiency](../rust/crates/fw-cli/src/token_efficiency.rs) uses the same "
         "daemon routes. Run `apply --dry-run --provider codex` to preview defaults. "
         "Rollback requires one provider and restores the entire selected file from "
-        "`~/.fleet-watch/backups/token-efficiency/`, or undoes creation of an unchanged file."
+        "`~/.fleet-watch/backups/token-efficiency/`, or undoes creation of an unchanged file. "
+        "Each restore saves the previous state. Orbis keeps the latest 20 backups per provider "
+        "and destination. Claude launches default to `MAX_MCP_OUTPUT_TOKENS=12000` unless overridden."
     )

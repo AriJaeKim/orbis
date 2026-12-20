@@ -62,14 +62,6 @@ pub fn claude_env_value(explicit_override: Option<&OsStr>, default: &str) -> OsS
     }
 }
 
-fn set_claude_mcp_limit(command: &mut Command, lookup: &impl Fn(&str) -> Option<OsString>) {
-    let explicit = lookup(CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV);
-    command.env(
-        "MAX_MCP_OUTPUT_TOKENS",
-        claude_env_value(explicit.as_deref(), CLAUDE_MAX_MCP_OUTPUT_TOKENS_DEFAULT),
-    );
-}
-
 /// Returns `true` when `args` invoke Claude CLI session resume or continue
 /// (`--resume`, `-r`, `--resume=...`, `--continue`, `-c`), stopping at `--`.
 pub fn is_claude_resume_args<S: AsRef<str>>(args: &[S]) -> bool {
@@ -224,7 +216,8 @@ const EFFORTS: [&str; 8] = [
     "ultrathink",
 ];
 
-const CLAUDE_AUTH_ENV: &[&str] = &[
+const CLAUDE_ENV_KEYS: &[&str] = &[
+    CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV,
     "CLAUDE_CONFIG_DIR",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_API_KEY",
@@ -288,15 +281,22 @@ fn validate_model_and_effort(model: &str, effort: Option<&str>) -> io::Result<()
 
 fn prepare_cli_command(
     program: &str,
-    auth_env: &[&str],
+    provider_env: &[&str],
     env_lookup: &impl Fn(&str) -> Option<OsString>,
 ) -> io::Result<Command> {
     #[cfg(windows)]
     let program = format!("{program}.exe");
     let mut command = Command::new(program);
     command.env_clear();
-    for &key in BASELINE_ENV_KEYS.iter().chain(auth_env) {
-        if let Some(value) = env_lookup(key) {
+    for &key in BASELINE_ENV_KEYS.iter().chain(provider_env) {
+        let explicit = env_lookup(key);
+        let value = match key {
+            CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV => Some(claude_env_value(
+                explicit.as_deref(), CLAUDE_MAX_MCP_OUTPUT_TOKENS_DEFAULT,
+            )),
+            _ => explicit,
+        };
+        if let Some(value) = value {
             command.env(key, value);
         }
     }
@@ -375,8 +375,8 @@ fn build_request_with_env(
         return Err(invalid("invalid prompt"));
     }
 
-    let (program, auth_env): (&str, &[&str]) = match provider {
-        Provider::Claude => ("claude", CLAUDE_AUTH_ENV),
+    let (program, provider_env): (&str, &[&str]) = match provider {
+        Provider::Claude => ("claude", CLAUDE_ENV_KEYS),
         Provider::Codex => ("codex", &["CODEX_HOME", "OPENAI_API_KEY"]),
         Provider::Agy => (
             "agy",
@@ -408,7 +408,7 @@ fn build_request_with_env(
         effort
     };
     let prompt = worker_prompt(provider, prompt, effort);
-    let mut command = prepare_cli_command(program, auth_env, &env_lookup)?;
+    let mut command = prepare_cli_command(program, provider_env, &env_lookup)?;
     let stdin_prompt = match provider {
         Provider::Claude => {
             command.env(
@@ -417,7 +417,6 @@ fn build_request_with_env(
                     env_lookup(CLAUDE_ENABLE_TOOL_SEARCH_ENV).as_deref(),
                 ),
             );
-            set_claude_mcp_limit(&mut command, &env_lookup);
             command.args([
                 "-p",
                 "--output-format",
@@ -512,12 +511,11 @@ fn build_claude_resume_request_with_env(
     }
 
     let effective_prompt = ensure_claude_resume_prompt(prompt);
-    let mut command = prepare_cli_command("claude", CLAUDE_AUTH_ENV, &env_lookup)?;
+    let mut command = prepare_cli_command("claude", CLAUDE_ENV_KEYS, &env_lookup)?;
     command.env(
         CLAUDE_ENABLE_TOOL_SEARCH_ENV,
         resolve_claude_tool_search_env(env_lookup(CLAUDE_ENABLE_TOOL_SEARCH_ENV).as_deref()),
     );
-    set_claude_mcp_limit(&mut command, &env_lookup);
     command.args([
         "-p",
         "--output-format",

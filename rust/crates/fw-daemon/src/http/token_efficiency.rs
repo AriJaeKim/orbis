@@ -6,14 +6,13 @@ use crate::storage;
 use EfficiencyProvider::{Claude, Codex, Gemini};
 use fw_contract::token_efficiency::*;
 use serde_json::{Value, json};
-use std::{path::Path, sync::Mutex};
+use std::path::Path;
 
 mod config;
 mod store;
 #[cfg(test)]
 mod tests;
 
-static LOCK: Mutex<()> = Mutex::new(());
 type Result<T> = std::result::Result<T, Response>;
 
 pub(super) fn respond(
@@ -28,10 +27,15 @@ pub(super) fn respond(
     let Some(home) = home.filter(|p| storage::verify_local_path(p, false).is_ok()) else {
         return error(503, "home_unavailable");
     };
-    let _guard = LOCK
+    let _guard = storage::PROVIDER_CONFIG_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    execute(res, body, &store::Store(home)).unwrap_or_else(|response| response)
+    execute(
+        res,
+        body,
+        &store::Store::new(home, |key| std::env::var_os(key)),
+    )
+    .unwrap_or_else(|response| response)
 }
 
 fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T> {

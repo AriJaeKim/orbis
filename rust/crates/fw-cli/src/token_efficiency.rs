@@ -8,7 +8,7 @@ use std::time::Duration;
 const HELP: &str = "fleet-watch token-efficiency status
 fleet-watch token-efficiency apply [--dry-run] [--provider claude|codex|gemini]...
 fleet-watch token-efficiency rollback --provider claude|codex [--backup-id ID]
-Apply uses recommended defaults for all providers unless selected. Gemini is inspection only.
+Apply uses recommended defaults for Claude and Codex unless selected. Gemini is inspection only.
 Rollback restores the latest backup for one provider unless an ID is supplied.";
 
 type Call = (&'static str, &'static str, String);
@@ -48,7 +48,7 @@ fn parse(args: &[String]) -> Option<Call> {
         "status" => Some(("GET", "/v1/token-efficiency/status", String::new())),
         "apply" => {
             if providers.is_empty() {
-                providers.extend(["claude", "codex", "gemini"]);
+                providers.extend(["claude", "codex"]);
             }
             let body = json!({"providers":providers,"dry_run":dry_run});
             Some(("POST", "/v1/token-efficiency/apply", body.to_string()))
@@ -106,7 +106,7 @@ mod tests {
         );
         assert_eq!(
             call("apply").unwrap().2,
-            json!({"providers":["claude","codex","gemini"],"dry_run":false}).to_string()
+            json!({"providers":["claude","codex"],"dry_run":false}).to_string()
         );
         let (_, path, body) = call("rollback --provider claude --backup-id claude-123").unwrap();
         assert_eq!(path, "/v1/token-efficiency/rollback");

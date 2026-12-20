@@ -37,7 +37,10 @@ pub(crate) use file_stamp::{FileStamp, file_stamp};
 mod private_file;
 pub(crate) use private_file::private_dir;
 mod local_paths;
-pub(crate) use local_paths::{atomic_private_local, open_local_file, open_local_mirror, remove_local, reject_hard_links, verify_local_path};
+pub(crate) use local_paths::{
+    PROVIDER_CONFIG_LOCK, atomic_private_local, atomic_private_local_checked, lock_provider_files,
+    open_local_file, open_local_mirror, provider_backup_root, reject_hard_links, remove_local, verify_local_path,
+};
 
 pub(crate) fn invalid(s: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s.into())
@@ -404,14 +407,14 @@ pub(crate) fn atomic_with<T>(
     perms: Option<Permissions>,
     write_fn: impl FnOnce(&mut File) -> io::Result<T>,
 ) -> io::Result<T> {
-    replace_with(path, perms, None, write_fn)
+    replace_with(path, perms, None, write_fn, || Ok(()))
 }
 
 /// Atomically writes a token or credential file that only its owner can open,
 /// whatever the access of any earlier copy (see [`private_file`]).
 pub(crate) fn atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let policy = private_file::OwnerOnly::new()?;
-    replace_with(path, policy.permissions(), Some(&policy), |f| f.write_all(bytes))
+    replace_with(path, policy.permissions(), Some(&policy), |f| f.write_all(bytes), || Ok(()))
 }
 
 /// Re-applies the user-only DACL to an existing private regular file on Windows.
@@ -425,6 +428,7 @@ fn replace_with<T>(
     perms: Option<Permissions>,
     owner_only: Option<&private_file::OwnerOnly>,
     write_fn: impl FnOnce(&mut File) -> io::Result<T>,
+    mut validate: impl FnMut() -> io::Result<()>,
 ) -> io::Result<T> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -479,6 +483,7 @@ fn replace_with<T>(
             Duration::from_millis(LOCKED_RENAME_RETRY_DELAY_MS),
             || probe_target_version(path),
             || {
+                validate()?;
                 if unsafe {
                     MoveFileExW(
                         src.as_ptr(),
@@ -497,6 +502,7 @@ fn replace_with<T>(
     }
     #[cfg(unix)]
     {
+        validate()?;
         fs::rename(&temp.0, path)?;
         if let Err(err) = sync_dir(parent)
             && !is_ignorable_dir_sync_error(&err)
@@ -771,14 +777,8 @@ pub(crate) mod tests {
 
     #[test]
     fn file_lock_unlocks_on_drop_even_with_duplicated_handle() {
-        struct TempDirGuard(PathBuf);
-        impl Drop for TempDirGuard {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let root = TempDirGuard(temp_root("fw-storage-flock"));
-        let path = root.0.join("test.lock");
+        let root = TempDir::new("fw-storage-flock");
+        let path = root.path().join("test.lock");
         let guard = lock(&path).unwrap().expect("initial lock should succeed");
         // Duplicate the underlying handle to simulate a forked child briefly holding
         // the open file description before execve() closes O_CLOEXEC descriptors.

@@ -5,8 +5,12 @@ use Resource::{
 };
 use std::fs;
 
+mod recovery;
+pub(super) use recovery::{after_rename, before_rename};
+
 fn call(home: &TempDir, res: Resource<'_>, body: Value, expected: u16) -> Value {
-    let response = respond(res, None, body.to_string().as_bytes(), Some(home.path()));
+    let store = store::Store::new(home.path(), |_| None);
+    let response = execute(res, body.to_string().as_bytes(), &store).unwrap_or_else(|e| e);
     let result: Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(response.status, expected, "{result}");
     assert!(!result.to_string().contains("PRIVATE"));
@@ -139,7 +143,10 @@ fn malformed_and_out_of_range_fail_before_writing() {
     }
     fs::write(home.path().join(".codex/config.toml"), "[bad PRIVATE").unwrap();
     call(&home, Apply, req, 409);
-    assert!(!home.path().join(".fleet-watch").exists());
+    assert_eq!(
+        call(&home, Status, Value::Null, 200)["providers"][0]["backups"],
+        json!([])
+    );
 }
 
 #[test]
@@ -198,4 +205,89 @@ fn redirected_backup_directory_is_refused() {
         409,
     );
     assert!(!outside.path().join("token-efficiency").exists());
+}
+
+#[test]
+fn provider_overrides_isolate_backup_history_and_reject_relative_homes() {
+    let home = fixture();
+    let other = TempDir::new("efficiency-overrides");
+    let store = store::Store::new(home.path(), |key| match key {
+        "CLAUDE_CONFIG_DIR" => Some(other.path().join("custom-claude").into_os_string()),
+        "CODEX_HOME" => Some(other.path().join("custom-codex").into_os_string()),
+        _ => None,
+    });
+    let request = br#"{"providers":["claude","codex"],"dry_run":false}"#;
+    let result = execute(Apply, request, &store).ok().unwrap();
+    let changes: Value = serde_json::from_slice(&result.body).unwrap();
+    let status = call(&home, Status, Value::Null, 200);
+    for (i, (provider, path)) in [
+        ("claude", "custom-claude/settings.json"),
+        ("codex", "custom-codex/config.toml"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = other.path().join(path);
+        assert!(path.exists());
+        assert_eq!(status["providers"][i]["backups"], json!([]));
+        assert_eq!(status["providers"][i]["drift"], "drifted");
+        let req = json!({"provider":provider,"backup_id":changes["changes"][i]["backup_id"]});
+        call(&home, Rollback, req.clone(), 404);
+        assert!(execute(Rollback, req.to_string().as_bytes(), &store).is_ok());
+        assert!(!path.exists());
+    }
+    let invalid = store::Store::new(home.path(), |_| Some("relative".into()));
+    assert_eq!(execute(Apply, request, &invalid).err().unwrap().status, 409);
+}
+
+#[test]
+fn bom_and_nested_duplicate_keys_are_refused_before_writing() {
+    let home = fixture();
+    for (provider, file, bytes) in [
+        ("claude", ".claude/settings.json", "\u{feff}{}"),
+        (
+            "claude",
+            ".claude/settings.json",
+            r#"{"env":{"OTHER":"PRIVATE","OTHER":"new"}}"#,
+        ),
+        ("codex", ".codex/config.toml", "\u{feff}model = 'PRIVATE'"),
+    ] {
+        let path = home.path().join(file);
+        fs::write(&path, bytes).unwrap();
+        call(
+            &home,
+            Apply,
+            json!({"providers":[provider],"dry_run":false}),
+            409,
+        );
+        assert_eq!(fs::read(path).unwrap(), bytes.as_bytes());
+    }
+}
+
+#[test]
+fn target_symlink_or_reparse_point_is_rejected() {
+    let home = TempDir::new("efficiency-link");
+    let path = home.path().join(".claude/settings.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let outside = TempDir::new("efficiency-outside");
+    let target = outside.path().join("target");
+    fs::write(&target, "{}").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    #[cfg(windows)]
+    let _guard = match std::os::windows::fs::symlink_file(&target, &path) {
+        Ok(()) => None,
+        Err(e) if e.raw_os_error() == Some(1314) => Some(storage::tests::RedirectGuard::new(
+            path.clone(),
+            outside.path(),
+        )),
+        Err(e) => panic!("{e}"),
+    };
+    call(
+        &home,
+        Apply,
+        json!({"providers":["claude"],"dry_run":false}),
+        409,
+    );
+    assert_eq!(fs::read(target).unwrap(), b"{}");
 }

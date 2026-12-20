@@ -1793,7 +1793,8 @@
             },
             "maxItems": 3,
             "minItems": 1,
-            "type": "array"
+            "type": "array",
+            "uniqueItems": true
           }
         },
         "required": [
@@ -1975,13 +1976,17 @@
           "backup_id": {
             "type": "string"
           },
+          "pre_rollback_backup_id": {
+            "type": "string"
+          },
           "provider": {
             "$ref": "#/components/schemas/EfficiencyProvider"
           }
         },
         "required": [
           "provider",
-          "backup_id"
+          "backup_id",
+          "pre_rollback_backup_id"
         ],
         "type": "object"
       },

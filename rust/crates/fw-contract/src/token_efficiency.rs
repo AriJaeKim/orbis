@@ -65,7 +65,7 @@ impl Default for EfficiencyCodex {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EfficiencyApply {
-    #[schemars(length(min = 1, max = 3))]
+    #[schemars(length(min = 1, max = 3), extend("uniqueItems" = true))]
     pub providers: Vec<EfficiencyProvider>,
     pub dry_run: bool,
     #[serde(default)]
@@ -148,4 +148,5 @@ pub struct EfficiencyReport {
 pub struct EfficiencyRestored {
     pub provider: EfficiencyProvider,
     pub backup_id: String,
+    pub pre_rollback_backup_id: String,
 }

@@ -446,6 +446,20 @@ mod tests {
             assert_eq!(check(wrong, "Bearer"), Some(405));
             assert_eq!(check(method, "Peer"), Some(403));
             assert_eq!(check(method, "Invalid"), Some(401));
+            let raw = format!("{method} /v1/token-efficiency/{action} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n");
+            let bearer = format!("{raw}Authorization: Bearer {TOK}\r\n\r\n");
+            let head = parse_head(bearer.as_bytes()).unwrap();
+            let paired = BearerToken { browser: auth::Browser::Paired([1; 32]), ..BearerToken::new(TOK).unwrap() };
+            for (credential, status) in [(None, 401), (Some(&paired), 403)] {
+                assert_eq!(preflight_head(&head, credential, false, false, true, false).err().unwrap().status, status);
+            }
+            if method == "POST" {
+                for origin in ["", "Origin: http://127.0.0.1:7778\r\n"] {
+                    let cookie = format!("{raw}{origin}Cookie: {}={}\r\n\r\n", token.session_cookie(), token.legacy_browser_cookie());
+                    let head = parse_head(cookie.as_bytes()).unwrap();
+                    assert_eq!(preflight_head(&head, Some(&token), false, false, true, false).err().unwrap().status, 403);
+                }
+            }
         }
     }
 

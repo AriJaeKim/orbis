@@ -3,7 +3,15 @@ use config::{Plan, settings};
 use sha2::{Digest, Sha256};
 use std::{fs, io, path::PathBuf};
 
-pub(super) struct Store<'a>(pub &'a Path);
+pub(super) struct Store<'a> {
+    home: &'a Path,
+    claude: Option<PathBuf>,
+    codex: Option<PathBuf>,
+}
+
+const KEEP_BACKUPS: usize = 20;
+mod transaction;
+use transaction::Change;
 const MAX_CONFIG_BYTES: usize = 4 << 20;
 
 fn unavailable(_: io::Error) -> Response {
@@ -52,52 +60,51 @@ fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-struct Change {
-    provider: EfficiencyProvider,
-    path: PathBuf,
-    original: Option<Vec<u8>>,
-    plan: Plan,
-}
-
-impl Change {
-    fn replace(&self) -> Result<()> {
-        storage::ensure_dir_no_reparse(self.path.parent().unwrap()).map_err(unavailable)?;
-        if read(&self.path)? != self.original {
-            return Err(conflict());
+impl<'a> Store<'a> {
+    pub(super) fn new(home: &'a Path, var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Self {
+        use fw_hooks::registry::Client;
+        Self {
+            home,
+            claude: Client::Claude.host_file_path(Some(home), &var),
+            codex: Client::Codex
+                .host_file_path(Some(home), var)
+                .map(|path| path.with_file_name("config.toml")),
         }
-        storage::atomic_private_local(&self.path, &self.plan.bytes).map_err(unavailable)
     }
 
-    fn undo(&self) -> Result<()> {
-        if read(&self.path)?.as_deref() != Some(&self.plan.bytes) {
-            return Err(conflict());
+    fn path(&self, provider: EfficiencyProvider) -> Result<PathBuf> {
+        let path = match provider {
+            Claude => self.claude.clone(),
+            Codex => self.codex.clone(),
+            Gemini => Some(self.home.join(".gemini/settings.json")),
         }
-        match &self.original {
-            Some(bytes) => storage::atomic_private_local(&self.path, bytes),
-            None => storage::remove_local(&self.path, &self.plan.bytes),
-        }
-        .map_err(unavailable)
+        .ok_or_else(|| error(409, "invalid_provider_home"))?;
+        storage::verify_local_path(&path, false).map_err(unavailable)?;
+        Ok(path)
     }
-}
 
-impl Store<'_> {
-    fn path(&self, provider: EfficiencyProvider) -> PathBuf {
-        self.0.join(match provider {
+    // Preserve legacy backup IDs for the default paths only. An override
+    // has its own history, including when an explicit ID is requested.
+    fn directory(&self, provider: EfficiencyProvider) -> Result<PathBuf> {
+        let root = storage::provider_backup_root(self.home);
+        let path = self.path(provider)?;
+        let default = match provider {
             Claude => ".claude/settings.json",
             Codex => ".codex/config.toml",
-            Gemini => ".gemini/settings.json",
+            Gemini => return Ok(root),
+        };
+        Ok(if path == self.home.join(default) {
+            root
+        } else {
+            root.join(digest(path.as_os_str().as_encoded_bytes()))
         })
-    }
-
-    fn directory(&self) -> PathBuf {
-        self.0.join(".fleet-watch/backups/token-efficiency")
     }
 
     fn backups(&self, provider: EfficiencyProvider) -> Result<Vec<String>> {
         if provider == Gemini {
             return Ok(vec![]);
         }
-        let dir = self.directory();
+        let dir = self.directory(provider)?;
         storage::verify_dir_no_reparse(&dir).map_err(unavailable)?;
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -134,13 +141,15 @@ impl Store<'_> {
             Ok(ids) => report.backups = ids,
             Err(_) => report.error = Some("backups_unavailable".into()),
         }
-        let path = self.path(provider);
-        let inspection = self.original(provider, &path).and_then(|bytes| {
-            if bytes.is_none() {
-                return Ok(None);
-            }
-            Plan::build(provider, bytes.as_deref(), &report.recommended).map(Some)
-        });
+        let inspection = self
+            .path(provider)
+            .and_then(|path| self.original(provider, &path))
+            .and_then(|bytes| {
+                if bytes.is_none() {
+                    return Ok(None);
+                }
+                Plan::build(provider, bytes.as_deref(), &report.recommended).map(Some)
+            });
         match inspection {
             Ok(Some(plan)) => {
                 report.current = plan.current;
@@ -165,32 +174,28 @@ impl Store<'_> {
             .then(Vec::new))
     }
 
-    fn backup(&self, change: &Change) -> Result<String> {
-        let dir = self.directory();
-        storage::ensure_dir_no_reparse(&dir).map_err(unavailable)?;
-        let stamp = chrono::Utc::now().format("%s%f");
-        let (suffix, bytes) = match &change.original {
-            Some(bytes) => ("config", bytes),
-            None => ("missing", &change.plan.bytes),
-        };
-        let id = format!(
-            "{}-{stamp}-{}-{suffix}",
-            name(change.provider),
-            digest(bytes)
-        );
-        let path = dir.join(&id);
-        if storage::regular_exists_no_follow(&path).map_err(unavailable)? {
-            return Err(conflict());
+    // Prune only committed transactions. Retention errors must never trigger
+    // an unwind after a restore point has already been retired.
+    fn prune(&self, provider: EfficiencyProvider) {
+        if let (Ok(dir), Ok(ids)) = (self.directory(provider), self.backups(provider)) {
+            for id in ids.into_iter().skip(KEEP_BACKUPS) {
+                let path = dir.join(id);
+                if let Ok(Some(bytes)) = read(&path) {
+                    let _ = storage::remove_local(&path, &bytes);
+                }
+            }
         }
-        storage::atomic_private_local(&path, change.original.as_deref().unwrap_or_default())
-            .map_err(unavailable)?;
-        Ok(id)
     }
 
     pub fn apply(&self, req: EfficiencyApply) -> Result<EfficiencyReport> {
-        let mut plans = vec![];
+        let _lock = (!req.dry_run)
+            .then(|| storage::lock_provider_files(self.home))
+            .transpose()
+            .map_err(unavailable)?;
+        let mut changes = vec![];
+        let mut writes = vec![];
         for &provider in &req.providers {
-            let path = self.path(provider);
+            let path = self.path(provider)?;
             let original = self.original(provider, &path)?;
             let plan = Plan::build(
                 provider,
@@ -200,43 +205,37 @@ impl Store<'_> {
             if plan.bytes.len() > MAX_CONFIG_BYTES {
                 return Err(error(409, "config_too_large"));
             }
-            plans.push(Change {
+            if !req.dry_run && !plan.diff.is_empty() {
+                writes.push((
+                    changes.len(),
+                    Change::new(provider, path, original, Some(plan.bytes)),
+                ));
+            }
+            changes.push(EfficiencyChange {
                 provider,
-                path,
-                original,
-                plan,
+                diff: plan.diff,
+                backup_id: None,
             });
         }
-        let mut applied: Vec<&Change> = vec![];
-        let mut changes = vec![];
-        for change in &mut plans {
-            let mut result = EfficiencyChange {
-                provider: change.provider,
-                diff: std::mem::take(&mut change.plan.diff),
-                backup_id: None,
-            };
-            if !req.dry_run && !result.diff.is_empty() {
-                let write = self
-                    .backup(change)
-                    .and_then(|id| change.replace().map(|()| id));
-                match write {
-                    Ok(id) => {
-                        result.backup_id = Some(id);
-                        applied.push(change);
+        for (index, (row, change)) in writes.iter().enumerate() {
+            match change.commit(self) {
+                Ok(id) => changes[*row].backup_id = Some(id),
+                Err(failure) => {
+                    let mut incomplete = false;
+                    for (row, prior) in writes[..index].iter().rev() {
+                        let id = changes[*row].backup_id.as_ref().unwrap();
+                        incomplete |= prior.recover(self, id, true).is_err();
                     }
-                    Err(failure) => {
-                        let mut incomplete = false;
-                        for prior in applied.into_iter().rev() {
-                            incomplete |= prior.undo().is_err();
-                        }
-                        if incomplete {
-                            return Err(error(500, "partial_apply_check_backups"));
-                        }
-                        return Err(failure);
-                    }
+                    return if incomplete {
+                        Err(transaction::partial())
+                    } else {
+                        Err(failure)
+                    };
                 }
             }
-            changes.push(result);
+        }
+        for (row, _) in writes {
+            self.prune(changes[row].provider);
         }
         Ok(EfficiencyReport {
             dry_run: req.dry_run,
@@ -246,6 +245,7 @@ impl Store<'_> {
 
     pub fn rollback(&self, req: EfficiencyRollback) -> Result<EfficiencyRestored> {
         let provider = req.provider;
+        let _lock = storage::lock_provider_files(self.home).map_err(unavailable)?;
         let missing = || error(404, "backup_not_found");
         let id = match req.backup_id {
             Some(id) if valid_id(provider, &id) => id,
@@ -259,30 +259,33 @@ impl Store<'_> {
         if provider == Gemini {
             return Err(missing());
         }
-        let bytes = read(&self.directory().join(&id))?.ok_or_else(missing)?;
-        let path = self.path(provider);
+        let bytes = read(&self.directory(provider)?.join(&id))?.ok_or_else(missing)?;
+        let path = self.path(provider)?;
         let current = read(&path)?;
         let hash = id.split('-').nth(2).unwrap();
-        if id.ends_with("-missing") {
-            let current = current.ok_or_else(conflict)?;
-            if !bytes.is_empty() || digest(&current) != hash {
+        let target = if id.ends_with("-missing") {
+            if !bytes.is_empty() || current.as_deref().map(digest).as_deref() != Some(hash) {
                 return Err(conflict());
             }
-            storage::remove_local(&path, &current).map_err(unavailable)?;
+            None
         } else {
             if digest(&bytes) != hash {
                 return Err(error(409, "backup_changed"));
             }
             Plan::build(provider, Some(&bytes), &settings(provider, None))?;
-            storage::ensure_dir_no_reparse(path.parent().unwrap()).map_err(unavailable)?;
-            if read(&path)? != current {
-                return Err(conflict());
-            }
-            storage::atomic_private_local(&path, &bytes).map_err(unavailable)?;
+            Some(bytes)
+        };
+        // Do not overwrite a file that would itself be refused on restore.
+        if let Some(bytes) = &current {
+            Plan::build(provider, Some(bytes), &settings(provider, None))?;
         }
+        let change = Change::new(provider, path, current, target);
+        let pre_rollback_backup_id = change.commit(self)?;
+        self.prune(provider);
         Ok(EfficiencyRestored {
             provider,
             backup_id: id,
+            pre_rollback_backup_id,
         })
     }
 }

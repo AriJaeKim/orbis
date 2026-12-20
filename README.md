@@ -103,6 +103,8 @@ Want to try Orbis with **zero API keys** or preview what it touches before chang
 - **Zero-key Demo mode:** run `fleet-watch demo` or `fw-daemon --run --demo` (or open the Web UI with `?demo=1` / **Try Demo Mode**). Demo mode serves deterministic synthetic telemetry unmistakably badged `DEMO MODE — Synthetic Data` and never writes to your real user stores.
 - **Non-destructive dry-run preview:** run `fleet-watch doctor --dry-run` (optionally with `--select watcher,advisory_hooks,mcp`) to preview key paths, HTTP settings and optional hooks without writing to disk. The HTTP API is disabled by default. When enabled, it binds to 127.0.0.1 and records the chosen ephemeral port in `local-api.json` unless you set `daemon_http.port`.
 
+Claude Code runs launched by Orbis default to `MAX_MCP_OUTPUT_TOKENS=12000`. An explicit environment value takes precedence. Preview provider file changes with `fleet-watch token-efficiency apply --dry-run`.
+
 ## What leaves your computer
 
 Orbis is local-first with **zero hidden telemetry**: no analytics, no crash-report phone-home, and no tracking SDKs.

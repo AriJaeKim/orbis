@@ -78,6 +78,7 @@ export type EfficiencyReport = {
 };
 export type EfficiencyRestored = {
   backup_id: string;
+  pre_rollback_backup_id: string;
   provider: EfficiencyProvider;
 };
 export type EfficiencyRollback = {

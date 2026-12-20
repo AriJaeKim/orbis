@@ -7,10 +7,7 @@
 use super::*;
 use fw_hooks::{doctor, doctor_repair, registry};
 use std::ffi::OsString;
-use std::sync::Mutex;
-
-/// Serialises applies so two requests never interleave backup and write.
-static REPAIR_LOCK: Mutex<()> = Mutex::new(());
+use crate::storage::{PROVIDER_CONFIG_LOCK, lock_provider_files};
 
 use fw_contract::hook_health::HookRepairRequest as RepairRequest;
 
@@ -64,7 +61,18 @@ pub(crate) fn respond_hooks_health(
     if registry::ephemeral_worktree_root(skill).is_some() {
         return error(409, "skill_dir_in_worktree");
     }
-    let _guard = REPAIR_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = PROVIDER_CONFIG_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _file_lock = if req.apply {
+        let Some(home) = hosts.home.as_deref() else {
+            return error(503, "home_unavailable");
+        };
+        match lock_provider_files(home) {
+            Ok(lock) => Some(lock),
+            Err(_) => return error(409, "provider_storage_unavailable"),
+        }
+    } else {
+        None
+    };
     let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     match doctor_repair::repair_hooks(&files, skill, hosts.home.as_deref(), req.apply, &stamp) {
         Ok(report) => json_response(200, &json!(report)),
