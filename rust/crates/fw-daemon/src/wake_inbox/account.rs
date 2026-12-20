@@ -128,4 +128,27 @@ mod tests {
         assert_eq!(restored.latest_sequence(), cursor);
         assert!(restored.pending_for_prompt("thread").is_empty());
     }
+
+    #[test]
+    fn open_peer_observes_new_and_acknowledged_account_alerts_without_reopen() {
+        let tmp = TempDir::new("fw-account-peer-refresh");
+        let writer = WakeInbox::open(tmp.path()).unwrap();
+        let reader = WakeInbox::open(tmp.path()).unwrap();
+        assert!(reader.pending_for_prompt("thread").is_empty());
+        let id = crate::storage::nonce().unwrap();
+        assert!(writer.push_account_batch(
+            &id,
+            "thread",
+            "2026-12-12T00:00:00Z",
+            vec![json!({
+                "account": "example", "source": "x_watch", "source_kind": "github_atom",
+                "id": "a1", "title": "new alert", "url": null,
+            })],
+        ));
+        let seen = reader.pending_for_prompt("thread");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].payload["id"], "a1");
+        writer.mark_applied_to_prompt(&seen.iter().map(|e| e.sequence).collect());
+        assert!(reader.pending_for_prompt("thread").is_empty());
+    }
 }

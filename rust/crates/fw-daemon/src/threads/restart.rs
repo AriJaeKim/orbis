@@ -445,17 +445,63 @@ impl ThreadStore {
                 run.updated_at = now.to_rfc3339();
                 return self.write_delegate(run, true);
             }
-            if kind == "continuation_scheduled"
-                && let Ok(child) = self.load_thread(&child_id, &child_path)
-                && let Some(plan) = child.messages.into_iter().rev().find_map(|msg| {
-                    (msg.kind.as_deref() == Some("restart_continuation"))
-                        .then_some(msg.metadata)
-                        .flatten()
-                        .and_then(|meta| serde_json::from_value(meta).ok())
-                })
-            {
-                run.restart_continuation = Some(plan);
-                run.summary = Some(RESUME_NOTE.into());
+            if kind == "continuation_scheduled" {
+                let plan_from_event: Option<crate::restart_continuation::ContinuationPlan> = payload
+                    .as_ref()
+                    .and_then(|value| value.get("plan"))
+                    .and_then(|value| serde_json::from_value(value.clone()).ok());
+                let plan_from_child = self
+                    .load_thread(&child_id, &child_path)
+                    .ok()
+                    .and_then(|child| {
+                        child.messages.into_iter().rev().find_map(|msg| {
+                            (msg.kind.as_deref() == Some("restart_continuation"))
+                                .then_some(msg.metadata)
+                                .flatten()
+                                .and_then(|meta| serde_json::from_value(meta).ok())
+                        })
+                    });
+                if let Some(plan) = plan_from_event.or(plan_from_child) {
+                    let child_exists = match self.read_thread_record(&child_id, &child_path) {
+                        Ok((child, _)) if child.role.as_deref() == Some(DELEGATE_RECOVERY_ROLE) => {
+                            true
+                        }
+                        Ok(_) => {
+                            return Err(StoreError::AlreadyExists(format!("thread {child_id}")));
+                        }
+                        Err(StoreError::NotFound(_)) => false,
+                        Err(error) => return Err(error),
+                    };
+                    if !child_exists {
+                        self.create_thread_locked(
+                            NewThread {
+                                id: Some(child_id.clone()),
+                                title: "Interrupted delegate".into(),
+                                provider: run.provider.clone(),
+                                model: run.model.clone(),
+                                project_id: None,
+                            },
+                            Some(DELEGATE_RECOVERY_ROLE.into()),
+                            Vec::new(),
+                            now,
+                        )?;
+                    }
+                    self.append_restart_note(
+                        &child_id,
+                        &plan.message_id,
+                        RESUME_NOTE,
+                        Some(serde_json::to_value(&plan).map_err(io::Error::other)?),
+                        now,
+                    )?;
+                    run.restart_continuation = Some(plan);
+                    run.summary = Some(RESUME_NOTE.into());
+                    run.state = DelegateState::Failed;
+                    run.updated_at = now.to_rfc3339();
+                    return self.write_delegate(run, true);
+                }
+                // Event exists with no recoverable plan: settle without duplicating the event.
+                run.restart_continuation = None;
+                run.summary = Some(FAILED_NOTE.into());
                 run.state = DelegateState::Failed;
                 run.updated_at = now.to_rfc3339();
                 return self.write_delegate(run, true);
@@ -551,7 +597,12 @@ impl ThreadStore {
                     now,
                 )?;
                 self.lineage()?
-                    .record_event(&child_id, &run.id, None, LineageEvent::Scheduled)
+                    .record_event(
+                        &child_id,
+                        &run.id,
+                        None,
+                        LineageEvent::ScheduledWithPlan(&plan),
+                    )
                     .map_err(|error| StoreError::Io(io::Error::other(error)))?;
                 run.restart_continuation = Some(plan);
                 RESUME_NOTE.into()

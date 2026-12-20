@@ -18,6 +18,7 @@ pub(crate) struct LineageRecord {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum LineageEvent<'a> {
     Scheduled,
+    ScheduledWithPlan(&'a ContinuationPlan),
     Halted { quota_pct: Option<f64>, provider: &'a str },
 }
 
@@ -57,6 +58,10 @@ fn emit(
         LineageEvent::Scheduled => (
             "continuation_scheduled",
             json!({"consecutive_restarts": consecutive_restarts}),
+        ),
+        LineageEvent::ScheduledWithPlan(plan) => (
+            "continuation_scheduled",
+            json!({"consecutive_restarts": consecutive_restarts, "plan": plan}),
         ),
         // A missing reading is reported as null, never as zero.
         LineageEvent::Halted { quota_pct, provider } => (

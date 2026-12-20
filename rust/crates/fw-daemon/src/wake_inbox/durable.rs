@@ -81,6 +81,13 @@ impl Disk {
         }
         Ok(())
     }
+
+    pub(super) fn stamps(&self) -> (Option<storage::FileStamp>, Option<storage::FileStamp>) {
+        (
+            storage::file_stamp(&self.path),
+            storage::file_stamp(&self.path.with_file_name(account::FILE)),
+        )
+    }
 }
 
 // Event payloads are immutable after insertion. Never replace an unreadable sidecar.
@@ -354,6 +361,7 @@ impl WakeInbox {
             }
             disk.save(&state, previous)?;
         }
+        state.disk_stamps = Some(disk.stamps());
         Ok(Self {
             state: Mutex::new(state),
             disk: Some(disk),
@@ -381,8 +389,28 @@ impl WakeInbox {
         staged.flush_expired(Instant::now());
         let result = change(&mut staged);
         disk.save(&staged, previous)?;
+        staged.disk_stamps = Some(disk.stamps());
         *state = staged;
         Ok(result)
+    }
+
+    pub(super) fn refresh_if_changed(&self, state: &mut InboxState) -> io::Result<()> {
+        if self.unavailable {
+            return Ok(());
+        }
+        let Some(disk) = &self.disk else {
+            return Ok(());
+        };
+        let stamps = disk.stamps();
+        if state.disk_stamps.as_ref() == Some(&stamps) {
+            return Ok(());
+        }
+        let _lock = disk.lock()?;
+        let (mut staged, _) = disk.read()?;
+        staged.merge_local(state)?;
+        staged.disk_stamps = Some(disk.stamps());
+        *state = staged;
+        Ok(())
     }
 
     pub(crate) fn available(&self) -> bool {

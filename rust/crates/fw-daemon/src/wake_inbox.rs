@@ -133,6 +133,7 @@ struct InboxState {
     batches: BTreeMap<(String, String), BatchGroup>,
     completed_batch_runs: HashSet<String>,
     last_account_batch: Option<String>,
+    disk_stamps: Option<(Option<crate::storage::FileStamp>, Option<crate::storage::FileStamp>)>,
 }
 
 impl InboxState {
@@ -272,6 +273,9 @@ impl WakeInbox {
 
     fn ready_state(&self) -> MutexGuard<'_, InboxState> {
         let mut state = self.lock_state();
+        if let Err(e) = self.refresh_if_changed(&mut state) {
+            eprintln!("wake inbox refresh failed: {e}");
+        }
         let now = Instant::now();
         if state.batches.values().any(|group| group.deadline.is_some_and(|at| at <= now))
             && let Err(e) = self.update(&mut state, |_| ()) {

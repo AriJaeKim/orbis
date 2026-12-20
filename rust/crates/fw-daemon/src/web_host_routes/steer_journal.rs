@@ -92,11 +92,83 @@ impl SteerJournal {
                     .map_err(|err| err.to_string())
             });
         match parsed {
-            Ok(file) if file.schema_version == STEER_QUEUE_SCHEMA_VERSION && valid(&file.targets) => {
+            Ok(mut file) if file.schema_version == STEER_QUEUE_SCHEMA_VERSION && valid(&file.targets) => {
+                let committed = self.load_committed();
+                if !committed.is_empty() {
+                    for target in &mut file.targets {
+                        target.pending.retain(|item| !committed.contains(&item.id));
+                    }
+                    file.targets
+                        .retain(|target| !target.pending.is_empty() || !target.delivered.is_empty());
+                }
                 Ok(file.targets)
             }
             Ok(_) => Err(self.disable("invalid snapshot")),
             Err(err) => Err(self.disable(&err)),
+        }
+    }
+
+    fn committed_path(&self) -> PathBuf {
+        self.state_dir.join("steer_committed.json")
+    }
+
+    /// Persist accepted steer IDs independently of `steer_queue.lock` when a
+    /// post-acceptance save fails, so a crash before the next transaction never
+    /// replays already-accepted instructions on restart.
+    pub(super) fn record_committed(&self, ids: &[String]) {
+        if ids.is_empty() || self.disabled.load(Ordering::SeqCst) {
+            return;
+        }
+        if ensure_dir_no_reparse(&self.state_dir).is_err() {
+            return;
+        }
+        let path = self.committed_path();
+        let Ok(_lock) = crate::storage::store_lock(&path.with_extension("lock")) else {
+            return;
+        };
+        let mut all = self.load_committed_unlocked();
+        all.extend(ids.iter().cloned());
+        if let Ok(bytes) = serde_json::to_vec(&all) {
+            let _ = atomic(&path, &bytes, None);
+        }
+    }
+
+    fn load_committed_unlocked(&self) -> HashSet<String> {
+        let path = self.committed_path();
+        if !matches!(regular_exists_no_follow(&path), Ok(true)) {
+            return HashSet::new();
+        }
+        read(&path, 256 * 1024)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<HashSet<String>>(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn load_committed(&self) -> HashSet<String> {
+        let path = self.committed_path();
+        if !matches!(regular_exists_no_follow(&path), Ok(true)) {
+            return HashSet::new();
+        }
+        let Ok(_lock) = crate::storage::store_lock(&path.with_extension("lock")) else {
+            return HashSet::new();
+        };
+        self.load_committed_unlocked()
+    }
+
+    fn clear_committed(&self, remaining_pending: &HashSet<&str>) {
+        let path = self.committed_path();
+        if !matches!(regular_exists_no_follow(&path), Ok(true)) {
+            return;
+        }
+        let Ok(_lock) = crate::storage::store_lock(&path.with_extension("lock")) else {
+            return;
+        };
+        let mut all = self.load_committed_unlocked();
+        all.retain(|id| remaining_pending.contains(id.as_str()));
+        if all.is_empty() {
+            let _ = std::fs::remove_file(&path);
+        } else if let Ok(bytes) = serde_json::to_vec(&all) {
+            let _ = atomic(&path, &bytes, None);
         }
     }
 
@@ -144,7 +216,13 @@ impl SteerJournal {
         if bytes.len() > MAX_STEER_QUEUE_FILE_BYTES {
             return Err("steer queue snapshot too large".to_owned());
         }
-        atomic(&path, &bytes, None).map_err(|err| err.to_string())
+        atomic(&path, &bytes, None).map_err(|err| err.to_string())?;
+        let remaining_pending: HashSet<&str> = targets
+            .iter()
+            .flat_map(|t| t.pending.iter().map(|i| i.id.as_str()))
+            .collect();
+        self.clear_committed(&remaining_pending);
+        Ok(())
     }
 }
 

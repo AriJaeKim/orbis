@@ -37174,12 +37174,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           } else uncertain();
           return false;
         }
+        if (turn?.acceptedSteers?.has(steer.id)) {
+          setSteerState("accepted by Codex");
+          if (sq) sq.trackSteer(promptId, threadKey, steer.id);
+          return true;
+        }
         if (data.delivery === "next_turn") {
           keepAsFollowUp(STEER_STATE_FOLLOW_UP, steer.id);
           return true;
         }
-        if (turn?.acceptedSteers?.has(steer.id)) setSteerState("accepted by Codex");
-        else if (turn) (turn.steerLabels ??= new Map()).set(steer.id, setSteerState);
+        if (turn) (turn.steerLabels ??= new Map()).set(steer.id, setSteerState);
         if (sq) sq.trackSteer(promptId, threadKey, steer.id);
         return true;
       }).catch(uncertain);
@@ -64808,7 +64812,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   if (window.customElements && !window.customElements.get("fw-local-image")) {
     window.customElements.define("fw-local-image", class extends window.HTMLElement {
       connectedCallback() {
-        if (this.querySelector(".fw-media-thumb")) return;
+        if (this.querySelector(".fw-media-thumb, .fw-media-retry")) return;
         const alt = this.textContent;
         this.textContent = "";
         if (!window.fwThreadMedia?.append(this, this.dataset.path, alt)) this.textContent = alt;

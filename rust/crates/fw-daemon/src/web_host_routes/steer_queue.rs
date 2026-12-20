@@ -509,11 +509,15 @@ impl SteerReservation {
             Ok(())
         });
         if committed.is_err() {
-            // The provider already owns these messages. Keep the lease and
-            // retry only the disk removal on the next queue access. Returning
-            // accepted input to the queue here would resend it in this turn.
+            // The provider already owns these messages. Keep the lease, record
+            // a durable committed tombstone so a crash never replays them, and
+            // retry the queue removal on the next queue access.
+            let ids: Vec<String> = self.items.iter().map(|item| item.id.clone()).collect();
+            if let Some(journal) = self.queue.journal.as_ref() {
+                journal.record_committed(&ids);
+            }
             let mut local = self.queue.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            local.pending_removals.extend(self.items.iter().map(|item| item.id.clone()));
+            local.pending_removals.extend(ids);
         }
         std::mem::take(&mut self.items)
     }

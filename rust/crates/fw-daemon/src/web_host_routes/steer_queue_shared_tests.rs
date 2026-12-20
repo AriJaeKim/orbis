@@ -238,6 +238,26 @@ fn provider_acceptance_retries_the_save_without_resending_the_instruction() {
 }
 
 #[test]
+fn provider_acceptance_crash_after_failed_save_does_not_replay_on_restart() {
+    let root = temp_root("steer-commit-crash");
+    let queue = Arc::new(PromptSteerQueue::durable(&root));
+    let first = queue
+        .enqueue("thread", "already accepted before crash", Utc::now())
+        .unwrap()
+        .0;
+    let live = queue.reserve_live("prompt", Some("thread")).unwrap();
+    let guard = crate::storage::store_lock(&root.join("steer_queue.lock")).unwrap();
+    let accepted = live.commit();
+    assert_eq!(accepted, vec![first]);
+    // Simulate process crash before any subsequent transaction can retry the save.
+    drop(queue);
+    drop(guard);
+    let restarted = Arc::new(PromptSteerQueue::durable(&root));
+    assert!(restarted.claim("thread").is_empty());
+    assert!(restarted.reserve_live("prompt", Some("thread")).is_none());
+}
+
+#[test]
 fn a_written_instruction_bypasses_the_idle_hint_even_with_identical_metadata() {
     let root = temp_root("steer-idle-hint");
     let queue = Arc::new(PromptSteerQueue::durable(&root));

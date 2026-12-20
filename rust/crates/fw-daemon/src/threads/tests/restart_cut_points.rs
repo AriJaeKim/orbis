@@ -204,6 +204,30 @@ fn delegate_retry_after_event_before_envelope_writes_one_event() {
 }
 
 #[test]
+fn delegate_scheduled_event_recovers_even_when_child_thread_is_missing() {
+    let mut f = Fixture::new();
+    f.delegate(CHILD, Some("synthetic-workspace".into()));
+    let path = f.store.delegate_path(CHILD).unwrap();
+    let working = fs::read(&path).unwrap();
+    f.boot();
+    let done = f.store.get_delegate(CHILD).unwrap();
+    let target = done.restart_continuation.as_ref().unwrap().thread_id.clone();
+    // Simulate missing recovery child transcript + unpersisted delegate envelope.
+    let _ = fs::remove_file(f.store.thread_path(&target).unwrap());
+    let _ = fs::remove_file(f.store.messages_path(&target));
+    fs::write(&path, &working).unwrap();
+    f.boot();
+    let recovered = f.store.get_delegate(CHILD).unwrap();
+    assert_eq!(recovered.restart_continuation, done.restart_continuation);
+    assert_eq!(f.store.get_thread(&target).unwrap().messages.len(), 1);
+    let page = Journal::open(&f.root)
+        .unwrap()
+        .events(0, 500, Some(&target))
+        .unwrap();
+    assert_eq!(page["events"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn delegate_envelope_retry_preserves_a_recorded_hold_after_settings_change() {
     let mut f = Fixture::new();
     f.delegate(CHILD, Some("synthetic-workspace".into()));

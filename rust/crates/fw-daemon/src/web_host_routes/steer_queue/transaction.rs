@@ -50,11 +50,16 @@ impl SteerQueueInner {
         }
         // Never let a missing file or an older writer orphan a live handoff.
         for (key, bucket) in &self.buckets {
-            if !bucket.in_flight.is_empty()
+            let expected_in_flight = bucket
+                .in_flight
+                .iter()
+                .filter(|item| !self.pending_removals.contains(&item.id))
+                .count();
+            if expected_in_flight > 0
                 && current
                     .buckets
                     .get(key)
-                    .is_none_or(|next| next.in_flight.len() != bucket.in_flight.len())
+                    .is_none_or(|next| next.in_flight.len() != expected_in_flight)
             {
                 return Err(UNAVAILABLE);
             }
@@ -129,7 +134,7 @@ impl PromptSteerQueue {
         let value = change(&mut staged)?;
         if let Some(before) = previous {
             let after = staged.snapshot();
-            if before != after {
+            if before != after || retry {
                 journal.save(&guard, &after).map_err(unavailable)?;
             }
         }
