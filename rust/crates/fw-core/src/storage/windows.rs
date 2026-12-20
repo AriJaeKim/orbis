@@ -221,7 +221,7 @@ pub(super) fn host() -> Option<String> {
         (now - uptime) as u64 / 10
     ))
 }
-fn final_path<'a>(file: &File, path: &'a mut [u16]) -> Option<&'a [u16]> {
+fn final_path_len(file: &File, path: &mut [u16]) -> Option<usize> {
     let capacity = u32::try_from(path.len()).ok()?;
     // SAFETY: file owns the handle and capacity is the writable slice length in UTF-16 units.
     let n = unsafe {
@@ -232,29 +232,47 @@ fn final_path<'a>(file: &File, path: &'a mut [u16]) -> Option<&'a [u16]> {
             VOLUME_NAME_DOS,
         )
     };
-    (n != 0 && n < capacity).then(|| &path[..n as usize])
+    (n != 0).then_some(n as usize)
 }
 
 /// Compare the handle's normalized DOS path exactly, without reopening the name.
 pub fn file_path_matches(file: &File, expected: &Path) -> bool {
     let mut buffer = vec![0u16; expected.as_os_str().len() + 1];
-    final_path(file, &mut buffer)
-        .is_some_and(|name| expected.as_os_str().encode_wide().eq(name.iter().copied()))
+    final_path_len(file, &mut buffer).is_some_and(|n| {
+        n < buffer.len() && expected.as_os_str().encode_wide().eq(buffer[..n].iter().copied())
+    })
 }
 
 pub(super) fn local(dir: &File, _: &Path) -> bool {
-    let mut path = vec![0u16; 32768];
-    let Some(name) = final_path(dir, &mut path) else {
+    const STACK_UNITS: usize = 512;
+    const MAX_UNITS: usize = 32768;
+    let mut path = [0u16; STACK_UNITS];
+    let Some(n) = final_path_len(dir, &mut path) else {
         return false;
     };
-    let path_str = String::from_utf16_lossy(name);
-    if !path_str
-        .strip_prefix(r"\\?\")
-        .is_some_and(|tail| tail.as_bytes().get(1) == Some(&b':'))
-    {
+    if n < path.len() {
+        // A mount point may need a trailing backslash before the NUL.
+        return local_volume(&path[..=n], &mut [0; STACK_UNITS + 1]);
+    }
+    // An insufficient buffer returns the required length including the NUL.
+    if n > MAX_UNITS {
         return false;
     }
-    let mut volume = vec![0u16; 32768];
+    let mut path = vec![0; n];
+    let Some(len) = final_path_len(dir, &mut path).filter(|&len| len < n) else {
+        return false;
+    };
+    local_volume(&path[..=len], &mut vec![0; MAX_UNITS])
+}
+
+fn local_volume(path: &[u16], volume: &mut [u16]) -> bool {
+    // Require a DOS drive prefix (\\?\X:), excluding UNC volumes.
+    const DOS_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    if !path.starts_with(&DOS_PREFIX) || path.get(5) != Some(&u16::from(b':')) {
+        return false;
+    }
+    // SAFETY: final_path_len succeeded with room for the terminator. The output
+    // buffer covers the path including its NUL and is initialized to zero.
     unsafe {
         GetVolumePathNameW(path.as_ptr(), volume.as_mut_ptr(), volume.len() as _) != 0
             && GetDriveTypeW(volume.as_ptr()) == 3
@@ -285,6 +303,16 @@ pub(super) fn start_time_s(pid: u32) -> Option<u64> {
         .filter(|&s| s > 0)
 }
 pub(super) fn dead(pid: u32) -> bool {
+    // A signaled process handle is definitive even when the exit code is STILL_ACTIVE.
+    let waitable = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if !waitable.is_null() {
+        let status = unsafe { WaitForSingleObject(waitable, 0) };
+        unsafe { CloseHandle(waitable) };
+        if status != WAIT_FAILED {
+            return status == WAIT_OBJECT_0;
+        }
+    }
+    // Restricted processes may allow limited queries but deny synchronization.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() {
         return io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32);
@@ -295,4 +323,16 @@ pub(super) fn dead(pid: u32) -> bool {
         CloseHandle(process);
         ended
     }
+}
+
+#[test]
+fn local_handles_paths_larger_than_stack_buffer() {
+    let base = std::env::temp_dir().join(format!("fw-volume-{}", std::process::id()));
+    std::fs::create_dir(&base).unwrap();
+    let deep = base.join("a".repeat(180)).join("b".repeat(180)).join("c".repeat(180));
+    std::fs::create_dir_all(&deep).unwrap();
+    let opened = open_verified_dir(&deep).unwrap();
+    assert_eq!(local(&opened.handle, &deep), local(&open_verified_dir(&base).unwrap().handle, &base));
+    drop(opened);
+    std::fs::remove_dir_all(base).unwrap();
 }

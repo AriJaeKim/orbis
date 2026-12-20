@@ -54,7 +54,7 @@ impl SlotRefill {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SlotRefillPolicy {
     pub enabled: bool,
     /// Normal target for each pool, counting local and remote work together.

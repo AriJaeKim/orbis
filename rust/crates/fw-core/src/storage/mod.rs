@@ -302,20 +302,24 @@ impl VerifiedDir {
         if name == keep || cfg!(windows) && name.to_uppercase() == keep.to_uppercase() {
             return Err(unsafe_path());
         }
-        if let Some(prior) = self.leaf(name)?
-            && prior.metadata()?.len() > limit
-        {
+        for rotated in [false, true] {
+            let mut file = self.open(name, Mode::Append)?;
+            if rotated || file.metadata()?.len() <= limit {
+                self.verify(name, &file)?;
+                return file.write_all(data);
+            }
+            let prior = platform::id(&file, false)?;
+            // Windows append handles deny delete sharing. Recheck identity after reopening.
+            drop(file);
             let current = self.open(name, Mode::Rotate)?;
-            if platform::id(&prior, false)? != platform::id(&current, false)? {
+            if prior != platform::id(&current, false)? {
                 return Err(unsafe_path());
             }
             self.leaf(keep)?;
             self.verify(name, &current)?;
             platform::rename(&self.handle, name, &current, keep)?;
         }
-        let mut file = self.open(name, Mode::Append)?;
-        self.verify(name, &file)?;
-        file.write_all(data)
+        unreachable!()
     }
 }
 fn sharing(e: &io::Error) -> bool {

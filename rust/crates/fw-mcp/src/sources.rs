@@ -457,6 +457,19 @@ fn handle_identity(file: &File) -> io::Result<(FileIdentity, bool)> {
     }
 }
 
+/// Cache only regular, identifiable files under the same no-link rules as read_bytes.
+pub(crate) fn cache_stamp(path: &Path, root: &Path) -> Option<(std::time::SystemTime, u64, u64, u64)> {
+    if !is_safe_under_root(path, root) {
+        return None;
+    }
+    let (id, regular) = stat_path_identity(path).ok()?;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !regular || id.index == 0 || !meta.is_file() {
+        return None;
+    }
+    Some((meta.modified().ok()?, meta.len(), id.volume, id.index))
+}
+
 fn is_transient_share_error(err: &io::Error) -> bool {
     if err.kind() == io::ErrorKind::PermissionDenied {
         return true;

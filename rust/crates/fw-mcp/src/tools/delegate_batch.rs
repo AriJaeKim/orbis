@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 
 use super::delegate_tools::{
-    execute, load_endpoint, parse_request, DELEGATE_TASK, MAX_DELEGATE_BATCH_SIZE, MAX_ID_BYTES,
+    execute, load_endpoint, parse_request, DelegateRequest, DELEGATE_TASK, MAX_DELEGATE_BATCH_SIZE, MAX_ID_BYTES,
     MAX_MODEL_BYTES, MAX_PROMPT_BYTES, MAX_PROVIDER_BYTES, MAX_WORKTREE_BYTES,
     MIN_DELEGATE_BATCH_SIZE, REQUEST_TIMEOUT_MS, SAFE_ID_PATTERN,
 };
@@ -92,7 +92,7 @@ fn generated_group_id() -> String {
 #[derive(Debug)]
 struct Item {
     label: Option<String>,
-    args: Map<String, Value>,
+    request: DelegateRequest,
 }
 
 /// Expand `args` into one single-delegate argument map per item, validating all of them.
@@ -153,8 +153,8 @@ fn expand(args: &Map<String, Value>, group_id: &str) -> Result<Vec<Item>, BadArg
                 single.insert(key.to_owned(), value.clone());
             }
         }
-        parse_request(DELEGATE_TASK, &single).map_err(|err| bad(index, &err.0))?;
-        expanded.push(Item { label, args: single });
+        let request = parse_request(DELEGATE_TASK, &single).map_err(|err| bad(index, &err.0))?;
+        expanded.push(Item { label, request });
     }
     Ok(expanded)
 }
@@ -201,8 +201,7 @@ pub fn handle_call_in(
     for (index, item) in items.iter().enumerate() {
         let receipt = match &endpoint {
             Ok(endpoint) => {
-                let request = parse_request(DELEGATE_TASK, &item.args)?;
-                let output = execute(endpoint, &request, timeout);
+                let output = execute(endpoint, &item.request, timeout);
                 accepted += usize::from(!output.is_error);
                 sub_receipt(index, item.label.as_deref(), &output)
             }

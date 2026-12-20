@@ -18,6 +18,7 @@ use crate::sources::{read_bytes, SourceState};
 use crate::strict_json::{parse_strict_bytes, redact_secrets, MAX_FILE_JSON_DEPTH};
 use crate::tools::rag_search::valid_bearer_token;
 use crate::tools::{append_only_annotations, read_only_annotations, BadArguments, ToolOutput};
+use super::byte_budget::serialized_len;
 use serde_json::{json, Map, Value};
 use std::ffi::OsString;
 use std::fmt;
@@ -701,14 +702,18 @@ pub fn handle_call(
     args: &Map<String, Value>,
     skill_dir: &Path,
 ) -> Result<ToolOutput, BadArguments> {
+    let request = parse_request(name, args)?;
     if name == DELEGATE_TASK {
-        parse_request(name, args)?;
         let run_id = std::env::var(super::delegate_lineage::RUN_ID_ENV).ok();
         if let Some(blocker) = super::delegate_lineage::worker_blocker(run_id.as_deref()) {
             return Ok(blocker);
         }
     }
-    handle_call_in(name, args, &resolve_daemon_dir(skill_dir))
+    let dir = resolve_daemon_dir(skill_dir);
+    if name == DELEGATE_TASK && super::delegate_batch::is_batch(args) {
+        return super::delegate_batch::handle_call_in(args, &dir);
+    }
+    Ok(dispatch(request, &dir))
 }
 
 /// Handle one `tools/call` for a delegate tool against an explicit `daemon_dir`.
@@ -720,16 +725,14 @@ pub fn handle_call_in(
     if name == DELEGATE_TASK && super::delegate_batch::is_batch(args) {
         return super::delegate_batch::handle_call_in(args, daemon_dir);
     }
-    let request = parse_request(name, args)?;
-    let endpoint = match load_endpoint(daemon_dir) {
-        Ok(endpoint) => endpoint,
-        Err(reason) => return Ok(failure(request.tool(), reason, None, None, "")),
-    };
-    Ok(execute(
-        &endpoint,
-        &request,
-        Duration::from_millis(REQUEST_TIMEOUT_MS),
-    ))
+    Ok(dispatch(parse_request(name, args)?, daemon_dir))
+}
+
+fn dispatch(request: DelegateRequest, daemon_dir: &Path) -> ToolOutput {
+    match load_endpoint(daemon_dir) {
+        Ok(endpoint) => execute(&endpoint, &request, Duration::from_millis(REQUEST_TIMEOUT_MS)),
+        Err(reason) => failure(request.tool(), reason, None, None, ""),
+    }
 }
 
 /// Run a validated request against a loopback endpoint and build the MCP payload.
@@ -823,10 +826,6 @@ fn redact_value(value: Value, token: &str) -> Value {
         ),
         other => other,
     }
-}
-
-fn serialized_len(value: &Value) -> usize {
-    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
 }
 
 /// Largest array directly under `value` (or `value` itself), for trimming oversized payloads.

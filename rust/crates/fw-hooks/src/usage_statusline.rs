@@ -255,9 +255,18 @@ where
             }
         }
     }
-    atomic_write_meter(&path, &Value::Object(obj))?;
+    // Statusline invocations are separate processes. Use the previous successful
+    // write as the sweep marker so frequent writes cannot postpone cleanup.
+    const SWEEP_INTERVAL_S: f64 = 3600.0;
+    let hour = |t: f64| (t / SWEEP_INTERVAL_S).floor();
+    let due = old.get("written_at").and_then(parse_number_lenient)
+        .is_none_or(|previous| hour(previous) != hour(round_ties_even(now, 3)));
+    let result = atomic_write_meter(&path, &Value::Object(obj));
     drop(_guard);
-    sweep_temps(&daemon_dir, now);
+    if due || result.is_err() {
+        sweep_temps(&daemon_dir, now);
+    }
+    result?;
     Ok(true)
 }
 
@@ -308,6 +317,22 @@ mod provenance_tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn sweep_runs_on_hour_change_only() {
+        let skill = temp_skill();
+        let data = json!({"rate_limits": {"five_hour": {"used_percentage": 42}}});
+        let save_at = |now| save_with_clock(data.as_object().unwrap(), &skill, || now, LOCK_WAIT);
+        let start = (now_unix() / 3600.0).ceil() * 3600.0 + 600.0;
+        assert!(save_at(start).unwrap());
+        let stale = skill.join("daemon").join(format!("{METER_FILE}.orphan.tmp"));
+        fs::write(&stale, b"").unwrap();
+        assert!(save_at(start + 1.0).unwrap());
+        assert!(stale.exists());
+        assert!(save_at(start + 3600.0).unwrap());
+        assert!(!stale.exists());
+        let _ = fs::remove_dir_all(skill);
     }
 
     #[test]
