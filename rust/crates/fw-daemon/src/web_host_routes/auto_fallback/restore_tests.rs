@@ -559,3 +559,146 @@ fn auto_loopback_checks_selected_window_before_handoff() {
     assert!(profile.runtime.restored_bookmark_sha.is_none());
     assert_eq!(saved.unwrap().bookmark.summary, text);
 }
+
+#[test]
+fn explicit_local_auto_model_checks_real_endpoint_before_receipt() {
+    use crate::threads::bookmark::ThreadBookmarkSaveRequest;
+    use crate::threads::ThreadKey;
+    let root = crate::storage::tests::TempDir::new("explicit-default");
+    let cfg = WebHostConfig::new().with_prompt_threads(Arc::new(Mutex::new(ThreadStore::open(root.path()).unwrap())));
+    let store = ThreadStore::open(root.path()).unwrap();
+    let now = Utc::now();
+    let id = "small-endpoint";
+    let model = "small-local";
+    store.create_thread(crate::threads::NewThread {
+        id: Some(id.into()), title: id.into(), provider: "bonsai".into(), model: "auto".into(), project_id: None,
+    }, now).unwrap();
+    store.registry.ingest_discovered_models("bonsai", [(model, crate::model_registry::Capabilities {
+        context_window_tokens: Some(4096), ..Default::default()
+    })], now).unwrap();
+    let key = ThreadKey::parse(id).unwrap();
+    let save: ThreadBookmarkSaveRequest = serde_json::from_value(json!({"summary":"x".repeat(3000)})).unwrap();
+    store.save_bookmark(&key, save.into(), now).unwrap();
+    let transport = MockHarnessTransport::ok("unexpected", model);
+    let runner = NativeHarnessRunner::new(transport.clone(), Arc::new(MapSecretProvider::new()));
+    let exec = HarnessPromptExecutor::loopback_only(
+        vec![LoopbackPromptEndpoint::new("bonsai", "http://127.0.0.1:8089", model)], Arc::new(runner),
+    );
+    let cfg = cfg.with_prompt_executor(Arc::new(exec));
+    let snap = Snapshot { status: &json!({}), providers: &json!({"bonsai":{"enabled":true}}) };
+    let body = json!({"prompt":"next","thread_id":id,"record_in_thread":true,"provider":"bonsai"});
+    let resp = respond_api_prompt(None, body.to_string().as_bytes(), &snap, Some(&cfg), now);
+    assert_eq!(resp.status, 413, "{}", String::from_utf8_lossy(&resp.body));
+    assert!(String::from_utf8_lossy(&resp.body).contains("protected_context_too_large"));
+    assert!(transport.captured_bodies.lock().unwrap().is_empty());
+    assert!(store.get_thread(id).unwrap().messages.is_empty());
+    let (profile, bookmark) = store.load_bookmark_with_profile(&key).unwrap();
+    assert!(profile.runtime.restored_bookmark_sha.is_none());
+    assert_eq!(bookmark.unwrap().bookmark.summary.len(), 3000);
+}
+
+
+struct Cloud;
+impl CliPromptRunner for Cloud {
+    fn run_prompt(&self, req: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+        if req.provider == "gemini" {
+            return Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()));
+        }
+        assert_eq!(req.provider, "codex");
+        assert!(req.history.iter().any(|m| m.pinned && m.content.len() == 3000));
+        Ok(PromptExecutionOutput {
+            reply: "cloud".into(), provider: "codex".into(), model: "gpt-6.3-astra".into(), latency_ms: None,
+        })
+    }
+}
+
+fn small_pool(
+    source: &auto_fallback::RestoreSource,
+    larger: bool,
+) -> (HarnessPromptExecutor, Arc<MockHarnessTransport>) {
+    let transport = MockHarnessTransport::ok("received", if larger { "large" } else { "small" });
+    let runner = NativeHarnessRunner::new(transport.clone(), Arc::new(MapSecretProvider::new()));
+    let mut endpoints = Vec::new();
+    for (provider, model, window, url) in [
+        ("bonsai", "small", 4096, "http://127.0.0.1:8089"),
+        ("qwen4", "large", 32768, "http://127.0.0.1:8096"),
+    ] {
+        source.store.lock().unwrap().registry.ingest_discovered_models(provider, [
+            (model, crate::model_registry::Capabilities { context_window_tokens: Some(window), ..Default::default() })
+        ], fixed_now()).unwrap();
+        endpoints.push(LoopbackPromptEndpoint::new(provider, url, model));
+        if !larger { break; }
+    }
+    (HarnessPromptExecutor::loopback_only(endpoints, Arc::new(runner)).with_cli_runner(Arc::new(Cloud)), transport)
+}
+
+#[test]
+fn auto_pin_checks_each_endpoint_then_only_eligible_cloud() {
+    for (larger, cloud) in [(false, false), (true, false), (false, true)] {
+        let dir = crate::storage::tests::TempDir::new("auto-pin");
+        let (mut source, _) = source(&dir, 32768);
+        source.provider = "auto".into();
+        let (exec, transport) = small_pool(&source, larger);
+        let mut ctx = context(cloud);
+        ctx.restore = Some(source);
+        ctx.policy.allowed_providers = vec!["local".into()];
+        if cloud {
+            ctx.policy.allowed_providers.push("cloud".into());
+            ctx.requested_model = Some("gpt-6.3-astra".into());
+        }
+        let mut req = request();
+        req.provider = "auto".into();
+        req.model = None;
+        req.history.push(ChatMessage { pinned: true, ..ChatMessage::user("x".repeat(3000)) });
+        let result = dispatch_auto(&exec, &req, None, ctx, &mut || {}).map(|r| r.output.provider).map_err(|r| r.error);
+        assert_eq!(result, match (larger, cloud) {
+            (true, _) => Ok("qwen4".into()),
+            (_, true) => Ok("codex".into()),
+            _ => Err(PromptError::InvalidInput("protected_context_too_large".into())),
+        });
+        let captured = transport.captured_bodies.lock().unwrap();
+        assert_eq!(captured.len(), usize::from(larger));
+        if larger {
+            assert!(captured[0].contains("large") && captured[0].contains(&"x".repeat(3000)));
+        }
+    }
+}
+
+#[test]
+fn cloud_to_auto_requires_verified_checkpoint_only_for_overflowing_candidates() {
+    for mode in ["available", "disabled", "missing", "excluded", "larger"] {
+        let dir = crate::storage::tests::TempDir::new("auto-checkpoint");
+        let (mut source, save) = source(&dir, 32768);
+        let (exec, transport) = small_pool(&source, mode == "larger");
+        match mode {
+            "disabled" => source.store.lock().unwrap().set_context_policy(crate::context_policy::ContextPolicy {
+                auto_restore_enabled: false, ..Default::default()
+            }).map(|_| ()).unwrap(),
+            "missing" | "larger" => source.id = "another-thread".into(),
+            "excluded" => save("review embeddings"),
+            _ => {}
+        }
+        let mut ctx = context(false);
+        ctx.restore = Some(source);
+        ctx.policy.allowed_providers = vec!["local".into()];
+        let mut req = request();
+        req.history.push(ChatMessage::user("x".repeat(8192)));
+        let result = dispatch_auto(&exec, &req, None, ctx, &mut || {}).map(|r| r.output.provider).map_err(|r| r.error);
+        let captured = transport.captured_bodies.lock().unwrap();
+        match mode {
+            "available" => {
+                assert_eq!(result, Ok("bonsai".into()));
+                assert!(captured[0].contains("continue from the last test"));
+                assert!(!captured[0].contains("xxxx"));
+            }
+            "larger" => {
+                assert_eq!(result, Ok("qwen4".into()));
+                assert!(captured[0].contains(&"x".repeat(8192)));
+            }
+            _ => {
+                assert_eq!(result, Err(PromptError::Unavailable("fallback_context_unavailable".into())), "{mode}");
+                assert!(captured.is_empty());
+            }
+        }
+    }
+}

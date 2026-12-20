@@ -468,12 +468,6 @@
       "lineage_id": "rust/crates/fw-daemon/src/auto_policy.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/auto_router.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1518,
-      "lineage_id": "rust/crates/fw-daemon/src/auto_router.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-daemon/src/colab_keepwarm.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1020,
@@ -532,12 +526,6 @@
       "advisory_until": "2027-03-31",
       "initial_lines": 1032,
       "lineage_id": "rust/crates/fw-daemon/src/harness_api.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/harness_api/tests.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 1575,
-      "lineage_id": "rust/crates/fw-daemon/src/harness_api/tests.rs",
       "mode": "advisory"
     },
     "rust/crates/fw-daemon/src/hook_timers.rs": {
@@ -834,11 +822,13 @@
     "desktop/src/components/timeline/timeline.css": "desktop/src/components/timeline/timeline.css",
     "desktop/src/prompterShell.ts": "desktop/src/prompterShell.ts",
     "desktop/src/threadsWorkspaceModel.ts": "desktop/src/threadsWorkspaceModel.ts",
+    "rust/crates/fw-daemon/src/auto_router.rs": "rust/crates/fw-daemon/src/auto_router.rs",
     "rust/crates/fw-daemon/src/coach_lessons.rs": "rust/crates/fw-daemon/src/coach_lessons.rs",
     "rust/crates/fw-daemon/src/colab_routes.rs": "rust/crates/fw-daemon/src/colab_routes.rs",
     "rust/crates/fw-daemon/src/context_policy.rs": "rust/crates/fw-daemon/src/context_policy.rs",
     "rust/crates/fw-daemon/src/dispatch_ledger.rs": "rust/crates/fw-daemon/src/dispatch_ledger.rs",
     "rust/crates/fw-daemon/src/dynamic_rag.rs": "rust/crates/fw-daemon/src/dynamic_rag.rs",
+    "rust/crates/fw-daemon/src/harness_api/tests.rs": "rust/crates/fw-daemon/src/harness_api/tests.rs",
     "rust/crates/fw-daemon/src/live_routes.rs": "rust/crates/fw-daemon/src/live_routes.rs",
     "rust/crates/fw-daemon/src/model_catalog_routes.rs": "rust/crates/fw-daemon/src/model_catalog_routes.rs",
     "rust/crates/fw-daemon/src/modular_choices.rs": "rust/crates/fw-daemon/src/modular_choices.rs",

@@ -17,6 +17,7 @@ fn kv_cache_safety_never_mutates_system_prefix_and_enforces_byte_cap() {
         ChatMessage {
             pinned: false,
             verified_handoff: false,
+            generated_snapshot: false,
             role: ChatRole::System,
             content: static_system.to_owned(),
         },
@@ -24,6 +25,7 @@ fn kv_cache_safety_never_mutates_system_prefix_and_enforces_byte_cap() {
         ChatMessage {
             pinned: false,
             verified_handoff: false,
+            generated_snapshot: false,
             role: ChatRole::Assistant,
             content: prior_assistant.to_owned(),
         },

@@ -721,3 +721,39 @@ fn deferred_clear_cannot_be_replaced_at_the_next_threshold() {
     next.projection.unwrap().commit(&store).unwrap();
     assert_eq!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha, Some(first.content_sha256));
 }
+
+#[test]
+fn native_fresh_clear_checks_small_window_and_pre_clear_pin_isolation() {
+    for (pin, status, code) in [
+        ("p".repeat(2400), 413, "protected_context_too_large"),
+        ("Continue training embeddings".into(), 409, "ml_provider_excluded"),
+    ] {
+        let dir = crate::storage::tests::TempDir::new("native-clear-pin");
+        let store = ThreadStore::open(dir.path()).unwrap();
+        store.set_context_policy(ContextPolicy { auto_clear_threshold_tokens: Some(4000), ..policy() }).unwrap();
+        store.registry.ingest_discovered_models("bonsai", [(DEFAULT_BONSAI_MODEL, Capabilities {
+            context_window_tokens: Some(4096), ..Default::default()
+        })], Utc::now()).unwrap();
+        store.append_project_output("demo", "note", &pin, Some(json!({"pinned":true}))).unwrap();
+        let (_, mut thread) = store.append_project_output("demo", "status", "ready", None).unwrap();
+        let key = ThreadKey::parse(&thread.id).unwrap();
+        if status == 409 {
+            store.commit_auto_clear(thread.plan_clear("ready", Utc::now()).unwrap()).unwrap();
+            thread = store.get_thread(&thread.id).unwrap();
+            assert_ne!(store.thread_profile(&key).unwrap().bindings.ml_claude_excluded, Some(true));
+        }
+        let upstream = spawn_upstream(completion("unexpected", json!({})));
+        let service = Arc::new(HarnessService::from_config(config_for(&upstream.base_url, IO_TIMEOUT)));
+        let sessions = SessionService::without_runner(store.clone());
+        let body = json!({"target":"bonsai","model":DEFAULT_BONSAI_MODEL,"thread_id":thread.id,
+            "prompt":"next","used_tokens":if status == 413 {4100} else {100}});
+        let response = post_with_sessions(&service, Some(&sessions), body.to_string().as_bytes());
+        assert_eq!(response.status, status, "{}", String::from_utf8_lossy(&response.body));
+        assert!(String::from_utf8_lossy(&response.body).contains(code));
+        assert_eq!(store.get_thread(&thread.id).unwrap(), thread);
+        let (profile, saved) = store.load_bookmark_with_profile(&key).unwrap();
+        assert_eq!(saved.is_none(), status == 413);
+        assert!(profile.runtime.restored_bookmark_sha.is_none());
+        assert!(upstream.requests.lock().unwrap().is_empty());
+    }
+}

@@ -23,6 +23,9 @@ pub struct ChatMessage {
     /// Set only after validating the persisted boundary. Never trust a wire marker.
     #[serde(skip)]
     pub(crate) verified_handoff: bool,
+    /// Only audited automatic clears qualify for generated header handling.
+    #[serde(skip)]
+    pub(crate) generated_snapshot: bool,
     /// Pinned by persisted thread metadata, never by a request field.
     #[serde(skip)]
     pub(crate) pinned: bool,
@@ -50,6 +53,7 @@ impl ChatMessage {
             content: content.into(),
             pinned: false,
             verified_handoff: false,
+            generated_snapshot: false,
         }
     }
 
@@ -59,6 +63,7 @@ impl ChatMessage {
             content: content.into(),
             pinned: false,
             verified_handoff: false,
+            generated_snapshot: false,
         }
     }
 
@@ -68,6 +73,7 @@ impl ChatMessage {
             content: content.into(),
             pinned: false,
             verified_handoff: false,
+            generated_snapshot: false,
         }
     }
 }

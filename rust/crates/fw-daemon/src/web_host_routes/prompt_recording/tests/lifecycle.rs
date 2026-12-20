@@ -324,3 +324,33 @@ fn check_attachment_preflight(fresh_clear: bool) {
     assert_eq!(store.get_thread(id).unwrap().clear_events.len(), usize::from(fresh_clear));
     assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_some());
 }
+
+#[test]
+fn explicit_clean_clear_and_replay_allow_local_and_non_ml_cloud_models() {
+    for (provider, model) in [
+        ("bonsai", DEFAULT_BONSAI_MODEL), ("claude", "claude-opus-5-5"),
+        ("codex", "gpt-6.2-sol"), ("agy", "gemini-4-carbon"),
+    ] {
+        let (root, cfg, recorder) = fixture();
+        let store = ThreadStore::open(root.path()).unwrap();
+        let now = Utc::now();
+        let id = "ordinary-task";
+        store.create_thread(crate::threads::NewThread {
+            id: Some(id.into()), title: id.into(), provider: provider.into(), model: model.into(), project_id: None,
+        }, now).unwrap();
+        store.set_context_policy(ContextPolicy { auto_clear_threshold_tokens: Some(4000), ..Default::default() }).unwrap();
+        for content in ["history ".repeat(2100), "ready".into()] {
+            store.append_message(id, NewMessage {
+                id: None, role: "assistant".into(), content, finish_reason: None, partial: false,
+            }, now).unwrap();
+        }
+        let snap = Snapshot { status: &json!({}), providers: &json!({(provider):{"enabled":true,"models":[model]}}) };
+        for prompt in ["next", "continue"] {
+            let body = json!({"prompt":prompt,"thread_id":id,"record_in_thread":true,"provider":provider,"model":model});
+            let resp = respond_api_prompt(None, body.to_string().as_bytes(), &snap, Some(&cfg), now);
+            assert_eq!(resp.status, 200, "{provider} {prompt}: {}", String::from_utf8_lossy(&resp.body));
+            assert_eq!(store.get_thread(id).unwrap().clear_events.len(), 1);
+        }
+        assert_eq!(recorder.0.lock().unwrap().len(), 2);
+    }
+}

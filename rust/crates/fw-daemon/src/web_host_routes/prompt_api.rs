@@ -152,11 +152,17 @@ pub(super) fn respond_api_prompt_inner<'a>(
     }
 
     let prompt_context::PromptContext {
-        raw_prompt, evidence, core, original_len, history_messages,
+        raw_prompt, evidence, core, original_len, mut history_messages,
     } = match prompt_context::apply_context(&mut req, config) {
         Ok(context) => context,
         Err(response) => return response,
     };
+
+    // Admission verified the persisted boundary before exposing this flag.
+    if admission.generated_snapshot && let Some(snapshot) = history_messages.first_mut() {
+        snapshot.verified_handoff = true;
+        snapshot.generated_snapshot = true;
+    }
 
     if let Some(ids) = assignment {
         let provider = match select_project_provider(ids, req.provider.as_deref()) {
@@ -289,6 +295,14 @@ pub(super) fn respond_api_prompt_inner<'a>(
         Err(response) => return response,
     };
 
+    if auto_route_policy.is_none() && admission.recording.is_some()
+        && (is_local_provider(&resolved.provider) || resolved.provider == COLAB_PROVIDER)
+        && resolved.model.as_deref().is_none_or(|m| m.eq_ignore_ascii_case("auto"))
+        && let Some((provider, model)) = executor.loopback_default(&resolved.provider)
+    {
+        resolved.provider = provider.to_owned();
+        resolved.model = Some(model.to_owned());
+    }
     let mut explicit = match prompt_dispatch::explicit_policy(
         auto_route_policy.as_ref(), config, toggle_state.as_ref(), context_task, &raw_prompt, &resolved,
     ) {

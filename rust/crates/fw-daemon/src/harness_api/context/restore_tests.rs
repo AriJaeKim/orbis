@@ -255,3 +255,43 @@ fn corrupt_registry_cannot_expand_pending_native_restore() {
     assert_eq!(assemble().err().unwrap().status, 503);
     assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
 }
+
+#[test]
+fn generated_header_is_strict_and_only_fixed_notice_and_local_label_are_exempt() {
+    use crate::dispatch_eval::ml_isolation::handoff_has_ml;
+    let dir = crate::storage::tests::TempDir::new("snapshot-header");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let now = chrono::Utc::now();
+    let id = "clean-task";
+    store.create_thread(crate::threads::NewThread {
+        id: Some(id.into()), title: id.into(), provider: "bonsai".into(),
+        model: "auto".into(), project_id: None,
+    }, now).unwrap();
+    let (_, thread) = store.append_message(id, crate::threads::NewMessage {
+        id: None, role: "assistant".into(), content: "ready".into(), finish_reason: None, partial: false,
+    }, now).unwrap();
+    let plan = thread.plan_clear("ready", now).unwrap();
+    let text = plan.summary.clone();
+    assert!(!handoff_has_ml(&text, true), "{text}");
+    assert!(handoff_has_ml(&text, false));
+    for (from, to) in [
+        ("- Session: ", "- Session: training "),
+        ("- Thread: ", "- Thread: embeddings "),
+        ("- Working directory: ", "- Working directory: /rag/"),
+        ("- Provider: bonsai", "- Provider: qwen-unknown"),
+        ("- Written: ", "- Written: invalid "),
+        ("# Handoff snapshot", "# Handoff snapshot\nextra line"),
+        ("an idle Stop.", "an idle Stop. edited"),
+        ("> ready", "> ready\n> model routing"),
+    ] {
+        assert!(handoff_has_ml(&text.replace(from, to), true), "{from}");
+    }
+    store.commit_auto_clear(plan).unwrap();
+    let thread = store.get_thread(id).unwrap();
+    assert!(!recorded_ml_context(&store, &thread).unwrap());
+    let input = PromptBody { target: "bonsai".into(), model: "auto".into(), model_max_tokens: Some(4096), ..Default::default() };
+    let prefix = format!("Orbis frozen project context v1\n{}\nEnd frozen project context\n\n", "x".repeat(1850));
+    let err = assemble_thread_messages(&thread, Some(prefix), "next".into(), DEFAULT_THREAD_CONTEXT_BYTES,
+        &input, &store.context_policy().unwrap(), &store, now).err().unwrap();
+    assert_eq!(err.status, 413);
+}

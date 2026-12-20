@@ -1,5 +1,8 @@
 use super::*;
 mod lifecycle;
+mod recorded;
+pub(crate) use recorded::{recorded_history, recorded_ml_context};
+use recorded::snapshot_covers;
 mod receipts;
 #[cfg(test)]
 mod restore_tests;
@@ -14,54 +17,8 @@ pub(super) struct Assembly {
     pub projection: Option<Pending>,
 }
 
-pub(super) fn resolve_policy(
-    policy: &ContextPolicy,
-    input: &PromptBody,
-    registry: &crate::model_registry::ModelRegistry,
-    pending_restore: bool,
-) -> Result<(ContextPolicy, u64), Response> {
-    let profile = (policy.auto_compact_enabled || policy.auto_clear_enabled || policy.auto_restore_enabled)
-        .then(|| match registry.list() {
-            Err(_) if !pending_restore => Ok(Vec::new()),
-            result => result,
-        })
-        .transpose()
-        .map_err(|_| error(503, "registry_unavailable"))?
-        .and_then(|models| {
-            models.into_iter()
-                .find(|m| m.provider_id == crate::model_registry::catalog_provider(&input.target) && m.model_id == input.model)
-        });
-    let registered = profile.as_ref().and_then(|m| m.capabilities.context_window_tokens);
-    let capacity = match (input.model_max_tokens, registered) {
-        (Some(requested), Some(limit)) => requested.min(limit),
-        (Some(limit), None) | (None, Some(limit)) => limit,
-        _ => crate::handoff_budget::DEFAULT_CONTEXT_WINDOW,
-    };
-    let mut effective =
-        policy.effective_for_context(Some(&input.model), input.task, input.effort, capacity);
-    if effective.auto_compact_enabled
-        && effective.auto_compact_threshold_tokens.is_none()
-        && effective.auto_compact_threshold_pct == DEFAULT_AUTO_COMPACT_THRESHOLD_PCT
-        && effective.context_window_k_tokens.is_none()
-        && effective.auto_select_window != Some(false)
-        && let Some(limit) =
-            profile.and_then(|m| m.efficiency_profile.recommended_compact_threshold_tokens)
-        && (MIN_THRESHOLD_TOKENS..=MAX_THRESHOLD_TOKENS).contains(&limit)
-        && limit <= capacity
-        && (!matches!(effective.auto_clear_trigger, AutoClearTrigger::At95PctFull)
-            || u128::from(limit) * 100
-                < u128::from(capacity) * u128::from(AUTO_CLEAR_AT_95_THRESHOLD_PCT))
-        && effective
-            .auto_clear_threshold_tokens
-            .is_none_or(|clear| limit < clear)
-        && effective
-            .auto_clear_threshold_pct
-            .is_none_or(|pct| u128::from(limit) * 100 < u128::from(capacity) * u128::from(pct))
-    {
-        effective.auto_compact_threshold_tokens = Some(limit);
-    }
-    Ok((effective, capacity))
-}
+mod policy;
+pub(super) use policy::resolve_policy;
 
 /// Reserve the immutable system prefix before selecting or compacting history.
 pub(super) fn thread_system(
@@ -442,8 +399,8 @@ pub(super) fn assemble_thread_messages(
     let has_handoff = handoff_active || clear.is_some();
     if has_handoff && let Some((message, _, _)) = eligible.first_mut() {
         message.verified_handoff = true;
+        message.generated_snapshot = clear.is_some() || bookmark.first().is_some_and(|m| m.is_handoff_snapshot());
     }
-    let injected = restore.is_some();
     if let Some(content) = restore {
         // Share the reserved history slot with an existing clear snapshot.
         if has_handoff {
@@ -461,12 +418,12 @@ pub(super) fn assemble_thread_messages(
     );
     messages.extend(lookup);
     let restore_receipt = restore_sha.map(|sha| (sha, window));
-    if let Some((_, window)) = &restore_receipt {
-        // A restore receipt is committed before dispatch. Check the complete
-        // framed history here, even when clear and compaction are disabled.
-        let budget = crate::handoff_budget::restore_budget(
-            *window, &prompt, input.frozen_tokens * crate::handoff_budget::BYTES_PER_TOKEN, 0,
-        );
+    if let Some(limit) = clear.as_ref().map(|plan| plan.window_tokens)
+        .or_else(|| restore_receipt.as_ref().map(|(_, window)| *window))
+    {
+        let (prefix, _) = crate::frozen_context::split_cli(&messages);
+        let frozen = (prefix.len() as u64).max(input.frozen_tokens * crate::handoff_budget::BYTES_PER_TOKEN);
+        let budget = crate::handoff_budget::restore_budget(limit, &prompt, frozen, 0);
         crate::web_host_routes::trim_restore_history(&mut messages, budget)
             .map_err(|code| error(413, code))?;
     }
@@ -474,10 +431,10 @@ pub(super) fn assemble_thread_messages(
     // Auto is an intermediate placement request. Its worker or inline
     // dispatch enforces the concrete target after selection.
     let deferred_placement = input.recorded_web && input.target == "auto";
-    let generated = clear.is_some() || bookmark.first().is_some_and(|m| m.is_handoff_snapshot());
-    let local_snapshot = generated && !injected && crate::auto_router::is_local_provider(&input.target);
     if !deferred_placement && (profile.bindings.ml_claude_excluded == Some(true)
-        || messages.iter().any(|m| m.verified_handoff && handoff_has_ml(&m.content, local_snapshot)))
+        // Recorded web prompts inspect the full packet again after late Auto
+        // promotion. Native prompts have no later admission step.
+        || messages.iter().any(|m| (!input.recorded_web || m.verified_handoff) && m.has_ml_context()))
         && !crate::wake_inbox::mailbox::verified_binding(&input.target, &input.model) {
         return Err(error(409, "ml_provider_excluded"));
     }
@@ -503,140 +460,4 @@ pub(super) fn assemble_thread_messages(
 
 fn pinned(m: &crate::threads::ThreadMessage) -> bool {
     m.metadata.as_ref().is_some_and(|meta| meta["pinned"] == true || meta["protected"] == true)
-}
-
-// Only an audited automatic snapshot can omit its generated header (which
-// names the local provider and says "zero-LLM"). Inspect all quoted work,
-// and fail closed on unfamiliar formats, manual handoffs and new bundles.
-fn handoff_has_ml(text: &str, local_snapshot: bool) -> bool {
-    let payload = if local_snapshot {
-        text.split_once("\n## Last assistant message (excerpt)\n")
-            .map_or(text, |(_, excerpt)| excerpt)
-    } else {
-        text
-    };
-    crate::dispatch_eval::ml_isolation::marker(payload)
-}
-
-fn snapshot_covers(
-    v: &crate::threads::bookmark::VerifiedBookmark,
-    snapshot: Option<&crate::threads::ThreadMessage>,
-) -> bool {
-    snapshot.is_some_and(|m| {
-        v.bookmark.message_id.as_ref() == Some(&m.id)
-            && v.bookmark.summary == m.content
-            && v.is_summary_only()
-    })
-}
-
-/// Propagate the restriction before either inline selection or worker placement.
-pub(crate) fn recorded_ml_context(
-    store: &ThreadStore,
-    thread: &ThreadRecord,
-    effective_provider: &str,
-) -> Result<bool, Response> {
-    let policy = store.context_policy().map_err(|_| error(500, "context_policy_unavailable"))?;
-    let (profile, effective, verified) = lifecycle::load(store, thread, &policy)?;
-    if profile.bindings.ml_claude_excluded == Some(true) {
-        return Ok(true);
-    }
-    let (history, active) = thread.verified_history().map_err(|_| error(409, "invalid_handoff"))?;
-    if active && history.first().is_some_and(|m| {
-        let local_snapshot = m.is_handoff_snapshot() && crate::auto_router::is_local_provider(effective_provider);
-        handoff_has_ml(&m.content, local_snapshot)
-    }) {
-        return Ok(true);
-    }
-    let Some(v) = verified.as_ref().filter(|_| effective.auto_restore_enabled
-        && crate::threads::bookmark::bookmark_restore_state(&profile, verified.as_ref()).needs_restore)
-    else {
-        return Ok(false);
-    };
-    // A matching clear replays just the summary, without the bundle's thread key.
-    Ok(if active && snapshot_covers(v, history.first()) {
-        crate::dispatch_eval::ml_isolation::marker(&v.bookmark.summary)
-    } else {
-        crate::dispatch_eval::ml_isolation::marker(&v.prompt_context())
-    })
-}
-
-/// Apply the same policy to recorded web prompts before appending the current user turn.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn recorded_history(
-    store: &ThreadStore,
-    thread: &ThreadRecord,
-    request: &crate::web_host_routes::ResolvedPromptRequest,
-    raw_prompt: &str,
-    frozen_bytes: usize,
-    generation: &mut String,
-    pending: &mut Option<Pending>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<Option<Vec<ChatMessage>>, Response> {
-    let policy = store
-        .context_policy()
-        .map_err(|_| error(500, "context_policy_unavailable"))?;
-    *generation = crate::frozen_context::generation(thread);
-    let mut history_budget =
-        crate::web_host_routes::MAX_CLI_HISTORY_BYTES.saturating_sub(frozen_bytes);
-    let (profile, effective, verified) = lifecycle::load(store, thread, &policy)?;
-    {
-        let (history, active) = thread
-            .verified_history()
-            .map_err(|_| error(409, "invalid_handoff"))?;
-        if !active
-            && !(effective.auto_restore_enabled && crate::threads::bookmark::bookmark_restore_state(&profile, verified.as_ref()).needs_restore)
-            && ((!effective.auto_clear_enabled && !effective.auto_compact_enabled)
-                || history.is_empty())
-            // Short web history can omit protected messages. Rebuild from storage
-            // for pins and system instructions even when lifecycle actions are off.
-            && !history.iter().any(|m| pinned(m) || m.role == "system")
-            && !history.iter().any(receipts::is_output)
-            && !raw_prompt.starts_with("/receipt ")
-        {
-            return Ok(None);
-        }
-        // Reserve the verified manual handoff (at most MAX_SUMMARY_BYTES) separately
-        // so recent turns still fit. CLI formatting still bounds the final argv.
-        if active && !history[0].is_handoff_snapshot() {
-            history_budget += history[0].content.len();
-        }
-    }
-    if request.project.as_deref() != thread.project_id.as_deref()
-        && thread.messages.iter().any(receipts::is_output)
-    {
-        return Err(error(403, "tool_output_forbidden"));
-    }
-    let input = PromptBody {
-        prompt: raw_prompt.into(),
-        target: request.provider.clone(),
-        recorded_web: true,
-        frozen_tokens: (frozen_bytes as u64).div_ceil(crate::handoff_budget::BYTES_PER_TOKEN),
-        model: request
-            .model
-            .clone()
-            .unwrap_or_else(|| thread.model.clone()),
-        effort: request
-            .effort
-            .as_deref()
-            .and_then(|v| serde_json::from_value(json!(v)).ok()),
-        ..Default::default()
-    };
-    let mut assembly = assemble_thread_messages(
-        thread,
-        None,
-        request.prompt.clone(),
-        history_budget + request.prompt.len(),
-        &input,
-        &policy,
-        store,
-        now,
-    )?;
-    assembly.messages.pop();
-    if let Some(plan) = assembly.clear {
-        *generation = plan.at.to_rfc3339();
-        *pending = Some(Pending::Clear(Box::new(plan)));
-    } else {
-        *pending = assembly.projection;
-    }
-    Ok(Some(assembly.messages))
 }

@@ -1,5 +1,6 @@
 //! Re-evaluate the actual fallback target after selection, before transport.
 use super::*;
+use crate::auto_router::LoopbackHistory;
 use crate::handoff_budget::restore_budget;
 use crate::threads::{ThreadKey, profile::effective_policy};
 
@@ -11,6 +12,35 @@ pub(crate) struct RestoreSource {
 }
 
 impl ResolvedPromptRequest {
+    pub(in crate::web_host_routes) fn fit_loopback(
+        &mut self,
+        window: u64,
+        plan: &LoopbackHistory,
+    ) -> Result<(), PromptError> {
+        if matches!(plan, LoopbackHistory::Initial) {
+            return self.trim_for_restore(window).map_err(|code| PromptError::InvalidInput(code.into()));
+        }
+        let (prefix, history) = crate::frozen_context::split_cli(&self.history);
+        let budget = restore_budget(window, &self.prompt, prefix.len() as u64, self.attachments.len());
+        if cli_command_spec::history_bytes(history.iter()) <= budget {
+            return Ok(());
+        }
+        let LoopbackHistory::Verified(required) = plan else {
+            return Err(PromptError::Unavailable("fallback_context_unavailable".into()));
+        };
+        self.substitute(required, budget)
+    }
+
+    fn substitute(&mut self, required: &[ChatMessage], budget: usize) -> Result<(), PromptError> {
+        if cli_command_spec::protected_bytes(required) > budget {
+            return Err(PromptError::InvalidInput("protected_context_too_large".into()));
+        }
+        let (_, history) = crate::frozen_context::split_cli(&self.history);
+        self.history.truncate(self.history.len() - history.len());
+        self.history.extend_from_slice(required);
+        Ok(())
+    }
+
     pub(in crate::web_host_routes) fn trim_for_restore(&mut self, window: u64) -> Result<(), &'static str> {
         let (prefix, _) = crate::frozen_context::split_cli(&self.history);
         let budget = restore_budget(window, &self.prompt, prefix.len() as u64, self.attachments.len());
@@ -46,26 +76,36 @@ impl RestoreSource {
         };
         promote(policy, &mut req.model)?;
         let initial = self.provider == req.provider;
-        if req.history.is_empty() || (initial && !req.history.iter().any(|m| m.verified_handoff)) {
+        if req.history.is_empty() || (initial && !req.history.iter().any(ChatMessage::protected)) {
             return Ok(());
         }
         let global = store.context_policy().map_err(|_| unavailable())?;
         let effective = effective_policy(&global, Some(&profile)).effective_policy;
         let models = store.registry.list().map_err(|_| unavailable())?;
+        let (prefix, history) = crate::frozen_context::split_cli(&req.history);
+        let verified = verified.filter(|_| effective.auto_restore_enabled);
         if req.provider == "auto" {
+            policy.loopback_history = if initial {
+                LoopbackHistory::Initial
+            } else {
+                // Only an overflowing endpoint needs the bookmark. An ineligible
+                // bookmark must not disqualify a larger endpoint that fits as-is.
+                verified.as_ref().map(|v| replacement(history, v))
+                    .filter(|required| !required.iter().any(ChatMessage::has_ml_context))
+                    .map_or(LoopbackHistory::Unavailable, LoopbackHistory::Verified)
+            };
             // The executor can try several concrete endpoints for one Auto attempt.
             policy.restore_windows = models.into_iter().filter_map(|m| {
                 if !is_local_provider(&m.provider_id) && m.provider_id != COLAB_PROVIDER {
                     return None;
                 }
                 let window = m.capabilities.context_window_tokens?;
-                let limit = effective.effective_window_tokens(window).unwrap_or(window);
+                let limit = effective.effective_window_tokens(window).unwrap_or(window).min(window);
                 Some(((m.provider_id, m.model_id), limit))
             }).collect();
             return Ok(());
         }
         let provider = crate::model_registry::catalog_provider(&req.provider);
-        let (prefix, history) = crate::frozen_context::split_cli(&req.history);
         let budget_for = |model: Option<&str>| {
             let model = model?;
             let window = models
@@ -73,7 +113,7 @@ impl RestoreSource {
                 .find(|m| m.provider_id == provider && m.model_id == model)?
                 .capabilities
                 .context_window_tokens?;
-            let window = effective.effective_window_tokens(window).unwrap_or(window);
+            let window = effective.effective_window_tokens(window).unwrap_or(window).min(window);
             Some(restore_budget(window, &req.prompt, prefix.len() as u64, req.attachments.len()))
         };
         let Some(budget) = budget_for(req.model.as_deref()) else {
@@ -88,41 +128,41 @@ impl RestoreSource {
         if cli_command_spec::history_bytes(history.iter()) <= budget {
             return Ok(());
         }
-        let verified = verified
-            .filter(|_| effective.auto_restore_enabled)
-            .ok_or_else(unavailable)?;
-        let text = crate::harness_api::redact_text(&verified.prompt_context());
+        let required = replacement(history, &verified.ok_or_else(unavailable)?);
         req.inspect_outbound(policy);
-        if let Some(task) = &mut policy.task {
-            task.inspect_prompt(&text);
+        if required.iter().any(ChatMessage::has_ml_context)
+            && let Some(task) = &mut policy.task
+        {
+            task.touches_ml = Some(true);
         }
         promote(policy, &mut req.model)?;
         let budget = budget_for(req.model.as_deref()).unwrap_or(budget);
-        // Keep the frozen prefix, ordinary instructions and protected turns in order.
-        // Build separately so a rejected attempt leaves the original history untouched.
-        let mut required: Vec<_> = history.iter().filter(|m| m.protected()).cloned().collect();
-        let summary = verified.bookmark.summary.trim();
-        if !required.iter().any(|m| {
-            m.verified_handoff
-                // Assembly may append the complete digest-bearing bundle to a clear.
-                && (m.content.strip_suffix(&text)
-                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('\n'))
-                    || (verified.is_summary_only()
-                        && !summary.is_empty()
-                        && m.content.trim() == summary))
-        }) {
-            required.push(ChatMessage {
-                verified_handoff: true,
-                ..ChatMessage::assistant(text)
-            });
-        }
-        if cli_command_spec::protected_bytes(&required) > budget {
-            return Err(PromptError::InvalidInput(
-                "protected_context_too_large".into(),
-            ));
-        }
-        req.history.truncate(req.history.len() - history.len());
-        req.history.extend(required);
-        Ok(())
+        req.substitute(&required, budget)
     }
+}
+
+fn replacement(
+    history: &[ChatMessage],
+    verified: &crate::threads::bookmark::VerifiedBookmark,
+) -> Vec<ChatMessage> {
+    let text = crate::harness_api::redact_text(&verified.prompt_context());
+    // Keep the frozen prefix, ordinary instructions and protected turns in order.
+    // Build separately so a rejected attempt leaves the original history untouched.
+    let mut required: Vec<_> = history.iter().filter(|m| m.protected()).cloned().collect();
+    let summary = verified.bookmark.summary.trim();
+    if !required.iter().any(|m| {
+        m.verified_handoff
+            // Assembly may append the complete digest-bearing bundle to a clear.
+            && (m.content.strip_suffix(&text)
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('\n'))
+                || (verified.is_summary_only()
+                    && !summary.is_empty()
+                    && m.content.trim() == summary))
+    }) {
+        required.push(ChatMessage {
+            verified_handoff: true,
+            ..ChatMessage::assistant(text)
+        });
+    }
+    required
 }

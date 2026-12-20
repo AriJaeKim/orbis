@@ -409,6 +409,11 @@ pub(crate) fn is_cli_failure_detail(detail: &str) -> bool {
 
 /// Injectable backend that executes validated prompts for `POST /v1/prompt`.
 pub trait PromptExecutor: Send + Sync {
+    /// Concrete target used when an explicit local request omits its model.
+    fn loopback_default(&self, _provider: &str) -> Option<(&str, &str)> {
+        None
+    }
+
     /// Only argv-based prompt transports need the CLI handoff preflight.
     fn uses_cli_arguments(&self, _request: &ResolvedPromptRequest, _task_routed: bool) -> bool {
         false

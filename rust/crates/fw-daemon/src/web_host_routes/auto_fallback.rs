@@ -31,43 +31,8 @@ pub(crate) struct AutoFallbackFailure {
     pub(crate) attempts: Vec<PromptAttemptRecord>,
 }
 
-pub(super) fn format_candidate_label(provider: &str, model: Option<&str>) -> String {
-    match model.map(str::trim).filter(|m| !m.is_empty()) {
-        Some(m) => format!("{provider}/{m}"),
-        None => provider.to_owned(),
-    }
-}
-
-pub(super) fn loopback_model_override(requested_model: &Option<String>) -> Option<String> {
-    requested_model.clone().filter(|m| {
-        infer_provider_from_model(m).is_none_or(|p| is_local_provider(p) || p == "colab")
-    })
-}
-
-pub(super) fn model_for_fallback_provider(
-    selected_provider: &str,
-    selected_model: Option<String>,
-    requested_model: Option<&str>,
-) -> Option<String> {
-    match requested_model.and_then(infer_provider_from_model) {
-        Some(inferred) if inferred != selected_provider => selected_model,
-        Some(_) => requested_model.map(str::to_owned).or(selected_model),
-        None => selected_model.or_else(|| requested_model.map(str::to_owned)),
-    }
-}
-
-impl ResolvedPromptRequest {
-    // Preserve the original path and prompt signals when adding late steers, retrieval and history.
-    pub(crate) fn inspect_outbound(&self, policy: &mut AutoRoutePolicy) {
-        let task = policy.task.get_or_insert_with(|| {
-            DispatchEvalRequest::inferred(&policy.category, &[])
-        });
-        task.inspect_prompt(&self.prompt);
-        for message in &self.history {
-            task.inspect_prompt(&message.content);
-        }
-    }
-}
+mod candidates;
+pub(super) use candidates::{format_candidate_label, loopback_model_override, model_for_fallback_provider};
 
 pub(crate) fn dispatch_auto(
     executor: &dyn PromptExecutor,
@@ -234,7 +199,9 @@ pub(crate) fn dispatch_auto(
                 });
             }
             // A tool denial must not be retried through a different provider.
-            Err(err) if matches!(&err, PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_))
+            Err(err) if matches!(&err, PromptError::ForbiddenModel(_))
+                || matches!(&err, PromptError::InvalidInput(code)
+                    if current_req.provider != "auto" || code != "protected_context_too_large")
                 || matches!(&err, PromptError::Backend(code) if code == AGY_NEEDS_PERMISSION)
                 || steered =>
             {
