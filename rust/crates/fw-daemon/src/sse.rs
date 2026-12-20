@@ -1585,6 +1585,16 @@ pub fn stream_to_writer<W: Write>(
     config: StreamConfig,
     shutdown: Option<&AtomicBool>,
 ) -> StreamExit {
+    stream_with_probe(writer, subscription, config, shutdown, |_| false)
+}
+
+fn stream_with_probe<W: Write>(
+    writer: &mut W,
+    subscription: &mut EventSubscription,
+    config: StreamConfig,
+    shutdown: Option<&AtomicBool>,
+    disconnected: impl Fn(&mut W) -> bool,
+) -> StreamExit {
     if writer
         .write_all(&sse_handshake_response().to_bytes())
         .is_err()
@@ -1614,6 +1624,9 @@ pub fn stream_to_writer<W: Write>(
         if let Some(session) = &subscription.session {
             wait = wait.min(session.remaining());
         }
+        // Detect a departed reader without sending extra heartbeats or changing
+        // the activity clock. Publications still wake the condvar immediately.
+        wait = wait.min(Duration::from_millis(SHUTDOWN_POLL_INTERVAL_MS));
         let delivery = subscription.next_delivery(wait, shutdown);
         // Check after waking, before writing even a queued replay or lag frame.
         if subscription.session.as_mut().is_some_and(|s| s.revoked()) {
@@ -1630,6 +1643,9 @@ pub fn stream_to_writer<W: Write>(
             Delivery::Timeout => {
                 if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     return StreamExit::Shutdown;
+                }
+                if disconnected(writer) {
+                    return StreamExit::IoError;
                 }
                 let now = Instant::now();
                 if crate::http_guards::reserve_heartbeat(&mut last_activity, now, config.heartbeat_interval) {
@@ -1674,7 +1690,21 @@ pub fn serve_sse_stream(
     {
         return StreamExit::IoError;
     }
-    let exit = stream_to_writer(&mut stream, &mut subscription, config, shutdown);
+    let exit = stream_with_probe(&mut stream, &mut subscription, config, shutdown, |socket| {
+        // The SSE worker owns the socket. Restore blocking writes after each peek.
+        if socket.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let peek = socket.peek(&mut [0]);
+        socket.set_nonblocking(false).is_err()
+            || match peek {
+                Ok(n) => n == 0,
+                Err(e) => !matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ),
+            }
+    });
     let _ = stream.shutdown(std::net::Shutdown::Write);
     exit
 }

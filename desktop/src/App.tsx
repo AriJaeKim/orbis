@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import {
   api, OFFLINE, importAndReloadLicense, importedLicenseSnapshot, isLiveTauri, isOfflineError, keepSamePanels, loadReleasePanels,
   type LiveReleasePanels, type ReleasePanelsInput, type TokenEconomicsPayload,
@@ -163,7 +163,12 @@ export function applyLoadResult<T>(
   offlineEnv: boolean,
 ): LoadState<T> {
   if (result.status === "fulfilled") {
-    return { data: result.value, offline: null, error: null, errorCode: null };
+    // Native and browser reads both return JSON. Preserve identity on reconnect,
+    // but still clear old errors and let the runtime update receipt timestamps.
+    const same = previous && previous.offline === null && previous.data !== null
+      && (previous.data === result.value || JSON.stringify(previous.data) === JSON.stringify(result.value));
+    if (same && previous.error === null && previous.errorCode === null) return previous;
+    return { data: same ? previous.data : result.value, offline: null, error: null, errorCode: null };
   }
   const err = result.reason;
   if (offlineEnv && isOfflineError(err)) {
@@ -1327,7 +1332,7 @@ export function App(
                     onToggleMinimize={handleToggleMinimize}
                   />
                 }
-                detectedProvidersCard={<Providers loaded={providers} />}
+                detectedProvidersCard={<StableProviders loaded={providers} />}
                 savedProvidersCount={savedProviders.length}
                 savedProviderNotice={savedProviderNotice}
                 onAddProvider={() => setAddProviderOpen(true)}
@@ -1599,7 +1604,7 @@ export function Overview(props: {
         </div>
       )}
       <ProjectThreads projects={createdProjects} mode={mode} onOpen={onOpenProject} />
-      <GuideBanner
+      <StableGuideBanner
         snap={s}
         mode={mode}
         dismissed={guideDismissed}
@@ -2013,3 +2018,6 @@ export function ProjectThreads({ projects, mode, onOpen }: {
     </div>
   );
 }
+
+const StableProviders = memo(Providers);
+const StableGuideBanner = memo(GuideBanner);

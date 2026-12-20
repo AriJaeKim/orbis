@@ -231,6 +231,36 @@ describe("daemonApi", () => {
       }
     });
 
+    it("uses one native stream for over 64 idle reads and releases it after the last read", async () => {
+      vi.useFakeTimers();
+      invokeMock.mockReset().mockImplementation(async (command: string) => {
+        if (command === "daemon_close_events") return;
+        await new Promise(resolve => setTimeout(resolve, 5_000));
+        return { frames: [], last_event_id: "ep1-2", eof: false };
+      });
+      const onError = vi.fn();
+      const handle = startDaemonEventStream({ lastEventId: "ep1-2", onEvent: vi.fn(), onError });
+      try {
+        await vi.advanceTimersByTimeAsync(65 * 5_000);
+        const streamId = invokeMock.mock.calls[0][1].streamId;
+        expect(streamId).toBeTruthy();
+        expect(invokeMock).toHaveBeenCalledTimes(66);
+        for (const [command, args] of invokeMock.mock.calls) {
+          expect(command).toBe("daemon_poll_events");
+          expect(args).toMatchObject({ streamId, timeoutMs: 5_000, lastEventId: "ep1-2" });
+        }
+        handle.stop();
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(invokeMock).toHaveBeenCalledTimes(67);
+        expect(invokeMock).toHaveBeenLastCalledWith("daemon_close_events", { streamId });
+        expect(onError).not.toHaveBeenCalled();
+      } finally {
+        handle.stop();
+        invokeMock.mockReset();
+        vi.useRealTimers();
+      }
+    });
+
     it("tracks Last-Event-ID across loopback stream polls and surfaces errors", async () => {
       const received: ParsedSseEvent[] = [];
       let calls = 0;

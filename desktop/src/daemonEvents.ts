@@ -72,6 +72,7 @@ export interface ParsedSseEvent {
 }
 
 export interface PollDaemonEventsOptions {
+  streamId?: string;
   lastEventId?: string | null;
   maxEvents?: number;
   timeoutMs?: number;
@@ -79,6 +80,7 @@ export interface PollDaemonEventsOptions {
 
 export function pollDaemonEvents(options: PollDaemonEventsOptions = {}): Promise<SsePollResult> {
   return invoke<SsePollResult>("daemon_poll_events", {
+    ...(options.streamId ? { streamId: options.streamId } : {}),
     lastEventId: options.lastEventId ?? null,
     maxEvents: options.maxEvents ?? null,
     timeoutMs: options.timeoutMs ?? null,
@@ -281,6 +283,17 @@ export function startDaemonEventStream(options: DaemonEventStreamOptions): Daemo
   let active = true;
   let cursor: string | null = options.lastEventId ?? null;
   const pollFn = options.poll ?? pollDaemonEvents;
+  // Keep the native socket across bounded IPC reads. A restarted pump owns a
+  // different slot key so late cleanup cannot close its replacement.
+  const streamId = options.poll ? undefined : crypto.randomUUID();
+  const close = async () => {
+    if (!streamId) return;
+    try {
+      await invoke("daemon_close_events", { streamId });
+    } catch {
+      // The native window may already have shut down.
+    }
+  };
 
   let attempt = 0;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -289,9 +302,10 @@ export function startDaemonEventStream(options: DaemonEventStreamOptions): Daemo
       try {
         const requestedCursor = cursor;
         const res = await pollFn({
+          streamId,
           lastEventId: requestedCursor,
           maxEvents: options.maxEvents,
-          timeoutMs: options.timeoutMs,
+          timeoutMs: options.timeoutMs ?? 5_000,
         });
         if (!active) break;
         let delivered = false;
@@ -342,10 +356,14 @@ export function startDaemonEventStream(options: DaemonEventStreamOptions): Daemo
         if (active && needsSnapshot) options.onResnapshot?.();
         if (delivered) attempt = 0;
       } catch (err) {
+        if (active && streamId) await close();
         if (!active) break;
         retryTimer = setTimeout(() => void pump(), backoffCapMs(attempt++));
         options.onError?.(err);
         break;
+      } finally {
+        // Wait for any in-flight open/read to settle before releasing its slot.
+        if (!active) void close();
       }
     }
   };

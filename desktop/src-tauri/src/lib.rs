@@ -596,11 +596,28 @@ async fn daemon_harness_prompt(payload: serde_json::Value) -> Result<serde_json:
 
 #[tauri::command]
 async fn daemon_poll_events(
+    events: tauri::State<'_, daemon_client::EventStream>,
+    stream_id: Option<String>,
     last_event_id: Option<String>,
     max_events: Option<usize>,
     timeout_ms: Option<u64>,
 ) -> Result<daemon_client::SsePollResult, daemon_client::DaemonClientError> {
-    blocking_daemon(move |api| daemon_client::poll_events(api, last_event_id.as_deref(), max_events, timeout_ms)).await
+    let events = events.inner().clone();
+    blocking_daemon(move |api| match stream_id {
+        Some(id) => events.poll(id, api, last_event_id.as_deref(), max_events, timeout_ms),
+        None => daemon_client::poll_events(api, last_event_id.as_deref(), max_events, timeout_ms),
+    }).await
+}
+
+#[tauri::command]
+async fn daemon_close_events(
+    events: tauri::State<'_, daemon_client::EventStream>,
+    stream_id: String,
+) -> Result<(), daemon_client::DaemonClientError> {
+    let events = events.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || events.close(&stream_id))
+        .await
+        .map_err(|_| daemon_client::DaemonClientError::new(daemon_client::DaemonErrorCode::Unconfigured))
 }
 
 #[tauri::command]
@@ -688,6 +705,7 @@ async fn export_diagnostics_bundle() -> Result<DiagnosticsExport, ShellError> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(daemon_client::EventStream::default())
         .invoke_handler(tauri::generate_handler![
             get_dashboard_snapshot,
             get_daemon_live_view,
@@ -710,6 +728,7 @@ pub fn run() {
             daemon_upload_attachment,
             daemon_read_image,
             daemon_poll_events,
+            daemon_close_events,
             daemon_get_toggles,
             daemon_patch_toggles,
             daemon_get_fleet_peers,
