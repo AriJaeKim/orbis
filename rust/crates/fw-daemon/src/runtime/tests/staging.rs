@@ -34,6 +34,35 @@ fn staging_default_http_port_never_collides_with_production_default() {
 }
 
 #[test]
+fn web_dashboard_is_per_run_and_serves_first_run_without_a_config() {
+    let root = temp_root("web-first-run");
+    let dir = root.join("daemon");
+    fs::create_dir_all(&dir).unwrap();
+    let mut args = RunOverrides { web: true, ..Default::default() };
+    let opts = Options::for_run(&dir, &args).unwrap();
+    assert_eq!(opts.http.port, 39180);
+    assert!(opts.http.enabled && opts.web_host.enabled);
+    args.port = Some(0);
+    let options = Options::for_run(&dir, &args).unwrap();
+    assert_eq!(options.http.port, 0);
+    with_live_daemon(&dir, options, |port, _| {
+        let (code, _, page) = raw_http_get(port, "/", None);
+        assert_eq!(code, 200);
+        assert!(page.contains("/assets/connect_guide.js"));
+        let (code, _, script) = raw_http_get(port, "/assets/connect_guide.js", None);
+        assert_eq!(code, 200);
+        assert!(script.contains("Copy AI Setup Prompt"));
+        let (code, auth) = http_exchange(port, "GET", "/v1/auth/status", None, "");
+        assert_eq!(code, 200);
+        assert_eq!(auth["enabled"], false);
+        assert_eq!(raw_http_get(port, "/v1/projects", None).0, 401);
+    });
+    let normal = Options::for_daemon_dir(&dir).unwrap();
+    assert!(!normal.http.enabled && !normal.web_host.enabled);
+    assert!(!root.join("config.json").exists());
+}
+
+#[test]
 fn apply_runtime_overrides_enables_staging_port_and_respects_explicit_overrides() {
     const EXPLICIT_CONFIG_PORT: u16 = 41234;
     const EXPLICIT_CLI_PORT: u16 = 42345;

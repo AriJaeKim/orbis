@@ -219,7 +219,10 @@ impl LoopbackServer {
                     };
                     (need, head.body_start, head.method == "HEAD")
                 }
-                Err(mut response) => {
+                Err(rejection) => {
+                    let mut response = preflight::browser_rejection(
+                        rejection, &head, request_token, self.web_host.has_web_ui(),
+                    );
                     if head.method == "HEAD" {
                         response.body.clear();
                     }

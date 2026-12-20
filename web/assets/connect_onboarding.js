@@ -1,41 +1,17 @@
-/* Connect panel: shown when this page cannot reach the Orbis daemon on this
- * computer, or reaches it from another origin and is not paired yet.
+/* Resolve the page's own daemon before attempting local pairing from a static site.
  * Pairing protocol inspired by azakhary/humanoit (MIT), companion/pairing.mjs. */
 (function () {
   "use strict";
 
   const SERVER_URL_KEY = "fw_server_url_override_v1";
   const TOKEN_KEY = "fw_pairing_token_v1";
-  const DEFAULT_DAEMON_BASE = "http://127.0.0.1:39180";
+  const guide = typeof module !== "undefined" && module.exports
+    ? require("./connect_guide.js") : window.fwConnectGuide;
+  const { DEFAULT_DAEMON_BASE, detectOs, bootstrapCommand, isLoopbackHost } = guide;
   const APPROVED_MESSAGE = "orbis-pairing-approved";
   const DENIED_MESSAGE = "orbis-pairing-denied";
   const PROBE_TIMEOUT_MS = 4000;
   const PANEL_ID = "fwConnectPanel";
-  const INSTALL_URL = "https://raw.githubusercontent.com/AriJaeKim/orbis/main/install";
-
-  function detectOs(nav) {
-    const hint = String(nav?.userAgentData?.platform || nav?.platform || "").toLowerCase();
-    const ua = String(nav?.userAgent || "").toLowerCase();
-    const text = hint + " " + ua;
-    if (/android|iphone|ipad|ipod/.test(text)) return "mobile";
-    if (text.includes("win")) return "windows";
-    if (text.includes("mac")) return "macos";
-    if (/linux|x11|cros/.test(text)) return "linux";
-    return "unknown";
-  }
-
-  function bootstrapCommand(os) {
-    if (os === "windows") {
-      return {
-        shell: "PowerShell",
-        command: "irm " + INSTALL_URL + ".ps1 | iex; fw-daemon --run",
-      };
-    }
-    return {
-      shell: os === "macos" ? "Terminal" : "a terminal",
-      command: "curl -fsSL " + INSTALL_URL + '.sh | sh && "$HOME/.fleet-watch/bin/fw-daemon" --run',
-    };
-  }
 
   function detectBrowser(nav) {
     if (nav?.brave) return "brave";
@@ -85,22 +61,15 @@
     return steps;
   }
 
-  function isLoopbackHost(host) {
-    const h = String(host || "").toLowerCase().replace(/^\[|\]$/g, "");
-    return h === "localhost" || h === "::1" || /^127(\.\d{1,3}){3}$/.test(h);
-  }
-
-  function daemonBase(win) {
+  function daemonBase(win, hosted = false) {
+    const origin = win?.location?.origin;
+    if (!hosted && /^https?:\/\//.test(origin)) return origin;
     let saved = "";
     try { saved = String(win?.localStorage?.getItem(SERVER_URL_KEY) || "").trim(); } catch (_) {}
-    const loc = win?.location;
-    for (const candidate of [saved, loc?.origin]) {
-      try {
-        const url = new URL(candidate);
-        const served = candidate === saved || isLoopbackHost(url.hostname);
-        if (/^https?:$/.test(url.protocol) && served) return url.origin;
-      } catch (_) {}
-    }
+    try {
+      const url = new URL(saved);
+      if (/^https?:$/.test(url.protocol)) return url.origin;
+    } catch (_) {}
     return DEFAULT_DAEMON_BASE;
   }
 
@@ -125,6 +94,7 @@
 
   function api(V1_ROUTES, fetchImpl) {
     return {
+      status: (base, init) => request(V1_ROUTES.getAuthStatus, base, init, fetchImpl),
       health: (base, init) => request(V1_ROUTES.getHealth, base, init, fetchImpl),
       begin: (base, init) => request(V1_ROUTES.postPairingBegin, base, init, fetchImpl),
       disconnect: (base, init) => request(V1_ROUTES.postPairingDisconnect, base, init, fetchImpl),
@@ -138,12 +108,15 @@
     const nav = env.navigator || win.navigator;
     const os = detectOs(nav);
     const browser = detectBrowser(nav);
-    const state = { status: "checking", grant: null, error: "", showCommand: false, remember: false };
+    const state = { status: "checking", grant: null, error: "", remember: false, dismissed: false };
     let popup = null;
-
-    const base = () => daemonBase(win);
+    let hosted = false;
+    let identified = false;
+    const base = () => daemonBase(win, hosted);
     const pageOrigin = () => win.location.origin;
     const crossOrigin = () => base() !== pageOrigin();
+    const needsLogin = () => ["remote-setup", "sign-in"].includes(state.status);
+    const offline = () => isLoopbackHost(new URL(base()).hostname) ? "unreachable" : "remote-offline";
 
     function stored() {
       for (const store of [win.sessionStorage, win.localStorage]) {
@@ -168,19 +141,57 @@
       return saved ? { Authorization: "Bearer " + saved.token } : {};
     }
 
-    async function probe() {
+    async function read(send, opaque = false) {
       const ctl = typeof AbortController === "function" ? new AbortController() : null;
       const timer = ctl ? setTimeout(() => ctl.abort(), PROBE_TIMEOUT_MS) : null;
       try {
-        await calls.health(base(), {
-          cache: "no-store", mode: crossOrigin() ? "no-cors" : "same-origin", signal: ctl?.signal,
+        const res = await send(base(), {
+          cache: "no-store", mode: opaque ? "no-cors" : "same-origin", signal: ctl?.signal,
+          credentials: opaque ? "omit" : "same-origin",
         });
-        return true;
+        if (opaque) return { reachable: true };
+        const data = res.ok || res.status === 401 ? await res.json().catch(() => null) : null;
+        return { status: res.status, data };
       } catch (_) {
-        return false;
+        return null;
       } finally {
         if (timer) clearTimeout(timer);
       }
+    }
+
+    function firstRun() {
+      if (new URLSearchParams(win.location.search).has("pair")) return false;
+      if (win.location.hash === "#login") return true;
+      try { return win.localStorage.getItem("fw_live_onboarded_v13") !== "1"; }
+      catch (_) { return true; }
+    }
+
+    async function probe() {
+      if (!crossOrigin()) {
+        const url = new URL(pageOrigin());
+        const local = isLoopbackHost(url.hostname);
+        const auth = await read(calls.status);
+        if (typeof auth?.data?.enabled === "boolean") {
+          identified = true;
+          if (auth.data.enabled) return auth.data.authenticated === true ? "connected" : "sign-in";
+          if (!local) return "remote-setup";
+          return firstRun() ? "local-setup" : "connected";
+        }
+        const health = await read(calls.health);
+        if (local) return health?.status === 200 ? "connected" : "unreachable";
+        // A static page can return its HTML shell with a 200 for both API routes.
+        // Never redirect an identified daemon, a 401 or an outage to the viewer.
+        if ([auth, health].some(r => r?.status === 401 || (r?.data && typeof r.data === "object"))) {
+          identified = true;
+        }
+        if (identified || url.hostname.endsWith(".ts.net") || !health || !auth
+          || auth.status >= 500 || health.status >= 500) {
+          return health || auth ? "remote-unknown" : "remote-offline";
+        }
+        hosted = true;
+      }
+      if (!await read(calls.health, true)) return offline();
+      return stored() ? "connected" : "needs-pairing";
     }
 
     function set(patch) {
@@ -229,7 +240,7 @@
         popup?.close?.();
         const down = isFetchFailure(err);
         return set({
-          status: down ? "unreachable" : "needs-pairing", grant: null,
+          status: down ? offline() : "needs-pairing", grant: null,
           error: down ? "" : String(err.message || err),
         });
       }
@@ -239,15 +250,24 @@
       else set({ error: "The approval window was blocked. Allow pop-ups for this site, then press Connect." });
     }
 
-    async function connect() {
-      set({ status: "checking", error: "" });
-      if (!(await probe())) return set({ status: "unreachable" });
-      if (!crossOrigin()) {
-        set({ status: "connected" });
-        return win.location.reload?.();
-      }
-      if (stored()) return set({ status: "connected" });
-      return pair();
+    async function check(retry) {
+      if (retry) set({ status: "checking", error: "" });
+      const status = await probe();
+      if (retry && status === "needs-pairing") return pair();
+      if (status === "sign-in") await win.__fwCheckAuthGate?.();
+      set({ status });
+      if (status === "local-setup" && win.location.hash === "#login") openLogin();
+      if (retry && status === "connected" && !crossOrigin()) win.location.reload?.();
+    }
+
+    function openLogin() {
+      if (win.fwOpenLoginSetup?.()) set({ status: "connected" });
+      else set({ error: "Open Settings → General → Login & Remote Access." });
+    }
+
+    function connect() {
+      state.dismissed = false;
+      return check(true);
     }
 
     async function disconnect() {
@@ -268,9 +288,21 @@
 
     async function start() {
       win.addEventListener("message", onMessage);
-      if (!(await probe())) return set({ status: "unreachable" });
-      if (crossOrigin() && !stored()) return set({ status: "needs-pairing" });
-      return set({ status: "connected" });
+      if (win.fwDemoActive?.()) return set({ status: "connected" });
+      win.addEventListener("hashchange", () => {
+        if (win.location.hash === "#login" && !crossOrigin() && isLoopbackHost(new URL(base()).hostname)) {
+          check(false);
+        }
+      });
+      await check(false);
+      if (state.status === "connected" && win.location.hash !== "#login" && firstRun()) win.fwStartFirstTour?.();
+    }
+
+    function requireLogin(enabled) {
+      if (crossOrigin() || (!enabled && isLoopbackHost(new URL(base()).hostname))) return;
+      if (!enabled && doc.getElementById("fwAuthLoginOverlay")) return;
+      const status = enabled ? "sign-in" : "remote-setup";
+      if (state.status !== status || enabled) set({ status, error: "" });
     }
 
     function el(tag, text, className) {
@@ -288,32 +320,6 @@
       return btn;
     }
 
-    function commandBlock() {
-      const boot = bootstrapCommand(os);
-      const wrap = el("div");
-      wrap.id = "fwConnectCommand";
-      if (os === "mobile") {
-        wrap.append(el("div", "Orbis runs on a computer. Open this page on that computer.", "setting-desc"));
-        return wrap;
-      }
-      const code = el("code", boot.command, "mono");
-      code.id = "fwConnectCommandText";
-      code.style.cssText = "display:block;padding:8px;overflow-wrap:anywhere;user-select:all;";
-      const copy = button("fwConnectCopyBtn", "Copy", async () => {
-        try {
-          await nav.clipboard.writeText(boot.command);
-          copy.textContent = "Copied";
-        } catch (_) {
-          copy.textContent = "Select and copy";
-        }
-      }, "mini-btn");
-      wrap.append(
-        el("div", "Paste this into " + boot.shell + " on this computer, then press Connect.", "setting-desc"),
-        code, copy,
-      );
-      return wrap;
-    }
-
     function recoveryBlock() {
       const wrap = el("div");
       wrap.id = "fwConnectRecovery";
@@ -328,8 +334,7 @@
     }
 
     const HEADLINES = {
-      checking: "Looking for Orbis on this computer…",
-      unreachable: "Orbis isn't running on this computer yet",
+      checking: "Checking Orbis…",
       "needs-pairing": "Connect this page to Orbis",
       pending: "Approve this page in the Orbis window",
       connected: "Connected to Orbis",
@@ -337,8 +342,13 @@
 
     function render() {
       let panel = doc.getElementById(PANEL_ID);
-      if (state.status === "connected" || (state.status === "checking" && !panel)) {
-        if (panel) panel.hidden = true;
+      const signedOut = state.status === "sign-in";
+      if (state.dismissed || state.status === "connected" || (signedOut && doc.getElementById("fwAuthLoginOverlay"))
+        || (state.status === "checking" && !panel)) {
+        if (panel) {
+          panel.hidden = true;
+          panel.replaceChildren();
+        }
         return;
       }
       if (!panel) {
@@ -346,19 +356,26 @@
         panel.id = PANEL_ID;
         panel.setAttribute("role", "dialog");
         panel.setAttribute("aria-label", "Connect to Orbis");
-        panel.style.cssText = "position:fixed;right:16px;bottom:16px;z-index:9000;max-width:440px;"
-          + "max-height:80vh;overflow:auto;padding:16px;display:flex;flex-direction:column;gap:10px;";
         doc.body.appendChild(panel);
       }
       panel.hidden = false;
-      const parts = [el("div", HEADLINES[state.status], "setting-group-label")];
+      panel.dataset.status = state.status;
+      const dismiss = button("fwConnectDismiss", "\u00d7", () => set({ dismissed: true }));
+      dismiss.setAttribute("aria-label", "Dismiss Connect");
+      const parts = [dismiss];
+      if (signedOut) parts.push(el("h2", "Sign in to Orbis"));
+      if (HEADLINES[state.status]) parts.push(el("div", HEADLINES[state.status], "setting-group-label"));
+      else parts.push(guide.content(env, {
+        status: state.status, origin: base(), retry: connect, openLogin,
+        skip() {
+          set({ status: "connected" });
+          win.fwStartFirstTour?.();
+        },
+      }));
       if (state.status === "pending" && state.grant) {
         const origin = el("div", "Requesting page: " + state.grant.origin, "tag mono");
         origin.id = "fwConnectOrigin";
         parts.push(origin, el("div", "Check that the Orbis window shows the same address.", "setting-desc"));
-      }
-      if (state.status === "unreachable") {
-        parts.push(el("div", "Start Orbis, then press Connect. Nothing leaves this computer.", "setting-desc"));
       }
       if (state.error) {
         const error = el("div", state.error, "setting-desc");
@@ -366,7 +383,7 @@
         error.setAttribute("role", "alert");
         parts.push(error);
       }
-      if (crossOrigin() && state.status !== "pending") {
+      if (crossOrigin() && ["needs-pairing", "unreachable"].includes(state.status)) {
         const label = el("label", null, "setting-desc");
         const box = el("input");
         box.id = "fwConnectRemember";
@@ -376,21 +393,19 @@
         label.append(box, el("span", " Remember this connection on this browser"));
         parts.push(label);
       }
-      const actions = el("div");
-      actions.style.cssText = "display:flex;gap:8px;flex-wrap:wrap;";
-      actions.append(
-        button("fwConnectBtn", state.status === "pending" ? "Try again" : "Connect", connect, "keycap-btn is-accent"),
-        button("fwConnectShowCommandBtn", state.showCommand ? "Hide command" : "Show command", () => {
-          set({ showCommand: !state.showCommand });
-        }),
-      );
-      parts.push(actions);
-      if (state.showCommand) parts.push(commandBlock());
-      if (state.status !== "checking") parts.push(recoveryBlock());
+      if (signedOut) parts.push(button("fwConnectBtn", "Sign in", connect, "keycap-btn is-accent"));
+      if (["needs-pairing", "pending"].includes(state.status)) {
+        const label = state.status === "pending" ? "Try again" : "Connect";
+        parts.push(button("fwConnectBtn", label, connect, "keycap-btn is-accent"));
+      }
+      if (["needs-pairing", "pending", "unreachable"].includes(state.status)) parts.push(recoveryBlock());
       panel.replaceChildren(...parts);
     }
 
-    return { state, os, browser, base, crossOrigin, probe, connect, disconnect, start, authHeaders, stored, render };
+    return {
+      state, os, browser, base, crossOrigin, needsLogin, requireLogin,
+      probe, connect, disconnect, start, authHeaders, stored, render,
+    };
   }
 
   const exported = {
@@ -400,13 +415,17 @@
   if (typeof module !== "undefined" && module.exports) module.exports = exported;
 
   if (typeof window !== "undefined" && typeof document !== "undefined") {
-    window.fwPairingReady = import("./generated/v1-routes.js").then(({ V1_ROUTES }) => {
+    // This deferred script runs before the Login form module. Wait for both
+    // before resolving a #login link, even when the route module is cached.
+    const ready = document.readyState === "complete" ? null
+      : new Promise(resolve => document.addEventListener("DOMContentLoaded", resolve, { once: true }));
+    window.fwPairingReady = (async () => {
+      const { V1_ROUTES } = await import("./generated/v1-routes.js");
       const controller = createController({ window, document, api: api(V1_ROUTES) });
       window.fwPairing = controller;
-      const begin = () => controller.start();
-      if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", begin, { once: true });
-      else begin();
+      await ready;
+      await controller.start();
       return controller;
-    });
+    })();
   }
 })();

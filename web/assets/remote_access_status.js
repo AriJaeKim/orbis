@@ -17,8 +17,7 @@
   "use strict";
 
   const HTTP_UNAUTHORIZED = 401;
-  const AUTH_INIT_COMMAND = "fleet-watch auth init";
-  const LOGIN_REQUIRED_TEXT = "Remote access requires Login to be enabled on the host (run " + AUTH_INIT_COMMAND + ")";
+  const LOGIN_REQUIRED_TEXT = "Enable Login on the host computer, then sign in here.";
   const RECONNECT_TEXT = "Reconnecting to Tailscale…";
   const LOGIN_REQUIRED_STATE = "login-required";
   const IDS = Object.freeze({
@@ -31,15 +30,9 @@
     pillText: "fwTailscaleReconnectText",
     settingsBackdrop: "settingsBackdrop",
   });
-  const LOOPBACK_NAMES = Object.freeze(["localhost", "::1", "0:0:0:0:0:0:0:1"]);
-  const IPV4_LOOPBACK_PREFIX = "127.";
-  const LOCALHOST_SUFFIX = ".localhost";
-
-  function isLoopbackHost(hostname) {
-    const name = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
-    if (!name) return false;
-    return LOOPBACK_NAMES.includes(name) || name.endsWith(LOCALHOST_SUFFIX) || name.startsWith(IPV4_LOOPBACK_PREFIX);
-  }
+  const guide = typeof module !== "undefined" && module.exports
+    ? require("./connect_guide.js") : host.fwConnectGuide;
+  const { isLoopbackHost } = guide;
 
   /* fwPanelRead throws Error("HTTP <status>"); pull the status back out. */
   function httpStatusFromError(err) {
@@ -58,7 +51,7 @@
   /* Card copy for one /v1/auth/status reading (null data = could not read). */
   function describeAuthStatus(data, hostname) {
     const local = isLoopbackHost(hostname);
-    const where = local ? "Opened on this machine (loopback)." : "Opened remotely from " + String(hostname || "an unknown host") + ".";
+    const where = local ? "Opened on this computer." : "Host: " + String(hostname || "unknown") + ".";
     if (!data || typeof data.enabled !== "boolean") {
       return { state: "unknown", tag: "Unknown", tone: "amber", detail: "Could not read login status. " + where, showHelp: false };
     }
@@ -77,8 +70,8 @@
       tag: "Login off",
       tone: local ? "" : "danger",
       detail: local
-        ? "Login is off. This machine can use Orbis, but remote devices (Tailscale) are refused. " + where
-        : "Login is off on the host, so this remote device is refused. " + where,
+        ? "You can use Orbis here. Enable Login to connect from other devices."
+        : "Login is off on " + hostname + ".",
       showHelp: true,
     };
   }
@@ -124,7 +117,18 @@
       const detail = $(IDS.detail);
       if (detail) detail.textContent = view.detail;
       const help = $(IDS.help);
-      if (help) help.hidden = !view.showHelp;
+      if (help) {
+        help.hidden = !view.showHelp;
+        if (view.state === "disabled-local") help.textContent = "Choose a username and password. Save the recovery codes privately.";
+        if (view.state === "disabled-remote") {
+          const link = doc.createElement("a");
+          link.href = link.textContent = guide.setupLink(win.location.origin);
+          link.rel = "noreferrer";
+          link.target = "_blank";
+          help.replaceChildren("Open this on " + hostname() + " itself and select Enable Login. ", link);
+        }
+      }
+      win.fwRenderLoginSetup?.(data);
       const origin = $(IDS.origin);
       if (origin) {
         try { origin.textContent = win.location.origin; } catch (_) { origin.textContent = ""; }
@@ -143,7 +147,8 @@
       if (!pill || !text) return;
       if (state.loginRequired) {
         pill.dataset.fwState = LOGIN_REQUIRED_STATE;
-        pill.title = "Run " + AUTH_INIT_COMMAND + " on the host, then sign in. Tap to retry.";
+        pill.title = LOGIN_REQUIRED_TEXT;
+        if (win.fwPairing?.needsLogin?.()) pill.hidden = true;
         text.textContent = LOGIN_REQUIRED_TEXT;
       } else if (pill.dataset.fwState === LOGIN_REQUIRED_STATE) {
         delete pill.dataset.fwState;
@@ -171,6 +176,7 @@
         hostname: hostname(),
       });
       state.loginRequired = verdict === LOGIN_REQUIRED_STATE;
+      if (state.loginRequired) win.fwPairing?.requireLogin?.(false);
       applyPill();
       if (data && data.enabled === true && typeof win.__fwCheckAuthGate === "function") {
         try { win.__fwCheckAuthGate(); } catch (_) {}
@@ -203,7 +209,6 @@
 
   let mounted = null;
   return {
-    AUTH_INIT_COMMAND,
     LOGIN_REQUIRED_TEXT,
     isLoopbackHost,
     httpStatusFromError,

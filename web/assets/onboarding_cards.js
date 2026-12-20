@@ -241,6 +241,7 @@
         if (window.fwPairingReady) {
           try { await window.fwPairingReady; } catch {}
         }
+        if (window.fwPairing?.needsLogin?.()) return;
         controller.mountIntoDom();
         window.addEventListener("fw:pairing-connected", () => {
           controller.checkComputer();

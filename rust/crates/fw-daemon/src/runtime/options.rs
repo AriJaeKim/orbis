@@ -25,11 +25,15 @@ use std::{
     time::Duration,
 };
 
+const DASHBOARD_PORT: u16 = 39180;
+
 #[derive(Default)]
 pub struct RunOverrides {
     pub staging: bool,
     pub shared_state: bool,
     pub demo: bool,
+    /// Explicit --web enables the dashboard for this run only.
+    pub web: bool,
     pub port: Option<u16>,
     pub config: Option<PathBuf>,
     pub web_index: Option<PathBuf>,
@@ -119,6 +123,18 @@ impl Options {
     }
 
     pub(super) fn for_run(dir: &Path, args: &RunOverrides) -> io::Result<Self> {
+        let mut options = Self::load_for_run(dir, args)?;
+        if args.web && !args.demo {
+            options.web_host.enabled = true;
+            options.http.enabled = true;
+            if args.port.is_none() && options.http.port == DEFAULT_HTTP_PORT {
+                options.http.port = DASHBOARD_PORT;
+            }
+        }
+        Ok(options)
+    }
+
+    fn load_for_run(dir: &Path, args: &RunOverrides) -> io::Result<Self> {
         if args.shared_state && !args.staging {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

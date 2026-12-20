@@ -40,8 +40,9 @@ test("unlock closes Settings and focuses the existing host gate", () => {
     $:id=>({click:()=>calls.push(id),querySelector:()=>({focus:()=>calls.push(id)})})});
   assert.deepEqual(calls,["closeSettingsBtn","gate","fwAuthLoginOverlay"]);
 });
-test("fresh host setup directs owner to local CLI only", () => {
+test("fresh host setup directs owner to the local browser form", () => {
   const banner = block('id="fwxProviderUnlock"', 'class="segmented fwx-subtabs"').replace(/\s+/g, " ");
-  assert.match(banner,/fleet-watch auth status.*If disabled.*redirected standard input.*fleet-watch auth init.*recovery codes/);
+  assert.match(banner,/host computer.*http:\/\/127\.0\.0\.1:39180\/#login.*Enable Login.*recovery codes/);
+  assert.doesNotMatch(banner, /run fleet-watch/);
   assert.doesNotMatch(banner,/password.*<input|auth\/(register|signup)/);
 });
