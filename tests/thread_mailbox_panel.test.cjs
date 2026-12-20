@@ -913,86 +913,87 @@ test("prepends t3: to raw T3 IDs starting with t3: and matches Rust oPus normali
   assert.ok(panel.findAll(n => n.tag === "option" && n.value === "t3:t3:alpha")[0], "Raw T3 ID t3:alpha -> t3:t3:alpha");
 });
 
+const cleanMsg = (s, st = "delivered") => ({
+  id: "m-" + s, seq: s, ts: "2026-12-20T00:00:00Z", from: "orbis:claude-main", to: "orbis:codex-main",
+  kind: "note", urgency: "queue", subject: "Clean " + s, body: "B " + s, state: st, ml_tainted: false,
+});
+const twoThreads = [{id: "codex-main", provider: "codex", model: "gpt-6.3-astra"},
+  {id: "claude-main", provider: "claude", model: "claude-opus-5-5", claude_bound: true}];
 test("keeps recipient inputs exclusive and reconciles ack/eviction/pagination on refresh", async () => {
   const sent = []; let acked = false, evicted = false;
-  const clean = (s, st = "delivered") => ({
-    id: "m-" + s, seq: s, ts: "2026-12-20T00:00:00Z", from: "orbis:claude-main", to: "orbis:codex-main",
-    kind: "note", urgency: "queue", subject: "Clean " + s, body: "B " + s, state: st, ml_tainted: false,
-  });
   const panel = await openMailbox((path, method, body) => {
-    const d = dirStub(path, {threads: [
-      {id: "codex-main", provider: "codex", model: "gpt-6.3-astra"},
-      {id: "claude-main", provider: "claude", model: "claude-opus-5-5", claude_bound: true},
-    ]});
+    const d = dirStub(path, {threads: twoThreads});
     if (d) return d;
-    if (path === "/v1/messages/m-2/ack" && method === "POST") { acked = true; return {message: clean(2, "acked")}; }
+    if (path === "/v1/messages/m-2/ack" && method === "POST") { acked = true; return {message: cleanMsg(2, "acked")}; }
     if (path.startsWith("/v1/messages?")) {
       const since = Number(new URLSearchParams(path.split("?")[1]).get("since") || "0");
-      if (evicted) return {messages: [clean(2, "acked")], next_since: 2, has_more: false, discarded_through: 1};
-      return since === 0 ? {messages: [clean(1)], next_since: 1, has_more: true, discarded_through: 0}
-        : since === 1 ? {messages: [clean(2, acked ? "acked" : "delivered")], next_since: 2, has_more: false, discarded_through: 0}
+      if (evicted) return {messages: [cleanMsg(2, "acked")], next_since: 2, has_more: false, discarded_through: 1};
+      return since === 0 ? {messages: [cleanMsg(1)], next_since: 1, has_more: true, discarded_through: 0}
+        : since === 1 ? {messages: [cleanMsg(2, acked ? "acked" : "delivered")], next_since: 2, has_more: false, discarded_through: 0}
         : {messages: [], next_since: since, has_more: false, discarded_through: 0};
     }
     if (path === "/v1/messages" && method === "POST") { sent.push(body.to); return {message: {id: "s-" + sent.length}}; }
     throw new Error("Unexpected: " + method + " " + path);
   }, {activeThreadId: "orbis:codex-main"});
-  await panel.refresh();
-  await panel.findAll(n => n.textContent.startsWith("Load next"))[0].click();
+  await panel.refresh(); await panel.findAll(n => n.textContent.startsWith("Load next"))[0].click();
   await panel.findAll(n => n.textContent === "Reply")[0].click();
-  await panel.findAll(n => n.textContent === "Acknowledge")[1].click();
-  await new Promise(r => setImmediate(r));
+  await panel.findAll(n => n.textContent === "Acknowledge")[1].click(); await new Promise(r => setImmediate(r));
   assert.ok(panel.findAll(n => n.textContent === "[acked]").length >= 1);
   const sel = panel.findAll(n => n.name === "recipient_select")[0];
   const custom = panel.findAll(n => n.name === "custom_to")[0], ml = panel.findAll(n => n.name === "ml_tainted")[0];
-  await panel.refresh();
-  assert.equal(panel.findAll(n => n.tag === "li").length, 2);
+  await panel.refresh(); assert.equal(panel.findAll(n => n.tag === "li").length, 2);
   assert.equal(ml.checked, false); assert.equal(sel.value, "orbis:claude-main");
-  evicted = true; await panel.refresh();
-  assert.equal(ml.checked, true); assert.equal(sel.value, "");
+  evicted = true; await panel.refresh(); assert.equal(ml.checked, true); assert.equal(sel.value, "");
   ml.checked = false; panel.findAll(n => n.name === "reply_to")[0].value = "";
   custom.value = "delegate:abc"; custom.listeners.input(); assert.equal(sel.value, "");
   panel.findAll(n => n.name === "body")[0].value = "First"; panel.forms[1].listeners.submit({preventDefault() {}});
-  await new Promise(r => setImmediate(r));
-  sel.value = "orbis:codex-main"; sel.listeners.change(); assert.equal(custom.value, "");
+  await new Promise(r => setImmediate(r)); sel.value = "orbis:codex-main"; sel.listeners.change(); assert.equal(custom.value, "");
   panel.findAll(n => n.name === "body")[0].value = "Second"; panel.forms[1].listeners.submit({preventDefault() {}});
-  await new Promise(r => setImmediate(r));
-  assert.deepEqual(sent, ["delegate:abc", "orbis:codex-main"]);
+  await new Promise(r => setImmediate(r)); assert.deepEqual(sent, ["delegate:abc", "orbis:codex-main"]);
 });
 
-test("restarts refresh on mid-pagination eviction and preserves surviving lower seq on Load next", async () => {
-  let page1Calls = 0, phase = "init";
-  const m = s => ({
-    id: "m-" + s, seq: s, ts: "2026-12-20T00:00:00Z", from: "orbis:claude-main", to: "orbis:codex-main",
-    kind: "note", urgency: "queue", subject: "S" + s, body: "B" + s, state: "delivered", ml_tainted: false,
-  });
+test("restarts refresh on eviction, reconciles unchanged watermark, and fails closed on 503", async () => {
+  let page1Calls = 0, phase = "init", failSince0 = false;
   const panel = await openMailbox((path) => {
-    const d = dirStub(path, {threads: [
-      {id: "codex-main", provider: "codex", model: "gpt-6.3-astra"},
-      {id: "claude-main", provider: "claude", model: "claude-opus-5-5", claude_bound: true},
-    ]});
+    const d = dirStub(path, {threads: twoThreads});
     if (d) return d;
     if (path.startsWith("/v1/messages?")) {
-      const since = Number(new URLSearchParams(path.split("?")[1]).get("since") || "0");
+      const q = new URLSearchParams(path.split("?")[1]);
+      const since = Number(q.get("since") || "0"), lim = Number(q.get("limit") || "50");
+      if (failSince0 && since === 0) return {status: 503, body: {error: {code: "unavailable", message: "503"}}};
       if (phase === "init") {
-        if (since === 0) return {messages: [m(1), m(2)], next_since: 2, has_more: true, discarded_through: 0};
+        if (since === 0) return {messages: [cleanMsg(1), cleanMsg(2)], next_since: 2, has_more: true, discarded_through: 100, latest_sequence: 2};
         phase = "reconcile_retained";
-        return {messages: [m(3)], next_since: 3, has_more: false, discarded_through: 2};
+        return {messages: [cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 100, latest_sequence: 3};
       }
-      if (phase === "reconcile_retained") return {messages: [m(1), m(3)], next_since: 3, has_more: false, discarded_through: 2};
+      if (phase === "reconcile_retained") {
+        return {messages: [cleanMsg(1), cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 100, latest_sequence: 3};
+      }
+      if (phase === "mid_same_wm") {
+        if (since === 0 && lim === 1) return {messages: [cleanMsg(2)], next_since: 2, has_more: true, discarded_through: 100, latest_sequence: 3};
+        if (since === 0) return {messages: [cleanMsg(1)], next_since: 1, has_more: true, discarded_through: 100, latest_sequence: 3};
+        return {messages: [cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 100, latest_sequence: 3};
+      }
       if (since === 0) {
         page1Calls++;
-        return page1Calls === 1 ? {messages: [m(1)], next_since: 1, has_more: true, discarded_through: 2}
-          : {messages: [m(3)], next_since: 3, has_more: false, discarded_through: 3};
+        return page1Calls === 1 ? {messages: [cleanMsg(1)], next_since: 1, has_more: true, discarded_through: 100, latest_sequence: 3}
+          : {messages: [cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 101, latest_sequence: 4};
       }
-      return {messages: [m(3)], next_since: 3, has_more: false, discarded_through: 3};
+      return {messages: [cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 101, latest_sequence: 4};
     }
     throw new Error("Unexpected: " + path);
   }, {activeThreadId: "orbis:codex-main"});
-  await panel.refresh();
-  await panel.findAll(n => n.textContent === "Reply")[0].click();
-  await panel.findAll(n => n.textContent.startsWith("Load next"))[0].click();
   const ml = panel.findAll(n => n.name === "ml_tainted")[0], sel = panel.findAll(n => n.name === "recipient_select")[0];
+  await panel.refresh(); await panel.findAll(n => n.textContent === "Reply")[0].click();
+  await panel.findAll(n => n.textContent.startsWith("Load next"))[0].click();
   assert.equal(ml.checked, false); assert.equal(sel.value, "orbis:claude-main");
-  phase = "mid_evict"; await panel.refresh();
-  assert.equal(page1Calls, 2); assert.equal(ml.checked, true); assert.equal(sel.value, "");
+  phase = "mid_same_wm"; await panel.refresh(); assert.equal(ml.checked, true); assert.equal(sel.value, "");
+  ml.checked = false; phase = "reconcile_retained"; await panel.refresh();
+  await panel.findAll(n => n.textContent === "Reply")[0].click();
+  assert.equal(ml.checked, false); assert.equal(sel.value, "orbis:claude-main");
+  phase = "mid_evict"; await panel.refresh(); assert.equal(page1Calls, 2); assert.equal(ml.checked, true); assert.equal(sel.value, "");
+  ml.checked = false; phase = "init"; await panel.refresh();
+  await panel.findAll(n => n.textContent === "Reply")[0].click(); failSince0 = true;
+  await panel.findAll(n => n.textContent.startsWith("Load next"))[0].click();
+  assert.equal(ml.checked, true); assert.equal(sel.value, "");
 });

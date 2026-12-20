@@ -109,7 +109,7 @@
     const { V1_ROUTES } = await import("./generated/v1-routes.js");
     const { v1Route } = await import("./generated/v1-routes.js");
 
-    let cursor = 0, lastDiscarded = 0, toFilter = "", includeRefused = false, senderMlExcluded = false;
+    let cursor = 0, lastDiscarded = 0, lastLatest = 0, toFilter = "", includeRefused = false, senderMlExcluded = false;
     let replyMlTainted = false, directoryVerified = false, viewGen = 0, recipients = [];
     const recipientMap = new Map();
     const messageById = new Map();
@@ -233,7 +233,7 @@
 
     function invalidateInbox(summary, resetDir) {
       if (resetDir || currentActiveThreadId() !== lastActiveThreadId) directoryVerified = false;
-      viewGen++; cursor = 0; lastDiscarded = 0; lastActiveThreadId = currentActiveThreadId();
+      viewGen++; cursor = 0; lastDiscarded = 0; lastLatest = 0; lastActiveThreadId = currentActiveThreadId();
       inboxList.replaceChildren(); messageById.clear();
       nextBtn.disabled = true; discardedNotice.hidden = true;
       if (summary) inboxSummary.textContent = summary;
@@ -378,57 +378,67 @@
       return li;
     }
 
+    function msgQuery(since, limit) {
+      const p = new URLSearchParams({since: String(since), limit: String(limit)});
+      if (toFilter) p.set("to", toFilter);
+      if (includeRefused) p.set("include_refused", "true");
+      return V1_ROUTES.getMessages + "?" + p.toString();
+    }
+    function staleView(gen, active) {
+      if (gen === viewGen && currentActiveThreadId() === active) return false;
+      invalidateInbox("Active thread changed; reload mailbox messages.", true);
+      return true;
+    }
     async function loadPage(reconcileTo = null) {
       if (currentActiveThreadId() !== lastActiveThreadId) invalidateInbox(null, true);
-      const gen = viewGen, activeAtStart = lastActiveThreadId, reconcile = reconcileTo !== null;
-      let nextSince = reconcile ? 0 : cursor, data = null, seenDiscarded = null, retries = 0;
+      const gen = viewGen, active = lastActiveThreadId, reconcile = reconcileTo !== null;
+      let nextSince = reconcile ? 0 : cursor, data = null, seenDisc = null, seenLatest = 0, retries = 0, pages = 0;
       const collected = [];
-      do {
-        const params = new URLSearchParams({since: String(nextSince), limit: String(PAGE_LIMIT)});
-        if (toFilter) params.set("to", toFilter);
-        if (includeRefused) params.set("include_refused", "true");
-        data = await request(V1_ROUTES.getMessages + "?" + params.toString());
-        if (gen !== viewGen || currentActiveThreadId() !== activeAtStart) {
-          invalidateInbox("Active thread changed; reload mailbox messages.", true);
-          return "Mailbox view changed; discarded stale page";
+      try {
+        do {
+          data = await request(msgQuery(nextSince, PAGE_LIMIT));
+          if (staleView(gen, active)) return "Mailbox view changed; discarded stale page";
+          if (!Array.isArray(data.messages) || !Number.isSafeInteger(data.next_since) || data.next_since < nextSince) {
+            throw new Error("Invalid mailbox page");
+          }
+          const disc = Number(data.discarded_through) || 0, latest = Number(data.latest_sequence) || 0;
+          const seqChanged = latest > 0 && lastLatest > 0 && latest !== lastLatest;
+          if (!reconcile && cursor > 0 && (disc > lastDiscarded || seqChanged || replyToInput.value.trim())) {
+            return await loadPage(data.next_since);
+          }
+          const drift = pages > 0 && ((seenDisc !== null && disc > seenDisc) || (seenLatest > 0 && latest > 0 && latest !== seenLatest));
+          if (reconcile && drift) {
+            seenDisc = disc; seenLatest = latest;
+            if (retries < 2) { retries++; nextSince = 0; collected.length = 0; pages = 0; continue; }
+            collected.length = 0;
+          } else if (pages === 0) { seenDisc = disc; seenLatest = latest; }
+          pages++;
+          for (const msg of data.messages) collected.push(msg);
+          if (!reconcile || data.has_more !== true || data.next_since >= reconcileTo || data.next_since <= nextSince) break;
+          nextSince = data.next_since;
+        } while (true);
+        const replyId = replyToInput.value.trim();
+        const rIdx = pages > 1 && replyId ? collected.findIndex(m => m.id === replyId) : -1;
+        if (rIdx >= 0 && !data.messages.some(m => m.id === replyId)) {
+          const chk = await request(msgQuery(Math.max(0, collected[rIdx].seq - 1), 1));
+          if (staleView(gen, active)) return "Mailbox view changed; discarded stale page";
+          if (!Array.isArray(chk.messages) || !chk.messages.some(m => m.id === replyId)) collected.splice(rIdx, 1);
         }
-        if (!Array.isArray(data.messages) || !Number.isSafeInteger(data.next_since) || data.next_since < nextSince) {
-          throw new Error("Invalid mailbox page");
-        }
-        const disc = Number(data.discarded_through) || 0;
-        if (reconcile && seenDiscarded !== null && disc > seenDiscarded) {
-          seenDiscarded = disc;
-          if (retries < 2) { retries++; nextSince = 0; collected.length = 0; continue; }
-          for (let i = collected.length - 1; i >= 0; i--) if (collected[i].seq <= disc) collected.splice(i, 1);
-        } else if (seenDiscarded === null) seenDiscarded = disc;
-        if (!reconcile && disc > lastDiscarded && cursor > 0) return loadPage(data.next_since);
-        for (const msg of data.messages) collected.push(msg);
-        if (!reconcile || data.has_more !== true || data.next_since >= reconcileTo || data.next_since <= nextSince) break;
-        nextSince = data.next_since;
-      } while (true);
+      } catch (err) { messageById.clear(); syncReplyTaint(); throw err; }
       if (reconcile) { inboxList.replaceChildren(); messageById.clear(); }
       for (const msg of collected) if (!messageById.has(msg.id)) inboxList.append(renderMessageRow(msg));
-      cursor = data.next_since; lastDiscarded = Number(data.discarded_through) || 0;
-      nextBtn.disabled = data.has_more !== true;
-      syncReplyTaint();
-      if (lastDiscarded > 0) {
-        discardedNotice.textContent = "Older messages discarded through sequence " + lastDiscarded + ".";
-        discardedNotice.hidden = false;
-      } else discardedNotice.hidden = true;
-      inboxSummary.textContent = cursor === 0 && !collected.length
-        ? "No mailbox messages."
+      cursor = data.next_since; lastDiscarded = Number(data.discarded_through) || 0; lastLatest = Number(data.latest_sequence) || 0;
+      nextBtn.disabled = data.has_more !== true; syncReplyTaint();
+      discardedNotice.hidden = !(lastDiscarded > 0);
+      if (lastDiscarded > 0) discardedNotice.textContent = "Older messages discarded through sequence " + lastDiscarded + ".";
+      inboxSummary.textContent = cursor === 0 && !collected.length ? "No mailbox messages."
         : "Read through seq " + cursor + (nextBtn.disabled ? " (end of inbox)." : " (more messages available).");
       return collected.length + " messages loaded";
     }
 
     filterForm.addEventListener("submit", event => {
       event.preventDefault();
-      run(() => {
-        toFilter = toFilterInput.value.trim();
-        includeRefused = refusedToggle.checked;
-        invalidateInbox();
-        return loadPage();
-      });
+      run(() => { toFilter = toFilterInput.value.trim(); includeRefused = refusedToggle.checked; invalidateInbox(); return loadPage(); });
     });
 
     if (typeof host.addEventListener === "function") host.addEventListener(
@@ -446,11 +456,9 @@
         refusalNotice.hidden = true;
         const target = customToInput.value.trim() || recipientSelect.value.trim();
         if (!target) throw new Error("Recipient is required");
-        const bytes = utf8Bytes(bodyInput.value);
-        if (bytes > MAX_BODY_BYTES) throw new Error("Body exceeds 4096 UTF-8 byte cap");
+        if (utf8Bytes(bodyInput.value) > MAX_BODY_BYTES) throw new Error("Body exceeds 4096 UTF-8 byte cap");
         syncReplyTaint();
-        const tainted = effectiveMlTainted();
-        const known = resolveRecipient(target);
+        const tainted = effectiveMlTainted(), known = resolveRecipient(target);
         if (tainted && ((known && isClaudeRecipient(known)) || isClaudeText(target))) {
           throw new Error("Claude-bound recipient is disabled for ML-tainted messages");
         }
@@ -465,16 +473,12 @@
         if (replyToInput.value.trim()) payload.reply_to = replyToInput.value.trim();
         const outcome = await sendPost(V1_ROUTES.postMessages, payload);
         if (outcome.refused) {
-          const code = outcome.data?.error?.code || "claude_ml_context_excluded";
-          const receiptId = outcome.data?.receipt?.id || "unknown";
-          refusalNotice.textContent = "Delivery refused (" + code + ") · scrubbed receipt " + receiptId;
-          refusalNotice.hidden = false;
-          return "Refused: " + code + " (" + receiptId + ")";
+          const code = outcome.data?.error?.code || "claude_ml_context_excluded", rid = outcome.data?.receipt?.id || "unknown";
+          refusalNotice.textContent = "Delivery refused (" + code + ") · scrubbed receipt " + rid;
+          refusalNotice.hidden = false; return "Refused: " + code + " (" + rid + ")";
         }
         subjectInput.value = bodyInput.value = replyToInput.value = refsInput.value = customToInput.value = "";
-        replyMlTainted = false;
-        updateByteCounter();
-        syncRecipientRestrictions();
+        replyMlTainted = false; updateByteCounter(); syncRecipientRestrictions();
         return "Sent " + (outcome.data?.message?.id || "message");
       });
     });
