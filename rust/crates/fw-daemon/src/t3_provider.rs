@@ -332,6 +332,7 @@ impl Auth {
             "gemini" => {
                 let dir = root.join(AGY_DIR);
                 storage::ensure_dir_no_reparse(&dir)?;
+                staging::agy_settings(home, &dir)?;
                 if file != AGY_TOKEN {
                     storage::atomic_private_local(
                         &dir.join("antigravity-oauth-token-unified-session"),

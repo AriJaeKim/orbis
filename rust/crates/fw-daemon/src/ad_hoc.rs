@@ -985,6 +985,9 @@ impl AdHocStore {
             history: Vec::new(),
             prompt_id: Some(prompt_id),
             permission_mode: None,
+            agy_mode: crate::runner::AgyMode::resolve(
+                mode.as_deref(), false, managed.as_ref().and_then(|p| p.limits.max_runtime_mode),
+            ),
         };
 
         let store_clone = self.clone();
@@ -1680,6 +1683,9 @@ mod tests {
     impl PromptExecutor for FallbackAdHocExecutor {
         fn execute(&self, req: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
             self.calls.lock().unwrap().push(req.provider.clone());
+            if req.prompt_id.as_deref() == Some("adhoc-fb-trace") {
+                assert_eq!(req.agy_mode, crate::runner::AgyMode::Plan);
+            }
             if req.provider == self.fail_provider {
                 return Err(PromptError::Timeout("provider timed out".into()));
             }
@@ -1741,7 +1747,7 @@ mod tests {
                     touched_paths: Vec::new(),
                     prompt_id: Some("adhoc-fb-trace".into()),
                     rag_auto_inject: None,
-                    mode: None,
+                    mode: Some("read_only".into()),
                     device_tier: None,
                 },
                 &snap,

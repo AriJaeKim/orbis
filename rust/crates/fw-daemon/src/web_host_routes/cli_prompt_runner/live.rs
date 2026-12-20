@@ -381,6 +381,11 @@ impl Session {
                 Some(method @ ("item/started" | "item/completed")) => {
                     let done = method == "item/completed";
                     let item = &params["item"];
+                    if matches!(item["type"].as_str(), Some("fileChange" | "dynamicToolCall"
+                        | "webSearch" | "imageGeneration" | "collabAgentToolCall"))
+                    {
+                        store.block_replay(&self.prompt);
+                    }
                     if done {
                         generated_media::collect(
                             &mut images,

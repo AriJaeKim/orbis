@@ -414,7 +414,10 @@ impl ScheduleRoutes {
                         prompt,
                         attempts,
                     }));
-                } else if ml_auto_fallback {
+                } else if ml_auto_fallback
+                    || (configured.schedule_auto && crate::threads::is_reserved_scheduled_id(thread))
+                {
+                    // Scheduler-owned threads store history, not a durable provider pin.
                     body["provider"] = json!("auto");
                 } else if run.use_schedule_provider {
                     let provider = run.provider.as_deref()

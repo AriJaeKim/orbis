@@ -84,6 +84,8 @@ pub struct ResolvedPromptRequest {
     pub prompt_id: Option<String>,
     /// Validated non-default Claude permission mode; `None` adds no CLI flag.
     pub permission_mode: Option<ClaudePermissionMode>,
+    /// Kept across provider fallbacks, independent of Claude's permission flags.
+    pub agy_mode: crate::runner::AgyMode,
 }
 
 /// Result returned by a [`PromptExecutor`] implementation.
@@ -149,6 +151,9 @@ pub(super) fn retry_trace_detail(err: &PromptError) -> String {
                 && let Some(msg) = exit.actionable_message()
             {
                 return format!("cli_failed: {msg}");
+            }
+            if cli_runner_io::known_agy_status(raw) {
+                return raw.clone();
             }
             let f = BackendFailure::classify(raw);
             format!("{}: {}", f.reason(), f.message())
@@ -294,6 +299,9 @@ pub(super) fn prompt_backend_error_response(raw: &str) -> Response {
     let mut error = json!({
         "code": "prompt_backend_error", "reason": failure.reason(), "message": failure.message(),
     });
+    if cli_runner_io::known_agy_status(raw) {
+        error["detail"] = json!(raw);
+    }
     if matches!(failure, BackendFailure::CliFailed)
         && let Some((_, detail)) = raw.strip_suffix(')').and_then(|s| s.rsplit_once(", "))
         && is_cli_failure_detail(detail)

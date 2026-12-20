@@ -1903,6 +1903,7 @@ pub(crate) mod tests {
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         for stream_json in [false, true] {
             let (_, args) = build_cli_command_spec_for_mode(&req, stream_json).unwrap();
@@ -3009,6 +3010,7 @@ pub(crate) mod tests {
             history: vec![ChatMessage::assistant("restored handoff")],
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
 
         // 1. No HarnessService attached -> PromptError::Unavailable.
@@ -4483,6 +4485,7 @@ pub(crate) mod tests {
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
 
         let out_qwen = exec.execute(&make_req("qwen4")).unwrap();
@@ -4607,6 +4610,7 @@ pub(crate) mod tests {
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let (prog, args) = build_cli_command_spec(&req_claude).unwrap();
         assert_eq!(prog, "claude");
@@ -4702,6 +4706,7 @@ pub(crate) mod tests {
                     history: Vec::new(),
                     prompt_id: None,
                     permission_mode: None,
+                    agy_mode: Default::default(),
                 })
                 .unwrap();
             assert_eq!(out.reply, "cli ok");
@@ -4830,6 +4835,7 @@ pub(crate) mod tests {
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let out = exec.execute(&req).unwrap();
         assert_eq!(out.reply, "colab auth ok");
@@ -4931,6 +4937,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             effort: None, project: None, attachments: vec![], history: vec![],
             prompt_id: Some("codex-api-run".into()),
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let traces = PromptTraceStore::new();
         let out = exec.execute_with_trace(&req, Some(&traces)).unwrap();
@@ -4985,6 +4992,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
                 history: Vec::new(),
                 prompt_id: None,
                 permission_mode: None,
+                agy_mode: Default::default(),
             };
             let (prog, args, stdin_prompt) = build_cli_stdin_command_spec(&req).unwrap();
             assert_eq!(prog, provider);
@@ -5010,6 +5018,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let (_, args, stdin_prompt) = build_cli_stdin_command_spec(&req).unwrap();
         assert!(args.windows(2).any(|pair| pair == ["--image", host_path]));
@@ -5129,6 +5138,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let out = runner.run_prompt(&req).unwrap();
         assert_eq!(out.reply, metachar_prompt);
@@ -5161,6 +5171,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let (args, model) = build_agy_command_args(&req, Duration::from_secs(60)).unwrap();
         assert_eq!(model, "gemini-4-hydrogen");
@@ -5272,6 +5283,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let (prog, args) = build_cli_command_spec(&codex_req).unwrap();
         assert_eq!(prog, "codex");
@@ -5365,6 +5377,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let (unlimited, _) = build_agy_command_args(&req, Duration::ZERO).unwrap();
         assert!(unlimited.windows(2).any(|pair| pair == ["--print-timeout", "0s"]));
@@ -5653,6 +5666,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let out = runner.run_prompt(&req).unwrap();
         let actual = strip_windows_verbatim_prefix(fs::canonicalize(out.reply.trim()).unwrap());
@@ -5704,6 +5718,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         for ceiling in ["approval-required", "auto-accept-edits"] {
             write_ceiling_policy(&runner.managed_policy_path, ceiling);
@@ -5871,6 +5886,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             history: history.clone(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
 
         let (_, claude_args) = build_cli_command_spec(&base_req).unwrap();
@@ -6806,6 +6822,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
                 history: Vec::new(),
                 prompt_id: Some("cli_trace_1".into()),
                 permission_mode: None,
+                agy_mode: Default::default(),
             };
             let out = runner.run_prompt(&req).unwrap();
             assert_eq!(out.reply, "Streamed OK");
@@ -7359,6 +7376,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
     include!("web_host_routes/ml_isolation_tests.rs");
     include!("schedule_compute_tests.rs");
     include!("schedule_admission_tests.rs");
+    include!("web_host_routes/auto_mode_tests.rs");
 
     fn schedule_run_for_fallback_test() -> crate::schedules::DueScheduleRun {
         crate::schedules::DueScheduleRun {
@@ -9790,6 +9808,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let err = exec.execute(&req).expect_err("both slots busy");
         assert!(matches!(err, PromptError::Busy(_)));

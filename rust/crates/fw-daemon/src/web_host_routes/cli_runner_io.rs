@@ -4,6 +4,7 @@ use super::*;
 use fw_core::repetition_guard::RepetitionGuard;
 
 mod exit;
+pub(super) use exit::{agy_exit_error, agy_result_error, known_agy_status};
 pub(crate) use exit::{CliExit, cli_exit_failure, stderr_indicates_auth_prompt};
 
 pub(super) const SCHEDULED_CLAUDE_ARGS: [&str; 2] = ["--permission-mode", "dontAsk"];
@@ -367,8 +368,17 @@ pub(super) fn read_and_stream_stdout(
     let mut overflowed = false;
     let mut reply = Vec::new();
     let mut trace_remaining = limit;
+    let mut reported_gap = false;
     let mut saw_text_delta = false;
     let mut finish_line = |line: &[u8], overflowed: bool| {
+        // Empty lines are otherwise ignored. Signal a trace gap once so
+        // Auto cannot replay a turn with an unobserved tool call.
+        if !reported_gap && (overflowed || line.len() > MAX_STREAM_LINE_BYTES || line.len() > trace_remaining)
+            && let Some(send) = on_line.as_mut()
+        {
+            reported_gap = true;
+            send(&[]);
+        }
         if overflowed {
             lost_frame = true;
             reply.clear();
@@ -477,6 +487,11 @@ pub(super) fn extract_cli_stream_reply_with_usage(
                 .get("type")
                 .or_else(|| obj.get("event"))
                 .and_then(Value::as_str);
+            if obj.get("event").and_then(Value::as_str) == Some("result")
+                && let Some(error) = agy_result_error(&obj)
+            {
+                return Err(error);
+            }
             match kind {
                 Some("result" | "done" | "complete" | "completed") => {
                     let is_err = obj

@@ -21,6 +21,7 @@ pub struct PromptTraceSnapshot {
 #[derive(Debug, Default)]
 pub(super) struct PromptTraceEntry {
     reported_model: bool,
+    replay_blocked: bool,
     execution: Map<String, Value>,
     events: VecDeque<PromptTraceEvent>,
     base_seq: usize,
@@ -87,6 +88,7 @@ impl PromptTraceStore {
             inner.entries.remove(&evict_key);
         }
         let entry = inner.entries.entry(prompt_id.to_owned()).or_default();
+        entry.replay_blocked |= matches!(event.kind.as_str(), "tool_call" | "tool_result");
         // Retain only the latest attempt, even if its start leaves the event ring.
         if let Some(Value::Object(fields)) = &event.execution {
             if fields.contains_key("provider") {
@@ -115,6 +117,20 @@ impl PromptTraceStore {
         }
         drop(inner);
         self.changed.notify_all();
+    }
+
+    // A tool start can leave the bounded event ring. Missing or evicted
+    // traces also cannot establish that replay is safe.
+    pub(super) fn replay_safe(&self, id: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.entries.get(id).is_some_and(|e| e.defer_terminal && !e.replay_blocked)
+    }
+
+    pub(super) fn block_replay(&self, id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = inner.entries.get_mut(id) {
+            entry.replay_blocked = true;
+        }
     }
 
     pub(super) fn defer_terminal(&self, prompt_id: &str, defer: bool) {

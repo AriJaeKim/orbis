@@ -12,7 +12,9 @@ pub(super) fn parse_stream_json_object(
         .and_then(Value::as_u64)
         .unwrap_or(0);
 
-    if let Some(ty) = obj.get("type").and_then(Value::as_str) {
+    let tool_event = obj.get("event").and_then(Value::as_str)
+        .filter(|kind| matches!(*kind, "tool_call" | "tool_use" | "tool_result"));
+    if let Some(ty) = tool_event.or_else(|| obj.get("type").and_then(Value::as_str)) {
         match ty {
             "turn_context" => {
                 let Some(payload) = obj.get("payload") else { return vec![] };
@@ -698,11 +700,9 @@ pub(super) fn parse_stream_json_object(
                         .map(|s| (s * 1000.0) as u64)
                         .unwrap_or(0)
                 };
-                let is_err = inner
-                    .and_then(|r| r.get("status"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| matches!(s.to_ascii_uppercase().as_str(), "FAILED" | "ERROR"));
-                let text = extract_result_text_from_obj(obj);
+                let failure = cli_runner_io::agy_result_error(obj);
+                let is_err = failure.is_some();
+                let text = failure.map(|err| err.to_string()).unwrap_or_else(|| extract_result_text_from_obj(obj));
                 return vec![PromptTraceEvent::new(
                     if is_err { "error" } else { "done" },
                     if is_err { "Error" } else { "Done" },

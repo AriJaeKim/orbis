@@ -696,6 +696,7 @@ mod tests {
             prompt: "hello".into(), provider: "auto".into(), model: None, effort: None,
             project: None, attachments: Vec::new(), history: Vec::new(),
             prompt_id: None, permission_mode: None,
+            agy_mode: Default::default(),
         }
     }
 

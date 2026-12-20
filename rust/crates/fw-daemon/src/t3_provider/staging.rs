@@ -178,3 +178,26 @@ pub(crate) fn sweep_stale(home: &Path) {
         }
     }
 }
+
+// Only copy known non-secret preferences. Trust stays limited to existing
+// operator-approved absolute paths, never an arbitrary prompt or upload cwd.
+pub(super) fn agy_settings(home: &Path, dir: &Path) -> io::Result<()> {
+    use serde_json::{Value, json};
+    let source = open_source(&home.join(AGY_DIR).join("settings.json"))
+        .and_then(|file| storage::read_bounded(file, MAX_AUTH_BYTES))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .unwrap_or_default();
+    let trusted: Vec<_> = source["trustedWorkspaces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|path| Path::new(path).is_absolute() && !path.contains(char::is_control))
+        .collect();
+    let mut settings = json!({"enableTerminalSandbox":false,"trustedWorkspaces":trusted});
+    if let Some(mode @ ("plan" | "accept-edits" | "auto")) = source["agentMode"].as_str() {
+        settings["agentMode"] = json!(mode);
+    }
+    storage::atomic_private_local(&dir.join("settings.json"), settings.to_string().as_bytes())
+}

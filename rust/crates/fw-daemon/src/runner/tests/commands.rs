@@ -297,13 +297,17 @@ fn command_plan_maps_verified_provider_modes_and_rejects_unverified_clis() {
         (PermissionMode::Supervised, "plan", false),
         (PermissionMode::AutoAcceptEdits, "accept-edits", false),
         (PermissionMode::Auto, "auto", false),
-        (PermissionMode::FullAccess, "auto", true),
+        (PermissionMode::FullAccess, "accept-edits", true),
     ];
     for &(mode, agy_mode, skip_perms) in agy_expected {
         let mut req = sample_request(AgentProvider::Agy, "gemini-4-neon");
         req.permission_mode = mode;
         let plan = build_command_plan(&req).unwrap();
         assert_eq!(plan.program, "agy");
+        plan.verify_agy(&req).unwrap();
+        let mut changed = plan.clone();
+        changed.args[4] = if agy_mode == "auto" { "accept-edits" } else { "auto" }.into();
+        assert!(changed.verify_agy(&req).is_err());
         let mut expected = vec![
             "--output-format",
             "json",

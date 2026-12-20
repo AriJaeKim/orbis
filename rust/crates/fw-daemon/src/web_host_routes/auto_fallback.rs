@@ -23,7 +23,8 @@ pub(crate) struct AutoFallbackSuccess {
 
 pub(crate) struct AutoFallbackFailure {
     pub(crate) error: PromptError,
-    pub(crate) no_eligible_cloud_after_loopback: bool,
+    pub(crate) no_eligible_provider: bool,
+    pub(crate) attempts: Vec<PromptAttemptRecord>,
 }
 
 pub(super) fn format_candidate_label(provider: &str, model: Option<&str>) -> String {
@@ -81,9 +82,10 @@ pub(crate) fn dispatch_auto(
         .as_deref()
         .map(str::trim)
         .filter(|id| is_valid_thread_output_id(id));
-    if let (Some(store), Some(pid)) = (trace_store, trace_pid) {
-        store.defer_terminal(pid, true);
-    }
+    // Even clients without a public prompt id need streaming tool detection.
+    let private_trace = PromptTraceStore::new();
+    let (store, pid) = trace_store.zip(trace_pid).unwrap_or((&private_trace, "auto_attempt"));
+    store.defer_terminal(pid, true);
 
     let total_started = Instant::now();
     let mut attempts: Vec<PromptAttemptRecord> = Vec::new();
@@ -97,10 +99,15 @@ pub(crate) fn dispatch_auto(
     let mut task_fallback_exhausted = ctx.task_rule.is_none();
     let mut current_req = initial_request.clone();
     let mut last_err: Option<PromptError> = None;
-    let mut no_eligible_cloud_after_loopback = false;
+    let mut no_eligible_provider = false;
+    let mut only_local_attempts = true;
+    let mut only_unavailable = true;
 
     for attempt_num in 1..=MAX_AUTO_FALLBACK_CANDIDATES {
         let attempt_started = Instant::now();
+        // A local model hint can try a named endpoint, then the loopback pool,
+        // before the first cloud selection. Preserve actual cloud failures.
+        only_local_attempts &= current_req.provider == "auto" || is_local_provider(&current_req.provider);
         let is_cloud_candidate = current_req.provider != "auto"
             && AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
         if ctx.policy.ml_isolation() && is_cloud_candidate {
@@ -117,7 +124,8 @@ pub(crate) fn dispatch_auto(
         } else if current_req.provider != "auto" && !crate::managed::allows(ctx.policy.managed.as_ref(), &current_req.provider) {
             Err(PromptError::Unavailable(crate::managed::DENIED.into()))
         } else {
-            executor.execute_with_handoff(&current_req, trace_store, Some(&ctx.policy), handoff)
+            current_req.prompt_id = Some(pid.to_owned());
+            executor.execute_with_handoff(&current_req, Some(store), Some(&ctx.policy), handoff)
         };
         let exec_res = if is_cloud_candidate {
             raw_res.and_then(|out| {
@@ -160,8 +168,9 @@ pub(crate) fn dispatch_auto(
                     }
                     attempts.push(rec);
                     return Err(AutoFallbackFailure {
+                        attempts,
                         error: PromptError::ForbiddenModel("forbidden model".into()),
-                        no_eligible_cloud_after_loopback: false,
+                        no_eligible_provider: false,
                     });
                 }
                 let rec = PromptAttemptRecord {
@@ -240,8 +249,9 @@ pub(crate) fn dispatch_auto(
                 }
                 attempts.push(rec);
                 return Err(AutoFallbackFailure {
+                    attempts,
                     error: err,
-                    no_eligible_cloud_after_loopback: false,
+                    no_eligible_provider: false,
                 });
             }
             Err(err) => {
@@ -259,7 +269,8 @@ pub(crate) fn dispatch_auto(
                 }
                 attempts.push(rec);
                 last_err = Some(err.clone());
-                if ctx.scheduled_auto && !schedule_can_fail_over(&err) {
+                only_unavailable &= matches!(err, PromptError::Unavailable(_));
+                if !store.replay_safe(pid) || (ctx.scheduled_auto && !schedule_can_fail_over(&err)) {
                     break;
                 }
 
@@ -277,7 +288,15 @@ pub(crate) fn dispatch_auto(
                 let current_is_cloud =
                     AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
                 let retry_model = loopback_model_override(&ctx.requested_model);
-                let should_try_loopback_now = !tried_loopback
+                let cloud_first = current_is_cloud && match &err {
+                    PromptError::QuotaExhausted(_) => true,
+                    PromptError::Backend(raw) => BackendFailure::classify(raw).permits_cloud_to_loopback_retry(),
+                    _ => false,
+                };
+                if cloud_first {
+                    disable_provider_in_map(&mut remaining_providers, "bonsai");
+                }
+                let should_try_loopback_now = !cloud_first && !tried_loopback
                     && !ctx.has_image
                     && ctx.local_auto_fallback
                     && !ctx.policy.is_high_risk
@@ -371,20 +390,11 @@ pub(crate) fn dispatch_auto(
                                         "forbidden model".into(),
                                     ));
                                 }
-                                Err(_) => {
-                                    if attempt_num == 1 && current_req.provider == "auto" {
-                                        no_eligible_cloud_after_loopback = true;
-                                    }
-                                }
+                                Err(_) => {}
                             }
-                        } else if picked.is_none()
-                            && attempt_num == 1
-                            && current_req.provider == "auto"
-                        {
-                            no_eligible_cloud_after_loopback = true;
                         }
                         if picked.is_none()
-                            && !no_eligible_cloud_after_loopback
+                            && !matches!(last_err, Some(PromptError::ForbiddenModel(_)))
                             && !tried_loopback
                             && ctx.local_auto_fallback
                             && executor.loopback_retry_available(&ctx.policy, retry_model.as_deref())
@@ -400,6 +410,10 @@ pub(crate) fn dispatch_auto(
                                 true,
                             ));
                         }
+                        no_eligible_provider = picked.is_none()
+                            && (only_local_attempts || ctx.scheduled_auto)
+                            && only_unavailable
+                            && matches!(last_err, Some(PromptError::Unavailable(_)));
                         picked
                     };
 
@@ -432,10 +446,21 @@ pub(crate) fn dispatch_auto(
                             ),
                         );
                     }
+                    let effort = match next_provider.as_str() {
+                        "gemini" | "antigravity" | "agy" => fw_core::direct_cli_runner::agy_effort(
+                            next_model.as_deref().unwrap_or(AGY_DEFAULT_MODEL),
+                            normalize_agy_effort(next_effort.as_deref()),
+                        ).map(str::to_owned),
+                        _ => next_effort.filter(|level| {
+                            request_validation::model_effort(next_model.as_deref(), level)
+                        }),
+                    };
                     current_req = ResolvedPromptRequest {
                         provider: next_provider,
                         model: next_model,
-                        effort: next_effort,
+                        effort,
+                        // Claude permissions are scoped to the selected provider.
+                        permission_mode: None,
                         ..initial_request.clone()
                     };
                 } else {
@@ -467,6 +492,7 @@ pub(crate) fn dispatch_auto(
     }
     Err(AutoFallbackFailure {
         error: final_err,
-        no_eligible_cloud_after_loopback,
+        attempts,
+        no_eligible_provider,
     })
 }

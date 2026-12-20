@@ -203,6 +203,7 @@ fn web_request() -> crate::web_host_routes::ResolvedPromptRequest {
         history: vec![],
         prompt_id: None,
         permission_mode: None,
+        agy_mode: Default::default(),
     }
 }
 

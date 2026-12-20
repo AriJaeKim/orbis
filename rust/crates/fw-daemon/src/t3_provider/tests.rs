@@ -105,6 +105,12 @@ fn acp_hash_and_unified_marker_use_private_cli_layout_and_cleanup() {
             put(&dir.join(name), b"original");
             put(&dir.join("antigravity-oauth-token-unified-session"), b"");
         }
+        if unified {
+            put(&home.join(AGY_DIR).join("settings.json"), json!({
+                "enableTerminalSandbox":true, "trustedWorkspaces":[home, "relative", 9],
+                "agentMode":"plan", "token":"secret", "env":{"KEY":"secret"}
+            }).to_string().as_bytes());
+        }
         let mut cmd = Command::new("agy");
         let guard = find(home, "gemini")
             .unwrap()
@@ -124,6 +130,14 @@ fn acp_hash_and_unified_marker_use_private_cli_layout_and_cleanup() {
             setting(&cmd, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
             Some("1".into())
         );
+        let settings: serde_json::Value = serde_json::from_slice(
+            &fs::read(root.join(AGY_DIR).join("settings.json")).unwrap()
+        ).unwrap();
+        assert_eq!(settings, if unified {
+            json!({"enableTerminalSandbox":false,"trustedWorkspaces":[home],"agentMode":"plan"})
+        } else {
+            json!({"enableTerminalSandbox":false,"trustedWorkspaces":[]})
+        });
         let staged = root.join(AGY_DIR).join(name);
         assert_eq!(fs::read(&staged).unwrap(), b"original");
         assert_eq!(

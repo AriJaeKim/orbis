@@ -11,6 +11,7 @@ fn request() -> ResolvedPromptRequest {
         attachments: vec![],
         project: None,
         permission_mode: None,
+        agy_mode: Default::default(),
     }
 }
 

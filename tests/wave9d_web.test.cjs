@@ -316,7 +316,7 @@ test("decision engine off routes Auto to a selected provider and preserves expli
 test("direct telemetry only overrides Auto while waiting for a route", () => {
   const code = section('const direct = document.getElementById("orchDecision")', "const modelChip =");
   const label = (targetLbl, value) => vm.runInNewContext(code + "routedModel", {
-    targetLbl, document: { getElementById: () => ({ value }) }, fwResolvedRoute: null
+    targetLbl, turn: null, window: {}, document: { getElementById: () => ({ value }) }, fwResolvedRoute: null
   });
   assert.equal(label("Claude", "Codex"), "Claude");
   assert.equal(label("Auto", "Codex"), "Codex");

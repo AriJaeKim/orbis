@@ -227,6 +227,7 @@ impl SessionService {
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         // Register before the persisted ID can be cancelled. The worker never
         // needs the store lock to interrupt an in-flight socket.

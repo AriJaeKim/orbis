@@ -96,6 +96,35 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) {
 }
 
 #[test]
+fn idle_disconnect_releases_the_only_slot_before_heartbeat() {
+    let bus = EventBus::with_config(BusConfig {
+        max_subscribers: 1,
+        ..BusConfig::default()
+    })
+    .unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let sub = bus.subscribe(None).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        tx.send(serve_sse_stream(server, sub, StreamConfig::default(), None))
+            .unwrap();
+    });
+    client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    client.read_exact(&mut [0; 1]).unwrap();
+    assert!(bus.subscribe(None).is_err());
+    drop(client);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        StreamExit::IoError
+    );
+    worker.join().unwrap();
+    assert_eq!(bus.subscriber_count(), 0);
+    assert!(bus.subscribe(None).is_ok());
+}
+
+#[test]
 fn tcp_sse_rejects_unauthenticated_and_enforces_methods() {
     let server = Arc::new(LoopbackServer::bind(0, Some(bearer())).unwrap());
     let addr = server.local_addr().unwrap();

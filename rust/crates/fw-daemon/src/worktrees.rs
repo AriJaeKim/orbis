@@ -34,7 +34,14 @@ pub(crate) struct RefillChecks {
 
 impl Default for RefillChecks {
     fn default() -> Self {
-        Self { repos: Default::default(), remaining: 8, time_left: Duration::from_secs(1) }
+        Self {
+            repos: Default::default(),
+            remaining: 8,
+            #[cfg(test)]
+            time_left: DEFAULT_GIT_TIMEOUT,
+            #[cfg(not(test))]
+            time_left: Duration::from_secs(1),
+        }
     }
 }
 

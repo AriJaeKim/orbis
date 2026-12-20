@@ -86,7 +86,7 @@ pub(super) fn execution_response(
         }
         return error(409, "prompt_interrupted");
     }
-    match exec_result {
+    let response = match exec_result {
         Ok(out) if evidence && !crate::cores::verified(&out.reply) => {
             error(422, "core_evidence_missing")
         }
@@ -322,7 +322,18 @@ pub(super) fn execution_response(
         Err(PromptError::Unavailable(_)) => error(503, "prompt_executor_unavailable"),
         Err(PromptError::Timeout(raw)) => cli_error_response(504, json!({"code":"prompt_timeout"}), &raw),
         Err(PromptError::Backend(raw)) => prompt_backend_error_response(&raw),
+    };
+    with_attempts(response, &exec_attempts)
+}
+
+pub(super) fn with_attempts(mut response: Response, attempts: &[PromptAttemptRecord]) -> Response {
+    if response.status >= 400 && !attempts.is_empty()
+        && let Ok(Value::Object(mut body)) = serde_json::from_slice(&response.body)
+    {
+        body.insert("attempts".into(), json!(attempts));
+        response.body = Value::Object(body).to_string().into_bytes();
     }
+    response
 }
 
 /// Retry only the terminal write. The reply is durable and execution must not be repeated.

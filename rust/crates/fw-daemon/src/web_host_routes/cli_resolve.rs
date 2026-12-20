@@ -362,7 +362,7 @@ pub(crate) fn build_agy_command_args_for_mode(
         },
         "--disable-slash-commands".to_owned(),
         "--mode".to_owned(),
-        "auto".to_owned(),
+        request.agy_mode.as_str().to_owned(),
         "--print-timeout".to_owned(),
         format!("{print_timeout_s}s"),
         "--model".to_owned(),
@@ -403,12 +403,8 @@ pub(crate) fn parse_agy_json_reply(stdout: &str) -> Result<String, PromptError> 
         .get("result")
         .and_then(Value::as_object)
         .unwrap_or(outer_obj);
-    if let Some(status) = obj.get("status").and_then(Value::as_str)
-        && !status.eq_ignore_ascii_case("SUCCESS")
-        && !status.eq_ignore_ascii_case("OK")
-    {
-        let short: String = status.to_ascii_lowercase().chars().take(24).collect();
-        return Err(PromptError::Backend(format!("agy_status_{short}")));
+    if let Some(error) = cli_runner_io::agy_result_error(outer_obj) {
+        return Err(error);
     }
     let raw_reply = ["response", "result", "text", "output", "content"]
         .iter()
