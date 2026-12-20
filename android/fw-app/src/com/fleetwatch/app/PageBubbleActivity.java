@@ -83,11 +83,21 @@ public final class PageBubbleActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        if (view != null) view.onResume();
+    }
+
+    @Override
+    protected void onPause() {
+        if (view != null) view.onPause();
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
-        if (view != null) {
-            setContentView(new android.view.View(this));
-            view.destroy();
-        }
+        WebViewLifecycle.destroy(view);
+        view = null;
         super.onDestroy();
     }
 }

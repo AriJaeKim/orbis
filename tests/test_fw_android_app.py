@@ -600,6 +600,44 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
         self.assertIn("PageBubbles.PREF_ENABLED, false", main)
         self.assertIn("Build.VERSION.SDK_INT >= Build.VERSION_CODES.R", main)
 
+    def test_activity_webview_and_back_callback_lifecycle(self) -> None:
+        main = VERIFIER.with_name("MainActivity.java").read_text(encoding="utf-8")
+        bubble = VERIFIER.with_name("PageBubbleActivity.java").read_text(encoding="utf-8")
+        lifecycle = VERIFIER.with_name("WebViewLifecycle.java").read_text(encoding="utf-8")
+
+        self.assertIn("private android.window.OnBackInvokedCallback backInvokedCallback;", main)
+        self.assertIn("backInvokedCallback = this::onBackPressed;", main)
+        self.assertIn("unregisterOnBackInvokedCallback(backInvokedCallback);", main)
+        self.assertIn("if (webView != null) webView.onResume();", main)
+        self.assertIn("if (webView != null) webView.onPause();", main)
+        self.assertIn("WebViewLifecycle.destroy(webView);", main)
+        self.assertIn("webView = null;", main)
+        self.assertEqual(
+            main.count("CookieManager.getInstance()::flush"),
+            1,
+            "CookieManager.flush should run in onStop() only, not duplicated in onPause()",
+        )
+        on_pause = main[main.index("protected void onPause()"):main.index("protected void onStop()")]
+        on_stop = main[main.index("protected void onStop()"):main.index("protected void onDestroy()")]
+        self.assertNotIn("CookieManager.getInstance()::flush", on_pause)
+        self.assertIn("CookieManager.getInstance()::flush", on_stop)
+
+        self.assertIn("if (view != null) view.onResume();", bubble)
+        self.assertIn("if (view != null) view.onPause();", bubble)
+        self.assertIn("WebViewLifecycle.destroy(view);", bubble)
+        self.assertIn("view = null;", bubble)
+
+        for token in (
+            "((ViewGroup) parent).removeView(view);",
+            "view.stopLoading();",
+            "view.onPause();",
+            "view.setWebChromeClient(null);",
+            "view.setWebViewClient(new WebViewClient());",
+            "view.removeAllViews();",
+            "view.destroy();",
+        ):
+            self.assertIn(token, lifecycle)
+
     def test_picture_in_picture_manifest_and_activity_wiring(self) -> None:
         ns = "{http://schemas.android.com/apk/res/android}"
         root = ET.parse(FW_APP / "AndroidManifest.xml").getroot()
