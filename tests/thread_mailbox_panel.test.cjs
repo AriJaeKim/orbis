@@ -952,33 +952,30 @@ test("keeps recipient inputs exclusive and reconciles ack/eviction/pagination on
   await new Promise(r => setImmediate(r)); assert.deepEqual(sent, ["delegate:abc", "orbis:codex-main"]);
 });
 
-test("restarts refresh on eviction, reconciles unchanged watermark, and fails closed on 503", async () => {
-  let page1Calls = 0, phase = "init", failSince0 = false;
+test("restarts refresh on eviction, reconciles unchanged watermark, fails closed on 503/empty/retry-cap", async () => {
+  let page1Calls = 0, driftSeq = 10, phase = "init", failSince0 = false;
   const panel = await openMailbox((path) => {
     const d = dirStub(path, {threads: twoThreads});
     if (d) return d;
     if (path.startsWith("/v1/messages?")) {
       const q = new URLSearchParams(path.split("?")[1]);
       const since = Number(q.get("since") || "0"), lim = Number(q.get("limit") || "50");
-      if (failSince0 && since === 0) return {status: 503, body: {error: {code: "unavailable", message: "503"}}};
+      if (failSince0 && since === 0) return {__status: 503, data: {error: {code: "unavailable", message: "503"}}};
+      if (phase === "empty_ml") return mlMsgPage("m-empty", "orbis:codex-main", "Hidden New Chat secret");
+      if (phase === "drift_cap") return since === 0
+        ? {messages: [cleanMsg(1)], next_since: 1, has_more: true, discarded_through: 0, latest_sequence: ++driftSeq}
+        : {messages: [cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 0, latest_sequence: ++driftSeq};
       if (phase === "init") {
         if (since === 0) return {messages: [cleanMsg(1), cleanMsg(2)], next_since: 2, has_more: true, discarded_through: 100, latest_sequence: 2};
-        phase = "reconcile_retained";
-        return {messages: [cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 100, latest_sequence: 3};
+        phase = "reconcile_retained"; return {messages: [cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 100, latest_sequence: 3};
       }
-      if (phase === "reconcile_retained") {
-        return {messages: [cleanMsg(1), cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 100, latest_sequence: 3};
-      }
+      if (phase === "reconcile_retained") return {messages: [cleanMsg(1), cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 100, latest_sequence: 3};
       if (phase === "mid_same_wm") {
         if (since === 0 && lim === 1) return {messages: [cleanMsg(2)], next_since: 2, has_more: true, discarded_through: 100, latest_sequence: 3};
-        if (since === 0) return {messages: [cleanMsg(1)], next_since: 1, has_more: true, discarded_through: 100, latest_sequence: 3};
-        return {messages: [cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 100, latest_sequence: 3};
+        return since === 0 ? {messages: [cleanMsg(1)], next_since: 1, has_more: true, discarded_through: 100, latest_sequence: 3}
+          : {messages: [cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 100, latest_sequence: 3};
       }
-      if (since === 0) {
-        page1Calls++;
-        return page1Calls === 1 ? {messages: [cleanMsg(1)], next_since: 1, has_more: true, discarded_through: 100, latest_sequence: 3}
-          : {messages: [cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 101, latest_sequence: 4};
-      }
+      if (since === 0 && ++page1Calls === 1) return {messages: [cleanMsg(1)], next_since: 1, has_more: true, discarded_through: 100, latest_sequence: 3};
       return {messages: [cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 101, latest_sequence: 4};
     }
     throw new Error("Unexpected: " + path);
@@ -992,8 +989,10 @@ test("restarts refresh on eviction, reconciles unchanged watermark, and fails cl
   await panel.findAll(n => n.textContent === "Reply")[0].click();
   assert.equal(ml.checked, false); assert.equal(sel.value, "orbis:claude-main");
   phase = "mid_evict"; await panel.refresh(); assert.equal(page1Calls, 2); assert.equal(ml.checked, true); assert.equal(sel.value, "");
+  phase = "drift_cap"; await assert.rejects(() => panel.refresh(), /Mailbox changed during reconciliation/);
   ml.checked = false; phase = "init"; await panel.refresh();
   await panel.findAll(n => n.textContent === "Reply")[0].click(); failSince0 = true;
-  await panel.findAll(n => n.textContent.startsWith("Load next"))[0].click();
-  assert.equal(ml.checked, true); assert.equal(sel.value, "");
+  await panel.findAll(n => n.textContent.startsWith("Load next"))[0].click(); assert.equal(ml.checked, true); assert.equal(sel.value, "");
+  failSince0 = false; phase = "empty_ml"; panel.window.__fwActiveChatThreadId = ""; await panel.refresh();
+  assert.equal(panel.findAll(n => n.textContent && n.textContent.includes("Hidden New Chat secret")).length, 0);
 });

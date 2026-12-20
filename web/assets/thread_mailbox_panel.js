@@ -224,9 +224,9 @@
 
     function isClaudeBoundView() {
       if (!directoryVerified) return true;
-      const activeTo = toFilter.trim();
+      const activeTo = toFilter.trim(), activeId = currentActiveThreadId();
+      if (!activeTo && !activeId) return true;
       if (activeTo && !isVerifiedNonClaudeAddress(activeTo)) return true;
-      const activeId = currentActiveThreadId();
       if (activeId && !isVerifiedNonClaudeAddress(activeId)) return true;
       return false;
     }
@@ -382,7 +382,7 @@
       const p = new URLSearchParams({since: String(since), limit: String(limit)});
       if (toFilter) p.set("to", toFilter);
       if (includeRefused) p.set("include_refused", "true");
-      return V1_ROUTES.getMessages + "?" + p.toString();
+      return p.toString();
     }
     function staleView(gen, active) {
       if (gen === viewGen && currentActiveThreadId() === active) return false;
@@ -396,7 +396,7 @@
       const collected = [];
       try {
         do {
-          data = await request(msgQuery(nextSince, PAGE_LIMIT));
+          data = await request(V1_ROUTES.getMessages + "?" + msgQuery(nextSince, PAGE_LIMIT));
           if (staleView(gen, active)) return "Mailbox view changed; discarded stale page";
           if (!Array.isArray(data.messages) || !Number.isSafeInteger(data.next_since) || data.next_since < nextSince) {
             throw new Error("Invalid mailbox page");
@@ -410,7 +410,7 @@
           if (reconcile && drift) {
             seenDisc = disc; seenLatest = latest;
             if (retries < 2) { retries++; nextSince = 0; collected.length = 0; pages = 0; continue; }
-            collected.length = 0;
+            throw new Error("Mailbox changed during reconciliation; retry refresh");
           } else if (pages === 0) { seenDisc = disc; seenLatest = latest; }
           pages++;
           for (const msg of data.messages) collected.push(msg);
@@ -420,7 +420,7 @@
         const replyId = replyToInput.value.trim();
         const rIdx = pages > 1 && replyId ? collected.findIndex(m => m.id === replyId) : -1;
         if (rIdx >= 0 && !data.messages.some(m => m.id === replyId)) {
-          const chk = await request(msgQuery(Math.max(0, collected[rIdx].seq - 1), 1));
+          const chk = await request(V1_ROUTES.getMessages + "?" + msgQuery(Math.max(0, collected[rIdx].seq - 1), 1));
           if (staleView(gen, active)) return "Mailbox view changed; discarded stale page";
           if (!Array.isArray(chk.messages) || !chk.messages.some(m => m.id === replyId)) collected.splice(rIdx, 1);
         }
