@@ -154,6 +154,9 @@ jobs:
           WIRING_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           SERDE_POLICY_BASE_REF: ${{ github.event.pull_request.base.sha }}
         run: python -I -B -X utf8 -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Run Web and Android Node tests
+        if: matrix.python != '3.9'
+        run: python -B -X utf8 -c "import sys; from tools import verify; sys.exit(verify.run_web_node()['returncode'])"
 
   rust-linux:
     needs: changes
