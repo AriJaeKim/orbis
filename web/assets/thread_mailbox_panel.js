@@ -28,10 +28,16 @@
 
   function isClaudeText(text) {
     const str = String(text || "");
-    const norm = str.replace(/([a-z])([A-Z])/g, "$1 $2")
-      .replace(/([A-Z]+)([A-Z](?:[a-rt-z]|s[A-Za-z]))/g, "$1 $2").toLowerCase();
-    const hasWord = s => Boolean(s) && s.split(/[^a-z]+/).some(w => CLAUDE_WORDS.has(w));
-    return hasWord(norm) || hasWord(str.toLowerCase());
+    let norm = "", prev = " ";
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i], next = str[i + 1] || "", n2 = str[i + 2] || "", up = ch >= "A" && ch <= "Z";
+      if (up && ((prev >= "a" && prev <= "z") || (prev >= "A" && prev <= "Z" && next >= "a" && next <= "z"
+        && (next !== "s" || (n2 >= "A" && n2 <= "Z") || (n2 >= "a" && n2 <= "z"))))) norm += " ";
+      norm += up ? ch.toLowerCase() : ch;
+      prev = ch;
+    }
+    const has = s => Boolean(s) && s.split(/[^a-z]+/).some(w => CLAUDE_WORDS.has(w));
+    return has(norm) || has(str.toLowerCase());
   }
 
   function isClaudeRecipient(entry) {
@@ -239,7 +245,7 @@
     }
 
     function invalidateInbox(summary, resetDir) {
-      if (resetDir) directoryVerified = false;
+      if (resetDir || currentActiveThreadId() !== lastActiveThreadId) directoryVerified = false;
       viewGen++;
       cursor = 0;
       lastActiveThreadId = currentActiveThreadId();
@@ -414,9 +420,7 @@
       if (data.discarded_through > 0) {
         discardedNotice.textContent = "Older messages discarded through sequence " + data.discarded_through + ".";
         discardedNotice.hidden = false;
-      } else {
-        discardedNotice.hidden = true;
-      }
+      } else discardedNotice.hidden = true;
       inboxSummary.textContent = cursor === 0 && !data.messages.length
         ? "No mailbox messages."
         : "Read through seq " + cursor + (nextBtn.disabled ? " (end of inbox)." : " (more messages available).");
@@ -433,10 +437,9 @@
       });
     });
 
-    if (typeof host.addEventListener === "function") {
-      host.addEventListener("fw:active-thread-changed", () => invalidateInbox("Active thread changed; reload mailbox messages.", true));
-    }
-
+    if (typeof host.addEventListener === "function") host.addEventListener(
+      "fw:active-thread-changed", () => invalidateInbox("Active thread changed; reload mailbox messages.", true),
+    );
     bodyInput.addEventListener("input", updateByteCounter);
     mlToggle.addEventListener("change", syncRecipientRestrictions);
     replyToInput.addEventListener("input", syncReplyTaint);
@@ -459,13 +462,9 @@
           throw new Error("Directory incomplete; use an explicit recipient address for ML-tainted messages");
         }
         const payload = {
-          to: target,
-          kind: kindSelect.value || "note",
-          urgency: urgencySelect.value || "queue",
-          subject: subjectInput.value.trim(),
-          body: bodyInput.value,
-          refs: splitRefs(refsInput.value),
-          ml_tainted: tainted,
+          to: target, kind: kindSelect.value || "note", urgency: urgencySelect.value || "queue",
+          subject: subjectInput.value.trim(), body: bodyInput.value,
+          refs: splitRefs(refsInput.value), ml_tainted: tainted,
         };
         if (replyToInput.value.trim()) payload.reply_to = replyToInput.value.trim();
         const outcome = await sendPost(V1_ROUTES.postMessages, payload);

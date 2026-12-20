@@ -34,7 +34,7 @@ class SmokeShards(unittest.TestCase):
     def test_windows_build_requirements(self):
         self.assertIn("test_store_registry.py", smoke.select("native", "1/3"))
         self.assertIn("test_contract_openapi.py", smoke.select("native", "1/3"))
-        for name in ("test_live_daemon_regression.py", "e2e/test_daemon_seams.py"):
+        for name in ("test_live_daemon_regression.py", "e2e/test_daemon_seams.py", "e2e/test_lifecycle_mailbox_e2e.py"):
             self.assertIn(name, smoke.select("native", "2/3"))
         for name in ("test_release_license.py", "test_rust_parity.py"):
             self.assertIn(name, smoke.select("native", "3/3"))

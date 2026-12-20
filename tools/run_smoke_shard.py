@@ -7,17 +7,13 @@ import unittest
 
 TESTS = Path(__file__).resolve().parents[1] / "tests"
 
-# Round-robin columns for Windows 1/3, 2/3, 3/3 respectively. Append new
-# entries to preserve build requirements. The first column runs Cargo itself.
-NATIVE = (
-    "test_store_registry.py",          # workspace Clippy
-    "test_live_daemon_regression.py",  # fw-daemon
-    "test_rust_parity.py",             # fleet-watch and fw-hook-shim
-    "test_contract_openapi.py",        # cargo run --example openapi
-    "e2e/test_daemon_seams.py",        # fw-daemon
-    "test_release_license.py",         # fleet-watch
-    "e2e/test_lifecycle_mailbox_e2e.py",  # fw-daemon
+# Windows native shards 1/3 (Cargo-only), 2/3 (fw-daemon), 3/3 (workspace bins).
+NATIVE_SHARDS = (
+    ("test_store_registry.py", "test_contract_openapi.py"),
+    ("test_live_daemon_regression.py", "e2e/test_daemon_seams.py", "e2e/test_lifecycle_mailbox_e2e.py"),
+    ("test_rust_parity.py", "test_release_license.py"),
 )
+NATIVE = tuple(name for column in NATIVE_SHARDS for name in column)
 
 # Explicit inventory so a new module cannot silently skip native assertions.
 PURE = (
@@ -106,7 +102,10 @@ def select(group, shard, root=TESTS):
         raise ValueError(f"unclassified: {sorted(found.difference(inventory))}, "
                          f"missing: {sorted(set(inventory) - found)}")
     names = {"pure": PURE, "native": NATIVE, "all": inventory}[group]
-    selected = sorted(names[index - 1::count])
+    if group == "native" and count == len(NATIVE_SHARDS):
+        selected = sorted(NATIVE_SHARDS[index - 1])
+    else:
+        selected = sorted(names[index - 1::count])
     if not selected:
         raise ValueError("empty Smoke selection")
     return selected
