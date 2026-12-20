@@ -69,8 +69,12 @@ fn history_label(msg: &ChatMessage) -> &'static str {
 
 /// Required history including role labels and line separators, without the frozen prefix.
 pub(super) fn protected_bytes(history: &[ChatMessage]) -> usize {
+    history_bytes(history.iter().filter(|m| m.protected()))
+}
+
+pub(super) fn history_bytes<'a>(messages: impl Iterator<Item = &'a ChatMessage>) -> usize {
     let mut bytes = 0;
-    for msg in history.iter().filter(|m| m.protected()) {
+    for msg in messages {
         bytes += usize::from(bytes > 0) + history_label(msg).len() + msg.content.len();
     }
     if bytes == 0 { 0 } else { HEADER.len() + bytes + CURRENT.len() }

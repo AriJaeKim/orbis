@@ -143,6 +143,7 @@ pub(super) fn assemble_thread_messages(
             (matches!(m.role.as_str(), "user" | "assistant")
                 || (input.recorded_web && m.role == "system"))
                 && !m.content.is_empty()
+                && (!input.recorded_web || !m.content.trim().is_empty())
                 && !m.content.bytes().any(|b| b == 0)
         })
         .map(|(i, m)| {
@@ -160,6 +161,10 @@ pub(super) fn assemble_thread_messages(
                 m.content.clone()
             };
             let mut message = match m.role.as_str() {
+                "system" if crate::frozen_context::reserved(&m.content)
+                    || crate::frozen_context::reserved(&content) => {
+                    return Err(error(400, "invalid_history"));
+                }
                 "system" => ChatMessage::system(content),
                 "user" => ChatMessage::user(content),
                 _ => ChatMessage::assistant(content),

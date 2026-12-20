@@ -31,7 +31,7 @@ mod dispatch_pool;
 pub(crate) mod project_counts;
 pub(crate) mod projects;
 mod thread_ownership;
-pub(crate) use thread_ownership::{delete_native, visit_saved_uploads};
+pub(crate) use thread_ownership::{delete_native, t3_thread_available, visit_saved_uploads};
 mod status;
 mod worktree_activity;
 

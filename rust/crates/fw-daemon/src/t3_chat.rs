@@ -310,7 +310,8 @@ pub(crate) fn respond(
     if head.method != "POST" {
         return request.read(&db).unwrap_or_else(|_| error(503, "t3_state_unavailable"));
     }
-    if let (Some(id), Some(root)) = (id, live.and_then(|s| s.daemon_dir.as_deref())) {
+    let state = live.and_then(|s| s.daemon_dir.as_deref());
+    if let (Some(id), Some(root)) = (id, state) {
         match crate::t3_handoff::send_allowed(root, id) {
             Ok(true) => {}
             Ok(false) => return error(409, "t3_thread_transferred"),
@@ -415,9 +416,13 @@ pub(crate) fn respond(
     if !allowed() {
         return error(409, "claude_ml_context_excluded");
     }
-    let recheck = || allowed() && (mode != DeliveryMode::Queue || waiting
-        || id.is_some_and(|thread| open(dir)
-            .is_ok_and(|db| matches!(active_question(&db, thread), Ok(false)))));
+    let recheck = || {
+        allowed() && id.is_none_or(|thread| {
+            (mode == DeliveryMode::Steer || waiting || open(dir)
+                .is_ok_and(|db| matches!(active_question(&db, thread), Ok(false))))
+                && state.is_none_or(|root| sendable(root, thread))
+        })
+    };
     let options = Delivery {
         port: service.port, mode, request_id, retry_only: push.retry_only, waiting,
         recheck: Some(&recheck),
@@ -425,10 +430,15 @@ pub(crate) fn respond(
     if !local_runtime(dir, service.port) {
         return error(503, "t3_local_runtime_unavailable");
     }
-    let state = live.and_then(|service| service.daemon_dir.as_deref());
     journal::once(state, &target, input, options, |bytes| {
         deliver(dir, verb, &target, bytes, options)
     })
+}
+
+// Re-read local ownership and drain state at each transport boundary.
+fn sendable(root: &Path, id: &str) -> bool {
+    crate::http::t3_thread_available(root, id)
+        && matches!(crate::t3_handoff::send_allowed(root, id), Ok(true))
 }
 
 pub(crate) fn mailbox_send(
@@ -438,7 +448,7 @@ pub(crate) fn mailbox_send(
     let (Some(dir), Some(root)) = (live.bridge_userdata.as_deref(), live.daemon_dir.as_deref()) else { return false };
     let Some(service) = bridge(Some(live)).filter(|s| s.up) else { return false };
     let recheck = || {
-        valid(id) && matches!(crate::t3_handoff::send_allowed(root, id), Ok(true))
+        valid(id) && sendable(root, id)
             && open(dir).is_ok_and(|db| {
                 db.prepare(&format!("SELECT 1{ACTIVE} AND t.thread_id=?1"))
                     .and_then(|mut stmt| stmt.exists([id])).unwrap_or(false)
@@ -521,21 +531,6 @@ fn deliver_with(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn active_question_is_not_masked_by_queued_or_resolved_work() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        assert!(super::active_question(&db, "one").is_err());
-        db.execute_batch("
-            CREATE TABLE orchestration_v2_projection_runs(thread_id,ordinal,status,completed_at);
-            INSERT INTO orchestration_v2_projection_runs VALUES
-                ('one',1,'waiting',NULL), ('one',2,'queued',NULL),
-                ('two',1,'waiting',123), ('three',1,'running',NULL);
-        ").unwrap();
-        assert!(super::active_question(&db, "one").unwrap());
-        assert!(!super::active_question(&db, "two").unwrap());
-        assert!(!super::active_question(&db, "three").unwrap());
-    }
-
     use super::*;
     use crate::{
         http::parse_head,

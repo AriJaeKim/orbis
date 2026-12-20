@@ -686,6 +686,18 @@ pub(super) fn bridge(
     response
 }
 
+fn current_links(dir: &Path, id: Option<&str>) -> Result<Links> {
+    let records = links(dir)?;
+    if id.and_then(|id| records.get(id)).is_some_and(|r| r["deleted"] == true) {
+        return Err(error(404, "thread_deleted"));
+    }
+    Ok(records)
+}
+
+pub(crate) fn t3_thread_available(dir: &Path, id: &str) -> bool {
+    current_links(dir, Some(id)).is_ok()
+}
+
 fn project_bridge(
     svc: Option<&SessionService>,
     head: &Head,
@@ -702,25 +714,14 @@ fn project_bridge(
     };
     // Guard sends before delivery. For reads, resolve ownership after the
     // bridge returns so a delete during a slow read takes precedence.
-    let current_links = || {
-        let records = links(&dir)?;
-        if id
-            .as_ref()
-            .and_then(|id| records.get(id))
-            .is_some_and(|r| r["deleted"] == true)
-        {
-            return Err(error(404, "thread_deleted"));
-        }
-        Ok(records)
-    };
     if head.method == "POST" {
-        return match current_links() {
+        return match current_links(&dir, id.as_deref()) {
             Ok(_) => read(),
             Err(response) => response,
         };
     }
     let resp = read();
-    let records = match current_links() {
+    let records = match current_links(&dir, id.as_deref()) {
         Ok(records) if records.is_empty() => return resp,
         Ok(records) => records,
         Err(response) => return response,

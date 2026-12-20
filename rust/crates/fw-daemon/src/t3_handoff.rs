@@ -8,7 +8,7 @@ use std::path::Path;
 mod runtime;
 pub(crate) use runtime::{action, receive, shutdown, start, view};
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 const FILE: &str = "t3-handoff-checkpoints.json";
 const LOCK: &str = "t3-handoff-checkpoints.lock";

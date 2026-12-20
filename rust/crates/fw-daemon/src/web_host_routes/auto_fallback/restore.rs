@@ -65,7 +65,7 @@ impl RestoreSource {
         let Some(budget) = budget_for(req.model.as_deref()) else {
             return Ok(());
         };
-        if history.iter().map(|m| m.content.len()).sum::<usize>() <= budget {
+        if cli_command_spec::history_bytes(history.iter()) <= budget {
             return Ok(());
         }
         let global = store.context_policy().map_err(|_| unavailable())?;

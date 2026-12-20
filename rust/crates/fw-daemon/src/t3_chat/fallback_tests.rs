@@ -71,3 +71,18 @@ fn cli_rejects_malformed_wrong_target_and_unexpected_answer() {
         assert!(mcp::cli_receipt(data.to_string().as_bytes(), "target", false).is_none());
     }
 }
+
+#[test]
+fn active_question_is_not_masked_by_queued_or_resolved_work() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    assert!(super::active_question(&db, "one").is_err());
+    db.execute_batch("
+        CREATE TABLE orchestration_v2_projection_runs(thread_id,ordinal,status,completed_at);
+        INSERT INTO orchestration_v2_projection_runs VALUES
+            ('one',1,'waiting',NULL), ('one',2,'queued',NULL),
+            ('two',1,'waiting',123), ('three',1,'running',NULL);
+    ").unwrap();
+    assert!(super::active_question(&db, "one").unwrap());
+    assert!(!super::active_question(&db, "two").unwrap());
+    assert!(!super::active_question(&db, "three").unwrap());
+}

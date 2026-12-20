@@ -21,6 +21,7 @@ impl crate::live_routes::ServiceProbeBackend for Online {
 fn with_bridge(
     test: impl FnOnce(
         &Path,
+        &LiveServices,
         &Connection,
         &dyn Fn(Target, Value, &str, bool),
         &std::sync::Mutex<ThreadStore>,
@@ -72,12 +73,12 @@ fn with_bridge(
         INSERT INTO orchestration_v2_projection_runs VALUES('active','one','running',1,NULL,'claudeAgent','claudeAgent',
             '{"modelSelection":{"instanceId":"claudeAgent","model":"claude-opus-5-5"}}');
     "#).unwrap();
-    test(dir.path(), &db, &check, &profiles);
+    test(dir.path(), &live, &db, &check, &profiles);
 }
 
 #[test]
 fn restricted_bridge_checks_active_turn_and_refuses_unpinned_starts() {
-    with_bridge(|_, db, check, profiles| {
+    with_bridge(|_, _, db, check, profiles| {
         let thread = Target::Thread("one");
         for mode in ["steer", "auto"] {
             check(
@@ -125,7 +126,7 @@ fn restricted_bridge_checks_active_turn_and_refuses_unpinned_starts() {
 
 #[test]
 fn direct_uploads_require_clean_text_or_verified_binding() {
-    with_bridge(|dir, db, check, _| {
+    with_bridge(|dir, _, db, check, _| {
         let thread = Target::Thread("one");
         let send = json!({"message":"review this","upload_ids":["att-001.md","att-002.md"]});
         std::fs::write(dir.join("att-001.md"), "release checklist").unwrap();
@@ -149,5 +150,67 @@ fn direct_uploads_require_clean_text_or_verified_binding() {
             UPDATE orchestration_v2_projection_runs SET provider='codex',provider_instance_id='codex',
                 payload_json=(SELECT payload_json FROM orchestration_v2_projection_threads)"#).unwrap();
         check(thread, send, "", true);
+    });
+}
+
+#[test]
+fn mailbox_obeys_local_deletion_while_projection_is_active() {
+    with_bridge(|dir, live, _, _, _| {
+        // Stop at the last authorization step, before any real transport.
+        let reached = std::cell::Cell::new(false);
+        let attempt = |key| {
+            reached.set(false);
+            assert!(!mailbox_send(live, "one", key, b"reply".to_vec(), DeliveryMode::Queue, &|| {
+                reached.set(true);
+                false
+            }));
+            reached.get()
+        };
+        assert!(attempt("mbx:active"));
+        let links = dir.join("t3-thread-links.json");
+        std::fs::write(&links, r#"{"one":{"deleted":true}}"#).unwrap();
+        assert!(!attempt("mbx:deleted"));
+        std::fs::write(links, "{").unwrap();
+        assert!(!attempt("mbx:unreadable"));
+    });
+}
+
+fn direct_send_with_change(change: impl FnOnce(&Path, &Connection)) {
+    with_bridge(|dir, live, db, _, profiles| {
+        let head = crate::http::parse_head(
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 19\r\n\r\n{\"message\":\"reply\"}",
+        ).unwrap();
+        let response = respond(
+            |_, verb, id, input, options| {
+                assert_eq!(options.mode, DeliveryMode::Auto);
+                let check = options.recheck.unwrap();
+                assert!(check());
+                deliver_with(verb, id, input, options, |_| {
+                    change(dir, db);
+                    assert!(!check(), "MCP must stop before tools/call");
+                    Err(DeliveryError::Runtime)
+                }, |_| panic!("CLI must recheck before sending"))
+            },
+            &head,
+            Target::Thread("one"),
+            Some(live),
+            None,
+            Some(profiles),
+            |_| panic!(),
+        );
+        assert_eq!(response.status, 409);
+        assert!(String::from_utf8_lossy(&response.body).contains("t3_thread_not_sendable"));
+    });
+}
+
+#[test]
+fn direct_send_stops_when_drain_begins_during_initialization() {
+    direct_send_with_change(|dir, _| crate::t3_handoff::tests::start_drain(dir, "one"));
+}
+
+#[test]
+fn auto_fallback_never_answers_a_new_question() {
+    direct_send_with_change(|_, db| {
+        db.execute_batch("UPDATE orchestration_v2_projection_runs SET status='waiting'").unwrap();
     });
 }

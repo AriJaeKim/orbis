@@ -203,13 +203,18 @@ fn automatic_takeover_and_wake_receipt_fence_the_primary() {
     assert_eq!(send_allowed(source.path(), "unrelated"), Ok(true));
 }
 
+pub(crate) fn start_drain(dir: &Path, thread: &str) {
+    let mut r = record();
+    r.checkpoint.source_thread_id = thread.to_owned();
+    r.originated_here = true;
+    r.stopping = true;
+    persist(dir, r);
+}
+
 #[test]
 fn stopping_and_corrupt_store_block_sends() {
     let dir = TempDir::new("t3-fence");
-    let mut r = record();
-    r.originated_here = true;
-    r.stopping = true;
-    persist(dir.path(), r);
+    start_drain(dir.path(), "mcp:launch:example");
     assert_eq!(send_allowed(dir.path(), "mcp:launch:example"), Ok(false));
     storage::atomic_private(&dir.path().join(FILE), b"{}").unwrap();
     assert_eq!(send_allowed(dir.path(), "unrelated"), Err(UNAVAILABLE));
