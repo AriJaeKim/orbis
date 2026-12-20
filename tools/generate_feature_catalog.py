@@ -129,7 +129,6 @@ def evidence(settings, tools):
     def wiring_status(checks):
         wired = all(token in atlas.read(ROOT / path) for path, token in checks)
         return "Live & Wired" if wired else "Partially Wired / Drifted"
-
     peer_status = wiring_status((
         ("web/index.html", "/assets/peer_nodes.js"),
         ("web/assets/peer_failover.js", "await healthy(target)"),
