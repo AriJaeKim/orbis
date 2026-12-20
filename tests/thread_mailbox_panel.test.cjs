@@ -723,7 +723,7 @@ test("fails closed when any directory source is paginated or truncated (has_more
     }, {activeThreadId: "delegate:worker-1"});
     await panel.refresh();
     const text = panel.findAll(() => true).map(n => n.textContent).join("\n");
-    assert.doesNotMatch(text, /Secret Truncated ML/, tc.name + ": must withhold ml_tainted payload");
+    assert.doesNotMatch(text, /Hidden weights/, tc.name + ": must withhold ml_tainted payload");
     assert.match(text, /ML-tainted payload withheld/, tc.name + ": must show withheld notice");
 
     // Bare-ID ml_tainted send must also fail closed when directory is incomplete

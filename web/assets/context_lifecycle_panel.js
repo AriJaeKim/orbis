@@ -247,7 +247,7 @@
         const saved = await request(v1Route("patchThreadsIdProfile", targetKey), "PATCH", {overrides});
         if (!validProfile(saved, targetKey)) throw new Error("Invalid daemon profile response");
         dirtyProfile.clear();
-        if (recovering) { try { await loadAll({reset: true, fromForm: true}); return prefix + targetKey; } catch (e) { return prefix + targetKey + " (reload failed: " + e.message + ")"; } }
+        if (recovering) { try { await loadAll({reset: true}); return prefix + targetKey; } catch (e) { return prefix + targetKey + " (reload failed: " + e.message + ")"; } }
         renderProfile(saved); return refreshHealth(prefix + targetKey, saved);
       } catch (err) { surfacePolicyError(err); throw err; }
     }
@@ -470,7 +470,7 @@
       bookmarkInfo.textContent = "Cleared " + targetKey + " · reload required."; bookmarkPreview.textContent = "";
       if (!dirty.restore) restoreShaInput.value = ""; restoreBtn.disabled = true;
       clearLastMsg.value = clearHandoff.value = ""; dirty.clear = false;
-      try { await loadAll({reset: false, fromForm: true}); return "Cleared " + targetKey; }
+      try { await loadAll({reset: false}); return "Cleared " + targetKey; }
       catch (err) { return "Cleared " + targetKey + " (reload failed: " + err.message + ")"; }
     });
     onSubmit(restoreForm, async () => {

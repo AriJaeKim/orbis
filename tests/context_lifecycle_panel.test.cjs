@@ -930,7 +930,6 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   assert.equal(copyBtn.disabled, false, "failed clear must not invalidate valid restore prompt");
   clearRes = {schema_version: 1, thread: {id: "thr-a"}};
   failReloadAfterClear = true;
-  bmPanel.window.__fwActiveChatThreadId = unsupported;
   bmPanel.forms[4].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /^Cleared orbis:thr-a \(reload failed:/);
@@ -978,6 +977,13 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   assert.equal(compactInp.value, "81", "unrelated dirty profile edit must survive native clear");
   assert.equal(bmSummary.value, "Keep this bookmark draft", "unrelated bookmark draft must survive native clear");
   assert.equal(lastMsgInp.value, ""); assert.equal(handoffInp.value, "");
+
+  // Switching active thread during pending Clear switches panel to the new active thread (never stays stuck on old thread)
+  bmPanel.window.__fwActiveChatThreadId = "orbis:thr-b";
+  lastMsgInp.value = "m-9"; handoffInp.value = "Done 3";
+  bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
+  await bmPanel.refresh(); assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
 
   // Explicit Load thread syncs lastActiveId so next Refresh does not clobber the manually loaded thread
   bmPanel.window.__fwActiveChatThreadId = "orbis:thr-c"; bmPanel.findAll(n => n.name === "thread_key")[0].value = "orbis:thr-b";
