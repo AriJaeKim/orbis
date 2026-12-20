@@ -217,7 +217,13 @@ fn provider_overrides_isolate_backup_history_and_reject_relative_homes() {
         _ => None,
     });
     let request = br#"{"providers":["claude","codex"],"dry_run":false}"#;
-    let result = execute(Apply, request, &store).ok().unwrap();
+    let result = execute(Apply, request, &store).unwrap_or_else(|e| e);
+    assert_eq!(
+        result.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&result.body)
+    );
     let changes: Value = serde_json::from_slice(&result.body).unwrap();
     let status = call(&home, Status, Value::Null, 200);
     for (i, (provider, path)) in [
@@ -267,7 +273,7 @@ fn bom_and_nested_duplicate_keys_are_refused_before_writing() {
 #[test]
 fn target_symlink_or_reparse_point_is_rejected() {
     let home = TempDir::new("efficiency-link");
-    let path = home.path().join(".claude/settings.json");
+    let path = home.path().join(".claude").join("settings.json");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let outside = TempDir::new("efficiency-outside");
     let target = outside.path().join("target");

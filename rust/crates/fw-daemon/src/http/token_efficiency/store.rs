@@ -96,7 +96,9 @@ impl<'a> Store<'a> {
         Ok(if path == self.home.join(default) {
             root
         } else {
-            root.join(digest(path.as_os_str().as_encoded_bytes()))
+            // Keep room for the complete backup ID under Windows MAX_PATH.
+            let destination = digest(path.as_os_str().as_encoded_bytes());
+            root.join(&destination[..32])
         })
     }
 
