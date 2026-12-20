@@ -16,7 +16,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 60 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 450 |
+| Test suites (files) | 451 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -151,6 +151,8 @@ Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. Pro rules 
 
 **Never hold (Live & Wired).** Select Never hold per provider in pacing settings (`never_hold` via `POST /v1/providers/pacing-mode` or `provider_pacing` in `POST /v1/toggles`). Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. Both skip meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. Select Auto to return to automatic pacing.
 
+**Shared skills (Live & Wired).** Fleet > Skills manages sharing via /v1/skills. Claude skips skills with ML markers in any staged file.
+
 **Model discovery (Live & Wired).** Web and Desktop use the provider catalog. Reported capabilities and successful prompt or delegate completions confirm provider-specific models. Only measured samples contribute to performance profiles. A name alone stays pending. Lightweight Antigravity tasks use Helium. Explicit Hydrogen and Fable pins remain available.
 
 **Worker routing (Live & Wired).** Workers stop at 85% session or weekly usage. Blind reviews require `author_provider` and `reviewer_family`. ML work is restricted to Astra 6.3 and Neon. Auto delegates check ranked alternatives before launch. The `routing` receipt records the selected provider, model, effort, node, mode, reason and failed candidates.
@@ -236,7 +238,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Suite | Files | Discovery |
 | --- | --- | --- |
 | Python | 73 | `tests/test_*.py` |
-| Web | 123 | `tests/*.test.*` |
+| Web | 124 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
 | Rust integration | 50 | `rust/crates/*/tests/*.rs` |
 | Desktop | 190 | `desktop/src/**/*.test.*` |

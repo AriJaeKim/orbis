@@ -382,11 +382,24 @@ fn installed_skill(bytes: &[u8], folder: &OsStr) -> Option<(String, Value)> {
 /// with optional validation and guard warnings. Invalid or blocked files are omitted.
 #[must_use]
 pub fn scan_installed_skills(dirs: &[PathBuf]) -> Vec<Value> {
+    discover(dirs).into_iter().take(MAX_INSTALLED_SKILLS).map(|s| s.item).collect()
+}
+
+pub(crate) struct InstalledSkill {
+    pub item: Value,
+    pub folder: PathBuf,
+    pub bytes: Vec<u8>,
+}
+
+pub(crate) fn discover(dirs: &[PathBuf]) -> Vec<InstalledSkill> {
     let mut skills = BTreeMap::new();
     for dir in dirs {
-        if dir.as_os_str().is_empty()
-            || has_parent_dir(dir)
-            || verify_dir_no_reparse(dir).is_err()
+        if dir.as_os_str().is_empty() || has_parent_dir(dir) {
+            continue;
+        }
+        let Ok(dir) = std::path::absolute(dir) else { continue };
+        if crate::storage::verify_local_path(&dir, false).is_err()
+            || verify_dir_no_reparse(&dir).is_err()
         {
             continue;
         }
@@ -394,10 +407,17 @@ pub fn scan_installed_skills(dirs: &[PathBuf]) -> Vec<Value> {
             continue;
         };
         let mut subdirs: Vec<PathBuf> = Vec::new();
-        for entry in entries.take(MAX_SKILL_DIR_SCAN_ENTRIES) {
-            let Ok(entry) = entry else {
-                continue;
-            };
+        // Never let read_dir order select a random subset or duplicate winner.
+        let Ok(entries) = entries
+            .take(MAX_SKILL_DIR_SCAN_ENTRIES + 1)
+            .collect::<std::io::Result<Vec<_>>>()
+        else {
+            continue;
+        };
+        if entries.len() > MAX_SKILL_DIR_SCAN_ENTRIES {
+            continue;
+        }
+        for entry in entries {
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
@@ -420,15 +440,23 @@ pub fn scan_installed_skills(dirs: &[PathBuf]) -> Vec<Value> {
             if !matches!(regular_exists_no_follow(&skill_md), Ok(true)) {
                 continue;
             }
-            let Ok(bytes) = storage_read(&skill_md, MAX_SKILL_MD_BYTES) else {
+            let Ok(bytes) = crate::t3_provider::open_source(&skill_md)
+                .and_then(|file| crate::storage::read_bounded(file, MAX_SKILL_MD_BYTES))
+            else {
                 continue;
             };
             if let Some(folder) = sub_dir.file_name()
                 && let Some((name, item)) = installed_skill(&bytes, folder)
             {
-                skills.entry(name).or_insert(item);
+                skills
+                    .entry(name.to_ascii_lowercase())
+                    .or_insert(InstalledSkill {
+                        item,
+                        bytes,
+                        folder: sub_dir,
+                    });
             }
         }
     }
-    skills.into_values().take(MAX_INSTALLED_SKILLS).collect()
+    skills.into_values().collect()
 }

@@ -189,7 +189,10 @@ fn codex_and_claude_stage_only_the_selected_subscription() {
             .unwrap()
             .unwrap();
         assert_eq!(setting(&cmd, key).as_deref(), Some(guard.path()));
-        assert_eq!(cmd.get_envs().count(), 1);
+        assert_eq!(cmd.get_envs().count(), 3);
+        for var in ["HOME", "USERPROFILE"] {
+            assert_eq!(setting(&cmd, var).as_deref(), Some(guard.path()));
+        }
         let staged = fs::read_to_string(guard.path().join(file)).unwrap();
         assert!(!staged.contains("single-use"));
         let staged: serde_json::Value = serde_json::from_str(&staged).unwrap();
@@ -607,6 +610,16 @@ fn drop_retries_a_transient_token_lock() {
 fn stages_enabled_user_mcp_servers_into_private_homes_and_omits_disabled() {
     let tmp = TempDir::new("t3-mcp-stage");
     let home = tmp.path();
+    let state = home.join("fw/daemon");
+    let _scope = crate::shared_skills::bind_state_dir(home, &state).unwrap();
+    let skills = json!({
+        "skills": [{
+            "id": "release", "name": "release", "path": ".agents/skills/release/SKILL.md",
+            "triggerDescription": "Check releases", "enabled": true
+        }],
+        "instructions": {"release": "Read the checklist."}
+    });
+    put(&state.join("skills.json"), skills.to_string().as_bytes());
     put(
         &home.join(".claude.json"),
         br#"{"mcpServers":{"active-srv":{"command":"npx","args":["-y","srv"]},"paused-srv":{"command":"npx","disabled":true}},"unrelated":"skip"}"#,
@@ -636,6 +649,7 @@ fn stages_enabled_user_mcp_servers_into_private_homes_and_omits_disabled() {
     assert!(claude_staged.contains("active-srv"));
     assert!(!claude_staged.contains("paused-srv"));
     assert!(!claude_staged.contains("unrelated"));
+    assert!(claude_guard.path().join("skills/release/SKILL.md").is_file());
     drop(claude_guard);
 
     let codex_dir = home.join(".t3/userdata/providers/codex/one");
@@ -650,6 +664,7 @@ fn stages_enabled_user_mcp_servers_into_private_homes_and_omits_disabled() {
     assert!(codex_staged.contains("active-srv"));
     assert!(!codex_staged.contains("paused-srv"));
     assert!(!codex_staged.contains("model"));
+    assert!(codex_guard.path().join("skills/release/SKILL.md").is_file());
     drop(codex_guard);
 
     let agy_dir = home.join(".t3/userdata/providers/antigravity/antigravity/antigravity-acp");
@@ -665,5 +680,7 @@ fn stages_enabled_user_mcp_servers_into_private_homes_and_omits_disabled() {
         fs::read_to_string(agy_guard.path().join(".gemini/config/mcp_config.json")).unwrap();
     assert!(agy_staged.contains("active-srv"));
     assert!(!agy_staged.contains("paused-srv"));
+    assert!(agy_guard.path().join(".gemini/skills/release/SKILL.md").is_file());
+    assert!(agy_guard.path().join(".gemini/config/skills/release/SKILL.md").is_file());
     drop(agy_guard);
 }
