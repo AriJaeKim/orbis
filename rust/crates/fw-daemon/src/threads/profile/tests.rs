@@ -272,6 +272,7 @@ fn check_projection_recovery(with_snapshot: bool) {
             }),
             prior.runtime.last_bookmark_sha.clone(),
             false,
+            false,
             Some(user.clone()),
             now,
         )

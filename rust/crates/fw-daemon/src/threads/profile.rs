@@ -335,6 +335,7 @@ impl ThreadStore {
         tail: Option<&str>,
         compact: Option<Projection>,
         restore_sha: Option<String>,
+        defer_restore: bool,
         rearm: bool,
         user_turn: Option<super::ThreadMessage>,
         now: DateTime<Utc>,
@@ -350,13 +351,20 @@ impl ThreadStore {
         {
             return Err(StoreError::HistoryChanged);
         }
-        if let Some(sha) = &restore_sha
-            && self.load_bookmark_locked(&key)?.as_ref().map(|v| &v.bookmark.content_sha256) != Some(sha) {
-            return Err(StoreError::HistoryChanged);
+        if let Some(sha) = &restore_sha {
+            let current = self
+                .load_bookmark_locked(&key)?
+                .map(|v| v.bookmark.content_sha256);
+            if current.as_deref() != Some(sha.as_str())
+                || profile.runtime.last_restore_sha.as_deref() == Some(sha.as_str())
+            {
+                return Err(StoreError::HistoryChanged);
+            }
         }
-        // A native restore-only preflight validates the snapshot without
-        // advancing the profile revision before transport succeeds.
-        if user_turn.is_none() && compact.is_none() && !rearm && restore_sha.is_none() {
+        let commit_sha = restore_sha.filter(|_| !defer_restore);
+        // A native restore-only preflight validates the snapshot and pending
+        // digest without advancing the profile revision before transport succeeds.
+        if user_turn.is_none() && compact.is_none() && !rearm && commit_sha.is_none() {
             return Ok(());
         }
         let user_id = user_turn.as_ref().map(|user| user.id.clone());
@@ -365,7 +373,7 @@ impl ThreadStore {
                 if let Some(user_id) = user_id {
                     p.projection_user = Some(user_id);
                 }
-                if let Some(sha) = restore_sha {
+                if let Some(sha) = commit_sha {
                     p.runtime.last_restore_sha = Some(sha.clone());
                     p.runtime.restored_bookmark_sha = Some(sha);
                     p.runtime.last_restore = Some(now);

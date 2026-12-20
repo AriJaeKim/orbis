@@ -364,7 +364,12 @@ mod loopback;
 
 impl PromptExecutor for HarnessPromptExecutor {
     fn loopback_default(&self, provider: &str) -> Option<(&str, &str)> {
-        if let Some((name, target)) = self.harness.as_ref().and_then(|h| h.config().targets.get_key_value(provider)) {
+        if let Some((name, target)) = self
+            .harness
+            .as_ref()
+            .filter(|h| h.config().enabled)
+            .and_then(|h| h.config().targets.get_key_value(provider))
+        {
             return Some((name, target.canonical_model()?));
         }
         let candidates = self.loopback_candidates(provider, None);

@@ -613,7 +613,7 @@ fn thread_prompt_guard_failed_user_append_preserves_clear_and_compact_state() {
                 Some(super::profile::Projection {
                     entries: 1, handoff_id: None, summarized: false,
                 }),
-                None, false, Some(user),
+                None, false, false, Some(user),
                 now
             )
             .is_err()

@@ -521,11 +521,20 @@ pub(super) fn dispatch(
         (outcome.result, outcome.attempts)
     } else {
         let mut policy = explicit;
-        let pool = restore.as_ref().filter(|_| matches!(resolved.provider.as_str(), "local" | "colab"));
-        let first = pool.map_or(Ok(()), |source| source.prepare(resolved, &mut policy))
-            .and_then(|()| executor.execute_with_handoff(
-                resolved, trace_store, pool.map(|_| &policy), &mut handoff,
-            ));
+        let endpoint_policy = restore.as_ref().filter(|_| {
+            matches!(resolved.provider.as_str(), "local" | "colab")
+                || executor.loopback_default(&resolved.provider).is_some()
+        });
+        let first = endpoint_policy
+            .map_or(Ok(()), |source| source.prepare(resolved, &mut policy))
+            .and_then(|()| {
+                executor.execute_with_handoff(
+                    resolved,
+                    trace_store,
+                    endpoint_policy.map(|_| &policy),
+                    &mut handoff,
+                )
+            });
         if pinned_fallback
             && let Err(PromptError::QuotaExhausted(ref raw)) = first
             && CliExit::parse(raw).is_none()
@@ -609,12 +618,6 @@ pub(super) fn dispatch(
             (first, Vec::new())
         }
     };
-    if exec_result.is_ok()
-        && let Some(sha) = turn.deferred_restore.take()
-        && let Some(source) = &restore
-    {
-        crate::http::confirm_restore(&source.store, &source.id, &sha, now);
-    }
     Ok(Outcome {
         result: exec_result,
         attempts: exec_attempts,

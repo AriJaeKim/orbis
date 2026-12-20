@@ -48,8 +48,8 @@ impl HarnessService {
             context_action,
             pending_lifecycle,
         } = prompt;
-        let confirm = match pending_lifecycle.map(context::NativePlan::begin).transpose() {
-            Ok(confirm) => confirm,
+        let restore_guard = match pending_lifecycle.map(context::NativePlan::begin).transpose() {
+            Ok(guard) => guard,
             Err(response) => return response,
         };
         self.publish(LiveEvent::HarnessPromptStarted {
@@ -67,7 +67,10 @@ impl HarnessService {
             Ok(response)
         });
         drop(request);
-        if result.is_ok() && let Some(confirm) = confirm { confirm(); }
+        match (result.is_ok(), restore_guard) {
+            (true, Some(guard)) => guard.confirm(),
+            (_, guard) => drop(guard),
+        }
         let elapsed = started.elapsed();
         let ms = elapsed_ms(elapsed);
         match result {

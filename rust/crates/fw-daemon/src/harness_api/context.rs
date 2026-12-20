@@ -460,6 +460,7 @@ fn assemble_for_provider(
             tail: thread.messages.last().map(|m| m.id.clone()),
             compact,
             restore_receipt,
+            defer_restore: false,
             rearm: decision.rearm,
             at: now,
         }

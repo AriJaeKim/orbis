@@ -772,3 +772,94 @@ fn native_fresh_clear_checks_small_window_and_pre_clear_pin_isolation() {
         assert!(upstream.requests.lock().unwrap().is_empty());
     }
 }
+
+#[test]
+fn concurrent_native_restores_reserve_per_thread_and_release_on_failure() {
+    use crate::native_harness::{ChatTransport, ChatTransportRequest, ChatTransportResponse};
+    use crate::threads::bookmark::ThreadBookmarkSaveRequest;
+    use std::sync::mpsc;
+
+    struct GatedTransport {
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<Result<ChatTransportResponse, NativeHarnessError>>>,
+        bodies: Mutex<Vec<String>>,
+    }
+    impl ChatTransport for GatedTransport {
+        fn post_chat_completions(
+            &self,
+            req: &ChatTransportRequest,
+        ) -> Result<ChatTransportResponse, NativeHarnessError> {
+            self.bodies
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&req.body_json).into_owned());
+            let _ = self.entered.send(());
+            self.release.lock().unwrap().recv().unwrap()
+        }
+    }
+
+    let dir = crate::storage::tests::TempDir::new("native-concurrent-restore");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    store
+        .set_context_policy(ContextPolicy {
+            auto_clear_enabled: false,
+            auto_compact_enabled: false,
+            auto_restore_enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let key = ThreadKey::parse(ID).unwrap();
+    let save: ThreadBookmarkSaveRequest =
+        serde_json::from_value(json!({"summary":"saved progress"})).unwrap();
+    store.save_bookmark(&key, save.into(), Utc::now()).unwrap();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let transport = Arc::new(GatedTransport {
+        entered: entered_tx,
+        release: Mutex::new(release_rx),
+        bodies: Mutex::new(Vec::new()),
+    });
+    let mut cfg = config_for("http://127.0.0.1:8089", IO_TIMEOUT);
+    cfg.max_concurrent = 2;
+    let runner = NativeHarnessRunner::new(transport.clone(), Arc::new(EnvSecretProvider));
+    let service = Arc::new(HarnessService::new(cfg, runner));
+    let sessions = Arc::new(SessionService::without_runner(store.clone()));
+    let req = json!({
+        "target":"bonsai","model":DEFAULT_BONSAI_MODEL,"thread_id":ID,"prompt":"continue"
+    })
+    .to_string();
+
+    // Phase 1: concurrent request is rejected while request 1 is in flight; failure releases reservation.
+    let (s1, sess1, b1) = (Arc::clone(&service), Arc::clone(&sessions), req.clone());
+    let first = thread::spawn(move || post_with_sessions(&s1, Some(&sess1), b1.as_bytes()));
+    entered_rx.recv().unwrap();
+    let blocked = post_with_sessions(&service, Some(&sessions), req.as_bytes());
+    assert_eq!(blocked.status, 409, "{}", String::from_utf8_lossy(&blocked.body));
+    assert!(String::from_utf8_lossy(&blocked.body).contains("restore_already_in_flight"));
+    assert_eq!(transport.bodies.lock().unwrap().len(), 1);
+    release_tx.send(Err(NativeHarnessError::TransportIo("offline".into()))).unwrap();
+    assert_eq!(first.join().unwrap().status, 502);
+    assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
+
+    // Phase 2: after failure release, retry claims the reservation; pre-prepared duplicate fails after confirm.
+    let stale = service.prepare_with_sessions(req.as_bytes(), Some(&sessions)).unwrap();
+    let (s2, sess2, b2) = (Arc::clone(&service), Arc::clone(&sessions), req.clone());
+    let retry = thread::spawn(move || post_with_sessions(&s2, Some(&sess2), b2.as_bytes()));
+    entered_rx.recv().unwrap();
+    let blocked2 = post_with_sessions(&service, Some(&sessions), req.as_bytes());
+    assert_eq!(blocked2.status, 409);
+    assert!(String::from_utf8_lossy(&blocked2.body).contains("restore_already_in_flight"));
+    let ok_body = json!({
+        "id":"cmpl-1","object":"chat.completion","model":DEFAULT_BONSAI_MODEL,
+        "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+        "usage":{}
+    })
+    .to_string()
+    .into_bytes();
+    release_tx.send(Ok(ChatTransportResponse { status: 200, body: ok_body })).unwrap();
+    assert_eq!(retry.join().unwrap().status, 200);
+    assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_some());
+    assert_eq!(service.execute(stale).status, 409);
+    assert_eq!(transport.bodies.lock().unwrap().len(), 2);
+}

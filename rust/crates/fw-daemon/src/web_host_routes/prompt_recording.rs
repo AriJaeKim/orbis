@@ -19,11 +19,15 @@ pub(super) fn record_prompt<'a>(
     mut deferred: Option<&mut Option<(String, u64)>>,
 ) -> Result<Option<ThreadMessage>, Response> {
     let frozen_bytes = core.len();
-    // A local Auto hint or classified primary names only the first attempt.
-    // Dispatch checks each candidate against its own window on a private copy.
+    // An Auto primary with eligible fallback peers or a classified primary names only
+    // the first attempt. Dispatch checks each candidate's window on a private copy.
     let classified = config.is_some_and(|cfg| cfg.scheduled_compute.is_some());
-    let hinted = classified || (explicit.is_none() && deferred.is_some()
-        && (is_local_provider(&resolved.provider) || resolved.provider == COLAB_PROVIDER));
+    let hinted = classified
+        || (explicit.is_none()
+            && deferred.is_some()
+            && (turn.defer_cloud_window
+                || is_local_provider(&resolved.provider)
+                || resolved.provider == COLAB_PROVIDER));
     let single_target = explicit.is_some() && !classified
         && (!matches!(resolved.provider.as_str(), "local" | "colab")
             || resolved.model.as_deref().is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case("auto")));

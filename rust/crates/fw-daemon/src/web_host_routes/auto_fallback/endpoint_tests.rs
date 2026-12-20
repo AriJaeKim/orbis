@@ -641,3 +641,134 @@ fn ordinary_auto_skips_undersized_cloud_peer_and_returns_413_if_neither_fits() {
         assert_eq!(attempts[1].failure_reason.as_deref(), Some("protected_context_too_large"));
     }
 }
+
+#[test]
+fn sticky_cloud_capacity_never_reopens_loopback_after_mixed_cloud_failures() {
+    for (second_err, has_third) in [
+        (PromptError::Unavailable("cli_spawn_failed".into()), true),
+        (PromptError::Backend("upstream_error".into()), true),
+        (PromptError::Unavailable("cli_spawn_failed".into()), false),
+        (PromptError::Backend("upstream_error".into()), false),
+    ] {
+        let dir = crate::storage::tests::TempDir::new("sticky-cloud-cap");
+        let mut ctx = context(true);
+        ctx.local_auto_fallback = true;
+        ctx.policy.allowed_providers = vec!["local".into(), "colab".into(), "cloud".into()];
+        ctx.providers = json!({
+            "bonsai": {"enabled": true},
+            "codex": {"enabled": true},
+            "antigravity": {"enabled": true},
+            "claude": {"enabled": has_third}
+        });
+        let (first, first_model) = select_cloud_candidate(
+            &ctx.status, &ctx.providers, ctx.cloud_risk, Some(&ctx.policy), None, true, ctx.now,
+        ).unwrap();
+        let mut after_first = ctx.providers.clone();
+        disable_provider_in_map(&mut after_first, &first);
+        let (second, _) = select_cloud_candidate(
+            &ctx.status, &after_first, ctx.cloud_risk, Some(&ctx.policy), None, true, ctx.now,
+        ).unwrap();
+        let (mut src, _) = source(&dir, 32768);
+        src.provider = first.clone();
+        register(
+            &src.store.lock().unwrap(),
+            crate::model_registry::catalog_provider(&first),
+            first_model.as_deref().unwrap(),
+            4096,
+        );
+        ctx.restore = Some(src);
+        let mut req = request();
+        req.provider = first.clone();
+        req.model = first_model;
+        req.history.push(ChatMessage { pinned: true, ..ChatMessage::user("p".repeat(3000)) });
+
+        struct MixedCloud { second: String, err: PromptError }
+        impl PromptExecutor for MixedCloud {
+            fn supports_local_auto_fallback(&self) -> bool { true }
+            fn loopback_retry_available(&self, _: &AutoRoutePolicy, _: Option<&str>) -> bool { true }
+            fn execute(&self, req: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+                assert_ne!(req.provider, "auto", "local loopback must never reopen after cloud capacity refusal");
+                assert!(!is_local_provider(&req.provider) && req.provider != COLAB_PROVIDER);
+                if req.provider == self.second {
+                    return Err(self.err.clone());
+                }
+                Ok(PromptExecutionOutput {
+                    provider: req.provider.clone(),
+                    model: req.model.clone().unwrap(),
+                    reply: "ok".into(),
+                    latency_ms: None,
+                })
+            }
+        }
+        let exec = MixedCloud { second: second.clone(), err: second_err.clone() };
+        let res = dispatch_auto(&exec, &req, None, ctx, &mut || {});
+        let attempts = if has_third {
+            let ok = res.map_err(|e| e.error).unwrap();
+            assert_ne!(ok.output.provider, first);
+            assert_ne!(ok.output.provider, second);
+            ok.attempts
+        } else {
+            let err = res.err().unwrap();
+            if matches!(second_err, PromptError::Unavailable(_)) {
+                assert_eq!(err.error, PromptError::InvalidInput("protected_context_too_large".into()));
+            }
+            err.attempts
+        };
+        assert_eq!(attempts.len(), if has_third { 3 } else { 2 }, "{attempts:?}");
+        assert!(attempts.iter().all(|a| a.provider != "auto" && !is_local_provider(&a.provider)));
+    }
+}
+
+#[test]
+fn auto_and_scheduled_auto_undersized_cloud_primary_fail_over_to_larger_peer() {
+    for scheduled in [false, true] {
+        let dir = crate::storage::tests::TempDir::new("auto-cloud-primary");
+        let (store, mut cfg) = prepare(&dir, "auto", true);
+        let providers = json!({
+            "codex": {"enabled": true},
+            "antigravity": {"enabled": true},
+            "claude": {"enabled": false}
+        });
+        let status = quota_status_with_meters(5., 5., 20., 20., 30., 30., json!({}));
+        let policy = AutoRoutePolicy { is_high_risk: !scheduled, ..Default::default() };
+        let risk = if scheduled { RiskLevel::Medium } else { RiskLevel::High };
+        let (first, first_model) = select_cloud_candidate(
+            &status, &providers, risk, Some(&policy), None, true, fixed_now(),
+        ).unwrap();
+        let mut rest = providers.clone();
+        disable_provider_in_map(&mut rest, &first);
+        let (second, second_model) = select_cloud_candidate(
+            &status, &rest, risk, Some(&policy), None, true, fixed_now(),
+        ).unwrap();
+        register(&store, crate::model_registry::catalog_provider(&first), first_model.as_deref().unwrap(), 4096);
+        register(&store, crate::model_registry::catalog_provider(&second), second_model.as_deref().unwrap(), 32768);
+        if scheduled {
+            cfg.scheduled_turn = true;
+            cfg.schedule_auto = true;
+        }
+        struct CloudOnly { first: String, calls: Mutex<Vec<String>> }
+        impl PromptExecutor for CloudOnly {
+            fn execute(&self, req: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+                assert_ne!(req.provider, self.first, "undersized primary must fail before transport");
+                self.calls.lock().unwrap().push(req.provider.clone());
+                assert!(req.history.iter().any(|m| m.verified_handoff && m.content.contains(&"x".repeat(3000))));
+                Ok(PromptExecutionOutput {
+                    provider: req.provider.clone(), model: req.model.clone().unwrap(), reply: "ok".into(), latency_ms: None,
+                })
+            }
+        }
+        let exec = Arc::new(CloudOnly { first: first.clone(), calls: Mutex::default() });
+        cfg = cfg.with_prompt_executor(exec.clone());
+        let snap = Snapshot { status: &status, providers: &providers };
+        let prompt = if scheduled { "next" } else { "deploy production release" };
+        let body = json!({"prompt":prompt,"thread_id":ID,"record_in_thread":true,"provider":"auto"});
+        let resp = respond_api_prompt(None, body.to_string().as_bytes(), &snap, Some(&cfg), fixed_now());
+        let parsed: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(resp.status, 200, "scheduled={scheduled} {parsed}");
+        assert_eq!(parsed["attempts"][0]["provider"], first, "{parsed}");
+        assert_eq!(parsed["attempts"][0]["failure_reason"], "protected_context_too_large", "{parsed}");
+        assert_eq!(parsed["attempts"][1]["provider"], second, "{parsed}");
+        assert_eq!(*exec.calls.lock().unwrap(), vec![second]);
+        assert!(consumed(&store));
+    }
+}

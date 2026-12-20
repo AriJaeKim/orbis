@@ -65,6 +65,7 @@ pub(crate) fn dispatch_auto(
     }
 
     let mut capacity_refused = false;
+    let mut cloud_capacity = false;
     let mut tried_loopback = initial_request.provider == "auto";
     let mut task_fallback_exhausted = ctx.task_rule.is_none();
     let mut current_req = initial_request.clone();
@@ -259,7 +260,9 @@ pub(crate) fn dispatch_auto(
                 capacity_refused |= oversized;
                 last_err = Some(err.clone());
                 only_unavailable &= matches!(err, PromptError::Unavailable(_));
-                if !store.replay_safe(pid) || (ctx.scheduled_auto && !schedule_can_fail_over(&err)) {
+                if !store.replay_safe(pid)
+                    || (ctx.scheduled_auto && !oversized && !schedule_can_fail_over(&err))
+                {
                     break;
                 }
 
@@ -277,18 +280,20 @@ pub(crate) fn dispatch_auto(
                 let current_is_cloud =
                     AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
                 let retry_model = if oversized { None } else { loopback_model_override(&ctx.requested_model) };
-                // Capacity refusals can try another cloud peer without reopening local placement.
-                let cloud_capacity = current_is_cloud && oversized;
-                let cloud_first = current_is_cloud && match &err {
-                    _ if oversized => true,
+                // Once cloud refuses on capacity, retries stay strictly within cloud.
+                cloud_capacity |= current_is_cloud && oversized;
+                let cloud_first = cloud_capacity || (current_is_cloud && match &err {
                     PromptError::QuotaExhausted(_) => true,
                     PromptError::Backend(raw) => BackendFailure::classify(raw).permits_cloud_to_loopback_retry(),
                     _ => false,
-                };
+                });
                 if cloud_first {
                     disable_provider_in_map(&mut remaining_providers, "bonsai");
                 }
-                let should_try_loopback_now = !cloud_first && !tried_loopback
+                if cloud_capacity {
+                    disable_provider_in_map(&mut remaining_providers, "colab");
+                }
+                let should_try_loopback_now = !cloud_capacity && !cloud_first && !tried_loopback
                     && !ctx.has_image
                     && ctx.local_auto_fallback
                     && !ctx.policy.is_high_risk
@@ -366,7 +371,7 @@ pub(crate) fn dispatch_auto(
                                 ctx.cloud_risk,
                                 Some(&ctx.policy),
                                 ctx.toggles.as_ref(),
-                                tried_loopback,
+                                tried_loopback || cloud_capacity,
                                 ctx.now,
                             ) {
                                 Ok((p, m)) => {

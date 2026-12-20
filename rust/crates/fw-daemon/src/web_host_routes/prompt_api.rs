@@ -19,6 +19,7 @@ pub(super) struct PromptTurn<'a> {
     pub(super) delegate_id: Option<String>,
     pub(super) prompt_fingerprint: Option<String>,
     pub(super) deferred_restore: Option<String>,
+    pub(super) defer_cloud_window: bool,
     pub(super) dispatched: bool,
     pub(super) mutated: bool,
     pub(super) preference: Option<crate::project_memory::routine::Capture>,
@@ -295,19 +296,73 @@ pub(super) fn respond_api_prompt_inner<'a>(
         Err(response) => return response,
     };
 
-    if auto_route_policy.is_none() && admission.recording.is_some()
-        && (is_local_provider(&resolved.provider) || resolved.provider == COLAB_PROVIDER)
-        && resolved.model.as_deref().is_none_or(|m| m.eq_ignore_ascii_case("auto"))
+    if auto_route_policy.is_none()
+        && admission.recording.is_some()
+        && !has_image
+        && fw_core::providers::codex_api_id(&resolved.provider).is_none()
+        && resolved
+            .model
+            .as_deref()
+            .is_none_or(|m| m.is_empty() || m.eq_ignore_ascii_case("auto"))
     {
-        // A pool must keep its endpoint-specific defaults until dispatch.
-        resolved.model = executor.loopback_default(&resolved.provider).map(|(_, model)| model.to_owned());
+        // A pool must keep its endpoint-specific defaults until dispatch; a named
+        // native target resolves its configured canonical model before recording.
+        resolved.model = executor
+            .loopback_default(&resolved.provider)
+            .map(|(_, model)| model.to_owned());
     }
+    let touches_ml = context_task.has_ml_context();
     let mut explicit = match prompt_dispatch::explicit_policy(
         auto_route_policy.as_ref(), config, toggle_state.as_ref(), context_task, &raw_prompt, &resolved,
     ) {
         Ok(policy) => policy,
         Err(response) => return response,
     };
+    if explicit.is_none()
+        && AutoRouteTier::from_provider(&resolved.provider) == AutoRouteTier::Cloud
+    {
+        let mut peers =
+            providers_with_effective_holds(snap.status, snap.providers, toggle_state.as_ref());
+        disable_provider_in_map(&mut peers, &resolved.provider);
+        let fallback_policy;
+        let policy_ref = match auto_route_policy.as_ref() {
+            Some(p) => Some(p),
+            None if touches_ml => {
+                let mut p = AutoRoutePolicy::default();
+                p.sync_ml_isolation(toggle_state.as_ref());
+                p.task = Some(DispatchEvalRequest {
+                    touches_ml: Some(true),
+                    ..DispatchEvalRequest::inferred("", &touched_paths)
+                });
+                fallback_policy = p;
+                Some(&fallback_policy)
+            }
+            None => None,
+        };
+        let risk = if policy_ref.is_some_and(|p| p.is_high_risk) {
+            RiskLevel::High
+        } else {
+            cloud_risk
+        };
+        turn.defer_cloud_window = if has_image {
+            policy_ref.is_some_and(|p| {
+                select_vision_candidate_from_map(
+                    snap.status, &peers, Some(executor), p, risk, toggle_state.as_ref(), now,
+                )
+                .is_ok()
+            })
+        } else {
+            configured_rule.as_ref().is_some_and(|rule| {
+                select_task_route_from_providers(
+                    snap.status, &peers, rule, policy_ref, true, false, now,
+                )
+                .is_ok()
+            }) || select_cloud_candidate(
+                snap.status, &peers, risk, policy_ref, toggle_state.as_ref(), true, now,
+            )
+            .is_ok()
+        };
+    }
     let cli_arguments = executor.uses_cli_arguments(
         &resolved, auto_route_policy.as_ref().is_some_and(|p| p.task_routing_applied),
     );

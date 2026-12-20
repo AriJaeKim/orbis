@@ -110,17 +110,17 @@ impl RestoreSource {
         let (prefix, history) = crate::frozen_context::split_cli(&req.history);
         let verified = verified.filter(|_| effective.auto_restore_enabled);
         let fallback_window = unregistered_window(&effective);
+        policy.unregistered_window = fallback_window;
+        policy.loopback_history = if initial {
+            LoopbackHistory::Initial
+        } else {
+            // Only an overflowing endpoint needs the bookmark. An ineligible
+            // bookmark must not disqualify a larger endpoint that fits as-is.
+            verified.as_ref().map(|v| replacement(history, v))
+                .filter(|required| !required.iter().any(ChatMessage::has_ml_context))
+                .map_or(LoopbackHistory::Unavailable, LoopbackHistory::Verified)
+        };
         if matches!(req.provider.as_str(), "auto" | "local" | "colab") {
-            policy.unregistered_window = fallback_window;
-            policy.loopback_history = if initial {
-                LoopbackHistory::Initial
-            } else {
-                // Only an overflowing endpoint needs the bookmark. An ineligible
-                // bookmark must not disqualify a larger endpoint that fits as-is.
-                verified.as_ref().map(|v| replacement(history, v))
-                    .filter(|required| !required.iter().any(ChatMessage::has_ml_context))
-                    .map_or(LoopbackHistory::Unavailable, LoopbackHistory::Verified)
-            };
             // The executor can try several concrete endpoints for one Auto attempt.
             policy.restore_windows = models.into_iter().filter_map(|m| {
                 if !is_local_provider(&m.provider_id) && m.provider_id != COLAB_PROVIDER {
@@ -132,13 +132,28 @@ impl RestoreSource {
             }).collect();
             return Ok(());
         }
+        policy.restore_windows = models.iter().filter_map(|m| {
+            if m.provider_id != context_provider(&req.provider, &m.model_id) {
+                return None;
+            }
+            let window = m.capabilities.context_window_tokens?;
+            let limit = effective.effective_window_tokens(window).unwrap_or(window).min(window);
+            Some(((m.provider_id.clone(), m.model_id.clone()), limit))
+        }).collect();
         let budget_for = |model: Option<&str>| {
-            let window = model.and_then(|model| {
+            let effective_model = match model {
+                Some(m) if !m.is_empty() && !m.eq_ignore_ascii_case("auto") => Some(m),
+                _ if matches!(req.provider.as_str(), "agy" | "gemini" | "antigravity") => {
+                    Some(AGY_DEFAULT_MODEL)
+                }
+                _ => None,
+            };
+            let window = effective_model.and_then(|model| {
                 let provider = context_provider(&req.provider, model);
                 let limit = models.iter()
                     .find(|m| m.provider_id == provider && m.model_id == model)?
                     .capabilities.context_window_tokens?;
-                Some(effective.effective_window_tokens(limit).unwrap_or(limit))
+                Some(effective.effective_window_tokens(limit).unwrap_or(limit).min(limit))
             }).or(fallback_window)?;
             Some(restore_budget(window, &req.prompt, prefix.len() as u64, req.attachments.len()))
         };

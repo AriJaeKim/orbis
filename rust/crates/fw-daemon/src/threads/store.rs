@@ -296,6 +296,27 @@ impl ThreadStore {
         }
     }
 
+    fn thread_restore_lock_path(&self, id: &str) -> PathBuf {
+        if validate_id(id).is_ok() {
+            self.threads_dir.join(format!("{id}.restore.lock"))
+        } else {
+            let digest = blake3::hash(id.as_bytes()).to_hex();
+            self.threads_dir
+                .join(format!("ext-{}.restore.lock", &digest[..32]))
+        }
+    }
+
+    /// Acquire a non-blocking per-thread reservation for an in-flight native restore.
+    /// Returns `Ok(None)` when another native request is already delivering a restore
+    /// for `id`.
+    pub(crate) fn try_lock_thread_restore(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::storage::FileLock>, StoreError> {
+        let path = self.thread_restore_lock_path(id);
+        Ok(crate::storage::lock(&path)?)
+    }
+
     /// Acquire a non-blocking cross-process lock for executing a prompt on `id`.
     /// Returns `Ok(None)` when another daemon (e.g. DEV or PROD on shared state)
     /// already holds the lock for this thread.
@@ -728,6 +749,7 @@ impl ThreadStore {
                 self.pre_clear_log_path(id),
                 self.permission_ceiling_path(id)?,
                 self.preferences_path(id),
+                self.thread_restore_lock_path(id),
                 deleting,
             ] {
                 crate::storage::remove_if_present(&path)?;

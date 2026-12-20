@@ -354,3 +354,117 @@ fn explicit_clean_clear_and_replay_allow_local_and_non_ml_cloud_models() {
         assert_eq!(recorder.0.lock().unwrap().len(), 2);
     }
 }
+
+#[test]
+fn omitted_model_enforces_configured_native_target_canonical_window() {
+    use crate::harness_api::{HarnessConfig, HarnessService, HarnessTarget, HarnessTargetKind};
+    use crate::model_registry::Capabilities;
+    use crate::native_harness::{
+        ChatTransport, ChatTransportRequest, ChatTransportResponse, EnvSecretProvider,
+        NativeHarnessError, NativeHarnessRunner,
+    };
+    use crate::threads::{NewThread, bookmark::ThreadBookmarkSaveRequest};
+
+    #[derive(Default)]
+    struct CountingTransport(Mutex<usize>);
+    impl ChatTransport for CountingTransport {
+        fn post_chat_completions(
+            &self,
+            _: &ChatTransportRequest,
+        ) -> Result<ChatTransportResponse, NativeHarnessError> {
+            *self.0.lock().unwrap() += 1;
+            unreachable!("oversized canonical target must never reach transport");
+        }
+    }
+
+    let root = TempDir::new("native-omitted-model");
+    let store = ThreadStore::open(root.path()).unwrap();
+    let now = Utc::now();
+    let id = "codex-native";
+    store
+        .create_thread(
+            NewThread {
+                id: Some(id.into()),
+                title: id.into(),
+                provider: "codex".into(),
+                model: "auto".into(),
+                project_id: None,
+            },
+            now,
+        )
+        .unwrap();
+    store
+        .registry
+        .ingest_discovered_models(
+            "codex",
+            [(
+                "small-codex",
+                Capabilities {
+                    context_window_tokens: Some(4096),
+                    ..Default::default()
+                },
+            )],
+            now,
+        )
+        .unwrap();
+    let key = ThreadKey::parse(id).unwrap();
+    let save: ThreadBookmarkSaveRequest =
+        serde_json::from_value(json!({"summary":"x".repeat(3000)})).unwrap();
+    store.save_bookmark(&key, save.into(), now).unwrap();
+
+    let transport = Arc::new(CountingTransport::default());
+    let runner = NativeHarnessRunner::new(transport.clone(), Arc::new(EnvSecretProvider));
+    let mut harness_cfg = HarnessConfig { enabled: true, ..Default::default() };
+    harness_cfg.targets.insert(
+        "codex".into(),
+        HarnessTarget {
+            kind: HarnessTargetKind::OpenAiCompatibleLocal,
+            base_url: "http://127.0.0.1:8089".into(),
+            model: Some("small-codex".into()),
+        },
+    );
+    let exec = Arc::new(HarnessPromptExecutor::from_service(Arc::new(
+        HarnessService::new(harness_cfg, runner),
+    )));
+    let store_arc = Arc::new(Mutex::new(store.clone()));
+    let cfg = WebHostConfig::new()
+        .with_prompt_threads(Arc::clone(&store_arc))
+        .with_prompt_executor(exec.clone());
+    let snap = Snapshot { status: &json!({}), providers: &json!({"codex":{"enabled":true}}) };
+    let body = json!({"prompt":"next","thread_id":id,"record_in_thread":true,"provider":"codex"});
+    let resp = respond_api_prompt(None, body.to_string().as_bytes(), &snap, Some(&cfg), now);
+    assert_eq!(resp.status, 413, "{}", String::from_utf8_lossy(&resp.body));
+    assert!(String::from_utf8_lossy(&resp.body).contains("protected_context_too_large"));
+    assert_eq!(*transport.0.lock().unwrap(), 0);
+    assert!(store.get_thread(id).unwrap().messages.is_empty());
+    assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
+
+    // Dispatch-time enforcement also catches an omitted model via restore_windows.
+    let source = auto_fallback::RestoreSource {
+        store: store_arc,
+        id: id.into(),
+        provider: "codex".into(),
+    };
+    let mut req = ResolvedPromptRequest {
+        prompt: "next".into(),
+        provider: "codex".into(),
+        model: None,
+        project: None,
+        history: vec![ChatMessage {
+            verified_handoff: true,
+            ..ChatMessage::assistant("x".repeat(3000))
+        }],
+        attachments: vec![],
+        prompt_id: None,
+        effort: None,
+        permission_mode: None,
+        agy_mode: Default::default(),
+    };
+    let mut policy = AutoRoutePolicy::default();
+    source.prepare(&mut req, &mut policy).unwrap();
+    let err = exec
+        .execute_with_handoff(&req, None, Some(&policy), &mut || {})
+        .unwrap_err();
+    assert_eq!(err, PromptError::InvalidInput("protected_context_too_large".into()));
+    assert_eq!(*transport.0.lock().unwrap(), 0);
+}
