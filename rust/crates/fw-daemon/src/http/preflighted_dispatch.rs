@@ -371,6 +371,9 @@ pub(super) fn respond_preflighted(
     {
         return error(503, "endpoint_unavailable");
     }
+    if matches!(res, Resource::Messages | Resource::MessageAck(_)) {
+        return misc_routes::respond_messages(res, head, sessions, token, now);
+    }
     if matches!(
         res,
         Resource::Threads

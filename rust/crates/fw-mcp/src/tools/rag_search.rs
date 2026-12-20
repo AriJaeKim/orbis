@@ -1126,6 +1126,16 @@ fn send_loopback_request(
         "{method} {route} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n",
         endpoint.addr, endpoint.token
     );
+    if let Ok(run_id) = std::env::var(super::delegate_lineage::RUN_ID_ENV) {
+        if !run_id.is_empty()
+            && run_id.len() <= 64
+            && run_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            let _ = write!(request, "X-FW-Run-Id: {run_id}\r\n");
+        }
+    }
     if !body.is_empty() {
         let _ = write!(
             request,

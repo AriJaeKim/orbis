@@ -123,7 +123,7 @@ Orbis reads provider usage and reset times from configured sources. A missing re
 
 The [feature catalog](docs/FEATURE_CATALOG.md) tracks implementation and wiring separately. The [daemon map](docs/ARCHITECTURE_MAP.md) lists **68 API families / 260 paths / 335 operations** across the /v1 and /api namespaces, excluding HEAD.
 
-The repository contains **7 Rust crates**, **65 MCP tools**, **16 CLI commands**, **12 hook modes**, and **16 curated loops**. See the [generated test suite file counts](docs/FEATURE_CATALOG.md#test-suites).
+The repository contains **7 Rust crates**, **68 MCP tools**, **16 CLI commands**, **12 hook modes**, and **16 curated loops**. See the [generated test suite file counts](docs/FEATURE_CATALOG.md#test-suites).
 
 | Area | What Orbis includes |
 | --- | --- |
@@ -138,7 +138,7 @@ The repository contains **7 Rust crates**, **65 MCP tools**, **16 CLI commands**
 | **Clients** | **Web & Mobile Webview** (5 tabs: `Chats`, `Project`, `Orbis` (3D visualizer), `Monitor`, `Fleet`; 60 settings groups; Theme Studio); **Tauri Desktop** (8 views, 31 panels, 45 IPC commands, including XREAL HUD); **Android APK** (`com.fleetwatch.app`, Bubbles API), **iOS WebView shell**, and **Expo Mobile**. |
 
 <details>
-<summary>Complete itemized inventory (CLI commands, 65 MCP tools, 16 curated loops, 31 desktop panels)</summary>
+<summary>Complete itemized inventory (CLI commands, 68 MCP tools, 16 curated loops, 31 desktop panels)</summary>
 
 - **CLI commands (16):** `auth`, `compact-output`, `demo`, `diagnostics`, `doctor`, `harness`, `hooks`, `license`, `ops`, `pace`, `providers`, `status`, `token-efficiency`, `update`, `version`, `watch`
 - **MCP tools (65):** `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `create_threads`, `delegate_task`, `device_action`, `device_list`, `device_screenshot`, `dispatch_evaluate`, `dispatch_t3`, `environment_link`, `html_preview`, `html_render`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `link_pull_request`, `mcp_server_update`, `orchestrator_capabilities`, `pace_status`, `pr_list`, `pr_unwatch`, `pr_watch`, `preview_open`, `preview_screenshot`, `preview_status`, `project_memory_delete`, `project_memory_list`, `project_memory_upsert`, `project_rules`, `queue_status`, `rag_document`, `rag_search`, `request_secret`, `roster_status`, `schedule_delete`, `schedule_list`, `schedule_task`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `theme_set`, `thread_interrupt`, `thread_launch`, `thread_list`, `thread_organize`, `thread_read`, `thread_send`, `unlink_pull_request`, `unwatch_pull_request`, `usage_history`, `usage_status`, `watch_pull_request`, `worktree_create`, `worktree_list`, `worktree_remove`

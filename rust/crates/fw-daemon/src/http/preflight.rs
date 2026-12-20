@@ -43,6 +43,8 @@ pub(super) fn preflight_head<'a>(
             | Resource::ReviewProcess(_)
             | Resource::WakePoll
             | Resource::WakeDelivery
+            | Resource::Messages
+            | Resource::MessageAck(_)
             | Resource::McpConfigs
             | Resource::McpServers
             | Resource::McpServer(_)

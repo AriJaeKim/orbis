@@ -153,6 +153,7 @@ class StoreRegistry(unittest.TestCase):
             ("context_policy", "sessions/context-policy.json", "CanonicalJson", "threads::store"),
             ("thread_bookmarks", "sessions/bookmarks/*", "CanonicalJson", "threads::bookmark"),
             ("thread_profiles", "sessions/profiles/*", "CanonicalJson", "threads::profile"),
+            ("thread_messages", "thread-messages.json", "CanonicalJson", "wake_inbox::durable"),
             ("t3_appointment_intent", "t3-appointment.pending.json", "LockOrLog", "http::thread_ownership"),
             ("t3_handoff", "t3-handoff-checkpoints.json", "CanonicalJson", "t3_handoff"),
             ("t3_handoff_lock", "t3-handoff-checkpoints.lock", "LockOrLog", "t3_handoff"),

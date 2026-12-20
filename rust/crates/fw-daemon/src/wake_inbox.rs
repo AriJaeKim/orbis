@@ -130,10 +130,12 @@ struct InboxState {
     sequence: u64,
     discarded_through: u64,
     events: VecDeque<RetainedEvent>,
+    messages: VecDeque<mailbox::MessageEnvelope>,
+    bot_loops: crate::wake_router::BotLoopGuard,
     batches: BTreeMap<(String, String), BatchGroup>,
     completed_batch_runs: HashSet<String>,
     last_account_batch: Option<String>,
-    disk_stamps: Option<(Instant, [Option<crate::storage::FileStamp>; 4])>,
+    disk_stamps: Option<(Instant, [Option<crate::storage::FileStamp>; 5])>,
 }
 
 impl InboxState {
@@ -258,6 +260,16 @@ pub struct WakeInbox {
 
 mod account;
 mod durable;
+pub mod mailbox;
+
+pub use mailbox::{
+    AckOutcome, KIND_MAILBOX_MESSAGE, MAX_MAILBOX_BODY_BYTES, MAX_MAILBOX_FILE_BYTES,
+    MAX_MAILBOX_MESSAGES, MAX_MESSAGES_PER_RECIPIENT, MailboxError, MessageEnvelope, MessageKind,
+    MessagePage, MessageState, MessageUrgency, NewMessage, SendOutcome,
+};
+
+#[cfg(test)]
+mod mailbox_tests;
 
 impl WakeInbox {
     pub fn new() -> Self {
@@ -430,16 +442,26 @@ impl WakeInbox {
     pub fn poll(&self, thread_id: Option<&str>, since: u64, limit: usize) -> InboxPage {
         let limit = limit.clamp(1, MAX_POLL_LIMIT);
         let state = self.ready_state();
-        let mut matching = state
+        let mut combined: Vec<InboxEvent> = state
             .events
             .iter()
             .map(|record| &record.event)
-            .filter(|e| e.sequence > since && thread_id.is_none_or(|id| e.thread_id == id));
-        let events: Vec<InboxEvent> = matching.by_ref().take(limit).cloned().collect();
-        let has_more = matching.next().is_some();
-        let next_since = events.last().map_or(since, |e| e.sequence);
+            .filter(|e| e.sequence > since && thread_id.is_none_or(|id| e.thread_id == id))
+            .cloned()
+            .chain(state.messages.iter().filter_map(|m| {
+                if m.seq <= since {
+                    return None;
+                }
+                let ev = mailbox::to_wake_event(m)?;
+                thread_id.is_none_or(|id| ev.thread_id == id).then_some(ev)
+            }))
+            .collect();
+        combined.sort_by_key(|e| e.sequence);
+        let has_more = combined.len() > limit;
+        combined.truncate(limit);
+        let next_since = combined.last().map_or(since, |e| e.sequence);
         InboxPage {
-            events,
+            events: combined,
             latest_sequence: state.sequence,
             discarded_through: state.discarded_through,
             next_since,
@@ -448,12 +470,22 @@ impl WakeInbox {
     }
 
     pub(crate) fn pending_for_prompt(&self, thread_id: &str) -> Vec<InboxEvent> {
-        self.ready_state()
+        let state = self.ready_state();
+        let mut combined: Vec<InboxEvent> = state
             .events
             .iter()
             .filter(|record| !record.applied_to_prompt && record.event.thread_id == thread_id)
             .map(|record| record.event.clone())
-            .collect()
+            .chain(state.messages.iter().filter_map(|m| {
+                if matches!(m.state, MessageState::Acked | MessageState::Refused) {
+                    return None;
+                }
+                let ev = mailbox::to_wake_event(m)?;
+                (ev.thread_id == thread_id).then_some(ev)
+            }))
+            .collect();
+        combined.sort_by_key(|e| e.sequence);
+        combined
     }
 
     pub(crate) fn mark_applied_to_prompt(&self, sequences: &HashSet<u64>) {
@@ -464,6 +496,13 @@ impl WakeInbox {
             for record in &mut state.events {
                 if sequences.contains(&record.event.sequence) {
                     record.applied_to_prompt = true;
+                }
+            }
+            for msg in &mut state.messages {
+                if sequences.contains(&msg.seq)
+                    && matches!(msg.state, MessageState::Queued | MessageState::Delivered)
+                {
+                    msg.state = MessageState::Acked;
                 }
             }
             state.trim_history();
@@ -479,13 +518,20 @@ impl WakeInbox {
 
     /// All retained events for one thread, oldest first.
     pub fn events_for(&self, thread_id: &str) -> Vec<InboxEvent> {
-        self.ready_state()
+        let state = self.ready_state();
+        let mut combined: Vec<InboxEvent> = state
             .events
             .iter()
             .map(|record| &record.event)
             .filter(|e| e.thread_id == thread_id)
             .cloned()
-            .collect()
+            .chain(state.messages.iter().filter_map(|m| {
+                let ev = mailbox::to_wake_event(m)?;
+                (ev.thread_id == thread_id).then_some(ev)
+            }))
+            .collect();
+        combined.sort_by_key(|e| e.sequence);
+        combined
     }
 }
 

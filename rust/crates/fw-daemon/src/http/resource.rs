@@ -235,6 +235,10 @@ pub(super) enum Resource<'a> {
     ThreadTail(&'a str),
     /// `GET /v1/wake/inbox`: structured wake events (delegate completions, PR updates).
     WakeInbox,
+    /// `GET|HEAD|POST /v1/messages`: unified cross-provider thread mailbox.
+    Messages,
+    /// `POST /v1/messages/{id}/ack`: acknowledge a mailbox envelope.
+    MessageAck(&'a str),
     /// `GET /v1/prs`.
     PrWatches,
     /// `PUT /v1/prs/settings`.

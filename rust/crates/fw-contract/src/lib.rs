@@ -5,6 +5,7 @@
 pub mod delegation_contract;
 pub mod dispatch;
 pub mod hook_health;
+pub mod mailbox;
 pub mod token_efficiency;
 pub mod operations;
 pub mod pairing;
