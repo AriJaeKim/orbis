@@ -212,6 +212,151 @@ test("native schedule editor defaults new schedules to a work thread and round-t
   }
 });
 
+test("BL-0021: schedule dialog omits cadence on title-only PATCH and includes it on create or cadence edits", async () => {
+  const fields = {}, calls = [];
+  const ctx = {
+    document, el, window: {}, Option: function(text, value) { return { ...el("option", "", text), value }; },
+    $: () => null, TextEncoder, clearTimeout() {}, setTimeout() {},
+    fwsBtn: (text, cls, click) => Object.assign(el("button", cls, text), { click }),
+    fwsField: (label, input) => { fields[label] = input; return input; },
+    fwsToast() {}, fwsRefresh() {}, fwsEnabled: s => s.status === "active",
+    fwsCall: (...args) => calls.push(args),
+    FWS: { presets: [], providers: ["auto", "codex"], providerLabels: {}, units: [["minutes", 60], ["hours", 3600]], promptMaxBytes: 8192 }
+  };
+  const dialog = vm.runInNewContext(slice("function fwsBuildDialog()", "function fwsOpenDialog(") + ";fwsBuildDialog()", ctx);
+  const submit = () => dialog.children[0].submit({ preventDefault() {} });
+  const form = dialog.children[0];
+  const intRow = form.children[3];
+  const numInput = intRow.children[1];
+  const unitSelect = intRow.children[2];
+  const cronRow = form.children[4];
+  const cronInput = cronRow.children[0];
+  const cadBtns = fields.Cadence.children;
+
+  // Create always includes cadence
+  dialog.fwsLoad(null);
+  fields.Title.value = "Health Check";
+  fields.Prompt.value = "Check services";
+  await submit();
+  assert.equal(calls[0][0], "POST");
+  assert.deepEqual({ ...calls[0][2].cadence }, { kind: "interval", interval_secs: 3600 });
+
+  // Title-only edit must omit cadence so daemon preserves next_run_at_ms
+  dialog.fwsLoad({
+    id: "hc-1", name: "Health Check", prompt: "Check services", provider: "auto",
+    execution_mode: "console", route: "work_thread", status: "active",
+    cadence: { kind: "interval", interval_secs: 1800 }
+  });
+  fields.Title.value = "Health Check Renamed";
+  await submit();
+  assert.equal(calls[1][0], "PATCH");
+  assert.equal(calls[1][1], "/hc-1");
+  assert.equal(calls[1][2].name, "Health Check Renamed");
+  assert.equal("cadence" in calls[1][2], false, "unchanged cadence must be omitted from PATCH");
+
+  // Intentional interval edit must include updated cadence
+  numInput.value = "45";
+  unitSelect.value = "60";
+  await submit();
+  assert.equal(calls[2][0], "PATCH");
+  assert.deepEqual({ ...calls[2][2].cadence }, { kind: "interval", interval_secs: 2700 });
+
+  // Switching back to original loaded cadence omits cadence again
+  numInput.value = "30";
+  unitSelect.value = "60";
+  await submit();
+  assert.equal("cadence" in calls[3][2], false);
+
+  // Switching to cron includes cron cadence
+  cadBtns[1].click();
+  cronInput.value = "15 9 * * *";
+  await submit();
+  assert.deepEqual({ ...calls[4][2].cadence }, { kind: "cron", expression: "15 9 * * *" });
+});
+
+test("BL-0024: parseScheduleCadence rejects unsupported text, zero, and <60s and blocks save before writes or HTTP", async () => {
+  const cadenceSrc = slice("  const MIN_SCHED_INTERVAL_SECS = 60;", "  async function apiJson(");
+  const parsed = vm.runInNewContext("const DEFAULT_SCHED_INTERVAL_SECS = 3600;\n" + cadenceSrc + "\nparseScheduleCadence", {});
+
+  for (const [input, expected] of [
+    ["hourly", { valid: true, cadence: "interval", every_secs: 3600, label: "hourly" }],
+    ["every 1h", { valid: true, cadence: "interval", every_secs: 3600, label: "hourly" }],
+    ["daily", { valid: true, cadence: "interval", every_secs: 86400, label: "daily" }],
+    ["every 60s", { valid: true, cadence: "interval", every_secs: 60, label: "every 60s" }],
+    ["every 30m", { valid: true, cadence: "interval", every_secs: 1800, label: "every 30m" }],
+    ["0 9 * * *", { valid: true, cadence: "cron", cron: "0 9 * * *", label: "0 9 * * *" }],
+    ["*/15 8-18 * * 1-5", { valid: true, cadence: "cron", cron: "*/15 8-18 * * 1-5", label: "*/15 8-18 * * 1-5" }],
+  ]) {
+    assert.deepEqual({ ...parsed(input) }, expected, `valid cadence: ${input}`);
+  }
+
+  const badCadences = [
+    "", "   ", "0", "every 0s", "every 0m", "every 0h", "every 1s", "every 30s", "every 59s",
+    "weekdays", "every tuesday", "0 9 * *", "0 9 * * * *",
+    "99 99 * * *", "60 * * * *", "0 24 * * *", "0 9 0 * *", "0 9 32 * *", "0 9 * 13 *", "0 9 * * 7",
+    "*/0 * * * *", "10-5 * * * *", "run this every morning now",
+  ];
+  for (const bad of badCadences) {
+    const res = parsed(bad);
+    assert.equal(res.valid, false, `expected invalid for: ${JSON.stringify(bad)}`);
+    assert.equal(typeof res.error, "string");
+    assert.ok(res.error.length > 0);
+  }
+
+  const fields = [
+    { key: "name", label: "Schedule Name", type: "text", required: true },
+    { key: "cadence", label: "Cadence / Cron", type: "text", required: true },
+    { key: "provider", label: "Provider", type: "provider_select" },
+    { key: "execution_mode", label: "Execution Mode", type: "select", options: ["console", "delegate", "direct"] },
+    { key: "prompt", label: "Prompt", type: "textarea", required: true },
+  ];
+  const feedback = [];
+  let apiCalls = 0, storeWrites = 0, closed = 0, cadenceFocused = false;
+  const ctx = {
+    DEFAULT_SCHED_INTERVAL_SECS: 3600,
+    CUSTOM_CONFIG_MAX_NAME_LEN: 120,
+    CUSTOM_CONFIG_MAX_BODY_LEN: 8192,
+    document: { ...document, querySelector: () => null }, dlgFields: el("div"), dlgSaveBtn: {},
+    DOMAIN_SCHEMAS: { schedules: { fields, supportsDaemonApi: true, titleOf: e => e.name } },
+    activeDomain: "schedules", activeEditingId: null, dlgEnabledToggle: null,
+    readStore: () => ({ schedules: [] }), slugify: s => s,
+    getProviderOptions: () => [{ value: "auto", label: "auto" }],
+    setFeedback: (...args) => feedback.push(args),
+    apiJson: async () => { apiCalls++; return { ok: true, status: 200, data: { id: "s1" } }; },
+    writeStore: () => { storeWrites++; },
+    renderCustomConfigLists() {}, toast() {},
+    closeModal: () => { closed++; },
+  };
+  vm.runInNewContext(
+    cadenceSrc +
+    slice("function buildFormFields(domainKey,", "function openCustomConfigModal(") +
+    slice("async function saveActiveModalEntry(", "async function toggleCustomEntry("),
+    ctx
+  );
+  ctx.buildFormFields("schedules", { name: "Bad", cadence: "every 30s", provider: "auto", execution_mode: "console", prompt: "Ping" });
+  ctx.activeFieldControls.cadence.focus = () => { cadenceFocused = true; };
+  await ctx.saveActiveModalEntry();
+  assert.equal(apiCalls, 0, "must not send HTTP request on invalid cadence");
+  assert.equal(storeWrites, 0, "must not write local store on invalid cadence");
+  assert.equal(closed, 0, "must keep modal open on invalid cadence");
+  assert.equal(cadenceFocused, true);
+  assert.equal(feedback.at(-1)[1], "is-err");
+  assert.match(feedback.at(-1)[0], /at least 60 seconds/i);
+
+  ctx.activeFieldControls.cadence.value = "every tuesday";
+  await ctx.saveActiveModalEntry();
+  assert.equal(apiCalls, 0);
+  assert.equal(storeWrites, 0);
+  assert.equal(feedback.at(-1)[1], "is-err");
+  assert.match(feedback.at(-1)[0], /Unsupported cadence/i);
+
+  ctx.activeFieldControls.cadence.value = "every 15m";
+  await ctx.saveActiveModalEntry();
+  assert.equal(apiCalls, 1);
+  assert.equal(storeWrites, 1);
+  assert.equal(closed, 1);
+});
+
 test("custom schedules filter Delegate providers and keep rejected edits open", async () => {
   const fields = [{key:"provider",type:"provider_select"},
     {key:"execution_mode",type:"select",options:["console","delegate","direct"]}];
