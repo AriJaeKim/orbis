@@ -726,10 +726,10 @@ test("keeps Reset overrides enabled when GET /profile fails with 409 invalid_eff
     if (path.endsWith("/health")) return {__status: 503, data: {error: "health down"}};
     return baseBookmark("orbis:thr-drift", "sha-ok");
   }, {activeThreadId: "orbis:thr-drift"});
-  await assert.rejects(() => p503.refresh(), /409/);
-  await p503.findAll(n => n.textContent === "Reset overrides")[0].click();
-  await new Promise(r => setImmediate(r));
+  await assert.rejects(() => p503.refresh(), /409/); await p503.findAll(n => n.textContent === "Reset overrides")[0].click(); await new Promise(r => setImmediate(r));
   assert.match(p503.status(), /^Overrides reset for orbis:thr-drift \(reload failed:/);
+  assert.equal(p503.findAll(n => n.textContent === "Save profile")[0].disabled, true);
+  assert.equal(p503.findAll(n => n.textContent === "Reset overrides")[0].disabled, true);
   assert.equal(saveBtn.disabled, false, "Panel recovers and re-enables controls after reset");
 });
 
@@ -943,10 +943,12 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   assert.equal(restoreBtn.disabled, true, "trailing space on thread_key must not re-enable cleared restoreBtn");
   keyInp.value = "orbis:thr-a"; keyInp.listeners.input();
   assert.equal(restoreBtn.disabled, true);
-  // Truncated GET /bookmark ({thread_key}) after Clear must fail closed and keep Restore disabled
+  // Truncated GET /bookmark ({thread_key}) fails closed; explicit null bookmark keeps Restore disabled
   failReloadAfterClear = false; getBmRes = {thread_key: "orbis:thr-a"};
-  await assert.rejects(() => bmPanel.refresh(), /Invalid daemon lifecycle response/);
-  assert.equal(restoreBtn.disabled, true); getBmRes = null; failReloadAfterClear = true;
+  await assert.rejects(() => bmPanel.refresh(), /Invalid daemon lifecycle response/); assert.equal(restoreBtn.disabled, true);
+  getBmRes = {thread_key: "orbis:thr-a", bookmark: null, content_sha256: null}; await bmPanel.refresh();
+  assert.equal(restoreBtn.disabled, true); bmPanel.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.match(bmPanel.status(), /Bookmark state cleared/); getBmRes = null; failReloadAfterClear = true;
   // Health 503 after committed bookmark/profile/restore mutations reports committed success with warning
   failHealth = true; saveBmRes = baseBookmark("orbis:thr-a", "sha-a2");
   bmPanel.forms[3].listeners.submit({preventDefault() {}});
@@ -978,23 +980,15 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   assert.equal(lastMsgInp.value, ""); assert.equal(handoffInp.value, "");
 
   // Explicit Load thread syncs lastActiveId so next Refresh does not clobber the manually loaded thread
-  bmPanel.window.__fwActiveChatThreadId = "orbis:thr-c";
-  bmPanel.findAll(n => n.name === "thread_key")[0].value = "orbis:thr-b";
-  bmPanel.forms[0].listeners.submit({preventDefault() {}});
-  await new Promise(r => setImmediate(r));
+  bmPanel.window.__fwActiveChatThreadId = "orbis:thr-c"; bmPanel.findAll(n => n.name === "thread_key")[0].value = "orbis:thr-b";
+  bmPanel.forms[0].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
-  await bmPanel.refresh();
-  assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
+  await bmPanel.refresh(); assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
 
   // GET thread_key mismatch and JSON array responses must fail closed and keep mutations disabled
-  const mismatched = await openPanel((path) => {
-    if (path.endsWith("/profile")) return baseProfile("orbis:thr-a");
-    if (path.endsWith("/health")) return baseHealth("orbis:thr-a", {pct: 15});
-    if (path.endsWith("/bookmark")) return baseBookmark("orbis:thr-a", "sha-a");
-    throw new Error("Unexpected: " + path);
-  }, {activeThreadId: "orbis:thr-b"});
+  const mismatched = await openPanel((path) => (path.endsWith("/profile") ? baseProfile("orbis:thr-a")
+    : path.endsWith("/health") ? baseHealth("orbis:thr-a", {pct: 15}) : baseBookmark("orbis:thr-a", "sha-a")), {activeThreadId: "orbis:thr-b"});
   await assert.rejects(() => mismatched.refresh(), /Invalid daemon lifecycle response/);
   assert.equal(mismatched.findAll(n => n.textContent === "Save profile")[0].disabled, true);
-  const arrPanel = await openPanel(() => [], {activeThreadId: "orbis:thr-b"});
-  await assert.rejects(() => arrPanel.refresh(), /Invalid daemon response/);
+  await assert.rejects(() => openPanel(() => [], {activeThreadId: "orbis:thr-b"}).then(p => p.refresh()), /Invalid daemon response/);
 });

@@ -383,15 +383,14 @@
       let nextSince = reconcile ? 0 : cursor, data = null, seenDisc = null, seenLatest = 0, retries = 0, pages = 0;
       const collected = [];
       const hasDrift = (d, l) => (seenDisc !== null && d > seenDisc) || (seenLatest > 0 && l !== seenLatest);
+      const validPage = (p, min) => Array.isArray(p?.messages) && typeof p.has_more === "boolean" && Number.isSafeInteger(p.next_since) && p.next_since >= min
+        && (!p.has_more || p.next_since > min)
+        && !p.messages.some(m => !m || typeof m !== "object" || Array.isArray(m) || typeof m.id !== "string" || !m.id.trim() || !Number.isSafeInteger(m.seq));
       try {
         do {
           data = await request(V1_ROUTES.getMessages + "?" + msgQuery(nextSince, PAGE_LIMIT));
           if (staleView(gen, active)) return "Mailbox view changed; discarded stale page";
-          if (!Array.isArray(data.messages) || typeof data.has_more !== "boolean" || !Number.isSafeInteger(data.next_since) || data.next_since < nextSince
-              || (data.has_more && data.next_since <= nextSince)
-              || data.messages.some(m => !m || typeof m !== "object" || Array.isArray(m) || typeof m.id !== "string" || !m.id.trim() || !Number.isSafeInteger(m.seq))) {
-            throw new Error("Invalid mailbox page");
-          }
+          if (!validPage(data, nextSince)) throw new Error("Invalid mailbox page");
           const disc = Number(data.discarded_through) || 0, latest = Number(data.latest_sequence) || 0;
           if (!reconcile && cursor > 0 && (disc > lastDiscarded || (lastLatest > 0 && latest !== lastLatest) || replyToInput.value.trim())) {
             return await loadPage(data.next_since);
@@ -408,15 +407,16 @@
           }
           const replyId = replyToInput.value.trim(), rIdx = pages > 1 && replyId ? collected.findIndex(m => m.id === replyId) : -1;
           if (rIdx >= 0 && !data.messages.some(m => m.id === replyId)) {
-            const chk = await request(V1_ROUTES.getMessages + "?" + msgQuery(Math.max(0, collected[rIdx].seq - 1), 1));
+            const rSince = Math.max(0, collected[rIdx].seq - 1), chk = await request(V1_ROUTES.getMessages + "?" + msgQuery(rSince, 1));
             if (staleView(gen, active)) return "Mailbox view changed; discarded stale page";
+            if (!validPage(chk, rSince)) throw new Error("Invalid mailbox page");
             const cDisc = Number(chk.discarded_through) || 0, cLatest = Number(chk.latest_sequence) || 0;
             if (hasDrift(cDisc, cLatest)) {
               seenDisc = cDisc; seenLatest = cLatest;
               if (retries < 2) { retries++; nextSince = 0; collected.length = 0; pages = 0; continue; }
               throw new Error("Mailbox changed during reconciliation; retry refresh");
             }
-            if (!Array.isArray(chk.messages) || !chk.messages.some(m => m.id === replyId)) collected.splice(rIdx, 1);
+            if (!chk.messages.some(m => m.id === replyId)) collected.splice(rIdx, 1);
           }
           break;
         } while (true);
