@@ -140,7 +140,7 @@ function baseHealth(key, extra = {}) {
 function baseBookmark(key, sha = "abc123def456") {
   return {
     schema_version: 2, thread_key: key,
-    bookmark: {generation: 1, summary: "Current state", content_sha256: sha},
+    bookmark: {thread_key: key, generation: 1, summary: "Current state", content_sha256: sha},
     content_sha256: sha,
     markdown_path: "sessions/bookmarks/" + key + ".md",
     markdown_preview: "# Bookmark\nCurrent state",
@@ -457,7 +457,7 @@ test("saving bookmark without restore_state clears old restore prompt and displa
         markdown_sha256: "mdsha999999",
         paths: {markdown_path: "sessions/bookmarks/orbis:thr-bm.md"},
         markdown_preview: "# Fresh bookmark",
-        bookmark: {generation: 2, summary: "Fresh bookmark", content_sha256: "newsha999999"},
+        bookmark: {thread_key: "orbis:thr-bm", generation: 2, summary: "Fresh bookmark", content_sha256: "newsha999999"},
       };
     }
     throw new Error("Unexpected: " + method + " " + path);
@@ -563,7 +563,7 @@ test("POST /restore syncs bookmark status to Restored/current and clears stale p
           thread_key: "orbis:thr-restore",
           generation: 1,
           content_sha256: "sha123456789abc",
-          bookmark: {generation: 1, summary: "Current state", content_sha256: "sha123456789abc"},
+          bookmark: {thread_key: "orbis:thr-restore", generation: 1, summary: "Current state", content_sha256: "sha123456789abc"},
           paths: {markdown_path: "sessions/bookmarks/orbis:thr-restore.md"},
           restore_prompt: "RESTORE PROMPT V1",
         };
@@ -620,7 +620,7 @@ test("restore with changed SHA discards stale preview/path, and editing thread k
         thread_key: "orbis:thr-alpha",
         generation: 2,
         content_sha256: "sha222222222222",
-        bookmark: {generation: 2, summary: "NEW GEN 2 SUMMARY", content_sha256: "sha222222222222"},
+        bookmark: {thread_key: "orbis:thr-alpha", generation: 2, summary: "NEW GEN 2 SUMMARY", content_sha256: "sha222222222222"},
         restore_prompt: "RESTORE PROMPT GEN 2",
       };
     }
@@ -834,16 +834,16 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
 
   // Malformed POST/PATCH/GET envelopes must fail closed without mutating drafts or reporting success
   let clearRes = {schema_version: 1, thread: {id: "thr-wrong"}}, restoreRes = {}, patchRes = {};
-  let failReloadAfterClear = false, evalRes = {};
+  let failReloadAfterClear = false, failHealth = false, evalRes = {}, saveBmRes = {};
   const bmPanel = await openPanel((path, method) => {
     if (path.includes("thr-b/profile")) return baseProfile("orbis:thr-b");
     if (path.includes("thr-b/health")) return baseHealth("orbis:thr-b", {pct: 10});
     if (path.includes("thr-b/bookmark")) return baseBookmark("orbis:thr-b", "sha-b");
     if (path.endsWith("/profile") && method === "PATCH") return patchRes;
     if (path.endsWith("/profile")) return failReloadAfterClear ? {__status: 503, data: {error: "down"}} : baseProfile("orbis:thr-a");
-    if (path.endsWith("/health")) return baseHealth("orbis:thr-a", {pct: 30});
+    if (path.endsWith("/health")) return failHealth ? {__status: 503, data: {error: "health down"}} : baseHealth("orbis:thr-a", {pct: 30});
     if (path.endsWith("/bookmark") && method === "GET") return baseBookmark("orbis:thr-a", "sha-a");
-    if (path.endsWith("/bookmark") && method === "POST") return {};
+    if (path.endsWith("/bookmark") && method === "POST") return saveBmRes;
     if (path.endsWith("/lifecycle/evaluate") && method === "POST") return evalRes;
     if (path.endsWith("/clear") && method === "POST") return clearRes;
     if (path.endsWith("/restore") && method === "POST") return restoreRes;
@@ -892,6 +892,15 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /Invalid daemon restore response/);
   assert.equal(bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
+  restoreRes = {
+    ...baseBookmark("orbis:thr-a", "sha-a"),
+    bookmark: {summary: "missing nested thread_key and content_sha256"},
+    restore_prompt: "MISSING NESTED FIELDS PROMPT",
+  };
+  bmPanel.forms[5].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.match(bmPanel.status(), /Invalid daemon restore response/);
+  assert.equal(bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
   // Restore succeeds -> Copy enabled; then valid clear with failed reload must invalidate committed state
   restoreRes = {...baseBookmark("orbis:thr-a", "sha-a"), restore_prompt: "VALID RESTORE PROMPT"};
   bmPanel.forms[5].listeners.submit({preventDefault() {}});
@@ -916,6 +925,30 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   assert.equal(copyBtn.disabled, true, "successful clear must invalidate old restore prompt even if reload fails");
   assert.equal(restoreBtn.disabled, true, "successful clear with failed reload must disable restore until reloaded");
   assert.equal(restoreShaInp.value, "", "successful clear must clear stale bookmark SHA");
+  // Editing keyInput with trailing space must NOT re-enable restoreBtn while bookmarkStale is true
+  const keyInp = bmPanel.findAll(n => n.name === "thread_key")[0];
+  keyInp.value = "orbis:thr-a "; keyInp.listeners.input();
+  assert.equal(restoreBtn.disabled, true, "trailing space on thread_key must not re-enable cleared restoreBtn");
+  keyInp.value = "orbis:thr-a"; keyInp.listeners.input();
+  assert.equal(restoreBtn.disabled, true);
+  // Health 503 after committed bookmark/profile/restore mutations reports committed success with warning
+  failHealth = true; saveBmRes = baseBookmark("orbis:thr-a", "sha-a2");
+  bmPanel.forms[3].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.match(bmPanel.status(), /^Saved bookmark for orbis:thr-a \(health refresh failed:/);
+  assert.equal(restoreBtn.disabled, false, "saving fresh bookmark clears bookmarkStale and re-enables restore");
+  patchRes = baseProfile("orbis:thr-a");
+  bmPanel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.match(bmPanel.status(), /^Saved profile for orbis:thr-a \(health refresh failed:/);
+  restoreRes = {...baseBookmark("orbis:thr-a", "sha-a2"), restore_prompt: "RESTORED AFTER HEALTH 503"};
+  bmPanel.forms[5].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.match(bmPanel.status(), /^Restored bookmark for orbis:thr-a \(health refresh failed:/);
+  assert.equal(copyBtn.disabled, false);
+  failHealth = false;
+  compactInp.value = "81"; compactInp.listeners.input();
+  bmSummary.value = "Keep this bookmark draft"; bmSummary.listeners.input();
   assert.equal(compactInp.value, "81", "unrelated dirty profile edit must survive native clear");
   assert.equal(bmSummary.value, "Keep this bookmark draft", "unrelated bookmark draft must survive native clear");
   failReloadAfterClear = false;

@@ -75,10 +75,8 @@
     if (fieldName) label.dataset.field = fieldName; label.append(" ", tag, control); return {label, tag, control};
   }
   function makeForm(fields, ...tail) {
-    const form = el("form");
-    for (const [label, ctrl] of fields) form.append(fieldWrap(label, ctrl).label);
-    form.append(...tail);
-    return form;
+    const form = el("form"); for (const [label, ctrl] of fields) form.append(fieldWrap(label, ctrl).label);
+    form.append(...tail); return form;
   }
   const makeSection = (title, ...nodes) => { const s = el("section"); s.append(el("strong", title), ...nodes); return s; };
   const fmtPct = v => v == null ? "—" : v + "%";
@@ -87,8 +85,8 @@
   const validProfile = (p, k) => isObj(p) && p.thread_key === k && isObj(p.overrides) && isObj(p.effective_policy);
   const validHealth = (h, k) => isObj(h) && h.thread_key === k;
   const validBookmark = (b, k) => isObj(b) && b.thread_key === k && (b.bookmark == null || (isObj(b.bookmark)
-    && (b.bookmark.thread_key == null || b.bookmark.thread_key === k)
-    && (b.content_sha256 == null || b.bookmark.content_sha256 == null || b.bookmark.content_sha256 === b.content_sha256)));
+    && b.bookmark.thread_key === k && typeof b.bookmark.content_sha256 === "string" && b.bookmark.content_sha256.trim()
+    && (b.content_sha256 == null || b.bookmark.content_sha256 === b.content_sha256)));
   const splitList = raw => String(raw || "").split(/\r?\n|,/).map(s => s.trim()).filter(Boolean);
   const readTri = sel => sel.value === "true" ? true : sel.value === "false" ? false : null;
   const setTri = (sel, v) => { sel.value = v === true ? "true" : v === false ? "false" : ""; };
@@ -112,7 +110,7 @@
     const activeThreadId = () => typeof host.__fwActiveChatThreadId === "string" ? host.__fwActiveChatThreadId.trim() : "";
     let lastActiveId = activeThreadId(), initSel = initialThreadSelection();
     let current = initSel.parsed, latestProfile = null, latestBookmark = null;
-    let threadLoaded = false, loadedKey = null, loadedBookmarkSha = "", loadSeq = 0, canResetConflict = false;
+    let threadLoaded = false, loadedKey = null, loadedBookmarkSha = "", loadSeq = 0, canResetConflict = false, bookmarkStale = false;
     const dirty = {bookmark: false, clear: false, restore: false}, dirtyProfile = new Set();
     const bindDirty = (group, ...nodes) => {
       const mark = () => { dirty[group] = true; };
@@ -250,18 +248,17 @@
         if (!validProfile(saved, targetKey)) throw new Error("Invalid daemon profile response");
         dirtyProfile.clear();
         if (recovering) { await loadAll({reset: true, fromForm: true}); return prefix + targetKey; }
-        renderProfile(saved); await refreshHealth(saved);
-        return prefix + targetKey;
+        renderProfile(saved); return refreshHealth(prefix + targetKey, saved);
       } catch (err) { surfacePolicyError(err); throw err; }
     }
     function setControlsDisabled(disabled) {
       for (const ctrl of [...Object.values(fieldRows).map(r => r.control), saveProfileBtn, resetBtn, bookmarkSummary,
-        bookmarkGoals, bookmarkNext, saveBookmarkBtn, restoreShaInput, restoreBtn]) ctrl.disabled = disabled;
-      syncIdleInput(disabled);
+        bookmarkGoals, bookmarkNext, saveBookmarkBtn, restoreShaInput]) ctrl.disabled = disabled;
+      restoreBtn.disabled = disabled || bookmarkStale; syncIdleInput(disabled);
       if (disabled) clearBtn.disabled = clearLastMsg.disabled = clearHandoff.disabled = true; else updateClearAvailability();
     }
     function resetThreadState() {
-      threadLoaded = canResetConflict = false; loadedKey = latestProfile = latestBookmark = null; loadedBookmarkSha = "";
+      threadLoaded = canResetConflict = bookmarkStale = false; loadedKey = latestProfile = latestBookmark = null; loadedBookmarkSha = "";
       dirtyProfile.clear(); dirty.bookmark = dirty.clear = dirty.restore = false;
       profileError.hidden = mlBadge.hidden = idleInput.hidden = true; clearRestorePrompt();
       healthSummary.textContent = "Observed context: —"; healthWarnings.textContent = "Warnings: none";
@@ -324,7 +321,7 @@
       }
     }
     function renderBookmark(data, {defaultNeedsRestore = false, skipRestoreSha = false} = {}) {
-      latestBookmark = data?.bookmark ? data : null;
+      bookmarkStale = false; latestBookmark = data?.bookmark ? data : null;
       const bm = data?.bookmark, sha = data?.content_sha256 || bm?.content_sha256 || "";
       if (loadedBookmarkSha && sha !== loadedBookmarkSha) clearRestorePrompt();
       loadedBookmarkSha = sha;
@@ -343,10 +340,13 @@
       ].filter(Boolean).join(" · ");
       bookmarkPreview.textContent = data.markdown_preview || bm.summary || "";
     }
-    async function refreshHealth(profile = latestProfile) {
-      const targetKey = current.key, health = await request(v1Route("getThreadsIdHealth", targetKey));
-      if (!validHealth(health, targetKey)) throw new Error("Invalid daemon health response");
-      renderHealth(health, profile); return health;
+    async function refreshHealth(okMsg, profile = latestProfile) {
+      const targetKey = current.key;
+      try {
+        const health = await request(v1Route("getThreadsIdHealth", targetKey));
+        if (!validHealth(health, targetKey)) throw new Error("Invalid daemon health response");
+        renderHealth(health, profile); return okMsg;
+      } catch (err) { return okMsg + " (health refresh failed: " + err.message + ")"; }
     }
     async function loadAll({reset = false, fromForm = false} = {}) {
       const liveActive = activeThreadId();
@@ -453,8 +453,8 @@
       bookmarkSummary.value = bookmarkGoals.value = bookmarkNext.value = "";
       dirty.bookmark = dirty.restore = false;
       renderBookmark(saved, {defaultNeedsRestore: true});
-      await refreshHealth();
-      return "Saved bookmark for " + current.key;
+      restoreBtn.disabled = keyInput.value.trim() !== current.key;
+      return refreshHealth("Saved bookmark for " + current.key);
     });
     onSubmit(clearForm, async () => {
       requireLoaded();
@@ -466,7 +466,7 @@
         expected_last_message_id: expectedLast, handoff_summary: handoff,
       });
       if (!isObj(cleared?.thread) || cleared.thread.id !== current.nativeId) throw new Error("Invalid daemon clear response");
-      clearRestorePrompt(); latestBookmark = null; loadedBookmarkSha = "";
+      clearRestorePrompt(); bookmarkStale = true; latestBookmark = null; loadedBookmarkSha = "";
       bookmarkInfo.textContent = "Cleared " + targetKey + " · reload required."; bookmarkPreview.textContent = "";
       if (!dirty.restore) restoreShaInput.value = ""; restoreBtn.disabled = true;
       clearLastMsg.value = clearHandoff.value = ""; dirty.clear = false;
@@ -475,6 +475,7 @@
     });
     onSubmit(restoreForm, async () => {
       requireLoaded();
+      if (bookmarkStale) throw new Error("Bookmark state cleared; refresh or save a bookmark first");
       const sha = restoreShaInput.value.trim();
       let bundle;
       try { bundle = await request(v1Route("postThreadsIdRestore", current.key), "POST", sha ? {expected_sha256: sha} : {}); }
@@ -489,8 +490,7 @@
       renderBookmark({...base, ...bundle, bookmark: bm, restore_state: {needs_restore: false}});
       restorePromptBox.textContent = bundle.restore_prompt;
       copyPromptBtn.disabled = false;
-      await refreshHealth();
-      return "Restored bookmark for " + current.key;
+      return refreshHealth("Restored bookmark for " + current.key);
     });
 
     setControlsDisabled(true);
