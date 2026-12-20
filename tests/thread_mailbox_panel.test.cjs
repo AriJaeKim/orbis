@@ -830,8 +830,7 @@ test("discards stale in-flight loadDirectory after active-thread switch and matc
     if (path.startsWith("/v1/messages?")) return mlMsgPage("m-race", "orbis:race-id", "Race secret body");
     throw new Error("Unexpected: " + path);
   }, {activeThreadId: "orbis:old-thread"});
-  const p = panel1.refresh(); await new Promise(r => setImmediate(r));
-  panel1.window.__fwActiveChatThreadId = "race-id";
+  const p = panel1.refresh(); await new Promise(r => setImmediate(r)); panel1.window.__fwActiveChatThreadId = "race-id";
   panel1.emit("fw:active-thread-changed", {detail: {threadKey: "race-id"}}); releaseProfile(); await p;
   assert.equal(panel1.findAll(n => n.textContent && n.textContent.includes("Race secret body")).length, 0);
   for (const id of ["OPUs", "OPUSIsReady"]) {
@@ -841,18 +840,15 @@ test("discards stale in-flight loadDirectory after active-thread switch and matc
     assert.equal(panel2.findAll(n => n.tag === "option" && n.value === "orbis:" + id)[0]?.dataset?.claudeBound, "true", id);
   }
 });
-
 test("prepends t3: to raw T3 IDs starting with t3: and matches Rust oPus normalization", async () => {
   const panel = await openMailbox((path, method, body) => dirStub(path, {
     threads: [{id: "oPus", provider: "codex", model: "gpt-6.3-astra"}],
     t3: [{id: "t3:alpha", title: "Alpha", provider: "codex", model: "gpt-6.3-astra"}],
   }) || (path.startsWith("/v1/messages?") ? mlMsgPage("m-opus-fp", "orbis:oPus", "Approved oPus ML body") : null)
     || (path === "/v1/messages" && method === "POST" ? {message: {id: "m-sent"}, to: body.to} : null), {activeThreadId: "orbis:oPus"});
-  await panel.refresh();
-  assert.equal(panel.findAll(n => n.textContent && n.textContent.includes("Approved oPus ML body")).length, 1);
+  await panel.refresh(); assert.equal(panel.findAll(n => n.textContent && n.textContent.includes("Approved oPus ML body")).length, 1);
   assert.ok(panel.findAll(n => n.tag === "option" && n.value === "t3:t3:alpha")[0], "Raw T3 ID t3:alpha -> t3:t3:alpha");
 });
-
 const cleanMsg = (s, st = "delivered") => ({
   id: "m-" + s, seq: s, ts: "2026-12-20T00:00:00Z", from: "orbis:claude-main", to: "orbis:codex-main",
   kind: "note", urgency: "queue", subject: "Clean " + s, body: "B " + s, state: st, ml_tainted: false,
@@ -955,13 +951,19 @@ test("enforces active namespace, fails closed on numeric directory ID, and retri
 test("fails closed on malformed dir, re-verifies filter/next, detects seq reset, and recovers after 503", async () => {
   const ok = {id: "codex-main", provider: "codex", model: "gpt-6.3-astra"};
   for (const bad of [[ok, {id: null}], [ok, {}], [ok, {id: "   "}], [ok, {id: null, source: "t3"}], 123,
-    {threads: [ok], has_more: "true"}, {threads: [ok], has_more: 1}, {threads: [{...ok, ml_claude_excluded: true}], has_more: false}]) {
-    let broken = false;
-    const p = await openMailbox((path) => (path.startsWith("/v1/threads") ? (broken ? (bad.threads ? bad : {threads: bad, has_more: false}) : {threads: [ok], has_more: false}) : dirStub(path))
-      || (path.startsWith("/v1/messages?") ? mlMsgPage("m-b", "orbis:codex-main", "BadDir secret") : null), {activeThreadId: "orbis:codex-main"});
+    {threads: [ok], has_more: "true"}, {threads: [ok], has_more: 1}, {prof: {bindings: {ml_claude_excluded: true}}}, {prof: null}]) {
+    let broken = false; const isProf = Boolean(bad && typeof bad === "object" && "prof" in bad);
+    const p = await openMailbox((path) => (broken && isProf && path.includes("codex-main/profile")
+      ? (bad.prof || {__status: 500, data: {error: {code: "err"}}})
+      : path.startsWith("/v1/threads") && !path.endsWith("/profile")
+        ? (broken && !isProf ? (bad.threads ? bad : {threads: bad, has_more: false}) : {threads: [ok], has_more: false})
+        : dirStub(path, {delegates: [{id: "peer-a:run-9", target_node: "peer-a", remote_id: "run-9", provider: "codex", model: "gpt-6.3-astra"}]})
+          || (path.startsWith("/v1/messages?") ? mlMsgPage("m-b", "orbis:codex-main", "BadDir secret") : null)),
+    {activeThreadId: "orbis:codex-main"});
     await p.refresh(); assert.equal(p.findAll(n => n.textContent?.includes("BadDir secret")).length, 1);
+    assert.equal(p.findAll(n => n.tag === "option" && n.value?.includes("peer-a:run-9")).length, 0);
     broken = true; await p.refresh(); assert.equal(p.findAll(n => n.textContent?.includes("BadDir secret")).length, 0);
-    if (bad.has_more === false) {
+    if (bad.prof) {
       p.findAll(n => n.name === "custom_to")[0].value = "delegate:codex-ml"; p.findAll(n => n.name === "subject")[0].value = "あ".repeat(86);
       p.findAll(n => n.name === "body")[0].value = "ok"; p.forms[1].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
       assert.match(p.status(), /Subject exceeds 256 UTF-8 byte cap/);
@@ -969,13 +971,12 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
   }
   for (const viaFilter of [false, true]) {
     let flipped = false, rel = null;
-    const pf = await openMailbox((path) => (flipped && path.includes("/profile")
+    const pf = await openMailbox((path) => (flipped && path.includes("main-console/profile")
       ? new Promise(r => { rel = () => r({bindings: {ml_claude_excluded: false}}); })
       : dirStub(path, {threads: [flipped ? {id: "codex-main", provider: "claude", model: "claude-opus-5-5"} : ok]})
         || (path.startsWith("/v1/messages?") ? {...mlMsgPage("m-f", "orbis:codex-main", "Rebind secret"), has_more: true} : null)),
     {activeThreadId: "orbis:codex-main"});
-    await pf.refresh(); assert.equal(pf.findAll(n => n.textContent?.includes("Rebind secret")).length, 1);
-    flipped = true;
+    await pf.refresh(); assert.equal(pf.findAll(n => n.textContent?.includes("Rebind secret")).length, 1); flipped = true;
     const pend = viaFilter ? (pf.forms[0].listeners.submit({preventDefault() {}}), new Promise(r => setImmediate(r)))
       : pf.findAll(n => n.textContent.startsWith("Load next"))[0].click();
     await Promise.resolve(); assert.equal(pf.findAll(n => n.textContent?.includes("Rebind secret")).length, 0);

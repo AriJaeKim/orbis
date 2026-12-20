@@ -122,63 +122,26 @@
     const refusalNotice = el("p", "", "setting-desc"); refusalNotice.hidden = true;
     const composeForm = el("form");
 
-    const recipientSelect = el("select", null, "tool-select");
-    recipientSelect.name = "recipient_select";
-    const customToInput = el("input", null, "tool-select");
-    customToInput.name = "custom_to";
+    const recipientSelect = el("select", null, "tool-select"); recipientSelect.name = "recipient_select";
+    const customToInput = el("input", null, "tool-select"); customToInput.name = "custom_to";
     customToInput.placeholder = "Custom address (orbis:<id>, t3:<id>, delegate:<id>)";
-
-    const kindSelect = el("select", null, "tool-select");
-    kindSelect.name = "kind";
-    for (const k of KINDS) {
-      const opt = el("option", k);
-      opt.value = k;
-      kindSelect.append(opt);
-    }
-
-    const urgencySelect = el("select", null, "tool-select");
-    urgencySelect.name = "urgency";
-    for (const u of URGENCIES) {
-      const opt = el("option", u);
-      opt.value = u;
-      urgencySelect.append(opt);
-    }
-
-    const subjectInput = el("input", null, "tool-select");
-    subjectInput.name = "subject";
-    subjectInput.maxLength = 256;
-    subjectInput.required = true;
-
-    const bodyInput = el("textarea", null, "tool-select");
-    bodyInput.name = "body";
-    bodyInput.required = true;
+    const kindSelect = el("select", null, "tool-select"); kindSelect.name = "kind";
+    for (const k of KINDS) { const opt = el("option", k); opt.value = k; kindSelect.append(opt); }
+    const urgencySelect = el("select", null, "tool-select"); urgencySelect.name = "urgency";
+    for (const u of URGENCIES) { const opt = el("option", u); opt.value = u; urgencySelect.append(opt); }
+    const subjectInput = el("input", null, "tool-select"); subjectInput.name = "subject"; subjectInput.maxLength = 256; subjectInput.required = true;
+    const bodyInput = el("textarea", null, "tool-select"); bodyInput.name = "body"; bodyInput.required = true;
     const byteCounter = el("span", "0 / " + MAX_BODY_BYTES + " B", "setting-desc");
-
-    const replyToInput = el("input", null, "tool-select");
-    replyToInput.name = "reply_to";
-    replyToInput.placeholder = "Optional reply_to message ID";
-
-    const refsInput = el("input", null, "tool-select");
-    refsInput.name = "refs";
-    refsInput.placeholder = "Optional refs (comma-separated)";
-
-    const mlToggle = el("input");
-    mlToggle.type = "checkbox";
-    mlToggle.name = "ml_tainted";
-
+    const replyToInput = el("input", null, "tool-select"); replyToInput.name = "reply_to"; replyToInput.placeholder = "Optional reply_to message ID";
+    const refsInput = el("input", null, "tool-select"); refsInput.name = "refs"; refsInput.placeholder = "Optional refs (comma-separated)";
+    const mlToggle = el("input"); mlToggle.type = "checkbox"; mlToggle.name = "ml_tainted";
     const sendBtn = el("button", "Send message", "tool-btn");
     composeForm.append(
-      fieldWrap("Recipient", recipientSelect),
-      fieldWrap("Custom recipient", customToInput),
-      fieldWrap("Kind", kindSelect),
-      fieldWrap("Urgency", urgencySelect),
-      fieldWrap("Subject", subjectInput),
-      fieldWrap("Body", bodyInput),
-      byteCounter,
-      fieldWrap("Reply to", replyToInput),
-      fieldWrap("Refs", refsInput),
-      fieldWrap("ML-tainted context", mlToggle),
-      sendBtn,
+      fieldWrap("Recipient", recipientSelect), fieldWrap("Custom recipient", customToInput),
+      fieldWrap("Kind", kindSelect), fieldWrap("Urgency", urgencySelect),
+      fieldWrap("Subject", subjectInput), fieldWrap("Body", bodyInput), byteCounter,
+      fieldWrap("Reply to", replyToInput), fieldWrap("Refs", refsInput),
+      fieldWrap("ML-tainted context", mlToggle), sendBtn,
     );
     composerSection.append(el("strong", "Compose Message"), " ", senderBadge, refusalNotice, composeForm);
     content.append(filterForm, inboxSummary, discardedNotice, inboxList, nextBtn, composerSection);
@@ -287,7 +250,7 @@
     }
 
     async function loadDirectory() {
-      const dirGen = viewGen, activeAtStart = currentActiveThreadId(), list = [];
+      const dirGen = viewGen, activeAtStart = currentActiveThreadId(), filterAtStart = toFilter.trim(), list = [];
       directoryVerified = false; syncRenderedPayloads(true);
       const [threadsRes, t3Res, delRes, profileRes] = await Promise.all([
         request(V1_ROUTES.getThreads + "?view=summary").catch(() => null),
@@ -295,9 +258,8 @@
         request(V1_ROUTES.getDelegates).catch(() => null),
         request(v1Route("getThreadsIdProfile", "orbis:main-console")).catch(() => null),
       ]);
-      if (dirGen !== viewGen || currentActiveThreadId() !== activeAtStart) {
-        directoryVerified = false;
-        return false;
+      if (dirGen !== viewGen || currentActiveThreadId() !== activeAtStart || toFilter.trim() !== filterAtStart) {
+        directoryVerified = false; return false;
       }
       const delItems = delRes?.delegates || delRes?.items;
       directoryVerified = false; senderMlExcluded = true;
@@ -319,7 +281,33 @@
         if (t.source !== "t3" && t.source !== "delegate") addEntry(t, "orbis:");
       }
       for (const t of Array.isArray(t3Res?.threads) ? t3Res.threads : []) addEntry(t, "t3:");
-      for (const d of Array.isArray(delItems) ? delItems : []) addEntry(d ? {...d, title: ""} : d, "delegate:");
+      for (const d of Array.isArray(delItems) ? delItems : []) {
+        if (!d || typeof d.id !== "string" || !d.id.trim()) { verified = false; continue; }
+        if (d.target_node || d.remote_id || (d.id.includes(":") && !d.id.startsWith("delegate:"))) continue;
+        addEntry({...d, title: ""}, "delegate:");
+      }
+      const viewKeys = new Set();
+      for (const raw of [activeAtStart, filterAtStart]) {
+        if (!raw) continue;
+        for (const e of list) {
+          if (!e.address.startsWith("delegate:") && (e.address === raw || (!raw.includes(":") && e.address === "orbis:" + raw))) {
+            viewKeys.add(e.address);
+          }
+        }
+      }
+      if (viewKeys.size) {
+        const keys = [...viewKeys];
+        const profs = await Promise.all(keys.map(k => k === "orbis:main-console"
+          ? Promise.resolve(profileRes) : request(v1Route("getThreadsIdProfile", k)).catch(() => null)));
+        if (dirGen !== viewGen || currentActiveThreadId() !== activeAtStart || toFilter.trim() !== filterAtStart) {
+          directoryVerified = false; return false;
+        }
+        keys.forEach((k, i) => {
+          if (!profs[i] || profs[i]?.bindings?.ml_claude_excluded === true) {
+            for (const e of list) if (e.address === k) e.ml_claude_excluded = true;
+          }
+        });
+      }
       senderMlExcluded = nextSenderExcluded; recipients = list; renderRecipients(); directoryVerified = verified; syncRenderedPayloads(false);
       return true;
     }
