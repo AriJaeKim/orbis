@@ -69107,6 +69107,7 @@ function fwRecentWork(host, work) {
       : Array.isArray(thread?.messages) ? thread.messages : [];
     fwSyncThreadCache(localThreadsCache, key, msgs);
     budgetConfirmedHistory(key);
+    if (key === MAIN_CONSOLE_ID) window.__fwSavedMainConsoleHtml = "";
     if (Array.isArray(thread?.clear_events) && thread.clear_events.length > 0) {
       const lastClear = thread.clear_events[thread.clear_events.length - 1];
       const marker = String(lastClear?.handoff_message_id || lastClear?.cleared_at || thread.clear_events.length);
@@ -69121,8 +69122,13 @@ function fwRecentWork(host, work) {
       thr.preview = thr.snippet;
     }
     if (String(activeThreadId || "") === key) {
-      window.chatContext?.refresh(thread);
+      if (typeof loadThread !== "undefined" && loadThread?._abort) {
+        try { loadThread._abort.abort("cleared"); } catch (_) {}
+        loadThread._abort = null;
+      }
+      window.chatContext?.select(thread || {});
       renderConversation(key, thread || {}, msgs, [], false, thread?.traces, null, { keepDelegates: true });
+      if (key === MAIN_CONSOLE_ID && typeof renderMainConsoleLiveFeed === "function") renderMainConsoleLiveFeed();
     }
   };
 

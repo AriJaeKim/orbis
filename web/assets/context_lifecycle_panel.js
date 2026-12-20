@@ -210,6 +210,7 @@
     bindDirty("restore", restoreShaInput);
     const restorePromptBox = el("pre", "");
     const copyPromptBtn = button("Copy restore prompt", () => run(async () => {
+      if (!loadedKey || current?.key !== loadedKey || activeThreadId() !== lastActiveId) { clearRestorePrompt(); return "Active thread changed; restore prompt cleared"; }
       const text = restorePromptBox.textContent || "";
       if (!text) return "No restore prompt to copy";
       if (!host.navigator?.clipboard?.writeText) return "Clipboard unavailable";
@@ -225,6 +226,13 @@
     );
     content.append(keyForm, healthSection, profileSection, evalSection, actionSection);
     const clearRestorePrompt = () => { restorePromptBox.textContent = ""; copyPromptBtn.disabled = true; };
+    const isSwitched = (activeBefore, targetKey) => activeThreadId() !== activeBefore || current?.key !== targetKey;
+    async function handleSwitched(okMsg) {
+      clearRestorePrompt();
+      try { await loadAll({reset: true}); return okMsg + " (switched active thread)"; }
+      catch (err) { return okMsg + " (switched active thread; reload failed: " + err.message + ")"; }
+    }
+    host.addEventListener?.("fw:active-thread-changed", () => { if (activeThreadId() !== lastActiveId) clearRestorePrompt(); });
     const isConflict = err => {
       const msg = String(err?.message || "");
       return err?.status === 409 || /\b409\b/.test(msg) || msg.includes("invalid_effective_policy");
@@ -242,13 +250,14 @@
     async function patchProfile(overrides, prefix) {
       const recovering = overrides === null && resetMatches();
       if (!recovering) requireLoaded();
-      const targetKey = current.key; profileError.hidden = true;
+      const targetKey = current.key, activeBefore = activeThreadId(); profileError.hidden = true;
       try {
         const saved = await request(v1Route("patchThreadsIdProfile", targetKey), "PATCH", {overrides});
         if (!validProfile(saved, targetKey)) throw new Error("Invalid daemon profile response");
         dirtyProfile.clear();
         if (recovering) { try { await loadAll({reset: true}); return prefix + targetKey; } catch (e) { return prefix + targetKey + " (reload failed: " + e.message + ")"; } }
-        renderProfile(saved); return refreshHealth(prefix + targetKey, saved);
+        if (isSwitched(activeBefore, targetKey)) return handleSwitched(prefix + targetKey);
+        renderProfile(saved); return refreshHealth(prefix + targetKey, saved, activeBefore);
       } catch (err) { surfacePolicyError(err); throw err; }
     }
     function setControlsDisabled(disabled) {
@@ -331,14 +340,17 @@
       ].filter(Boolean).join(" · ");
       bookmarkPreview.textContent = data.markdown_preview || bm.summary || "";
     }
-    async function refreshHealth(okMsg, profile = latestProfile) {
-      const targetKey = current.key, activeBefore = activeThreadId();
+    async function refreshHealth(okMsg, profile = latestProfile, activeBefore = activeThreadId()) {
+      const targetKey = current.key;
       try {
         const health = await request(v1Route("getThreadsIdHealth", targetKey));
         if (!validHealth(health, targetKey)) throw new Error("Invalid daemon health response");
-        if (activeThreadId() === activeBefore && current?.key === targetKey) renderHealth(health, profile);
-        return okMsg;
-      } catch (err) { return okMsg + " (health refresh failed: " + err.message + ")"; }
+        if (isSwitched(activeBefore, targetKey)) return handleSwitched(okMsg);
+        renderHealth(health, profile); return okMsg;
+      } catch (err) {
+        if (isSwitched(activeBefore, targetKey)) return handleSwitched(okMsg + " (health refresh failed: " + err.message + ")");
+        return okMsg + " (health refresh failed: " + err.message + ")";
+      }
     }
     async function loadAll({reset = false, fromForm = false} = {}) {
       const liveActive = activeThreadId();
@@ -408,45 +420,37 @@
     });
     onSubmit(evalForm, async () => {
       requireLoaded();
-      const res = await request(v1Route("postThreadsIdLifecycleEvaluate", current.key), "POST", {
+      const targetKey = current.key, activeBefore = activeThreadId();
+      const res = await request(v1Route("postThreadsIdLifecycleEvaluate", targetKey), "POST", {
         provider: evalProvider.value.trim() || "codex", model: evalModel.value.trim() || "gpt-6.3-astra",
         context_window: Number(evalWindow.value), current_tokens: Number(evalTokens.value),
         cache_state: evalCache.value || "unknown", cache_ttl_seconds: null,
         bookmark_unavailable: evalUnavailable.checked, task_handoff_complete: evalHandoff.checked,
       });
       if (typeof res.decision !== "string" || !res.decision.trim()) throw new Error("Invalid daemon evaluate response");
-      const cost = res.cost_comparison || {};
-      const reasons = Array.isArray(res.reason_codes) && res.reason_codes.length
-        ? res.reason_codes.join(", ") : "none";
+      if (isSwitched(activeBefore, targetKey)) return handleSwitched("Evaluated " + targetKey + ": " + res.decision);
+      const cost = res.cost_comparison || {}, reasons = Array.isArray(res.reason_codes) && res.reason_codes.length ? res.reason_codes.join(", ") : "none";
       evalOutput.textContent = [
-        "decision: " + res.decision, "trigger_hit: " + String(res.trigger_hit),
-        "next_armed: " + String(res.next_armed), "rearm_tokens: " + fmtCount(res.rearm_tokens),
-        "hard_clear_tokens: " + fmtCount(res.hard_clear_tokens), "reason_codes: " + reasons,
-        "cost_comparison: compact=" + fmtCount(cost.compact_effective_tokens)
-          + ", clear_restore=" + fmtCount(cost.clear_restore_effective_tokens)
-          + ", savings=" + fmtCount(cost.estimated_savings_tokens)
-          + " (" + fmtPct(cost.estimated_savings_pct) + ")",
+        "decision: " + res.decision, "trigger_hit: " + String(res.trigger_hit), "next_armed: " + String(res.next_armed),
+        "rearm_tokens: " + fmtCount(res.rearm_tokens), "hard_clear_tokens: " + fmtCount(res.hard_clear_tokens), "reason_codes: " + reasons,
+        "cost_comparison: compact=" + fmtCount(cost.compact_effective_tokens) + ", clear_restore=" + fmtCount(cost.clear_restore_effective_tokens)
+          + ", savings=" + fmtCount(cost.estimated_savings_tokens) + " (" + fmtPct(cost.estimated_savings_pct) + ")",
       ].join("\n");
-      return "Evaluated " + current.key + ": " + res.decision;
+      return "Evaluated " + targetKey + ": " + res.decision;
     });
     onSubmit(bookmarkForm, async () => {
       requireLoaded();
-      const summary = bookmarkSummary.value.trim();
+      const targetKey = current.key, activeBefore = activeThreadId(), summary = bookmarkSummary.value.trim();
       if (!summary) throw new Error("Bookmark summary is required");
-      const saved = await request(v1Route("postThreadsIdBookmark", current.key), "POST", {
-        source: "manual", summary, active_goals: splitList(bookmarkGoals.value),
-        next_step: bookmarkNext.value.trim() || null,
+      const saved = await request(v1Route("postThreadsIdBookmark", targetKey), "POST", {
+        source: "manual", summary, active_goals: splitList(bookmarkGoals.value), next_step: bookmarkNext.value.trim() || null,
       });
       const bm = saved?.bookmark, rawSha = saved?.content_sha256;
-      if (!validBookmark(saved, current.key) || !isObj(bm) || typeof rawSha !== "string" || !rawSha.trim()) {
-        throw new Error("Invalid daemon bookmark response");
-      }
-      clearRestorePrompt();
-      bookmarkSummary.value = bookmarkGoals.value = bookmarkNext.value = "";
-      dirty.bookmark = dirty.restore = false;
-      renderBookmark(saved, {defaultNeedsRestore: true});
-      restoreBtn.disabled = keyInput.value.trim() !== current.key;
-      return refreshHealth("Saved bookmark for " + current.key);
+      if (!validBookmark(saved, targetKey) || !isObj(bm) || typeof rawSha !== "string" || !rawSha.trim()) throw new Error("Invalid daemon bookmark response");
+      clearRestorePrompt(); bookmarkSummary.value = bookmarkGoals.value = bookmarkNext.value = ""; dirty.bookmark = dirty.restore = false;
+      if (isSwitched(activeBefore, targetKey)) return handleSwitched("Saved bookmark for " + targetKey);
+      renderBookmark(saved, {defaultNeedsRestore: true}); restoreBtn.disabled = keyInput.value.trim() !== targetKey;
+      return refreshHealth("Saved bookmark for " + targetKey, latestProfile, activeBefore);
     });
     onSubmit(clearForm, async () => {
       requireLoaded();
@@ -478,15 +482,14 @@
           || (sha && nextSha !== sha) || typeof bundle.restore_prompt !== "string" || !bundle.restore_prompt.trim()) {
         clearRestorePrompt(); throw new Error("Invalid daemon restore response");
       }
-      if (activeThreadId() !== activeBefore || current?.key !== targetKey) {
-        clearRestorePrompt(); try { await loadAll({reset: true}); } catch (_) {}
-        return "Restored bookmark for " + targetKey + " (switched active thread)";
-      }
+      if (isSwitched(activeBefore, targetKey)) return handleSwitched("Restored bookmark for " + targetKey);
       dirty.restore = false;
       const base = nextSha === (latestBookmark?.content_sha256 || latestBookmark?.bookmark?.content_sha256) ? latestBookmark : {};
+      const msg = await refreshHealth("Restored bookmark for " + targetKey, latestProfile, activeBefore);
+      if (isSwitched(activeBefore, targetKey)) return msg;
       renderBookmark({...base, ...bundle, bookmark: bm, restore_state: {needs_restore: false}});
       restorePromptBox.textContent = bundle.restore_prompt; copyPromptBtn.disabled = false;
-      return refreshHealth("Restored bookmark for " + targetKey);
+      return msg;
     });
 
     setControlsDisabled(true);
