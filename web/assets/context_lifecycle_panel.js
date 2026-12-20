@@ -243,7 +243,8 @@
         if (!validProfile(saved, targetKey)) throw new Error("Invalid daemon profile response");
         if (isSwitched(activeBefore, targetKey)) return handleSwitched(prefix + targetKey);
         if (seq !== loadSeq) return prefix + targetKey;
-        if (recovering) { dirtyProfile.clear(); try { await loadAll({reset: true}); return prefix + targetKey; } catch (e) { return prefix + targetKey + " (reload failed: " + e.message + ")"; } }
+        if (recovering) { dirtyProfile.clear(); canResetConflict = false; resetBtn.disabled = true;
+          try { await loadAll({preserve: true}); return prefix + targetKey; } catch (e) { return prefix + targetKey + " (reload failed: " + e.message + ")"; } }
         dirtyProfile.clear(); renderProfile(saved); return refreshHealth(prefix + targetKey, saved, activeBefore, seq);
       } catch (err) { if (seq === loadSeq && !isSwitched(activeBefore, targetKey)) surfacePolicyError(err); throw err; }
     }
@@ -335,7 +336,7 @@
         return isSwitched(activeBefore, targetKey) ? handleSwitched(m) : m;
       }
     }
-    async function loadAll({reset = false, fromForm = false} = {}) {
+    async function loadAll({reset = false, fromForm = false, preserve = false} = {}) {
       const liveActive = activeThreadId();
       if (fromForm) { lastActiveId = liveActive; }
       else if (liveActive !== lastActiveId) {
@@ -350,7 +351,7 @@
         return "No valid thread selected";
       }
       const seq = ++loadSeq, targetKey = current.key;
-      const preserveDrafts = !reset && threadLoaded && loadedKey === targetKey;
+      const preserveDrafts = !reset && (threadLoaded || canResetConflict || preserve) && loadedKey === targetKey;
       if (!preserveDrafts) { resetThreadState(); updateClearAvailability(); clearBtn.disabled = clearLastMsg.disabled = clearHandoff.disabled = true; }
       try {
         const [pRes, hRes, bRes, nRes] = await Promise.allSettled([
@@ -365,7 +366,7 @@
         const bVal = bRes.status === "fulfilled" && validBookmark(bRes.value, targetKey) ? bRes.value : null;
         const pSha = rtSha(pVal), hSha = rtSha(hVal); if (pSha || hSha) sawRuntimeSha = true;
         const bChanged = bVal && (!bVal.bookmark || (bVal.content_sha256 || bVal.bookmark.content_sha256 || "") !== loadedBookmarkSha);
-        const errRes = [pRes, hRes, bRes].find(r => r.status === "rejected");
+        const errRes = [pRes, hRes, bRes].find(r => r.status === "rejected" && isConflict(r.reason)) || [pRes, hRes, bRes].find(r => r.status === "rejected");
         const drift = () => loadedBookmarkSha && ((hSha && hSha !== loadedBookmarkSha) || (pSha && pSha !== loadedBookmarkSha) || rtGone(hVal) || rtGone(pVal) || bChanged)
           && invalidateBookmark("Bookmark changed for " + targetKey + " · reload required.");
         if (errRes) { drift(); throw errRes.reason; }
@@ -373,17 +374,14 @@
         if (!validProfile(profile, targetKey) || !validHealth(health, targetKey) || !validBookmark(bookmark, targetKey)) { drift(); throw new Error("Invalid daemon lifecycle response"); }
         renderProfile(profile, {preserveDirty: preserveDrafts}); renderBookmark(bookmark, {skipRestoreSha: preserveDrafts && dirty.restore}); renderHealth(health, profile, true);
         if (current.kind === "orbis" && !(preserveDrafts && dirty.clear)) clearLastMsg.value = lastNativeMsgId(nativeThread, current.nativeId);
-        threadLoaded = true; loadedKey = targetKey;
+        canResetConflict = false; profileError.hidden = true; threadLoaded = true; loadedKey = targetKey;
         setControlsDisabled(!keyMatches());
         return "Loaded lifecycle state for " + targetKey;
       } catch (err) {
         if (seq === loadSeq && !fromForm && activeThreadId() !== liveActive) return loadAll({reset: true});
         if (seq === loadSeq && (!preserveDrafts || isConflict(err))) {
           if (!preserveDrafts) resetThreadState(); else { threadLoaded = false; setControlsDisabled(true); }
-          if (isConflict(err)) {
-            surfacePolicyError(err); canResetConflict = true; loadedKey = targetKey;
-            resetBtn.disabled = !resetMatches();
-          }
+          if (isConflict(err)) { surfacePolicyError(err); canResetConflict = true; loadedKey = targetKey; resetBtn.disabled = !resetMatches(); }
         }
         throw err;
       }

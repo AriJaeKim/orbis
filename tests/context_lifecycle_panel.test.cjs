@@ -661,11 +661,7 @@ test("keeps Reset overrides enabled when GET /profile fails with 409 invalid_eff
       if (!resetDone) throw new Error("HTTP 409 · invalid_effective_policy");
       return baseProfile("orbis:thr-drift");
     }
-    if (path.endsWith("/profile") && method === "PATCH") {
-      assert.deepEqual({...body}, {overrides: null});
-      resetDone = true;
-      return baseProfile("orbis:thr-drift");
-    }
+    if (path.endsWith("/profile") && method === "PATCH") { assert.deepEqual({...body}, {overrides: null}); resetDone = true; return baseProfile("orbis:thr-drift"); }
     if (path.endsWith("/health")) return baseHealth("orbis:thr-drift", {pct: 40});
     if (path.endsWith("/bookmark")) return baseBookmark("orbis:thr-drift", "sha-ok");
     throw new Error("Unexpected: " + method + " " + path);
@@ -981,16 +977,19 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   let releaseClear; clearGate = new Promise(r => { releaseClear = r; }); lastMsgInp.value = "m-9"; handoffInp.value = "Done 3"; bmPanel.forms[4].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r)); bmPanel.window.__fwActiveChatThreadId = "orbis:thr-b"; releaseClear(); clearGate = null; await new Promise(r => setImmediate(r));
   assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b"); await bmPanel.refresh(); assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
-  let relReset, reset409 = true, resetLoads = 0; const pSeq = await openPanel(async (p, m) => {
-    if (m === "PATCH") { await new Promise(r => { relReset = r; }); reset409 = false; return baseProfile("orbis:thr-seq"); }
-    resetLoads++; return p.endsWith("/profile") ? (reset409 ? {__status: 409, data: {error: {code: "invalid_effective_policy", message: "bad"}}} : baseProfile("orbis:thr-seq"))
-      : p.endsWith("/health") ? baseHealth("orbis:thr-seq", {pct: 10}) : baseBookmark("orbis:thr-seq", "sha-s");
-  }, {activeThreadId: "orbis:thr-seq"});
-  await assert.rejects(() => pSeq.refresh(), /HTTP 409/); pSeq.findAll(n => n.textContent === "Reset overrides")[0].click(); await new Promise(r => setImmediate(r));
-  reset409 = false; await pSeq.refresh(); const seqSum = findAll(pSeq.forms[3], n => n.tag === "textarea")[0], loadsBefore = resetLoads;
-  seqSum.value = "Keep draft"; seqSum.listeners.input(); relReset(); await new Promise(r => setImmediate(r)); assert.equal(seqSum.value, "Keep draft"); assert.equal(resetLoads, loadsBefore);
-  reset409 = true; await assert.rejects(() => pSeq.refresh(), /HTTP 409/); assert.equal(seqSum.value, "Keep draft");
-  assert.equal(pSeq.findAll(n => n.textContent === "Save profile")[0].disabled, true); assert.equal(pSeq.findAll(n => n.textContent === "Reset overrides")[0].disabled, false);
+  const c409 = {__status: 409, data: {error: {code: "invalid_effective_policy", message: "bad"}}}; let relReset, reset409 = true, prof503 = false, resetLoads = 0;
+  const pSeq = await openPanel(async (p, m) => {
+    if (m === "PATCH") { if (relReset !== null) await new Promise(r => { relReset = r; }); reset409 = prof503 = false; return baseProfile("orbis:thr-seq"); }
+    resetLoads++; return p.endsWith("/profile") ? (prof503 ? {__status: 503, data: {error: "down"}} : reset409 ? c409 : baseProfile("orbis:thr-seq"))
+      : p.endsWith("/health") ? (prof503 && reset409 ? c409 : baseHealth("orbis:thr-seq", {pct: 10})) : baseBookmark("orbis:thr-seq", "sha-s");
+  }, {activeThreadId: "orbis:thr-seq"}); await assert.rejects(() => pSeq.refresh(), /HTTP 409/);
+  pSeq.findAll(n => n.textContent === "Reset overrides")[0].click(); await new Promise(r => setImmediate(r)); reset409 = false; await pSeq.refresh();
+  const seqSum = findAll(pSeq.forms[3], n => n.tag === "textarea")[0], seqSave = pSeq.findAll(n => n.textContent === "Save profile")[0], loadsBefore = resetLoads;
+  seqSum.value = "Keep draft"; seqSum.listeners.input(); relReset(); relReset = null; await new Promise(r => setImmediate(r)); assert.equal(seqSum.value, "Keep draft");
+  assert.equal(resetLoads, loadsBefore); reset409 = true; await assert.rejects(() => pSeq.refresh(), /HTTP 409/); await assert.rejects(() => pSeq.refresh(), /HTTP 409/);
+  assert.equal(seqSum.value, "Keep draft"); reset409 = false; await pSeq.refresh(); assert.equal(seqSum.value, "Keep draft"); assert.equal(seqSave.disabled, false);
+  prof503 = reset409 = true; await assert.rejects(() => pSeq.refresh(), /HTTP 409/); assert.equal(seqSave.disabled, true);
+  pSeq.findAll(n => n.textContent === "Reset overrides")[0].click(); await new Promise(r => setTimeout(r, 0)); assert.equal(seqSum.value, "Keep draft"); assert.equal(seqSave.disabled, false);
   bmPanel.window.__fwActiveChatThreadId = "orbis:thr-c"; bmPanel.findAll(n => n.name === "thread_key")[0].value = "orbis:thr-b"; bmPanel.forms[0].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r)); await bmPanel.refresh(); assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
   const mis = await openPanel(p => p.endsWith("/profile") ? baseProfile("orbis:thr-a")
