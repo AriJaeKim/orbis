@@ -307,7 +307,10 @@
           claude_bound: item.claude_bound === true, ml_claude_excluded: item.ml_claude_excluded === true,
         });
       };
-      for (const t of Array.isArray(threadsRes?.threads) ? threadsRes.threads : []) if (!t || (t.source !== "t3" && t.source !== "delegate")) addEntry(t, "orbis:");
+      for (const t of Array.isArray(threadsRes?.threads) ? threadsRes.threads : []) {
+        if (!t || typeof t.id !== "string" || !t.id.trim()) { verified = false; continue; }
+        if (t.source !== "t3" && t.source !== "delegate") addEntry(t, "orbis:");
+      }
       for (const t of Array.isArray(t3Res?.threads) ? t3Res.threads : []) addEntry(t, "t3:");
       for (const d of Array.isArray(delItems) ? delItems : []) addEntry(d ? {...d, title: ""} : d, "delegate:");
       senderMlExcluded = nextSenderExcluded; recipients = list; renderRecipients(); directoryVerified = verified;
@@ -412,7 +415,7 @@
           }
           break;
         } while (true);
-      } catch (err) { messageById.clear(); syncReplyTaint(); throw err; }
+      } catch (err) { invalidateInbox(null, false); syncReplyTaint(); throw err; }
       if (reconcile) { inboxList.replaceChildren(); messageById.clear(); }
       for (const msg of collected) if (!messageById.has(msg.id)) inboxList.append(renderMessageRow(msg));
       cursor = data.next_since; lastDiscarded = Number(data.discarded_through) || 0; lastLatest = Number(data.latest_sequence) || 0;

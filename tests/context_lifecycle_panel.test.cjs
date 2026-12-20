@@ -734,6 +734,17 @@ test("default lifecycle evaluator submits supported codex/gpt-6.3-astra payload"
   await new Promise(r => setImmediate(r));
   assert.equal(evalPayload?.provider, "codex");
   assert.equal(evalPayload?.model, "gpt-6.3-astra");
+  const expectedBounds = {
+    auto_compact_threshold_pct: ["50", "95"],
+    auto_compact_threshold_tokens: ["4000", "2000000"],
+    compact_rearm_pct: ["30", "94"],
+    auto_clear_threshold_pct: ["55", "99"],
+    auto_clear_threshold_tokens: ["4000", "2000000"],
+  };
+  for (const [name, pair] of Object.entries(expectedBounds)) {
+    const inp = panel.findAll(n => n.type === "number" && n.name === name)[0];
+    assert.deepEqual([inp?.min, inp?.max], pair, name);
+  }
   // Editing keyInput without reloading must block evaluation against the stale thread
   evalPayload = null;
   panel.findAll(n => n.tag === "input" && n.value === "orbis:thr-eval")[0].value = "orbis:thr-other";
