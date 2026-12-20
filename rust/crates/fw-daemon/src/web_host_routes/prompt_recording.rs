@@ -10,6 +10,7 @@ pub(super) fn record_prompt<'a>(
     resolved: &mut ResolvedPromptRequest,
     mut core: crate::frozen_context::Core,
     has_harness: bool,
+    cli_arguments: bool,
     config: Option<&'a WebHostConfig>,
     now: DateTime<Utc>,
     recovery: Option<&HeldPrompt>,
@@ -23,7 +24,7 @@ pub(super) fn record_prompt<'a>(
             super::routine::assemble(store, &mut core, resolved, raw_prompt, thread_id)?;
         }
         core.attach(resolved, thread_id, generation, has_harness);
-        if !has_harness {
+        if cli_arguments {
             super::cli_command_spec::check_handoff_budget(resolved)?;
         }
         if let Some(policy) = explicit {

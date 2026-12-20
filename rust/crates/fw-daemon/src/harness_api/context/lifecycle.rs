@@ -13,7 +13,7 @@ pub(crate) enum Pending {
         revision: u64,
         global: Box<ContextPolicy>,
         tail: Option<String>,
-        compact: bool,
+        compact: Option<crate::threads::profile::Projection>,
         at: DateTime<Utc>,
     },
 }

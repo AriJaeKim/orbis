@@ -558,6 +558,10 @@ impl HarnessPromptExecutor {
 }
 
 impl PromptExecutor for HarnessPromptExecutor {
+    fn uses_cli_arguments(&self, request: &ResolvedPromptRequest, task_routed: bool) -> bool {
+        self.selects_cli(request, task_routed)
+    }
+
     fn append_project_rules(&self, project: Option<&str>, prompt: &mut String) {
         if let Some(source) = &self.project_rules {
             source.append(project, None, prompt);

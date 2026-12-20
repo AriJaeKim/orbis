@@ -241,6 +241,15 @@ pub(super) fn assemble_thread_messages(
             .checked_sub(data.content.len())
             .ok_or_else(|| error(413, "receipt_over_budget"))?;
     }
+    // Only reconstruct the prefix present when the latch was disarmed.
+    // New turns keep their original roles, even after the daemon restarts.
+    let replay = profile.projection.as_ref().filter(|p| {
+        action == ContextAction::None
+            && !decision.rearm
+            && !profile.runtime.hysteresis_armed
+            && p.handoff_id.as_deref() == thread.clear_events.last().map(|e| e.handoff_message_id.as_str())
+            && effective.auto_compact_enabled
+    });
     let mut summary = None;
     let mut clear = None;
     let mut outcome = "hold";
@@ -274,11 +283,15 @@ pub(super) fn assemble_thread_messages(
                 return Err(error(409, "handoff_unavailable"));
             }
         }
-        ContextAction::Compact => {
-            // A threshold hit need not yield a smaller safe summary (e.g. short histories).
-            outcome = "compact_skipped";
+        ContextAction::None if replay.is_none() => {}
+        ContextAction::Compact | ContextAction::None => {
+            if replay.is_none() {
+                outcome = "compact_skipped";
+            }
+            let prefix = replay.map_or(eligible.len(), |p| p.entries);
             let turns: Vec<_> = eligible
                 .iter()
+                .take(prefix)
                 .map(|(msg, pinned, output)| {
                     vec![CompactionEntry {
                         kind: match output {
@@ -296,21 +309,25 @@ pub(super) fn assemble_thread_messages(
                     }]
                 })
                 .collect();
-            let result = compact_deterministically(&turns, used, decision.trigger);
+            let result = match replay {
+                Some(p) => replay_projection(&turns, p.summarized),
+                None => compact_deterministically(&turns, used, decision.trigger),
+            };
             // Stage one may be sufficient, or the fallback may not fit the budget.
             for ((msg, _, _), turn) in eligible.iter_mut().zip(&result.turns) {
                 if let Some(entry) = turn.first()
                     && entry.kind == CompactionEntryKind::PrunedToolResult
                 {
                     msg.content.clone_from(&entry.content);
-                    outcome = "compact";
+                    if replay.is_none() {
+                        outcome = "compact";
+                    }
                 }
             }
             if let Some(CompactionSummary::Fallback(text)) = result.summary {
                 summary = Some((ChatMessage::assistant(text), result.turns));
             }
         }
-        ContextAction::None => {}
     }
 
     // Match loopback and Qwen: the frozen prefix and current prompt are outside
@@ -353,20 +370,25 @@ pub(super) fn assemble_thread_messages(
         && remaining_history_items > recent_slots
         && msg.content.len() <= remaining_history_bytes
     {
-        outcome = "compact";
+        if replay.is_none() {
+            outcome = "compact";
+        }
         remaining_history_items -= 1;
         remaining_history_bytes -= msg.content.len();
         messages.push(msg);
         Some(turns)
+    } else if replay.is_some_and(|p| p.summarized) {
+        // Never expand covered turns back into the request on a tighter budget.
+        return Err(error(413, "protected_context_too_large"));
     } else {
         None
     };
     for (index, (msg, protected, _)) in eligible.iter().enumerate().rev() {
-        // Only drop summarized turns when the summary itself will be sent.
+        // A replay only covers the original prefix, never later turns.
         if *protected
             || summarized
                 .as_ref()
-                .is_some_and(|turns| turns[index].is_empty())
+                .is_some_and(|turns| turns.get(index).is_some_and(Vec::is_empty))
         {
             continue;
         }
@@ -377,6 +399,11 @@ pub(super) fn assemble_thread_messages(
         remaining_history_bytes -= msg.content.len();
         selected[index] = true;
     }
+    let compact = (outcome == "compact").then_some(crate::threads::profile::Projection {
+        entries: eligible.len(),
+        handoff_id: thread.clear_events.last().map(|e| e.handoff_message_id.clone()),
+        summarized: summarized.is_some(),
+    });
     let has_handoff = handoff_active || clear.is_some();
     if has_handoff && let Some((message, _, _)) = eligible.first_mut() {
         message.verified_handoff = true;
@@ -389,8 +416,7 @@ pub(super) fn assemble_thread_messages(
     );
     messages.extend(lookup);
     messages.push(ChatMessage::user(prompt));
-    let compact = outcome == "compact";
-    let projection = (compact || (action == ContextAction::None && decision.rearm)).then(|| {
+    let projection = (compact.is_some() || (action == ContextAction::None && decision.rearm)).then(|| {
         Pending::Projection {
             id: thread.id.clone(),
             revision: profile.revision,

@@ -92,6 +92,7 @@ fn stage_one_receipt_and_followup_reach_real_native_transport_without_tools() {
         let command = format!("/receipt {} {query}", source.id);
         assert_eq!(run(&t.id, &command), 200);
         let sent = upstream_messages(&upstream, i + 1);
+        assert_eq!(sent[0], first[0], "suppressed prompts must keep the receipt");
         let data = &sent[sent.len() - 2];
         assert_eq!(data["role"], "assistant");
         let result: Value = serde_json::from_str(data["content"].as_str().unwrap()).unwrap();

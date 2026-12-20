@@ -15,6 +15,15 @@ use std::{
 
 const SCHEMA_VERSION: u32 = 1;
 const MAX_PROFILE_BYTES: usize = 64 * 1024;
+/// Rebuild the same eligible prefix without storing transcript content in the profile.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Projection {
+    pub entries: usize,
+    pub handoff_id: Option<String>,
+    pub summarized: bool,
+}
+
 pub type ThreadRuntime = fw_contract::thread_profile::ThreadRuntime<DateTime<Utc>>;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -27,6 +36,10 @@ pub struct ThreadProfile {
     pub overrides: ThreadOverrides,
     pub bindings: ThreadBindings,
     pub runtime: ThreadRuntime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) projection: Option<Projection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    projection_user: Option<String>,
 }
 
 impl ThreadProfile {
@@ -39,6 +52,8 @@ impl ThreadProfile {
             overrides: ThreadOverrides::default(),
             bindings: ThreadBindings::default(),
             runtime: ThreadRuntime::default(),
+            projection: None,
+            projection_user: None,
         }
     }
 
@@ -256,6 +271,9 @@ impl ThreadStore {
     ) -> Result<ThreadProfile, StoreError> {
         let mut profile = self.thread_profile(key)?;
         edit(&mut profile)?;
+        if profile.runtime.hysteresis_armed {
+            profile.projection = None;
+        }
         profile.validate()?;
         profile.revision = profile
             .revision
@@ -268,6 +286,10 @@ impl ThreadStore {
         }
         let path = self.profile_path(key);
         storage::ensure_dir_no_reparse(path.parent().expect("profile directory"))?;
+        #[cfg(test)]
+        if self.fail_profile_write {
+            return Err(io::Error::other("injected profile write failure").into());
+        }
         storage::atomic_private(&path, &bytes)?;
         Ok(profile)
     }
@@ -312,7 +334,7 @@ impl ThreadStore {
         revision: u64,
         global: &ContextPolicy,
         tail: Option<&str>,
-        compact: bool,
+        compact: Option<Projection>,
         user_turn: Option<super::ThreadMessage>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
@@ -327,18 +349,66 @@ impl ThreadStore {
         {
             return Err(StoreError::HistoryChanged);
         }
+        let user_id = user_turn.as_ref().map(|user| user.id.clone());
+        let publish = || {
+            self.edit_profile_locked(&key, now, |p| {
+                if let Some(user_id) = user_id {
+                    p.projection_user = Some(user_id);
+                }
+                p.runtime.hysteresis_armed = compact.is_none();
+                if let Some(projection) = compact {
+                    p.projection = Some(projection);
+                    p.runtime.last_compact = Some(now);
+                    p.runtime.prior_compactions = p.runtime.prior_compactions.saturating_add(1);
+                }
+                Ok(())
+            })
+            .map(|_| ())
+        };
         if let Some(user) = user_turn {
-            self.append_batch_locked(id, user, None)?;
+            self.append_with_profile_locked(id, user, None, Some(publish))?;
+        } else {
+            publish()?;
         }
-        self.edit_profile_locked(&key, now, |p| {
-            p.runtime.hysteresis_armed = !compact;
-            if compact {
-                p.runtime.last_compact = Some(now);
-                p.runtime.prior_compactions = p.runtime.prior_compactions.saturating_add(1);
-            }
-            Ok(())
-        })?;
         Ok(())
+    }
+
+    /// A complete line beyond the metadata count normally survives a crash. A
+    /// paired user line needs its profile receipt too. Never truncate older rows.
+    pub(super) fn rollback_orphan_projection(
+        &self,
+        thread: &mut super::ThreadRecord,
+        last_start: u64,
+    ) -> Result<bool, StoreError> {
+        let Some(user) = thread.messages.last().filter(|m| m.role == "user") else {
+            return Ok(false);
+        };
+        let pending = self.projection_pending_path(&thread.id);
+        if !storage::regular_exists_no_follow(&pending)?
+            || storage::read(&pending, super::model::MAX_ID_LEN)? != user.id.as_bytes()
+        {
+            return Ok(false);
+        }
+        let profile = self.thread_profile(&ThreadKey::parse(&thread.id)?)?;
+        let orphan = profile.projection_user.as_deref() != Some(&user.id);
+        if orphan {
+            let (log, _) = self.open_message_log(
+                &self.messages_path(&thread.id),
+                std::fs::OpenOptions::new().write(true),
+            )?;
+            log.set_len(last_start)?;
+            log.sync_all()?;
+            thread.messages.pop();
+            if let Some(last) = thread.messages.last() {
+                thread.updated_at.clone_from(&last.created_at);
+            }
+        }
+        storage::remove_if_present(&pending)?;
+        Ok(orphan)
+    }
+
+    pub(super) fn projection_pending_path(&self, id: &str) -> PathBuf {
+        self.threads_dir.join(format!("{id}.projection-pending"))
     }
 
     /// Only the daemon can edit lifecycle receipts. Read-modify-write under the

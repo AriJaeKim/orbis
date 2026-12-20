@@ -26,6 +26,27 @@ fn decide(x: &Observation, armed: bool, prior: u32) -> ThreadLifecycleEvaluation
 }
 
 #[test]
+fn gemini_aliases_share_verifier_and_ceiling_blockers() {
+    let mut x = Observation::new("gemini".into(), "gemini-4-neon".into(), 400000, 390000);
+    x.mid_tool_chain = true;
+    let expected = decide(&x, true, 0);
+    assert!(
+        expected
+            .reason_codes
+            .iter()
+            .any(|s| s == "blocked_at_ceiling")
+    );
+    for provider in ["gemini", "antigravity", "agy"] {
+        x.provider = provider.into();
+        assert!(supported(&x, x.context_window));
+        assert_eq!(
+            serde_json::json!(decide(&x, true, 0)),
+            serde_json::json!(expected)
+        );
+    }
+}
+
+#[test]
 fn reference_example_and_hysteresis() {
     let mut x = warm();
     let result = decide(&x, true, 0);

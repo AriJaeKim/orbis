@@ -187,6 +187,7 @@ impl ThreadStore {
         let mut ids = HashSet::new();
         let mut complete_bytes = 0;
         let mut last_start = 0;
+        let mut last_line_start = 0;
         loop {
             line.clear();
             // A legacy message can occupy almost the entire old record.
@@ -235,6 +236,9 @@ impl ThreadStore {
                 }
             };
             hash.update(&line);
+            // Projection rollback removes only the user, even if it immediately
+            // follows a previously committed snapshot.
+            last_line_start = complete_bytes;
             // A recorded automatic clear writes a snapshot and its user turn
             // together. Recovery must truncate both if the audit never landed.
             if !thread
@@ -262,6 +266,7 @@ impl ThreadStore {
         Ok(Prefix {
             end: complete_bytes,
             last_start,
+            last_line_start,
             hash,
             ids,
         })
@@ -275,7 +280,10 @@ impl ThreadStore {
     ) -> Result<Prefix, StoreError> {
         let prefix = self.read_message_log(file, thread, count)?;
         thread.clear_events = self.reconcile_clear(thread, Some(count))?;
-        if self.rollback_orphan_snapshot(thread, prefix.last_start)? {
+        if (thread.messages.len() > count
+            && self.rollback_orphan_projection(thread, prefix.last_line_start)?)
+            || self.rollback_orphan_snapshot(thread, prefix.last_start)?
+        {
             // The surviving prefix has a different digest and ID set.
             let mut file = file;
             file.rewind()?;
@@ -537,6 +545,21 @@ impl ThreadStore {
         message: ThreadMessage,
         following: Option<ThreadMessage>,
     ) -> Result<(ThreadMessage, ThreadRecord), StoreError> {
+        self.append_with_profile_locked(
+            thread_id,
+            message,
+            following,
+            None::<fn() -> Result<(), StoreError>>,
+        )
+    }
+
+    pub(super) fn append_with_profile_locked(
+        &self,
+        thread_id: &str,
+        message: ThreadMessage,
+        following: Option<ThreadMessage>,
+        publish: Option<impl FnOnce() -> Result<(), StoreError>>,
+    ) -> Result<(ThreadMessage, ThreadRecord), StoreError> {
         let msg_id = message.id.clone();
         let path = self.thread_path(thread_id)?;
         let (mut thread, message_count) = self.read_thread_record(thread_id, &path)?;
@@ -582,7 +605,12 @@ impl ThreadStore {
             log.set_len(complete_bytes)?;
         }
         log.seek(SeekFrom::Start(complete_bytes))?;
-        let written = (|| {
+        let pending = self.projection_pending_path(thread_id);
+        if publish.is_some() {
+            crate::storage::atomic_private(&pending, msg_id.as_bytes())?;
+        }
+        let paired = publish.is_some();
+        let written = (|| -> Result<(), StoreError> {
             log.write_all(&line)?;
             log.sync_all()?;
             // Check the exact synced snapshot before raising the metadata count,
@@ -592,8 +620,13 @@ impl ThreadStore {
                 log.seek(SeekFrom::Start(complete_bytes))?;
                 log.read_exact(&mut saved)?;
                 if saved != line {
-                    return Err(io::Error::other("snapshot readback failed"));
+                    return Err(io::Error::other("snapshot readback failed").into());
                 }
+            }
+            // The profile rename commits both writes. Until then, keep metadata
+            // at the old count so a crash or failed truncate is recoverable.
+            if let Some(publish) = publish {
+                publish()?;
             }
             Ok(())
         })();
@@ -602,8 +635,13 @@ impl ThreadStore {
                 eprintln!(
                     "warning: failed to roll back message log for thread {thread_id}: {rollback_error}"
                 );
+            } else if paired {
+                crate::storage::remove_if_present(&pending)?;
             }
-            return Err(error.into());
+            return Err(error);
+        }
+        if paired && let Err(err) = crate::storage::remove_if_present(&pending) {
+            eprintln!("warning: committed projection marker cleanup failed: {err}");
         }
         thread.messages.push(message.clone());
         thread.messages.extend(following);

@@ -12,6 +12,10 @@ const ID: &str = "admission";
 struct Recorder(Mutex<Vec<String>>);
 
 impl PromptExecutor for Recorder {
+    fn uses_cli_arguments(&self, _: &ResolvedPromptRequest, _: bool) -> bool {
+        true
+    }
+
     fn execute(
         &self,
         req: &ResolvedPromptRequest,

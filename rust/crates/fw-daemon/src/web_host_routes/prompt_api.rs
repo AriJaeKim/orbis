@@ -286,9 +286,12 @@ pub(super) fn respond_api_prompt_inner<'a>(
         Ok(policy) => policy,
         Err(response) => return response,
     };
+    let cli_arguments = executor.uses_cli_arguments(
+        &resolved, auto_route_policy.as_ref().is_some_and(|p| p.task_routing_applied),
+    );
     let user_message = match prompt_recording::record_prompt(
         &admission, thread_id.as_deref(), &raw_prompt, &mut resolved, core,
-        harness.is_some(), config, now, recovery, turn, explicit.as_mut(),
+        harness.is_some(), cli_arguments, config, now, recovery, turn, explicit.as_mut(),
     ) {
         Ok(message) => message,
         Err(response) => return response,

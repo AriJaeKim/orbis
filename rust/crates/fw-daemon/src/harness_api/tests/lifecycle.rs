@@ -196,6 +196,55 @@ fn hold_compact_verified_clear_then_restore_after_reopen() {
 }
 
 #[test]
+fn suppressed_compaction_preserves_outbound_prefix_and_new_turns_after_restart() {
+    let dir = temp_sessions_dir("compact-replay");
+    let store = ThreadStore::open(&dir).unwrap();
+    let mut p = policy();
+    p.auto_compact_threshold_tokens = Some(4000);
+    store.set_context_policy(p).unwrap();
+    let original = format!("goal {}", "keep working ".repeat(500));
+    append(&store, "user", &original);
+    for _ in 0..6 {
+        append(&store, "assistant", "recent");
+    }
+    let upstream = spawn_upstream(completion("ok", json!({})));
+    let service = Arc::new(HarnessService::from_config(config_for(
+        &upstream.base_url,
+        IO_TIMEOUT,
+    )));
+    let post = |sessions: &SessionService, used| {
+        action(post_with_sessions(&service, Some(sessions), &body(used)))
+    };
+    let sessions = SessionService::without_runner(store.clone());
+    assert_eq!(post(&sessions, 8500), "compact");
+    let first = upstream_messages(&upstream, 0);
+    assert!(
+        first
+            .iter()
+            .any(|m| m["content"].as_str().unwrap().contains("goal")),
+        "{first:?}"
+    );
+    assert!(!first.iter().any(|m| m["content"] == original));
+    assert_eq!(post(&sessions, 8500), "hold");
+    assert_eq!(upstream_messages(&upstream, 1), first);
+    drop(sessions);
+    append(&store, "assistant", "new answer");
+    drop(store);
+    let reopened = SessionService::without_runner(ThreadStore::open(&dir).unwrap());
+    assert_eq!(post(&reopened, 8500), "hold");
+    let after = upstream_messages(&upstream, 2);
+    assert_eq!(after[..first.len() - 1], first[..first.len() - 1]);
+    assert_eq!(after[first.len() - 1]["content"], "new answer");
+    assert_eq!(after.last().unwrap()["content"], "continue");
+    assert_eq!(post(&reopened, 100), "hold");
+    assert!(
+        upstream_messages(&upstream, 3)
+            .iter()
+            .any(|m| m["content"] == original)
+    );
+}
+
+#[test]
 fn missing_handoff_and_stale_tail_never_dispatch_or_clear() {
     let dir = temp_sessions_dir("missing");
     let store = ThreadStore::open(&dir).unwrap();

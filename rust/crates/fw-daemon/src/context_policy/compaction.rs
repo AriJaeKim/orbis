@@ -424,6 +424,23 @@ pub(crate) fn compact_deterministically(
     compact_due(turns, used_tokens, trigger_tokens, |_| None)
 }
 
+/// Reapply only the stages committed for this prefix. Current usage and
+/// later turns must not change which records the summary covers.
+pub(crate) fn replay_projection(turns: &[CompactionTurn], summarized: bool) -> CompactedContext {
+    // A zero trigger always reaches the deterministic fallback. Otherwise
+    // the original prefix received only tool receipts.
+    if summarized {
+        return compact_deterministically(turns, 0, 0);
+    }
+    let mut turns = turns.to_vec();
+    prune_tool_results(&mut turns);
+    CompactedContext {
+        stage1_estimated_tokens: estimate_tokens(turns.iter().flatten()),
+        turns,
+        summary: None,
+    }
+}
+
 fn compact_due(
     turns: &[CompactionTurn],
     used_tokens: u64,

@@ -585,7 +585,9 @@ fn thread_prompt_guard_failed_user_append_preserves_clear_and_compact_state() {
                 profile.revision,
                 &global,
                 before.messages.last().map(|m| m.id.as_str()),
-                true,
+                Some(super::profile::Projection {
+                    entries: 1, handoff_id: None, summarized: false,
+                }),
                 Some(user),
                 now
             )

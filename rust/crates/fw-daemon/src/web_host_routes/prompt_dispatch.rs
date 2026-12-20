@@ -208,7 +208,7 @@ fn read_only_console<'a>(
         options, Some(&policy), state, selection.target, context.history_messages,
     )?;
     let user_message = prompt_recording::record_prompt(
-        admission, None, &context.raw_prompt, &mut resolved, context.core, false, config,
+        admission, None, &context.raw_prompt, &mut resolved, context.core, false, false, config,
         services.now, None, turn, None,
     )?;
     if resolved.provider != "auto" || !resolved.attachments.is_empty() {
@@ -279,6 +279,7 @@ pub(super) fn delegate_turn<'a>(
         &req.prompt,
         &mut resolved,
         Default::default(),
+        false,
         false,
         config,
         now,

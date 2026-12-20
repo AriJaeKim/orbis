@@ -204,3 +204,92 @@ fn saved_lifecycle_opt_out_survives_reopening() {
     let reopened = ThreadStore::open(dir.path()).unwrap();
     assert_eq!(reopened.context_policy().unwrap(), off);
 }
+
+#[test]
+fn projection_profile_failure_and_interrupted_append_retry_once_after_reopen() {
+    use crate::threads::{MAIN_CONSOLE_THREAD_ID as ID, NewMessage};
+    let root = TempDir::new("paired-user");
+    let mut store = ThreadStore::open(root.path()).unwrap();
+    let now = Utc::now();
+    let key = ThreadKey::parse(ID).unwrap();
+    let (_, initial) = store
+        .append_message(
+            ID,
+            NewMessage {
+                id: None,
+                role: "assistant".into(),
+                content: "ready".into(),
+                partial: false,
+                finish_reason: None,
+            },
+            now,
+        )
+        .unwrap();
+    store
+        .commit_auto_clear(initial.plan_clear("ready", now).unwrap())
+        .unwrap();
+    let before = store.get_thread(ID).unwrap();
+    let prior = store.thread_profile(&key).unwrap();
+    let tail = &before.messages.last().unwrap().id;
+    let policy = store.context_policy().unwrap();
+    let user = store
+        .prepare_recorded_user(
+            NewMessage {
+                id: Some("msg_retry".into()),
+                role: "user".into(),
+                content: "continue".into(),
+                partial: false,
+                finish_reason: None,
+            },
+            None,
+            now,
+        )
+        .unwrap();
+    let commit = |s: &ThreadStore| {
+        s.commit_projection(
+            ID,
+            prior.revision,
+            &policy,
+            Some(tail),
+            Some(Projection {
+                entries: 1,
+                handoff_id: Some(tail.clone()),
+                summarized: false,
+            }),
+            Some(user.clone()),
+            now,
+        )
+    };
+    store.fail_profile_write = true;
+    assert!(matches!(commit(&store), Err(StoreError::Io(_))));
+    drop(store);
+    let reopened = ThreadStore::open(root.path()).unwrap();
+    assert_eq!(reopened.get_thread(ID).unwrap(), before);
+    assert_eq!(
+        reopened.thread_profile(&key).unwrap().revision,
+        prior.revision
+    );
+
+    // Simulate power loss after the complete line synced, before profile rename.
+    storage::atomic_private(&reopened.projection_pending_path(ID), user.id.as_bytes()).unwrap();
+    let mut bytes = fs::read(reopened.messages_path(ID)).unwrap();
+    serde_json::to_writer(&mut bytes, &user).unwrap();
+    bytes.push(b'\n');
+    fs::write(reopened.messages_path(ID), bytes).unwrap();
+    drop(reopened);
+    let mut retry = ThreadStore::open(root.path()).unwrap();
+    assert_eq!(retry.get_thread(ID).unwrap(), before);
+    retry.fail_metadata_write = true;
+    commit(&retry).unwrap();
+    // The other crash window has a committed profile and a stale pending marker.
+    storage::atomic_private(&retry.projection_pending_path(ID), user.id.as_bytes()).unwrap();
+    drop(retry);
+    let saved = ThreadStore::open(root.path()).unwrap();
+    let mut expected = before.messages;
+    expected.push(user);
+    assert_eq!(saved.get_thread(ID).unwrap().messages, expected);
+    let profile = saved.thread_profile(&key).unwrap();
+    assert_eq!(profile.revision, prior.revision + 1);
+    assert_eq!(profile.runtime.prior_compactions, 1);
+    assert!(!profile.runtime.hysteresis_armed);
+}

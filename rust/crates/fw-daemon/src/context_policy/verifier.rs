@@ -49,7 +49,7 @@ fn validate(x: &Observation) -> Result<Model, &'static str> {
     let provider = match x.provider.as_str() {
         "claudeAgent" | "anthropic" => "claude",
         "openai" => "codex",
-        "antigravity" => "gemini",
+        "antigravity" | "agy" => "gemini",
         name => name,
     };
     if m.provider != provider {
