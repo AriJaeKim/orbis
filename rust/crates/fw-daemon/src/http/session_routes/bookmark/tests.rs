@@ -141,7 +141,7 @@ fn lifecycle_evaluation_is_read_only_and_respects_native_and_t3_profiles() {
     for id in ["main-console", "t3%3Athread%3Aone"] {
         let result = request(root, "POST", id, route, &observation.to_string(), 200);
         assert_eq!(result["decision"], "compact");
-        assert_eq!(result["ideal_trigger_tokens"], 158000);
+        assert_eq!(result["ideal_trigger_tokens"], 155000);
         assert_eq!(result["next_armed"], false);
         assert_eq!(request(root, "GET", id, "profile", "", 200)["revision"], 0);
         request(

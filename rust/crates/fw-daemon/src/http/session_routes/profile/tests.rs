@@ -138,3 +138,16 @@ fn profile_http_rejects_bad_keys_unsafe_paths_and_runtime_edits() {
     request(root, "PATCH", "main-console", "health", "{}", 405);
     assert!(!root.join("sessions/profiles").exists());
 }
+
+#[test]
+fn profile_patch_reconciles_inherited_watermarks() {
+    let dir = TempDir::new("profile-thresholds");
+    for pct in [55, 95] {
+        let patch = json!({"overrides":{"auto_compact_threshold_pct":pct}});
+        let profile = request(dir.path(), "PATCH", "main-console", "profile", &patch.to_string(), 200);
+        let p = &profile["effective_policy"];
+        assert_eq!(p["auto_compact_threshold_pct"], pct);
+        assert!(p["compact_rearm_pct"].as_u64().unwrap() < pct);
+        assert!(p["auto_clear_threshold_pct"].as_u64().is_none_or(|n| n > pct));
+    }
+}

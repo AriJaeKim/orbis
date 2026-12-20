@@ -20,11 +20,22 @@ pub(crate) enum Pending {
 
 impl Pending {
     pub(crate) fn commit(self, store: &ThreadStore) -> Result<(), Response> {
+        self.commit_with_user(store, None)
+    }
+
+    pub(crate) fn commit_with_user(
+        self,
+        store: &ThreadStore,
+        user: Option<crate::threads::ThreadMessage>,
+    ) -> Result<(), Response> {
         match self {
-            Self::Clear(plan) => store
-                .commit_auto_clear(plan)
-                .map(|_| ())
-                .map_err(|_| error(409, "handoff_commit_failed")),
+            Self::Clear(mut plan) => {
+                plan.user_turn = user;
+                store
+                    .commit_auto_clear(plan)
+                    .map(|_| ())
+                    .map_err(|_| error(409, "handoff_commit_failed"))
+            }
             Self::Projection {
                 id,
                 revision,
@@ -33,7 +44,7 @@ impl Pending {
                 compact,
                 at,
             } => store
-                .commit_projection(&id, revision, &global, tail.as_deref(), compact, at)
+                .commit_projection(&id, revision, &global, tail.as_deref(), compact, user, at)
                 .map_err(|_| error(409, "lifecycle_commit_failed")),
         }
     }
@@ -72,18 +83,20 @@ pub(super) fn decide(
     idle: u32,
     prefix_tokens: u64,
     mid_tool_chain: bool,
+    store: &ThreadStore,
+    thread: &ThreadRecord,
     bookmark_available: bool,
 ) -> Result<Decision, Response> {
     let runtime = &profile.runtime;
     let window = policy.effective_window_tokens(capacity).unwrap_or(capacity);
-    if verifier::supported(&input.model, window) {
-        let mut x = ThreadLifecycleObservation::new(
-            input.target.clone(),
-            input.model.clone(),
-            capacity,
-            used,
-        );
-        x.prefix_tokens = prefix_tokens;
+
+    let mut x =
+        ThreadLifecycleObservation::new(input.target.clone(), input.model.clone(), capacity, used);
+    x.prefix_tokens = prefix_tokens;
+    x.effort = input
+        .effort
+        .map(|v| serde_json::json!(v).as_str().unwrap().into());
+    if verifier::supported(&x, window) {
         x.mid_tool_chain = mid_tool_chain;
         x.bookmark_unavailable = !bookmark_available;
         x.task_handoff_complete = input.task_handoff_complete;
@@ -93,12 +106,24 @@ pub(super) fn decide(
         if let Some(tokens) = policy.compaction_max_output_tokens {
             x.summary_tokens = tokens.into()
         }
-        let result = verifier::evaluate_at_idle(&x, policy, runtime, Some(idle))
-            .map_err(|code| error(400, code))?;
+        let evaluate = |obs: &ThreadLifecycleObservation| {
+            verifier::evaluate_at_idle(obs, policy, runtime, Some(idle))
+                .map_err(|code| error(400, code))
+        };
+        let mut result = evaluate(&x)?;
+        // Avoid a filesystem scan on every short prompt. Only a proposed clear
+        // needs a fresh check of the bound checkout and pending delegates.
+        if result.decision == ThreadLifecycleDecision::ClearBookmarkRestore {
+            (x.active_uncommitted_edit, x.live_subagent_wait) =
+                store.clear_blockers(thread, profile);
+            if x.active_uncommitted_edit || x.live_subagent_wait {
+                result = evaluate(&x)?;
+            }
+        }
         if result
             .reason_codes
             .iter()
-            .any(|s| matches!(s.as_str(), "blocked_at_ceiling" | "over_window"))
+            .any(|s| s == "blocked_at_ceiling")
         {
             return Err(error(409, "context_ceiling_blocked"));
         }
@@ -138,6 +163,16 @@ pub(super) fn decide(
         input.task_handoff_complete,
         &mut latch,
     );
+    if action == ContextAction::ClearWithHandoff
+        && store.clear_blockers(thread, profile) != (false, false)
+    {
+        return Ok(Decision {
+            action: ContextAction::None,
+            trigger: 0,
+            hard: window,
+            rearm: false,
+        });
+    }
     let trigger = policy.auto_compact_threshold_tokens.unwrap_or_else(|| {
         (u128::from(window) * u128::from(policy.auto_compact_threshold_pct)).div_ceil(100) as u64
     });

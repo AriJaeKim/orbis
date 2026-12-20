@@ -2625,6 +2625,7 @@ mod tests {
         );
 
         let mut policy = json!({
+            "schema_version": 2, "auto_bookmark_enabled": true, "auto_restore_enabled": true,
             "auto_compact_enabled": true,
             "auto_compact_threshold_pct": 92,
             "auto_clear_enabled": true,
@@ -2696,6 +2697,7 @@ mod tests {
         };
 
         let valid = json!({
+            "schema_version": 2, "auto_bookmark_enabled": true, "auto_restore_enabled": true,
             "auto_compact_enabled": true,
             "auto_compact_threshold_pct": 80,
             "auto_clear_enabled": true,

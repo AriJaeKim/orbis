@@ -40,8 +40,8 @@ fn model(id: &str) -> Option<Model> {
     })
 }
 
-pub(crate) fn supported(id: &str, window: u64) -> bool {
-    model(id).is_some() && (MIN_WINDOW..=MAX_THRESHOLD_TOKENS).contains(&window)
+pub(crate) fn supported(x: &Observation, window: u64) -> bool {
+    validate(x).is_ok() && (MIN_WINDOW..=MAX_THRESHOLD_TOKENS).contains(&window)
 }
 
 fn validate(x: &Observation) -> Result<Model, &'static str> {
@@ -210,10 +210,10 @@ pub(crate) fn evaluate_at_idle(
             }
         })
         .min(hard);
-    let rearm = match policy.compact_rearm_pct {
-        None | Some(60) if policy.auto_compact_threshold_tokens.is_none() => ideal * 80 / 100,
-        pct => ideal * u64::from(pct.unwrap_or(80)) / 100,
-    };
+    let rearm = policy.compact_rearm_pct.map_or(ideal * 80 / 100, |pct| {
+        let base = policy.auto_compact_threshold_tokens.unwrap_or(w);
+        (base * u64::from(pct) / 100).min(ideal.saturating_sub(1))
+    });
     let cost = costs(x, &m, runtime.prior_compactions);
     let c = x.current_tokens;
     let armed = runtime.hysteresis_armed || c <= rearm;
@@ -222,15 +222,23 @@ pub(crate) fn evaluate_at_idle(
     let mut reasons = Vec::new();
     let idle_due = matches!(policy.auto_clear_trigger,AutoClearTrigger::AfterIdleMinutes(minutes)
         if idle_minutes.is_some_and(|idle|idle>=minutes));
-    if c > x.context_window {
-        reasons.push("over_window");
-    } else if !hit && !idle_due {
+    let after_handoff = matches!(
+        policy.auto_clear_trigger,
+        AutoClearTrigger::AfterTaskHandoff
+    );
+    let handoff_due = after_handoff && x.task_handoff_complete;
+    if !hit && !idle_due && !handoff_due {
         reasons.push("below_trigger");
         if armed && !runtime.hysteresis_armed {
             reasons.push("rearmed")
         }
     } else {
-        if c >= hard {
+        if handoff_due {
+            reasons.push("task_handoff")
+        }
+        if c > x.context_window {
+            reasons.push("over_window")
+        } else if c >= hard {
             reasons.push("hard_ceiling")
         }
         if runtime.prior_compactions >= x.max_compactions_before_clear {
@@ -243,6 +251,10 @@ pub(crate) fn evaluate_at_idle(
             reasons.push("idle_timeout")
         }
         let forced = !reasons.is_empty();
+        let clear_disabled = !policy.auto_clear_enabled
+            || !policy.auto_bookmark_enabled
+            || !policy.auto_restore_enabled
+            || matches!(policy.auto_clear_trigger, AutoClearTrigger::ManualOnly);
         let blockers = [
             (x.mid_tool_chain, "mid_tool_chain"),
             (x.live_subagent_wait, "live_subagent_wait"),
@@ -252,13 +264,7 @@ pub(crate) fn evaluate_at_idle(
                 x.prefix_tokens + x.bookmark_tokens >= hard,
                 "restore_too_large",
             ),
-            (
-                !policy.auto_clear_enabled
-                    || !policy.auto_bookmark_enabled
-                    || !policy.auto_restore_enabled
-                    || matches!(policy.auto_clear_trigger, AutoClearTrigger::ManualOnly),
-                "clear_disabled",
-            ),
+            (clear_disabled, "clear_disabled"),
         ];
         let blocked = blockers.iter().any(|b| b.0);
         reasons.extend(
@@ -279,14 +285,21 @@ pub(crate) fn evaluate_at_idle(
             } else {
                 reasons.push("hysteresis_hold")
             }
-        } else if forced || cost.clear_restore_effective_tokens < cost.compact_effective_tokens {
+        } else if forced
+            || (!after_handoff
+                && cost.clear_restore_effective_tokens < cost.compact_effective_tokens)
+        {
             action = ClearBookmarkRestore;
             if !forced {
                 reasons.push("clear_cheaper")
             }
         } else {
             action = Compact;
-            reasons.push("compact_cheaper_or_tied")
+            reasons.push(if after_handoff {
+                "awaiting_handoff"
+            } else {
+                "compact_cheaper_or_tied"
+            })
         }
         if action == Compact && !policy.auto_compact_enabled {
             action = Defer;
@@ -296,7 +309,7 @@ pub(crate) fn evaluate_at_idle(
             action = Defer;
             reasons.push("compact_too_large")
         }
-        if action == Defer && c >= hard && blocked {
+        if action == Defer && c >= hard && blocked && !clear_disabled {
             reasons.push("blocked_at_ceiling")
         }
     }

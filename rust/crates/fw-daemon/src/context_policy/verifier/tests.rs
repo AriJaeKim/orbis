@@ -37,7 +37,7 @@ fn reference_example_and_hysteresis() {
             result.hard_clear_tokens,
             result.rearm_tokens
         ),
-        (158000, 180000, 126400)
+        (155000, 180000, 93000)
     );
     let cost = result.cost_comparison;
     assert_eq!(
@@ -51,7 +51,7 @@ fn reference_example_and_hysteresis() {
     assert_eq!(cost.estimated_savings_pct, 51.56);
     assert_eq!(cost.cache_impact.cold_rebuild_tokens, 10000);
     assert_eq!(decide(&x, false, 1).reason_codes, ["hysteresis_hold"]);
-    x.current_tokens = 126401;
+    x.current_tokens = 93001;
     assert!(!decide(&x, false, 1).next_armed);
     x.current_tokens -= 1;
     let below = decide(&x, false, 1);
@@ -64,10 +64,10 @@ fn force_and_price_decisions_require_verified_bookmarks() {
     let mut x = warm();
     x.task_handoff_complete = true;
     let cheap = decide(&x, true, 0);
-    assert_eq!(cheap.reason_codes, ["clear_cheaper"]);
+    assert_eq!(cheap.reason_codes, ["task_handoff"]);
     x.tool_output_bloat_ratio = 0.60;
     let bloated = decide(&x, false, 0);
-    assert_eq!(bloated.reason_codes, ["bloated_handoff"]);
+    assert_eq!(bloated.reason_codes, ["task_handoff", "bloated_handoff"]);
     x = warm();
     let fatigue = decide(&x, false, 2);
     assert_eq!(fatigue.reason_codes, ["compaction_limit"]);
@@ -114,36 +114,42 @@ fn safety_and_size_guards_never_allow_emergency_clear() {
     x.prefix_tokens = 179000;
     assert_eq!(decide(&x, true, 0).decision, Defer);
     x.current_tokens = x.context_window + 1;
-    assert_eq!(decide(&x, true, 0).reason_codes, ["over_window"]);
+    assert!(
+        decide(&x, true, 0)
+            .reason_codes
+            .contains(&"blocked_at_ceiling".into())
+    );
+    x.prefix_tokens = 0;
+    assert_eq!(decide(&x, false, 0).decision, ClearBookmarkRestore);
 }
 
 #[test]
 fn reference_model_vectors_include_price_breaks_and_prefix_penalties() {
     for (provider, id, ideal, hard, compact, clear) in [
-        ("claude", "claude-opus-5-5", 334000, 379000, 103885, 143900),
+        ("claude", "claude-opus-5-5", 155000, 379000, 103885, 143900),
         (
             "anthropic",
             "claude-sonnet-5-5",
-            326000,
+            155000,
             379000,
             103885,
             143900,
         ),
-        ("claude", "claude-fable-5-2", 342000, 379000, 92198, 142525),
-        ("claude", "claude-haiku-5-5", 90000, 380000, 279660, 146650),
+        ("claude", "claude-fable-5-2", 155000, 379000, 92198, 142525),
+        ("claude", "claude-haiku-5-5", 155000, 380000, 279660, 146650),
         ("openai", "gpt-6.3-astra", 262000, 363000, 122935, 143900),
         ("codex", "gpt-6.2-astra", 262000, 363000, 122935, 143900),
         ("codex", "gpt-6.1-terra", 262000, 363000, 122935, 143900),
         (
             "antigravity",
             "gemini-4-neon",
-            318000,
+            250000,
             371000,
             94560,
             141150,
         ),
-        ("gemini", "gemini-4-carbon", 310000, 371000, 94560, 141150),
-        ("gemini", "gemini-4-hydrogen", 302000, 371000, 94560, 141150),
+        ("gemini", "gemini-4-carbon", 250000, 371000, 94560, 141150),
+        ("gemini", "gemini-4-hydrogen", 250000, 371000, 94560, 141150),
     ] {
         let x = Observation {
             provider: provider.into(),
@@ -160,7 +166,15 @@ fn reference_model_vectors_include_price_breaks_and_prefix_penalties() {
         let r = decide(&x, true, 0);
         assert_eq!(
             (r.ideal_trigger_tokens, r.hard_clear_tokens, r.rearm_tokens),
-            (ideal, hard, ideal * 80 / 100),
+            (
+                ideal,
+                hard,
+                if provider == "codex" || provider == "openai" {
+                    240000
+                } else {
+                    ideal * 60 / 100
+                }
+            ),
             "{id}"
         );
         assert_eq!(
@@ -210,4 +224,27 @@ fn token_overrides_and_opt_outs_are_enforced() {
     assert_eq!(r.decision, Compact);
     x.provider = "codex".into();
     assert!(evaluate(&x, &p, &ThreadRuntime::default()).is_err());
+}
+
+#[test]
+fn explicit_rearm_is_monotone_and_handoff_beats_price() {
+    let mut x = warm();
+    for pct in [59, 60, 61] {
+        let p = ContextPolicy {
+            compact_rearm_pct: Some(pct),
+            ..Default::default()
+        };
+        let r = evaluate(&x, &p, &ThreadRuntime::default()).unwrap();
+        assert_eq!(r.rearm_tokens, 1550 * u64::from(pct));
+    }
+    x.cache_state = "cold".into();
+    let r = decide(&x, true, 0);
+    assert!(
+        r.cost_comparison.clear_restore_effective_tokens
+            < r.cost_comparison.compact_effective_tokens
+    );
+    assert_eq!(r.decision, Compact);
+    x.task_handoff_complete = true;
+    x.current_tokens = 500;
+    assert_eq!(decide(&x, false, 0).decision, ClearBookmarkRestore);
 }

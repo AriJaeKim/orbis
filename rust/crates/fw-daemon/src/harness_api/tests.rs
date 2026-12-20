@@ -1384,6 +1384,7 @@ fn thread_context_excludes_other_threads_metadata_and_pre_clear_while_honoring_h
         &input,
         &policy,
         &store,
+        chrono::Utc::now(),
     ).unwrap();
     let handoff = prepared.clear.unwrap().summary;
     assert!(handoff.contains("work completed"));
@@ -1391,7 +1392,7 @@ fn thread_context_excludes_other_threads_metadata_and_pre_clear_while_honoring_h
         prepared.messages,
         vec![
             ChatMessage::system("system"),
-            ChatMessage::assistant(handoff),
+            ChatMessage { verified_handoff: true, ..ChatMessage::assistant(handoff) },
             ChatMessage::user("pinned note"),
             ChatMessage::user("next")
         ]

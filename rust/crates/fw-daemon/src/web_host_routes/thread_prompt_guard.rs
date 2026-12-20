@@ -98,12 +98,15 @@ impl ActiveThreadPrompt<'_> {
         *mutated = true;
         // An append failure leaves the guard responsible for settling this ID as failed.
         state.recorded = true;
-        if let Some(action) = pending {
-            action.commit(&store)?;
-        }
         let mut message = prompt_inputs::prompt_message("user", raw_prompt);
         message.id = Some(message_id);
         let metadata = (!image_ids.is_empty()).then(|| json!({ "upload_ids": image_ids }));
+        if let Some(action) = pending {
+            let user = store.prepare_recorded_user(message, metadata, now)
+                .map_err(|_| error(500, "thread_user_message_save_failed"))?;
+            action.commit_with_user(&store, Some(user.clone()))?;
+            return Ok(user);
+        }
         store
             .append_message_with_metadata(&self.id, message, metadata, now)
             .map(|(message, _)| message)

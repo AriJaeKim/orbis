@@ -733,7 +733,7 @@ impl HarnessService {
                 let source = store.lock().map_err(|_| error(500, "internal_error"))?.clone();
                 let policy = source.context_policy().map_err(|_| error(500, "context_policy_unavailable"))?;
                 let assembly = assemble_thread_messages(
-                    &thread, system, input.prompt.clone(), budget, &input, &policy, &source,
+                    &thread, system, input.prompt.clone(), budget, &input, &policy, &source, chrono::Utc::now(),
                 )?;
                 context_action = assembly.action;
                 if let Some(plan) = assembly.clear {

@@ -4,6 +4,14 @@ use crate::context_policy::*;
 fn policy_defaults_and_range_boundaries() {
     let default = ContextPolicy::default();
     assert_eq!(default.auto_compact_threshold_pct, 85);
+    for (model, tokens) in [("claude-opus-5-5", 155_000), ("gemini-4-neon", 250_000)] {
+        let p = default.effective_for_context(Some(model), None, None, 400_000);
+        assert_eq!(p.auto_compact_threshold_tokens, Some(tokens));
+        assert_eq!(
+            serde_json::from_value::<ContextPolicy>(serde_json::to_value(&p).unwrap()).unwrap(),
+            p
+        );
+    }
     assert_eq!(default.context_window_k_tokens, None);
     assert_eq!(default.compact_rearm_pct, Some(60));
     assert_eq!(default.auto_clear_threshold_pct, Some(95));

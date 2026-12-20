@@ -78,7 +78,11 @@ impl ThreadStore {
         self.write_thread_metadata(thread)
     }
 
-    pub(super) fn read_thread_file(&self, id: &str, path: &Path) -> Result<StoredThread, StoreError> {
+    pub(super) fn read_thread_file(
+        &self,
+        id: &str,
+        path: &Path,
+    ) -> Result<StoredThread, StoreError> {
         Self::parse_thread_file(id, &Self::thread_bytes(id, path)?)
     }
 
@@ -90,7 +94,10 @@ impl ThreadStore {
         })
     }
 
-    pub(super) fn parse_thread_file(expected_id: &str, bytes: &[u8]) -> Result<StoredThread, StoreError> {
+    pub(super) fn parse_thread_file(
+        expected_id: &str,
+        bytes: &[u8],
+    ) -> Result<StoredThread, StoreError> {
         let stored: StoredThread = parse_strict_record(bytes, MAX_THREAD_FILE_BYTES)?;
         if stored.schema_version != STORE_SCHEMA_VERSION {
             return Err(StoreError::Corrupt(format!(
@@ -228,7 +235,16 @@ impl ThreadStore {
                 }
             };
             hash.update(&line);
-            last_start = complete_bytes;
+            // A recorded automatic clear writes a snapshot and its user turn
+            // together. Recovery must truncate both if the audit never landed.
+            if !thread
+                .messages
+                .last()
+                .is_some_and(ThreadMessage::is_handoff_snapshot)
+                || message.role != "user"
+            {
+                last_start = complete_bytes;
+            }
             complete_bytes += line.len() as u64;
             thread.messages.push(message);
         }
@@ -306,9 +322,14 @@ impl ThreadStore {
             serde_json::to_writer(&mut *key, &row.messages).map_err(io::Error::other)?;
         }
         super::project_assignment::NativeLeads::default().apply(self, &mut row)?;
-        let fields = (&row.id, &row.created_at, &row.title, &row.project_id, &row.clear_events);
-        serde_json::to_writer(key, &fields)
-            .map_err(io::Error::other)?;
+        let fields = (
+            &row.id,
+            &row.created_at,
+            &row.title,
+            &row.project_id,
+            &row.clear_events,
+        );
+        serde_json::to_writer(key, &fields).map_err(io::Error::other)?;
         Ok(row)
     }
 
@@ -416,6 +437,34 @@ impl ThreadStore {
         )
     }
 
+    pub(crate) fn prepare_recorded_user(
+        &self,
+        input: NewMessage,
+        metadata: Option<serde_json::Value>,
+        now: DateTime<Utc>,
+    ) -> Result<ThreadMessage, StoreError> {
+        if input.role != "user"
+            || input.content.is_empty()
+            || input.content.len() > MAX_MESSAGE_CONTENT_BYTES
+        {
+            return Err(StoreError::InvalidInput("invalid recorded prompt".into()));
+        }
+        let user = ThreadMessage {
+            id: input
+                .id
+                .ok_or_else(|| StoreError::InvalidInput("missing prompt id".into()))?,
+            role: input.role,
+            content: input.content,
+            created_at: now.to_rfc3339(),
+            finish_reason: input.finish_reason,
+            partial: input.partial,
+            kind: None,
+            metadata,
+        };
+        Self::validate_stored_message(&user)?;
+        Ok(user)
+    }
+
     pub(crate) fn append_message_with_metadata(
         &self,
         thread_id: &str,
@@ -469,6 +518,26 @@ impl ThreadStore {
         metadata: Option<serde_json::Value>,
         now: DateTime<Utc>,
     ) -> Result<(ThreadMessage, ThreadRecord), StoreError> {
+        let message = ThreadMessage {
+            id: msg_id,
+            role,
+            content,
+            created_at: now.to_rfc3339(),
+            partial: partial || matches!(finish_reason.as_deref(), Some("length" | "max_tokens")),
+            finish_reason,
+            kind,
+            metadata,
+        };
+        self.append_batch_locked(thread_id, message, None)
+    }
+
+    pub(super) fn append_batch_locked(
+        &self,
+        thread_id: &str,
+        message: ThreadMessage,
+        following: Option<ThreadMessage>,
+    ) -> Result<(ThreadMessage, ThreadRecord), StoreError> {
+        let msg_id = message.id.clone();
         let path = self.thread_path(thread_id)?;
         let (mut thread, message_count) = self.read_thread_record(thread_id, &path)?;
         let count = match message_count {
@@ -498,24 +567,16 @@ impl ThreadStore {
         if !prefix.ids.insert(msg_id.clone()) {
             return Err(StoreError::AlreadyExists(format!("message {msg_id}")));
         }
-        let stamp = now.to_rfc3339();
-        let partial = partial
-            || matches!(
-                finish_reason.as_deref(),
-                Some("length" | "max_tokens")
-            );
-        let message = ThreadMessage {
-            id: msg_id,
-            role,
-            content,
-            created_at: stamp.clone(),
-            finish_reason,
-            partial,
-            kind,
-            metadata,
-        };
+        let stamp = message.created_at.clone();
         let mut line = serde_json::to_vec(&message).map_err(io::Error::other)?;
         line.push(b'\n');
+        if let Some(next) = &following {
+            if !prefix.ids.insert(next.id.clone()) {
+                return Err(StoreError::AlreadyExists(format!("message {}", next.id)));
+            }
+            serde_json::to_writer(&mut line, next).map_err(io::Error::other)?;
+            line.push(b'\n');
+        }
         self.check_log_append_size(complete_bytes + line.len() as u64)?;
         if meta.len() != complete_bytes {
             log.set_len(complete_bytes)?;
@@ -545,6 +606,7 @@ impl ThreadStore {
             return Err(error.into());
         }
         thread.messages.push(message.clone());
+        thread.messages.extend(following);
         thread.updated_at = stamp;
         if let Err(error) = self.write_thread_metadata(&thread) {
             eprintln!("warning: failed to update metadata for thread {thread_id}: {error}");

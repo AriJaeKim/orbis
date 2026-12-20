@@ -113,6 +113,23 @@ pub fn effective_policy(
             auto_restore_enabled,
             custom_bookmark_md_path
         );
+        // A narrower thread override may invalidate inherited watermarks. Never
+        // repair conflicting values explicitly supplied by the thread itself.
+        let o = &profile.overrides;
+        let p = &mut effective_policy;
+        if let Some(pct) = o.auto_compact_threshold_pct {
+            if o.compact_rearm_pct.is_none() {
+                p.compact_rearm_pct = p.compact_rearm_pct.map(|n| n.min(pct.saturating_sub(1)));
+            }
+            if o.auto_clear_threshold_pct.is_none() {
+                p.auto_clear_threshold_pct = p.auto_clear_threshold_pct.filter(|&n| n > pct);
+            }
+        }
+        if let Some(tokens) = o.auto_compact_threshold_tokens
+            && o.auto_clear_threshold_tokens.is_none()
+        {
+            p.auto_clear_threshold_tokens = p.auto_clear_threshold_tokens.filter(|&n| n > tokens);
+        }
     }
     EffectivePolicy {
         effective_policy,
@@ -161,9 +178,14 @@ pub(crate) fn validate_bookmark_path_syntax(raw: &str) -> Result<(), &'static st
     validate_local_path(raw)?;
     let path = Path::new(raw);
     let error = "expected a safe absolute .md file";
-    if !raw.ends_with(".md") || path.extension().is_none()
-        || path.file_name().is_some_and(|name| ["AGENTS.md", "CLAUDE.md", "GEMINI.md"]
-            .iter().any(|blocked| name.eq_ignore_ascii_case(blocked))) {
+    if !raw.ends_with(".md")
+        || path.extension().is_none()
+        || path.file_name().is_some_and(|name| {
+            ["AGENTS.md", "CLAUDE.md", "GEMINI.md"]
+                .iter()
+                .any(|blocked| name.eq_ignore_ascii_case(blocked))
+        })
+    {
         return Err(error);
     }
     Ok(())
@@ -283,6 +305,7 @@ impl ThreadStore {
     }
 
     /// Commit a projection only against the same policy, generation and transcript.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_projection(
         &self,
         id: &str,
@@ -290,6 +313,7 @@ impl ThreadStore {
         global: &ContextPolicy,
         tail: Option<&str>,
         compact: bool,
+        user_turn: Option<super::ThreadMessage>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let key = ThreadKey::parse(id)?;
@@ -302,6 +326,9 @@ impl ThreadStore {
             || thread.messages.last().map(|m| m.id.as_str()) != tail
         {
             return Err(StoreError::HistoryChanged);
+        }
+        if let Some(user) = user_turn {
+            self.append_batch_locked(id, user, None)?;
         }
         self.edit_profile_locked(&key, now, |p| {
             p.runtime.hysteresis_armed = !compact;

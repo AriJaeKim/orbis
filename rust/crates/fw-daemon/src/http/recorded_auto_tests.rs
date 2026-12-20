@@ -28,8 +28,7 @@ impl RecordedProject {
             ..Default::default()
         })
         .unwrap();
-        // Receipt expiry uses the wall clock, independently of the dispatch snapshot.
-        let now = chrono::Utc::now();
+        let now = at(NOW);
         svc.create_thread_with_initial_message(
             crate::threads::NewThread {
                 id: Some(THREAD.into()),
@@ -190,4 +189,42 @@ fn recorded_explicit_codex_pin_stays_inline() {
     assert_eq!(result["provider"], "codex");
     assert_eq!(result["model"], "gpt-6.3-astra");
     assert!(project.runner.recorded_runs().is_empty());
+}
+
+#[test]
+fn delegate_turn_auto_with_verifier_model_reaches_worker() {
+    let project = RecordedProject::new("codex", "gpt-6.3-astra");
+    // A project lead can reselect Auto while retaining the saved model in its transcript.
+    let root = project
+        .svc
+        .thread_store()
+        .lock()
+        .unwrap()
+        .state_dir()
+        .to_owned();
+    std::fs::write(
+        root.join("projects.json"),
+        json!([{
+            "id":"demo","name":"Demo","orchestrator_thread_id":THREAD,
+            "target":{"provider":"auto","model":"auto"}
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let response = project.send(FOLLOW_UP, &dispatch_status(40., 10., 30.));
+    assert_eq!(response.status, 200, "{}", body(&response));
+    let runs = project.runner.recorded_runs();
+    assert_eq!(runs.len(), 1, "{}", body(&response));
+    assert!(
+        runs[0]
+            .plan
+            .stdin_prompt
+            .as_deref()
+            .unwrap()
+            .contains(DIAGNOSTIC)
+    );
+    project
+        .runner
+        .finish_success(&runs[0].run_id, "done")
+        .unwrap();
 }

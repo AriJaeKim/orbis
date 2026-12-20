@@ -23,6 +23,9 @@ pub(super) fn record_prompt<'a>(
             super::routine::assemble(store, &mut core, resolved, raw_prompt, thread_id)?;
         }
         core.attach(resolved, thread_id, generation, has_harness);
+        if !has_harness {
+            super::cli_command_spec::check_handoff_budget(resolved)?;
+        }
         if let Some(policy) = explicit {
             prompt_dispatch::check_explicit(policy, resolved)?;
         }
@@ -76,6 +79,7 @@ pub(super) fn record_prompt<'a>(
                         frozen_bytes,
                         &mut generation,
                         &mut pending,
+                        now,
                     ) {
                         Ok(Some(history)) => resolved.history = history,
                         Ok(None) => {}

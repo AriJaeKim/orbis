@@ -106,6 +106,7 @@ pub(super) fn thread_system(
 /// Honors the thread's clear boundary (including its sanitized handoff if it fits),
 /// deduplicates the current user message if already appended, and never exceeds `budget_bytes`
 /// for assembled history (nor total messages when `system` + `prompt` fit within `budget_bytes`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn assemble_thread_messages(
     thread: &ThreadRecord,
     system: Option<String>,
@@ -114,6 +115,7 @@ pub(super) fn assemble_thread_messages(
     input: &PromptBody,
     policy: &ContextPolicy,
     store: &ThreadStore,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Assembly, Response> {
     let (post_clear, handoff_active) = thread
         .verified_history()
@@ -192,7 +194,6 @@ pub(super) fn assemble_thread_messages(
                 .sum::<u64>()
             + estimate_text_tokens(&prompt)
     });
-    let now = chrono::Utc::now();
     let idle = chrono::DateTime::parse_from_rfc3339(&thread.updated_at)
         .ok()
         .and_then(|t| u32::try_from(now.signed_duration_since(t).num_minutes()).ok())
@@ -205,6 +206,7 @@ pub(super) fn assemble_thread_messages(
         + input.frozen_tokens
         + eligible
             .iter()
+            .skip(usize::from(handoff_active))
             .filter(|(_, protected, _)| *protected)
             .map(|(msg, _, _)| estimate_text_tokens(&msg.content))
             .sum::<u64>();
@@ -223,6 +225,8 @@ pub(super) fn assemble_thread_messages(
         idle,
         prefix_tokens,
         mid_tool_chain,
+        store,
+        thread,
         latest.is_some_and(|m| !m.partial && !m.content.trim().is_empty()),
     )?;
     let action = decision.action;
@@ -326,7 +330,7 @@ pub(super) fn assemble_thread_messages(
             continue;
         }
         if msg.content.len() > remaining_history_bytes {
-            if action == ContextAction::ClearWithHandoff || lookup.is_some() {
+            if action == ContextAction::ClearWithHandoff || (handoff_active && index == 0) || lookup.is_some() {
                 return Err(error(400, "protected_context_too_large"));
             }
             continue;
@@ -373,6 +377,10 @@ pub(super) fn assemble_thread_messages(
         remaining_history_bytes -= msg.content.len();
         selected[index] = true;
     }
+    let has_handoff = handoff_active || clear.is_some();
+    if has_handoff && let Some((message, _, _)) = eligible.first_mut() {
+        message.verified_handoff = true;
+    }
     messages.extend(
         eligible
             .into_iter()
@@ -401,6 +409,7 @@ pub(super) fn assemble_thread_messages(
 }
 
 /// Apply the same policy to recorded web prompts before appending the current user turn.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn recorded_history(
     store: &ThreadStore,
     thread: &ThreadRecord,
@@ -409,6 +418,7 @@ pub(crate) fn recorded_history(
     frozen_bytes: usize,
     generation: &mut String,
     pending: &mut Option<Pending>,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<Vec<ChatMessage>>, Response> {
     let policy = store
         .context_policy()
@@ -462,6 +472,7 @@ pub(crate) fn recorded_history(
         &input,
         &policy,
         store,
+        now,
     )?;
     assembly.messages.pop();
     if let Some(plan) = assembly.clear {

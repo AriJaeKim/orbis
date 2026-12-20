@@ -1,9 +1,10 @@
 use super::*;
 use crate::{
-    context_policy::ContextPolicy,
+    context_policy::{AutoClearTrigger, ContextPolicy},
     model_registry::{Capabilities, MIN_SAMPLES, Observation},
-    threads::{MAIN_CONSOLE_THREAD_ID as ID, NewMessage, ThreadStore},
+    threads::{MAIN_CONSOLE_THREAD_ID as ID, NewMessage, ThreadKey, ThreadStore},
 };
+use chrono::Utc;
 
 fn append(store: &ThreadStore, role: &str, text: &str) {
     store
@@ -56,7 +57,9 @@ fn auto_clear_disabled_by_thread_override_allows_prompt_at_global_threshold() {
     append(&store, "assistant", "latest work");
     let key = crate::threads::ThreadKey::parse(ID).unwrap();
     let patch = serde_json::from_value(json!({"overrides":{"auto_clear_enabled":false}})).unwrap();
-    store.patch_thread_profile(&key, patch, chrono::Utc::now()).unwrap();
+    store
+        .patch_thread_profile(&key, patch, chrono::Utc::now())
+        .unwrap();
     let upstream = spawn_upstream(completion("pong", json!({})));
     let service = Arc::new(HarnessService::from_config(config_for(
         &upstream.base_url,
@@ -320,4 +323,237 @@ fn registry_recommendation_respects_provider_and_manual_policy() {
     p.auto_compact_threshold_pct = 85;
     p.auto_clear_threshold_tokens = Some(8000);
     assert_eq!(resolve(&p, &input), None);
+}
+
+fn assemble(
+    store: &ThreadStore,
+    x: &PromptBody,
+) -> Result<super::super::context::Assembly, Response> {
+    let thread = store.get_thread("main-console").unwrap();
+    assemble_thread_messages(
+        &thread,
+        None,
+        "continue".into(),
+        DEFAULT_THREAD_CONTEXT_BYTES,
+        x,
+        &store.context_policy().unwrap(),
+        store,
+        Utc::now(),
+    )
+}
+
+fn observation() -> PromptBody {
+    PromptBody {
+        target: "codex".into(),
+        model: "gpt-6.3-astra".into(),
+        model_max_tokens: Some(200_000),
+        used_tokens: Some(200_001),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn prompt_load_accepts_legacy_thresholds_and_clears_over_window() {
+    let dir = crate::storage::tests::TempDir::new("legacy-effective");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    append(&store, "assistant", "completed work");
+    let key = ThreadKey::parse("main-console").unwrap();
+    for pct in [55, 95] {
+        let patch = serde_json::from_value(json!({"overrides":{"auto_compact_threshold_pct":pct}}))
+            .unwrap();
+        store.patch_thread_profile(&key, patch, Utc::now()).unwrap();
+        let prepared = assemble(&store, &observation()).unwrap();
+        assert!(prepared.clear.is_some());
+    }
+}
+
+#[test]
+fn prompt_opt_outs_do_not_block_at_ceiling() {
+    let dir = crate::storage::tests::TempDir::new("optouts");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    append(&store, "assistant", "completed work");
+    let key = ThreadKey::parse("main-console").unwrap();
+    for (target, model) in [("claude", "claude-opus-5-5"), ("codex", "gpt-6.3-astra")] {
+        for armed in [true, false] {
+            store
+                .update_thread_runtime(&key, Utc::now(), |r| r.hysteresis_armed = armed)
+                .unwrap();
+            for policy in [
+                ContextPolicy {
+                    auto_clear_enabled: false,
+                    ..Default::default()
+                },
+                ContextPolicy {
+                    auto_clear_enabled: false,
+                    auto_compact_enabled: false,
+                    ..Default::default()
+                },
+                ContextPolicy {
+                    auto_bookmark_enabled: false,
+                    ..Default::default()
+                },
+                ContextPolicy {
+                    auto_restore_enabled: false,
+                    ..Default::default()
+                },
+                ContextPolicy {
+                    auto_clear_trigger: AutoClearTrigger::ManualOnly,
+                    ..Default::default()
+                },
+            ] {
+                store.set_context_policy(policy).unwrap();
+                for used in [190_000, 200_001] {
+                    let x = PromptBody {
+                        target: target.into(),
+                        model: model.into(),
+                        used_tokens: Some(used),
+                        ..observation()
+                    };
+                    assert!(assemble(&store, &x).unwrap().clear.is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn prompt_defers_clear_for_live_delegate_or_unverifiable_checkout() {
+    let dir = crate::storage::tests::TempDir::new("prompt-blocker");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    append(&store, "assistant", "work in progress");
+    let key = ThreadKey::parse("main-console").unwrap();
+    store
+        .update_thread_runtime(&key, Utc::now(), |r| r.hysteresis_armed = false)
+        .unwrap();
+    for bindings in [
+        json!({"worktree_path":dir.path().join("missing")}),
+        Value::Null,
+    ] {
+        if bindings.is_null() {
+            store
+                .create_delegate(
+                    crate::threads::NewDelegate {
+                        id: None,
+                        parent_thread_id: "main-console".into(),
+                        provider: "codex".into(),
+                        model: "gpt-6.3-astra".into(),
+                        worktree: None,
+                    },
+                    Utc::now(),
+                )
+                .unwrap();
+        }
+        store
+            .patch_thread_profile(
+                &key,
+                serde_json::from_value(json!({"bindings":bindings})).unwrap(),
+                Utc::now(),
+            )
+            .unwrap();
+        let err = assemble(&store, &observation()).err().unwrap();
+        assert_eq!(err.status, 409);
+        assert!(String::from_utf8_lossy(&err.body).contains("context_ceiling_blocked"));
+    }
+    assert!(
+        store
+            .get_thread("main-console")
+            .unwrap()
+            .clear_events
+            .is_empty()
+    );
+}
+
+#[test]
+fn alias_and_large_usage_fall_back_in_harness_prompt() {
+    let dir = crate::storage::tests::TempDir::new("alias-harness");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    append(&store, "assistant", "completed work");
+    let upstream = spawn_upstream(completion("pong", json!({})));
+    let mut cfg = config_for(&upstream.base_url, IO_TIMEOUT);
+    let local = cfg.targets.remove("lmstudio").unwrap();
+    cfg.targets.insert("custom".into(), local.clone());
+    cfg.targets.insert("codex".into(), local);
+    let svc = Arc::new(HarnessService::from_config(cfg));
+    let sessions = SessionService::without_runner(store);
+    for (target, used) in [("custom", 500), ("codex", 2_000_001)] {
+        let body = json!({"target":target,"model":"gpt-6.3-astra","prompt":"next","thread_id":"main-console",
+            "used_tokens":used,"model_max_tokens":200000}).to_string();
+        let r = post_with_sessions(&svc, Some(&sessions), body.as_bytes());
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    }
+}
+
+#[test]
+fn second_clear_replaces_previous_snapshot_in_restore_budget() {
+    let dir = crate::storage::tests::TempDir::new("second-clear");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    store
+        .set_context_policy(ContextPolicy {
+            auto_clear_threshold_tokens: Some(4000),
+            ..Default::default()
+        })
+        .unwrap();
+    for generation in 1..=2 {
+        append(
+            &store,
+            "assistant",
+            &format!("stage {generation} {}", "notes ".repeat(400)),
+        );
+        let x = PromptBody {
+            target: "local".into(),
+            ..observation()
+        };
+        let plan = assemble(&store, &x).unwrap().clear.unwrap();
+        let cost = crate::handoff_budget::estimate_text_tokens(&plan.summary);
+        let x = PromptBody {
+            frozen_tokens: 3999 - cost,
+            ..x
+        };
+        let plan = assemble(&store, &x).unwrap().clear.unwrap();
+        store.commit_auto_clear(plan).unwrap();
+        assert_eq!(
+            store.get_thread("main-console").unwrap().clear_events.len(),
+            generation
+        );
+    }
+}
+
+#[test]
+fn prompt_idle_clear_uses_caller_clock_and_effort_window() {
+    let dir = crate::storage::tests::TempDir::new("idle-clock");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    append(&store, "assistant", "done");
+    let thread = store.get_thread(ID).unwrap();
+    let then = chrono::DateTime::parse_from_rfc3339(&thread.updated_at)
+        .unwrap()
+        .to_utc();
+    let policy = ContextPolicy {
+        auto_clear_trigger: AutoClearTrigger::AfterIdleMinutes(5),
+        auto_select_window: Some(true),
+        ..Default::default()
+    };
+    let x = PromptBody {
+        task: Some(crate::context_policy::ContextTaskKind::Standard),
+        effort: Some(crate::context_policy::ContextEffort::High),
+        used_tokens: Some(1000),
+        ..observation()
+    };
+    for minutes in [4, 5] {
+        let now = then + chrono::Duration::minutes(minutes);
+        let result = assemble_thread_messages(
+            &thread,
+            None,
+            "next".into(),
+            DEFAULT_THREAD_CONTEXT_BYTES,
+            &x,
+            &policy,
+            &store,
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            result.clear.map(|plan| plan.at),
+            (minutes == 5).then_some(now)
+        );
+    }
 }

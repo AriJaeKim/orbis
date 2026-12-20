@@ -63,6 +63,8 @@ pub(super) fn format_cli_history_turn(msg: &ChatMessage) -> Option<String> {
     Some(format!("[{role}]: {body}"))
 }
 
+const HEADER: &str = "Conversation history (oldest to newest):\n";
+
 /// Format bounded recent conversation turns ahead of `prompt` for single-shot CLI runners
 /// (`claude -p`, `codex exec`, `gemini -p`, `agy --print=...`). Returns `prompt` unchanged
 /// when `history` has no valid non-empty turns or when no turn fits within the argv budget.
@@ -79,24 +81,25 @@ pub(crate) fn format_history_with_budget(prompt: &str, history: &[ChatMessage], 
     if history.is_empty() {
         return plain();
     }
-    const HEADER: &str = "Conversation history (oldest to newest):\n";
     const CURRENT: &str = "\n\nCurrent user message:\n";
-    let budget_bytes = MAX_CLI_HISTORY_BYTES.min(
-        limit.saturating_sub(prefix.len() + HEADER.len() + CURRENT.len()),
-    );
-    if budget_bytes == 0 {
+    // Reserve the complete verified snapshot before allocating recent turns.
+    let handoff = history.iter().find(|m| m.verified_handoff)
+        .map(|m| format!("[Assistant]: {}", m.content));
+    let mut selected_rev = Vec::new();
+    let mut used_bytes = handoff.as_ref().map_or(0, String::len);
+    let budget_bytes = (MAX_CLI_HISTORY_BYTES + used_bytes)
+        .min(limit.saturating_sub(prefix.len() + HEADER.len() + CURRENT.len()));
+    if used_bytes > budget_bytes {
         return plain();
     }
-
-    let mut selected_rev = Vec::new();
-    let mut used_bytes = 0usize;
     for turn in history
         .iter()
         .rev()
+        .filter(|m| !m.verified_handoff)
         .filter_map(format_cli_history_turn)
-        .take(MAX_CLI_HISTORY_TURNS)
+        .take(MAX_CLI_HISTORY_TURNS - usize::from(handoff.is_some()))
     {
-        let extra = usize::from(!selected_rev.is_empty()) + turn.len();
+        let extra = usize::from(used_bytes > 0) + turn.len();
         if used_bytes.saturating_add(extra) > budget_bytes {
             break;
         }
@@ -104,6 +107,7 @@ pub(crate) fn format_history_with_budget(prompt: &str, history: &[ChatMessage], 
         selected_rev.push(turn);
     }
 
+    selected_rev.extend(handoff);
     if selected_rev.is_empty() {
         return plain();
     }
@@ -119,6 +123,22 @@ pub(crate) fn format_history_with_budget(prompt: &str, history: &[ChatMessage], 
     out.push_str(CURRENT);
     out.push_str(prompt);
     out
+}
+
+pub(super) fn check_handoff_budget(request: &ResolvedPromptRequest) -> Result<(), Response> {
+    if let Some(snapshot) = request.history.iter().find(|m| m.verified_handoff) {
+        let prompt = if request.provider == "codex" {
+            format_cli_prompt_with_history(&request.prompt, &request.history)
+        } else {
+            cli_prompt_with_image_names(request).map_err(|_| error(400, "invalid_image"))?
+        };
+        let (prefix, _) = crate::frozen_context::split_cli(&request.history);
+        let expected = format!("{prefix}{HEADER}[Assistant]: {}", snapshot.content);
+        if prompt.len() > MAX_CLI_ARGV_PROMPT_BYTES || !prompt.starts_with(&expected) {
+            return Err(error(413, "protected_context_too_large"));
+        }
+    }
+    Ok(())
 }
 
 /// Build the allowlisted `(program, args)` invocation for a cloud CLI prompt without
@@ -325,4 +345,16 @@ fn prompt_effort_matches_cli_arguments_and_validator() {
             }
         }
     }
+}
+
+#[test]
+fn cli_command_spec_reserves_verified_handoff_before_recent_turns() {
+    let text = "verified snapshot ".repeat(300);
+    let mut history = vec![ChatMessage { verified_handoff: true, ..ChatMessage::assistant(&text) }];
+    history.extend((0..25).map(|i| ChatMessage::user(format!("turn-{i}"))));
+    let rendered = format_cli_prompt_with_history("next", &history);
+    assert!(rendered.contains(&text) && rendered.contains("turn-24"));
+    assert!(!rendered.contains("turn-0"));
+    assert_eq!(rendered.matches("[User]:").count(), MAX_CLI_HISTORY_TURNS - 1);
+    assert_eq!(format_history_with_budget("next", &history, text.len()), "next");
 }

@@ -125,6 +125,7 @@ pub(super) fn validate_and_extract_prompt_history(
             _ => continue,
         };
         messages.push(ChatMessage {
+            verified_handoff: false,
             role,
             content: content.to_owned(),
         });
