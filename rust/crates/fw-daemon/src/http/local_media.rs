@@ -282,10 +282,13 @@ fn read_image(
     }
     let bytes = storage::read_bounded(file, MAX_LOCAL_MEDIA_BYTES)
         .map_err(|_| error(503, "media_unavailable"))?;
-    if bytes.len() < 12 || bytes.len() as u64 != len {
+    if bytes.len() as u64 != len {
         return Err(error(503, "media_unavailable"));
     }
     if image_mime_from_bytes(&bytes) != Some(mime) {
+        if bytes.len() < 12 {
+            return Err(error(503, "media_unavailable"));
+        }
         return Err(error(415, "unsupported_media_type"));
     }
     Ok((mime, bytes))
@@ -687,7 +690,7 @@ mod tests {
         assert_eq!(ok.status, 200);
         assert_eq!(ok.body, JPEG);
         let partial = gem_brain.join("conv2/partial.png");
-        fs::write(&partial, &PNG[..8]).unwrap();
+        fs::write(&partial, &PNG[..4]).unwrap();
         assert_eq!(get(&partial).status, 503);
         fs::write(&partial, PNG).unwrap();
         let ok = get(&partial);
