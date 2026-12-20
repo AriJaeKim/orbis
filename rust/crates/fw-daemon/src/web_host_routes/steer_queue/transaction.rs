@@ -198,6 +198,12 @@ impl PromptSteerQueue {
                 return Ok(Vec::new());
             };
             self.pin(target, bucket)?;
+            if bucket.items.is_empty() {
+                if bucket.in_flight.is_empty() {
+                    bucket.lease = None;
+                }
+                return Ok(Vec::new());
+            }
             let taken: Vec<_> = bucket.items.drain(..).collect();
             bucket.in_flight.extend(taken.iter().cloned());
             Ok(taken)

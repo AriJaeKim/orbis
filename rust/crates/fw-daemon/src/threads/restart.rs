@@ -472,19 +472,24 @@ impl ThreadStore {
                         Err(StoreError::NotFound(_)) => false,
                         Err(error) => return Err(error),
                     };
-                    let child_log_damaged = child_exists
-                        && (!crate::storage::regular_exists_no_follow(
-                            &self.messages_path(&child_id),
-                        )? || match self.load_thread(&child_id, &child_path) {
-                            Err(StoreError::NotFound(_)) => true,
-                            Err(StoreError::Corrupt(msg)) => msg.contains("message log"),
-                            _ => false,
-                        });
-                    if child_log_damaged {
-                        let _ = crate::storage::remove_if_present(&child_path);
-                        let _ = crate::storage::remove_if_present(&self.messages_path(&child_id));
+                    let messages_path = self.messages_path(&child_id);
+                    let messages_exists = crate::storage::regular_exists_no_follow(&messages_path)?;
+                    let messages_empty = messages_exists
+                        && fs::metadata(&messages_path)
+                            .map(|meta| meta.len() == 0)
+                            .unwrap_or(false);
+                    if !child_exists && messages_exists && !messages_empty {
+                        return Err(StoreError::Corrupt(
+                            "delegate recovery log exists without thread metadata".into(),
+                        ));
                     }
-                    if !child_exists || child_log_damaged {
+                    let child_log_missing_or_empty =
+                        child_exists && (!messages_exists || messages_empty);
+                    if child_log_missing_or_empty {
+                        let _ = crate::storage::remove_if_present(&child_path);
+                        let _ = crate::storage::remove_if_present(&messages_path);
+                    }
+                    if !child_exists || child_log_missing_or_empty {
                         self.create_thread_locked(
                             NewThread {
                                 id: Some(child_id.clone()),

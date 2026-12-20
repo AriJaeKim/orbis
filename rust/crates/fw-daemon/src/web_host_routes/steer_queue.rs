@@ -337,23 +337,31 @@ impl PromptSteerQueue {
             return None;
         }
         let (target, item) = self.transact(false, |inner| {
-            let best = std::iter::once(prompt)
-                .chain(thread)
-                .filter_map(|id| Some((inner.buckets.get(id)?.items.front()?.arrival(), id)))
-                .min_by_key(|&(arrival, _)| arrival);
-            let Some((_, target)) = best else { return Ok(None) };
-            let Some(bucket) = inner.buckets.get_mut(target) else {
-                return Ok(None);
-            };
-            self.pin(target, bucket)?;
-            let Some(item) = bucket.items.pop_front() else {
-                if bucket.in_flight.is_empty() {
-                    bucket.lease = None;
+            loop {
+                let best = std::iter::once(prompt)
+                    .chain(thread)
+                    .filter_map(|id| Some((inner.buckets.get(id)?.items.front()?.arrival(), id)))
+                    .min_by_key(|&(arrival, _)| arrival);
+                let Some((expected_arrival, target)) = best else { return Ok(None) };
+                let Some(bucket) = inner.buckets.get_mut(target) else {
+                    return Ok(None);
+                };
+                self.pin(target, bucket)?;
+                if bucket.items.front().map(PromptSteerItem::arrival) != Some(expected_arrival) {
+                    if bucket.in_flight.is_empty() {
+                        bucket.lease = None;
+                    }
+                    continue;
                 }
-                return Ok(None);
-            };
-            bucket.in_flight.push(item.clone());
-            Ok(Some((target, item)))
+                let Some(item) = bucket.items.pop_front() else {
+                    if bucket.in_flight.is_empty() {
+                        bucket.lease = None;
+                    }
+                    return Ok(None);
+                };
+                bucket.in_flight.push(item.clone());
+                return Ok(Some((target, item)));
+            }
         }).ok()??;
         Some(SteerReservation {
             queue: Arc::clone(self),
