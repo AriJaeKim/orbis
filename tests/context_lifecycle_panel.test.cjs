@@ -635,3 +635,41 @@ test("restore with changed SHA discards stale preview/path, and editing thread k
   assert.match(panel.status(), /Load a thread before modifying lifecycle state/);
   assert.equal(panel.calls.some(c => c.method === "PATCH"), false);
 });
+
+test("tracks dirty profile fields individually across refresh and PATCHes only edited fields", async () => {
+  let profileFetch = 0;
+  let patchedBody = null;
+  const panel = await openPanel((path, method, body) => {
+    if (path.endsWith("/profile") && method === "GET") {
+      profileFetch++;
+      const p = baseProfile("orbis:thr-dirty");
+      p.overrides.auto_clear_enabled = profileFetch === 1 ? true : false;
+      p.overrides.auto_compact_threshold_pct = 75;
+      return p;
+    }
+    if (path.endsWith("/profile") && method === "PATCH") {
+      patchedBody = body;
+      return baseProfile("orbis:thr-dirty");
+    }
+    if (path.endsWith("/health")) return baseHealth("orbis:thr-dirty", {pct: 40});
+    if (path.endsWith("/bookmark")) return baseBookmark("orbis:thr-dirty", "sha999");
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "orbis:thr-dirty"});
+  await panel.refresh();
+
+  const compactPct = panel.findAll(n => n.name === "auto_compact_threshold_pct")[0];
+  const autoClear = panel.findAll(n => n.name === "auto_clear_enabled")[0];
+  assert.equal(autoClear.value, "true");
+  compactPct.value = "88";
+  compactPct.listeners.input();
+
+  // Background refresh updates untouched auto_clear_enabled from server while keeping dirty compactPct
+  await panel.refresh();
+  assert.equal(compactPct.value, "88");
+  assert.equal(autoClear.value, "false");
+
+  // Submitting PATCHes only the edited field, not untouched auto_clear_enabled
+  panel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(patchedBody, {overrides: {auto_compact_threshold_pct: 88}});
+});

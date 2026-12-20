@@ -112,19 +112,21 @@
     const { v1Route } = await import("./generated/v1-routes.js");
     let current = parseThreadKey(initialThreadKey()), latestProfile = null, latestBookmark = null;
     let threadLoaded = false, loadedKey = null, loadedBookmarkSha = "", loadSeq = 0;
-    const dirty = {profile: false, bookmark: false, clear: false, restore: false};
+    const dirty = {bookmark: false, clear: false, restore: false}, dirtyProfile = new Set();
     const bindDirty = (group, ...nodes) => {
       const mark = () => { dirty[group] = true; };
-      for (const node of nodes) { node.addEventListener("input", mark); node.addEventListener("change", mark); }
+      for (const n of nodes) { n.addEventListener("input", mark); n.addEventListener("change", mark); }
+    };
+    const bindFieldDirty = (name, ...nodes) => {
+      const mark = () => dirtyProfile.add(name);
+      for (const n of nodes) { n.addEventListener("input", mark); n.addEventListener("change", mark); }
     };
     const onSubmit = (form, fn) => form.addEventListener("submit", ev => { ev.preventDefault(); run(fn); });
     const keyMatches = () => threadLoaded && current && keyInput.value.trim() === loadedKey;
     const requireLoaded = () => { if (!keyMatches()) throw new Error("Load a thread before modifying lifecycle state"); };
 
     // 1. Thread key bar
-    const keyInput = makeInput({
-      name: "thread_key", value: current.key, placeholder: "orbis:main-console or t3:<id>",
-    });
+    const keyInput = makeInput({name: "thread_key", value: current.key, placeholder: "orbis:main-console or t3:<id>"});
     keyInput.addEventListener("input", () => setControlsDisabled(!keyMatches()));
     const keyForm = makeForm([["Thread key", keyInput]], el("button", "Load thread", "tool-btn"));
 
@@ -142,29 +144,23 @@
     const fieldRows = {};
     for (const [name, label] of BOOL_FIELDS) {
       fieldRows[name] = fieldWrap(label, makeSelect(name, TRI_OPTS), name);
-      bindDirty("profile", fieldRows[name].control);
+      bindFieldDirty(name, fieldRows[name].control);
       profileForm.append(fieldRows[name].label);
     }
     for (const [name, label, min, max] of NUM_FIELDS) {
       const ctrl = makeInput({type: "number", name, min: String(min), max: String(max)});
       fieldRows[name] = fieldWrap(label, ctrl, name);
-      bindDirty("profile", ctrl);
+      bindFieldDirty(name, ctrl);
       profileForm.append(fieldRows[name].label);
     }
     const triggerSelect = makeSelect("auto_clear_trigger", CLEAR_TRIGGERS);
-    const idleInput = makeInput({
-      type: "number", name: "auto_clear_idle_minutes", min: "1", placeholder: "Idle minutes", hidden: true,
-    });
-    triggerSelect.addEventListener("change", () => {
-      dirty.profile = true;
-      idleInput.hidden = triggerSelect.value !== "after_idle_minutes";
-    });
+    const idleInput = makeInput({type: "number", name: "auto_clear_idle_minutes", min: "1", placeholder: "Idle minutes", hidden: true});
+    triggerSelect.addEventListener("change", () => { dirtyProfile.add("auto_clear_trigger"); idleInput.hidden = triggerSelect.value !== "after_idle_minutes"; });
     fieldRows.auto_clear_trigger = fieldWrap("Auto-clear trigger", triggerSelect, "auto_clear_trigger");
-    const customPathInput = makeInput({
-      name: "custom_bookmark_md_path", placeholder: "Absolute .md path (blank to inherit)",
-    });
+    const customPathInput = makeInput({name: "custom_bookmark_md_path", placeholder: "Absolute .md path (blank to inherit)"});
     fieldRows.custom_bookmark_md_path = fieldWrap("Custom bookmark .md path", customPathInput, "custom_bookmark_md_path");
-    bindDirty("profile", idleInput, customPathInput);
+    bindFieldDirty("auto_clear_trigger", idleInput);
+    bindFieldDirty("custom_bookmark_md_path", customPathInput);
     const saveProfileBtn = el("button", "Save profile", "tool-btn");
     const resetBtn = button("Reset overrides", () => run(() => patchProfile(null, "Overrides reset for ")));
     profileForm.append(
@@ -244,7 +240,7 @@
       try {
         const path = v1Route("patchThreadsIdProfile", current.key);
         const saved = await request(path, "PATCH", {overrides});
-        dirty.profile = false;
+        dirtyProfile.clear();
         renderProfile(saved);
         await refreshHealth(saved);
         return prefix + current.key;
@@ -268,7 +264,8 @@
       threadLoaded = false;
       loadedKey = latestProfile = latestBookmark = null;
       loadedBookmarkSha = "";
-      dirty.profile = dirty.bookmark = dirty.clear = dirty.restore = false;
+      dirtyProfile.clear();
+      dirty.bookmark = dirty.clear = dirty.restore = false;
       profileError.hidden = mlBadge.hidden = idleInput.hidden = true;
       clearRestorePrompt();
       healthSummary.textContent = "Observed context: —";
@@ -311,25 +308,26 @@
       const warnings = Array.isArray(health?.warnings) ? health.warnings : [];
       healthWarnings.textContent = "Warnings: " + (warnings.length ? warnings.join(", ") : "none");
     }
-    function renderProfile(profile, {skipInputs = false} = {}) {
+    function renderProfile(profile, {preserveDirty = false} = {}) {
       latestProfile = profile;
       const overrides = profile?.overrides || {}, effective = profile?.effective_policy || {};
       const overridden = new Set(Array.isArray(profile?.overridden_fields) ? profile.overridden_fields : []);
+      const keep = name => preserveDirty && dirtyProfile.has(name);
       for (const [name] of NUM_FIELDS) {
         const eff = effective[name];
         fieldRows[name].control.placeholder = eff == null ? "inherit" : "effective: " + eff;
       }
-      if (!skipInputs) {
-        for (const [name] of BOOL_FIELDS) setTri(fieldRows[name].control, overrides[name]);
-        for (const [name] of NUM_FIELDS) {
-          fieldRows[name].control.value = overrides[name] == null ? "" : String(overrides[name]);
-        }
+      for (const [name] of BOOL_FIELDS) if (!keep(name)) setTri(fieldRows[name].control, overrides[name]);
+      for (const [name] of NUM_FIELDS) {
+        if (!keep(name)) fieldRows[name].control.value = overrides[name] == null ? "" : String(overrides[name]);
+      }
+      if (!keep("auto_clear_trigger")) {
         const trig = decodeTrigger(overrides.auto_clear_trigger);
         triggerSelect.value = trig.mode;
         idleInput.value = trig.minutes;
         idleInput.hidden = trig.mode !== "after_idle_minutes";
-        customPathInput.value = overrides.custom_bookmark_md_path || "";
       }
+      if (!keep("custom_bookmark_md_path")) customPathInput.value = overrides.custom_bookmark_md_path || "";
       for (const [name, row] of Object.entries(fieldRows)) {
         const isOver = overridden.has(name);
         row.label.dataset.overridden = isOver ? "true" : "false";
@@ -380,7 +378,7 @@
           request(v1Route("getThreadsIdBookmark", targetKey)),
         ]);
         if (seq !== loadSeq) return "Superseded load for " + targetKey;
-        renderProfile(profile, {skipInputs: preserveDrafts && dirty.profile});
+        renderProfile(profile, {preserveDirty: preserveDrafts});
         renderHealth(health, profile);
         renderBookmark(bookmark, {skipRestoreSha: preserveDrafts && dirty.restore});
         threadLoaded = true;
@@ -401,14 +399,14 @@
       return loadAll({reset: true});
     });
     onSubmit(profileForm, () => {
-      const overrides = {};
-      for (const [name] of BOOL_FIELDS) overrides[name] = readTri(fieldRows[name].control);
-      for (const [name] of NUM_FIELDS) {
+      const overrides = {}, pick = name => dirtyProfile.size === 0 || dirtyProfile.has(name);
+      for (const [name] of BOOL_FIELDS) if (pick(name)) overrides[name] = readTri(fieldRows[name].control);
+      for (const [name] of NUM_FIELDS) if (pick(name)) {
         const raw = fieldRows[name].control.value.trim();
         overrides[name] = raw === "" ? null : Number(raw);
       }
-      overrides.auto_clear_trigger = encodeTrigger(triggerSelect.value, idleInput.value.trim());
-      overrides.custom_bookmark_md_path = customPathInput.value.trim() || null;
+      if (pick("auto_clear_trigger")) overrides.auto_clear_trigger = encodeTrigger(triggerSelect.value, idleInput.value.trim());
+      if (pick("custom_bookmark_md_path")) overrides.custom_bookmark_md_path = customPathInput.value.trim() || null;
       return patchProfile(overrides, "Saved profile for ");
     });
     onSubmit(evalForm, async () => {

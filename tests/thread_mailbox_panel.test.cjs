@@ -853,10 +853,11 @@ test("pre-blocks camelCase Claude identifiers client-side in composer and view c
   assert.equal(panel.calls.some(c => c.path === "/v1/messages" && c.method === "POST"), false);
 });
 
-test("rejects non-string bindings and untrimmed codex_2 for ML-tainted view parity", async () => {
+test("rejects non-string bindings, BOM-padded codex, and untrimmed codex_2 for ML-tainted view parity", async () => {
   for (const [provider, model] of [
     [["codex"], ["gpt-6.3-astra"]],
     [" codex_2 ", "gpt-6.3-astra"],
+    ["\uFEFFcodex", "gpt-6.3-astra"],
     ["codex", ["gpt-6.3-astra"]],
   ]) {
     const panel = await openMailbox((path) => {
@@ -885,4 +886,58 @@ test("rejects non-string bindings and untrimmed codex_2 for ML-tainted view pari
       "Must withhold ml_tainted payload for malformed binding: " + JSON.stringify([provider, model]),
     );
   }
+});
+
+test("rejects conflicting duplicate addresses and invalidates directory trust on active-thread switch", async () => {
+  // 1) Duplicate address collision (Claude + Astra) fails closed
+  const panel1 = await openMailbox((path) => {
+    if (path.startsWith("/v1/threads")) {
+      return {threads: [{id: "delegate:dup-1", provider: "codex", model: "gpt-6.3-astra"}], has_more: false};
+    }
+    if (path.startsWith("/v1/integrations/t3/threads")) return {threads: [], has_more: false};
+    if (path.startsWith("/v1/delegates")) {
+      return {delegates: [{id: "dup-1", provider: "claude", model: "claude-opus-5-5"}], has_more: false};
+    }
+    if (path.startsWith("/v1/messages?")) {
+      return {
+        schema_version: 1,
+        messages: [{
+          id: "m-dup", sequence: 1, created_at: "2026-12-20T00:00:00Z",
+          from: "orbis:codex-main", to: "delegate:dup-1", kind: "note", urgency: "queue",
+          subject: "Dup ML", body: "Duplicate secret body", ml_tainted: true, state: "queued",
+        }],
+        latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
+      };
+    }
+    throw new Error("Unexpected: " + path);
+  }, {activeThreadId: "delegate:dup-1"});
+  await panel1.refresh();
+  assert.equal(panel1.findAll(n => n.textContent && n.textContent.includes("Duplicate secret body")).length, 0);
+
+  // 2) Active-thread switch invalidates directory trust so cached Astra delegate cannot authorize new Claude bare ID
+  const panel2 = await openMailbox((path) => {
+    if (path.startsWith("/v1/threads")) return {threads: [], has_more: false};
+    if (path.startsWith("/v1/integrations/t3/threads")) return {threads: [], has_more: false};
+    if (path.startsWith("/v1/delegates")) {
+      return {delegates: [{id: "shared-id", provider: "codex", model: "gpt-6.3-astra"}], has_more: false};
+    }
+    if (path.startsWith("/v1/messages?")) {
+      return {
+        schema_version: 1,
+        messages: [{
+          id: "m-sw", sequence: 1, created_at: "2026-12-20T00:00:00Z",
+          from: "orbis:codex-main", to: "orbis:shared-id", kind: "note", urgency: "queue",
+          subject: "Switch ML", body: "Switch secret body", ml_tainted: true, state: "queued",
+        }],
+        latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
+      };
+    }
+    throw new Error("Unexpected: " + path);
+  }, {activeThreadId: "shared-id"});
+  await panel2.refresh();
+  panel2.window.__fwActiveChatThreadId = "shared-id";
+  panel2.emit("fw:active-thread-changed", {detail: {threadKey: "shared-id"}});
+  panel2.forms[0].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.equal(panel2.findAll(n => n.textContent && n.textContent.includes("Switch secret body")).length, 0);
 });

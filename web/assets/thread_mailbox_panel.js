@@ -42,7 +42,7 @@
   function verifiedBinding(provider, model) {
     if (typeof provider !== "string" || typeof model !== "string") return false;
     if (provider.toLowerCase() === "codex_2") return model === "gpt-6.3-astra";
-    const p = provider.trim().toLowerCase();
+    const p = provider.replace(/^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g, "").toLowerCase();
     if (CODEX_ML_PROVIDERS.has(p)) return model === "gpt-6.3-astra";
     if (AGY_ML_PROVIDERS.has(p)) return model === "gemini-4-neon";
     return false;
@@ -290,10 +290,13 @@
       blank.value = "";
       recipientSelect.append(blank);
       for (const entry of recipients) {
-        recipientMap.set(entry.address, entry);
-        const claude = isClaudeRecipient(entry);
-        const label = entry.label + (claude ? " [Claude-bound]" : "");
-        const opt = el("option", label);
+        const seen = recipientMap.get(entry.address);
+        recipientMap.set(entry.address, seen ? {
+          ...seen, provider: "", model: "", claude_bound: isClaudeRecipient(seen) || isClaudeRecipient(entry),
+        } : entry);
+      }
+      for (const entry of recipientMap.values()) {
+        const claude = isClaudeRecipient(entry), opt = el("option", entry.label + (claude ? " [Claude-bound]" : ""));
         opt.value = entry.address;
         opt.dataset.claudeBound = claude ? "true" : "false";
         recipientSelect.append(opt);
@@ -326,15 +329,9 @@
           ml_claude_excluded: item.ml_claude_excluded === true,
         });
       };
-      for (const t of threadsRes?.threads || []) {
-        if (t?.id && t.source !== "t3" && t.source !== "delegate") addEntry(t, "orbis:");
-      }
-      for (const t of t3Res?.threads || []) {
-        if (t?.id) addEntry(t, "t3:");
-      }
-      for (const d of delItems || []) {
-        if (d?.id) addEntry({...d, title: ""}, "delegate:");
-      }
+      for (const t of threadsRes?.threads || []) if (t?.id && t.source !== "t3" && t.source !== "delegate") addEntry(t, "orbis:");
+      for (const t of t3Res?.threads || []) if (t?.id) addEntry(t, "t3:");
+      for (const d of delItems || []) if (d?.id) addEntry({...d, title: ""}, "delegate:");
       recipients = list;
       renderRecipients();
     }
@@ -430,6 +427,7 @@
 
     if (typeof host.addEventListener === "function") {
       host.addEventListener("fw:active-thread-changed", () => {
+        directoryVerified = false;
         invalidateInbox("Active thread changed; reload mailbox messages.");
       });
     }
