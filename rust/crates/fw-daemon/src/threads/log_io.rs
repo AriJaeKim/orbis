@@ -196,6 +196,9 @@ impl ThreadStore {
                     "message log line exceeds storage limit".into(),
                 ));
             }
+            if crate::dynamic_rag::cancel::cancelled() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+            }
             if line.last() != Some(&b'\n') {
                 break;
             }
@@ -272,16 +275,41 @@ impl ThreadStore {
         thread: &mut ThreadRecord,
         count: usize,
         hot: bool,
-    ) -> Result<(), StoreError> {
+    ) -> Result<blake3::Hash, StoreError> {
         let (log, _) = self.open_message_log(
             &self.messages_path(&thread.id),
             OpenOptions::new().read(true),
         )?;
         let prefix = self.read_reconciled_log(&log, thread, count)?;
+        let digest = prefix.hash.finalize();
         if prefix.end == log.metadata()?.len() && thread.messages.len() == count {
             self.remember(thread, prefix, hot);
         }
-        Ok(())
+        Ok(digest)
+    }
+
+    /// Bind a search result to the exact verified log, current title, scope
+    /// and clear audit under the normal thread lock, including legacy records.
+    pub(crate) fn search_record(
+        &self,
+        id: &str,
+        key: &mut blake3::Hasher,
+    ) -> Result<ThreadRecord, StoreError> {
+        let path = self.thread_path(id)?;
+        let _guard = self.thread_lock()?;
+        let (mut row, count) = self.read_thread_record(id, &path)?;
+        if let Some(count) = count {
+            let digest = self.load_log(&mut row, count, true)?;
+            key.update(digest.as_bytes());
+        } else {
+            row.clear_events = self.reconcile_clear(&row, None)?;
+            serde_json::to_writer(&mut *key, &row.messages).map_err(io::Error::other)?;
+        }
+        super::project_assignment::NativeLeads::default().apply(self, &mut row)?;
+        let fields = (&row.id, &row.created_at, &row.title, &row.project_id, &row.clear_events);
+        serde_json::to_writer(key, &fields)
+            .map_err(io::Error::other)?;
+        Ok(row)
     }
 
     // Read metadata only; callers load the log and reconcile clear events under the lock.

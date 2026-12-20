@@ -272,9 +272,6 @@ impl DynamicRagStage {
         };
         let (outcome, mut stage_timings) = run_retriever_with_timeout(timeout, move |times| {
             let retrieval_started = Instant::now();
-            let Ok(visibility) = crate::file_policy::load(policy_dir.as_deref()) else {
-                return RagRetrievalOutcome::Unavailable;
-            };
             let existing =
                 retriever
                     .as_ref()
@@ -290,6 +287,22 @@ impl DynamicRagStage {
                         *times = measured;
                         result
                     });
+            if super::cancel::cancelled() {
+                return RagRetrievalOutcome::Timeout;
+            }
+            // Load after retrieval so a concurrent visibility edit wins.
+            let revision = || crate::file_policy::revision(policy_dir.as_deref());
+            let before = if personal_enabled {
+                match revision() {
+                    Ok(stamp) => stamp,
+                    Err(_) => return RagRetrievalOutcome::Unavailable,
+                }
+            } else {
+                None
+            };
+            let Ok(visibility) = crate::file_policy::load(policy_dir.as_deref()) else {
+                return RagRetrievalOutcome::Unavailable;
+            };
             let supplement = || {
                 // A filled symbol page needs no synchronous filesystem walk.
                 // Keep the configured personal search for explicit file/log requests.
@@ -344,11 +357,17 @@ impl DynamicRagStage {
                 }
             };
             let mut outcome = supplement();
+            if super::cancel::cancelled() {
+                return RagRetrievalOutcome::Timeout;
+            }
+            if personal_enabled && !revision().is_ok_and(|now| now == before) {
+                return RagRetrievalOutcome::Unavailable;
+            }
             if let RagRetrievalOutcome::Hits(hits) = &mut outcome {
                 let db = retriever.as_ref().and_then(|r| r.index_path());
                 if times
                     .retrieval
-                    .filter(hits, policy_dir.as_deref(), db, router.config())
+                    .filter(hits, policy_dir.as_deref(), db, router.config(), visibility)
                     .is_none()
                 {
                     return RagRetrievalOutcome::Unavailable;
@@ -480,10 +499,22 @@ fn run_retriever_with_timeout(
     timeout: Duration,
     retrieve: impl FnOnce(&mut RagStageTimings) -> RagRetrievalOutcome + Send + 'static,
 ) -> (RagRetrievalOutcome, RagStageTimings) {
+    static ACTIVE: std::sync::LazyLock<Arc<std::sync::atomic::AtomicUsize>> =
+        std::sync::LazyLock::new(Arc::default);
+    let Ok(slot) = super::local::WorkerSlot::acquire(&ACTIVE) else {
+        return (RagRetrievalOutcome::Unavailable, RagStageTimings::default());
+    };
+    let cancel = super::cancel::Cancel::default();
+    let install = cancel.worker();
     let (tx, rx) = mpsc::channel();
     let spawn_res = thread::Builder::new()
         .name(RAG_STAGE_WORKER_THREAD_NAME.to_owned())
         .spawn(move || {
+            let _slot = slot;
+            install();
+            if super::cancel::cancelled() {
+                return;
+            }
             let mut times = RagStageTimings::default();
             let _ = tx.send((retrieve(&mut times), times));
         });
@@ -493,6 +524,7 @@ fn run_retriever_with_timeout(
     match rx.recv_timeout(timeout) {
         Ok(outcome) => outcome,
         Err(mpsc::RecvTimeoutError::Timeout) => {
+            cancel.signal();
             (RagRetrievalOutcome::Timeout, RagStageTimings::default())
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {

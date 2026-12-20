@@ -192,6 +192,7 @@ pub(crate) mod documents;
 pub(crate) mod memory_profile;
 pub(crate) mod project_scope;
 pub(crate) mod read_cache;
+pub(crate) mod reader;
 use project_scope::ProjectScope;
 
 pub(crate) fn validate_sidecars_no_reparse(db_path: &Path) -> bool {
@@ -233,9 +234,7 @@ pub(crate) fn open_readonly_sqlite(path: &Path, deadline: Instant) -> Option<Con
         | OpenFlags::SQLITE_OPEN_NOFOLLOW
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut conn = Connection::open_with_flags(path, flags).ok()?;
-    let left = deadline.checked_duration_since(Instant::now())?;
-    conn.busy_timeout(left.min(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS)))
-        .ok()?;
+    reset_deadline(&mut conn, deadline)?;
     // The index owner chooses journal_mode. Never switch a read-only index to WAL.
     conn.pragma_update(None, "trusted_schema", false).ok()?;
     conn.pragma_update(None, "query_only", "ON").ok()?;
@@ -243,12 +242,19 @@ pub(crate) fn open_readonly_sqlite(path: &Path, deadline: Instant) -> Option<Con
     memory_profile::active_profile()
         .apply_to_connection(&conn)
         .ok()?;
+    Some(conn)
+}
+
+pub(crate) fn reset_deadline(conn: &mut Connection, deadline: Instant) -> Option<()> {
+    let left = deadline.checked_duration_since(Instant::now())?;
+    conn.busy_timeout(left.min(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS)))
+        .ok()?;
     conn.progress_handler(
         SQLITE_PROGRESS_VM_STEPS,
-        Some(move || Instant::now() >= deadline),
+        Some(move || crate::dynamic_rag::cancel::cancelled() || Instant::now() >= deadline),
     )
     .ok()?;
-    Some(conn)
+    Some(())
 }
 
 fn load_table_names(conn: &Connection) -> Option<BTreeSet<String>> {
@@ -990,41 +996,6 @@ fn build_fts_queries(terms: &[String]) -> (Option<String>, Option<String>) {
     (chosen_specific, full)
 }
 
-// Resolve only retained hits. A path alone identifies a file only on legacy
-// schemas without a source column. A missing scoped row means unknown size.
-fn fill_file_tokens(conn: &Connection, fcols: &[String], hits: &mut [RawRagProbeHit]) {
-    let Some(path_col) = first_col(fcols, &["file", "path"]) else {
-        return;
-    };
-    if !has_col(fcols, "size") {
-        return;
-    }
-    let source_col = first_col(fcols, &["repo", "root", "source"]);
-    let scope = source_col
-        .map(|col| format!(r#" AND "{col}" COLLATE BINARY = ?"#))
-        .unwrap_or_default();
-    let Ok(mut stmt) = conn.prepare(&format!(
-        r#"SELECT "size" FROM "files" WHERE "{path_col}" COLLATE BINARY = ?{scope} LIMIT 1"#
-    )) else {
-        return;
-    };
-    let mut cache = HashMap::new();
-    for hit in hits.iter_mut().filter(|h| h.file_tokens_est.is_none()) {
-        let source = hit.source.as_str();
-        let path = hit.path.as_str();
-        hit.file_tokens_est = *cache.entry((source, path)).or_insert_with(|| {
-            let args = std::iter::once(path).chain(source_col.map(|_| source));
-            let size = stmt
-                .query_row(params_from_iter(args), |r| r.get::<_, Option<i64>>(0))
-                .ok()
-                .flatten();
-            size.and_then(|sz| u64::try_from(sz).ok())
-                .filter(|&sz| sz > 0)
-                .map(|sz| (sz / CHARS_PER_TOKEN_EST).max(1))
-        });
-    }
-}
-
 fn load_repo_scopes(
     conn: &Connection,
     tables: &BTreeSet<String>,
@@ -1222,16 +1193,19 @@ fn probe_one_db(
     include_docs: bool,
 ) -> Option<Vec<RawRagProbeHit>> {
     let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
-    let mut db = open_readonly_sqlite(db_path, deadline)?;
+    let mut lease = reader::checkout(db_path, deadline)?;
+    let db = lease.reader();
+    let meta = &mut db.meta;
     // Keep the same snapshot after the last candidate cursor is dropped.
-    let conn = db.transaction().ok()?;
-    let tables = load_table_names(&conn)?;
+    let conn = db.conn.transaction().ok()?;
+    if meta.tables.is_none() { meta.tables = load_table_names(&conn); }
+    let tables = meta.tables.clone()?;
     // Playground responses never use per-file token estimates. Keep file
     // columns for repo scoping but avoid the size SELECT for each candidate.
     let has_files = tables.contains("files");
     let load_file_sizes = !excerpts && has_files;
     let fcols = if has_files {
-        load_table_columns(&conn, "files")
+        meta.columns(&conn, "files")
     } else {
         Vec::new()
     };
@@ -1243,7 +1217,7 @@ fn probe_one_db(
 
     // 1. Symbols table: indexed exact/prefix lookup + FTS5 MATCH (bounded fallback only if no FTS5).
     if tables.contains("symbols") {
-        let scols = load_table_columns(&conn, "symbols");
+        let scols = meta.columns(&conn, "symbols");
         if let Some(pcol) = first_col(&scols, &["file", "path"]) {
             let scol = first_col(&scols, &["repo", "root", "source"]);
             let kcol = first_col(&scols, &["kind"]);
@@ -1294,16 +1268,16 @@ fn probe_one_db(
 
             // 1a. Indexed exact / prefix lookup on `symbols.name` when backed by an index.
             if has_name {
-                let sym_indexes = load_table_indexes(&conn, "symbols");
+                let sym_indexes = meta.indexes.get_or_insert_with(|| load_table_indexes(&conn, "symbols"));
                 let has_repo_name_idx =
-                    scol.is_some_and(|sc| has_index_prefix(&sym_indexes, &[sc, "name"]));
-                let has_name_idx = has_index_prefix(&sym_indexes, &["name"]);
+                    scol.is_some_and(|sc| has_index_prefix(sym_indexes, &[sc, "name"]));
+                let has_name_idx = has_index_prefix(sym_indexes, &["name"]);
 
                 if has_repo_name_idx || has_name_idx {
                     let repos = if has_repo_name_idx && let Some(id) = project_id {
                         vec![id.to_owned()]
                     } else if has_repo_name_idx {
-                        scol.map(|sc| load_repo_scopes(&conn, &tables, &fcols, sc))
+                        scol.map(|sc| meta.repos.get_or_insert_with(|| load_repo_scopes(&conn, &tables, &fcols, sc)).clone())
                             .unwrap_or_default()
                     } else {
                         Vec::new()
@@ -1820,7 +1794,7 @@ fn probe_one_db(
     } else if tables.contains("symbols_fts")
         && let Some(fts_q) = specific_fts_q.as_ref().or(full_fts_q.as_ref())
     {
-        let ftscols = load_table_columns(&conn, "symbols_fts");
+        let ftscols = meta.columns(&conn, "symbols_fts");
         if let Some(pcol) = first_col(&ftscols, &["path", "file"]) {
             let scol = first_col(&ftscols, &["repo", "root", "source"]);
             let kcol = first_col(&ftscols, &["kind"]);
@@ -1895,7 +1869,7 @@ fn probe_one_db(
 
     // 2. Chunks table (`docs.sqlite3`): FTS5 MATCH with `ORDER BY rank` (bounded fallback only if no FTS5).
     if tables.contains("chunks") {
-        let ccols = load_table_columns(&conn, "chunks");
+        let ccols = meta.columns(&conn, "chunks");
         if let Some(pcol) = first_col(&ccols, &["file", "path"]) {
             let scol = first_col(&ccols, &["root", "repo", "source"]);
             let kcol = first_col(&ccols, &["kind"]);
@@ -1937,7 +1911,7 @@ fn probe_one_db(
             let mut chunk_hits_found = false;
 
             if tables.contains("chunks_fts") && has_id {
-                let rank_clause = crate::rag_chunks_rank::chunks_fts_rank_clause(&load_table_columns(&conn, "chunks_fts"));
+                let rank_clause = crate::rag_chunks_rank::chunks_fts_rank_clause(&meta.columns(&conn, "chunks_fts"));
                 let fts_sql = format!(
                     "SELECT {sel_src}, COALESCE(c.\"{pcol}\", ''), {sel_kind}, {sel_sl}, {sel_el}, \
                      {sel_tok}, {sel_blen}, \"chunks_fts\".rank, {snippet} \
@@ -2240,7 +2214,7 @@ fn probe_one_db(
         if let Some(change) = tests::BEFORE_FILE_SIZES.take() {
             change();
         }
-        fill_file_tokens(&conn, &fcols, &mut hits);
+        reader::fill_file_tokens(&conn, &fcols, &mut hits);
     }
     conn.commit().ok()?;
     Some(hits)
