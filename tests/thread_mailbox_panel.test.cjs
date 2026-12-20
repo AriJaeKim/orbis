@@ -967,8 +967,9 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
     await Promise.resolve(); assert.equal(pf.findAll(n => n.textContent?.includes("Rebind secret")).length, 0);
     rel?.(); await pend; assert.equal(pf.findAll(n => n.textContent?.includes("Rebind secret")).length, 0);
   }
-  let reset = false, msgs = Array.from({length: 120}, (_, i) => cleanMsg(i + 1)), mode = "badHasMore", badChk = true;
-  const pr = await openMailbox((path) => dirStub(path, {threads: twoThreads}) || (path.startsWith("/v1/messages?") ? (() => {
+  let reset = false, msgs = Array.from({length: 120}, (_, i) => cleanMsg(i + 1)), mode = "badHasMore", badChk = true, holdDir = null, holdMsg = null;
+  const pr = await openMailbox((path) => (holdDir && path.includes("main-console/profile") ? new Promise(r => { holdDir = () => r(profRes(path)); })
+    : dirStub(path, {threads: twoThreads}) || (path.startsWith("/v1/messages?") ? (() => {
     const q = new URLSearchParams(path.split("?")[1]), since = Number(q.get("since") || "0"), lim = Number(q.get("limit") || "50");
     if (lim === 1 && badChk) { badChk = false; return {messages: [{id: "m-1"}], next_since: 1, has_more: "true", discarded_through: 0, latest_sequence: 120}; }
     if (mode === "badHasMore") { mode = "nullMsg"; return {messages: [cleanMsg(1)], next_since: 1, has_more: "true", discarded_through: 0, latest_sequence: 1}; }
@@ -980,18 +981,19 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
     if (since > 0 && mode === "fail503") { mode = "ok"; return {__status: 503, data: {error: {code: "unavailable", message: "503"}}}; }
     if (!reset && since > 0 && mode === "reset") { reset = true; msgs = []; return {messages: [], next_since: since, has_more: false, discarded_through: 0, latest_sequence: 0}; }
     const sl = msgs.filter(m => m.seq > since).slice(0, lim), nxt = sl.length ? sl[sl.length - 1].seq : since;
-    return {messages: sl, next_since: nxt, has_more: msgs.some(m => m.seq > nxt), discarded_through: 0, latest_sequence: msgs.length};
-  })() : null), {activeThreadId: "orbis:codex-main"});
+    const out = {messages: sl, next_since: nxt, has_more: msgs.some(m => m.seq > nxt), discarded_through: 0, latest_sequence: msgs.length};
+    return holdMsg ? new Promise(r => { holdMsg = () => r(out); }) : out;
+  })() : null)), {activeThreadId: "orbis:codex-main"});
   const sub = () => (pr.forms[0].listeners.submit({preventDefault() {}}), new Promise(r => setImmediate(r))), li = () => pr.findAll(n => n.tag === "li").length;
-  const nxt = () => pr.findAll(n => n.textContent.startsWith("Load next"))[0];
+  const nxt = () => pr.findAll(n => n.textContent.startsWith("Load next"))[0], emitSame = () => pr.emit("fw:active-thread-changed", {detail: {threadKey: "orbis:codex-main"}});
   for (let i = 0; i < 3; i++) { await assert.rejects(() => pr.refresh(), /Invalid mailbox page/); assert.equal(li(), 0); }
   pr.findAll(n => n.name === "to")[0].value = "orbis:codex-main"; await sub(); assert.equal(li(), 1);
   await nxt().click(); assert.match(pr.status(), /Invalid mailbox page/); assert.equal(li(), 0); await sub(); assert.match(pr.status(), /Invalid mailbox page/); assert.equal(li(), 0);
   pr.findAll(n => n.name === "to")[0].value = ""; await sub(); await pr.refresh(); await nxt().click(); assert.equal(li(), 0);
   await pr.refresh(); await pr.findAll(n => n.textContent === "Reply")[0].click(); await nxt().click(); assert.match(pr.status(), /Invalid mailbox page/); assert.equal(li(), 0);
   pr.findAll(n => n.name === "reply_to")[0].value = ""; pr.findAll(n => n.name === "ml_tainted")[0].checked = false;
-  await pr.refresh(); await nxt().click(); assert.equal(li(), 100);
-  pr.emit("fw:active-thread-changed", {detail: {threadKey: "orbis:codex-main"}}); assert.equal(li(), 100); await nxt().click(); assert.equal(li(), 120);
-  await pr.findAll(n => n.textContent === "Reply")[0].click(); assert.equal(pr.findAll(n => n.name === "ml_tainted")[0].checked, false);
+  await pr.refresh(); holdMsg = true; const p2 = nxt().click(); await new Promise(r => setImmediate(r)); emitSame(); holdMsg(); holdMsg = null; await p2; assert.equal(li(), 100);
+  holdDir = true; const stale = pr.refresh(); await new Promise(r => setImmediate(r)); emitSame(); holdDir(); holdDir = null; await stale; assert.equal(li(), 100);
+  await nxt().click(); assert.equal(li(), 120); await pr.findAll(n => n.textContent === "Reply")[0].click(); assert.equal(pr.findAll(n => n.name === "ml_tainted")[0].checked, false);
   pr.findAll(n => n.name === "reply_to")[0].value = ""; await sub(); assert.equal(li(), 50); mode = "reset"; await nxt().click(); assert.equal(reset, true); assert.equal(li(), 0);
 });

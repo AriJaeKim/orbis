@@ -876,7 +876,8 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   lastMsgInp.value = "m-7"; handoffInp.value = "Done"; bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /Invalid daemon clear response/); assert.equal(copyBtn.disabled, false); assert.equal(clearedHooks.length, 0);
   for (const bad of [{id: "thr-a"}, {id: "thr-a", messages: [{id: "h-1"}], clear_events: [{handoff_message_id: "  "}]},
-    {id: "thr-a", messages: [{id: "h-1"}], clear_events: [{handoff_message_id: 123}]}, {id: "thr-a", messages: [{id: "h-1"}], clear_events: [{handoff_message_id: "h-miss"}]}]) {
+    {id: "thr-a", messages: [{id: "h-1"}], clear_events: [{handoff_message_id: 123}]}, {id: "thr-a", messages: [{id: "h-1"}], clear_events: [{handoff_message_id: "h-miss"}]},
+    {id: "thr-a", messages: [{id: "m-old"}, {id: "h-1"}], clear_events: [{handoff_message_id: "h-1"}]}]) {
     clearRes = {schema_version: 1, thread: bad}; bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
     assert.match(bmPanel.status(), /Invalid daemon clear response/); assert.equal(handoffInp.value, "Done"); assert.equal(clearedHooks.length, 0); }
   clearRes = {schema_version: 1, thread: {id: "thr-a", messages: [{id: "h-1", role: "system", content: "Done"}], clear_events: [{handoff_message_id: "h-1"}]}};

@@ -96,7 +96,7 @@
   mount("threadMailboxPanel", async (content, run) => {
     const { V1_ROUTES } = await import("./generated/v1-routes.js");
     const { v1Route } = await import("./generated/v1-routes.js");
-    let cursor = 0, lastDiscarded = 0, lastLatest = 0, toFilter = "", includeRefused = false, senderMlExcluded = false;
+    let cursor = 0, lastDiscarded = 0, lastLatest = 0, toFilter = "", includeRefused = false, senderMlExcluded = true;
     let replyMlTainted = false, directoryVerified = false, viewGen = 0, dirSeq = 0, renderedClaudeView = true, recipients = [];
     const recipientMap = new Map(), messageById = new Map();
     const currentActiveThreadId = () => typeof host.__fwActiveChatThreadId === "string" ? host.__fwActiveChatThreadId.trim() : "";
@@ -377,7 +377,7 @@
     }
     async function loadPage(reconcileTo = null) {
       if (currentActiveThreadId() !== lastActiveThreadId) invalidateInbox(null, true);
-      const gen = viewGen, active = lastActiveThreadId, reconcile = reconcileTo !== null;
+      const gen = viewGen, pageDirSeq = dirSeq, active = lastActiveThreadId, reconcile = reconcileTo !== null;
       let nextSince = reconcile ? 0 : cursor, data = null, seenDisc = null, seenLatest = 0, retries = 0, pages = 0;
       const collected = [];
       const hasDrift = (d, l) => (seenDisc !== null && d > seenDisc) || (seenLatest > 0 && l !== seenLatest);
@@ -422,7 +422,7 @@
       } catch (err) { invalidateInbox("Mailbox load failed; reload mailbox messages.", false); syncReplyTaint(); throw err; }
       if (reconcile) { inboxList.replaceChildren(); messageById.clear(); }
       for (const msg of collected) if (!messageById.has(msg.id)) inboxList.append(renderMessageRow(msg));
-      cursor = data.next_since; renderedClaudeView = isClaudeBoundView(); lastDiscarded = Number(data.discarded_through) || 0; lastLatest = Number(data.latest_sequence) || 0;
+      cursor = data.next_since; if (dirSeq === pageDirSeq) renderedClaudeView = isClaudeBoundView(); lastDiscarded = Number(data.discarded_through) || 0; lastLatest = Number(data.latest_sequence) || 0;
       nextBtn.disabled = data.has_more !== true; syncReplyTaint();
       discardedNotice.hidden = !(lastDiscarded > 0);
       if (lastDiscarded > 0) discardedNotice.textContent = "Older messages discarded through sequence " + lastDiscarded + ".";
@@ -485,7 +485,7 @@
     async function verifyAndLoad(mode) {
       if (currentActiveThreadId() !== lastActiveThreadId) invalidateInbox(null, true);
       if (!(await loadDirectory()) || currentActiveThreadId() !== lastActiveThreadId) {
-        invalidateInbox("Active thread changed; reload mailbox messages.", true);
+        if (currentActiveThreadId() !== lastActiveThreadId) invalidateInbox("Active thread changed; reload mailbox messages.", true);
         return "Mailbox view changed; discarded stale refresh";
       }
       const prevCursor = cursor;

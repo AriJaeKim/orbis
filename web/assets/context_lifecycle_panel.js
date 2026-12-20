@@ -451,7 +451,7 @@
       });
       const t = cleared?.thread, ev = Array.isArray(t?.clear_events) ? t.clear_events.at(-1) : null, hid = ev?.handoff_message_id;
       if (!isObj(t) || t.id !== nativeId || typeof hid !== "string" || !hid.trim()
-          || !Array.isArray(t.messages) || !t.messages.some(m => isObj(m) && m.id === hid)) throw new Error("Invalid daemon clear response");
+          || !Array.isArray(t.messages) || t.messages.length !== 1 || !isObj(t.messages[0]) || t.messages[0].id !== hid) throw new Error("Invalid daemon clear response");
       if (isSwitched(activeBefore, targetKey)) { try { host.__fwApplyClearedThread?.(nativeId, cleared); } catch (_) {} return handleSwitched("Cleared " + targetKey); }
       if (seq !== loadSeq) { try { host.__fwApplyClearedThread?.(nativeId, cleared); } catch (_) {} return "Cleared " + targetKey; }
       invalidateBookmark("Cleared " + targetKey + " · reload required."); clearLastMsg.value = clearHandoff.value = ""; dirty.clear = false;
