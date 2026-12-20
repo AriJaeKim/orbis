@@ -31,10 +31,27 @@ fn result_id(query: &str) -> Option<&str> {
         .filter(|id| validate_id(id).is_ok())
 }
 
+pub(super) fn local_transfer(head: &Head<'_>) -> bool {
+    head.method == "POST" && matches!(head.query,
+        Some("scope=t3_mirror" | "scope=t3_resume" | "scope=t3_auto" | "scope=t3_drain" | "scope=t3_forget"))
+}
+
+pub(super) fn transfer(head: &Head<'_>, b: &WorkloadBalancer, live: Option<&LiveServices>) -> Response {
+    let Some(live) = live else { return error(503, "t3_unavailable"); };
+    let body = match parse_json_body_with_limit(head.body, 2048) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    match crate::t3_handoff::action(live, b, head.query.unwrap_or_default(), body) {
+        Ok(result) => json_response(200, &json!({"schema_version":SCHEMA_VERSION,"result":result})),
+        Err(code) => error(409,code),
+    }
+}
+
 pub(super) fn peer_scope(head: &Head<'_>) -> bool {
     match (head.method, head.query) {
         ("GET", Some("scope=local" | "scope=projects" | "scope=lease"))
-        | ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff" | "scope=lease_handoff")) => true,
+        | ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff" | "scope=lease_handoff" | "scope=t3_checkpoints")) => true,
         ("GET", Some(query)) => result_id(query).is_some(),
         _ => false,
     }
@@ -401,6 +418,12 @@ pub(super) fn respond(
         return error(503, "balance_unavailable");
     };
     let sharing = crate::toggles::FleetSharingConfig::from_store(toggles);
+    if local_transfer(head) {
+        if token.is_none_or(|t| matches!(t.browser, auth::Browser::Peer(..))) {
+            return error(403, "local_session_required");
+        }
+        return transfer(head,b,live);
+    }
     if head.query.is_some() && !inbound_allowed(token, b, live, &sharing, matches!(head.query, Some("scope=schedule" | "scope=lease" | "scope=lease_handoff"))) {
         return error(403, "service_sharing_disabled");
     }
@@ -410,7 +433,8 @@ pub(super) fn respond(
         match (head.method, head.query) {
             ("GET", None) => Ok(json_response(
                 200,
-                &json!({"schema_version":SCHEMA_VERSION,"peers":b.views()}),
+                &json!({"schema_version":SCHEMA_VERSION,"peers":b.views(),
+                    "t3":live.and_then(|l|crate::t3_handoff::view(l,b.linked()).ok())}),
             )),
             // Direct in-process callers. Socket requests use the bounded worker.
             ("POST", None) => change(head.body, b),
@@ -425,6 +449,18 @@ pub(super) fn respond(
                     parse_json_body_with_limit(head.body, crate::failover_leases::MAX_BYTES)).transpose()?;
                 let view = b.peer_lease(name, lease, now.timestamp()).ok_or_else(|| error(409, "lease_fenced"))?;
                 Ok(json_response(200, &json!(view)))
+            }
+            ("POST", Some("scope=t3_checkpoints")) => {
+                owner()?;
+                let Some(auth::Browser::Peer(_,Some(ip))) = token.map(|t| &t.browser) else {
+                    return Err(error(403,"peer_session_required"));
+                };
+                let names = b.linked_names_at(&ip.to_canonical().to_string());
+                let [sender] = names.as_slice() else { return Err(error(403,"unknown_peer")); };
+                let record = parse_json_body_with_limit(head.body,16*1024)?;
+                crate::t3_handoff::receive(live.ok_or_else(||error(503,"t3_unavailable"))?,b,sender,record)
+                    .map_err(|code|error(409,code))?;
+                Ok(json_response(200,&json!({"schema_version":SCHEMA_VERSION,"accepted":true})))
             }
             ("GET", Some("scope=projects")) => {
                 owner()?;

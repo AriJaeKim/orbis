@@ -1,0 +1,374 @@
+//! Source grants exactly one standby the next epoch after confirmed T3 archival.
+//! A missing heartbeat is never evidence of a stop. Only local users can arm auto.
+#![forbid(unsafe_code)]
+use crate::{portable_handoff::peer_text, storage, t3_chat, workload_balancer::tailnet_name};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+mod runtime;
+pub(crate) use runtime::{action, receive, shutdown, start, view};
+#[cfg(test)]
+mod tests;
+
+const FILE: &str = "t3-handoff-checkpoints.json";
+const LOCK: &str = "t3-handoff-checkpoints.lock";
+const MAX_BYTES: usize = 512 * 1024;
+const MAX_ROWS: usize = 64;
+const FINISHED_TTL_SECS: i64 = 30 * 24 * 60 * 60;
+pub(crate) const SUMMARY_BYTES: usize = 4096;
+pub(crate) const TITLE_BYTES: usize = 160;
+const INVALID: &str = "invalid_t3_checkpoint";
+const STALE: &str = "stale_t3_epoch";
+const UNAVAILABLE: &str = "t3_store_unavailable";
+type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Checkpoint {
+    pub source_node: String,
+    pub source_thread_id: String,
+    pub title: String,
+    pub repo_remote_url: String,
+    pub branch: String,
+    pub head_sha: String,
+    pub handoff_summary: String,
+    pub auto_failover: bool,
+    pub epoch: u64,
+    pub active_node: String,
+    pub tombstone_target_node: Option<String>,
+    pub resumed_thread_id: Option<String>,
+    pub updated_at_secs: i64,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Record {
+    pub checkpoint: Checkpoint,
+    pub standby: String,
+    // Derived from the authenticated direction on receipt, never trusted from the wire.
+    originated_here: bool,
+    #[serde(default)]
+    stopping: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    snapshot_pending: bool,
+    #[serde(default)]
+    pending_project: Option<String>,
+}
+
+pub(crate) fn host(name: &str) -> bool {
+    crate::workload_balancer::linked::valid_host(name)
+        && (tailnet_name(name) || (cfg!(test) && name.ends_with(".tailnet.example")))
+}
+
+pub(crate) fn identifier(s: &str) -> bool {
+    t3_chat::valid(s) && !s.contains('%') && crate::harness_api::redact_text(s) == s
+}
+
+fn slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && !s.starts_with('.')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        && identifier(s)
+}
+
+/// Normalize HTTPS and scp-style Git origins, dropping neither credentials nor
+/// query parameters silently. Reject the whole origin if either is present.
+pub(crate) fn remote(raw: &str) -> Option<String> {
+    let (domain, path) = if let Some(s) = raw.strip_prefix("git@") {
+        s.split_once(':')?
+    } else {
+        raw.strip_prefix("https://")?.split_once('/')?
+    };
+    if !crate::workload_balancer::linked::valid_host(domain) {
+        return None;
+    }
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, repo) = path.split_once('/')?;
+    (slug(owner) && slug(repo)).then(|| format!("https://{domain}/{owner}/{repo}"))
+}
+
+impl Checkpoint {
+    pub(crate) fn sanitize(&mut self) -> Result<()> {
+        self.title = peer_text(&self.title, TITLE_BYTES).ok_or(INVALID)?;
+        self.handoff_summary = peer_text(&self.handoff_summary, SUMMARY_BYTES).ok_or(INVALID)?;
+        if !host(&self.source_node)
+            || !host(&self.active_node)
+            || !identifier(&self.source_thread_id)
+            || self
+                .resumed_thread_id
+                .as_deref()
+                .is_some_and(|id| !identifier(id))
+            || self
+                .tombstone_target_node
+                .as_deref()
+                .is_some_and(|n| !host(n))
+            || remote(&self.repo_remote_url).as_ref() != Some(&self.repo_remote_url)
+            || self.branch.len() > 160
+            || !self.branch.split('/').all(slug)
+            || !matches!(self.head_sha.len(), 40 | 64)
+            || !self.head_sha.bytes().all(|b| b.is_ascii_hexdigit())
+            || self.epoch == 0
+            || self.updated_at_secs < 0
+        {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+
+    fn same(&self, node: &str, id: &str) -> bool {
+        self.source_node == node && self.source_thread_id == id
+    }
+
+    fn next(&self) -> Result<u64> {
+        self.epoch.checked_add(1).ok_or(STALE)
+    }
+}
+
+impl Record {
+    fn released(&self) -> bool {
+        self.checkpoint.tombstone_target_node.is_some()
+    }
+
+    fn valid(&self) -> bool {
+        let c = &self.checkpoint;
+        let mut clean = c.clone();
+        host(&self.standby)
+            && self.standby != c.source_node
+            && clean.sanitize().is_ok()
+            && &clean == c
+            && c.tombstone_target_node
+                .as_ref()
+                .is_none_or(|n| n == &self.standby)
+            && (!self.stopping || !self.released())
+            && (!self.snapshot_pending || (self.originated_here && self.stopping))
+            && (if c.resumed_thread_id.is_some() {
+                self.released() && c.active_node == self.standby && self.pending_project.is_none()
+            } else {
+                c.active_node == c.source_node
+                    && self
+                        .pending_project
+                        .as_deref()
+                        .is_none_or(|id| self.released() && identifier(id))
+            })
+    }
+}
+
+fn load(root: &Path) -> Result<Vec<Record>> {
+    storage::verify_dir_no_reparse(root).map_err(|_| UNAVAILABLE)?;
+    let path = root.join(FILE);
+    if !storage::regular_exists_no_follow(&path).map_err(|_| UNAVAILABLE)? {
+        return Ok(Vec::new());
+    }
+    let bytes = storage::read(&path, MAX_BYTES).map_err(|_| UNAVAILABLE)?;
+    let rows: Vec<Record> = serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)?;
+    validate(&rows)?;
+    Ok(rows)
+}
+
+fn validate(rows: &[Record]) -> Result<()> {
+    if rows.len() > MAX_ROWS {
+        return Err("t3_checkpoint_capacity");
+    }
+    for (i, row) in rows.iter().enumerate() {
+        if !row.valid()
+            || rows[..i]
+                .iter()
+                .any(|r| r.checkpoint.source_thread_id == row.checkpoint.source_thread_id)
+        {
+            return Err(INVALID);
+        }
+    }
+    Ok(())
+}
+
+fn update<T>(root: &Path, f: impl FnOnce(&mut Vec<Record>) -> Result<T>) -> Result<T> {
+    storage::verify_dir_no_reparse(root).map_err(|_| UNAVAILABLE)?;
+    let _lock = storage::lock(&root.join(LOCK))
+        .map_err(|_| UNAVAILABLE)?
+        .ok_or("t3_busy")?;
+    let mut rows = load(root)?;
+    let result = f(&mut rows)?;
+    let cutoff = chrono::Utc::now().timestamp() - FINISHED_TTL_SECS;
+    rows.retain(|r| {
+        r.checkpoint.resumed_thread_id.is_none() || r.checkpoint.updated_at_secs >= cutoff
+    });
+    validate(&rows)?;
+    let bytes = serde_json::to_vec(&rows).map_err(|_| UNAVAILABLE)?;
+    if bytes.len() > MAX_BYTES {
+        return Err("t3_checkpoint_capacity");
+    }
+    storage::atomic_private(&root.join(FILE), &bytes).map_err(|_| UNAVAILABLE)?;
+    Ok(result)
+}
+
+pub(crate) fn send_allowed(root: &Path, id: &str) -> Result<bool> {
+    load(root).map(|rows| {
+        !rows.iter().any(|r| {
+            r.originated_here && r.checkpoint.source_thread_id == id && (r.stopping || r.released())
+        })
+    })
+}
+
+fn find<'a>(rows: &'a mut [Record], source: &str, id: &str, epoch: u64) -> Result<&'a mut Record> {
+    rows.iter_mut()
+        .find(|r| r.checkpoint.same(source, id) && r.checkpoint.epoch == epoch)
+        .ok_or(STALE)
+}
+
+fn forget(root: &Path, local: &str, expected: &Record) -> Result<()> {
+    update(root, |rows| {
+        let i = rows.iter().position(|r| r == expected).ok_or(STALE)?;
+        let r = &rows[i];
+        let owner = if r.originated_here {
+            &r.checkpoint.source_node
+        } else {
+            &r.standby
+        };
+        if owner != local
+            || r.stopping
+            || (r.checkpoint.resumed_thread_id.is_none() && (!r.originated_here || r.released()))
+        {
+            return Err("t3_forget_fenced");
+        }
+        rows.remove(i);
+        Ok(())
+    })
+}
+
+// A cancel is a peer checkpoint message, never permission to invoke a local action.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Cancel {
+    source_thread_id: String,
+    epoch: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum Message {
+    Checkpoint(Box<Record>),
+    Cancel { cancel: Cancel },
+}
+
+fn cancel_mirror(rows: &mut Vec<Record>, local: &str, sender: &str, cancel: Cancel) -> Result<()> {
+    let Some(i) = rows
+        .iter()
+        .position(|r| r.checkpoint.same(sender, &cancel.source_thread_id))
+    else {
+        return Ok(());
+    };
+    let r = &rows[i];
+    if r.originated_here
+        || r.standby != local
+        || r.stopping
+        || r.released()
+        || r.checkpoint.epoch > cancel.epoch
+    {
+        return Err(STALE);
+    }
+    rows.remove(i);
+    Ok(())
+}
+
+/// Only the original sender may publish a mirror or release. Only the
+/// designated recipient may return the matching next-epoch receipt.
+fn accept(rows: &mut Vec<Record>, local: &str, sender: &str, mut incoming: Record) -> Result<()> {
+    incoming.checkpoint.sanitize()?;
+    if !incoming.valid() || incoming.stopping || incoming.pending_project.is_some() {
+        return Err(INVALID);
+    }
+    let c = &incoming.checkpoint;
+    let old = rows
+        .iter_mut()
+        .find(|r| r.checkpoint.source_thread_id == c.source_thread_id);
+    if old.as_ref().is_some_and(|r| r.checkpoint.epoch >= c.epoch) {
+        return Err(STALE);
+    }
+    if c.source_node == local && incoming.standby == sender && c.resumed_thread_id.is_some() {
+        let r = old.ok_or(INVALID)?;
+        if !r.originated_here
+            || !r.released()
+            || r.standby != sender
+            || r.checkpoint.source_node != local
+            || r.checkpoint.next()? != c.epoch
+            || r.checkpoint.resumed_thread_id.is_some()
+        {
+            return Err(INVALID);
+        }
+        r.checkpoint.active_node = sender.to_owned();
+        r.checkpoint
+            .resumed_thread_id
+            .clone_from(&c.resumed_thread_id);
+        r.checkpoint.epoch = c.epoch;
+        // Retention starts on receipt, independent of the standby clock.
+        r.checkpoint.updated_at_secs = chrono::Utc::now().timestamp();
+    } else if c.source_node == sender && incoming.standby == local && c.resumed_thread_id.is_none()
+    {
+        incoming.originated_here = false;
+        incoming.checkpoint.auto_failover = false;
+        if let Some(r) = old {
+            if r.originated_here
+                || r.released()
+                || r.standby != local
+                || r.checkpoint.source_node != sender
+            {
+                return Err(INVALID);
+            }
+            if r.checkpoint.repo_remote_url == incoming.checkpoint.repo_remote_url {
+                incoming.checkpoint.auto_failover = r.checkpoint.auto_failover;
+            }
+            *r = incoming;
+        } else {
+            rows.push(incoming);
+        }
+    } else {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
+/// Hold the cross-process lock through launch. Pin the project before crossing
+/// the MCP boundary so an ambiguous outcome can only retry the identical key.
+fn resume(
+    root: &Path,
+    expected: &Record,
+    project: &str,
+    automatic: bool,
+    launch: impl FnOnce(&Checkpoint, &str) -> Option<String>,
+) -> Result<String> {
+    let c = &expected.checkpoint;
+    let epoch = c.next()?;
+    let key = format!("failover:{}:{epoch}", c.source_thread_id);
+    update(root, |rows| {
+        let r = find(rows, &c.source_node, &c.source_thread_id, c.epoch)?;
+        if r.originated_here
+            || r != expected
+            || !r.released()
+            || r.checkpoint.resumed_thread_id.is_some()
+            || (automatic && !r.checkpoint.auto_failover)
+            || r.pending_project.as_deref().is_some_and(|p| p != project)
+        {
+            return Err("t3_resume_fenced");
+        }
+        r.pending_project = Some(project.to_owned());
+        Ok(())
+    })?;
+    update(root, |rows| {
+        let r = find(rows, &c.source_node, &c.source_thread_id, c.epoch)?;
+        if r.pending_project.as_deref() != Some(project) || &r.checkpoint != c {
+            return Err(STALE);
+        }
+        let id = launch(c, &key)
+            .filter(|s| identifier(s))
+            .ok_or("t3_launch_unconfirmed")?;
+        r.checkpoint.epoch = epoch;
+        r.checkpoint.active_node.clone_from(&r.standby);
+        r.checkpoint.resumed_thread_id = Some(id.clone());
+        r.checkpoint.updated_at_secs = chrono::Utc::now().timestamp();
+        r.pending_project = None;
+        Ok(id)
+    })
+}

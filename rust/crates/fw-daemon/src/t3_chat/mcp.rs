@@ -36,8 +36,27 @@ fn send_on_port(
     options: Delivery<'_>,
     token: &SecretValue,
 ) -> Result<Value, Failure> {
+    let mut args = json!({"threadId":thread, "message":message, "mode":options.mode});
+    if let Some(id) = options.request_id {
+        args["clientRequestId"] = json!(id);
+    }
+    let tool = invoke(options.port, token, "t3_thread_send", args)?;
+    receipt(&tool, thread, options.mode).ok_or_else(|| refusal(&tool))
+}
+
+pub(super) fn handoff(dir: &Path, port: u16, name: &str, args: Value) -> Option<Value> {
+    let session = client::LocalClient::open(dir)?;
+    if !super::local_runtime(dir, port) { return None; }
+    let tool = invoke(port, &session.token, name, args).ok()?;
+    if tool.get("isError").is_some_and(|v| v != false) { return None; }
+    if let Some(data) = tool.get("structuredContent") { return Some(data.clone()); }
+    let [only] = tool["content"].as_array()?.as_slice() else { return None; };
+    wire::parse(only["text"].as_str()?.as_bytes())
+}
+
+fn invoke(port: u16, token: &SecretValue, name: &str, args: Value) -> Result<Value, Failure> {
     let deadline = Instant::now() + SEND_TIMEOUT;
-    let mut transport = wire::Transport::new(options.port, token);
+    let mut transport = wire::Transport::new(port, token);
     let initialization = json!({
         "jsonrpc":"2.0", "id":1, "method":"initialize",
         "params":{
@@ -63,17 +82,12 @@ fn send_on_port(
                 deadline,
             )
             .ok_or(Failure::Unavailable)?;
-        let mut args = json!({"threadId":thread, "message":message, "mode":options.mode});
-        if let Some(id) = options.request_id {
-            args["clientRequestId"] = json!(id);
-        }
         let call = json!({
             "jsonrpc":"2.0", "id":2, "method":"tools/call",
-            "params":{"name":"t3_thread_send","arguments":args}
+            "params":{"name":name,"arguments":args}
         });
         // From this point a lost response can mean the turn is already running.
-        let tool = transport.post(call, deadline).ok_or(Failure::Unconfirmed)?;
-        receipt(&tool, thread, options.mode).ok_or_else(|| refusal(&tool))
+        transport.post(call, deadline).ok_or(Failure::Unconfirmed)
     })();
     transport.close(Instant::now() + CLEANUP_TIMEOUT);
     result

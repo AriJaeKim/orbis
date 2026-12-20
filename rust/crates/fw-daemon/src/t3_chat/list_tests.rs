@@ -181,3 +181,43 @@ fn list_projects_intermediate_assistant_outputs_and_detail_includes_traces() {
     assert_eq!(traces[2]["summary"], "Read index.html");
     assert_eq!(traces[3]["summary"], "web/index.html");
 }
+
+#[test]
+fn transfer_discovers_top_level_t3_threads_and_matches_the_local_origin() {
+    let temp = crate::storage::tests::TempDir::new("t3-checkpoint");
+    let root = temp.path();
+    let git = |args: &[&str]| crate::worktrees::handoff_git(root, args).unwrap();
+    git(&["init", "-q", "--initial-branch=topic"]);
+    git(&["remote", "add", "origin", "git@git.example:team/demo.git"]);
+    git(&["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "test"]);
+    let db = list_fixture();
+    db.execute("UPDATE projection_projects SET workspace_root=?1", [root.to_str().unwrap()]).unwrap();
+    db.execute_batch(r#"INSERT INTO orchestration_v2_projection_threads VALUES(
+        'child','Hidden','p','2026-12-14','{"lineage":{"parentThreadId":"main"}}',NULL,NULL);"#).unwrap();
+    let path = root.join("statev2.sqlite");
+    db.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+    let threads = transfer::discover(root).unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0]["source_thread_id"], "mcp:launch:2");
+    let cp = transfer::checkpoint(root,"source.tailnet.example","mcp:launch:2").unwrap();
+    assert_eq!(cp.repo_remote_url,"https://git.example/team/demo");
+    assert_eq!(cp.branch,"topic");
+    assert_eq!(cp.handoff_summary,"Restored");
+    assert!(!cp.auto_failover);
+    assert_eq!(transfer::project(root,&cp.repo_remote_url,None).as_deref(),Some("p"));
+    assert!(transfer::project(root,"https://git.example/team/other",None).is_none());
+    assert_eq!(transfer::project(root,"https://git.example/team/other",Some("p")).as_deref(),Some("p"));
+    assert!(transfer::project(root,&cp.repo_remote_url,Some("missing")).is_none());
+}
+
+#[test]
+fn t3_handoff_deleted_source_is_stopped_but_missing_is_unknown() {
+    let temp = crate::storage::tests::TempDir::new("t3-deleted");
+    let db = list_fixture();
+    db.execute("UPDATE orchestration_v2_projection_threads SET archived_at=1,deleted_at=2", []).unwrap();
+    db.execute("VACUUM INTO ?1", [temp.path().join("statev2.sqlite").to_str().unwrap()]).unwrap();
+    let mut live = LiveServices::new();
+    live.bridge_userdata = Some(temp.path().into());
+    assert_eq!(transfer::stop(&live, "mcp:launch:2"), Some(()));
+    assert_eq!(transfer::stop(&live, "absent"), None);
+}

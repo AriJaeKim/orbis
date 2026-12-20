@@ -193,7 +193,7 @@ pub(crate) fn credential_env(name: &str, port: u16) -> String {
     )
 }
 
-fn request<T: serde::Serialize>(
+pub(crate) fn request<T: serde::Serialize>(
     store: &crate::toggles::ToggleStore,
     endpoint: &PeerEndpoint,
     path: &str,

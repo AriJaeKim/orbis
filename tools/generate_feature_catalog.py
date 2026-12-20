@@ -24,15 +24,13 @@ DOMAINS = {  # Specific prefixes win regardless of order.
         "Browser pairing (origin-bound)": "pairing",
         "Licensing": "license",
         "Secrets request flow": "secrets",
-        "SSE events": "events/stream",
-        "Worktrees": "worktrees",
+        "SSE events": "events/stream", "Worktrees": "worktrees",
         "PR watch & CI logs": "prs",
         "Workspace files & Git": "workspace",
         "Fleet & dashboard": "fleet dashboard live",
         "Import & export": "import export",
         "Standalone cutover": "standalone cutover",
-        "Preview": "preview",
-        "Attachments & transcription": "attachments transcribe",
+        "Preview": "preview", "Attachments & transcription": "attachments transcribe",
         "Local thread images": "media",
         "Feature requests & backlog": "feature-requests backlog",
         "Runtime switches & capabilities": "toggles capabilities",
@@ -41,19 +39,15 @@ DOMAINS = {  # Specific prefixes win regardless of order.
         "Auto-delegation & resource guards": "auto delegates",
         "Prompt router, steering & queue": "prompt orchestrator clarify adhoc",
         "Dispatch evaluation & ledger": "dispatch",
-        "Model drift": "models/drift",
-        "Custom cores": "cores",
+        "Model drift": "models/drift", "Custom cores": "cores",
         "Multi-provider adapters & models": "providers models local-llm",
-        "Custom harnesses": "harness harnesses",
-        "Polymath Packs": "packs",
+        "Custom harnesses": "harness harnesses", "Polymath Packs": "packs",
         "Schedules": "schedules fw-schedules",
         "24/7 improvement loops": "loops",
         "Coach lessons (L2.5)": "coach",
         "T3 SQLite reads & CLI delivery": "t3 integrations/t3",
-        "Threads & output": "thread threads thread-output",
-        "Wake delivery": "wake",
-        "MCP servers": "mcp",
-        "Experiments": "experiments",
+        "Threads & output": "thread threads thread-output", "Wake delivery": "wake",
+        "MCP servers": "mcp", "Experiments": "experiments",
     },
     ECONOMICS: {
         "Usage meters & token economics": "token-economics",
@@ -140,6 +134,9 @@ def evidence(settings, tools):
         *(("web/assets/peer_nodes.js", f"V1_ROUTES.{route}")
           for route in ("postPeers", "postDelegates", "getDelegates", "postPeersPairingCode")),
         ("rust/crates/fw-daemon/src/http/peers.rs", "shared_projects("),
+        ("rust/crates/fw-daemon/src/http/peers.rs", "t3_handoff::receive("),
+        ("rust/crates/fw-daemon/src/t3_handoff/runtime.rs", "transfer::launch("),
+        ("web/assets/peer_nodes.js", "Resume in T3 here"),
         ("rust/crates/fw-daemon/src/workload_balancer/linked.rs", "tailnet_dispatch::result("),
         ("rust/crates/fw-daemon/src/workload_balancer.rs", "PeerCache::restore("),
         ("rust/crates/fw-daemon/src/workload_balancer/linked/persistence.rs", "peer_links::save("),
@@ -163,6 +160,7 @@ def evidence(settings, tools):
         "Full Fleet with mesh preference also supports implicit auto placement. "
         "Reciprocal per-peer Schedules opt-in enables fenced schedule and backlog takeover after drain or lease expiry. "
         "Choose shared projects on the receiver. Send read-only tasks or view results on its peer card. "
+        "Mirror a T3 thread to one standby. Cancel before stopping. After release, resume manually or opt in to auto-resume. Forget finished checkpoints or let them expire after 30 days. "
         "On disconnect, web and Android try saved peers. Use the banner to switch back. See [peer setup](PEER_NODES.md)."
     )
     receipt_wiring = (

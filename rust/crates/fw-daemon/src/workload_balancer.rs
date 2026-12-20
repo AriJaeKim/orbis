@@ -82,7 +82,7 @@ impl Default for BalancePolicy {
     }
 }
 
-fn tailnet_name(name: &str) -> bool {
+pub(crate) fn tailnet_name(name: &str) -> bool {
     name.ends_with(".ts.net")
         && name == name.to_ascii_lowercase()
         && name.parse::<TailnetHost>().is_ok()
