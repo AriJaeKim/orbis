@@ -275,9 +275,17 @@
         ? "Native thread clear requires confirmation and preserves the handoff summary."
         : "Clear is disabled for t3:* threads (only native orbis:* threads can be cleared here).";
     }
+    function invalidateBookmark(msg) {
+      clearRestorePrompt(); bookmarkStale = true; latestBookmark = null; loadedBookmarkSha = "";
+      bookmarkInfo.textContent = msg; bookmarkPreview.textContent = "";
+      if (!dirty.restore) restoreShaInput.value = ""; restoreBtn.disabled = true;
+    }
     function renderHealth(health, profile) {
       const rt = health?.runtime || profile?.runtime || {};
       latestHealthSha = typeof rt.last_bookmark_sha === "string" ? rt.last_bookmark_sha.trim() : "";
+      if (latestHealthSha && loadedBookmarkSha && latestHealthSha !== loadedBookmarkSha) {
+        invalidateBookmark("Bookmark changed for " + current.key + " · reload required.");
+      }
       const mlExcluded = profile?.bindings?.ml_claude_excluded === true
         || health?.bindings?.ml_claude_excluded === true;
       mlBadge.hidden = !mlExcluded;
@@ -373,7 +381,7 @@
         renderBookmark(bookmark, {skipRestoreSha: preserveDrafts && dirty.restore});
         if (current.kind === "orbis" && !(preserveDrafts && dirty.clear)) clearLastMsg.value = lastNativeMsgId(nativeThread, current.nativeId);
         threadLoaded = true; loadedKey = targetKey;
-        setControlsDisabled(keyInput.value.trim() !== targetKey);
+        setControlsDisabled(!keyMatches());
         return "Loaded lifecycle state for " + targetKey;
       } catch (err) {
         if (seq === loadSeq && !fromForm && activeThreadId() !== liveActive) return loadAll({reset: true});
@@ -381,7 +389,7 @@
           resetThreadState();
           if (isConflict(err)) {
             surfacePolicyError(err); canResetConflict = true; loadedKey = targetKey;
-            resetBtn.disabled = keyInput.value.trim() !== targetKey;
+            resetBtn.disabled = !resetMatches();
           }
         }
         throw err;
@@ -449,9 +457,7 @@
       });
       if (!isObj(cleared?.thread) || cleared.thread.id !== nativeId) throw new Error("Invalid daemon clear response");
       host.__fwApplyClearedThread?.(nativeId, cleared);
-      clearRestorePrompt(); bookmarkStale = true; latestBookmark = null; loadedBookmarkSha = "";
-      bookmarkInfo.textContent = "Cleared " + targetKey + " · reload required."; bookmarkPreview.textContent = "";
-      if (!dirty.restore) restoreShaInput.value = ""; restoreBtn.disabled = true;
+      invalidateBookmark("Cleared " + targetKey + " · reload required.");
       clearLastMsg.value = clearHandoff.value = ""; dirty.clear = false;
       try { await loadAll({reset: false}); return "Cleared " + targetKey; }
       catch (err) { return "Cleared " + targetKey + " (reload failed: " + err.message + ")"; }
@@ -475,7 +481,7 @@
       const msg = await refreshHealth("Restored bookmark for " + targetKey, latestProfile, activeBefore);
       if (seq !== loadSeq || isSwitched(activeBefore, targetKey)) return msg;
       if (latestHealthSha && latestHealthSha !== nextSha) {
-        clearRestorePrompt();
+        invalidateBookmark("Bookmark changed for " + targetKey + " · reload required.");
         try { await loadAll({reset: false}); return "Bookmark changed during restore for " + targetKey + "; reloaded"; }
         catch (err) { return "Bookmark changed during restore for " + targetKey + " (reload failed: " + err.message + ")"; }
       }
