@@ -1,18 +1,12 @@
 """Generate the Orbis feature catalog from public source declarations."""
 from collections import defaultdict
 from pathlib import Path
-import re
-import sys
-
-# Isolated script execution (-I) omits the repository from sys.path.
+import re, sys
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import feature_reality, generate_architecture_map as atlas
-
-ROOT = atlas.ROOT
-OUTPUT = ROOT / "docs/FEATURE_CATALOG.md"
-DAEMON = atlas.CRATES / "fw-daemon/src"
-DESKTOP = ROOT / "desktop/src"
+ROOT, OUTPUT = atlas.ROOT, atlas.ROOT / "docs/FEATURE_CATALOG.md"
+DAEMON, DESKTOP = atlas.CRATES / "fw-daemon/src", atlas.ROOT / "desktop/src"
 codes, table = atlas.codes, atlas.table
 
 PLATFORM = "Core Platform & Control Plane"
@@ -149,8 +143,9 @@ def evidence(settings, tools):
         ("rust/crates/fw-daemon/src/delegate_placement.rs", "filtered_snapshot("),
         ("rust/crates/fw-daemon/src/http/session_routes.rs", "extend_delegates("),
     )
-    wired = all(token in atlas.read(ROOT / path) for path, token in peer_wiring)
-    peer_status = "Live & Wired" if wired else "Partially Wired / Drifted"
+    peer_status = "Live & Wired" if all(
+        t in atlas.read(ROOT / p) for p, t in peer_wiring
+    ) else "Partially Wired / Drifted"
     details[ROUTING].append(
         f"**Peer computers** \u00b7 {peer_status}. Open Parallel Work Lanes, then Peer computers. "
         "Choose providers and generate a single-use code under Settings > Peer Nodes. Enter the private HTTPS address and code or Orbis login "
