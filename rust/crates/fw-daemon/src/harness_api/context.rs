@@ -553,9 +553,9 @@ pub(crate) fn recorded_history(
             && !(effective.auto_restore_enabled && crate::threads::bookmark::bookmark_restore_state(&profile, verified.as_ref()).needs_restore)
             && ((!effective.auto_clear_enabled && !effective.auto_compact_enabled)
                 || history.is_empty())
-            // The short web history is untrusted role/content only. Rebuild from
-            // storage for pins, even when no lifecycle action is pending.
-            && !history.iter().any(pinned)
+            // Short web history can omit protected messages. Rebuild from storage
+            // for pins and system instructions even when lifecycle actions are off.
+            && !history.iter().any(|m| pinned(m) || m.role == "system")
             && !history.iter().any(receipts::is_output)
             && !raw_prompt.starts_with("/receipt ")
         {

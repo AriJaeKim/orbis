@@ -338,6 +338,7 @@ fn accept(rows: &mut Vec<Record>, local: &str, sender: &str, mut incoming: Recor
             if r.checkpoint.repo_remote_url == incoming.checkpoint.repo_remote_url {
                 incoming.checkpoint.auto_failover = r.checkpoint.auto_failover;
             }
+            incoming.checkpoint.ml_tainted |= r.checkpoint.ml_tainted;
             *r = incoming;
         } else {
             rows.push(incoming);
@@ -409,7 +410,11 @@ pub(crate) fn reconcile_profiles(root: &Path, store: &crate::threads::ThreadStor
             let id = c.resumed_thread_id.as_deref().ok_or(INVALID)?;
             let receipt = c.bookmark_sha256.as_deref().zip(c.generation);
             match store.reconcile_takeover(id, receipt, t3_chat::transfer::excluded(c)) {
-                Ok(()) => r.profile_pending = false,
+                Ok(()) => {
+                    // Retain the receipt from when it first becomes deliverable.
+                    r.checkpoint.updated_at_secs = chrono::Utc::now().timestamp();
+                    r.profile_pending = false;
+                }
                 Err(e) => eprintln!("warning: takeover profile reconciliation deferred: {e}"),
             }
         }

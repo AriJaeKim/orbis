@@ -355,8 +355,9 @@ fn persisted_pin_preserves_system_role_with_lifecycle_off() {
     assert!(history[1].pinned && history[1].content == "keep tests");
 }
 
-#[test]
-fn auto_fallback_retains_persisted_pin_with_clear_and_compaction_off() {
+fn fallback_after_restore<const N: usize>(
+    turns: [(&str, String, Option<serde_json::Value>); N],
+) -> Vec<ChatMessage> {
     use crate::threads::{NewThread, NewMessage};
     let dir = crate::storage::tests::TempDir::new("fallback-off");
     let (source, save) = source(&dir, 4096);
@@ -381,22 +382,38 @@ fn auto_fallback_retains_persisted_pin_with_clear_and_compaction_off() {
         let mut pending = None;
         history(&mut pending);
         pending.unwrap().commit(&store).unwrap();
-        for (content, meta) in [
-            ("keep branch".into(), Some(json!({"pinned":true}))),
-            ("keep tests".into(), Some(json!({"protected":true}))),
-            ("old ".repeat(2500), None),
-        ] {
+        for (role, content, meta) in turns {
             store.append_message_with_metadata(&source.id, NewMessage {
-                id: None, role: "assistant".into(), content, finish_reason: None, partial: false,
+                id: None, role: role.into(), content, finish_reason: None, partial: false,
             }, meta, fixed_now()).unwrap();
         }
-        req.history = history(&mut None).expect("pins require persisted history");
+        req.history = history(&mut None).expect("protected turns require persisted history");
     }
     source.prepare(&mut req, &mut context(true).policy).unwrap();
-    assert_eq!(req.history.len(), 3);
-    assert!(req.history[0].pinned && req.history[0].content == "keep branch");
-    assert!(req.history[1].pinned && req.history[1].content == "keep tests");
-    assert!(req.history[2].verified_handoff);
+    req.history
+}
+
+#[test]
+fn unpinned_system_survives_large_reply_after_bookmark_consumption() {
+    let history = fallback_after_restore([
+        ("system", "Keep the release on hold".into(), None),
+        ("assistant", "x".repeat(13 * 1024), None),
+    ]);
+    assert_eq!(history[0], ChatMessage::system("Keep the release on hold"));
+    assert!(history.iter().all(|m| !m.pinned));
+}
+
+#[test]
+fn auto_fallback_retains_persisted_pin_with_clear_and_compaction_off() {
+    let history = fallback_after_restore([
+        ("assistant", "keep branch".into(), Some(json!({"pinned":true}))),
+        ("assistant", "keep tests".into(), Some(json!({"protected":true}))),
+        ("assistant", "old ".repeat(2500), None),
+    ]);
+    assert_eq!(history.len(), 3);
+    assert!(history[0].pinned && history[0].content == "keep branch");
+    assert!(history[1].pinned && history[1].content == "keep tests");
+    assert!(history[2].verified_handoff);
 }
 
 #[test]

@@ -54,6 +54,98 @@ fn reopen_retries_failed_profile_without_relaunch_or_duplicate_revision() {
 }
 
 #[test]
+fn delayed_profile_recovery_restarts_receipt_retention_for_source() {
+    let standby = TempDir::new("delayed-profile");
+    let root = standby.path();
+    let mut source = release();
+    source.originated_here = true;
+    source.checkpoint.ml_tainted = true;
+    let mut pending = source.clone();
+    pending.originated_here = false;
+    pending.profile_pending = true;
+    pending.checkpoint.epoch += 1;
+    pending.checkpoint.active_node = B.into();
+    pending.checkpoint.resumed_thread_id = Some("continued".into());
+    let now = chrono::Utc::now().timestamp();
+    pending.checkpoint.updated_at_secs = now - FINISHED_TTL_SECS - 86_400;
+    persist(root, pending);
+
+    ThreadStore::open(root).unwrap();
+    let mut rows = load(root).unwrap();
+    assert_eq!(rows.len(), 1);
+    let receipt = rows.remove(0);
+    assert!(!receipt.profile_pending);
+    assert!(receipt.checkpoint.updated_at_secs >= now);
+    let mut primary = vec![source];
+    accept(&mut primary, A, B, receipt).unwrap();
+    assert_eq!(primary[0].checkpoint.resumed_thread_id.as_deref(), Some("continued"));
+}
+
+#[test]
+fn mirrored_ml_restriction_survives_clean_refresh_drain_and_standby_update() {
+    use crate::worktrees::tests::{TempGitFixture, run_test_git};
+    let git = TempGitFixture::new("mirror-restriction");
+    run_test_git(&git.repo, &["remote", "add", "origin", "git@git.example:team/demo.git"]);
+    let root = git.base.as_path();
+    let db = rusqlite::Connection::open(root.join("statev2.sqlite")).unwrap();
+    db.execute_batch(r#"
+        CREATE TABLE projection_projects(project_id,workspace_root,archived_at,deleted_at);
+        CREATE TABLE orchestration_v2_projection_threads(thread_id,title,project_id,payload_json,archived_at,deleted_at);
+        INSERT INTO orchestration_v2_projection_threads VALUES ('mcp:launch:example','Tests','p','{}',NULL,NULL);
+        CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,role,created_at,payload_json);
+        INSERT INTO orchestration_v2_projection_messages VALUES (1,'mcp:launch:example','assistant',1,'{"text":"Review embeddings"}');
+        CREATE TABLE orchestration_v2_projection_runs(thread_id,completed_at);
+        CREATE TABLE orchestration_v2_projection_subagents(thread_id,completed_at);
+    "#).unwrap();
+    db.execute("INSERT INTO projection_projects VALUES ('p',?1,NULL,NULL)", [git.repo.to_str().unwrap()]).unwrap();
+    let mut live = crate::live_routes::LiveServices::new();
+    live.daemon_dir = Some(root.into());
+    live.bridge_userdata = Some(root.into());
+    let mut initial = record();
+    initial.originated_here = true;
+    persist(root, initial.clone());
+    let restricted = runtime::refresh(&live, &initial).unwrap();
+    assert!(restricted.checkpoint.ml_tainted);
+    let standby = TempDir::new("mirror-standby");
+    update(standby.path(), |rows| accept(rows, B, A, restricted.clone())).unwrap();
+
+    db.execute_batch(r#"INSERT INTO orchestration_v2_projection_messages VALUES
+        (2,'mcp:launch:example','assistant',2,'{"text":"Tests passed"}');"#).unwrap();
+    let clean = runtime::refresh(&live, &restricted).unwrap();
+    assert_eq!(clean.checkpoint.handoff_summary, "Tests passed");
+    assert!(clean.checkpoint.ml_tainted);
+    let input: ThreadBookmarkSaveRequest =
+        serde_json::from_value(serde_json::json!({"summary":"Run checks"})).unwrap();
+    ThreadStore::open(root).unwrap().save_bookmark(
+        &ThreadKey::parse("t3:mcp:launch:example").unwrap(), input.into(), chrono::Utc::now(),
+    ).unwrap();
+    // Stage the active projection, then complete the drain after local archival.
+    let expired = Some(std::time::Instant::now());
+    assert!(matches!(runtime::drain_local(&live, root, &clean, expired), Err("t3_drain_deferred")));
+    let staged = load(root).unwrap().remove(0);
+    assert_eq!(staged.checkpoint.handoff_summary, "Run checks");
+    assert!(staged.checkpoint.ml_tainted);
+    db.execute_batch("UPDATE orchestration_v2_projection_threads SET archived_at=1").unwrap();
+    let mut grant = runtime::drain_local(&live, root, &staged, None).unwrap();
+    assert!(grant.checkpoint.ml_tainted);
+
+    // A legacy source may still send a clean release to a restricted standby.
+    grant.checkpoint.ml_tainted = false;
+    update(standby.path(), |rows| accept(rows, B, A, grant)).unwrap();
+    let received = load(standby.path()).unwrap().remove(0);
+    assert!(received.checkpoint.ml_tainted);
+    resume(standby.path(), &received, "project", false, |checkpoint, key| {
+        let args = launch_args("project", checkpoint, key);
+        assert_eq!(args["modelSelection"]["instanceId"], "codex");
+        assert_eq!(args["modelSelection"]["model"], crate::dispatch_eval::ASTRA_MODEL);
+        Ok("continued".into())
+    }).unwrap();
+    let profile = ThreadStore::open(standby.path()).unwrap()
+        .thread_profile(&ThreadKey::parse("t3:continued").unwrap()).unwrap();
+    assert_eq!(profile.bindings.ml_claude_excluded, Some(true));
+}
+
+#[test]
 fn archived_cached_checkpoint_refreshes_exclusion_before_takeover() {
     let source = TempDir::new("archived-source");
     let root = source.path();
