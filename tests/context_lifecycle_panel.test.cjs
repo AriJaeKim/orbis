@@ -535,3 +535,57 @@ test("background refresh preserves dirty profile, bookmark, and handoff drafts u
   assert.equal(clearMsg.value, "");
   assert.equal(clearHandoff.value, "");
 });
+
+test("POST /restore syncs bookmark status to Restored/current and clears stale prompt on 409 conflict", async () => {
+  let restoreAttempt = 0;
+  const panel = await openPanel((path, method) => {
+    if (path.endsWith("/profile")) return baseProfile("orbis:thr-restore");
+    if (path.endsWith("/health")) return baseHealth("orbis:thr-restore", {pct: 52});
+    if (path.endsWith("/bookmark") && method === "GET") return baseBookmark("orbis:thr-restore", "sha123456789abc");
+    if (path.endsWith("/restore") && method === "POST") {
+      restoreAttempt++;
+      if (restoreAttempt === 1) {
+        return {
+          schema_version: 2,
+          thread_key: "orbis:thr-restore",
+          generation: 1,
+          content_sha256: "sha123456789abc",
+          bookmark: {generation: 1, summary: "Current state", content_sha256: "sha123456789abc"},
+          paths: {markdown_path: "sessions/bookmarks/orbis:thr-restore.md"},
+          restore_prompt: "RESTORE PROMPT V1",
+        };
+      }
+      return {
+        __status: 409,
+        data: {error: {code: "bookmark_sha_mismatch", message: "Bookmark changed since load"}},
+      };
+    }
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "orbis:thr-restore"});
+  await panel.refresh();
+
+  const bmInfo = panel.findAll(n => n.tag === "p" && n.textContent.includes("sha123456789"))[0];
+  const bmPreview = panel.findAll(n => n.tag === "pre" && n.textContent.includes("Current state"))[0];
+  const copyBtn = panel.findAll(n => n.textContent === "Copy restore prompt")[0];
+  assert.ok(bmInfo && bmPreview);
+  assert.match(bmInfo.textContent, /Needs restore/);
+  assert.equal(copyBtn.disabled, true);
+
+  // 1) Successful POST /restore -> immediately flips status to Restored/current, preserves SHA and summary
+  panel.forms[5].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.match(bmInfo.textContent, /Restored\/current/);
+  assert.doesNotMatch(bmInfo.textContent, /Needs restore/);
+  assert.match(bmInfo.textContent, /SHA sha123456789/);
+  assert.match(bmPreview.textContent, /Current state/);
+  const restorePre = panel.findAll(n => n.tag === "pre" && n.textContent === "RESTORE PROMPT V1")[0];
+  assert.ok(restorePre);
+  assert.equal(copyBtn.disabled, false);
+
+  // 2) Subsequent POST /restore returning HTTP 409 -> clears stale restore prompt and disables copy button
+  panel.forms[5].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.match(panel.status(), /HTTP 409/);
+  assert.equal(restorePre.textContent, "");
+  assert.equal(copyBtn.disabled, true);
+});

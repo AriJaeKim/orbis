@@ -72,9 +72,8 @@
     return select;
   }
   function fieldWrap(labelText, control, fieldName) {
-    const label = el("label", labelText);
+    const label = el("label", labelText), tag = el("span", "", "setting-desc");
     if (fieldName) label.dataset.field = fieldName;
-    const tag = el("span", "", "setting-desc");
     label.append(" ", tag, control);
     return {label, tag, control};
   }
@@ -84,11 +83,11 @@
     form.append(...tail);
     return form;
   }
-  function makeSection(title, ...nodes) {
-    const section = el("section");
-    section.append(el("strong", title), ...nodes);
-    return section;
-  }
+  const makeSection = (title, ...nodes) => {
+    const s = el("section");
+    s.append(el("strong", title), ...nodes);
+    return s;
+  };
   const fmtPct = v => v == null ? "—" : v + "%";
   const fmtCount = v => v == null ? "—" : String(v);
   const splitList = raw => String(raw || "").split(/\r?\n|,/).map(s => s.trim()).filter(Boolean);
@@ -111,19 +110,14 @@
 
   mount("contextLifecyclePanel", async (content, run) => {
     const { v1Route } = await import("./generated/v1-routes.js");
-    let current = parseThreadKey(initialThreadKey()), latestProfile = null;
+    let current = parseThreadKey(initialThreadKey()), latestProfile = null, latestBookmark = null;
     let threadLoaded = false, loadedKey = null, loadedBookmarkSha = "", loadSeq = 0;
     const dirty = {profile: false, bookmark: false, clear: false, restore: false};
     const bindDirty = (group, ...nodes) => {
-      for (const node of nodes) {
-        node.addEventListener("input", () => { dirty[group] = true; });
-        node.addEventListener("change", () => { dirty[group] = true; });
-      }
+      const mark = () => { dirty[group] = true; };
+      for (const node of nodes) { node.addEventListener("input", mark); node.addEventListener("change", mark); }
     };
-    const onSubmit = (form, fn) => form.addEventListener("submit", ev => {
-      ev.preventDefault();
-      run(fn);
-    });
+    const onSubmit = (form, fn) => form.addEventListener("submit", ev => { ev.preventDefault(); run(fn); });
     const requireLoaded = () => {
       if (!threadLoaded || !current) throw new Error("Load a thread before modifying lifecycle state");
     };
@@ -272,7 +266,7 @@
     }
     function resetThreadState() {
       threadLoaded = false;
-      loadedKey = latestProfile = null;
+      loadedKey = latestProfile = latestBookmark = null;
       loadedBookmarkSha = "";
       dirty.profile = dirty.bookmark = dirty.clear = dirty.restore = false;
       profileError.hidden = mlBadge.hidden = idleInput.hidden = true;
@@ -291,8 +285,7 @@
       }
       evalOutput.textContent = "No evaluation run yet.";
       bookmarkInfo.textContent = "No bookmark loaded.";
-      bookmarkPreview.textContent = "";
-      bookmarkSummary.value = bookmarkGoals.value = bookmarkNext.value = "";
+      bookmarkPreview.textContent = bookmarkSummary.value = bookmarkGoals.value = bookmarkNext.value = "";
       clearLastMsg.value = clearHandoff.value = restoreShaInput.value = "";
       setControlsDisabled(true);
     }
@@ -344,6 +337,7 @@
       }
     }
     function renderBookmark(data, {defaultNeedsRestore = false, skipRestoreSha = false} = {}) {
+      latestBookmark = data?.bookmark ? data : null;
       const bm = data?.bookmark, sha = data?.content_sha256 || bm?.content_sha256 || "";
       if (loadedBookmarkSha && sha !== loadedBookmarkSha) clearRestorePrompt();
       loadedBookmarkSha = sha;
@@ -475,10 +469,20 @@
     });
     onSubmit(restoreForm, async () => {
       requireLoaded();
-      const expectedSha = restoreShaInput.value.trim();
-      const body = expectedSha ? {expected_sha256: expectedSha} : {};
-      const bundle = await request(v1Route("postThreadsIdRestore", current.key), "POST", body);
+      const sha = restoreShaInput.value.trim();
+      let bundle;
+      try {
+        bundle = await request(v1Route("postThreadsIdRestore", current.key), "POST",
+          sha ? {expected_sha256: sha} : {});
+      } catch (err) {
+        clearRestorePrompt();
+        throw err;
+      }
       dirty.restore = false;
+      if (bundle.bookmark || latestBookmark?.bookmark) {
+        renderBookmark({...latestBookmark, ...bundle,
+          bookmark: bundle.bookmark || latestBookmark.bookmark, restore_state: {needs_restore: false}});
+      }
       restorePromptBox.textContent = bundle.restore_prompt || "";
       copyPromptBtn.disabled = !restorePromptBox.textContent;
       await refreshHealth();

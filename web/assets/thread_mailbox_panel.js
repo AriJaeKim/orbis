@@ -9,6 +9,9 @@
   const CLAUDE_WORDS = new Set([
     "claude", "claudeagent", "claudecode", "anthropic", "opus", "sonnet", "haiku", "fable",
   ]);
+  const CODEX_ML_PROVIDERS = new Set(["codex", "codex_2", "openai", "openai codex"]);
+  const AGY_ML_PROVIDERS = new Set(["agy", "antigravity", "gemini"]);
+  const THREAD_SUMMARY_CAP = 250, T3_THREADS_CAP = 100, DELEGATES_CAP = 200;
   const encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
 
   function utf8Bytes(text) {
@@ -24,9 +27,9 @@
   }
 
   function isClaudeText(text) {
-    const raw = String(text || "").toLowerCase();
-    if (!raw) return false;
-    return raw.split(/[^a-z]+/).some(word => CLAUDE_WORDS.has(word));
+    const raw = String(text || "").replace(/([a-z])([A-Z])/g, "$1 $2")
+      .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").toLowerCase();
+    return Boolean(raw) && raw.split(/[^a-z]+/).some(word => CLAUDE_WORDS.has(word));
   }
 
   function isClaudeRecipient(entry) {
@@ -36,10 +39,21 @@
       || isClaudeText(entry.model) || isClaudeText(entry.label);
   }
 
-  function badge(text) {
-    const span = el("span", "[" + text + "]", "setting-desc");
-    return span;
+  function verifiedBinding(provider, model) {
+    const p = String(provider || "").trim().toLowerCase(), m = String(model || "");
+    if (CODEX_ML_PROVIDERS.has(p)) return m === "gpt-6.3-astra";
+    if (AGY_ML_PROVIDERS.has(p)) return m === "gemini-4-neon";
+    return false;
   }
+
+  function isCompletePage(res, items, cap) {
+    if (!res || !Array.isArray(items) || res.has_more === true) return false;
+    if (res.next_cursor != null && String(res.next_cursor).trim() !== "") return false;
+    if (res.next_offset != null && String(res.next_offset).trim() !== "") return false;
+    return !(items.length >= cap && res.has_more !== false);
+  }
+
+  const badge = text => el("span", "[" + text + "]", "setting-desc");
 
   function fieldWrap(labelText, control) {
     const label = el("label", labelText);
@@ -90,14 +104,8 @@
     const { V1_ROUTES } = await import("./generated/v1-routes.js");
     const { v1Route } = await import("./generated/v1-routes.js");
 
-    let cursor = 0;
-    let toFilter = "";
-    let includeRefused = false;
-    let senderMlExcluded = false;
-    let replyMlTainted = false;
-    let directoryVerified = false;
-    let viewGen = 0;
-    let recipients = [];
+    let cursor = 0, toFilter = "", includeRefused = false, senderMlExcluded = false;
+    let replyMlTainted = false, directoryVerified = false, viewGen = 0, recipients = [];
     const recipientMap = new Map();
     const messageById = new Map();
     const currentActiveThreadId = () =>
@@ -206,10 +214,7 @@
     }
 
     function isVerifiedNonClaudeEntry(entry) {
-      if (!entry || isClaudeRecipient(entry)) return false;
-      const provider = String(entry.provider || "").trim();
-      const model = String(entry.model || "").trim();
-      return provider === "t3" ? Boolean(model) : Boolean(provider || model);
+      return Boolean(entry && !isClaudeRecipient(entry) && verifiedBinding(entry.provider, entry.model));
     }
 
     function isVerifiedNonClaudeAddress(addr) {
@@ -303,11 +308,10 @@
         request(V1_ROUTES.getDelegates).catch(() => null),
         request(v1Route("getThreadsIdProfile", "orbis:main-console")).catch(() => null),
       ]);
-      directoryVerified = Boolean(
-        threadsRes && Array.isArray(threadsRes.threads)
-        && t3Res && Array.isArray(t3Res.threads)
-        && delRes && Array.isArray(delRes.delegates || delRes.items)
-      );
+      const delItems = delRes?.delegates || delRes?.items;
+      directoryVerified = isCompletePage(threadsRes, threadsRes?.threads, THREAD_SUMMARY_CAP)
+        && isCompletePage(t3Res, t3Res?.threads, T3_THREADS_CAP)
+        && isCompletePage(delRes, delItems, DELEGATES_CAP);
       senderMlExcluded = !profileRes || profileRes?.bindings?.ml_claude_excluded === true;
       const addEntry = (item, prefix, provider) => {
         const addr = item.id.startsWith(prefix) ? item.id : prefix + item.id;
@@ -324,9 +328,9 @@
         if (t?.id && t.source !== "t3" && t.source !== "delegate") addEntry(t, "orbis:");
       }
       for (const t of t3Res?.threads || []) {
-        if (t?.id) addEntry(t, "t3:", "t3");
+        if (t?.id) addEntry(t, "t3:");
       }
-      for (const d of delRes?.delegates || delRes?.items || []) {
+      for (const d of delItems || []) {
         if (d?.id) addEntry({...d, title: ""}, "delegate:");
       }
       recipients = list;
@@ -445,6 +449,9 @@
         const known = resolveRecipient(target);
         if (tainted && ((known && isClaudeRecipient(known)) || isClaudeText(target))) {
           throw new Error("Claude-bound recipient is disabled for ML-tainted messages");
+        }
+        if (tainted && !directoryVerified && !target.includes(":")) {
+          throw new Error("Directory incomplete; use an explicit recipient address for ML-tainted messages");
         }
         const payload = {
           to: target,

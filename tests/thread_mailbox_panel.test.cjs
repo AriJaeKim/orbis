@@ -684,3 +684,171 @@ test("matches daemon canonical_recipient and address_matches parity for bare del
   assert.doesNotMatch(col3Text, /Secret ML Weights/);
   assert.match(col3Text, /ML-tainted payload withheld/);
 });
+
+test("enforces exact daemon verified_binding allowlist (rejects missing model, unapproved pairs, and T3 without provider)", async () => {
+  const panel = await openMailbox(path => {
+    if (path.startsWith("/v1/threads?view=summary")) {
+      return {
+        schema_version: 1,
+        has_more: false,
+        next_cursor: null,
+        threads: [
+          {id: "codex-astra", title: "Codex Astra", provider: "codex", model: "gpt-6.3-astra"},
+          {id: "codex2-astra", title: "Codex2 Astra", provider: "codex_2", model: "gpt-6.3-astra"},
+          {id: "agy-neon", title: "Neon", provider: "antigravity", model: "gemini-4-neon"},
+          {id: "missing-model", title: "Missing Model", provider: "codex", model: ""},
+          {id: "unapproved-model", title: "Codex Sol", provider: "codex", model: "gpt-6.2-sol"},
+          {id: "unknown-provider", title: "Unknown Prov", provider: "custom-llm", model: "gpt-6.3-astra"},
+          {id: "cross-family", title: "Mismatch", provider: "codex", model: "gemini-4-neon"},
+        ],
+      };
+    }
+    if (path === "/v1/integrations/t3/threads") {
+      return {
+        threads: [
+          {id: "mcp:launch:no-prov", title: "T3 No Provider", model: "gemini-4-neon"},
+          {id: "mcp:launch:verified", title: "T3 Verified", provider: "gemini", model: "gemini-4-neon"},
+        ],
+        next_offset: null,
+      };
+    }
+    if (path === "/v1/delegates") return {delegates: []};
+    if (path.endsWith("/profile")) return {bindings: {ml_claude_excluded: false}};
+    if (path.startsWith("/v1/messages?")) {
+      return {
+        schema_version: 1, latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
+        messages: [{
+          id: "msg-secret", seq: 1, ts: "2026-12-20T00:00:00Z", from: "orbis:codex-astra", to: "orbis:codex-astra",
+          kind: "handoff", urgency: "steer", subject: "Approved ML Payload", body: "Verified vector dump",
+          ml_tainted: true, state: "queued",
+        }],
+      };
+    }
+    throw new Error("Unexpected: " + path);
+  }, {activeThreadId: "codex-astra"});
+  await panel.refresh();
+
+  const toFilter = panel.findAll(n => n.name === "to")[0];
+  const checkFilter = async value => {
+    toFilter.value = value;
+    panel.forms[0].listeners.submit({preventDefault() {}});
+    await new Promise(r => setImmediate(r));
+    return panel.findAll(() => true).map(n => n.textContent).join("\n");
+  };
+
+  for (const unverified of [
+    "orbis:missing-model",
+    "orbis:unapproved-model",
+    "orbis:unknown-provider",
+    "orbis:cross-family",
+    "t3:mcp:launch:no-prov",
+  ]) {
+    const text = await checkFilter(unverified);
+    assert.doesNotMatch(text, /Approved ML Payload/, unverified + " must withhold ml_tainted payload");
+    assert.match(text, /ML-tainted payload withheld/, unverified + " must show withheld notice");
+  }
+
+  for (const approved of [
+    "orbis:codex-astra",
+    "orbis:codex2-astra",
+    "orbis:agy-neon",
+    "t3:mcp:launch:verified",
+  ]) {
+    const text = await checkFilter(approved);
+    assert.match(text, /Approved ML Payload/, approved + " should render approved ml_tainted payload");
+    assert.doesNotMatch(text, /ML-tainted payload withheld/, approved + " should not withhold");
+  }
+});
+
+test("fails closed when any directory source is paginated or truncated (has_more, next_cursor, next_offset, or cap hit)", async () => {
+  const taintedMsg = () => ({
+    schema_version: 1, latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
+    messages: [{
+      id: "msg-ml-page", seq: 1, ts: "2026-12-20T00:00:00Z", from: "delegate:worker-1", to: "delegate:worker-1",
+      kind: "handoff", urgency: "steer", subject: "Secret Truncated ML", body: "Hidden weights",
+      ml_tainted: true, state: "queued",
+    }],
+  });
+
+  const cases = [
+    {
+      name: "threads has_more true",
+      threads: {schema_version: 1, threads: [{id: "codex-main", provider: "codex", model: "gpt-6.3-astra"}], has_more: true, next_cursor: "0001"},
+      t3: {threads: [], next_offset: null},
+      delegates: {delegates: [{id: "worker-1", provider: "codex", model: "gpt-6.3-astra"}]},
+    },
+    {
+      name: "delegates has_more true with matching delegate",
+      threads: {schema_version: 1, threads: [{id: "codex-main", provider: "codex", model: "gpt-6.3-astra"}], has_more: false, next_cursor: null},
+      t3: {threads: [], next_offset: null},
+      delegates: {delegates: [{id: "worker-1", provider: "codex", model: "gpt-6.3-astra"}], has_more: true},
+    },
+    {
+      name: "t3 next_offset non-null",
+      threads: {schema_version: 1, threads: [{id: "codex-main", provider: "codex", model: "gpt-6.3-astra"}], has_more: false, next_cursor: null},
+      t3: {threads: [], next_offset: 100},
+      delegates: {delegates: [{id: "worker-1", provider: "codex", model: "gpt-6.3-astra"}]},
+    },
+    {
+      name: "delegates hits 200 cap without has_more false",
+      threads: {schema_version: 1, threads: [{id: "codex-main", provider: "codex", model: "gpt-6.3-astra"}], has_more: false, next_cursor: null},
+      t3: {threads: [], next_offset: null},
+      delegates: {
+        delegates: Array.from({length: 200}, (_, i) => ({
+          id: i === 0 ? "worker-1" : "d-" + i, provider: "codex", model: "gpt-6.3-astra",
+        })),
+      },
+    },
+  ];
+
+  for (const tc of cases) {
+    const panel = await openMailbox((path, method) => {
+      if (path.startsWith("/v1/threads?view=summary")) return tc.threads;
+      if (path === "/v1/integrations/t3/threads") return tc.t3;
+      if (path === "/v1/delegates") return tc.delegates;
+      if (path.endsWith("/profile")) return {bindings: {ml_claude_excluded: false}};
+      if (path.startsWith("/v1/messages?")) return taintedMsg();
+      throw new Error("Unexpected: " + method + " " + path);
+    }, {activeThreadId: "delegate:worker-1"});
+    await panel.refresh();
+
+    const text = panel.findAll(() => true).map(n => n.textContent).join("\n");
+    assert.doesNotMatch(text, /Secret Truncated ML/, tc.name + ": must withhold ml_tainted payload");
+    assert.match(text, /ML-tainted payload withheld/, tc.name + ": must show withheld notice");
+
+    // Bare-ID ml_tainted send must also fail closed when directory is incomplete
+    panel.findAll(n => n.name === "custom_to")[0].value = "worker-1";
+    panel.findAll(n => n.name === "subject")[0].value = "ML note";
+    panel.findAll(n => n.name === "body")[0].value = "Weights";
+    panel.findAll(n => n.name === "ml_tainted")[0].checked = true;
+    panel.forms[1].listeners.submit({preventDefault() {}});
+    await new Promise(r => setImmediate(r));
+    assert.match(panel.status(), /Directory incomplete/, tc.name + ": bare ID send must fail closed");
+    assert.equal(panel.calls.some(c => c.path === "/v1/messages" && c.method === "POST"), false);
+  }
+});
+
+test("pre-blocks camelCase Claude identifiers client-side in composer and view checks", async () => {
+  const panel = await openMailbox((path, method) => {
+    const dir = defaultDirectory(path);
+    if (dir) return dir;
+    if (path.startsWith("/v1/messages?")) {
+      return {schema_version: 1, messages: [], latest_sequence: 0, discarded_through: 0, next_since: 0, has_more: false};
+    }
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "codex-main"});
+  await panel.refresh();
+
+  const customTo = panel.findAll(n => n.name === "custom_to")[0];
+  panel.findAll(n => n.name === "subject")[0].value = "ML update";
+  panel.findAll(n => n.name === "body")[0].value = "RAG metrics";
+  panel.findAll(n => n.name === "ml_tainted")[0].checked = true;
+
+  for (const id of ["orbis:ClaudeWorker", "orbis:myOpus", "orbis:AnthropicAgent", "orbis:MLClaudeWorker"]) {
+    customTo.value = id;
+    panel.forms[1].listeners.submit({preventDefault() {}});
+    await new Promise(r => setImmediate(r));
+    assert.match(panel.status(), /Claude-bound recipient is disabled/, id + " must be pre-blocked");
+  }
+  assert.equal(panel.calls.some(c => c.path === "/v1/messages" && c.method === "POST"), false);
+});
