@@ -430,13 +430,13 @@
         : "Read through seq " + cursor + (nextBtn.disabled ? " (end of inbox)." : " (more messages available).");
       return collected.length + " messages loaded";
     }
-
     filterForm.addEventListener("submit", event => {
       event.preventDefault();
       run(() => { toFilter = toFilterInput.value.trim(); includeRefused = refusedToggle.checked; invalidateInbox(); return verifyAndLoad("next"); });
     });
-
-    if (typeof host.addEventListener === "function") host.addEventListener("fw:active-thread-changed", () => invalidateInbox("Active thread changed; reload mailbox messages.", true));
+    if (typeof host.addEventListener === "function") host.addEventListener("fw:active-thread-changed", () => {
+      if (currentActiveThreadId() !== lastActiveThreadId) invalidateInbox("Active thread changed; reload mailbox messages.", true);
+    });
     bodyInput.addEventListener("input", updateByteCounter);
     mlToggle.addEventListener("change", syncRecipientRestrictions);
     replyToInput.addEventListener("input", syncReplyTaint);

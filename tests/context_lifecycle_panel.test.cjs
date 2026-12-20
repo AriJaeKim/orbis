@@ -908,13 +908,11 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   compactInp.value = "81"; compactInp.listeners.input();
   bmSummary.value = "Keep this bookmark draft"; bmSummary.listeners.input();
   failReloadAfterClear = false; lastMsgInp.value = "m-8"; handoffInp.value = "Done 2";
+  bmPanel.window.__fwApplyClearedThread = () => { throw new Error("hook boom"); };
   bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
-  assert.equal(bmPanel.status(), "Cleared orbis:thr-a");
-  assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-a");
-  assert.equal(compactInp.value, "81"); assert.equal(bmSummary.value, "Keep this bookmark draft");
+  bmPanel.window.__fwApplyClearedThread = null; assert.equal(bmPanel.status(), "Cleared orbis:thr-a"); assert.equal(copyBtn.disabled, true);
+  assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-a"); assert.equal(compactInp.value, "81"); assert.equal(bmSummary.value, "Keep this bookmark draft");
   assert.equal(lastMsgInp.value, ""); assert.equal(handoffInp.value, "");
-
-  // True deferred Restore + Clear + Restore-health-refresh active-thread switch guards + copy-time active recheck
   let releaseRestore; restoreGate = new Promise(r => { releaseRestore = r; });
   restoreRes = {...baseBookmark("orbis:thr-a", "sha-a"), restore_prompt: "STALE THREAD-A PROMPT"};
   bmPanel.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
@@ -958,11 +956,9 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   bmSha = pSha = r31RestoreSha = "sha-torn"; await r31.refresh(); r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.equal(r31Copy.disabled, false); hSha = "sha-503"; failR31Bm = true;
   await assert.rejects(() => r31.refresh(), /bm down/); assert.equal(r31Copy.disabled, true); assert.equal(r31Rest.disabled, true);
-  // Confirmed removal: /health & /profile omit last_bookmark_sha while /bookmark returns 503 -> invalidates enabled Copy & Restore
   failR31Bm = false; bmSha = hSha = pSha = r31RestoreSha = "sha-503"; await r31.refresh(); r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.equal(r31Copy.disabled, false); hSha = pSha = ""; failR31Bm = true;
   await assert.rejects(() => r31.refresh(), /bm down/); assert.equal(r31Copy.disabled, true); assert.equal(r31Rest.disabled, true);
-  // Confirmed removal during post-restore health refresh + HTTP 404 restore absence invalidation
   failR31Bm = false; bmSha = hSha = pSha = r31RestoreSha = "sha-503"; await r31.refresh(); hSha = ""; failR31Reload = true;
   r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.match(r31.status(), /Bookmark changed during restore/); assert.equal(r31Copy.disabled, true); assert.equal(r31Rest.disabled, true);
@@ -985,6 +981,14 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   bmPanel.window.__fwActiveChatThreadId = "orbis:thr-b"; releaseClear(); clearGate = null; await new Promise(r => setImmediate(r));
   assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b"); await bmPanel.refresh(); assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
+  let relReset, reset409 = true, resetLoads = 0; const pSeq = await openPanel(async (p, m) => {
+    if (m === "PATCH") { await new Promise(r => { relReset = r; }); reset409 = false; return baseProfile("orbis:thr-seq"); }
+    resetLoads++; return p.endsWith("/profile") ? (reset409 ? {__status: 409, data: {error: {code: "invalid_effective_policy", message: "bad"}}} : baseProfile("orbis:thr-seq"))
+      : p.endsWith("/health") ? baseHealth("orbis:thr-seq", {pct: 10}) : baseBookmark("orbis:thr-seq", "sha-s");
+  }, {activeThreadId: "orbis:thr-seq"});
+  await assert.rejects(() => pSeq.refresh(), /HTTP 409/); pSeq.findAll(n => n.textContent === "Reset overrides")[0].click(); await new Promise(r => setImmediate(r));
+  reset409 = false; await pSeq.refresh(); const seqSum = findAll(pSeq.forms[3], n => n.tag === "textarea")[0], loadsBefore = resetLoads;
+  seqSum.value = "Keep draft"; seqSum.listeners.input(); relReset(); await new Promise(r => setImmediate(r)); assert.equal(seqSum.value, "Keep draft"); assert.equal(resetLoads, loadsBefore);
   bmPanel.window.__fwActiveChatThreadId = "orbis:thr-c"; bmPanel.findAll(n => n.name === "thread_key")[0].value = "orbis:thr-b";
   bmPanel.forms[0].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b"); await bmPanel.refresh(); assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");

@@ -939,8 +939,7 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
       assert.match(p.status(), /Subject exceeds 256 UTF-8 byte cap/);
     }
   }
-  const pctId = "thread:delegated-task:command%3A1", longT3 = "x".repeat(126);
-  let ackRes = {}, sendRes = {};
+  const pctId = "thread:delegated-task:command%3A1", longT3 = "x".repeat(126); let ackRes = {}, sendRes = {};
   const pPct = await openMailbox((path, method) => (path.includes("main-console/profile") ? {bindings: {ml_claude_excluded: "true"}}
     : method === "POST" ? (path.endsWith("/ack") ? ackRes : sendRes)
     : dirStub(path, {t3: [{id: pctId, provider: "codex", model: "gpt-6.3-astra"}, {id: longT3, provider: "codex", model: "gpt-6.3-astra"}]})
@@ -954,8 +953,7 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
   pPct.findAll(n => n.name === "custom_to")[0].value = "delegate:codex-ml"; pPct.findAll(n => n.name === "subject")[0].value = "KeepDraft"; pPct.findAll(n => n.name === "body")[0].value = "KeepBody";
   for (const r of [{}, {message: {id: "m-wrong", to: "orbis:opus-review"}}]) { sendRes = r; pPct.forms[1].listeners.submit({preventDefault() {}}); await new Promise(x => setImmediate(x));
     assert.equal(pPct.findAll(n => n.name === "body")[0].value, "KeepBody"); assert.match(pPct.status(), /Invalid daemon send response/); }
-  for (const viaFilter of [false, true]) {
-    let flipped = false, rel = null;
+  for (const viaFilter of [false, true]) { let flipped = false, rel = null;
     const pf = await openMailbox((path) => (flipped && path.includes("main-console/profile")
       ? new Promise(r => { rel = () => r(profRes(path)); })
       : dirStub(path, {threads: [flipped ? {id: "codex-main", provider: "claude", model: "claude-opus-5-5"} : ok]})
@@ -996,5 +994,7 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
   await pr.refresh(); await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click(); await pr.findAll(n => n.textContent === "Reply")[0].click();
   assert.equal(pr.findAll(n => n.name === "ml_tainted")[0].checked, false); pr.findAll(n => n.name === "reply_to")[0].value = "";
   pr.forms[0].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r)); assert.equal(pr.findAll(n => n.tag === "li").length, 50);
+  pr.emit("fw:active-thread-changed", {detail: {threadKey: "orbis:codex-main"}});
+  assert.equal(pr.findAll(n => n.tag === "li").length, 50); assert.equal(pr.findAll(n => n.textContent.startsWith("Load next"))[0].disabled, false);
   mode = "reset"; await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click(); assert.equal(reset, true); assert.equal(pr.findAll(n => n.tag === "li").length, 0);
 });

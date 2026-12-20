@@ -241,11 +241,11 @@
       try {
         const saved = await request(v1Route("patchThreadsIdProfile", targetKey), "PATCH", {overrides});
         if (!validProfile(saved, targetKey)) throw new Error("Invalid daemon profile response");
-        if (recovering) { dirtyProfile.clear(); try { await loadAll({reset: true}); return prefix + targetKey; } catch (e) { return prefix + targetKey + " (reload failed: " + e.message + ")"; } }
         if (isSwitched(activeBefore, targetKey)) return handleSwitched(prefix + targetKey);
         if (seq !== loadSeq) return prefix + targetKey;
+        if (recovering) { dirtyProfile.clear(); try { await loadAll({reset: true}); return prefix + targetKey; } catch (e) { return prefix + targetKey + " (reload failed: " + e.message + ")"; } }
         dirtyProfile.clear(); renderProfile(saved); return refreshHealth(prefix + targetKey, saved, activeBefore, seq);
-      } catch (err) { surfacePolicyError(err); throw err; }
+      } catch (err) { if (seq === loadSeq && !isSwitched(activeBefore, targetKey)) surfacePolicyError(err); throw err; }
     }
     function setControlsDisabled(disabled) {
       for (const ctrl of [...Object.values(fieldRows).map(r => r.control), saveProfileBtn, resetBtn, bookmarkSummary,
@@ -443,18 +443,18 @@
     onSubmit(clearForm, async () => {
       requireLoaded();
       if (current.kind !== "orbis" || !current.nativeId) throw new Error("Clear is only available for native orbis:* threads");
-      const expectedLast = clearLastMsg.value.trim(), handoff = clearHandoff.value.trim(), targetKey = current.key, nativeId = current.nativeId;
+      const expectedLast = clearLastMsg.value.trim(), handoff = clearHandoff.value.trim(), targetKey = current.key, nativeId = current.nativeId, activeBefore = activeThreadId(), seq = loadSeq;
       if (!expectedLast || !handoff) throw new Error("Expected last message ID and handoff summary are required");
       if (!host.confirm("Clear native thread " + targetKey + " and keep only the handoff summary?")) return "Clear canceled";
       const cleared = await request(v1Route("postThreadsIdClear", nativeId), "POST", {
         expected_last_message_id: expectedLast, handoff_summary: handoff,
       });
       if (!isObj(cleared?.thread) || cleared.thread.id !== nativeId) throw new Error("Invalid daemon clear response");
-      host.__fwApplyClearedThread?.(nativeId, cleared);
-      invalidateBookmark("Cleared " + targetKey + " · reload required.");
-      clearLastMsg.value = clearHandoff.value = ""; dirty.clear = false;
-      try { await loadAll({reset: false}); return "Cleared " + targetKey; }
-      catch (err) { return "Cleared " + targetKey + " (reload failed: " + err.message + ")"; }
+      if (isSwitched(activeBefore, targetKey)) { try { host.__fwApplyClearedThread?.(nativeId, cleared); } catch (_) {} return handleSwitched("Cleared " + targetKey); }
+      if (seq !== loadSeq) { try { host.__fwApplyClearedThread?.(nativeId, cleared); } catch (_) {} return "Cleared " + targetKey; }
+      invalidateBookmark("Cleared " + targetKey + " · reload required."); clearLastMsg.value = clearHandoff.value = ""; dirty.clear = false;
+      try { host.__fwApplyClearedThread?.(nativeId, cleared); } catch (_) {}
+      try { await loadAll({reset: false}); return "Cleared " + targetKey; } catch (err) { return "Cleared " + targetKey + " (reload failed: " + err.message + ")"; }
     });
     onSubmit(restoreForm, async () => {
       requireLoaded();
