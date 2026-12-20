@@ -617,13 +617,22 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
             1,
             "CookieManager.flush should run in onStop() only, not duplicated in onPause()",
         )
+        on_start = main[main.index("protected void onStart()"):main.index("protected void onResume()")]
+        on_resume = main[main.index("protected void onResume()"):main.index("protected void onPause()")]
         on_pause = main[main.index("protected void onPause()"):main.index("protected void onStop()")]
         on_stop = main[main.index("protected void onStop()"):main.index("protected void onDestroy()")]
+        self.assertIn("if (webView != null) webView.onResume();", on_start)
+        self.assertNotIn("webView.onResume()", on_resume)
+        self.assertNotIn("webView.onPause()", on_pause)
+        self.assertIn("if (webView != null) webView.onPause();", on_stop)
         self.assertNotIn("CookieManager.getInstance()::flush", on_pause)
         self.assertIn("CookieManager.getInstance()::flush", on_stop)
 
-        self.assertIn("if (view != null) view.onResume();", bubble)
-        self.assertIn("if (view != null) view.onPause();", bubble)
+        bubble_on_start = bubble[bubble.index("protected void onStart()"):bubble.index("protected void onStop()")]
+        bubble_on_stop = bubble[bubble.index("protected void onStop()"):bubble.index("protected void onDestroy()")]
+        self.assertIn("if (view != null) view.onResume();", bubble_on_start)
+        self.assertIn("if (view != null) view.onPause();", bubble_on_stop)
+        self.assertNotIn("protected void onPause()", bubble)
         self.assertIn("WebViewLifecycle.destroy(view);", bubble)
         self.assertIn("view = null;", bubble)
 

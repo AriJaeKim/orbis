@@ -1592,6 +1592,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        if (webView != null) webView.onResume();
         connectivity = getSystemService(ConnectivityManager.class);
         if (connectivity != null) {
             try {
@@ -1606,7 +1607,6 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (webView != null) webView.onResume();
         healthHandler.post(healthTick);
         updatePictureInPictureParams();
     }
@@ -1614,7 +1614,6 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         lastBackMs = -1;
-        if (webView != null) webView.onPause();
         healthHandler.removeCallbacks(healthTick);
         connectionState.cancelProbe();
         super.onPause();
@@ -1622,6 +1621,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        if (webView != null) webView.onPause();
         if (connectivity != null) {
             connectivity.unregisterNetworkCallback(networkCallback);
             networkCallback = null;

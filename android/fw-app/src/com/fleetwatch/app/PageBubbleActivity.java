@@ -83,15 +83,15 @@ public final class PageBubbleActivity extends Activity {
     }
 
     @Override
-    protected void onResume() {
-        super.onResume();
+    protected void onStart() {
+        super.onStart();
         if (view != null) view.onResume();
     }
 
     @Override
-    protected void onPause() {
+    protected void onStop() {
         if (view != null) view.onPause();
-        super.onPause();
+        super.onStop();
     }
 
     @Override
