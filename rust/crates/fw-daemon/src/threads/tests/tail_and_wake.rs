@@ -1,6 +1,50 @@
 use super::*;
 
 #[test]
+fn restart_after_projection_marker_only_restores_bounded_tail() {
+    check_interrupted_projection_tail("marker-only", b"");
+}
+
+#[test]
+fn restart_after_truncated_projection_restores_bounded_tail() {
+    check_interrupted_projection_tail("truncated-row", br#"{"id":"pending","role":"user""#);
+}
+
+fn check_interrupted_projection_tail(label: &str, fragment: &[u8]) {
+    let root = temp_root(label);
+    let store = ThreadStore::open(&root).unwrap();
+    let id = "thr_pending_tail";
+    new_thread(&store, id);
+    let base = fixed_time("2026-12-09T10:00:00Z");
+    for i in 0..12 {
+        store
+            .append_message(
+                id,
+                input(&format!("msg_{i}"), "x".repeat(4096)),
+                base + chrono::Duration::seconds(i + 1),
+            )
+            .unwrap();
+    }
+    let marker = store.projection_pending_path(id);
+    let log = store.messages_path(id);
+    drop(store);
+    crate::storage::atomic_private(&marker, b"pending").unwrap();
+    let mut bytes = fs::read(&log).unwrap();
+    bytes.extend_from_slice(fragment);
+    crate::storage::atomic_private(&log, &bytes).unwrap();
+
+    let reopened = ThreadStore::open(&root).unwrap();
+    let first = reopened.get_thread_tail_limited(id, 8192, 1, None).unwrap();
+    assert_eq!(first.thread.messages[0].id, "msg_11");
+    assert!(!marker.exists());
+    let second = reopened.get_thread_tail_limited(id, 8192, 1, None).unwrap();
+    assert_eq!(second.thread.messages, first.thread.messages);
+    assert!(second.bytes_scanned <= TAIL_SEEK_CHUNK_BYTES as u64);
+    assert!(second.bytes_scanned < bytes.len() as u64);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn tail_page_seeks_from_eof_across_multi_chunk_jsonl_and_walks_without_gaps() {
     const MESSAGE_COUNT: usize = 36;
     const MEDIUM_PAYLOAD_BYTES: usize = 2 * 1024;

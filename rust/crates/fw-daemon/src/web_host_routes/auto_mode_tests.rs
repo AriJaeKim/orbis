@@ -461,13 +461,22 @@ mod auto_replay {
 
     #[test]
     fn auto_fallback_rejects_oversized_verified_handoff_before_cli_launch() {
+        assert_handoff_rejected("p".repeat(30 * 1024));
+    }
+
+    #[test]
+    fn auto_fallback_rejects_matching_prefix_at_byte_ceiling() {
+        assert_handoff_rejected(cli_command_spec::matching_prefix_prompt());
+    }
+
+    fn assert_handoff_rejected(prompt: String) {
         let exec = Runner {
             tool: false,
             failure: PromptError::Backend(CLI_EMPTY_OUTPUT.into()),
             calls: Mutex::default(),
         };
         let mut req = request();
-        req.prompt = "p".repeat(30 * 1024);
+        req.prompt = prompt;
         req.history.push(ChatMessage {
             verified_handoff: true,
             ..ChatMessage::assistant("verified snapshot")

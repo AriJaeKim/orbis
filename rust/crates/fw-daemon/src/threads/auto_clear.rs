@@ -460,8 +460,8 @@ fn failed_audit_rolls_back_and_interrupted_append_recovers_on_reopen() {
     // Restore exactly the files a process exit before audit publication would leave.
     let (orphan_log, orphan_metadata) = interrupted.unwrap();
     for budget in [4096, serde_json::to_vec(&before.messages[0]).unwrap().len()] {
-        fs::write(&log, &orphan_log).unwrap();
-        fs::write(&metadata, &orphan_metadata).unwrap();
+        crate::storage::atomic_private(&log, &orphan_log).unwrap();
+        crate::storage::atomic_private(&metadata, &orphan_metadata).unwrap();
         let reopened = ThreadStore::open(&root).unwrap();
         assert_ne!(fs::read(&log).unwrap(), original);
         let page = reopened.get_thread_tail_limited(id, budget, 1, None).unwrap();

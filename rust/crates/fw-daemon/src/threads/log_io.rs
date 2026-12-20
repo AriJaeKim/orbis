@@ -280,6 +280,14 @@ impl ThreadStore {
     ) -> Result<Prefix, StoreError> {
         let prefix = self.read_message_log(file, thread, count)?;
         thread.clear_events = self.reconcile_clear(thread, Some(count))?;
+        if thread.messages.len() == count {
+            // Under the writer lock the validated prefix contains no pending row,
+            // even if the writer left an unterminated fragment after it.
+            let pending = self.projection_pending_path(&thread.id);
+            if crate::storage::regular_exists_no_follow(&pending)? {
+                crate::storage::remove_if_present(&pending)?;
+            }
+        }
         if (thread.messages.len() > count
             && self.rollback_orphan_projection(thread, prefix.last_line_start)?)
             || self.rollback_orphan_snapshot(thread, prefix.last_start)?

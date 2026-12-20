@@ -64,6 +64,8 @@ pub(super) fn format_cli_history_turn(msg: &ChatMessage) -> Option<String> {
     Some(format!("[{role}]: {body}"))
 }
 
+const HANDOFF_LABEL: &str = "[Assistant]: ";
+const CURRENT: &str = "\n\nCurrent user message:\n";
 const HEADER: &str = "Conversation history (oldest to newest):\n";
 
 /// Format bounded recent conversation turns ahead of `prompt` for single-shot CLI runners
@@ -82,10 +84,9 @@ pub(crate) fn format_history_with_budget(prompt: &str, history: &[ChatMessage], 
     if history.is_empty() {
         return plain();
     }
-    const CURRENT: &str = "\n\nCurrent user message:\n";
     // Reserve the complete verified snapshot before allocating recent turns.
     let handoff = history.iter().find(|m| m.verified_handoff)
-        .map(|m| format!("[Assistant]: {}", m.content));
+        .map(|m| format!("{HANDOFF_LABEL}{}", m.content));
     let mut selected_rev = Vec::new();
     let mut used_bytes = handoff.as_ref().map_or(0, String::len);
     let budget_bytes = (MAX_CLI_HISTORY_BYTES + used_bytes)
@@ -138,8 +139,12 @@ pub(super) fn check_handoff_budget(request: &ResolvedPromptRequest) -> Result<()
             cli_prompt_with_image_names(request).map_err(|_| (400, "invalid_image"))?
         };
         let (prefix, _) = crate::frozen_context::split_cli(&request.history);
-        let expected = format!("{prefix}{HEADER}[Assistant]: {}", snapshot.content);
-        if prompt.len() > MAX_CLI_ARGV_PROMPT_BYTES || !prompt.starts_with(&expected) {
+        // A plain prompt can itself begin with the expected history text.
+        let reserved = prefix.len() + HEADER.len() + HANDOFF_LABEL.len()
+            + snapshot.content.len() + CURRENT.len();
+        if prompt.len() > MAX_CLI_ARGV_PROMPT_BYTES
+            || reserved > MAX_CLI_ARGV_PROMPT_BYTES.saturating_sub(request.prompt.len())
+        {
             return Err((413, "protected_context_too_large"));
         }
     }
@@ -364,6 +369,12 @@ fn cli_command_spec_reserves_verified_handoff_before_recent_turns() {
     assert_eq!(format_history_with_budget("next", &history, text.len()), "next");
 }
 
+#[cfg(test)]
+pub(super) fn matching_prefix_prompt() -> String {
+    let prefix = format!("{HEADER}[Assistant]: verified snapshot");
+    format!("{prefix}{}", "x".repeat(MAX_CLI_ARGV_PROMPT_BYTES - prefix.len()))
+}
+
 #[test]
 fn cli_command_spec_rejects_lost_handoff_for_argv_and_stdin() {
     let mut request = ResolvedPromptRequest {
@@ -387,6 +398,9 @@ fn cli_command_spec_rejects_lost_handoff_for_argv_and_stdin() {
     assert!(build_cli_stdin_command_spec(&request).is_ok());
     request.prompt.push('x');
     let expected = PromptError::InvalidInput("protected_context_too_large".into());
+    assert_eq!(build_cli_command_spec(&request).unwrap_err(), expected);
+    assert_eq!(build_cli_stdin_command_spec(&request).unwrap_err(), expected);
+    request.prompt = matching_prefix_prompt();
     assert_eq!(build_cli_command_spec(&request).unwrap_err(), expected);
     assert_eq!(build_cli_stdin_command_spec(&request).unwrap_err(), expected);
 }
