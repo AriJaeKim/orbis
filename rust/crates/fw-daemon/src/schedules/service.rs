@@ -26,6 +26,7 @@ struct LoopScheduleState {
 /// handlers only touch the store and the backlog; every dispatch happens in
 /// [`ScheduleService::tick`], with no store or backlog lock held.
 pub struct ScheduleService {
+    pub(crate) failover: std::sync::OnceLock<Arc<crate::workload_balancer::WorkloadBalancer>>,
     pub(super) store: ScheduleStore,
     pub(super) dispatcher: Box<dyn ScheduleDispatcher>,
     pending: Mutex<VecDeque<DueScheduleRun>>,
@@ -92,6 +93,7 @@ impl ScheduleService {
         Self {
             store,
             dispatcher,
+            failover: Default::default(),
             pending: Mutex::new(VecDeque::new()),
             worker_lock: Mutex::new(None),
             wake: Condvar::new(),
@@ -128,7 +130,7 @@ impl ScheduleService {
         self
     }
 
-    /// Why cadence runs were last held back (`"ram_ceiling"`), for status.
+    /// Last cadence deferral reason, including RAM pressure and lease fencing.
     pub fn last_deferred_reason(&self) -> Option<String> {
         self.last_deferred_reason
             .lock()
@@ -413,6 +415,9 @@ impl ScheduleService {
     }
 
     fn reserve_pending(&self) -> Result<MutexGuard<'_, VecDeque<DueScheduleRun>>, ScheduleError> {
+        if self.failover.get().is_some_and(|b| !b.can_dispatch()) {
+            return Err(ScheduleError::Io("lease_fenced".into()));
+        }
         let pending = self.lock_pending();
         if pending
             .len()
@@ -660,6 +665,11 @@ impl ScheduleService {
             return report;
         }
         self.flush_pending_commits(&mut report);
+        if self.failover.get().is_some_and(|b| !b.can_dispatch()) {
+            *self.last_deferred_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some("lease_fenced".into());
+            return report;
+        }
         self.reconcile_pending(now_ms, &mut report);
         if let Err(err) = self.store.retire_one_shots(now_ms) {
             report.store_error.get_or_insert_with(|| format_error_outcome(&err));
@@ -775,9 +785,11 @@ impl ScheduleService {
 
     /// Block until a manual run is queued, `stop` is set, or `timeout` passes.
     fn wait_for_work(&self, timeout: Duration, stop: &AtomicBool) {
+        // A yield can race a manual enqueue. Keep the queue intact without spinning.
+        let fenced = self.failover.get().is_some_and(|b| !b.can_dispatch());
         let pending = self.lock_pending();
         let _ = self.wake.wait_timeout_while(pending, timeout, |pending| {
-            pending.is_empty() && !stop.load(Ordering::Relaxed)
+            (fenced || pending.is_empty()) && !stop.load(Ordering::Relaxed)
         });
     }
 

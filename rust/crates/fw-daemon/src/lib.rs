@@ -145,6 +145,7 @@ pub mod tree_index;
 mod token_economics;
 mod resource_telemetry;
 mod tailnet_dispatch;
+mod failover_leases;
 mod workload_balancer;
 pub mod tls;
 pub mod oss_reuse;

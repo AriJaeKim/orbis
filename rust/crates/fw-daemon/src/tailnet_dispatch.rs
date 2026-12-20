@@ -248,6 +248,16 @@ pub(crate) fn report(store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoin
     request::<()>(store, endpoint, "/v1/peers?scope=local", None, || Some(()))
 }
 
+pub(crate) fn lease(
+    store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, payload: Option<&crate::failover_leases::Lease>,
+) -> Option<(u16, Vec<u8>)> {
+    endpoint.session.as_ref()?;
+    let sharing = crate::toggles::FleetSharingConfig::from_store(Some(store));
+    if !sharing.failover_peer(&endpoint.name, &endpoint.ip) { return Some((403, Vec::new())); }
+    let scope = if payload.is_some() { "lease_handoff" } else { "lease" };
+    request(store, endpoint, &format!("/v1/peers?scope={scope}"), payload, || Some(()))
+}
+
 fn exchange<T: serde::Serialize>(
     store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, path: &str, payload: Option<&T>,
     before_send: impl FnOnce() -> Option<()>, authorization: Option<(&str, &BearerToken)>,
@@ -259,7 +269,9 @@ fn exchange<T: serde::Serialize>(
     let conn = rustls::ClientConnection::new(config.into(), name).ok()?;
     let port = endpoint.config.port;
     let addr = SocketAddr::new(endpoint.ip.parse().ok()?, port);
-    let timeout = Duration::from_secs(if payload.is_some() {
+    let timeout = Duration::from_secs(if path.ends_with("scope=lease_handoff") || path.ends_with("scope=lease") {
+        1
+    } else if payload.is_some() {
         PEER_DISPATCH_TIMEOUT_SECS
     } else {
         PEER_PROBE_TIMEOUT_SECS

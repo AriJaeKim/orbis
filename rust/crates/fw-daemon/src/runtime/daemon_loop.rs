@@ -437,6 +437,13 @@ where
             .unwrap_or_else(|| crate::auto_policy::AutoPolicyStore::new(dir)),
         options.providers.clone(),
     );
+    let failover = http.as_ref().and_then(|server| server.lease_balancer());
+    if let Some(b) = &failover {
+        refill.failover = Some(b.clone());
+        if let Some(service) = schedule_access.service().or_else(|| schedule_access.manual_run_service()) {
+            let _ = service.failover.set(b.clone());
+        }
+    }
     refill.queue.root = Some(fw_dir.clone());
     refill.pr_snapshot = Some(pr_snapshot);
     let mut phone_pwa_worker = phone_pwa.map(PhonePwaWorker::spawn).transpose()?;
@@ -629,6 +636,7 @@ where
         let _ = slot_refill_publisher::clear(dir);
     }
     let mut next = Instant::now();
+    let mut next_lease_poll = next;
     let mut next_refill = next;
     let mut next_cancel_poll = Instant::now();
     let mut status_observed_at = None;
@@ -636,6 +644,10 @@ where
     while !stop.load(Ordering::Relaxed) {
         if stop_check_due(&mut stop_check, Instant::now()) && regular_exists_no_follow(&stopped)? {
             break;
+        }
+        if !options.shared_state && Instant::now() >= next_lease_poll {
+            if let Some(b) = &failover { b.poll_lease(); }
+            next_lease_poll = Instant::now() + Duration::from_secs(10);
         }
         if Instant::now() >= next {
             let started = Instant::now();
@@ -756,6 +768,7 @@ where
             Duration::from_millis(20).min(next.saturating_duration_since(Instant::now())),
         );
     }
+    if !options.shared_state && let Some(b) = &failover { b.drain_lease(); }
     if let Some(server) = &http {
         server.announce_shutdown();
     }

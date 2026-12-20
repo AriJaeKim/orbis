@@ -437,6 +437,41 @@ fn peer_auto_provider_uses_implicit_link_only_with_mesh_preference() {
 }
 
 #[test]
+fn failover_http_lease_requires_peer_scope_and_rejects_replay() {
+    let (root, svc, _) = session_harness();
+    let svc = Arc::new(svc);
+    crate::auth_store::init(&root, "owner", "test").unwrap();
+    let (a, b) = crate::failover_leases::tests::pair();
+    b.simulated_refused_link();
+    let mut server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+    server.workload_balancer = Some(b.clone());
+    server.web_host.core_dir = Some(root.clone());
+    server.toggles = Some(ToggleStore::new(&root));
+    let send = |raw: &[u8]| balance_request(&server, &svc, raw);
+    let path = "/v1/peers?scope=lease";
+    assert_eq!(send(&get(path, "")).0, 401);
+    assert_eq!(send(&get(path, &auth(&format!("Bearer {TOKEN}")))).0, 403);
+    let (status, result) = send(&post(
+        "/v1/auth/login", "", br#"{"username":"owner","password":"test","scope":"peer"}"#,
+    ));
+    assert_eq!(status, 200);
+    let peer = auth(&format!("Peer {}", result["peer_session"].as_str().unwrap()));
+    let (status, view) = send(&get(path, &peer));
+    assert_eq!(status, 200, "{view}");
+    let mut lease = view["lease"].clone();
+    assert_eq!(lease["epoch"], 1);
+    let submit = |lease: &Value| send(&post("/v1/peers?scope=lease_handoff", &peer, lease.to_string().as_bytes()));
+    assert_eq!(submit(&lease).0, 409);
+    lease["epoch"] = json!(2);
+    lease["draining"] = json!(true);
+    lease["successor"] = view["node_id"].clone();
+    assert_eq!(submit(&lease).0, 200);
+    assert_eq!(submit(&lease).0, 409);
+    assert_eq!(send(&get(path, &peer)).1["lease"], lease);
+    assert!(!a.reserve_launch("backlog", "after-drain", 0));
+}
+
+#[test]
 fn peer_http_routes_accept_scoped_work_but_reject_relay_and_arbitrary_projects() {
     let (root, svc, stub) = session_harness();
     let svc = Arc::new(svc);

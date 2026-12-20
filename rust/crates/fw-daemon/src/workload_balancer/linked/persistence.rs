@@ -15,9 +15,11 @@ type Links = BTreeMap<String, PeerEndpoint>;
 
 impl PeerCache {
     pub(in crate::workload_balancer) fn restore(root: &Path) -> Self {
+        let links = load(root);
         Self {
             state_dir: Some(root.to_owned()),
-            links: load(root).unwrap_or_else(|_| {
+            links_unavailable: links.is_err(),
+            links: links.unwrap_or_else(|_| {
                 eprintln!("peer links unavailable, re-link required");
                 Links::new()
             }),

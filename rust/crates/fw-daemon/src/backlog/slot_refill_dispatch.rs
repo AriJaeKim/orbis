@@ -77,7 +77,7 @@ impl Ledger {
         (model, effort): (&str, Option<crate::dispatch_eval::EffortLevel>),
         revision: &str,
     ) -> Result<&'static str> {
-        self.refill_checked(checks, id, |load, _| admit(load), svc, provider, (model, effort), revision, |_, _| true)
+        self.refill_checked(checks, id, |load, _| admit(load), svc, provider, (model, effort), revision, None, |_, _| true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -90,8 +90,12 @@ impl Ledger {
         provider: &str,
         (model, effort): (&str, Option<crate::dispatch_eval::EffortLevel>),
         revision: &str,
+        failover: Option<&crate::workload_balancer::WorkloadBalancer>,
         approve_prompt: impl FnMut(&str, &crate::toggles::ToggleState) -> bool,
     ) -> Result<&'static str> {
+        if let Some(b) = failover && let Err(reason) = b.check_refill(id) {
+            return Ok(reason);
+        }
         // The delegate rechecks policy at dispatch. Avoid durable claims and
         // parent threads for providers already known to be ineligible.
         let Ok(target) = crate::runner::delegate_provider(provider) else {
@@ -216,6 +220,10 @@ impl Ledger {
             })
             .and_then(|parent| {
                 parent_id = Some(parent.id.clone());
+                if failover.is_some_and(|b| !b.reserve_launch("backlog", id, 0)) {
+                    denied = Some("lease_fenced");
+                    return Err(ServiceError::Unavailable("lease_fenced"));
+                }
                 svc.create_refill_delegate(
                     StartDelegateRequest {
                         id: Some(run_id.clone()),
@@ -229,6 +237,10 @@ impl Ledger {
                     effort,
                     approve_prompt,
                     &mut |active, settings| {
+                        if failover.is_some_and(|b| !b.can_dispatch()) {
+                            denied = Some("lease_fenced");
+                            return Err(ServiceError::Unavailable("lease_fenced"));
+                        }
                         // Inside create_delegate_checked, our own permit is already held.
                         let load = svc.refill_occupancy(active, true);
                         load.ok_or("occupancy_unavailable").and_then(|n| admit(n, Some(settings))).map_err(|reason| {
