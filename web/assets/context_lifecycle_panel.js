@@ -281,8 +281,8 @@
       if (!dirty.restore) restoreShaInput.value = ""; restoreBtn.disabled = true;
     }
     const rtSha = o => (typeof o?.runtime?.last_bookmark_sha === "string" ? o.runtime.last_bookmark_sha.trim() : "");
-    function renderHealth(health, profile) {
-      const rt = health?.runtime || profile?.runtime || {}, hSha = rtSha(health), pSha = rtSha(profile);
+    function renderHealth(health, profile, checkProfileSha = false) {
+      const rt = health?.runtime || profile?.runtime || {}, hSha = rtSha(health), pSha = checkProfileSha ? rtSha(profile) : "";
       latestHealthSha = hSha || pSha;
       if (loadedBookmarkSha && ((hSha && hSha !== loadedBookmarkSha) || (pSha && pSha !== loadedBookmarkSha))) invalidateBookmark("Bookmark changed for " + current.key + " · reload required.");
       mlBadge.hidden = !(profile?.bindings?.ml_claude_excluded === true || health?.bindings?.ml_claude_excluded === true);
@@ -375,7 +375,7 @@
         if (errRes) { drift(); throw errRes.reason; }
         const profile = pRes.value, health = hRes.value, bookmark = bRes.value, nativeThread = nRes.status === "fulfilled" ? nRes.value : null;
         if (!validProfile(profile, targetKey) || !validHealth(health, targetKey) || !validBookmark(bookmark, targetKey)) { drift(); throw new Error("Invalid daemon lifecycle response"); }
-        renderProfile(profile, {preserveDirty: preserveDrafts}); renderBookmark(bookmark, {skipRestoreSha: preserveDrafts && dirty.restore}); renderHealth(health, profile);
+        renderProfile(profile, {preserveDirty: preserveDrafts}); renderBookmark(bookmark, {skipRestoreSha: preserveDrafts && dirty.restore}); renderHealth(health, profile, true);
         if (current.kind === "orbis" && !(preserveDrafts && dirty.clear)) clearLastMsg.value = lastNativeMsgId(nativeThread, current.nativeId);
         threadLoaded = true; loadedKey = targetKey;
         setControlsDisabled(!keyMatches());
@@ -431,16 +431,16 @@
     });
     onSubmit(bookmarkForm, async () => {
       requireLoaded();
-      const targetKey = current.key, activeBefore = activeThreadId(), summary = bookmarkSummary.value.trim();
+      const targetKey = current.key, activeBefore = activeThreadId(), seq = loadSeq, summary = bookmarkSummary.value.trim();
       if (!summary) throw new Error("Bookmark summary is required");
       const saved = await request(v1Route("postThreadsIdBookmark", targetKey), "POST", {
         source: "manual", summary, active_goals: splitList(bookmarkGoals.value), next_step: bookmarkNext.value.trim() || null,
       });
       const bm = saved?.bookmark, rawSha = saved?.content_sha256;
       if (!validBookmark(saved, targetKey) || !isObj(bm) || typeof rawSha !== "string" || !rawSha.trim()) throw new Error("Invalid daemon bookmark response");
+      if (seq !== loadSeq || isSwitched(activeBefore, targetKey)) return handleSwitched("Saved bookmark for " + targetKey);
       clearRestorePrompt(); bookmarkSummary.value = bookmarkGoals.value = bookmarkNext.value = ""; dirty.bookmark = dirty.restore = false;
-      if (isSwitched(activeBefore, targetKey)) return handleSwitched("Saved bookmark for " + targetKey);
-      renderBookmark(saved, {defaultNeedsRestore: true}); restoreBtn.disabled = keyInput.value.trim() !== targetKey;
+      renderBookmark(saved, {defaultNeedsRestore: true}); restoreBtn.disabled = !keyMatches() || bookmarkStale;
       return refreshHealth("Saved bookmark for " + targetKey, latestProfile, activeBefore);
     });
     onSubmit(clearForm, async () => {
@@ -465,11 +465,17 @@
       const targetKey = current.key, sha = restoreShaInput.value.trim(), activeBefore = activeThreadId(), seq = loadSeq;
       let bundle;
       try { bundle = await request(v1Route("postThreadsIdRestore", targetKey), "POST", sha ? {expected_sha256: sha} : {}); }
-      catch (err) { clearRestorePrompt(); throw err; }
+      catch (err) {
+        if (seq === loadSeq && !isSwitched(activeBefore, targetKey)) {
+          if (err?.status === 409) invalidateBookmark("Bookmark conflict for " + targetKey + " · reload required."); else clearRestorePrompt();
+        }
+        throw err;
+      }
       const bm = bundle?.bookmark, nextSha = bundle?.content_sha256;
       if (!validBookmark(bundle, targetKey) || !isObj(bm) || typeof nextSha !== "string" || !nextSha.trim()
           || (sha && nextSha !== sha) || typeof bundle.restore_prompt !== "string" || !bundle.restore_prompt.trim()) {
-        clearRestorePrompt(); throw new Error("Invalid daemon restore response");
+        if (seq === loadSeq && !isSwitched(activeBefore, targetKey)) clearRestorePrompt();
+        throw new Error("Invalid daemon restore response");
       }
       if (seq !== loadSeq || isSwitched(activeBefore, targetKey)) return handleSwitched("Restored bookmark for " + targetKey);
       dirty.restore = false;
