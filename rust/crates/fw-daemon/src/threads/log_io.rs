@@ -623,13 +623,20 @@ impl ThreadStore {
                     return Err(io::Error::other("snapshot readback failed").into());
                 }
             }
-            // The profile rename commits both writes. Until then, keep metadata
-            // at the old count so a crash or failed truncate is recoverable.
-            if let Some(publish) = publish {
-                publish()?;
-            }
             Ok(())
         })();
+        // Rename commits both writes even if the subsequent directory sync fails.
+        // If the receipt cannot be read, leave the marker and log for recovery.
+        let written = match (written, publish) {
+            (Ok(()), Some(publish)) => match publish() {
+                Err(err) if self.projection_committed(thread_id, &msg_id)? => {
+                    eprintln!("warning: projection committed despite publication error: {err}");
+                    Ok(())
+                }
+                result => result,
+            },
+            (result, _) => result,
+        };
         if let Err(error) = written {
             if let Err(rollback_error) = log.set_len(complete_bytes).and_then(|()| log.sync_all()) {
                 eprintln!(

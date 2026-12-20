@@ -373,6 +373,11 @@ impl ThreadStore {
         Ok(())
     }
 
+    pub(super) fn projection_committed(&self, id: &str, user: &str) -> Result<bool, StoreError> {
+        let profile = self.thread_profile(&ThreadKey::parse(id)?)?;
+        Ok(profile.projection_user.as_deref() == Some(user))
+    }
+
     /// A complete line beyond the metadata count normally survives a crash. A
     /// paired user line needs its profile receipt too. Never truncate older rows.
     pub(super) fn rollback_orphan_projection(
@@ -389,8 +394,7 @@ impl ThreadStore {
         {
             return Ok(false);
         }
-        let profile = self.thread_profile(&ThreadKey::parse(&thread.id)?)?;
-        let orphan = profile.projection_user.as_deref() != Some(&user.id);
+        let orphan = !self.projection_committed(&thread.id, &user.id)?;
         if orphan {
             let (log, _) = self.open_message_log(
                 &self.messages_path(&thread.id),

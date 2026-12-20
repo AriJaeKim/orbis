@@ -207,9 +207,21 @@ fn saved_lifecycle_opt_out_survives_reopening() {
 
 #[test]
 fn projection_profile_failure_and_interrupted_append_retry_once_after_reopen() {
-    use crate::threads::{MAIN_CONSOLE_THREAD_ID as ID, NewMessage};
+    check_projection_recovery(true);
+}
+
+#[test]
+fn tail_recovers_pending_projection_without_snapshot_after_reopen() {
+    check_projection_recovery(false);
+}
+
+fn check_projection_recovery(with_snapshot: bool) {
+    use crate::threads::NewMessage;
+    const ID: &str = "thr_projection";
     let root = TempDir::new("paired-user");
     let mut store = ThreadStore::open(root.path()).unwrap();
+    // Opening the store eagerly loads Main Console. Exercise the tail reader first.
+    crate::threads::tests::new_thread(&store, ID);
     let now = Utc::now();
     let key = ThreadKey::parse(ID).unwrap();
     let (_, initial) = store
@@ -225,9 +237,11 @@ fn projection_profile_failure_and_interrupted_append_retry_once_after_reopen() {
             now,
         )
         .unwrap();
-    store
-        .commit_auto_clear(initial.plan_clear("ready", now).unwrap())
-        .unwrap();
+    if with_snapshot {
+        store
+            .commit_auto_clear(initial.plan_clear("ready", now).unwrap())
+            .unwrap();
+    }
     let before = store.get_thread(ID).unwrap();
     let prior = store.thread_profile(&key).unwrap();
     let tail = &before.messages.last().unwrap().id;
@@ -253,7 +267,7 @@ fn projection_profile_failure_and_interrupted_append_retry_once_after_reopen() {
             Some(tail),
             Some(Projection {
                 entries: 1,
-                handoff_id: Some(tail.clone()),
+                handoff_id: with_snapshot.then(|| tail.clone()),
                 summarized: false,
             }),
             Some(user.clone()),
@@ -278,6 +292,10 @@ fn projection_profile_failure_and_interrupted_append_retry_once_after_reopen() {
     fs::write(reopened.messages_path(ID), bytes).unwrap();
     drop(reopened);
     let mut retry = ThreadStore::open(root.path()).unwrap();
+    assert!(retry.projection_pending_path(ID).exists());
+    let page = retry.get_thread_tail_limited(ID, 4096, 1, None).unwrap();
+    assert_eq!(page.thread.messages, before.messages[before.messages.len() - 1..]);
+    assert!(!retry.projection_pending_path(ID).exists());
     assert_eq!(retry.get_thread(ID).unwrap(), before);
     retry.fail_metadata_write = true;
     commit(&retry).unwrap();
@@ -287,9 +305,53 @@ fn projection_profile_failure_and_interrupted_append_retry_once_after_reopen() {
     let saved = ThreadStore::open(root.path()).unwrap();
     let mut expected = before.messages;
     expected.push(user);
+    let page = saved.get_thread_tail_limited(ID, 4096, 1, None).unwrap();
+    assert_eq!(page.thread.messages, expected[expected.len() - 1..]);
+    assert!(!saved.projection_pending_path(ID).exists());
     assert_eq!(saved.get_thread(ID).unwrap().messages, expected);
     let profile = saved.thread_profile(&key).unwrap();
     assert_eq!(profile.revision, prior.revision + 1);
     assert_eq!(profile.runtime.prior_compactions, 1);
     assert!(!profile.runtime.hysteresis_armed);
+}
+
+#[test]
+fn projection_publication_error_after_rename_keeps_synced_user() {
+    use crate::threads::{MAIN_CONSOLE_THREAD_ID as ID, NewMessage};
+    let root = TempDir::new("projection-dir-sync");
+    let store = ThreadStore::open(root.path()).unwrap();
+    let now = Utc::now();
+    let key = ThreadKey::parse(ID).unwrap();
+    let user = store
+        .prepare_recorded_user(
+            NewMessage {
+                id: Some("msg_committed".into()),
+                role: "user".into(),
+                content: "continue".into(),
+                partial: false,
+                finish_reason: None,
+            },
+            None,
+            now,
+        )
+        .unwrap();
+    {
+        let _guard = store.thread_lock().unwrap();
+        let publish = || {
+            store.edit_profile_locked(&key, now, |profile| {
+                profile.projection_user = Some(user.id.clone());
+                Ok(())
+            })?;
+            Err(io::Error::other("directory sync failed after rename").into())
+        };
+        store
+            .append_with_profile_locked(ID, user.clone(), None, Some(publish))
+            .unwrap();
+    }
+    assert!(!store.projection_pending_path(ID).exists());
+    drop(store);
+    let reopened = ThreadStore::open(root.path()).unwrap();
+    let profile = reopened.thread_profile(&key).unwrap();
+    assert_eq!(profile.projection_user.as_ref(), Some(&user.id));
+    assert_eq!(reopened.get_thread(ID).unwrap().messages, [user]);
 }

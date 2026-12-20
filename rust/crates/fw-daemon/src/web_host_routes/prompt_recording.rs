@@ -25,7 +25,8 @@ pub(super) fn record_prompt<'a>(
         }
         core.attach(resolved, thread_id, generation, has_harness);
         if cli_arguments {
-            super::cli_command_spec::check_handoff_budget(resolved)?;
+            super::cli_command_spec::check_handoff_budget(resolved)
+                .map_err(|(status, code)| error(status, code))?;
         }
         if let Some(policy) = explicit {
             prompt_dispatch::check_explicit(policy, resolved)?;

@@ -169,12 +169,12 @@ pub(super) fn assemble_thread_messages(
         })
         .collect::<Result<_, Response>>()?;
 
-    if eligible
+    // Count the current prompt once, but retain the complete stored prefix
+    // until we know whether a committed projection needs to be replayed.
+    let duplicate = eligible
         .last()
-        .is_some_and(|(m, _, _)| m.role == ChatRole::User && m.content == prompt)
-    {
-        eligible.pop();
-    }
+        .is_some_and(|(m, _, _)| m.role == ChatRole::User && m.content == prompt);
+    let history_len = eligible.len() - usize::from(duplicate);
 
     let fixed_bytes = system
         .as_ref()
@@ -188,7 +188,7 @@ pub(super) fn assemble_thread_messages(
     let used = input.used_tokens.unwrap_or_else(|| {
         system.as_deref().map_or(0, estimate_text_tokens)
             + input.frozen_tokens
-            + eligible
+            + eligible[..history_len]
                 .iter()
                 .map(|(m, _, _)| estimate_text_tokens(&m.content))
                 .sum::<u64>()
@@ -204,7 +204,7 @@ pub(super) fn assemble_thread_messages(
         .find(|m| m.role == "assistant" && !receipts::is_output(m));
     let prefix_tokens = system.as_deref().map_or(0, estimate_text_tokens)
         + input.frozen_tokens
-        + eligible
+        + eligible[..history_len]
             .iter()
             .skip(usize::from(handoff_active))
             .filter(|(_, protected, _)| *protected)
@@ -250,6 +250,9 @@ pub(super) fn assemble_thread_messages(
             && p.handoff_id.as_deref() == thread.clear_events.last().map(|e| e.handoff_message_id.as_str())
             && effective.auto_compact_enabled
     });
+    if replay.is_none() {
+        eligible.truncate(history_len);
+    }
     let mut summary = None;
     let mut clear = None;
     let mut outcome = "hold";
@@ -313,6 +316,7 @@ pub(super) fn assemble_thread_messages(
                 Some(p) => replay_projection(&turns, p.summarized),
                 None => compact_deterministically(&turns, used, decision.trigger),
             };
+            eligible.truncate(history_len);
             // Stage one may be sufficient, or the fallback may not fit the budget.
             for ((msg, _, _), turn) in eligible.iter_mut().zip(&result.turns) {
                 if let Some(entry) = turn.first()

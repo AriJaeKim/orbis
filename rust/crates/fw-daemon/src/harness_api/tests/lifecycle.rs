@@ -606,3 +606,37 @@ fn prompt_idle_clear_uses_caller_clock_and_effort_window() {
         );
     }
 }
+
+#[test]
+fn replay_five_entry_summary_before_deduplicating_matching_prompt_after_restart() {
+    let dir = crate::storage::tests::TempDir::new("five-turn-replay");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let mut p = policy();
+    p.auto_compact_threshold_tokens = Some(4000);
+    store.set_context_policy(p).unwrap();
+    let original = format!("goal {}", "keep working ".repeat(500));
+    append(&store, "user", &original);
+    for _ in 0..3 {
+        append(&store, "assistant", "recent");
+    }
+    append(&store, "user", "repeat this");
+    let upstream = spawn_upstream(completion("ok", json!({})));
+    let service = Arc::new(HarnessService::from_config(config_for(
+        &upstream.base_url,
+        IO_TIMEOUT,
+    )));
+    let sessions = SessionService::without_runner(store);
+    assert_eq!(action(post_with_sessions(&service, Some(&sessions), &body(8500))), "compact");
+    let first = upstream_messages(&upstream, 0);
+    assert!(!first.iter().any(|m| m["content"] == original));
+    drop(sessions);
+
+    let reopened = SessionService::without_runner(ThreadStore::open(dir.path()).unwrap());
+    let mut retry: Value = serde_json::from_slice(&body(8500)).unwrap();
+    retry["prompt"] = json!("repeat this");
+    let response = post_with_sessions(&service, Some(&reopened), &serde_json::to_vec(&retry).unwrap());
+    assert_eq!(action(response), "hold");
+    let after = upstream_messages(&upstream, 1);
+    assert_eq!(after, first[..first.len() - 1]);
+    assert_eq!(after.last().unwrap()["content"], "repeat this");
+}

@@ -25,6 +25,7 @@ pub(super) fn validate_cli_prompt_and_model(
             "prompt must not contain NUL bytes".into(),
         ));
     }
+    check_attempt_budget(request)?;
     match request.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(model) => {
             if is_forbidden_model(model) {
@@ -125,17 +126,21 @@ pub(crate) fn format_history_with_budget(prompt: &str, history: &[ChatMessage], 
     out
 }
 
-pub(super) fn check_handoff_budget(request: &ResolvedPromptRequest) -> Result<(), Response> {
+pub(super) fn check_attempt_budget(request: &ResolvedPromptRequest) -> Result<(), PromptError> {
+    check_handoff_budget(request).map_err(|(_, code)| PromptError::InvalidInput(code.into()))
+}
+
+pub(super) fn check_handoff_budget(request: &ResolvedPromptRequest) -> Result<(), (u16, &'static str)> {
     if let Some(snapshot) = request.history.iter().find(|m| m.verified_handoff) {
         let prompt = if request.provider == "codex" {
             format_cli_prompt_with_history(&request.prompt, &request.history)
         } else {
-            cli_prompt_with_image_names(request).map_err(|_| error(400, "invalid_image"))?
+            cli_prompt_with_image_names(request).map_err(|_| (400, "invalid_image"))?
         };
         let (prefix, _) = crate::frozen_context::split_cli(&request.history);
         let expected = format!("{prefix}{HEADER}[Assistant]: {}", snapshot.content);
         if prompt.len() > MAX_CLI_ARGV_PROMPT_BYTES || !prompt.starts_with(&expected) {
-            return Err(error(413, "protected_context_too_large"));
+            return Err((413, "protected_context_too_large"));
         }
     }
     Ok(())
@@ -357,4 +362,31 @@ fn cli_command_spec_reserves_verified_handoff_before_recent_turns() {
     assert!(!rendered.contains("turn-0"));
     assert_eq!(rendered.matches("[User]:").count(), MAX_CLI_HISTORY_TURNS - 1);
     assert_eq!(format_history_with_budget("next", &history, text.len()), "next");
+}
+
+#[test]
+fn cli_command_spec_rejects_lost_handoff_for_argv_and_stdin() {
+    let mut request = ResolvedPromptRequest {
+        prompt: "next".into(),
+        provider: "codex".into(),
+        model: None,
+        effort: None,
+        project: None,
+        attachments: vec![],
+        history: vec![ChatMessage {
+            verified_handoff: true,
+            ..ChatMessage::assistant("verified snapshot")
+        }],
+        prompt_id: None,
+        permission_mode: None,
+        agy_mode: Default::default(),
+    };
+    let overhead = format_cli_prompt_with_history("", &request.history).len();
+    request.prompt = "x".repeat(MAX_CLI_ARGV_PROMPT_BYTES - overhead);
+    assert!(build_cli_command_spec(&request).is_ok());
+    assert!(build_cli_stdin_command_spec(&request).is_ok());
+    request.prompt.push('x');
+    let expected = PromptError::InvalidInput("protected_context_too_large".into());
+    assert_eq!(build_cli_command_spec(&request).unwrap_err(), expected);
+    assert_eq!(build_cli_stdin_command_spec(&request).unwrap_err(), expected);
 }

@@ -378,7 +378,9 @@ impl ThreadStore {
 fn prepared_thread(root: &Path) -> (ThreadStore, ThreadRecord) {
     let store = ThreadStore::open(root).unwrap();
     let now = Utc::now();
-    let id = MAIN_CONSOLE_THREAD_ID;
+    // Main Console is recovered eagerly by open(), before any tail read.
+    let id = "thr_auto_clear";
+    super::tests::new_thread(&store, id);
     store
         .set_context_policy(crate::context_policy::ContextPolicy {
             auto_clear_enabled: true,
@@ -438,7 +440,7 @@ fn failed_audit_rolls_back_and_interrupted_append_recovers_on_reopen() {
                 NewMessage {
                     id: Some("msg_interrupted".into()),
                     role: "user".into(),
-                    content: "continue".into(),
+                    content: "continue".repeat(256),
                     partial: false,
                     finish_reason: None,
                 },
@@ -457,8 +459,16 @@ fn failed_audit_rolls_back_and_interrupted_append_recovers_on_reopen() {
 
     // Restore exactly the files a process exit before audit publication would leave.
     let (orphan_log, orphan_metadata) = interrupted.unwrap();
-    fs::write(&log, orphan_log).unwrap();
-    fs::write(&metadata, orphan_metadata).unwrap();
+    for budget in [4096, serde_json::to_vec(&before.messages[0]).unwrap().len()] {
+        fs::write(&log, &orphan_log).unwrap();
+        fs::write(&metadata, &orphan_metadata).unwrap();
+        let reopened = ThreadStore::open(&root).unwrap();
+        assert_ne!(fs::read(&log).unwrap(), original);
+        let page = reopened.get_thread_tail_limited(id, budget, 1, None).unwrap();
+        assert_eq!(page.thread.messages, before.messages);
+        assert!(!page.has_more);
+        assert_eq!(fs::read(&log).unwrap(), original);
+    }
     let reopened = ThreadStore::open(&root).unwrap();
     let recovered = reopened.get_thread(id).unwrap();
     assert_eq!(recovered, before);

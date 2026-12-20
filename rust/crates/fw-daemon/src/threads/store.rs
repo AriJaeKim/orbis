@@ -723,6 +723,7 @@ impl ThreadStore {
                 self.messages_path(id),
                 self.clear_events_path(id)?,
                 self.pending_clear_events_path(id)?,
+                self.projection_pending_path(id),
                 self.pre_clear_log_path(id),
                 self.permission_ceiling_path(id)?,
                 self.preferences_path(id),
