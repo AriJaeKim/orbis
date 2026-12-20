@@ -44,7 +44,7 @@ async function loadRoutesModule() {
 async function openMailbox(respond, opts = {}) {
   const routesMod = await loadRoutesModule();
   const calls = [], content = makeNode("div");
-  let setup, status = "";
+  let setup, status = "", privateFetchCalls = 0;
   const run = async action => {
     try { status = await action(); } catch (err) { status = "failed: " + err.message; }
   };
@@ -53,25 +53,37 @@ async function openMailbox(respond, opts = {}) {
     btn.click = action;
     return btn;
   };
-  const request = async (path, method = "GET", body) => {
-    calls.push({path, method, body});
-    return respond(path, method, body);
+  const fwPrivateFetch = () => {
+    privateFetchCalls++;
+    throw new Error("Unexpected private API route");
   };
+  const request = async () => fwPrivateFetch();
   const fetch = async (path, init = {}) => {
     const method = init.method || "GET";
     const body = init.body ? JSON.parse(init.body) : undefined;
-    calls.push({path, method, body});
-    const res = await respond(path, method, body);
-    if (res && typeof res.__status === "number") {
-      return {status: res.__status, ok: res.__status >= 200 && res.__status < 300, json: async () => res.data};
+    calls.push({path, method, body, init});
+    try {
+      const res = await respond(path, method, body);
+      if (res && typeof res.__status === "number") {
+        return {
+          status: res.__status,
+          ok: res.__status >= 200 && res.__status < 300,
+          json: async () => res.data,
+        };
+      }
+      return {status: method === "POST" ? 201 : 200, ok: true, json: async () => res};
+    } catch (err) {
+      const m = /\bHTTP (\d{3})\b/.exec(err?.message || "");
+      const code = err?.status || (m ? Number(m[1]) : 500);
+      return {status: code, ok: false, json: async () => ({error: {message: err.message}})};
     }
-    return {status: 201, ok: true, json: async () => res};
   };
   const winListeners = {};
   const window = {
     __fwActiveChatThreadId: opts.activeThreadId ?? "",
     addEventListener(type, fn) { (winListeners[type] ||= []).push(fn); },
     fetch,
+    fwPrivateFetch,
     FWOperatorPanel: {
       el: makeNode, button, request,
       mount(id, fn) {
@@ -89,6 +101,7 @@ async function openMailbox(respond, opts = {}) {
   const forms = findAll(content, n => n.tag === "form");
   return {
     content, calls, refresh, forms, window,
+    privateFetchCalls: () => privateFetchCalls,
     emit(type, ev = {}) { for (const fn of winListeners[type] || []) fn(ev); },
     status: () => status,
     findAll: pred => findAll(content, pred),
@@ -470,4 +483,204 @@ test("resolves bare native IDs against recipientMap in view check and composer s
   await new Promise(r => setImmediate(r));
   assert.match(panel.status(), /Claude-bound recipient is disabled/);
   assert.equal(panel.calls.some(c => c.path === "/v1/messages" && c.method === "POST"), false);
+});
+
+test("uses same-origin host.fetch without Authorization and never invokes window.fwPrivateFetch", async () => {
+  const panel = await openMailbox((path, method) => {
+    const dir = defaultDirectory(path);
+    if (dir) return dir;
+    if (path.startsWith("/v1/messages?")) {
+      return {
+        schema_version: 1, latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
+        messages: [{
+          id: "msg-1", seq: 1, ts: "2026-12-20T00:00:00Z", from: "orbis:codex-main", to: "orbis:codex-main",
+          kind: "note", urgency: "queue", subject: "Ping", body: "Hello", ml_tainted: false, state: "queued",
+        }],
+      };
+    }
+    if (path === "/v1/messages/msg-1/ack" && method === "POST") {
+      return {schema_version: 1, message: {id: "msg-1", state: "acked"}};
+    }
+    if (path === "/v1/messages" && method === "POST") {
+      return {schema_version: 1, message: {id: "msg-2", state: "queued"}};
+    }
+    throw new Error("Unexpected: " + method + " " + path);
+  });
+  await panel.refresh();
+  const ackBtn = panel.findAll(n => n.textContent === "Acknowledge")[0];
+  await ackBtn.click();
+  panel.findAll(n => n.name === "custom_to")[0].value = "orbis:codex-main";
+  panel.findAll(n => n.name === "subject")[0].value = "Re: Ping";
+  panel.findAll(n => n.name === "body")[0].value = "World";
+  panel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(panel.privateFetchCalls(), 0);
+  assert.ok(panel.calls.length >= 7);
+  for (const call of panel.calls) {
+    assert.equal(call.init.credentials, "same-origin");
+    assert.equal(call.init.cache, "no-store");
+    assert.equal(call.init.redirect, "error");
+    assert.equal(call.init.headers?.Authorization, undefined);
+  }
+});
+
+test("clicking Reply on sender A then sender B overwrites custom_to and updates recipient select cleanly", async () => {
+  const sentTargets = [];
+  const panel = await openMailbox((path, method, body) => {
+    const dir = defaultDirectory(path);
+    if (dir) return dir;
+    if (path.startsWith("/v1/messages?")) {
+      return {
+        schema_version: 1, latest_sequence: 3, discarded_through: 0, next_since: 3, has_more: false,
+        messages: [
+          {
+            id: "msg-a", seq: 1, ts: "2026-12-20T00:00:00Z", from: "orbis:custom-sender-a", to: "orbis:main-console",
+            kind: "note", urgency: "queue", subject: "From A", body: "Body A", ml_tainted: false, state: "queued",
+          },
+          {
+            id: "msg-b", seq: 2, ts: "2026-12-20T00:01:00Z", from: "orbis:custom-sender-b", to: "orbis:main-console",
+            kind: "note", urgency: "queue", subject: "From B", body: "Body B", ml_tainted: false, state: "queued",
+          },
+          {
+            id: "msg-c", seq: 3, ts: "2026-12-20T00:02:00Z", from: "orbis:codex-main", to: "orbis:main-console",
+            kind: "note", urgency: "queue", subject: "From C", body: "Body C", ml_tainted: false, state: "queued",
+          },
+        ],
+      };
+    }
+    if (path === "/v1/messages" && method === "POST") {
+      sentTargets.push({to: body.to, reply_to: body.reply_to});
+      return {schema_version: 1, message: {id: "msg-sent", state: "queued"}};
+    }
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "codex-main"});
+  await panel.refresh();
+
+  const replyBtns = panel.findAll(n => n.textContent === "Reply");
+  const customTo = panel.findAll(n => n.name === "custom_to")[0];
+  const select = panel.findAll(n => n.name === "recipient_select")[0];
+  const replyTo = panel.findAll(n => n.name === "reply_to")[0];
+
+  // Click Reply on custom sender A
+  replyBtns[0].click();
+  assert.equal(replyTo.value, "msg-a");
+  assert.equal(customTo.value, "orbis:custom-sender-a");
+  assert.equal(select.value, "");
+
+  // Click Reply on custom sender B -> must overwrite custom_to (not keep sender A)
+  replyBtns[1].click();
+  assert.equal(replyTo.value, "msg-b");
+  assert.equal(customTo.value, "orbis:custom-sender-b");
+  assert.equal(select.value, "");
+
+  // Click Reply on directory sender C -> clears custom_to and selects directory entry
+  replyBtns[2].click();
+  assert.equal(replyTo.value, "msg-c");
+  assert.equal(customTo.value, "");
+  assert.equal(select.value, "orbis:codex-main");
+
+  panel.findAll(n => n.name === "subject")[0].value = "Re: From C";
+  panel.findAll(n => n.name === "body")[0].value = "Replying to C";
+  panel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(sentTargets, [{to: "orbis:codex-main", reply_to: "msg-c"}]);
+});
+
+test("matches daemon canonical_recipient and address_matches parity for bare delegates and colliding IDs", async () => {
+  const sent = [];
+  const panel = await openMailbox((path, method, body) => {
+    if (path.startsWith("/v1/threads?view=summary")) {
+      return {
+        schema_version: 1,
+        threads: [
+          {id: "codex-main", title: "Codex Main", provider: "codex", model: "gpt-6.3-astra"},
+          {id: "shared-a", title: "Orbis Worker A", provider: "codex", model: "gpt-6.3-astra"},
+          {id: "shared-b", title: "Orbis Reviewer B", provider: "claude", model: "claude-opus-5-5"},
+          {id: "shared-c", title: "Orbis Unknown C", provider: "", model: ""},
+        ],
+      };
+    }
+    if (path === "/v1/integrations/t3/threads") return {threads: []};
+    if (path === "/v1/delegates") {
+      return {
+        delegates: [
+          {id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"},
+          {id: "shared-a", provider: "anthropic", model: "claude-sonnet-5-5"},
+          {id: "shared-b", provider: "codex", model: "gpt-6.3-astra"},
+          {id: "shared-c", provider: "codex", model: "gpt-6.3-astra"},
+        ],
+      };
+    }
+    if (path.endsWith("/profile")) return {bindings: {ml_claude_excluded: false}};
+    if (path.startsWith("/v1/messages?")) {
+      return {
+        schema_version: 1, latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
+        messages: [{
+          id: "msg-ml", seq: 1, ts: "2026-12-20T00:00:00Z", from: "orbis:codex-main", to: "orbis:codex-main",
+          kind: "handoff", urgency: "steer", subject: "Secret ML Weights", body: "Private Qwen evals",
+          ml_tainted: true, state: "queued",
+        }],
+      };
+    }
+    if (path === "/v1/messages" && method === "POST") {
+      sent.push({to: body.to, ml_tainted: body.ml_tainted});
+      return {schema_version: 1, message: {id: "msg-ok", state: "queued"}};
+    }
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "codex-main"});
+  await panel.refresh();
+
+  const toFilter = panel.findAll(n => n.name === "to")[0];
+  const customTo = panel.findAll(n => n.name === "custom_to")[0];
+  const subject = panel.findAll(n => n.name === "subject")[0];
+  const bodyInput = panel.findAll(n => n.name === "body")[0];
+  const mlToggle = panel.findAll(n => n.name === "ml_tainted")[0];
+  const applyFilter = async value => {
+    toFilter.value = value;
+    panel.forms[0].listeners.submit({preventDefault() {}});
+    await new Promise(r => setImmediate(r));
+    return panel.findAll(() => true).map(n => n.textContent).join("\n");
+  };
+
+  // 1) Bare Claude delegate ID ("del-1") withholds view AND blocks ml_tainted send
+  const del1Text = await applyFilter("del-1");
+  assert.doesNotMatch(del1Text, /Secret ML Weights/);
+  assert.match(del1Text, /ML-tainted payload withheld/);
+  customTo.value = "del-1";
+  subject.value = "ML metrics";
+  bodyInput.value = "Weights";
+  mlToggle.checked = true;
+  panel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.match(panel.status(), /Claude-bound recipient is disabled/);
+  assert.equal(sent.length, 0);
+
+  // 2) Colliding ID ("shared-a") where delegate is Claude and orbis is Codex:
+  //    view withholds AND send blocks (delegate: wins over orbis:)
+  const col1Text = await applyFilter("shared-a");
+  assert.doesNotMatch(col1Text, /Secret ML Weights/);
+  customTo.value = "shared-a";
+  panel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.match(panel.status(), /Claude-bound recipient is disabled/);
+  assert.equal(sent.length, 0);
+
+  // 3) Colliding ID ("shared-b") where delegate is Codex and orbis is Claude:
+  //    view MUST still withhold fail-closed across both namespaces, while explicit delegate: is allowed
+  const col2Text = await applyFilter("shared-b");
+  assert.doesNotMatch(col2Text, /Secret ML Weights/);
+  assert.match(col2Text, /ML-tainted payload withheld/);
+  const explicitDelText = await applyFilter("delegate:shared-b");
+  assert.match(explicitDelText, /Secret ML Weights/);
+  //    send to bare ID resolves delegate: before orbis: (Codex delegate -> allowed)
+  customTo.value = "shared-b";
+  panel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(sent, [{to: "shared-b", ml_tainted: true}]);
+
+  // 4) Colliding ID ("shared-c") where delegate is Codex and orbis is unverified -> view fails closed
+  const col3Text = await applyFilter("shared-c");
+  assert.doesNotMatch(col3Text, /Secret ML Weights/);
+  assert.match(col3Text, /ML-tainted payload withheld/);
 });

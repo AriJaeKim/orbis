@@ -1,7 +1,7 @@
 /* Unified cross-provider thread mailbox inbox and composer with fail-closed ML isolation. */
 (function (host) {
   "use strict";
-  const {mount, el, button, request} = host.FWOperatorPanel;
+  const {mount, el, button} = host.FWOperatorPanel;
   const MAX_BODY_BYTES = 4096;
   const PAGE_LIMIT = 50;
   const KINDS = ["note", "handoff", "bookmark_ref", "status", "completion", "pr_update"];
@@ -51,36 +51,39 @@
     return String(raw || "").split(/\r?\n|,/).map(s => s.trim()).filter(Boolean);
   }
 
+  async function sameOriginJson(path, method = "GET", payload) {
+    const headers = {};
+    let body;
+    if (payload !== undefined) {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify(payload);
+    }
+    const response = await host.fetch(path, {
+      method, credentials: "same-origin", cache: "no-store", redirect: "error", headers, body,
+    });
+    const data = await response.json().catch(() => null);
+    return {response, data};
+  }
+
+  async function request(path, method = "GET", payload) {
+    const {response, data} = await sameOriginJson(path, method, payload);
+    if (!response.ok || !data || typeof data !== "object" || data.error) {
+      const msg = data?.error?.message || data?.error?.code || data?.error || "Invalid daemon response";
+      throw Object.assign(new Error("HTTP " + response.status + " · " + msg), {status: response.status, data});
+    }
+    return data;
+  }
+
   async function sendPost(path, payload) {
-    const fetchFn = host.fwPrivateFetch || host.fetch;
-    if (typeof fetchFn === "function") {
-      const response = await fetchFn.call(host, path, {
-        method: "POST",
-        credentials: "same-origin",
-        cache: "no-store",
-        redirect: "error",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify(payload),
-      });
-      const data = await response.json().catch(() => null);
-      if (response.status === 409 && data && data.error?.code === "claude_ml_context_excluded") {
-        return {refused: true, status: 409, data};
-      }
-      if (!response.ok || !data || typeof data !== "object" || data.error) {
-        throw new Error("HTTP " + response.status + " · "
-          + (data?.error?.message || data?.error?.code || data?.error || "Invalid daemon response"));
-      }
-      return {refused: false, status: response.status, data};
+    const {response, data} = await sameOriginJson(path, "POST", payload);
+    if (response.status === 409 && data && data.error?.code === "claude_ml_context_excluded") {
+      return {refused: true, status: 409, data};
     }
-    try {
-      const data = await request(path, "POST", payload);
-      return {refused: false, status: 201, data};
-    } catch (err) {
-      if (err?.status === 409 && err?.data?.error?.code === "claude_ml_context_excluded") {
-        return {refused: true, status: 409, data: err.data};
-      }
-      throw err;
+    if (!response.ok || !data || typeof data !== "object" || data.error) {
+      throw new Error("HTTP " + response.status + " · "
+        + (data?.error?.message || data?.error?.code || data?.error || "Invalid daemon response"));
     }
+    return {refused: false, status: response.status, data};
   }
 
   mount("threadMailboxPanel", async (content, run) => {
@@ -197,16 +200,24 @@
 
     function resolveRecipient(addr) {
       if (!addr) return null;
-      return recipientMap.get(addr) || recipientMap.get("orbis:" + addr) || null;
+      if (recipientMap.has(addr)) return recipientMap.get(addr);
+      if (addr.includes(":")) return null;
+      return recipientMap.get("delegate:" + addr) || recipientMap.get("orbis:" + addr) || null;
     }
 
-    function isVerifiedNonClaudeAddress(addr) {
-      if (!directoryVerified || isClaudeText(addr)) return false;
-      const entry = resolveRecipient(addr);
+    function isVerifiedNonClaudeEntry(entry) {
       if (!entry || isClaudeRecipient(entry)) return false;
       const provider = String(entry.provider || "").trim();
       const model = String(entry.model || "").trim();
       return provider === "t3" ? Boolean(model) : Boolean(provider || model);
+    }
+
+    function isVerifiedNonClaudeAddress(addr) {
+      if (!directoryVerified || !addr || isClaudeText(addr)) return false;
+      const matches = addr.includes(":")
+        ? [recipientMap.get(addr)].filter(Boolean)
+        : [recipientMap.get(addr), recipientMap.get("delegate:" + addr), recipientMap.get("orbis:" + addr)].filter(Boolean);
+      return matches.length > 0 && matches.every(isVerifiedNonClaudeEntry);
     }
 
     function isClaudeBoundView() {
@@ -298,42 +309,25 @@
         && delRes && Array.isArray(delRes.delegates || delRes.items)
       );
       senderMlExcluded = !profileRes || profileRes?.bindings?.ml_claude_excluded === true;
-      for (const t of threadsRes?.threads || []) {
-        if (!t?.id || t.source === "t3" || t.source === "delegate") continue;
-        const addr = t.id.startsWith("orbis:") ? t.id : "orbis:" + t.id;
+      const addEntry = (item, prefix, provider) => {
+        const addr = item.id.startsWith(prefix) ? item.id : prefix + item.id;
         list.push({
           address: addr,
-          label: (t.title || t.id) + " (" + addr + ")",
-          provider: t.provider || "",
-          model: t.model || "",
-          claude_bound: t.claude_bound === true,
-          ml_claude_excluded: t.ml_claude_excluded === true,
+          label: (item.title || item.id) + " (" + addr + ")",
+          provider: provider ?? (item.provider || ""),
+          model: item.model || "",
+          claude_bound: item.claude_bound === true,
+          ml_claude_excluded: item.ml_claude_excluded === true,
         });
+      };
+      for (const t of threadsRes?.threads || []) {
+        if (t?.id && t.source !== "t3" && t.source !== "delegate") addEntry(t, "orbis:");
       }
       for (const t of t3Res?.threads || []) {
-        if (!t?.id) continue;
-        const addr = t.id.startsWith("t3:") ? t.id : "t3:" + t.id;
-        list.push({
-          address: addr,
-          label: (t.title || t.id) + " (" + addr + ")",
-          provider: "t3",
-          model: t.model || "",
-          claude_bound: t.claude_bound === true,
-          ml_claude_excluded: t.ml_claude_excluded === true,
-        });
+        if (t?.id) addEntry(t, "t3:", "t3");
       }
-      const delegates = delRes?.delegates || delRes?.items || [];
-      for (const d of delegates) {
-        if (!d?.id) continue;
-        const addr = d.id.startsWith("delegate:") ? d.id : "delegate:" + d.id;
-        list.push({
-          address: addr,
-          label: (d.id) + " (" + addr + ")",
-          provider: d.provider || "",
-          model: d.model || "",
-          claude_bound: d.claude_bound === true,
-          ml_claude_excluded: d.ml_claude_excluded === true,
-        });
+      for (const d of delRes?.delegates || delRes?.items || []) {
+        if (d?.id) addEntry({...d, title: ""}, "delegate:");
       }
       recipients = list;
       renderRecipients();
@@ -365,7 +359,14 @@
       const actions = el("div");
       const replyBtn = button("Reply", () => {
         replyToInput.value = msg.id;
-        if (!customToInput.value && msg.from) customToInput.value = msg.from;
+        const sender = String(msg.from || "").trim();
+        if (sender && recipientMap.has(sender)) {
+          recipientSelect.value = sender;
+          customToInput.value = "";
+        } else {
+          recipientSelect.value = "";
+          customToInput.value = sender;
+        }
         syncReplyTaint();
       });
       const ackBtn = button("Acknowledge", () => run(async () => {

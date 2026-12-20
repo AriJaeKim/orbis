@@ -44,7 +44,7 @@ async function loadRoutesModule() {
 async function openPanel(respond, opts = {}) {
   const routesMod = await loadRoutesModule();
   const calls = [], content = makeNode("div");
-  let setup, status = "", confirmCalls = [], copied = null;
+  let setup, status = "", confirmCalls = [], copied = null, privateFetchCalls = 0;
   const run = async action => {
     try { status = await action(); } catch (err) { status = "failed: " + err.message; }
   };
@@ -53,14 +53,37 @@ async function openPanel(respond, opts = {}) {
     btn.click = action;
     return btn;
   };
-  const request = async (path, method = "GET", body) => {
-    calls.push({path, method, body});
-    return respond(path, method, body);
+  const fwPrivateFetch = () => {
+    privateFetchCalls++;
+    throw new Error("Unexpected private API route");
   };
+  const fetch = async (path, init = {}) => {
+    const method = init.method || "GET";
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    calls.push({path, method, body, init});
+    try {
+      const res = await respond(path, method, body);
+      if (res && typeof res.__status === "number") {
+        return {
+          status: res.__status,
+          ok: res.__status >= 200 && res.__status < 300,
+          json: async () => res.data,
+        };
+      }
+      return {status: 200, ok: true, json: async () => res};
+    } catch (err) {
+      const m = /\bHTTP (\d{3})\b/.exec(err?.message || "");
+      const code = err?.status || (m ? Number(m[1]) : 500);
+      return {status: code, ok: false, json: async () => ({error: {message: err.message}})};
+    }
+  };
+  const request = async () => fwPrivateFetch();
   const window = {
     __fwActiveChatThreadId: opts.activeThreadId ?? "thr-alpha",
     confirm: msg => { confirmCalls.push(msg); return opts.confirmResult ?? true; },
     navigator: {clipboard: {writeText: async txt => { copied = txt; }}},
+    fetch,
+    fwPrivateFetch,
     FWOperatorPanel: {
       el: makeNode, button, request,
       mount(id, fn) {
@@ -78,6 +101,7 @@ async function openPanel(respond, opts = {}) {
   const forms = findAll(content, n => n.tag === "form");
   return {
     content, calls, refresh, confirmCalls,
+    privateFetchCalls: () => privateFetchCalls,
     copied: () => copied,
     status: () => status,
     forms,
@@ -340,4 +364,174 @@ test("surfaces HTTP 400 validation errors inline in profileError with 400 prefix
   assert.ok(errBox && errBox.hidden === false);
   assert.match(errBox.textContent, /compact_rearm_pct/);
   assert.doesNotMatch(errBox.textContent, /409/);
+});
+
+test("uses same-origin host.fetch without Authorization and never invokes window.fwPrivateFetch", async () => {
+  const panel = await openPanel((path, method) => {
+    if (path.endsWith("/profile") && method === "GET") return baseProfile("orbis:thr-fetch");
+    if (path.endsWith("/health")) return baseHealth("orbis:thr-fetch", {pct: 42});
+    if (path.endsWith("/bookmark") && method === "GET") return baseBookmark("orbis:thr-fetch", "sha-f");
+    if (path.endsWith("/lifecycle/evaluate") && method === "POST") {
+      return {decision: "defer", trigger_hit: false, next_armed: true, reason_codes: []};
+    }
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "orbis:thr-fetch"});
+  await panel.refresh();
+  panel.forms[2].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(panel.privateFetchCalls(), 0);
+  assert.ok(panel.calls.length >= 4);
+  for (const call of panel.calls) {
+    assert.equal(call.init.credentials, "same-origin");
+    assert.equal(call.init.cache, "no-store");
+    assert.equal(call.init.redirect, "error");
+    assert.equal(call.init.headers?.Authorization, undefined);
+  }
+});
+
+test("invalidates previous thread state and disables controls before throwing on invalid thread key", async () => {
+  const panel = await openPanel((path, method) => {
+    if (path.endsWith("/profile")) return baseProfile("orbis:thr-1");
+    if (path.endsWith("/health")) return baseHealth("orbis:thr-1", {pct: 30});
+    if (path.endsWith("/bookmark")) return baseBookmark("orbis:thr-1", "sha-1");
+    if (path.endsWith("/restore") && method === "POST") return {restore_prompt: "PREVIOUS PROMPT"};
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "orbis:thr-1"});
+  await panel.refresh();
+
+  // Populate restore prompt and verify enabled state
+  panel.forms[5].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  const copyBtn = panel.findAll(n => n.textContent === "Copy restore prompt")[0];
+  const restorePre = panel.findAll(n => n.tag === "pre" && n.textContent === "PREVIOUS PROMPT")[0];
+  assert.ok(restorePre);
+  assert.equal(copyBtn.disabled, false);
+
+  // Submit invalid thread key -> resets state BEFORE throwing
+  const keyInput = panel.findAll(n => n.name === "thread_key")[0];
+  keyInput.value = "t3:../escape";
+  const callsBefore = panel.calls.length;
+  panel.forms[0].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+
+  assert.match(panel.status(), /Invalid t3 thread key/);
+  assert.equal(restorePre.textContent, "");
+  assert.equal(copyBtn.disabled, true);
+  for (const label of ["Save profile", "Reset overrides", "Save bookmark", "Clear native thread", "Restore bookmark"]) {
+    const btn = panel.findAll(n => n.textContent === label)[0];
+    assert.equal(btn.disabled, true, label + " should be disabled after invalid thread key");
+  }
+  // Background refresh and profile mutation must not resurrect old thread
+  await panel.refresh();
+  panel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.equal(panel.calls.length, callsBefore);
+});
+
+test("saving bookmark without restore_state clears old restore prompt and displays Needs restore", async () => {
+  const panel = await openPanel((path, method) => {
+    if (path.endsWith("/profile")) return baseProfile("orbis:thr-bm");
+    if (path.endsWith("/health")) return baseHealth("orbis:thr-bm", {pct: 55});
+    if (path.endsWith("/bookmark") && method === "GET") return baseBookmark("orbis:thr-bm", "oldsha000001");
+    if (path.endsWith("/restore") && method === "POST") return {restore_prompt: "STALE RESTORE PROMPT"};
+    if (path.endsWith("/bookmark") && method === "POST") {
+      // Exact ThreadBookmarkSaveResponse shape (omits restore_state)
+      return {
+        schema_version: 2,
+        thread_key: "orbis:thr-bm",
+        content_sha256: "newsha999999",
+        markdown_sha256: "mdsha999999",
+        paths: {markdown_path: "sessions/bookmarks/orbis:thr-bm.md"},
+        markdown_preview: "# Fresh bookmark",
+        bookmark: {generation: 2, summary: "Fresh bookmark", content_sha256: "newsha999999"},
+      };
+    }
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "orbis:thr-bm"});
+  await panel.refresh();
+
+  // Populate restore prompt first
+  panel.forms[5].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  const copyBtn = panel.findAll(n => n.textContent === "Copy restore prompt")[0];
+  const restorePre = panel.findAll(n => n.tag === "pre" && n.textContent === "STALE RESTORE PROMPT")[0];
+  assert.ok(restorePre);
+  assert.equal(copyBtn.disabled, false);
+
+  // Save new bookmark -> clears old restore prompt and shows "Needs restore"
+  const bmForm = panel.forms[3];
+  const [summaryInput] = findAll(bmForm, n => n.tag === "textarea");
+  summaryInput.value = "Fresh bookmark";
+  bmForm.listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+
+  assert.equal(restorePre.textContent, "");
+  assert.equal(copyBtn.disabled, true);
+  const bmInfo = panel.findAll(n => n.tag === "p" && n.textContent.includes("newsha999999"))[0];
+  assert.ok(bmInfo);
+  assert.match(bmInfo.textContent, /Needs restore/);
+  assert.doesNotMatch(bmInfo.textContent, /Restored\/current/);
+  const restoreSha = findAll(panel.forms[5], n => n.tag === "input")[0];
+  assert.equal(restoreSha.value, "newsha999999");
+});
+
+test("background refresh preserves dirty profile, bookmark, and handoff drafts until save or thread switch", async () => {
+  let serverPct = 40;
+  let serverThreshold = 72;
+  const panel = await openPanel((path, method, body) => {
+    const key = path.includes("thr-other") ? "orbis:thr-other" : "orbis:thr-draft";
+    if (path.endsWith("/profile") && method === "GET") {
+      return baseProfile(key, {overrides: {auto_compact_threshold_pct: serverThreshold}});
+    }
+    if (path.endsWith("/profile") && method === "PATCH") {
+      serverThreshold = body.overrides.auto_compact_threshold_pct;
+      return baseProfile(key, {overrides: {auto_compact_threshold_pct: serverThreshold}});
+    }
+    if (path.endsWith("/health")) return baseHealth(key, {pct: serverPct});
+    if (path.endsWith("/bookmark")) return baseBookmark(key, "sha-same");
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "orbis:thr-draft"});
+  await panel.refresh();
+
+  // User edits profile threshold, bookmark draft, handoff text, and restore SHA
+  const pctInput = panel.findAll(n => n.name === "auto_compact_threshold_pct")[0];
+  pctInput.value = "64";
+  pctInput.listeners.input();
+  const [bmSummary] = findAll(panel.forms[3], n => n.tag === "textarea");
+  bmSummary.value = "Unsaved bookmark draft";
+  bmSummary.listeners.input();
+  const [clearMsg, clearHandoff] = findAll(panel.forms[4], n => n.tag === "input" || n.tag === "textarea");
+  clearMsg.value = "m-42";
+  clearMsg.listeners.input();
+  clearHandoff.value = "Unsaved handoff summary";
+  clearHandoff.listeners.input();
+
+  // Background refresh updates health without clobbering dirty inputs
+  serverPct = 81;
+  await panel.refresh();
+  const healthSummary = panel.findAll(n => n.textContent.includes("Observed context:"))[0];
+  assert.match(healthSummary.textContent, /Observed context: 81%/);
+  assert.equal(pctInput.value, "64");
+  assert.equal(bmSummary.value, "Unsaved bookmark draft");
+  assert.equal(clearMsg.value, "m-42");
+  assert.equal(clearHandoff.value, "Unsaved handoff summary");
+
+  // Saving profile clears profile dirty flag so later refresh updates profile inputs
+  panel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  serverThreshold = 68;
+  await panel.refresh();
+  assert.equal(pctInput.value, "68");
+  assert.equal(bmSummary.value, "Unsaved bookmark draft");
+  assert.equal(clearHandoff.value, "Unsaved handoff summary");
+
+  // Explicit thread switch clears remaining drafts
+  const keyInput = panel.findAll(n => n.name === "thread_key")[0];
+  keyInput.value = "orbis:thr-other";
+  panel.forms[0].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.equal(bmSummary.value, "");
+  assert.equal(clearMsg.value, "");
+  assert.equal(clearHandoff.value, "");
 });
