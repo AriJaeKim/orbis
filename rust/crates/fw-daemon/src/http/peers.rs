@@ -34,7 +34,7 @@ fn result_id(query: &str) -> Option<&str> {
 pub(super) fn peer_scope(head: &Head<'_>) -> bool {
     match (head.method, head.query) {
         ("GET", Some("scope=local" | "scope=projects"))
-        | ("POST", Some("scope=delegate" | "scope=handoff")) => true,
+        | ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff")) => true,
         ("GET", Some(query)) => result_id(query).is_some(),
         _ => false,
     }
@@ -333,6 +333,7 @@ fn inbound_allowed(
     balancer: &WorkloadBalancer,
     live: Option<&LiveServices>,
     sharing: &crate::toggles::FleetSharingConfig,
+    schedule: bool,
 ) -> bool {
     let Some(auth::Browser::Peer(_, Some(source))) = token.map(|t| &t.browser) else {
         return false;
@@ -342,7 +343,7 @@ fn inbound_allowed(
     let nodes = live.and_then(|l| l.fleet_peers.as_ref())
         .map(|backend| backend.list_peers()).unwrap_or_default();
     let names = balancer.linked_names_at(&address);
-    machine_allowed(sharing, ip, &nodes, &names)
+    machine_allowed(sharing, ip, &nodes, &names, schedule)
 }
 
 fn machine_allowed(
@@ -350,8 +351,10 @@ fn machine_allowed(
     ip: std::net::IpAddr,
     nodes: &[crate::live_routes::FleetPeer],
     links: &[String],
+    schedule: bool,
 ) -> bool {
-    use crate::toggles::FleetCapability::Services;
+    use crate::toggles::FleetCapability::{Services, Schedules};
+    let allows = |keys: &[&str]| sharing.effective(keys, Services) && (!schedule || sharing.effective(keys, Schedules));
     let address = ip.to_string();
     let mut matches = nodes.iter().filter(|node| {
         node.tailscale_ips.iter().chain(node.ip.iter())
@@ -361,17 +364,17 @@ fn machine_allowed(
         if node.is_self || matches.next().is_some() {
             return false;
         }
-        return sharing.effective(&[
+        return allows(&[
             node.dns_name.as_deref().unwrap_or_default(),
             node.dns.as_deref().unwrap_or_default(),
             &node.hostname, &node.host, &address,
-        ], Services);
+        ]);
     }
     // Never inherit a global allow for an unidentified remote source.
     if ip.is_loopback() {
-        return sharing.effective(&[&address, "localhost"], Services);
+        return allows(&[&address, "localhost"]);
     }
-    matches!(links, [name] if sharing.effective(&[name, &address], Services))
+    matches!(links, [name] if allows(&[name, &address]))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -391,7 +394,7 @@ pub(super) fn respond(
         return error(503, "balance_unavailable");
     };
     let sharing = crate::toggles::FleetSharingConfig::from_store(toggles);
-    if head.query.is_some() && !inbound_allowed(token, b, live, &sharing) {
+    if head.query.is_some() && !inbound_allowed(token, b, live, &sharing, head.query == Some("scope=schedule")) {
         return error(403, "service_sharing_disabled");
     }
     let handle = || -> Result<Response, Response> {
@@ -454,7 +457,7 @@ pub(super) fn respond(
                 sessions.ok_or_else(|| error(503, "sessions_unavailable"))?,
                 telemetry,
             ),
-            ("POST", Some("scope=delegate" | "scope=handoff")) => receive(
+            ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff")) => receive(
                 head,
                 owner()?,
                 &sharing.shared_project_ids,
@@ -482,14 +485,18 @@ fn inbound_peers_require_known_machine_and_apply_service_overrides() {
     })).unwrap();
     let nodes = [node];
     let mut sharing = crate::toggles::FleetSharingConfig::default();
-    assert!(!machine_allowed(&sharing, ip, &[], &[]));
-    assert!(machine_allowed(&sharing, ip, &nodes, &[]));
+    assert!(!machine_allowed(&sharing, ip, &[], &[], false));
+    assert!(machine_allowed(&sharing, ip, &nodes, &[], false));
+    sharing.schedules = false;
+    assert!(!machine_allowed(&sharing, ip, &nodes, &[], true));
+    sharing.peers.entry("worker.example.ts.net".into()).or_default().schedules = Some(true);
+    assert!(machine_allowed(&sharing, ip, &nodes, &[], true));
     sharing.peers.entry("worker.example.ts.net".into()).or_default().services = Some(false);
-    assert!(!machine_allowed(&sharing, ip, &nodes, &[]));
-    assert!(!machine_allowed(&sharing, ip, &[], &["worker.example.ts.net".into()]));
+    assert!(!machine_allowed(&sharing, ip, &nodes, &[], false));
+    assert!(!machine_allowed(&sharing, ip, &[], &["worker.example.ts.net".into()], false));
     sharing.services = false;
     sharing.peers.clear();
-    assert!(!machine_allowed(&sharing, ip, &nodes, &[]));
+    assert!(!machine_allowed(&sharing, ip, &nodes, &[], false));
     sharing.peers.entry("worker".into()).or_default().services = Some(true);
-    assert!(machine_allowed(&sharing, ip, &nodes, &[]));
+    assert!(machine_allowed(&sharing, ip, &nodes, &[], false));
 }

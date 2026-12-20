@@ -132,11 +132,11 @@ fn durable_peer_rejection_releases_ticket_before_wire_dispatch() {
     let Admission::New(first) = reserve() else {
         panic!()
     };
-    drop(PendingPeer { claim: Some(first), lookup: None });
+    drop(PendingPeer::new(Some(first), None));
     let Admission::New(second) = reserve() else {
         panic!()
     };
-    let mut pending = PendingPeer { claim: Some(second), lookup: None };
+    let mut pending = PendingPeer::new(Some(second), None);
     pending.start().unwrap().unknown().unwrap();
     drop(pending);
     assert!(matches!(reserve(), Admission::Replay(_)));

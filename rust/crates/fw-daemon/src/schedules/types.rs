@@ -65,6 +65,10 @@ pub(crate) struct CreateScheduleBody {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateScheduleRequest {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute: Option<ComputeContext>,
     #[serde(default)]
@@ -111,6 +115,10 @@ pub struct CreateScheduleRequest {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateScheduleRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+    #[serde(default, deserialize_with = "schedule_output::present", skip_serializing_if = "Option::is_none")]
+    pub target_node: Option<Option<String>>,
     /// Replace the complete context, or clear it with JSON null.
     #[serde(
         default,
@@ -166,6 +174,10 @@ pub struct UpdateScheduleRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ScheduleRecord {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node: Option<String>,
     /// Private one-shot schedules only. Never infer retirement from a name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_retire: bool,
@@ -225,6 +237,10 @@ pub struct ScheduleRecord {
 /// exposes `prompt_len` (UTF-8 byte length) plus a bounded single-line `prompt_preview`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CompactScheduleRecord {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_retire: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -305,6 +321,12 @@ pub fn compact_prompt_preview(prompt: &str) -> String {
 
 impl ScheduleRecord {
     pub(super) fn validate_provider(&self) -> Result<(), ScheduleError> {
+        if self.target_node.as_deref().is_some_and(|n| !self.read_only || !matches!(n, "local" | "auto"))
+            || self.read_only && (self.execution_mode != ExecutionMode::Delegate
+                || self.compute.is_some() || self.core_id.is_some() || !self.actions_mode.is_off()
+                || self.route == RunRoute::Backlog) {
+            return Err(ScheduleError::InvalidInput("placement requires a read-only delegate schedule without actions or compute".into()));
+        }
         if self.use_schedule_provider
             && (self.execution_mode != ExecutionMode::Console
                 || self.core_id.is_some()
@@ -359,6 +381,8 @@ impl ScheduleRecord {
     /// Project this record into a compact list row without serializing the full `prompt`.
     pub fn to_compact(&self) -> CompactScheduleRecord {
         CompactScheduleRecord {
+            read_only: self.read_only,
+            target_node: self.target_node.clone(),
             auto_retire: self.auto_retire,
             core_id: self.core_id.clone(),
             id: self.id.clone(),
@@ -423,6 +447,10 @@ pub struct DueScheduleRun {
 /// Routing carried from a [`ScheduleRecord`] onto each [`DueScheduleRun`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ScheduleRouting {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node: Option<String>,
     #[serde(skip_serializing_if = "RunRoute::is_default")]
     pub route: RunRoute,
     #[serde(default, skip_serializing_if = "ActionsMode::is_off")]
@@ -445,6 +473,8 @@ impl ScheduleRouting {
     #[must_use]
     pub fn of(record: &ScheduleRecord) -> Self {
         Self {
+            read_only: record.read_only,
+            target_node: record.target_node.clone(),
             route: record.route,
             actions_mode: record.actions_mode,
             backlog_repo: record.backlog_repo.clone(),
@@ -453,7 +483,8 @@ impl ScheduleRouting {
 
     #[must_use]
     pub fn is_default(&self) -> bool {
-        self.actions_mode.is_off() && self.route.is_default() && self.backlog_repo.is_none()
+        !self.read_only && self.target_node.is_none()
+            && self.actions_mode.is_off() && self.route.is_default() && self.backlog_repo.is_none()
     }
 }
 

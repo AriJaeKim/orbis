@@ -62,6 +62,7 @@ fn guard_service(dispatcher: &Arc<GuardDispatcher>, cap: Option<usize>) -> Sched
 
 fn cron_req(name: &str, expression: &str) -> CreateScheduleRequest {
     CreateScheduleRequest {
+        read_only: false, target_node: None,
         name: name.into(),
         ..sample_req(ScheduleCadence::Cron {
             expression: expression.into(),

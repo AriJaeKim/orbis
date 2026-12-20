@@ -948,6 +948,17 @@ pub(crate) fn evaluate_delegate_resources(
     online_peers: &[AutoDelegatePeer],
     read_only: bool,
 ) -> AutoDelegateDecision {
+    evaluate_placement_resources(policy, resources, classification, online_peers, read_only, false)
+}
+
+pub(crate) fn evaluate_placement_resources(
+    policy: &AutoPolicy,
+    resources: &AutoDelegateResources,
+    classification: &ClassifyPromptResponse,
+    online_peers: &[AutoDelegatePeer],
+    read_only: bool,
+    peers_only: bool,
+) -> AutoDelegateDecision {
     let is_high_risk = classification.risk_level == PolicyRiskLevel::High
         || classification.requires_action_confirmation;
 
@@ -994,7 +1005,7 @@ pub(crate) fn evaluate_delegate_resources(
             requires_action_confirmation: false,
         };
     };
-    if ram_pct >= policy.resource_guards.max_ram_pct {
+    if ram_pct >= policy.resource_guards.max_ram_pct && !peers_only {
         return AutoDelegateDecision {
             allow_delegate: false,
             mode: policy.auto_delegate_mode,
@@ -1086,7 +1097,7 @@ pub(crate) fn evaluate_delegate_resources(
                 allow_delegate: true,
                 mode: AutoDelegateMode::FullFleet,
                 reason: reason.to_owned(),
-                target_local_host: true,
+                target_local_host: !peers_only,
                 eligible_peers,
                 requires_action_confirmation: false,
             }

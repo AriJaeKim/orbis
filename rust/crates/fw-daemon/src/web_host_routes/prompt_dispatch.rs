@@ -108,7 +108,7 @@ fn worker_input(
     let parent = options.thread_id.as_deref()?;
     let host = turn.delegation.as_ref()?;
     if !settings.enabled
-        || !settings.always_delegate
+        || (!settings.always_delegate && req.target_node.is_none())
         || !is_auto
         || options.delegate_mode == Some("off")
         || services.config?.scheduled_turn
@@ -159,7 +159,9 @@ fn worker_input(
         "id":turn.delegate_id, "parent_thread_id":parent, "provider":"auto", "touched_paths":req.touched_paths,
         "touches_ml":req.touches_ml, "prompt_context":req.prompt_context, "task_packet":req.task_packet,
         "permission_mode":if req.read_only == Some(true) { "read_only" } else { "supervised" },
-        "text_only":req.read_only == Some(true),
+        "target_node":req.target_node,
+        "task_kind":req.target_node.as_ref().map(|_| "research"),
+        "text_only":req.read_only == Some(true) && req.target_node.is_none(),
     }))
 }
 
@@ -301,14 +303,14 @@ pub(super) fn delegate_turn<'a>(
     // Register the child before launch when its id is known. A completion that
     // lands before registration is recorded as a delivery and applied then.
     let parent = input["parent_thread_id"].as_str().map(str::to_owned);
-    let known_child = input["id"].as_str().map(str::to_owned);
+    let known_child = input["id"].as_str().filter(|_| req.target_node.is_none()).map(str::to_owned);
     if let (Some(running), Some(parent), Some(child)) = (turn.durable.as_ref(), &parent, &known_child)
         && let Err(err) = running.register_child(parent, child)
     {
         return err.response();
     }
     let started = Instant::now();
-    let worker = match host.launch(
+    let (worker, remote) = match host.launch(
         input,
         &resolved.history,
         turn.prompt_fingerprint.as_deref(),
@@ -320,17 +322,24 @@ pub(super) fn delegate_turn<'a>(
         Ok(worker) => worker,
         Err(response) => return response,
     };
-    if known_child.is_none()
+    if remote.is_none() && known_child.is_none()
         && let (Some(running), Some(parent)) = (turn.durable.as_ref(), &parent)
         && let Err(err) = running.register_child(parent, &worker.id)
     {
         // The child is already running; settlement then shows no wait for it.
         eprintln!("[orbis] dependency registration failed for {}: {err:?}", worker.id);
     }
-    turn.worker = Some(worker.id.clone());
-    turn.handoff_memory();
     turn.dispatched = true;
-    let reply = receipt(&worker);
+    let reply = if let Some(event) = remote {
+        if !event.state.has_reply() {
+            return error(502, "peer_worker_failed");
+        }
+        event.summary.unwrap_or_else(|| format!("Remote worker {} finished.", worker.id))
+    } else {
+        turn.worker = Some(worker.id.clone());
+        turn.handoff_memory();
+        receipt(&worker)
+    };
     if let Some((cfg, id)) = config.zip(options.prompt_id.as_deref()) {
         cfg.prompt_trace_store.push_event(
             id,

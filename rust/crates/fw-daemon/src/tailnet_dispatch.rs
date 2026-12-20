@@ -50,28 +50,56 @@ fn parse_probe_response(status: u16, body: &[u8]) -> Option<Capacity> {
     Some(response.capacity)
 }
 
+pub(crate) enum Attempt {
+    BeforeWrite(Response),
+    RejectedUnavailable(Response),
+    Final(Response),
+}
+
 pub(crate) fn dispatch(
     store: &crate::toggles::ToggleStore,
     endpoint: &PeerEndpoint,
     id: &str,
-    parent: &str,
+    lookup: impl FnOnce() -> Response,
     input: &crate::http::peer_export::Export,
+    schedule: bool,
     before_send: impl FnOnce() -> Result<(), Response>,
-) -> Response {
+) -> Attempt {
     let mut admission = None;
     let path = if input.handoff() {
-        if endpoint.session.is_none() { return dispatch_error(403, "peer_session_required", endpoint, id); }
+        if endpoint.session.is_none() { return Attempt::Final(dispatch_error(403, "peer_session_required", endpoint, id)); }
         "/v1/peers?scope=handoff"
+    } else if schedule {
+        "/v1/peers?scope=schedule"
     } else { "/v1/delegates" };
     let result = request(store, endpoint, path, Some(input), || {
         admission = Some(before_send());
         admission.as_ref()?.as_ref().ok().copied()
     });
     match admission {
-        None => dispatch_error(503, "peer_dispatch_unavailable", endpoint, id),
-        Some(Err(response)) => response,
-        Some(Ok(())) => reconcile_dispatch(result, endpoint, id, || lookup(store, endpoint, id, parent)),
+        None if result.is_none() => Attempt::BeforeWrite(dispatch_error(503, "peer_dispatch_unavailable", endpoint, id)),
+        None => Attempt::Final(map_dispatch_response(result, endpoint, id)),
+        Some(Err(response)) => Attempt::Final(response),
+        Some(Ok(())) => dispatch_outcome(result, endpoint, id, lookup),
     }
+}
+
+pub(crate) fn dispatch_outcome(
+    result: Option<(u16, Vec<u8>)>, endpoint: &PeerEndpoint, id: &str,
+    lookup: impl FnOnce() -> Response,
+) -> Attempt {
+    // A proxy or a journal failure can return 503 after the worker has started.
+    // Only the peer's explicit pre-launch denials release a bound claim.
+    if let Some((503, bytes)) = &result {
+        let body = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
+        if matches!(body["error"]["code"].as_str(), Some("delegation_saturated"
+            | "delegate_provider_unavailable" | "balance_unavailable" | "peer_dispatch_unavailable"
+            | "ram_limit_exceeded" | "local_request_limit_reached" | "service_unavailable")) {
+            return Attempt::RejectedUnavailable(rejection(503, &endpoint.name, id));
+        }
+        return Attempt::Final(lookup());
+    }
+    Attempt::Final(reconcile_dispatch(result, endpoint, id, lookup))
 }
 
 fn reconcile_dispatch(
@@ -83,9 +111,12 @@ fn reconcile_dispatch(
 }
 
 /// Ambiguous writes are reconciled only by GET on the original authenticated peer.
-pub(crate) fn lookup(store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, id: &str, parent: &str) -> Response {
+pub(crate) fn lookup(
+    balancer: &crate::workload_balancer::WorkloadBalancer, store: &crate::toggles::ToggleStore,
+    endpoint: &PeerEndpoint, id: &str, parent: &str,
+) -> Response {
     if endpoint.session.is_some() {
-        return crate::workload_balancer::linked::lookup(store, endpoint, id, parent)
+        return crate::workload_balancer::linked::lookup(balancer, store, endpoint, id, parent)
             .unwrap_or_else(|| dispatch_error(502, "peer_dispatch_outcome_unknown", endpoint, id));
     }
     let result = request::<()>(store, endpoint, &format!("/v1/delegates/{id}"), None, || Some(()));
@@ -256,6 +287,10 @@ fn exchange<T: serde::Serialize>(
         ));
     }
     request.push_str("\r\n");
+    // Finish TLS before binding a claim. No application data has been submitted yet.
+    while stream.conn.is_handshaking() {
+        stream.conn.complete_io(&mut stream.sock).ok()?;
+    }
     before_send()?;
     stream.write_all(request.as_bytes()).ok()?;
     stream.write_all(&body).ok()?;

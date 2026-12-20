@@ -71,6 +71,7 @@ fn occurrence_outcome_binds_to_fired_run_without_touching_schedule_state() {
     assert_eq!(after.run_history, vec![run]);
     assert_eq!(
         ScheduleRecord {
+            read_only: false, target_node: None,
             core_id: None,
             run_history: fired.run_history.clone(),
             ..after.clone()

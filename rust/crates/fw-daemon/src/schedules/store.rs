@@ -413,6 +413,8 @@ impl ScheduleStore {
                 None => generate_schedule_id(staged)?,
             };
             let mut record = ScheduleRecord {
+                read_only: req.read_only,
+                target_node: req.target_node,
                 auto_retire,
                 stall: None,
                 compute: req.compute,
@@ -538,6 +540,7 @@ impl ScheduleStore {
     ) -> Result<ScheduleRecord, ScheduleError> {
         let UpdateScheduleRequest {
             compute,
+            read_only, target_node,
             execution_mode,
             route,
             actions_mode,
@@ -566,6 +569,7 @@ impl ScheduleStore {
             && actions_mode.is_none()
             && backlog_repo.is_none()
             && core_id.is_none()
+            && read_only.is_none() && target_node.is_none()
             && execution_mode.is_none()
             && use_schedule_provider.is_none()
             && target.is_none()
@@ -618,6 +622,12 @@ impl ScheduleStore {
                 || (target.is_some() && target != record.target_thread_id)
             {
                 record.legacy_target = false;
+            }
+            if let Some(flag) = read_only {
+                record.read_only = flag;
+            }
+            if let Some(node) = target_node {
+                record.target_node = node;
             }
             if let Some(mode) = execution_mode {
                 record.execution_mode = mode;

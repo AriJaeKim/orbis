@@ -124,7 +124,7 @@ pub(super) fn respond_preflighted(
         res,
         Resource::Pacing | Resource::DashboardSnapshot | Resource::DispatchEvaluate | Resource::DispatchT3
     ) || (res == Resource::Delegates && head.method == "POST")
-        || (res == Resource::Peers && matches!(head.query, Some("scope=local" | "scope=delegate" | "scope=handoff")));
+        || (res == Resource::Peers && matches!(head.query, Some("scope=local" | "scope=delegate" | "scope=schedule" | "scope=handoff")));
     let preview_pacing = demo && matches!(res, Resource::Pacing | Resource::DashboardSnapshot);
     let snap = if needs_pacing && !preview_pacing && let Some(store) = toggles {
         let state = match store.load() {
@@ -151,7 +151,7 @@ pub(super) fn respond_preflighted(
     };
     if let Some(response) = prompt_routes::respond(
         res, head, snap, web_host, sessions, token, custom_providers, rw, live_services,
-        auto_policy, provider_eval, ad_hoc, feature_requests, now,
+        auto_policy, provider_eval, ad_hoc, feature_requests, now, workload_balancer, resource_telemetry,
     ) {
         return response;
     }

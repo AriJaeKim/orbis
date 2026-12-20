@@ -1,6 +1,7 @@
 //! Capacity-aware delegation placement and editable daemon policy.
 #![forbid(unsafe_code)]
 
+mod claims;
 pub(crate) mod linked;
 use crate::{
     http::{Head, Response, SCHEMA_VERSION, error, json_response, parse_json_body_with_limit},
@@ -207,6 +208,12 @@ pub fn select_balanced_node(
             candidates_checked: nodes.len(),
         };
     }
+    decision(&ranked_nodes(policy, nodes, requirements), nodes.len())
+}
+
+fn ranked_nodes<'a>(
+    policy: &BalancePolicy, nodes: &'a [NodeCapacitySample], requirements: &[String],
+) -> Vec<(&'a NodeCapacitySample, f64)> {
     let score = |node: &NodeCapacitySample| {
         let (ram, cpu) = (node.ram_pct?, node.cpu_pct?);
         if !node.reachable
@@ -228,15 +235,20 @@ pub fn select_balanced_node(
                 + policy.anti_pin_spread_penalty * f64::from(node.recent_dispatches),
         )
     };
-    let selected = nodes
+    let mut selected: Vec<_> = nodes
         .iter()
         .filter_map(|node| score(node).map(|score| (node, score)))
-        .min_by(|(a, a_score), (b, b_score)| {
+        .collect();
+    selected.sort_by(|(a, a_score), (b, b_score)| {
             a_score
                 .total_cmp(b_score)
                 .then_with(|| a.node_id.cmp(&b.node_id))
         });
-    match selected {
+    selected
+}
+
+fn decision(ranked: &[(&NodeCapacitySample, f64)], checked: usize) -> BalanceDecision {
+    match ranked.first().copied() {
         Some((node, score)) => BalanceDecision::Selected {
             node_id: node.node_id.clone(),
             score,
@@ -244,7 +256,7 @@ pub fn select_balanced_node(
         },
         None => BalanceDecision::Saturated {
             reason: "no_reachable_node_with_verified_capacity_and_capabilities",
-            candidates_checked: nodes.len(),
+            candidates_checked: checked,
         },
     }
 }
@@ -304,6 +316,7 @@ struct PeerObservation {
 
 #[derive(Default)]
 struct PeerCache {
+    state_dir: Option<PathBuf>,
     links: BTreeMap<String, PeerEndpoint>,
     reports: BTreeMap<String, linked::Report>,
     observations: BTreeMap<String, PeerObservation>,
@@ -340,10 +353,11 @@ pub(crate) struct WorkloadBalancer {
 
 impl WorkloadBalancer {
     pub(crate) fn new(state_dir: PathBuf) -> Self {
+        let cache = PeerCache::restore(&state_dir);
         Self {
             state_dir,
             recent: Mutex::default(),
-            peers: Arc::default(),
+            peers: Arc::new(Mutex::new(cache)),
             policy_write: Mutex::default(),
             claim_write: Mutex::default(),
         }
@@ -442,64 +456,6 @@ impl WorkloadBalancer {
 
     /// Pin outbound request IDs before sending. An ambiguous response must not cause
     /// the same ID to start on a different target after a client retry or daemon restart.
-    pub(crate) fn check_remote_claim(
-        &self,
-        id: &str,
-        claim_for: Option<&str>,
-        now: DateTime<Utc>,
-    ) -> Result<(), Response> {
-        let unavailable = || error(503, "balance_claims_unavailable");
-        let _guard = self.claim_write.lock().map_err(|_| unavailable())?;
-        verify_dir_no_reparse(&self.state_dir).map_err(|_| unavailable())?;
-        let path = self.state_dir.join(CLAIMS_FILE);
-        let mut claims: BTreeMap<String, PlacementClaim> =
-            if regular_exists_no_follow(&path).map_err(|_| unavailable())? {
-                let bytes = read(&path, MAX_CLAIMS_BYTES).map_err(|_| unavailable())?;
-                parse_json_body_with_limit(&bytes, MAX_CLAIMS_BYTES).map_err(|_| unavailable())?
-            } else {
-                BTreeMap::new()
-            };
-        if claims.len() > MAX_PLACEMENT_CLAIMS
-            || claims.iter().any(|(id, claim)| {
-                crate::threads::validate_id(id).is_err()
-                    || !linked::valid_host(&claim.target_node)
-                    || claim.claimed_at_secs < 0
-            })
-        {
-            return Err(unavailable());
-        }
-        let now = now.timestamp();
-        claims.retain(|_, claim| {
-            now.saturating_sub(claim.claimed_at_secs) < REQUEST_RETENTION_SECS as i64
-        });
-        if let Some(claim) = claims.get(id) {
-            return Err(json_response(
-                409,
-                &json!({
-                    "schema_version": SCHEMA_VERSION,
-                    "error": {"code": "delegate_already_dispatched"},
-                    "delegate_id": id,
-                    "target_node": claim.target_node,
-                }),
-            ));
-        }
-        if let Some(target_node) = claim_for {
-            if claims.len() >= MAX_PLACEMENT_CLAIMS {
-                return Err(error(503, "balance_claims_at_capacity"));
-            }
-            claims.insert(
-                id.to_owned(),
-                PlacementClaim {
-                    target_node: target_node.into(),
-                    claimed_at_secs: now,
-                },
-            );
-            let bytes = serde_json::to_vec(&claims).map_err(|_| unavailable())?;
-            atomic(&path, &bytes, None).map_err(|_| unavailable())?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn record_dispatch(&self, id: &str) {
         let mut recent = self
             .recent
@@ -706,11 +662,16 @@ impl WorkloadBalancer {
             let reachable = online && capacity.is_some();
             add(&id, reachable, capacity);
         }
-        let mut decision = select_balanced_node(&policy, &nodes, requirements);
-        if let BalanceDecision::Saturated {
-            candidates_checked, ..
-        } = &mut decision
-        {
+        let (mut decision, alternatives) = if scope == PlacementScope::Local {
+            (select_balanced_node(&policy, &nodes, requirements), Vec::new())
+        } else {
+            let ranked = ranked_nodes(&policy, &nodes, requirements);
+            let decision = decision(&ranked, views.len());
+            let alternatives = ranked.into_iter().skip(1)
+                .map(|(node, _)| node.node_id.clone()).collect();
+            (decision, alternatives)
+        };
+        if let BalanceDecision::Saturated { candidates_checked, .. } = &mut decision {
             *candidates_checked = views.len();
         }
         Ok(Placement {
@@ -718,12 +679,14 @@ impl WorkloadBalancer {
             local,
             views,
             decision,
+            alternatives,
             endpoints,
         })
     }
 }
 
 pub(crate) struct Placement {
+    pub alternatives: Vec<String>,
     pub decision: BalanceDecision,
     pub endpoints: BTreeMap<String, PeerEndpoint>,
     policy: BalancePolicy,

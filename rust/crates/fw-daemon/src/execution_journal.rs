@@ -422,6 +422,19 @@ impl Ticket {
         })
     }
 
+    /// Keep the same request reserved across a confirmed pre-launch rejection.
+    pub(crate) fn unbind_rejected(&self, name: &str, port: u16) -> io::Result<()> {
+        mutate(&self.dir, |rows, _| {
+            let row = self.owned(rows)?;
+            if row.phase != Phase::Submitted || row.peer.as_ref().is_none_or(|(n,p)| n != name || *p != port) {
+                return Err(storage::invalid("peer claim changed"));
+            }
+            row.peer = None;
+            row.routing = None;
+            Ok(((), true))
+        })
+    }
+
     fn owned<'a>(&self, rows: &'a mut [Receipt]) -> io::Result<&'a mut Receipt> {
         rows.iter_mut().find(|row| row.key == self.key && row.owner.epoch == self.epoch)
             .ok_or_else(|| storage::invalid("execution claim lost"))

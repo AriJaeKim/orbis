@@ -297,6 +297,7 @@ use schedule_dispatch::respond_schedules;
 
 #[derive(Default)]
 struct BalanceContext<'a> {
+    portable: Option<crate::toggles::FleetCapability>,
     // Trusted scheduler metadata only. HTTP input cannot opt out of admission.
     inherited_auto: bool,
     scheduled_selection: Option<&'a std::cell::RefCell<Option<String>>>,
@@ -321,11 +322,13 @@ enum DelegatePlacement {
         endpoint: crate::workload_balancer::PeerEndpoint,
         id: String,
         input: Box<CreateDelegateBody>,
-        pending: PendingPeer,
+        pending: Box<PendingPeer>,
     },
 }
 
 include!("delegate_placement.rs");
+mod peer_dispatch;
+mod portable;
 mod delegate_guards;
 mod delegate_lineage;
 
@@ -339,7 +342,7 @@ pub struct LoopbackServer {
     sse_config: crate::sse::StreamConfig,
     t3_quota: T3QuotaConfig,
     token_economics: Arc<crate::token_economics::TokenEconomicsCache>,
-    resource_telemetry: Option<crate::resource_telemetry::ResourceTelemetry>,
+    resource_telemetry: Option<Arc<crate::resource_telemetry::ResourceTelemetry>>,
     workload_balancer: Option<Arc<crate::workload_balancer::WorkloadBalancer>>,
     colab_budget_paths: Option<Vec<PathBuf>>,
     coach_lessons_path: Option<PathBuf>,
@@ -8986,6 +8989,7 @@ mod tests {
             .store()
             .create(
                 crate::schedules::CreateScheduleRequest {
+                    read_only: false, target_node: None,
                     route: Default::default(),
                     actions_mode: Default::default(),
                     backlog_repo: None,

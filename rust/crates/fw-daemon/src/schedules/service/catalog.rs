@@ -62,6 +62,7 @@ impl ScheduleService {
             legacy_target: false,
             execution_mode: ExecutionMode::Direct,
             routing: ScheduleRouting {
+                read_only: false, target_node: None,
                 actions_mode: entry.actions_mode,
                 ..Default::default()
             },

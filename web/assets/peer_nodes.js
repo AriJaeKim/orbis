@@ -50,7 +50,7 @@
   section.innerHTML = `
     <summary class="panel-title">Peer computers</summary>
     <p>Use a code from the other computer’s Settings → Peer Nodes or its Orbis login. Link from both computers for two-way access.
-    Links last until sign-out, expiry or daemon restart. Only share work with trusted computers.</p>
+    Encrypted links survive restarts until sign-out, unlink or expiry. Only share work with trusted computers.</p>
     <form class="stack" autocomplete="off">
       <label>Peer HTTPS address <input name="url" type="url" placeholder="https://worker.example.net:8444" required></label>
       <label>Pairing code <input name="pairing_code" type="password" autocomplete="off" maxlength="32"></label>

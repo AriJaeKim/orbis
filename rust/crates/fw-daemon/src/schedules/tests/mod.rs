@@ -28,6 +28,7 @@ mod stall;
 
 fn sample_req(cadence: ScheduleCadence) -> CreateScheduleRequest {
     CreateScheduleRequest {
+        read_only: false, target_node: None,
         route: Default::default(),
         actions_mode: Default::default(),
         backlog_repo: None,

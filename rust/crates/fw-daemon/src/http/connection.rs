@@ -356,6 +356,8 @@ impl LoopbackServer {
                         .with_prompt_wake_inbox(sessions.wake_inbox());
                 }
                 let prompt_live = self.live_services.clone();
+                let balancer = self.workload_balancer.clone().filter(|_| self.token.is_some());
+                let telemetry = self.resource_telemetry.clone();
                 let auto_policy_owned = self.auto_policy.clone();
                 let provider_eval_owned = self.provider_eval.clone();
                 let ad_hoc_owned = self.ad_hoc.clone();
@@ -392,7 +394,10 @@ impl LoopbackServer {
                                     feature_requests_owned.as_deref(),
                                     Utc::now(),
                                     prompt_sessions.as_deref().filter(|_| parsed_head.fw_run_id.is_none())
-                                        .map(|sessions| PromptDelegation { sessions, live: prompt_live.as_ref() }),
+                                        .map(|sessions| PromptDelegation {
+                                            sessions, live: prompt_live.as_ref(), balancer: balancer.as_deref(),
+                                            telemetry: telemetry.as_deref(),
+                                        }),
                                 )
                             }
                             Err(err_resp) => err_resp,
@@ -640,7 +645,7 @@ impl LoopbackServer {
                         BalanceContext {
                             balancer: self.workload_balancer.as_deref(),
                             live: self.live_services.as_ref(),
-                            telemetry: self.resource_telemetry.as_ref(),
+                            telemetry: self.resource_telemetry.as_deref(),
                             authenticated: self.token.is_some(),
                             caller_run_id: head.fw_run_id,
                             ..Default::default()
@@ -651,7 +656,9 @@ impl LoopbackServer {
                 };
                 match response {
                     Ok(DelegatePlacement::Remote { endpoint, id, input, pending }) => {
-                        self.serve_peer_dispatch(&mut stream, conn_slot, endpoint, id, *input, pending);
+                        self.serve_peer_dispatch(&mut stream, conn_slot, peer_dispatch::Job {
+                            endpoint, id, input: *input, pending: *pending,
+                        }, prompt_sessions, snap, head.fw_run_id.map(str::to_owned));
                     }
                     Ok(DelegatePlacement::Local(response)) | Err(response) => {
                         crate::delegate_events::publish_created(&self.events, &response);
@@ -740,7 +747,7 @@ impl LoopbackServer {
                     self.environment,
                     Utc::now(),
                     host_memory,
-                    self.resource_telemetry.as_ref(),
+                    self.resource_telemetry.as_deref(),
                     self.workload_balancer.as_deref(),
                 )
             };

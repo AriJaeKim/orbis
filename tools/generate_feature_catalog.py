@@ -126,30 +126,36 @@ def evidence(settings, tools):
             "shows polling status and failure logs. Enable or disable polling in Settings → PR Watch & CI Logs. "
             "The primary daemon saves `pr_watch.enabled` and applies it immediately."
         )
-    peer_wiring = (
+    def wiring_status(checks):
+        wired = all(token in atlas.read(ROOT / path) for path, token in checks)
+        return "Live & Wired" if wired else "Partially Wired / Drifted"
+
+    peer_status = wiring_status((
         ("web/index.html", "/assets/peer_nodes.js"),
         ("web/assets/peer_failover.js", "await healthy(target)"),
         ("rust/crates/fw-daemon/src/runtime/daemon_loop.rs", "server.announce_shutdown()"),
         ("android/fw-app/src/com/fleetwatch/app/MainActivity.java", "history.firstHealthy("),
-        ("web/assets/peer_nodes.js", "V1_ROUTES.postPeers"),
-        ("web/assets/peer_nodes.js", "V1_ROUTES.postDelegates"),
-        ("web/assets/peer_nodes.js", "V1_ROUTES.getDelegates"),
-        ("web/assets/peer_nodes.js", "V1_ROUTES.postPeersPairingCode"),
+        *(("web/assets/peer_nodes.js", f"V1_ROUTES.{route}")
+          for route in ("postPeers", "postDelegates", "getDelegates", "postPeersPairingCode")),
         ("rust/crates/fw-daemon/src/http/peers.rs", "shared_projects("),
         ("rust/crates/fw-daemon/src/workload_balancer/linked.rs", "tailnet_dispatch::result("),
+        ("rust/crates/fw-daemon/src/workload_balancer.rs", "PeerCache::restore("),
+        ("rust/crates/fw-daemon/src/workload_balancer/linked/persistence.rs", "peer_links::save("),
+        ("rust/crates/fw-daemon/src/http/stream_io.rs", "job.dispatch("),
+        ("rust/crates/fw-daemon/src/http/peer_dispatch.rs", "Attempt::RejectedUnavailable("),
+        ("rust/crates/fw-daemon/src/schedule_dispatch.rs", "portable::place("),
+        ("rust/crates/fw-daemon/src/http/prompt_routes.rs", "portable::place("),
         ("rust/crates/fw-daemon/src/http/auth.rs", "auth_store::redeem_pairing("),
         ("rust/crates/fw-mcp/src/tools/mod.rs", "environment_link::handle_call("),
         ("rust/crates/fw-daemon/src/http/preflighted_dispatch.rs", "peers::respond("),
         ("rust/crates/fw-daemon/src/delegate_placement.rs", "filtered_snapshot("),
         ("rust/crates/fw-daemon/src/http/session_routes.rs", "extend_delegates("),
-    )
-    peer_status = "Live & Wired" if all(
-        t in atlas.read(ROOT / p) for p, t in peer_wiring
-    ) else "Partially Wired / Drifted"
+    ))
     details[ROUTING].append(
         f"**Peer computers** \u00b7 {peer_status}. Open Parallel Work Lanes, then Peer computers. "
         "Choose providers and generate a single-use code under Settings > Peer Nodes. Enter the private HTTPS address and code or Orbis login "
-        "on the sender or use environment_link with a code. Link in both directions for reciprocal work. Links last for the daemon session. "
+        "on the sender or use environment_link with a code. Link in both directions for reciprocal work. Encrypted links survive restarts. "
+        "Auto placement can retry confirmed pre-launch failures. Read-only prompts and delegate schedules support auto placement. "
         "GET /v1/peers reports capacity and worker metadata. POST /v1/delegates with target_node "
         "set to auto and permission_mode set to read_only can place portable tasks from project-free threads. "
         "Full Fleet with mesh preference also supports implicit auto placement. "
@@ -172,7 +178,7 @@ def evidence(settings, tools):
         "as quoted data. Lookup expires 24 hours after the output was recorded and stops "
         "at clear or deletion. [Input and limits](tool-receipts.md)."
     )
-    delegation_wiring = (
+    delegation_status = wiring_status((
         ("web/index.html", "persistDelegationToDaemon({ always_delegate:"),
         ("desktop/src/components/streamSettings.tsx", "always_delegate: change.always"),
         ("desktop/src/prompterShell.ts", "await sendRecordedTurn("),
@@ -180,14 +186,9 @@ def evidence(settings, tools):
         ("desktop/src/daemonThreads.ts", "daemon_web_prompt"),
         ("desktop/src-tauri/src/daemon_client.rs", 'api, "POST", "/v1/prompt"'),
         ("rust/crates/fw-daemon/src/web_host_routes/prompt_dispatch.rs", "settings.always_delegate"),
-        ("rust/crates/fw-daemon/src/http/prompt_routes.rs", "place_delegate("),
-    )
-    def wiring_status(checks):
-        return "Live & Wired" if all(
-            token in atlas.read(ROOT / path) for path, token in checks
-        ) else "Partially Wired / Drifted"
-
-    delegation_status = wiring_status(delegation_wiring)
+        ("rust/crates/fw-daemon/src/http/prompt_routes.rs", "portable::place("),
+        ("rust/crates/fw-daemon/src/http/portable.rs", "place_delegate("),
+    ))
     daemon = "rust/crates/fw-daemon/src"
     watch_status = wiring_status((
         ("web/index.html", "/assets/x_watch_panel.js"),
