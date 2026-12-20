@@ -87,7 +87,7 @@ pub(super) struct PromptTarget {
     pub resolved_model: Option<String>,
     pub effort: Option<String>,
     pub permission_mode: Option<ClaudePermissionMode>,
-    pub agy_mode: crate::runner::AgyMode,
+    pub agy_mode: AgyPromptMode,
 }
 
 pub(super) struct SelectedProvider {
@@ -108,6 +108,30 @@ pub(super) struct ProviderContext<'a> {
     pub has_image: bool,
     pub local_auto_fallback: bool,
     pub orchestrator: bool,
+}
+
+// Thread ceilings apply even when Auto reaches agy only after a fallback.
+// Missing or invalid state cannot authorize unattended tools.
+fn agy_prompt_mode(
+    req: &PromptRequest,
+    config: Option<&WebHostConfig>,
+    managed: Option<RuntimeMode>,
+) -> AgyPromptMode {
+    use crate::runner::PermissionMode;
+    let thread = req.thread_id.as_deref().map(str::trim).filter(|id| !id.is_empty()).map(|id| {
+        config.and_then(|cfg| cfg.prompt_threads.as_ref())
+            .and_then(|store| store.lock().ok()?.permission_ceiling(id).ok())
+            .and_then(|raw| PermissionMode::parse(&raw).ok())
+            .unwrap_or(PermissionMode::ReadOnly)
+            .dispatch_modes().runtime_mode
+    });
+    let ceiling = managed.into_iter().chain(thread).min();
+    AgyPromptMode::resolve(
+        req.mode.as_deref(),
+        req.read_only == Some(true),
+        ceiling,
+        config.is_some_and(|cfg| !cfg.scheduled_turn),
+    )
 }
 
 pub(super) fn select_provider(
@@ -317,9 +341,8 @@ pub(super) fn select_provider(
     }
     // Provider Auto is not agy's sandbox-enabling execution mode. Carry the
     // choice even if a different provider is tried first.
-    use crate::runner::AgyMode;
     let ceiling = managed.and_then(|p| p.limits.max_runtime_mode);
-    let agy_mode = AgyMode::resolve(req.mode.as_deref(), req.read_only == Some(true), ceiling);
+    let agy_mode = agy_prompt_mode(req, config, ceiling);
     let permission_mode = if provider == "claude" {
         match enforce_claude_mode_ceiling(permission_mode, explicit_permission_mode, ceiling) {
             ClaudeModeCeiling::Allowed(mode) => mode,

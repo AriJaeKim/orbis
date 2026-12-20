@@ -1,6 +1,6 @@
 //! CLI output can contain prompts, paths and credentials. Only copy recognized
 //! diagnostic phrases, never arbitrary bytes, even from nominally redacted stderr.
-use super::super::PromptError;
+use super::super::{AGY_NEEDS_PERMISSION, PromptError, agy_reply_text};
 use serde::{Deserialize, Serialize};
 
 const PREFIX: &str = "cli_failed ";
@@ -201,7 +201,7 @@ pub(crate) fn stderr_indicates_auth_prompt(stderr: &[u8]) -> bool {
 const AGY_STATUSES: &[(&str, &str)] = &[
     ("CANCELLED", "agy_status_cancelled"),
     ("CANCELED", "agy_status_cancelled"),
-    ("NEEDS_PERMISSION", "agy_status_needs_permission"),
+    ("NEEDS_PERMISSION", AGY_NEEDS_PERMISSION),
     ("PRINT_TIMEOUT", "agy_status_print_timeout"),
     ("FAILED", "agy_status_failed"),
     ("ERROR", "agy_status_error"),
@@ -215,8 +215,15 @@ pub(in crate::web_host_routes) fn known_agy_status(code: &str) -> bool {
 pub(in crate::web_host_routes) fn agy_result_error(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<PromptError> {
-    let status = obj
-        .get("result")
+    let result = obj.get("result");
+    let denied = [result.and_then(|v| v.get("denied_actions")), obj.get("denied_actions")]
+        .into_iter()
+        .flatten()
+        .any(|value| value.as_array().is_some_and(|actions| !actions.is_empty()));
+    if denied && agy_reply_text(obj).is_none() {
+        return Some(PromptError::Backend(AGY_NEEDS_PERMISSION.into()));
+    }
+    let status = result
         .and_then(|v| v.get("status"))
         .or_else(|| obj.get("status"))?;
     let status = status.as_str().unwrap_or_default().trim();
@@ -316,6 +323,32 @@ mod tests {
     use super::*;
     use crate::web_host_routes::prompt_backend_error_response;
     use serde_json::{Value, json};
+
+    #[test]
+    fn agy_result_error_requires_an_actual_denial_and_no_reply() {
+        let denied = json!([{"action":"command"}]);
+        for result in [
+            json!({"status":"SUCCESS","response":"","denied_actions":denied}),
+            json!({"status":"OK","response":"  ","denied_actions":denied}),
+            json!({"status":"FAILED","denied_actions":denied}),
+            json!({"denied_actions":denied}),
+        ] {
+            for frame in [result.clone(), json!({"result":result})] {
+                assert_eq!(
+                    agy_result_error(frame.as_object().unwrap()),
+                    Some(PromptError::Backend(AGY_NEEDS_PERMISSION.into()))
+                );
+            }
+        }
+        for frame in [
+            json!({"status":"SUCCESS","response":"ok","denied_actions":denied}),
+            json!({"status":"SUCCESS","response":"","denied_actions":[]}),
+            json!({"status":"OK","denied_actions":"command"}),
+            json!({"result":{"message":{"content":"ok"}},"denied_actions":denied}),
+        ] {
+            assert_eq!(agy_result_error(frame.as_object().unwrap()), None);
+        }
+    }
 
     #[test]
     fn cli_exit_auth_replay_requires_pre_execution_evidence() {

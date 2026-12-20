@@ -167,7 +167,7 @@ impl PermissionMode {
         self > parent
     }
 
-    pub(super) fn dispatch_modes(self) -> DispatchModes {
+    pub(crate) fn dispatch_modes(self) -> DispatchModes {
         DispatchModes {
             runtime_mode: match self {
                 Self::ReadOnly | Self::Supervised => RuntimeMode::ApprovalRequired,

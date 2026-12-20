@@ -510,7 +510,11 @@ pub(super) fn extract_cli_stream_reply_with_usage(
                             .is_some_and(|s| {
                                 matches!(s.to_ascii_uppercase().as_str(), "FAILED" | "ERROR")
                             });
-                    let text = extract_result_text_from_obj(&obj);
+                    let text = if obj.get("event").and_then(Value::as_str) == Some("result") {
+                        agy_reply_text(&obj).unwrap_or_default().to_owned()
+                    } else {
+                        extract_result_text_from_obj(&obj)
+                    };
                     if is_err {
                         last_error_text = Some(if text.is_empty() { "cli_result_error".into() } else { text });
                     } else if !text.is_empty() {

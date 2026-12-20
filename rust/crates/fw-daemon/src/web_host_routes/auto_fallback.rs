@@ -216,7 +216,9 @@ pub(crate) fn dispatch_auto(
                     attempts,
                 });
             }
+            // A tool denial must not be retried through a different provider.
             Err(err) if matches!(&err, PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_))
+                || matches!(&err, PromptError::Backend(code) if code == AGY_NEEDS_PERMISSION)
                 || steered =>
             {
                 let err = if steered {

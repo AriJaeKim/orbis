@@ -55,6 +55,10 @@ mod auto_mode_tests {
                     .map(|p| p[1].as_str())
                     .collect();
                 assert_eq!(modes, [expected]);
+                assert_eq!(
+                    args.iter().any(|arg| arg == "--dangerously-skip-permissions"),
+                    expected != "plan"
+                );
             }
         }
     }
@@ -76,10 +80,78 @@ mod auto_mode_tests {
         let raw = http_post("/v1/prompt", body.to_string().as_bytes(), "");
         let response = route_with_web_host(&raw, &snap, &cfg, None, fixed_now());
         assert_eq!(response.status, 200, "{:?}", parse_json_body(&response));
-        assert_eq!(
-            exec.recorded.lock().unwrap()[0].agy_mode,
-            crate::runner::AgyMode::Plan
-        );
+        let req = exec.recorded.lock().unwrap().pop().unwrap();
+        assert_eq!(req.agy_mode.mode, crate::runner::AgyMode::Plan);
+        assert_no_agy_skip(&req);
+    }
+
+    fn assert_no_agy_skip(req: &ResolvedPromptRequest) {
+        for stream in [false, true] {
+            let (args, _) = build_agy_command_args_for_mode(req, Duration::from_secs(60), stream).unwrap();
+            assert!(!args.iter().any(|arg| arg == "--dangerously-skip-permissions"));
+        }
+    }
+
+    #[test]
+    fn agy_prompt_thread_ceiling_and_read_only_bound_headless_permissions() {
+        use crate::runner::AgyMode;
+        let root = temp_dir("agy-thread-ceiling");
+        let store = ThreadStore::open(&root).unwrap();
+        let id = "agy-chat";
+        store.create_thread(crate::threads::NewThread {
+            id: Some(id.into()),
+            title: "Chat".into(),
+            provider: "agy".into(),
+            model: "gemini-4-neon".into(),
+            project_id: None,
+        }, fixed_now()).unwrap();
+        assert_eq!(store.permission_ceiling(id).unwrap(), "supervised");
+        let path = root.join("sessions/permission-ceilings/agy-chat.json");
+        let exec = Arc::new(StubPromptExecutor::new("ok"));
+        let cfg = WebHostConfig::new()
+            .with_prompt_threads(Arc::new(Mutex::new(store)))
+            .with_prompt_executor(exec.clone());
+        let (status, providers) = cloud_snapshot_for_test()().unwrap();
+        let snap = Snapshot { status: &status, providers: &providers };
+        for (limit, read_only, expected, skip) in [
+            ("supervised", false, AgyMode::Plan, false),
+            ("read_only", false, AgyMode::Plan, false),
+            ("unknown", false, AgyMode::Plan, false),
+            ("auto_accept_edits", false, AgyMode::AcceptEdits, false),
+            ("auto", false, AgyMode::Auto, false),
+            ("full_access", true, AgyMode::Plan, false),
+            ("full_access", false, AgyMode::Auto, true),
+        ] {
+            fs::write(&path, json!({
+                "schema_version": crate::threads::STORE_SCHEMA_VERSION, "permission_ceiling": limit,
+            }).to_string()).unwrap();
+            let body = json!({
+                "thread_id": id, "record_in_thread": true, "prompt": "Summarize changes",
+                "mode": "auto", "read_only": read_only,
+            });
+            let raw = http_post("/v1/prompt", body.to_string().as_bytes(), "");
+            let response = route_with_web_host(&raw, &snap, &cfg, None, fixed_now());
+            if read_only {
+                // The route refuses a pinned read-only request without a delegate.
+                assert_eq!(response.status, 409);
+                assert!(exec.recorded.lock().unwrap().is_empty());
+                continue;
+            }
+            assert_eq!(response.status, 200, "{:?}", parse_json_body(&response));
+            let mut req = exec.recorded.lock().unwrap().pop().unwrap();
+            assert_eq!(req.agy_mode.mode, expected, "{limit}");
+            assert_eq!(req.agy_mode.skip_permissions, skip, "{limit}");
+            if skip {
+                let mut read_only_req = req.clone();
+                read_only_req.agy_mode = AgyPromptMode::resolve(Some("auto"), true, None, true);
+                assert_eq!(read_only_req.agy_mode.mode, AgyMode::Plan);
+                assert_no_agy_skip(&read_only_req);
+                req.agy_mode = req.agy_mode.clamp(Some(RuntimeMode::AutoAcceptEdits));
+                assert_eq!(req.agy_mode.mode, AgyMode::AcceptEdits);
+            }
+            req.agy_mode = req.agy_mode.clamp(None);
+            assert_no_agy_skip(&req);
+        }
     }
 
     #[test]
@@ -182,6 +254,44 @@ mod auto_mode_tests {
             );
         }
     }
+}
+
+#[test]
+fn agy_denied_actions_match_json_stream_trace_and_http() {
+    let actions = json!([{"action":"command","display_name":"PRIVATE_TOOL"}]);
+    let expected = PromptError::Backend("agy_status_needs_permission".into());
+    for frame in [
+        json!({"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":actions}}),
+        json!({"event":"result","denied_actions":actions,"result":{
+            "status":"OK","error":{"message":"PRIVATE_ERROR"},"denied_actions":[]}}),
+    ] {
+        let line = frame.to_string();
+        assert_eq!(parse_agy_json_reply(&line), Err(expected.clone()));
+        let stream = format!(r#"{{"type":"delta","text":"partial"}}
+{line}"#);
+        assert_eq!(extract_cli_stream_reply(&stream), Err(expected.clone()));
+        let trace = parse_cli_stream_line(&line);
+        assert_eq!(trace[0].kind, "error");
+        assert_eq!(trace[0].detail, "agy_status_needs_permission");
+    }
+    let response = prompt_backend_error_response(&expected.to_string());
+    let error = &parse_json_body(&response)["error"];
+    assert_eq!(error["detail"], "agy_status_needs_permission");
+    assert!(error["message"].as_str().unwrap().contains("permission"));
+    assert!(!expected.permits_loopback_retry(true, true));
+    for result in [
+        json!({"response":"ok"}), json!({"response":"","text":"ok"}),
+        json!({"message":{"content":"ok"}}), json!({"output":"ok"}),
+    ] {
+        let line = json!({"event":"result","status":"SUCCESS","result":result,"denied_actions":actions}).to_string();
+        assert_eq!(parse_agy_json_reply(&line).unwrap(), "ok");
+        assert_eq!(extract_cli_stream_reply(&line).unwrap(), "ok");
+        assert_eq!(parse_cli_stream_line(&line)[0].detail, "ok");
+    }
+    assert_eq!(
+        parse_agy_json_reply(r#"{"result":{"status":"SUCCESS","response":"","denied_actions":[]}}"#),
+        Err(PromptError::Backend(AGY_EMPTY_REPLY.into()))
+    );
 }
 
 #[test]
@@ -314,6 +424,20 @@ mod auto_replay {
             permission_mode: Some(ClaudePermissionMode::AcceptEdits),
             agy_mode: Default::default(),
         }
+    }
+
+    #[test]
+    fn agy_denial_stops_auto_even_without_a_streamed_tool_call() {
+        let exec = Runner {
+            tool: false,
+            failure: PromptError::Backend(AGY_NEEDS_PERMISSION.into()),
+            calls: Mutex::default(),
+        };
+        let err = dispatch_auto(&exec, &request(), None, context(true), &mut || {})
+            .err()
+            .unwrap();
+        assert_eq!(err.error, exec.failure);
+        assert_eq!(exec.calls.lock().unwrap().len(), 1);
     }
 
     #[test]

@@ -985,8 +985,8 @@ impl AdHocStore {
             history: Vec::new(),
             prompt_id: Some(prompt_id),
             permission_mode: None,
-            agy_mode: crate::runner::AgyMode::resolve(
-                mode.as_deref(), false, managed.as_ref().and_then(|p| p.limits.max_runtime_mode),
+            agy_mode: crate::web_host_routes::AgyPromptMode::resolve(
+                mode.as_deref(), false, managed.as_ref().and_then(|p| p.limits.max_runtime_mode), false,
             ),
         };
 
@@ -1684,7 +1684,7 @@ mod tests {
         fn execute(&self, req: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
             self.calls.lock().unwrap().push(req.provider.clone());
             if req.prompt_id.as_deref() == Some("adhoc-fb-trace") {
-                assert_eq!(req.agy_mode, crate::runner::AgyMode::Plan);
+                assert_eq!(req.agy_mode.mode, crate::runner::AgyMode::Plan);
             }
             if req.provider == self.fail_provider {
                 return Err(PromptError::Timeout("provider timed out".into()));

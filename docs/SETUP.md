@@ -223,6 +223,26 @@ For clients using `mcpServers`, replace both example paths with your executable 
 
 For Gemini on Windows, add `"gemini"` to `meters`. The daemon uses `AGY_BIN` exclusively when set. Otherwise it checks `%LOCALAPPDATA%\agy\bin\agy.exe` and then searches its PATH for `agy.exe`. Restart the daemon after changing its environment.
 
+### Antigravity tool permissions
+
+Android and web prompts use `agy --print`, which cannot ask for tool approval.
+For direct `/v1/prompt` requests, the stricter of the stored thread ceiling and
+managed runtime limit applies, including when automatic routing falls back to Gemini.
+The Claude-only `permission_mode` field has no effect on Antigravity.
+
+- `read_only: true`, plan mode, an approval-required policy, or a `read_only` or
+  `supervised` thread selects `plan`. New threads default to `supervised`.
+  An unreadable or invalid thread ceiling also selects `plan`.
+- Other requests default to `accept-edits`. An explicit `mode: "auto"` selects
+  `auto` if the ceiling permits it. Selecting the Auto provider does not select this mode.
+- For an interactive prompt in either editing mode, Orbis adds
+  `--dangerously-skip-permissions` only when all applicable limits allow full access.
+  Without a thread or a managed limit, both editing modes skip tool approval.
+  Scheduled and ad hoc jobs retain provider checks.
+
+If Antigravity reports denied tools without a reply, Orbis returns
+`agy_status_needs_permission`. Use an interactive provider session to approve the tool.
+
 ### T3 Code sign-in
 
 Orbis uses explicit CLI environment settings and standalone sign-ins first.
