@@ -68234,7 +68234,9 @@ function fwRecentWork(host, work) {
   function t3Recent() {
     const previous = listEl.querySelectorAll("[data-t3-recent]");
     const pinned = listEl.querySelectorAll('[data-chat-pinned="1"]');
-    const anchor = pinned.length ? pinned[pinned.length - 1] : null;
+    const lastPinned = pinned.length ? pinned[pinned.length - 1] : null;
+    const anchorCandidate = lastPinned ? (lastPinned.closest?.(".fw-chats-thread-wrap") || lastPinned) : null;
+    const anchor = anchorCandidate && anchorCandidate.parentNode === listEl ? anchorCandidate : null;
     const placeRows = (nodes) => {
       if (!nodes.length) return;
       if (!anchor) { listEl.prepend(...nodes); return; }
@@ -68654,7 +68656,6 @@ function fwRecentWork(host, work) {
     }
     listEl.innerHTML = markup;
     lastThreadMarkup = markup;
-    if (!isSearch) t3Recent();
     if (childControls) {
       const changePage = page => { childPage = page; renderThreadList(allThreads, false); };
       listEl.querySelector("[data-chat-children-more]")?.addEventListener("click", event => changePage(Number(event.currentTarget.dataset.chatChildrenMore)));
@@ -68715,6 +68716,7 @@ function fwRecentWork(host, work) {
         loadThread(btn.getAttribute("data-chat-tid"));
       });
     });
+    if (!isSearch) t3Recent();
   }
   function openScheduleAsThread(schedId, seed, silent = false) {
     const sched = seed || allSchedules.find(s => s && String(s.id || s.schedule_id || s.name) === schedId);
