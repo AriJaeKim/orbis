@@ -637,21 +637,14 @@ test("tracks dirty profile fields individually across refresh and PATCHes only e
   compactPct.listeners.input();
 
   // Background refresh updates untouched auto_clear_enabled from server while keeping dirty compactPct
-  await panel.refresh();
-  assert.equal(compactPct.value, "88");
-  assert.equal(autoClear.value, "false");
-
+  await panel.refresh(); assert.equal(compactPct.value, "88"); assert.equal(autoClear.value, "false");
   // Submitting PATCHes only the edited field, not untouched auto_clear_enabled
-  panel.forms[1].listeners.submit({preventDefault() {}});
-  await new Promise(r => setImmediate(r));
+  panel.forms[1].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.deepEqual(patchedBody, {overrides: {auto_compact_threshold_pct: 88}});
-
   // Submitting again with zero dirty fields skips PATCH (no-op)
   const patchCountBefore = panel.calls.filter(c => c.method === "PATCH").length;
-  panel.forms[1].listeners.submit({preventDefault() {}});
-  await new Promise(r => setImmediate(r));
-  assert.equal(panel.calls.filter(c => c.method === "PATCH").length, patchCountBefore);
-  assert.match(panel.status(), /No profile changes to save/);
+  panel.forms[1].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.equal(panel.calls.filter(c => c.method === "PATCH").length, patchCountBefore); assert.match(panel.status(), /No profile changes to save/);
 });
 
 test("keeps Reset overrides enabled when GET /profile fails with 409 invalid_effective_policy", async () => {
@@ -977,19 +970,27 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   let releaseClear; clearGate = new Promise(r => { releaseClear = r; }); lastMsgInp.value = "m-9"; handoffInp.value = "Done 3"; bmPanel.forms[4].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r)); bmPanel.window.__fwActiveChatThreadId = "orbis:thr-b"; releaseClear(); clearGate = null; await new Promise(r => setImmediate(r));
   assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b"); await bmPanel.refresh(); assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
-  const c409 = {__status: 409, data: {error: {code: "invalid_effective_policy", message: "bad"}}}; let relReset, reset409 = true, prof503 = false, resetLoads = 0;
+  const c409 = {__status: 409, data: {error: {code: "invalid_effective_policy", message: "bad"}}}, c503 = {__status: 503, data: {error: "down"}};
+  let relReset, reset409 = true, prof503 = false, h503 = false, ev409 = false, resetLoads = 0;
   const pSeq = await openPanel(async (p, m) => {
     if (m === "PATCH") { if (relReset !== null) await new Promise(r => { relReset = r; }); reset409 = prof503 = false; return baseProfile("orbis:thr-seq"); }
-    resetLoads++; return p.endsWith("/profile") ? (prof503 ? {__status: 503, data: {error: "down"}} : reset409 ? c409 : baseProfile("orbis:thr-seq"))
-      : p.endsWith("/health") ? (prof503 && reset409 ? c409 : baseHealth("orbis:thr-seq", {pct: 10})) : baseBookmark("orbis:thr-seq", "sha-s");
+    if (p.endsWith("/evaluate")) return ev409 ? c409 : {decision: "allow", trigger_hit: false, next_armed: false, rearm_tokens: 1, hard_clear_tokens: 2, reason_codes: []};
+    if (p.endsWith("/bookmark") && m === "POST") return baseBookmark("orbis:thr-seq", "sha-s2");
+    resetLoads++; return p.endsWith("/profile") ? (prof503 ? c503 : reset409 ? c409 : baseProfile("orbis:thr-seq"))
+      : p.endsWith("/health") ? (h503 ? c503 : ev409 || (prof503 && reset409) ? c409 : baseHealth("orbis:thr-seq", {pct: 10})) : baseBookmark("orbis:thr-seq", "sha-s");
   }, {activeThreadId: "orbis:thr-seq"}); await assert.rejects(() => pSeq.refresh(), /HTTP 409/);
-  pSeq.findAll(n => n.textContent === "Reset overrides")[0].click(); await new Promise(r => setImmediate(r)); reset409 = false; await pSeq.refresh();
-  const seqSum = findAll(pSeq.forms[3], n => n.tag === "textarea")[0], seqSave = pSeq.findAll(n => n.textContent === "Save profile")[0], loadsBefore = resetLoads;
+  const seqSave = pSeq.findAll(n => n.textContent === "Save profile")[0], seqReset = pSeq.findAll(n => n.textContent === "Reset overrides")[0];
+  const seqErr = pSeq.findAll(n => n.textContent.includes("Policy conflict"))[0];
+  seqReset.click(); await new Promise(r => setImmediate(r)); reset409 = false; await pSeq.refresh(); const seqSum = findAll(pSeq.forms[3], n => n.tag === "textarea")[0], loadsBefore = resetLoads;
   seqSum.value = "Keep draft"; seqSum.listeners.input(); relReset(); relReset = null; await new Promise(r => setImmediate(r)); assert.equal(seqSum.value, "Keep draft");
   assert.equal(resetLoads, loadsBefore); reset409 = true; await assert.rejects(() => pSeq.refresh(), /HTTP 409/); await assert.rejects(() => pSeq.refresh(), /HTTP 409/);
-  assert.equal(seqSum.value, "Keep draft"); reset409 = false; await pSeq.refresh(); assert.equal(seqSum.value, "Keep draft"); assert.equal(seqSave.disabled, false);
-  prof503 = reset409 = true; await assert.rejects(() => pSeq.refresh(), /HTTP 409/); assert.equal(seqSave.disabled, true);
-  pSeq.findAll(n => n.textContent === "Reset overrides")[0].click(); await new Promise(r => setTimeout(r, 0)); assert.equal(seqSum.value, "Keep draft"); assert.equal(seqSave.disabled, false);
+  assert.equal(seqSum.value, "Keep draft"); reset409 = false; await pSeq.refresh(); assert.equal(seqSum.value, "Keep draft"); assert.equal(seqSave.disabled, false); assert.equal(seqErr.hidden, true);
+  prof503 = reset409 = true; await assert.rejects(() => pSeq.refresh(), /HTTP 409/); assert.equal(seqSave.disabled, true); assert.equal(seqErr.hidden, false);
+  h503 = true; seqReset.click(); await new Promise(r => setTimeout(r, 0)); assert.equal(seqSave.disabled, true); assert.equal(seqReset.disabled, true);
+  h503 = false; await pSeq.refresh(); assert.equal(seqSum.value, "Keep draft"); assert.equal(seqSave.disabled, false); assert.equal(seqErr.hidden, true);
+  ev409 = true; pSeq.forms[2].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r)); assert.equal(seqSave.disabled, true); assert.equal(seqReset.disabled, false);
+  ev409 = false; await pSeq.refresh(); seqSum.value = "Bm"; seqSum.listeners.input(); ev409 = true; pSeq.forms[3].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.equal(seqSave.disabled, true); assert.equal(seqReset.disabled, false); assert.equal(seqErr.hidden, false);
   bmPanel.window.__fwActiveChatThreadId = "orbis:thr-c"; bmPanel.findAll(n => n.name === "thread_key")[0].value = "orbis:thr-b"; bmPanel.forms[0].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r)); await bmPanel.refresh(); assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
   const mis = await openPanel(p => p.endsWith("/profile") ? baseProfile("orbis:thr-a")

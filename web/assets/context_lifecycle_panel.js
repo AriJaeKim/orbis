@@ -243,8 +243,8 @@
         if (!validProfile(saved, targetKey)) throw new Error("Invalid daemon profile response");
         if (isSwitched(activeBefore, targetKey)) return handleSwitched(prefix + targetKey);
         if (seq !== loadSeq) return prefix + targetKey;
-        if (recovering) { dirtyProfile.clear(); canResetConflict = false; resetBtn.disabled = true;
-          try { await loadAll({preserve: true}); return prefix + targetKey; } catch (e) { return prefix + targetKey + " (reload failed: " + e.message + ")"; } }
+        if (recovering) { dirtyProfile.clear(); renderProfile(saved); canResetConflict = false; resetBtn.disabled = true;
+          try { await loadAll(); return prefix + targetKey; } catch (e) { return prefix + targetKey + " (reload failed: " + e.message + ")"; } }
         dirtyProfile.clear(); renderProfile(saved); return refreshHealth(prefix + targetKey, saved, activeBefore, seq);
       } catch (err) { if (seq === loadSeq && !isSwitched(activeBefore, targetKey)) surfacePolicyError(err); throw err; }
     }
@@ -324,6 +324,10 @@
         needsRestore ? "Needs restore" : "Restored/current", data.markdown_path || data.paths?.markdown_path || ""].filter(Boolean).join(" · ");
       bookmarkPreview.textContent = data.markdown_preview || bm.summary || "";
     }
+    function enterConflict(err, targetKey) {
+      threadLoaded = false; setControlsDisabled(true); surfacePolicyError(err);
+      canResetConflict = true; loadedKey = targetKey; resetBtn.disabled = !resetMatches();
+    }
     async function refreshHealth(okMsg, profile = latestProfile, activeBefore = activeThreadId(), seq = loadSeq) {
       const targetKey = current.key;
       try {
@@ -333,15 +337,14 @@
         if (seq !== loadSeq) return okMsg; renderHealth(health, profile); return okMsg;
       } catch (err) {
         const m = okMsg + " (health refresh failed: " + err.message + ")";
-        return isSwitched(activeBefore, targetKey) ? handleSwitched(m) : m;
+        if (isSwitched(activeBefore, targetKey)) return handleSwitched(m);
+        if (seq === loadSeq && isConflict(err)) enterConflict(err, targetKey); return m;
       }
     }
-    async function loadAll({reset = false, fromForm = false, preserve = false} = {}) {
+    async function loadAll({reset = false, fromForm = false} = {}) {
       const liveActive = activeThreadId();
       if (fromForm) { lastActiveId = liveActive; }
-      else if (liveActive !== lastActiveId) {
-        lastActiveId = liveActive; initSel = initialThreadSelection(); current = initSel.parsed; keyInput.value = initSel.raw; resetThreadState();
-      }
+      else if (liveActive !== lastActiveId) { lastActiveId = liveActive; initSel = initialThreadSelection(); current = initSel.parsed; keyInput.value = initSel.raw; resetThreadState(); }
       if (!current) {
         resetThreadState();
         if (initSel.error && keyInput.value.trim() === initSel.raw) {
@@ -351,7 +354,7 @@
         return "No valid thread selected";
       }
       const seq = ++loadSeq, targetKey = current.key;
-      const preserveDrafts = !reset && (threadLoaded || canResetConflict || preserve) && loadedKey === targetKey;
+      const preserveDrafts = !reset && loadedKey === targetKey;
       if (!preserveDrafts) { resetThreadState(); updateClearAvailability(); clearBtn.disabled = clearLastMsg.disabled = clearHandoff.disabled = true; }
       try {
         const [pRes, hRes, bRes, nRes] = await Promise.allSettled([
@@ -379,10 +382,7 @@
         return "Loaded lifecycle state for " + targetKey;
       } catch (err) {
         if (seq === loadSeq && !fromForm && activeThreadId() !== liveActive) return loadAll({reset: true});
-        if (seq === loadSeq && (!preserveDrafts || isConflict(err))) {
-          if (!preserveDrafts) resetThreadState(); else { threadLoaded = false; setControlsDisabled(true); }
-          if (isConflict(err)) { surfacePolicyError(err); canResetConflict = true; loadedKey = targetKey; resetBtn.disabled = !resetMatches(); }
-        }
+        if (seq === loadSeq && (!preserveDrafts || isConflict(err))) { if (!preserveDrafts) resetThreadState(); if (isConflict(err)) enterConflict(err, targetKey); }
         throw err;
       }
     }
@@ -405,13 +405,15 @@
     });
     onSubmit(evalForm, async () => {
       requireLoaded();
-      const targetKey = current.key, activeBefore = activeThreadId();
-      const res = await request(v1Route("postThreadsIdLifecycleEvaluate", targetKey), "POST", {
-        provider: evalProvider.value.trim() || "codex", model: evalModel.value.trim() || "gpt-6.3-astra",
-        context_window: Number(evalWindow.value), current_tokens: Number(evalTokens.value),
-        cache_state: evalCache.value || "unknown", cache_ttl_seconds: null,
-        bookmark_unavailable: evalUnavailable.checked, task_handoff_complete: evalHandoff.checked,
-      });
+      const targetKey = current.key, activeBefore = activeThreadId(), seq = loadSeq;
+      let res; try {
+        res = await request(v1Route("postThreadsIdLifecycleEvaluate", targetKey), "POST", {
+          provider: evalProvider.value.trim() || "codex", model: evalModel.value.trim() || "gpt-6.3-astra",
+          context_window: Number(evalWindow.value), current_tokens: Number(evalTokens.value),
+          cache_state: evalCache.value || "unknown", cache_ttl_seconds: null,
+          bookmark_unavailable: evalUnavailable.checked, task_handoff_complete: evalHandoff.checked,
+        });
+      } catch (err) { if (seq === loadSeq && !isSwitched(activeBefore, targetKey) && isConflict(err)) enterConflict(err, targetKey); throw err; }
       if (typeof res.decision !== "string" || !res.decision.trim()) throw new Error("Invalid daemon evaluate response");
       if (isSwitched(activeBefore, targetKey)) return handleSwitched("Evaluated " + targetKey + ": " + res.decision);
       const cost = res.cost_comparison || {}, reasons = Array.isArray(res.reason_codes) && res.reason_codes.length ? res.reason_codes.join(", ") : "none";
