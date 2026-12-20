@@ -133,7 +133,7 @@ impl SteerJournal {
         }
     }
 
-    fn load_committed(&self) -> Result<HashSet<String>, String> {
+    pub(super) fn load_committed(&self) -> Result<HashSet<String>, String> {
         let entries = std::fs::read_dir(&self.state_dir)
             .map_err(|err| self.disable(&err.to_string()))?;
         let mut committed = HashSet::new();
@@ -156,8 +156,9 @@ impl SteerJournal {
                 .map_err(|err| self.disable(&err.to_string()))?;
             let id = String::from_utf8(bytes)
                 .map_err(|err| self.disable(&err.to_string()))?;
-            if id.is_empty() {
-                return Err(self.disable("empty steer committed marker"));
+            let expected = format!("steer-committed-{}.done", blake3::hash(id.as_bytes()).to_hex());
+            if id.is_empty() || expected != name_str {
+                return Err(self.disable("corrupt steer committed marker"));
             }
             committed.insert(id);
         }

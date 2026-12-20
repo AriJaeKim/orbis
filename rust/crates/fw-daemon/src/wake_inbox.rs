@@ -133,7 +133,7 @@ struct InboxState {
     batches: BTreeMap<(String, String), BatchGroup>,
     completed_batch_runs: HashSet<String>,
     last_account_batch: Option<String>,
-    disk_stamps: Option<(Option<crate::storage::FileStamp>, Option<crate::storage::FileStamp>)>,
+    disk_stamps: Option<(Instant, [Option<crate::storage::FileStamp>; 4])>,
 }
 
 impl InboxState {

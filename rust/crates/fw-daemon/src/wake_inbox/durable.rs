@@ -82,11 +82,13 @@ impl Disk {
         Ok(())
     }
 
-    pub(super) fn stamps(&self) -> (Option<storage::FileStamp>, Option<storage::FileStamp>) {
-        (
+    pub(super) fn stamps(&self) -> [Option<storage::FileStamp>; 4] {
+        [
             storage::file_stamp(&self.path),
             storage::file_stamp(&self.path.with_file_name(account::FILE)),
-        )
+            storage::file_stamp(&self.pr_path()),
+            storage::file_stamp(&self.pr_events_path()),
+        ]
     }
 }
 
@@ -362,7 +364,7 @@ impl WakeInbox {
             }
             disk.save(&state, previous)?;
         }
-        state.disk_stamps = all_available.then(|| disk.stamps());
+        state.disk_stamps = all_available.then(|| (Instant::now(), disk.stamps()));
         Ok(Self {
             state: Mutex::new(state),
             disk: Some(disk),
@@ -391,12 +393,13 @@ impl WakeInbox {
         let all_available = previous.account_available && previous.pr_available;
         let result = change(&mut staged);
         disk.save(&staged, previous)?;
-        staged.disk_stamps = all_available.then(|| disk.stamps());
+        staged.disk_stamps = all_available.then(|| (Instant::now(), disk.stamps()));
         *state = staged;
         Ok(result)
     }
 
     pub(super) fn refresh_if_changed(&self, state: &mut InboxState) -> io::Result<()> {
+        const MAX_STAMP_HINT: Duration = Duration::from_millis(250);
         if self.unavailable {
             return Ok(());
         }
@@ -404,14 +407,18 @@ impl WakeInbox {
             return Ok(());
         };
         let stamps = disk.stamps();
-        if state.disk_stamps.as_ref() == Some(&stamps) {
+        if state
+            .disk_stamps
+            .as_ref()
+            .is_some_and(|(at, saved)| at.elapsed() < MAX_STAMP_HINT && saved == &stamps)
+        {
             return Ok(());
         }
         let _lock = disk.lock()?;
         let (mut staged, previous) = disk.read()?;
         staged.merge_local(state)?;
         staged.disk_stamps =
-            (previous.account_available && previous.pr_available).then(|| disk.stamps());
+            (previous.account_available && previous.pr_available).then(|| (Instant::now(), disk.stamps()));
         *state = staged;
         Ok(())
     }

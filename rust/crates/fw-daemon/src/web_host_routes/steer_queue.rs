@@ -287,6 +287,7 @@ impl PromptSteerQueue {
             if self.blocked(target, bucket) {
                 return Ok(Vec::new());
             }
+            self.prune_committed(bucket)?;
             Ok(bucket.items.drain(..).collect())
         }).unwrap_or_default()
     }
@@ -296,8 +297,11 @@ impl PromptSteerQueue {
         self.transact(true, |inner| {
             let Some(bucket) = inner.buckets.get_mut(target) else { return Ok(Vec::new()) };
             if !bucket.items.is_empty() && !self.blocked(target, bucket) {
-                bucket.claimed_at = Some(Instant::now());
-                bucket.awaiting_ack.append(&mut bucket.items);
+                self.prune_committed(bucket)?;
+                if !bucket.items.is_empty() {
+                    bucket.claimed_at = Some(Instant::now());
+                    bucket.awaiting_ack.append(&mut bucket.items);
+                }
             }
             Ok(bucket.awaiting_ack.iter().cloned().collect())
         })
@@ -338,9 +342,16 @@ impl PromptSteerQueue {
                 .filter_map(|id| Some((inner.buckets.get(id)?.items.front()?.arrival(), id)))
                 .min_by_key(|&(arrival, _)| arrival);
             let Some((_, target)) = best else { return Ok(None) };
-            let bucket = inner.buckets.get_mut(target).ok_or(UNAVAILABLE)?;
+            let Some(bucket) = inner.buckets.get_mut(target) else {
+                return Ok(None);
+            };
             self.pin(target, bucket)?;
-            let item = bucket.items.pop_front().ok_or(UNAVAILABLE)?;
+            let Some(item) = bucket.items.pop_front() else {
+                if bucket.in_flight.is_empty() {
+                    bucket.lease = None;
+                }
+                return Ok(None);
+            };
             bucket.in_flight.push(item.clone());
             Ok(Some((target, item)))
         }).ok()??;

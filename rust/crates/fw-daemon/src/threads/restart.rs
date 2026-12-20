@@ -472,16 +472,19 @@ impl ThreadStore {
                         Err(StoreError::NotFound(_)) => false,
                         Err(error) => return Err(error),
                     };
-                    let child_unreadable = child_exists
-                        && matches!(
-                            self.load_thread(&child_id, &child_path),
-                            Err(StoreError::NotFound(_) | StoreError::Corrupt(_))
-                        );
-                    if child_unreadable {
+                    let child_log_damaged = child_exists
+                        && (!crate::storage::regular_exists_no_follow(
+                            &self.messages_path(&child_id),
+                        )? || match self.load_thread(&child_id, &child_path) {
+                            Err(StoreError::NotFound(_)) => true,
+                            Err(StoreError::Corrupt(msg)) => msg.contains("message log"),
+                            _ => false,
+                        });
+                    if child_log_damaged {
                         let _ = crate::storage::remove_if_present(&child_path);
                         let _ = crate::storage::remove_if_present(&self.messages_path(&child_id));
                     }
-                    if !child_exists || child_unreadable {
+                    if !child_exists || child_log_damaged {
                         self.create_thread_locked(
                             NewThread {
                                 id: Some(child_id.clone()),

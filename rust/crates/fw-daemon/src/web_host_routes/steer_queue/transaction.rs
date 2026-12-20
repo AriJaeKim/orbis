@@ -162,6 +162,16 @@ impl PromptSteerQueue {
             })
     }
 
+    pub(super) fn prune_committed(&self, bucket: &mut SteerBucket) -> QueueResult<()> {
+        if let Some(journal) = self.journal.as_ref() {
+            let committed = journal.load_committed().map_err(unavailable)?;
+            if !committed.is_empty() {
+                bucket.items.retain(|item| !committed.contains(&item.id));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn pin(&self, target: &str, bucket: &mut SteerBucket) -> QueueResult<()> {
         if bucket.lease.is_none()
             && let Some(store) = self.journal.as_ref()
@@ -170,6 +180,10 @@ impl PromptSteerQueue {
                 .map_err(|_| UNAVAILABLE)?
                 .ok_or((409, "steer_delivery_in_progress"))?;
             bucket.lease = Some(Arc::new(lease));
+            // Re-check lock-free committed markers after acquiring the target
+            // reservation lock so a peer that committed and crashed before
+            // releasing the lock cannot have its input replayed.
+            self.prune_committed(bucket)?;
         }
         Ok(())
     }
