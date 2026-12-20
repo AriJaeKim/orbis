@@ -66009,7 +66009,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       // A turn-end drain may already have moved this note back into the queue.
       if (note.state !== "Sending") return note.steerId === id;
       note.steerId = id;
-      if (data.delivery === "next_turn") {
+      if (prompt && turn?.promptId === prompt && turn.acceptedSteers?.has(id)) {
+        update(key, note.id, "Steered");
+        queue.trackSteer(prompt, key, id);
+      } else if (data.delivery === "next_turn") {
         if (prompt) queue.addLateSteer(prompt, key, note.text, id, note.id, note.requestId);
         update(key, note.id, "Queued");
       } else {

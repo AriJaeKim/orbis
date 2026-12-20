@@ -355,13 +355,14 @@ impl WakeInbox {
         };
         let _lock = disk.lock()?;
         let (mut state, previous) = disk.read()?;
+        let all_available = previous.account_available && previous.pr_available;
         if !shared_state && !state.batches.is_empty() {
             for (key, group) in std::mem::take(&mut state.batches) {
                 state.publish_batch(key, group, true);
             }
             disk.save(&state, previous)?;
         }
-        state.disk_stamps = Some(disk.stamps());
+        state.disk_stamps = all_available.then(|| disk.stamps());
         Ok(Self {
             state: Mutex::new(state),
             disk: Some(disk),
@@ -387,9 +388,10 @@ impl WakeInbox {
         let (mut staged, previous) = disk.read()?;
         staged.merge_local(state)?;
         staged.flush_expired(Instant::now());
+        let all_available = previous.account_available && previous.pr_available;
         let result = change(&mut staged);
         disk.save(&staged, previous)?;
-        staged.disk_stamps = Some(disk.stamps());
+        staged.disk_stamps = all_available.then(|| disk.stamps());
         *state = staged;
         Ok(result)
     }
@@ -406,9 +408,10 @@ impl WakeInbox {
             return Ok(());
         }
         let _lock = disk.lock()?;
-        let (mut staged, _) = disk.read()?;
+        let (mut staged, previous) = disk.read()?;
         staged.merge_local(state)?;
-        staged.disk_stamps = Some(disk.stamps());
+        staged.disk_stamps =
+            (previous.account_available && previous.pr_available).then(|| disk.stamps());
         *state = staged;
         Ok(())
     }

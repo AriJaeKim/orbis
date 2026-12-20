@@ -93,7 +93,7 @@ impl SteerJournal {
             });
         match parsed {
             Ok(mut file) if file.schema_version == STEER_QUEUE_SCHEMA_VERSION && valid(&file.targets) => {
-                let committed = self.load_committed();
+                let committed = self.load_committed()?;
                 if !committed.is_empty() {
                     for target in &mut file.targets {
                         target.pending.retain(|item| !committed.contains(&item.id));
@@ -114,45 +114,48 @@ impl SteerJournal {
 
     /// Persist accepted steer IDs independently of `steer_queue.lock` when a
     /// post-acceptance save fails, so a crash before the next transaction never
-    /// replays already-accepted instructions on restart.
+    /// replays already-accepted instructions on restart. Fails closed on error.
     pub(super) fn record_committed(&self, ids: &[String]) {
         if ids.is_empty() || self.disabled.load(Ordering::SeqCst) {
             return;
         }
-        if ensure_dir_no_reparse(&self.state_dir).is_err() {
-            return;
-        }
-        let path = self.committed_path();
-        let Ok(_lock) = crate::storage::store_lock(&path.with_extension("lock")) else {
-            return;
+        let persist = || -> Result<(), String> {
+            ensure_dir_no_reparse(&self.state_dir).map_err(|err| err.to_string())?;
+            let path = self.committed_path();
+            let _lock = crate::storage::store_lock(&path.with_extension("lock"))
+                .map_err(|err| err.to_string())?;
+            let mut all = self.load_committed_unlocked()?;
+            all.extend(ids.iter().cloned());
+            let bytes = serde_json::to_vec(&all).map_err(|err| err.to_string())?;
+            atomic(&path, &bytes, None).map_err(|err| err.to_string())
         };
-        let mut all = self.load_committed_unlocked();
-        all.extend(ids.iter().cloned());
-        if let Ok(bytes) = serde_json::to_vec(&all) {
-            let _ = atomic(&path, &bytes, None);
+        if let Err(err) = persist() {
+            eprintln!("[web-host] {}", self.disable(&format!("steer committed tombstone failed: {err}")));
         }
     }
 
-    fn load_committed_unlocked(&self) -> HashSet<String> {
+    fn load_committed_unlocked(&self) -> Result<HashSet<String>, String> {
         let path = self.committed_path();
-        if !matches!(regular_exists_no_follow(&path), Ok(true)) {
-            return HashSet::new();
+        match regular_exists_no_follow(&path) {
+            Ok(false) => return Ok(HashSet::new()),
+            Ok(true) => {}
+            Err(err) => return Err(err.to_string()),
         }
-        read(&path, 256 * 1024)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<HashSet<String>>(&bytes).ok())
-            .unwrap_or_default()
+        let bytes = read(&path, 256 * 1024).map_err(|err| err.to_string())?;
+        serde_json::from_slice::<HashSet<String>>(&bytes).map_err(|err| err.to_string())
     }
 
-    fn load_committed(&self) -> HashSet<String> {
+    fn load_committed(&self) -> Result<HashSet<String>, String> {
         let path = self.committed_path();
-        if !matches!(regular_exists_no_follow(&path), Ok(true)) {
-            return HashSet::new();
+        match regular_exists_no_follow(&path) {
+            Ok(false) => return Ok(HashSet::new()),
+            Ok(true) => {}
+            Err(err) => return Err(self.disable(&err.to_string())),
         }
-        let Ok(_lock) = crate::storage::store_lock(&path.with_extension("lock")) else {
-            return HashSet::new();
-        };
+        let _lock = crate::storage::store_lock(&path.with_extension("lock"))
+            .map_err(|err| self.disable(&err.to_string()))?;
         self.load_committed_unlocked()
+            .map_err(|err| self.disable(&err))
     }
 
     fn clear_committed(&self, remaining_pending: &HashSet<&str>) {
@@ -163,7 +166,9 @@ impl SteerJournal {
         let Ok(_lock) = crate::storage::store_lock(&path.with_extension("lock")) else {
             return;
         };
-        let mut all = self.load_committed_unlocked();
+        let Ok(mut all) = self.load_committed_unlocked() else {
+            return;
+        };
         all.retain(|id| remaining_pending.contains(id.as_str()));
         if all.is_empty() {
             let _ = std::fs::remove_file(&path);

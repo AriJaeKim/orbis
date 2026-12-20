@@ -472,7 +472,12 @@ impl ThreadStore {
                         Err(StoreError::NotFound(_)) => false,
                         Err(error) => return Err(error),
                     };
-                    if !child_exists {
+                    let messages_missing = child_exists
+                        && !crate::storage::regular_exists_no_follow(&self.messages_path(&child_id))?;
+                    if messages_missing {
+                        fs::remove_file(&child_path)?;
+                    }
+                    if !child_exists || messages_missing {
                         self.create_thread_locked(
                             NewThread {
                                 id: Some(child_id.clone()),
