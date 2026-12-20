@@ -13,33 +13,19 @@ function makeNode(tag, text) {
   const self = {
     tag, textContent: text ?? "", value: "", checked: false, disabled: false, hidden: false,
     name: "", placeholder: "", children: [], listeners: {}, parent: null,
-    append(...items) {
-      for (const item of items) {
-        if (typeof item === "string") continue;
-        item.parent = self;
-        self.children.push(item);
-      }
-    },
-    replaceChildren(...items) {
-      self.children.length = 0;
-      self.append(...items);
-    },
+    append(...items) { for (const item of items) { if (typeof item === "string") continue; item.parent = self; self.children.push(item); } },
+    replaceChildren(...items) { self.children.length = 0; self.append(...items); },
     addEventListener(type, handler) { self.listeners[type] = handler; },
   };
   Object.defineProperty(self, "dataset", { get() { return _dataset; }, enumerable: true });
   return self;
 }
-
 function findAll(root, pred, out = []) {
   if (pred(root)) out.push(root);
   for (const child of root.children || []) findAll(child, pred, out);
   return out;
 }
-
-async function loadRoutesModule() {
-  const b64 = Buffer.from(generatedRoutes, "utf8").toString("base64");
-  return import("data:text/javascript;base64," + b64);
-}
+const loadRoutesModule = () => import("data:text/javascript;base64," + Buffer.from(generatedRoutes, "utf8").toString("base64"));
 
 async function openPanel(respond, opts = {}) {
   const routesMod = await loadRoutesModule();
@@ -48,15 +34,8 @@ async function openPanel(respond, opts = {}) {
   const run = async action => {
     try { status = await action(); } catch (err) { status = "failed: " + err.message; }
   };
-  const button = (label, action) => {
-    const btn = makeNode("button", label);
-    btn.click = action;
-    return btn;
-  };
-  const fwPrivateFetch = () => {
-    privateFetchCalls++;
-    throw new Error("Unexpected private API route");
-  };
+  const button = (label, action) => { const btn = makeNode("button", label); btn.click = action; return btn; };
+  const fwPrivateFetch = () => { privateFetchCalls++; throw new Error("Unexpected private API route"); };
   const fetch = async (path, init = {}) => {
     const method = init.method || "GET";
     const body = init.body ? JSON.parse(init.body) : undefined;
@@ -982,9 +961,22 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   keyInp.value = "orbis:thr-b"; keyInp.listeners.input(); assert.equal(copyBtn.disabled, true);
   await copyBtn.click(); await new Promise(r => setImmediate(r)); assert.match(bmPanel.status(), /Active thread changed/);
   keyInp.value = "orbis:thr-a"; keyInp.listeners.input(); bmPanel.window.__fwActiveChatThreadId = "orbis:thr-b";
+  keyInp.value = "orbis:thr-a "; keyInp.listeners.input(); keyInp.value = "orbis:thr-a"; keyInp.listeners.input(); assert.equal(restoreBtn.disabled, true);
   bmPanel.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /Load a thread before modifying/); assert.equal(copyBtn.disabled, true);
   bmPanel.window.__fwActiveChatThreadId = "orbis:thr-a"; await bmPanel.refresh();
+  // Native thread load auto-populates clearLastMsg; Restore invalidates prompt & reloads when health reports newer last_bookmark_sha
+  let hSha = "sha-a", bmSha = "sha-a";
+  const r31 = await openPanel((p, m) => p === "/v1/threads/thr-a" ? {thread: {id: "thr-a", messages: [{id: "m-1"}, {id: "m-42"}]}}
+    : p.endsWith("/profile") ? baseProfile("orbis:thr-a")
+    : p.endsWith("/health") ? {...baseHealth("orbis:thr-a"), runtime: {...baseHealth("orbis:thr-a").runtime, last_bookmark_sha: hSha}}
+    : p.endsWith("/bookmark") ? baseBookmark("orbis:thr-a", bmSha)
+    : m === "POST" && p.endsWith("/restore") ? (hSha = bmSha = "sha-newer", {...baseBookmark("orbis:thr-a", "sha-a"), restore_prompt: "OBSOLETE PROMPT"}) : {}, {activeThreadId: "orbis:thr-a"});
+  await r31.refresh(); assert.equal(findAll(r31.forms[4], n => n.tag === "input")[0].value, "m-42");
+  r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.match(r31.status(), /Bookmark changed during restore/); assert.equal(r31.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
+  assert.doesNotMatch(r31.findAll(n => n.tag === "pre").map(n => n.textContent).join("\n"), /OBSOLETE PROMPT/);
+  assert.equal(findAll(r31.forms[5], n => n.tag === "input")[0].value, "sha-newer");
   let releaseClear; clearGate = new Promise(r => { releaseClear = r; }); lastMsgInp.value = "m-9"; handoffInp.value = "Done 3";
   bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   bmPanel.window.__fwActiveChatThreadId = "orbis:thr-b"; releaseClear(); clearGate = null; await new Promise(r => setImmediate(r));

@@ -147,15 +147,13 @@
     composerSection.append(el("strong", "Compose Message"), " ", senderBadge, refusalNotice, composeForm);
     content.append(filterForm, inboxSummary, discardedNotice, inboxList, nextBtn, composerSection);
 
-    function effectiveMlTainted() {
-      return mlToggle.checked || replyMlTainted || senderMlExcluded;
-    }
-
+    const effectiveMlTainted = () => mlToggle.checked || replyMlTainted || senderMlExcluded;
+    const matchesTo = (f, t) => !f || (typeof t === "string" && (t === f
+      || (!f.includes(":") && (t === "orbis:" + f || t === "delegate:" + f))
+      || (!t.includes(":") && (f === "orbis:" + t || f === "delegate:" + t))));
     function resolveRecipient(addr) {
       if (!addr) return null;
-      if (recipientMap.has(addr)) return recipientMap.get(addr);
-      if (addr.includes(":")) return null;
-      return recipientMap.get("delegate:" + addr) || recipientMap.get("orbis:" + addr) || null;
+      return recipientMap.get(addr) || (addr.includes(":") ? null : recipientMap.get("delegate:" + addr) || recipientMap.get("orbis:" + addr) || null);
     }
 
     function isVerifiedNonClaudeEntry(entry) {
@@ -385,7 +383,8 @@
       const hasDrift = (d, l) => (seenDisc !== null && d > seenDisc) || (seenLatest > 0 && l !== seenLatest);
       const validPage = (p, min) => Array.isArray(p?.messages) && typeof p.has_more === "boolean" && Number.isSafeInteger(p.next_since) && p.next_since >= min
         && (!p.has_more || p.next_since > min)
-        && !p.messages.some(m => !m || typeof m !== "object" || Array.isArray(m) || typeof m.id !== "string" || !m.id.trim() || !Number.isSafeInteger(m.seq));
+        && !p.messages.some(m => !m || typeof m !== "object" || Array.isArray(m) || typeof m.id !== "string" || !m.id.trim()
+          || !Number.isSafeInteger(m.seq) || m.seq <= min || m.seq > p.next_since || !matchesTo(toFilter, m.to));
       try {
         do {
           data = await request(V1_ROUTES.getMessages + "?" + msgQuery(nextSince, PAGE_LIMIT));

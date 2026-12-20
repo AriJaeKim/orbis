@@ -87,15 +87,17 @@
   const validBookmark = (b, k) => isObj(b) && b.thread_key === k && ((b.bookmark === null && b.content_sha256 == null)
     || (isObj(b.bookmark) && b.bookmark.thread_key === k && typeof b.content_sha256 === "string"
       && b.content_sha256.trim() && b.bookmark.content_sha256 === b.content_sha256));
+  const lastNativeMsgId = (d, id) => {
+    const t = isObj(d?.thread) ? d.thread : d, ms = Array.isArray(d?.messages) ? d.messages : (Array.isArray(t?.messages) ? t.messages : null);
+    return isObj(t) && t.id === id && ms?.length && typeof ms[ms.length - 1]?.id === "string" ? ms[ms.length - 1].id.trim() : "";
+  };
   const splitList = raw => String(raw || "").split(/\r?\n|,/).map(s => s.trim()).filter(Boolean);
   const readTri = sel => sel.value === "true" ? true : sel.value === "false" ? false : null;
   const setTri = (sel, v) => { sel.value = v === true ? "true" : v === false ? "false" : ""; };
   function decodeTrigger(value) {
     if (typeof value === "string") return {mode: value, minutes: ""};
-    if (value && typeof value === "object" && Number.isFinite(value.after_idle_minutes)) {
-      return {mode: "after_idle_minutes", minutes: String(value.after_idle_minutes)};
-    }
-    return {mode: "", minutes: ""};
+    return value && typeof value === "object" && Number.isFinite(value.after_idle_minutes)
+      ? {mode: "after_idle_minutes", minutes: String(value.after_idle_minutes)} : {mode: "", minutes: ""};
   }
   function encodeTrigger(mode, minutesRaw) {
     if (!mode) return null;
@@ -109,21 +111,15 @@
     const { v1Route } = await import("./generated/v1-routes.js");
     const activeThreadId = () => typeof host.__fwActiveChatThreadId === "string" ? host.__fwActiveChatThreadId.trim() : "";
     let lastActiveId = activeThreadId(), initSel = initialThreadSelection();
-    let current = initSel.parsed, latestProfile = null, latestBookmark = null;
+    let current = initSel.parsed, latestProfile = null, latestBookmark = null, latestHealthSha = "";
     let threadLoaded = false, loadedKey = null, loadedBookmarkSha = "", loadSeq = 0, canResetConflict = false, bookmarkStale = false;
     const dirty = {bookmark: false, clear: false, restore: false}, dirtyProfile = new Set();
-    const bindDirty = (group, ...nodes) => {
-      const mark = () => { dirty[group] = true; };
-      for (const n of nodes) { n.addEventListener("input", mark); n.addEventListener("change", mark); }
-    };
-    const bindFieldDirty = (name, ...nodes) => {
-      const mark = () => dirtyProfile.add(name);
-      for (const n of nodes) { n.addEventListener("input", mark); n.addEventListener("change", mark); }
-    };
+    const bindDirty = (group, ...nodes) => { const mark = () => { dirty[group] = true; }; for (const n of nodes) { n.addEventListener("input", mark); n.addEventListener("change", mark); } };
+    const bindFieldDirty = (name, ...nodes) => { const mark = () => dirtyProfile.add(name); for (const n of nodes) { n.addEventListener("input", mark); n.addEventListener("change", mark); } };
     const onSubmit = (form, fn) => form.addEventListener("submit", ev => { ev.preventDefault(); run(fn); });
-    const keyMatches = () => threadLoaded && current && keyInput.value.trim() === loadedKey;
-    const resetMatches = () => canResetConflict && current && keyInput.value.trim() === loadedKey;
-    const requireLoaded = () => { if (!keyMatches() || activeThreadId() !== lastActiveId) throw new Error("Load a thread before modifying lifecycle state"); };
+    const keyMatches = () => threadLoaded && current && activeThreadId() === lastActiveId && keyInput.value.trim() === loadedKey;
+    const resetMatches = () => canResetConflict && current && activeThreadId() === lastActiveId && keyInput.value.trim() === loadedKey;
+    const requireLoaded = () => { if (!keyMatches()) throw new Error("Load a thread before modifying lifecycle state"); };
 
     // 1. Thread key bar
     const keyInput = makeInput({name: "thread_key", value: initSel.raw, placeholder: "orbis:main-console or t3:<id>"});
@@ -134,18 +130,11 @@
     });
     const keyForm = makeForm([["Thread key", keyInput]], el("button", "Load thread", "tool-btn"));
 
-    // 2. Health & ML-Isolation header
-    const mlBadge = el("strong", "ML-Isolated (Claude Excluded)");
-    mlBadge.hidden = true;
-    const healthSummary = el("p", "Observed context: —");
-    const healthWarnings = el("p", "Warnings: none");
+    const mlBadge = el("strong", "ML-Isolated (Claude Excluded)"); mlBadge.hidden = true;
+    const healthSummary = el("p", "Observed context: —"), healthWarnings = el("p", "Warnings: none");
     const healthSection = makeSection("Thread Health", " ", mlBadge, healthSummary, healthWarnings);
-
-    // 3. Profile threshold / rearm / hysteresis editor
-    const profileError = el("p", "", "setting-desc");
-    profileError.hidden = true;
-    const profileForm = el("form");
-    const fieldRows = {};
+    const profileError = el("p", "", "setting-desc"); profileError.hidden = true;
+    const profileForm = el("form"), fieldRows = {};
     for (const [name, label] of BOOL_FIELDS) {
       fieldRows[name] = fieldWrap(label, makeSelect(name, TRI_OPTS), name);
       bindFieldDirty(name, fieldRows[name].control);
@@ -174,13 +163,10 @@
     );
     const profileSection = makeSection("Per-Thread Policy Overrides", profileError, profileForm);
     // 4. Lifecycle dry-run evaluator
-    const evalProvider = makeInput({value: "codex"});
-    const evalModel = makeInput({value: "gpt-6.3-astra"});
-    const evalWindow = makeInput({type: "number", value: "200000"});
-    const evalTokens = makeInput({type: "number", value: "150000"});
+    const evalProvider = makeInput({value: "codex"}), evalModel = makeInput({value: "gpt-6.3-astra"});
+    const evalWindow = makeInput({type: "number", value: "200000"}), evalTokens = makeInput({type: "number", value: "150000"});
     const evalCache = makeSelect("cache_state", ["unknown", "warm", "cold"]);
-    const evalUnavailable = makeInput({type: "checkbox"});
-    const evalHandoff = makeInput({type: "checkbox"});
+    const evalUnavailable = makeInput({type: "checkbox"}), evalHandoff = makeInput({type: "checkbox"});
     const evalForm = makeForm([
       ["Provider", evalProvider], ["Model", evalModel], ["Context window", evalWindow],
       ["Current tokens", evalTokens], ["Cache state", evalCache],
@@ -211,7 +197,7 @@
     bindDirty("restore", restoreShaInput);
     const restorePromptBox = el("pre", "");
     const copyPromptBtn = button("Copy restore prompt", () => run(async () => {
-      if (!keyMatches() || activeThreadId() !== lastActiveId) { clearRestorePrompt(); return "Active thread changed; restore prompt cleared"; }
+      if (!keyMatches()) { clearRestorePrompt(); return "Active thread changed; restore prompt cleared"; }
       const text = restorePromptBox.textContent || "";
       if (!text) return "No restore prompt to copy";
       if (!host.navigator?.clipboard?.writeText) return "Clipboard unavailable";
@@ -249,7 +235,7 @@
       }
     }
     async function patchProfile(overrides, prefix) {
-      const recovering = overrides === null && resetMatches() && activeThreadId() === lastActiveId;
+      const recovering = overrides === null && resetMatches();
       if (!recovering) requireLoaded();
       const targetKey = current.key, activeBefore = activeThreadId(); profileError.hidden = true;
       try {
@@ -268,7 +254,7 @@
       if (disabled) clearBtn.disabled = clearLastMsg.disabled = clearHandoff.disabled = true; else updateClearAvailability();
     }
     function resetThreadState() {
-      threadLoaded = canResetConflict = bookmarkStale = false; loadedKey = latestProfile = latestBookmark = null; loadedBookmarkSha = "";
+      threadLoaded = canResetConflict = bookmarkStale = false; loadedKey = latestProfile = latestBookmark = null; loadedBookmarkSha = latestHealthSha = "";
       dirtyProfile.clear(); dirty.bookmark = dirty.clear = dirty.restore = false;
       profileError.hidden = mlBadge.hidden = idleInput.hidden = true; clearRestorePrompt();
       healthSummary.textContent = "Observed context: —"; healthWarnings.textContent = "Warnings: none";
@@ -291,6 +277,7 @@
     }
     function renderHealth(health, profile) {
       const rt = health?.runtime || profile?.runtime || {};
+      latestHealthSha = typeof rt.last_bookmark_sha === "string" ? rt.last_bookmark_sha.trim() : "";
       const mlExcluded = profile?.bindings?.ml_claude_excluded === true
         || health?.bindings?.ml_claude_excluded === true;
       mlBadge.hidden = !mlExcluded;
@@ -371,10 +358,11 @@
       const preserveDrafts = !reset && threadLoaded && loadedKey === targetKey;
       if (!preserveDrafts) { resetThreadState(); updateClearAvailability(); clearBtn.disabled = clearLastMsg.disabled = clearHandoff.disabled = true; }
       try {
-        const [profile, health, bookmark] = await Promise.all([
+        const [profile, health, bookmark, nativeThread] = await Promise.all([
           request(v1Route("getThreadsIdProfile", targetKey)),
           request(v1Route("getThreadsIdHealth", targetKey)),
           request(v1Route("getThreadsIdBookmark", targetKey)),
+          current.kind === "orbis" && current.nativeId ? request(v1Route("getThreadsId", current.nativeId)).catch(() => null) : null,
         ]);
         if (seq !== loadSeq) return "Superseded load for " + targetKey;
         if (!fromForm && activeThreadId() !== liveActive) return loadAll({reset: true});
@@ -383,6 +371,7 @@
         renderProfile(profile, {preserveDirty: preserveDrafts});
         renderHealth(health, profile);
         renderBookmark(bookmark, {skipRestoreSha: preserveDrafts && dirty.restore});
+        if (current.kind === "orbis" && !(preserveDrafts && dirty.clear)) clearLastMsg.value = lastNativeMsgId(nativeThread, current.nativeId);
         threadLoaded = true; loadedKey = targetKey;
         setControlsDisabled(keyInput.value.trim() !== targetKey);
         return "Loaded lifecycle state for " + targetKey;
@@ -399,12 +388,8 @@
       }
     }
     onSubmit(keyForm, () => {
-      loadSeq++;
-      current = null;
-      resetThreadState();
-      current = parseThreadKey(keyInput.value);
-      keyInput.value = current.key;
-      return loadAll({reset: true, fromForm: true});
+      loadSeq++; current = null; resetThreadState(); current = parseThreadKey(keyInput.value);
+      keyInput.value = current.key; return loadAll({reset: true, fromForm: true});
     });
     onSubmit(profileForm, () => {
       requireLoaded();
@@ -486,8 +471,14 @@
       if (isSwitched(activeBefore, targetKey)) return handleSwitched("Restored bookmark for " + targetKey);
       dirty.restore = false;
       const base = nextSha === (latestBookmark?.content_sha256 || latestBookmark?.bookmark?.content_sha256) ? latestBookmark : {}, seq = loadSeq;
+      latestHealthSha = "";
       const msg = await refreshHealth("Restored bookmark for " + targetKey, latestProfile, activeBefore);
       if (seq !== loadSeq || isSwitched(activeBefore, targetKey)) return msg;
+      if (latestHealthSha && latestHealthSha !== nextSha) {
+        clearRestorePrompt();
+        try { await loadAll({reset: false}); return "Bookmark changed during restore for " + targetKey + "; reloaded"; }
+        catch (err) { return "Bookmark changed during restore for " + targetKey + " (reload failed: " + err.message + ")"; }
+      }
       renderBookmark({...base, ...bundle, bookmark: bm, restore_state: {needs_restore: false}});
       restorePromptBox.textContent = bundle.restore_prompt; copyPromptBtn.disabled = false;
       return msg;

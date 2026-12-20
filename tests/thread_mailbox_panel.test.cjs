@@ -555,14 +555,10 @@ test("matches daemon canonical_recipient and address_matches parity for bare del
     }
     if (path.endsWith("/profile")) return profRes(path);
     if (path.startsWith("/v1/messages?")) {
-      return {
-        schema_version: 1, latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
-        messages: [{
-          id: "msg-ml", seq: 1, ts: "2026-12-20T00:00:00Z", from: "orbis:codex-main", to: "orbis:codex-main",
-          kind: "handoff", urgency: "steer", subject: "Secret ML Weights", body: "Private Qwen evals",
-          ml_tainted: true, state: "queued",
-        }],
-      };
+      const to = new URLSearchParams(path.split("?")[1]).get("to") || "orbis:codex-main";
+      return {schema_version: 1, latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
+        messages: [{id: "msg-ml", seq: 1, ts: "2026-12-20T00:00:00Z", from: "orbis:codex-main", to,
+          kind: "handoff", urgency: "steer", subject: "Secret ML Weights", body: "Private Qwen evals", ml_tainted: true, state: "queued"}]};
     }
     if (path === "/v1/messages" && method === "POST") {
       sent.push({to: body.to, ml_tainted: body.ml_tainted});
@@ -656,14 +652,10 @@ test("enforces exact daemon verified_binding allowlist (rejects missing model, u
     if (path === "/v1/delegates") return {delegates: []};
     if (path.endsWith("/profile")) return profRes(path);
     if (path.startsWith("/v1/messages?")) {
-      return {
-        schema_version: 1, latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
-        messages: [{
-          id: "msg-secret", seq: 1, ts: "2026-12-20T00:00:00Z", from: "orbis:codex-astra", to: "orbis:codex-astra",
-          kind: "handoff", urgency: "steer", subject: "Approved ML Payload", body: "Verified vector dump",
-          ml_tainted: true, state: "queued",
-        }],
-      };
+      const to = new URLSearchParams(path.split("?")[1]).get("to") || "orbis:codex-astra";
+      return {schema_version: 1, latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
+        messages: [{id: "msg-secret", seq: 1, ts: "2026-12-20T00:00:00Z", from: "orbis:codex-astra", to,
+          kind: "handoff", urgency: "steer", subject: "Approved ML Payload", body: "Verified vector dump", ml_tainted: true, state: "queued"}]};
     }
     throw new Error("Unexpected: " + path);
   }, {activeThreadId: "codex-astra"});
@@ -981,13 +973,22 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
     if (lim === 1 && badChk) { badChk = false; return {messages: [{id: "m-1"}], next_since: 1, has_more: "true", discarded_through: 0, latest_sequence: 64}; }
     if (mode === "badHasMore") { mode = "nullMsg"; return {messages: [cleanMsg(1)], next_since: 1, has_more: "true", discarded_through: 0, latest_sequence: 1}; }
     if (mode === "nullMsg") { mode = "stall"; return {messages: [cleanMsg(1), null], next_since: 1, has_more: false, discarded_through: 0, latest_sequence: 1}; }
-    if (mode === "stall") { mode = "fail503"; return {messages: [cleanMsg(1)], next_since: 0, has_more: true, discarded_through: 0, latest_sequence: 1}; }
+    if (mode === "stall") { mode = "seed10"; return {messages: [cleanMsg(1)], next_since: 0, has_more: true, discarded_through: 0, latest_sequence: 1}; }
+    if (mode === "seed10") { mode = "badSeq"; return {messages: [{...cleanMsg(10), to: "orbis:codex-main"}], next_since: 10, has_more: true, discarded_through: 0, latest_sequence: 10}; }
+    if (mode === "badSeq") { mode = "badTo"; return {messages: [{...cleanMsg(3), to: "orbis:codex-main"}], next_since: 10, has_more: false, discarded_through: 0, latest_sequence: 10}; }
+    if (mode === "badTo") { mode = "fail503"; return {messages: [{...cleanMsg(1), to: "orbis:opus-review"}], next_since: 1, has_more: false, discarded_through: 0, latest_sequence: 1}; }
     if (since > 0 && mode === "fail503") { mode = "ok"; return {__status: 503, data: {error: {code: "unavailable", message: "503"}}}; }
     if (!reset && since > 0 && mode === "reset") { reset = true; msgs = []; return {messages: [], next_since: since, has_more: false, discarded_through: 0, latest_sequence: 0}; }
     const sl = msgs.filter(m => m.seq > since).slice(0, lim), nxt = sl.length ? sl[sl.length - 1].seq : since;
     return {messages: sl, next_since: nxt, has_more: msgs.some(m => m.seq > nxt), discarded_through: 0, latest_sequence: msgs.length};
   })() : null), {activeThreadId: "orbis:codex-main"});
   for (let i = 0; i < 3; i++) { await assert.rejects(() => pr.refresh(), /Invalid mailbox page/); assert.equal(pr.findAll(n => n.tag === "li").length, 0); }
+  pr.findAll(n => n.name === "to")[0].value = "orbis:codex-main"; pr.forms[0].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.equal(pr.findAll(n => n.tag === "li").length, 1); await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click();
+  assert.match(pr.status(), /Invalid mailbox page/); assert.equal(pr.findAll(n => n.tag === "li").length, 0);
+  pr.forms[0].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.match(pr.status(), /Invalid mailbox page/); assert.equal(pr.findAll(n => n.tag === "li").length, 0);
+  pr.findAll(n => n.name === "to")[0].value = ""; pr.forms[0].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   await pr.refresh(); await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click(); assert.equal(pr.findAll(n => n.tag === "li").length, 0);
   await pr.refresh(); await pr.findAll(n => n.textContent === "Reply")[0].click(); await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click();
   assert.match(pr.status(), /Invalid mailbox page/); assert.equal(pr.findAll(n => n.tag === "li").length, 0);
