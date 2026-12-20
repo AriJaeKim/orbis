@@ -24,11 +24,12 @@
    caches and may be unavailable. An advertised model list limits placement to its entries.
 5. To disconnect, choose Unlink. This removes the outgoing link and requests remote logout.
    An unreachable peer cannot confirm logout. The credential expires under the receiving
-   daemon's session policy. Account reset also revokes sessions. Sign in again after a sender
-   restart. Unlinking does not cancel work already accepted by another machine.
+   daemon's session policy. Account reset also revokes sessions. Links survive a sender
+   restart. Sign in again after expiry or revocation. Unlinking does not cancel accepted work.
 
 The sender exchanges the password once over verified TLS for a scoped session. It retains
-only the session in memory. There is no fallback to a local API token. A peer session can
+the session and pinned endpoint in encrypted, owner-only files under the daemon state
+directory. It refreshes capacity after restart. There is no fallback to a local API token. A peer session can
 read the local report, fetch its own worker results, list shared projects, submit read-only
 work and sign out. It cannot manage links, relay work, request worktrees or browse threads.
 Each worker has a dedicated parent on the receiver. Signing in again starts a new session
@@ -41,6 +42,17 @@ an explicit read-only permission and a stable client request ID. Set the target 
 auto to compare eligible computers. With Full Fleet, an eligible peer role and mesh
 preference enabled, an auto provider can also use a healthy linked worker without an
 explicit target. Unknown, stale and saturated samples cannot win.
+
+An explicit auto target can try up to three ranked peers and an eligible local runner.
+Only a failure before sending or a confirmed pre-launch refusal allows another attempt.
+After an uncertain write, Orbis checks the original peer by ID.
+
+For a portable threaded prompt, enable auto delegation and Full Fleet. Use the auto
+provider with `read_only` set to true and `target_node` set to `auto`. Omit project,
+history, attachments and file scope. For a schedule, use the same two fields with
+`execution_mode` set to `delegate`. Keep actions off and omit compute and core settings.
+Both computers must allow service sharing. Schedules also require schedule sharing on
+both ends. The sender waits for the remote worker's filtered result.
 
 For project handoff, choose **Allow incoming read-only work** on the receiver. Select
 the projects to share and save. The list starts empty. All authenticated peer sessions

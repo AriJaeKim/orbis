@@ -667,6 +667,9 @@
               "null"
             ]
           },
+          "read_only": {
+            "type": "boolean"
+          },
           "reasoning_effort": {
             "type": [
               "string",
@@ -684,6 +687,12 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "target_node": {
+            "type": [
+              "string",
+              "null"
             ]
           },
           "target_thread_id": {
@@ -2546,6 +2555,13 @@
             "default": null,
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "target_node": {
+            "default": null,
+            "type": [
+              "string",
               "null"
             ]
           },

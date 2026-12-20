@@ -78,7 +78,7 @@ fn place_delegate(
                         && let Some(endpoint) = peers.endpoints.get(name).filter(|e| e.config.port == *port) {
                         return Ok(DelegatePlacement::Remote {
                             endpoint: endpoint.clone(), id: receipt.root.clone(), input: Box::new(input),
-                            pending: PendingPeer { claim: None, lookup: Some(Ticket::lookup(&dir, &receipt)) },
+                            pending: Box::new(PendingPeer::new(None, Some(Ticket::lookup(&dir, &receipt)))),
                         });
                     }
                     return Ok(DelegatePlacement::Local(json_response(202, &json!({
@@ -111,6 +111,7 @@ fn place_delegate(
             }
         }
     }
+    let original = (input.target_node.as_deref() == Some("auto")).then(|| Box::new(input.clone()));
     let mut local_route = None;
     let mut result = place_admitted_delegate(input, svc, snap, toggles, auto_policy, balance, now, &mut local_route);
     if let Some((t, root)) = ticket {
@@ -119,6 +120,9 @@ fn place_delegate(
             Ok(DelegatePlacement::Local(response)) => t.confirm_routed(response.status, local_route),
             Ok(DelegatePlacement::Remote { pending, .. }) => {
                 pending.claim = Some(t);
+                if pending.allow_local {
+                    pending.local = original;
+                }
                 Ok(())
             }
             Err(_) if matches!(svc.get_delegate(&root), Err(ServiceError::NotFound(_))) => t.release(),
@@ -279,6 +283,7 @@ fn place_admitted_delegate(
     }
     let mut mode = input.permission_mode.unwrap_or(PermissionMode::Supervised);
     let ml = task.has_ml_context();
+    let mut peers_only = false;
     let guarded;
     let mut ram_pct = None;
     let mut live = balance.live;
@@ -325,7 +330,9 @@ fn place_admitted_delegate(
         route_policy.task = Some(task);
         route_policy.managed = fw_core::managed_policy::read_system_managed_policy()
             .map_err(|_| error(503, crate::managed::UNAVAILABLE))?;
-        let (services, ram) = delegate_guards::admit(&admitted, &classification, svc, live, now, mode == PermissionMode::ReadOnly)?;
+        let (services, ram) = delegate_guards::admit_placement(&admitted, &classification, svc, live, now,
+            mode == PermissionMode::ReadOnly, balance.portable.is_some())?;
+        peers_only = balance.portable.is_some() && ram >= admitted.resource_guards.max_ram_pct;
         link_policy = Some((admitted, classification.suggested_category));
         guarded = services;
         ram_pct = Some(ram);
@@ -366,8 +373,16 @@ fn place_admitted_delegate(
         || parent.archived || input.id.is_none()) {
         return Err(error(403, "peer_handoff_not_permitted"));
     }
-    let link_allowed = |name: &str| can_link && link_policy.as_ref().is_none_or(|(p,c)|
+    let sharing = balance.portable.map(|_| crate::toggles::FleetSharingConfig::from_store(toggles));
+    let link_allowed = |name: &str| can_link && sharing.as_ref().is_none_or(|s|
+        s.effective(&[name], crate::toggles::FleetCapability::Services)
+            && balance.portable.is_some_and(|cap| s.effective(&[name], cap))) && link_policy.as_ref().is_none_or(|(p,c)|
         crate::workload_balancer::linked::permitted(p, c, name));
+    // Portable requests require linked sessions with a result channel.
+    let peer_live = if balance.portable.is_some() { None } else { live };
+    let supports = |name: &str, report: &crate::workload_balancer::linked::Report| {
+        link_allowed(name) && (balance.portable.is_none() || report.results)
+    };
     let mut attempted = Vec::new();
     let mut preferred_peer = None;
     let mut ranked_placement = None;
@@ -411,13 +426,13 @@ fn place_admitted_delegate(
                     return false;
                 }
                 let local = svc.check_delegate_transport(key).is_ok();
-                if probe_peers && (prefer || !local) && let Some(balancer) = balance.balancer {
+                if probe_peers && (prefer || peers_only || !local) && let Some(balancer) = balance.balancer {
                     let Ok(requirements) = delegate_requirements(&input.required_capabilities, key) else {
                         return false;
                     };
                     let Ok(peers) = balancer.filtered_snapshot(
-                        live, Some(svc), balance.telemetry, PlacementScope::Peers, &requirements,
-                        |node, report| link_allowed(node) && (!implicit_link || report.results)
+                        peer_live, Some(svc), balance.telemetry, PlacementScope::Peers, &requirements,
+                        |node, report| supports(node, report) && (!implicit_link || report.results)
                             && report.supports(key, model),
                     ) else { return false };
                     if matches!(peers.decision, BalanceDecision::Selected { .. }) {
@@ -425,7 +440,7 @@ fn place_admitted_delegate(
                         return true;
                     }
                 }
-                if !local {
+                if !local || peers_only {
                     return false;
                 }
                 if implicit_link {
@@ -439,8 +454,8 @@ fn place_admitted_delegate(
                 // so a second balance decision cannot invalidate this ranking.
                 let scope = if probe_peers && !prefer { PlacementScope::Fleet } else { PlacementScope::Local };
                 let Ok(candidate) = balancer.filtered_snapshot(
-                    live, Some(svc), balance.telemetry, scope, &requirements,
-                    |node, report| link_allowed(node) && report.supports(key, model),
+                    peer_live, Some(svc), balance.telemetry, scope, &requirements,
+                    |node, report| supports(node, report) && report.supports(key, model),
                 ) else { return false };
                 if !matches!(candidate.decision, BalanceDecision::Selected { .. }) {
                     return false;
@@ -451,7 +466,7 @@ fn place_admitted_delegate(
         if preferred_peer.is_some() {
             input.target_node = Some("auto".into());
         }
-        if prefer && preferred_peer.is_none() && text_only
+        if prefer && !peers_only && preferred_peer.is_none() && text_only
             && input.text_only.unwrap_or(input.task_kind.is_none())
         {
             // Explicit placement still requires the configured local capabilities.
@@ -553,12 +568,13 @@ fn place_admitted_delegate(
             || input.repo_path.is_some()
             || batch.is_some();
         let requirements = delegate_requirements(&input.required_capabilities, runner_provider)?;
-        let scope = if handoff { PlacementScope::Peers } else if local_only || prefer { PlacementScope::Local } else { PlacementScope::Fleet };
+        let scope = if handoff || peers_only { PlacementScope::Peers } else if local_only || prefer { PlacementScope::Local } else { PlacementScope::Fleet };
+        let peer_first = preferred_peer.is_some();
         let placement = match preferred_peer.or(ranked_placement.filter(|_| loopback.is_none())) {
             Some(placement) => placement,
             None => balancer.filtered_snapshot(
-                if handoff { None } else { live }, Some(svc), balance.telemetry, scope, &requirements,
-                |name, report| link_allowed(name) && report.supports(runner_provider, &model)
+                if handoff { None } else { peer_live }, Some(svc), balance.telemetry, scope, &requirements,
+                |name, report| supports(name, report) && report.supports(runner_provider, &model)
                     && (!handoff || (name == target && report.results && report.projects.iter()
                         .any(|p| Some(&p.id) == input.remote_project_id.as_ref()))),
             )?,
@@ -598,6 +614,23 @@ fn place_admitted_delegate(
                 input.model = Some(model.clone());
                 input.effort = effort;
                 if ml { input.touches_ml = Some(true); }
+                let mut pending = PendingPeer::default();
+                if !handoff && !implicit_link {
+                    for name in &placement.alternatives {
+                        if name == "local" {
+                            pending.allow_local = true;
+                            break;
+                        }
+                        if let Some(peer) = placement.endpoints.get(name) {
+                            pending.alternatives.push(peer.clone());
+                        }
+                    }
+                    if peer_first && !peers_only && svc.check_delegate_transport(runner_provider).is_ok() {
+                        pending.allow_local = balancer.snapshot(None, Some(svc), balance.telemetry,
+                            PlacementScope::Local, &requirements)
+                            .is_ok_and(|p| matches!(p.decision, BalanceDecision::Selected { .. }));
+                    }
+                }
                 input.required_capabilities = requirements;
                 receipt.target_node = node_id;
                 input.routing = Some(receipt);
@@ -610,7 +643,7 @@ fn place_admitted_delegate(
                     endpoint: endpoint.clone(),
                     id,
                     input: Box::new(input),
-                    pending: PendingPeer::default(),
+                    pending: Box::new(pending),
                 });
             }
             BalanceDecision::Selected { .. } => {}
@@ -732,6 +765,9 @@ fn place_admitted_delegate(
 // release the reservation. Disarm just before the first possible wire write.
 #[derive(Default)]
 struct PendingPeer {
+    alternatives: Vec<crate::workload_balancer::PeerEndpoint>,
+    allow_local: bool,
+    local: Option<Box<CreateDelegateBody>>,
     claim: Option<crate::execution_journal::Ticket>,
     lookup: Option<crate::execution_journal::Ticket>,
 }
@@ -745,6 +781,10 @@ impl Drop for PendingPeer {
 }
 
 impl PendingPeer {
+    fn new(claim: Option<crate::execution_journal::Ticket>, lookup: Option<crate::execution_journal::Ticket>) -> Self {
+        Self { claim, lookup, local: None, allow_local: false, alternatives: Vec::new() }
+    }
+
     fn start(&mut self) -> Option<crate::execution_journal::Ticket> {
         self.claim.take()
     }

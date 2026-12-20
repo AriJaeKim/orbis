@@ -81,6 +81,14 @@ pub(super) fn validate_prompt(
         Err(_) => return Break(error(400, "invalid_request")),
     };
     normalize_request_project(&mut req.project);
+    if let Some(target) = req.target_node.as_deref()
+        && (target != "auto" || req.read_only != Some(true) || req.thread_id.is_none()
+            || req.project.is_some() || !req.touched_paths.is_empty() || req.task_packet.is_some()
+            || req.history.as_ref().is_some_and(|h| !h.is_empty()) || !req.attachments.is_empty()
+            || req.ad_hoc == Some(true) || req.save_to_backlog == Some(true)
+            || !crate::http::peer_export::portable(&req.prompt)) {
+        return Break(error(400, "portable_prompt_required"));
+    }
     if req.prompt.trim().is_empty() {
         return Break(error(400, "empty_prompt"));
     }

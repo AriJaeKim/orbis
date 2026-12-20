@@ -12,6 +12,8 @@ pub(super) fn user_input(head: &Head<'_>, token: Option<&BearerToken>) -> bool {
 
 pub(crate) struct PromptDelegation<'a> {
     pub sessions: &'a SessionService,
+    pub balancer: Option<&'a crate::workload_balancer::WorkloadBalancer>,
+    pub telemetry: Option<&'a crate::resource_telemetry::ResourceTelemetry>,
     pub live: Option<&'a crate::live_routes::LiveServices>,
 }
 
@@ -35,15 +37,18 @@ impl PromptDelegation<'_> {
         &self, input: Value, history: &[crate::native_harness::ChatMessage],
         prompt_fingerprint: Option<&str>, snap: &Snapshot<'_>, toggles: Option<&ToggleStore>,
         policy: Option<&AutoPolicyStore>, now: DateTime<Utc>,
-    ) -> Result<crate::threads::DelegateRun, Response> {
+    ) -> Result<(crate::threads::DelegateRun, Option<crate::runner::CompletionEvent>), Response> {
         // Use the same parent, policy, resource, permission and capacity gates as POST.
-        let balance = BalanceContext { live: self.live, prompt_history: history, prompt_fingerprint, ..Default::default() };
-        let placement = place_delegate(input.to_string().as_bytes(), self.sessions, snap, toggles, policy, balance, now)?;
-        let DelegatePlacement::Local(response) = placement else {
-            return Err(error(503, "balance_unavailable"));
+        let auto = input["target_node"] == "auto";
+        let balance = BalanceContext {
+            live: self.live, prompt_history: history, prompt_fingerprint,
+            authenticated: auto && self.balancer.is_some(), balancer: self.balancer.filter(|_| auto),
+            telemetry: self.telemetry, portable: auto.then_some(crate::toggles::FleetCapability::Services),
+            ..Default::default()
         };
+        let (response, event) = portable::place(&input, self.sessions, snap, toggles, policy, balance, now)?;
         let payload: Value = serde_json::from_slice(&response.body).map_err(|_| error(503, "delegate_receipt_unavailable"))?;
-        serde_json::from_value(payload["delegate"].clone()).map_err(|_| error(503, "delegate_receipt_unavailable"))
+        serde_json::from_value(payload["delegate"].clone()).map(|worker| (worker, event)).map_err(|_| error(503, "delegate_receipt_unavailable"))
     }
 }
 
@@ -63,6 +68,8 @@ pub(super) fn respond(
     ad_hoc: Option<&AdHocStore>,
     feature_requests: Option<&FeatureRequestStore>,
     now: DateTime<Utc>,
+    balancer: Option<&crate::workload_balancer::WorkloadBalancer>,
+    telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
 ) -> Option<Response> {
     Some(match res {
         Resource::WebPrompt => {
@@ -100,7 +107,9 @@ pub(super) fn respond(
                 ad_hoc,
                 feature_requests,
                 now,
-                sessions.filter(|_| head.fw_run_id.is_none()).map(|sessions| PromptDelegation { sessions, live: live_services }),
+                sessions.filter(|_| head.fw_run_id.is_none()).map(|sessions| PromptDelegation {
+                    sessions, live: live_services, balancer: balancer.filter(|_| token.is_some()), telemetry,
+                }),
             )
         }
         Resource::ThreadInterrupt(id) => {

@@ -10,6 +10,22 @@ fn routed(name: &str, route: RunRoute) -> CreateScheduleRequest {
 }
 
 #[test]
+fn schedule_dispatch_auto_requires_read_only_and_survives_firing() {
+    let store = ScheduleStore::in_memory();
+    let mut req = routed("portable", RunRoute::WorkThread);
+    req.execution_mode = ExecutionMode::Delegate;
+    req.target_node = Some("auto".into());
+    assert!(invalid_input(store.create(req.clone(), 1000)));
+    req.read_only = true;
+    let created = store.create(req, 1000).unwrap();
+    assert!(created.to_compact().read_only);
+    let runs = store.tick_due(61_000).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert!(runs[0].routing.read_only);
+    assert_eq!(runs[0].routing.target_node.as_deref(), Some("auto"));
+}
+
+#[test]
 fn legacy_records_default_to_thread_and_reserialize_without_route_keys() {
     let legacy = r#"{"id":"sched-legacy1","name":"legacy","prompt":"check",
         "cadence":{"kind":"interval","interval_secs":300},"status":"active",

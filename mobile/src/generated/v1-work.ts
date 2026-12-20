@@ -94,9 +94,11 @@ export type CreateScheduleRequest = {
   name: string;
   prompt: string;
   provider?: string | null;
+  read_only?: boolean;
   reasoning_effort?: string | null;
   route?: RunRoute;
   status?: InitialScheduleStatus | null;
+  target_node?: string | null;
   target_thread_id?: string | null;
   timezone?: string | null;
   use_schedule_provider?: boolean;
@@ -130,6 +132,7 @@ export type PromptRequest = {
   record_in_thread?: boolean;
   resolved_model?: string | null;
   save_to_backlog?: boolean | null;
+  target_node?: string | null;
   task_packet?: TaskPacket | null;
   thread_id?: string | null;
   touched_paths?: Array<string>;

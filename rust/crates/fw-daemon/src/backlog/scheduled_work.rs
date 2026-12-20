@@ -171,6 +171,7 @@ pub(super) mod tests {
             execution_mode: ExecutionMode::Console,
             use_schedule_provider: false,
             routing: ScheduleRouting {
+                read_only: false, target_node: None,
                 route: RunRoute::Backlog,
                 actions_mode: Default::default(),
                 backlog_repo: Some("Owner/Repo.git".into()),

@@ -6,6 +6,8 @@ use super::*;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromptRequest {
+    #[serde(default)]
+    pub target_node: Option<String>,
     #[serde(default, rename = "async")]
     pub asynchronous: bool,
     #[serde(default, deserialize_with = "crate::http::client_request_id")]

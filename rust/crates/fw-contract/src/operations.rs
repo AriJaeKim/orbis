@@ -183,6 +183,8 @@ pub struct ThreadPatch {
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PromptRequest {
+    #[serde(default)]
+    pub target_node: Option<String>,
     #[serde(default, rename = "async")]
     pub asynchronous: bool,
     #[serde(default)]

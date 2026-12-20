@@ -96,7 +96,7 @@ fn auto_delegate_admits_local_work_and_stops_at_the_live_job_cap() {
         .unwrap()
         .with_workload_balancer(root.clone());
     server.resource_telemetry =
-        Some(crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(32.0, 17.0));
+        Some(Arc::new(crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(32.0, 17.0)));
     let header = auth(&format!("Bearer {TOKEN}"));
     let send = |raw: &[u8]| balance_request(&server, &svc, raw);
     let mut policy =
@@ -447,7 +447,7 @@ fn peer_http_routes_accept_scoped_work_but_reject_relay_and_arbitrary_projects()
     server.web_host.core_dir = Some(root.clone());
     server.toggles = Some(ToggleStore::new(&root));
     server.resource_telemetry =
-        Some(crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(24.0, 8.0));
+        Some(Arc::new(crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(24.0, 8.0)));
     let send = |raw: &[u8]| balance_request(&server, &svc, raw);
     let header = auth(&format!("Bearer {TOKEN}"));
     assert_eq!(send(&get("/v1/peers", "")).0, 401);
@@ -599,4 +599,105 @@ fn peer_http_routes_accept_scoped_work_but_reject_relay_and_arbitrary_projects()
     assert_eq!(send(&get(result_path, &peer)).0, 401);
     assert_eq!(send(&get("/v1/peers?scope=local", &peer)).0, 401);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn balance_tests_portable_prompt_and_schedule_offload_obey_sharing_and_saturation() {
+    use crate::toggles::FleetCapability::{Schedules, Services};
+    use crate::resource_telemetry::ResourceTelemetry;
+    let (root, svc, stub) = session_harness();
+    let policy = AutoPolicyStore::new(&root);
+    let toggles = ToggleStore::new(&root);
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
+    balancer.simulated_link();
+    let _ = local_codex_capacity(&balancer);
+    let mut fleet = crate::auto_policy::AutoPolicy {
+        auto_delegate_mode: crate::auto_policy::AutoDelegateMode::FullFleet,
+        ..Default::default()
+    };
+    fleet.peer_roles.insert("linked.example.org".into(), crate::auto_policy::PeerRole::FullWorker);
+    std::fs::write(policy.policy_path(), serde_json::to_vec(&fleet).unwrap()).unwrap();
+    for (cap, ram, cpu, allowed) in [
+        (Services, 85., 10., true), (Schedules, 20., 85., true),
+        (Schedules, 85., 10., false), (Services, 15., 10., true),
+    ] {
+        let patch = json!({
+            "prefer_local_colab_mesh_delegates":ram < 20.,
+            "fleet_sharing":{"peers":{"linked.example.org":{"schedules":allowed}}}
+        });
+        toggles.apply_patch(&serde_json::from_value(patch).unwrap(), at(NOW).timestamp_millis()).unwrap();
+        let input = json!({
+            "id":"portable", "parent_thread_id":"main-console","provider":"auto",
+            "permission_mode":"read_only","task_kind":"research","target_node":"auto",
+            "prompt":"Summarize this text", "text_only":false
+        });
+        let live = delegate_guards::sample(Some(ram), Some(200.), Some(0));
+        let telemetry = ResourceTelemetry::with_host_sample_for_test(ram, cpu);
+        let result = place_delegate(input.to_string().as_bytes(), &svc,
+            &Snapshot { status: &dispatch_status(45.,20.,60.), providers: &json!({}) },
+            Some(&toggles), Some(&policy), BalanceContext {
+                authenticated:true, balancer:Some(&balancer), portable:Some(cap),
+                live:Some(&live), telemetry:Some(&telemetry), ..Default::default()
+            }, at(NOW));
+        match result {
+            Ok(DelegatePlacement::Remote {endpoint, input, pending, ..}) => {
+                assert!(allowed);
+                assert_eq!(endpoint.name,"linked.example.org");
+                assert!(peers::portable_request(&input));
+                if ram >= 85. || cpu >= 85. {
+                    assert!(pending.local.is_none());
+                }
+            }
+            Err(r) if !allowed => assert_eq!(r.status,503),
+            Err(r) => panic!("unexpected denial: {}",body(&r)),
+            _ => panic!("unexpected local execution"),
+        }
+    }
+    assert!(stub.recorded_runs().is_empty());
+}
+
+#[test]
+fn balance_tests_prompt_auto_uses_link_then_local_only_with_capacity() {
+    let (root, svc, stub) = session_harness();
+    let policy = AutoPolicyStore::new(&root);
+    let toggles = ToggleStore::new(&root);
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
+    let healthy = local_codex_capacity(&balancer);
+    balancer.simulated_refused_link();
+    let mut fleet = crate::auto_policy::AutoPolicy {
+        auto_delegate_mode: crate::auto_policy::AutoDelegateMode::FullFleet,
+        ..Default::default()
+    };
+    fleet.peer_roles.insert("linked.example.org".into(), crate::auto_policy::PeerRole::FullWorker);
+    std::fs::write(policy.policy_path(), serde_json::to_vec(&fleet).unwrap()).unwrap();
+    let patch = json!({"prefer_local_colab_mesh_delegates":true,
+        "auto_delegation":{"enabled":true,"mode":"smart","always_delegate":false}});
+    toggles.apply_patch(&serde_json::from_value(patch).unwrap(), at(NOW).timestamp_millis()).unwrap();
+    let mut web = WebHostConfig::new().with_prompt_executor(Arc::new(
+        crate::web_host_routes::tests::StubPromptExecutor::new("inline"),
+    ));
+    web.task_routing_toggles = Some(toggles.clone());
+    let request = |telemetry, read_only: bool| {
+        let body = json!({"provider":"auto","target_node":"auto","read_only":read_only,
+            "thread_id":"main-console","prompt":"Summarize the notes"});
+        let mut status = live_delegate_status();
+        status["meters"]["codex"]["five_hour"]["pct"] = json!(10.);
+        status["meters"]["gemini"]["primary"]["pct"] = json!(65.);
+        route_full(&post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), body.to_string().as_bytes()),
+            &Snapshot {status:&status, providers:&json!({})},
+            RouteServices {
+                sessions:Some(&svc), web_host:Some(&web), toggles:Some(&toggles),
+                auto_policy:Some(&policy), live_services:Some(&delegate_guards::healthy()),
+                workload_balancer:Some(&balancer), resource_telemetry:Some(telemetry),
+                ..Default::default()
+            }, Some(&bearer()), &T3QuotaConfig::default(), Utc::now())
+    };
+    let full = crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(24.,85.);
+    assert_eq!(code(&request(&full, false)), "portable_prompt_required");
+    let denied = request(&full, true);
+    assert_eq!(code(&denied), "peer_dispatch_unavailable", "{}", body(&denied));
+    assert!(stub.recorded_runs().is_empty());
+    let accepted = request(&healthy, true);
+    assert_eq!(accepted.status, 200, "{}", body(&accepted));
+    assert_eq!(stub.recorded_runs().len(), 1);
 }

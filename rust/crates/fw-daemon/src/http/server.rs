@@ -154,13 +154,17 @@ impl LoopbackServer {
     }
 
     pub(crate) fn with_workload_balancer(mut self, dir: PathBuf) -> Self {
-        self.workload_balancer = Some(Arc::new(crate::workload_balancer::WorkloadBalancer::new(dir)));
+        let balancer = crate::workload_balancer::WorkloadBalancer::new(dir);
+        if self.token.is_some() && balancer.linked() {
+            balancer.refresh_links();
+        }
+        self.workload_balancer = Some(Arc::new(balancer));
         self
     }
 
     pub(crate) fn with_resource_telemetry(mut self) -> Self {
         if self.token.is_some() {
-            self.resource_telemetry = Some(crate::resource_telemetry::ResourceTelemetry::spawn());
+            self.resource_telemetry = Some(Arc::new(crate::resource_telemetry::ResourceTelemetry::spawn()));
         }
         self
     }
