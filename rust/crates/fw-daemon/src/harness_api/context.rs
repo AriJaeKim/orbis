@@ -28,10 +28,12 @@ pub(super) fn resolve_policy(
                 .find(|m| m.provider_id == crate::model_registry::catalog_provider(&input.target) && m.model_id == input.model)
         })
         .flatten();
-    let capacity = input
-        .model_max_tokens
-        .or_else(|| profile.as_ref()?.capabilities.context_window_tokens)
-        .unwrap_or(crate::handoff_budget::DEFAULT_CONTEXT_WINDOW);
+    let registered = profile.as_ref().and_then(|m| m.capabilities.context_window_tokens);
+    let capacity = match (input.model_max_tokens, registered) {
+        (Some(requested), Some(limit)) => requested.min(limit),
+        (Some(limit), None) | (None, Some(limit)) => limit,
+        _ => crate::handoff_budget::DEFAULT_CONTEXT_WINDOW,
+    };
     let mut effective =
         policy.effective_for_context(Some(&input.model), input.task, input.effort, capacity);
     if effective.auto_compact_enabled
@@ -463,9 +465,8 @@ pub(super) fn assemble_thread_messages(
         let budget = crate::handoff_budget::restore_budget(
             *window, &prompt, input.frozen_tokens * crate::handoff_budget::BYTES_PER_TOKEN, 0,
         );
-        if crate::web_host_routes::history_bytes(messages.iter()) > budget {
-            return Err(error(413, "protected_context_too_large"));
-        }
+        crate::web_host_routes::trim_restore_history(&mut messages, budget)
+            .map_err(|code| error(413, code))?;
     }
     messages.push(ChatMessage::user(prompt));
     // Auto is an intermediate placement request. Its worker or inline

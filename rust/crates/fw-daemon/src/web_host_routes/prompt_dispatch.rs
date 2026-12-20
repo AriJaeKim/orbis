@@ -210,7 +210,7 @@ fn read_only_console<'a>(
     )?;
     let user_message = prompt_recording::record_prompt(
         admission, None, &context.raw_prompt, &mut resolved, context.core, false, false, config,
-        services.now, None, turn, None,
+        services.now, None, turn, None, None,
     )?;
     if resolved.provider != "auto" || !resolved.attachments.is_empty() {
         return Err(denied());
@@ -274,6 +274,7 @@ pub(super) fn delegate_turn<'a>(
         permission_mode: None,
         agy_mode: Default::default(),
     };
+    let mut worker_restore = None;
     let user_message = match prompt_recording::record_prompt(
         admission,
         options.thread_id.as_deref(),
@@ -287,6 +288,7 @@ pub(super) fn delegate_turn<'a>(
         None,
         turn,
         None,
+        Some(&mut worker_restore),
     ) {
         Ok(message) => message,
         Err(response) => return response,
@@ -315,6 +317,7 @@ pub(super) fn delegate_turn<'a>(
     let (worker, remote) = match host.launch(
         input,
         &resolved.history,
+        worker_restore.as_ref(),
         turn.prompt_fingerprint.as_deref(),
         snap,
         config.and_then(|c| c.task_routing_toggles.as_ref()),

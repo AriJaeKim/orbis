@@ -306,7 +306,7 @@ struct BalanceContext<'a> {
     scheduled_request_bytes: Option<usize>,
     // Supplied only by an admitted interactive prompt. Never serialize thread history to a text target.
     prompt_fingerprint: Option<&'a str>,
-    prompt_history: &'a [crate::native_harness::ChatMessage],
+    recorded: prompt_routes::RecordedPrompt<'a>,
     schedule_loopback: Option<crate::web_host_routes::HarnessPromptExecutor>,
     schedule_effort: Option<crate::dispatch_eval::EffortLevel>,
     balancer: Option<&'a crate::workload_balancer::WorkloadBalancer>,

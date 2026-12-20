@@ -216,15 +216,22 @@ fn update<T>(root: &Path, f: impl FnOnce(&mut Vec<Record>) -> Result<T>) -> Resu
     Ok(result)
 }
 
+// Before the launch result is durably recorded its thread ID is unknown.
+// Fence restricted transfers until replay of the same request identifies it.
+fn awaiting_profile(r: &Record, id: &str) -> bool {
+    (r.pending_project.is_some() && t3_chat::transfer::excluded(&r.checkpoint))
+        || (r.profile_pending && r.checkpoint.resumed_thread_id.as_deref() == Some(id))
+}
+
 pub(crate) fn profile_ready(root: &Path, id: &str) -> Result<bool> {
-    load(root).map(|rows| !rows.iter().any(|r| r.profile_pending && r.checkpoint.resumed_thread_id.as_deref() == Some(id)))
+    load(root).map(|rows| !rows.iter().any(|r| awaiting_profile(r, id)))
 }
 
 pub(crate) fn send_allowed(root: &Path, id: &str) -> Result<bool> {
     load(root).map(|rows| {
         !rows.iter().any(|r| {
             (r.originated_here && r.checkpoint.source_thread_id == id && (r.stopping || r.released()))
-                || (r.profile_pending && r.checkpoint.resumed_thread_id.as_deref() == Some(id))
+                || awaiting_profile(r, id)
         })
     })
 }

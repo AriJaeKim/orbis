@@ -407,11 +407,17 @@ pub(crate) fn respond(
     let marked = std::str::from_utf8(&input).map_or(true, crate::dispatch_eval::ml_isolation::marker);
     let allowed = || {
         // Read again at transport recheck in case a file changed during initialization.
-        let restricted = marked || restricted_uploads() || address.as_deref().is_some_and(|key| {
+        let tainted = marked || restricted_uploads();
+        let restricted = tainted || address.as_deref().is_some_and(|key| {
             profiles.is_none_or(|store| crate::wake_inbox::delivery_adapter::profile_excluded(store, key))
         });
         // Project starts use the CLI default and cannot pin a model.
-        !restricted || id.is_some_and(|thread| thread_binding(dir, thread, mode).is_some())
+        !restricted || id.is_some_and(|thread| {
+            thread_binding(dir, thread, mode).is_some()
+                && (!tainted || profiles.is_some_and(|profiles| profiles.lock().is_ok_and(|store| {
+                    store.reconcile_takeover(thread, None, true).is_ok()
+                })))
+        })
     };
     if !allowed() {
         return error(409, "claude_ml_context_excluded");

@@ -80,6 +80,33 @@ pub(crate) fn history_bytes<'a>(messages: impl Iterator<Item = &'a ChatMessage>)
     if bytes == 0 { 0 } else { HEADER.len() + bytes + CURRENT.len() }
 }
 
+/// Preserve the frozen prefix and all protected turns, then keep the newest
+/// contiguous suffix of optional turns that fits, including CLI framing.
+pub(crate) fn trim_restore_history(messages: &mut Vec<ChatMessage>, budget: usize) -> Result<(), &'static str> {
+    let (_, history) = crate::frozen_context::split_cli(messages);
+    let required = protected_bytes(history);
+    if required > budget {
+        return Err("protected_context_too_large");
+    }
+    let mut remaining = budget.saturating_sub(required.max(HEADER.len() + CURRENT.len()));
+    let mut separator = usize::from(required != 0);
+    let mut keep_from = messages.len();
+    for (index, msg) in messages.iter().enumerate().rev().filter(|(_, m)| !m.protected()) {
+        let cost = separator + history_label(msg).len() + msg.content.len();
+        let Some(left) = remaining.checked_sub(cost) else { break };
+        remaining = left;
+        separator = 1;
+        keep_from = index;
+    }
+    let mut index = 0;
+    messages.retain(|msg| {
+        let keep = msg.protected() || index >= keep_from;
+        index += 1;
+        keep
+    });
+    Ok(())
+}
+
 const CURRENT: &str = "\n\nCurrent user message:\n";
 const HEADER: &str = "Conversation history (oldest to newest):\n";
 

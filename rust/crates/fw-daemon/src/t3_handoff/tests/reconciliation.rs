@@ -302,3 +302,37 @@ fn long_bookmark_keeps_full_digest_generation_and_taint_across_utf8_boundary() {
     )
     .unwrap();
 }
+
+#[test]
+fn interrupted_restricted_launch_fences_until_same_key_recovery() {
+    let dir = TempDir::new("takeover-interrupted");
+    let root = dir.path();
+    let mut grant = release();
+    grant.checkpoint.ml_tainted = true;
+    persist(root, grant.clone());
+    let mut launched = String::new();
+    // The launch succeeds, but publication of the resumed ID fails. Restore
+    // the last durable file exactly as it would look after a process crash.
+    let path = root.join(FILE);
+    let previous = root.join("before-launch");
+    assert!(resume(root, &grant, "p", false, |_, key| {
+        launched = key.to_owned();
+        std::fs::rename(&path, &previous).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        Ok("continued".into())
+    }).is_err());
+    std::fs::rename(&path, root.join("blocked")).unwrap();
+    std::fs::rename(previous, path).unwrap();
+    let pending = load(root).unwrap().remove(0);
+    assert_eq!(pending.pending_project.as_deref(), Some("p"));
+    assert!(!send_allowed(root, "continued").unwrap());
+    assert!(!profile_ready(root, "continued").unwrap());
+    resume(root, &pending, "p", false, |_, key| {
+        assert_eq!(key, launched);
+        Ok("continued".into())
+    }).unwrap();
+    assert!(send_allowed(root, "continued").unwrap());
+    let profile = ThreadStore::open(root).unwrap()
+        .thread_profile(&ThreadKey::parse("t3:continued").unwrap()).unwrap();
+    assert_eq!(profile.bindings.ml_claude_excluded, Some(true));
+}

@@ -395,7 +395,11 @@ fn tick(live: &LiveServices, b: &WorkloadBalancer) -> Result<()> {
                 if !r.profile_pending {
                     push(b, root, &r);
                 }
-            } else if c.auto_failover && r.pending_project.is_none() {
+            } else if r.pending_project.is_some() {
+                // Manual and automatic launches both pinned a project and request ID
+                // before transport. Recover that exact launch, even after a crash.
+                let _ = takeover(live, b, &r, None, false);
+            } else if c.auto_failover {
                 let _ = takeover(live, b, &r, None, true);
             }
         }

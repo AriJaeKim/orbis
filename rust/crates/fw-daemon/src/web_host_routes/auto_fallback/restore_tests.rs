@@ -487,3 +487,35 @@ fn fallback_counts_framing_when_pin_content_alone_fits() {
     );
     assert_eq!(req.history, original);
 }
+
+#[test]
+fn initial_promotion_respects_policy_and_registered_windows() {
+    for (window, cap) in [(4096, None), (128_000, Some(8))] {
+        let dir = crate::storage::tests::TempDir::new("late-restore-window");
+        let (source, _) = source(&dir, window);
+        {
+            let store = source.store.lock().unwrap();
+            store.set_context_policy(crate::context_policy::ContextPolicy {
+                context_window_k_tokens: cap, auto_select_window: Some(false), ..Default::default()
+            }).unwrap();
+            store.patch_thread_profile(
+                &crate::threads::ThreadKey::parse(&source.id).unwrap(),
+                serde_json::from_value(json!({"bindings":{"ml_claude_excluded":true}})).unwrap(),
+                fixed_now(),
+            ).unwrap();
+        }
+        let mut req = request();
+        req.model = Some("gemini-4-carbon".into());
+        req.history = vec![
+            ChatMessage::system("keep instructions"),
+            ChatMessage::user("x".repeat(4000)),
+            ChatMessage { verified_handoff: true, ..ChatMessage::assistant("progress") },
+            ChatMessage::user("latest"),
+        ];
+        source.prepare(&mut req, &mut context(true).policy).unwrap();
+        assert_eq!(req.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(req.history.len(), 3);
+        assert!(req.history[1].verified_handoff);
+        assert_eq!(req.history[2].content, "latest");
+    }
+}

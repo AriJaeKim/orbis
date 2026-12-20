@@ -41,6 +41,8 @@ impl RestoreSource {
         if req.history.is_empty() || (initial && !req.history.iter().any(|m| m.verified_handoff)) {
             return Ok(());
         }
+        let global = store.context_policy().map_err(|_| unavailable())?;
+        let effective = effective_policy(&global, Some(&profile)).effective_policy;
         let models = store.registry.list().map_err(|_| unavailable())?;
         let provider = crate::model_registry::catalog_provider(&req.provider);
         let (prefix, history) = crate::frozen_context::split_cli(&req.history);
@@ -51,6 +53,7 @@ impl RestoreSource {
                 .find(|m| m.provider_id == provider && m.model_id == model)?
                 .capabilities
                 .context_window_tokens?;
+            let window = effective.effective_window_tokens(window).unwrap_or(window);
             Some(restore_budget(window, &req.prompt, prefix.len() as u64, req.attachments.len()))
         };
         let Some(budget) = budget_for(req.model.as_deref()) else {
@@ -59,16 +62,12 @@ impl RestoreSource {
         // Initial assembly has already selected the bookmark. Recheck the
         // concrete model after promotion without injecting a second copy.
         if initial {
-            if cli_command_spec::protected_bytes(history) > budget {
-                return Err(PromptError::InvalidInput("protected_context_too_large".into()));
-            }
-            return Ok(());
+            return cli_command_spec::trim_restore_history(&mut req.history, budget)
+                .map_err(|code| PromptError::InvalidInput(code.into()));
         }
         if cli_command_spec::history_bytes(history.iter()) <= budget {
             return Ok(());
         }
-        let global = store.context_policy().map_err(|_| unavailable())?;
-        let effective = effective_policy(&global, Some(&profile)).effective_policy;
         let verified = verified
             .filter(|_| effective.auto_restore_enabled)
             .ok_or_else(unavailable)?;

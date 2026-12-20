@@ -291,11 +291,18 @@ fn check_text_only_routing(open_prs: usize) {
     for meter in status["meters"].as_object_mut().unwrap().values_mut() {
         meter["as_of"] = json!(now);
     }
+    let bookmark_key = crate::threads::ThreadKey::parse("automatic").unwrap();
+    if open_prs != 0 {
+        let input: crate::threads::bookmark::ThreadBookmarkSaveRequest =
+            serde_json::from_value(json!({"summary":"Private bookmark"})).unwrap();
+        svc.thread_store().lock().unwrap().save_bookmark(&bookmark_key, input.into(), at(NOW)).unwrap();
+    }
     let send = |read_only: bool, key: &str, prompt: &str, status_code: u16| {
         let raw = post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), json!({
             "prompt":prompt,"thread_id":"automatic","provider":"auto",
             "project":"demo","effort":"Auto","read_only":read_only,"rag_auto_inject":true,"client_request_id":key,
-            "history":[{"role":"user","content":"Earlier private turn"}]
+            "record_in_thread":open_prs != 0,
+            "history":if open_prs == 0 {json!([{"role":"user","content":"Earlier private turn"}])} else {Value::Null}
         }).to_string().as_bytes());
         let mut socket = TcpStream::connect(server.local_addr().unwrap()).unwrap();
         socket
@@ -353,6 +360,8 @@ fn check_text_only_routing(open_prs: usize) {
     );
     drop(captured);
     if open_prs != 0 {
+        assert!(svc.thread_store().lock().unwrap().thread_profile(&bookmark_key).unwrap()
+            .runtime.restored_bookmark_sha.is_none());
         // This fixture intentionally has no inline executor.
         assert!(stub.recorded_runs().is_empty());
         return;

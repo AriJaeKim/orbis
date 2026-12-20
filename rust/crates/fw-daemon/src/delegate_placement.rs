@@ -257,10 +257,11 @@ fn place_admitted_delegate(
     let packet_prompt = input.prompt.clone();
     let implicit_portable = !implicit_link || (requested_link && peer_export::filter(&mut input.clone()).is_ok());
     let mut local_rules = balance.prepared_project.is_some();
-    if balance.prepared_project.is_none() && !explicit_text && input.text_only != Some(true) {
+    let include_history = balance.prepared_project.is_none() && !explicit_text && input.text_only != Some(true);
+    if include_history {
         local_rules = svc.packet_with_history(
             &input.parent_thread_id, isolation.as_ref(), input.worktree.as_deref(),
-            &mut input.prompt, None, balance.prompt_history,
+            &mut input.prompt, None, balance.recorded.history,
         ).map_err(map_service_error)?;
     }
     if input.prompt.len() > crate::runner::MAX_PROMPT_BYTES {
@@ -696,6 +697,10 @@ fn place_admitted_delegate(
             "target_node": "local",
         }))));
     }
+    let (restore, supplement_limit) = prompt_routes::prepare_worker_restore(
+        svc, if include_history { balance.recorded } else { Default::default() },
+        &mut input, isolation.as_ref(), runner_provider, &model, &packet_prompt,
+    )?;
     if build && mode != PermissionMode::ReadOnly && input.text_only != Some(true)
         && let Some(store) = toggles
     {
@@ -706,7 +711,7 @@ fn place_admitted_delegate(
         input.prompt.push_str("\nFile ownership (only these paths): ");
         input.prompt.push_str(&json!(paths).to_string());
     }
-    if input.prompt.len() > balance.scheduled_request_bytes.unwrap_or(packet_prompt.len()) + crate::context_packet::Audience::Delegate.bytes() {
+    if input.prompt.len() > balance.scheduled_request_bytes.unwrap_or(packet_prompt.len()) + supplement_limit {
         return Err(error(413,"protected_context_too_large"));
     }
     match svc.create_prepared_delegate(
@@ -728,6 +733,9 @@ fn place_admitted_delegate(
         now,
     ) {
         Ok((delegate, command_plan, provisioned)) => {
+            if let Some(sha) = restore {
+                prompt_routes::confirm_worker_restore(svc, &delegate.parent_thread_id, sha, now);
+            }
             *local_route = Some(receipt.clone());
             if let Some(balancer) = balance.balancer {
                 balancer.record_dispatch("local");

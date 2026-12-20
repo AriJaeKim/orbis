@@ -299,7 +299,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
     );
     let user_message = match prompt_recording::record_prompt(
         &admission, thread_id.as_deref(), &raw_prompt, &mut resolved, core,
-        harness.is_some(), cli_arguments, config, now, recovery, turn, explicit.as_mut(),
+        harness.is_some(), cli_arguments, config, now, recovery, turn, explicit.as_mut(), None,
     ) {
         Ok(message) => message,
         Err(response) => return response,

@@ -16,6 +16,7 @@ pub(super) fn record_prompt<'a>(
     recovery: Option<&HeldPrompt>,
     turn: &mut PromptTurn<'a>,
     explicit: Option<&mut AutoRoutePolicy>,
+    worker_restore: Option<&mut Option<(String, u64)>>,
 ) -> Result<Option<ThreadMessage>, Response> {
     let frozen_bytes = core.len();
     // Finish assembly inside the pre-write hook, before either log can persist the turn.
@@ -35,11 +36,11 @@ pub(super) fn record_prompt<'a>(
             let budget = crate::handoff_budget::restore_budget(
                 *window, &resolved.prompt, prefix.len() as u64, resolved.attachments.len(),
             );
-            if !history.iter().any(|m| m.verified_handoff)
-                || cli_command_spec::history_bytes(history.iter()) > budget
-            {
-                return Err(error(413, "protected_context_too_large"));
+            if !history.iter().any(|m| m.verified_handoff) {
+                return Err(error(409, "restore_unavailable"));
             }
+            cli_command_spec::trim_restore_history(&mut resolved.history, budget)
+                .map_err(|code| error(413, code))?;
         }
         if cli_arguments {
             super::cli_command_spec::check_handoff_budget(resolved)
@@ -105,6 +106,19 @@ pub(super) fn record_prompt<'a>(
                         Err(response) => return Err(response),
                     }
                     prepare(resolved, generation, pending.as_ref())?;
+                    // Placement may refuse the turn or send only the raw task.
+                    // Keep compaction and the user write atomic, but publish the
+                    // restore digest only after a context-bearing worker starts.
+                    if let Some(slot) = worker_restore
+                        && let Some(crate::harness_api::Pending::Projection {
+                            restore_receipt, compact, rearm, ..
+                        }) = &mut pending
+                    {
+                        *slot = restore_receipt.take();
+                        if compact.is_none() && !*rearm {
+                            return Ok(None);
+                        }
+                    }
                     Ok(pending)
                 })?,
             )

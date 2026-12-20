@@ -97,7 +97,8 @@ fn restricted_bridge_checks_active_turn_and_refuses_unpinned_starts() {
         db.execute_batch(r#"UPDATE orchestration_v2_projection_threads
             SET payload_json='{"modelSelection":{"instanceId":"claudeAgent","model":"claude-opus-5-5"}}' WHERE thread_id='one'"#).unwrap();
         check(thread, json!({"message":"review embeddings"}), "", false);
-        check(thread, json!({"message":"continue"}), "", true);
+        check(thread, json!({"message":"continue"}), "", false);
+        assert_clean_checkpoint_tainted(profiles, db);
         check(
             Target::Threads,
             json!({"project_id":"p","message":"Qwen"}),
@@ -126,7 +127,7 @@ fn restricted_bridge_checks_active_turn_and_refuses_unpinned_starts() {
 
 #[test]
 fn direct_uploads_require_clean_text_or_verified_binding() {
-    with_bridge(|dir, _, db, check, _| {
+    with_bridge(|dir, _, db, check, profiles| {
         let thread = Target::Thread("one");
         let send = json!({"message":"review this","upload_ids":["att-001.md","att-002.md"]});
         std::fs::write(dir.join("att-001.md"), "release checklist").unwrap();
@@ -150,6 +151,10 @@ fn direct_uploads_require_clean_text_or_verified_binding() {
             UPDATE orchestration_v2_projection_runs SET provider='codex',provider_instance_id='codex',
                 payload_json=(SELECT payload_json FROM orchestration_v2_projection_threads)"#).unwrap();
         check(thread, send, "", true);
+        db.execute_batch(r#"UPDATE orchestration_v2_projection_threads
+            SET payload_json='{"modelSelection":{"instanceId":"claudeAgent","model":"claude-opus-5-5"}}'"#).unwrap();
+        check(thread, json!({"message":"continue"}), "", false);
+        assert_clean_checkpoint_tainted(profiles, db);
     });
 }
 
@@ -212,5 +217,40 @@ fn direct_send_stops_when_drain_begins_during_initialization() {
 fn auto_fallback_never_answers_a_new_question() {
     direct_send_with_change(|_, db| {
         db.execute_batch("UPDATE orchestration_v2_projection_runs SET status='waiting'").unwrap();
+    });
+}
+
+fn assert_clean_checkpoint_tainted(profiles: &std::sync::Mutex<ThreadStore>, db: &Connection) {
+    use crate::worktrees::tests::{TempGitFixture, run_test_git};
+    let git = TempGitFixture::new("direct-checkpoint");
+    run_test_git(&git.repo, &["remote", "add", "origin", "git@git.example:team/demo.git"]);
+    let root = profiles.lock().unwrap().state_dir().to_owned();
+    db.execute_batch(r#"
+        ALTER TABLE projection_projects ADD COLUMN workspace_root;
+        CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,role,created_at,payload_json);
+        INSERT INTO orchestration_v2_projection_messages VALUES (1,'one','assistant',1,'{"text":"Tests passed"}');
+    "#).unwrap();
+    db.execute("UPDATE projection_projects SET workspace_root=?1", [git.repo.to_str().unwrap()]).unwrap();
+    let checkpoint = transfer::checkpoint(&root, &root, "node.tailnet.example", "one").unwrap();
+    assert_eq!(checkpoint.handoff_summary, "Tests passed");
+    assert!(checkpoint.ml_tainted);
+}
+
+#[test]
+fn restricted_direct_send_requires_writable_profile_before_transport() {
+    with_bridge(|dir, live, db, _, profiles| {
+        db.execute_batch("UPDATE orchestration_v2_projection_runs SET provider='codex',provider_instance_id='codex',
+            payload_json=(SELECT payload_json FROM orchestration_v2_projection_threads)").unwrap();
+        std::fs::write(dir.join("sessions/profiles"), b"block profile writer").unwrap();
+        let body = json!({"message":"review embeddings"}).to_string();
+        let raw = format!("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let head = crate::http::parse_head(raw.as_bytes()).unwrap();
+        for store in [None, Some(profiles)] {
+            let response = respond(
+                |_, _, _, _, _| panic!("unpersisted exclusion reached transport"),
+                &head, Target::Thread("one"), Some(live), Some(dir), store, |_| panic!(),
+            );
+            assert_eq!(response.status, 409);
+        }
     });
 }

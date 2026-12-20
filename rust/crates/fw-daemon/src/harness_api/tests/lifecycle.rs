@@ -636,3 +636,40 @@ fn replay_five_entry_summary_before_deduplicating_matching_prompt_after_restart(
     assert_eq!(after, first[..first.len() - 1]);
     assert_eq!(after.last().unwrap()["content"], "repeat this");
 }
+
+#[test]
+fn native_restore_trims_nonempty_history_and_clamps_inflated_window() {
+    use crate::threads::bookmark::ThreadBookmarkSaveRequest;
+    let dir = crate::storage::tests::TempDir::new("native-restore-window");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    store.set_context_policy(ContextPolicy {
+        auto_clear_enabled: false, auto_compact_enabled: false, auto_restore_enabled: true,
+        ..Default::default()
+    }).unwrap();
+    store.registry.ingest_discovered_models("bonsai", [(DEFAULT_BONSAI_MODEL, Capabilities {
+        context_window_tokens: Some(4096), ..Default::default()
+    })], Utc::now()).unwrap();
+    append(&store, "assistant", &"x".repeat(3000));
+    append(&store, "user", "latest question");
+    let key = ThreadKey::parse(ID).unwrap();
+    let save = |summary: &str| {
+        let input: ThreadBookmarkSaveRequest = serde_json::from_value(json!({"summary":summary})).unwrap();
+        store.save_bookmark(&key, input.into(), Utc::now()).unwrap();
+    };
+    let upstream = spawn_upstream(completion("ok", json!({})));
+    let service = Arc::new(HarnessService::from_config(config_for(&upstream.base_url, IO_TIMEOUT)));
+    let sessions = SessionService::without_runner(store.clone());
+    let request = json!({"target":"bonsai","model":DEFAULT_BONSAI_MODEL,"thread_id":ID,
+        "prompt":"continue","model_max_tokens":200000}).to_string();
+    let post = || post_with_sessions(&service, Some(&sessions), request.as_bytes());
+    save(&"b".repeat(2400));
+    assert_eq!(post().status, 413);
+    assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
+    save("saved progress");
+    action(post());
+    let messages = upstream_messages(&upstream, 0);
+    assert!(messages.iter().any(|m| m["content"] == "latest question"));
+    assert!(messages.iter().any(|m| m["content"].as_str().unwrap().contains("saved progress")));
+    assert!(!messages.iter().any(|m| m["content"].as_str().unwrap().contains("xxxx")));
+    assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_some());
+}

@@ -312,3 +312,43 @@ fn ml_isolation_inline_auto_rechecks_active_clear_on_second_turn() {
         assert_eq!(profile.runtime.restored_bookmark_sha.as_ref(), Some(&bundle.content_sha256));
     }
 }
+
+#[test]
+fn recorded_restore_trims_optional_turns_after_image_reservation() {
+    use crate::threads::{NewMessage, ThreadKey, bookmark::ThreadBookmarkSaveRequest};
+    let root = crate::storage::tests::TempDir::new("recorded-image-restore");
+    let store = ThreadStore::open(root.path()).unwrap();
+    let id = crate::threads::MAIN_CONSOLE_THREAD_ID;
+    let key = ThreadKey::parse(id).unwrap();
+    store.set_context_policy(crate::context_policy::ContextPolicy {
+        auto_clear_enabled: false, auto_compact_enabled: false, auto_restore_enabled: true,
+        context_window_k_tokens: Some(20), auto_select_window: Some(false), ..Default::default()
+    }).unwrap();
+    for content in ["x".repeat(3000), "latest".into()] {
+        store.append_message(id, NewMessage {
+            id: None, role: "assistant".into(), content, finish_reason: None, partial: false,
+        }, fixed_now()).unwrap();
+    }
+    let input: ThreadBookmarkSaveRequest = serde_json::from_value(json!({"summary":"saved progress"})).unwrap();
+    store.save_bookmark(&key, input.into(), fixed_now()).unwrap();
+    let exec = Arc::new(StubPromptExecutor::new("done"));
+    let cfg = WebHostConfig::new().with_prompt_threads(Arc::new(Mutex::new(store.clone())))
+        .with_prompt_executor(exec.clone()).with_uploads_dir(root.path());
+    let snap = Snapshot {
+        status: &quota_status_with_meters(5., 5., 20., 20., 40., 40., json!({})),
+        providers: &json!({"codex":{"enabled":true}}),
+    };
+    let body = json!({"prompt":"Continue","thread_id":id,"record_in_thread":true,
+        "provider":"codex","model":"gpt-6.3-astra",
+        "attachments":[{"name":"screen.png","data_url":"data:image/png;base64,iVBORw0KGgpzaG90"}]});
+    let raw = http_post("/v1/prompt", &serde_json::to_vec(&body).unwrap(), "");
+    let result = route_with_web_host(&raw, &snap, &cfg, None, fixed_now());
+    assert_eq!(result.status, 200, "{}", parse_json_body(&result));
+    let calls = exec.recorded.lock().unwrap();
+    let req = &calls[0];
+    assert_eq!(req.attachments.len(), 1);
+    assert!(req.history.iter().any(|m| m.verified_handoff && m.content.contains("saved progress")));
+    assert!(req.history.iter().any(|m| m.content == "latest"));
+    assert!(!req.history.iter().any(|m| m.content.contains("xxxx")), "{:?} {:?}", req.model, req.history);
+    assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_some());
+}

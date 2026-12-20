@@ -24,7 +24,7 @@ pub(super) fn place(
         live: balance.live,
         telemetry: balance.telemetry,
         authenticated: balance.authenticated,
-        prompt_history: balance.prompt_history,
+        recorded: balance.recorded,
         prompt_fingerprint: balance.prompt_fingerprint,
         scheduled_selection: balance.scheduled_selection,
         schedule_effort: balance.schedule_effort,

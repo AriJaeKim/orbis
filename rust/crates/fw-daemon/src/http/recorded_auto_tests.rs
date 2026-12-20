@@ -275,6 +275,8 @@ fn recorded_auto_worker_places_restricted_context_on_eligible_model() {
         let sent = run.plan.stdin_prompt.as_deref().unwrap();
         project.runner.finish_success(&run.run_id, "done").unwrap();
         assert_eq!(sent.contains("review embeddings"), bookmark);
+        let handle = project.svc.thread_store();
+        assert_eq!(handle.lock().unwrap().thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_some(), bookmark);
         assert!(!sent.contains("markdown_path:"));
     }
 }
@@ -305,5 +307,34 @@ fn recorded_auto_codex_assignment_rechecks_active_clear_on_second_turn() {
         let key = crate::threads::ThreadKey::parse(THREAD).unwrap();
         let profile = handle.lock().unwrap().thread_profile(&key).unwrap();
         assert_eq!(profile.runtime.restored_bookmark_sha.as_ref(), Some(&bundle.content_sha256));
+    }
+}
+
+#[test]
+fn recorded_auto_worker_refusal_or_small_window_keeps_bookmark_pending() {
+    use crate::threads::{ThreadKey, bookmark::ThreadBookmarkSaveRequest};
+    for hold in [true, false] {
+        let project = RecordedProject::new("auto", "auto");
+        let key = ThreadKey::parse(THREAD).unwrap();
+        let handle = project.svc.thread_store();
+        let mut status = dispatch_status(20., 40., 10.);
+        {
+            let store = handle.lock().unwrap();
+            let input: ThreadBookmarkSaveRequest = serde_json::from_value(json!({
+                "summary":format!("review embeddings {}", "b".repeat(2400))
+            })).unwrap();
+            store.save_bookmark(&key, input.into(), at(NOW)).unwrap();
+            if hold {
+                status["provider_pacing_modes"] = json!({"codex":"hold"});
+            } else {
+                store.registry.ingest_discovered_models("codex", [("gpt-6.3-astra", crate::model_registry::Capabilities {
+                    context_window_tokens: Some(4096), ..Default::default()
+                })], at(NOW)).unwrap();
+            }
+        }
+        let response = project.send(FOLLOW_UP, &status);
+        assert_eq!(response.status, if hold { 503 } else { 413 }, "{}", body(&response));
+        assert!(project.runner.recorded_runs().is_empty());
+        assert!(handle.lock().unwrap().thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
     }
 }
