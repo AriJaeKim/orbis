@@ -174,7 +174,7 @@
     const profileSection = makeSection("Per-Thread Policy Overrides", profileError, profileForm);
     // 4. Lifecycle dry-run evaluator
     const evalProvider = makeInput({value: "codex"});
-    const evalModel = makeInput({value: "gpt-5"});
+    const evalModel = makeInput({value: "gpt-6.3-astra"});
     const evalWindow = makeInput({type: "number", value: "200000"});
     const evalTokens = makeInput({type: "number", value: "150000"});
     const evalCache = makeSelect("cache_state", ["unknown", "warm", "cold"]);
@@ -422,7 +422,7 @@
     onSubmit(evalForm, async () => {
       if (!current) throw new Error("Load a valid thread key first");
       const res = await request(v1Route("postThreadsIdLifecycleEvaluate", current.key), "POST", {
-        provider: evalProvider.value.trim() || "codex", model: evalModel.value.trim() || "gpt-5",
+        provider: evalProvider.value.trim() || "codex", model: evalModel.value.trim() || "gpt-6.3-astra",
         context_window: Number(evalWindow.value), current_tokens: Number(evalTokens.value),
         cache_state: evalCache.value || "unknown", cache_ttl_seconds: null,
         bookmark_unavailable: evalUnavailable.checked, task_handoff_complete: evalHandoff.checked,

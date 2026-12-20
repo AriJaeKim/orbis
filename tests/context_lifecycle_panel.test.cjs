@@ -713,3 +713,25 @@ test("keeps Reset overrides enabled when GET /profile fails with 409 invalid_eff
   assert.equal(resetDone, true);
   assert.equal(saveBtn.disabled, false, "Panel recovers and re-enables controls after reset");
 });
+
+test("default lifecycle evaluator submits supported codex/gpt-6.3-astra payload", async () => {
+  let evalPayload = null;
+  const panel = await openPanel((path, method, body) => {
+    if (path.endsWith("/profile")) return baseProfile("orbis:thr-eval");
+    if (path.endsWith("/health")) return baseHealth("orbis:thr-eval", {pct: 55});
+    if (path.endsWith("/bookmark")) return baseBookmark("orbis:thr-eval", "sha-eval");
+    if (path.endsWith("/lifecycle/evaluate") && method === "POST") {
+      evalPayload = {...body};
+      return {
+        decision: "keep", trigger_hit: false, next_armed: true, rearm_tokens: 130000,
+        hard_clear_tokens: 180000, reason_codes: ["below_threshold"], cost_comparison: {},
+      };
+    }
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "orbis:thr-eval"});
+  await panel.refresh();
+  panel.forms[2].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.equal(evalPayload?.provider, "codex");
+  assert.equal(evalPayload?.model, "gpt-6.3-astra");
+});
