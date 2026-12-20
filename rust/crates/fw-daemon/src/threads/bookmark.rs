@@ -93,13 +93,19 @@ impl VerifiedBookmark {
         render::markdown_preview(&self.markdown_content, BOOKMARK_PREVIEW_MAX_BYTES)
     }
 
+    // Automatic prompts travel to workers. Keep local storage paths in
+    // the explicit restore API, outside the worker's task and risk text.
+    pub(crate) fn prompt_context(&self) -> String {
+        render::render_restore_prompt(&self.bookmark, None)
+    }
+
     pub fn restore_bundle(
         &self,
         last_restore_sha: Option<String>,
         restored_at: Option<String>,
     ) -> BookmarkRestoreBundle {
         let paths = self.paths();
-        let restore_prompt = render::render_restore_prompt(&self.bookmark, &paths);
+        let restore_prompt = render::render_restore_prompt(&self.bookmark, Some(&paths));
         BookmarkRestoreBundle {
             schema_version: BOOKMARK_SCHEMA_VERSION,
             thread_key: self.bookmark.thread_key.clone(),

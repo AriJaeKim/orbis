@@ -152,24 +152,6 @@ fn parse_messages_query(query: Option<&str>) -> Result<MessagesQuery, &'static s
     Ok(out)
 }
 
-fn is_claude_token(text: &str) -> bool {
-    ml_isolation::normalize_identifier(text)
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .any(|word| {
-            matches!(
-                word,
-                "claude"
-                    | "claudeagent"
-                    | "claudecode"
-                    | "anthropic"
-                    | "opus"
-                    | "sonnet"
-                    | "haiku"
-                    | "fable"
-            )
-        })
-}
-
 fn canonical_recipient(svc: &SessionService, to: String) -> String {
     if validate_id(&to).is_ok() {
         match svc.get_delegate(&to) {
@@ -220,17 +202,13 @@ fn recipient_verified_non_claude(
     to: &str,
     t3_dir: Option<&std::path::Path>,
 ) -> bool {
-    if is_claude_token(to) {
-        return false;
-    }
+    // The address can outlive a provider change. Only live bindings
+    // identify recipients, including threads resumed under a new provider.
     if let Some(id) = to.strip_prefix("delegate:") {
         // A parent's exclusion is a sender taint signal, not the worker's identity.
         return svc
             .get_delegate(id)
             .is_ok_and(|run| verified_binding(&run.provider, &run.model));
-    }
-    if thread_profile_ml_excluded(svc, to) {
-        return false;
     }
     if let Some(id) = to.strip_prefix("t3:") {
         return t3_dir
@@ -380,7 +358,7 @@ fn handle_send(
                 if msg.to.starts_with("t3:") {
                     crate::wake_inbox::delivery_adapter::dispatch(svc, live);
                 } else if msg.urgency == crate::wake_inbox::MessageUrgency::Urgent
-                    && recipient_verified_non_claude(svc, &msg.to, None) {
+                    && (!msg.ml_tainted || recipient_verified_non_claude(svc, &msg.to, None)) {
                     crate::wake_inbox::delivery_adapter::signal(&svc.wake_inbox(), web, msg, now);
                 }
             }

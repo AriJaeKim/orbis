@@ -481,6 +481,18 @@ impl InboxState {
 }
 
 impl WakeInbox {
+    // Read an atomic snapshot without nesting the inbox and journal locks.
+    // Delivery can only settle after confirmation. A stale queued snapshot
+    // merely retains a receipt until the next prune.
+    pub(crate) fn queued_t3_ids(dir: &Path) -> io::Result<Vec<String>> {
+        let disk = Disk { path: dir.join("completion-outbox.json") };
+        let mut state = disk.read_completion()?;
+        disk.read_mailbox(&mut state)?;
+        Ok(state.messages.into_iter()
+            .filter(|m| m.state == MessageState::Queued && m.to.starts_with("t3:"))
+            .map(|m| m.id).collect())
+    }
+
     #[cfg(test)]
     pub(crate) fn open(dir: &Path) -> io::Result<Self> {
         Self::open_for_role(dir, false)

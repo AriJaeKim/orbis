@@ -118,9 +118,12 @@ pub(super) fn respond_api_prompt_inner<'a>(
     let toggle_state = toggles.ok().flatten();
 
     turn.capture(config, submitted.as_deref(), req.project.as_deref(), &options);
+    context_task.touches_ml = req.touches_ml;
+    let is_auto = req.provider.as_deref().is_none_or(|p| p.trim().eq_ignore_ascii_case("auto"));
+    let auto_ml = is_auto && req.touches_ml == Some(true);
     let select_project_provider = |ids: &[String], requested: Option<&str>| {
         crate::threads::project_assignment::select(ids, requested, |id| {
-            !toggle_unavailable
+            (!auto_ml || crate::runner::targets::ml_model(id).is_some()) && !toggle_unavailable
                 && (orchestrator || !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), id))
                 && (!config.is_some_and(|cfg| cfg.schedule_auto)
                     || schedule_runner::admission::scheduled_allowed(id, managed.as_ref()))
@@ -129,7 +132,6 @@ pub(super) fn respond_api_prompt_inner<'a>(
     };
     // Decide before applying inline context, selecting an inline provider or requiring
     // an inline executor. Thread admission has already restored persisted pins.
-    let is_auto = req.provider.as_deref().is_none_or(|p| p.trim().eq_ignore_ascii_case("auto"));
     if recovery.is_none() && let Some(input) = prompt_dispatch::automatic_delegate(
         &req, &options, is_auto, toggle_state.as_ref(), services, turn,
     ) {
@@ -138,7 +140,10 @@ pub(super) fn respond_api_prompt_inner<'a>(
         // own quotas, assignment checks and permitted fallbacks at launch.
         if let Some(ids) = assignment {
             req.provider = match select_project_provider(ids, req.provider.as_deref()) {
-                Ok(provider) => Some(provider),
+                Ok(provider) => {
+                    if auto_ml { req.model = crate::runner::targets::ml_model(&provider).map(str::to_owned); }
+                    Some(provider)
+                },
                 Err(code) => return error(503, code),
             };
         }
@@ -166,6 +171,9 @@ pub(super) fn respond_api_prompt_inner<'a>(
         } else if provider == "auto" || !req.provider.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&provider)) {
             req.model = None;
             req.resolved_model = None;
+        }
+        if auto_ml {
+            req.model = crate::runner::targets::ml_model(&provider).map(str::to_owned);
         }
         req.provider = Some(provider);
     }
@@ -320,7 +328,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         }
     }
     let dispatch = prompt_dispatch::Dispatch {
-        touched_paths: &touched_paths, explicit,
+        recording: recording.is_some(), touched_paths: &touched_paths, explicit,
         executor, snap, managed: managed.as_ref(), assignment: assignment.as_deref(),
         toggle_state, toggle_unavailable, orchestrator, has_image, local_auto_fallback,
         requested_model, cloud_risk, configured_rule,

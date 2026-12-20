@@ -233,3 +233,45 @@ fn ml_isolation_rejected_claude_turn_does_not_poison_next_send() {
     assert_eq!(clean.status, 200, "{}", parse_json_body(&clean));
     assert_eq!(exec.recorded.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn ml_isolation_recorded_auto_routes_before_history_and_ignores_passive_threads() {
+    use crate::threads::{ThreadKey, bookmark::ThreadBookmarkSaveRequest};
+    for bookmark in [true, false] {
+        let root = crate::storage::tests::TempDir::new("recorded-auto-ml");
+        let store = ThreadStore::open(root.path()).unwrap();
+        let thread = store.create_thread(crate::threads::NewThread {
+            id: Some("restricted".into()), title: "Test".into(), provider: "auto".into(),
+            model: "auto".into(), project_id: None,
+        }, fixed_now()).unwrap();
+        let key = ThreadKey::parse(&thread.id).unwrap();
+        if bookmark {
+            let input: ThreadBookmarkSaveRequest =
+                serde_json::from_value(json!({"summary":"review embeddings"})).unwrap();
+            store.save_bookmark(&key, input.into(), fixed_now()).unwrap();
+        } else {
+            store.patch_thread_profile(&key, serde_json::from_value(
+                json!({"bindings":{"ml_claude_excluded":true}})).unwrap(), fixed_now()).unwrap();
+        }
+        let exec = Arc::new(StubPromptExecutor::new("done"));
+        let cfg = WebHostConfig::new().with_prompt_threads(Arc::new(Mutex::new(store)))
+            .with_prompt_executor(exec.clone());
+        let snap = Snapshot {
+            status: &quota_status_with_meters(5., 5., 20., 20., 40., 40., json!({})),
+            providers: &json!({"claude":{"enabled":true},"codex":{"enabled":true},
+                "antigravity":{"enabled":false},"bonsai":{"enabled":false}}),
+        };
+        for (record, log) in [(false,false), (false,true), (true,false)] {
+            let body = json!({"prompt":"Continue", "thread_id":thread.id, "provider":"auto",
+                "record_in_thread":record, "log_in_thread":log, "model":"claude-opus-5-5"});
+            let req = http_post("/v1/prompt", &serde_json::to_vec(&body).unwrap(), "");
+            let resp = route_with_web_host(&req, &snap, &cfg, None, fixed_now());
+            assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+            let calls = exec.recorded.lock().unwrap();
+            let call = calls.last().unwrap();
+            assert_eq!(call.provider, if record { "codex" } else { "claude" });
+            if record { assert_eq!(call.model.as_deref(), Some("gpt-6.3-astra")); }
+            assert_eq!(call.history.iter().any(|m| m.content.contains("review embeddings")), record && bookmark);
+        }
+    }
+}

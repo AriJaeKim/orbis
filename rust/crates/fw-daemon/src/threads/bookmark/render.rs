@@ -233,7 +233,7 @@ pub(crate) fn splice_managed_section(
 
 /// Build the verified restore prompt payload returned by `POST /v1/threads/{id}/restore`
 /// and step 6 of the 6-step clear transaction.
-pub(crate) fn render_restore_prompt(bookmark: &ThreadBookmark, paths: &BookmarkPaths) -> String {
+pub(crate) fn render_restore_prompt(bookmark: &ThreadBookmark, paths: Option<&BookmarkPaths>) -> String {
     let mut out = String::new();
     out.push_str("[VERIFIED_BOOKMARK_RESTORE]\n");
     out.push_str(&format!(
@@ -245,9 +245,11 @@ pub(crate) fn render_restore_prompt(bookmark: &ThreadBookmark, paths: &BookmarkP
         bookmark.saved_at,
         bookmark.content_sha256,
     ));
-    out.push_str(&format!("markdown_path: {}\n", paths.markdown_path));
-    if let Some(custom) = &paths.custom_markdown_path {
-        out.push_str(&format!("custom_markdown_path: {custom}\n"));
+    if let Some(paths) = paths {
+        out.push_str(&format!("markdown_path: {}\n", paths.markdown_path));
+        if let Some(custom) = &paths.custom_markdown_path {
+            out.push_str(&format!("custom_markdown_path: {custom}\n"));
+        }
     }
     out.push_str("\nSummary:\n");
     out.push_str(&bookmark.summary);

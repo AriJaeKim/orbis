@@ -5,6 +5,7 @@ use super::*;
 use fw_core::managed_policy::ManagedPolicy;
 
 pub(super) struct Dispatch<'a> {
+    pub recording: bool,
     pub touched_paths: &'a [String],
     pub explicit: Option<AutoRoutePolicy>,
     pub executor: &'a dyn PromptExecutor,
@@ -215,7 +216,7 @@ fn read_only_console<'a>(
         return Err(denied());
     }
     let outcome = dispatch(Dispatch {
-        touched_paths: &touched_paths, explicit: None, executor, snap, managed: managed.as_ref(),
+        recording: false, touched_paths: &touched_paths, explicit: None, executor, snap, managed: managed.as_ref(),
         assignment: None, toggle_state: state.cloned(), toggle_unavailable: false,
         orchestrator: false, has_image: false, local_auto_fallback: true,
         requested_model: selection.requested_model, cloud_risk: selection.cloud_risk,
@@ -264,7 +265,7 @@ pub(super) fn delegate_turn<'a>(
     let mut resolved = ResolvedPromptRequest {
         prompt: req.prompt.clone(),
         provider: req.provider.unwrap_or_else(|| "auto".into()),
-        model: None,
+        model: req.model,
         project: req.project,
         history,
         attachments: vec![],
@@ -390,7 +391,7 @@ pub(super) fn dispatch(
 ) -> Result<Outcome, Response> {
     let PromptServices { config, now, .. } = services;
     let Dispatch {
-        touched_paths,
+        recording, touched_paths,
         explicit,
         executor,
         snap,
@@ -433,7 +434,7 @@ pub(super) fn dispatch(
         turn.active.as_ref().map(|active| active.id.clone()),
         prompt_id.clone(),
     );
-    let restore = turn.active.as_ref().and_then(|active| Some(auto_fallback::RestoreSource {
+    let restore = turn.active.as_ref().filter(|_| recording).and_then(|active| Some(auto_fallback::RestoreSource {
         store: config?.prompt_threads.clone()?,
         id: active.id.clone(),
         provider: resolved.provider.clone(),

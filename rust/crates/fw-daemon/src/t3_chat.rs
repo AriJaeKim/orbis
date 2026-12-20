@@ -18,6 +18,7 @@ mod cli;
 use cli::{client, run};
 pub(crate) mod history;
 mod journal;
+pub(crate) use journal::pending_mailbox_keys;
 mod mcp;
 pub(crate) mod transfer;
 pub(crate) use history::{Target, attachment_id};
@@ -362,9 +363,13 @@ pub(crate) fn respond(
         },
         None => false,
     };
+    let mode = push.mode.unwrap_or_default();
+    let no_question = || id.is_some_and(|thread| open(dir)
+        .is_ok_and(|db| matches!(active_question(&db, thread), Ok(false))));
     let options = Delivery {
-        port: service.port, mode: push.mode.unwrap_or_default(),
-        request_id, retry_only: push.retry_only, waiting, recheck: None,
+        port: service.port, mode,
+        request_id, retry_only: push.retry_only, waiting,
+        recheck: (mode == DeliveryMode::Queue && !waiting).then_some(&no_question),
     };
     let (verb, target, input) = match (id, push.project_id, push.message, push.thread_id) {
         (Some(id), None, Some(mut m), None)
@@ -426,7 +431,7 @@ pub(crate) fn respond(
 
 pub(crate) fn mailbox_send(
     live: &LiveServices, id: &str, request_id: &str, input: Vec<u8>,
-    authorized: &dyn Fn() -> bool,
+    mode: DeliveryMode, authorized: &dyn Fn() -> bool,
 ) -> bool {
     let (Some(dir), Some(root)) = (live.bridge_userdata.as_deref(), live.daemon_dir.as_deref()) else { return false };
     let Some(service) = bridge(Some(live)).filter(|s| s.up) else { return false };
@@ -439,7 +444,7 @@ pub(crate) fn mailbox_send(
             }) && authorized()
     };
     let options = Delivery {
-        port: service.port, mode: DeliveryMode::Auto, request_id: Some(request_id),
+        port: service.port, mode, request_id: Some(request_id),
         retry_only: false, waiting: false, recheck: Some(&recheck),
     };
     journal::once(Some(root), id, input, options, |bytes| {
@@ -474,9 +479,6 @@ pub(crate) fn deliver(
         if !local_runtime(dir, options.port) {
             return Err(DeliveryError::RuntimeChanged);
         }
-        if options.recheck.is_some_and(|check| !check()) {
-            return Err(DeliveryError::NotSendable);
-        }
         let mut cmd = client(dir).map_err(|_| DeliveryError::Unavailable)?;
         cmd.args(["thread", verb, target, "-", "--json"]);
         Ok(run(&mut cmd, input)?)
@@ -504,6 +506,9 @@ fn deliver_with(
                 if options.mode == DeliveryMode::Auto && options.request_id.is_none() => {}
             Err(failure) => return Err(failure),
         }
+    }
+    if options.recheck.is_some_and(|check| !check()) {
+        return Err(DeliveryError::NotSendable);
     }
     let stdout = cli(input)?;
     if verb == "send" {
@@ -673,6 +678,13 @@ mod tests {
                     if expected == 503 {
                         assert_eq!(options.mode, DeliveryMode::Queue);
                         assert_eq!(options.request_id, Some("ui-2"));
+                        assert!(options.recheck.unwrap()());
+                        let result = deliver_with(verb, thread, input, options, |_| {
+                            db.execute("UPDATE orchestration_v2_projection_runs SET status='waiting'", []).unwrap();
+                            Err(DeliveryError::Runtime)
+                        }, |_| panic!("queued text must not answer the question"));
+                        assert_eq!(result, Err(DeliveryError::NotSendable));
+                        db.execute("UPDATE orchestration_v2_projection_runs SET status='running'", []).unwrap();
                         return Err(DeliveryError::Unconfirmed);
                     }
                     assert_eq!(expected, 200);

@@ -54,6 +54,9 @@ pub(super) fn admit_thread<'a>(
         {
             return Err(error(409, "recovery_superseded"));
         }
+        if crate::harness_api::recorded_ml_context(&threads, &thread)? {
+            req.touches_ml = Some(true);
+        }
         req.history = Some(recent_thread_history(&thread));
         // Ordinary chats keep their saved route unless the project has
         // explicitly selected a target for this lead. Feeds have no real pin.

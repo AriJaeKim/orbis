@@ -538,7 +538,7 @@ fn ml_requires_positive_recipient_metadata_and_checks_worker_not_parent() {
         "orbis:native"
     );
     mark_excluded(&svc, &ThreadKey::parse("native").unwrap(), now);
-    assert_eq!(send("native").status, 409);
+    assert_eq!(send("native").status, 201);
     std::fs::write(tmp.path().join("sessions/delegates/worker.json"), "{").unwrap();
     assert_eq!(send("delegate:worker").status, 409);
     assert_eq!(send("worker").status, 409);
@@ -558,7 +558,7 @@ fn ml_requires_positive_recipient_metadata_and_checks_worker_not_parent() {
         "fable5",
         "AnthropicAgent",
     ] {
-        assert!(is_claude_token(name), "{name}");
+        assert!(!verified_binding(name, "gpt-6.3-astra"), "{name}");
         assert!(!verified_binding("codex", &format!("gpt-6-{name}")));
     }
 }
@@ -572,6 +572,7 @@ fn t3_requires_active_non_claude_selection_even_for_opaque_ids() {
         INSERT INTO projection_projects VALUES ('p',NULL,NULL);
         CREATE TABLE orchestration_v2_projection_threads(thread_id, project_id, archived_at, deleted_at, payload_json);
         INSERT INTO orchestration_v2_projection_threads VALUES ('opaque','p',NULL,NULL,'{}');").unwrap();
+    mark_excluded(&svc, &ThreadKey::parse("t3:opaque").unwrap(), Utc::now());
     let verified = || recipient_verified_non_claude(&svc, "t3:opaque", Some(tmp.path()));
     assert!(!verified());
     for (provider, model, expected) in [
@@ -632,8 +633,10 @@ fn t3_requires_active_non_claude_selection_even_for_opaque_ids() {
         .unwrap();
         assert_eq!(verified(), expected, "{payload}");
     }
+    db.execute("UPDATE orchestration_v2_projection_threads SET thread_id='external-claude-1'", []).unwrap();
+    assert!(recipient_verified_non_claude(&svc, "t3:external-claude-1", Some(tmp.path())));
     db.execute(
-        "UPDATE orchestration_v2_projection_threads SET archived_at=1",
+        "UPDATE orchestration_v2_projection_threads SET thread_id='opaque', archived_at=1",
         [],
     )
     .unwrap();

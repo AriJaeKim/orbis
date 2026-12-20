@@ -371,13 +371,15 @@ struct PromptBody {
     used_tokens: Option<u64>,
     #[serde(skip)]
     frozen_tokens: u64,
+    #[serde(skip)]
+    deferred_placement: bool,
     #[serde(default)]
     task_handoff_complete: bool,
 }
 
 mod context;
 use context::assemble_thread_messages;
-pub(crate) use context::{Pending, recorded_history};
+pub(crate) use context::{Pending, recorded_history, recorded_ml_context};
 
 /// A validated prompt ready to execute. Its `Debug` output carries no prompt text.
 pub struct PreparedPrompt {

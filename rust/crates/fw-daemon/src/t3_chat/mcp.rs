@@ -43,14 +43,14 @@ fn send_on_port(
     if let Some(id) = options.request_id {
         args["clientRequestId"] = json!(id);
     }
-    let tool = invoke(options.port, token, "t3_thread_send", args)?;
+    let tool = invoke(options.port, token, "t3_thread_send", args, options.recheck)?;
     receipt(&tool, thread, options.mode).ok_or_else(|| refusal(&tool))
 }
 
 pub(super) fn handoff(dir: &Path, port: u16, name: &str, args: Value) -> Result<Value, Failure> {
     let session = client::LocalClient::open(dir).ok_or(Failure::Unavailable)?;
     if !super::local_runtime(dir, port) { return Err(Failure::RuntimeChanged); }
-    let tool = invoke(port, &session.token, name, args)?;
+    let tool = invoke(port, &session.token, name, args, None)?;
     if tool.get("isError").is_some_and(|v| v != false) { return Err(refusal(&tool)); }
     if let Some(data) = tool.get("structuredContent") { return Ok(data.clone()); }
     let [only] = tool["content"].as_array().ok_or(Failure::Unconfirmed)?.as_slice() else {
@@ -59,7 +59,7 @@ pub(super) fn handoff(dir: &Path, port: u16, name: &str, args: Value) -> Result<
     wire::parse(only["text"].as_str().ok_or(Failure::Unconfirmed)?.as_bytes()).ok_or(Failure::Unconfirmed)
 }
 
-fn invoke(port: u16, token: &SecretValue, name: &str, args: Value) -> Result<Value, Failure> {
+fn invoke(port: u16, token: &SecretValue, name: &str, args: Value, recheck: Option<&dyn Fn() -> bool>) -> Result<Value, Failure> {
     let deadline = Instant::now() + SEND_TIMEOUT;
     let mut transport = wire::Transport::new(port, token);
     let initialization = json!({
@@ -91,6 +91,10 @@ fn invoke(port: u16, token: &SecretValue, name: &str, args: Value) -> Result<Val
             "jsonrpc":"2.0", "id":2, "method":"tools/call",
             "params":{"name":name,"arguments":args}
         });
+        // Initialization can span a rebind or a new question.
+        if recheck.is_some_and(|check| !check()) {
+            return Err(Failure::NotSendable);
+        }
         // From this point a lost response can mean the turn is already running.
         transport.post(call, deadline).ok_or(Failure::Unconfirmed)
     })();

@@ -118,6 +118,9 @@ fn exchange(lost_reply: bool, mode: DeliveryMode, outcome: &'static str) -> Resu
     let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     server.set_nonblocking(true).unwrap();
     let port = server.local_addr().unwrap().port();
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let allowed = Arc::new(AtomicBool::new(true));
+    let binding = Arc::clone(&allowed);
     let handler = thread::spawn(move || {
         {
             let mut s = accept(&server);
@@ -142,9 +145,12 @@ fn exchange(lost_reply: bool, mode: DeliveryMode, outcome: &'static str) -> Resu
             let notify = read(&s, "POST", true).unwrap();
             assert_eq!(notify["method"], "notifications/initialized");
             assert!(notify.get("id").is_none());
+            if outcome == "rebound" {
+                binding.store(false, Ordering::Release);
+            }
             write!(s, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").unwrap();
         }
-        {
+        if outcome != "rebound" {
             let mut s = accept(&server);
             let call = read(&s, "POST", true).unwrap();
             assert_eq!(
@@ -178,12 +184,17 @@ fn exchange(lost_reply: bool, mode: DeliveryMode, outcome: &'static str) -> Resu
             mode,
             request_id: Some("draft-7"),
             retry_only: false,
-            recheck: None, waiting: false,
+            recheck: Some(&|| allowed.load(Ordering::Acquire)), waiting: false,
         },
         &token,
     );
     handler.join().unwrap();
     sent
+}
+
+#[test]
+fn rebind_during_initialization_closes_without_tool_call() {
+    assert_eq!(exchange(false, DeliveryMode::Queue, "rebound"), Err(Failure::NotSendable));
 }
 
 #[test]

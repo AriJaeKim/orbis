@@ -279,6 +279,24 @@ fn full_legacy_mailbox_delivers_sixteen_and_preserves_all_rows_on_ack() {
 }
 
 #[test]
+fn clean_urgent_wakes_non_ml_threads() {
+    let tmp = TempDir::new("clean-urgent");
+    let svc = SessionService::without_runner(ThreadStore::open(tmp.path()).unwrap());
+    for (id, provider, model) in [
+        ("opus", "claude", "claude-opus-5-5"), ("other", "codex", "gpt-6-luna"),
+        ("local", "bonsai", "bonsai"),
+    ] {
+        create_thread(&svc, id, provider, model);
+        let req = json!({"to":format!("orbis:{id}"),"kind":"note","subject":"hello",
+            "body":"ready","urgency":"urgent"}).to_string();
+        let resp = console_http(&svc, "POST", "/v1/messages", &req, Utc::now());
+        assert_eq!(resp.status, 201, "{}", String::from_utf8_lossy(&resp.body));
+        let page = svc.wake_inbox().poll(Some(id), 0, 10);
+        assert_eq!(page.events.iter().filter(|e| e.kind == "mailbox_urgent").count(), 1);
+    }
+}
+
+#[test]
 fn urgent_wakes_verified_recipients_once_without_copying_contents() {
     let tmp = TempDir::new("urgent-messages");
     let svc = SessionService::without_runner(ThreadStore::open(tmp.path()).unwrap());

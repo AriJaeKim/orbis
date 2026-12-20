@@ -25,7 +25,7 @@ pub(super) fn resolve_policy(
                 .list()
                 .ok()?
                 .into_iter()
-                .find(|m| m.provider_id == input.target && m.model_id == input.model)
+                .find(|m| m.provider_id == crate::model_registry::catalog_provider(&input.target) && m.model_id == input.model)
         })
         .flatten();
     let capacity = input
@@ -192,15 +192,9 @@ pub(super) fn assemble_thread_messages(
     let restore_sha = pending_restore.map(|v| v.bookmark.content_sha256.clone());
     // An audited clear can already supply this exact summary. Other bookmarks
     // are a transient protected turn, never part of the compacted log prefix.
-    let restore = pending_restore.filter(|v| !bookmark.first().is_some_and(|m| {
-        v.bookmark.message_id.as_ref() == Some(&m.id)
-            && v.bookmark.summary == m.content
-            && v.bookmark.active_goals.is_empty()
-            && v.bookmark.pending_tasks.is_empty()
-            && v.bookmark.open_files.is_empty()
-            && v.bookmark.key_decisions.is_empty()
-            && v.bookmark.next_step.is_none()
-    })).map(|v| redact_text(&v.restore_bundle(None, None).restore_prompt));
+    let restore = pending_restore
+        .filter(|v| !snapshot_covers(v, bookmark.first()))
+        .map(|v| redact_text(&v.prompt_context()));
     if let Some(text) = &restore {
         remaining_history_bytes = remaining_history_bytes.checked_sub(text.len() + usize::from(handoff_active))
             .ok_or_else(|| error(413, "protected_context_too_large"))?;
@@ -377,7 +371,7 @@ pub(super) fn assemble_thread_messages(
             continue;
         }
         if msg.content.len() > remaining_history_bytes {
-            if action == ContextAction::ClearWithHandoff || (handoff_active && index == 0) || lookup.is_some() {
+            if restore_sha.is_some() || action == ContextAction::ClearWithHandoff || (handoff_active && index == 0) || lookup.is_some() {
                 return Err(error(400, "protected_context_too_large"));
             }
             continue;
@@ -456,8 +450,10 @@ pub(super) fn assemble_thread_messages(
     );
     messages.extend(lookup);
     messages.push(ChatMessage::user(prompt));
-    if messages.iter().any(|m| m.verified_handoff &&
-        (profile.bindings.ml_claude_excluded == Some(true) || crate::dispatch_eval::ml_isolation::marker(&m.content)))
+    // Auto is an intermediate placement request. Its worker or inline
+    // dispatch enforces the concrete target after selection.
+    if !input.deferred_placement && (profile.bindings.ml_claude_excluded == Some(true)
+        || messages.iter().any(|m| m.verified_handoff && crate::dispatch_eval::ml_isolation::marker(&m.content)))
         // Local runners replay their own audited snapshots (which contain
         // provider names like "bonsai"). A new bundle requires an ML binding.
         && (injected || profile.bindings.ml_claude_excluded == Some(true)
@@ -482,6 +478,42 @@ pub(super) fn assemble_thread_messages(
         messages,
         action: outcome,
         clear,
+    })
+}
+
+fn snapshot_covers(
+    v: &crate::threads::bookmark::VerifiedBookmark,
+    snapshot: Option<&crate::threads::ThreadMessage>,
+) -> bool {
+    snapshot.is_some_and(|m| {
+        v.bookmark.message_id.as_ref() == Some(&m.id)
+            && v.bookmark.summary == m.content
+            && v.bookmark.active_goals.is_empty()
+            && v.bookmark.pending_tasks.is_empty()
+            && v.bookmark.open_files.is_empty()
+            && v.bookmark.key_decisions.is_empty()
+            && v.bookmark.next_step.is_none()
+    })
+}
+
+/// Propagate the restriction before either inline selection or worker placement.
+pub(crate) fn recorded_ml_context(store: &ThreadStore, thread: &ThreadRecord) -> Result<bool, Response> {
+    let policy = store.context_policy().map_err(|_| error(500, "context_policy_unavailable"))?;
+    let (profile, effective, verified) = lifecycle::load(store, thread, &policy)?;
+    if profile.bindings.ml_claude_excluded == Some(true) {
+        return Ok(true);
+    }
+    let Some(v) = verified.as_ref().filter(|_| effective.auto_restore_enabled
+        && crate::threads::bookmark::bookmark_restore_state(&profile, verified.as_ref()).needs_restore)
+    else {
+        return Ok(false);
+    };
+    let (history, active) = thread.verified_history().map_err(|_| error(409, "invalid_handoff"))?;
+    // A matching clear replays just the summary, without the bundle's thread key.
+    Ok(if active && snapshot_covers(v, history.first()) {
+        crate::dispatch_eval::ml_isolation::marker(&v.bookmark.summary)
+    } else {
+        crate::dispatch_eval::ml_isolation::marker(&v.prompt_context())
     })
 }
 
@@ -531,6 +563,7 @@ pub(crate) fn recorded_history(
     let input = PromptBody {
         prompt: raw_prompt.into(),
         target: request.provider.clone(),
+        deferred_placement: request.provider == "auto",
         frozen_tokens: (frozen_bytes as u64).div_ceil(crate::handoff_budget::BYTES_PER_TOKEN),
         model: request
             .model

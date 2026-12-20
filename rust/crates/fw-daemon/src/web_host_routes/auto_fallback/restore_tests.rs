@@ -10,7 +10,13 @@ fn source(
     };
     let store = ThreadStore::open(dir.path()).unwrap();
     let key = ThreadKey::parse("example").unwrap();
-    for (provider, model) in [("codex", "gpt-6.3-astra"), ("claude", "claude-opus-5-5")] {
+    for (provider, model) in [
+        ("codex", "gpt-6.3-astra"),
+        ("claudeAgent", "claude-opus-5-5"),
+        ("codex", "gpt-6-luna"),
+        ("antigravity", "gemini-4-carbon"),
+        ("antigravity", "gemini-4-neon"),
+    ] {
         store
             .registry
             .ingest_discovered_models(
@@ -151,4 +157,90 @@ fn auto_fallback_rejects_protected_plus_restore_over_window_or_cli_budget() {
         );
         assert_eq!(calls.len(), 1);
     }
+}
+
+#[test]
+fn profile_applies_even_on_first_attempt_and_promotes_allowed_targets() {
+    let dir = crate::storage::tests::TempDir::new("first-ml");
+    let (mut source, _) = source(&dir, 4096);
+    source
+        .store
+        .lock()
+        .unwrap()
+        .patch_thread_profile(
+            &crate::threads::ThreadKey::parse(&source.id).unwrap(),
+            serde_json::from_value(json!({"bindings":{"ml_claude_excluded":true}})).unwrap(),
+            fixed_now(),
+        )
+        .unwrap();
+    for (provider, expected) in [
+        ("claude", None),
+        ("codex", Some("gpt-6.3-astra")),
+        ("antigravity", Some("gemini-4-neon")),
+    ] {
+        let mut req = request();
+        source.provider = provider.into();
+        req.provider = provider.into();
+        req.model = None;
+        let mut policy = context(true).policy;
+        assert_eq!(
+            source.prepare(&mut req, &mut policy).is_ok(),
+            expected.is_some()
+        );
+        assert!(policy.ml_isolation());
+        assert_eq!(req.model.as_deref(), expected);
+    }
+}
+
+#[test]
+fn late_bookmark_promotes_model_and_rejection_keeps_original_history() {
+    let dir = crate::storage::tests::TempDir::new("late-ml");
+    let (source, save) = source(&dir, 4096);
+    save("review embeddings");
+    for (provider, model, expected) in [
+        ("codex", "gpt-6-luna", "gpt-6.3-astra"),
+        ("antigravity", "gemini-4-carbon", "gemini-4-neon"),
+    ] {
+        let mut req = request();
+        req.provider = provider.into();
+        req.model = Some(model.into());
+        req.history = vec![ChatMessage::assistant("old ".repeat(8000))];
+        let mut policy = context(true).policy;
+        source.prepare(&mut req, &mut policy).unwrap();
+        assert!(policy.ml_isolation());
+        assert_eq!(req.model.as_deref(), Some(expected));
+        assert!(req.history[0].content.contains("review embeddings"));
+    }
+    save("ordinary summary");
+    let mut req = request();
+    req.provider = "claude".into();
+    req.model = Some("claude-opus-5-5".into());
+    req.history = protected_history(20);
+    req.prompt = "review embeddings".into();
+    let before = req.history.clone();
+    assert!(source.prepare(&mut req, &mut context(true).policy).is_err());
+    assert_eq!(req.history, before);
+}
+
+#[test]
+fn fallback_deduplicates_bookmark_inside_clear_snapshot() {
+    let dir = crate::storage::tests::TempDir::new("embedded-restore");
+    let (source, _) = source(&dir, 4096);
+    let mut req = request();
+    req.provider = "codex".into();
+    req.model = Some("gpt-6.3-astra".into());
+    let old = ChatMessage::assistant("old ".repeat(8000));
+    req.history.push(old.clone());
+    source.prepare(&mut req, &mut context(true).policy).unwrap();
+    req.history[0].content.insert_str(0, "clear snapshot\n");
+    req.history.push(old);
+    source.prepare(&mut req, &mut context(true).policy).unwrap();
+    assert_eq!(req.history.len(), 1);
+    assert_eq!(
+        req.history[0]
+            .content
+            .matches("continue from the last test")
+            .count(),
+        1
+    );
 }

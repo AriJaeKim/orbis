@@ -152,3 +152,49 @@ fn pending_bookmark_cannot_reach_claude_or_be_consumed_on_refusal() {
             .is_none()
     );
 }
+
+#[test]
+fn restore_never_consumes_receipt_by_displacing_a_fitting_pin() {
+    use crate::threads::{ThreadKey, ThreadStore, bookmark::ThreadBookmarkSaveRequest};
+    let dir = crate::storage::tests::TempDir::new("restore-pin");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let (_, mut thread) = store
+        .append_project_output("demo", "note", "pin", None)
+        .unwrap();
+    let key = ThreadKey::parse(&thread.id).unwrap();
+    let now = chrono::Utc::now();
+    let pin = thread.messages.last_mut().unwrap();
+    pin.content = "p".repeat(2048);
+    pin.metadata = Some(json!({"pinned":true}));
+    let assemble = || {
+        assemble_thread_messages(
+            &thread,
+            None,
+            "next".into(),
+            2052,
+            &PromptBody {
+                target: "codex".into(),
+                model: "gpt-6.3-astra".into(),
+                prompt: "next".into(),
+                ..Default::default()
+            },
+            &store.context_policy().unwrap(),
+            &store,
+            now,
+        )
+    };
+    assert!(assemble().unwrap().messages.iter().any(|m| m.pinned));
+    let save: ThreadBookmarkSaveRequest =
+        serde_json::from_value(json!({"summary":"new work"})).unwrap();
+    store.save_bookmark(&key, save.into(), now).unwrap();
+    let err = assemble().err().unwrap();
+    assert!(String::from_utf8_lossy(&err.body).contains("protected_context_too_large"));
+    assert!(
+        store
+            .thread_profile(&key)
+            .unwrap()
+            .runtime
+            .restored_bookmark_sha
+            .is_none()
+    );
+}

@@ -1,5 +1,5 @@
 //! One bounded, coalescing worker per inbox. No transport I/O on the POST path.
-use super::{MessageEnvelope, MessageState, WakeInbox, mailbox};
+use super::{MessageEnvelope, MessageState, MessageUrgency, WakeInbox, mailbox};
 use crate::{
     live_routes::LiveServices,
     runner::SessionService,
@@ -62,7 +62,6 @@ pub(crate) fn dispatch(svc: &SessionService, live: Option<&LiveServices>) {
     let (tx, rx) = mpsc::sync_channel(1);
     let weak = Arc::downgrade(&inbox);
     let live = live.clone();
-    let store = svc.thread_store();
     if std::thread::Builder::new()
         .name("mailbox-t3".into())
         .spawn(move || {
@@ -71,7 +70,7 @@ pub(crate) fn dispatch(svc: &SessionService, live: Option<&LiveServices>) {
                 let Some(inbox) = weak.upgrade() else { break };
                 for msg in inbox.pending_t3_deliveries(after) {
                     after = msg.seq;
-                    attempt(&inbox, &store, &live, &msg, t3_chat::mailbox_send);
+                    attempt(&inbox, &live, &msg, t3_chat::mailbox_send);
                 }
                 drop(inbox);
                 if let Err(mpsc::RecvTimeoutError::Disconnected) =
@@ -87,12 +86,26 @@ pub(crate) fn dispatch(svc: &SessionService, live: Option<&LiveServices>) {
     }
 }
 
+fn mailbox_mode(urgency: MessageUrgency) -> t3_chat::DeliveryMode {
+    match urgency {
+        MessageUrgency::Queue => t3_chat::DeliveryMode::Queue,
+        MessageUrgency::Steer => t3_chat::DeliveryMode::Steer,
+        MessageUrgency::Urgent => t3_chat::DeliveryMode::Auto,
+    }
+}
+
 fn attempt(
     inbox: &WakeInbox,
-    store: &Mutex<ThreadStore>,
     live: &LiveServices,
     msg: &MessageEnvelope,
-    send: impl FnOnce(&LiveServices, &str, &str, Vec<u8>, &dyn Fn() -> bool) -> bool,
+    send: impl FnOnce(
+        &LiveServices,
+        &str,
+        &str,
+        Vec<u8>,
+        t3_chat::DeliveryMode,
+        &dyn Fn() -> bool,
+    ) -> bool,
 ) {
     let Some(id) = msg.to.strip_prefix("t3:") else {
         return;
@@ -106,20 +119,18 @@ fn attempt(
             .message_by_id(&msg.id)
             .is_some_and(|m| m.state == MessageState::Queued)
             && (!msg.ml_tainted
-                || (!profile_excluded(store, &msg.to)
-                    && live
-                        .bridge_userdata
-                        .as_deref()
-                        .and_then(|dir| t3_chat::thread_binding(dir, id))
-                        .is_some_and(|(provider, model)| {
-                            mailbox::verified_binding(&provider, &model)
-                        })))
+                || live
+                    .bridge_userdata
+                    .as_deref()
+                    .and_then(|dir| t3_chat::thread_binding(dir, id))
+                    .is_some_and(|(provider, model)| mailbox::verified_binding(&provider, &model)))
     };
     if send(
         live,
         id,
         &format!("mbx:{}", msg.id),
         payload.into_bytes(),
+        mailbox_mode(msg.urgency),
         &authorized,
     ) {
         let _ = inbox.mark_delivered(&msg.id);
@@ -134,10 +145,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn mailbox_modes_preserve_explicit_intent() {
+        use t3_chat::DeliveryMode;
+        assert_eq!(mailbox_mode(MessageUrgency::Queue), DeliveryMode::Queue);
+        assert_eq!(mailbox_mode(MessageUrgency::Steer), DeliveryMode::Steer);
+        assert_eq!(mailbox_mode(MessageUrgency::Urgent), DeliveryMode::Auto);
+    }
+
+    #[test]
     fn offline_and_rebound_targets_never_settle_until_confirmed() {
         let dir = TempDir::new("adapter");
         let inbox = WakeInbox::open(dir.path()).unwrap();
-        let store = Mutex::new(ThreadStore::open(dir.path()).unwrap());
         let mut live = LiveServices::new();
         live.bridge_userdata = Some(dir.path().to_owned());
         let db = rusqlite::Connection::open(dir.path().join("statev2.sqlite")).unwrap();
@@ -177,10 +195,10 @@ mod tests {
             assert_eq!(inbox.pending_t3_deliveries(0), std::slice::from_ref(&msg));
             attempt(
                 &inbox,
-                &store,
                 &live,
                 &msg,
-                |_, id, key, input, authorized| {
+                |_, id, key, input, mode, authorized| {
+                    assert_eq!(mode, t3_chat::DeliveryMode::Queue);
                     assert_eq!(id, "opaque");
                     assert_eq!(key, format!("mbx:{}", msg.id));
                     assert_eq!(authorized(), allowed);

@@ -228,3 +228,53 @@ fn delegate_turn_auto_with_verifier_model_reaches_worker() {
         .finish_success(&runs[0].run_id, "done")
         .unwrap();
 }
+
+#[test]
+fn recorded_auto_worker_places_restricted_context_on_eligible_model() {
+    use crate::threads::{ThreadKey, bookmark::ThreadBookmarkSaveRequest};
+    for (bookmark, assigned) in [(true, true), (false, true), (true, false), (false, false)] {
+        let project = RecordedProject::new("auto", "auto");
+        let key = ThreadKey::parse(THREAD).unwrap();
+        {
+            let handle = project.svc.thread_store();
+            let store = handle.lock().unwrap();
+            if !assigned {
+                std::fs::write(
+                    store.state_dir().join("projects.json"),
+                    br#"[{"id":"demo","name":"Demo"}]"#,
+                )
+                .unwrap();
+            }
+            if bookmark {
+                let save: ThreadBookmarkSaveRequest =
+                    serde_json::from_value(json!({"summary":"review embeddings"})).unwrap();
+                store.save_bookmark(&key, save.into(), at(NOW)).unwrap();
+            } else {
+                store
+                    .patch_thread_profile(
+                        &key,
+                        serde_json::from_value(json!({"bindings":{"ml_claude_excluded":true}}))
+                            .unwrap(),
+                        at(NOW),
+                    )
+                    .unwrap();
+            }
+        }
+        let response = project.send(FOLLOW_UP, &dispatch_status(5., 20., 40.));
+        assert_eq!(response.status, 200, "{}", body(&response));
+        let runs = project.runner.recorded_runs();
+        assert_eq!(runs.len(), 1);
+        let run = &runs[0];
+        assert!(crate::runner::targets::ml_target(
+            body(&response)["provider"].as_str().unwrap(),
+            &run.model
+        ));
+        if assigned {
+            assert_eq!(run.model, "gpt-6.3-astra");
+        }
+        let sent = run.plan.stdin_prompt.as_deref().unwrap();
+        project.runner.finish_success(&run.run_id, "done").unwrap();
+        assert_eq!(sent.contains("review embeddings"), bookmark);
+        assert!(!sent.contains("markdown_path:"));
+    }
+}
