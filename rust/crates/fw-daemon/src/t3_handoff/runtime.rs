@@ -126,6 +126,7 @@ pub(crate) fn action(
             stopping: false,
             snapshot_pending: false,
             pending_project: None,
+            profile_pending: false,
         };
         update(root, |rows| {
             if rows.iter().any(|r| r.checkpoint.source_thread_id == *id) {
@@ -347,6 +348,9 @@ fn tick(live: &LiveServices, b: &WorkloadBalancer) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
+    if rows.iter().any(|r| r.profile_pending) {
+        let _ = crate::threads::ThreadStore::open(root);
+    }
     let node = local(live)?;
     b.refresh_links();
     for r in rows {
@@ -368,7 +372,9 @@ fn tick(live: &LiveServices, b: &WorkloadBalancer) -> Result<()> {
             }
         } else if !r.originated_here && node == r.standby && r.released() {
             if c.resumed_thread_id.is_some() {
-                push(b, root, &r);
+                if !r.profile_pending {
+                    push(b, root, &r);
+                }
             } else if c.auto_failover && r.pending_project.is_none() {
                 let _ = takeover(live, b, &r, None, true);
             }

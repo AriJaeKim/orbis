@@ -1393,7 +1393,7 @@ fn thread_context_excludes_other_threads_metadata_and_pre_clear_while_honoring_h
         vec![
             ChatMessage::system("system"),
             ChatMessage { verified_handoff: true, ..ChatMessage::assistant(handoff) },
-            ChatMessage::user("pinned note"),
+            ChatMessage { pinned: true, ..ChatMessage::user("pinned note") },
             ChatMessage::user("next")
         ]
     );

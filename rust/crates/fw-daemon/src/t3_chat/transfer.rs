@@ -87,19 +87,27 @@ pub(crate) fn checkpoint(root_dir: &Path, dir: &Path, node: &str, id: &str) -> O
 pub(crate) fn prefer_bookmark(root: &Path, c: &mut Checkpoint) -> Option<()> {
     let store = crate::threads::ThreadStore::open(root).ok()?;
     let key = crate::threads::ThreadKey::parse(&format!("t3:{}", c.source_thread_id)).ok()?;
+    if !crate::t3_handoff::profile_ready(root, &c.source_thread_id).ok()? {
+        return None;
+    }
     let (profile, verified) = store.load_bookmark_with_profile(&key).ok()?;
-    c.ml_tainted |= profile.bindings.ml_claude_excluded == Some(true) || marked(c);
+    c.ml_tainted |= profile.bindings.ml_claude_excluded == Some(true) || excluded(c);
     if let Some(v) = verified {
         c.ml_tainted |= crate::dispatch_eval::ml_isolation::marker(&v.restore_bundle(None, None).restore_prompt);
-        c.handoff_summary = v.bookmark.summary;
+        // Inspect and redact the complete summary before taking a portable prefix.
+        let summary = crate::portable_handoff::peer_text(
+            &v.bookmark.summary, crate::threads::MAX_MESSAGE_CONTENT_BYTES,
+        )?;
+        c.handoff_summary = crate::dynamic_rag::truncate_utf8_bytes(&summary, SUMMARY_BYTES)
+            .trim_end().to_owned();
         c.bookmark_sha256 = Some(v.bookmark.content_sha256);
         c.generation = Some(v.bookmark.generation);
     }
     Some(())
 }
 
-fn marked(c: &Checkpoint) -> bool {
-    [&c.title, &c.branch, &c.handoff_summary].iter().any(|s| crate::dispatch_eval::ml_isolation::marker(s))
+pub(crate) fn excluded(c: &Checkpoint) -> bool {
+    c.ml_tainted || [&c.title, &c.branch, &c.handoff_summary].iter().any(|s| crate::dispatch_eval::ml_isolation::marker(s))
 }
 
 pub(crate) fn project(dir: &Path, url: &str, explicit: Option<&str>) -> Option<String> {
@@ -197,7 +205,7 @@ pub(crate) fn launch_args(project: &str, c: &Checkpoint, key: &str) -> Value {
     );
     let mut args = json!({"projectId":project,"title":c.title,"clientRequestId":key,
         "message":message,"runtimeMode":"approval-required"});
-    if c.ml_tainted || marked(c) {
+    if excluded(c) {
         args["modelSelection"] = json!({"instanceId":"codex","model":crate::dispatch_eval::ASTRA_MODEL});
     }
     args

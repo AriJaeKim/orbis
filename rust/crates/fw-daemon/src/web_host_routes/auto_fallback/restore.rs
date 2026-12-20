@@ -64,19 +64,23 @@ impl RestoreSource {
             .ok_or_else(unavailable)?;
         let text =
             crate::harness_api::redact_text(&verified.restore_bundle(None, None).restore_prompt);
-        if text.len() > budget {
-            return Err(PromptError::InvalidInput(
-                "protected_context_too_large".into(),
-            ));
-        }
         if crate::dispatch_eval::ml_isolation::marker(&text) && !allowed {
             return Err(excluded());
         }
+        // Keep the frozen prefix, ordinary instructions and protected turns in order.
+        // Build separately so a rejected attempt leaves the original history untouched.
+        let mut required: Vec<_> = history.iter().filter(|m| m.protected()).cloned().collect();
+        if !required.iter().any(|m| m.verified_handoff && m.content == text) {
+            required.push(ChatMessage {
+                verified_handoff: true,
+                ..ChatMessage::assistant(text)
+            });
+        }
+        if cli_command_spec::protected_bytes(&required) > budget {
+            return Err(PromptError::InvalidInput("protected_context_too_large".into()));
+        }
         req.history.truncate(req.history.len() - history.len());
-        req.history.push(ChatMessage {
-            verified_handoff: true,
-            ..ChatMessage::assistant(text)
-        });
+        req.history.extend(required);
         req.inspect_outbound(policy);
         if policy
             .task

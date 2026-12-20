@@ -163,10 +163,11 @@ pub(super) fn assemble_thread_messages(
             } else {
                 m.content.clone()
             };
-            let message = match m.role.as_str() {
+            let mut message = match m.role.as_str() {
                 "user" => ChatMessage::user(content),
                 _ => ChatMessage::assistant(content),
             };
+            message.pinned = pinned(m);
             Ok((message, protected, output))
         })
         .collect::<Result<_, Response>>()?;
@@ -439,7 +440,7 @@ pub(super) fn assemble_thread_messages(
     }
     let injected = restore.is_some();
     if let Some(content) = restore {
-        // The CLI reserves one handoff. Keep both protected texts in that slot.
+        // Share the reserved history slot with an existing clear snapshot.
         if has_handoff {
             eligible[0].0.content.push('\n');
             eligible[0].0.content.push_str(&content);

@@ -428,6 +428,40 @@ impl ThreadStore {
         self.threads_dir.join(format!("{id}.projection-pending"))
     }
 
+    /// A crash can leave an already applied receipt in the takeover outbox.
+    /// Avoid advancing the revision or restore time on replay.
+    pub(crate) fn reconcile_takeover(
+        &self,
+        id: &str,
+        receipt: Option<(&str, u64)>,
+        excluded: bool,
+    ) -> Result<(), StoreError> {
+        let key = ThreadKey::parse(&format!("t3:{id}"))?;
+        let _guard = self.thread_lock()?;
+        let current = self.thread_profile(&key)?;
+        let missing = receipt.filter(|(sha, _)| {
+            current.runtime.restored_bookmark_sha.as_deref() != Some(*sha)
+        });
+        if missing.is_none() && (!excluded || current.bindings.ml_claude_excluded == Some(true)) {
+            return Ok(());
+        }
+        let now = Utc::now();
+        self.edit_profile_locked(&key, now, |profile| {
+            if excluded {
+                profile.bindings.ml_claude_excluded = Some(true);
+            }
+            if let Some((sha, generation)) = missing {
+                let runtime = &mut profile.runtime;
+                runtime.generation = generation;
+                runtime.last_restore = Some(now);
+                runtime.last_restore_sha = Some(sha.to_owned());
+                runtime.restored_bookmark_sha = Some(sha.to_owned());
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Only the daemon can edit lifecycle receipts. Read-modify-write under the
     /// same lock as PATCH so a concurrent settings change cannot be lost.
     pub fn update_thread_runtime(

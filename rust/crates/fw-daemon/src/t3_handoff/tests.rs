@@ -29,6 +29,7 @@ fn record() -> Record {
         stopping: false,
         snapshot_pending: false,
         pending_project: None,
+        profile_pending: false,
     }
 }
 fn release() -> Record {
@@ -405,3 +406,5 @@ fn bookmark_checkpoint_survives_fenced_launch_retry() {
     assert_eq!(runtime.restored_bookmark_sha, Some(sha));
     assert_eq!(runtime.generation, v.bookmark.generation);
 }
+
+mod reconciliation;

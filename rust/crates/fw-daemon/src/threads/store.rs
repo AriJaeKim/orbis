@@ -88,6 +88,7 @@ impl ThreadStore {
             context_policy_path: sessions.join("context-policy.json"),
         };
         store.ensure_main_console()?;
+        crate::t3_handoff::reconcile_profiles(state_dir, &store);
         Ok(store)
     }
 
