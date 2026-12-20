@@ -527,7 +527,9 @@ test("a saved Create mode cannot arm the next chat after reload", () => {
 
 for (const file of [false, true]) {
   test("switching threads preserves " + (file ? "upload and attachment send" : "message send"), async () => {
+    const { V1_ROUTES } = await import("../web/assets/generated/v1-routes.js");
     const { ctx, window } = setup();
+    window.V1_ROUTES = V1_ROUTES;
     let change, finishUpload, finishReply, request;
     const saved = [], visible = [];
     window.addEventListener = (name, fn) => { if (name === "fw:active-thread-changed") change = fn; };
@@ -556,7 +558,11 @@ for (const file of [false, true]) {
       select("A");
       assert.equal(ctx.state.attachments[0].upload_id, "upload-A");
     }
-    window.__fwRecordLocalThreadMessage = (id, role, text) => saved.push([id, role, text]);
+    const savedMeta = [];
+    window.__fwRecordLocalThreadMessage = (id, role, text, _label, _rag, meta) => {
+      saved.push([id, role, text]);
+      savedMeta.push(meta);
+    };
     const output = mountNativeSubmit(ctx);
     ctx.fetch = async (url, init) => {
       assert.equal(url, "/v1/prompt");
@@ -579,7 +585,10 @@ for (const file of [false, true]) {
     assert.deepEqual(visible, []);
     assert.equal(output.textContent, "B draft");
     assert.equal(window.__fwActiveChatThreadId, "B");
-    if (file) assert.deepEqual(Array.from(ctx.state.attachments, f => f.name), ["b.pdf"]);
+    if (file) {
+      assert.deepEqual([...savedMeta[0].upload_ids], ["upload-A"]);
+      assert.deepEqual(Array.from(ctx.state.attachments, f => f.name), ["b.pdf"]);
+    }
   });
 }
 

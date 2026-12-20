@@ -30,7 +30,7 @@ function load(revision) {
   // Match tests/thread_transcript.test.cjs and chat_thread_rows.cjs, whose helper
   // always reads the working asset. Keep every dependency on the measured revision.
   const source = [
-    read("assets/chat_execution.js"), read("assets/thread_media.js"),
+    read("assets/chat_execution.js"), read("assets/thread_documents.js"), read("assets/thread_media.js"),
     read("assets/rich_text_markdown.js"), read("assets/thread_transcript.js"),
     section("function createChatEntry(", "function addEntry("),
     section("const FW_PROVIDER_LABELS =", "function getLiveRoutingTelemetry("),

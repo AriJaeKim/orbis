@@ -21949,7 +21949,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   // Keep the connected private bearer inside this closure. Never follow redirects.
   window.fwPrivateFetch = (path, options = {}) => {
     const url = new URL(path, location.origin);
-    const controlRoute = /^\/v1\/(?:wake\/(?:status|inbox|poll|delivery)|harnesses|experiments(?:\/[^/]+)?|reviews(?:\/[^/]+)?|media\/local|workspace\/file)$/.test(url.pathname)
+    const controlRoute = /^\/v1\/(?:wake\/(?:status|inbox|poll|delivery)|harnesses|experiments(?:\/[^/]+)?|reviews(?:\/[^/]+)?|media\/local|workspace\/file|attachments)$/.test(url.pathname)
       || /^\/v1\/mcp(?:\/servers(?:\/[A-Za-z0-9._-]{1,64})?)?$/.test(url.pathname);
     const panelRoute = /^\/v1\/capabilities$/.test(url.pathname)
       || /^\/v1\/prs(?:\/(?:settings|watch(?:\/pr_[a-zA-Z0-9_-]+)?|pr_[a-zA-Z0-9_-]+\/ci-(?:logs|rerun)))?$/.test(url.pathname)
@@ -36991,7 +36991,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const originThreadId = String(stayTargetId || window.__fwActiveChatThreadId || "");
       const startClearMarker = String(window.__fwThreadClearEpoch?.get(originThreadId) || "");
       if (originThreadId && !userEntry.recorded) {
-        window.__fwRecordLocalThreadMessage?.(originThreadId, "user", displayText);
+        const uploadIds = attachments.map((item) => item?.upload_id).filter((id) => typeof id === "string" && id);
+        window.__fwRecordLocalThreadMessage?.(
+          originThreadId, "user", displayText, undefined, undefined,
+          uploadIds.length ? { upload_ids: uploadIds } : undefined
+        );
         userEntry.recorded = true;
       }
       window.__fwActivePromptId = promptId;
@@ -39763,9 +39767,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         let uploadId = "";
         let rejected = false;
         let uploadsOff = false;
+        let uploadError = "";
         if (dataUrl) {
+          const isT3Draft = Boolean(window.__fwCurrentT3?.());
           try {
-            const up = await fetch("/v1/attachments", {
+            const V1_ROUTES = window.V1_ROUTES || (await import("./assets/generated/v1-routes.js")).V1_ROUTES;
+            const sendUpload = typeof window.fwPrivateFetch === "function" ? window.fwPrivateFetch : fetch;
+            const up = await sendUpload(V1_ROUTES.postAttachments, {
               method: "POST",
               signal,
               credentials: "same-origin",
@@ -39776,13 +39784,23 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             if (up.ok) {
               const ub = await up.json();
               if (ub && typeof ub.upload_id === "string") uploadId = ub.upload_id;
+            } else if (up.status === 401) {
+              window.__fwCheckAuthGate?.();
+              uploadError = "Sign in or reconnect, then retry attaching " + file.name + ".";
+            } else if (up.status === 503) {
+              uploadsOff = true;
+              if (isT3Draft) uploadError = "Upload service unavailable for " + file.name + ". Retry attaching it.";
+            } else if (up.status >= 500) {
+              uploadError = "Upload failed (HTTP " + up.status + ") for " + file.name + ". Retry attaching it.";
             } else {
               rejected = [400, 413, 415, 422].includes(up.status);
-              uploadsOff = up.status === 503;
             }
-          } catch (_) { /* fall back to inline data_url */ }
+          } catch (_) {
+            if (isT3Draft) uploadError = "Could not upload " + file.name + ". Check your connection and retry.";
+          }
           if (uploadId) dataUrl = "";
         }
+        if (uploadError) return { error: uploadError };
         if (image && uploadsOff && dataUrl.length > MAX_INLINE_IMAGE_DATA_URL_CHARS) {
           return { error: "Photo uploads are not set up on this daemon. Configure an uploads folder, then attach " + file.name + " again." };
         }
@@ -58344,24 +58362,20 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     if (!u || /[\s"'<>`\\\u0000-\u001f]/.test(u)) return false;
     const uploadMatch = /^\/(?:api|v1)\/uploads\/(.+)$/.exec(u);
     if (uploadMatch) {
-      const rest = uploadMatch[1];
-      return rest.length > 0 && !rest.includes("..") && !rest.includes("%")
-        && !rest.includes("?") && !rest.includes("#") && /^[A-Za-z0-9._/-]+$/.test(rest);
+      return /^att-[a-z0-9_-]{1,85}\.(?:png|jpe?g|gif|webp)$/i.test(uploadMatch[1]);
     }
     const localMatch = /^\/v1\/media\/local\?(.+)$/.exec(u);
     if (localMatch) {
-      const query = localMatch[1];
-      if (!query || query.includes("#")) return false;
-      const m = /(?:^|&)path=([^&]+)/.exec(query);
+      const m = /^path=([^&#]+)$/.exec(localMatch[1]);
       if (!m) return false;
       let mediaPath = "";
       try { mediaPath = decodeURIComponent(m[1].replace(/\+/g, " ")); } catch (_) { return false; }
       if (!mediaPath || /[\u0000-\u001f]/.test(mediaPath)) return false;
       const norm = mediaPath.replace(/\\/g, "/");
       if (norm.startsWith("//") || norm.split("/").includes("..")) return false;
-      return /\.(?:png|jpe?g|gif|webp|avif|bmp)$/i.test(norm);
+      return /\.(?:png|jpe?g|gif|webp)$/i.test(norm);
     }
-    if (/^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=]+$/i.test(u)) {
+    if (/^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(u)) {
       return true;
     }
     return false;
@@ -58592,13 +58606,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         const alt = match[2] || "";
         const imgUrl = match[3] || "";
         if (window.fwThreadMedia?.append(parent, imgUrl, alt)) { last = pattern.lastIndex; continue; }
-        // A rejected daemon URL must never bypass authenticated media handling.
-        if (!/^\/v1\/media\/local\?/i.test(imgUrl.trim()) && isSafeMediaUrl(imgUrl)) {
+        // Daemon media URLs must never bypass authenticated media handling; only inline data: images use raw <img>.
+        if (/^data:image\//i.test(imgUrl.trim()) && isSafeMediaUrl(imgUrl)) {
           const fig = document.createElement("span");
           fig.className = "fw-md-media";
           const img = document.createElement("img");
           img.className = "fw-md-img";
-          img.src = mediaImageSource(imgUrl);
+          img.src = imgUrl.trim();
           img.alt = alt;
           img.loading = "eager";
           img.decoding = "async";
@@ -64907,21 +64921,16 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     // Safe markdown images: allow only /api/uploads/..., https://, and raster data:image/
     s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
       const unescUrl = url.replace(/&amp;/g, "&");
-      const privateT3 = window.fwThreadMedia?.isT3Attachment?.(unescUrl);
-      const ok = typeof window.__fwIsSafeMediaUrl === "function"
-        ? window.__fwIsSafeMediaUrl(unescUrl)
-        : (/^\/(?:v1|api)\/uploads\/(?!.*\.\.)/.test(unescUrl)
-          || /^\/v1\/media\/local\?path=/.test(unescUrl)
-          || /^https:\/\//i.test(unescUrl)
-          || /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp);base64,[A-Za-z0-9+/=]+$/i.test(unescUrl));
-      if (!privateT3 && !ok) return alt ? ('[image: ' + alt + ']') : '';
-      if (privateT3 || /^\/v1\/media\/local\?/i.test(unescUrl)) {
+      const canPrivate = window.fwThreadMedia?.canRender?.(unescUrl);
+      const safeData = /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(unescUrl);
+      const ok = canPrivate || safeData || (typeof window.__fwIsSafeMediaUrl === "function" && window.__fwIsSafeMediaUrl(unescUrl));
+      if (!ok) return alt ? ('[image: ' + alt + ']') : '';
+      if (!safeData) {
         const index = codeTokens.length;
         codeTokens.push('<fw-local-image data-path="' + escHtml(unescUrl) + '">' + alt + '</fw-local-image>');
         return "\u0000CODE" + index + "\u0000";
       }
-      const src = window.__fwMediaImageSource?.(unescUrl) ?? unescUrl;
-      return '<span class="fw-md-media"><img class="fw-md-img" src="' + escHtml(src) + '" alt="' + alt + '" loading="lazy" referrerpolicy="no-referrer"></span>';
+      return '<span class="fw-md-media"><img class="fw-md-img" src="' + escHtml(unescUrl) + '" alt="' + alt + '" loading="lazy" referrerpolicy="no-referrer"></span>';
     });
     // Markdown links: orbis-thread:// chips, file:// pills, and https links
     s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => {
@@ -69676,7 +69685,7 @@ function fwRecentWork(host, work) {
           if (standalone === "managed") window.fwThreadMedia?.append?.(preview, token, "Image");
           else if (standalone) window.fwThreadMedia.standalone(preview, token);
           else window.fwRenderRichText(preview, token.startsWith("[") ? "!" + token : token);
-          if (!preview.querySelector(".fw-media-thumb")) return token;
+          if (!preview.querySelector(".fw-media-thumb, .fw-media-retry, .fw-md-img")) return token;
         }
         next.set(token, preview);
         return "";
@@ -69981,6 +69990,19 @@ function fwRecentWork(host, work) {
       try {
         window.__fwRecordFinishedThread({ threadId: d.threadId, model: d.model, provider: d.provider, reply: d.reply, finishedAt: Date.now() });
       } catch (_) {}
+      const tid = String(d.threadId);
+      if (activeThreadId === tid && !tid.startsWith("t3:") && !tid.startsWith("schedule:")
+          && !tid.startsWith("adhoc_") && !tid.startsWith("t3del_") && !tid.startsWith("delegate:")
+          && tid !== "subs-console") {
+        try {
+          if (tid === MAIN_CONSOLE_ID) {
+            const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
+            if (ts && typeof loadMainHistory === "function") void loadMainHistory(ts);
+          } else if (typeof loadThread === "function") {
+            void loadThread(tid, null, null, { silent: true });
+          }
+        } catch (_) {}
+      }
     }
     try { renderMainConsoleLiveFeed(); } catch (_) {}
   });

@@ -36,6 +36,7 @@ function fixture(t, responses, bearer = true, IntersectionObserver) {
     fn();
     await settle();
   }
+  window.eval(read("thread_documents.js"));
   window.eval(read("thread_media.js").replace('import("./generated/v1-routes.js")', "window.routes"));
   const fire = (img, type) => img.dispatchEvent(new window.Event(type));
   return { window, root, media: window.fwThreadMedia, calls, signals, timers, tick, created, revoked, fire };
@@ -49,7 +50,8 @@ for (const offline of [false, true]) {
     Object.defineProperty(window.document, "currentScript", { value: window.document.createElement("script") });
     const { promise, resolve, reject } = Promise.withResolvers();
     window.routes = promise;
-    window.eval(read("thread_media.js").replace('import("./generated/v1-routes.js")', "window.routes"));
+    window.eval(read("thread_documents.js"));
+  window.eval(read("thread_media.js").replace('import("./generated/v1-routes.js")', "window.routes"));
     window.fwThreadMedia.append(root, "output/start.png", "Before");
     assert.equal(root.querySelector("img").src, "/v1/media/local?path=output%2Fstart.png");
     const slot = window.document.createElement("div");
@@ -112,7 +114,10 @@ test("indexed T3 images recover independently on an unchanged row, with a finite
   assert.equal(root.querySelector(".fw-media-retry"), null);
   assert.equal(retry.querySelector("img").src, "blob:test-1");
   fire(retry.querySelector("img"), "load");
-  assert.deepEqual(revoked, created);
+  assert.deepEqual(revoked, []);
+  root.replaceChildren();
+  await settle();
+  assert.deepEqual(revoked.sort(), created.sort());
   assert.equal(timers.size, 0);
 });
 
@@ -138,6 +143,9 @@ test("a manual retry cancels backoff and permanent failures wait for the user", 
   assert.deepEqual(calls, Array(4).fill([route, "no-store"]));
   assert.equal(created.length, 1);
   fire(image, "load");
+  assert.deepEqual(revoked, []);
+  root.replaceChildren();
+  await settle();
   assert.deepEqual(revoked, created);
 });
 
@@ -223,9 +231,12 @@ test("rows mounted after rendering can recover from a decode error during zoom",
   await tick(1000);
   const result = thumb.querySelector("img");
   fire(result, "load");
-  assert.deepEqual(revoked, created);
+  assert.deepEqual(revoked, [created[0]]);
   thumb.click();
   assert.equal(window.document.querySelector("dialog img"), result);
+  root.replaceChildren();
+  await settle();
+  assert.deepEqual(revoked, created);
 });
 
 test("Main snapshot keeps a pending fetch and decode, then resumes expired backoff only once", async t => {
@@ -246,7 +257,7 @@ test("Main snapshot keeps a pending fetch and decode, then resumes expired backo
   assert.equal(calls.length, 3);
   assert.equal(fetching.src, "blob:test-1");
   fire(decoding, "load");
-  assert.deepEqual(revoked, [decoding.src]);
+  assert.deepEqual(revoked, []);
   stream.replaceChildren(...window.__fwSavedMainConsoleHtml);
   await settle();
   assert.equal(calls.length, 4);
@@ -254,7 +265,11 @@ test("Main snapshot keeps a pending fetch and decode, then resumes expired backo
   assert.deepEqual([...root.querySelectorAll("img")].slice(0, 2), [fetching, decoding]);
   fire(fetching, "load");
   fire(root.querySelector('img[alt="retry"]'), "load");
-  assert.deepEqual(revoked, created);
+  assert.deepEqual(revoked, []);
+  window.__fwSavedMainConsoleHtml = "";
+  stream.replaceChildren();
+  await settle();
+  assert.deepEqual(revoked.sort(), created.sort());
 });
 
 test("last reader aborts in-flight work, remount ignores stale bytes and restarts without retry", async t => {
@@ -278,6 +293,9 @@ test("last reader aborts in-flight work, remount ignores stale bytes and restart
   assert.equal(created.length, 1);
   assert.equal(second.querySelector("img").src, created[0]);
   fire(second.querySelector("img"), "load");
+  assert.deepEqual(revoked, []);
+  root.remove();
+  await settle();
   assert.deepEqual(revoked, created);
 });
 
@@ -297,7 +315,10 @@ test("51 distinct visible images and a queued alias use three slots through resp
   assert.equal(new Set(calls.map(([url]) => url)).size, 51);
   assert.equal(created.length, 52);
   for (const img of root.querySelectorAll("img")) fire(img, "load");
-  assert.deepEqual(revoked, created);
+  assert.deepEqual(revoked, []);
+  root.replaceChildren();
+  await settle();
+  assert.deepEqual(revoked.sort(), created.sort());
 });
 
 test("viewport admission ignores offscreen, discarded and scrolled-away queued thumbnails", async t => {
@@ -349,6 +370,10 @@ test("Markdown, local media URLs, upload aliases and metadata share reads only w
   assert.equal(created.length, 6);
   assert.equal(root.querySelectorAll(".fw-media-download").length, 5);
   for (const img of window.document.querySelectorAll("img")) fire(img, "load");
+  assert.deepEqual(revoked, []);
+  root.replaceChildren();
+  other.remove();
+  await settle();
   assert.deepEqual(revoked.sort(), created.sort());
   for (const path of ["..%2Fsecret.png", "https%3A%2F%2Fexample.invalid%2Fa.png", "a.png&path=b.png"]) {
     assert.equal(media.append(root, "/v1/media/local?path=" + path, "bad"), false);
@@ -376,8 +401,11 @@ test("rich text accepts canonical T3 images and raw Windows percent names, keepi
   assert.deepEqual(calls.map(([path]) => path), [url, media.localMediaUrl("C:/shots/100% done.png"),
     media.localMediaUrl("C:/shots/A&B.png")]);
   assert.equal(root.querySelector("img").alt, "view");
-  assert.equal(created.length, 6);
+  assert.equal(created.length, 5);
   for (const image of root.querySelectorAll("img")) fire(image, "load");
+  assert.deepEqual(revoked, []);
+  root.replaceChildren();
+  await settle();
   assert.deepEqual(revoked.sort(), created.sort());
   for (const path of [url + "?a", url + "#a", url + "/a", url + "%2Fb", url + ".png",
     url.replace("pic_1", "_pic"), url + "a".repeat(252), "https://example.invalid" + url,
@@ -497,4 +525,195 @@ test("a delayed mount can start a queued image after Main returns without new ma
   await settle();
   assert.equal(calls.length, 4);
   assert.equal(root.querySelectorAll("img[src]").length, 4);
+});
+
+test("blob URL survives reparenting and revokes only on permanent unmount or replacement", async t => {
+  const { window, root, media, calls, created, revoked, fire } = fixture(t, [ok()]);
+  media.append(root, "output/reparent.png", "Reparent");
+  await settle();
+  const thumb = root.querySelector(".fw-media-thumb");
+  const img = thumb.querySelector("img");
+  fire(img, "load");
+  assert.deepEqual(revoked, []);
+  // Synchronous reparent (e.g. reconcile().finish() insertBefore) keeps blob and src intact.
+  const other = window.document.createElement("section");
+  window.document.body.append(other);
+  other.append(root);
+  await settle();
+  assert.deepEqual(revoked, []);
+  assert.equal(img.src, created[0]);
+  assert.equal(calls.length, 1);
+  // Retaining in Main Console snapshot while detached keeps blob alive.
+  window.__fwSavedMainConsoleHtml = [root];
+  root.remove();
+  await settle();
+  assert.deepEqual(revoked, []);
+  assert.equal(img.src, created[0]);
+  // Permanent unmount revokes the blob once.
+  window.__fwSavedMainConsoleHtml = "";
+  window.document.body.append(window.document.createElement("div"));
+  await settle();
+  assert.deepEqual(revoked, created);
+});
+
+test("ready image re-decode error triggers bounded loadPrivate retries and shows Retry after cap", async t => {
+  const { root, media, calls, created, revoked, fire } = fixture(t, [ok(), ok(), ok()]);
+  media.append(root, "output/redecode.png", "Redecode");
+  await settle();
+  const img = root.querySelector("img");
+  fire(img, "load");
+  assert.equal(created.length, 1);
+  assert.deepEqual(revoked, []);
+  // First ready re-decode failure revokes stale blob and fetches fresh bytes.
+  fire(img, "error");
+  await settle();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(revoked, [created[0]]);
+  assert.equal(img.src, created[1]);
+  fire(img, "load");
+  // Second ready re-decode failure triggers 2nd bounded retry.
+  fire(img, "error");
+  await settle();
+  assert.equal(calls.length, 3);
+  assert.deepEqual(revoked, [created[0], created[1]]);
+  fire(img, "load");
+  // Third ready re-decode failure exhausts cap and surfaces explicit Retry button.
+  fire(img, "error");
+  await settle();
+  assert.equal(calls.length, 3);
+  assert.ok(root.querySelector(".fw-media-retry"));
+});
+
+test("401 triggers one auth refresh check and retries once before failing", async t => {
+  const { window, root, media, calls, created, fire } = fixture(t, [401, ok(), 401, 401]);
+  let authChecks = 0;
+  window.__fwCheckAuthGate = async () => { authChecks++; };
+  media.append(root, "output/auth-ok.png", "AuthOK");
+  await settle();
+  assert.equal(authChecks, 1);
+  assert.equal(calls.length, 2);
+  assert.equal(created.length, 1);
+  fire(root.querySelector("img"), "load");
+  // Persistent 401 fails after single refresh retry without looping.
+  media.append(root, "output/auth-fail.png", "AuthFail");
+  await settle();
+  assert.equal(authChecks, 2);
+  assert.equal(calls.length, 4);
+  assert.ok(root.querySelector(".fw-media-retry"));
+});
+
+test("403 retries on Android WebView UA and on online reconnect with bounded backoff", async t => {
+  const { window, root, media, calls, tick, timers } = fixture(t, [403, ok()]);
+  Object.defineProperty(window.navigator, "userAgent", {
+    configurable: true, value: "Mozilla/5.0 OrbisNativeFailover",
+  });
+  media.append(root, "output/android-vpn.png", "AndroidVPN");
+  await settle();
+  assert.equal(calls.length, 1);
+  assert.equal(timers.size, 1);
+  await tick(1000);
+  assert.equal(calls.length, 2);
+  assert.equal(root.querySelector(".fw-media-retry"), null);
+
+  // Desktop 403 waits until online reconnect, then runs bounded backoff retry.
+  const desktop = fixture(t, [403, ok()]);
+  desktop.media.append(desktop.root, "output/desktop-403.png", "Desktop403");
+  await settle();
+  assert.equal(desktop.calls.length, 1);
+  assert.equal(desktop.timers.size, 0);
+  desktop.window.dispatchEvent(new desktop.window.Event("online"));
+  assert.equal(desktop.timers.size, 1);
+  await desktop.tick(1000);
+  assert.equal(desktop.calls.length, 2);
+  assert.equal(desktop.root.querySelector(".fw-media-retry"), null);
+});
+
+test("unavailable sets row.dataset.mediaFailed on .orch-entry and clears once all thumbnails are ready", async t => {
+  const { window, media, tick, fire } = fixture(t, [404, ok(), ok()]);
+  window.eval(read("thread_transcript.js"));
+  const stream = window.document.body;
+  const row = window.document.createElement("article");
+  row.className = "orch-entry";
+  row.dataset.replyId = "r1";
+  row.dataset.replyThread = "chat";
+  const rows = window.fwThreadTranscript.reconcile(stream, "chat");
+  rows.add(row, "v1");
+  rows.finish();
+  media.append(row, "output/a.png", "A");
+  media.append(row, "output/b.png", "B");
+  await settle();
+  assert.equal(row.dataset.mediaFailed, "1");
+  const next = window.fwThreadTranscript.reconcile(stream, "chat");
+  assert.equal(next.retain({ id: "r1" }, "v1"), false);
+  // Second image loading alone does not clear mediaFailed while first is failed.
+  const secondImg = row.querySelectorAll(".fw-media-thumb img")[0];
+  fire(secondImg, "load");
+  assert.equal(row.dataset.mediaFailed, "1");
+  // Once first image retries and loads, mediaFailed clears.
+  await tick(1000);
+  fire(row.querySelectorAll(".fw-media-thumb img")[0], "load");
+  assert.equal(row.dataset.mediaFailed, undefined);
+});
+
+test("T3 image_refs and attachments deduplicate via data-fw-t3-id", async t => {
+  const { root, media, calls } = fixture(t, [ok(), ok()]);
+  const t3Url = "/v1/integrations/t3/attachments/pic_dedup";
+  assert.equal(media.append(root, t3Url, "From ref"), true);
+  assert.equal(media.append(root, t3Url, "Duplicate ref"), true);
+  const added = await media.t3Attachments(root, [
+    { type: "image", id: "pic_dedup", name: "Dup" },
+    { type: "image", id: "pic_dedup", name: "Dup2" },
+    { type: "image", id: "pic_second", name: "Second" },
+  ]);
+  await settle();
+  assert.equal(added, 1);
+  const buttons = [...root.querySelectorAll("[data-fw-t3-id]")];
+  assert.deepEqual(buttons.map(b => b.dataset.fwT3Id), ["pic_dedup", "pic_second"]);
+  assert.equal(calls.length, 2);
+});
+
+test("fwPrivateFetch allows /v1/attachments and T3 draft surfaces retryable errors on 401 and 5xx", async () => {
+  const vm = require("node:vm");
+  const html = read("../index.html").replace(/\r\n/g, "\n");
+  const section = (a, b) => html.slice(html.indexOf(a), html.indexOf(b, html.indexOf(a)));
+  const { V1_ROUTES } = await import("../web/assets/generated/v1-routes.js");
+  const calls = [];
+  const win = {};
+  vm.runInNewContext(section("window.fwPrivateFetch =", "window.sendProjectPrompt ="), {
+    window: win, URL, Headers, location: { origin: "https://app.example" },
+    harnessBearer: true, harnessHeaders: () => ({ Authorization: "Bearer tok" }),
+    fetch: (path, options) => { calls.push({ path, options }); return Promise.resolve({ ok: true }); }
+  });
+  await win.fwPrivateFetch(V1_ROUTES.postAttachments, { method: "POST" });
+  assert.equal(calls[0].path, "/v1/attachments");
+  assert.equal(calls[0].options.headers.get("Authorization"), "Bearer tok");
+
+  for (const status of [401, 500, 503]) {
+    const toasts = [];
+    let authChecked = 0;
+    const ctx = vm.createContext({
+      window: {
+        V1_ROUTES,
+        __fwSyncComposerButtons() {},
+        __fwCurrentT3: () => ({ id: "t3:chat" }),
+        __fwCheckAuthGate: () => { authChecked++; },
+        fwPrivateFetch: async url => {
+          assert.equal(url, "/v1/attachments");
+          return { ok: false, status };
+        },
+      },
+      state: { attachments: [], attachmentUploads: 0 },
+      isTextLikeFile: () => false,
+      renderAttachments() {},
+      showToast: msg => toasts.push(msg),
+      URL: { createObjectURL: f => "blob:" + f.name, revokeObjectURL() {} },
+      FileReader: class { readAsDataURL() { this.result = "data:image/png;base64,iVBORw0KGgo="; this.onload(); } },
+    });
+    vm.runInContext(section("    async function ingestAttachedFiles(", "    // Composer Ask Clarifying Questions"), ctx);
+    const added = await ctx.window.fwAttachFiles([{ name: "shot.png", size: 8, type: "image/png" }]);
+    assert.equal(added, 0, "status " + status);
+    assert.equal(ctx.state.attachments.length, 0);
+    assert.match(toasts.at(-1), /retry/i);
+    if (status === 401) assert.equal(authChecked, 1);
+  }
 });

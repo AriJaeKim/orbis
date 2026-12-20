@@ -275,7 +275,6 @@
     "/api/v1": 1,
     "/v1/adhoc": 3,
     "/v1/adhoc/": 4,
-    "/v1/attachments": 1,
     "/v1/auth/": 1,
     "/v1/auto/classify": 1,
     "/v1/auto/policy": 2,

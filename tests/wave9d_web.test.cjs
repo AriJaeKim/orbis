@@ -232,7 +232,7 @@ test("connected thumbnails request private media immediately, including uploads"
   window.fwPrivateFetch = fwPrivateFetch;
   fwPrivateFetch.hasBearer = () => true;
   const released = [];
-  vm.runInNewContext(read("assets/thread_media.js"), { document, window, fwPrivateFetch,
+  vm.runInNewContext(read("assets/thread_documents.js") + "\n" + read("assets/thread_media.js"), { document, window, fwPrivateFetch,
     URL: { createObjectURL: bytes => "blob:" + bytes, revokeObjectURL: url => released.push(url) } });
   const root = document.createElement("div");
   for (const ref of ["uploads/att-one.jpg", "output/sample.jpg"]) window.fwThreadMedia.append(root, ref, "preview");
@@ -245,7 +245,7 @@ test("connected thumbnails request private media immediately, including uploads"
   }
   await new Promise(setImmediate);
   for (const image of images) { assert.equal(image.src, "blob:photo"); image.fire("load"); }
-  assert.deepEqual(released, ["blob:photo", "blob:photo"]);
+  assert.deepEqual(released, []);
   assert.equal(calls.length, 2);
 });
 
@@ -264,7 +264,7 @@ test("private media retries with a same-origin authenticated fetch and releases 
   assert.deepEqual(calls, ["/v1/media/local?path=C%3A%2Frepo%2Fa%20b.png"]);
   assert.equal(img.src, "blob:bytes");
   img.fire("load");
-  assert.deepEqual(revoked, ["blob:bytes"]);
+  assert.deepEqual(revoked, []);
 });
 
 test("agent image paths handle workspace names, relative files, and standalone paths without remote requests", () => {
@@ -381,7 +381,7 @@ test("attachment lines validate mixed paths and download from the card and zoom"
     ok: true, blob: async () => ({ type: "image/jpeg" })
   }));
   const revoked = [];
-  vm.runInNewContext(read("assets/thread_media.js"), {
+  vm.runInNewContext(read("assets/thread_documents.js") + "\n" + read("assets/thread_media.js"), {
     document, window, fwPrivateFetch, setTimeout: fn => fn(),
     URL: { createObjectURL: () => "blob:photo", revokeObjectURL: url => revoked.push(url) }
   });

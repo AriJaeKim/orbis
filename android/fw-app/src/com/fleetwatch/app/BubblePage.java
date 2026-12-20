@@ -47,4 +47,21 @@ enum BubblePage {
         String path = uri.getRawPath();
         return uri.getRawQuery() == null && (path.isEmpty() || "/".equals(path) || "/index.html".equals(path));
     }
+
+    static boolean isAllowedSubresource(String server, String candidate) {
+        if (candidate == null || !candidate.equals(candidate.trim())) return false;
+        if (ApkUpdateVerifier.isSameOrigin(server, candidate)) return true;
+        String lower = candidate.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("data:")) {
+            for (int i = 0; i < candidate.length(); i++) {
+                char c = candidate.charAt(i);
+                if (c < 0x20 || c == 0x7f) return false;
+            }
+            return true;
+        }
+        if (lower.startsWith("blob:")) {
+            return ApkUpdateVerifier.isSameOrigin(server, candidate.substring(5));
+        }
+        return false;
+    }
 }
