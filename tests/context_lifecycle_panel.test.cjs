@@ -979,8 +979,8 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
     resetLoads++; return p.endsWith("/profile") ? (prof503 ? c503 : reset409 ? c409 : baseProfile("orbis:thr-seq"))
       : p.endsWith("/health") ? (h503 ? c503 : ev409 || (prof503 && reset409) ? c409 : baseHealth("orbis:thr-seq", {pct: 10})) : baseBookmark("orbis:thr-seq", "sha-s");
   }, {activeThreadId: "orbis:thr-seq"}); await assert.rejects(() => pSeq.refresh(), /HTTP 409/);
-  const seqSave = pSeq.findAll(n => n.textContent === "Save profile")[0], seqReset = pSeq.findAll(n => n.textContent === "Reset overrides")[0];
-  const seqErr = pSeq.findAll(n => n.textContent.includes("Policy conflict"))[0];
+  const byTxt = t => pSeq.findAll(n => n.textContent.includes(t))[0], seqSave = byTxt("Save profile"), seqReset = byTxt("Reset overrides"), seqErr = byTxt("Policy conflict");
+  const seqEval = byTxt("Evaluate lifecycle"), evIn = findAll(pSeq.forms[2], n => n.tag === "input")[0], sub = f => f.listeners.submit({preventDefault() {}});
   seqReset.click(); await new Promise(r => setImmediate(r)); reset409 = false; await pSeq.refresh(); const seqSum = findAll(pSeq.forms[3], n => n.tag === "textarea")[0], loadsBefore = resetLoads;
   seqSum.value = "Keep draft"; seqSum.listeners.input(); relReset(); relReset = null; await new Promise(r => setImmediate(r)); assert.equal(seqSum.value, "Keep draft");
   assert.equal(resetLoads, loadsBefore); reset409 = true; await assert.rejects(() => pSeq.refresh(), /HTTP 409/); await assert.rejects(() => pSeq.refresh(), /HTTP 409/);
@@ -988,9 +988,9 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   prof503 = reset409 = true; await assert.rejects(() => pSeq.refresh(), /HTTP 409/); assert.equal(seqSave.disabled, true); assert.equal(seqErr.hidden, false);
   h503 = true; seqReset.click(); await new Promise(r => setTimeout(r, 0)); assert.equal(seqSave.disabled, true); assert.equal(seqReset.disabled, true);
   h503 = false; await pSeq.refresh(); assert.equal(seqSum.value, "Keep draft"); assert.equal(seqSave.disabled, false); assert.equal(seqErr.hidden, true);
-  ev409 = true; pSeq.forms[2].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r)); assert.equal(seqSave.disabled, true); assert.equal(seqReset.disabled, false);
-  ev409 = false; await pSeq.refresh(); seqSum.value = "Bm"; seqSum.listeners.input(); ev409 = true; pSeq.forms[3].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
-  assert.equal(seqSave.disabled, true); assert.equal(seqReset.disabled, false); assert.equal(seqErr.hidden, false);
+  ev409 = true; sub(pSeq.forms[2]); await new Promise(r => setImmediate(r)); assert.deepEqual([seqSave.disabled, seqReset.disabled, seqEval.disabled, evIn.disabled], [true, false, true, true]);
+  ev409 = false; await pSeq.refresh(); assert.deepEqual([seqEval.disabled, evIn.disabled], [false, false]); seqSum.value = "Bm"; seqSum.listeners.input(); ev409 = true; sub(pSeq.forms[3]);
+  await new Promise(r => setImmediate(r)); assert.deepEqual([seqSave.disabled, seqReset.disabled, seqErr.hidden, seqEval.disabled, evIn.disabled], [true, false, false, true, true]);
   bmPanel.window.__fwActiveChatThreadId = "orbis:thr-c"; bmPanel.findAll(n => n.name === "thread_key")[0].value = "orbis:thr-b"; bmPanel.forms[0].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r)); await bmPanel.refresh(); assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
   const mis = await openPanel(p => p.endsWith("/profile") ? baseProfile("orbis:thr-a")

@@ -166,12 +166,12 @@
     const evalProvider = makeInput({value: "codex"}), evalModel = makeInput({value: "gpt-6.3-astra"});
     const evalWindow = makeInput({type: "number", value: "200000"}), evalTokens = makeInput({type: "number", value: "150000"});
     const evalCache = makeSelect("cache_state", ["unknown", "warm", "cold"]);
-    const evalUnavailable = makeInput({type: "checkbox"}), evalHandoff = makeInput({type: "checkbox"});
+    const evalUnavailable = makeInput({type: "checkbox"}), evalHandoff = makeInput({type: "checkbox"}), evalBtn = el("button", "Evaluate lifecycle", "tool-btn");
     const evalForm = makeForm([
       ["Provider", evalProvider], ["Model", evalModel], ["Context window", evalWindow],
       ["Current tokens", evalTokens], ["Cache state", evalCache],
       ["Bookmark unavailable", evalUnavailable], ["Task handoff complete", evalHandoff],
-    ], el("button", "Evaluate lifecycle", "tool-btn"));
+    ], evalBtn);
     const evalOutput = el("pre", "No evaluation run yet.");
     const evalSection = makeSection("Lifecycle Dry-Run Evaluator", evalForm, evalOutput);
     // 5. Manual Bookmark, Clear, and Restore
@@ -249,8 +249,8 @@
       } catch (err) { if (seq === loadSeq && !isSwitched(activeBefore, targetKey)) surfacePolicyError(err); throw err; }
     }
     function setControlsDisabled(disabled) {
-      for (const ctrl of [...Object.values(fieldRows).map(r => r.control), saveProfileBtn, resetBtn, bookmarkSummary,
-        bookmarkGoals, bookmarkNext, saveBookmarkBtn, restoreShaInput]) ctrl.disabled = disabled;
+      for (const ctrl of [...Object.values(fieldRows).map(r => r.control), saveProfileBtn, resetBtn, evalProvider, evalModel,
+        evalWindow, evalTokens, evalCache, evalUnavailable, evalHandoff, evalBtn, bookmarkSummary, bookmarkGoals, bookmarkNext, saveBookmarkBtn, restoreShaInput]) ctrl.disabled = disabled;
       restoreBtn.disabled = disabled || bookmarkStale; syncIdleInput(disabled);
       if (disabled) clearBtn.disabled = clearLastMsg.disabled = clearHandoff.disabled = true; else updateClearAvailability();
     }
@@ -415,7 +415,7 @@
         });
       } catch (err) { if (seq === loadSeq && !isSwitched(activeBefore, targetKey) && isConflict(err)) enterConflict(err, targetKey); throw err; }
       if (typeof res.decision !== "string" || !res.decision.trim()) throw new Error("Invalid daemon evaluate response");
-      if (isSwitched(activeBefore, targetKey)) return handleSwitched("Evaluated " + targetKey + ": " + res.decision);
+      const msg = "Evaluated " + targetKey + ": " + res.decision; if (isSwitched(activeBefore, targetKey)) return handleSwitched(msg); if (seq !== loadSeq) return msg;
       const cost = res.cost_comparison || {}, reasons = Array.isArray(res.reason_codes) && res.reason_codes.length ? res.reason_codes.join(", ") : "none";
       evalOutput.textContent = [
         "decision: " + res.decision, "trigger_hit: " + String(res.trigger_hit), "next_armed: " + String(res.next_armed),
@@ -423,7 +423,7 @@
         "cost_comparison: compact=" + fmtCount(cost.compact_effective_tokens) + ", clear_restore=" + fmtCount(cost.clear_restore_effective_tokens)
           + ", savings=" + fmtCount(cost.estimated_savings_tokens) + " (" + fmtPct(cost.estimated_savings_pct) + ")",
       ].join("\n");
-      return "Evaluated " + targetKey + ": " + res.decision;
+      return msg;
     });
     onSubmit(bookmarkForm, async () => {
       requireLoaded();
