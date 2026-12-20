@@ -873,18 +873,13 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /Invalid daemon restore response/); assert.equal(bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
   restoreRes = {...baseBookmark("orbis:thr-wrong", "sha-a"), restore_prompt: "WRONG THREAD PROMPT"};
-  bmPanel.forms[5].listeners.submit({preventDefault() {}});
-  await new Promise(r => setImmediate(r));
-  assert.match(bmPanel.status(), /Invalid daemon restore response/);
-  assert.equal(bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
+  bmPanel.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.match(bmPanel.status(), /Invalid daemon restore response/); assert.equal(bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
   // Explicit expected SHA precondition mismatch & contradictory nested bookmark identity must fail closed
-  const restoreShaInp = findAll(bmPanel.forms[5], n => n.tag === "input")[0];
-  restoreShaInp.value = "sha-a";
+  const restoreShaInp = findAll(bmPanel.forms[5], n => n.tag === "input")[0]; restoreShaInp.value = "sha-a";
   restoreRes = {...baseBookmark("orbis:thr-a", "sha-b"), restore_prompt: "MISMATCHED SHA PROMPT"};
-  bmPanel.forms[5].listeners.submit({preventDefault() {}});
-  await new Promise(r => setImmediate(r));
-  assert.match(bmPanel.status(), /Invalid daemon restore response/);
-  assert.equal(bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
+  bmPanel.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.match(bmPanel.status(), /Invalid daemon restore response/); assert.equal(bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
   // Malformed nested bookmark / restore envelopes must fail closed
   restoreRes = {...baseBookmark("orbis:thr-a", "sha-a"), bookmark: {...baseBookmark("orbis:thr-wrong", "sha-wrong").bookmark}, restore_prompt: "NESTED MISMATCH PROMPT"};
   bmPanel.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
@@ -895,27 +890,22 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   // Restore succeeds -> Copy enabled; then valid clear with failed reload must invalidate committed state
   restoreRes = {...baseBookmark("orbis:thr-a", "sha-a"), restore_prompt: "VALID RESTORE PROMPT"};
   bmPanel.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
-  const copyBtn = bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0];
-  const restoreBtn = findAll(bmPanel.forms[5], n => n.tag === "button")[0];
+  const copyBtn = bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0], restoreBtn = findAll(bmPanel.forms[5], n => n.tag === "button")[0];
   assert.equal(copyBtn.disabled, false);
 
   // Wrong-thread clear fails; valid clear syncs native thread cache & invalidates committed bookmark/prompt even if reload fails
   const [lastMsgInp, handoffInp] = findAll(bmPanel.forms[4], n => n.tag === "input" || n.tag === "textarea");
-  lastMsgInp.value = "m-7"; handoffInp.value = "Done";
-  bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  lastMsgInp.value = "m-7"; handoffInp.value = "Done"; bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /Invalid daemon clear response/); assert.equal(copyBtn.disabled, false); assert.equal(clearedHooks.length, 0);
   clearRes = {schema_version: 1, thread: {id: "thr-a", messages: [{id: "h-1", role: "system", content: "Done"}], clear_events: [{handoff_message_id: "h-1"}]}};
-  failReloadAfterClear = true;
-  bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  failReloadAfterClear = true; bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /^Cleared orbis:thr-a \(reload failed:/);
   assert.equal(clearedHooks.length, 1); assert.equal(clearedHooks[0].tid, "thr-a"); assert.equal(clearedHooks[0].res.thread.id, "thr-a");
   assert.equal(copyBtn.disabled, true); assert.equal(restoreBtn.disabled, true); assert.equal(restoreShaInp.value, "");
   // Editing keyInput with trailing space must NOT re-enable restoreBtn while bookmarkStale is true
   const keyInp = bmPanel.findAll(n => n.name === "thread_key")[0];
-  keyInp.value = "orbis:thr-a "; keyInp.listeners.input();
-  assert.equal(restoreBtn.disabled, true, "trailing space on thread_key must not re-enable cleared restoreBtn");
-  keyInp.value = "orbis:thr-a"; keyInp.listeners.input();
-  assert.equal(restoreBtn.disabled, true);
+  keyInp.value = "orbis:thr-a "; keyInp.listeners.input(); assert.equal(restoreBtn.disabled, true, "trailing space on thread_key must not re-enable cleared restoreBtn");
+  keyInp.value = "orbis:thr-a"; keyInp.listeners.input(); assert.equal(restoreBtn.disabled, true);
   // Truncated GET /bookmark ({thread_key}) fails closed; explicit null bookmark keeps Restore disabled
   failReloadAfterClear = false; getBmRes = {thread_key: "orbis:thr-a"};
   await assert.rejects(() => bmPanel.refresh(), /Invalid daemon lifecycle response/); assert.equal(restoreBtn.disabled, true);
@@ -965,24 +955,34 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   bmPanel.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /Load a thread before modifying/); assert.equal(copyBtn.disabled, true);
   bmPanel.window.__fwActiveChatThreadId = "orbis:thr-a"; await bmPanel.refresh();
-  // Native thread load auto-populates clearLastMsg; health bookmark drift invalidates prompt/restore on profile save & failed restore reload
-  let hSha = "sha-a", bmSha = "sha-a", failR31Reload = false;
+  // Native load auto-populates clearLastMsg; blank-SHA newer restore keeps Restore enabled; torn/503/profile drift invalidates prompt & Restore
+  let hSha = "sha-a", bmSha = "sha-a", failR31Reload = false, failR31Bm = false, r31RestoreSha = "sha-a";
   const r31 = await openPanel((p, m) => p === "/v1/threads/thr-a" ? {thread: {id: "thr-a", messages: [{id: "m-1"}, {id: "m-42"}]}}
     : p.endsWith("/profile") ? (m === "PATCH" ? baseProfile("orbis:thr-a") : (failR31Reload ? {__status: 503, data: {error: {message: "down"}}} : baseProfile("orbis:thr-a")))
     : p.endsWith("/health") ? {...baseHealth("orbis:thr-a"), runtime: {...baseHealth("orbis:thr-a").runtime, last_bookmark_sha: hSha}}
-    : p.endsWith("/bookmark") ? baseBookmark("orbis:thr-a", bmSha)
-    : m === "POST" && p.endsWith("/restore") ? (hSha = bmSha = "sha-newer", {...baseBookmark("orbis:thr-a", "sha-a"), restore_prompt: "OBSOLETE PROMPT"}) : {}, {activeThreadId: "orbis:thr-a"});
+    : p.endsWith("/bookmark") ? (failR31Bm ? {__status: 503, data: {error: {message: "bm down"}}} : baseBookmark("orbis:thr-a", bmSha))
+    : m === "POST" && p.endsWith("/restore") ? {...baseBookmark("orbis:thr-a", r31RestoreSha), restore_prompt: "PROMPT " + r31RestoreSha} : {}, {activeThreadId: "orbis:thr-a"});
+  const r31Copy = r31.findAll(n => n.textContent === "Copy restore prompt")[0], r31Rest = findAll(r31.forms[5], n => n.tag === "button")[0], r31Sha = findAll(r31.forms[5], n => n.tag === "input")[0];
   await r31.refresh(); assert.equal(findAll(r31.forms[4], n => n.tag === "input")[0].value, "m-42");
-  failR31Reload = true; r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
-  assert.match(r31.status(), /Bookmark changed during restore.*reload failed/);
-  assert.equal(r31.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
-  assert.equal(findAll(r31.forms[5], n => n.tag === "button")[0].disabled, true);
+  // Restore newer sha-2 with blank expected_sha256 when health reports sha-2 -> Restore stays enabled
+  hSha = "sha-2"; r31RestoreSha = "sha-2"; r31Sha.value = ""; r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.equal(r31Rest.disabled, false); assert.equal(r31Copy.disabled, false);
+  // Torn refresh: health reports sha-torn while bookmark returns stale sha-2 -> invalidated
+  bmSha = "sha-2"; hSha = "sha-torn"; await r31.refresh(); assert.equal(r31Rest.disabled, true); assert.equal(r31Copy.disabled, true);
   assert.doesNotMatch(r31.findAll(n => n.tag === "p").map(n => n.textContent).join("\n"), /Restored\/current/);
-  failR31Reload = false; await r31.refresh(); assert.equal(findAll(r31.forms[5], n => n.tag === "input")[0].value, "sha-newer");
+  // Refresh cleanly to sha-torn, restore to enable Copy, then 503 bookmark + health drift -> invalidated
+  bmSha = "sha-torn"; r31RestoreSha = "sha-torn"; await r31.refresh(); r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.equal(r31Copy.disabled, false); hSha = "sha-503"; failR31Bm = true;
+  await assert.rejects(() => r31.refresh(), /bm down/); assert.equal(r31Copy.disabled, true); assert.equal(r31Rest.disabled, true);
+  // Restore drift with failed reload + post-profile-save health drift clearing enabled Copy
+  failR31Bm = false; bmSha = "sha-503"; await r31.refresh(); hSha = bmSha = "sha-newer"; r31RestoreSha = "sha-503"; failR31Reload = true;
+  r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.match(r31.status(), /Bookmark changed during restore.*reload failed/); assert.equal(r31Copy.disabled, true); assert.equal(r31Rest.disabled, true);
+  failR31Reload = false; r31RestoreSha = "sha-newer"; await r31.refresh(); assert.equal(r31Sha.value, "sha-newer");
+  r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r)); assert.equal(r31Copy.disabled, false);
   hSha = "sha-ext"; const r31Num = findAll(r31.forms[1], n => n.name === "auto_compact_threshold_pct")[0];
   r31Num.value = "75"; r31Num.listeners.input(); r31.forms[1].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
-  assert.equal(r31.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
-  assert.equal(findAll(r31.forms[5], n => n.tag === "button")[0].disabled, true);
+  assert.equal(r31Copy.disabled, true); assert.equal(r31Rest.disabled, true);
   let releaseClear; clearGate = new Promise(r => { releaseClear = r; }); lastMsgInp.value = "m-9"; handoffInp.value = "Done 3";
   bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   bmPanel.window.__fwActiveChatThreadId = "orbis:thr-b"; releaseClear(); clearGate = null; await new Promise(r => setImmediate(r));

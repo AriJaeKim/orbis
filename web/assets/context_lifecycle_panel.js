@@ -366,19 +366,21 @@
       const preserveDrafts = !reset && threadLoaded && loadedKey === targetKey;
       if (!preserveDrafts) { resetThreadState(); updateClearAvailability(); clearBtn.disabled = clearLastMsg.disabled = clearHandoff.disabled = true; }
       try {
-        const [profile, health, bookmark, nativeThread] = await Promise.all([
-          request(v1Route("getThreadsIdProfile", targetKey)),
-          request(v1Route("getThreadsIdHealth", targetKey)),
+        const [pRes, hRes, bRes, nRes] = await Promise.allSettled([
+          request(v1Route("getThreadsIdProfile", targetKey)), request(v1Route("getThreadsIdHealth", targetKey)),
           request(v1Route("getThreadsIdBookmark", targetKey)),
           current.kind === "orbis" && current.nativeId ? request(v1Route("getThreadsId", current.nativeId)).catch(() => null) : null,
         ]);
         if (seq !== loadSeq) return "Superseded load for " + targetKey;
         if (!fromForm && activeThreadId() !== liveActive) return loadAll({reset: true});
-        if (!validProfile(profile, targetKey) || !validHealth(health, targetKey) || !validBookmark(bookmark, targetKey))
-          throw new Error("Invalid daemon lifecycle response");
-        renderProfile(profile, {preserveDirty: preserveDrafts});
-        renderHealth(health, profile);
-        renderBookmark(bookmark, {skipRestoreSha: preserveDrafts && dirty.restore});
+        const hSha = hRes.status === "fulfilled" && validHealth(hRes.value, targetKey) && typeof hRes.value.runtime?.last_bookmark_sha === "string"
+          ? hRes.value.runtime.last_bookmark_sha.trim() : "";
+        const errRes = [pRes, hRes, bRes].find(r => r.status === "rejected");
+        const drift = () => hSha && loadedBookmarkSha && hSha !== loadedBookmarkSha && invalidateBookmark("Bookmark changed for " + targetKey + " · reload required.");
+        if (errRes) { drift(); throw errRes.reason; }
+        const profile = pRes.value, health = hRes.value, bookmark = bRes.value, nativeThread = nRes.status === "fulfilled" ? nRes.value : null;
+        if (!validProfile(profile, targetKey) || !validHealth(health, targetKey) || !validBookmark(bookmark, targetKey)) { drift(); throw new Error("Invalid daemon lifecycle response"); }
+        renderProfile(profile, {preserveDirty: preserveDrafts}); renderBookmark(bookmark, {skipRestoreSha: preserveDrafts && dirty.restore}); renderHealth(health, profile);
         if (current.kind === "orbis" && !(preserveDrafts && dirty.clear)) clearLastMsg.value = lastNativeMsgId(nativeThread, current.nativeId);
         threadLoaded = true; loadedKey = targetKey;
         setControlsDisabled(!keyMatches());
@@ -486,7 +488,7 @@
         catch (err) { return "Bookmark changed during restore for " + targetKey + " (reload failed: " + err.message + ")"; }
       }
       renderBookmark({...base, ...bundle, bookmark: bm, restore_state: {needs_restore: false}});
-      restorePromptBox.textContent = bundle.restore_prompt; copyPromptBtn.disabled = false;
+      restoreBtn.disabled = !keyMatches() || bookmarkStale; restorePromptBox.textContent = bundle.restore_prompt; copyPromptBtn.disabled = false;
       return msg;
     });
 
