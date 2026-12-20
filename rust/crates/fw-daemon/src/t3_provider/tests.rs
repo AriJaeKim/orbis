@@ -680,6 +680,7 @@ fn stages_enabled_user_mcp_servers_into_private_homes_and_omits_disabled() {
         fs::read_to_string(agy_guard.path().join(".gemini/config/mcp_config.json")).unwrap();
     assert!(agy_staged.contains("active-srv"));
     assert!(!agy_staged.contains("paused-srv"));
+    assert!(agy_guard.path().join(".gemini/skills/release/SKILL.md").is_file());
     assert!(agy_guard.path().join(".gemini/config/skills/release/SKILL.md").is_file());
     drop(agy_guard);
 }

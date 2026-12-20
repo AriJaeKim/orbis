@@ -78,6 +78,10 @@ fn private_homes_receive_enabled_skills_only_and_claude_excludes_ml_everywhere()
     put(&src.join("notes/references/guide.md"), "Qwen4 on Colab");
     put(&src.join("review/scripts/embedding.py"), "print(1)");
     put(&src.join("helper/scripts/check.py"), "print(2)");
+    put(&src.join("helper/scripts/__init__.py"), "print(3)");
+    put(&src.join("helper/scripts/_util.PY"), "print(4)");
+    put(&src.join("helper/guide.MD"), "Guide");
+    put(&src.join("helper/.hidden.PY"), "private");
     put(&src.join("helper/.env"), "private");
     put(&src.join("helper/auth.json"), "private");
     let mut paused = pref("paused");
@@ -94,7 +98,9 @@ fn private_homes_receive_enabled_skills_only_and_claude_excludes_ml_everywhere()
         let guard = PrivateHome::create(home, provider).unwrap();
         stage(home, &state, provider, guard.path()).unwrap();
         let mut paths = vec![native, ".agents/skills"];
-        if provider != "gemini" {
+        if provider == "gemini" {
+            paths.push(".gemini/skills");
+        } else {
             paths.push("skills");
         }
         for path in paths {
@@ -111,6 +117,10 @@ fn private_homes_receive_enabled_skills_only_and_claude_excludes_ml_everywhere()
             );
             assert!(base.join("custom-root/SKILL.md").exists());
             assert!(base.join("helper/scripts/check.py").exists());
+            assert!(base.join("helper/scripts/__init__.py").exists());
+            assert!(base.join("helper/scripts/_util.PY").exists());
+            assert!(base.join("helper/guide.MD").exists());
+            assert!(!base.join("helper/.hidden.PY").exists());
             for name in ["paused", "unlisted", "helper/.env", "helper/auth.json"] {
                 assert!(!base.join(name).exists());
             }

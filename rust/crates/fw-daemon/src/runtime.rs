@@ -78,6 +78,15 @@ pub fn run(dir: &Path, interval: Duration) -> io::Result<RunOutcome> {
     run_configured(dir, interval, RunOverrides::default())
 }
 
+fn bind_skill_state(dir: &Path, demo_mode: bool) -> io::Result<Option<crate::shared_skills::Scope>> {
+    if demo_mode || dir.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    std::env::home_dir()
+        .map(|home| crate::shared_skills::bind_state_dir(&home, dir))
+        .transpose()
+}
+
 /// Run the daemon with optional `--staging` mode and explicit `--port` override.
 pub fn run_configured(
     dir: &Path,
@@ -85,8 +94,7 @@ pub fn run_configured(
     args: RunOverrides,
 ) -> io::Result<RunOutcome> {
     let options = Options::for_run(dir, &args)?;
-    let _skill_scope = std::env::home_dir()
-        .map(|home| crate::shared_skills::bind_state_dir(&home, dir)).transpose()?;
+    let _skill_scope = bind_skill_state(dir, options.demo_mode)?;
     if !options.demo_mode && let Some(home) = std::env::home_dir() {
         crate::t3_provider::sweep_stale(&home);
     }

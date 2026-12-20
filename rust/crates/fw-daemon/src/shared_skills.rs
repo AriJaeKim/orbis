@@ -265,7 +265,7 @@ pub(crate) fn stage(home: &Path, state: &Path, provider: &str, root: &Path) -> i
     let destinations: &[&str] = match provider {
         "codex" => &[".agents/skills", ".codex/skills", "skills"],
         "claude" => &[".agents/skills", ".claude/skills", "skills"],
-        "gemini" | "agy" => &[".agents/skills", ".gemini/config/skills"],
+        "gemini" | "agy" => &[".agents/skills", ".gemini/skills", ".gemini/config/skills"],
         _ => return Err(storage::invalid("unknown skill target")),
     };
     let Some(settings) = load(&state.join("skills.json"))? else {

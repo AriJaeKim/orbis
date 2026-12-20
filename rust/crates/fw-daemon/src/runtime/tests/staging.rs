@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn demo_or_empty_dir_skips_skill_state_binding() {
+    for (dir, demo) in [("", true), ("real-state", true), ("", false)] {
+        assert!(
+            crate::runtime::bind_skill_state(std::path::Path::new(dir), demo)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn default_skills_dirs_includes_home_and_skill_dir_without_duplicates() {
     let home = PathBuf::from("example-home");
     let skill_dir = PathBuf::from("example-skill");
