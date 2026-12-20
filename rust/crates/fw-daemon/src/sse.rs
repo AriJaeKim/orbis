@@ -85,6 +85,8 @@ pub enum LiveEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         updated_at: Option<String>,
     },
+    /// Terminal advisory. Only validated peer origins may appear on the wire.
+    DaemonDraining { reason: String, peers: Vec<String> },
     /// Liveness heartbeat carrying an RFC 3339 UTC timestamp.
     Heartbeat { timestamp: String },
     /// A native harness prompt was accepted and dispatched. Never carries prompt text.
@@ -383,7 +385,7 @@ impl LiveEvent {
             Self::ThreadMessageDelta { thread_id, .. } => Some(DeltaKey::Thread(thread_id.clone())),
             Self::DelegateStateChanged { task_id, .. } => Some(DeltaKey::Delegate(task_id.clone())),
             Self::LocalReadingUpdated { .. } => Some(DeltaKey::LocalReading),
-            Self::Heartbeat { .. } => None,
+            Self::Heartbeat { .. } | Self::DaemonDraining { .. } => None,
             Self::HarnessPromptStarted { request_id, .. }
             | Self::HarnessPromptFinished { request_id, .. } => {
                 Some(DeltaKey::HarnessRequest(request_id.clone()))
@@ -396,6 +398,7 @@ impl LiveEvent {
             Self::ThreadMessageDelta { .. } => "thread",
             Self::DelegateStateChanged { .. } => "delegate",
             Self::LocalReadingUpdated { .. } => "reading",
+            Self::DaemonDraining { .. } => "daemon",
             Self::Heartbeat { .. } => "heartbeat",
             Self::HarnessPromptStarted { .. } | Self::HarnessPromptFinished { .. } => "harness",
         }
@@ -408,6 +411,7 @@ impl LiveEvent {
             Self::DelegateStateChanged { .. } => "delegate_state_changed",
             Self::LocalReadingUpdated { .. } => "local_reading_updated",
             Self::Heartbeat { .. } => "heartbeat",
+            Self::DaemonDraining { .. } => "daemon_draining",
             Self::HarnessPromptStarted { .. } => "harness_prompt_started",
             Self::HarnessPromptFinished { .. } => "harness_prompt_finished",
         }
@@ -456,6 +460,13 @@ impl LiveEvent {
                 prompt_tokens,
                 completion_tokens,
                 total_tokens,
+            },
+            Self::DaemonDraining { peers, .. } => Self::DaemonDraining {
+                reason: "shutdown".into(),
+                peers: peers.into_iter()
+                    .filter(|p| p.starts_with("https://") && crate::pairing::valid_origin(p))
+                    .take(8)
+                    .collect(),
             },
             other => other,
         }
@@ -829,6 +840,10 @@ fn truncate_oversized_event(event: LiveEvent, max_bytes: usize) -> LiveEvent {
                 "max_bytes": max_bytes,
             }),
             updated_at: updated_at.map(|ts| truncate_utf8(&ts, TRUNCATED_SHORT_FIELD_MAX_BYTES)),
+        },
+        LiveEvent::DaemonDraining { .. } => LiveEvent::DaemonDraining {
+            reason: "shutdown".into(),
+            peers: Vec::new(),
         },
         LiveEvent::Heartbeat { timestamp } => LiveEvent::Heartbeat {
             timestamp: truncate_utf8(&timestamp, TRUNCATED_SHORT_FIELD_MAX_BYTES),
@@ -1638,6 +1653,9 @@ fn stream_with_probe<W: Write>(
                 if writer.write_all(frame.as_bytes()).is_err() || writer.flush().is_err() {
                     return StreamExit::IoError;
                 }
+                if matches!(ev.event.event, LiveEvent::DaemonDraining { .. }) {
+                    return StreamExit::Shutdown;
+                }
                 last_activity = Instant::now();
             }
             Delivery::Timeout => {
@@ -1861,6 +1879,31 @@ mod tests {
             let parsed: LiveEvent = serde_json::from_str(data_json).unwrap();
             assert_eq!(parsed, event);
         }
+    }
+
+    #[test]
+    fn daemon_draining_flushes_one_terminal_frame_without_credentials() {
+        let bus = EventBus::new();
+        let mut sub = bus.subscribe(None).unwrap();
+        bus.publish(LiveEvent::DaemonDraining {
+            reason: "private detail".into(),
+            peers: vec![
+                "https://desk.example.ts.net:8444".into(),
+                "https://user:secret@peer.test".into(),
+                "https://peer.test/?token=secret".into(),
+                "http://peer.test".into(),
+            ],
+        });
+        bus.close();
+        let mut out = Vec::new();
+        let exit = stream_to_writer(&mut out, &mut sub, StreamConfig::default(), None);
+        assert_eq!(exit, StreamExit::Shutdown);
+        let text = String::from_utf8(out).unwrap();
+        let (_, data) = text.split_once("event: daemon_draining\ndata: ").unwrap();
+        let value: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(value["type"], "daemon_draining");
+        assert_eq!(value["reason"], "shutdown");
+        assert_eq!(value["peers"], json!(["https://desk.example.ts.net:8444"]));
     }
 
     #[test]

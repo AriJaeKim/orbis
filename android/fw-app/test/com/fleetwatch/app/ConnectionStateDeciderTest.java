@@ -16,7 +16,21 @@ public final class ConnectionStateDeciderTest {
         stalePageFinishDoesNotClearFailure();
         redirectedPageStillGetsTrustedFeatures();
         doubleBackExitWindow();
-        System.out.println("PASS: 10 tests, " + assertions + " assertions");
+        staleProbesCannotChangeServers();
+        System.out.println("PASS: 11 tests, " + assertions + " assertions");
+    }
+
+    private static void staleProbesCannotChangeServers() {
+        ConnectionStateDecider state = new ConnectionStateDecider();
+        long first = state.beginProbe();
+        equal(-1L, state.beginProbe());
+        state.onNavigationStarted();
+        long second = state.beginProbe();
+        equal(false, state.finishProbe(first));
+        equal(true, state.finishProbe(second));
+        equal(false, state.finishProbe(second));
+        equal(true, ConnectionStateDecider.transportFailure(ConnectionStateDecider.ERROR_TIMEOUT));
+        equal(false, ConnectionStateDecider.transportFailure(ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE));
     }
 
     private static void missingUrlOffersUrlSetup() {

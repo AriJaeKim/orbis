@@ -95,6 +95,7 @@
   function api(V1_ROUTES, fetchImpl) {
     return {
       status: (base, init) => request(V1_ROUTES.getAuthStatus, base, init, fetchImpl),
+      peers: init => request(V1_ROUTES.getPeers, "", init, fetchImpl),
       health: (base, init) => request(V1_ROUTES.getHealth, base, init, fetchImpl),
       begin: (base, init) => request(V1_ROUTES.postPairingBegin, base, init, fetchImpl),
       disconnect: (base, init) => request(V1_ROUTES.postPairingDisconnect, base, init, fetchImpl),
@@ -117,6 +118,11 @@
     const crossOrigin = () => base() !== pageOrigin();
     const needsLogin = () => ["remote-setup", "sign-in"].includes(state.status);
     const offline = () => isLoopbackHost(new URL(base()).hostname) ? "unreachable" : "remote-offline";
+
+    const failover = win.fwPeerFailover?.create({
+      win, doc, calls, serverKey: SERVER_URL_KEY,
+      enabled: () => !state.dismissed && !crossOrigin() && !win.fwDemoActive?.(),
+    });
 
     function stored() {
       for (const store of [win.sessionStorage, win.localStorage]) {
@@ -197,6 +203,8 @@
     function set(patch) {
       Object.assign(state, patch);
       render();
+      if (patch.status === "remote-offline" || patch.status === "unreachable") failover?.offline();
+      if (patch.status === "connected") failover?.refresh();
     }
 
     function finish(data) {
@@ -289,6 +297,7 @@
     async function start() {
       win.addEventListener("message", onMessage);
       if (win.fwDemoActive?.()) return set({ status: "connected" });
+      failover?.start();
       win.addEventListener("hashchange", () => {
         if (win.location.hash === "#login" && !crossOrigin() && isLoopbackHost(new URL(base()).hostname)) {
           check(false);
@@ -403,7 +412,7 @@
     }
 
     return {
-      state, os, browser, base, crossOrigin, needsLogin, requireLogin,
+      state, os, browser, base, crossOrigin, needsLogin, requireLogin, failover,
       probe, connect, disconnect, start, authHeaders, stored, render,
     };
   }

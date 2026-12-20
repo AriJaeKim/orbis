@@ -170,6 +170,7 @@
   }
 
   function render(peers) {
+    window.fwPairing?.failover?.remember(peers);
     list.replaceChildren();
     if (!peers.length) list.append(element("p", "No computers linked.", "lane-sub"));
     for (const peer of peers) {

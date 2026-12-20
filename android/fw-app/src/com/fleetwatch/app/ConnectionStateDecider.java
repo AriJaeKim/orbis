@@ -71,6 +71,36 @@ final class ConnectionStateDecider {
         }
     }
 
+    static boolean transportFailure(int code) {
+        return code == ERROR_HOST_LOOKUP || code == ERROR_CONNECT || code == ERROR_IO
+                || code == ERROR_TIMEOUT;
+    }
+
+    private volatile long probeGeneration;
+
+    boolean isCurrentProbe(long generation) {
+        return generation == probeGeneration;
+    }
+
+    private boolean probing;
+
+    long beginProbe() {
+        if (probing) return -1;
+        probing = true;
+        return ++probeGeneration;
+    }
+
+    void cancelProbe() {
+        probeGeneration++;
+        probing = false;
+    }
+
+    boolean finishProbe(long generation) {
+        if (!probing || !isCurrentProbe(generation)) return false;
+        probing = false;
+        return true;
+    }
+
     private boolean waitingForNetwork;
 
     boolean takeNetworkRetry(boolean transportAllowed) {
@@ -80,6 +110,7 @@ final class ConnectionStateDecider {
     }
 
     long onNavigationStarted() {
+        cancelProbe();
         waitingForNetwork = false;
         return ++currentNavigationId;
     }
