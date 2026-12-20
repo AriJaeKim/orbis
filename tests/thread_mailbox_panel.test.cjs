@@ -949,3 +949,24 @@ test("discards stale in-flight loadDirectory after active-thread switch and matc
     assert.equal(panel2.findAll(n => n.tag === "option" && n.value === "orbis:" + id)[0]?.dataset?.claudeBound, "true", id);
   }
 });
+
+test("prepends t3: to raw T3 IDs starting with t3: and matches Rust oPus normalization", async () => {
+  const panel = await openMailbox((path, method, body) => {
+    if (path.startsWith("/v1/threads")) {
+      return {threads: [{id: "oPus", provider: "codex", model: "gpt-6.3-astra"}], has_more: false};
+    }
+    if (path.startsWith("/v1/integrations/t3/threads")) {
+      return {threads: [{id: "t3:alpha", title: "Alpha", provider: "codex", model: "gpt-6.3-astra"}], has_more: false};
+    }
+    if (path.startsWith("/v1/delegates")) return {delegates: [], has_more: false};
+    if (path.startsWith("/v1/messages?")) return mlMsgPage("m-opus-fp", "orbis:oPus", "Approved oPus ML body");
+    if (path === "/v1/messages" && method === "POST") return {message: {id: "m-sent"}, to: body.to};
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "orbis:oPus"});
+  await panel.refresh();
+  // oPus normalizes to "o pus" in Rust (not Claude-bound) -> approved Astra binding renders ML payload
+  assert.equal(panel.findAll(n => n.textContent && n.textContent.includes("Approved oPus ML body")).length, 1);
+  // Raw T3 ID "t3:alpha" becomes "t3:t3:alpha"
+  const t3Opt = panel.findAll(n => n.tag === "option" && n.value === "t3:t3:alpha")[0];
+  assert.ok(t3Opt, "Raw T3 ID t3:alpha must be addressed as t3:t3:alpha");
+});

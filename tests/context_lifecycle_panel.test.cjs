@@ -686,3 +686,30 @@ test("tracks dirty profile fields individually across refresh and PATCHes only e
   assert.equal(panel.calls.filter(c => c.method === "PATCH").length, patchCountBefore);
   assert.match(panel.status(), /No profile changes to save/);
 });
+
+test("keeps Reset overrides enabled when GET /profile fails with 409 invalid_effective_policy", async () => {
+  let resetDone = false;
+  const panel = await openPanel((path, method, body) => {
+    if (path.endsWith("/profile") && method === "GET") {
+      if (!resetDone) throw new Error("HTTP 409 · invalid_effective_policy");
+      return baseProfile("orbis:thr-drift");
+    }
+    if (path.endsWith("/profile") && method === "PATCH") {
+      assert.deepEqual({...body}, {overrides: null});
+      resetDone = true;
+      return baseProfile("orbis:thr-drift");
+    }
+    if (path.endsWith("/health")) return baseHealth("orbis:thr-drift", {pct: 40});
+    if (path.endsWith("/bookmark")) return baseBookmark("orbis:thr-drift", "sha-ok");
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "orbis:thr-drift"});
+  await assert.rejects(() => panel.refresh(), /409/);
+  const resetBtn = panel.findAll(n => n.textContent === "Reset overrides")[0];
+  const saveBtn = panel.findAll(n => n.textContent === "Save profile")[0];
+  assert.equal(resetBtn.disabled, false, "Reset overrides must remain enabled for 409 recovery");
+  assert.equal(saveBtn.disabled, true, "Save profile remains disabled while thread is unloaded");
+  await resetBtn.click();
+  await new Promise(r => setImmediate(r));
+  assert.equal(resetDone, true);
+  assert.equal(saveBtn.disabled, false, "Panel recovers and re-enables controls after reset");
+});

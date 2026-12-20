@@ -36,8 +36,7 @@
       norm += up ? ch.toLowerCase() : ch;
       prev = ch;
     }
-    const has = s => Boolean(s) && s.split(/[^a-z]+/).some(w => CLAUDE_WORDS.has(w));
-    return has(norm) || has(str.toLowerCase());
+    return Boolean(norm) && norm.split(/[^a-z]+/).some(w => CLAUDE_WORDS.has(w));
   }
 
   function isClaudeRecipient(entry) {
@@ -332,7 +331,7 @@
         && isCompletePage(delRes, delItems, DELEGATES_CAP);
       senderMlExcluded = !profileRes || profileRes?.bindings?.ml_claude_excluded === true;
       const addEntry = (item, prefix, provider) => {
-        const addr = item.id.startsWith(prefix) ? item.id : prefix + item.id;
+        const addr = prefix === "t3:" ? prefix + item.id : (item.id.startsWith(prefix) ? item.id : prefix + item.id);
         list.push({
           address: addr,
           label: (item.title || item.id) + " (" + addr + ")",

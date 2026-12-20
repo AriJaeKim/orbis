@@ -111,7 +111,7 @@
   mount("contextLifecyclePanel", async (content, run) => {
     const { v1Route } = await import("./generated/v1-routes.js");
     let current = parseThreadKey(initialThreadKey()), latestProfile = null, latestBookmark = null;
-    let threadLoaded = false, loadedKey = null, loadedBookmarkSha = "", loadSeq = 0;
+    let threadLoaded = false, loadedKey = null, loadedBookmarkSha = "", loadSeq = 0, canResetConflict = false;
     const dirty = {bookmark: false, clear: false, restore: false}, dirtyProfile = new Set();
     const bindDirty = (group, ...nodes) => {
       const mark = () => { dirty[group] = true; };
@@ -123,11 +123,15 @@
     };
     const onSubmit = (form, fn) => form.addEventListener("submit", ev => { ev.preventDefault(); run(fn); });
     const keyMatches = () => threadLoaded && current && keyInput.value.trim() === loadedKey;
+    const resetMatches = () => canResetConflict && current && keyInput.value.trim() === loadedKey;
     const requireLoaded = () => { if (!keyMatches()) throw new Error("Load a thread before modifying lifecycle state"); };
 
     // 1. Thread key bar
     const keyInput = makeInput({name: "thread_key", value: current.key, placeholder: "orbis:main-console or t3:<id>"});
-    keyInput.addEventListener("input", () => setControlsDisabled(!keyMatches()));
+    keyInput.addEventListener("input", () => {
+      setControlsDisabled(!keyMatches());
+      if (resetMatches()) resetBtn.disabled = false;
+    });
     const keyForm = makeForm([["Thread key", keyInput]], el("button", "Load thread", "tool-btn"));
 
     // 2. Health & ML-Isolation header
@@ -224,9 +228,13 @@
       restorePromptBox.textContent = "";
       copyPromptBtn.disabled = true;
     }
+    const isConflict = err => {
+      const msg = String(err?.message || "");
+      return err?.status === 409 || /\b409\b/.test(msg) || msg.includes("invalid_effective_policy");
+    };
     function surfacePolicyError(err) {
       const msg = String(err?.message || ""), status = err?.status;
-      if (status === 409 || /\b409\b/.test(msg) || msg.includes("invalid_effective_policy")) {
+      if (isConflict(err)) {
         profileError.textContent = "Policy conflict (409 invalid_effective_policy): " + msg;
         profileError.hidden = false;
       } else if (status === 400 || /\b400\b/.test(msg) || msg.includes("invalid_")) {
@@ -235,12 +243,13 @@
       }
     }
     async function patchProfile(overrides, prefix) {
-      requireLoaded();
+      const recovering = overrides === null && resetMatches();
+      if (!recovering) requireLoaded();
       profileError.hidden = true;
       try {
-        const path = v1Route("patchThreadsIdProfile", current.key);
-        const saved = await request(path, "PATCH", {overrides});
+        const saved = await request(v1Route("patchThreadsIdProfile", current.key), "PATCH", {overrides});
         dirtyProfile.clear();
+        if (recovering) { await loadAll({reset: true}); return prefix + current.key; }
         renderProfile(saved);
         await refreshHealth(saved);
         return prefix + current.key;
@@ -250,18 +259,15 @@
       }
     }
     function setControlsDisabled(disabled) {
-      const controls = [
-        ...Object.values(fieldRows).map(r => r.control),
-        idleInput, saveProfileBtn, resetBtn,
-        bookmarkSummary, bookmarkGoals, bookmarkNext, saveBookmarkBtn,
-        restoreShaInput, restoreBtn,
-      ];
-      for (const ctrl of controls) ctrl.disabled = disabled;
+      for (const ctrl of [
+        ...Object.values(fieldRows).map(r => r.control), idleInput, saveProfileBtn, resetBtn,
+        bookmarkSummary, bookmarkGoals, bookmarkNext, saveBookmarkBtn, restoreShaInput, restoreBtn,
+      ]) ctrl.disabled = disabled;
       if (disabled) clearBtn.disabled = clearLastMsg.disabled = clearHandoff.disabled = true;
       else updateClearAvailability();
     }
     function resetThreadState() {
-      threadLoaded = false;
+      threadLoaded = canResetConflict = false;
       loadedKey = latestProfile = latestBookmark = null;
       loadedBookmarkSha = "";
       dirtyProfile.clear();
@@ -271,15 +277,9 @@
       healthSummary.textContent = "Observed context: —";
       healthWarnings.textContent = "Warnings: none";
       for (const [name] of BOOL_FIELDS) setTri(fieldRows[name].control, null);
-      for (const [name] of NUM_FIELDS) {
-        fieldRows[name].control.value = "";
-        fieldRows[name].control.placeholder = "inherit";
-      }
+      for (const [name] of NUM_FIELDS) { fieldRows[name].control.value = ""; fieldRows[name].control.placeholder = "inherit"; }
       triggerSelect.value = idleInput.value = customPathInput.value = "";
-      for (const row of Object.values(fieldRows)) {
-        row.label.dataset.overridden = "false";
-        row.tag.textContent = "";
-      }
+      for (const row of Object.values(fieldRows)) { row.label.dataset.overridden = "false"; row.tag.textContent = ""; }
       evalOutput.textContent = "No evaluation run yet.";
       bookmarkInfo.textContent = "No bookmark loaded.";
       bookmarkPreview.textContent = bookmarkSummary.value = bookmarkGoals.value = bookmarkNext.value = "";
@@ -386,7 +386,15 @@
         setControlsDisabled(keyInput.value.trim() !== targetKey);
         return "Loaded lifecycle state for " + targetKey;
       } catch (err) {
-        if (seq === loadSeq && !preserveDrafts) resetThreadState();
+        if (seq === loadSeq && !preserveDrafts) {
+          resetThreadState();
+          if (isConflict(err)) {
+            surfacePolicyError(err);
+            canResetConflict = true;
+            loadedKey = targetKey;
+            resetBtn.disabled = keyInput.value.trim() !== targetKey;
+          }
+        }
         throw err;
       }
     }
@@ -450,16 +458,10 @@
     });
     onSubmit(clearForm, async () => {
       requireLoaded();
-      if (current.kind !== "orbis" || !current.nativeId) {
-        throw new Error("Clear is only available for native orbis:* threads");
-      }
+      if (current.kind !== "orbis" || !current.nativeId) throw new Error("Clear is only available for native orbis:* threads");
       const expectedLast = clearLastMsg.value.trim(), handoff = clearHandoff.value.trim();
-      if (!expectedLast || !handoff) {
-        throw new Error("Expected last message ID and handoff summary are required");
-      }
-      if (!host.confirm("Clear native thread " + current.key + " and keep only the handoff summary?")) {
-        return "Clear canceled";
-      }
+      if (!expectedLast || !handoff) throw new Error("Expected last message ID and handoff summary are required");
+      if (!host.confirm("Clear native thread " + current.key + " and keep only the handoff summary?")) return "Clear canceled";
       await request(v1Route("postThreadsIdClear", current.nativeId), "POST", {
         expected_last_message_id: expectedLast, handoff_summary: handoff,
       });
@@ -471,13 +473,8 @@
       requireLoaded();
       const sha = restoreShaInput.value.trim();
       let bundle;
-      try {
-        bundle = await request(v1Route("postThreadsIdRestore", current.key), "POST",
-          sha ? {expected_sha256: sha} : {});
-      } catch (err) {
-        clearRestorePrompt();
-        throw err;
-      }
+      try { bundle = await request(v1Route("postThreadsIdRestore", current.key), "POST", sha ? {expected_sha256: sha} : {}); }
+      catch (err) { clearRestorePrompt(); throw err; }
       dirty.restore = false;
       if (bundle.bookmark || latestBookmark?.bookmark) {
         const nextSha = bundle.content_sha256 || bundle.bookmark?.content_sha256 || "";
