@@ -88,16 +88,11 @@ pub(super) fn assemble_thread_messages(
     // Replay the verified bookmark first, followed by retained pins and newer turns.
     // Never use a pre-clear assistant message as the source for another snapshot.
     let (bookmark, newer) = post_clear.split_at(usize::from(handoff_active));
-    let earlier = &thread.messages[..thread.messages.len() - post_clear.len()];
+    let earlier = retained_before_clear(thread, post_clear.len(), input.recorded_web);
     let mut authorized = false;
     let mut eligible: Vec<_> = bookmark
         .iter()
-        .chain(
-            earlier.iter().filter(|m| {
-                (pinned(m) || (input.recorded_web && m.role == "system"))
-                    && !m.is_handoff_snapshot()
-            }),
-        )
+        .chain(earlier)
         .chain(newer)
         .enumerate()
         .filter(|(_, m)| {
@@ -418,9 +413,8 @@ pub(super) fn assemble_thread_messages(
     );
     messages.extend(lookup);
     let restore_receipt = restore_sha.map(|sha| (sha, window));
-    if let Some(limit) = clear.as_ref().map(|plan| plan.window_tokens)
-        .or_else(|| restore_receipt.as_ref().map(|(_, window)| *window))
-    {
+    if clear.is_some() || restore_receipt.is_some() || messages.iter().any(ChatMessage::protected) {
+        let limit = clear.as_ref().map_or(window, |plan| plan.window_tokens);
         let (prefix, _) = crate::frozen_context::split_cli(&messages);
         let frozen = (prefix.len() as u64).max(input.frozen_tokens * crate::handoff_budget::BYTES_PER_TOKEN);
         let budget = crate::handoff_budget::restore_budget(limit, &prompt, frozen, 0);
@@ -455,6 +449,14 @@ pub(super) fn assemble_thread_messages(
         messages,
         action: outcome,
         clear,
+    })
+}
+
+fn retained_before_clear(
+    thread: &ThreadRecord, post_clear_len: usize, recorded_web: bool,
+) -> impl Iterator<Item = &crate::threads::ThreadMessage> {
+    thread.messages[..thread.messages.len() - post_clear_len].iter().filter(move |m| {
+        (pinned(m) || (recorded_web && m.role == "system")) && !m.is_handoff_snapshot()
     })
 }
 

@@ -141,8 +141,7 @@ impl HarnessPromptExecutor {
             let request = if let Some(policy) = auto_policy
                 && let Some(window) = {
                     let model = endpoint.selected_model(request);
-                    let provider = context_provider(&request.provider, model);
-                    let key = if provider != request.provider { provider } else { &endpoint.provider };
+                    let key = context_provider(&endpoint.provider, model);
                     policy.restore_windows.get(&(key.to_owned(), model.to_owned()))
                         .copied().or(policy.unregistered_window)
                 }
@@ -194,6 +193,11 @@ impl HarnessPromptExecutor {
                         model: resp.model,
                         latency_ms: Some(elapsed_millis_u64(started)),
                     });
+                }
+                Err(PromptError::InvalidInput(code))
+                    if request.provider == "auto" && code == "protected_context_too_large" =>
+                {
+                    context_err = Some(PromptError::InvalidInput(code));
                 }
                 Err(err @ (PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_))) => {
                     return Err(err);

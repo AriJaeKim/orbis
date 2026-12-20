@@ -441,10 +441,12 @@ pub(super) fn dispatch(
         id: active.id.clone(),
         provider: resolved.provider.clone(),
     }));
+    // A pinned quota refusal can follow a transport callback without running a model.
+    let pinned_fallback = config.is_some_and(|cfg| cfg.schedule_pinned_quota_fallback);
     let mut handoff = || {
         if !turn.dispatched {
             turn.dispatched = true;
-            if let Some(sha) = turn.deferred_restore.take()
+            if !pinned_fallback && let Some(sha) = turn.deferred_restore.take()
                 && let Some(source) = &restore
             {
                 crate::http::confirm_restore(&source.store, &source.id, &sha, now);
@@ -528,7 +530,7 @@ pub(super) fn dispatch(
             .and_then(|()| executor.execute_with_handoff(
                 resolved, trace_store, pool.map(|_| &policy), &mut handoff,
             ));
-        if config.is_some_and(|cfg| cfg.schedule_pinned_quota_fallback)
+        if pinned_fallback
             && let Err(PromptError::QuotaExhausted(ref raw)) = first
             && CliExit::parse(raw).is_none()
             && !thread_prompt_interrupted()
@@ -545,6 +547,7 @@ pub(super) fn dispatch(
                 managed,
             );
             disable_provider_in_map(&mut fallback_providers, &resolved.provider);
+            let inherited_ml = policy.ml_isolation();
             let mut policy = AutoRoutePolicy::from_stores(
                 services.auto_policy,
                 services.provider_eval,
@@ -552,6 +555,9 @@ pub(super) fn dispatch(
                 touched_paths,
                 now,
             );
+            if inherited_ml && let Some(task) = &mut policy.task {
+                task.touches_ml = Some(true);
+            }
             policy.sync_ml_isolation(toggle_state.as_ref());
             policy.managed = managed.cloned();
             let effective_risk = if policy.is_high_risk {
@@ -607,6 +613,12 @@ pub(super) fn dispatch(
             (first, Vec::new())
         }
     };
+    if pinned_fallback && exec_result.is_ok()
+        && let Some(sha) = turn.deferred_restore.take()
+        && let Some(source) = &restore
+    {
+        crate::http::confirm_restore(&source.store, &source.id, &sha, now);
+    }
     Ok(Outcome {
         result: exec_result,
         attempts: exec_attempts,
@@ -637,10 +649,16 @@ fn dispatch_classified(
         let start = Instant::now();
         let pinned = local.take();
         let mut candidate = resolved.clone();
+        let mut context_rejected = false;
         let result = (|| {
             let mut policy = restore.map(|(_, p)| p.clone());
             if let (Some((source, _)), Some(policy)) = (restore, policy.as_mut()) {
-                source.prepare_candidate(&mut candidate, policy, attempts.is_empty())?;
+                if let Err(err) = source.prepare_candidate(&mut candidate, policy, attempts.is_empty()) {
+                    // Only preparation proves these failures preceded transport.
+                    context_rejected = matches!(&err, PromptError::InvalidInput(code) if code == "protected_context_too_large")
+                        || matches!(&err, PromptError::Unavailable(code) if code == "fallback_context_unavailable");
+                    return Err(err);
+                }
                 // Scheduled alternatives must remain on the classified route.
                 if candidate.model != resolved.model {
                     return Err(PromptError::Unavailable("ml_provider_excluded".into()));
@@ -686,7 +704,7 @@ fn dispatch_classified(
         if thread_prompt_interrupted() {
             break Err(PromptError::InvalidInput("prompt_interrupted".into()));
         }
-        if !result.as_ref().is_err_and(schedule_can_fail_over) {
+        if !context_rejected && !result.as_ref().is_err_and(schedule_can_fail_over) {
             break result;
         }
         let Some(route) = alternatives.find(|r| allowed(r.provider.as_str(), &r.model)) else {

@@ -27,6 +27,14 @@ pub(crate) fn recorded_ml_context(
     }) {
         return Ok(true);
     }
+    // The short web history can omit retained pins and system instructions.
+    if retained_before_clear(thread, history.len(), true)
+        .chain(history.iter().skip(usize::from(active)))
+        .any(|m| (m.role == "system" || (pinned(m) && matches!(m.role.as_str(), "user" | "assistant")))
+            && crate::dispatch_eval::ml_isolation::marker(&redact_text(&m.content)))
+    {
+        return Ok(true);
+    }
     let Some(v) = verified.as_ref().filter(|_| effective.auto_restore_enabled
         && crate::threads::bookmark::bookmark_restore_state(&profile, verified.as_ref()).needs_restore)
     else {

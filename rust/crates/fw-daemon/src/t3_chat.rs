@@ -491,7 +491,7 @@ pub(crate) fn deliver(
         }
         let mut cmd = client(dir).map_err(|_| DeliveryError::Unavailable)?;
         cmd.args(["thread", verb, target, "-", "--json"]);
-        Ok(run(&mut cmd, input)?)
+        run(&mut cmd, input)
     })
 }
 

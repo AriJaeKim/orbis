@@ -313,7 +313,8 @@ pub(super) fn respond_api_prompt_inner<'a>(
     );
     let mut deferred = None;
     let defer = auto_route_policy.is_some() || matches!(resolved.provider.as_str(), "local" | "colab")
-        || config.is_some_and(|cfg| cfg.schedule_auto || cfg.scheduled_compute.is_some());
+        || config.is_some_and(|cfg| cfg.schedule_auto || cfg.schedule_pinned_quota_fallback
+            || cfg.scheduled_compute.is_some());
     let user_message = match prompt_recording::record_prompt(
         &admission, thread_id.as_deref(), &raw_prompt, &mut resolved, core,
         harness.is_some(), cli_arguments, config, now, recovery, turn, explicit.as_mut(),

@@ -42,13 +42,14 @@ pub(super) fn client(dir: &Path) -> std::io::Result<Command> {
     cmd.current_dir(home).env("T3CODE_HOME", home);
     Ok(cmd)
 }
-pub(super) fn run(cmd: &mut Command, input: Vec<u8>) -> std::io::Result<Vec<u8>> {
+pub(super) fn run(cmd: &mut Command, input: Vec<u8>) -> Result<Vec<u8>, super::DeliveryError> {
     use std::io::Read;
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn()
+        .map_err(|_| super::DeliveryError::Unavailable)?;
     let stdout = child.stdout.take().expect("piped stdout");
     let (tx, rx) = std::sync::mpsc::channel();
     let start = Instant::now();
@@ -82,5 +83,5 @@ pub(super) fn run(cmd: &mut Command, input: Vec<u8>) -> std::io::Result<Vec<u8>>
             }
         }
     }
-    Err(std::io::Error::other("unconfirmed delivery"))
+    Err(super::DeliveryError::Unconfirmed)
 }

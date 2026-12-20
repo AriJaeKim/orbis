@@ -285,6 +285,42 @@ fn recorded_auto_worker_places_restricted_context_on_eligible_model() {
 }
 
 #[test]
+fn recorded_auto_checks_retained_instructions_outside_the_short_history() {
+    use crate::threads::NewMessage;
+    for role in ["system", "user"] {
+        for clear in [false, true] {
+            let project = RecordedProject::new("auto", "auto");
+            {
+                let handle = project.svc.thread_store();
+                let store = handle.lock().unwrap();
+                std::fs::write(store.state_dir().join("projects.json"),
+                    br#"[{"id":"demo","name":"Demo"}]"#).unwrap();
+                let append = |role: &str, content: String, metadata| {
+                    store.append_message_with_metadata(THREAD, NewMessage {
+                        id: None, role: role.into(), content, finish_reason: None, partial: false,
+                    }, metadata, at(NOW)).unwrap();
+                };
+                append(role, "review embeddings".into(), (role == "user").then(|| json!({"pinned":true})));
+                if clear {
+                    let plan = store.get_thread(THREAD).unwrap().plan_clear("done", at(NOW)).unwrap();
+                    store.commit_auto_clear(plan).unwrap();
+                } else {
+                    append("assistant", "x".repeat(13 * 1024), None);
+                }
+            }
+            let response = project.send(FOLLOW_UP, &dispatch_status(5., 20., 40.));
+            let result = body(&response);
+            assert_eq!(response.status, 200, "{role} clear={clear}: {result}");
+            assert!(crate::runner::targets::ml_target(result["provider"].as_str().unwrap(),
+                result["model"].as_str().unwrap()), "{result}");
+            for run in project.runner.recorded_runs() {
+                project.runner.finish_success(&run.run_id, "done").unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn recorded_auto_codex_assignment_rechecks_active_clear_on_second_turn() {
     let project = RecordedProject::new("auto", "auto");
     let handle = project.svc.thread_store();

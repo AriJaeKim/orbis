@@ -76,9 +76,12 @@ pub(super) fn classify(error: NativeHarnessError) -> PromptError {
         | NativeHarnessError::HttpStatus {
             status: 401 | 403, ..
         } => PromptError::ForbiddenModel("loopback_forbidden".into()),
+        NativeHarnessError::HttpStatus { status: 413, .. } => {
+            PromptError::InvalidInput("protected_context_too_large".into())
+        }
         NativeHarnessError::InvalidConfig(_)
         | NativeHarnessError::HttpStatus {
-            status: 400 | 413 | 422,
+            status: 400 | 422,
             ..
         } => PromptError::InvalidInput("loopback_invalid_request".into()),
         NativeHarnessError::TransportIo(ref msg) => {

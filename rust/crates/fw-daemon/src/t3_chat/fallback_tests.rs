@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn refused_runtime_and_missing_cli_release_the_same_mailbox_id_for_retry() {
+    let dir = crate::storage::tests::TempDir::new("cli-spawn-retry");
+    let opts = Delivery {
+        port: 123, mode: DeliveryMode::Queue, request_id: Some("mailbox-1"),
+        recheck: None, waiting: false, retry_only: false,
+    };
+    let attempt = |available: bool| journal::once(
+        Some(dir.path()), "target", b"text".to_vec(), opts, |input| {
+            deliver_with("send", "target", input, opts, |_| Err(DeliveryError::Runtime), |bytes| {
+                if !available {
+                    return run(&mut std::process::Command::new(dir.path().join("missing-cli")), bytes);
+                }
+                Ok(json!({"threadId":"target","runId":"run","messageId":"message",
+                    "delivery":"queued","status":"queued"}).to_string().into_bytes())
+            })
+        },
+    );
+    let first = attempt(false);
+    assert_eq!(first.status, 503);
+    assert!(String::from_utf8_lossy(&first.body).contains("t3_send_unavailable"));
+    assert_eq!(attempt(true).status, 200);
+    assert!(String::from_utf8_lossy(&attempt(false).body).contains("replayed"));
+}
+
+#[test]
 fn only_explicit_runtime_refusal_can_switch_to_queue() {
     for mode in [DeliveryMode::Auto, DeliveryMode::Queue, DeliveryMode::Steer] {
         let dir = crate::storage::tests::TempDir::new("cli-fallback");

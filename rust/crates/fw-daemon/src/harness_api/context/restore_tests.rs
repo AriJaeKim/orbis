@@ -144,6 +144,39 @@ fn auto_clear_restores_once_and_newer_bookmark_is_protected() {
 }
 
 #[test]
+fn restored_snapshot_and_pin_are_rechecked_after_native_model_switch() {
+    use crate::threads::NewMessage;
+    let dir = crate::storage::tests::TempDir::new("native-window-switch");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let now = chrono::Utc::now();
+    let (_, thread) = store.append_project_output("demo", "note", "done", None).unwrap();
+    store.commit_auto_clear(thread.plan_clear("done", now).unwrap()).unwrap();
+    let policy = ContextPolicy {
+        auto_clear_enabled: false, auto_compact_enabled: false, auto_restore_enabled: true,
+        ..Default::default()
+    };
+    store.set_context_policy(policy.clone()).unwrap();
+    let assemble = |model: &str, window| {
+        let input = PromptBody {
+            target: "codex".into(), model: model.into(), model_max_tokens: Some(window),
+            ..Default::default()
+        };
+        assemble_thread_messages(&store.get_thread(&thread.id).unwrap(), None, "next".into(),
+            DEFAULT_THREAD_CONTEXT_BYTES, &input, &policy, &store, now)
+    };
+    assemble("large", 32768).unwrap().projection.unwrap().commit(&store).unwrap();
+    store.append_message_with_metadata(&thread.id, NewMessage {
+        id: None, role: "user".into(), content: "p".repeat(3000), finish_reason: None, partial: false,
+    }, Some(json!({"pinned":true})), now).unwrap();
+    let large = assemble("large", 32768).unwrap();
+    assert!(large.messages.iter().any(|m| m.verified_handoff));
+    assert!(large.messages.iter().any(|m| m.pinned));
+    let err = assemble("small", 4096).err().unwrap();
+    assert_eq!(err.status, 413);
+    assert!(String::from_utf8_lossy(&err.body).contains("protected_context_too_large"));
+}
+
+#[test]
 fn pending_bookmark_cannot_reach_claude_or_be_consumed_on_refusal() {
     use crate::threads::{ThreadKey, ThreadStore, bookmark::ThreadBookmarkSaveRequest};
     let dir = crate::storage::tests::TempDir::new("restore-exclusion");
