@@ -251,7 +251,8 @@ pub(super) fn local(dir: &File, _: &Path) -> bool {
         return false;
     };
     if n < path.len() {
-        return local_volume(&path[..=n], &mut [0; STACK_UNITS]);
+        // A mount point may need a trailing backslash before the NUL.
+        return local_volume(&path[..=n], &mut [0; STACK_UNITS + 1]);
     }
     // An insufficient buffer returns the required length including the NUL.
     if n > MAX_UNITS {
