@@ -12,7 +12,7 @@ Build the unsigned APK from the repository root with Python 3.12, `JAVA_HOME` po
 python3 -I -B -X utf8 android/fw-app/build_fw_apk.py --unsigned
 ```
 
-The output is `android/fw-app/build/fleet-watch-<version>-unsigned.apk`. The version comes from the Android builder, independently of the repository version.
+The output is `android/fw-app/build/fleet-watch-<version>-unsigned.apk`. The version comes from the repository root `VERSION` file.
 
 The [test suite](../tests/test_fw_android_app.py) runs Java and Node checks from [fw-app/test/](fw-app/test/) and [tests/fw_android/](../tests/fw_android/). With a complete SDK and JDK it also builds test APKs.
 

@@ -2,12 +2,15 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
-## [0.4.0] - 2026-12-16
+## [0.4.0] - 2026-12-20
 
-- Send a correction during a turn. For T3, choose Auto, Steer or Queue. Check an unconfirmed delivery without sending the message again.
+- Send a correction during a turn. For T3, choose Auto, Steer or Queue. Check an unconfirmed delivery without sending the message again, backed by cross-process queue locking and lock-free committed markers (`.done`).
 - Stop checks the accepted prompt ID so a delayed request cannot cancel the next turn. The interrupt API still accepts an empty request to stop the current turn.
-- Open child conversations from the subthreads tray, load earlier messages and expand long replies. Orbis reuses unchanged T3 history.
+- Open child conversations from the collapsible Subthreads tray (keeping only running subthreads inline and rolling idle/finished ones into the tray), load earlier messages and expand long replies. Orbis reuses unchanged T3 history.
 - Locally saved T3 conversations retain supported image attachments for offline reading, up to 64 images and 32 MiB per thread.
+- Hourly Account Watch over sanctioned Atom/RSS feeds with two-phase outbox handoff, durable inbox persistence, and 4-file peer stamp refresh.
+- Bounded restart continuation lineage and lifecycle events in `prompt-turns.sqlite3`, with crash-cut recovery for unwritten turns, durable replies before settlement, held restart notifications, and delegate recovery envelopes.
+- Added Gemini Helium (`Lightweight`), Astra 6.3, and Fable routing plus model catalog updates and token-mix visibility.
 - The daemon verifies execution roles before applying pacing rules. Delegated workers cannot start another worker. Task packets specify permissions and worktree requirements. Result receipts record the outcome.
 - `POST /v1/dispatch/evaluate` and the `dispatch_evaluate` MCP tool return a proposed worker, model, effort and fallback choices without starting a run. The daemon records outcomes for later routing decisions.
 - Added prompt adapters for four model families. The execution journal tracks T3 requests across retries and HTTP 502 responses.
