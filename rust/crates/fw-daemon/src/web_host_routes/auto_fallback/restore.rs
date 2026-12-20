@@ -86,10 +86,12 @@ impl RestoreSource {
         let summary = verified.bookmark.summary.trim();
         if !required.iter().any(|m| {
             m.verified_handoff
-                && (m.content.contains(&text)
+                // Assembly may append the complete digest-bearing bundle to a clear.
+                && (m.content.strip_suffix(&text)
+                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('\n'))
                     || (verified.is_summary_only()
                         && !summary.is_empty()
-                        && m.content.contains(summary)))
+                        && m.content.trim() == summary))
         }) {
             required.push(ChatMessage {
                 verified_handoff: true,

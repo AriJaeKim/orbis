@@ -264,6 +264,29 @@ fn auto_fallback_does_not_repeat_verified_clear_summary() {
 }
 
 #[test]
+fn fallback_does_not_confuse_a_summary_substring_with_the_new_bookmark() {
+    let dir = crate::storage::tests::TempDir::new("distinct-summary");
+    let (source, save) = source(&dir, 4096);
+    let mut req = request();
+    req.provider = "codex".into();
+    req.model = Some("gpt-6.3-astra".into());
+    let snapshot = ChatMessage {
+        verified_handoff: true,
+        ..ChatMessage::assistant("Do not deploy")
+    };
+    req.history = vec![snapshot.clone()];
+    save("deploy");
+    for _ in 0..2 {
+        req.history.push(ChatMessage::user("old ".repeat(3000)));
+        source.prepare(&mut req, &mut context(true).policy).unwrap();
+        assert_eq!(req.history.len(), 2);
+        assert_eq!(req.history[0], snapshot);
+        assert!(req.history[1].verified_handoff);
+        assert!(req.history[1].content.contains("Summary:\ndeploy\n"));
+    }
+}
+
+#[test]
 fn fallback_keeps_structured_bookmark_when_snapshot_mentions_summary() {
     use crate::threads::{ThreadKey, bookmark::ThreadBookmarkSaveRequest};
     let dir = crate::storage::tests::TempDir::new("structured-restore");

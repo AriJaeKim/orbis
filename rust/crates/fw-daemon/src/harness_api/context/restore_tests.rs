@@ -1,6 +1,39 @@
 use super::*;
 
 #[test]
+fn recorded_system_instruction_survives_clear_and_next_turn_only_on_web() {
+    use crate::threads::{MAIN_CONSOLE_THREAD_ID as ID, NewMessage};
+    let dir = crate::storage::tests::TempDir::new("web-system-clear");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let now = chrono::Utc::now();
+    let policy = store.context_policy().unwrap();
+    let instruction = "Keep the original branch";
+    for (role, text) in [("system", instruction), ("assistant", "Finished review")] {
+        store.append_message(ID, NewMessage {
+            id: None, role: role.into(), content: text.into(), finish_reason: None, partial: false,
+        }, now).unwrap();
+    }
+    let assemble = |recorded_web, used_tokens| {
+        let input = PromptBody {
+            target: "codex".into(), model: "gpt-6.3-astra".into(), recorded_web,
+            model_max_tokens: Some(200_000), used_tokens: Some(used_tokens),
+            ..Default::default()
+        };
+        assemble_thread_messages(
+            &store.get_thread(ID).unwrap(), None, "continue".into(),
+            DEFAULT_THREAD_CONTEXT_BYTES, &input, &policy, &store, now,
+        ).unwrap()
+    };
+    let count = |turn: &Assembly| turn.messages.iter()
+        .filter(|m| m.role == ChatRole::System && m.content == instruction).count();
+    let clearing = assemble(true, 200_001);
+    assert_eq!(count(&clearing), 1);
+    store.commit_auto_clear(clearing.clear.unwrap()).unwrap();
+    assert_eq!(count(&assemble(true, 100)), 1);
+    assert_eq!(count(&assemble(false, 100)), 0);
+}
+
+#[test]
 fn auto_clear_restores_once_and_newer_bookmark_is_protected() {
     use crate::threads::{NewMessage, ThreadKey, ThreadStore, bookmark::ThreadBookmarkSaveRequest};
     let dir = crate::storage::tests::TempDir::new("auto-restore");

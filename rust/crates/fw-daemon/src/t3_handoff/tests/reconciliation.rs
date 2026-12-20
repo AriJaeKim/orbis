@@ -54,6 +54,43 @@ fn reopen_retries_failed_profile_without_relaunch_or_duplicate_revision() {
 }
 
 #[test]
+fn archived_cached_checkpoint_refreshes_exclusion_before_takeover() {
+    let source = TempDir::new("archived-source");
+    let root = source.path();
+    let mut cached = record();
+    cached.originated_here = true;
+    persist(root, cached.clone());
+    let mut live = crate::live_routes::LiveServices::new();
+    live.bridge_userdata = Some(root.to_owned());
+    let db = rusqlite::Connection::open(root.join("statev2.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE orchestration_v2_projection_threads(thread_id, archived_at, deleted_at);
+         INSERT INTO orchestration_v2_projection_threads VALUES ('mcp:launch:example', 1, NULL);
+         CREATE TABLE orchestration_v2_projection_runs(thread_id, completed_at);
+         CREATE TABLE orchestration_v2_projection_subagents(thread_id, completed_at);",
+    ).unwrap();
+    let store = ThreadStore::open(root).unwrap();
+    let key = ThreadKey::parse("t3:mcp:launch:example").unwrap();
+    store.patch_thread_profile(
+        &key,
+        serde_json::from_value(serde_json::json!({"bindings":{"ml_claude_excluded":true}})).unwrap(),
+        chrono::Utc::now(),
+    ).unwrap();
+    assert!(!cached.checkpoint.ml_tainted);
+    let grant = runtime::drain_local(&live, root, &cached, None).unwrap();
+    assert!(grant.released() && grant.checkpoint.ml_tainted);
+    let standby = TempDir::new("archived-standby");
+    update(standby.path(), |rows| accept(rows, B, A, grant)).unwrap();
+    let received = load(standby.path()).unwrap().remove(0);
+    resume(standby.path(), &received, "project", false, |checkpoint, key| {
+        let args = launch_args("project", checkpoint, key);
+        assert_eq!(args["modelSelection"]["instanceId"], "codex");
+        assert_eq!(args["modelSelection"]["model"], crate::dispatch_eval::ASTRA_MODEL);
+        Ok("continued".into())
+    }).unwrap();
+}
+
+#[test]
 fn inherited_exclusion_survives_two_bookmarkless_takeovers() {
     let first = TempDir::new("first-takeover");
     let second = TempDir::new("second-takeover");

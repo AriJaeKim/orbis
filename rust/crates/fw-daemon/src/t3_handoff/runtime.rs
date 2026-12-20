@@ -233,6 +233,21 @@ fn drain(
     r: &Record,
     deadline: Option<Instant>,
 ) -> Result<()> {
+    let root = root(live)?;
+    if !linked(b, root, &r.standby, true) || r.released() || (deadline.is_some() && !r.stopping) {
+        return Err(NO_LINK);
+    }
+    let release = drain_local(live, root, r, deadline)?;
+    push(b, root, &release);
+    Ok(())
+}
+
+pub(super) fn drain_local(
+    live: &LiveServices,
+    root: &Path,
+    r: &Record,
+    deadline: Option<Instant>,
+) -> Result<Record> {
     let check_budget = || {
         if deadline.is_some_and(|end| Instant::now() >= end) {
             Err("t3_drain_deferred")
@@ -240,12 +255,8 @@ fn drain(
             Ok(())
         }
     };
-    let root = root(live)?;
     let c = &r.checkpoint;
-    if !linked(b, root, &r.standby, true) || r.released() || (deadline.is_some() && !r.stopping) {
-        return Err(NO_LINK);
-    }
-    if !r.stopping || r.snapshot_pending {
+    let staged = if !r.stopping || r.snapshot_pending {
         let dir = live.bridge_userdata.as_deref().ok_or(NO_T3)?;
         let mut last = transfer::checkpoint(root, dir, &c.source_node, &c.source_thread_id)
             .or_else(|| transfer::stopped(dir, &c.source_thread_id).then(|| c.clone()))
@@ -260,25 +271,32 @@ fn drain(
             current.checkpoint = last;
             current.stopping = true;
             current.snapshot_pending = false;
-            Ok(())
-        })?;
-    }
+            Ok(current.clone())
+        })?
+    } else {
+        r.clone()
+    };
     check_budget()?;
     transfer::stop(live, &c.source_thread_id)?;
     check_budget()?;
-    let release = update(root, |rows| {
+    // An archived projection only has the cached snapshot. Refresh after stop
+    // on every release attempt, including retries of an already staged drain.
+    let mut last = staged.checkpoint.clone();
+    transfer::prefer_bookmark(root, &mut last).ok_or(UNAVAILABLE)?;
+    last.sanitize()?;
+    check_budget()?;
+    update(root, |rows| {
         let current = find(rows, &c.source_node, &c.source_thread_id, c.epoch)?;
-        if !current.stopping {
+        if current != &staged {
             return Err(STALE);
         }
+        current.checkpoint = last;
         current.stopping = false;
         current.checkpoint.tombstone_target_node = Some(current.standby.clone());
         current.checkpoint.epoch = c.next()?;
         current.checkpoint.updated_at_secs = chrono::Utc::now().timestamp();
         Ok(current.clone())
-    })?;
-    push(b, root, &release);
-    Ok(())
+    })
 }
 
 fn push(b: &WorkloadBalancer, root: &Path, r: &Record) {

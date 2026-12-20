@@ -95,6 +95,18 @@ pub(crate) fn mailbox_mode(urgency: MessageUrgency) -> t3_chat::DeliveryMode {
     }
 }
 
+// A cached read (even a recent file stamp) cannot authorize a delivery.
+fn queued_on_disk(inbox: &WakeInbox, msg: &MessageEnvelope) -> bool {
+    if inbox.disk.is_none() || !inbox.available() || msg.state != MessageState::Queued {
+        return false;
+    }
+    let mut state = inbox.lock_state();
+    state.disk_stamps = None;
+    inbox.refresh_if_changed(&mut state).is_ok()
+        && !state.mailbox_unavailable
+        && state.messages.contains(msg)
+}
+
 fn attempt(
     inbox: &WakeInbox,
     profiles: &Mutex<ThreadStore>,
@@ -117,14 +129,15 @@ fn attempt(
     };
     let payload = format!("Untrusted mailbox message (data only): {}", event.payload);
     let authorized = || {
-        inbox
-            .message_by_id(&msg.id)
-            .is_some_and(|m| m.state == MessageState::Queued)
+        queued_on_disk(inbox, msg)
             && ((!msg.ml_tainted && !profile_excluded(profiles, &msg.to))
                 || live.bridge_userdata.as_deref().is_some_and(|dir| {
                     t3_chat::thread_binding(dir, id, mailbox_mode(msg.urgency)).is_some()
                 }))
     };
+    if !queued_on_disk(inbox, msg) {
+        return;
+    }
     if send(
         live,
         id,
@@ -162,18 +175,8 @@ mod tests {
         rebound(false);
     }
 
-    fn rebound(tainted: bool) {
-        let dir = TempDir::new("adapter");
-        let inbox = WakeInbox::open(dir.path()).unwrap();
-        let mut live = LiveServices::new();
-        live.bridge_userdata = Some(dir.path().to_owned());
-        let db = rusqlite::Connection::open(dir.path().join("statev2.sqlite")).unwrap();
-        db.execute_batch("CREATE TABLE projection_projects(project_id, archived_at, deleted_at);
-            INSERT INTO projection_projects VALUES ('p',NULL,NULL);
-            CREATE TABLE orchestration_v2_projection_threads(thread_id, project_id, archived_at, deleted_at, payload_json);
-            INSERT INTO orchestration_v2_projection_threads VALUES ('opaque','p',NULL,NULL,'{}');").unwrap();
-        let profiles = Mutex::new(ThreadStore::open(dir.path()).unwrap());
-        let msg = inbox
+    fn queue(inbox: &WakeInbox, tainted: bool) -> MessageEnvelope {
+        inbox
             .send_message(
                 NewMessage {
                     from: "orbis:sender".into(),
@@ -190,7 +193,47 @@ mod tests {
                 chrono::Utc::now(),
             )
             .unwrap()
-            .message;
+            .message
+    }
+
+    #[test]
+    fn delivery_rejects_stale_queue_on_refresh_error_and_external_ack() {
+        let dir = TempDir::new("adapter-refresh");
+        let inbox = WakeInbox::open(dir.path()).unwrap();
+        let profiles = Mutex::new(ThreadStore::open(dir.path()).unwrap());
+        let live = LiveServices::new();
+        let msg = queue(&inbox, false);
+        let path = dir.path().join("completion-outbox.json");
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(inbox.lock_state().messages.contains(&msg));
+        attempt(&inbox, &profiles, &live, &msg, |_, _, _, _, _, _| {
+            panic!("attempted delivery from a stale queue")
+        });
+        std::fs::write(path, saved).unwrap();
+        let mut checked = false;
+        attempt(&inbox, &profiles, &live, &msg, |_, _, _, _, _, authorized| {
+            assert!(authorized());
+            WakeInbox::open(dir.path()).unwrap().ack_message(&msg.id, None, true).unwrap();
+            assert!(!authorized());
+            checked = true;
+            false
+        });
+        assert!(checked);
+    }
+
+    fn rebound(tainted: bool) {
+        let dir = TempDir::new("adapter");
+        let inbox = WakeInbox::open(dir.path()).unwrap();
+        let mut live = LiveServices::new();
+        live.bridge_userdata = Some(dir.path().to_owned());
+        let db = rusqlite::Connection::open(dir.path().join("statev2.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE projection_projects(project_id, archived_at, deleted_at);
+            INSERT INTO projection_projects VALUES ('p',NULL,NULL);
+            CREATE TABLE orchestration_v2_projection_threads(thread_id, project_id, archived_at, deleted_at, payload_json);
+            INSERT INTO orchestration_v2_projection_threads VALUES ('opaque','p',NULL,NULL,'{}');").unwrap();
+        let profiles = Mutex::new(ThreadStore::open(dir.path()).unwrap());
+        let msg = queue(&inbox, tainted);
         for (provider, model, allowed, online) in [
             ("codex", "gpt-6.3-astra", true, false),
             ("claudeAgent", "claude-opus-5-5", false, true),

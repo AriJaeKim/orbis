@@ -131,9 +131,10 @@ pub(super) fn assemble_thread_messages(
     let mut eligible: Vec<_> = bookmark
         .iter()
         .chain(
-            earlier
-                .iter()
-                .filter(|m| pinned(m) && !m.is_handoff_snapshot()),
+            earlier.iter().filter(|m| {
+                (pinned(m) || (input.recorded_web && m.role == "system"))
+                    && !m.is_handoff_snapshot()
+            }),
         )
         .chain(newer)
         .enumerate()
