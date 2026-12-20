@@ -28215,6 +28215,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     document.querySelectorAll("#tab-fleet .fleet-subpanel").forEach((panel) => {
       panel.classList.toggle("is-active", panel.id === "fleet-" + subName);
     });
+    if (subName === "skills") void window.fwRefreshSkills?.();
     if (subName === "coach") void window.fwCoachRefreshLessons?.();
     saveLivePrefs();
   }
@@ -29042,37 +29043,24 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       });
     }
 
-    // Installed Skills (#fleet-skills, real scan of .agents/skills)
+    // Skills preferences and discovery come from /v1/skills.
     const skEl = $("fleet-skills");
     if (skEl) {
       skEl.innerHTML = "";
       const skHead = document.createElement("div");
       skHead.className = "list-row fw-section-head";
       skHead.innerHTML =
-        '<div class="list-row-main"><div class="list-row-title"><span>Installed Skills</span></div><div class="list-row-sub">' + state.skills.length + ' skill' + (state.skills.length === 1 ? '' : 's') + ' discovered</div></div>' +
+        '<div class="list-row-main"><div class="list-row-title"><span>Shared Skills</span></div></div>' +
         '<div class="fw-head-right">' +
+          '<button class="mini-btn" type="button" id="fwSkillsRefresh">Refresh</button>' +
           '<button class="mini-btn fw-json-mini-btn" type="button" data-json-subsystem="skills" title="View Skills JSON">JSON</button>' +
           '<button class="mini-btn is-accent fw-cfg-add-btn" id="fwAddCustomSkillBtn" type="button" data-custom-config-add="skills" title="Create a custom agent skill">+ New Custom Skill</button>' +
         '</div>';
       skEl.appendChild(skHead);
-      if (state.skills.length === 0) {
-        const emptySk = document.createElement("div");
-        emptySk.className = "live-empty-note";
-        emptySk.textContent = "Loading installed skills…";
-        skEl.appendChild(emptySk);
-      } else {
-        state.skills.forEach((sk) => {
-          const row = document.createElement("div");
-          row.className = "list-row";
-          row.innerHTML =
-            '<div class="list-row-main">' +
-              '<div class="list-row-title"><span class="mono">/' + escapeHtml(sk.name) + '</span></div>' +
-              '<div class="list-row-sub">' + escapeHtml(sk.desc) + '</div>' +
-            '</div>' +
-            '<span class="tag ok mono">INSTALLED</span>';
-          skEl.appendChild(row);
-        });
-      }
+      skHead.querySelector("#fwSkillsRefresh").addEventListener("click", () => window.fwRefreshSkills?.());
+      const installed = document.createElement("div");
+      installed.id = "fwSharedSkills";
+      skEl.appendChild(installed);
       const customSkillsHost = document.createElement("div");
       customSkillsHost.className = "fw-custom-cfg-section";
       customSkillsHost.setAttribute("data-custom-config-list", "skills");
@@ -29370,6 +29358,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       let total = 0;
       panel.querySelectorAll(".machine-swipe-card, .list-row").forEach((row) => {
         if (row.parentElement && row.parentElement.closest(".list-row, .machine-swipe-card")) return;
+        if (row.closest("#fwSharedSkills")) return; // Skills use the daemon switch.
         if (row.querySelector("#fleetReindexBtn")) return; // header row of the Stores list
         // Section-header rows (title + JSON / + New buttons) are never real items: no toggle, strip any stale one.
         if (row.classList.contains("list-row") && (row.querySelector(":scope > .fw-head-right, :scope > .fw-json-mini-btn") || row.classList.contains("fw-section-head"))) {
@@ -31099,7 +31088,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       });
       setN("skills", {
         label: "Skills (" + skills.length + ")",
-        desc: skills.length + " installed local skills in .agents/skills.",
+        desc: skills.length + " installed local skills across providers.",
         loadText: skills.length + " skills",
         latText: "LOCAL",
         status: "READY",
@@ -44349,13 +44338,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       enabled: m.enabled
     })));
 
-    // Real installed skills
-    state.skills = (Array.isArray(data.skills) ? data.skills : []).map((sk, i) => ({
-      id: "sk-live-" + i,
-      name: sk.name,
-      desc: sk.desc || "Installed agent skill",
-      enabled: true
-    }));
+    // Discovery alone does not authorize cross-provider sharing.
+    state.skills = (window.fwSkillCatalog?.() || (Array.isArray(data.skills) ? data.skills : []))
+      .map(sk => ({ id: sk.name, name: sk.name, desc: sk.desc, enabled: sk.enabled === true }));
 
     // Per-provider Unknown ≠ 0% fail-closed: only lock out entire mode if ALL cloud providers are unknown
     state.maximizeUsage.telemetryUnknown = computeMaxUsageProjection().telemetryUnknown;
@@ -72731,7 +72716,7 @@ function openServerOrigin(raw) {
   const SUBSYSTEMS = [
     { key: "hooks", label: "Hooks", source: "liveData.hooks (/v1/live) + hooks_toggles" },
     { key: "services", label: "Services", source: "liveData.services" },
-    { key: "skills", label: "Skills", source: "liveData.skills" },
+    { key: "skills", label: "Skills", source: "GET /v1/skills" },
     { key: "schedules", label: "Schedules", source: "GET /v1/schedules" },
     { key: "rag", label: "RAG JSONs", source: "GET /v1/rag/contents + liveData.rag" },
     { key: "safety", label: "Safety", source: "liveData.safety + local safety toggles" },
@@ -72857,21 +72842,10 @@ function openServerOrigin(raw) {
     }
 
     if (subKey === "skills") {
-      const skillsArr = (ld && Array.isArray(ld.skills)) ? ld.skills : [];
-      const customSkills = customBucket("skills");
-      notes.push("liveData.skills: " + skillsArr.length + " entries");
-      if (customSkills.length) notes.push("custom_skills: " + customSkills.length);
-      return {
-        payload: {
-          subsystem: "skills",
-          generated_at: (ld && ld.generated_at) || null,
-          count: skillsArr.length,
-          custom_count: customSkills.length,
-          skills: (ld && ld.skills) || [],
-          custom_skills: customSkills
-        },
-        notes
-      };
+      const res = await safeFetchJson("/v1/skills");
+      notes.push("/v1/skills HTTP " + res.status);
+      return { payload: { subsystem: "skills", skills: res.data?.catalog || [],
+        local_drafts: customBucket("skills") }, notes };
     }
 
     if (subKey === "schedules") {
@@ -76582,7 +76556,7 @@ function openServerOrigin(raw) {
       label: "Custom Skill",
       plural: "Custom Skills",
       jsonSubsystem: "skills",
-      supportsDaemonApi: false,
+      supportsDaemonApi: true,
       fields: [
         { key: "name", label: "Slug / Name", type: "text", required: true, mono: true, placeholder: "e.g. release-checklist" },
         { key: "description", label: "Description", type: "text", required: true, placeholder: "Short description of when agents should use this skill" },
@@ -76793,6 +76767,135 @@ function openServerOrigin(raw) {
     }
   }
 
+  // The daemon owns installed preferences and custom instructions. Old browser
+  // drafts stay local until their owner explicitly saves them.
+  let skillSnapshot = null;
+  let skillBusy = false;
+  let skillError = "";
+  function skillEntries() {
+    const drafts = readStore().skills;
+    if (!skillSnapshot) return drafts;
+    const { skills, instructions, catalog } = skillSnapshot;
+    const saved = skills.filter(s => Object.hasOwn(instructions, s.id)).map(s => ({
+      id: s.id, name: s.name, enabled: s.enabled, description: s.triggerDescription,
+      instructions: instructions[s.id], sync_target: "daemon",
+      sharing: sharingLabel(catalog.find(c => c.name === s.name.toLowerCase()))
+    }));
+    return saved.concat(drafts.filter(d => !saved.some(s => s.id === d.id)));
+  }
+
+  function sharingLabel(skill) {
+    if (!skill || !skill.enabled) return "Off";
+    return skill.providers.length ? skill.providers.join(" \u00b7 ") : "Blocked";
+  }
+
+  function renderSharedSkills() {
+    const host = document.getElementById("fwSharedSkills");
+    if (!host) return;
+    host.replaceChildren();
+    const note = document.createElement("div");
+    note.className = "list-row-sub";
+    note.textContent = skillError || (skillSnapshot
+      ? "Changes apply to new private sessions. Blocked skills failed safety or size checks."
+      : "Reading skills...");
+    host.appendChild(note);
+    for (const skill of skillSnapshot?.catalog || []) {
+      if (skill.source === "Custom") continue;
+      const row = document.createElement("div");
+      row.className = "list-row";
+      const main = document.createElement("div");
+      main.className = "list-row-main";
+      const title = document.createElement("div");
+      title.className = "list-row-title mono";
+      title.textContent = "/" + skill.name;
+      const source = document.createElement("span");
+      source.className = "tag mono";
+      source.textContent = skill.source;
+      title.appendChild(source);
+      const desc = document.createElement("div");
+      desc.className = "list-row-sub";
+      desc.textContent = skill.root + " \u00b7 " + skill.desc;
+      const badge = document.createElement("span");
+      badge.className = "tag mono" + (skill.providers.length ? " ok" : "");
+      badge.textContent = sharingLabel(skill);
+      main.append(title, desc, badge);
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "hw-toggle";
+      toggle.setAttribute("role", "switch");
+      toggle.setAttribute("aria-label", "Share " + skill.name);
+      toggle.setAttribute("aria-checked", String(skill.enabled));
+      toggle.disabled = skillBusy;
+      toggle.addEventListener("click", () => syncSkills({ name: skill.name,
+        description: skill.desc, enabled: !skill.enabled }, "installed"));
+      row.append(main, toggle);
+      host.appendChild(row);
+    }
+  }
+
+  function skillUpdate(data, entry, action) {
+    const skills = data.skills.slice();
+    const instructions = { ...data.instructions };
+    const installed = action === "installed";
+    const index = skills.findIndex(s => installed
+      ? s.name.toLowerCase() === entry.name : s.id === entry.id);
+    const previous = skills[index];
+    if (previous && installed === Object.hasOwn(instructions, previous.id)) {
+      throw new Error("Skill changed. Refresh before editing.");
+    }
+    if (action === "delete") {
+      if (previous) skills.splice(index, 1);
+      delete instructions[entry.id];
+    } else {
+      const name = previous && installed ? previous.name : entry.name;
+      const id = previous?.id || entry.id || "installed-" + Date.now().toString(36);
+      const next = { id, name, enabled: entry.enabled, path: ".agents/skills/" + name + "/SKILL.md",
+        triggerDescription: installed ? (previous?.triggerDescription ?? entry.description.replace(/\s+/g, " ")) : entry.description };
+      if (previous) skills[index] = next;
+      else skills.push(next);
+      if (!installed) instructions[id] = entry.instructions;
+    }
+    return { skills, instructions };
+  }
+
+  async function syncSkills(entry, action) {
+    if (skillBusy) return false;
+    skillBusy = true;
+    skillError = "";
+    renderSharedSkills();
+    try {
+      let reply = await apiJson("/v1/skills");
+      if (!reply.ok || !Array.isArray(reply.data?.catalog)) throw new Error("Skills unavailable. Refresh to retry.");
+      skillSnapshot = reply.data;
+      if (entry) {
+        const payload = skillUpdate(skillSnapshot, entry, action);
+        reply = await apiJson("/v1/skills", { method: "PUT",
+          headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+        if (!reply.ok || !Array.isArray(reply.data?.catalog)) {
+          throw new Error("Could not save skill. Check for duplicate names, secrets or invalid instructions.");
+        }
+        skillSnapshot = reply.data;
+        if (entry.id) {
+          const local = readStore();
+          local.skills = local.skills.filter(d => d.id !== entry.id);
+          writeStore(local);
+        }
+      }
+      return true;
+    } catch (err) {
+      skillError = err.message;
+      setFeedback(skillError, "is-err");
+      toast(skillError);
+      return false;
+    } finally {
+      skillBusy = false;
+      renderCustomConfigLists("skills");
+    }
+  }
+
+  window.fwSkillCatalog = () => skillSnapshot?.catalog;
+  window.fwRefreshSkills = () => syncSkills();
+
   function syncEnabledToggleUi(enabled) {
     const on = Boolean(enabled);
     if (dlgEnabledToggle) dlgEnabledToggle.setAttribute("aria-checked", String(on));
@@ -76900,7 +77003,7 @@ function openServerOrigin(raw) {
     if (!dlg || !DOMAIN_SCHEMAS[domainKey]) return;
     const schema = DOMAIN_SCHEMAS[domainKey];
     const store = readStore();
-    const list = store[domainKey] || [];
+    const list = domainKey === "skills" ? skillEntries() : store[domainKey] || [];
     const existing = entryId ? list.find((item) => item && item.id === entryId) || null : null;
 
     activeDomain = domainKey;
@@ -76920,7 +77023,7 @@ function openServerOrigin(raw) {
     buildFormFields(domainKey, existing);
     syncEnabledToggleUi(existing ? existing.enabled !== false : true);
     setFeedback(
-      schema.supportsDaemonApi
+      domainKey === "skills" ? "Saved in Orbis. Enable sharing for new private sessions." : schema.supportsDaemonApi
         ? "Persists to daemon POST /v1/schedules with local fallback if offline."
         : "Persists locally in fw_custom_fleet_configs_v1 & appears in View JSON.",
       ""
@@ -77037,7 +77140,7 @@ function openServerOrigin(raw) {
 
     if (activeDomain === "skills") {
       const cleanSlug = slugify(values.name);
-      if (!cleanSlug) {
+      if (!/^[a-z0-9][a-z0-9_-]*$/.test(cleanSlug)) {
         setFeedback("Slug / Name must contain letters or digits.", "is-err");
         if (activeFieldControls.name) activeFieldControls.name.focus();
         return;
@@ -77057,7 +77160,7 @@ function openServerOrigin(raw) {
 
     const enabled = Boolean(dlgEnabledToggle && dlgEnabledToggle.getAttribute("aria-checked") === "true");
     const store = readStore();
-    const list = store[activeDomain] || [];
+    const list = activeDomain === "skills" ? skillEntries() : store[activeDomain] || [];
     const existingIdx = activeEditingId ? list.findIndex((item) => item && item.id === activeEditingId) : -1;
     const existing = existingIdx >= 0 ? list[existingIdx] : null;
     const nowIso = new Date().toISOString();
@@ -77081,6 +77184,10 @@ function openServerOrigin(raw) {
     let statusMsg = "Saved locally";
     let statusTone = "is-ok";
 
+    if (activeDomain === "skills") {
+      if (await syncSkills(nextEntry, "custom")) closeModal();
+      return;
+    }
     if (schema.supportsDaemonApi && activeDomain === "hooks") {
       if (dlgSaveBtn) dlgSaveBtn.disabled = true;
       setFeedback("Saving custom hook to daemon…", "");
@@ -77182,7 +77289,7 @@ function openServerOrigin(raw) {
     const schema = DOMAIN_SCHEMAS[domainKey];
     if (!schema) return;
     const store = readStore();
-    const list = store[domainKey] || [];
+    const list = domainKey === "skills" ? skillEntries() : store[domainKey] || [];
     const idx = list.findIndex((item) => item && item.id === entryId);
     if (idx < 0) return;
 
@@ -77192,6 +77299,12 @@ function openServerOrigin(raw) {
     entry.updated_at = new Date().toISOString();
 
     let statusMsg = "Saved locally";
+    if (domainKey === "skills" && entry.sync_target !== "daemon") {
+      store.skills = list.filter(s => s.sync_target !== "daemon");
+    }
+    if (domainKey === "skills" && entry.sync_target === "daemon") {
+      return syncSkills(entry, "custom");
+    }
     if (schema.supportsDaemonApi && entry.daemon_id) {
       const res = await apiJson("/v1/schedules/" + encodeURIComponent(entry.daemon_id), {
         method: "PATCH",
@@ -77216,12 +77329,15 @@ function openServerOrigin(raw) {
     const schema = DOMAIN_SCHEMAS[domainKey];
     if (!schema) return;
     const store = readStore();
-    const list = store[domainKey] || [];
+    const list = domainKey === "skills" ? skillEntries() : store[domainKey] || [];
     const idx = list.findIndex((item) => item && item.id === entryId);
     if (idx < 0) return;
 
     const [removed] = list.splice(idx, 1);
     let statusMsg = "Deleted locally";
+    if (domainKey === "skills" && removed.sync_target === "daemon") {
+      return syncSkills(removed, "delete");
+    }
     if (schema.supportsDaemonApi && removed && removed.daemon_id) {
       const res = await apiJson("/v1/schedules/" + encodeURIComponent(removed.daemon_id), {
         method: "DELETE"
@@ -77229,7 +77345,7 @@ function openServerOrigin(raw) {
       statusMsg = res.ok ? "Deleted from daemon & local" : "Deleted locally (daemon unavailable)";
     }
 
-    store[domainKey] = list;
+    store[domainKey] = domainKey === "skills" ? list.filter(s => s.sync_target !== "daemon") : list;
     writeStore(store);
     renderCustomConfigLists(domainKey);
     toast(statusMsg + ": " + schema.titleOf(removed || {}));
@@ -77290,7 +77406,7 @@ function openServerOrigin(raw) {
 
       const sub = document.createElement("div");
       sub.className = "fw-custom-cfg-item-sub mono";
-      sub.textContent = schema.summaryOf(entry);
+      sub.textContent = schema.summaryOf(entry) + (entry.sharing ? " \u00b7 " + entry.sharing : "");
 
       main.append(top, sub);
 
@@ -77359,7 +77475,8 @@ function openServerOrigin(raw) {
     const store = readStore();
     const targets = onlyDomain && DOMAIN_SCHEMAS[onlyDomain] ? [onlyDomain] : DOMAIN_KEYS;
     targets.forEach((domainKey) => {
-      const entries = Array.isArray(store[domainKey]) ? store[domainKey] : [];
+      if (domainKey === "skills") renderSharedSkills();
+      const entries = domainKey === "skills" ? skillEntries() : store[domainKey] || [];
       document.querySelectorAll('[data-custom-config-list="' + domainKey + '"]').forEach((host) => {
         renderDomainHost(host, domainKey, entries);
       });
@@ -77393,7 +77510,7 @@ function openServerOrigin(raw) {
   if (dlgDeleteBtn) {
     dlgDeleteBtn.addEventListener("click", async () => {
       if (!activeEditingId) return;
-      await deleteCustomEntry(activeDomain, activeEditingId);
+      if (await deleteCustomEntry(activeDomain, activeEditingId) === false) return;
       closeModal();
     });
   }
@@ -77417,6 +77534,7 @@ function openServerOrigin(raw) {
     }
   });
 
+  if (document.querySelector("#fleet-skills.is-active")) void syncSkills();
   window.__fwRenderCustomConfigs = renderCustomConfigLists;
   window.__fwOpenCustomConfigModal = openCustomConfigModal;
 

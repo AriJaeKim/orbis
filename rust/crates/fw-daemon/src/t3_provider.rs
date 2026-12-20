@@ -346,6 +346,7 @@ impl Auth {
         };
         storage::atomic_private_local(&target, &bytes)?;
         crate::mcp_manager::stage_enabled_for_provider(home, provider, root)?;
+        guard.stage_skills(home)?;
         Ok(guard)
     }
 }

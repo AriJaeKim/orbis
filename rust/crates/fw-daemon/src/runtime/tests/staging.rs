@@ -11,6 +11,10 @@ fn default_skills_dirs_includes_home_and_skill_dir_without_duplicates() {
             home.join("Documents").join(".agents").join("skills"),
             home.join(".agents").join("skills"),
             skill_dir.join(".agents").join("skills"),
+            home.join(".claude/skills"),
+            home.join(".codex/skills"),
+            home.join(".gemini/skills"),
+            home.join(".gemini/config/skills"),
         ]
     );
     // Deduplicates when skill_dir == home.
@@ -20,6 +24,10 @@ fn default_skills_dirs_includes_home_and_skill_dir_without_duplicates() {
         vec![
             home.join("Documents").join(".agents").join("skills"),
             home.join(".agents").join("skills"),
+            home.join(".claude/skills"),
+            home.join(".codex/skills"),
+            home.join(".gemini/skills"),
+            home.join(".gemini/config/skills"),
         ]
     );
 }

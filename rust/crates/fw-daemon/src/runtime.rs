@@ -5,7 +5,7 @@ mod config;
 mod daemon_loop;
 mod delegate_runner;
 mod options;
-mod paths;
+pub(crate) mod paths;
 mod phone_pwa;
 mod signals;
 mod status;
@@ -85,6 +85,8 @@ pub fn run_configured(
     args: RunOverrides,
 ) -> io::Result<RunOutcome> {
     let options = Options::for_run(dir, &args)?;
+    let _skill_scope = std::env::home_dir()
+        .map(|home| crate::shared_skills::bind_state_dir(&home, dir)).transpose()?;
     if !options.demo_mode && let Some(home) = std::env::home_dir() {
         crate::t3_provider::sweep_stale(&home);
     }

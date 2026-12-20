@@ -125,6 +125,7 @@ mod slot_refill_publisher;
 pub mod sse;
 pub mod standalone_cutover_route;
 pub mod settings_handle;
+mod shared_skills;
 mod storage;
 mod execution_journal;
 pub mod store_registry;

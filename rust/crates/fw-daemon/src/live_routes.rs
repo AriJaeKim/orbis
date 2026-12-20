@@ -18,7 +18,7 @@ mod prs;
 mod rag;
 mod rag_vectors;
 mod services;
-mod workspace;
+pub(crate) mod workspace;
 
 /// Canonical versioned live snapshot route (`GET`/`HEAD`).
 pub const LIVE_PATH: &str = "/v1/live";
