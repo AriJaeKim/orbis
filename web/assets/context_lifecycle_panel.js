@@ -7,11 +7,11 @@
     ["auto_bookmark_enabled", "Auto-bookmark enabled"], ["auto_restore_enabled", "Auto-restore enabled"],
   ];
   const NUM_FIELDS = [
-    ["auto_compact_threshold_pct", "Auto-compact threshold (%)", 1, 100],
-    ["auto_compact_threshold_tokens", "Auto-compact threshold (tokens)", 1, 100000000],
+    ["auto_compact_threshold_pct", "Auto-compact threshold (%)", 50, 95],
+    ["auto_compact_threshold_tokens", "Auto-compact threshold (tokens)", 4000, 2000000],
     ["compact_rearm_pct", "Compact rearm hysteresis (%)", 0, 99],
-    ["auto_clear_threshold_pct", "Auto-clear threshold (%)", 1, 100],
-    ["auto_clear_threshold_tokens", "Auto-clear threshold (tokens)", 1, 100000000],
+    ["auto_clear_threshold_pct", "Auto-clear threshold (%)", 55, 99],
+    ["auto_clear_threshold_tokens", "Auto-clear threshold (tokens)", 4000, 2000000],
   ];
   const CLEAR_TRIGGERS = [
     ["", "Inherit"], ["after_task_handoff", "After task handoff"], ["at_95_full", "At 95% full"],

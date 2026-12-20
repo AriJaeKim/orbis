@@ -288,84 +288,48 @@ test("makeNode enforces read-only dataset getter matching browser DOM", () => {
   assert.equal(node.dataset.claudeBound, "true");
 });
 
-test("ml_claude_excluded non-Claude recipient is not mislabeled Claude-bound and can receive ml_tainted messages", async () => {
+test("ml_claude_excluded non-Claude delegate is not mislabeled Claude-bound and can receive ml_tainted messages", async () => {
   const panel = await openMailbox((path, method, body) => {
-    if (path.startsWith("/v1/threads?view=summary")) {
-      return {
-        schema_version: 1,
-        threads: [
-          {id: "codex-ml", title: "Codex ML", provider: "codex", model: "gpt-6.3-astra", ml_claude_excluded: true},
-          {id: "opus-review", title: "Opus Review", provider: "claude", model: "claude-opus-5-5"},
-        ],
-      };
+    if (path.startsWith("/v1/delegates")) {
+      return {schema_version: 1, delegates: [{id: "codex-ml", provider: "codex", model: "gpt-6.3-astra", ml_claude_excluded: true}], has_more: false};
     }
-    const dir = defaultDirectory(path);
-    if (dir) return dir;
-    if (path.startsWith("/v1/messages?")) {
-      return {schema_version: 1, messages: [], latest_sequence: 0, discarded_through: 0, next_since: 0, has_more: false};
-    }
+    const dir = defaultDirectory(path); if (dir) return dir;
+    if (path.startsWith("/v1/messages?")) return {schema_version: 1, messages: [], latest_sequence: 0, discarded_through: 0, next_since: 0, has_more: false};
     if (path === "/v1/messages" && method === "POST") {
-      assert.equal(body.to, "orbis:codex-ml");
-      assert.equal(body.ml_tainted, true);
+      assert.equal(body.to, "delegate:codex-ml"); assert.equal(body.ml_tainted, true);
       return {schema_version: 1, message: {id: "msg-ml-ok", state: "queued"}};
     }
     throw new Error("Unexpected: " + method + " " + path);
   });
   await panel.refresh();
-
-  const select = panel.findAll(n => n.name === "recipient_select")[0];
-  const mlOpt = select.children.find(o => o.value === "orbis:codex-ml");
-  assert.ok(mlOpt);
-  assert.equal(mlOpt.dataset.claudeBound, "false");
-  assert.doesNotMatch(mlOpt.textContent, /Claude-bound/);
-
-  const mlToggle = panel.findAll(n => n.name === "ml_tainted")[0];
-  mlToggle.checked = true;
-  mlToggle.listeners.change();
-  assert.equal(mlOpt.disabled, false);
-
-  select.value = "orbis:codex-ml";
-  panel.findAll(n => n.name === "subject")[0].value = "ML metrics";
-  panel.findAll(n => n.name === "body")[0].value = "Eval loss dropped";
-  panel.forms[1].listeners.submit({preventDefault() {}});
-  await new Promise(r => setImmediate(r));
+  const select = panel.findAll(n => n.name === "recipient_select")[0], mlOpt = select.children.find(o => o.value === "delegate:codex-ml");
+  assert.ok(mlOpt); assert.equal(mlOpt.dataset.claudeBound, "false"); assert.doesNotMatch(mlOpt.textContent, /Claude-bound/);
+  const mlToggle = panel.findAll(n => n.name === "ml_tainted")[0]; mlToggle.checked = true; mlToggle.listeners.change();
+  assert.equal(mlOpt.disabled, false); select.value = "delegate:codex-ml";
+  panel.findAll(n => n.name === "subject")[0].value = "ML metrics"; panel.findAll(n => n.name === "body")[0].value = "Eval loss dropped";
+  panel.forms[1].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.equal(panel.status(), "Sent msg-ml-ok");
 });
 
 test("withholds ml_tainted payloads fail-closed when directory lookup fails or active binding is unverified", async () => {
   const taintedPage = () => ({
     schema_version: 1, latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
-    messages: [{
-      id: "msg-secret", seq: 1, ts: "2026-12-20T00:00:00Z", from: "orbis:codex-main", to: "orbis:codex-main",
-      kind: "handoff", urgency: "steer", subject: "Secret RAG Corpus", body: "Private weights payload",
-      ml_tainted: true, state: "queued",
-    }],
+    messages: [{id: "msg-secret", seq: 1, ts: "2026-12-20T00:00:00Z", from: "orbis:codex-main", to: "orbis:codex-main", kind: "handoff", urgency: "steer", subject: "Secret RAG Corpus", body: "Private weights payload", ml_tainted: true, state: "queued"}],
   });
-  // 1) Directory lookup fails
   const failedDirPanel = await openMailbox(path => {
     if (path.startsWith("/v1/threads?view=summary")) throw new Error("HTTP 503 · unavailable");
-    const dir = defaultDirectory(path);
-    if (dir) return dir;
+    const dir = defaultDirectory(path); if (dir) return dir;
     if (path.startsWith("/v1/messages?")) return taintedPage();
     throw new Error("Unexpected: " + path);
   }, {activeThreadId: "codex-main"});
   await failedDirPanel.refresh();
   const failedText = failedDirPanel.findAll(() => true).map(n => n.textContent).join("\n");
-  assert.doesNotMatch(failedText, /Secret RAG Corpus/);
-  assert.doesNotMatch(failedText, /Private weights payload/);
+  assert.doesNotMatch(failedText, /Secret RAG Corpus/); assert.doesNotMatch(failedText, /Private weights payload/);
   assert.match(failedText, /ML-tainted payload withheld/);
-
-  // 2) Active thread is unverified (not in directory)
-  const unverifiedPanel = await openMailbox(path => {
-    const dir = defaultDirectory(path);
-    if (dir) return dir;
-    if (path.startsWith("/v1/messages?")) return taintedPage();
-    throw new Error("Unexpected: " + path);
-  }, {activeThreadId: "mystery-thread"});
+  const unverifiedPanel = await openMailbox(path => defaultDirectory(path) || (path.startsWith("/v1/messages?") ? taintedPage() : null), {activeThreadId: "mystery-thread"});
   await unverifiedPanel.refresh();
   const unverifiedText = unverifiedPanel.findAll(() => true).map(n => n.textContent).join("\n");
-  assert.doesNotMatch(unverifiedText, /Secret RAG Corpus/);
-  assert.match(unverifiedText, /ML-tainted payload withheld/);
+  assert.doesNotMatch(unverifiedText, /Secret RAG Corpus/); assert.match(unverifiedText, /ML-tainted payload withheld/);
 });
 
 test("clears rendered ml_tainted rows immediately when active thread switches to Claude-bound thread", async () => {
@@ -996,4 +960,32 @@ test("enforces active namespace, fails closed on numeric directory ID, and retri
   await p3.findAll(n => n.textContent.startsWith("Load next"))[0].click();
   assert.equal(p3.findAll(n => n.tag === "li").length, 64); assert.equal(p3.findAll(n => n.name === "ml_tainted")[0].checked, true);
   assert.ok(p3.findAll(n => n.textContent?.includes("#65 m-65")).length >= 1);
+});
+
+test("fails closed on null/missing/non-array dir, re-verifies on filter/next, and detects seq reset to 0", async () => {
+  for (const bad of [[{id: "codex-main", provider: "codex", model: "gpt-6.3-astra"}, {id: null}], [{id: "codex-main", provider: "codex", model: "gpt-6.3-astra"}, {}], 123]) {
+    let broken = false;
+    const p = await openMailbox((path) => (path.startsWith("/v1/threads") ? {threads: broken ? bad : [{id: "codex-main", provider: "codex", model: "gpt-6.3-astra"}], has_more: false} : dirStub(path))
+      || (path.startsWith("/v1/messages?") ? mlMsgPage("m-b", "orbis:codex-main", "BadDir secret") : null), {activeThreadId: "orbis:codex-main"});
+    await p.refresh(); assert.equal(p.findAll(n => n.textContent?.includes("BadDir secret")).length, 1);
+    broken = true; await p.refresh(); assert.equal(p.findAll(n => n.textContent?.includes("BadDir secret")).length, 0);
+  }
+  let flipped = false;
+  const pf = await openMailbox((path) => dirStub(path, {threads: [flipped ? {id: "codex-main", provider: "claude", model: "claude-opus-5-5"} : {id: "codex-main", provider: "codex", model: "gpt-6.3-astra"}]})
+    || (path.startsWith("/v1/messages?") ? {...mlMsgPage("m-f", "orbis:codex-main", "Rebind secret"), has_more: true} : null), {activeThreadId: "orbis:codex-main"});
+  await pf.refresh(); assert.equal(pf.findAll(n => n.textContent?.includes("Rebind secret")).length, 1);
+  flipped = true; await pf.findAll(n => n.textContent.startsWith("Load next"))[0].click();
+  assert.equal(pf.findAll(n => n.textContent?.includes("Rebind secret")).length, 0);
+  pf.forms[0].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.equal(pf.findAll(n => n.textContent?.includes("Rebind secret")).length, 0);
+  let reset = false, msgs = Array.from({length: 64}, (_, i) => cleanMsg(i + 1));
+  const pr = await openMailbox((path) => dirStub(path, {threads: twoThreads}) || (path.startsWith("/v1/messages?") ? (() => {
+    const q = new URLSearchParams(path.split("?")[1]), since = Number(q.get("since") || "0"), lim = Number(q.get("limit") || "50");
+    if (lim === 1 && !reset) { reset = true; msgs = []; return {messages: [], next_since: 0, has_more: false, discarded_through: 0, latest_sequence: 0}; }
+    const sl = msgs.filter(m => m.seq > since).slice(0, lim), nxt = sl.length ? sl[sl.length - 1].seq : since;
+    return {messages: sl, next_since: nxt, has_more: msgs.some(m => m.seq > nxt), discarded_through: 0, latest_sequence: msgs.length};
+  })() : null), {activeThreadId: "orbis:codex-main"});
+  await pr.refresh(); await pr.findAll(n => n.textContent === "Reply")[0].click();
+  await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click();
+  assert.equal(pr.findAll(n => n.tag === "li").length, 0); assert.equal(pr.findAll(n => n.name === "ml_tainted")[0].checked, true);
 });

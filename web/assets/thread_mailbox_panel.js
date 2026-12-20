@@ -113,7 +113,7 @@
 
     const inboxSummary = el("p", "No mailbox messages loaded.");
     const discardedNotice = el("p", "", "setting-desc"); discardedNotice.hidden = true;
-    const inboxList = el("ol"), nextBtn = button("Load next " + PAGE_LIMIT, () => run(loadPage));
+    const inboxList = el("ol"), nextBtn = button("Load next " + PAGE_LIMIT, () => run(() => verifyAndLoad("next")));
     nextBtn.disabled = true;
 
     // 2. Composer
@@ -299,8 +299,7 @@
         && isCompletePage(delRes, delItems, DELEGATES_CAP);
       const nextSenderExcluded = !profileRes || profileRes?.bindings?.ml_claude_excluded === true;
       const addEntry = (item, prefix, provider) => {
-        if (typeof item.id !== "string") { verified = false; return; }
-        if (!item.id) return;
+        if (!item || typeof item.id !== "string" || !item.id.trim()) { verified = false; return; }
         const addr = prefix === "t3:" ? prefix + item.id : (item.id.startsWith(prefix) ? item.id : prefix + item.id);
         list.push({
           address: addr, label: (item.title || item.id) + " (" + addr + ")",
@@ -308,9 +307,9 @@
           claude_bound: item.claude_bound === true, ml_claude_excluded: item.ml_claude_excluded === true,
         });
       };
-      for (const t of threadsRes?.threads || []) if (t?.id != null && t.source !== "t3" && t.source !== "delegate") addEntry(t, "orbis:");
-      for (const t of t3Res?.threads || []) if (t?.id != null) addEntry(t, "t3:");
-      for (const d of delItems || []) if (d?.id != null) addEntry({...d, title: ""}, "delegate:");
+      for (const t of Array.isArray(threadsRes?.threads) ? threadsRes.threads : []) if (!t || (t.source !== "t3" && t.source !== "delegate")) addEntry(t, "orbis:");
+      for (const t of Array.isArray(t3Res?.threads) ? t3Res.threads : []) addEntry(t, "t3:");
+      for (const d of Array.isArray(delItems) ? delItems : []) addEntry(d ? {...d, title: ""} : d, "delegate:");
       senderMlExcluded = nextSenderExcluded; recipients = list; renderRecipients(); directoryVerified = verified;
       return true;
     }
@@ -377,7 +376,7 @@
       const gen = viewGen, active = lastActiveThreadId, reconcile = reconcileTo !== null;
       let nextSince = reconcile ? 0 : cursor, data = null, seenDisc = null, seenLatest = 0, retries = 0, pages = 0;
       const collected = [];
-      const hasDrift = (d, l) => (seenDisc !== null && d > seenDisc) || (seenLatest > 0 && l > 0 && l !== seenLatest);
+      const hasDrift = (d, l) => (seenDisc !== null && d > seenDisc) || (seenLatest > 0 && l !== seenLatest);
       try {
         do {
           data = await request(V1_ROUTES.getMessages + "?" + msgQuery(nextSince, PAGE_LIMIT));
@@ -386,7 +385,7 @@
             throw new Error("Invalid mailbox page");
           }
           const disc = Number(data.discarded_through) || 0, latest = Number(data.latest_sequence) || 0;
-          if (!reconcile && cursor > 0 && (disc > lastDiscarded || (latest > 0 && lastLatest > 0 && latest !== lastLatest) || replyToInput.value.trim())) {
+          if (!reconcile && cursor > 0 && (disc > lastDiscarded || (lastLatest > 0 && latest !== lastLatest) || replyToInput.value.trim())) {
             return await loadPage(data.next_since);
           }
           if (reconcile && pages > 0 && hasDrift(disc, latest)) {
@@ -427,7 +426,7 @@
 
     filterForm.addEventListener("submit", event => {
       event.preventDefault();
-      run(() => { toFilter = toFilterInput.value.trim(); includeRefused = refusedToggle.checked; invalidateInbox(); return loadPage(); });
+      run(() => { toFilter = toFilterInput.value.trim(); includeRefused = refusedToggle.checked; invalidateInbox(); return verifyAndLoad("next"); });
     });
 
     if (typeof host.addEventListener === "function") host.addEventListener(
@@ -472,8 +471,7 @@
       });
     });
 
-    updateByteCounter();
-    return async () => {
+    async function verifyAndLoad(mode) {
       const wasClaudeView = isClaudeBoundView();
       if (currentActiveThreadId() !== lastActiveThreadId) invalidateInbox(null, true);
       if (!(await loadDirectory()) || currentActiveThreadId() !== lastActiveThreadId) {
@@ -481,8 +479,11 @@
         return "Mailbox view changed; discarded stale refresh";
       }
       const prevCursor = cursor;
-      if (cursor > 0 && isClaudeBoundView() !== wasClaudeView) { invalidateInbox(); return loadPage(0); }
-      return loadPage(prevCursor);
-    };
+      if (prevCursor > 0 && isClaudeBoundView() !== wasClaudeView) { invalidateInbox(); return loadPage(0); }
+      return loadPage(mode === "refresh" ? prevCursor : null);
+    }
+
+    updateByteCounter();
+    return () => verifyAndLoad("refresh");
   });
 })(window);
