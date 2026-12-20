@@ -52,9 +52,10 @@
   }
 
   function isCompletePage(res, items, cap) {
-    if (!res || !Array.isArray(items) || (res.has_more != null && res.has_more !== false)) return false;
-    if (res.next_cursor != null && String(res.next_cursor).trim() !== "") return false;
-    if (res.next_offset != null && String(res.next_offset).trim() !== "") return false;
+    if (!res || typeof res !== "object" || Array.isArray(res) || !Array.isArray(items)) return false;
+    if (res.has_more !== undefined && res.has_more !== false) return false;
+    if (res.next_cursor !== undefined && res.next_cursor !== null && (typeof res.next_cursor !== "string" || res.next_cursor.trim() !== "")) return false;
+    if (res.next_offset !== undefined && res.next_offset !== null) return false;
     return !(items.length >= cap && res.has_more !== false);
   }
 
@@ -231,10 +232,11 @@
         } : entry);
       }
       for (const entry of recipientMap.values()) {
+        if (entry.address.includes("%")) continue;
         const claude = isClaudeRecipient(entry), opt = el("option", entry.label + (claude ? " [Claude-bound]" : ""));
         opt.value = entry.address; opt.dataset.claudeBound = claude ? "true" : "false"; recipientSelect.append(opt);
       }
-      if (prev && recipientMap.has(prev)) recipientSelect.value = prev;
+      if (prev && !prev.includes("%") && recipientMap.has(prev)) recipientSelect.value = prev;
       syncRecipientRestrictions();
     }
 
@@ -345,18 +347,15 @@
       const replyBtn = button("Reply", () => {
         replyToInput.value = msg.id;
         const sender = String(msg.from || "").trim();
-        if (sender && recipientMap.has(sender)) {
-          recipientSelect.value = sender;
-          customToInput.value = "";
-        } else {
-          recipientSelect.value = "";
-          customToInput.value = sender;
-        }
+        if (sender && !sender.includes("%") && recipientMap.has(sender)) {
+          recipientSelect.value = sender; customToInput.value = "";
+        } else { recipientSelect.value = ""; customToInput.value = sender; }
         syncReplyTaint();
       });
       const ackBtn = button("Acknowledge", () => run(async () => {
         const acked = await request(v1Route("postMessagesIdAck", msg.id), "POST", {});
-        const state = acked?.message?.state || "acked";
+        const m = acked?.message, state = typeof m?.state === "string" ? m.state.trim() : "";
+        if (!m || typeof m !== "object" || m.id !== msg.id || !state) throw new Error("Invalid daemon acknowledgement response");
         msg.state = state; stateBadge.textContent = "[" + state + "]"; ackBtn.disabled = true;
         return "Acknowledged " + msg.id + " (" + state + ")";
       }));
@@ -472,9 +471,11 @@
           refusalNotice.textContent = "Delivery refused (" + code + ") · scrubbed receipt " + rid;
           refusalNotice.hidden = false; return "Refused: " + code + " (" + rid + ")";
         }
+        const sentId = typeof outcome.data?.message?.id === "string" ? outcome.data.message.id.trim() : "";
+        if (!sentId) throw new Error("Invalid daemon send response");
         subjectInput.value = bodyInput.value = replyToInput.value = refsInput.value = customToInput.value = "";
         replyMlTainted = false; updateByteCounter(); syncRecipientRestrictions();
-        return "Sent " + (outcome.data?.message?.id || "message");
+        return "Sent " + sentId;
       });
     });
 

@@ -111,7 +111,8 @@
 
   mount("contextLifecyclePanel", async (content, run) => {
     const { v1Route } = await import("./generated/v1-routes.js");
-    const initSel = initialThreadSelection();
+    const activeThreadId = () => typeof host.__fwActiveChatThreadId === "string" ? host.__fwActiveChatThreadId.trim() : "";
+    let lastActiveId = activeThreadId(), initSel = initialThreadSelection();
     let current = initSel.parsed, latestProfile = null, latestBookmark = null;
     let threadLoaded = false, loadedKey = null, loadedBookmarkSha = "", loadSeq = 0, canResetConflict = false;
     const dirty = {bookmark: false, clear: false, restore: false}, dirtyProfile = new Set();
@@ -271,15 +272,10 @@
       else updateClearAvailability();
     }
     function resetThreadState() {
-      threadLoaded = canResetConflict = false;
-      loadedKey = latestProfile = latestBookmark = null;
-      loadedBookmarkSha = "";
-      dirtyProfile.clear();
-      dirty.bookmark = dirty.clear = dirty.restore = false;
-      profileError.hidden = mlBadge.hidden = idleInput.hidden = true;
-      clearRestorePrompt();
-      healthSummary.textContent = "Observed context: —";
-      healthWarnings.textContent = "Warnings: none";
+      threadLoaded = canResetConflict = false; loadedKey = latestProfile = latestBookmark = null; loadedBookmarkSha = "";
+      dirtyProfile.clear(); dirty.bookmark = dirty.clear = dirty.restore = false;
+      profileError.hidden = mlBadge.hidden = idleInput.hidden = true; clearRestorePrompt();
+      healthSummary.textContent = "Observed context: —"; healthWarnings.textContent = "Warnings: none";
       for (const [name] of BOOL_FIELDS) setTri(fieldRows[name].control, null);
       for (const [name] of NUM_FIELDS) { fieldRows[name].control.value = ""; fieldRows[name].control.placeholder = "inherit"; }
       triggerSelect.value = idleInput.value = customPathInput.value = "";
@@ -361,7 +357,11 @@
     async function refreshHealth(profile = latestProfile) {
       const health = await request(v1Route("getThreadsIdHealth", current.key)); renderHealth(health, profile); return health;
     }
-    async function loadAll({reset = false} = {}) {
+    async function loadAll({reset = false, fromForm = false} = {}) {
+      const liveActive = activeThreadId();
+      if (!fromForm && liveActive !== lastActiveId) {
+        lastActiveId = liveActive; initSel = initialThreadSelection(); current = initSel.parsed; keyInput.value = initSel.raw; resetThreadState();
+      }
       if (!current) {
         resetThreadState();
         if (initSel.error && keyInput.value.trim() === initSel.raw) {
@@ -406,7 +406,7 @@
       resetThreadState();
       current = parseThreadKey(keyInput.value);
       keyInput.value = current.key;
-      return loadAll({reset: true});
+      return loadAll({reset: true, fromForm: true});
     });
     onSubmit(profileForm, () => {
       requireLoaded();

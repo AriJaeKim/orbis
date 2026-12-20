@@ -100,7 +100,7 @@ async function openPanel(respond, opts = {}) {
   const refresh = await setup(content, run);
   const forms = findAll(content, n => n.tag === "form");
   return {
-    content, calls, refresh, confirmCalls,
+    content, calls, refresh, confirmCalls, window,
     privateFetchCalls: () => privateFetchCalls,
     copied: () => copied,
     status: () => status,
@@ -786,4 +786,23 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   panel.forms[0].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r));
   assert.equal(panel.findAll(n => n.textContent === "Save profile")[0].disabled, false);
+  // Cached panel reopened after switching active thread to unsupported %3A child must not query previous thread
+  let mainCalls = 0;
+  const cached = await openPanel((path) => {
+    if (path.includes("main-console")) {
+      mainCalls++;
+      return {__status: 409, data: {error: {code: "invalid_effective_policy", message: "drift"}}};
+    }
+    throw new Error("Unexpected request: " + path);
+  }, {activeThreadId: "orbis:main-console"});
+  await assert.rejects(() => cached.refresh(), /409/);
+  const resetBtn = cached.findAll(n => n.textContent === "Reset overrides")[0];
+  assert.equal(resetBtn.disabled, false);
+  const beforeSwitch = mainCalls;
+  cached.window.__fwActiveChatThreadId = unsupported;
+  const msg2 = await cached.refresh();
+  assert.match(msg2, /Unsupported thread key/);
+  assert.equal(mainCalls, beforeSwitch, "must not re-query main-console after switching to unsupported child");
+  assert.equal(cached.findAll(n => n.name === "thread_key")[0].value, unsupported);
+  assert.equal(resetBtn.disabled, true, "Reset overrides must be disabled after switching to unsupported child");
 });

@@ -13,33 +13,19 @@ function makeNode(tag, text) {
   const self = {
     tag, textContent: text ?? "", value: "", checked: false, disabled: false, hidden: false,
     name: "", placeholder: "", children: [], listeners: {}, parent: null,
-    append(...items) {
-      for (const item of items) {
-        if (typeof item === "string") continue;
-        item.parent = self;
-        self.children.push(item);
-      }
-    },
-    replaceChildren(...items) {
-      self.children.length = 0;
-      self.append(...items);
-    },
+    append(...items) { for (const item of items) { if (typeof item === "string") continue; item.parent = self; self.children.push(item); } },
+    replaceChildren(...items) { self.children.length = 0; self.append(...items); },
     addEventListener(type, handler) { self.listeners[type] = handler; },
   };
   Object.defineProperty(self, "dataset", { get() { return _dataset; }, enumerable: true });
   return self;
 }
-
 function findAll(root, pred, out = []) {
   if (pred(root)) out.push(root);
   for (const child of root.children || []) findAll(child, pred, out);
   return out;
 }
-
-async function loadRoutesModule() {
-  const b64 = Buffer.from(generatedRoutes, "utf8").toString("base64");
-  return import("data:text/javascript;base64," + b64);
-}
+const loadRoutesModule = () => import("data:text/javascript;base64," + Buffer.from(generatedRoutes, "utf8").toString("base64"));
 
 async function openMailbox(respond, opts = {}) {
   const routesMod = await loadRoutesModule();
@@ -941,8 +927,9 @@ test("enforces active namespace, fails closed on numeric directory ID, and retri
 test("fails closed on malformed dir, re-verifies filter/next, detects seq reset, and recovers after 503", async () => {
   const ok = {id: "codex-main", provider: "codex", model: "gpt-6.3-astra"};
   for (const bad of [[ok, {id: null}], [ok, {}], [ok, {id: "   "}], [ok, {id: null, source: "t3"}], 123,
-    {threads: [ok], has_more: "true"}, {threads: [ok], has_more: 1}, {prof: {thread_key: "orbis:codex-main", bindings: {ml_claude_excluded: true}}},
-    {prof: null}, {prof: {}}, {prof: []}, {prof: {thread_key: "orbis:codex-main", bindings: {ml_claude_excluded: "true"}}},
+    {threads: [ok], has_more: "true"}, {threads: [ok], has_more: 1}, {threads: [ok], has_more: null}, {threads: [ok], has_more: false, next_cursor: []},
+    {prof: {thread_key: "orbis:codex-main", bindings: {ml_claude_excluded: true}}}, {prof: null}, {prof: {}}, {prof: []},
+    {prof: {thread_key: "orbis:codex-main", bindings: {ml_claude_excluded: "true"}}},
     {prof: {thread_key: "orbis:wrong", bindings: {ml_claude_excluded: false}}}]) {
     let broken = false; const isProf = Boolean(bad && typeof bad === "object" && "prof" in bad);
     const p = await openMailbox((path) => (broken && isProf && path.includes("codex-main/profile")
@@ -962,13 +949,19 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
     }
   }
   const pctId = "thread:delegated-task:command%3A1";
-  const pPct = await openMailbox((path) => (path.includes("main-console/profile") ? {bindings: {ml_claude_excluded: "true"}}
-    : dirStub(path, {t3: [{id: pctId, provider: "codex", model: "gpt-6.3-astra"}]})
+  const pPct = await openMailbox((path, method) => (path.includes("main-console/profile") ? {bindings: {ml_claude_excluded: "true"}}
+    : method === "POST" ? {} : dirStub(path, {t3: [{id: pctId, provider: "codex", model: "gpt-6.3-astra"}]})
       || (path.startsWith("/v1/messages?") ? {schema_version: 1, latest_sequence: 2, discarded_through: 0, next_since: 2, has_more: false,
         messages: [cleanMsg(1), {...mlMsgPage("m-pct", "t3:" + pctId, "Pct secret").messages[0], seq: 2}]} : null)), {activeThreadId: "t3:" + pctId});
   await pPct.refresh(); assert.equal(pPct.findAll(n => n.tag === "li").length, 2);
+  assert.equal(pPct.findAll(n => n.tag === "option" && n.value?.includes("%")).length, 0);
   assert.equal(pPct.findAll(n => n.textContent?.includes("Pct secret")).length, 0);
   assert.equal(pPct.findAll(n => n.textContent?.includes("Sender ML-Isolated"))[0].hidden, false);
+  const ackBtn = pPct.findAll(n => n.textContent === "Acknowledge")[0]; await ackBtn.click(); assert.equal(ackBtn.disabled, false);
+  assert.match(pPct.status(), /Invalid daemon acknowledgement response/);
+  pPct.findAll(n => n.name === "custom_to")[0].value = "delegate:codex-ml"; pPct.findAll(n => n.name === "subject")[0].value = "KeepDraft";
+  pPct.findAll(n => n.name === "body")[0].value = "KeepBody"; pPct.forms[1].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.equal(pPct.findAll(n => n.name === "body")[0].value, "KeepBody"); assert.match(pPct.status(), /Invalid daemon send response/);
   for (const viaFilter of [false, true]) {
     let flipped = false, rel = null;
     const pf = await openMailbox((path) => (flipped && path.includes("main-console/profile")
