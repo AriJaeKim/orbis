@@ -523,6 +523,7 @@ test("image alone enables Main Console Send once its upload is ready", () => {
 });
 
 test("photo intake holds Send until upload finishes and reports a rejected image", async () => {
+  const { V1_ROUTES } = await import("../web/assets/generated/v1-routes.js");
   let finish;
   const alerts = [];
   const ctx = nativeChat((url, request) => {
@@ -530,6 +531,7 @@ test("photo intake holds Send until upload finishes and reports a rejected image
     assert.equal(JSON.parse(request.body).data_url, "data:image/png;base64,iVBORw0KGgo=");
     return new Promise(resolve => { finish = resolve; });
   });
+  ctx.window.V1_ROUTES = V1_ROUTES;
   Object.assign(ctx, {
     state: { attachments: [], attachmentUploads: 0 },
     showToast: message => alerts.push(message),
@@ -555,8 +557,10 @@ test("photo intake holds Send until upload finishes and reports a rejected image
 });
 
 test("photo chips appear before upload, stay in order and respect removal", async () => {
+  const { V1_ROUTES } = await import("../web/assets/generated/v1-routes.js");
   const uploads = [], released = [], paints = [];
   const ctx = nativeChat(() => new Promise(resolve => uploads.push(resolve)));
+  ctx.window.V1_ROUTES = V1_ROUTES;
   Object.assign(ctx, {
     state: { attachments: [], attachmentUploads: 0 },
     showToast() {}, isTextLikeFile: () => false,

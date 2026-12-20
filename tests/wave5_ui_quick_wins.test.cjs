@@ -21,9 +21,10 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 
 // Runs the real attachment intake against a stub upload route.
 async function attach(file, upload, dataUrl = "data:image/jpeg;base64," + "A".repeat(200)) {
+  const { V1_ROUTES } = await import("../web/assets/generated/v1-routes.js");
   const toasts = [], bodies = [], released = [];
   const ctx = vm.createContext({
-    window: { __fwSyncComposerButtons() {} },
+    window: { __fwSyncComposerButtons() {}, V1_ROUTES },
     state: { attachments: [], attachmentUploads: 0 },
     isTextLikeFile: () => false,
     renderAttachments() {},

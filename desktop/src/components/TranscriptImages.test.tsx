@@ -8,7 +8,8 @@ import { MANAGED_UPLOAD_PREFIX } from "../daemonMedia";
 import { V1_ROUTES } from "../generated/v1-client";
 import { imageSources } from "../transcriptImagePaths";
 import { ChatMessageContent } from "./ChatMessageContent";
-import { TranscriptImages } from "./TranscriptImages";
+import { clearTranscriptImageCache, TranscriptImages } from "./TranscriptImages";
+import { indexedImages } from "../threadTranscript";
 
 vi.mock("../daemonThreads", () => ({ readDaemonImage: vi.fn() }));
 const read = vi.mocked(readDaemonImage);
@@ -17,6 +18,8 @@ const disclosure = { disclosureKey: "one", streaming: false, hidden: false, togg
 
 afterEach(() => {
   cleanup();
+  clearTranscriptImageCache();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   read.mockReset();
 });
@@ -72,7 +75,7 @@ function trackVisibility() {
   return observed;
 }
 
-it("loads only near the viewport and releases decoded previews on exit", async () => {
+it("loads only near the viewport and retains cached previews across scroll exit and re-entry", async () => {
   const observed = trackVisibility();
   read.mockResolvedValue(png);
   const view = render(<TranscriptImages text="output/viewport.png" />);
@@ -82,7 +85,9 @@ it("loads only near the viewport and releases decoded previews on exit", async (
   await act(async () => intersect(true));
   expect(view.getByRole("img").getAttribute("src")).toBe(png);
   await act(async () => intersect(false));
-  expect(view.queryByRole("img")).toBeNull();
+  expect(view.getByRole("img").getAttribute("src")).toBe(png);
+  await act(async () => intersect(true));
+  expect(read).toHaveBeenCalledTimes(1);
   view.unmount();
   expect(observed.size).toBe(0);
 });
@@ -209,4 +214,66 @@ it("does not restart a failed read on refresh and requires explicit retry after 
   fireEvent.click(await retry());
   expect((await view.findByRole("img")).getAttribute("src")).toBe(png);
   expect(read).toHaveBeenCalledTimes(4);
+});
+
+it("parses validated image_refs in indexedImages and deduplicates against attachments and uploads", () => {
+  const t3Prefix = V1_ROUTES.getIntegrationsT3AttachmentsId.replace("{id}", "");
+  const mediaPrefix = V1_ROUTES.getMediaLocal + "?path=";
+  const legacyUploadPrefix = MANAGED_UPLOAD_PREFIX.replace("/v1", "/api");
+  const result = indexedImages({
+    metadata: { upload_ids: ["att-one.png"] },
+    attachments: [{ type: "image", id: "t3_dup" }],
+    image_refs: [
+      t3Prefix + "t3_dup",
+      t3Prefix + "t3_new",
+      mediaPrefix + encodeURIComponent("media/report.png"),
+      mediaPrefix + encodeURIComponent(MANAGED_UPLOAD_PREFIX + "att-one.png"),
+      mediaPrefix + encodeURIComponent(legacyUploadPrefix + "att-two.webp"),
+      mediaPrefix + encodeURIComponent("C:/private/secret.png"),
+      mediaPrefix + encodeURIComponent("media/../escape.png"),
+      mediaPrefix + "media%2Fbad.png&extra=1",
+      "https://example.org/remote.png",
+      t3Prefix + "bad?id",
+    ],
+  });
+  expect(result).toEqual([
+    { kind: "local", value: MANAGED_UPLOAD_PREFIX + "att-one.png" },
+    { kind: "t3", value: "t3_dup" },
+    { kind: "t3", value: "t3_new" },
+    { kind: "local", value: "media/report.png" },
+    { kind: "local", value: MANAGED_UPLOAD_PREFIX + "att-two.webp" },
+  ]);
+});
+
+it("deduplicates in-flight reads by (kind, value) and reuses the bounded LRU cache across remounts", async () => {
+  let resolveRead!: (value: string) => void;
+  read.mockImplementationOnce(() => new Promise(resolve => { resolveRead = resolve; }));
+  const first = render(<TranscriptImages text="output/shared.png" />);
+  const second = render(<TranscriptImages text="output/shared.png" />);
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+  await act(async () => resolveRead(png));
+  expect(first.container.querySelector("img")?.getAttribute("src")).toBe(png);
+  expect(second.container.querySelector("img")?.getAttribute("src")).toBe(png);
+  first.unmount();
+  second.unmount();
+  const third = render(<TranscriptImages text="output/shared.png" />);
+  expect(third.container.querySelector("img")?.getAttribute("src")).toBe(png);
+  expect(read).toHaveBeenCalledTimes(1);
+});
+
+it("retries transient daemon image errors with bounded exponential backoff", async () => {
+  vi.useFakeTimers();
+  read
+    .mockRejectedValueOnce(new Error("offline 1"))
+    .mockRejectedValueOnce(new Error("offline 2"))
+    .mockResolvedValueOnce(png);
+  const view = render(<TranscriptImages text="output/retry-exp.png" />);
+  await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(view.getByRole("button", { name: "Retry image retry-exp.png" })).toBeTruthy();
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+  expect(read).toHaveBeenCalledTimes(2);
+  await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(view.getByRole("img").getAttribute("src")).toBe(png);
 });

@@ -39,7 +39,8 @@ async function mediaClient(t) {
   // Use the generated route builder inside the browser fixture.
   ctx.routeModule = await import("data:text/javascript;base64," +
     Buffer.from(read("assets/generated/v1-routes.js")).toString("base64"));
-  vm.runInContext(read("assets/thread_media.js").replace('import("./generated/v1-routes.js")', "window.routeModule"), ctx);
+  vm.runInContext(read("assets/thread_documents.js") + "\n" +
+    read("assets/thread_media.js").replace('import("./generated/v1-routes.js")', "window.routeModule"), ctx);
   // jsdom has no modal methods. Keep the real DOM and MutationObserver.
   ctx.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   ctx.HTMLDialogElement.prototype.close = function () {

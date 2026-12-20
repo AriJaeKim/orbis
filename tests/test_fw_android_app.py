@@ -590,6 +590,7 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
         self.assertIn("BubblePage.find(getIntent().getStringExtra(PageBubbles.EXTRA_PAGE))", bubble)
         self.assertIn("BubblePage.isDocument(server, url)", bubble)
         self.assertIn("ApkUpdateVerifier.isSameOrigin(server, url)", bubble)
+        self.assertIn("BubblePage.isAllowedSubresource(server, url)", bubble)
         self.assertIn("view.loadUrl(entry)", bubble)
         main = VERIFIER.with_name("MainActivity.java").read_text(encoding="utf-8")
         script = (FW_APP / "res" / "raw" / "page_bubbles.js").read_text(encoding="utf-8")
