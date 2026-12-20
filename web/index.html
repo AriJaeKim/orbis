@@ -14657,9 +14657,27 @@ window.__fwCreatePressHold = fwCreatePressHold;
   border-top-left-radius: 4px;
   border-bottom-left-radius: 4px;
 }
+.fw-chats-thread-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.fw-chats-thread-wrap > .fw-chats-thread-item {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+}
 .fw-chats-children-toggle {
   cursor: pointer;
   user-select: none;
+  flex-shrink: 0;
+  background: transparent;
+  padding: 2px 8px;
+  font-size: 10.5px;
+  line-height: 1.25;
+  min-height: 0;
+  height: auto;
 }
 .fw-chats-children-toggle:hover {
   border-color: var(--line-focus);
@@ -68541,21 +68559,21 @@ function fwRecentWork(host, work) {
       const kidCount = childCounts.get(tid) || 0;
       const kidsCollapsed = kidCount > 0 && collapsedChildParents.has(tid);
       const childToggleHtml = kidCount > 0
-        ? ('<span class="tag fw-chats-children-toggle" role="button" tabindex="0" data-chat-toggle-children="' + esc(tid) +
+        ? ('<button type="button" class="tag fw-chats-children-toggle" data-chat-toggle-children="' + esc(tid) +
            '" aria-expanded="' + String(!kidsCollapsed) + '" aria-label="' + (kidsCollapsed ? "Expand " : "Collapse ") + kidCount +
-           ' subthreads">' + (kidsCollapsed ? "▸ " : "▾ ") + kidCount + '</span>')
+           ' subthreads">' + (kidsCollapsed ? "▸ " : "▾ ") + kidCount + '</button>')
         : '';
       const markers = (owner ? '<span class="tag">' + esc(owner.name) + ' · Project Orchestrator</span>' : '')
         + (isMain ? '<span class="tag">Main</span>' : '')
         + (isSubs ? '<span class="tag">Subs</span>' : '')
         + (flags.pinned && !isMain && !isSubs ? '<span class="tag">Pinned</span>' : '')
-        + (flags.starred ? '<span class="tag">Starred</span>' : '')
-        + childToggleHtml;
+        + (flags.starred ? '<span class="tag">Starred</span>' : '');
       const led = (isRunningStatus(st) || st === "scheduled") ? "accent" : (isFailedStatus(st) ? "danger" : (st === "paused" ? "warn" : "ok"));
       const src = formatThreadSource(t);
       const snippet = t.snippet || t.preview || "";
       const isChild = Boolean(t.parent_thread_id);
-      const activeCls = (owner ? " fw-project-lead" : "") + (isChild ? " is-child-thread" : "") + (tid && tid === activeThreadId ? " is-active" : "") + (useScheduledSort || isScheduledThreadRecord(t) ? " is-scheduled" : "");
+      const activeCls = (owner ? " fw-project-lead" : "") + (isChild ? " is-child-thread" : "")
+        + (tid && tid === activeThreadId ? " is-active" : "") + (useScheduledSort || isScheduledThreadRecord(t) ? " is-scheduled" : "");
       const scheduleId = t._scheduleObj ? t.schedule_id : t.schedule_id && allSchedules.find(s => s?.id === t.schedule_id)?.id;
       const isSchedAttr = t._t3Task ? ' data-t3-task="1"' : !scheduleId ? ""
         : ' data-chat-is-sched="1" data-run-schedule="' + esc(scheduleId) + '" title="Hold to run now"';
@@ -68564,7 +68582,7 @@ function fwRecentWork(host, work) {
       const parentAttr = isChild ? ' data-chat-parent-tid="' + esc(String(t.parent_thread_id)) + '"' : '';
       const pinnedAttr = (owner || isSubs || (record?.role || t.role) === "project_feed" || Boolean(flags.pinned)) ? ' data-chat-pinned="1"' : '';
       const updatedAttr = ' data-chat-updated="' + esc(String((record && (record.updated_at || record.created_at)) || t.updated_at || t.created_at || "")) + '"';
-      return (
+      const rowBtnHtml = (
         '<button class="fw-chats-thread-item' + activeCls +
         '" type="button" aria-haspopup="dialog" data-chat-tid="' + esc(tid) + '"' +
         parentAttr + pinnedAttr + isSchedAttr + isDelAttr + isActAttr + updatedAttr + '>' +
@@ -68573,6 +68591,9 @@ function fwRecentWork(host, work) {
         '<div class="fw-chats-thread-meta"><span>' + esc(src) + '</span><span>·</span><span>' + esc(st) + '</span></div>' +
         '</button>'
       );
+      return childToggleHtml
+        ? ('<div class="fw-chats-thread-wrap">' + rowBtnHtml + childToggleHtml + '</div>')
+        : rowBtnHtml;
     }).join("") + childControls + olderToggleHtml;
 
     // Preserve focus and handlers on identical polls. Empty and T3 views
@@ -71186,18 +71207,41 @@ function fwRecentWork(host, work) {
     const base = threadsRouteBase();
     if (archived) {
       return {
-        url: base + "?view=summary&archived=true&limit=" + THREAD_LIST_LIMIT,
-        fallbacks: [base + "?limit=" + THREAD_LIST_LIMIT + "&archived=true"]
+        url: base + "?limit=" + THREAD_LIST_LIMIT + "&archived=true",
+        fallbacks: []
       };
     }
     return {
-      url: base + "?view=summary&include_children=1&archived=false",
-      fallbacks: [
-        base + "?view=summary&archived=false",
-        base + "?limit=" + THREAD_LIST_LIMIT + "&archived=false",
-        base + "?limit=" + THREAD_LIST_LIMIT
-      ]
+      url: base + "?limit=" + THREAD_LIST_LIMIT + "&archived=false",
+      fallbacks: [base + "?limit=" + THREAD_LIST_LIMIT],
+      childrenUrl: base + "?view=summary&include_children=1&archived=false"
     };
+  }
+  function mergeSummaryChildThreads(fullItems, summaryItems) {
+    if (!Array.isArray(summaryItems) || !summaryItems.length) return fullItems;
+    const byId = new Map();
+    const out = fullItems.slice();
+    for (let i = 0; i < out.length; i++) {
+      const id = String(out[i]?.thread_id || out[i]?.id || "");
+      if (id) byId.set(id, i);
+    }
+    for (const row of summaryItems) {
+      if (!row || typeof row !== "object") continue;
+      const id = String(row.thread_id || row.id || "");
+      if (!id) continue;
+      if (byId.has(id)) {
+        const idx = byId.get(id);
+        if (row.parent_thread_id && !out[idx].parent_thread_id) {
+          out[idx] = Object.assign({}, out[idx], { parent_thread_id: row.parent_thread_id });
+        }
+        continue;
+      }
+      if (row.parent_thread_id || id.startsWith("delegate:") || id.startsWith("t3:") || row.source === "delegate" || row.source === "t3" || row.delegate_id) {
+        byId.set(id, out.length);
+        out.push(row);
+      }
+    }
+    return out;
   }
   const threadPolls = new Map();
   const threadErrors = new Set();
@@ -71235,7 +71279,7 @@ function fwRecentWork(host, work) {
   }
 
   // Join overlapping reads of the same list. Only a successful mutation invalidates them.
-  async function pollChatList(key, url, force, reason, fallbacks) {
+  async function pollChatList(key, url, force, reason, fallbacks, childrenUrl) {
     const current = threadPolls.get(key);
     if (current) {
       if (force) current.force = true;
@@ -71247,11 +71291,25 @@ function fwRecentWork(host, work) {
     threadPolls.set(key, poll);
     try {
       const fallbackUrls = fallbacks !== undefined ? fallbacks : (key === "active" ? buildThreadsListRequest(false).fallbacks : null);
+      const summaryChildrenUrl = key === "active"
+        ? (childrenUrl !== undefined ? childrenUrl : buildThreadsListRequest(false).childrenUrl)
+        : null;
+      const childrenPromise = summaryChildrenUrl
+        ? fetchChatList(summaryChildrenUrl, null).catch(() => null)
+        : null;
       const data = await fetchChatList(url, fallbackUrls);
       if (threadPolls.get(key) !== poll) return;
-      const items = key === "delegates" ? data?.delegates ?? data?.items ?? data : data?.threads ?? data;
+      let items = key === "delegates" ? data?.delegates ?? data?.items ?? data : data?.threads ?? data;
       if (!Array.isArray(items) || items.some(item => !item || typeof item !== "object")) {
         throw new Error("Invalid chat list");
+      }
+      if (childrenPromise) {
+        const summaryData = await childrenPromise;
+        if (threadPolls.get(key) !== poll) return;
+        const summaryItems = summaryData?.threads ?? summaryData;
+        if (Array.isArray(summaryItems)) {
+          items = mergeSummaryChildThreads(items, summaryItems);
+        }
       }
       if (key === "delegates") {
         allDelegates = items;
@@ -71292,7 +71350,7 @@ function fwRecentWork(host, work) {
       if (threadPolls.get(key) === poll) {
         threadPolls.delete(key);
         syncThreadError();
-        if (poll.queued) void pollChatList(key, url, true, "followUp", fallbacks);
+        if (poll.queued) void pollChatList(key, url, true, "followUp", fallbacks, childrenUrl);
         else if (key === "active") fetchSchedulesForChats(poll.force);
       }
     }
@@ -71300,7 +71358,7 @@ function fwRecentWork(host, work) {
 
   function fetchThreads(force, reason) {
     const activeReq = buildThreadsListRequest(false);
-    const active = pollChatList("active", activeReq.url, force, reason, activeReq.fallbacks);
+    const active = pollChatList("active", activeReq.url, force, reason, activeReq.fallbacks, activeReq.childrenUrl);
     void pollChatList("delegates", "/v1/delegates?limit=" + DELEGATE_LIST_LIMIT, force, reason);
     if (activeFilter === "archived") {
       const archivedReq = buildThreadsListRequest(true);
@@ -76938,6 +76996,36 @@ function openServerOrigin(raw) {
   }
 
   const MIN_SCHED_INTERVAL_SECS = 60;
+  const CRON_FIELD_BOUNDS = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 6]];
+  function isValidCronField(raw, min, max) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return false;
+    for (const part of trimmed.split(",")) {
+      const p = part.trim();
+      if (!p) return false;
+      const slashParts = p.split("/");
+      if (slashParts.length > 2) return false;
+      const rangePart = slashParts[0];
+      if (slashParts.length === 2) {
+        if (!/^\d+$/.test(slashParts[1])) return false;
+        const step = parseInt(slashParts[1], 10);
+        if (!Number.isFinite(step) || step < 1 || step > Math.max(max, 1)) return false;
+      }
+      if (rangePart === "*") continue;
+      if (rangePart.includes("-")) {
+        const dashParts = rangePart.split("-");
+        if (dashParts.length !== 2 || !/^\d+$/.test(dashParts[0]) || !/^\d+$/.test(dashParts[1])) return false;
+        const s = parseInt(dashParts[0], 10);
+        const e = parseInt(dashParts[1], 10);
+        if (s < min || e > max || s > e) return false;
+      } else {
+        if (!/^\d+$/.test(rangePart)) return false;
+        const v = parseInt(rangePart, 10);
+        if (v < min || v > max) return false;
+      }
+    }
+    return true;
+  }
   function parseScheduleCadence(raw) {
     const txt = String(raw || "").trim();
     if (!txt) {
@@ -76962,7 +77050,7 @@ function openServerOrigin(raw) {
       return { valid: true, cadence: "interval", every_secs: secs, label: txt };
     }
     const cronParts = txt.split(/\s+/);
-    if (cronParts.length === 5 && cronParts.every((p) => /^[0-9*,/-]+$/.test(p))) {
+    if (cronParts.length === 5 && cronParts.every((p, idx) => isValidCronField(p, CRON_FIELD_BOUNDS[idx][0], CRON_FIELD_BOUNDS[idx][1]))) {
       return { valid: true, cadence: "cron", cron: txt, label: txt };
     }
     return {

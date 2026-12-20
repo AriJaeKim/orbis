@@ -290,7 +290,13 @@ test("BL-0024: parseScheduleCadence rejects unsupported text, zero, and <60s and
     assert.deepEqual({ ...parsed(input) }, expected, `valid cadence: ${input}`);
   }
 
-  for (const bad of ["", "   ", "0", "every 0s", "every 0m", "every 0h", "every 1s", "every 30s", "every 59s", "weekdays", "every tuesday", "0 9 * *", "0 9 * * * *", "run this every morning now"]) {
+  const badCadences = [
+    "", "   ", "0", "every 0s", "every 0m", "every 0h", "every 1s", "every 30s", "every 59s",
+    "weekdays", "every tuesday", "0 9 * *", "0 9 * * * *",
+    "99 99 * * *", "60 * * * *", "0 24 * * *", "0 9 0 * *", "0 9 32 * *", "0 9 * 13 *", "0 9 * * 7",
+    "*/0 * * * *", "10-5 * * * *", "run this every morning now",
+  ];
+  for (const bad of badCadences) {
     const res = parsed(bad);
     assert.equal(res.valid, false, `expected invalid for: ${JSON.stringify(bad)}`);
     assert.equal(typeof res.error, "string");

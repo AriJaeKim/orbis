@@ -247,54 +247,104 @@ test("BL-0016: partial cost_complete=false divides priced_cost_usd by (processed
   assert.doesNotMatch(completeLine, /priced subset/);
 });
 
-// ── BL-0042: Sidebar summary+children fetch, nested toggleable child rows, clean open ──
-test("BL-0042: thread list fetches view=summary&include_children=1 via V1_ROUTES with 400 fallback", async () => {
+// ── BL-0042: Sidebar full native fetch + summary+children merge, nested toggleable child rows, clean open ──
+test("BL-0042: active polling preserves native .messages for bubble poll while merging summary+children rows with 400 fallback", async () => {
   const fetchSrc = section("  const THREAD_FETCH_TIMEOUT_MS = 12000;", "  threadError.querySelector");
   assert.doesNotMatch(fetchSrc, /["']\/v1\/threads\?limit=/, "no legacy raw /v1/threads?limit= literal");
   assert.match(fetchSrc, /V1_ROUTES/);
 
-  const calls = [];
-  const win = { V1_ROUTES: { getThreads: "/v1/threads" }, __fwLivePollEpoch: 1, __fwLastUserInteractionMs: 0 };
-  const ctx = vm.createContext({
-    window: win,
-    document: { getElementById: () => ({ hidden: true }) },
-    listEl: { hidden: false },
-    searchInput: null,
-    activeFilter: "all",
-    activeThreadId: "main-console",
-    MAIN_CONSOLE_ID: "main-console",
-    THREAD_LIST_LIMIT: 60,
-    mainConsoleDefaultApplied: true,
-    allThreads: [],
-    archivedThreads: [],
-    allDelegates: [],
-    delegatesLoadedOnce: false,
-    fwTimedRequest: (_ms, fn) => fn(undefined),
-    fwPanelRead: async (url) => { calls.push(url); return { data: { delegates: [] } }; },
-    withMainConsole: (x) => x,
-    mergeAdhocThreads: (x) => x,
-    isMainConsoleThread: () => false,
-    renderThreadList() {},
-    updateFloatingPill() {},
-    fetchSchedulesForChats() {},
-    syncRemoteWork() {},
-    loadThread() {},
-    fetch: async (url) => {
-      calls.push(url);
-      if (url.includes("include_children=1")) return { ok: false, status: 400, json: async () => ({ error: { code: "unknown_query_parameter" } }) };
-      return { ok: true, status: 200, json: async () => ({ threads: [{ id: "thr_1", title: "Root" }] }) };
-    },
-  });
-  vm.runInContext(fetchSrc + "\nthis._api = { buildThreadsListRequest, fetchThreads };", ctx);
+  const makeCtx = (fetchImpl) => {
+    const bubblePayloads = [];
+    const win = {
+      V1_ROUTES: { getThreads: "/v1/threads" },
+      __fwLivePollEpoch: 1,
+      __fwLastUserInteractionMs: 0,
+      __fwMessageBubblePoll: (items) => bubblePayloads.push(items),
+    };
+    const ctx = vm.createContext({
+      window: win,
+      document: { getElementById: () => ({ hidden: true }) },
+      listEl: { hidden: false },
+      searchInput: null,
+      activeFilter: "all",
+      activeThreadId: "main-console",
+      MAIN_CONSOLE_ID: "main-console",
+      THREAD_LIST_LIMIT: 60,
+      mainConsoleDefaultApplied: true,
+      allThreads: [],
+      archivedThreads: [],
+      allDelegates: [],
+      delegatesLoadedOnce: false,
+      fwTimedRequest: (_ms, fn) => fn(undefined),
+      fwPanelRead: async () => ({ data: { delegates: [] } }),
+      withMainConsole: (x) => x,
+      mergeAdhocThreads: (x) => x,
+      isMainConsoleThread: () => false,
+      renderThreadList() {},
+      updateFloatingPill() {},
+      fetchSchedulesForChats() {},
+      syncRemoteWork() {},
+      loadThread() {},
+      fetch: fetchImpl,
+    });
+    vm.runInContext(fetchSrc + "\nthis._api = { buildThreadsListRequest, fetchThreads };", ctx);
+    return { ctx, win, bubblePayloads };
+  };
 
-  assert.equal(ctx._api.buildThreadsListRequest(false).url, "/v1/threads?view=summary&include_children=1&archived=false");
-  assert.equal(ctx._api.buildThreadsListRequest(true).url, "/v1/threads?view=summary&archived=true&limit=60");
-  await ctx._api.fetchThreads(true);
-  const threadCalls = calls.filter((u) => u.startsWith("/v1/threads"));
-  assert.deepEqual(threadCalls, [
-    "/v1/threads?view=summary&include_children=1&archived=false",
-    "/v1/threads?view=summary&archived=false",
-  ]);
+  // Case 1: Both full-view and summary+children succeed -> native .messages preserved, child/delegate rows merged
+  const calls1 = [];
+  const nativeMsgs = [{ id: "m1", role: "assistant", content: "Done" }];
+  const { ctx: ctx1, win: win1, bubblePayloads: bubbles1 } = makeCtx(async (url) => {
+    calls1.push(url);
+    if (url.includes("include_children=1")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          threads: [
+            { id: "thr_1", title: "Root (summary without messages)" },
+            { id: "delegate:run_1", parent_thread_id: "thr_1", title: "Delegate Worker", source: "delegate", delegate_id: "run_1" },
+            { id: "t3:child-1", parent_thread_id: "thr_1", title: "T3 Child", source: "t3" },
+          ],
+        }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        threads: [{ id: "thr_1", title: "Root", messages: nativeMsgs }],
+      }),
+    };
+  });
+
+  const activeReq = ctx1._api.buildThreadsListRequest(false);
+  assert.equal(activeReq.url, "/v1/threads?limit=60&archived=false");
+  assert.equal(activeReq.childrenUrl, "/v1/threads?view=summary&include_children=1&archived=false");
+  assert.equal(ctx1._api.buildThreadsListRequest(true).url, "/v1/threads?limit=60&archived=true");
+
+  await ctx1._api.fetchThreads(true);
+  assert.ok(calls1.includes("/v1/threads?limit=60&archived=false"));
+  assert.ok(calls1.includes("/v1/threads?view=summary&include_children=1&archived=false"));
+
+  assert.equal(bubbles1.length, 1);
+  const bubbleRoot = bubbles1[0].find((t) => t.id === "thr_1");
+  assert.deepEqual(bubbleRoot?.messages, nativeMsgs, "__fwMessageBubblePoll must receive native .messages");
+  assert.equal(bubbleRoot?.title, "Root", "summary row must not overwrite full native row");
+  assert.ok(win1.__fwAllThreads.some((t) => t.id === "delegate:run_1" && t.parent_thread_id === "thr_1"));
+  assert.ok(win1.__fwAllThreads.some((t) => t.id === "t3:child-1" && t.parent_thread_id === "thr_1"));
+
+  // Case 2: summary+children returns 400 -> gracefully skips children while keeping full native list intact
+  const { win: win2, ctx: ctx2, bubblePayloads: bubbles2 } = makeCtx(async (url) => {
+    if (url.includes("include_children=1")) {
+      return { ok: false, status: 400, json: async () => ({ error: { code: "unknown_query_parameter" } }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ threads: [{ id: "thr_1", title: "Root", messages: nativeMsgs }] }) };
+  });
+  await ctx2._api.fetchThreads(true);
+  assert.equal(bubbles2.length, 1);
+  assert.deepEqual(bubbles2[0][0].messages, nativeMsgs);
+  assert.equal(win2.__fwAllThreads.length, 1);
 });
 
 test("BL-0042: nested child rows render for delegate & T3 children, survive ephemeral cap, toggle cleanly, and open", async () => {
@@ -396,7 +446,13 @@ test("BL-0042: nested child rows render for delegate & T3 children, survive ephe
   assert.equal(idsOpen.indexOf("delegate:run_1"), idsOpen.indexOf("thr_parent") + 1, "delegate child nested under parent");
   assert.equal(idsOpen.indexOf("t3:child-t3"), idsOpen.indexOf("t3:parent-t3") + 1, "T3 child nested under T3 parent");
   assert.match(lastHtml, /is-child-thread[^>]*data-chat-tid="delegate:run_1"[^>]*data-chat-parent-tid="thr_parent"/);
-  assert.match(lastHtml, /data-chat-toggle-children="thr_parent"[^>]*aria-expanded="true"/);
+  const toggleRe = new RegExp(
+    '<div class="fw-chats-thread-wrap"><button class="fw-chats-thread-item[^"]*"[^>]*' +
+    'data-chat-tid="thr_parent"[^>]*>[\\s\\S]*?</button>' +
+    '<button type="button" class="tag fw-chats-children-toggle" ' +
+    'data-chat-toggle-children="thr_parent" aria-expanded="true"'
+  );
+  assert.match(lastHtml, toggleRe);
 
   // Clicking toggle collapses thr_parent's children without opening thr_parent
   let stopped = false, prevented = false;
