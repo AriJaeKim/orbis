@@ -178,7 +178,7 @@ fn exchange(lost_reply: bool, mode: DeliveryMode, outcome: &'static str) -> Resu
             mode,
             request_id: Some("draft-7"),
             retry_only: false,
-            waiting: false,
+            recheck: None, waiting: false,
         },
         &token,
     );
@@ -205,7 +205,7 @@ fn only_explicit_refusals_are_safe_to_reconcile() {
     for (code, expected) in [
         ("thread_not_sendable", Failure::NotSendable),
         ("runtime_mode_escalation_denied", Failure::Runtime),
-        ("interaction_mode_escalation_denied", Failure::Runtime),
+        ("interaction_mode_escalation_denied", Failure::Interaction),
         ("invalid_request", Failure::Unconfirmed),
         ("other", Failure::Unconfirmed),
     ] {

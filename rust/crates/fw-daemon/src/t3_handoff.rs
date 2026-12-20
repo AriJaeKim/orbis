@@ -32,6 +32,12 @@ pub(crate) struct Checkpoint {
     pub branch: String,
     pub head_sha: String,
     pub handoff_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bookmark_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ml_tainted: bool,
     pub auto_failover: bool,
     pub epoch: u64,
     pub active_node: String,
@@ -94,7 +100,9 @@ impl Checkpoint {
     pub(crate) fn sanitize(&mut self) -> Result<()> {
         self.title = peer_text(&self.title, TITLE_BYTES).ok_or(INVALID)?;
         self.handoff_summary = peer_text(&self.handoff_summary, SUMMARY_BYTES).ok_or(INVALID)?;
-        if !host(&self.source_node)
+        if self.bookmark_sha256.is_some() != self.generation.is_some()
+            || self.bookmark_sha256.as_ref().is_some_and(|sha| sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()))
+            || !host(&self.source_node)
             || !host(&self.active_node)
             || !identifier(&self.source_thread_id)
             || self
@@ -337,7 +345,7 @@ fn resume(
     expected: &Record,
     project: &str,
     automatic: bool,
-    launch: impl FnOnce(&Checkpoint, &str) -> Option<String>,
+    launch: impl FnOnce(&Checkpoint, &str) -> Result<String>,
 ) -> Result<String> {
     let c = &expected.checkpoint;
     let epoch = c.next()?;
@@ -361,14 +369,32 @@ fn resume(
         if r.pending_project.as_deref() != Some(project) || &r.checkpoint != c {
             return Err(STALE);
         }
-        let id = launch(c, &key)
-            .filter(|s| identifier(s))
-            .ok_or("t3_launch_unconfirmed")?;
+        let id = launch(c, &key)?;
+        if !identifier(&id) { return Err("t3_launch_unconfirmed"); }
         r.checkpoint.epoch = epoch;
         r.checkpoint.active_node.clone_from(&r.standby);
         r.checkpoint.resumed_thread_id = Some(id.clone());
         r.checkpoint.updated_at_secs = chrono::Utc::now().timestamp();
         r.pending_project = None;
         Ok(id)
+    }).inspect(|id| {
+        // The takeover receipt and epoch are durable before updating the derived profile.
+        if let (Some(sha), Some(generation)) = (&c.bookmark_sha256, c.generation)
+            && let Err(e) = record_restore(root, id, sha, generation) {
+            eprintln!("warning: confirmed takeover with stale restore profile: {e}");
+        }
     })
+}
+
+fn record_restore(root: &Path, id: &str, sha: &str, generation: u64) -> std::result::Result<(), crate::threads::StoreError> {
+    let store = crate::threads::ThreadStore::open(root)?;
+    let key = crate::threads::ThreadKey::parse(&format!("t3:{id}"))?;
+    let now = chrono::Utc::now();
+    store.update_thread_runtime(&key, now, |runtime| {
+        runtime.generation = generation;
+        runtime.last_restore = Some(now);
+        runtime.last_restore_sha = Some(sha.to_owned());
+        runtime.restored_bookmark_sha = Some(sha.to_owned());
+    })?;
+    Ok(())
 }

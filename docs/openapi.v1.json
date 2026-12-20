@@ -2791,7 +2791,8 @@
         "description": "Delivery urgency for a mailbox message.",
         "enum": [
           "queue",
-          "steer"
+          "steer",
+          "urgent"
         ],
         "type": "string"
       },

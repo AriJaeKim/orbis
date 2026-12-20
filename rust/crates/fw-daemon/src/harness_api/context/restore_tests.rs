@@ -1,0 +1,154 @@
+use super::*;
+
+#[test]
+fn auto_clear_restores_once_and_newer_bookmark_is_protected() {
+    use crate::threads::{NewMessage, ThreadKey, ThreadStore, bookmark::ThreadBookmarkSaveRequest};
+    let dir = crate::storage::tests::TempDir::new("auto-restore");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let now = chrono::Utc::now();
+    let (_, thread) = store
+        .append_project_output("demo", "note", "finish review", None)
+        .unwrap();
+    let key = ThreadKey::parse(&thread.id).unwrap();
+    let policy = store.context_policy().unwrap();
+    let plan = thread.plan_clear("finish review", now).unwrap();
+    let bundle = store.commit_auto_clear(plan).unwrap();
+    let prepare = || {
+        let thread = store.get_thread(&thread.id).unwrap();
+        let input = PromptBody {
+            target: "codex".into(),
+            model: "gpt-6.3-astra".into(),
+            prompt: "next".into(),
+            ..Default::default()
+        };
+        assemble_thread_messages(
+            &thread,
+            None,
+            "next".into(),
+            DEFAULT_THREAD_CONTEXT_BYTES,
+            &input,
+            &policy,
+            &store,
+            now,
+        )
+        .unwrap()
+    };
+    let first = prepare();
+    assert_eq!(
+        first.messages.iter().filter(|m| m.verified_handoff).count(),
+        1
+    );
+    assert_eq!(
+        first.messages[0].content.matches("finish review").count(),
+        1
+    );
+    assert!(
+        store
+            .thread_profile(&key)
+            .unwrap()
+            .runtime
+            .restored_bookmark_sha
+            .is_none()
+    );
+    let user = store
+        .prepare_recorded_user(
+            NewMessage {
+                id: Some("user1".into()),
+                role: "user".into(),
+                content: "next".into(),
+                finish_reason: None,
+                partial: false,
+            },
+            None,
+            now,
+        )
+        .unwrap();
+    first
+        .projection
+        .unwrap()
+        .commit_with_user(&store, Some(user))
+        .unwrap();
+    let reopened = ThreadStore::open(dir.path()).unwrap();
+    assert_eq!(
+        reopened
+            .get_thread(&thread.id)
+            .unwrap()
+            .messages
+            .last()
+            .unwrap()
+            .id,
+        "user1"
+    );
+    let runtime = reopened.thread_profile(&key).unwrap().runtime;
+    assert_eq!(
+        runtime.restored_bookmark_sha.as_ref(),
+        Some(&bundle.content_sha256)
+    );
+    assert_eq!(runtime.last_restore_sha, runtime.restored_bookmark_sha);
+    let next = prepare();
+    assert!(next.projection.is_none());
+    assert_eq!(
+        next.messages.iter().filter(|m| m.verified_handoff).count(),
+        1
+    );
+    let input: ThreadBookmarkSaveRequest =
+        serde_json::from_value(json!({"summary":"newer progress"})).unwrap();
+    store.save_bookmark(&key, input.into(), now).unwrap();
+    let pending = prepare();
+    assert!(
+        pending
+            .messages
+            .iter()
+            .any(|m| m.verified_handoff && m.content.contains("newer progress"))
+    );
+    pending.projection.unwrap().commit(&store).unwrap();
+    assert!(
+        !prepare()
+            .messages
+            .iter()
+            .any(|m| m.content.contains("newer progress"))
+    );
+}
+
+#[test]
+fn pending_bookmark_cannot_reach_claude_or_be_consumed_on_refusal() {
+    use crate::threads::{ThreadKey, ThreadStore, bookmark::ThreadBookmarkSaveRequest};
+    let dir = crate::storage::tests::TempDir::new("restore-exclusion");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let (_, thread) = store
+        .append_project_output("demo", "note", "ready", None)
+        .unwrap();
+    let key = ThreadKey::parse(&thread.id).unwrap();
+    let now = chrono::Utc::now();
+    let save: ThreadBookmarkSaveRequest =
+        serde_json::from_value(json!({"summary":"review embeddings"})).unwrap();
+    store.save_bookmark(&key, save.into(), now).unwrap();
+    let input = PromptBody {
+        target: "claude".into(),
+        model: "claude-opus-5-5".into(),
+        prompt: "next".into(),
+        ..Default::default()
+    };
+    let err = assemble_thread_messages(
+        &thread,
+        None,
+        "next".into(),
+        DEFAULT_THREAD_CONTEXT_BYTES,
+        &input,
+        &store.context_policy().unwrap(),
+        &store,
+        now,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(err.status, 409);
+    assert!(String::from_utf8_lossy(&err.body).contains("ml_provider_excluded"));
+    assert!(
+        store
+            .thread_profile(&key)
+            .unwrap()
+            .runtime
+            .restored_bookmark_sha
+            .is_none()
+    );
+}

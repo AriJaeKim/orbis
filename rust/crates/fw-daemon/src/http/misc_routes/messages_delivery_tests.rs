@@ -277,3 +277,26 @@ fn full_legacy_mailbox_delivers_sixteen_and_preserves_all_rows_on_ack() {
         }
     }
 }
+
+#[test]
+fn urgent_wakes_verified_recipients_once_without_copying_contents() {
+    let tmp = TempDir::new("urgent-messages");
+    let svc = SessionService::without_runner(ThreadStore::open(tmp.path()).unwrap());
+    create_thread(&svc, "native", "codex", "gpt-6.3-astra");
+    create_delegate(&svc, "worker", "parent", "codex", "gpt-6.3-astra");
+    for (to, thread) in [("orbis:native","native"), ("delegate:worker","delegate:worker")] {
+        let req = json!({"to":to,"kind":"note","subject":"private","body":"review embeddings",
+            "urgency":"urgent","dedupe_key":thread.replace(':', "-")}).to_string();
+        for status in [201, 200] {
+            let resp = console_http(&svc, "POST", "/v1/messages", &req, Utc::now());
+            assert_eq!(resp.status, status, "{}", String::from_utf8_lossy(&resp.body));
+        }
+        let page = svc.wake_inbox().poll(Some(thread), 0, 10);
+        assert_eq!(page.events.iter().filter(|e| e.kind=="mailbox_urgent").count(), 1);
+        assert!(!format!("{:?}", page.events).contains("embeddings"));
+    }
+    let req = json!({"to":"t3:offline","kind":"note","subject":"update","body":"ready"});
+    let resp = send_http(&svc, "POST", "/v1/messages", &req.to_string(), &[], Utc::now());
+    assert_eq!(resp.status, 201);
+    assert_eq!(svc.wake_inbox().pending_t3_deliveries(0).len(), 1);
+}

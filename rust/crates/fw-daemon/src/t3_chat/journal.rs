@@ -86,7 +86,7 @@ pub(super) fn once(
             match rejection {
                 DeliveryError::Unavailable => error(503, "t3_send_unavailable"),
                 DeliveryError::RuntimeChanged => error(503, "t3_local_runtime_unavailable"),
-                DeliveryError::Runtime => error(403, "t3_runtime_restricted"),
+                DeliveryError::Runtime | DeliveryError::Interaction => error(403, "t3_runtime_restricted"),
                 DeliveryError::NotSendable => error(409, "t3_thread_not_sendable"),
                 DeliveryError::Unconfirmed => unreachable!(),
             }
@@ -109,7 +109,7 @@ mod tests {
             mode: DeliveryMode::Auto,
             request_id: Some("draft-example-key"),
             retry_only: false,
-            waiting: false,
+            recheck: None, waiting: false,
         }
     }
     fn sent(_: Vec<u8>) -> Result<Value, DeliveryError> {

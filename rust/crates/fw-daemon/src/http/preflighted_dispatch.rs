@@ -373,7 +373,7 @@ pub(super) fn respond_preflighted(
     }
     if matches!(res, Resource::Messages | Resource::MessageAck(_)) {
         return misc_routes::respond_messages(
-            res, head, sessions, token, live_services.and_then(|s| s.bridge_userdata.as_deref()), now,
+            res, head, sessions, token, live_services, web_host, now,
         );
     }
     if matches!(

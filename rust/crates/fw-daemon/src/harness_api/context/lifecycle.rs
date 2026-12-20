@@ -13,6 +13,8 @@ pub(crate) enum Pending {
         revision: u64,
         global: Box<ContextPolicy>,
         tail: Option<String>,
+        restore_sha: Option<String>,
+        rearm: bool,
         compact: Option<crate::threads::profile::Projection>,
         at: DateTime<Utc>,
     },
@@ -41,10 +43,12 @@ impl Pending {
                 revision,
                 global,
                 tail,
+                restore_sha,
+                rearm,
                 compact,
                 at,
             } => store
-                .commit_projection(&id, revision, &global, tail.as_deref(), compact, user, at)
+                .commit_projection(&id, revision, &global, tail.as_deref(), compact, restore_sha, rearm, user, at)
                 .map_err(|_| error(409, "lifecycle_commit_failed")),
         }
     }
@@ -54,16 +58,16 @@ pub(super) fn load(
     store: &ThreadStore,
     thread: &ThreadRecord,
     global: &ContextPolicy,
-) -> Result<(ThreadProfile, ContextPolicy), Response> {
+) -> Result<(ThreadProfile, ContextPolicy, Option<crate::threads::bookmark::VerifiedBookmark>), Response> {
     let key = ThreadKey::parse(&thread.id).map_err(|_| error(400, "invalid_id"))?;
-    let profile = store
-        .thread_profile(&key)
+    let (profile, verified) = store
+        .load_bookmark_with_profile(&key)
         .map_err(|_| error(409, "profile_unavailable"))?;
     let policy = effective_policy(global, Some(&profile)).effective_policy;
     policy
         .validate_persisted()
         .map_err(|_| error(409, "invalid_effective_policy"))?;
-    Ok((profile, policy))
+    Ok((profile, policy, verified))
 }
 
 pub(super) struct Decision {

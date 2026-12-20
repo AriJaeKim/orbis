@@ -415,6 +415,7 @@ mod auto_replay {
     fn context(codex: bool) -> AutoFallbackContext {
         let now = fixed_now();
         AutoFallbackContext {
+            restore: None,
             status: quota_status_with_meters(10., 10., 20., 20., 30., 30., json!({})),
             providers: json!({"claude":{"enabled":false}, "codex":{"enabled":codex},
                 "antigravity":{"enabled":false}, "bonsai":{"enabled":false}}),
@@ -443,6 +444,47 @@ mod auto_replay {
             permission_mode: Some(ClaudePermissionMode::AcceptEdits),
             agy_mode: Default::default(),
         }
+    }
+
+    #[test]
+    fn auto_fallback_rebuilds_short_history_and_blocks_ml_on_claude() {
+        use crate::{model_registry::Capabilities, threads::{ThreadKey, bookmark::ThreadBookmarkSaveRequest}};
+        let dir = crate::storage::tests::TempDir::new("smaller-fallback");
+        let store = ThreadStore::open(dir.path()).unwrap();
+        let key = ThreadKey::parse("example").unwrap();
+        let save = |text: &str| {
+            let input: ThreadBookmarkSaveRequest = serde_json::from_value(json!({"summary":text})).unwrap();
+            store.save_bookmark(&key, input.into(), fixed_now()).unwrap();
+        };
+        save("continue from the last test");
+        for (provider,model) in [("codex","gpt-6.3-astra"),("claude","claude-opus-5-5")] {
+            store.registry.ingest_discovered_models(provider, [(model,Capabilities {
+                context_window_tokens:Some(4096),..Default::default()
+            })],fixed_now()).unwrap();
+        }
+        let source = auto_fallback::RestoreSource {
+            store: Arc::new(Mutex::new(ThreadStore::open(dir.path()).unwrap())),
+            id:"example".into(),provider:"gemini".into(),
+        };
+        let mut req = request();
+        req.history.push(ChatMessage::assistant("old history ".repeat(2000)));
+        let mut ctx = context(true);
+        ctx.restore = Some(source.clone());
+        ctx.requested_model = Some("gpt-6.3-astra".into());
+        let exec = Runner { tool:false, failure: PromptError::Backend(CLI_EMPTY_OUTPUT.into()),calls:Mutex::default() };
+        let result = dispatch_auto(&exec, &req, None, ctx, &mut || {}).ok().unwrap();
+        assert_eq!(result.attempts.len(), 2);
+        let calls = exec.calls.lock().unwrap();
+        assert_eq!(calls[0].history, req.history);
+        assert_eq!(calls[1].history.len(), 1);
+        assert!(calls[1].history[0].verified_handoff, "{:?}", calls[1].model);
+        assert!(calls[1].history[0].content.contains("continue from the last test"));
+        save("review embeddings");
+        req.provider = "claude".into();
+        req.model = Some("claude-opus-5-5".into());
+        assert!(matches!(source.prepare(&mut req, &mut context(true).policy),
+            Err(PromptError::Unavailable(reason)) if reason == "claude_ml_context_excluded"));
+        assert!(!req.history[0].content.contains("embeddings"));
     }
 
     #[test]

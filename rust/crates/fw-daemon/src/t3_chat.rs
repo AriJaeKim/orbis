@@ -10,12 +10,12 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    io::Write,
     path::Path,
-    process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
+mod cli;
+use cli::{client, run};
 pub(crate) mod history;
 mod journal;
 mod mcp;
@@ -277,6 +277,7 @@ pub(crate) struct Delivery<'a> {
     request_id: Option<&'a str>,
     retry_only: bool,
     waiting: bool,
+    recheck: Option<&'a dyn Fn() -> bool>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -285,6 +286,7 @@ pub(crate) enum DeliveryError {
     RuntimeChanged,
     Unconfirmed,
     Runtime,
+    Interaction,
     NotSendable,
 }
 
@@ -362,7 +364,7 @@ pub(crate) fn respond(
     };
     let options = Delivery {
         port: service.port, mode: push.mode.unwrap_or_default(),
-        request_id, retry_only: push.retry_only, waiting,
+        request_id, retry_only: push.retry_only, waiting, recheck: None,
     };
     let (verb, target, input) = match (id, push.project_id, push.message, push.thread_id) {
         (Some(id), None, Some(mut m), None)
@@ -422,6 +424,32 @@ pub(crate) fn respond(
     })
 }
 
+pub(crate) fn mailbox_send(
+    live: &LiveServices, id: &str, request_id: &str, input: Vec<u8>,
+    authorized: &dyn Fn() -> bool,
+) -> bool {
+    let (Some(dir), Some(root)) = (live.bridge_userdata.as_deref(), live.daemon_dir.as_deref()) else { return false };
+    let Some(service) = bridge(Some(live)).filter(|s| s.up) else { return false };
+    let recheck = || {
+        valid(id) && matches!(crate::t3_handoff::send_allowed(root, id), Ok(true))
+            && open(dir).is_ok_and(|db| {
+                db.prepare(&format!("SELECT 1{ACTIVE} AND t.thread_id=?1"))
+                    .and_then(|mut stmt| stmt.exists([id])).unwrap_or(false)
+                    && matches!(active_question(&db, id), Ok(false))
+            }) && authorized()
+    };
+    let options = Delivery {
+        port: service.port, mode: DeliveryMode::Auto, request_id: Some(request_id),
+        retry_only: false, waiting: false, recheck: Some(&recheck),
+    };
+    journal::once(Some(root), id, input, options, |bytes| {
+        if !local_runtime(dir, service.port) || !recheck() {
+            return Err(DeliveryError::Unavailable);
+        }
+        deliver(dir, "send", id, bytes, options)
+    }).status == 200
+}
+
 fn active_question(db: &Connection, id: &str) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
@@ -442,13 +470,34 @@ fn local_runtime(dir: &Path, port: u16) -> bool {
 pub(crate) fn deliver(
     dir: &Path, verb: &str, target: &str, input: Vec<u8>, options: Delivery<'_>,
 ) -> Result<Value, DeliveryError> {
+    deliver_with(verb, target, input, options, |message| mcp::send(dir, target, message, options), |input| {
+        if !local_runtime(dir, options.port) {
+            return Err(DeliveryError::RuntimeChanged);
+        }
+        if options.recheck.is_some_and(|check| !check()) {
+            return Err(DeliveryError::NotSendable);
+        }
+        let mut cmd = client(dir).map_err(|_| DeliveryError::Unavailable)?;
+        cmd.args(["thread", verb, target, "-", "--json"]);
+        Ok(run(&mut cmd, input)?)
+    })
+}
+
+fn deliver_with(
+    verb: &str, target: &str, input: Vec<u8>, options: Delivery<'_>,
+    send: impl FnOnce(&str) -> Result<Value, DeliveryError>,
+    cli: impl FnOnce(Vec<u8>) -> Result<Vec<u8>, DeliveryError>,
+) -> Result<Value, DeliveryError> {
     if options.waiting && options.mode == DeliveryMode::Steer {
         return Err(DeliveryError::NotSendable);
     }
     if verb == "send" && !(options.waiting && options.mode == DeliveryMode::Auto) {
         let message = std::str::from_utf8(&input).map_err(std::io::Error::other)?;
-        match mcp::send(dir, target, message, options) {
+        match send(message) {
             Ok(receipt) => return Ok(receipt),
+            // A structured runtime refusal precedes submission. Never downgrade
+            // steer, answer a pending question for Queue, or retry an ambiguous call.
+            Err(DeliveryError::Runtime) if options.mode != DeliveryMode::Steer && !options.waiting => {}
             // A legacy sender has no retry identity. Use the previous queue-only
             // path only if no tool call could have been sent. Never retry a send.
             Err(DeliveryError::Unavailable)
@@ -456,74 +505,11 @@ pub(crate) fn deliver(
             Err(failure) => return Err(failure),
         }
     }
-    let mut cmd = client(dir).map_err(|_| DeliveryError::Unavailable)?;
-    cmd.args(["thread", verb, target, "-", "--json"]);
-    run(&mut cmd, input)?;
+    let stdout = cli(input)?;
+    if verb == "send" {
+        return mcp::cli_receipt(&stdout, target, options.waiting).ok_or(DeliveryError::Unconfirmed);
+    }
     Ok(json!({"accepted":true, "source":"t3", "delivery":"accepted"}))
-}
-
-fn client(dir: &Path) -> std::io::Result<Command> {
-    let home = dir
-        .parent()
-        .ok_or_else(|| std::io::Error::other("missing home"))?;
-    #[cfg(windows)]
-    // Invoke the desktop CLI entry point directly. A .cmd shim can expand
-    // percent escapes in imported thread IDs and outlive a timed-out child.
-    let mut cmd = {
-        let install = std::env::var_os("LOCALAPPDATA")
-            .map(std::path::PathBuf::from)
-            .ok_or_else(|| std::io::Error::other("missing local app data"))?
-            .join("Programs/t3code");
-        let exe = ["T3 Code (Nightly).exe", "T3 Code.exe"]
-            .map(|name| install.join(name))
-            .into_iter()
-            .find(|path| path.is_file())
-            .ok_or_else(|| std::io::Error::other("missing T3 client"))?;
-        let mut client = Command::new(exe);
-        client
-            .env("ELECTRON_RUN_AS_NODE", "1")
-            .env("T3CODE_DESKTOP_CLI_LAUNCHER", "1")
-            .env("T3CODE_CLI_PATH", home.join("bin/t3.cmd"))
-            .arg(install.join("resources/server.asar/apps/server/dist/bin.mjs"));
-        client
-    };
-    #[cfg(not(windows))]
-    let mut cmd = Command::new("t3");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd.current_dir(home).env("T3CODE_HOME", home);
-    Ok(cmd)
-}
-fn run(cmd: &mut Command, input: Vec<u8>) -> std::io::Result<()> {
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut pipe = child.stdin.take().expect("piped stdin");
-    let writer = std::thread::spawn(move || pipe.write_all(&input));
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                return writer
-                    .join()
-                    .unwrap_or_else(|_| Err(std::io::Error::other("stdin failed")));
-            }
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() < CLI_TIMEOUT => std::thread::sleep(CLI_POLL),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-        }
-    }
-    Err(std::io::Error::other("unconfirmed delivery"))
 }
 
 #[cfg(test)]
@@ -551,7 +537,7 @@ mod tests {
     };
     use std::{
         collections::BTreeMap,
-        io::{BufRead, BufReader, Read},
+        io::{BufRead, BufReader, Read, Write},
         net::{TcpListener, TcpStream},
         sync::Arc,
     };
@@ -797,3 +783,5 @@ mod tests {
 
 #[cfg(test)]
 mod list_tests;
+#[cfg(test)]
+mod fallback_tests;

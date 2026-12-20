@@ -199,7 +199,7 @@ fn transfer_discovers_top_level_t3_threads_and_matches_the_local_origin() {
     let threads = transfer::discover(root).unwrap();
     assert_eq!(threads.len(), 1);
     assert_eq!(threads[0]["source_thread_id"], "mcp:launch:2");
-    let cp = transfer::checkpoint(root,"source.tailnet.example","mcp:launch:2").unwrap();
+    let cp = transfer::checkpoint(root,root,"source.tailnet.example","mcp:launch:2").unwrap();
     assert_eq!(cp.repo_remote_url,"https://git.example/team/demo");
     assert_eq!(cp.branch,"topic");
     assert_eq!(cp.handoff_summary,"Restored");
@@ -218,8 +218,8 @@ fn t3_handoff_deleted_source_is_stopped_but_missing_is_unknown() {
     db.execute("VACUUM INTO ?1", [temp.path().join("statev2.sqlite").to_str().unwrap()]).unwrap();
     let mut live = LiveServices::new();
     live.bridge_userdata = Some(temp.path().into());
-    assert_eq!(transfer::stop(&live, "mcp:launch:2"), Some(()));
-    assert_eq!(transfer::stop(&live, "absent"), None);
+    assert_eq!(transfer::stop(&live, "mcp:launch:2"), Ok(()));
+    assert_eq!(transfer::stop(&live, "absent"), Err("t3_stop_unconfirmed"));
 }
 
 #[test]

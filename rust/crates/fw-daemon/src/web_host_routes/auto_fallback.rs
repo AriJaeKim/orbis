@@ -2,7 +2,11 @@
 
 use super::*;
 
+mod restore;
+pub(crate) use restore::RestoreSource;
+
 pub(crate) struct AutoFallbackContext {
+    pub(crate) restore: Option<RestoreSource>,
     pub(crate) status: Value,
     pub(crate) providers: Value,
     pub(crate) policy: AutoRoutePolicy,
@@ -113,8 +117,13 @@ pub(crate) fn dispatch_auto(
         if ctx.policy.ml_isolation() && is_cloud_candidate {
             current_req.model = crate::runner::targets::ml_model(&current_req.provider).map(str::to_owned);
         }
+        let restore = ctx.restore.as_ref().map_or(Ok(()), |source| {
+            source.prepare(&mut current_req, &mut ctx.policy)
+        });
         let raw_res = if thread_prompt_interrupted() {
             Err(PromptError::InvalidInput("prompt_interrupted".into()))
+        } else if let Err(err) = restore {
+            Err(err)
         } else if ctx.policy.excludes_ml_endpoint(&current_req.provider) {
             Err(PromptError::Unavailable("claude_ml_context_excluded".into()))
         } else if ctx.policy.ml_isolation() && !crate::runner::targets::ml_target(

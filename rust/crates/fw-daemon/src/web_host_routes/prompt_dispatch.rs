@@ -433,6 +433,11 @@ pub(super) fn dispatch(
         turn.active.as_ref().map(|active| active.id.clone()),
         prompt_id.clone(),
     );
+    let restore = turn.active.as_ref().and_then(|active| Some(auto_fallback::RestoreSource {
+        store: config?.prompt_threads.clone()?,
+        id: active.id.clone(),
+        provider: resolved.provider.clone(),
+    }));
     let mut handoff = || {
         if !turn.dispatched {
             turn.dispatched = true;
@@ -445,6 +450,7 @@ pub(super) fn dispatch(
         Vec<PromptAttemptRecord>,
     ) = if let Some(policy) = auto_route_policy.or(inherited.as_ref()) {
         let fallback_ctx = AutoFallbackContext {
+            restore: restore.clone(),
             status: snap.status.clone(),
             providers: snap.providers.clone(),
             scheduled_auto,
@@ -551,6 +557,7 @@ pub(super) fn dispatch(
                 resolved.provider = next_provider;
                 resolved.model = next_model;
                 let fallback_ctx = AutoFallbackContext {
+                    restore: restore.clone(),
                     status: snap.status.clone(),
                     providers: fallback_providers,
                     scheduled_auto: true,

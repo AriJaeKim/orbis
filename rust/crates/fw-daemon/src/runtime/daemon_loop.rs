@@ -124,6 +124,7 @@ where
     }
     let skill_dir = resolve_skill_dir_for_state_dir(dir).unwrap_or_else(|| PathBuf::from("."));
     let fw_dir = default_runtime_fw_dir().unwrap_or_else(|| skill_dir.clone());
+    let mut mailbox_live = None;
     // Built before `fw_dir` moves into the RAG indexer; it spawns nothing until ticked.
     let x_watcher = crate::x_watch::XWatcher::new(fw_dir.clone(), Arc::new(crate::x_watch::CurlFetch));
     let rag_path = detect_local_rag_index(Some(&fw_dir), dir, &skill_dir);
@@ -257,6 +258,7 @@ where
         live_services.coach = coach.clone();
         live_services.bridge_userdata.clone_from(&options.bridge_userdata);
         live_services = live_services.with_fw_dir(&fw_dir);
+        mailbox_live = Some(live_services.clone());
         let local_rag_backend: Option<Arc<dyn crate::live_routes::RagBackend>> =
             rag_path.clone().map(|rag_index| {
                 Arc::new(LocalRagBackend::new(rag_index)) as Arc<dyn crate::live_routes::RagBackend>
@@ -518,6 +520,7 @@ where
             }
         }
         let sessions = Arc::new(sessions);
+        crate::wake_inbox::delivery_adapter::dispatch(&sessions, mailbox_live.as_ref());
         if let Some(service) = &worktrees {
             if !options.shared_state {
                 refill.worktrees = Some(service.clone());

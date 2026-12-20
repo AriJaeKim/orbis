@@ -118,7 +118,7 @@ pub(crate) fn action(
         {
             return Err(NO_LINK);
         }
-        let checkpoint = transfer::checkpoint(dir, &node, id).ok_or(INVALID)?;
+        let checkpoint = transfer::checkpoint(root, dir, &node, id).ok_or(INVALID)?;
         let record = Record {
             checkpoint,
             standby,
@@ -246,7 +246,7 @@ fn drain(
     }
     if !r.stopping || r.snapshot_pending {
         let dir = live.bridge_userdata.as_deref().ok_or(NO_T3)?;
-        let mut last = transfer::checkpoint(dir, &c.source_node, &c.source_thread_id)
+        let mut last = transfer::checkpoint(root, dir, &c.source_node, &c.source_thread_id)
             .or_else(|| transfer::stopped(dir, &c.source_thread_id).then(|| c.clone()))
             .ok_or(INVALID)?;
         last.auto_failover = c.auto_failover;
@@ -263,7 +263,7 @@ fn drain(
         })?;
     }
     check_budget()?;
-    transfer::stop(live, &c.source_thread_id).ok_or("t3_stop_unconfirmed")?;
+    transfer::stop(live, &c.source_thread_id)?;
     check_budget()?;
     let release = update(root, |rows| {
         let current = find(rows, &c.source_node, &c.source_thread_id, c.epoch)?;
@@ -322,7 +322,7 @@ fn send(
 fn refresh(live: &LiveServices, r: &Record) -> Result<Record> {
     let c = &r.checkpoint;
     let dir = live.bridge_userdata.as_deref().ok_or(NO_T3)?;
-    let mut next = transfer::checkpoint(dir, &c.source_node, &c.source_thread_id).ok_or(INVALID)?;
+    let mut next = transfer::checkpoint(root(live)?, dir, &c.source_node, &c.source_thread_id).ok_or(INVALID)?;
     next.auto_failover = c.auto_failover;
     next.epoch = c.epoch;
     next.updated_at_secs = c.updated_at_secs;
@@ -354,7 +354,7 @@ fn tick(live: &LiveServices, b: &WorkloadBalancer) -> Result<()> {
         if r.originated_here && node == c.source_node {
             if r.released() {
                 // Recheck the actual projection on wake, including after unlink.
-                if transfer::stop(live, &c.source_thread_id).is_some()
+                if transfer::stop(live, &c.source_thread_id).is_ok()
                     && c.resumed_thread_id.is_none()
                 {
                     push(b, root, &r);

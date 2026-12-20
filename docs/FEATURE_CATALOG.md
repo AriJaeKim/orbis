@@ -161,7 +161,11 @@ Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. Pro rules 
 
 Auto classification stays in process. The loopback logprob classifier and decision receipt writer remain unused here to avoid forwarding prompts or creating a second log. Policy-only callers use the full risk and touched-path rules, since the generic heuristic predicts tiers. Dispatch uses `fw_core::routing_receipt::prepare_eligible_menu`. `revalidate_and_decide` handles provider selections, which GLiClass never makes.
 
-The T3 bridge reads SQLite projections in read-only mode and delivers messages through the installed CLI. Native chat polls send the active thread ETag and skip transcript parsing and rendering on HTTP 304. The web client displays the last transcript for up to 16 recently viewed T3 threads while refreshing from the daemon. This cache lives only in page memory.
+**T3 delivery and mailbox** — Live & Wired. The bridge reads SQLite projections in read-only mode. Auto and Queue can use the installed T3 CLI after an explicit MCP runtime refusal. Steer keeps its runtime restriction. For a restricted transfer, check the T3 runtime permissions before retrying the same takeover. An uncertain send stays in the delivery journal. POST /v1/messages queues T3 delivery independently of admission. The daemon retries queued envelopes in batches of eight and rechecks restricted recipients. Urgent messages notify verified native threads and delegates without copying the body into a wake.
+
+**Bookmark restore** — Live & Wired. With automatic restore enabled, the next recorded prompt uses the verified bookmark once and saves its digest with the user turn. An existing clear snapshot can supply the same summary. Auto routing checks the next model’s registered context window and can substitute the verified summary when history exceeds its budget. T3 checkpoints include the verified summary, digest and generation. The receiving thread records the digest after launch confirmation.
+
+Native chat polls send the active thread ETag and skip transcript parsing and rendering on HTTP 304. The web client displays the last transcript for up to 16 recently viewed T3 threads while refreshing from the daemon. This cache lives only in page memory.
 
 Custom core verification checks an HTTP health endpoint, connects to a Unix socket or checks for an executable binary without launching it.
 

@@ -1,6 +1,8 @@
 use super::*;
 mod lifecycle;
 mod receipts;
+#[cfg(test)]
+mod restore_tests;
 use crate::context_policy::*;
 use crate::threads::{PendingClear, ThreadStore};
 pub(crate) use lifecycle::Pending;
@@ -182,7 +184,26 @@ pub(super) fn assemble_thread_messages(
         .saturating_add(prompt.len());
     let mut remaining_history_bytes = budget_bytes.saturating_sub(fixed_bytes);
 
-    let (profile, inherited) = lifecycle::load(store, thread, policy)?;
+    let (profile, inherited, verified) = lifecycle::load(store, thread, policy)?;
+    let needs_restore = inherited.auto_restore_enabled &&
+        crate::threads::bookmark::bookmark_restore_state(&profile, verified.as_ref()).needs_restore;
+    let pending_restore = verified.as_ref().filter(|_| needs_restore);
+    let restore_sha = pending_restore.map(|v| v.bookmark.content_sha256.clone());
+    // An audited clear can already supply this exact summary. Other bookmarks
+    // are a transient protected turn, never part of the compacted log prefix.
+    let restore = pending_restore.filter(|v| !bookmark.first().is_some_and(|m| {
+        v.bookmark.message_id.as_ref() == Some(&m.id)
+            && v.bookmark.summary == m.content
+            && v.bookmark.active_goals.is_empty()
+            && v.bookmark.pending_tasks.is_empty()
+            && v.bookmark.open_files.is_empty()
+            && v.bookmark.key_decisions.is_empty()
+            && v.bookmark.next_step.is_none()
+    })).map(|v| redact_text(&v.restore_bundle(None, None).restore_prompt));
+    if let Some(text) = &restore {
+        remaining_history_bytes = remaining_history_bytes.checked_sub(text.len() + usize::from(handoff_active))
+            .ok_or_else(|| error(413, "protected_context_too_large"))?;
+    }
     let (effective, capacity) = resolve_policy(&inherited, input, &store.registry);
     use crate::handoff_budget::estimate_text_tokens;
     let used = input.used_tokens.unwrap_or_else(|| {
@@ -229,7 +250,10 @@ pub(super) fn assemble_thread_messages(
         thread,
         latest.is_some_and(|m| !m.partial && !m.content.trim().is_empty()),
     )?;
-    let action = decision.action;
+    // Do not overwrite an unconsumed bookmark with a second clear.
+    let action = if restore.is_some() && decision.action == ContextAction::ClearWithHandoff {
+        ContextAction::None
+    } else { decision.action };
     let lookup = receipts::lookup(
         thread,
         &input.prompt,
@@ -342,7 +366,8 @@ pub(super) fn assemble_thread_messages(
     }
     let mut remaining_history_items = crate::web_host_routes::MAX_PROMPT_HISTORY_ITEMS
         - crate::frozen_context::split_cli(&messages).1.len()
-        - usize::from(lookup.is_some());
+        - usize::from(lookup.is_some())
+        - usize::from(restore.is_some() && !handoff_active);
 
     // Reserve protected history before spending either budget on recent messages.
     let mut selected = vec![false; eligible.len()];
@@ -412,6 +437,16 @@ pub(super) fn assemble_thread_messages(
     if has_handoff && let Some((message, _, _)) = eligible.first_mut() {
         message.verified_handoff = true;
     }
+    let injected = restore.is_some();
+    if let Some(content) = restore {
+        // The CLI reserves one handoff. Keep both protected texts in that slot.
+        if has_handoff {
+            eligible[0].0.content.push('\n');
+            eligible[0].0.content.push_str(&content);
+        } else {
+            messages.push(ChatMessage { verified_handoff: true, ..ChatMessage::assistant(content) });
+        }
+    }
     messages.extend(
         eligible
             .into_iter()
@@ -420,13 +455,24 @@ pub(super) fn assemble_thread_messages(
     );
     messages.extend(lookup);
     messages.push(ChatMessage::user(prompt));
-    let projection = (compact.is_some() || (action == ContextAction::None && decision.rearm)).then(|| {
+    if messages.iter().any(|m| m.verified_handoff &&
+        (profile.bindings.ml_claude_excluded == Some(true) || crate::dispatch_eval::ml_isolation::marker(&m.content)))
+        // Local runners replay their own audited snapshots (which contain
+        // provider names like "bonsai"). A new bundle requires an ML binding.
+        && (injected || profile.bindings.ml_claude_excluded == Some(true)
+            || !crate::auto_router::is_local_provider(&input.target))
+        && !crate::wake_inbox::mailbox::verified_binding(&input.target, &input.model) {
+        return Err(error(409, "ml_provider_excluded"));
+    }
+    let projection = (restore_sha.is_some() || compact.is_some() || (action == ContextAction::None && decision.rearm)).then(|| {
         Pending::Projection {
             id: thread.id.clone(),
             revision: profile.revision,
             global: Box::new(policy.clone()),
             tail: thread.messages.last().map(|m| m.id.clone()),
             compact,
+            restore_sha,
+            rearm: decision.rearm,
             at: now,
         }
     });
@@ -456,12 +502,13 @@ pub(crate) fn recorded_history(
     *generation = crate::frozen_context::generation(thread);
     let mut history_budget =
         crate::web_host_routes::MAX_CLI_HISTORY_BYTES.saturating_sub(frozen_bytes);
-    let (_, effective) = lifecycle::load(store, thread, &policy)?;
+    let (profile, effective, verified) = lifecycle::load(store, thread, &policy)?;
     {
         let (history, active) = thread
             .verified_history()
             .map_err(|_| error(409, "invalid_handoff"))?;
         if !active
+            && !(effective.auto_restore_enabled && crate::threads::bookmark::bookmark_restore_state(&profile, verified.as_ref()).needs_restore)
             && ((!effective.auto_clear_enabled && !effective.auto_compact_enabled)
                 || history.is_empty())
             && !history.iter().any(receipts::is_output)

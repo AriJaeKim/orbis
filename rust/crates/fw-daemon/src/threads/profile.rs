@@ -335,6 +335,8 @@ impl ThreadStore {
         global: &ContextPolicy,
         tail: Option<&str>,
         compact: Option<Projection>,
+        restore_sha: Option<String>,
+        rearm: bool,
         user_turn: Option<super::ThreadMessage>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
@@ -349,13 +351,24 @@ impl ThreadStore {
         {
             return Err(StoreError::HistoryChanged);
         }
+        if let Some(sha) = &restore_sha
+            && self.load_bookmark_locked(&key)?.as_ref().map(|v| &v.bookmark.content_sha256) != Some(sha) {
+            return Err(StoreError::HistoryChanged);
+        }
         let user_id = user_turn.as_ref().map(|user| user.id.clone());
         let publish = || {
             self.edit_profile_locked(&key, now, |p| {
                 if let Some(user_id) = user_id {
                     p.projection_user = Some(user_id);
                 }
-                p.runtime.hysteresis_armed = compact.is_none();
+                if let Some(sha) = restore_sha {
+                    p.runtime.last_restore_sha = Some(sha.clone());
+                    p.runtime.restored_bookmark_sha = Some(sha);
+                    p.runtime.last_restore = Some(now);
+                }
+                if compact.is_some() || rearm {
+                    p.runtime.hysteresis_armed = compact.is_none();
+                }
                 if let Some(projection) = compact {
                     p.projection = Some(projection);
                     p.runtime.last_compact = Some(now);

@@ -156,6 +156,13 @@ impl WebHostConfig {
         (!self.active_thread_prompts.is_poisoned()).then_some(count)
     }
 
+    pub(crate) fn signal_mailbox(&self, id: &str, now: DateTime<Utc>) {
+        let Ok(active) = self.active_thread_prompts.lock() else { return };
+        if active.get(id).is_some_and(|turn| turn.prompt_id.is_some()) {
+            let _ = self.prompt_steer_queue.enqueue(id, "An urgent mailbox message is waiting. Check your inbox.", now);
+        }
+    }
+
     pub(super) fn is_thread_prompt_active(&self, id: &str) -> bool {
         self.active_thread_prompts
             .lock()
