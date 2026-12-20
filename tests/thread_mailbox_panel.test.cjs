@@ -761,57 +761,26 @@ test("enforces exact daemon verified_binding allowlist (rejects missing model, u
 });
 
 test("fails closed when any directory source is paginated or truncated (has_more, next_cursor, next_offset, or cap hit)", async () => {
-  const taintedMsg = () => ({
-    schema_version: 1, latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
-    messages: [{
-      id: "msg-ml-page", seq: 1, ts: "2026-12-20T00:00:00Z", from: "delegate:worker-1", to: "delegate:worker-1",
-      kind: "handoff", urgency: "steer", subject: "Secret Truncated ML", body: "Hidden weights",
-      ml_tainted: true, state: "queued",
-    }],
-  });
-
+  const okT = {schema_version: 1, threads: [{id: "codex-main", provider: "codex", model: "gpt-6.3-astra"}], has_more: false, next_cursor: null};
+  const okT3 = {threads: [], next_offset: null}, okD = {delegates: [{id: "worker-1", provider: "codex", model: "gpt-6.3-astra"}]};
   const cases = [
-    {
-      name: "threads has_more true",
-      threads: {schema_version: 1, threads: [{id: "codex-main", provider: "codex", model: "gpt-6.3-astra"}], has_more: true, next_cursor: "0001"},
-      t3: {threads: [], next_offset: null},
-      delegates: {delegates: [{id: "worker-1", provider: "codex", model: "gpt-6.3-astra"}]},
-    },
-    {
-      name: "delegates has_more true with matching delegate",
-      threads: {schema_version: 1, threads: [{id: "codex-main", provider: "codex", model: "gpt-6.3-astra"}], has_more: false, next_cursor: null},
-      t3: {threads: [], next_offset: null},
-      delegates: {delegates: [{id: "worker-1", provider: "codex", model: "gpt-6.3-astra"}], has_more: true},
-    },
-    {
-      name: "t3 next_offset non-null",
-      threads: {schema_version: 1, threads: [{id: "codex-main", provider: "codex", model: "gpt-6.3-astra"}], has_more: false, next_cursor: null},
-      t3: {threads: [], next_offset: 100},
-      delegates: {delegates: [{id: "worker-1", provider: "codex", model: "gpt-6.3-astra"}]},
-    },
-    {
-      name: "delegates hits 200 cap without has_more false",
-      threads: {schema_version: 1, threads: [{id: "codex-main", provider: "codex", model: "gpt-6.3-astra"}], has_more: false, next_cursor: null},
-      t3: {threads: [], next_offset: null},
-      delegates: {
-        delegates: Array.from({length: 200}, (_, i) => ({
-          id: i === 0 ? "worker-1" : "d-" + i, provider: "codex", model: "gpt-6.3-astra",
-        })),
-      },
-    },
+    {name: "threads has_more true", threads: {...okT, has_more: true, next_cursor: "0001"}, t3: okT3, delegates: okD},
+    {name: "delegates has_more true", threads: okT, t3: okT3, delegates: {...okD, has_more: true}},
+    {name: "t3 next_offset non-null", threads: okT, t3: {threads: [], next_offset: 100}, delegates: okD},
+    {name: "delegates hits 200 cap", threads: okT, t3: okT3, delegates: {
+      delegates: Array.from({length: 200}, (_, i) => ({id: i ? "d-" + i : "worker-1", provider: "codex", model: "gpt-6.3-astra"})),
+    }},
   ];
-
   for (const tc of cases) {
     const panel = await openMailbox((path, method) => {
       if (path.startsWith("/v1/threads?view=summary")) return tc.threads;
       if (path === "/v1/integrations/t3/threads") return tc.t3;
       if (path === "/v1/delegates") return tc.delegates;
       if (path.endsWith("/profile")) return {bindings: {ml_claude_excluded: false}};
-      if (path.startsWith("/v1/messages?")) return taintedMsg();
+      if (path.startsWith("/v1/messages?")) return mlMsgPage("msg-ml-page", "delegate:worker-1", "Hidden weights");
       throw new Error("Unexpected: " + method + " " + path);
     }, {activeThreadId: "delegate:worker-1"});
     await panel.refresh();
-
     const text = panel.findAll(() => true).map(n => n.textContent).join("\n");
     assert.doesNotMatch(text, /Secret Truncated ML/, tc.name + ": must withhold ml_tainted payload");
     assert.match(text, /ML-tainted payload withheld/, tc.name + ": must show withheld notice");
@@ -988,4 +957,42 @@ test("keeps recipient inputs exclusive and reconciles ack/eviction/pagination on
   panel.findAll(n => n.name === "body")[0].value = "Second"; panel.forms[1].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r));
   assert.deepEqual(sent, ["delegate:abc", "orbis:codex-main"]);
+});
+
+test("restarts refresh on mid-pagination eviction and preserves surviving lower seq on Load next", async () => {
+  let page1Calls = 0, phase = "init";
+  const m = s => ({
+    id: "m-" + s, seq: s, ts: "2026-12-20T00:00:00Z", from: "orbis:claude-main", to: "orbis:codex-main",
+    kind: "note", urgency: "queue", subject: "S" + s, body: "B" + s, state: "delivered", ml_tainted: false,
+  });
+  const panel = await openMailbox((path) => {
+    const d = dirStub(path, {threads: [
+      {id: "codex-main", provider: "codex", model: "gpt-6.3-astra"},
+      {id: "claude-main", provider: "claude", model: "claude-opus-5-5", claude_bound: true},
+    ]});
+    if (d) return d;
+    if (path.startsWith("/v1/messages?")) {
+      const since = Number(new URLSearchParams(path.split("?")[1]).get("since") || "0");
+      if (phase === "init") {
+        if (since === 0) return {messages: [m(1), m(2)], next_since: 2, has_more: true, discarded_through: 0};
+        phase = "reconcile_retained";
+        return {messages: [m(3)], next_since: 3, has_more: false, discarded_through: 2};
+      }
+      if (phase === "reconcile_retained") return {messages: [m(1), m(3)], next_since: 3, has_more: false, discarded_through: 2};
+      if (since === 0) {
+        page1Calls++;
+        return page1Calls === 1 ? {messages: [m(1)], next_since: 1, has_more: true, discarded_through: 2}
+          : {messages: [m(3)], next_since: 3, has_more: false, discarded_through: 3};
+      }
+      return {messages: [m(3)], next_since: 3, has_more: false, discarded_through: 3};
+    }
+    throw new Error("Unexpected: " + path);
+  }, {activeThreadId: "orbis:codex-main"});
+  await panel.refresh();
+  await panel.findAll(n => n.textContent === "Reply")[0].click();
+  await panel.findAll(n => n.textContent.startsWith("Load next"))[0].click();
+  const ml = panel.findAll(n => n.name === "ml_tainted")[0], sel = panel.findAll(n => n.name === "recipient_select")[0];
+  assert.equal(ml.checked, false); assert.equal(sel.value, "orbis:claude-main");
+  phase = "mid_evict"; await panel.refresh();
+  assert.equal(page1Calls, 2); assert.equal(ml.checked, true); assert.equal(sel.value, "");
 });

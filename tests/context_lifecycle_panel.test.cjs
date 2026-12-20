@@ -734,4 +734,11 @@ test("default lifecycle evaluator submits supported codex/gpt-6.3-astra payload"
   await new Promise(r => setImmediate(r));
   assert.equal(evalPayload?.provider, "codex");
   assert.equal(evalPayload?.model, "gpt-6.3-astra");
+  // Editing keyInput without reloading must block evaluation against the stale thread
+  evalPayload = null;
+  panel.findAll(n => n.tag === "input" && n.value === "orbis:thr-eval")[0].value = "orbis:thr-other";
+  panel.forms[2].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.equal(evalPayload, null);
+  assert.match(panel.status(), /Load a thread before modifying lifecycle state/);
 });

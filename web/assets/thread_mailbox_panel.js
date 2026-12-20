@@ -109,7 +109,7 @@
     const { V1_ROUTES } = await import("./generated/v1-routes.js");
     const { v1Route } = await import("./generated/v1-routes.js");
 
-    let cursor = 0, toFilter = "", includeRefused = false, senderMlExcluded = false;
+    let cursor = 0, lastDiscarded = 0, toFilter = "", includeRefused = false, senderMlExcluded = false;
     let replyMlTainted = false, directoryVerified = false, viewGen = 0, recipients = [];
     const recipientMap = new Map();
     const messageById = new Map();
@@ -118,13 +118,9 @@
     let lastActiveThreadId = currentActiveThreadId();
 
     // 1. Inbox filters & list
-    const filterForm = el("form");
-    const toFilterInput = el("input", null, "tool-select");
-    toFilterInput.name = "to";
-    toFilterInput.placeholder = "Recipient filter (blank for all)";
-    const refusedToggle = el("input");
-    refusedToggle.type = "checkbox";
-    refusedToggle.name = "include_refused";
+    const filterForm = el("form"), toFilterInput = el("input", null, "tool-select");
+    toFilterInput.name = "to"; toFilterInput.placeholder = "Recipient filter (blank for all)";
+    const refusedToggle = el("input"); refusedToggle.type = "checkbox"; refusedToggle.name = "include_refused";
     filterForm.append(
       fieldWrap("Filter to", toFilterInput),
       fieldWrap("Include refused", refusedToggle),
@@ -132,18 +128,14 @@
     );
 
     const inboxSummary = el("p", "No mailbox messages loaded.");
-    const discardedNotice = el("p", "", "setting-desc");
-    discardedNotice.hidden = true;
-    const inboxList = el("ol");
-    const nextBtn = button("Load next " + PAGE_LIMIT, () => run(loadPage));
+    const discardedNotice = el("p", "", "setting-desc"); discardedNotice.hidden = true;
+    const inboxList = el("ol"), nextBtn = button("Load next " + PAGE_LIMIT, () => run(loadPage));
     nextBtn.disabled = true;
 
     // 2. Composer
     const composerSection = el("section");
-    const senderBadge = el("strong", "Sender ML-Isolated (Claude Excluded)");
-    senderBadge.hidden = true;
-    const refusalNotice = el("p", "", "setting-desc");
-    refusalNotice.hidden = true;
+    const senderBadge = el("strong", "Sender ML-Isolated (Claude Excluded)"); senderBadge.hidden = true;
+    const refusalNotice = el("p", "", "setting-desc"); refusalNotice.hidden = true;
     const composeForm = el("form");
 
     const recipientSelect = el("select", null, "tool-select");
@@ -241,7 +233,7 @@
 
     function invalidateInbox(summary, resetDir) {
       if (resetDir || currentActiveThreadId() !== lastActiveThreadId) directoryVerified = false;
-      viewGen++; cursor = 0; lastActiveThreadId = currentActiveThreadId();
+      viewGen++; cursor = 0; lastDiscarded = 0; lastActiveThreadId = currentActiveThreadId();
       inboxList.replaceChildren(); messageById.clear();
       nextBtn.disabled = true; discardedNotice.hidden = true;
       if (summary) inboxSummary.textContent = summary;
@@ -389,7 +381,7 @@
     async function loadPage(reconcileTo = null) {
       if (currentActiveThreadId() !== lastActiveThreadId) invalidateInbox(null, true);
       const gen = viewGen, activeAtStart = lastActiveThreadId, reconcile = reconcileTo !== null;
-      let nextSince = reconcile ? 0 : cursor, data = null;
+      let nextSince = reconcile ? 0 : cursor, data = null, seenDiscarded = null, retries = 0;
       const collected = [];
       do {
         const params = new URLSearchParams({since: String(nextSince), limit: String(PAGE_LIMIT)});
@@ -403,20 +395,24 @@
         if (!Array.isArray(data.messages) || !Number.isSafeInteger(data.next_since) || data.next_since < nextSince) {
           throw new Error("Invalid mailbox page");
         }
+        const disc = Number(data.discarded_through) || 0;
+        if (reconcile && seenDiscarded !== null && disc > seenDiscarded) {
+          seenDiscarded = disc;
+          if (retries < 2) { retries++; nextSince = 0; collected.length = 0; continue; }
+          for (let i = collected.length - 1; i >= 0; i--) if (collected[i].seq <= disc) collected.splice(i, 1);
+        } else if (seenDiscarded === null) seenDiscarded = disc;
+        if (!reconcile && disc > lastDiscarded && cursor > 0) return loadPage(data.next_since);
         for (const msg of data.messages) collected.push(msg);
         if (!reconcile || data.has_more !== true || data.next_since >= reconcileTo || data.next_since <= nextSince) break;
         nextSince = data.next_since;
       } while (true);
       if (reconcile) { inboxList.replaceChildren(); messageById.clear(); }
-      else if (data.discarded_through > 0) {
-        for (const [id, m] of messageById) if (m.seq <= data.discarded_through) messageById.delete(id);
-      }
       for (const msg of collected) if (!messageById.has(msg.id)) inboxList.append(renderMessageRow(msg));
-      cursor = data.next_since;
+      cursor = data.next_since; lastDiscarded = Number(data.discarded_through) || 0;
       nextBtn.disabled = data.has_more !== true;
       syncReplyTaint();
-      if (data.discarded_through > 0) {
-        discardedNotice.textContent = "Older messages discarded through sequence " + data.discarded_through + ".";
+      if (lastDiscarded > 0) {
+        discardedNotice.textContent = "Older messages discarded through sequence " + lastDiscarded + ".";
         discardedNotice.hidden = false;
       } else discardedNotice.hidden = true;
       inboxSummary.textContent = cursor === 0 && !collected.length

@@ -420,7 +420,7 @@
       return patchProfile(overrides, "Saved profile for ");
     });
     onSubmit(evalForm, async () => {
-      if (!current) throw new Error("Load a valid thread key first");
+      requireLoaded();
       const res = await request(v1Route("postThreadsIdLifecycleEvaluate", current.key), "POST", {
         provider: evalProvider.value.trim() || "codex", model: evalModel.value.trim() || "gpt-6.3-astra",
         context_window: Number(evalWindow.value), current_tokens: Number(evalTokens.value),
