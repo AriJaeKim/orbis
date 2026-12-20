@@ -533,3 +533,64 @@ test("BL-0042: loadThread opens delegate child from summary list via V1_ROUTES.g
   assert.equal(rendered.length, 2);
   assert.equal(rendered[1].id, "delegate:run_7");
 });
+
+test("t3Recent anchors on .fw-chats-thread-wrap when pinned thread has subthreads and never blocks click binding", () => {
+  const t3RecentSrc = section("  function t3Recent() {", "  function t3Render() {");
+  const inserted = [];
+  const nextSiblingSentinel = { id: "after-wrap" };
+  const listEl = {
+    children: [],
+    prepend(...nodes) { inserted.push({ op: "prepend", nodes }); },
+    insertBefore(node, before) {
+      if (before !== nextSiblingSentinel && before !== null) {
+        throw new Error("NotFoundError: reference node is not a child of listEl");
+      }
+      inserted.push({ op: "insertBefore", node, before });
+    },
+    querySelectorAll(sel) {
+      if (sel === "[data-t3-recent]") return [];
+      if (sel === '[data-chat-pinned="1"]') return [pinnedBtn];
+      if (sel === "[data-chat-tid]:not([data-t3-recent])") return [pinnedBtn];
+      return [];
+    },
+    querySelector() { return null; },
+  };
+  const wrapEl = {
+    parentNode: listEl,
+    nextSibling: nextSiblingSentinel,
+    nextElementSibling: nextSiblingSentinel,
+  };
+  const pinnedBtn = {
+    dataset: { chatTid: "thr_pinned" },
+    parentNode: wrapEl,
+    nextSibling: { id: "toggle-btn-inside-wrap" },
+    nextElementSibling: { id: "toggle-btn-inside-wrap" },
+    closest(sel) { return sel === ".fw-chats-thread-wrap" ? wrapEl : null; },
+  };
+  const ctx = vm.createContext({
+    window: {},
+    listEl,
+    searchInput: { value: "" },
+    activeFilter: "all",
+    T3_RECENT_ROWS: 5,
+    THREAD_LIST_LIMIT: 50,
+    t3Page: [{ id: "t3-recent-1", title: "Recent T3", status: "completed" }],
+    t3RunningThreads: () => [],
+    bareSubagentId: (id) => String(id || ""),
+    isScheduledThreadRecord: () => false,
+    t3Row: (t) => ({ id: "row:" + t.id, dataset: {} }),
+    loadThread() {},
+  });
+  vm.runInContext(t3RecentSrc + "\nthis.t3Recent = t3Recent;", ctx);
+  ctx.t3Recent();
+  assert.equal(inserted.length, 1);
+  assert.equal(inserted[0].op, "insertBefore");
+  assert.equal(inserted[0].before, nextSiblingSentinel);
+
+  // Verify renderThreadList binds [data-chat-tid] click listeners before calling t3Recent()
+  const renderSrc = section("  function renderThreadList(", "  function openScheduleAsThread(");
+  const clickBindIdx = renderSrc.indexOf('listEl.querySelectorAll("[data-chat-tid]").forEach');
+  const postRenderT3RecentIdx = renderSrc.lastIndexOf("if (!isSearch) t3Recent();");
+  assert.ok(clickBindIdx > 0 && postRenderT3RecentIdx > clickBindIdx,
+    "t3Recent() must run after [data-chat-tid] click handlers are attached");
+});
