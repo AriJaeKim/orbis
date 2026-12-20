@@ -69099,6 +69099,32 @@ function fwRecentWork(host, work) {
     const thr = (allThreads || []).find((t) => String(t && (t.thread_id || t.id) || "") === key);
     if (thr && content) thr.snippet = String(content).slice(0, 120);
   };
+  window.__fwApplyClearedThread = function applyClearedThread(tid, cleared) {
+    const thread = cleared && cleared.thread && typeof cleared.thread === "object" ? cleared.thread : cleared;
+    const key = String(tid || thread?.id || "");
+    if (!key) return;
+    const msgs = Array.isArray(cleared?.messages) ? cleared.messages
+      : Array.isArray(thread?.messages) ? thread.messages : [];
+    fwSyncThreadCache(localThreadsCache, key, msgs);
+    budgetConfirmedHistory(key);
+    if (Array.isArray(thread?.clear_events) && thread.clear_events.length > 0) {
+      const lastClear = thread.clear_events[thread.clear_events.length - 1];
+      const marker = String(lastClear?.handoff_message_id || lastClear?.cleared_at || thread.clear_events.length);
+      (window.__fwThreadClearEpoch = window.__fwThreadClearEpoch || new Map()).set(key, marker);
+    }
+    const thr = (allThreads || []).find((t) => String(t && (t.thread_id || t.id) || "") === key);
+    if (thr) {
+      thr.messages = msgs;
+      if (Array.isArray(thread?.clear_events)) thr.clear_events = thread.clear_events;
+      const lastMsg = msgs.at(-1);
+      thr.snippet = lastMsg?.content ? String(lastMsg.content).slice(0, 120) : "";
+      thr.preview = thr.snippet;
+    }
+    if (String(activeThreadId || "") === key) {
+      window.chatContext?.refresh(thread);
+      renderConversation(key, thread || {}, msgs, [], false, thread?.traces, null, { keepDelegates: true });
+    }
+  };
 
   async function ensureConversationThread(promptText, pendingRow, afterPaint, hasAttachments, displayText) {
     if (pendingRow && window.innerWidth < 1024) setDrawerOpen(false);

@@ -304,20 +304,11 @@
         fieldRows[name].control.placeholder = eff == null ? "inherit" : "effective: " + eff;
       }
       for (const [name] of BOOL_FIELDS) if (!keep(name)) setTri(fieldRows[name].control, overrides[name]);
-      for (const [name] of NUM_FIELDS) {
-        if (!keep(name)) fieldRows[name].control.value = overrides[name] == null ? "" : String(overrides[name]);
-      }
-      if (!keep("auto_clear_trigger")) {
-        const trig = decodeTrigger(overrides.auto_clear_trigger);
-        triggerSelect.value = trig.mode;
-        idleInput.value = trig.minutes;
-        syncIdleInput();
-      }
+      for (const [name] of NUM_FIELDS) if (!keep(name)) fieldRows[name].control.value = overrides[name] == null ? "" : String(overrides[name]);
+      if (!keep("auto_clear_trigger")) { const trig = decodeTrigger(overrides.auto_clear_trigger); triggerSelect.value = trig.mode; idleInput.value = trig.minutes; syncIdleInput(); }
       if (!keep("custom_bookmark_md_path")) customPathInput.value = overrides.custom_bookmark_md_path || "";
       for (const [name, row] of Object.entries(fieldRows)) {
-        const isOver = overridden.has(name);
-        row.label.dataset.overridden = isOver ? "true" : "false";
-        row.tag.textContent = isOver ? "[overridden]" : "";
+        const isOver = overridden.has(name); row.label.dataset.overridden = isOver ? "true" : "false"; row.tag.textContent = isOver ? "[overridden]" : "";
       }
     }
     function renderBookmark(data, {defaultNeedsRestore = false, skipRestoreSha = false} = {}) {
@@ -341,11 +332,12 @@
       bookmarkPreview.textContent = data.markdown_preview || bm.summary || "";
     }
     async function refreshHealth(okMsg, profile = latestProfile) {
-      const targetKey = current.key;
+      const targetKey = current.key, activeBefore = activeThreadId();
       try {
         const health = await request(v1Route("getThreadsIdHealth", targetKey));
         if (!validHealth(health, targetKey)) throw new Error("Invalid daemon health response");
-        renderHealth(health, profile); return okMsg;
+        if (activeThreadId() === activeBefore && current?.key === targetKey) renderHealth(health, profile);
+        return okMsg;
       } catch (err) { return okMsg + " (health refresh failed: " + err.message + ")"; }
     }
     async function loadAll({reset = false, fromForm = false} = {}) {
@@ -459,13 +451,14 @@
     onSubmit(clearForm, async () => {
       requireLoaded();
       if (current.kind !== "orbis" || !current.nativeId) throw new Error("Clear is only available for native orbis:* threads");
-      const expectedLast = clearLastMsg.value.trim(), handoff = clearHandoff.value.trim(), targetKey = current.key;
+      const expectedLast = clearLastMsg.value.trim(), handoff = clearHandoff.value.trim(), targetKey = current.key, nativeId = current.nativeId;
       if (!expectedLast || !handoff) throw new Error("Expected last message ID and handoff summary are required");
       if (!host.confirm("Clear native thread " + targetKey + " and keep only the handoff summary?")) return "Clear canceled";
-      const cleared = await request(v1Route("postThreadsIdClear", current.nativeId), "POST", {
+      const cleared = await request(v1Route("postThreadsIdClear", nativeId), "POST", {
         expected_last_message_id: expectedLast, handoff_summary: handoff,
       });
-      if (!isObj(cleared?.thread) || cleared.thread.id !== current.nativeId) throw new Error("Invalid daemon clear response");
+      if (!isObj(cleared?.thread) || cleared.thread.id !== nativeId) throw new Error("Invalid daemon clear response");
+      host.__fwApplyClearedThread?.(nativeId, cleared);
       clearRestorePrompt(); bookmarkStale = true; latestBookmark = null; loadedBookmarkSha = "";
       bookmarkInfo.textContent = "Cleared " + targetKey + " · reload required."; bookmarkPreview.textContent = "";
       if (!dirty.restore) restoreShaInput.value = ""; restoreBtn.disabled = true;
@@ -476,21 +469,24 @@
     onSubmit(restoreForm, async () => {
       requireLoaded();
       if (bookmarkStale) throw new Error("Bookmark state cleared; refresh or save a bookmark first");
-      const sha = restoreShaInput.value.trim();
+      const targetKey = current.key, sha = restoreShaInput.value.trim(), activeBefore = activeThreadId();
       let bundle;
-      try { bundle = await request(v1Route("postThreadsIdRestore", current.key), "POST", sha ? {expected_sha256: sha} : {}); }
+      try { bundle = await request(v1Route("postThreadsIdRestore", targetKey), "POST", sha ? {expected_sha256: sha} : {}); }
       catch (err) { clearRestorePrompt(); throw err; }
       const bm = bundle?.bookmark, nextSha = bundle?.content_sha256;
-      if (!validBookmark(bundle, current.key) || !isObj(bm) || typeof nextSha !== "string" || !nextSha.trim()
+      if (!validBookmark(bundle, targetKey) || !isObj(bm) || typeof nextSha !== "string" || !nextSha.trim()
           || (sha && nextSha !== sha) || typeof bundle.restore_prompt !== "string" || !bundle.restore_prompt.trim()) {
         clearRestorePrompt(); throw new Error("Invalid daemon restore response");
+      }
+      if (activeThreadId() !== activeBefore || current?.key !== targetKey) {
+        clearRestorePrompt(); try { await loadAll({reset: true}); } catch (_) {}
+        return "Restored bookmark for " + targetKey + " (switched active thread)";
       }
       dirty.restore = false;
       const base = nextSha === (latestBookmark?.content_sha256 || latestBookmark?.bookmark?.content_sha256) ? latestBookmark : {};
       renderBookmark({...base, ...bundle, bookmark: bm, restore_state: {needs_restore: false}});
-      restorePromptBox.textContent = bundle.restore_prompt;
-      copyPromptBtn.disabled = false;
-      return refreshHealth("Restored bookmark for " + current.key);
+      restorePromptBox.textContent = bundle.restore_prompt; copyPromptBtn.disabled = false;
+      return refreshHealth("Restored bookmark for " + targetKey);
     });
 
     setControlsDisabled(true);

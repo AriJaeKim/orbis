@@ -719,10 +719,13 @@ test("keeps Reset overrides enabled when GET /profile fails with 409 invalid_eff
   await new Promise(r => setImmediate(r));
   assert.equal(resetDone, true);
   // 409 recovery where PATCH commits but subsequent health GET returns 503 must report committed reset
-  let r503 = false;
-  const p503 = await openPanel((path, method) => {
+  let r503 = false, resetGate = null;
+  const p503 = await openPanel(async (path, method) => {
+    if (path.includes("thr-b/profile")) return baseProfile("orbis:thr-b");
+    if (path.includes("thr-b/health")) return baseHealth("orbis:thr-b", {pct: 12});
+    if (path.includes("thr-b/bookmark")) return baseBookmark("orbis:thr-b", "sha-b");
     if (path.endsWith("/profile") && method === "GET") { if (!r503) throw new Error("HTTP 409 · invalid_effective_policy"); return baseProfile("orbis:thr-drift"); }
-    if (path.endsWith("/profile") && method === "PATCH") { r503 = true; return baseProfile("orbis:thr-drift"); }
+    if (path.endsWith("/profile") && method === "PATCH") { if (resetGate) await resetGate; r503 = true; return baseProfile("orbis:thr-drift"); }
     if (path.endsWith("/health")) return {__status: 503, data: {error: "health down"}};
     return baseBookmark("orbis:thr-drift", "sha-ok");
   }, {activeThreadId: "orbis:thr-drift"});
@@ -730,6 +733,13 @@ test("keeps Reset overrides enabled when GET /profile fails with 409 invalid_eff
   assert.match(p503.status(), /^Overrides reset for orbis:thr-drift \(reload failed:/);
   assert.equal(p503.findAll(n => n.textContent === "Save profile")[0].disabled, true);
   assert.equal(p503.findAll(n => n.textContent === "Reset overrides")[0].disabled, true);
+  // Delayed 409-recovery Reset while switching active thread to thr-b switches panel to thr-b
+  r503 = false; await assert.rejects(() => p503.refresh(), /409/);
+  let releaseReset; resetGate = new Promise(r => { releaseReset = r; });
+  const resetClick = p503.findAll(n => n.textContent === "Reset overrides")[0].click();
+  await new Promise(r => setImmediate(r)); p503.window.__fwActiveChatThreadId = "orbis:thr-b"; releaseReset(); await resetClick; await new Promise(r => setImmediate(r));
+  assert.equal(p503.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
+  await p503.refresh(); assert.equal(p503.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
   assert.equal(saveBtn.disabled, false, "Panel recovers and re-enables controls after reset");
 });
 
@@ -845,9 +855,9 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   assert.equal(raced.findAll(n => n.textContent === "Reset overrides")[0].disabled, true);
 
   // Malformed POST/PATCH/GET envelopes must fail closed without mutating drafts or reporting success
-  let clearRes = {schema_version: 1, thread: {id: "thr-wrong"}}, restoreRes = {}, patchRes = {};
+  let clearRes = {schema_version: 1, thread: {id: "thr-wrong"}}, restoreRes = {}, patchRes = {}, clearGate = null, restoreGate = null;
   let failReloadAfterClear = false, failHealth = false, evalRes = {}, saveBmRes = {}, getBmRes = null;
-  const bmPanel = await openPanel((path, method) => {
+  const bmPanel = await openPanel(async (path, method) => {
     if (path.includes("thr-b/profile")) return baseProfile("orbis:thr-b");
     if (path.includes("thr-b/health")) return baseHealth("orbis:thr-b", {pct: 10});
     if (path.includes("thr-b/bookmark")) return baseBookmark("orbis:thr-b", "sha-b");
@@ -857,10 +867,11 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
     if (path.endsWith("/bookmark") && method === "GET") return getBmRes || baseBookmark("orbis:thr-a", "sha-a");
     if (path.endsWith("/bookmark") && method === "POST") return saveBmRes;
     if (path.endsWith("/lifecycle/evaluate") && method === "POST") return evalRes;
-    if (path.endsWith("/clear") && method === "POST") return clearRes;
-    if (path.endsWith("/restore") && method === "POST") return restoreRes;
+    if (path.endsWith("/clear") && method === "POST") { if (clearGate) await clearGate; return clearRes; }
+    if (path.endsWith("/restore") && method === "POST") { if (restoreGate) await restoreGate; return restoreRes; }
     throw new Error("Unexpected: " + method + " " + path);
   }, {activeThreadId: "orbis:thr-a"});
+  const clearedHooks = []; bmPanel.window.__fwApplyClearedThread = (tid, res) => clearedHooks.push({tid, res});
   await bmPanel.refresh();
   // Invalid evaluate response must fail closed
   bmPanel.forms[2].listeners.submit({preventDefault() {}});
@@ -895,47 +906,31 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /Invalid daemon restore response/);
   assert.equal(bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
-  restoreRes = {
-    ...baseBookmark("orbis:thr-a", "sha-a"),
-    bookmark: {...baseBookmark("orbis:thr-wrong", "sha-wrong").bookmark},
-    restore_prompt: "NESTED MISMATCH PROMPT",
-  };
-  bmPanel.forms[5].listeners.submit({preventDefault() {}});
-  await new Promise(r => setImmediate(r));
-  assert.match(bmPanel.status(), /Invalid daemon restore response/);
-  assert.equal(bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
-  restoreRes = {
-    ...baseBookmark("orbis:thr-a", "sha-a"),
-    bookmark: {summary: "missing nested thread_key and content_sha256"},
-    restore_prompt: "MISSING NESTED FIELDS PROMPT",
-  };
-  bmPanel.forms[5].listeners.submit({preventDefault() {}});
-  await new Promise(r => setImmediate(r));
-  assert.match(bmPanel.status(), /Invalid daemon restore response/);
-  assert.equal(bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
+  // Malformed nested bookmark / restore envelopes must fail closed
+  restoreRes = {...baseBookmark("orbis:thr-a", "sha-a"), bookmark: {...baseBookmark("orbis:thr-wrong", "sha-wrong").bookmark}, restore_prompt: "NESTED MISMATCH PROMPT"};
+  bmPanel.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.match(bmPanel.status(), /Invalid daemon restore response/); assert.equal(bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
+  restoreRes = {...baseBookmark("orbis:thr-a", "sha-a"), bookmark: {summary: "missing nested"}, restore_prompt: "MISSING NESTED PROMPT"};
+  bmPanel.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.match(bmPanel.status(), /Invalid daemon restore response/); assert.equal(bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
   // Restore succeeds -> Copy enabled; then valid clear with failed reload must invalidate committed state
   restoreRes = {...baseBookmark("orbis:thr-a", "sha-a"), restore_prompt: "VALID RESTORE PROMPT"};
-  bmPanel.forms[5].listeners.submit({preventDefault() {}});
-  await new Promise(r => setImmediate(r));
+  bmPanel.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   const copyBtn = bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0];
   const restoreBtn = findAll(bmPanel.forms[5], n => n.tag === "button")[0];
   assert.equal(copyBtn.disabled, false);
 
-  // Wrong-thread clear response fails; valid clear invalidates committed bookmark & prompt even if reload fails
+  // Wrong-thread clear fails; valid clear syncs native thread cache & invalidates committed bookmark/prompt even if reload fails
   const [lastMsgInp, handoffInp] = findAll(bmPanel.forms[4], n => n.tag === "input" || n.tag === "textarea");
   lastMsgInp.value = "m-7"; handoffInp.value = "Done";
-  bmPanel.forms[4].listeners.submit({preventDefault() {}});
-  await new Promise(r => setImmediate(r));
-  assert.match(bmPanel.status(), /Invalid daemon clear response/);
-  assert.equal(copyBtn.disabled, false, "failed clear must not invalidate valid restore prompt");
-  clearRes = {schema_version: 1, thread: {id: "thr-a"}};
+  bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.match(bmPanel.status(), /Invalid daemon clear response/); assert.equal(copyBtn.disabled, false); assert.equal(clearedHooks.length, 0);
+  clearRes = {schema_version: 1, thread: {id: "thr-a", messages: [{id: "h-1", role: "system", content: "Done"}], clear_events: [{handoff_message_id: "h-1"}]}};
   failReloadAfterClear = true;
-  bmPanel.forms[4].listeners.submit({preventDefault() {}});
-  await new Promise(r => setImmediate(r));
+  bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /^Cleared orbis:thr-a \(reload failed:/);
-  assert.equal(copyBtn.disabled, true, "successful clear must invalidate old restore prompt even if reload fails");
-  assert.equal(restoreBtn.disabled, true, "successful clear with failed reload must disable restore until reloaded");
-  assert.equal(restoreShaInp.value, "", "successful clear must clear stale bookmark SHA");
+  assert.equal(clearedHooks.length, 1); assert.equal(clearedHooks[0].tid, "thr-a"); assert.equal(clearedHooks[0].res.thread.id, "thr-a");
+  assert.equal(copyBtn.disabled, true); assert.equal(restoreBtn.disabled, true); assert.equal(restoreShaInp.value, "");
   // Editing keyInput with trailing space must NOT re-enable restoreBtn while bookmarkStale is true
   const keyInp = bmPanel.findAll(n => n.name === "thread_key")[0];
   keyInp.value = "orbis:thr-a "; keyInp.listeners.input();
@@ -950,38 +945,39 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   assert.match(bmPanel.status(), /Bookmark state cleared/); getBmRes = null; failReloadAfterClear = true;
   // Health 503 after committed bookmark/profile/restore mutations reports committed success with warning
   failHealth = true; saveBmRes = baseBookmark("orbis:thr-a", "sha-a2");
-  bmPanel.forms[3].listeners.submit({preventDefault() {}});
-  await new Promise(r => setImmediate(r));
+  bmPanel.forms[3].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /^Saved bookmark for orbis:thr-a \(health refresh failed:/);
   assert.equal(restoreBtn.disabled, false, "saving fresh bookmark clears bookmarkStale and re-enables restore");
   patchRes = baseProfile("orbis:thr-a");
-  bmPanel.forms[1].listeners.submit({preventDefault() {}});
-  await new Promise(r => setImmediate(r));
+  bmPanel.forms[1].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /^Saved profile for orbis:thr-a \(health refresh failed:/);
   restoreRes = {...baseBookmark("orbis:thr-a", "sha-a2"), restore_prompt: "RESTORED AFTER HEALTH 503"};
-  bmPanel.forms[5].listeners.submit({preventDefault() {}});
-  await new Promise(r => setImmediate(r));
+  bmPanel.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /^Restored bookmark for orbis:thr-a \(health refresh failed:/);
-  assert.equal(copyBtn.disabled, false);
-  failHealth = false;
+  assert.equal(copyBtn.disabled, false); failHealth = false;
   compactInp.value = "81"; compactInp.listeners.input();
   bmSummary.value = "Keep this bookmark draft"; bmSummary.listeners.input();
-  assert.equal(compactInp.value, "81", "unrelated dirty profile edit must survive native clear");
-  assert.equal(bmSummary.value, "Keep this bookmark draft", "unrelated bookmark draft must survive native clear");
-  failReloadAfterClear = false;
-  lastMsgInp.value = "m-8"; handoffInp.value = "Done 2";
-  bmPanel.forms[4].listeners.submit({preventDefault() {}});
-  await new Promise(r => setImmediate(r));
+  failReloadAfterClear = false; lastMsgInp.value = "m-8"; handoffInp.value = "Done 2";
+  bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.equal(bmPanel.status(), "Cleared orbis:thr-a");
   assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-a");
-  assert.equal(compactInp.value, "81", "unrelated dirty profile edit must survive native clear");
-  assert.equal(bmSummary.value, "Keep this bookmark draft", "unrelated bookmark draft must survive native clear");
+  assert.equal(compactInp.value, "81"); assert.equal(bmSummary.value, "Keep this bookmark draft");
   assert.equal(lastMsgInp.value, ""); assert.equal(handoffInp.value, "");
 
-  // Switching active thread during pending Clear switches panel to the new active thread (never stays stuck on old thread)
-  bmPanel.window.__fwActiveChatThreadId = "orbis:thr-b";
+  // True deferred Restore + Clear while switching active thread to thr-b must switch panel and never expose A's restore prompt
+  let releaseRestore; restoreGate = new Promise(r => { releaseRestore = r; });
+  restoreRes = {...baseBookmark("orbis:thr-a", "sha-a"), restore_prompt: "STALE THREAD-A PROMPT"};
+  bmPanel.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  bmPanel.window.__fwActiveChatThreadId = "orbis:thr-b"; releaseRestore(); restoreGate = null; await new Promise(r => setImmediate(r));
+  assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
+  assert.equal(copyBtn.disabled, true, "delayed Restore after active switch must keep Copy disabled");
+  assert.doesNotMatch(bmPanel.findAll(n => n.tag === "pre").map(n => n.textContent).join("\n"), /STALE THREAD-A PROMPT/);
+  // Switch back to thr-a, submit deferred Clear, switch active thread to thr-b before response resolves
+  bmPanel.window.__fwActiveChatThreadId = "orbis:thr-a"; await bmPanel.refresh();
+  let releaseClear; clearGate = new Promise(r => { releaseClear = r; });
   lastMsgInp.value = "m-9"; handoffInp.value = "Done 3";
   bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  bmPanel.window.__fwActiveChatThreadId = "orbis:thr-b"; releaseClear(); clearGate = null; await new Promise(r => setImmediate(r));
   assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
   await bmPanel.refresh(); assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
 
