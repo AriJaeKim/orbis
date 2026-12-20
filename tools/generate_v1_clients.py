@@ -108,7 +108,7 @@ def contract_types(spec, routes):
     work = HEADER + 'import type { Delegate, TaskPacket } from "./v1-delegation";\n'
     threads = HEADER + 'import type { ThreadMessage, ThreadRecord } from "./v1-work";\n'
     mailbox = HEADER + 'import type { ErrorDetail } from "./v1-contract";\n'
-    memory = delegation = onboarding = approvals = HEADER
+    memory = delegation = onboarding = approvals = lifecycle = HEADER
     for name, schema in sorted(spec["components"]["schemas"].items()):
         definition = f"export type {name} = {ts_type(schema)};\n"
         if "ProjectMemory" in name:
@@ -126,6 +126,9 @@ def contract_types(spec, routes):
         elif name.startswith(("Message", "AckMessage", "PollMessages", "SendMessage", "RefusedMessage")):
             mailbox += definition
             module = "v1-mailbox"
+        elif name.startswith("ThreadLifecycle"):
+            lifecycle += definition
+            module = "v1-lifecycle"
         elif name.startswith(("T3", "Turn", "Dependency", "Settlement", "Bookmark", "ThreadBookmark",
                               "ThreadAppend", "ThreadAssistant",
                               "ThreadReceipt", "ThreadSummary", "ThreadList", "ThreadOutput",
@@ -146,7 +149,7 @@ def contract_types(spec, routes):
     # each schema as a separate alias in the shared contract entry point.
     declarations = []
     for module, names in sorted(exports.items()):
-        members = textwrap.fill(", ".join(names), width=100, initial_indent="  ",
+        members = textwrap.fill(", ".join(names), width=110, initial_indent="  ",
                                 subsequent_indent="  ", break_long_words=False)
         declarations.append(f'import type {{\n{members}\n}} from "./{module}";\n')
         declarations.append(f"export type {{\n{members}\n}};\n")
@@ -171,7 +174,7 @@ def contract_types(spec, routes):
         output += f"\nexport type {name} = {{\n"
         output += "".join(f"  {op}: {value};\n" for op, value in table.items())
         output += "};\n"
-    return output, memory, delegation, work, onboarding, approvals, threads, mailbox
+    return output, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle
 
 
 QUERY_PATHS = {
@@ -242,7 +245,7 @@ def route_helpers(typescript):
 def generate(root):
     spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
     routes = operations(spec)
-    payloads, memory, delegation, work, onboarding, approvals, threads, mailbox = contract_types(spec, routes)
+    payloads, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle = contract_types(spec, routes)
     queries = query_types(spec, routes)
     entries = "".join(f'  {name}: "{path}",\n' for name, (_, path) in routes.items())
     shared = HEADER + "export const V1_ROUTES = Object.freeze({\n" + entries

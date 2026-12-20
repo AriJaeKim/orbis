@@ -168,6 +168,15 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<RuntimeRequestConsume>(schemas),
             content::<RuntimeRequestResponse>(schemas),
         ),
+        ("GET", MESSAGES) => read(content::<PollMessagesResponse>(schemas)),
+        ("POST", MESSAGES) => write(
+            content::<SendMessageRequest>(schemas),
+            content::<SendMessageResponse>(schemas),
+        ),
+        ("POST", MESSAGE_ACK) => write(
+            content::<AckMessageRequest>(schemas),
+            content::<AckMessageResponse>(schemas),
+        ),
         _ => (None, None),
     }
 }
@@ -271,7 +280,7 @@ fn main() {
             _ => {}
         }
         if let Some(request) = request {
-            let required = !matches!(route.path, "/v1/schedules/{id}/run" | "/v1/hooks/repair");
+            let required = !matches!(route.path, "/v1/schedules/{id}/run" | "/v1/hooks/repair" | MESSAGE_ACK);
             operation.insert(
                 "requestBody",
                 json!({"required": required, "content": request}),
@@ -296,6 +305,12 @@ fn main() {
                     ("after_seq", "integer"),
                     ("limit", "integer"),
                     ("thread_id", "string"),
+                ],
+                MESSAGES => &[
+                    ("to", "string"),
+                    ("since", "integer"),
+                    ("limit", "integer"),
+                    ("include_refused", "boolean"),
                 ],
                 TURN_SETTLEMENT => &[("thread_id", "string"), ("prompt_id", "string")],
                 "/v1/threads/{id}" => &[
