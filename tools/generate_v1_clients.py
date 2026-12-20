@@ -346,8 +346,8 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
                 f'    if (args.length === 1) return args[0]("{verb}", V1_ROUTES.{name});\n'
                 f'    return args[0]("{verb}", withQuery(V1_ROUTES.{name}, args[1])); }},\n'
             )
-        if (profile or name in queries or path.startswith("/v1/integrations/t3/threads")
-                or name in {"getMediaLocal", "getThreadOutput", "postThreadsIdMessages", "postThreadsIdInterrupt"}):
+        if (name in queries or path.startswith(("/v1/threads", "/v1/integrations/t3/threads"))
+                or name in {"getMediaLocal", "getThreadOutput"}):
             threads += "".join("  " + line for line in method.splitlines(keepends=True))
         else:
             client += method

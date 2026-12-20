@@ -459,12 +459,6 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getTeamRoster); },
   async getTelemetryResources<T>(request: Request<"GET", typeof V1_ROUTES.getTelemetryResources, T>) {
     return request("GET", V1_ROUTES.getTelemetryResources); },
-  async postThreads<T>(request: Request<"POST", typeof V1_ROUTES.postThreads, T>) {
-    return request("POST", V1_ROUTES.postThreads); },
-  async deleteThreadsId<T>(request: Request<"DELETE", string, T>, id: string) {
-    return request("DELETE", bind(V1_ROUTES.deleteThreadsId, id)); },
-  async patchThreadsId<T>(request: Request<"PATCH", string, T>, id: string) {
-    return request("PATCH", bind(V1_ROUTES.patchThreadsId, id)); },
   async getToggles<T>(request: Request<"GET", typeof V1_ROUTES.getToggles, T>) {
     return request("GET", V1_ROUTES.getToggles); },
   async patchToggles<T>(request: Request<"PATCH", typeof V1_ROUTES.patchToggles, T>) {

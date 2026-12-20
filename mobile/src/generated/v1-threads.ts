@@ -428,8 +428,14 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
       [request: Request<"GET", string, T>, query: V1Queries["getThreads"] | undefined]) {
       if (args.length === 1) return args[0]("GET", V1_ROUTES.getThreads);
       return args[0]("GET", withQuery(V1_ROUTES.getThreads, args[1])); },
+    async postThreads<T>(request: Request<"POST", typeof V1_ROUTES.postThreads, T>) {
+      return request("POST", V1_ROUTES.postThreads); },
+    async deleteThreadsId<T>(request: Request<"DELETE", string, T>, id: string) {
+      return request("DELETE", bind(V1_ROUTES.deleteThreadsId, id)); },
     async getThreadsId<T>(request: Request<"GET", string, T>, id: string, query?: V1Queries["getThreadsId"]) {
       return request("GET", withQuery(bind(V1_ROUTES.getThreadsId, id), query)); },
+    async patchThreadsId<T>(request: Request<"PATCH", string, T>, id: string) {
+      return request("PATCH", bind(V1_ROUTES.patchThreadsId, id)); },
     async getThreadsIdBookmark<T>(request: Request<"GET", string, T>, id: string) {
       return request("GET", V1_ROUTES.getThreadsIdBookmark.replace("{id}", threadKey(id))); },
     async postThreadsIdBookmark<T>(request: Request<"POST", string, T>, id: string) {
