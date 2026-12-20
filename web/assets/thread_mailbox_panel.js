@@ -52,7 +52,7 @@
   }
 
   function isCompletePage(res, items, cap) {
-    if (!res || !Array.isArray(items) || res.has_more === true) return false;
+    if (!res || !Array.isArray(items) || (res.has_more != null && res.has_more !== false)) return false;
     if (res.next_cursor != null && String(res.next_cursor).trim() !== "") return false;
     if (res.next_offset != null && String(res.next_offset).trim() !== "") return false;
     return !(items.length >= cap && res.has_more !== false);
@@ -195,7 +195,8 @@
     }
 
     function isVerifiedNonClaudeEntry(entry) {
-      return Boolean(entry && !isClaudeRecipient(entry) && verifiedBinding(entry.provider, entry.model));
+      return Boolean(entry && !isClaudeRecipient(entry) && verifiedBinding(entry.provider, entry.model)
+        && (!entry.ml_claude_excluded || entry.address.startsWith("delegate:")));
     }
 
     function isVerifiedNonClaudeAddress(addr, prefixes) {
@@ -453,6 +454,7 @@
         refusalNotice.hidden = true;
         const target = customToInput.value.trim() || recipientSelect.value.trim();
         if (!target) throw new Error("Recipient is required");
+        if (utf8Bytes(subjectInput.value.trim()) > 256) throw new Error("Subject exceeds 256 UTF-8 byte cap");
         if (utf8Bytes(bodyInput.value) > MAX_BODY_BYTES) throw new Error("Body exceeds 4096 UTF-8 byte cap");
         syncReplyTaint();
         const tainted = effectiveMlTainted(), known = resolveRecipient(target);

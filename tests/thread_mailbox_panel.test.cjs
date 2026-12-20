@@ -879,8 +879,8 @@ test("keeps recipient inputs exclusive and reconciles ack/eviction/pagination on
   await panel.findAll(n => n.textContent === "Reply")[0].click();
   await panel.findAll(n => n.textContent === "Acknowledge")[1].click(); await new Promise(r => setImmediate(r));
   assert.ok(panel.findAll(n => n.textContent === "[acked]").length >= 1);
-  const sel = panel.findAll(n => n.name === "recipient_select")[0];
-  const custom = panel.findAll(n => n.name === "custom_to")[0], ml = panel.findAll(n => n.name === "ml_tainted")[0];
+  const sel = panel.findAll(n => n.name === "recipient_select")[0], custom = panel.findAll(n => n.name === "custom_to")[0];
+  const ml = panel.findAll(n => n.name === "ml_tainted")[0];
   await panel.refresh(); assert.equal(panel.findAll(n => n.tag === "li").length, 2);
   assert.equal(ml.checked, false); assert.equal(sel.value, "orbis:claude-main");
   evicted = true; await panel.refresh(); assert.equal(ml.checked, true); assert.equal(sel.value, "");
@@ -891,34 +891,29 @@ test("keeps recipient inputs exclusive and reconciles ack/eviction/pagination on
   panel.findAll(n => n.name === "body")[0].value = "Second"; panel.forms[1].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r)); assert.deepEqual(sent, ["delegate:abc", "orbis:codex-main"]);
 });
-
 test("restarts refresh on eviction, reconciles unchanged watermark, fails closed on 503/empty/retry-cap", async () => {
   let page1Calls = 0, driftSeq = 10, phase = "init", failSince0 = false;
   const panel = await openMailbox((path) => {
-    const d = dirStub(path, {threads: twoThreads});
-    if (d) return d;
-    if (path.startsWith("/v1/messages?")) {
-      const q = new URLSearchParams(path.split("?")[1]);
-      const since = Number(q.get("since") || "0"), lim = Number(q.get("limit") || "50");
-      if (failSince0 && since === 0) return {__status: 503, data: {error: {code: "unavailable", message: "503"}}};
-      if (phase === "empty_ml") return mlMsgPage("m-empty", "orbis:codex-main", "Hidden New Chat secret");
-      if (phase === "drift_cap") return since === 0
-        ? {messages: [cleanMsg(1)], next_since: 1, has_more: true, discarded_through: 0, latest_sequence: ++driftSeq}
-        : {messages: [cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 0, latest_sequence: ++driftSeq};
-      if (phase === "init") {
-        if (since === 0) return {messages: [cleanMsg(1), cleanMsg(2)], next_since: 2, has_more: true, discarded_through: 100, latest_sequence: 2};
-        phase = "reconcile_retained"; return {messages: [cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 100, latest_sequence: 3};
-      }
-      if (phase === "reconcile_retained") return {messages: [cleanMsg(1), cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 100, latest_sequence: 3};
-      if (phase === "mid_same_wm") {
-        if (since === 0 && lim === 1) return {messages: [cleanMsg(2)], next_since: 2, has_more: true, discarded_through: 100, latest_sequence: 3};
-        return since === 0 ? {messages: [cleanMsg(1)], next_since: 1, has_more: true, discarded_through: 100, latest_sequence: 3}
-          : {messages: [cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 100, latest_sequence: 3};
-      }
-      if (since === 0 && ++page1Calls === 1) return {messages: [cleanMsg(1)], next_since: 1, has_more: true, discarded_through: 100, latest_sequence: 3};
-      return {messages: [cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 101, latest_sequence: 4};
+    const d = dirStub(path, {threads: twoThreads}); if (d) return d;
+    if (!path.startsWith("/v1/messages?")) throw new Error("Unexpected: " + path);
+    const q = new URLSearchParams(path.split("?")[1]), since = Number(q.get("since") || "0"), lim = Number(q.get("limit") || "50");
+    if (failSince0 && since === 0) return {__status: 503, data: {error: {code: "unavailable", message: "503"}}};
+    if (phase === "empty_ml") return mlMsgPage("m-empty", "orbis:codex-main", "Hidden New Chat secret");
+    if (phase === "drift_cap") return since === 0
+      ? {messages: [cleanMsg(1)], next_since: 1, has_more: true, discarded_through: 0, latest_sequence: ++driftSeq}
+      : {messages: [cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 0, latest_sequence: ++driftSeq};
+    if (phase === "init") {
+      if (since === 0) return {messages: [cleanMsg(1), cleanMsg(2)], next_since: 2, has_more: true, discarded_through: 100, latest_sequence: 2};
+      phase = "reconcile_retained"; return {messages: [cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 100, latest_sequence: 3};
     }
-    throw new Error("Unexpected: " + path);
+    if (phase === "reconcile_retained") return {messages: [cleanMsg(1), cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 100, latest_sequence: 3};
+    if (phase === "mid_same_wm") {
+      if (since === 0 && lim === 1) return {messages: [cleanMsg(2)], next_since: 2, has_more: true, discarded_through: 100, latest_sequence: 3};
+      return since === 0 ? {messages: [cleanMsg(1)], next_since: 1, has_more: true, discarded_through: 100, latest_sequence: 3}
+        : {messages: [cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 100, latest_sequence: 3};
+    }
+    if (since === 0 && ++page1Calls === 1) return {messages: [cleanMsg(1)], next_since: 1, has_more: true, discarded_through: 100, latest_sequence: 3};
+    return {messages: [cleanMsg(3)], next_since: 3, has_more: false, discarded_through: 101, latest_sequence: 4};
   }, {activeThreadId: "orbis:codex-main"});
   const ml = panel.findAll(n => n.name === "ml_tainted")[0], sel = panel.findAll(n => n.name === "recipient_select")[0];
   await panel.refresh(); await panel.findAll(n => n.textContent === "Reply")[0].click();
@@ -959,12 +954,18 @@ test("enforces active namespace, fails closed on numeric directory ID, and retri
 });
 test("fails closed on malformed dir, re-verifies filter/next, detects seq reset, and recovers after 503", async () => {
   const ok = {id: "codex-main", provider: "codex", model: "gpt-6.3-astra"};
-  for (const bad of [[ok, {id: null}], [ok, {}], [ok, {id: "   "}], [ok, {id: null, source: "t3"}], 123]) {
+  for (const bad of [[ok, {id: null}], [ok, {}], [ok, {id: "   "}], [ok, {id: null, source: "t3"}], 123,
+    {threads: [ok], has_more: "true"}, {threads: [ok], has_more: 1}, {threads: [{...ok, ml_claude_excluded: true}], has_more: false}]) {
     let broken = false;
-    const p = await openMailbox((path) => (path.startsWith("/v1/threads") ? {threads: broken ? bad : [ok], has_more: false} : dirStub(path))
+    const p = await openMailbox((path) => (path.startsWith("/v1/threads") ? (broken ? (bad.threads ? bad : {threads: bad, has_more: false}) : {threads: [ok], has_more: false}) : dirStub(path))
       || (path.startsWith("/v1/messages?") ? mlMsgPage("m-b", "orbis:codex-main", "BadDir secret") : null), {activeThreadId: "orbis:codex-main"});
     await p.refresh(); assert.equal(p.findAll(n => n.textContent?.includes("BadDir secret")).length, 1);
     broken = true; await p.refresh(); assert.equal(p.findAll(n => n.textContent?.includes("BadDir secret")).length, 0);
+    if (bad.has_more === false) {
+      p.findAll(n => n.name === "custom_to")[0].value = "delegate:codex-ml"; p.findAll(n => n.name === "subject")[0].value = "あ".repeat(86);
+      p.findAll(n => n.name === "body")[0].value = "ok"; p.forms[1].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+      assert.match(p.status(), /Subject exceeds 256 UTF-8 byte cap/);
+    }
   }
   for (const viaFilter of [false, true]) {
     let flipped = false, rel = null;
