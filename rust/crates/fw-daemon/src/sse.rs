@@ -1888,7 +1888,7 @@ mod tests {
         bus.publish(LiveEvent::DaemonDraining {
             reason: "private detail".into(),
             peers: vec![
-                "https://desk.example.ts.net:8444".into(),
+                "https://desk.tailnet.example:8444".into(),
                 "https://user:secret@peer.test".into(),
                 "https://peer.test/?token=secret".into(),
                 "http://peer.test".into(),
@@ -1903,7 +1903,7 @@ mod tests {
         let value: Value = serde_json::from_str(data).unwrap();
         assert_eq!(value["type"], "daemon_draining");
         assert_eq!(value["reason"], "shutdown");
-        assert_eq!(value["peers"], json!(["https://desk.example.ts.net:8444"]));
+        assert_eq!(value["peers"], json!(["https://desk.tailnet.example:8444"]));
     }
 
     #[test]

@@ -4,8 +4,8 @@ const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const fs = require("node:fs");
 const connect = require("../web/assets/connect_onboarding.js");
-const primary = "https://desk.example.ts.net:8444";
-const other = "https://laptop.example.ts.net:8444";
+const primary = "https://desk.tailnet.example:8444";
+const other = "https://laptop.tailnet.example:8444";
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 function client(url = primary, respond = async () => ({ status: 200 })) {
@@ -45,7 +45,7 @@ function client(url = primary, respond = async () => ({ status: 200 })) {
     },
     peers: async () => ({ ok: true, json: async () => ({ peers: [
       { node_id: "unavailable.test", port: 8444 },
-      { node_id: "laptop.example.ts.net", port: 8444 },
+      { node_id: "laptop.tailnet.example", port: 8444 },
     ] }) }),
   };
   win.fwPairing = connect.createController({ window: win, document: doc, api });
@@ -96,7 +96,7 @@ test("switch back requires a fresh 200, clears the fragment and uses a clean URL
   assert.equal(c.win.location.hash, "");
   const bar = c.doc.getElementById("fwPeerSwitch");
   const [label, back, dismiss] = bar.children;
-  assert.equal(label.textContent, "Switched from desk.example.ts.net:8444 to laptop.example.ts.net:8444");
+  assert.equal(label.textContent, "Switched from desk.tailnet.example:8444 to laptop.tailnet.example:8444");
   assert.equal(back.textContent, "Switch back when online");
   await back.onclick();
   assert.deepEqual(c.hops, []);
@@ -118,7 +118,7 @@ test("an unknown HTTPS origin cannot create or persist a switch-back action", ()
 
 test("return action survives the login reload until dismissed", () => {
   const c = client(other + "/#orbis-from=" + encodeURIComponent(primary));
-  c.flow.remember([{ node_id: "desk.example.ts.net", port: 8444 }]);
+  c.flow.remember([{ node_id: "desk.tailnet.example", port: 8444 }]);
   c.flow.start();
   const afterLogin = client(other);
   afterLogin.win.sessionStorage = c.win.sessionStorage;
