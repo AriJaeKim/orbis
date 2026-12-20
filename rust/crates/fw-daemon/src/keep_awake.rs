@@ -110,6 +110,14 @@ fn macos_caffeinate_is_owned_and_reaped() {
     assert!(inhibitor.child.is_none());
 }
 
+#[cfg(any(target_os = "linux", test))]
+const WSL_ARGS: [&str; 5] = ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command"];
+
+#[test]
+fn wsl_hides_the_window_before_the_script() {
+    assert!(WSL_ARGS.ends_with(&["-WindowStyle", "Hidden", "-Command"]));
+}
+
 #[cfg(target_os = "linux")]
 fn is_wsl() -> bool {
     std::fs::read_to_string("/proc/sys/kernel/osrelease")
@@ -129,7 +137,7 @@ impl SleepInhibitor for PlatformSleepInhibitor {
             // until its stdin pipe closes (including if this daemon exits).
             let script = "$t = Add-Type -Name Power -Namespace Orbis -PassThru -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint f);'; [void]$t::SetThreadExecutionState([uint32]2147483649); [void][Console]::In.ReadToEnd()";
             Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .args(WSL_ARGS).arg(script)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

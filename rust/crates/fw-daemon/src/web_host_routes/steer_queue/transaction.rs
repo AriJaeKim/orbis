@@ -158,13 +158,14 @@ impl PromptSteerQueue {
     pub(super) fn blocked(&self, target: &str, bucket: &SteerBucket) -> bool {
         bucket.lease.is_none()
             && self.journal.as_ref().is_some_and(|store| {
-                crate::storage::is_locked(&store.reservation_path(target)).unwrap_or(true)
+                store.legacy_busy(target)
+                    || crate::storage::is_locked(&store.reservation_path(target)).unwrap_or(true)
             })
     }
 
     pub(super) fn prune_committed(&self, bucket: &mut SteerBucket) -> QueueResult<()> {
         if let Some(journal) = self.journal.as_ref() {
-            let committed = journal.load_committed().map_err(unavailable)?;
+            let committed = journal.load_committed(bucket.items.iter()).map_err(unavailable)?;
             if !committed.is_empty() {
                 bucket.items.retain(|item| !committed.contains(&item.id));
             }
@@ -176,6 +177,9 @@ impl PromptSteerQueue {
         if bucket.lease.is_none()
             && let Some(store) = self.journal.as_ref()
         {
+            if store.legacy_busy(target) {
+                return Err((409, "steer_delivery_in_progress"));
+            }
             let lease = crate::storage::lock(&store.reservation_path(target))
                 .map_err(|_| UNAVAILABLE)?
                 .ok_or((409, "steer_delivery_in_progress"))?;

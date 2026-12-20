@@ -9,6 +9,16 @@ const FAILED: &str = "bounded_manager_unavailable";
 const DEADLINE: &str = "bounded_deadline";
 const FRAME_BYTES: u64 = 32 * 1024;
 
+const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
+#[test]
+fn managed_python_matches_platform() {
+    #[cfg(windows)]
+    assert_eq!(PYTHON, "python");
+    #[cfg(not(windows))]
+    assert_eq!(PYTHON, "python3");
+}
+
 pub(super) struct Managed {
     child: Child,
     frames: Receiver<Value>,
@@ -28,7 +38,7 @@ impl Managed {
         {
             return Err(FAILED);
         }
-        let mut cmd = Command::new("python");
+        let mut cmd = Command::new(PYTHON);
         cmd.args([
             "-I",
             "-B",

@@ -114,9 +114,11 @@ fn full_transcript_during_hold_repairs_notification_after_reopen() {
     f.store.reconcile_interrupted_runs(f.now).unwrap();
     assert_eq!(f.thread().messages.len(), 1);
     assert!(f.record().continuation.is_none());
+    assert_eq!(f.store.lineage().unwrap().halted_threads().unwrap(), [THREAD]);
     // Capacity is restored. The original hold is still the decision of record.
     write_status(&f, serde_json::json!({}));
     recover(&mut f, "held-full");
+    assert!(f.store.lineage().unwrap().halted_threads().unwrap().is_empty());
     recover(&mut f, "held-full-retry");
     assert_eq!(f.record().halt_reason.as_deref(), Some("provider_hold"));
     assert_eq!(f.thread().messages.len(), 2);

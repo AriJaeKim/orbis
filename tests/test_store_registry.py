@@ -170,7 +170,7 @@ class StoreRegistry(unittest.TestCase):
             ("steer_queue", "steer_queue.json", "CanonicalJson", "web_host_routes::steer_journal"),
             ("steer_queue_lock", "steer_queue.lock", "LockOrLog", "web_host_routes::steer_journal"),
             # Only created when a provider reserves pending user input.
-            ("steer_reservation", "steer-reservation-<hash>.lock", "LockOrLog", "web_host_routes::steer_journal"),
+            ("steer_reservation", "steer/steer-reservation-<hash>.lock", "LockOrLog", "web_host_routes::steer_journal"),
             # Written on the first outbound remote delegate claim only.
             ("delegation_placement_claims", "delegation-placement-claims.json", "CanonicalJson", "workload_balancer::claims"),
         ):

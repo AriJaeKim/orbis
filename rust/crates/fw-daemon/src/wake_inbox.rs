@@ -173,8 +173,7 @@ impl InboxState {
     }
 
     fn trim_history(&mut self) {
-        // Unapplied non-terminal PR wakes beyond their cap always go, oldest first.
-        let overflow = durable::pr_event_overflow(&self.events);
+        let overflow = durable::pending_overflow(&self.events);
         if self.events.len() <= MAX_INBOX_EVENTS && overflow.is_empty() {
             return;
         }

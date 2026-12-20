@@ -110,8 +110,10 @@ mod tests {
         submit(&inbox);
         let reopened = WakeInbox::open(tmp.path()).unwrap();
         let pending = reopened.pending_for_prompt("thread");
-        assert_eq!(pending.len(), MAX_INBOX_EVENTS + 1);
-        assert_eq!(pending[0].payload["id"], "0");
+        let dropped = MAX_INBOX_EVENTS + 1 - durable::MAX_PENDING_ACCOUNT_EVENTS;
+        assert_eq!(pending.len(), durable::MAX_PENDING_ACCOUNT_EVENTS);
+        assert_eq!(pending[0].payload["id"], dropped.to_string());
+        assert_eq!(reopened.poll(None, 0, 1).discarded_through, dropped as u64);
         reopened.mark_applied_to_prompt(&pending.iter().map(|e| e.sequence).collect());
         reopened
             .update(&mut reopened.lock_state(), |state| {
@@ -127,6 +129,20 @@ mod tests {
         submit(&restored);
         assert_eq!(restored.latest_sequence(), cursor);
         assert!(restored.pending_for_prompt("thread").is_empty());
+    }
+
+    #[test]
+    fn unavailable_account_sidecar_does_not_block_completions() {
+        let tmp = TempDir::new("fw-account-isolated");
+        let inbox = WakeInbox::open(tmp.path()).unwrap();
+        let path = tmp.path().join(FILE);
+        std::fs::File::create(&path).unwrap().set_len(32 * 1024 * 1024 + 1).unwrap();
+        inbox.complete_delegate("parent", "run", json!({
+            "run_id": "run", "parent_thread_id": "parent"
+        }), "now".into()).unwrap();
+        let reopened = WakeInbox::open(tmp.path()).unwrap();
+        assert_eq!(reopened.pending_for_prompt("parent").len(), 1);
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 32 * 1024 * 1024 + 1);
     }
 
     #[test]
