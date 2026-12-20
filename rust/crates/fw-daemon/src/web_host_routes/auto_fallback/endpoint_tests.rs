@@ -605,7 +605,6 @@ fn ordinary_auto_skips_undersized_cloud_peer_and_returns_413_if_neither_fits() {
     for fits in [true, false] {
         let dir = crate::storage::tests::TempDir::new("cloud-capacity");
         let mut ctx = context(true);
-        ctx.local_auto_fallback = false;
         ctx.providers["antigravity"]["enabled"] = json!(true);
         let (first, model) = select_cloud_candidate(&ctx.status, &ctx.providers, ctx.cloud_risk,
             Some(&ctx.policy), None, true, ctx.now).unwrap();

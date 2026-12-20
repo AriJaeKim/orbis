@@ -277,7 +277,10 @@ pub(crate) fn dispatch_auto(
                 let current_is_cloud =
                     AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
                 let retry_model = if oversized { None } else { loopback_model_override(&ctx.requested_model) };
+                // Capacity refusals can try another cloud peer without reopening local placement.
+                let cloud_capacity = current_is_cloud && oversized;
                 let cloud_first = current_is_cloud && match &err {
+                    _ if oversized => true,
                     PromptError::QuotaExhausted(_) => true,
                     PromptError::Backend(raw) => BackendFailure::classify(raw).permits_cloud_to_loopback_retry(),
                     _ => false,
@@ -382,7 +385,7 @@ pub(crate) fn dispatch_auto(
                                 Err(_) => {}
                             }
                         }
-                        if picked.is_none()
+                        if picked.is_none() && !cloud_capacity
                             && !matches!(last_err, Some(PromptError::ForbiddenModel(_)))
                             && !tried_loopback
                             && ctx.local_auto_fallback
