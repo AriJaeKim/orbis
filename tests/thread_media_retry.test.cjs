@@ -672,6 +672,94 @@ test("T3 image_refs and attachments deduplicate via data-fw-t3-id", async t => {
   assert.equal(calls.length, 2);
 });
 
+test("blob eviction skips zoomed image in open dialog and parked evicted thumbnail remounts cleanly", async t => {
+  const { window, root, media, created, revoked, fire } =
+    fixture(t, Array.from({ length: 130 }, () => ok()));
+  window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  window.HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+    this.dispatchEvent(new window.Event("close"));
+  };
+
+  // Mount oldest blob and zoom it in an open <dialog>.
+  media.append(root, "output/0.png", "Zoomed");
+  await settle();
+  const zoomedBtn = root.querySelector(".fw-media-thumb");
+  const zoomedImg = zoomedBtn.querySelector("img");
+  fire(zoomedImg, "load");
+  zoomedBtn.click();
+  const dialog = window.document.querySelector("dialog[open]");
+  assert.ok(dialog);
+  assert.equal(dialog.querySelector("img"), zoomedImg);
+  assert.equal(zoomedImg.src, created[0]);
+
+  // Mount second-oldest blob in a separate row, then park it in Main Console snapshot.
+  const parkedRow = window.document.createElement("article");
+  window.document.body.append(parkedRow);
+  media.append(parkedRow, "output/1.png", "Parked");
+  await settle();
+  const parkedImg = parkedRow.querySelector("img");
+  fire(parkedImg, "load");
+  window.__fwSavedMainConsoleHtml = [parkedRow];
+  parkedRow.remove();
+  await settle();
+  assert.deepEqual(revoked, []);
+
+  // Mount 127 more blobs (total 129) so MAX_LIVE_BLOBS (128) triggers eviction.
+  for (let i = 2; i <= 128; i++) {
+    media.append(root, "output/" + i + ".png", String(i));
+    await settle();
+    const imgs = root.querySelectorAll(".fw-media-thumb img");
+    fire(imgs[imgs.length - 1], "load");
+  }
+
+  // Zoomed dialog keeps its <img> and blob src; parked non-zoomed blob is evicted instead.
+  assert.equal(dialog.open, true);
+  assert.equal(dialog.querySelector("img"), zoomedImg);
+  assert.equal(zoomedImg.src, created[0]);
+  assert.ok(!revoked.includes(created[0]));
+  assert.deepEqual(revoked, [created[1]]);
+  assert.equal(parkedImg.hasAttribute("src"), false);
+
+  // Re-mounting the parked row fetches a fresh blob URL cleanly while zoomed dialog stays intact.
+  window.document.body.append(parkedRow);
+  await settle();
+  assert.equal(parkedImg.src, created[129]);
+  assert.equal(dialog.querySelector("img"), zoomedImg);
+  assert.equal(zoomedImg.src, created[0]);
+  dialog.close();
+  window.__fwSavedMainConsoleHtml = "";
+});
+
+test("fw-local-image connectedCallback deduplicates T3 attachment inside nested Markdown", async t => {
+  const { window, root, media, calls } = fixture(t, [ok()]);
+  const html = read("../index.html").replace(/\r\n/g, "\n");
+  const start = html.indexOf('if (window.customElements && !window.customElements.get("fw-local-image"))');
+  const end = html.indexOf("function renderInline(", start);
+  window.eval(html.slice(start, end));
+
+  const md = window.document.createElement("div");
+  md.className = "fw-md";
+  root.append(md);
+  const t3Url = "/v1/integrations/t3/attachments/pic_nested";
+  await media.t3Attachments(md, [{ type: "image", id: "pic_nested", name: "Nested" }]);
+  await settle();
+
+  const ul = window.document.createElement("ul");
+  const li = window.document.createElement("li");
+  const el = window.document.createElement("fw-local-image");
+  el.dataset.path = t3Url;
+  el.textContent = "Duplicate in list";
+  li.append(el);
+  ul.append(li);
+  md.append(ul);
+  await settle();
+
+  assert.equal(md.querySelectorAll('[data-fw-t3-id="pic_nested"]').length, 1);
+  assert.equal(el.querySelector(".fw-media-thumb"), null);
+  assert.equal(calls.length, 1);
+});
+
 test("fwPrivateFetch allows /v1/attachments and T3 draft surfaces retryable errors on 401 and 5xx", async () => {
   const vm = require("node:vm");
   const html = read("../index.html").replace(/\r\n/g, "\n");

@@ -292,11 +292,14 @@
     function trackBlob(nextBlob) {
       revokeBlob();
       blob = nextBlob;
-      liveBlobs.set(button, evictBlob);
+      liveBlobs.set(button, { evict: evictBlob, image });
       while (liveBlobs.size > MAX_LIVE_BLOBS) {
         let victim = null;
-        for (const [node, evict] of liveBlobs) {
-          if (node !== button && !node.closest?.("dialog[open]")) { victim = evict; break; }
+        for (const [node, entry] of liveBlobs) {
+          if (node !== button && !entry.image.closest?.("dialog[open]") && entry.image.parentNode === node) {
+            victim = entry.evict;
+            break;
+          }
         }
         if (!victim) break;
         victim();

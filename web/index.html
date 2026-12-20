@@ -64904,9 +64904,18 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     window.customElements.define("fw-local-image", class extends window.HTMLElement {
       connectedCallback() {
         if (this.querySelector(".fw-media-thumb, .fw-media-retry")) return;
+        const path = this.dataset.path;
+        if (window.fwThreadMedia?.isT3Attachment?.(path)) {
+          const t3Id = path.slice(path.lastIndexOf("/") + 1);
+          const scope = this.closest?.(".fw-md, .orch-entry");
+          if (scope && Array.from(scope.querySelectorAll("[data-fw-t3-id]")).some(n => n.dataset?.fwT3Id === t3Id)) {
+            this.textContent = "";
+            return;
+          }
+        }
         const alt = this.textContent;
         this.textContent = "";
-        if (!window.fwThreadMedia?.append(this, this.dataset.path, alt)) this.textContent = alt;
+        if (!window.fwThreadMedia?.append(this, path, alt)) this.textContent = alt;
       }
     });
   }
