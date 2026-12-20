@@ -32,7 +32,7 @@ function panel(failPut = false) {
     getElementById: key => key === "fwSharedSkills" ? host : null,
     createElement: element, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}
   };
-  const window = { addEventListener() {} };
+  const window = { addEventListener() {}, V1_ROUTES: { getSkills: "/v1/skills", putSkills: "/v1/skills" } };
   const fetch = async (url, init) => {
     assert.equal(url, "/v1/skills");
     requests.push(init);

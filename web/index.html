@@ -72716,7 +72716,7 @@ function openServerOrigin(raw) {
   const SUBSYSTEMS = [
     { key: "hooks", label: "Hooks", source: "liveData.hooks (/v1/live) + hooks_toggles" },
     { key: "services", label: "Services", source: "liveData.services" },
-    { key: "skills", label: "Skills", source: "GET /v1/skills" },
+    { key: "skills", label: "Skills", source: "daemon skills store" },
     { key: "schedules", label: "Schedules", source: "GET /v1/schedules" },
     { key: "rag", label: "RAG JSONs", source: "GET /v1/rag/contents + liveData.rag" },
     { key: "safety", label: "Safety", source: "liveData.safety + local safety toggles" },
@@ -72842,8 +72842,9 @@ function openServerOrigin(raw) {
     }
 
     if (subKey === "skills") {
-      const res = await safeFetchJson("/v1/skills");
-      notes.push("/v1/skills HTTP " + res.status);
+      const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
+      const res = await safeFetchJson(V1_ROUTES.getSkills);
+      notes.push(V1_ROUTES.getSkills + " HTTP " + res.status);
       return { payload: { subsystem: "skills", skills: res.data?.catalog || [],
         local_drafts: customBucket("skills") }, notes };
     }
@@ -76864,12 +76865,13 @@ function openServerOrigin(raw) {
     skillError = "";
     renderSharedSkills();
     try {
-      let reply = await apiJson("/v1/skills");
+      const V1_ROUTES = window.V1_ROUTES || (await import("./assets/generated/v1-routes.js")).V1_ROUTES;
+      let reply = await apiJson(V1_ROUTES.getSkills);
       if (!reply.ok || !Array.isArray(reply.data?.catalog)) throw new Error("Skills unavailable. Refresh to retry.");
       skillSnapshot = reply.data;
       if (entry) {
         const payload = skillUpdate(skillSnapshot, entry, action);
-        reply = await apiJson("/v1/skills", { method: "PUT",
+        reply = await apiJson(V1_ROUTES.putSkills, { method: "PUT",
           headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
         if (!reply.ok || !Array.isArray(reply.data?.catalog)) {
           throw new Error("Could not save skill. Check for duplicate names, secrets or invalid instructions.");
