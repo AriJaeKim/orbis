@@ -411,9 +411,7 @@ impl ScheduleService {
                     if admission_expired() {
                         return Err(admission_timeout(effective_mode).into());
                     }
-                    if self.failover.get().is_some_and(|b| !b.can_dispatch()) {
-                        return Err("lease_fenced".into());
-                    }
+                    self.check_lease()?;
                     let reply = self.dispatcher.dispatch(&task)?;
                     if evidence && !crate::cores::verified(&reply) {
                         return Err("core_evidence_missing".into());

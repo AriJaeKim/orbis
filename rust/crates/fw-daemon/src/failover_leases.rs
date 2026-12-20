@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! One fixed, reciprocal group. Every launch is reserved on every eligible
 //! successor before dispatch. A takeover can omit only the old owner. That
 //! machine cannot stand for election again until the group has resynchronized.
@@ -73,8 +75,14 @@ impl Lease {
             && (self.updated_at_secs..self.expires_at_secs).contains(&now)
     }
 
-    fn covers(&self, prior: &Self) -> bool {
-        self.epoch > prior.epoch
+    fn covers(&self, prior: &Self, prior_node: &str) -> bool {
+        // A lost drain and an expiry takeover can both advance N to N+1.
+        // Only the draining owner surrendered its authority at that epoch.
+        let replaces_drain = prior.draining
+            && prior.owner_node == prior_node
+            && !self.draining
+            && self.owner_node != prior_node;
+        (self.epoch > prior.epoch || (self.epoch == prior.epoch && replaces_drain))
             && self.members == prior.members
             && prior
                 .claims
@@ -141,7 +149,11 @@ impl State {
     fn accept(&mut self, next: Lease) -> Option<()> {
         if !next.valid()
             || next.members != self.ids()
-            || self.local.lease.as_ref().is_some_and(|l| !next.covers(l))
+            || self
+                .local
+                .lease
+                .as_ref()
+                .is_some_and(|l| !next.covers(l, &self.local.node_id))
         {
             return None;
         }
@@ -205,7 +217,7 @@ impl Fence {
         if !state.valid() || bytes.len() > MAX_BYTES {
             return None;
         }
-        storage::atomic(&path, &bytes, None).ok()?;
+        storage::atomic_private(&path, &bytes).ok()?;
         Some(state)
     }
 

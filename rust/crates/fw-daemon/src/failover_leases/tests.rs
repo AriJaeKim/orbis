@@ -94,19 +94,98 @@ fn shutdown_selects_healthy_peer_and_handoff_prevents_replays() {
     assert!(a.reserve_launch("schedules", "daily", 42));
     assert!(a.reserve_launch("backlog", "daily", 0));
     let epoch = current(&a).epoch;
-    a.drain_lease();
+    let done = a.drain_lease().unwrap();
     assert!(current(&a).draining);
     assert!(!a.reserve_launch("backlog", "new", 0));
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while !current(&b).draining && std::time::Instant::now() < until {
-        std::thread::yield_now();
-    }
+    done.recv_timeout(std::time::Duration::from_millis(1500))
+        .unwrap();
     assert!(current(&b).draining);
     poll(&b).unwrap();
     assert_eq!(current(&b).epoch, epoch + 2);
     assert!(!b.reserve_launch("backlog", "daily", 0));
     assert!(!b.reserve_launch("schedules", "daily", 42));
     assert!(b.reserve_launch("schedules", "daily", 43));
+}
+
+fn expire(b: &WorkloadBalancer) {
+    b.fence
+        .change(|state| {
+            let l = state.local.lease.as_mut()?;
+            l.updated_at_secs -= TTL_SECS as i64;
+            l.expires_at_secs -= TTL_SECS as i64;
+            Some(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn same_epoch_requires_local_surrender_and_preserved_reservations() {
+    let (a, b) = pair();
+    assert!(a.reserve_launch("backlog", "item", 0));
+    let mut state = a.fence.read().unwrap();
+    let now = Utc::now().timestamp();
+    let mut takeover = state.drain(None, now).unwrap();
+    state.accept(takeover.clone()).unwrap();
+    let mut standby = b.fence.read().unwrap();
+    standby.accept(takeover.clone()).unwrap();
+    takeover.draining = false;
+    assert!(state.accept(takeover.clone()).is_none());
+    takeover.owner_node = standby.local.node_id.clone();
+    assert!(standby.accept(takeover.clone()).is_none());
+    let mut invalid = takeover.clone();
+    invalid.members.insert("c".repeat(32));
+    assert!(state.accept(invalid).is_none());
+    let mut missing = takeover.clone();
+    missing.claims.clear();
+    assert!(state.accept(missing).is_none());
+    state.accept(takeover.clone()).unwrap();
+    assert!(state.accept(takeover).is_none());
+}
+
+#[test]
+fn undelivered_drain_rejoins_same_epoch_takeover_without_duplicate_runs() {
+    for owner_polls_first in [false, true] {
+        let (a, b) = pair();
+        assert!(a.reserve_launch("schedules", "daily", 42));
+        assert!(a.reserve_launch("backlog", "item", 0));
+        let old = current(&b);
+        *a.fence.remote.lock().unwrap() = Some(std::sync::Weak::new());
+        a.drain_lease()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_millis(1500))
+            .unwrap();
+        assert!(current(&a).draining);
+        assert_eq!(current(&b), old);
+        let root = a.fence.root.clone();
+        drop(a);
+        assert!(poll(&b).is_none());
+        expire(&b);
+        poll(&b).unwrap();
+        let takeover = current(&b);
+        assert_eq!(takeover.epoch, old.epoch + 1);
+        assert_eq!(takeover.excluded, Some(old.owner_node));
+
+        let boot = Arc::new(WorkloadBalancer::new(root));
+        boot.simulated_link();
+        connect(&boot, &b);
+        assert_eq!(current(&boot).epoch, takeover.epoch);
+        assert!(!boot.can_dispatch());
+        if !owner_polls_first {
+            assert!(poll(&boot).is_none());
+            assert_eq!(current(&boot), takeover);
+        }
+        poll(&b).unwrap();
+        assert_eq!(current(&boot), current(&b));
+        assert!(current(&b).excluded.is_none());
+        assert!(!boot.can_dispatch());
+        assert!(b.can_dispatch());
+        for node in [&boot, &b] {
+            assert!(!node.reserve_launch("schedules", "daily", 42));
+            assert!(!node.reserve_launch("backlog", "item", 0));
+        }
+        assert!(b.reserve_launch("schedules", "daily", 43));
+        assert!(!boot.reserve_launch("schedules", "daily", 43));
+    }
 }
 
 #[test]
@@ -122,14 +201,7 @@ fn expires_only_when_offline_then_rejoining_primary_yields() {
     assert!(s.proposal(old.expires_at_secs, None).is_none());
     *b.fence.remote.lock().unwrap() = Some(std::sync::Weak::new());
     assert!(poll(&b).is_none());
-    b.fence
-        .change(|state| {
-            let l = state.local.lease.as_mut()?;
-            l.updated_at_secs -= TTL_SECS as i64;
-            l.expires_at_secs -= TTL_SECS as i64;
-            Some(())
-        })
-        .unwrap();
+    expire(&b);
     poll(&b).unwrap();
     assert_eq!(current(&b).epoch, old.epoch + 1);
     assert!(!b.reserve_launch("backlog", "item", 0));
@@ -178,7 +250,7 @@ fn standalone_works_but_corruption_and_revocation_never_fall_back() {
     assert!(standalone.lease_links().unwrap().is_empty());
     assert!(standalone.can_dispatch());
     assert!(standalone.peer_lease(PEER, None, 1).is_none());
-    standalone.drain_lease();
+    assert!(standalone.drain_lease().is_none());
     assert!(!standalone.can_dispatch());
     let (a, b) = pair();
     opt_in(&a, false);

@@ -100,7 +100,7 @@ impl Fence {
             }
             if let Some(next) = &view.lease {
                 if let Some(prior) = &s.local.lease
-                    && (next == prior || prior.covers(next))
+                    && (next == prior || prior.covers(next, &view.node_id))
                 {
                     continue;
                 }
@@ -313,6 +313,7 @@ impl WorkloadBalancer {
 
     // Explicit pre-sleep yield runs in the existing bounded peer-change worker.
     pub(crate) fn yield_lease(&self) -> Option<bool> {
+        let _serial = self.fence.outgoing.lock().ok()?;
         self.fence.read()?;
         let (peer, next) = self.begin_drain()?;
         Some(peer.is_some_and(|peer| {
@@ -323,18 +324,23 @@ impl WorkloadBalancer {
         }))
     }
 
-    pub(crate) fn drain_lease(self: &Arc<Self>) {
+    pub(crate) fn drain_lease(self: &Arc<Self>) -> Option<std::sync::mpsc::Receiver<()>> {
+        // Shutdown must fence new work without waiting for an outgoing RPC.
         self.fence.stopping.store(true, Ordering::Release);
-        if self.fence.exists() != Some(true) {
-            return;
+        if !self.fence.exists()? {
+            return None;
         }
-        if let Some((Some(peer), next)) = self.begin_drain() {
-            let b = self.clone();
-            let _ = std::thread::Builder::new()
-                .name("lease-handoff".into())
-                .spawn(move || {
-                    let _ = b.fence.send(&peer, Some(&next));
-                });
-        }
+        let (peer, next) = self.begin_drain()?;
+        let peer = peer?;
+        let (done, completion) = std::sync::mpsc::sync_channel(1);
+        let b = self.clone();
+        std::thread::Builder::new()
+            .name("lease-handoff".into())
+            .spawn(move || {
+                let _ = b.fence.send(&peer, Some(&next));
+                let _ = done.send(());
+            })
+            .ok()?;
+        Some(completion)
     }
 }

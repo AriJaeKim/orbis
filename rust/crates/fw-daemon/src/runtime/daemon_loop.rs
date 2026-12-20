@@ -1,6 +1,7 @@
 use super::{
     LicenseConfig, Options, RunOutcome, WORKTREES_CONFIG_KEY,
     paths::{default_runtime_fw_dir, default_skills_dirs, detect_local_rag_index},
+    phone_pwa::PhonePwaWorker,
     resolve_skill_dir_for_state_dir,
     status::{empty_status, schedule_cloud_snapshot},
 };
@@ -16,7 +17,6 @@ use crate::{
     hook_timers::{HookTimerAccess, HookTimerWorker},
     http::Snapshot,
     live_routes::{LiveServices, LocalRagBackend, TailscalePeersBackend},
-    phone_pwa::PhonePwaServer,
     runner::{AgentRunner, SessionService},
     schedules::{ScheduleAccess, SchedulerWorker},
     slot_refill_publisher,
@@ -50,40 +50,6 @@ const CANCEL_INTENT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 /// Host RAM reader for the scheduler's ceiling guard; shares the RAG auto-sync source.
 fn host_ram_probe() -> crate::schedules::RamProbe {
     Arc::new(|| crate::host::sample_memory().map(|snap| snap.used_percent))
-}
-
-struct PhonePwaWorker {
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-impl PhonePwaWorker {
-    fn spawn(server: PhonePwaServer) -> io::Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop);
-        let handle = thread::Builder::new()
-            .name("fw-phone-pwa".into())
-            .spawn(move || {
-                server.serve_until(&worker_stop);
-            })?;
-        Ok(Self {
-            stop,
-            handle: Some(handle),
-        })
-    }
-
-    fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for PhonePwaWorker {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
 }
 
 pub(super) fn run_loop<P>(
@@ -768,7 +734,13 @@ where
             Duration::from_millis(20).min(next.saturating_duration_since(Instant::now())),
         );
     }
-    if !options.shared_state && let Some(b) = &failover { b.drain_lease(); }
+    // Overlap the one-second peer RPC with worker shutdown.
+    const HANDOFF_BUDGET: Duration = Duration::from_millis(1500);
+    let handoff = failover
+        .as_ref()
+        .filter(|_| !options.shared_state)
+        .and_then(|b| b.drain_lease())
+        .map(|done| (done, Instant::now() + HANDOFF_BUDGET));
     if let Some(server) = &http {
         server.announce_shutdown();
     }
@@ -791,6 +763,9 @@ where
     }
     if let Some(worker) = phone_pwa_worker.as_mut() {
         worker.shutdown();
+    }
+    if let Some((done, deadline)) = handoff {
+        let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     }
     Ok(RunOutcome::Finished)
 }

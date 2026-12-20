@@ -77,12 +77,15 @@ successors. A missing acknowledgement can skip work. The daemon keeps a schedule
 timestamp per ID and reserves each backlog item ID once. Give a new task a new ID.
 A full or damaged store, changed membership or revoked sharing blocks launches.
 
-Shutdown drains the owner and tries the highest-ranked healthy peer. To yield
-before sleep, send `{"action":"yield_lease"}` to `POST /v1/peers` with local
-operator authorization. `notified` reports whether the target acknowledged the
-drain. An abrupt sleep uses the offline path. After 45 seconds without renewal,
+Shutdown drains the owner and allows up to 1.5 seconds for handoff to the
+highest-ranked healthy peer. To yield before sleep, send `{"action":"yield_lease"}`
+to `POST /v1/peers` with local operator authorization. `notified` reports whether
+the target acknowledged the drain. An abrupt sleep uses the offline path.
+After 45 seconds without renewal,
 the first eligible standby by node ID can take over with all other surviving
-members. A second outage before resynchronization can pause work.
+members. If the handoff was lost, the returning owner can adopt a takeover at
+the same epoch as its own drain when membership matches and all reservations
+are preserved. A second outage before resynchronization can pause work.
 
 Linked peer sessions inspect `GET /v1/peers?scope=lease` and send newer lease
 records to `POST /v1/peers?scope=lease_handoff`. Both require an identified

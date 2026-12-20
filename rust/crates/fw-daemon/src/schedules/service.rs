@@ -4,11 +4,7 @@ use super::*;
 use std::{
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{
-        Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+    sync::{Arc, Condvar, Mutex, MutexGuard},
 };
 
 mod catalog;
@@ -414,10 +410,15 @@ impl ScheduleService {
         Ok(())
     }
 
-    fn reserve_pending(&self) -> Result<MutexGuard<'_, VecDeque<DueScheduleRun>>, ScheduleError> {
+    pub(super) fn check_lease(&self) -> Result<(), &'static str> {
         if self.failover.get().is_some_and(|b| !b.can_dispatch()) {
-            return Err(ScheduleError::Io("lease_fenced".into()));
+            return Err("lease_fenced");
         }
+        Ok(())
+    }
+
+    fn reserve_pending(&self) -> Result<MutexGuard<'_, VecDeque<DueScheduleRun>>, ScheduleError> {
+        self.check_lease().map_err(|reason| ScheduleError::Io(reason.into()))?;
         let pending = self.lock_pending();
         if pending
             .len()
@@ -665,9 +666,9 @@ impl ScheduleService {
             return report;
         }
         self.flush_pending_commits(&mut report);
-        if self.failover.get().is_some_and(|b| !b.can_dispatch()) {
+        if let Err(reason) = self.check_lease() {
             *self.last_deferred_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some("lease_fenced".into());
+                Some(reason.into());
             return report;
         }
         self.reconcile_pending(now_ms, &mut report);
@@ -781,23 +782,6 @@ impl ScheduleService {
             || windows.get_or_init(|| self.dispatcher.quota_windows(now_ms)),
         );
         self.dispatch_runs(runs, now_ms, started, report)
-    }
-
-    /// Block until a manual run is queued, `stop` is set, or `timeout` passes.
-    fn wait_for_work(&self, timeout: Duration, stop: &AtomicBool) {
-        // A yield can race a manual enqueue. Keep the queue intact without spinning.
-        let fenced = self.failover.get().is_some_and(|b| !b.can_dispatch());
-        let pending = self.lock_pending();
-        let _ = self.wake.wait_timeout_while(pending, timeout, |pending| {
-            (fenced || pending.is_empty()) && !stop.load(Ordering::Relaxed)
-        });
-    }
-
-    /// Wake a waiting scheduler thread. Taking the backlog lock first closes the
-    /// gap between the waiter's check and its wait, so a stop is never missed.
-    fn wake_waiter(&self) {
-        let _pending = self.lock_pending();
-        self.wake.notify_all();
     }
 }
 
