@@ -108,25 +108,15 @@ async function openMailbox(respond, opts = {}) {
   };
 }
 
+const profRes = (path, ex = false) => ({thread_key: decodeURIComponent(path.slice(12, -8)), bindings: {ml_claude_excluded: ex}});
 function defaultDirectory(path, opts = {}) {
-  if (path.startsWith("/v1/threads?view=summary")) {
-    return {
-      schema_version: 1,
-      threads: [
-        {id: "codex-main", title: "Codex Main", provider: "codex", model: "gpt-6.3-astra"},
-        {id: "opus-review", title: "Opus Review", provider: "claude", model: "claude-opus-5-5"},
-      ],
-    };
-  }
-  if (path === "/v1/integrations/t3/threads") {
-    return {threads: [{id: "mcp:launch:1", title: "Neon T3", model: "gemini-4-neon"}]};
-  }
-  if (path === "/v1/delegates") {
-    return {delegates: [{id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"}]};
-  }
-  if (path.endsWith("/profile")) {
-    return {bindings: {ml_claude_excluded: opts.senderMlExcluded ?? false}};
-  }
+  if (path.startsWith("/v1/threads?view=summary")) return {schema_version: 1, threads: [
+    {id: "codex-main", title: "Codex Main", provider: "codex", model: "gpt-6.3-astra"},
+    {id: "opus-review", title: "Opus Review", provider: "claude", model: "claude-opus-5-5"},
+  ]};
+  if (path === "/v1/integrations/t3/threads") return {threads: [{id: "mcp:launch:1", title: "Neon T3", model: "gemini-4-neon"}]};
+  if (path === "/v1/delegates") return {delegates: [{id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"}]};
+  if (path.endsWith("/profile")) return profRes(path, opts.senderMlExcluded ?? false);
   return null;
 }
 
@@ -577,7 +567,7 @@ test("matches daemon canonical_recipient and address_matches parity for bare del
         ],
       };
     }
-    if (path.endsWith("/profile")) return {bindings: {ml_claude_excluded: false}};
+    if (path.endsWith("/profile")) return profRes(path);
     if (path.startsWith("/v1/messages?")) {
       return {
         schema_version: 1, latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
@@ -678,7 +668,7 @@ test("enforces exact daemon verified_binding allowlist (rejects missing model, u
       };
     }
     if (path === "/v1/delegates") return {delegates: []};
-    if (path.endsWith("/profile")) return {bindings: {ml_claude_excluded: false}};
+    if (path.endsWith("/profile")) return profRes(path);
     if (path.startsWith("/v1/messages?")) {
       return {
         schema_version: 1, latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
@@ -741,7 +731,7 @@ test("fails closed when any directory source is paginated or truncated (has_more
       if (path.startsWith("/v1/threads?view=summary")) return tc.threads;
       if (path === "/v1/integrations/t3/threads") return tc.t3;
       if (path === "/v1/delegates") return tc.delegates;
-      if (path.endsWith("/profile")) return {bindings: {ml_claude_excluded: false}};
+      if (path.endsWith("/profile")) return profRes(path);
       if (path.startsWith("/v1/messages?")) return mlMsgPage("msg-ml-page", "delegate:worker-1", "Hidden weights");
       throw new Error("Unexpected: " + method + " " + path);
     }, {activeThreadId: "delegate:worker-1"});
@@ -791,8 +781,8 @@ const mlMsgPage = (id, to, body) => ({
   schema_version: 1, latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
   messages: [{id, seq: 1, ts: "2026-12-20T00:00:00Z", from: "orbis:codex-main", to, kind: "note", urgency: "queue", subject: "ML Secret", body, ml_tainted: true, state: "queued"}],
 });
-const dirStub = (path, {threads = [], t3 = [], delegates = [], profile = {bindings: {ml_claude_excluded: false}}} = {}) =>
-  path.endsWith("/profile") ? profile : path.startsWith("/v1/threads") ? {threads, has_more: false}
+const dirStub = (path, {threads = [], t3 = [], delegates = [], profile = null} = {}) =>
+  path.endsWith("/profile") ? (profile || profRes(path)) : path.startsWith("/v1/threads") ? {threads, has_more: false}
     : path.startsWith("/v1/integrations/t3/threads") ? {threads: t3, has_more: false}
       : path.startsWith("/v1/delegates") ? {delegates, has_more: false} : null;
 
@@ -824,7 +814,7 @@ test("rejects conflicting duplicate addresses and invalidates directory trust on
 test("discards stale in-flight loadDirectory after active-thread switch and matches Rust OPUs/OPUSIsReady", async () => {
   let releaseProfile; const profileGate = new Promise(resolve => { releaseProfile = resolve; });
   const panel1 = await openMailbox(async (path) => {
-    if (path.endsWith("/profile")) { await profileGate; return {bindings: {ml_claude_excluded: false}}; }
+    if (path.endsWith("/profile")) { await profileGate; return profRes(path); }
     if (path.startsWith("/v1/threads") || path.startsWith("/v1/integrations/t3/threads")) return {threads: [], has_more: false};
     if (path.startsWith("/v1/delegates")) return {delegates: [{id: "race-id", provider: "codex", model: "gpt-6.3-astra"}], has_more: false};
     if (path.startsWith("/v1/messages?")) return mlMsgPage("m-race", "orbis:race-id", "Race secret body");
@@ -951,7 +941,9 @@ test("enforces active namespace, fails closed on numeric directory ID, and retri
 test("fails closed on malformed dir, re-verifies filter/next, detects seq reset, and recovers after 503", async () => {
   const ok = {id: "codex-main", provider: "codex", model: "gpt-6.3-astra"};
   for (const bad of [[ok, {id: null}], [ok, {}], [ok, {id: "   "}], [ok, {id: null, source: "t3"}], 123,
-    {threads: [ok], has_more: "true"}, {threads: [ok], has_more: 1}, {prof: {bindings: {ml_claude_excluded: true}}}, {prof: null}]) {
+    {threads: [ok], has_more: "true"}, {threads: [ok], has_more: 1}, {prof: {thread_key: "orbis:codex-main", bindings: {ml_claude_excluded: true}}},
+    {prof: null}, {prof: {}}, {prof: []}, {prof: {thread_key: "orbis:codex-main", bindings: {ml_claude_excluded: "true"}}},
+    {prof: {thread_key: "orbis:wrong", bindings: {ml_claude_excluded: false}}}]) {
     let broken = false; const isProf = Boolean(bad && typeof bad === "object" && "prof" in bad);
     const p = await openMailbox((path) => (broken && isProf && path.includes("codex-main/profile")
       ? (bad.prof || {__status: 500, data: {error: {code: "err"}}})
@@ -963,16 +955,24 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
     await p.refresh(); assert.equal(p.findAll(n => n.textContent?.includes("BadDir secret")).length, 1);
     assert.equal(p.findAll(n => n.tag === "option" && n.value?.includes("peer-a:run-9")).length, 0);
     broken = true; await p.refresh(); assert.equal(p.findAll(n => n.textContent?.includes("BadDir secret")).length, 0);
-    if (bad.prof) {
+    if (bad.prof?.bindings?.ml_claude_excluded === true) {
       p.findAll(n => n.name === "custom_to")[0].value = "delegate:codex-ml"; p.findAll(n => n.name === "subject")[0].value = "あ".repeat(86);
       p.findAll(n => n.name === "body")[0].value = "ok"; p.forms[1].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
       assert.match(p.status(), /Subject exceeds 256 UTF-8 byte cap/);
     }
   }
+  const pctId = "thread:delegated-task:command%3A1";
+  const pPct = await openMailbox((path) => (path.includes("main-console/profile") ? {bindings: {ml_claude_excluded: "true"}}
+    : dirStub(path, {t3: [{id: pctId, provider: "codex", model: "gpt-6.3-astra"}]})
+      || (path.startsWith("/v1/messages?") ? {schema_version: 1, latest_sequence: 2, discarded_through: 0, next_since: 2, has_more: false,
+        messages: [cleanMsg(1), {...mlMsgPage("m-pct", "t3:" + pctId, "Pct secret").messages[0], seq: 2}]} : null)), {activeThreadId: "t3:" + pctId});
+  await pPct.refresh(); assert.equal(pPct.findAll(n => n.tag === "li").length, 2);
+  assert.equal(pPct.findAll(n => n.textContent?.includes("Pct secret")).length, 0);
+  assert.equal(pPct.findAll(n => n.textContent?.includes("Sender ML-Isolated"))[0].hidden, false);
   for (const viaFilter of [false, true]) {
     let flipped = false, rel = null;
     const pf = await openMailbox((path) => (flipped && path.includes("main-console/profile")
-      ? new Promise(r => { rel = () => r({bindings: {ml_claude_excluded: false}}); })
+      ? new Promise(r => { rel = () => r(profRes(path)); })
       : dirStub(path, {threads: [flipped ? {id: "codex-main", provider: "claude", model: "claude-opus-5-5"} : ok]})
         || (path.startsWith("/v1/messages?") ? {...mlMsgPage("m-f", "orbis:codex-main", "Rebind secret"), has_more: true} : null)),
     {activeThreadId: "orbis:codex-main"});

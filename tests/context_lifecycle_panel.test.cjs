@@ -759,3 +759,31 @@ test("default lifecycle evaluator submits supported codex/gpt-6.3-astra payload"
   assert.equal(evalPayload, null);
   assert.match(panel.status(), /Load a thread before modifying lifecycle state/);
 });
+
+test("preserves unsupported %3A T3 child key and disables mutations without falling back to main-console", async () => {
+  const unsupported = "t3:thread:delegated-task:command%3A1";
+  const panel = await openPanel((path) => {
+    if (path.includes("thr-valid/profile")) return baseProfile("orbis:thr-valid");
+    if (path.includes("thr-valid/health")) return baseHealth("orbis:thr-valid", {pct: 25});
+    if (path.includes("thr-valid/bookmark")) return baseBookmark("orbis:thr-valid", "sha-v");
+    throw new Error("Unexpected request: " + path);
+  }, {activeThreadId: unsupported});
+  const keyInput = panel.findAll(n => n.name === "thread_key")[0];
+  assert.equal(keyInput.value, unsupported);
+  const msg = await panel.refresh();
+  assert.match(msg, /Unsupported thread key/);
+  assert.equal(panel.calls.length, 0, "must not query orbis:main-console on unsupported active key");
+  assert.equal(panel.findAll(n => n.textContent === "Save profile")[0].disabled, true);
+  assert.equal(panel.findAll(n => n.textContent === "Save bookmark")[0].disabled, true);
+  assert.equal(panel.findAll(n => n.textContent === "Clear native thread")[0].disabled, true);
+  assert.equal(panel.findAll(n => n.textContent === "Restore bookmark")[0].disabled, true);
+  panel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.match(panel.status(), /Load a thread before modifying lifecycle state/);
+  assert.equal(panel.calls.length, 0);
+  // Explicitly loading a valid thread recovers controls
+  keyInput.value = "orbis:thr-valid";
+  panel.forms[0].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.equal(panel.findAll(n => n.textContent === "Save profile")[0].disabled, false);
+});

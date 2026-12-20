@@ -266,7 +266,14 @@
       let verified = isCompletePage(threadsRes, threadsRes?.threads, THREAD_SUMMARY_CAP)
         && isCompletePage(t3Res, t3Res?.threads, T3_THREADS_CAP)
         && isCompletePage(delRes, delItems, DELEGATES_CAP);
-      const nextSenderExcluded = !profileRes || profileRes?.bindings?.ml_claude_excluded === true;
+      const isProfileExcluded = (prof, expectedKey) => {
+        if (!prof || typeof prof !== "object" || Array.isArray(prof) || prof.thread_key !== expectedKey) return true;
+        const b = prof.bindings;
+        if (!b || typeof b !== "object" || Array.isArray(b)) return true;
+        const ex = b.ml_claude_excluded;
+        return !(ex === undefined || ex === null || ex === false);
+      };
+      const nextSenderExcluded = isProfileExcluded(profileRes, "orbis:main-console");
       const addEntry = (item, prefix, provider) => {
         if (!item || typeof item.id !== "string" || !item.id.trim()) { verified = false; return; }
         const addr = prefix === "t3:" ? prefix + item.id : (item.id.startsWith(prefix) ? item.id : prefix + item.id);
@@ -298,12 +305,13 @@
       if (viewKeys.size) {
         const keys = [...viewKeys];
         const profs = await Promise.all(keys.map(k => k === "orbis:main-console"
-          ? Promise.resolve(profileRes) : request(v1Route("getThreadsIdProfile", k)).catch(() => null)));
+          ? Promise.resolve(profileRes)
+          : Promise.resolve().then(() => request(v1Route("getThreadsIdProfile", k))).catch(() => null)));
         if (dirGen !== viewGen || currentActiveThreadId() !== activeAtStart || toFilter.trim() !== filterAtStart) {
           directoryVerified = false; return false;
         }
         keys.forEach((k, i) => {
-          if (!profs[i] || profs[i]?.bindings?.ml_claude_excluded === true) {
+          if (isProfileExcluded(profs[i], k)) {
             for (const e of list) if (e.address === k) e.ml_claude_excluded = true;
           }
         });

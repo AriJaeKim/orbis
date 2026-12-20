@@ -49,10 +49,11 @@
     return {key: "orbis:" + bare, kind: "orbis", nativeId: bare};
   }
 
-  function initialThreadKey() {
+  function initialThreadSelection() {
     const active = typeof host.__fwActiveChatThreadId === "string" ? host.__fwActiveChatThreadId.trim() : "";
-    if (!active) return "orbis:main-console";
-    try { return parseThreadKey(active).key; } catch { return "orbis:main-console"; }
+    if (!active) return {raw: "orbis:main-console", parsed: parseThreadKey("orbis:main-console"), error: ""};
+    try { const parsed = parseThreadKey(active); return {raw: parsed.key, parsed, error: ""}; }
+    catch (err) { return {raw: active, parsed: null, error: err.message}; }
   }
 
   function makeInput(opts = {}) {
@@ -110,7 +111,8 @@
 
   mount("contextLifecyclePanel", async (content, run) => {
     const { v1Route } = await import("./generated/v1-routes.js");
-    let current = parseThreadKey(initialThreadKey()), latestProfile = null, latestBookmark = null;
+    const initSel = initialThreadSelection();
+    let current = initSel.parsed, latestProfile = null, latestBookmark = null;
     let threadLoaded = false, loadedKey = null, loadedBookmarkSha = "", loadSeq = 0, canResetConflict = false;
     const dirty = {bookmark: false, clear: false, restore: false}, dirtyProfile = new Set();
     const bindDirty = (group, ...nodes) => {
@@ -127,7 +129,7 @@
     const requireLoaded = () => { if (!keyMatches()) throw new Error("Load a thread before modifying lifecycle state"); };
 
     // 1. Thread key bar
-    const keyInput = makeInput({name: "thread_key", value: current.key, placeholder: "orbis:main-console or t3:<id>"});
+    const keyInput = makeInput({name: "thread_key", value: initSel.raw, placeholder: "orbis:main-console or t3:<id>"});
     keyInput.addEventListener("input", () => {
       setControlsDisabled(!keyMatches());
       if (resetMatches()) resetBtn.disabled = false;
@@ -357,22 +359,20 @@
       bookmarkPreview.textContent = data.markdown_preview || bm.summary || "";
     }
     async function refreshHealth(profile = latestProfile) {
-      const health = await request(v1Route("getThreadsIdHealth", current.key));
-      renderHealth(health, profile);
-      return health;
+      const health = await request(v1Route("getThreadsIdHealth", current.key)); renderHealth(health, profile); return health;
     }
     async function loadAll({reset = false} = {}) {
       if (!current) {
         resetThreadState();
+        if (initSel.error && keyInput.value.trim() === initSel.raw) {
+          profileError.textContent = "Unsupported thread key: " + initSel.raw + " (" + initSel.error + ")";
+          profileError.hidden = false; return "Unsupported thread key: " + initSel.raw;
+        }
         return "No valid thread selected";
       }
       const seq = ++loadSeq, targetKey = current.key;
       const preserveDrafts = !reset && threadLoaded && loadedKey === targetKey;
-      if (!preserveDrafts) {
-        resetThreadState();
-        updateClearAvailability();
-        clearBtn.disabled = clearLastMsg.disabled = clearHandoff.disabled = true;
-      }
+      if (!preserveDrafts) { resetThreadState(); updateClearAvailability(); clearBtn.disabled = clearLastMsg.disabled = clearHandoff.disabled = true; }
       try {
         const [profile, health, bookmark] = await Promise.all([
           request(v1Route("getThreadsIdProfile", targetKey)),
