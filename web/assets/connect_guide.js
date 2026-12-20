@@ -3,6 +3,7 @@
   "use strict";
   const DEFAULT_DAEMON_BASE = "http://127.0.0.1:39180";
   const INSTALL_URL = "https://raw.githubusercontent.com/AriJaeKim/orbis/main/install";
+  const UNIX_DAEMON = '"$HOME/.fleet-watch/bin/fw-daemon"';
   const SHELLS = ["Browser (Easiest)", "PowerShell", "Command Prompt (cmd)", "macOS / Linux"];
 
   function isLoopbackHost(host) {
@@ -32,7 +33,7 @@
     }
     return {
       shell: os === "macos" ? "Terminal" : "a terminal",
-      command: "curl -fsSL " + INSTALL_URL + '.sh | sh && "$HOME/.fleet-watch/bin/fw-daemon" ' + flags,
+      command: "curl -fsSL " + INSTALL_URL + '.sh | sh && ' + UNIX_DAEMON + " " + flags,
     };
   }
 
@@ -237,7 +238,7 @@
           : "This opens the local Login form. Enter your password only in the browser."), code,
           copy("fwConnectCopyBtn", "Copy command", text));
         if (down) {
-          const start = "fw-daemon " + startOptions(setup);
+          const start = (i === 3 ? UNIX_DAEMON : "fw-daemon") + " " + startOptions(setup);
           body.append(el("code", start, "mono"), copy("fwCopyStart", "Copy start command", start));
         }
       }
@@ -252,7 +253,7 @@
     if (!install) {
       if (tab === 1) return "Start-Process '" + setup + "'";
       if (tab === 2) return 'start "" "' + setup + '"';
-      return 'if command -v open >/dev/null; then open "' + setup + '"; else xdg-open "' + setup + '"; fi';
+      return 'if command -v xdg-open >/dev/null; then xdg-open "' + setup + '"; else open "' + setup + '"; fi';
     }
     if (tab === 3) return bootstrapCommand("linux", setup).command;
     const ps = bootstrapCommand("windows", setup).command;

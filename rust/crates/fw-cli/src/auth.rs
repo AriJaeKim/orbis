@@ -27,7 +27,7 @@ PowerShell (from Command Prompt, enter powershell.exe first)
 & {{ $OutputEncoding = [Text.UTF8Encoding]::new($false); [Net.NetworkCredential]::new('', (Read-Host 'New Orbis password' -AsSecureString)).Password | fleet-watch auth {command} }}
 
 macOS / Linux (Terminal)
-bash -c 'unset pw; IFS= read -r -s -p "New Orbis password: " pw && printf "\n" >&2 && printf "%s\n" "$pw" | fleet-watch auth {command}'"#
+bash -c 'unset pw; IFS= read -r -s -p "New Orbis password > " pw && printf "\n" >&2 && printf "%s\n" "$pw" | fleet-watch auth {command}'"#
     )
 }
 
@@ -106,11 +106,13 @@ mod tests {
         let err = read_password(io::empty(), true, "init").unwrap_err();
         let output = invalid_args(&err.to_string(), false);
         assert!(output.stdout.is_empty());
+        assert!(!output.stderr.contains("<redacted>"));
         for message in [&help, &output.stderr] {
             assert!(message.contains("http://127.0.0.1:39180"));
             assert!(message.contains("PowerShell") && message.contains("Command Prompt"));
             assert!(message.contains("Read-Host") && message.contains("-AsSecureString"));
-            assert!(message.contains("macOS / Linux") && message.contains("read -r -s"));
+            assert!(message.contains("macOS / Linux"));
+            assert!(message.contains(r#"bash -c 'unset pw; IFS= read -r -s -p "New Orbis password > " pw && printf "\n" >&2 && printf "%s\n" "$pw" | fleet-watch auth init'"#));
             assert!(message.contains("| fleet-watch auth init"));
             assert!(!message.contains("run fleet-watch"));
         }

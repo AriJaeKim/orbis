@@ -222,6 +222,7 @@ test("tabs copy runnable host commands without embedding the remote URL or crede
     await $("#fwConnectCopyBtn").onclick();
     const text = copies.pop();
     assert.match(text, pattern);
+    if (i === 3) assert.equal(text, `if command -v xdg-open >/dev/null; then xdg-open "${LOGIN}"; else open "${LOGIN}"; fi`);
     assert.ok(text.includes(LOGIN));
     assert.doesNotMatch(text, /password|office|run fleet-watch/i);
   }
@@ -240,7 +241,8 @@ test("a static site falls back to the local daemon and offers copyable startup h
     await $("#fwConnectCopyBtn").onclick();
     assert.match(copies.pop(), pattern);
     await $("#fwCopyStart").onclick();
-    assert.equal(copies.pop(), "fw-daemon --run --web --port 39180");
+    const daemon = i === 3 ? '"$HOME/.fleet-watch/bin/fw-daemon"' : "fw-daemon";
+    assert.equal(copies.pop(), daemon + " --run --web --port 39180");
   }
 });
 
