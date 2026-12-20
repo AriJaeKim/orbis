@@ -261,3 +261,42 @@ fn recorded_30kib_handoff_reaches_loopback_but_cli_rejects_before_append() {
     assert_eq!(saved.messages.len(), original.messages.len() + 2);
     assert_eq!(saved.messages[original.messages.len()].content, prompt);
 }
+
+#[test]
+fn initial_restore_checks_attachments_before_user_append_and_receipt() {
+    use crate::model_registry::Capabilities;
+    use crate::threads::{NewThread, bookmark::ThreadBookmarkSaveRequest};
+    let (root, cfg, executor) = fixture();
+    let store = ThreadStore::open(root.path()).unwrap();
+    let now = Utc::now();
+    let id = "window-check";
+    let key = ThreadKey::parse(id).unwrap();
+    let model = "gpt-6.3-astra";
+    store.create_thread(NewThread {
+        id: Some(id.into()), title: id.into(), provider: "codex".into(),
+        model: model.into(), project_id: None,
+    }, now).unwrap();
+    store.registry.ingest_discovered_models("codex", [(model, Capabilities {
+        context_window_tokens: Some(4096), ..Default::default()
+    })], now).unwrap();
+    let save: ThreadBookmarkSaveRequest =
+        serde_json::from_value(json!({"summary":"Continue testing"})).unwrap();
+    store.save_bookmark(&key, save.into(), now).unwrap();
+    let snap = Snapshot {
+        status: &json!({}),
+        providers: &json!({"codex":{"enabled":true,"models":[model]}}),
+    };
+    let mut body = json!({"prompt":"next", "thread_id":id, "record_in_thread":true,
+        "provider":"codex", "model":model, "attachments":[{"data_url":images::PNG}]});
+    let send = |body: &Value| respond_api_prompt(None, body.to_string().as_bytes(), &snap, Some(&cfg), now);
+    let response = send(&body);
+    assert_eq!(response.status, 413, "{}", String::from_utf8_lossy(&response.body));
+    assert!(String::from_utf8_lossy(&response.body).contains("protected_context_too_large"));
+    assert!(executor.0.lock().unwrap().is_empty());
+    assert!(store.get_thread(id).unwrap().messages.is_empty());
+    assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
+    body["attachments"] = json!([]);
+    let retry = send(&body);
+    assert_eq!(retry.status, 200, "{}", String::from_utf8_lossy(&retry.body));
+    assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_some());
+}

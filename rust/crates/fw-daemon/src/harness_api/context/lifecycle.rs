@@ -13,7 +13,8 @@ pub(crate) enum Pending {
         revision: u64,
         global: Box<ContextPolicy>,
         tail: Option<String>,
-        restore_sha: Option<String>,
+        // Bookmark digest and target window in tokens for the pre-write check.
+        restore_receipt: Option<(String, u64)>,
         rearm: bool,
         compact: Option<crate::threads::profile::Projection>,
         at: DateTime<Utc>,
@@ -43,12 +44,13 @@ impl Pending {
                 revision,
                 global,
                 tail,
-                restore_sha,
+                restore_receipt,
                 rearm,
                 compact,
                 at,
             } => store
-                .commit_projection(&id, revision, &global, tail.as_deref(), compact, restore_sha, rearm, user, at)
+                .commit_projection(&id, revision, &global, tail.as_deref(), compact,
+                    restore_receipt.map(|(sha, _)| sha), rearm, user, at)
                 .map_err(|_| error(409, "lifecycle_commit_failed")),
         }
     }

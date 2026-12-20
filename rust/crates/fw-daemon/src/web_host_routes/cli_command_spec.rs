@@ -72,7 +72,7 @@ pub(super) fn protected_bytes(history: &[ChatMessage]) -> usize {
     history_bytes(history.iter().filter(|m| m.protected()))
 }
 
-pub(super) fn history_bytes<'a>(messages: impl Iterator<Item = &'a ChatMessage>) -> usize {
+pub(crate) fn history_bytes<'a>(messages: impl Iterator<Item = &'a ChatMessage>) -> usize {
     let mut bytes = 0;
     for msg in messages {
         bytes += usize::from(bytes > 0) + history_label(msg).len() + msg.content.len();

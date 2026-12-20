@@ -341,6 +341,49 @@ fn history_with_pin(system: &str, pin: String) -> Result<Option<Vec<ChatMessage>
 }
 
 #[test]
+fn persisted_system_with_nul_rejects_history() {
+    let err = history_with_pin("Never\0deploy", "keep tests".into()).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert!(String::from_utf8_lossy(&err.body).contains("invalid_history"));
+}
+
+#[test]
+fn initial_restore_checks_small_window_before_receipt() {
+    use crate::threads::{NewThread, ThreadKey};
+    let dir = crate::storage::tests::TempDir::new("initial-window");
+    let (source, save) = source(&dir, 4096);
+    let req = request();
+    assert_eq!(req.provider, source.provider);
+    let store = source.store.lock().unwrap();
+    store.set_context_policy(crate::context_policy::ContextPolicy {
+        auto_clear_enabled: false, auto_compact_enabled: false, auto_restore_enabled: true,
+        ..Default::default()
+    }).unwrap();
+    store.create_thread(NewThread {
+        id: Some(source.id.clone()), title: "Test".into(), provider: "auto".into(),
+        model: "auto".into(), project_id: None,
+    }, fixed_now()).unwrap();
+    save(&"x".repeat(8192));
+    let mut pending = None;
+    let err = crate::harness_api::recorded_history(&store, &store.get_thread(&source.id).unwrap(),
+        &req, &req.prompt, 0, &mut String::new(), &mut pending, fixed_now()).unwrap_err();
+    assert!(String::from_utf8_lossy(&err.body).contains("protected_context_too_large"));
+    assert!(pending.is_none());
+    let profile = store.thread_profile(&ThreadKey::parse(&source.id).unwrap()).unwrap();
+    assert!(profile.runtime.restored_bookmark_sha.is_none());
+    drop(store);
+
+    // The dispatch-time check must also cover a same-provider target.
+    let mut req = req;
+    req.history.push(ChatMessage {
+        verified_handoff: true,
+        ..ChatMessage::assistant("x".repeat(8192))
+    });
+    assert_eq!(source.prepare(&mut req, &mut context(true).policy),
+        Err(PromptError::InvalidInput("protected_context_too_large".into())));
+}
+
+#[test]
 fn oversized_persisted_pin_rejected_with_lifecycle_off() {
     let err = history_with_pin("keep this instruction", "x".repeat(13 * 1024)).unwrap_err();
     assert_eq!(err.status, 400);

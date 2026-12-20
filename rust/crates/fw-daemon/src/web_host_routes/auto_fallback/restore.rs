@@ -1,8 +1,6 @@
 //! Re-evaluate the actual fallback target after selection, before transport.
 use super::*;
-use crate::handoff_budget::{
-    AttachmentKind, DEFAULT_HANDOFF_TOKEN_CAP, HandoffBudgetInput, handoff_budget,
-};
+use crate::handoff_budget::restore_budget;
 use crate::threads::{ThreadKey, profile::effective_policy};
 
 #[derive(Clone)]
@@ -39,13 +37,13 @@ impl RestoreSource {
             Ok(())
         };
         promote(policy, &mut req.model)?;
-        if self.provider == req.provider || req.history.is_empty() {
+        let initial = self.provider == req.provider;
+        if req.history.is_empty() || (initial && !req.history.iter().any(|m| m.verified_handoff)) {
             return Ok(());
         }
         let models = store.registry.list().map_err(|_| unavailable())?;
         let provider = crate::model_registry::catalog_provider(&req.provider);
         let (prefix, history) = crate::frozen_context::split_cli(&req.history);
-        let attachments = vec![AttachmentKind::Image; req.attachments.len()];
         let budget_for = |model: Option<&str>| {
             let model = model?;
             let window = models
@@ -53,18 +51,19 @@ impl RestoreSource {
                 .find(|m| m.provider_id == provider && m.model_id == model)?
                 .capabilities
                 .context_window_tokens?;
-            Some(handoff_budget(&HandoffBudgetInput {
-                token_cap: DEFAULT_HANDOFF_TOKEN_CAP,
-                user_text: &req.prompt,
-                attachments: &attachments,
-                context_usage: None,
-                native_context_estimate: prefix.len() as u64,
-                model_context_window: Some(window),
-            }) as usize)
+            Some(restore_budget(window, &req.prompt, prefix.len() as u64, req.attachments.len()))
         };
         let Some(budget) = budget_for(req.model.as_deref()) else {
             return Ok(());
         };
+        // Initial assembly has already selected the bookmark. Recheck the
+        // concrete model after promotion without injecting a second copy.
+        if initial {
+            if cli_command_spec::protected_bytes(history) > budget {
+                return Err(PromptError::InvalidInput("protected_context_too_large".into()));
+            }
+            return Ok(());
+        }
         if cli_command_spec::history_bytes(history.iter()) <= budget {
             return Ok(());
         }

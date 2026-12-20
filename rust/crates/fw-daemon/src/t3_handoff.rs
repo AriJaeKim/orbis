@@ -294,6 +294,8 @@ fn cancel_mirror(rows: &mut Vec<Record>, local: &str, sender: &str, cancel: Canc
 /// Only the original sender may publish a mirror or release. Only the
 /// designated recipient may return the matching next-epoch receipt.
 fn accept(rows: &mut Vec<Record>, local: &str, sender: &str, mut incoming: Record) -> Result<()> {
+    // Older peers carry the restriction only in the checkpoint text.
+    incoming.checkpoint.ml_tainted |= t3_chat::transfer::excluded(&incoming.checkpoint);
     incoming.checkpoint.sanitize()?;
     if !incoming.valid() || incoming.profile_pending || incoming.stopping || incoming.pending_project.is_some() {
         return Err(INVALID);
@@ -338,7 +340,7 @@ fn accept(rows: &mut Vec<Record>, local: &str, sender: &str, mut incoming: Recor
             if r.checkpoint.repo_remote_url == incoming.checkpoint.repo_remote_url {
                 incoming.checkpoint.auto_failover = r.checkpoint.auto_failover;
             }
-            incoming.checkpoint.ml_tainted |= r.checkpoint.ml_tainted;
+            incoming.checkpoint.ml_tainted |= t3_chat::transfer::excluded(&r.checkpoint);
             *r = incoming;
         } else {
             rows.push(incoming);

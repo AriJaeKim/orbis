@@ -19,11 +19,28 @@ pub(super) fn record_prompt<'a>(
 ) -> Result<Option<ThreadMessage>, Response> {
     let frozen_bytes = core.len();
     // Finish assembly inside the pre-write hook, before either log can persist the turn.
-    let prepare = |resolved: &mut ResolvedPromptRequest, generation| -> Result<(), Response> {
+    let prepare = |resolved: &mut ResolvedPromptRequest,
+                   generation,
+                   pending: Option<&crate::harness_api::Pending>| -> Result<(), Response> {
         if let Some(store) = config.and_then(|cfg|cfg.frozen_context.as_ref()) {
             super::routine::assemble(store, &mut core, resolved, raw_prompt, thread_id)?;
         }
         core.attach(resolved, thread_id, generation, has_harness);
+        // Routing may add a frozen packet or image inputs after history selection.
+        // Refuse before the journal or either log can consume the restore.
+        if let Some(crate::harness_api::Pending::Projection {
+            restore_receipt: Some((_, window)), ..
+        }) = pending {
+            let (prefix, history) = crate::frozen_context::split_cli(&resolved.history);
+            let budget = crate::handoff_budget::restore_budget(
+                *window, &resolved.prompt, prefix.len() as u64, resolved.attachments.len(),
+            );
+            if !history.iter().any(|m| m.verified_handoff)
+                || cli_command_spec::history_bytes(history.iter()) > budget
+            {
+                return Err(error(413, "protected_context_too_large"));
+            }
+        }
         if cli_arguments {
             super::cli_command_spec::check_handoff_budget(resolved)
                 .map_err(|(status, code)| error(status, code))?;
@@ -87,7 +104,7 @@ pub(super) fn record_prompt<'a>(
                         Ok(None) => {}
                         Err(response) => return Err(response),
                     }
-                    prepare(resolved, generation)?;
+                    prepare(resolved, generation, pending.as_ref())?;
                     Ok(pending)
                 })?,
             )
@@ -95,7 +112,7 @@ pub(super) fn record_prompt<'a>(
         None => {
             // Only a request that passed validation and owns the thread's
             // prompt slot reaches here, so rejected sends never touch the thread.
-            prepare(resolved, String::new())?;
+            prepare(resolved, String::new(), None)?;
             if admission.log_in_thread {
                 // Passive logs still use their existing Markdown display format.
                 let mut display = raw_prompt.to_owned();

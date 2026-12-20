@@ -262,7 +262,7 @@ pub(super) fn drain_local(
             .or_else(|| transfer::stopped(dir, &c.source_thread_id).then(|| c.clone()))
             .ok_or(INVALID)?;
         last.auto_failover = c.auto_failover;
-        last.ml_tainted |= c.ml_tainted;
+        last.ml_tainted |= transfer::excluded(c);
         last.epoch = c.epoch;
         update(root, |rows| {
             let current = find(rows, &c.source_node, &c.source_thread_id, c.epoch)?;
@@ -344,7 +344,7 @@ pub(super) fn refresh(live: &LiveServices, r: &Record) -> Result<Record> {
     let dir = live.bridge_userdata.as_deref().ok_or(NO_T3)?;
     let mut next = transfer::checkpoint(root(live)?, dir, &c.source_node, &c.source_thread_id).ok_or(INVALID)?;
     next.auto_failover = c.auto_failover;
-    next.ml_tainted |= c.ml_tainted;
+    next.ml_tainted |= transfer::excluded(c);
     next.epoch = c.epoch;
     next.updated_at_secs = c.updated_at_secs;
     if next == *c {

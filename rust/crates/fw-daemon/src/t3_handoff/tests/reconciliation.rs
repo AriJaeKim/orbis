@@ -82,9 +82,22 @@ fn delayed_profile_recovery_restarts_receipt_retention_for_source() {
 }
 
 #[test]
-fn mirrored_ml_restriction_survives_clean_refresh_drain_and_standby_update() {
-    use crate::worktrees::tests::{TempGitFixture, run_test_git};
-    let git = TempGitFixture::new("mirror-restriction");
+fn legacy_standby_inherits_markers_on_accept_and_clean_replacement() {
+    let mut legacy = record();
+    legacy.checkpoint.title = "Review embeddings".into();
+    let mut rows = Vec::new();
+    accept(&mut rows, B, A, legacy.clone()).unwrap();
+    assert!(rows[0].checkpoint.ml_tainted);
+    // Simulate a standby file written before the explicit flag existed.
+    rows[0] = legacy;
+    accept(&mut rows, B, A, release()).unwrap();
+    assert!(rows[0].checkpoint.ml_tainted);
+}
+
+fn mirror_fixture(git: &crate::worktrees::tests::TempGitFixture)
+    -> (crate::live_routes::LiveServices, rusqlite::Connection)
+{
+    use crate::worktrees::tests::run_test_git;
     run_test_git(&git.repo, &["remote", "add", "origin", "git@git.example:team/demo.git"]);
     let root = git.base.as_path();
     let db = rusqlite::Connection::open(root.join("statev2.sqlite")).unwrap();
@@ -101,6 +114,39 @@ fn mirrored_ml_restriction_survives_clean_refresh_drain_and_standby_update() {
     let mut live = crate::live_routes::LiveServices::new();
     live.daemon_dir = Some(root.into());
     live.bridge_userdata = Some(root.into());
+    (live, db)
+}
+
+#[test]
+fn legacy_source_markers_survive_refresh_and_drain() {
+    for drain in [false, true] {
+        let git = crate::worktrees::tests::TempGitFixture::new("legacy-source");
+        let root = git.base.as_path();
+        let (live, db) = mirror_fixture(&git);
+        db.execute_batch("DELETE FROM orchestration_v2_projection_messages").unwrap();
+        let mut legacy = record();
+        legacy.originated_here = true;
+        legacy.checkpoint.handoff_summary = "Review embeddings".into();
+        persist(root, legacy);
+        let old = load(root).unwrap().remove(0);
+        assert!(!old.checkpoint.ml_tainted);
+        let next = if drain {
+            let deadline = Some(std::time::Instant::now());
+            assert!(matches!(runtime::drain_local(&live, root, &old, deadline), Err("t3_drain_deferred")));
+            load(root).unwrap().remove(0)
+        } else {
+            runtime::refresh(&live, &old).unwrap()
+        };
+        assert_eq!(next.checkpoint.handoff_summary, "Tests");
+        assert!(next.checkpoint.ml_tainted);
+    }
+}
+
+#[test]
+fn mirrored_ml_restriction_survives_clean_refresh_drain_and_standby_update() {
+    let git = crate::worktrees::tests::TempGitFixture::new("mirror-restriction");
+    let root = git.base.as_path();
+    let (live, db) = mirror_fixture(&git);
     let mut initial = record();
     initial.originated_here = true;
     persist(root, initial.clone());

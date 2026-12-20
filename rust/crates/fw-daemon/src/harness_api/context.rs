@@ -19,7 +19,7 @@ pub(super) fn resolve_policy(
     input: &PromptBody,
     registry: &crate::model_registry::ModelRegistry,
 ) -> (ContextPolicy, u64) {
-    let profile = (policy.auto_compact_enabled || policy.auto_clear_enabled)
+    let profile = (policy.auto_compact_enabled || policy.auto_clear_enabled || policy.auto_restore_enabled)
         .then(|| {
             registry
                 .list()
@@ -145,10 +145,12 @@ pub(super) fn assemble_thread_messages(
                 || (input.recorded_web && m.role == "system"))
                 && !m.content.is_empty()
                 && (!input.recorded_web || !m.content.trim().is_empty())
-                && !m.content.bytes().any(|b| b == 0)
         })
         .map(|(i, m)| {
             let protected = pinned(m) || m.role == "system" || (handoff_active && i == 0);
+            if m.content.contains('\0') {
+                return if protected { Err(error(400, "invalid_history")) } else { Ok(None) };
+            }
             let output = receipts::is_output(m).then_some(m);
             let content = if output.is_some() {
                 if !authorized {
@@ -171,8 +173,9 @@ pub(super) fn assemble_thread_messages(
                 _ => ChatMessage::assistant(content),
             };
             message.pinned = pinned(m);
-            Ok((message, protected, output))
+            Ok(Some((message, protected, output)))
         })
+        .filter_map(Result::transpose)
         .collect::<Result<_, Response>>()?;
 
     // Count the current prompt once, but retain the complete stored prefix
@@ -204,6 +207,7 @@ pub(super) fn assemble_thread_messages(
     }
     let (effective, capacity) = resolve_policy(&inherited, input, &store.registry);
     use crate::handoff_budget::estimate_text_tokens;
+    let restore_tokens = restore.as_deref().map_or(0, estimate_text_tokens);
     let used = input.used_tokens.unwrap_or_else(|| {
         system.as_deref().map_or(0, estimate_text_tokens)
             + input.frozen_tokens
@@ -212,7 +216,7 @@ pub(super) fn assemble_thread_messages(
                 .map(|(m, _, _)| estimate_text_tokens(&m.content))
                 .sum::<u64>()
             + estimate_text_tokens(&prompt)
-    });
+    }).saturating_add(restore_tokens);
     let idle = chrono::DateTime::parse_from_rfc3339(&thread.updated_at)
         .ok()
         .and_then(|t| u32::try_from(now.signed_duration_since(t).num_minutes()).ok())
@@ -222,6 +226,7 @@ pub(super) fn assemble_thread_messages(
         .rev()
         .find(|m| m.role == "assistant" && !receipts::is_output(m));
     let prefix_tokens = system.as_deref().map_or(0, estimate_text_tokens)
+        + restore_tokens
         + input.frozen_tokens
         + eligible[..history_len]
             .iter()
@@ -448,6 +453,20 @@ pub(super) fn assemble_thread_messages(
             .filter_map(|((msg, _, _), keep)| keep.then_some(msg)),
     );
     messages.extend(lookup);
+    let restore_receipt = restore_sha.map(|sha| {
+        let window = effective.effective_window_tokens(capacity).unwrap_or(capacity).min(capacity);
+        (sha, window)
+    });
+    if let Some((_, window)) = &restore_receipt {
+        // A restore receipt is committed before dispatch. Check the complete
+        // framed history here, even when clear and compaction are disabled.
+        let budget = crate::handoff_budget::restore_budget(
+            *window, &prompt, input.frozen_tokens * crate::handoff_budget::BYTES_PER_TOKEN, 0,
+        );
+        if crate::web_host_routes::history_bytes(messages.iter()) > budget {
+            return Err(error(413, "protected_context_too_large"));
+        }
+    }
     messages.push(ChatMessage::user(prompt));
     // Auto is an intermediate placement request. Its worker or inline
     // dispatch enforces the concrete target after selection.
@@ -461,14 +480,14 @@ pub(super) fn assemble_thread_messages(
         && !crate::wake_inbox::mailbox::verified_binding(&input.target, &input.model) {
         return Err(error(409, "ml_provider_excluded"));
     }
-    let projection = (restore_sha.is_some() || compact.is_some() || (action == ContextAction::None && decision.rearm)).then(|| {
+    let projection = (restore_receipt.is_some() || compact.is_some() || (action == ContextAction::None && decision.rearm)).then(|| {
         Pending::Projection {
             id: thread.id.clone(),
             revision: profile.revision,
             global: Box::new(policy.clone()),
             tail: thread.messages.last().map(|m| m.id.clone()),
             compact,
-            restore_sha,
+            restore_receipt,
             rearm: decision.rearm,
             at: now,
         }

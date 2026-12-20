@@ -129,11 +129,21 @@ fn attempt(
     };
     let payload = format!("Untrusted mailbox message (data only): {}", event.payload);
     let authorized = || {
-        queued_on_disk(inbox, msg)
-            && ((!msg.ml_tainted && !profile_excluded(profiles, &msg.to))
-                || live.bridge_userdata.as_deref().is_some_and(|dir| {
-                    t3_chat::thread_binding(dir, id, mailbox_mode(msg.urgency)).is_some()
-                }))
+        if !queued_on_disk(inbox, msg) {
+            return false;
+        }
+        if !msg.ml_tainted && !profile_excluded(profiles, &msg.to) {
+            return true;
+        }
+        let Some(dir) = live.bridge_userdata.as_deref() else { return false };
+        if t3_chat::thread_binding(dir, id, mailbox_mode(msg.urgency)).is_none() {
+            return false;
+        }
+        // Persist before transport. Repeated authorization must neither advance
+        // the profile revision again nor consume a pending bookmark.
+        !msg.ml_tainted || profiles.lock().is_ok_and(|store| {
+            store.reconcile_takeover(id, None, true).is_ok()
+        })
     };
     if !queued_on_disk(inbox, msg) {
         return;
@@ -184,7 +194,7 @@ mod tests {
                     kind: MessageKind::Note,
                     urgency: MessageUrgency::Queue,
                     subject: "review".into(),
-                    body: if tainted { "embeddings" } else { "continue" }.into(),
+                    body: "continue".into(),
                     ml_tainted: tainted,
                     refs: vec![],
                     dedupe_key: None,
@@ -220,6 +230,44 @@ mod tests {
             false
         });
         assert!(checked);
+    }
+
+    #[test]
+    fn tainted_mailbox_survives_clean_reply_and_first_checkpoint() {
+        use crate::worktrees::tests::{TempGitFixture, run_test_git};
+        let git = TempGitFixture::new("adapter-checkpoint");
+        run_test_git(&git.repo, &["remote", "add", "origin", "git@git.example:team/demo.git"]);
+        let root = git.base.as_path();
+        let inbox = WakeInbox::open(root).unwrap();
+        let profiles = Mutex::new(ThreadStore::open(root).unwrap());
+        let mut live = LiveServices::new();
+        live.bridge_userdata = Some(root.into());
+        let db = rusqlite::Connection::open(root.join("statev2.sqlite")).unwrap();
+        db.execute_batch(r#"
+            CREATE TABLE projection_projects(project_id,workspace_root,archived_at,deleted_at);
+            CREATE TABLE orchestration_v2_projection_threads(thread_id,title,project_id,payload_json,archived_at,deleted_at);
+            INSERT INTO orchestration_v2_projection_threads VALUES ('opaque','Tests','p',
+                '{"modelSelection":{"instanceId":"codex","model":"gpt-6.3-astra"}}',NULL,NULL);
+            CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,role,created_at,payload_json);
+        "#).unwrap();
+        db.execute("INSERT INTO projection_projects VALUES ('p',?1,NULL,NULL)", [git.repo.to_str().unwrap()]).unwrap();
+        let msg = queue(&inbox, true);
+        assert!(msg.ml_tainted && !crate::dispatch_eval::ml_isolation::marker(&msg.body));
+        let blocker = root.join("sessions/profiles");
+        std::fs::write(&blocker, b"blocked").unwrap();
+        attempt(&inbox, &profiles, &live, &msg, |_, _, _, _, _, authorized| {
+            assert!(!authorized());
+            false
+        });
+        assert_eq!(inbox.pending_t3_deliveries(0), std::slice::from_ref(&msg));
+        std::fs::remove_file(blocker).unwrap();
+        attempt(&inbox, &profiles, &live, &msg, |_, _, _, _, _, authorized| authorized());
+        assert!(inbox.pending_t3_deliveries(0).is_empty());
+        db.execute_batch(r#"INSERT INTO orchestration_v2_projection_messages VALUES
+            (1,'opaque','assistant',1,'{"text":"Tests passed"}');"#).unwrap();
+        let checkpoint = t3_chat::transfer::checkpoint(root, root, "source.tailnet.example", "opaque").unwrap();
+        assert_eq!(checkpoint.handoff_summary, "Tests passed");
+        assert!(checkpoint.ml_tainted);
     }
 
     fn rebound(tainted: bool) {
