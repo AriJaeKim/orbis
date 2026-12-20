@@ -77545,8 +77545,10 @@ function openServerOrigin(raw) {
         body: JSON.stringify({ apply: !!apply })
       });
       if (!res.ok || !res.data || typeof res.data !== "object") {
-        const code = res.data && typeof res.data === "object" && res.data.error ? " " + res.data.error : "";
+        const errCode = typeof res.data?.error === "string" ? res.data.error : res.data?.error?.code;
+        const code = typeof errCode === "string" && errCode ? " " + errCode : "";
         if (hookHealthStatus) hookHealthStatus.textContent = "Repair failed (HTTP " + res.status + code + ")";
+        renderHookHealthLines([]);
         return;
       }
       const d = res.data;

@@ -926,13 +926,24 @@ impl Drop for VerifiedDir {
     }
 }
 
-pub fn open_verified_dir(path: &Path) -> io::Result<VerifiedDir> {
+fn validate_directory_path(path: &Path) -> io::Result<()> {
     if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "gate storage requires an absolute directory",
         ));
     }
+    Ok(())
+}
+
+/// Pin every component of the supplied directory without resolving links.
+pub(crate) fn open_verified_dir_nofollow(path: &Path) -> io::Result<VerifiedDir> {
+    validate_directory_path(path)?;
+    open_verified_dir_platform(path)
+}
+
+pub fn open_verified_dir(path: &Path) -> io::Result<VerifiedDir> {
+    validate_directory_path(path)?;
     // Resolve parent once (installed skill paths can have junctioned ancestors),
     // then open the daemon directory itself without following it.
     let target = match (path.parent(), path.file_name()) {

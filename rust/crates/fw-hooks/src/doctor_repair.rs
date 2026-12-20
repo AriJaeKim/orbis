@@ -1,7 +1,7 @@
 //! Plan managed hook rewrites and apply them per file with reversible backups.
 #![forbid(unsafe_code)]
 
-use crate::core_compat::storage::open_verified_dir;
+use crate::core_compat::storage::open_verified_dir_nofollow;
 use crate::doctor::{self, classify, HookFile, Issue};
 pub use fw_contract::hook_health::{RepairChange, RepairError, RepairReport, Unrepairable};
 use std::io;
@@ -72,15 +72,19 @@ pub fn repair_hooks(
         if start == changes.len() {
             continue;
         }
-        if apply {
-            if let Err(e) = commit(&file.path, &original, &doc, stamp, &mut backups) {
-                changes.truncate(start);
-                errors.push(RepairError {
-                    file: shown,
-                    error: e.to_string(),
-                });
-                continue;
+        let result = serialize(&original, &doc).and_then(|bytes| {
+            if apply {
+                backups.push(commit(&file.path, &original, &bytes, stamp)?);
             }
+            Ok(())
+        });
+        if let Err(e) = result {
+            changes.truncate(start);
+            errors.push(RepairError {
+                file: shown,
+                error: e.to_string(),
+            });
+            continue;
         }
         files_changed += 1;
     }
@@ -101,13 +105,7 @@ fn current(path: &Path) -> io::Result<Vec<u8>> {
         .ok_or_else(|| io::Error::other("configuration disappeared"))
 }
 
-pub(crate) fn commit(
-    path: &Path,
-    original: &[u8],
-    doc: &serde_json::Value,
-    stamp: &str,
-    backups: &mut Vec<String>,
-) -> io::Result<()> {
+fn serialize(original: &[u8], doc: &serde_json::Value) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     if original.starts_with(b"\xef\xbb\xbf") {
         bytes.extend_from_slice(b"\xef\xbb\xbf");
@@ -117,6 +115,10 @@ pub(crate) fn commit(
     if bytes.len() as u64 > doctor::MAX_HOOK_FILE_BYTES {
         return Err(io::Error::other("repaired file too large"));
     }
+    Ok(bytes)
+}
+
+fn commit(path: &Path, original: &[u8], bytes: &[u8], stamp: &str) -> io::Result<String> {
     if current(path)? != original {
         return Err(io::Error::other("configuration changed since inspection"));
     }
@@ -125,15 +127,15 @@ pub(crate) fn commit(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| io::Error::other("invalid name"))?;
-    let dir = open_verified_dir(parent)?;
+    if !doctor::safe_path(parent) {
+        return Err(io::Error::other("unsafe configuration directory"));
+    }
+    let dir = open_verified_dir_nofollow(parent)?;
     for n in 0..100 {
         let suffix = if n == 0 { String::new() } else { format!("-{n}") };
         let backup = format!("{name}.bak-{stamp}{suffix}");
-        match dir.save_new(&backup, original) {
-            Ok(_backup) => {
-                backups.push(parent.join(backup).display().to_string());
-                return dir.replace_unchanged(path, original, &bytes, || current(path));
-            }
+        match dir.backup_and_replace(path, &backup, original, bytes, || current(path)) {
+            Ok(()) => return Ok(parent.join(backup).display().to_string()),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }

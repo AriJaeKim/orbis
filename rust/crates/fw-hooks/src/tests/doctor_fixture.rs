@@ -68,7 +68,10 @@ impl HookFixture {
     /// Build the fixture under a fresh `<temp>/<tag>-<pid>` directory.
     pub fn new(tag: &str) -> Self {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let home = std::env::temp_dir().join(format!("{tag}-{}-{nonce}", std::process::id()));
+        let temp = std::env::temp_dir();
+        #[cfg(unix)]
+        let temp = temp.canonicalize().unwrap();
+        let home = temp.join(format!("{tag}-{}-{nonce}", std::process::id()));
         std::fs::create_dir(&home).unwrap();
         let skill = home.join(".fleet-watch");
         let interp = home.join("python").join("python.exe");

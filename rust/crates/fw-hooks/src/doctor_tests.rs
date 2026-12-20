@@ -33,6 +33,94 @@ fn command_paths_respect_quotes_and_home() {
 }
 
 #[test]
+fn only_recognized_hook_invocations_are_repairable() {
+    let fx = HookFixture::new("fw-doctor-signatures");
+    let adapter = format!(r#""{}""#, fx.dead_codex.display());
+    let lane = format!(r#""{}/personal/tools/feature_lane.py""#, fx.home.display());
+    let repairable = |cmd: &str| {
+        paths::tokens(cmd, None)
+            .iter()
+            .any(|token| token.replacement(cmd, &fx.skill).is_ok())
+    };
+    for prefix in [
+        "python -I -B -X utf8",
+        "python3.12.exe",
+        "pythonw3.11 -W ignore --check-hash-based-pycs always --",
+    ] {
+        assert!(repairable(&format!("{prefix} {adapter} --module guard_commands")));
+    }
+    assert!(repairable(&format!(
+        r#""{}" --module="usage_statusline""#,
+        fx.dead_shim.display()
+    )));
+    assert!(repairable(&format!("python {lane} --policy policy.json hook post")));
+    for cmd in [
+        format!("python {lane} export --tag hook"),
+        format!("python {lane} --tag hook pre"),
+        format!("python {lane} hook export"),
+        format!("python {adapter} --module personal_export"),
+        format!("python {adapter} -- --module guard_commands"),
+        format!("python -c {adapter} --module guard_commands"),
+        format!("python -m {adapter} --module guard_commands"),
+        format!("python3.fake.exe {adapter} --module guard_commands"),
+        format!(r#"python "{}" export --tag hook"#, fx.ephemeral_lane.display()),
+    ] {
+        assert!(!repairable(&cmd), "{cmd}");
+    }
+    fx.cleanup();
+}
+
+#[test]
+fn quoted_apostrophes_and_short_names_survive_repair() {
+    let fx = HookFixture::new("fw-doctor-quotes");
+    let cmd = format!(
+        r#""{}/O'Brien/fw-hook-shim.exe" --module usage_statusline"#,
+        fx.home.display()
+    );
+    let token = paths::tokens(&cmd, None).pop().unwrap();
+    for (name, allowed) in [("RUNNER~1", true), ("O'Brien", true), ("~other", false)] {
+        let skill = fx.home.join(name);
+        std::fs::create_dir_all(skill.join("bin")).unwrap();
+        std::fs::write(skill.join("bin/fw-hook-shim.exe"), b"").unwrap();
+        assert_eq!(token.replacement(&cmd, &skill).is_ok(), allowed, "{name}");
+    }
+    fx.cleanup();
+}
+
+#[test]
+fn relative_host_overrides_surface_without_home() {
+    let files = discover_files(None, &|_| Some("relative".into()), &[]);
+    let report = inspect(&files, Path::new("unused"), None);
+    assert_eq!(report.clients.len(), 2);
+    for (client, key) in report.clients.iter().zip(["CLAUDE_CONFIG_DIR", "CODEX_HOME"]) {
+        assert_eq!(client.status, Health::Broken);
+        assert_eq!(
+            client.error.as_ref().unwrap(),
+            &format!("{key} must be an absolute path")
+        );
+    }
+}
+
+#[test]
+fn preview_and_apply_reject_oversized_serialized_output() {
+    let fx = HookFixture::new("fw-doctor-output");
+    let doc = json!({
+        "statusLine": {"command": format!(r#""{}" --module usage_statusline"#, fx.dead_shim.display())},
+        "padding": vec![0; 290_000],
+    });
+    let original = serde_json::to_vec(&doc).unwrap();
+    std::fs::write(&fx.claude_file, &original).unwrap();
+    for apply in [false, true] {
+        let report = repair_hooks(&files(&fx)[..1], &fx.skill, None, apply, "limit").unwrap();
+        assert_eq!(report.errors[0].error, "repaired file too large");
+        assert_eq!(report.files_changed, 0);
+        assert!(report.backups.is_empty() && report.changes.is_empty());
+    }
+    assert_eq!(std::fs::read(&fx.claude_file).unwrap(), original);
+    fx.cleanup();
+}
+
+#[test]
 fn walker_covers_claude_codex_and_antigravity_shapes() {
     let mut doc = json!({
         "statusLine": {"command": "s"},
@@ -312,12 +400,16 @@ fn stale_snapshot_is_never_installed() {
     let path = &fx.codex_file;
     std::fs::write(path, b"{\"a\":1}").unwrap();
     let original = read_bytes(path).unwrap().unwrap();
-    let dir = storage::open_verified_dir(path.parent().unwrap()).unwrap();
-    let result = dir.replace_unchanged(path, &original, b"{}", || {
+    let parent = path.parent().unwrap();
+    let dir = storage::open_verified_dir_nofollow(parent).unwrap();
+    let backup = "hooks.json.bak-stale";
+    let result = dir.backup_and_replace(path, backup, &original, b"{}", || {
+        assert!(parent.join(backup).exists());
         std::fs::write(path, b"{\"a\":2}")?;
         Ok(read_bytes(path).unwrap().unwrap())
     });
     assert!(result.is_err());
+    assert!(!parent.join(backup).exists());
     assert_eq!(std::fs::read(path).unwrap(), b"{\"a\":2}");
     fx.cleanup();
 }
@@ -355,6 +447,8 @@ fn linked_ancestors_and_dangling_leaves_are_broken() {
     let linked = fx.home.join("link");
     symlink(fx.codex_file.parent().unwrap(), &linked).unwrap();
     assert!(read_bytes(&linked.join("hooks.json")).is_err());
+    std::fs::create_dir(fx.codex_file.parent().unwrap().join("nested")).unwrap();
+    assert!(storage::open_verified_dir_nofollow(&linked.join("nested")).is_err());
     std::fs::remove_file(&fx.codex_file).unwrap();
     symlink(fx.home.join("missing"), &fx.codex_file).unwrap();
     let report = inspect(&files(&fx), &fx.skill, None);

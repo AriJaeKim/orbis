@@ -73,11 +73,19 @@ pub fn discover_files(
     let mut files: Vec<HookFile> = Client::ALL
         .into_iter()
         .filter_map(|client| {
-            let path = client.host_file_path(home, var)?;
+            let (_, name, key) = client.host_file();
+            let (path, discovery_error) = match key.and_then(|k| var(k).filter(|v| !v.is_empty()).map(|v| (k, v))) {
+                Some((key, dir)) => {
+                    let dir = PathBuf::from(dir);
+                    let error = (!dir.is_absolute()).then(|| format!("{key} must be an absolute path"));
+                    (dir.join(name), error)
+                }
+                None => (client.host_file_path(home, |_| None)?, None),
+            };
             Some(HookFile {
                 client,
                 scope: Scope::Host,
-                discovery_error: None,
+                discovery_error,
                 path,
             })
         })
@@ -273,7 +281,7 @@ pub fn inspect(files: &[HookFile], skill_dir: &Path, home: Option<&Path>) -> Hea
         match snapshot(file) {
             Ok(None) => {}
             Err(error) => {
-                summary.exists = file.path.symlink_metadata().is_ok();
+                summary.exists = file.path.is_absolute() && file.path.symlink_metadata().is_ok();
                 summary.status = Health::Broken;
                 summary.error = Some(error);
             }

@@ -19,9 +19,11 @@ Agent worktrees disappear after cleanup. The installer refuses skill directories
 
 `fleet-watch hooks doctor` reads Claude settings and status line, both Codex command fields, Antigravity groups and nested hooks, and up to 64 T3 homes under `~/.t3/userdata/providers/antigravity/`. It exits 1 for missing targets, ephemeral worktrees, inaccessible or invalid configs and incomplete provider scans. Scripts outside the deployed directories are advisory. Inspection writes nothing.
 
+In Antigravity, the legacy `auto_clear` and `auto_restore` groups register commands for both `SessionStart` and `PreInvocation`. The doctor checks both events.
+
 `fleet-watch hooks repair --dry-run` previews changes. It exits 1 for unreadable files or unresolved problems. Use `--apply` to redirect missing or ephemeral managed script and shim invocations to installed copies. A matching filename alone is insufficient. Repair refuses linked config paths, duplicate JSON keys, files over 2 MB and concurrent edits detected before replacement. It preserves a UTF-8 BOM and unrelated settings. Each replacement is atomic per file. Restore the adjacent `<file>.bak-<UTC stamp>` backup to undo a change. Check `errors` and `backups` for partial results.
 
-The daemon serves `GET /v1/hooks/health` and `POST /v1/hooks/repair`. Only `{"apply": true}` requests writes. An empty body or `{}` previews them. Peer authorization is rejected with 403.
+The daemon serves `GET /v1/hooks/health` and `POST /v1/hooks/repair`. Only `{"apply": true}` requests writes. An empty body or `{}` previews them. The repair endpoint rejects paired peers with HTTP 403. Browser sessions must pass a same-origin check.
 
 ## Configure a guard
 

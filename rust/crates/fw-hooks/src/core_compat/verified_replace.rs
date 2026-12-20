@@ -72,6 +72,36 @@ impl VerifiedDir {
         Ok(())
     }
 
+    fn verified_identity(&self, path: &Path, name: &str) -> io::Result<FileStamp> {
+        let (regular, stamp) = stat_path_nofollow(path)?;
+        if !regular || self.identity(name)? != (stamp.dev, stamp.ino) {
+            return Err(io::Error::other("configuration changed since inspection"));
+        }
+        Ok(stamp)
+    }
+
+    /// Check the pinned directory before copying private bytes into a sibling.
+    pub(crate) fn backup_and_replace(
+        &self,
+        path: &Path,
+        backup: &str,
+        original: &[u8],
+        bytes: &[u8],
+        read: impl FnOnce() -> io::Result<Vec<u8>>,
+    ) -> io::Result<()> {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| io::Error::other("invalid name"))?;
+        self.verified_identity(path, name)?;
+        let file = self.save_new(backup, original)?;
+        if let Err(error) = self.replace_unchanged(path, original, bytes, read) {
+            self.discard(backup, &file);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Check the original bytes after staging, immediately before the rename.
     pub(crate) fn replace_unchanged(
         &self,
@@ -92,11 +122,7 @@ impl VerifiedDir {
         let file = self.save_new(&tmp, bytes)?;
         let result = (|| {
             let (regular, before) = stat_path_nofollow(path)?;
-            if !regular
-                || read()? != original
-                || stat_path_nofollow(path)? != (true, before)
-                || self.identity(name)? != (before.dev, before.ino)
-            {
+            if !regular || read()? != original || self.verified_identity(path, name)? != before {
                 return Err(io::Error::other("configuration changed since inspection"));
             }
             self.verify_saved(&tmp, &file)?;

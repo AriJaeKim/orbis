@@ -4,13 +4,13 @@ use crate::registry::{self, SHIM_BINARY};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-const UNSAFE_TARGET_CHARS: &str = "\"'\x60$%!&|;<>^(){}[]*?#~";
+const UNSAFE_TARGET_CHARS: &str = "\x60$%!&|;<>^(){}[]*?#";
 const SHIMS: [&str; 2] = [SHIM_BINARY, "fw-hook-shim.exe"];
 
 pub(crate) struct Token {
     pub span: Range<usize>,
     pub path: PathBuf,
-    quoted: bool,
+    quote: Option<char>,
     managed: bool,
 }
 
@@ -51,35 +51,100 @@ fn unquote(s: &str) -> &str {
     s
 }
 
+fn python_script(args: &[&str], first: usize) -> Option<usize> {
+    let name = Path::new(args.get(first)?).file_name()?.to_str()?.to_ascii_lowercase();
+    let stem = name.strip_suffix(".exe").unwrap_or(&name);
+    let versioned = stem.strip_prefix("python3.").or_else(|| stem.strip_prefix("pythonw3."));
+    if !matches!(stem, "py" | "python" | "python3" | "pythonw" | "pythonw3")
+        && !versioned.is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let mut i = first + 1;
+    while let Some(&arg) = args.get(i) {
+        match arg {
+            "-X" | "-W" | "--check-hash-based-pycs" => i += 2,
+            "--" => return args.get(i + 1).map(|_| i + 1),
+            "-" => return None,
+            _ if arg.starts_with("-c") || arg.starts_with("-m") => return None,
+            _ if arg.starts_with('-') => i += 1,
+            _ => return Some(i),
+        }
+    }
+    None
+}
+
+fn module<'a>(args: &[&'a str]) -> Option<&'a str> {
+    for (i, arg) in args.iter().enumerate() {
+        if *arg == "--" {
+            break;
+        }
+        if *arg == "--module" {
+            return args.get(i + 1).copied();
+        }
+        if let Some(rhs) = arg.strip_prefix("--module=") {
+            return Some(unquote(rhs));
+        }
+    }
+    None
+}
+
+fn managed_script(path: &Path, args: &[&str]) -> bool {
+    if under(path, registry::HOOKS_DIR_NAME) && known(path, &registry::ADAPTERS).is_some() {
+        // Python adapters use the historical modules in examples/hooks/schema.json.
+        return matches!(
+            module(args),
+            Some(
+                "auto_clear"
+                    | "auto_restore"
+                    | "clear_wake"
+                    | "compact_nudge"
+                    | "compaction_log"
+                    | "guard_commands"
+                    | "guard_paths"
+                    | "guard_protected_branches"
+                    | "handoff_snapshot"
+                    | "lesson_prompt_inject"
+                    | "post_followups"
+                    | "prompt_cache_guard"
+                    | "ps_reply_check"
+                    | "surgical_read_guard"
+                    | "usage_advisory"
+            )
+        );
+    }
+    // feature_native_receipt.py is an import, not a hook entry point.
+    let subcommand = match args {
+        ["--policy", _, tail @ ..] => tail,
+        [flag, tail @ ..] if flag.starts_with("--policy=") => tail,
+        _ => args,
+    };
+    under(path, "tools")
+        && known(path, &["feature_lane.py"]).is_some()
+        && matches!(subcommand, ["hook", "pre" | "post", ..])
+}
+
+fn invalid_quote(value: &str, quote: Option<char>) -> bool {
+    match quote {
+        Some(q) => value.contains(q),
+        None => value.contains(['"', '\'']),
+    }
+}
+
 pub(crate) fn tokens(command: &str, home: Option<&Path>) -> Vec<Token> {
     let spans = words(command);
     let args: Vec<_> = spans.iter().map(|s| unquote(&command[s.clone()])).collect();
     let first = usize::from(args.first().is_some_and(|a| a.eq_ignore_ascii_case("call")));
-    let module = args.iter().enumerate().find_map(|(i, a)| {
-        if *a == "--module" {
-            args.get(i + 1).copied()
-        } else {
-            a.strip_prefix("--module=")
-        }
-    });
-    let python = args
-        .get(first)
-        .and_then(|a| Path::new(a).file_stem())
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "py" | "python" | "python3" | "pythonw"));
-    let script = args
-        .iter()
-        .enumerate()
-        .skip(first + 1)
-        .find(|(_, a)| !a.starts_with('-'))
-        .map(|(i, _)| i);
+    let script = python_script(&args, first);
     spans
         .into_iter()
         .enumerate()
         .filter_map(|(i, mut span)| {
             let mut value = args[i];
-            let mut quoted = command[span.clone()].len() != value.len();
-            if quoted {
+            let raw = &command[span.clone()];
+            let mut quote = None;
+            if raw.len() != value.len() {
+                quote = raw.chars().next();
                 span.start += 1;
                 span.end -= 1;
             }
@@ -90,13 +155,13 @@ pub(crate) fn tokens(command: &str, home: Option<&Path>) -> Vec<Token> {
                     value = unquote(rhs);
                     span.start += key.len() + 1;
                     if value.len() != rhs.len() {
-                        quoted = true;
+                        quote = rhs.chars().next();
                         span.start += 1;
                         span.end -= 1;
                     }
                 }
             }
-            if value.contains('"') || value.contains('\'') {
+            if invalid_quote(value, quote) {
                 return None;
             }
             let path = if let Some(rest) = value.strip_prefix("~/").or_else(|| value.strip_prefix("~\\")) {
@@ -110,20 +175,16 @@ pub(crate) fn tokens(command: &str, home: Option<&Path>) -> Vec<Token> {
             // A flag or data argument is never the script, even with identical text.
             let managed = !flag
                 && if i == first {
-                    module.and_then(registry::find).is_some() && known(&path, &SHIMS).is_some()
-                } else if python && script == Some(i) {
-                    let adapter = under(&path, registry::HOOKS_DIR_NAME) && module.is_some_and(|m| !m.is_empty());
-                    let lane = under(&path, registry::TOOLS_DIR_NAME)
-                        || (under(&path, "tools") && args[i + 1..].contains(&"hook"));
-                    (adapter && known(&path, &registry::ADAPTERS).is_some())
-                        || (lane && known(&path, &registry::LANE_TOOLS).is_some())
+                    known(&path, &SHIMS).is_some() && module(&args[i + 1..]).and_then(registry::find).is_some()
+                } else if script == Some(i) {
+                    managed_script(&path, &args[i + 1..])
                 } else {
                     false
                 };
             Some(Token {
                 span,
                 path,
-                quoted,
+                quote,
                 managed,
             })
         })
@@ -177,12 +238,15 @@ impl Token {
         if raw.contains('/') && !raw.contains('\\') {
             text = text.replace('\\', "/");
         }
-        if text.chars().any(|c| {
-            c.is_control()
-                || UNSAFE_TARGET_CHARS.contains(c)
-                || (!self.quoted && c.is_whitespace())
-                || (!cfg!(windows) && c == '\\')
-        }) {
+        if invalid_quote(&text, self.quote)
+            || text.split(['/', '\\']).any(|part| part.starts_with('~'))
+            || text.chars().any(|c| {
+                c.is_control()
+                    || UNSAFE_TARGET_CHARS.contains(c)
+                    || (self.quote.is_none() && c.is_whitespace())
+                    || (!cfg!(windows) && c == '\\')
+            })
+        {
             return Err("unsafe_canonical_path");
         }
         Ok(text)
