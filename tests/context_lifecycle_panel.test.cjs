@@ -95,23 +95,13 @@ function baseProfile(key, extra = {}) {
     bindings: {ml_claude_excluded: extra.mlExcluded ?? false},
     effective_policy: {auto_compact_threshold_pct: 72, compact_rearm_pct: 55, auto_clear_threshold_pct: 92},
     overridden_fields: extra.overridden ?? ["auto_compact_threshold_pct", "compact_rearm_pct"],
-    runtime: {
-      observed_context_pct: extra.pct === undefined ? null : extra.pct,
-      prior_compactions: 3, generation: 1,
-      last_clear_blocked_reason: extra.blocked ?? null,
-    },
+    runtime: {observed_context_pct: extra.pct === undefined ? null : extra.pct, prior_compactions: 3, generation: 1, last_clear_blocked_reason: extra.blocked ?? null},
   };
 }
-
 function baseHealth(key, extra = {}) {
   return {
-    schema_version: 1, revision: 2, thread_key: key,
-    effective_policy: {},
-    runtime: {
-      observed_context_pct: extra.pct === undefined ? null : extra.pct,
-      prior_compactions: 3, generation: 1,
-      last_clear_blocked_reason: extra.blocked ?? null,
-    },
+    schema_version: 1, revision: 2, thread_key: key, effective_policy: {},
+    runtime: {observed_context_pct: extra.pct === undefined ? null : extra.pct, prior_compactions: 3, generation: 1, last_clear_blocked_reason: extra.blocked ?? null},
     warnings: extra.warnings ?? [],
   };
 }
@@ -946,33 +936,44 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   bmPanel.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /Load a thread before modifying/); assert.equal(copyBtn.disabled, true);
   bmPanel.window.__fwActiveChatThreadId = "orbis:thr-a"; await bmPanel.refresh();
-  // Native load auto-populates clearLastMsg; manual bookmark save with stale profile SHA stays valid; torn/503/profile drift invalidates
-  let hSha = "sha-a", bmSha = "sha-a", pSha = "sha-a", failR31Reload = false, failR31Bm = false, failR31Health = false, r31RestoreSha = "sha-a";
+  // Native load auto-populates clearLastMsg; manual bookmark save with stale profile SHA stays valid; torn/503/removal/404/profile drift invalidates
+  let hSha = "sha-a", bmSha = "sha-a", pSha = "sha-a", failR31Reload = false, failR31Bm = false, failR31Health = false, r31RestoreSha = "sha-a", r31Restore404 = false;
   const r31 = await openPanel((p, m) => p === "/v1/threads/thr-a" ? {thread: {id: "thr-a", messages: [{id: "m-1"}, {id: "m-42"}]}}
     : p.endsWith("/profile") ? (m === "PATCH" ? {...baseProfile("orbis:thr-a"), runtime: pSha ? {last_bookmark_sha: pSha} : {}}
       : (failR31Reload ? {__status: 503, data: {error: {message: "down"}}} : {...baseProfile("orbis:thr-a"), runtime: pSha ? {last_bookmark_sha: pSha} : {}}))
     : p.endsWith("/health") ? (failR31Health ? {__status: 503, data: {error: {message: "health down"}}}
-      : {...baseHealth("orbis:thr-a"), runtime: {...baseHealth("orbis:thr-a").runtime, last_bookmark_sha: hSha}})
+      : {...baseHealth("orbis:thr-a"), runtime: {...baseHealth("orbis:thr-a").runtime, ...(hSha ? {last_bookmark_sha: hSha} : {})}})
     : p.endsWith("/bookmark") ? (m === "POST" ? (hSha = "sha-saved", baseBookmark("orbis:thr-a", "sha-saved")) : failR31Bm ? {__status: 503, data: {error: {message: "bm down"}}}
       : (bmSha === null ? {thread_key: "orbis:thr-a", bookmark: null, content_sha256: null} : baseBookmark("orbis:thr-a", bmSha)))
-    : m === "POST" && p.endsWith("/restore") ? {...baseBookmark("orbis:thr-a", r31RestoreSha), restore_prompt: "PROMPT " + r31RestoreSha} : {}, {activeThreadId: "orbis:thr-a"});
+    : m === "POST" && p.endsWith("/restore") ? (r31Restore404 ? {__status: 404, data: {error: {message: "not_found"}}}
+      : {...baseBookmark("orbis:thr-a", r31RestoreSha), restore_prompt: "PROMPT " + r31RestoreSha}) : {}, {activeThreadId: "orbis:thr-a"});
   const r31Copy = r31.findAll(n => n.textContent === "Copy restore prompt")[0], r31Rest = findAll(r31.forms[5], n => n.tag === "button")[0], r31Sha = findAll(r31.forms[5], n => n.tag === "input")[0];
   await r31.refresh(); assert.equal(findAll(r31.forms[4], n => n.tag === "input")[0].value, "m-42");
   findAll(r31.forms[3], n => n.tag === "textarea")[0].value = "Manual save B"; r31.forms[3].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.equal(r31Rest.disabled, false); assert.equal(r31Sha.value, "sha-saved");
   hSha = "sha-2"; r31RestoreSha = "sha-2"; r31Sha.value = ""; r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.equal(r31Rest.disabled, false); assert.equal(r31Copy.disabled, false);
-  pSha = ""; bmSha = "sha-2"; hSha = "sha-torn"; await r31.refresh(); assert.equal(r31Rest.disabled, true); assert.equal(r31Copy.disabled, true);
+  pSha = "sha-2"; bmSha = "sha-2"; hSha = "sha-torn"; await r31.refresh(); assert.equal(r31Rest.disabled, true); assert.equal(r31Copy.disabled, true);
   assert.doesNotMatch(r31.findAll(n => n.tag === "p").map(n => n.textContent).join("\n"), /Restored\/current/);
-  bmSha = "sha-torn"; r31RestoreSha = "sha-torn"; await r31.refresh(); r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  bmSha = pSha = r31RestoreSha = "sha-torn"; await r31.refresh(); r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.equal(r31Copy.disabled, false); hSha = "sha-503"; failR31Bm = true;
   await assert.rejects(() => r31.refresh(), /bm down/); assert.equal(r31Copy.disabled, true); assert.equal(r31Rest.disabled, true);
-  failR31Bm = false; bmSha = "sha-503"; r31RestoreSha = "sha-503"; await r31.refresh(); r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
-  assert.equal(r31Copy.disabled, false); failR31Health = true; bmSha = "sha-non-null-drift";
-  await assert.rejects(() => r31.refresh(), /health down/); assert.equal(r31Copy.disabled, true); assert.equal(r31Rest.disabled, true);
-  failR31Health = false; bmSha = hSha = r31RestoreSha = "sha-503"; await r31.refresh(); r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  // Confirmed removal: /health & /profile omit last_bookmark_sha while /bookmark returns 503 -> invalidates enabled Copy & Restore
+  failR31Bm = false; bmSha = hSha = pSha = r31RestoreSha = "sha-503"; await r31.refresh(); r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.equal(r31Copy.disabled, false); hSha = pSha = ""; failR31Bm = true;
+  await assert.rejects(() => r31.refresh(), /bm down/); assert.equal(r31Copy.disabled, true); assert.equal(r31Rest.disabled, true);
+  // Confirmed removal during post-restore health refresh + HTTP 404 restore absence invalidation
+  failR31Bm = false; bmSha = hSha = pSha = r31RestoreSha = "sha-503"; await r31.refresh(); hSha = ""; failR31Reload = true;
+  r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.match(r31.status(), /Bookmark changed during restore/); assert.equal(r31Copy.disabled, true); assert.equal(r31Rest.disabled, true);
+  failR31Reload = false; hSha = pSha = "sha-503"; await r31.refresh(); r31Restore404 = true;
+  r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.match(r31.status(), /HTTP 404/); assert.equal(r31Copy.disabled, true); assert.equal(r31Rest.disabled, true); r31Restore404 = false;
+  await r31.refresh(); r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.equal(r31Copy.disabled, false); failR31Health = true; bmSha = "sha-non-null-drift"; await assert.rejects(() => r31.refresh(), /health down/); assert.equal(r31Copy.disabled, true);
+  failR31Health = false; bmSha = hSha = pSha = r31RestoreSha = "sha-503"; await r31.refresh(); r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   failR31Health = true; bmSha = null; await assert.rejects(() => r31.refresh(), /health down/); assert.equal(r31Copy.disabled, true); assert.equal(r31Rest.disabled, true);
-  failR31Health = false; bmSha = "sha-503"; await r31.refresh(); hSha = bmSha = "sha-newer"; r31RestoreSha = "sha-503"; failR31Reload = true;
+  failR31Health = false; bmSha = "sha-503"; await r31.refresh(); hSha = bmSha = pSha = "sha-newer"; r31RestoreSha = "sha-503"; failR31Reload = true;
   r31.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.match(r31.status(), /Bookmark changed during restore.*reload failed/); assert.equal(r31Copy.disabled, true); assert.equal(r31Rest.disabled, true);
   failR31Reload = false; r31RestoreSha = "sha-newer"; await r31.refresh(); assert.equal(r31Sha.value, "sha-newer");

@@ -111,7 +111,7 @@
     const { v1Route } = await import("./generated/v1-routes.js");
     const activeThreadId = () => typeof host.__fwActiveChatThreadId === "string" ? host.__fwActiveChatThreadId.trim() : "";
     let lastActiveId = activeThreadId(), initSel = initialThreadSelection();
-    let current = initSel.parsed, latestProfile = null, latestBookmark = null, latestHealthSha = "";
+    let current = initSel.parsed, latestProfile = null, latestBookmark = null, latestHealthSha = "", latestHealthCleared = false, sawRuntimeSha = false;
     let threadLoaded = false, loadedKey = null, loadedBookmarkSha = "", loadSeq = 0, canResetConflict = false, bookmarkStale = false;
     const dirty = {bookmark: false, clear: false, restore: false}, dirtyProfile = new Set();
     const bindDirty = (group, ...nodes) => { const mark = () => { dirty[group] = true; }; for (const n of nodes) { n.addEventListener("input", mark); n.addEventListener("change", mark); } };
@@ -237,14 +237,14 @@
     async function patchProfile(overrides, prefix) {
       const recovering = overrides === null && resetMatches();
       if (!recovering) requireLoaded();
-      const targetKey = current.key, activeBefore = activeThreadId(); profileError.hidden = true;
+      const targetKey = current.key, activeBefore = activeThreadId(), seq = loadSeq; profileError.hidden = true;
       try {
         const saved = await request(v1Route("patchThreadsIdProfile", targetKey), "PATCH", {overrides});
         if (!validProfile(saved, targetKey)) throw new Error("Invalid daemon profile response");
-        dirtyProfile.clear();
-        if (recovering) { try { await loadAll({reset: true}); return prefix + targetKey; } catch (e) { return prefix + targetKey + " (reload failed: " + e.message + ")"; } }
+        if (recovering) { dirtyProfile.clear(); try { await loadAll({reset: true}); return prefix + targetKey; } catch (e) { return prefix + targetKey + " (reload failed: " + e.message + ")"; } }
         if (isSwitched(activeBefore, targetKey)) return handleSwitched(prefix + targetKey);
-        renderProfile(saved); return refreshHealth(prefix + targetKey, saved, activeBefore);
+        if (seq !== loadSeq) return prefix + targetKey;
+        dirtyProfile.clear(); renderProfile(saved); return refreshHealth(prefix + targetKey, saved, activeBefore, seq);
       } catch (err) { surfacePolicyError(err); throw err; }
     }
     function setControlsDisabled(disabled) {
@@ -254,7 +254,7 @@
       if (disabled) clearBtn.disabled = clearLastMsg.disabled = clearHandoff.disabled = true; else updateClearAvailability();
     }
     function resetThreadState() {
-      threadLoaded = canResetConflict = bookmarkStale = false; loadedKey = latestProfile = latestBookmark = null; loadedBookmarkSha = latestHealthSha = "";
+      threadLoaded = canResetConflict = bookmarkStale = latestHealthCleared = sawRuntimeSha = false; loadedKey = latestProfile = latestBookmark = null; loadedBookmarkSha = latestHealthSha = "";
       dirtyProfile.clear(); dirty.bookmark = dirty.clear = dirty.restore = false;
       profileError.hidden = mlBadge.hidden = idleInput.hidden = true; clearRestorePrompt();
       healthSummary.textContent = "Observed context: —"; healthWarnings.textContent = "Warnings: none";
@@ -281,10 +281,13 @@
       if (!dirty.restore) restoreShaInput.value = ""; restoreBtn.disabled = true;
     }
     const rtSha = o => (typeof o?.runtime?.last_bookmark_sha === "string" ? o.runtime.last_bookmark_sha.trim() : "");
+    const rtGone = o => Boolean(sawRuntimeSha && isObj(o?.runtime) && !rtSha(o));
     function renderHealth(health, profile, checkProfileSha = false) {
       const rt = health?.runtime || profile?.runtime || {}, hSha = rtSha(health), pSha = checkProfileSha ? rtSha(profile) : "";
-      latestHealthSha = hSha || pSha;
-      if (loadedBookmarkSha && ((hSha && hSha !== loadedBookmarkSha) || (pSha && pSha !== loadedBookmarkSha))) invalidateBookmark("Bookmark changed for " + current.key + " · reload required.");
+      if (hSha || pSha) sawRuntimeSha = true;
+      latestHealthSha = hSha || pSha; latestHealthCleared = rtGone(health) || (checkProfileSha && rtGone(profile));
+      if (loadedBookmarkSha && ((hSha && hSha !== loadedBookmarkSha) || (pSha && pSha !== loadedBookmarkSha) || latestHealthCleared))
+        invalidateBookmark("Bookmark changed for " + current.key + " · reload required.");
       mlBadge.hidden = !(profile?.bindings?.ml_claude_excluded === true || health?.bindings?.ml_claude_excluded === true);
       const compactions = health?.compaction_count ?? rt.compaction_count ?? rt.prior_compactions, clears = health?.clear_count ?? rt.clear_count ?? rt.generation;
       healthSummary.textContent = ["Observed context: " + fmtPct(rt.observed_context_pct), "Compactions: " + fmtCount(compactions),
@@ -306,38 +309,30 @@
       if (!keep("auto_clear_trigger")) { const trig = decodeTrigger(overrides.auto_clear_trigger); triggerSelect.value = trig.mode; idleInput.value = trig.minutes; syncIdleInput(); }
       if (!keep("custom_bookmark_md_path")) customPathInput.value = overrides.custom_bookmark_md_path || "";
       for (const [name, row] of Object.entries(fieldRows)) { const o = overridden.has(name); row.label.dataset.overridden = o ? "true" : "false"; row.tag.textContent = o ? "[overridden]" : ""; }
-      const pSha = rtSha(profile); if (pSha && loadedBookmarkSha && pSha !== loadedBookmarkSha) invalidateBookmark("Bookmark changed for " + current.key + " · reload required.");
+      const pSha = rtSha(profile); if (pSha) sawRuntimeSha = true;
+      if (loadedBookmarkSha && ((pSha && pSha !== loadedBookmarkSha) || rtGone(profile))) invalidateBookmark("Bookmark changed for " + current.key + " · reload required.");
     }
     function renderBookmark(data, {defaultNeedsRestore = false, skipRestoreSha = false} = {}) {
       bookmarkStale = !data?.bookmark; latestBookmark = data?.bookmark ? data : null;
       const bm = data?.bookmark, sha = data?.content_sha256 || bm?.content_sha256 || "";
       if (loadedBookmarkSha && sha !== loadedBookmarkSha) clearRestorePrompt();
-      loadedBookmarkSha = sha;
-      if (!skipRestoreSha) restoreShaInput.value = sha;
-      if (!bm) {
-        bookmarkInfo.textContent = "No bookmark saved for " + current.key + ".";
-        bookmarkPreview.textContent = "";
-        return;
-      }
-      const needsRestore = data.restore_state
-        ? Boolean(data.restore_state.needs_restore) : Boolean(defaultNeedsRestore);
-      bookmarkInfo.textContent = [
-        "Generation " + fmtCount(bm.generation), "SHA " + sha.slice(0, 12),
-        needsRestore ? "Needs restore" : "Restored/current",
-        data.markdown_path || data.paths?.markdown_path || "",
-      ].filter(Boolean).join(" · ");
+      loadedBookmarkSha = sha; if (!skipRestoreSha) restoreShaInput.value = sha;
+      if (!bm) { bookmarkInfo.textContent = "No bookmark saved for " + current.key + "."; bookmarkPreview.textContent = ""; return; }
+      const needsRestore = data.restore_state ? Boolean(data.restore_state.needs_restore) : Boolean(defaultNeedsRestore);
+      bookmarkInfo.textContent = ["Generation " + fmtCount(bm.generation), "SHA " + sha.slice(0, 12),
+        needsRestore ? "Needs restore" : "Restored/current", data.markdown_path || data.paths?.markdown_path || ""].filter(Boolean).join(" · ");
       bookmarkPreview.textContent = data.markdown_preview || bm.summary || "";
     }
-    async function refreshHealth(okMsg, profile = latestProfile, activeBefore = activeThreadId()) {
+    async function refreshHealth(okMsg, profile = latestProfile, activeBefore = activeThreadId(), seq = loadSeq) {
       const targetKey = current.key;
       try {
         const health = await request(v1Route("getThreadsIdHealth", targetKey));
         if (!validHealth(health, targetKey)) throw new Error("Invalid daemon health response");
         if (isSwitched(activeBefore, targetKey)) return handleSwitched(okMsg);
-        renderHealth(health, profile); return okMsg;
+        if (seq !== loadSeq) return okMsg; renderHealth(health, profile); return okMsg;
       } catch (err) {
-        if (isSwitched(activeBefore, targetKey)) return handleSwitched(okMsg + " (health refresh failed: " + err.message + ")");
-        return okMsg + " (health refresh failed: " + err.message + ")";
+        const m = okMsg + " (health refresh failed: " + err.message + ")";
+        return isSwitched(activeBefore, targetKey) ? handleSwitched(m) : m;
       }
     }
     async function loadAll({reset = false, fromForm = false} = {}) {
@@ -365,12 +360,13 @@
         ]);
         if (seq !== loadSeq) return "Superseded load for " + targetKey;
         if (!fromForm && activeThreadId() !== liveActive) return loadAll({reset: true});
-        const pSha = pRes.status === "fulfilled" && validProfile(pRes.value, targetKey) ? rtSha(pRes.value) : "";
-        const hSha = hRes.status === "fulfilled" && validHealth(hRes.value, targetKey) ? rtSha(hRes.value) : "";
+        const pVal = pRes.status === "fulfilled" && validProfile(pRes.value, targetKey) ? pRes.value : null;
+        const hVal = hRes.status === "fulfilled" && validHealth(hRes.value, targetKey) ? hRes.value : null;
         const bVal = bRes.status === "fulfilled" && validBookmark(bRes.value, targetKey) ? bRes.value : null;
+        const pSha = rtSha(pVal), hSha = rtSha(hVal); if (pSha || hSha) sawRuntimeSha = true;
         const bChanged = bVal && (!bVal.bookmark || (bVal.content_sha256 || bVal.bookmark.content_sha256 || "") !== loadedBookmarkSha);
         const errRes = [pRes, hRes, bRes].find(r => r.status === "rejected");
-        const drift = () => loadedBookmarkSha && ((hSha && hSha !== loadedBookmarkSha) || (pSha && pSha !== loadedBookmarkSha) || bChanged)
+        const drift = () => loadedBookmarkSha && ((hSha && hSha !== loadedBookmarkSha) || (pSha && pSha !== loadedBookmarkSha) || rtGone(hVal) || rtGone(pVal) || bChanged)
           && invalidateBookmark("Bookmark changed for " + targetKey + " · reload required.");
         if (errRes) { drift(); throw errRes.reason; }
         const profile = pRes.value, health = hRes.value, bookmark = bRes.value, nativeThread = nRes.status === "fulfilled" ? nRes.value : null;
@@ -438,10 +434,11 @@
       });
       const bm = saved?.bookmark, rawSha = saved?.content_sha256;
       if (!validBookmark(saved, targetKey) || !isObj(bm) || typeof rawSha !== "string" || !rawSha.trim()) throw new Error("Invalid daemon bookmark response");
-      if (seq !== loadSeq || isSwitched(activeBefore, targetKey)) return handleSwitched("Saved bookmark for " + targetKey);
+      if (isSwitched(activeBefore, targetKey)) return handleSwitched("Saved bookmark for " + targetKey);
+      if (seq !== loadSeq) return "Saved bookmark for " + targetKey;
       clearRestorePrompt(); bookmarkSummary.value = bookmarkGoals.value = bookmarkNext.value = ""; dirty.bookmark = dirty.restore = false;
       renderBookmark(saved, {defaultNeedsRestore: true}); restoreBtn.disabled = !keyMatches() || bookmarkStale;
-      return refreshHealth("Saved bookmark for " + targetKey, latestProfile, activeBefore);
+      return refreshHealth("Saved bookmark for " + targetKey, latestProfile, activeBefore, seq);
     });
     onSubmit(clearForm, async () => {
       requireLoaded();
@@ -467,7 +464,7 @@
       try { bundle = await request(v1Route("postThreadsIdRestore", targetKey), "POST", sha ? {expected_sha256: sha} : {}); }
       catch (err) {
         if (seq === loadSeq && !isSwitched(activeBefore, targetKey)) {
-          if (err?.status === 409) invalidateBookmark("Bookmark conflict for " + targetKey + " · reload required."); else clearRestorePrompt();
+          if (err?.status === 409 || err?.status === 404) invalidateBookmark("Bookmark conflict or removed for " + targetKey + " · reload required."); else clearRestorePrompt();
         }
         throw err;
       }
@@ -477,13 +474,14 @@
         if (seq === loadSeq && !isSwitched(activeBefore, targetKey)) clearRestorePrompt();
         throw new Error("Invalid daemon restore response");
       }
-      if (seq !== loadSeq || isSwitched(activeBefore, targetKey)) return handleSwitched("Restored bookmark for " + targetKey);
+      if (isSwitched(activeBefore, targetKey)) return handleSwitched("Restored bookmark for " + targetKey);
+      if (seq !== loadSeq) return "Restored bookmark for " + targetKey;
       dirty.restore = false;
       const base = nextSha === (latestBookmark?.content_sha256 || latestBookmark?.bookmark?.content_sha256) ? latestBookmark : {};
-      latestHealthSha = "";
-      const msg = await refreshHealth("Restored bookmark for " + targetKey, latestProfile, activeBefore);
+      latestHealthSha = ""; latestHealthCleared = false;
+      const msg = await refreshHealth("Restored bookmark for " + targetKey, latestProfile, activeBefore, seq);
       if (seq !== loadSeq || isSwitched(activeBefore, targetKey)) return msg;
-      if (latestHealthSha && latestHealthSha !== nextSha) {
+      if ((latestHealthSha && latestHealthSha !== nextSha) || latestHealthCleared) {
         invalidateBookmark("Bookmark changed for " + targetKey + " · reload required.");
         try { await loadAll({reset: false}); return "Bookmark changed during restore for " + targetKey + "; reloaded"; }
         catch (err) { return "Bookmark changed during restore for " + targetKey + " (reload failed: " + err.message + ")"; }
