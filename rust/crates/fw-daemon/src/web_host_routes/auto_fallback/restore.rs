@@ -54,6 +54,15 @@ impl RestoreSource {
         req: &mut ResolvedPromptRequest,
         policy: &mut AutoRoutePolicy,
     ) -> Result<(), PromptError> {
+        self.prepare_candidate(req, policy, self.provider == req.provider)
+    }
+
+    pub(in crate::web_host_routes) fn prepare_candidate(
+        &self,
+        req: &mut ResolvedPromptRequest,
+        policy: &mut AutoRoutePolicy,
+        initial: bool,
+    ) -> Result<(), PromptError> {
         let unavailable = || PromptError::Unavailable("fallback_context_unavailable".into());
         let key = ThreadKey::parse(&self.id).map_err(|_| unavailable())?;
         let store = self.store.lock().map_err(|_| unavailable())?;
@@ -75,7 +84,6 @@ impl RestoreSource {
             Ok(())
         };
         promote(policy, &mut req.model)?;
-        let initial = self.provider == req.provider;
         if req.history.is_empty() || (initial && !req.history.iter().any(ChatMessage::protected)) {
             return Ok(());
         }
@@ -84,7 +92,9 @@ impl RestoreSource {
         let models = store.registry.list().map_err(|_| unavailable())?;
         let (prefix, history) = crate::frozen_context::split_cli(&req.history);
         let verified = verified.filter(|_| effective.auto_restore_enabled);
-        if req.provider == "auto" {
+        let fallback_window = unregistered_window(&effective);
+        if matches!(req.provider.as_str(), "auto" | "local" | "colab") {
+            policy.unregistered_window = fallback_window;
             policy.loopback_history = if initial {
                 LoopbackHistory::Initial
             } else {
@@ -105,15 +115,14 @@ impl RestoreSource {
             }).collect();
             return Ok(());
         }
-        let provider = crate::model_registry::catalog_provider(&req.provider);
         let budget_for = |model: Option<&str>| {
-            let model = model?;
-            let window = models
-                .iter()
-                .find(|m| m.provider_id == provider && m.model_id == model)?
-                .capabilities
-                .context_window_tokens?;
-            let window = effective.effective_window_tokens(window).unwrap_or(window).min(window);
+            let window = model.and_then(|model| {
+                let provider = context_provider(&req.provider, model);
+                let limit = models.iter()
+                    .find(|m| m.provider_id == provider && m.model_id == model)?
+                    .capabilities.context_window_tokens?;
+                Some(effective.effective_window_tokens(limit).unwrap_or(limit))
+            }).or(fallback_window)?;
             Some(restore_budget(window, &req.prompt, prefix.len() as u64, req.attachments.len()))
         };
         let Some(budget) = budget_for(req.model.as_deref()) else {
@@ -139,6 +148,20 @@ impl RestoreSource {
         let budget = budget_for(req.model.as_deref()).unwrap_or(budget);
         req.substitute(&required, budget)
     }
+}
+
+fn unregistered_window(policy: &crate::context_policy::ContextPolicy) -> Option<u64> {
+    policy.context_window_k_tokens?;
+    policy.effective_window_tokens(crate::handoff_budget::DEFAULT_CONTEXT_WINDOW)
+}
+
+#[test]
+fn unregistered_window_uses_the_policy_clamp_for_subminimum_input() {
+    let policy = crate::context_policy::ContextPolicy {
+        auto_select_window: Some(false), context_window_k_tokens: Some(4), ..Default::default()
+    };
+    assert_eq!(unregistered_window(&policy), policy.effective_window_tokens(128_000));
+    assert!(unregistered_window(&policy).is_some_and(|window| window < 128_000));
 }
 
 fn replacement(

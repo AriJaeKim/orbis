@@ -19,6 +19,10 @@ pub(super) fn record_prompt<'a>(
     mut deferred: Option<&mut Option<(String, u64)>>,
 ) -> Result<Option<ThreadMessage>, Response> {
     let frozen_bytes = core.len();
+    // An Auto hint names only the first attempt. Do not reject its protected
+    // history against that one model before dispatch can try the rest.
+    let hinted = explicit.is_none() && deferred.is_some()
+        && (is_local_provider(&resolved.provider) || resolved.provider == COLAB_PROVIDER);
     // Finish assembly inside the pre-write hook, before either log can persist the turn.
     let prepare = |resolved: &mut ResolvedPromptRequest,
                    generation,
@@ -91,10 +95,14 @@ pub(super) fn record_prompt<'a>(
                     }
                     let mut generation = String::new();
                     let mut pending = None;
+                    let planning = hinted.then(|| ResolvedPromptRequest {
+                        provider: "auto".into(),
+                        ..resolved.clone()
+                    });
                     match crate::harness_api::recorded_history(
                         store,
                         &thread,
-                        resolved,
+                        planning.as_ref().unwrap_or(resolved),
                         raw_prompt,
                         frozen_bytes,
                         &mut generation,

@@ -34,7 +34,7 @@ pub(super) fn packet(
     request: &ResolvedPromptRequest,
     endpoint: &LoopbackPromptEndpoint,
 ) -> Result<(NativeChatRequest, bool), PromptError> {
-    let model = request.model.as_deref().unwrap_or(&endpoint.model);
+    let model = endpoint.selected_model(request);
     if is_forbidden_model(model) {
         return Err(PromptError::ForbiddenModel("forbidden model".into()));
     }

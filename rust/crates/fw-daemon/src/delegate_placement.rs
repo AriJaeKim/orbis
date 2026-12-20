@@ -267,7 +267,7 @@ fn place_admitted_delegate(
     if input.prompt.len() > crate::runner::MAX_PROMPT_BYTES {
         return Err(error(400, "invalid_prompt"));
     }
-    task.inspect_prompt(&input.prompt);
+    task.inspect_recorded_prompt(&input.prompt, if include_history { balance.recorded.history } else { &[] });
     if task.excludes_claude_endpoint(&input.provider)
         && toggles.map(ToggleStore::load).transpose()
             .map_err(|_| error(503, "auto_routing_unavailable"))?

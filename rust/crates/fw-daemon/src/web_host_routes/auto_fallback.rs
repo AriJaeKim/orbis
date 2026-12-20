@@ -64,6 +64,8 @@ pub(crate) fn dispatch_auto(
         disable_provider_in_map(&mut remaining_providers, "bonsai");
     }
 
+    // Explicit dispatches never enter this chain. Auto can start on a named local model.
+    let local_hint = is_local_provider(&initial_request.provider) || initial_request.provider == COLAB_PROVIDER;
     let mut tried_loopback = initial_request.provider == "auto";
     let mut task_fallback_exhausted = ctx.task_rule.is_none();
     let mut current_req = initial_request.clone();
@@ -201,7 +203,7 @@ pub(crate) fn dispatch_auto(
             // A tool denial must not be retried through a different provider.
             Err(err) if matches!(&err, PromptError::ForbiddenModel(_))
                 || matches!(&err, PromptError::InvalidInput(code)
-                    if current_req.provider != "auto" || code != "protected_context_too_large")
+                    if code != "protected_context_too_large" || (current_req.provider != "auto" && !(local_hint && attempt_num == 1)))
                 || matches!(&err, PromptError::Backend(code) if code == AGY_NEEDS_PERMISSION)
                 || steered =>
             {
@@ -273,7 +275,8 @@ pub(crate) fn dispatch_auto(
 
                 let current_is_cloud =
                     AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
-                let retry_model = loopback_model_override(&ctx.requested_model);
+                let oversized = matches!(&err, PromptError::InvalidInput(code) if code == "protected_context_too_large");
+                let retry_model = if oversized { None } else { loopback_model_override(&ctx.requested_model) };
                 let cloud_first = current_is_cloud && match &err {
                     PromptError::QuotaExhausted(_) => true,
                     PromptError::Backend(raw) => BackendFailure::classify(raw).permits_cloud_to_loopback_retry(),
@@ -289,7 +292,7 @@ pub(crate) fn dispatch_auto(
                     && ctx.task_rule.is_none()
                     && (ctx.policy.allows_tier(AutoRouteTier::Local)
                         || ctx.policy.allows_tier(AutoRouteTier::Colab))
-                    && err.permits_loopback_retry(current_is_cloud, true)
+                    && (oversized || err.permits_loopback_retry(current_is_cloud, true))
                     && executor.loopback_retry_available(&ctx.policy, retry_model.as_deref());
 
                 let next_candidate: Option<(String, Option<String>, Option<String>, bool)> =

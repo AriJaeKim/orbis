@@ -20,6 +20,8 @@ pub(crate) mod history;
 mod journal;
 pub(crate) use journal::pending_mailbox_keys;
 mod mcp;
+mod project;
+pub(crate) use project::project_export;
 pub(crate) mod transfer;
 pub(crate) use history::{Target, attachment_id};
 
@@ -281,7 +283,7 @@ pub(crate) fn respond(
     live: Option<&LiveServices>,
     uploads: Option<&Path>,
     profiles: Option<&std::sync::Mutex<crate::threads::ThreadStore>>,
-    export: impl FnOnce(&str) -> Result<Vec<u8>, Response>,
+    export: impl FnOnce(&str) -> Result<project::Export, Response>,
 ) -> Response {
     let request = match history::Request::parse(target, head) {
         Ok(request) => request,
@@ -358,7 +360,7 @@ pub(crate) fn respond(
         }
     }
     let restricted_uploads = || paths.iter().any(|path| binding::restricted_upload(path));
-    let (verb, target, input) = match (id, push.project_id, push.message, push.thread_id) {
+    let (verb, target, input, clean_summary) = match (id, push.project_id, push.message, push.thread_id) {
         (Some(id), None, Some(mut m), None)
             if !m.trim().is_empty() || !push.upload_ids.is_empty() =>
         {
@@ -371,7 +373,7 @@ pub(crate) fn respond(
                     return error(413, "payload_too_large");
                 }
             }
-            ("send", id.to_owned(), m.into_bytes())
+            ("send", id.to_owned(), m.into_bytes(), None)
         }
         (None, Some(project), message, source) if valid(&project) => {
             // The project-start contract has no attachments or pinned recipient.
@@ -381,30 +383,18 @@ pub(crate) fn respond(
             if !paths.is_empty() {
                 return error(400, "invalid_request");
             }
-            let project_sql = "SELECT 1 FROM projection_projects
-                WHERE project_id=?1 AND deleted_at IS NULL AND archived_at IS NULL";
-            match db
-                .prepare(project_sql)
-                .and_then(|mut stmt| stmt.exists([&project]))
-            {
-                Ok(true) => {}
-                Ok(false) => return error(404, "t3_project_not_found"),
-                Err(_) => return error(503, "t3_state_unavailable"),
-            }
-            let input = match (message, source) {
-                (Some(m), None) if !m.trim().is_empty() => m.into_bytes(),
-                (None, Some(source)) => match export(&source) {
-                    Ok(packet) => packet,
-                    Err(r) => return r,
-                },
-                _ => return error(400, "invalid_request"),
+            let packet = match project::start(&db, &project, message, source, export) {
+                Ok(packet) => packet,
+                Err(response) => return response,
             };
-            ("start", project, input)
+            ("start", project, packet.bytes, packet.clean_summary)
         }
         _ => return error(400, "invalid_request"),
     };
     drop(db);
-    let marked = std::str::from_utf8(&input).map_or(true, crate::dispatch_eval::ml_isolation::marker);
+    let marked = std::str::from_utf8(&input).map_or(true, |text| {
+        crate::dispatch_eval::ml_isolation::packet_has_ml(text, clean_summary.as_deref())
+    });
     let allowed = |persist: bool| {
         let tainted = marked || restricted_uploads();
         let restricted = tainted || address.as_deref().is_some_and(|key| {
@@ -777,7 +767,7 @@ mod tests {
                 Some(&profiles),
                 |source| {
                     assert_eq!(source, "local");
-                    Ok(b"packet".to_vec())
+                    Ok(project::Export { bytes: b"packet".to_vec(), clean_summary: None })
                 },
             );
             assert_eq!(response.status, 200);

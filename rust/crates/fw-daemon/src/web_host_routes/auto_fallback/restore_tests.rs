@@ -1,5 +1,9 @@
 use super::*;
 
+mod endpoints {
+    include!("endpoint_tests.rs");
+}
+
 fn source(
     dir: &crate::storage::tests::TempDir,
     window: u64,

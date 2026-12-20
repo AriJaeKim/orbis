@@ -59,6 +59,7 @@ pub struct AutoRoutePolicy {
     pub capability_scores: BTreeMap<(String, String), f64>,
     /// Recorded Auto attempts resolve the actual loopback model inside the executor.
     pub(crate) restore_windows: BTreeMap<(String, String), u64>,
+    pub(crate) unregistered_window: Option<u64>,
     pub(crate) loopback_history: LoopbackHistory,
     pub(crate) drift: BTreeMap<(String, String), LiveSnapshot>,
     pub(crate) calibration: crate::calibration::Rankings,
@@ -81,6 +82,7 @@ impl Default for AutoRoutePolicy {
             max_concurrent_local_requests: MAX_CONCURRENT_LOCAL_REQUESTS,
             capability_scores: BTreeMap::new(),
             restore_windows: BTreeMap::new(),
+            unregistered_window: None,
             loopback_history: LoopbackHistory::Initial,
             drift: BTreeMap::new(),
             calibration: Default::default(),

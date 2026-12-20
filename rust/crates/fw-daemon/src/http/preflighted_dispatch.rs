@@ -452,12 +452,11 @@ pub(super) fn respond_preflighted(
             validate_id(source).map_err(|_| error(400, "invalid_id"))?;
             let svc = sessions.ok_or_else(|| error(503, "sessions_unavailable"))?;
             let thread = svc.get_thread(source).map_err(map_service_error)?;
-            if thread.messages.iter().any(|m| crate::dispatch_eval::ml_isolation::marker(&m.content)) {
-                return Err(error(409, "claude_ml_context_excluded"));
-            }
-            crate::portable_handoff::Export::default()
-                .build(&thread, &svc.context_policy().map_err(map_service_error)?)
-                .map_err(|err| map_service_error(err.into()))
+            crate::t3_chat::project_export(&thread, || {
+                crate::portable_handoff::Export::default()
+                    .build(&thread, &svc.context_policy().map_err(map_service_error)?)
+                    .map_err(|err| map_service_error(err.into()))
+            })
         };
         return thread_ownership::bridge(sessions, head, target, live_services, || {
             let profiles = sessions.map(|svc| svc.thread_store());

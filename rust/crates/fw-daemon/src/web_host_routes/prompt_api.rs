@@ -298,10 +298,9 @@ pub(super) fn respond_api_prompt_inner<'a>(
     if auto_route_policy.is_none() && admission.recording.is_some()
         && (is_local_provider(&resolved.provider) || resolved.provider == COLAB_PROVIDER)
         && resolved.model.as_deref().is_none_or(|m| m.eq_ignore_ascii_case("auto"))
-        && let Some((provider, model)) = executor.loopback_default(&resolved.provider)
     {
-        resolved.provider = provider.to_owned();
-        resolved.model = Some(model.to_owned());
+        // A pool must keep its endpoint-specific defaults until dispatch.
+        resolved.model = executor.loopback_default(&resolved.provider).map(|(_, model)| model.to_owned());
     }
     let mut explicit = match prompt_dispatch::explicit_policy(
         auto_route_policy.as_ref(), config, toggle_state.as_ref(), context_task, &raw_prompt, &resolved,
@@ -313,10 +312,12 @@ pub(super) fn respond_api_prompt_inner<'a>(
         &resolved, auto_route_policy.as_ref().is_some_and(|p| p.task_routing_applied),
     );
     let mut deferred = None;
+    let defer = auto_route_policy.is_some() || matches!(resolved.provider.as_str(), "local" | "colab")
+        || config.is_some_and(|cfg| cfg.schedule_auto || cfg.scheduled_compute.is_some());
     let user_message = match prompt_recording::record_prompt(
         &admission, thread_id.as_deref(), &raw_prompt, &mut resolved, core,
         harness.is_some(), cli_arguments, config, now, recovery, turn, explicit.as_mut(),
-        (auto_route_policy.is_some() || config.is_some_and(|cfg| cfg.schedule_auto)).then_some(&mut deferred),
+        defer.then_some(&mut deferred),
     ) {
         Ok(message) => message,
         Err(response) => return response,

@@ -138,12 +138,14 @@ impl HarnessPromptExecutor {
                 };
             // Trim a private copy so a failed endpoint cannot shrink the next attempt.
             let mut candidate;
-            let request = if request.provider == "auto"
-                && let Some(policy) = auto_policy
-                && !policy.restore_windows.is_empty()
-                && let Some(&window) = policy.restore_windows.get(&(
-                    endpoint.provider.clone(), request.model.as_ref().unwrap_or(&endpoint.model).clone(),
-                ))
+            let request = if let Some(policy) = auto_policy
+                && let Some(window) = {
+                    let model = endpoint.selected_model(request);
+                    let provider = context_provider(&request.provider, model);
+                    let key = if provider != request.provider { provider } else { &endpoint.provider };
+                    policy.restore_windows.get(&(key.to_owned(), model.to_owned()))
+                        .copied().or(policy.unregistered_window)
+                }
             {
                 candidate = request.clone();
                 if let Err(err) = candidate.fit_loopback(window, &policy.loopback_history) {

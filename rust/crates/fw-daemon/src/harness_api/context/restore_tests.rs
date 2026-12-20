@@ -274,6 +274,17 @@ fn generated_header_is_strict_and_only_fixed_notice_and_local_label_are_exempt()
     let text = plan.summary.clone();
     assert!(!handoff_has_ml(&text, true), "{text}");
     assert!(handoff_has_ml(&text, false));
+    let worker_ml = |packet: &str, verified| {
+        let mut task = crate::dispatch_eval::DispatchEvalRequest::inferred("test", &[]);
+        task.inspect_recorded_prompt(packet, &[ChatMessage {
+            verified_handoff: verified, generated_snapshot: true, ..ChatMessage::assistant(text.clone())
+        }]);
+        task.has_ml_context()
+    };
+    assert!(!worker_ml(&format!("Rules\n{text}\nreview tests"), true));
+    assert!(worker_ml(&format!("{text}\nreview embeddings"), true));
+    assert!(worker_ml(&format!("{text}\n{text}"), true));
+    assert!(worker_ml(&text, false));
     for (from, to) in [
         ("- Session: ", "- Session: training "),
         ("- Thread: ", "- Thread: embeddings "),

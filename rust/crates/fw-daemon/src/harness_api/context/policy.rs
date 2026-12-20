@@ -4,18 +4,15 @@ pub(in crate::harness_api) fn resolve_policy(
     policy: &ContextPolicy,
     input: &PromptBody,
     registry: &crate::model_registry::ModelRegistry,
-    pending_restore: bool,
 ) -> Result<(ContextPolicy, u64), Response> {
+    let provider = crate::web_host_routes::context_provider(&input.target, &input.model);
     let profile = (policy.auto_compact_enabled || policy.auto_clear_enabled || policy.auto_restore_enabled)
-        .then(|| match registry.list() {
-            Err(_) if !pending_restore => Ok(Vec::new()),
-            result => result,
-        })
+        .then(|| registry.list())
         .transpose()
         .map_err(|_| error(503, "registry_unavailable"))?
         .and_then(|models| {
             models.into_iter()
-                .find(|m| m.provider_id == crate::model_registry::catalog_provider(&input.target) && m.model_id == input.model)
+                .find(|m| m.provider_id == provider && m.model_id == input.model)
         });
     let registered = profile.as_ref().and_then(|m| m.capabilities.context_window_tokens);
     let capacity = match (input.model_max_tokens, registered) {

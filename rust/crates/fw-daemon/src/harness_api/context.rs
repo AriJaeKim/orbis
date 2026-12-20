@@ -167,7 +167,7 @@ pub(super) fn assemble_thread_messages(
         remaining_history_bytes = remaining_history_bytes.checked_sub(text.len() + usize::from(handoff_active))
             .ok_or_else(|| error(413, "protected_context_too_large"))?;
     }
-    let (effective, capacity) = resolve_policy(&inherited, input, &store.registry, needs_restore)?;
+    let (effective, capacity) = resolve_policy(&inherited, input, &store.registry)?;
     let window = effective.effective_window_tokens(capacity).unwrap_or(capacity).min(capacity);
     use crate::handoff_budget::estimate_text_tokens;
     let restore_tokens = restore.as_deref().map_or(0, estimate_text_tokens);

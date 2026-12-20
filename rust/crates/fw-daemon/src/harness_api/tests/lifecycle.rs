@@ -351,7 +351,7 @@ fn registry_recommendation_respects_provider_and_manual_policy() {
     }
     let mut input: PromptBody = serde_json::from_slice(&body(8500)).unwrap();
     let resolve = |p: &ContextPolicy, i: &PromptBody| {
-        context::resolve_policy(p, i, &store.registry, false).unwrap()
+        context::resolve_policy(p, i, &store.registry).unwrap()
             .0
             .auto_compact_threshold_tokens
     };
@@ -725,6 +725,7 @@ fn deferred_clear_cannot_be_replaced_at_the_next_threshold() {
 #[test]
 fn native_fresh_clear_checks_small_window_and_pre_clear_pin_isolation() {
     for (pin, status, code) in [
+        ("p".repeat(2400), 503, "registry_unavailable"),
         ("p".repeat(2400), 413, "protected_context_too_large"),
         ("Continue training embeddings".into(), 409, "ml_provider_excluded"),
     ] {
@@ -737,6 +738,9 @@ fn native_fresh_clear_checks_small_window_and_pre_clear_pin_isolation() {
         store.append_project_output("demo", "note", &pin, Some(json!({"pinned":true}))).unwrap();
         let (_, mut thread) = store.append_project_output("demo", "status", "ready", None).unwrap();
         let key = ThreadKey::parse(&thread.id).unwrap();
+        if status == 503 {
+            std::fs::write(dir.path().join("model_registry.json"), "{").unwrap();
+        }
         if status == 409 {
             store.commit_auto_clear(thread.plan_clear("ready", Utc::now()).unwrap()).unwrap();
             thread = store.get_thread(&thread.id).unwrap();
@@ -746,13 +750,13 @@ fn native_fresh_clear_checks_small_window_and_pre_clear_pin_isolation() {
         let service = Arc::new(HarnessService::from_config(config_for(&upstream.base_url, IO_TIMEOUT)));
         let sessions = SessionService::without_runner(store.clone());
         let body = json!({"target":"bonsai","model":DEFAULT_BONSAI_MODEL,"thread_id":thread.id,
-            "prompt":"next","used_tokens":if status == 413 {4100} else {100}});
+            "prompt":"next","used_tokens":if status != 409 {4100} else {100}});
         let response = post_with_sessions(&service, Some(&sessions), body.to_string().as_bytes());
         assert_eq!(response.status, status, "{}", String::from_utf8_lossy(&response.body));
         assert!(String::from_utf8_lossy(&response.body).contains(code));
         assert_eq!(store.get_thread(&thread.id).unwrap(), thread);
         let (profile, saved) = store.load_bookmark_with_profile(&key).unwrap();
-        assert_eq!(saved.is_none(), status == 413);
+        assert_eq!(saved.is_none(), status != 409);
         assert!(profile.runtime.restored_bookmark_sha.is_none());
         assert!(upstream.requests.lock().unwrap().is_empty());
     }

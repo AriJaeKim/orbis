@@ -18,6 +18,16 @@ pub(crate) fn handoff_has_ml(text: &str, generated: bool) -> bool {
     marker(text)
 }
 
+/// Scan the entire assembled packet, exempting at most one exact, already
+/// classified snapshot. Copies in task text, rules or other turns still count.
+pub(crate) fn packet_has_ml(text: &str, clean_snapshot: Option<&str>) -> bool {
+    if let Some((before, after)) = clean_snapshot.and_then(|s| text.split_once(s)) {
+        marker(before) || marker(after)
+    } else {
+        marker(text)
+    }
+}
+
 fn snapshot_fields(text: &str) -> Option<(&str, &str, &str)> {
     use fw_hooks::handoff_snapshot::MARKER;
     let header = text.strip_prefix(MARKER)?.strip_prefix(concat!(
@@ -69,6 +79,15 @@ impl DispatchEvalRequest {
             .iter()
             .any(|name| provider.trim().eq_ignore_ascii_case(name))
             && self.has_ml_context()
+    }
+
+    pub(crate) fn inspect_recorded_prompt(&mut self, prompt: &str, history: &[ChatMessage]) {
+        let snapshot = history.iter().find(|m| m.verified_handoff && m.generated_snapshot);
+        if history.iter().any(ChatMessage::has_ml_context)
+            || packet_has_ml(prompt, snapshot.map(|m| m.content.as_str()))
+        {
+            self.touches_ml = Some(true);
+        }
     }
 
     // Also inspect the actual prompt without copying it into routing metadata.

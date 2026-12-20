@@ -56,6 +56,17 @@ fn snapshot_id(thread: &ThreadRecord, index: usize, text: &str) -> String {
 }
 
 impl ThreadRecord {
+    /// Check historical snapshots too, including clears before the active one.
+    pub(crate) fn audited_snapshot(&self, index: usize) -> bool {
+        let m = &self.messages[index];
+        index > 0 && m.is_handoff_snapshot() && m.role == "assistant" && !m.partial
+            && self.clear_events.iter().any(|event| {
+                event.cleared_count == index && event.cleared_at == m.created_at
+                    && event.handoff_message_id == m.id
+            })
+            && m.id == snapshot_id(self, index, &m.content)
+    }
+
     pub(crate) fn verified_history(&self) -> Result<(&[ThreadMessage], bool), StoreError> {
         let (history, active) = self.post_clear_messages();
         let corrupt = || StoreError::Corrupt("missing or invalid context handoff".into());

@@ -56,7 +56,15 @@ fn with_bridge(
             Some(&live),
             Some(dir.path()),
             Some(&profiles),
-            |_| Ok(export.as_bytes().to_vec()),
+            |source| {
+                if export != "stored" {
+                    return Ok(project::Export { bytes: export.as_bytes().to_vec(), clean_summary: None });
+                }
+                let store = profiles.lock().unwrap();
+                let thread = store.get_thread(source).unwrap();
+                project_export(&thread, || Ok(crate::portable_handoff::Export::default()
+                    .build(&thread, &store.context_policy().unwrap()).unwrap()))
+            },
         );
         assert_eq!(response.status, if allowed { 200 } else { 409 }, "{body}");
         if !allowed {
@@ -74,6 +82,36 @@ fn with_bridge(
             '{"modelSelection":{"instanceId":"claudeAgent","model":"claude-opus-5-5"}}');
     "#).unwrap();
     test(dir.path(), &live, &db, &check, &profiles);
+}
+
+#[test]
+fn project_start_checks_verified_snapshot_without_exempting_spoofs() {
+    with_bridge(|_, _, _, check, profiles| {
+        for (id, excerpt, allowed) in [
+            ("clean", "ready", true), ("marked", "review embeddings", false),
+            ("spoof", "ready", false), ("metadata", "ready", false),
+        ] {
+            {
+                let store = profiles.lock().unwrap();
+                let now = chrono::Utc::now();
+                store.create_thread(crate::threads::NewThread {
+                    id: Some(id.into()), title: if id == "metadata" { "embeddings" } else { id }.into(),
+                    provider: "bonsai".into(), model: "auto".into(), project_id: None,
+                }, now).unwrap();
+                let message = |content: &str| crate::threads::NewMessage {
+                    id: None, role: "assistant".into(), content: content.into(), finish_reason: None, partial: false,
+                };
+                let (_, thread) = store.append_message(id, message("ready"), now).unwrap();
+                let plan = thread.plan_clear(excerpt, now).unwrap();
+                let spoof = plan.summary.clone();
+                store.commit_auto_clear(plan).unwrap();
+                if id == "spoof" {
+                    store.append_message(id, message(&spoof), now).unwrap();
+                }
+            }
+            check(Target::Threads, json!({"project_id":"p","thread_id":id}), "stored", allowed);
+        }
+    });
 }
 
 #[test]

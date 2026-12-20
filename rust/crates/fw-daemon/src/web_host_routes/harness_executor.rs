@@ -91,6 +91,15 @@ pub(crate) fn is_qwen_model(model: Option<&str>) -> bool {
     model.is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("qwen"))
 }
 
+/// Resolve local aliases using the same model families as loopback dispatch.
+pub(crate) fn context_provider<'a>(provider: &'a str, model: &str) -> &'a str {
+    match provider {
+        "local" | "bonsai" if is_qwen_model(Some(model)) => "qwen4",
+        "local" if infer_provider_from_model(model) == Some("bonsai") => "bonsai",
+        _ => crate::model_registry::catalog_provider(provider),
+    }
+}
+
 impl HarnessPromptExecutor {
     /// Wrap an optional [`HarnessService`]. `None` fails closed with [`PromptError::Unavailable`].
     #[must_use]
@@ -358,7 +367,8 @@ impl PromptExecutor for HarnessPromptExecutor {
         if let Some((name, target)) = self.harness.as_ref().and_then(|h| h.config().targets.get_key_value(provider)) {
             return Some((name, target.canonical_model()?));
         }
-        let endpoint = *self.loopback_candidates(provider, None).first()?;
+        let candidates = self.loopback_candidates(provider, None);
+        let [endpoint] = candidates.as_slice() else { return None };
         Some((&endpoint.provider, &endpoint.model))
     }
 
