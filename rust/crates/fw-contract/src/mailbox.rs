@@ -138,6 +138,9 @@ pub struct MessageEnvelope {
     pub reply_to: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dedupe_key: Option<String>,
+    /// Effective ML context, including inherited reply and sender signals.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ml_tainted: bool,
     pub state: MessageState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal_reason: Option<String>,

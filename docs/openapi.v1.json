@@ -2690,6 +2690,10 @@
           "kind": {
             "$ref": "#/components/schemas/MessageKind"
           },
+          "ml_tainted": {
+            "description": "Effective ML context, including inherited reply and sender signals.",
+            "type": "boolean"
+          },
           "refs": {
             "default": [],
             "items": {
@@ -10887,6 +10891,16 @@
               }
             },
             "description": "Successful operation"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Mailbox unavailable"
           },
           "default": {
             "content": {

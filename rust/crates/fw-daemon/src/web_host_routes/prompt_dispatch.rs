@@ -489,8 +489,10 @@ pub(super) fn dispatch(
             trace_store,
             &compute.attempts,
             &mut handoff,
-            |name| {
-                !explicit.excludes_ml_endpoint(name)
+            |name, model| {
+                (!explicit.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
+                    || crate::runner::targets::ml_target(name, model))
+                    && !explicit.excludes_ml_endpoint(name)
                     && schedule_runner::admission::scheduled_allowed(name, managed)
                     && !toggle_unavailable
                     && (orchestrator
@@ -599,7 +601,7 @@ fn dispatch_classified(
     store: Option<&PromptTraceStore>,
     plan: &crate::http::schedule_dispatch::ComputeAttempts,
     handoff: &mut dyn FnMut(),
-    allowed: impl Fn(&str) -> bool,
+    allowed: impl Fn(&str, &str) -> bool,
 ) -> Outcome {
     let started = Instant::now();
     let trace = store.zip(resolved.prompt_id.as_deref());
@@ -654,7 +656,7 @@ fn dispatch_classified(
         if !result.as_ref().is_err_and(schedule_can_fail_over) {
             break result;
         }
-        let Some(route) = alternatives.find(|r| allowed(r.provider.as_str())) else {
+        let Some(route) = alternatives.find(|r| allowed(r.provider.as_str(), &r.model)) else {
             break result;
         };
         resolved.provider = route.provider.as_str().into();
@@ -756,7 +758,7 @@ mod tests {
                 Some(&store),
                 &plan,
                 &mut || {},
-                |_| true,
+                |_, _| true,
             );
             assert_eq!(outcome.result.is_ok(), success);
             let trace = store.snapshot("classified", None);

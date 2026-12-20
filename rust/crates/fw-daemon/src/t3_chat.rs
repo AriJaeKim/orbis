@@ -54,21 +54,30 @@ pub(crate) fn open(dir: &Path) -> rusqlite::Result<Connection> {
 }
 /// Read only the active recipient's selected provider and model from one snapshot.
 pub(crate) fn thread_binding(dir: &Path, id: &str) -> Option<(String, String)> {
-    #[derive(Deserialize)]
-    struct Selection {
-        #[serde(rename = "instanceId", alias = "providerInstanceId")]
-        provider: String,
-        model: String,
-    }
     let db = open(dir).ok()?;
-    let sql = format!(
-        "SELECT json_extract(t.payload_json,'$.modelSelection')
-         {ACTIVE} AND t.thread_id=?1 AND json_type(t.payload_json,'$.modelSelection')='object'"
-    );
+    let sql = format!("SELECT t.payload_json {ACTIVE} AND t.thread_id=?1");
     let raw: String = db.query_row(&sql, [id], |row| row.get(0)).ok()?;
-    // Missing, malformed, or duplicate instance bindings cannot establish identity.
-    let selection: Selection = serde_json::from_str(&raw).ok()?;
-    Some((selection.provider, selection.model))
+    // Preserve duplicate keys for strict validation, including the top-level instance.
+    let payload = fw_core::json::parse_strict(raw.as_bytes(), Default::default()).ok()?;
+    let selection = payload.get("modelSelection")?;
+    let model = selection.get("model")?.as_str()?;
+    let mut provider = None;
+    for field in [
+        payload.get("providerInstanceId"),
+        selection.get("instanceId"),
+        selection.get("providerInstanceId"),
+        selection.get("provider"),
+        selection.get("driverKind"),
+    ].into_iter().flatten() {
+        // Each verified family has exactly one distinct allowed model. This accepts
+        // aliases (e.g. codex_2 and codex) but rejects any contradictory field.
+        let value = field.as_str()?;
+        if !crate::wake_inbox::mailbox::verified_binding(value, model) {
+            return None;
+        }
+        provider.get_or_insert(value);
+    }
+    Some((provider?.to_owned(), model.to_owned()))
 }
 
 fn rows(db: &Connection, sql: &str, args: impl rusqlite::Params) -> rusqlite::Result<Vec<Value>> {

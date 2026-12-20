@@ -155,7 +155,7 @@ fn http_send_poll_ack_redacts_secrets_and_preserves_dedupe() {
     assert_eq!(polled["messages"].as_array().unwrap().len(), 1);
     assert_eq!(polled["messages"][0]["id"], msg_id);
 
-    // Backward-compatible /v1/wake/inbox sees the same message.
+    // The legacy projection announces the envelope without cross-recipient content.
     let wake = send_http(
         &svc,
         "GET",
@@ -167,7 +167,11 @@ fn http_send_poll_ack_redacts_secrets_and_preserves_dedupe() {
     assert_eq!(wake.status, 200);
     let wake_body: Value = serde_json::from_slice(&wake.body).unwrap();
     assert_eq!(wake_body["inbox"]["events"].as_array().unwrap().len(), 1);
-    assert_eq!(wake_body["inbox"]["events"][0]["payload"]["id"], msg_id);
+    let notice = &wake_body["inbox"]["events"][0]["payload"];
+    assert_eq!(notice["id"], msg_id);
+    for field in ["subject", "body", "refs", "dedupe_key", "reply_to"] {
+        assert!(notice.get(field).is_none());
+    }
 
     // Ack via POST /v1/messages/{id}/ack.
     let ack = send_http(
@@ -577,6 +581,27 @@ fn t3_requires_active_non_claude_selection_even_for_opaque_ids() {
         .unwrap();
         assert_eq!(verified(), expected);
     }
+    for (top, extra, expected) in [
+        ("codex", json!({}), true),
+        ("claudeAgent", json!({"instanceId":"codex"}), false),
+        ("codex", json!({"provider":"claude"}), false),
+        ("codex", json!({"driverKind":"gemini"}), false),
+        ("codex", json!({"providerInstanceId":null}), false),
+        (
+            "codex_2",
+            json!({"driverKind":"codex","provider":"codex"}),
+            true,
+        ),
+    ] {
+        let mut payload = json!({"providerInstanceId":top, "modelSelection":extra});
+        payload["modelSelection"]["model"] = json!("gpt-6.3-astra");
+        db.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json=?1",
+            [payload.to_string()],
+        )
+        .unwrap();
+        assert_eq!(verified(), expected, "{payload}");
+    }
     db.execute(
         "UPDATE orchestration_v2_projection_threads SET archived_at=1",
         [],
@@ -614,4 +639,76 @@ fn metadata_taint_includes_refusal_replies_and_never_echoes_secrets() {
             409
         );
     }
+}
+
+#[test]
+fn accepted_message_taint_survives_reload_reply_and_provider_switch() {
+    let tmp = TempDir::new("fw-msg-taint");
+    let open =
+        || SessionService::with_optional_runner(ThreadStore::open(tmp.path()).unwrap(), None);
+    let svc = open();
+    create_thread(&svc, "target", "codex", "gpt-6.3-astra");
+    create_thread(&svc, "other", "claude", "claude-opus-5-5");
+    let mut req = json!({"to":"target","kind":"note","subject":"hi","body":"private",
+                         "ml_tainted":true});
+    let sent = send_http(
+        &svc,
+        "POST",
+        "/v1/messages",
+        &req.to_string(),
+        &[],
+        Utc::now(),
+    );
+    assert_eq!(sent.status, 201);
+    let message = &serde_json::from_slice::<Value>(&sent.body).unwrap()["message"];
+    assert_eq!(message["ml_tainted"], true);
+    drop(svc);
+    let svc = open();
+    req["ml_tainted"] = json!(false);
+    req["reply_to"] = message["id"].clone();
+    req["to"] = json!("other");
+    let reply = send_http(
+        &svc,
+        "POST",
+        "/v1/messages",
+        &req.to_string(),
+        &[],
+        Utc::now(),
+    );
+    assert_eq!(reply.status, 409);
+    let inbox = svc.wake_inbox();
+    for (provider, model) in [
+        ("claude", Some("claude-opus-5-5")),
+        ("codex", None),
+        ("codex", Some("auto")),
+    ] {
+        assert!(
+            inbox
+                .pending_for_target("target", provider, model)
+                .is_empty()
+        );
+    }
+    let allowed = inbox.pending_for_target("target", "agy", Some("gemini-4-neon"));
+    assert_eq!(allowed[0].payload["body"], "private");
+    assert_eq!(allowed[0].payload["ml_tainted"], true);
+}
+
+#[test]
+fn message_poll_returns_unavailable_until_sidecar_recovers() {
+    let tmp = TempDir::new("fw-msg-unavailable");
+    let svc = SessionService::with_optional_runner(ThreadStore::open(tmp.path()).unwrap(), None);
+    let poll = || send_http(&svc, "GET", "/v1/messages", "", &[], Utc::now());
+    let path = tmp.path().join("thread-messages.json");
+    assert_eq!(poll().status, 200);
+    for invalid in ["{", r#"{"version":99}"#] {
+        std::fs::write(&path, invalid).unwrap();
+        let response = poll();
+        assert_eq!(response.status, 503);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response.body).unwrap()["error"]["code"],
+            "mailbox_unavailable"
+        );
+    }
+    std::fs::write(&path, r#"{"version":1,"messages":[]}"#).unwrap();
+    assert_eq!(poll().status, 200);
 }

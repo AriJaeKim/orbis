@@ -130,6 +130,8 @@ struct InboxState {
     sequence: u64,
     discarded_through: u64,
     events: VecDeque<RetainedEvent>,
+    mailbox_discarded_through: u64,
+    mailbox_unavailable: bool,
     messages: VecDeque<mailbox::MessageEnvelope>,
     bot_loops: crate::wake_router::BotLoopGuard,
     batches: BTreeMap<(String, String), BatchGroup>,
@@ -463,13 +465,21 @@ impl WakeInbox {
         InboxPage {
             events: combined,
             latest_sequence: state.sequence,
-            discarded_through: state.discarded_through,
+            discarded_through: state.discarded_through.max(state.mailbox_discarded_through),
             next_since,
             has_more,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn pending_for_prompt(&self, thread_id: &str) -> Vec<InboxEvent> {
+        self.pending_for_target(thread_id, "", None)
+    }
+
+    pub(crate) fn pending_for_target(
+        &self, thread_id: &str, provider: &str, model: Option<&str>,
+    ) -> Vec<InboxEvent> {
+        let allow_ml = mailbox::verified_binding(provider, model.unwrap_or_default());
         let state = self.ready_state();
         let mut combined: Vec<InboxEvent> = state
             .events
@@ -477,11 +487,12 @@ impl WakeInbox {
             .filter(|record| !record.applied_to_prompt && record.event.thread_id == thread_id)
             .map(|record| record.event.clone())
             .chain(state.messages.iter().filter_map(|m| {
-                if m.state != MessageState::Queued {
+                if m.state != MessageState::Queued || (m.ml_tainted && !allow_ml)
+                    || mailbox::wake_thread_id(&m.to) != thread_id
+                {
                     return None;
                 }
-                let ev = mailbox::to_wake_event(m)?;
-                (ev.thread_id == thread_id).then_some(ev)
+                mailbox::to_prompt_event(m)
             }))
             .collect();
         combined.sort_by_key(|e| e.sequence);

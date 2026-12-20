@@ -172,6 +172,7 @@ def contract_types(spec, routes):
 
 
 QUERY_PATHS = {
+    "/v1/messages",
     "/v1/threads", "/v1/threads/{id}", "/v1/integrations/t3/threads",
     "/v1/integrations/t3/threads/{id}", "/v1/integrations/t3/outputs",
 }

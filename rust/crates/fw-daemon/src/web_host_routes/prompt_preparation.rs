@@ -102,7 +102,10 @@ pub(super) fn prepare_prompt(
 
     let (reservation, applied_wakes) = if let Some((tid, cfg)) = thread_id.zip(config) {
         let (batch, wakes) = cfg.prompt_steer_queue
-            .try_apply_to_prompt(tid, &cfg.prompt_wake_inbox, &mut prompt_text)
+            .try_apply_to_prompt(
+                tid, &cfg.prompt_wake_inbox, &mut prompt_text,
+                &target.provider, target.resolved_model.as_deref(),
+            )
             .map_err(|(status, code)| error(status, code))?;
         if let Some(journal) = cfg.journal.as_deref() && !wakes.is_empty() {
             let events = cfg.prompt_wake_inbox.events_for(tid);

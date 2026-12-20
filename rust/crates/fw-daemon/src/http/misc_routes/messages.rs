@@ -14,6 +14,7 @@ use crate::{
         mailbox::{
             MAILBOX_DEFAULT_POLL_LIMIT, MAILBOX_MAX_POLL_LIMIT, MAX_REF_BYTES, MAX_REFS,
             MAX_SUBJECT_BYTES, address_matches, is_valid_address, validate_metadata,
+            verified_binding,
         },
     },
 };
@@ -167,18 +168,6 @@ fn is_claude_token(text: &str) -> bool {
         })
 }
 
-fn verified_binding(provider: &str, model: &str) -> bool {
-    // Match dispatch's exact ML targets, including T3's secondary Codex instance.
-    let provider = if provider.eq_ignore_ascii_case("codex_2") {
-        "codex"
-    } else {
-        provider
-    };
-    !is_claude_token(provider)
-        && !is_claude_token(model)
-        && crate::runner::targets::ml_target(provider, model)
-}
-
 fn canonical_recipient(svc: &SessionService, to: String) -> String {
     if validate_id(&to).is_ok() {
         match svc.get_delegate(&to) {
@@ -228,8 +217,9 @@ fn is_ml_tainted(svc: &SessionService, caller: &CallerIdentity, req: &SendMessag
         || req.reply_to.as_deref().is_some_and(|id| {
             ml_isolation::marker(id)
                 || svc.wake_inbox().message_by_id(id).is_some_and(|m| {
-                    m.state == fw_contract::mailbox::MessageState::Refused
-                        && m.refusal_reason.as_deref() == Some(CLAUDE_ML_EXCLUDED_CODE)
+                    m.ml_tainted
+                        || (m.state == fw_contract::mailbox::MessageState::Refused
+                            && m.refusal_reason.as_deref() == Some(CLAUDE_ML_EXCLUDED_CODE))
                 })
         })
         || sender_is_ml_tainted(svc, caller)
@@ -345,7 +335,8 @@ fn handle_send(
 
     let from = caller.canonical();
     req.to = canonical_recipient(svc, req.to);
-    if is_ml_tainted(svc, &caller, &req) && !recipient_verified_non_claude(svc, &req.to, t3_dir) {
+    let ml_tainted = is_ml_tainted(svc, &caller, &req);
+    if ml_tainted && !recipient_verified_non_claude(svc, &req.to, t3_dir) {
         return match svc.wake_inbox().record_refused_message(
             &from,
             &req.to,
@@ -372,6 +363,7 @@ fn handle_send(
         .collect();
 
     let new_msg = NewMessage {
+        ml_tainted,
         from,
         to: req.to,
         kind: req.kind,
@@ -416,12 +408,15 @@ fn handle_poll(head: &Head<'_>, svc: &SessionService, token: Option<&BearerToken
         (CallerIdentity::Delegate(run_id), None) => Some(format!("delegate:{run_id}")),
         (_, requested) => requested,
     };
-    let page = svc.wake_inbox().poll_messages(
+    let page = match svc.wake_inbox().poll_messages(
         effective_to.as_deref(),
         query.since,
         query.limit,
         query.include_refused,
-    );
+    ) {
+        Ok(page) => page,
+        Err(err) => return map_mailbox_error(err),
+    };
     let body = PollMessagesResponse {
         schema_version: SCHEMA_VERSION,
         messages: page.messages,

@@ -235,6 +235,9 @@ fn main() {
                 responses["503"] =
                     json!({"description": "Snapshot unavailable or stale", "content": body});
             }
+            if route.method == "GET" && route.path == MESSAGES {
+                responses["503"] = json!({"description": "Mailbox unavailable", "content": error});
+            }
             if route.method == "POST" && route.path == MESSAGES {
                 responses["409"] = json!({
                     "description": "ML delivery refused. Includes the scrubbed receipt.",

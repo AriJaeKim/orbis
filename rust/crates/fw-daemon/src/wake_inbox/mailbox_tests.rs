@@ -15,6 +15,7 @@ fn sample_msg(from: &str, to: &str, kind: MessageKind, body: &str) -> NewMessage
         body: body.to_owned(),
         refs: vec!["pr:567".to_owned()],
         reply_to: None,
+        ml_tainted: false,
         dedupe_key: None,
     }
 }
@@ -51,7 +52,9 @@ fn send_poll_ack_roundtrip_persists_across_reopen_and_projects_to_wake_inbox() {
 
     // Reopen from disk and poll via mailbox API.
     let reopened = WakeInbox::open(tmp.path()).unwrap();
-    let page = reopened.poll_messages(Some("worker-1"), 0, 10, false);
+    let page = reopened
+        .poll_messages(Some("worker-1"), 0, 10, false)
+        .unwrap();
     assert_eq!(page.messages.len(), 1);
     assert_eq!(page.messages[0], sent.message);
     assert_eq!(page.next_since, 1);
@@ -95,6 +98,7 @@ fn dedupe_key_is_idempotent_without_advancing_sequence_or_bot_loop() {
     assert_eq!(
         inbox
             .poll_messages(Some("orbis:b"), 0, 10, false)
+            .unwrap()
             .messages
             .len(),
         1
@@ -248,6 +252,7 @@ fn refused_receipt_persists_without_waking_recipient_and_cannot_be_acked() {
     assert!(
         inbox
             .poll_messages(Some("orbis:claude-thread"), 0, 10, false)
+            .unwrap()
             .messages
             .is_empty()
     );
@@ -260,6 +265,7 @@ fn refused_receipt_persists_without_waking_recipient_and_cannot_be_acked() {
     assert_eq!(
         reopened
             .poll_messages(Some("orbis:claude-thread"), 0, 10, true)
+            .unwrap()
             .messages
             .len(),
         1
@@ -384,7 +390,7 @@ fn mailbox_byte_pressure_commits_same_rows_and_cursor_or_rejects_without_loss() 
     let snapshot = |inbox: &WakeInbox| {
         let state = inbox.lock_state();
         (
-            state.discarded_through,
+            state.mailbox_discarded_through,
             state.sequence,
             state.messages.clone(),
         )
@@ -440,4 +446,62 @@ fn mailbox_load_trims_pairs_and_preserves_unknown_versions() {
         Err(MailboxError::StoreUnavailable)
     );
     assert_eq!(std::fs::read_to_string(path).unwrap(), saved.to_string());
+}
+
+#[test]
+fn mailbox_eviction_preserves_older_transient_wake_on_reload() {
+    let tmp = TempDir::new("fw-mailbox-cursor");
+    let reader = WakeInbox::open(tmp.path()).unwrap();
+    let seq = reader.push("parent", "notice", json!({"value": 42}), "now");
+    assert_eq!(seq, 1);
+    let writer = WakeInbox::open(tmp.path()).unwrap();
+    for _ in 0..=MAX_MESSAGES_PER_RECIPIENT {
+        writer
+            .record_refused_message(
+                "a",
+                "b",
+                MessageKind::Note,
+                MessageUrgency::Queue,
+                None,
+                "claude_ml_context_excluded",
+                Utc::now(),
+            )
+            .unwrap();
+    }
+    // Force the reader to reload the other writer's eviction, merging local events.
+    let page = reader.poll_messages(None, 0, 1, true).unwrap();
+    assert_eq!(page.discarded_through, 2);
+    assert_eq!(reader.pending_for_prompt("parent")[0].sequence, seq);
+    assert_eq!(reader.lock_state().discarded_through, 0);
+    assert_eq!(
+        WakeInbox::open(tmp.path())
+            .unwrap()
+            .poll_messages(None, 0, 1, true)
+            .unwrap()
+            .discarded_through,
+        2
+    );
+}
+
+#[test]
+fn mailbox_metadata_rejects_sensitive_assignments_and_short_prefixes() {
+    for text in [
+        "api_key:supersecret123",
+        "password:hunter2",
+        "authorization:mysecret",
+        "sk-abc",
+        "ghp_abcd",
+        "hf_abcd",
+    ] {
+        assert_eq!(
+            mailbox::validate_metadata(None, Some(text)),
+            Err(MailboxError::InvalidInput("invalid_dedupe_key")),
+            "{text}"
+        );
+        assert_eq!(
+            mailbox::validate_metadata(Some(text), None),
+            Err(MailboxError::InvalidInput("invalid_reply_to")),
+            "{text}"
+        );
+    }
 }

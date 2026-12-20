@@ -377,7 +377,7 @@ impl PromptSteerQueue {
         inbox: &WakeInbox,
         prompt: &mut String,
     ) -> (SteerReservation, std::collections::HashSet<u64>) {
-        self.try_apply_to_prompt(thread, inbox, prompt).unwrap()
+        self.try_apply_to_prompt(thread, inbox, prompt, "", None).unwrap()
     }
 
     /// The active-thread guard serializes turns for the same thread locally.
@@ -386,13 +386,15 @@ impl PromptSteerQueue {
         thread_id: &str,
         inbox: &WakeInbox,
         prompt: &mut String,
+        provider: &str,
+        model: Option<&str>,
     ) -> QueueResult<(SteerReservation, std::collections::HashSet<u64>)> {
         let reservation = SteerReservation {
             queue: Arc::clone(self),
             target: thread_id.to_owned(),
             items: self.take_pending(thread_id)?,
         };
-        let wakes = inbox.pending_for_prompt(thread_id);
+        let wakes = inbox.pending_for_target(thread_id, provider, model);
         let requested_at_ms = |timestamp: &str| {
             DateTime::parse_from_rfc3339(timestamp).map_or(0, |time| time.timestamp_millis())
         };
@@ -454,7 +456,15 @@ impl PromptSteerQueue {
                             MAX_QUEUED_WAKE_NOTICE_BYTES,
                         )
                     };
-                prompt.push_str("- Wake event (");
+                // The outbound policy also inspects this prefix on every fallback.
+                // Put the signal before the truncated payload for opaque ML messages.
+                if wake.kind == crate::wake_inbox::KIND_MAILBOX_MESSAGE
+                    && wake.payload["ml_tainted"] == true
+                {
+                    prompt.push_str("- ML wake event (");
+                } else {
+                    prompt.push_str("- Wake event (");
+                }
                 prompt.push_str(&wake.kind);
                 prompt.push_str("): ");
                 prompt.push_str(truncate_utf8_bytes(&notice_body, notice_limit));

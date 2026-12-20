@@ -37,6 +37,8 @@ pub(super) struct SavedMailbox {
     #[serde(default)]
     pub version: u8,
     #[serde(default)]
+    pub discarded_through: u64,
+    #[serde(default)]
     pub messages: Vec<MessageEnvelope>,
     #[serde(default)]
     pub bot_loops: BotLoopGuard,
@@ -45,6 +47,7 @@ pub(super) struct SavedMailbox {
 /// Server-validated, caller-verified, redacted input for [`WakeInbox::send_message`].
 #[derive(Debug, Clone)]
 pub struct NewMessage {
+    pub ml_tainted: bool,
     pub from: String,
     pub to: String,
     pub kind: MessageKind,
@@ -93,6 +96,16 @@ pub enum MailboxError {
     StoreUnavailable,
 }
 
+pub(crate) fn verified_binding(provider: &str, model: &str) -> bool {
+    // Match dispatch's exact ML targets, including T3's secondary Codex instance.
+    let provider = if provider.eq_ignore_ascii_case("codex_2") {
+        "codex"
+    } else {
+        provider
+    };
+    crate::runner::targets::ml_target(provider, model)
+}
+
 /// Canonical comparison between two recipient addresses.
 /// Bare IDs match `orbis:<id>` or `delegate:<id>`, while explicit distinct namespaces never cross-match.
 pub(crate) fn address_matches(stored: &str, query: &str) -> bool {
@@ -127,14 +140,23 @@ pub(super) fn to_wake_event(msg: &MessageEnvelope) -> Option<InboxEvent> {
             "to": msg.to,
             "kind": msg.kind,
             "urgency": msg.urgency,
-            "subject": msg.subject,
-            "body": msg.body,
-            "refs": msg.refs,
-            "reply_to": msg.reply_to,
-            "dedupe_key": msg.dedupe_key,
             "state": msg.state,
         }),
     })
+}
+
+/// Only the recipient's admitted prompt may receive the message content.
+pub(super) fn to_prompt_event(msg: &MessageEnvelope) -> Option<InboxEvent> {
+    let mut event = to_wake_event(msg)?;
+    event.payload["subject"] = json!(msg.subject);
+    event.payload["body"] = json!(msg.body);
+    event.payload["refs"] = json!(msg.refs);
+    event.payload["reply_to"] = json!(msg.reply_to);
+    event.payload["dedupe_key"] = json!(msg.dedupe_key);
+    if msg.ml_tainted {
+        event.payload["ml_tainted"] = json!(true);
+    }
+    Some(event)
 }
 
 fn completed(msg: &MessageEnvelope) -> bool {
@@ -147,17 +169,20 @@ pub(super) fn encode(state: &mut InboxState) -> std::io::Result<Vec<u8>> {
     #[derive(Serialize)]
     struct Snapshot<'a> {
         version: u8,
+        discarded_through: u64,
         messages: &'a VecDeque<MessageEnvelope>,
         bot_loops: &'a BotLoopGuard,
     }
     let serialize = |s: &InboxState| {
         serde_json::to_vec(&Snapshot {
             version: MAILBOX_VERSION,
+            discarded_through: s.mailbox_discarded_through,
             messages: &s.messages,
             bot_loops: &s.bot_loops,
         })
     };
     let bytes = serialize(state)?;
+    // Eviction can increase the number of digits in the persisted cursor.
     let mut size = bytes.len()
         + 3 * state
             .messages
@@ -168,6 +193,7 @@ pub(super) fn encode(state: &mut InboxState) -> std::io::Result<Vec<u8>> {
         return Ok(bytes);
     }
     // Determine the entire eviction set before mutating the staged snapshot.
+    size += state.sequence.to_string().len() - state.mailbox_discarded_through.to_string().len();
     let mut remaining = state.messages.len();
     for msg in state.messages.iter().filter(|msg| completed(msg)) {
         size -= serde_json::to_vec(msg)?.len() + usize::from(remaining > 1);
@@ -184,12 +210,13 @@ pub(crate) fn validate_metadata(
     reply: Option<&str>,
     key: Option<&str>,
 ) -> Result<(), MailboxError> {
-    if reply.is_some_and(|s| {
-        crate::threads::validate_id(s).is_err() || fw_core::redact::secret(s, false)
-    }) {
+    let sensitive = |s: &str| {
+        fw_core::redact::secret(s, true) || fw_core::redact::scrub_secrets_only_cow(s) != s
+    };
+    if reply.is_some_and(|s| crate::threads::validate_id(s).is_err() || sensitive(s)) {
         return Err(MailboxError::InvalidInput("invalid_reply_to"));
     }
-    if key.is_some_and(|s| !is_valid_dedupe_key(s) || fw_core::redact::secret(s, false)) {
+    if key.is_some_and(|s| !is_valid_dedupe_key(s) || sensitive(s)) {
         return Err(MailboxError::InvalidInput("invalid_dedupe_key"));
     }
     Ok(())
@@ -245,7 +272,7 @@ fn discard_history(
 ) {
     state.messages.retain(|msg| {
         if count > 0 && completed(msg) && target(msg) {
-            state.discarded_through = state.discarded_through.max(msg.seq);
+            state.mailbox_discarded_through = state.mailbox_discarded_through.max(msg.seq);
             count -= 1;
             return false;
         }
@@ -299,7 +326,7 @@ impl WakeInbox {
         state.flush_expired(Instant::now());
         let mut staged = InboxState {
             sequence: state.sequence,
-            discarded_through: state.discarded_through,
+            mailbox_discarded_through: state.mailbox_discarded_through,
             messages: state.messages.clone(),
             bot_loops: state.bot_loops.clone(),
             ..Default::default()
@@ -307,7 +334,7 @@ impl WakeInbox {
         let result = change(&mut staged);
         encode(&mut staged)?;
         state.sequence = staged.sequence;
-        state.discarded_through = staged.discarded_through;
+        state.mailbox_discarded_through = staged.mailbox_discarded_through;
         state.messages = staged.messages;
         state.bot_loops = staged.bot_loops;
         Ok(result)
@@ -361,6 +388,7 @@ impl WakeInbox {
                 refs: msg.refs,
                 reply_to: msg.reply_to,
                 dedupe_key: msg.dedupe_key,
+                ml_tainted: msg.ml_tainted,
                 state: MessageState::Queued,
                 refusal_reason: None,
             };
@@ -413,6 +441,7 @@ impl WakeInbox {
                 // No untrusted cross-message metadata is echoed on refusal.
                 reply_to: None,
                 dedupe_key: None,
+                ml_tainted: reason == "claude_ml_context_excluded",
                 state: MessageState::Refused,
                 refusal_reason: Some(reason.to_owned()),
             };
@@ -421,7 +450,7 @@ impl WakeInbox {
             } else {
                 // Every global slot holds pending work. Return the refusal without
                 // retaining it and account for the gap in the audit cursor.
-                state.discarded_through = seq;
+                state.mailbox_discarded_through = seq;
             }
             envelope
         })
@@ -435,9 +464,14 @@ impl WakeInbox {
         since: u64,
         limit: usize,
         include_refused: bool,
-    ) -> MessagePage {
+    ) -> Result<MessagePage, MailboxError> {
         let limit = limit.clamp(1, MAILBOX_MAX_POLL_LIMIT);
-        let state = self.ready_state();
+        let mut state = self.lock_state();
+        self.refresh_if_changed(&mut state)
+            .map_err(|_| MailboxError::StoreUnavailable)?;
+        if self.unavailable || state.mailbox_unavailable {
+            return Err(MailboxError::StoreUnavailable);
+        }
         let mut matching = state.messages.iter().filter(|m| {
             m.seq > since
                 && (include_refused || m.state != MessageState::Refused)
@@ -446,13 +480,13 @@ impl WakeInbox {
         let messages: Vec<MessageEnvelope> = matching.by_ref().take(limit).cloned().collect();
         let has_more = matching.next().is_some();
         let next_since = messages.last().map_or(since, |m| m.seq);
-        MessagePage {
+        Ok(MessagePage {
             messages,
             latest_sequence: state.sequence,
-            discarded_through: state.discarded_through,
+            discarded_through: state.mailbox_discarded_through,
             next_since,
             has_more,
-        }
+        })
     }
 
     /// Acknowledge a mailbox envelope by ID. Idempotent when already `Acked`.

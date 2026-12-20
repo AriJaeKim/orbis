@@ -49,7 +49,8 @@ impl Disk {
             return Err(storage::invalid("PR outbox unavailable"));
         }
         let mailbox_changed =
-            previous.mailbox != current.mailbox || previous.bot_loops != current.bot_loops;
+            previous.mailbox != current.mailbox || previous.bot_loops != current.bot_loops
+                || previous.mailbox_discarded_through != current.mailbox_discarded_through;
         if mailbox_changed && !previous.mailbox_available {
             return Err(storage::invalid("mailbox outbox unavailable"));
         }
@@ -125,6 +126,7 @@ struct Sidecars {
     pr: Vec<(u64, bool)>,
     account: Vec<(u64, bool)>,
     last_batch: Option<String>,
+    mailbox_discarded_through: u64,
     mailbox: Vec<(u64, mailbox::MessageState)>,
     bot_loops: Vec<u8>,
     pr_available: bool,
@@ -147,6 +149,7 @@ impl Sidecars {
             pr: keys(durable_pr),
             account: keys(account::is_account),
             last_batch: state.last_account_batch.clone(),
+            mailbox_discarded_through: state.mailbox_discarded_through,
             mailbox: state.messages.iter().map(|m| (m.seq, m.state)).collect(),
             bot_loops: serde_json::to_vec(&state.bot_loops).unwrap_or_default(),
             pr_available,
@@ -297,6 +300,7 @@ impl Disk {
         };
         let mailbox_available = if let Some((old, same)) = cache.filter(|(_, same)| same[4]) {
             let _ = same;
+            state.mailbox_discarded_through = old.mailbox_discarded_through;
             state.messages = old.messages.clone();
             state.bot_loops = old.bot_loops.clone();
             true
@@ -309,6 +313,7 @@ impl Disk {
                 }
             }
         };
+        state.mailbox_unavailable = !mailbox_available;
         let before = Sidecars::from_state(&state, pr_available, accounts, mailbox_available);
         Ok((state, before))
     }
@@ -326,7 +331,10 @@ impl Disk {
                 )
                 .map_err(|_| storage::invalid("invalid mailbox sidecar"))?;
                 let saved: mailbox::SavedMailbox = serde_json::from_value(value)?;
-                if saved.version != mailbox::MAILBOX_VERSION || saved.messages.len() > mailbox::MAX_MAILBOX_MESSAGES {
+                if saved.version != mailbox::MAILBOX_VERSION
+                    || saved.discarded_through > state.sequence
+                    || saved.messages.len() > mailbox::MAX_MAILBOX_MESSAGES
+                {
                     return Err(storage::invalid("invalid mailbox sidecar header"));
                 }
                 let mut previous = 0;
@@ -336,6 +344,7 @@ impl Disk {
                     }
                     previous = msg.seq;
                 }
+                state.mailbox_discarded_through = saved.discarded_through;
                 state.messages = saved.messages.into();
                 state.bot_loops = saved.bot_loops;
                 state.bot_loops.trim_to(mailbox::MAX_BOT_LOOP_PAIRS);
