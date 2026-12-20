@@ -59,29 +59,16 @@
   }
 
   const badge = text => el("span", "[" + text + "]", "setting-desc");
-
-  function fieldWrap(labelText, control) {
-    const label = el("label", labelText);
-    label.append(" ", control);
-    return label;
-  }
-
-  function splitRefs(raw) {
-    return String(raw || "").split(/\r?\n|,/).map(s => s.trim()).filter(Boolean);
-  }
+  const fieldWrap = (labelText, control) => { const l = el("label", labelText); l.append(" ", control); return l; };
+  const splitRefs = raw => String(raw || "").split(/\r?\n|,/).map(s => s.trim()).filter(Boolean);
 
   async function sameOriginJson(path, method = "GET", payload) {
-    const headers = {};
-    let body;
-    if (payload !== undefined) {
-      headers["Content-Type"] = "application/json";
-      body = JSON.stringify(payload);
-    }
+    const headers = {}, body = payload !== undefined ? JSON.stringify(payload) : undefined;
+    if (body !== undefined) headers["Content-Type"] = "application/json";
     const response = await host.fetch(path, {
       method, credentials: "same-origin", cache: "no-store", redirect: "error", headers, body,
     });
-    const data = await response.json().catch(() => null);
-    return {response, data};
+    return {response, data: await response.json().catch(() => null)};
   }
 
   async function request(path, method = "GET", payload) {
@@ -108,13 +95,10 @@
   mount("threadMailboxPanel", async (content, run) => {
     const { V1_ROUTES } = await import("./generated/v1-routes.js");
     const { v1Route } = await import("./generated/v1-routes.js");
-
     let cursor = 0, lastDiscarded = 0, lastLatest = 0, toFilter = "", includeRefused = false, senderMlExcluded = false;
     let replyMlTainted = false, directoryVerified = false, viewGen = 0, recipients = [];
-    const recipientMap = new Map();
-    const messageById = new Map();
-    const currentActiveThreadId = () =>
-      typeof host.__fwActiveChatThreadId === "string" ? host.__fwActiveChatThreadId.trim() : "";
+    const recipientMap = new Map(), messageById = new Map();
+    const currentActiveThreadId = () => typeof host.__fwActiveChatThreadId === "string" ? host.__fwActiveChatThreadId.trim() : "";
     let lastActiveThreadId = currentActiveThreadId();
 
     // 1. Inbox filters & list
@@ -214,11 +198,11 @@
       return Boolean(entry && !isClaudeRecipient(entry) && verifiedBinding(entry.provider, entry.model));
     }
 
-    function isVerifiedNonClaudeAddress(addr) {
+    function isVerifiedNonClaudeAddress(addr, prefixes) {
       if (!directoryVerified || !addr || isClaudeText(addr)) return false;
       const matches = addr.includes(":")
         ? [recipientMap.get(addr)].filter(Boolean)
-        : [recipientMap.get(addr), recipientMap.get("delegate:" + addr), recipientMap.get("orbis:" + addr)].filter(Boolean);
+        : (prefixes || ["", "delegate:", "orbis:"]).map(p => recipientMap.get(p + addr)).filter(Boolean);
       return matches.length > 0 && matches.every(isVerifiedNonClaudeEntry);
     }
 
@@ -227,7 +211,7 @@
       const activeTo = toFilter.trim(), activeId = currentActiveThreadId();
       if (!activeTo && !activeId) return true;
       if (activeTo && !isVerifiedNonClaudeAddress(activeTo)) return true;
-      if (activeId && !isVerifiedNonClaudeAddress(activeId)) return true;
+      if (activeId && !isVerifiedNonClaudeAddress(activeId, ["", "orbis:"])) return true;
       return false;
     }
 
@@ -309,26 +293,25 @@
         return false;
       }
       const delItems = delRes?.delegates || delRes?.items;
-      directoryVerified = isCompletePage(threadsRes, threadsRes?.threads, THREAD_SUMMARY_CAP)
+      directoryVerified = false; senderMlExcluded = true;
+      let verified = isCompletePage(threadsRes, threadsRes?.threads, THREAD_SUMMARY_CAP)
         && isCompletePage(t3Res, t3Res?.threads, T3_THREADS_CAP)
         && isCompletePage(delRes, delItems, DELEGATES_CAP);
-      senderMlExcluded = !profileRes || profileRes?.bindings?.ml_claude_excluded === true;
+      const nextSenderExcluded = !profileRes || profileRes?.bindings?.ml_claude_excluded === true;
       const addEntry = (item, prefix, provider) => {
+        if (typeof item.id !== "string") { verified = false; return; }
+        if (!item.id) return;
         const addr = prefix === "t3:" ? prefix + item.id : (item.id.startsWith(prefix) ? item.id : prefix + item.id);
         list.push({
-          address: addr,
-          label: (item.title || item.id) + " (" + addr + ")",
-          provider: provider ?? (item.provider || ""),
-          model: item.model || "",
-          claude_bound: item.claude_bound === true,
-          ml_claude_excluded: item.ml_claude_excluded === true,
+          address: addr, label: (item.title || item.id) + " (" + addr + ")",
+          provider: provider ?? (item.provider || ""), model: item.model || "",
+          claude_bound: item.claude_bound === true, ml_claude_excluded: item.ml_claude_excluded === true,
         });
       };
-      for (const t of threadsRes?.threads || []) if (t?.id && t.source !== "t3" && t.source !== "delegate") addEntry(t, "orbis:");
-      for (const t of t3Res?.threads || []) if (t?.id) addEntry(t, "t3:");
-      for (const d of delItems || []) if (d?.id) addEntry({...d, title: ""}, "delegate:");
-      recipients = list;
-      renderRecipients();
+      for (const t of threadsRes?.threads || []) if (t?.id != null && t.source !== "t3" && t.source !== "delegate") addEntry(t, "orbis:");
+      for (const t of t3Res?.threads || []) if (t?.id != null) addEntry(t, "t3:");
+      for (const d of delItems || []) if (d?.id != null) addEntry({...d, title: ""}, "delegate:");
+      senderMlExcluded = nextSenderExcluded; recipients = list; renderRecipients(); directoryVerified = verified;
       return true;
     }
 
@@ -394,6 +377,7 @@
       const gen = viewGen, active = lastActiveThreadId, reconcile = reconcileTo !== null;
       let nextSince = reconcile ? 0 : cursor, data = null, seenDisc = null, seenLatest = 0, retries = 0, pages = 0;
       const collected = [];
+      const hasDrift = (d, l) => (seenDisc !== null && d > seenDisc) || (seenLatest > 0 && l > 0 && l !== seenLatest);
       try {
         do {
           data = await request(V1_ROUTES.getMessages + "?" + msgQuery(nextSince, PAGE_LIMIT));
@@ -402,28 +386,33 @@
             throw new Error("Invalid mailbox page");
           }
           const disc = Number(data.discarded_through) || 0, latest = Number(data.latest_sequence) || 0;
-          const seqChanged = latest > 0 && lastLatest > 0 && latest !== lastLatest;
-          if (!reconcile && cursor > 0 && (disc > lastDiscarded || seqChanged || replyToInput.value.trim())) {
+          if (!reconcile && cursor > 0 && (disc > lastDiscarded || (latest > 0 && lastLatest > 0 && latest !== lastLatest) || replyToInput.value.trim())) {
             return await loadPage(data.next_since);
           }
-          const drift = pages > 0 && ((seenDisc !== null && disc > seenDisc) || (seenLatest > 0 && latest > 0 && latest !== seenLatest));
-          if (reconcile && drift) {
+          if (reconcile && pages > 0 && hasDrift(disc, latest)) {
             seenDisc = disc; seenLatest = latest;
             if (retries < 2) { retries++; nextSince = 0; collected.length = 0; pages = 0; continue; }
             throw new Error("Mailbox changed during reconciliation; retry refresh");
           } else if (pages === 0) { seenDisc = disc; seenLatest = latest; }
           pages++;
           for (const msg of data.messages) collected.push(msg);
-          if (!reconcile || data.has_more !== true || data.next_since >= reconcileTo || data.next_since <= nextSince) break;
-          nextSince = data.next_since;
+          if (reconcile && data.has_more === true && data.next_since < reconcileTo && data.next_since > nextSince) {
+            nextSince = data.next_since; continue;
+          }
+          const replyId = replyToInput.value.trim(), rIdx = pages > 1 && replyId ? collected.findIndex(m => m.id === replyId) : -1;
+          if (rIdx >= 0 && !data.messages.some(m => m.id === replyId)) {
+            const chk = await request(V1_ROUTES.getMessages + "?" + msgQuery(Math.max(0, collected[rIdx].seq - 1), 1));
+            if (staleView(gen, active)) return "Mailbox view changed; discarded stale page";
+            const cDisc = Number(chk.discarded_through) || 0, cLatest = Number(chk.latest_sequence) || 0;
+            if (hasDrift(cDisc, cLatest)) {
+              seenDisc = cDisc; seenLatest = cLatest;
+              if (retries < 2) { retries++; nextSince = 0; collected.length = 0; pages = 0; continue; }
+              throw new Error("Mailbox changed during reconciliation; retry refresh");
+            }
+            if (!Array.isArray(chk.messages) || !chk.messages.some(m => m.id === replyId)) collected.splice(rIdx, 1);
+          }
+          break;
         } while (true);
-        const replyId = replyToInput.value.trim();
-        const rIdx = pages > 1 && replyId ? collected.findIndex(m => m.id === replyId) : -1;
-        if (rIdx >= 0 && !data.messages.some(m => m.id === replyId)) {
-          const chk = await request(V1_ROUTES.getMessages + "?" + msgQuery(Math.max(0, collected[rIdx].seq - 1), 1));
-          if (staleView(gen, active)) return "Mailbox view changed; discarded stale page";
-          if (!Array.isArray(chk.messages) || !chk.messages.some(m => m.id === replyId)) collected.splice(rIdx, 1);
-        }
       } catch (err) { messageById.clear(); syncReplyTaint(); throw err; }
       if (reconcile) { inboxList.replaceChildren(); messageById.clear(); }
       for (const msg of collected) if (!messageById.has(msg.id)) inboxList.append(renderMessageRow(msg));
