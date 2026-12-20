@@ -105,14 +105,15 @@ fn repair_report(o: &Options) -> BoxResult<Value> {
 }
 
 #[cfg(test)]
+#[path = "../../fw-hooks/src/doctor_fixture.rs"]
+#[allow(dead_code)]
+mod doctor_fixture;
+
+#[cfg(test)]
 mod tests {
+    use super::doctor_fixture::HookFixture;
     use super::*;
     use std::path::Path;
-
-    #[path = "../../../../fw-hooks/src/doctor_fixture.rs"]
-    #[allow(dead_code)]
-    mod doctor_fixture;
-    use doctor_fixture::HookFixture;
 
     fn args(fx: &HookFixture, extra: &[&str]) -> Vec<String> {
         let mut out: Vec<String> = extra.iter().map(|s| (*s).to_owned()).collect();
