@@ -245,15 +245,10 @@
 
     function invalidateInbox(summary, resetDir) {
       if (resetDir || currentActiveThreadId() !== lastActiveThreadId) directoryVerified = false;
-      viewGen++;
-      cursor = 0;
-      lastActiveThreadId = currentActiveThreadId();
-      inboxList.replaceChildren();
-      messageById.clear();
-      nextBtn.disabled = true;
-      discardedNotice.hidden = true;
+      viewGen++; cursor = 0; lastActiveThreadId = currentActiveThreadId();
+      inboxList.replaceChildren(); messageById.clear();
+      nextBtn.disabled = true; discardedNotice.hidden = true;
       if (summary) inboxSummary.textContent = summary;
-      syncReplyTaint();
     }
 
     function updateByteCounter() {
@@ -413,9 +408,10 @@
       if (!Array.isArray(data.messages) || !Number.isSafeInteger(data.next_since) || data.next_since < cursor) {
         throw new Error("Invalid mailbox page");
       }
-      for (const msg of data.messages) inboxList.append(renderMessageRow(msg));
+      for (const msg of data.messages) if (!messageById.has(msg.id)) inboxList.append(renderMessageRow(msg));
       cursor = data.next_since;
       nextBtn.disabled = data.has_more !== true;
+      syncReplyTaint();
       if (data.discarded_through > 0) {
         discardedNotice.textContent = "Older messages discarded through sequence " + data.discarded_through + ".";
         discardedNotice.hidden = false;
@@ -442,6 +438,8 @@
     bodyInput.addEventListener("input", updateByteCounter);
     mlToggle.addEventListener("change", syncRecipientRestrictions);
     replyToInput.addEventListener("input", syncReplyTaint);
+    recipientSelect.addEventListener("change", () => { if (recipientSelect.value) customToInput.value = ""; });
+    customToInput.addEventListener("input", () => { if (customToInput.value.trim()) recipientSelect.value = ""; });
 
     composeForm.addEventListener("submit", event => {
       event.preventDefault();
@@ -474,7 +472,7 @@
           refusalNotice.hidden = false;
           return "Refused: " + code + " (" + receiptId + ")";
         }
-        subjectInput.value = bodyInput.value = replyToInput.value = refsInput.value = "";
+        subjectInput.value = bodyInput.value = replyToInput.value = refsInput.value = customToInput.value = "";
         replyMlTainted = false;
         updateByteCounter();
         syncRecipientRestrictions();
@@ -484,11 +482,13 @@
 
     updateByteCounter();
     return async () => {
-      invalidateInbox();
+      const wasClaudeView = isClaudeBoundView();
+      if (currentActiveThreadId() !== lastActiveThreadId) invalidateInbox(null, true);
       if (!(await loadDirectory()) || currentActiveThreadId() !== lastActiveThreadId) {
         invalidateInbox("Active thread changed; reload mailbox messages.", true);
         return "Mailbox view changed; discarded stale refresh";
       }
+      if (cursor > 0 && isClaudeBoundView() !== wasClaudeView) invalidateInbox();
       return loadPage();
     };
   });

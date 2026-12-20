@@ -861,51 +861,39 @@ const mlMsgPage = (id, to, body) => ({
   }],
 });
 
+const dirStub = (path, {threads = [], t3 = [], delegates = [], profile = {bindings: {ml_claude_excluded: false}}} = {}) => {
+  if (path.endsWith("/profile")) return profile;
+  if (path.startsWith("/v1/threads")) return {threads, has_more: false};
+  if (path.startsWith("/v1/integrations/t3/threads")) return {threads: t3, has_more: false};
+  if (path.startsWith("/v1/delegates")) return {delegates, has_more: false};
+  return null;
+};
+
 test("rejects non-string bindings, BOM-padded codex, and untrimmed codex_2 for ML-tainted view parity", async () => {
   for (const [provider, model] of [
     [["codex"], ["gpt-6.3-astra"]], [" codex_2 ", "gpt-6.3-astra"],
     ["\uFEFFcodex", "gpt-6.3-astra"], ["codex", ["gpt-6.3-astra"]],
   ]) {
-    const panel = await openMailbox((path) => {
-      if (path.startsWith("/v1/threads")) return {threads: [{id: "malformed", provider, model}], has_more: false};
-      if (path.startsWith("/v1/integrations/t3/threads")) return {threads: [], has_more: false};
-      if (path.startsWith("/v1/delegates")) return {delegates: [], has_more: false};
-      if (path.startsWith("/v1/messages?")) return mlMsgPage("m-mal", "orbis:malformed", "Secret ML body");
-      throw new Error("Unexpected: " + path);
-    }, {activeThreadId: "malformed"});
+    const panel = await openMailbox((path) => dirStub(path, {threads: [{id: "malformed", provider, model}]})
+      || (path.startsWith("/v1/messages?") ? mlMsgPage("m-mal", "orbis:malformed", "Secret ML body") : null), {activeThreadId: "malformed"});
     await panel.refresh();
     assert.equal(panel.findAll(n => n.textContent && n.textContent.includes("Secret ML body")).length, 0);
   }
 });
 
 test("rejects conflicting duplicate addresses and invalidates directory trust on active-thread switch", async () => {
-  const panel1 = await openMailbox((path) => {
-    if (path.startsWith("/v1/threads")) {
-      return {threads: [
-        {id: "dup-1", provider: "claude", model: "claude-opus-5-5"},
-        {id: "orbis:dup-1", provider: "codex", model: "gpt-6.3-astra"},
-      ], has_more: false};
-    }
-    if (path.startsWith("/v1/integrations/t3/threads")) return {threads: [], has_more: false};
-    if (path.startsWith("/v1/delegates")) return {delegates: [], has_more: false};
-    if (path.startsWith("/v1/messages?")) return mlMsgPage("m-dup", "orbis:dup-1", "Duplicate secret body");
-    throw new Error("Unexpected: " + path);
-  }, {activeThreadId: "orbis:dup-1"});
+  const panel1 = await openMailbox((path) => dirStub(path, {threads: [
+    {id: "dup-1", provider: "claude", model: "claude-opus-5-5"},
+    {id: "orbis:dup-1", provider: "codex", model: "gpt-6.3-astra"},
+  ]}) || (path.startsWith("/v1/messages?") ? mlMsgPage("m-dup", "orbis:dup-1", "Duplicate secret body") : null), {activeThreadId: "orbis:dup-1"});
   await panel1.refresh();
   assert.equal(panel1.findAll(n => n.textContent && n.textContent.includes("Duplicate secret body")).length, 0);
   assert.equal(panel1.findAll(n => n.tag === "option" && n.value === "orbis:dup-1")[0]?.dataset?.claudeBound, "true");
 
   // Event-driven and direct (no-event) active-thread switch + Apply filter both invalidate directory trust
   for (const emitEvent of [true, false]) {
-    const panel2 = await openMailbox((path) => {
-      if (path.startsWith("/v1/threads")) return {threads: [], has_more: false};
-      if (path.startsWith("/v1/integrations/t3/threads")) return {threads: [], has_more: false};
-      if (path.startsWith("/v1/delegates")) {
-        return {delegates: [{id: "shared-id", provider: "codex", model: "gpt-6.3-astra"}], has_more: false};
-      }
-      if (path.startsWith("/v1/messages?")) return mlMsgPage("m-sw", "orbis:shared-id", "Switch secret body");
-      throw new Error("Unexpected: " + path);
-    }, {activeThreadId: emitEvent ? "shared-id" : "other-id"});
+    const panel2 = await openMailbox((path) => dirStub(path, {delegates: [{id: "shared-id", provider: "codex", model: "gpt-6.3-astra"}]})
+      || (path.startsWith("/v1/messages?") ? mlMsgPage("m-sw", "orbis:shared-id", "Switch secret body") : null), {activeThreadId: emitEvent ? "shared-id" : "other-id"});
     await panel2.refresh();
     panel2.window.__fwActiveChatThreadId = "shared-id";
     if (emitEvent) panel2.emit("fw:active-thread-changed", {detail: {threadKey: "shared-id"}});
@@ -969,4 +957,44 @@ test("prepends t3: to raw T3 IDs starting with t3: and matches Rust oPus normali
   // Raw T3 ID "t3:alpha" becomes "t3:t3:alpha"
   const t3Opt = panel.findAll(n => n.tag === "option" && n.value === "t3:t3:alpha")[0];
   assert.ok(t3Opt, "Raw T3 ID t3:alpha must be addressed as t3:t3:alpha");
+});
+
+test("keeps recipient inputs mutually exclusive and preserves clean reply and pagination on refresh", async () => {
+  const sent = [];
+  const clean = s => ({
+    id: "m-" + s, seq: s, ts: "2026-12-20T00:00:00Z", from: "orbis:claude-main", to: "orbis:codex-main",
+    kind: "note", urgency: "queue", subject: "Clean " + s, body: "B " + s, state: "delivered", ml_tainted: false,
+  });
+  const panel = await openMailbox((path, method, body) => {
+    const d = dirStub(path, {threads: [
+      {id: "codex-main", provider: "codex", model: "gpt-6.3-astra"},
+      {id: "claude-main", provider: "claude", model: "claude-opus-5-5", claude_bound: true},
+    ]});
+    if (d) return d;
+    if (path.startsWith("/v1/messages?")) {
+      const since = Number(new URLSearchParams(path.split("?")[1]).get("since") || "0");
+      return since === 0 ? {messages: [clean(1)], next_since: 1, has_more: true, discarded_through: 0}
+        : since === 1 ? {messages: [clean(2)], next_since: 2, has_more: false, discarded_through: 0}
+        : {messages: [], next_since: since, has_more: false, discarded_through: 0};
+    }
+    if (path === "/v1/messages" && method === "POST") { sent.push(body.to); return {message: {id: "s-" + sent.length}}; }
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "orbis:codex-main"});
+  await panel.refresh();
+  await panel.findAll(n => n.textContent.startsWith("Load next"))[0].click();
+  await panel.findAll(n => n.textContent === "Reply")[0].click();
+  const sel = panel.findAll(n => n.name === "recipient_select")[0];
+  const custom = panel.findAll(n => n.name === "custom_to")[0];
+  const ml = panel.findAll(n => n.name === "ml_tainted")[0];
+  await panel.refresh();
+  assert.equal(panel.findAll(n => n.tag === "li").length, 2);
+  assert.equal(ml.checked, false);
+  assert.equal(sel.value, "orbis:claude-main");
+  custom.value = "delegate:abc"; custom.listeners.input(); assert.equal(sel.value, "");
+  panel.findAll(n => n.name === "body")[0].value = "First"; panel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  sel.value = "orbis:codex-main"; sel.listeners.change(); assert.equal(custom.value, "");
+  panel.findAll(n => n.name === "body")[0].value = "Second"; panel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(sent, ["delegate:abc", "orbis:codex-main"]);
 });
