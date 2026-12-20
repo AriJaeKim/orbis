@@ -241,6 +241,19 @@ fn recorded_web_history_caps_uncompacted_outputs_in_chronological_order() {
 }
 
 #[test]
+fn receipt_lookup_alone_requires_space_in_native_model_window() {
+    let (_dir, store, source, thread) = fixture(&"x".repeat(3000));
+    let command = format!("/receipt {} #1", source.id);
+    assert!(assemble(&store, &thread, &command, true).unwrap().messages.iter().any(|m| m.pinned));
+    store.registry.ingest_discovered_models("bonsai", [(DEFAULT_BONSAI_MODEL, crate::model_registry::Capabilities {
+        context_window_tokens: Some(4096), ..Default::default()
+    })], Utc::now()).unwrap();
+    let err = assemble(&store, &thread, &command, true).err().unwrap();
+    assert_eq!(err.status, 413);
+    assert!(String::from_utf8_lossy(&err.body).contains("protected_context_too_large"));
+}
+
+#[test]
 fn receipt_and_pin_share_the_history_limit_with_recent_turns_and_ordinary_system_text() {
     let (_dir, store, source, mut t) = fixture("needle");
     t.messages[0].metadata = Some(json!({"pinned":true}));

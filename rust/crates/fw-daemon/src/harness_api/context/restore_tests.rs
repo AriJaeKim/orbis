@@ -341,6 +341,24 @@ fn generated_header_is_strict_and_only_fixed_notice_and_local_label_are_exempt()
 }
 
 #[test]
+fn corrupt_registry_rejects_plain_native_turn_with_lifecycle_off() {
+    let dir = crate::storage::tests::TempDir::new("plain-corrupt");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let policy = ContextPolicy {
+        auto_clear_enabled: false, auto_compact_enabled: false, auto_restore_enabled: false,
+        ..Default::default()
+    };
+    store.set_context_policy(policy.clone()).unwrap();
+    let thread = store.get_thread(crate::threads::MAIN_CONSOLE_THREAD_ID).unwrap();
+    let input = PromptBody { target: "bonsai".into(), model: "small".into(), ..Default::default() };
+    std::fs::write(dir.path().join("model_registry.json"), "{").unwrap();
+    let err = assemble_thread_messages(&thread, None, "next".into(), DEFAULT_THREAD_CONTEXT_BYTES,
+        &input, &policy, &store, chrono::Utc::now()).err().unwrap();
+    assert_eq!(err.status, 503);
+    assert!(String::from_utf8_lossy(&err.body).contains("registry_unavailable"));
+}
+
+#[test]
 fn native_retained_pin_uses_registry_with_all_lifecycle_actions_off() {
     use crate::threads::{MAIN_CONSOLE_THREAD_ID as ID, NewMessage};
     let dir = crate::storage::tests::TempDir::new("native-retained-window");

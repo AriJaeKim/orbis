@@ -33,7 +33,7 @@ fn send(cfg: &WebHostConfig, provider: &str, model: Option<&str>) -> Response {
     if cfg.schedule_auto {
         providers["claude"] = json!({"enabled":false});
     }
-    let status = if cfg.schedule_pinned_quota_fallback || cfg.schedule_auto {
+    let status = if cfg.scheduled_turn || cfg.schedule_auto {
         quota_status_with_meters(5., 5., 20., 20., 30., 30., json!({}))
     } else { json!({}) };
     let snap = Snapshot { status: &status, providers: &providers };
@@ -257,6 +257,7 @@ fn auto_local_hint_retries_http_413_but_rejects_http_400() {
 fn auto_uses_endpoint_alias_for_registered_restore_window() {
     for (alias, provider, model) in [
         ("local", "bonsai", DEFAULT_BONSAI_MODEL),
+        ("qwen4", "bonsai", DEFAULT_BONSAI_MODEL),
         ("bonsai", "qwen4", DEFAULT_QWEN4_LOCAL_MODEL),
     ] {
         let mut req = request();
@@ -386,14 +387,17 @@ fn classified_schedule_skips_context_rejection_and_reaches_larger_model() {
 
 #[test]
 fn explicit_recorded_pin_is_checked_even_after_restore() {
-    for (provider, model) in [("bonsai", DEFAULT_BONSAI_MODEL), ("codex", "gpt-6.3-astra")] {
+    for (provider, model) in [
+        ("bonsai", DEFAULT_BONSAI_MODEL), ("codex", "gpt-6.3-astra"),
+        ("local", DEFAULT_BONSAI_MODEL), ("colab", "qwen4-colab"),
+    ] {
         let dir = crate::storage::tests::TempDir::new("explicit-retained");
         let (store, cfg) = prepare(&dir, provider, true);
         store.restore_bookmark(&ThreadKey::parse(ID).unwrap(), None, fixed_now()).unwrap();
         store.append_message_with_metadata(ID, crate::threads::NewMessage {
             id: None, role: "assistant".into(), content: "p".repeat(3000), finish_reason: None, partial: false,
         }, Some(json!({"pinned":true})), fixed_now()).unwrap();
-        register(&store, provider, model, 4096);
+        register(&store, context_provider(provider, model), model, 4096);
         let cfg = cfg.with_prompt_executor(Arc::new(HarnessPromptExecutor::unavailable()));
         let resp = send(&cfg, provider, Some(model));
         assert_eq!(resp.status, 413, "{}", String::from_utf8_lossy(&resp.body));
@@ -526,5 +530,115 @@ fn scheduled_quota_after_handoff_without_success_keeps_restore_pending() {
         assert!(calls.first().is_some_and(|p| matches!(p.as_str(), "agy" | "gemini")),
             "auto={auto} calls={calls:?} {}", String::from_utf8_lossy(&resp.body));
         assert_pending(&store);
+    }
+}
+
+#[test]
+fn explicit_spawn_failure_and_pinned_quota_refusal_leave_both_receipts_pending() {
+    for scheduled in [false, true] {
+        let dir = crate::storage::tests::TempDir::new("explicit-offline");
+        let (store, mut cfg) = prepare(&dir, "agy", true);
+        cfg.scheduled_turn = scheduled;
+        let exec = Arc::new(ScheduledRetry {
+            store: store.clone(), quota: scheduled, succeed: false, calls: Mutex::default(),
+        });
+        let resp = send(&cfg.with_prompt_executor(exec.clone()), "agy", Some(AGY_DEFAULT_MODEL));
+        assert_eq!(exec.calls.lock().unwrap().len(), 1, "{}", String::from_utf8_lossy(&resp.body));
+        assert!(resp.status >= 400);
+        assert_pending(&store);
+    }
+}
+
+#[test]
+fn plain_recording_rejects_corrupt_registry_before_writing() {
+    let dir = crate::storage::tests::TempDir::new("plain-registry");
+    let (store, cfg) = prepare(&dir, "agy", false);
+    store.set_context_policy(crate::context_policy::ContextPolicy {
+        auto_clear_enabled: false, auto_compact_enabled: false, auto_restore_enabled: false, ..Default::default()
+    }).unwrap();
+    std::fs::write(dir.path().join("model_registry.json"), "{").unwrap();
+    let cfg = cfg.with_prompt_executor(Arc::new(HarnessPromptExecutor::unavailable()));
+    let resp = send(&cfg, "agy", None);
+    assert_eq!(resp.status, 503);
+    assert!(String::from_utf8_lossy(&resp.body).contains("registry_unavailable"));
+    assert!(store.get_thread(ID).unwrap().messages.is_empty());
+}
+
+#[test]
+fn omitted_agy_model_checks_neon_before_recording() {
+    let dir = crate::storage::tests::TempDir::new("agy-default");
+    let (store, cfg) = prepare(&dir, "agy", true);
+    register(&store, "antigravity", AGY_DEFAULT_MODEL, 4096);
+    let exec = Arc::new(OfflinePrimary(Mutex::new(0)));
+    let resp = send(&cfg.with_prompt_executor(exec.clone()), "agy", None);
+    assert_eq!(resp.status, 413, "{}", String::from_utf8_lossy(&resp.body));
+    assert_eq!(*exec.0.lock().unwrap(), 0);
+    assert_pending(&store);
+    assert!(store.get_thread(ID).unwrap().messages.is_empty());
+}
+
+#[test]
+fn configured_native_targets_check_colab_capacity_and_propagate_bonsai_413() {
+    let transport = Arc::new(RefuseFirst {
+        status: 413, calls: Mutex::new(0), success: MockHarnessTransport::ok("unexpected", DEFAULT_BONSAI_MODEL),
+    });
+    let runner = NativeHarnessRunner::new(transport.clone(), Arc::new(MapSecretProvider::new()));
+    let mut cfg = crate::harness_api::HarnessConfig { enabled: true, ..Default::default() };
+    cfg.targets.insert("colab".into(), cfg.targets["bonsai"].clone());
+    let exec = HarnessPromptExecutor::from_service(Arc::new(HarnessService::new(cfg, runner)));
+    let mut req = request();
+    req.provider = "colab".into();
+    req.model = Some(DEFAULT_BONSAI_MODEL.into());
+    req.history.push(ChatMessage { pinned: true, ..ChatMessage::user("p".repeat(3000)) });
+    let mut policy = context(false).policy;
+    policy.restore_windows.insert(("colab".into(), DEFAULT_BONSAI_MODEL.into()), 4096);
+    for (name, count) in [("colab", 0), ("bonsai", 1)] {
+        req.provider = name.into();
+        let err = exec.execute_with_handoff(&req, None, Some(&policy), &mut || {}).unwrap_err();
+        assert_eq!(err, PromptError::InvalidInput("protected_context_too_large".into()));
+        assert_eq!(*transport.calls.lock().unwrap(), count);
+    }
+}
+
+#[test]
+fn ordinary_auto_skips_undersized_cloud_peer_and_returns_413_if_neither_fits() {
+    for fits in [true, false] {
+        let dir = crate::storage::tests::TempDir::new("cloud-capacity");
+        let mut ctx = context(true);
+        ctx.local_auto_fallback = false;
+        ctx.providers["antigravity"]["enabled"] = json!(true);
+        let (first, model) = select_cloud_candidate(&ctx.status, &ctx.providers, ctx.cloud_risk,
+            Some(&ctx.policy), None, true, ctx.now).unwrap();
+        let (mut source, _) = source(&dir, if fits { 32768 } else { 4096 });
+        source.provider = "bonsai".into();
+        register(&source.store.lock().unwrap(), crate::model_registry::catalog_provider(&first), &model.unwrap(), 4096);
+        ctx.restore = Some(source);
+        let mut req = request();
+        req.provider = "bonsai".into();
+        req.model = Some("primary".into());
+        req.history.push(ChatMessage { pinned: true, ..ChatMessage::user("p".repeat(3000)) });
+        struct Primary;
+        impl PromptExecutor for Primary {
+            fn execute(&self, req: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+                if req.provider == "bonsai" { return Err(PromptError::Unavailable("offline".into())); }
+                assert!(req.history.iter().any(|m| m.pinned && m.content.len() == 3000));
+                Ok(PromptExecutionOutput {
+                    provider: req.provider.clone(), model: req.model.clone().unwrap(), reply: "done".into(), latency_ms: None,
+                })
+            }
+        }
+        let result = dispatch_auto(&Primary, &req, None, ctx, &mut || {});
+        let attempts = if fits {
+            let success = result.map_err(|e| e.error).unwrap();
+            assert_ne!(success.output.provider, first);
+            success.attempts
+        } else {
+            let failure = result.err().unwrap();
+            assert_eq!(failure.error, PromptError::InvalidInput("protected_context_too_large".into()));
+            failure.attempts
+        };
+        assert_eq!(attempts.len(), 3, "{attempts:?}");
+        assert_eq!(attempts[1].provider, first);
+        assert_eq!(attempts[1].failure_reason.as_deref(), Some("protected_context_too_large"));
     }
 }

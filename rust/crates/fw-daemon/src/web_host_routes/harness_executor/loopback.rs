@@ -137,24 +137,14 @@ impl HarnessPromptExecutor {
                     None
                 };
             // Trim a private copy so a failed endpoint cannot shrink the next attempt.
-            let mut candidate;
-            let request = if let Some(policy) = auto_policy
-                && let Some(window) = {
-                    let model = endpoint.selected_model(request);
-                    let key = context_provider(&endpoint.provider, model);
-                    policy.restore_windows.get(&(key.to_owned(), model.to_owned()))
-                        .copied().or(policy.unregistered_window)
-                }
-            {
-                candidate = request.clone();
-                if let Err(err) = candidate.fit_loopback(window, &policy.loopback_history) {
+            let candidate = match request.for_endpoint(auto_policy, &endpoint.provider, endpoint.selected_model(request)) {
+                Ok(candidate) => candidate,
+                Err(err) => {
                     context_err = Some(err);
                     continue;
                 }
-                &candidate
-            } else {
-                request
             };
+            let request = candidate.as_ref();
             let (mut chat_req, local_qwen) = loopback_text::packet(request, endpoint)?;
             if let (Some(tiers), Some(fw_dir)) =
                 (colab_tiers_for_endpoint(endpoint), self.fw_dir.as_deref())

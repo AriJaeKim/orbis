@@ -80,6 +80,8 @@ pub(crate) fn recorded_history(
             && !history.iter().any(receipts::is_output)
             && !raw_prompt.starts_with("/receipt ")
         {
+            // The short-history path skips assembly, but must still reject a corrupt registry.
+            store.registry.list().map_err(|_| error(503, "registry_unavailable"))?;
             return Ok(None);
         }
         // Reserve the verified manual handoff (at most MAX_SUMMARY_BYTES) separately
@@ -99,10 +101,12 @@ pub(crate) fn recorded_history(
         target: if defer_window { "auto".into() } else { request.provider.clone() },
         recorded_web: true,
         frozen_tokens: (frozen_bytes as u64).div_ceil(crate::handoff_budget::BYTES_PER_TOKEN),
-        model: request
-            .model
-            .clone()
-            .unwrap_or_else(|| thread.model.clone()),
+        model: match request.model.as_deref().unwrap_or(&thread.model) {
+            m if matches!(request.provider.as_str(), "agy" | "gemini" | "antigravity")
+                && (m.is_empty() || m.eq_ignore_ascii_case("auto")) =>
+                crate::web_host_routes::AGY_DEFAULT_MODEL.into(),
+            model => model.into(),
+        },
         effort: request
             .effort
             .as_deref()

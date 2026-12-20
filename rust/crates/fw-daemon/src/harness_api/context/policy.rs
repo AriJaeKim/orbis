@@ -3,19 +3,13 @@ use super::*;
 pub(in crate::harness_api) fn resolve_policy(
     policy: &ContextPolicy,
     input: &PromptBody,
-    protected_history: bool,
     registry: &crate::model_registry::ModelRegistry,
 ) -> Result<(ContextPolicy, u64), Response> {
     let provider = crate::web_host_routes::context_provider(&input.target, &input.model);
-    let profile = (policy.auto_compact_enabled || policy.auto_clear_enabled
-        || policy.auto_restore_enabled || protected_history)
-        .then(|| registry.list())
-        .transpose()
+    let profile = registry.list()
         .map_err(|_| error(503, "registry_unavailable"))?
-        .and_then(|models| {
-            models.into_iter()
-                .find(|m| m.provider_id == provider && m.model_id == input.model)
-        });
+        .into_iter()
+        .find(|m| m.provider_id == provider && m.model_id == input.model);
     let registered = profile.as_ref().and_then(|m| m.capabilities.context_window_tokens);
     let capacity = match (input.model_max_tokens, registered) {
         (Some(requested), Some(limit)) => requested.min(limit),

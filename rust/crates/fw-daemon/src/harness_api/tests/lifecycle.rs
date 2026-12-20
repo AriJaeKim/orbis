@@ -351,7 +351,7 @@ fn registry_recommendation_respects_provider_and_manual_policy() {
     }
     let mut input: PromptBody = serde_json::from_slice(&body(8500)).unwrap();
     let resolve = |p: &ContextPolicy, i: &PromptBody| {
-        context::resolve_policy(p, i, false, &store.registry).unwrap()
+        context::resolve_policy(p, i, &store.registry).unwrap()
             .0
             .auto_compact_threshold_tokens
     };
@@ -666,6 +666,17 @@ fn native_restore_trims_nonempty_history_and_clamps_inflated_window() {
     assert_eq!(post().status, 413);
     assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
     save("saved progress");
+    let revision = store.thread_profile(&key).unwrap().revision;
+    for status in [413, 503] {
+        let refused = spawn_upstream(Upstream::Reply { status, body: "{}".into() });
+        let rejecting = Arc::new(HarnessService::from_config(config_for(&refused.base_url, IO_TIMEOUT)));
+        let response = post_with_sessions(&rejecting, Some(&sessions), request.as_bytes());
+        assert_eq!(response.status, if status == 413 { 413 } else { 502 });
+        assert!(upstream_messages(&refused, 0).iter().any(|m| m["content"].as_str().unwrap().contains("saved progress")));
+        let profile = store.thread_profile(&key).unwrap();
+        assert_eq!(profile.revision, revision);
+        assert!(profile.runtime.restored_bookmark_sha.is_none() && profile.runtime.last_restore_sha.is_none());
+    }
     action(post());
     let messages = upstream_messages(&upstream, 0);
     assert!(messages.iter().any(|m| m["content"] == "latest question"));

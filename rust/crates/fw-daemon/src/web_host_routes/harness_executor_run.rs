@@ -107,6 +107,8 @@ impl HarnessPromptExecutor {
                     return Err(PromptError::ForbiddenModel("forbidden model".into()));
                 }
 
+                let candidate = request.for_endpoint(auto_policy, &request.provider, &model)?;
+                let request = candidate.as_ref();
                 let local_qwen = crate::native_harness::qwen::applies(
                     &request.provider, &target.provider_target(&model), target.canonical_model(),
                 );
@@ -236,8 +238,9 @@ impl HarnessPromptExecutor {
                         ),
                     );
                 }
-                if local_qwen && let Some(status) = parsed["error"]["upstream_status"].as_u64()
+                if let Some(status) = parsed["error"]["upstream_status"].as_u64()
                     .and_then(|n| u16::try_from(n).ok())
+                    .filter(|status| local_qwen || *status == 413)
                 {
                     return Err(loopback_text::classify(NativeHarnessError::HttpStatus {
                         status, message: String::new(),

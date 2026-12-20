@@ -354,6 +354,11 @@ impl ThreadStore {
             && self.load_bookmark_locked(&key)?.as_ref().map(|v| &v.bookmark.content_sha256) != Some(sha) {
             return Err(StoreError::HistoryChanged);
         }
+        // A native restore-only preflight validates the snapshot without
+        // advancing the profile revision before transport succeeds.
+        if user_turn.is_none() && compact.is_none() && !rearm && restore_sha.is_none() {
+            return Ok(());
+        }
         let user_id = user_turn.as_ref().map(|user| user.id.clone());
         let publish = || {
             self.edit_profile_locked(&key, now, |p| {

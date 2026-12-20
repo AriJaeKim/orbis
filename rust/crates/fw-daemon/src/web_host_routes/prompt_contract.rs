@@ -182,6 +182,7 @@ impl std::error::Error for PromptError {}
 /// Fixed, prompt-free text for retry trace events (never raw provider stderr).
 pub(super) fn retry_trace_detail(err: &PromptError) -> String {
     match err {
+        PromptError::InvalidInput(msg) if msg == "protected_context_too_large" => msg.clone(),
         PromptError::InvalidInput(msg) if msg == "prompt_interrupted" => {
             "prompt_interrupted: The prompt was interrupted.".to_owned()
         }

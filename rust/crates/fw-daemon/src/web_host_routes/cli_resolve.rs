@@ -220,7 +220,7 @@ pub(crate) fn resolve_cli_target(
     None
 }
 
-pub(super) const AGY_DEFAULT_MODEL: &str = "gemini-4-neon";
+pub(crate) const AGY_DEFAULT_MODEL: &str = "gemini-4-neon";
 pub(super) const AGY_PRINT_TIMEOUT_MARGIN_SECS: u64 = 8;
 pub(super) const AGY_MIN_PRINT_TIMEOUT_SECS: u64 = 10;
 

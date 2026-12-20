@@ -64,8 +64,7 @@ pub(crate) fn dispatch_auto(
         disable_provider_in_map(&mut remaining_providers, "bonsai");
     }
 
-    // Explicit dispatches never enter this chain. Auto can start on a named local model.
-    let local_hint = is_local_provider(&initial_request.provider) || initial_request.provider == COLAB_PROVIDER;
+    let mut capacity_refused = false;
     let mut tried_loopback = initial_request.provider == "auto";
     let mut task_fallback_exhausted = ctx.task_rule.is_none();
     let mut current_req = initial_request.clone();
@@ -203,7 +202,7 @@ pub(crate) fn dispatch_auto(
             // A tool denial must not be retried through a different provider.
             Err(err) if matches!(&err, PromptError::ForbiddenModel(_))
                 || matches!(&err, PromptError::InvalidInput(code)
-                    if code != "protected_context_too_large" || (current_req.provider != "auto" && !(local_hint && attempt_num == 1)))
+                    if code != "protected_context_too_large")
                 || matches!(&err, PromptError::Backend(code) if code == AGY_NEEDS_PERMISSION)
                 || steered =>
             {
@@ -256,6 +255,8 @@ pub(crate) fn dispatch_auto(
                     store.record_attempt(pid, rec.clone());
                 }
                 attempts.push(rec);
+                let oversized = matches!(&err, PromptError::InvalidInput(code) if code == "protected_context_too_large");
+                capacity_refused |= oversized;
                 last_err = Some(err.clone());
                 only_unavailable &= matches!(err, PromptError::Unavailable(_));
                 if !store.replay_safe(pid) || (ctx.scheduled_auto && !schedule_can_fail_over(&err)) {
@@ -275,7 +276,6 @@ pub(crate) fn dispatch_auto(
 
                 let current_is_cloud =
                     AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
-                let oversized = matches!(&err, PromptError::InvalidInput(code) if code == "protected_context_too_large");
                 let retry_model = if oversized { None } else { loopback_model_override(&ctx.requested_model) };
                 let cloud_first = current_is_cloud && match &err {
                     PromptError::QuotaExhausted(_) => true,
@@ -461,6 +461,8 @@ pub(crate) fn dispatch_auto(
 
     let final_err = if matches!(last_err, Some(PromptError::ForbiddenModel(_))) {
         last_err.expect("forbidden model checked")
+    } else if capacity_refused && matches!(last_err, Some(PromptError::Unavailable(_) | PromptError::InvalidInput(_))) {
+        PromptError::InvalidInput("protected_context_too_large".into())
     } else if ctx.has_image {
         vision_unavailable()
     } else {

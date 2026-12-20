@@ -12,7 +12,24 @@ pub(crate) struct RestoreSource {
 }
 
 impl ResolvedPromptRequest {
-    pub(in crate::web_host_routes) fn fit_loopback(
+    /// A named native target and a pooled endpoint must check the same concrete model.
+    pub(in crate::web_host_routes) fn for_endpoint(
+        &self,
+        policy: Option<&AutoRoutePolicy>,
+        provider: &str,
+        model: &str,
+    ) -> Result<std::borrow::Cow<'_, Self>, PromptError> {
+        let Some(policy) = policy else { return Ok(std::borrow::Cow::Borrowed(self)) };
+        let key = context_provider(provider, model);
+        let window = policy.restore_windows.get(&(key.to_owned(), model.to_owned()))
+            .copied().or(policy.unregistered_window);
+        let Some(window) = window else { return Ok(std::borrow::Cow::Borrowed(self)) };
+        let mut candidate = self.clone();
+        candidate.fit_loopback(window, &policy.loopback_history)?;
+        Ok(std::borrow::Cow::Owned(candidate))
+    }
+
+    fn fit_loopback(
         &mut self,
         window: u64,
         plan: &LoopbackHistory,

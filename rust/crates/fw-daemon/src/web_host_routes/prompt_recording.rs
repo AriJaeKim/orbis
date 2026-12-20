@@ -25,7 +25,8 @@ pub(super) fn record_prompt<'a>(
     let hinted = classified || (explicit.is_none() && deferred.is_some()
         && (is_local_provider(&resolved.provider) || resolved.provider == COLAB_PROVIDER));
     let single_target = explicit.is_some() && !classified
-        && !matches!(resolved.provider.as_str(), "local" | "colab");
+        && (!matches!(resolved.provider.as_str(), "local" | "colab")
+            || resolved.model.as_deref().is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case("auto")));
     // Finish assembly inside the pre-write hook, before either log can persist the turn.
     let prepare = |resolved: &mut ResolvedPromptRequest,
                    generation,
@@ -124,18 +125,9 @@ pub(super) fn record_prompt<'a>(
                     // Placement may send only the raw task, or late model validation may fail.
                     // Keep compaction and the user write atomic while deferring the
                     // restore receipt until admission with the protected history.
-                    if deferred.is_some()
-                        && let Some(crate::harness_api::Pending::Clear(plan)) = &mut pending
-                    {
-                        plan.defer_restore = true;
-                    }
-                    if let Some(slot) = deferred.as_deref_mut()
-                        && let Some(crate::harness_api::Pending::Projection {
-                            restore_receipt, compact, rearm, ..
-                        }) = &mut pending
-                    {
-                        *slot = restore_receipt.take();
-                        if compact.is_none() && !*rearm {
+                    if let (Some(slot), Some(plan)) = (deferred.as_deref_mut(), &mut pending) {
+                        *slot = plan.defer_receipt();
+                        if matches!(plan, crate::harness_api::Pending::Projection { compact: None, rearm: false, .. }) {
                             return Ok(None);
                         }
                     }

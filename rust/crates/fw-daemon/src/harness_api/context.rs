@@ -8,7 +8,7 @@ mod receipts;
 mod restore_tests;
 use crate::context_policy::*;
 use crate::threads::{PendingClear, ThreadStore};
-pub(crate) use lifecycle::Pending;
+pub(crate) use lifecycle::{NativePlan, Pending};
 
 pub(super) struct Assembly {
     pub messages: Vec<ChatMessage>,
@@ -178,8 +178,7 @@ fn assemble_for_provider(
         remaining_history_bytes = remaining_history_bytes.checked_sub(text.len() + usize::from(handoff_active))
             .ok_or_else(|| error(413, "protected_context_too_large"))?;
     }
-    let protected = eligible[..history_len].iter().any(|(_, protected, _)| *protected);
-    let (effective, capacity) = resolve_policy(&inherited, input, protected, &store.registry)?;
+    let (effective, capacity) = resolve_policy(&inherited, input, &store.registry)?;
     let window = effective.effective_window_tokens(capacity).unwrap_or(capacity).min(capacity);
     use crate::handoff_budget::estimate_text_tokens;
     let restore_tokens = restore.as_deref().map_or(0, estimate_text_tokens);
@@ -410,7 +409,6 @@ fn assemble_for_provider(
     });
     // Native calls have no later placement step. Web fallback still needs the
     // untrimmed suffix to decide whether to substitute the verified bookmark.
-    let native_protected = !input.recorded_web && protected;
     let has_handoff = handoff_active || clear.is_some();
     if has_handoff && let Some((message, _, _)) = eligible.first_mut() {
         message.verified_handoff = true;
@@ -432,6 +430,7 @@ fn assemble_for_provider(
             .filter_map(|((msg, _, _), keep)| keep.then_some(msg)),
     );
     messages.extend(lookup);
+    let native_protected = !input.recorded_web && messages.iter().any(ChatMessage::protected);
     let restore_receipt = restore_sha.map(|sha| (sha, window));
     if native_protected || clear.is_some() || restore_receipt.is_some() {
         let limit = clear.as_ref().map_or(window, |plan| plan.window_tokens);

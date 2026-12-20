@@ -6,6 +6,26 @@ use crate::threads::{
 use chrono::{DateTime, Utc};
 use fw_contract::thread_lifecycle::{ThreadLifecycleDecision, ThreadLifecycleObservation};
 
+pub(crate) struct NativePlan(pub Arc<Mutex<ThreadStore>>, pub String, pub Pending);
+
+impl NativePlan {
+    /// Validate and commit lifecycle changes before I/O, without holding the lock
+    /// across transport. Only the matching digest may be confirmed on success.
+    pub(crate) fn begin(self) -> Result<impl FnOnce(), Response> {
+        let Self(store, id, mut plan) = self;
+        let receipt = plan.defer_receipt();
+        let cleared = {
+            let guard = store.lock().map_err(|_| error(500, "threads_unavailable"))?;
+            plan.commit_with_user(&guard, None)?
+        };
+        Ok(move || {
+            if let Some((sha, _)) = receipt.or(cleared) {
+                crate::http::confirm_restore(&store, &id, &sha, Utc::now());
+            }
+        })
+    }
+}
+
 pub(crate) enum Pending {
     Clear(Box<PendingClear>),
     Projection {
@@ -22,6 +42,18 @@ pub(crate) enum Pending {
 }
 
 impl Pending {
+    /// A clear produces its digest during commit. A projection already has it.
+    pub(crate) fn defer_receipt(&mut self) -> Option<(String, u64)> {
+        match self {
+            Self::Clear(plan) => {
+                plan.defer_restore = true;
+                None
+            }
+            Self::Projection { restore_receipt, .. } => restore_receipt.take(),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn commit(self, store: &ThreadStore) -> Result<(), Response> {
         self.commit_with_user(store, None).map(|_| ())
     }

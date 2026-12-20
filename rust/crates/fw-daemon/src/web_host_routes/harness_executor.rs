@@ -95,7 +95,7 @@ pub(crate) fn is_qwen_model(model: Option<&str>) -> bool {
 pub(crate) fn context_provider<'a>(provider: &'a str, model: &str) -> &'a str {
     match provider {
         "local" | "bonsai" if is_qwen_model(Some(model)) => "qwen4",
-        "local" if infer_provider_from_model(model) == Some("bonsai") => "bonsai",
+        "local" | "qwen4" if infer_provider_from_model(model) == Some("bonsai") => "bonsai",
         _ => crate::model_registry::catalog_provider(provider),
     }
 }
