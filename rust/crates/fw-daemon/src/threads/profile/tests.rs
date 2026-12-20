@@ -1,0 +1,189 @@
+use super::*;
+use crate::storage::tests::{RedirectGuard, TempDir};
+use serde_json::{Value, json};
+use std::fs;
+
+fn patch(value: Value) -> ThreadProfilePatch {
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn surfaces_are_distinct_and_native_validation_stays_strict() {
+    let id = ThreadKey::parse("abc").unwrap();
+    assert_eq!(id, ThreadKey::parse("orbis:abc").unwrap());
+    assert_eq!(id.storage_key(), "orbis-ba7816bf8f01cfea");
+    assert_eq!(
+        ThreadKey::parse("t3:abc").unwrap().storage_key(),
+        "t3-ba7816bf8f01cfea"
+    );
+    assert!(ThreadKey::parse("t3:thread:example").is_ok());
+    for bad in [
+        "",
+        "orbis:",
+        "t3:",
+        "t3:a/b",
+        "orbis:CON",
+        "t3:a%3Ab",
+        "mcp:launch:a",
+        "orbis:a:b",
+        &"a".repeat(65),
+    ] {
+        assert!(ThreadKey::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn sparse_settings_and_runtime_survive_reopen_and_independent_writers() {
+    let dir = TempDir::new("profile-reopen");
+    let now = Utc::now();
+    for raw in ["main-console", &format!("t3:mcp:launch:{}", "a".repeat(64))] {
+        let key = ThreadKey::parse(raw).unwrap();
+        let store = ThreadStore::open(dir.path()).unwrap();
+        let other = ThreadStore::open(dir.path()).unwrap();
+        let path = dir.path().join("notes.md");
+        let p = store
+            .patch_thread_profile(
+                &key,
+                patch(json!({
+                    "overrides":{"auto_compact_enabled":false,"custom_bookmark_md_path": path},
+                    "bindings":{"branch":"demo","failover_opt_in":false}
+                })),
+                now,
+            )
+            .unwrap();
+        assert_eq!(p.revision, 1);
+        other
+            .update_thread_runtime(&key, now, |runtime| {
+                runtime.hysteresis_armed = false;
+                runtime.observed_tokens = Some(42);
+                runtime.token_source = TokenSource::Reported;
+                runtime.last_bookmark = Some(now);
+            })
+            .unwrap();
+        let global = ContextPolicy {
+            auto_compact_enabled: true,
+            auto_restore_enabled: true,
+            auto_compact_threshold_pct: 77,
+            ..Default::default()
+        };
+        store.set_context_policy(global.clone()).unwrap();
+        drop(store);
+        drop(other);
+        let store = ThreadStore::open(dir.path()).unwrap();
+        let p = store.thread_profile(&key).unwrap();
+        assert_eq!(p.revision, 2);
+        assert_eq!(p.thread_key, key.as_str());
+        assert_eq!(p.runtime.last_bookmark, Some(now));
+        assert!(!p.runtime.hysteresis_armed);
+        let resolved = effective_policy(&global, Some(&p));
+        assert_eq!(
+            resolved.overridden_fields,
+            ["auto_compact_enabled", "custom_bookmark_md_path"]
+        );
+        assert!(!resolved.effective_policy.auto_compact_enabled);
+        assert!(resolved.effective_policy.auto_restore_enabled);
+        assert_eq!(resolved.effective_policy.auto_compact_threshold_pct, 77);
+        let reset = store
+            .patch_thread_profile(&key, patch(json!({"overrides":null})), now)
+            .unwrap();
+        assert_eq!(reset.revision, 3);
+        assert_eq!(reset.runtime, p.runtime);
+        assert_eq!(reset.bindings, p.bindings);
+        assert_eq!(
+            effective_policy(&global, Some(&reset)).effective_policy,
+            global
+        );
+    }
+}
+
+#[test]
+fn collision_unknown_fields_and_exhausted_revisions_cannot_be_overwritten() {
+    let dir = TempDir::new("profile-collision");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let key = ThreadKey::parse("t3:thread:demo").unwrap();
+    let profile = store
+        .update_thread_runtime(&key, Utc::now(), |_| {})
+        .unwrap();
+    let path = store.profile_path(&key);
+    for (field, value) in [
+        ("thread_key", json!("orbis:demo")),
+        ("unknown", json!(true)),
+        ("schema_version", json!(2)),
+        ("revision", json!(u64::MAX)),
+        ("runtime", json!({"unknown":true})),
+        ("overrides", json!({"forged":true})),
+    ] {
+        let mut bad = json!(profile);
+        bad[field] = value;
+        let bytes = serde_json::to_vec(&bad).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        if field != "revision" {
+            assert!(store.thread_profile(&key).is_err());
+        }
+        assert!(
+            store
+                .update_thread_runtime(&key, Utc::now(), |_| {})
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn redirects_and_unsafe_bookmarks_are_rejected_before_writing() {
+    let dir = TempDir::new("profile-paths");
+    let target = TempDir::new("profile-target");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let link = dir.path().join("sessions").join("profiles");
+    let _guard = RedirectGuard::new(link, target.path());
+    let key = ThreadKey::parse("main-console").unwrap();
+    assert!(store.thread_profile(&key).is_err());
+    assert!(
+        store
+            .update_thread_runtime(&key, Utc::now(), |_| {})
+            .is_err()
+    );
+    assert!(validate_bookmark_path("relative.md").is_err());
+    for name in [
+        "sessions/profiles/b.md",
+        "sessions/../b.md",
+        "not.txt",
+        "Ariex/b.md",
+        "HeavyPlayToys/b.md",
+        "ASDF/b.md",
+        "other/b.md",
+        "Other./b.md",
+        "aux.md",
+        "b:stream.md",
+    ] {
+        assert!(
+            validate_bookmark_path(dir.path().join(name).to_str().unwrap()).is_err(),
+            "{name}"
+        );
+    }
+    assert_eq!(fs::read_dir(target.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn runtime_receipts_survive_global_policy_drift() {
+    let dir = TempDir::new("profile-drift");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let key = ThreadKey::parse("drift").unwrap();
+    let now = Utc::now();
+    let settings = || patch(json!({"overrides": {"compact_rearm_pct": 70}}));
+    store.patch_thread_profile(&key, settings(), now).unwrap();
+    store
+        .set_context_policy(ContextPolicy {
+            auto_compact_threshold_pct: 65,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(store.patch_thread_profile(&key, settings(), now).is_err());
+    store
+        .update_thread_runtime(&key, now, |r| r.last_bookmark = Some(now))
+        .unwrap();
+    let saved = store.thread_profile(&key).unwrap();
+    assert_eq!(saved.revision, 2);
+    assert_eq!(saved.overrides.compact_rearm_pct, Some(70));
+    assert_eq!(saved.runtime.last_bookmark, Some(now));
+}

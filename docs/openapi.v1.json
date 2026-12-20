@@ -217,6 +217,32 @@
         ],
         "type": "string"
       },
+      "AutoClearTrigger": {
+        "oneOf": [
+          {
+            "enum": [
+              "after_task_handoff",
+              "at_95_full",
+              "manual_only"
+            ],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "after_idle_minutes": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "after_idle_minutes"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "BacklogClosed": {
         "properties": {
           "id": {
@@ -484,6 +510,82 @@
           "items",
           "counts"
         ],
+        "type": "object"
+      },
+      "BindingPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "branch": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failover_opt_in": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "mcp_profile": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ml_claude_excluded": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "project_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "review_panel": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "skills_profile": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_root": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worktree_path": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "CapabilityGrant": {
@@ -1935,6 +2037,106 @@
             "type": "object"
           }
         ]
+      },
+      "OverridePatch": {
+        "additionalProperties": false,
+        "properties": {
+          "auto_bookmark_enabled": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "auto_clear_enabled": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "auto_clear_threshold_pct": {
+            "default": null,
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "auto_clear_threshold_tokens": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "auto_clear_trigger": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AutoClearTrigger"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "auto_compact_enabled": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "auto_compact_threshold_pct": {
+            "default": null,
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "auto_compact_threshold_tokens": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "auto_restore_enabled": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "compact_rearm_pct": {
+            "default": null,
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "custom_bookmark_md_path": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
       },
       "PaceModel": {
         "properties": {
@@ -5299,6 +5501,72 @@
         ],
         "type": "object"
       },
+      "ThreadBindings": {
+        "additionalProperties": false,
+        "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failover_opt_in": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "mcp_profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ml_claude_excluded": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "review_panel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "skills_profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_root": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worktree_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "ThreadClearEvent": {
         "properties": {
           "cleared_at": {
@@ -5335,6 +5603,45 @@
         "required": [
           "schema_version",
           "ok"
+        ],
+        "type": "object"
+      },
+      "ThreadHealthResponse": {
+        "properties": {
+          "effective_policy": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "runtime": {
+            "$ref": "#/components/schemas/ThreadRuntime"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_key": {
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "schema_version",
+          "revision",
+          "thread_key",
+          "effective_policy",
+          "runtime",
+          "warnings"
         ],
         "type": "object"
       },
@@ -5622,6 +5929,95 @@
         ],
         "type": "object"
       },
+      "ThreadOverrides": {
+        "additionalProperties": false,
+        "properties": {
+          "auto_bookmark_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "auto_clear_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "auto_clear_threshold_pct": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "auto_clear_threshold_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "auto_clear_trigger": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AutoClearTrigger"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "auto_compact_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "auto_compact_threshold_pct": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "auto_compact_threshold_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "auto_restore_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "compact_rearm_pct": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "custom_bookmark_md_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "ThreadPatch": {
         "additionalProperties": false,
         "properties": {
@@ -5673,6 +6069,86 @@
         "required": [
           "schema_version",
           "thread"
+        ],
+        "type": "object"
+      },
+      "ThreadProfilePatch": {
+        "additionalProperties": false,
+        "minProperties": 1,
+        "properties": {
+          "bindings": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BindingPatch"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "overrides": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OverridePatch"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ThreadProfileResponse": {
+        "properties": {
+          "bindings": {
+            "$ref": "#/components/schemas/ThreadBindings"
+          },
+          "effective_policy": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "overridden_fields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "overrides": {
+            "$ref": "#/components/schemas/ThreadOverrides"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "runtime": {
+            "$ref": "#/components/schemas/ThreadRuntime"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_key": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "schema_version",
+          "revision",
+          "thread_key",
+          "overrides",
+          "bindings",
+          "effective_policy",
+          "overridden_fields",
+          "runtime"
         ],
         "type": "object"
       },
@@ -6011,6 +6487,75 @@
         "required": [
           "schema_version",
           "thread"
+        ],
+        "type": "object"
+      },
+      "ThreadRuntime": {
+        "additionalProperties": false,
+        "properties": {
+          "hysteresis_armed": {
+            "type": "boolean"
+          },
+          "last_bookmark": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_clear": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_clear_blocked_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_compact": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_restore": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observed_context_pct": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "observed_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "restored_bookmark_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "token_source": {
+            "$ref": "#/components/schemas/TokenSource"
+          }
+        },
+        "required": [
+          "hysteresis_armed",
+          "token_source"
         ],
         "type": "object"
       },
@@ -6434,6 +6979,14 @@
           "auto_routing_models"
         ],
         "type": "object"
+      },
+      "TokenSource": {
+        "enum": [
+          "reported",
+          "estimated",
+          "unknown"
+        ],
+        "type": "string"
       },
       "TurnDependency": {
         "description": "One durable dependency row. `status` already reflects reconciliation: a pending\nchild whose thread was interrupted, or one past the bounded wait, reads `lost`.",
@@ -10902,6 +11455,56 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/threads/{id}/health": {
+      "get": {
+        "description": "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadHealthResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Read thread lifecycle health",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/threads/{id}/interrupt": {
       "post": {
         "parameters": [
@@ -11047,6 +11650,114 @@
           }
         ],
         "summary": "Append a message and return the thread or a receipt",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/threads/{id}/profile": {
+      "get": {
+        "description": "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadProfileResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Read thread settings, effective policy and runtime",
+        "x-audience": "Ui"
+      },
+      "patch": {
+        "description": "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThreadProfilePatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadProfileResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Merge thread settings. Null restores inheritance",
         "x-audience": "Ui"
       }
     },

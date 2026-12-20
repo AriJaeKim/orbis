@@ -10,6 +10,7 @@ use child_links::{ThreadEntry, ThreadPage, child_links};
 mod delegate_tests;
 
 mod thread_summary;
+mod profile;
 
 #[cfg(test)]
 mod receipt_tests;
@@ -108,6 +109,10 @@ pub(super) fn respond_session(
                 Ok(thread) => json_response(201, &json!({"schema_version": SCHEMA_VERSION, "thread": thread})),
                 Err(err) => map_service_error(err.into()),
             }
+        }
+        (Resource::ThreadProfile(id), "GET" | "HEAD" | "PATCH")
+        | (Resource::ThreadHealth(id), "GET" | "HEAD") => {
+            profile::respond(svc, id, head, matches!(res, Resource::ThreadHealth(_)), now)
         }
         (Resource::ThreadClear(id), "POST") => {
             if validate_id(id).is_err() {

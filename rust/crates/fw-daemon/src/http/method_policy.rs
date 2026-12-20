@@ -52,6 +52,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::TurnSettlement
         | Resource::ThreadOutput
         | Resource::ThreadTail(_)
+        | Resource::ThreadHealth(_)
         | Resource::LocalLlmStatus
         | Resource::WorkspaceTree
         | Resource::LocalMedia
@@ -82,6 +83,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         }
         Resource::Backlog | Resource::FeatureRequests => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::AdHocThreads => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::ThreadProfile(_) => matches!(method, "GET" | "HEAD" | "PATCH"),
         Resource::Thread(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::AdHocThread(_) => matches!(method, "GET" | "HEAD" | "DELETE"),
         Resource::CustomScripts => matches!(method, "GET" | "HEAD" | "POST"),

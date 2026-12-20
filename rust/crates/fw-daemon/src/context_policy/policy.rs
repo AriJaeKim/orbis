@@ -12,6 +12,12 @@ pub struct ContextPolicy {
     pub auto_compact_threshold_pct: u8,
     pub auto_clear_enabled: bool,
     pub auto_clear_trigger: AutoClearTrigger,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_bookmark_enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_restore_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_bookmark_md_path: Option<String>,
     /// None selects the model's maximum.
     pub context_window_k_tokens: Option<u32>,
     /// Optional lower hysteresis watermark (`30..auto_compact_threshold_pct`).
@@ -126,15 +132,7 @@ pub enum ContextEffort {
     Max,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AutoClearTrigger {
-    AfterTaskHandoff,
-    #[serde(rename = "at_95_full")]
-    At95PctFull,
-    AfterIdleMinutes(u32),
-    ManualOnly,
-}
+pub use fw_contract::thread_profile::AutoClearTrigger;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextAction {
@@ -150,6 +148,9 @@ impl Default for ContextPolicy {
             auto_compact_threshold_pct: DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
             auto_clear_enabled: false,
             auto_clear_trigger: AutoClearTrigger::AfterTaskHandoff,
+            auto_bookmark_enabled: false,
+            auto_restore_enabled: false,
+            custom_bookmark_md_path: None,
             context_window_k_tokens: None,
             compact_rearm_pct: None,
             compaction_model: None,
@@ -243,6 +244,9 @@ impl ContextPolicy {
             })
         {
             return Err("threshold must be 50..=95 percent and window must be 8..=2000 K tokens");
+        }
+        if let Some(path) = &self.custom_bookmark_md_path {
+            crate::threads::profile::validate_bookmark_path(path)?;
         }
         if self.auto_clear_trigger == AutoClearTrigger::AfterIdleMinutes(0) {
             return Err("idle trigger must allow at least one minute");

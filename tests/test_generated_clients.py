@@ -76,6 +76,8 @@ AUDITED_ROUTES = {
     "/v1/integrations/t3/threads/{id}/send": {"POST"},
     "/v1/integrations/t3/outputs": {"GET"},
     "/v1/integrations/t3/attachments/{id}": {"GET"},
+    "/v1/threads/{id}/profile": {"GET", "PATCH"},
+    "/v1/threads/{id}/health": {"GET"},
     "/v1/threads/{id}/messages": {"POST"},
     "/v1/threads/{id}/interrupt": {"POST"},
     "/v1/thread-output": {"GET"},
@@ -232,6 +234,11 @@ class GeneratedClients(unittest.TestCase):
             const routes = mod.V1_ROUTES;
             const route = mod.v1Route;
             const t3 = "/v1/integrations/t3/threads/";
+            for (const op of ["getThreadsIdProfile", "patchThreadsIdProfile", "getThreadsIdHealth"]) {
+                const raw = "t3:mcp:launch:" + "a".repeat(64);
+                if (route(op, raw) !== routes[op].replace("{id}", encodeURIComponent(raw)))
+                    throw new Error("thread key encoding");
+            }
             const expand = "getIntegrationsT3ThreadsIdMessagesMessageId";
             if (route(expand, "mcp:launch:1", "turn%3A2") !== t3 + "mcp%3Alaunch%3A1/messages/turn%253A2")
                 throw new Error("T3 IDs must be encoded exactly once");
@@ -430,6 +437,9 @@ class GeneratedClients(unittest.TestCase):
                     }
                     const client = mod.V1_CLIENT;
                     const pathOnly = async (_, path) => path;
+                    const profile = await client.patchThreadsIdProfile(pathOnly, "t3:thread:one");
+                    if (profile !== "/v1/threads/t3%3Athread%3Aone/profile")
+                        throw new Error("profile key encoding");
                     const output = await client.getThreadOutput(pathOnly, "mcp:launch:abc_123-v1.0");
                     if (output !== "/v1/thread-output?id=mcp%3Alaunch%3Aabc_123-v1.0")
                         throw new Error("thread output encoding");

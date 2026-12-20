@@ -529,7 +529,14 @@ pub fn describe(
     operation: &mut BTreeMap<&str, Value>,
     schemas: &mut SchemaGenerator,
 ) {
+    use crate::thread_profile::*;
     let (request, response) = match (route.method, route.path) {
+        ("GET", PROFILE) => (None, content::<ThreadProfileResponse>(schemas)),
+        ("PATCH", PROFILE) => (
+            Some(content::<ThreadProfilePatch>(schemas)),
+            content::<ThreadProfileResponse>(schemas),
+        ),
+        ("GET", HEALTH) => (None, content::<ThreadHealthResponse>(schemas)),
         ("GET", THREAD_OUTPUT) => (None, content::<ThreadOutputResponse>(schemas)),
         ("GET", "/v1/threads") => (None, content::<ThreadListResponse>(schemas)),
         ("GET", "/v1/threads/{id}") => {
@@ -565,6 +572,9 @@ pub fn describe(
         }
         _ => return,
     };
+    if matches!(route.path, PROFILE | HEALTH) {
+        operation.insert("description", "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.".into());
+    }
     if route.method == "GET" || route.path == T3_SEND {
         thread_parameters(route.path, operation);
     }
