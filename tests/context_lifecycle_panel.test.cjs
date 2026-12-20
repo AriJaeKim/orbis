@@ -978,9 +978,8 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   pSha = "sha-ext"; failR31Health = true; const r31Num = findAll(r31.forms[1], n => n.name === "auto_compact_threshold_pct")[0];
   r31Num.value = "75"; r31Num.listeners.input(); r31.forms[1].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.equal(r31Copy.disabled, true); assert.equal(r31Rest.disabled, true);
-  let releaseClear; clearGate = new Promise(r => { releaseClear = r; }); lastMsgInp.value = "m-9"; handoffInp.value = "Done 3";
-  bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
-  bmPanel.window.__fwActiveChatThreadId = "orbis:thr-b"; releaseClear(); clearGate = null; await new Promise(r => setImmediate(r));
+  let releaseClear; clearGate = new Promise(r => { releaseClear = r; }); lastMsgInp.value = "m-9"; handoffInp.value = "Done 3"; bmPanel.forms[4].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r)); bmPanel.window.__fwActiveChatThreadId = "orbis:thr-b"; releaseClear(); clearGate = null; await new Promise(r => setImmediate(r));
   assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b"); await bmPanel.refresh(); assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
   let relReset, reset409 = true, resetLoads = 0; const pSeq = await openPanel(async (p, m) => {
     if (m === "PATCH") { await new Promise(r => { relReset = r; }); reset409 = false; return baseProfile("orbis:thr-seq"); }
@@ -990,11 +989,12 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   await assert.rejects(() => pSeq.refresh(), /HTTP 409/); pSeq.findAll(n => n.textContent === "Reset overrides")[0].click(); await new Promise(r => setImmediate(r));
   reset409 = false; await pSeq.refresh(); const seqSum = findAll(pSeq.forms[3], n => n.tag === "textarea")[0], loadsBefore = resetLoads;
   seqSum.value = "Keep draft"; seqSum.listeners.input(); relReset(); await new Promise(r => setImmediate(r)); assert.equal(seqSum.value, "Keep draft"); assert.equal(resetLoads, loadsBefore);
-  bmPanel.window.__fwActiveChatThreadId = "orbis:thr-c"; bmPanel.findAll(n => n.name === "thread_key")[0].value = "orbis:thr-b";
-  bmPanel.forms[0].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
-  assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b"); await bmPanel.refresh(); assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
-  const mismatched = await openPanel(p => p.endsWith("/profile") ? baseProfile("orbis:thr-a")
+  reset409 = true; await assert.rejects(() => pSeq.refresh(), /HTTP 409/); assert.equal(seqSum.value, "Keep draft");
+  assert.equal(pSeq.findAll(n => n.textContent === "Save profile")[0].disabled, true); assert.equal(pSeq.findAll(n => n.textContent === "Reset overrides")[0].disabled, false);
+  bmPanel.window.__fwActiveChatThreadId = "orbis:thr-c"; bmPanel.findAll(n => n.name === "thread_key")[0].value = "orbis:thr-b"; bmPanel.forms[0].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r)); await bmPanel.refresh(); assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
+  const mis = await openPanel(p => p.endsWith("/profile") ? baseProfile("orbis:thr-a")
     : p.endsWith("/health") ? baseHealth("orbis:thr-a", {pct: 15}) : baseBookmark("orbis:thr-a", "sha-a"), {activeThreadId: "orbis:thr-b"});
-  await assert.rejects(() => mismatched.refresh(), /Invalid daemon lifecycle response/); assert.equal(mismatched.findAll(n => n.textContent === "Save profile")[0].disabled, true);
+  await assert.rejects(() => mis.refresh(), /Invalid daemon lifecycle response/); assert.equal(mis.findAll(n => n.textContent === "Save profile")[0].disabled, true);
   await assert.rejects(() => openPanel(() => [], {activeThreadId: "orbis:thr-b"}).then(p => p.refresh()), /Invalid daemon response/);
 });

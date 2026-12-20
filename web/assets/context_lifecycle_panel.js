@@ -378,8 +378,8 @@
         return "Loaded lifecycle state for " + targetKey;
       } catch (err) {
         if (seq === loadSeq && !fromForm && activeThreadId() !== liveActive) return loadAll({reset: true});
-        if (seq === loadSeq && !preserveDrafts) {
-          resetThreadState();
+        if (seq === loadSeq && (!preserveDrafts || isConflict(err))) {
+          if (!preserveDrafts) resetThreadState(); else { threadLoaded = false; setControlsDisabled(true); }
           if (isConflict(err)) {
             surfacePolicyError(err); canResetConflict = true; loadedKey = targetKey;
             resetBtn.disabled = !resetMatches();

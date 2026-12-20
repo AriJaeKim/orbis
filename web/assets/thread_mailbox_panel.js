@@ -375,7 +375,7 @@
       invalidateInbox("Active thread changed; reload mailbox messages.", true);
       return true;
     }
-    async function loadPage(reconcileTo = null, dSeq = dirSeq) {
+    async function loadPage(reconcileTo = null, claudeView = isClaudeBoundView()) {
       if (currentActiveThreadId() !== lastActiveThreadId) invalidateInbox(null, true);
       const gen = viewGen, active = lastActiveThreadId, reconcile = reconcileTo !== null;
       let nextSince = reconcile ? 0 : cursor, data = null, seenDisc = null, seenLatest = 0, retries = 0, pages = 0;
@@ -392,7 +392,7 @@
           if (!validPage(data, nextSince)) throw new Error("Invalid mailbox page");
           const disc = Number(data.discarded_through) || 0, latest = Number(data.latest_sequence) || 0;
           if (!reconcile && cursor > 0 && (disc > lastDiscarded || (lastLatest > 0 && latest !== lastLatest) || replyToInput.value.trim())) {
-            return await loadPage(data.next_since, dSeq);
+            return await loadPage(data.next_since, claudeView);
           }
           if (reconcile && pages > 0 && hasDrift(disc, latest)) {
             seenDisc = disc; seenLatest = latest;
@@ -422,7 +422,7 @@
       } catch (err) { invalidateInbox("Mailbox load failed; reload mailbox messages.", false); syncReplyTaint(); throw err; }
       if (reconcile) { inboxList.replaceChildren(); messageById.clear(); }
       for (const msg of collected) if (!messageById.has(msg.id)) inboxList.append(renderMessageRow(msg));
-      cursor = data.next_since; if (dirSeq === dSeq) renderedClaudeView = isClaudeBoundView();
+      cursor = data.next_since; renderedClaudeView = claudeView;
       lastDiscarded = Number(data.discarded_through) || 0; lastLatest = Number(data.latest_sequence) || 0;
       nextBtn.disabled = data.has_more !== true; syncReplyTaint();
       discardedNotice.hidden = !(lastDiscarded > 0);
