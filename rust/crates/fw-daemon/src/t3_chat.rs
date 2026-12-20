@@ -57,7 +57,6 @@ pub(crate) fn open(dir: &Path) -> rusqlite::Result<Connection> {
 }
 mod binding;
 pub(crate) use binding::thread_binding;
-use binding::binding as verified_binding_from_payload;
 
 fn rows(db: &Connection, sql: &str, args: impl rusqlite::Params) -> rusqlite::Result<Vec<Value>> {
     db.prepare(sql)?
@@ -187,7 +186,7 @@ fn list(db: &Connection, offset: u32) -> rusqlite::Result<Value> {
     for thread in &mut threads {
         if let Some(id) = thread["id"].as_str()
             && let Ok(raw) = binding_stmt.query_row([id], |row| row.get::<_, String>(0))
-            && let Some((provider, model)) = verified_binding_from_payload(&raw)
+            && let Some((provider, model)) = binding::binding(&raw)
         {
             thread["provider"] = Value::String(provider);
             thread["model"] = Value::String(model);
