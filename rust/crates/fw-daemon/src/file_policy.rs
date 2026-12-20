@@ -260,6 +260,19 @@ fn try_evaluate(path: &Path, p: &FilePolicy) -> io::Result<FileAccessDecision> {
     })
 }
 
+/// A policy replaced during a personal scan must not authorize disclosure.
+pub(crate) fn revision(dir: Option<&Path>) -> io::Result<Option<storage::FileStamp>> {
+    let Some(dir) = dir else { return Ok(None) };
+    storage::verify_dir_no_reparse(dir)?;
+    let path = dir.join(FILE);
+    if !storage::regular_exists_no_follow(&path)? {
+        return Ok(None);
+    }
+    storage::file_stamp(&path)
+        .map(Some)
+        .ok_or_else(|| storage::invalid("file policy changed during scan"))
+}
+
 pub(crate) fn load(dir: Option<&Path>) -> io::Result<FilePolicy> {
     let Some(dir) = dir else {
         return Ok(FilePolicy::default());

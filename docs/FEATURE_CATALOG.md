@@ -209,7 +209,7 @@ SQLite FTS5 supports lexical lookup.
 
 Hybrid RRF combines ranked results with compact int8 vector search.
 
-Hybrid retrieval searches conversations and the code index concurrently. Slow conversation scans yield to indexed results within the existing stage budget.
+**Hybrid retrieval** — Live & Wired. Conversations and the code index run concurrently. Timed-out workers signal cancellation. Repeated searches reuse verified conversation snippets and read-only SQLite queries until the underlying data changes. Each prompt applies the current visibility policy.
 
 Each project has a pinned **Orchestrator** thread. Project Prompter and Chat share its history on web, mobile and desktop.
 

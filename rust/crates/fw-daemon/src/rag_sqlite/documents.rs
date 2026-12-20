@@ -59,8 +59,8 @@ pub(crate) fn tree_search(
 ) -> Option<Vec<RawRagProbeHit>> {
     use crate::tree_index::{MAX_TREE_BYTES, MAX_TREE_HITS, TreeIndex};
     let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
-    let mut conn = open_readonly_sqlite(db, deadline)?;
-    let tx = conn.transaction().ok()?;
+    let mut lease = reader::checkout(db, deadline)?;
+    let tx = lease.reader().conn.transaction().ok()?;
     let Some(fts) = build_fts_queries(terms).1 else {
         return Some(Vec::new());
     };

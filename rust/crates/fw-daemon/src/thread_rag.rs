@@ -684,6 +684,9 @@ pub(crate) fn search_projected(
         // re-inject pre-clear history or an unverified snapshot into a new prompt.
         let Ok((history, _)) = thread.verified_history() else { continue };
         for msg in history {
+            if crate::dynamic_rag::cancel::cancelled() {
+                return Err("cancelled");
+            }
             if let Some(rf) = role_filter
                 && !msg.role.eq_ignore_ascii_case(rf)
             {

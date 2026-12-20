@@ -821,9 +821,6 @@
   "crates/fw-daemon/src/rag_sqlite/project_scope.rs": [
     "21013e11811704bfa9ec"
   ],
-  "crates/fw-daemon/src/rag_sqlite/read_cache.rs": [
-    "28f57507992c6eab4a28"
-  ],
   "crates/fw-daemon/src/rag_vector_provider.rs": [
     "9f0449d2560dbeb42584",
     "f43fce5a7df41c644c8f"

@@ -11,12 +11,16 @@ use std::{
 
 const MAX_REVISIONS: usize = 4096;
 const MAX_HOT_LOGS: usize = 8;
+// Searching more than eight conversations in order would evict every log
+// before reuse. Keep the same byte and message ceilings for the RAG store.
+const MAX_SEARCH_LOGS: usize = 256;
 const MAX_HOT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_HOT_MESSAGES: usize = 32_768;
 
 pub(super) type LogCache = Arc<Mutex<Cache>>;
 #[derive(Default)]
 pub(super) struct Cache {
+    search: bool,
     revisions: HashMap<String, Revision>,
     hot: std::collections::VecDeque<(String, Hot)>,
     #[cfg(test)]
@@ -37,6 +41,7 @@ struct Revision {
     digest: blake3::Hash,
 }
 struct Hot {
+    stamp: Option<crate::storage::FileStamp>,
     bytes: u64,
     messages: Vec<ThreadMessage>,
     ids: HashSet<String>,
@@ -51,6 +56,15 @@ pub(super) struct Prefix {
 }
 
 impl ThreadStore {
+    #[cfg(test)]
+    pub(crate) fn search_parse_count(&self) -> usize {
+        self.logs.lock().unwrap().parsed
+    }
+
+    pub(crate) fn enable_search_cache(&self) {
+        self.logs.lock().unwrap_or_else(|e| e.into_inner()).search = true;
+    }
+
     pub(super) fn forget_log(&self, id: &str) {
         let mut cache = self.logs.lock().unwrap_or_else(|e| e.into_inner());
         cache.hot.retain(|(key, _)| key != id);
@@ -120,6 +134,11 @@ impl ThreadStore {
         };
         let (_, hot) = cache.hot.remove(index).unwrap();
         drop(cache);
+        if let Some(stamp) = hot.stamp
+            && crate::storage::file_stamp(&self.messages_path(&row.id)) != Some(stamp)
+        {
+            return Ok(None);
+        }
         let Some(hash) = self.verified_hash(file, &row.id, count)? else {
             return Ok(None);
         };
@@ -158,7 +177,20 @@ impl ThreadStore {
         if !hot || prefix.end > MAX_HOT_BYTES || row.messages.len() > MAX_HOT_MESSAGES {
             return;
         }
-        while cache.hot.len() >= MAX_HOT_LOGS
+        let limit = if cache.search {
+            MAX_SEARCH_LOGS
+        } else {
+            MAX_HOT_LOGS
+        };
+        let stamp = if cache.search {
+            let Some(stamp) = crate::storage::file_stamp(&self.messages_path(&row.id)) else {
+                return;
+            };
+            Some(stamp)
+        } else {
+            None
+        };
+        while cache.hot.len() >= limit
             || cache.hot.iter().map(|(_, v)| v.bytes).sum::<u64>() + prefix.end > MAX_HOT_BYTES
             || cache
                 .hot
@@ -173,6 +205,7 @@ impl ThreadStore {
         cache.hot.push_back((
             row.id.clone(),
             Hot {
+                stamp,
                 bytes: prefix.end,
                 messages: row.messages.clone(),
                 ids: prefix.ids,

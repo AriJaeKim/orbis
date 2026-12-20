@@ -31,6 +31,7 @@ impl RetrievalReceipt {
         dir: Option<&Path>,
         db: Option<&Path>,
         config: &RagPolicyConfig,
+        file_policy: fw_core::file_policy::FilePolicy,
     ) -> Option<()> {
         let current;
         let policy = match dir {
@@ -40,7 +41,7 @@ impl RetrievalReceipt {
             }
             None => config,
         };
-        let visibility = crate::file_policy::Disclosure::load(dir, db, policy)?;
+        let visibility = crate::file_policy::Disclosure::with_policy(db, policy, file_policy)?;
         let before = hits.len();
         hits.retain_mut(|hit| {
             if hit.source == "personal_files" {

@@ -18,6 +18,7 @@
 
 use std::time::Instant;
 
+pub(crate) mod cancel;
 mod local;
 mod policy;
 mod receipt;

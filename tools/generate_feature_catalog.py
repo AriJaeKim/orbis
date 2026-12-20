@@ -333,9 +333,9 @@ def evidence(settings, tools):
         details[KNOWLEDGE].append("Hybrid RRF combines ranked results with compact int8 vector search.")
     if "start_thread_search(" in dynamic:
         details[KNOWLEDGE].append(
-            "Hybrid retrieval searches conversations and the code index concurrently. "
-            "Slow conversation scans yield to indexed results within the existing stage budget."
-        )
+            "**Hybrid retrieval** — Live & Wired. Conversations and the code index run concurrently. "
+            "Timed-out workers signal cancellation. Repeated searches reuse verified conversation snippets "
+            "and read-only SQLite queries until the underlying data changes. Each prompt applies the current visibility policy.")
     if "orchestrator_thread_id" in atlas.production(DAEMON / "http/projects.rs") and (
         "fwProjectOrchestrator" in atlas.read(ROOT / "web/index.html")
         and "orchestratorThreadId" in atlas.read(ROOT / "desktop/src/App.tsx")

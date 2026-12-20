@@ -387,7 +387,7 @@ pub(crate) fn search(
     let mut visited = BTreeSet::new();
     for value in &policy.pc_roots {
         let path = Path::new(value);
-        if start.elapsed() >= timeout {
+        if crate::dynamic_rag::cancel::cancelled() || start.elapsed() >= timeout {
             break;
         }
         if crate::file_policy::visible_path(path, visibility)
@@ -406,7 +406,7 @@ pub(crate) fn search(
     let mut remaining_entries = MAX_SCAN_ENTRIES;
     let mut remaining_bytes = MAX_SCAN_BYTES;
     'scan: while let Some((dir, root)) = dirs.pop_front() {
-        if start.elapsed() >= timeout {
+        if crate::dynamic_rag::cancel::cancelled() || start.elapsed() >= timeout {
             break;
         }
         if blocked(&dir,&excluded) || verify_dir_no_reparse(&dir).is_err() {
@@ -417,7 +417,7 @@ pub(crate) fn search(
         };
         scanned = true;
         for entry in entries {
-            if remaining_entries == 0 || remaining_bytes == 0 || start.elapsed() >= timeout {
+            if remaining_entries == 0 || remaining_bytes == 0 || crate::dynamic_rag::cancel::cancelled() || start.elapsed() >= timeout {
                 break 'scan;
             }
             remaining_entries -= 1;
