@@ -149,11 +149,7 @@ def contract_types(spec, routes):
         members = textwrap.fill(", ".join(names), width=100, initial_indent="  ",
                                 subsequent_indent="  ", break_long_words=False)
         declarations.append(f'import type {{\n{members}\n}} from "./{module}";\n')
-        if module == "v1-threads":
-            # Only re-export schemas, not the client's query and helper types.
-            declarations.append(f"export type {{\n{members}\n}};\n")
-        else:
-            declarations.append(f'export type * from "./{module}";\n')
+        declarations.append(f"export type {{\n{members}\n}};\n")
     output = HEADER + "".join(declarations) + output
     requests, responses = {}, {}
     for name, (verb, path) in routes.items():

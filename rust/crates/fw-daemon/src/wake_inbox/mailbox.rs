@@ -182,7 +182,7 @@ impl Serialize for DiskEnvelope<'_> {
 
 /// Charge each row once. Reserve the three extra bytes for queued -> delivered
 /// so recording a prompt notice never needs to displace pending work.
-pub(super) fn encode(state: &mut InboxState) -> std::io::Result<Vec<u8>> {
+pub(super) fn encode(state: &mut InboxState, previous_tail: u64) -> std::io::Result<Vec<u8>> {
     #[derive(Serialize)]
     struct Snapshot<'a> {
         version: u8,
@@ -199,6 +199,19 @@ pub(super) fn encode(state: &mut InboxState) -> std::io::Result<Vec<u8>> {
         })
     };
     let bytes = serialize(state)?;
+    // Only an appended envelope must fund future deliveries. A legacy file
+    // may lack that reserve. Never evict history to acknowledge an existing row.
+    if state
+        .messages
+        .back()
+        .is_none_or(|row| row.seq <= previous_tail)
+    {
+        return if bytes.len() <= MAX_MAILBOX_FILE_BYTES {
+            Ok(bytes)
+        } else {
+            Err(std::io::ErrorKind::FileTooLarge.into())
+        };
+    }
     // Eviction can increase the number of digits in the persisted cursor.
     let mut size = bytes.len()
         + 3 * state
@@ -252,6 +265,16 @@ pub(super) fn valid_envelope(msg: &MessageEnvelope, max_seq: u64) -> bool {
         && validate_metadata(msg.reply_to.as_deref(), msg.dedupe_key.as_deref()).is_ok()
 }
 
+pub(crate) fn validate_body(body: &str) -> Result<(), MailboxError> {
+    if body.len() > MAX_MAILBOX_BODY_BYTES {
+        return Err(MailboxError::PayloadTooLarge);
+    }
+    if body.trim().is_empty() || body.contains('\0') {
+        return Err(MailboxError::InvalidInput("invalid_body"));
+    }
+    Ok(())
+}
+
 fn validate_new_message(msg: &NewMessage) -> Result<(), MailboxError> {
     if !is_valid_address(&msg.from) {
         return Err(MailboxError::InvalidInput("invalid_from"));
@@ -262,9 +285,7 @@ fn validate_new_message(msg: &NewMessage) -> Result<(), MailboxError> {
     if msg.subject.trim().is_empty() || msg.subject.len() > MAX_SUBJECT_BYTES {
         return Err(MailboxError::InvalidInput("invalid_subject"));
     }
-    if msg.body.len() > MAX_MAILBOX_BODY_BYTES {
-        return Err(MailboxError::PayloadTooLarge);
-    }
+    validate_body(&msg.body)?;
     if msg.refs.len() > MAX_REFS
         || msg.refs.iter().any(|r| {
             r.trim().is_empty() || r.len() > MAX_REF_BYTES || r.chars().any(char::is_control)
@@ -297,22 +318,37 @@ fn discard_history(
     });
 }
 
-// Refusals have their own bounded history even when all delivery slots are busy.
-fn make_room(state: &mut InboxState, to: &str, refused: bool) -> bool {
-    let target = |m: &MessageEnvelope| {
+// Plan eviction without changing history. A rejected send must not consume
+// a bot-loop exchange, and a newly tripped hold must not evict a receipt.
+fn plan_eviction<'a>(
+    state: &InboxState,
+    to: &'a str,
+    refused: bool,
+) -> Option<impl FnOnce(&mut InboxState) + use<'a>> {
+    let target = move |m: &MessageEnvelope| {
         address_matches(&m.to, to) && (m.state == MessageState::Refused) == refused
     };
     let count = state.messages.iter().filter(|m| target(m)).count();
-    if count >= MAX_MESSAGES_PER_RECIPIENT {
-        discard_history(state, count + 1 - MAX_MESSAGES_PER_RECIPIENT, target);
-        if state.messages.iter().filter(|m| target(m)).count() >= MAX_MESSAGES_PER_RECIPIENT {
-            return false;
+    let local = (count + 1).saturating_sub(MAX_MESSAGES_PER_RECIPIENT);
+    let global = local == 0 && state.messages.len() >= MAX_MAILBOX_MESSAGES;
+    if (local > 0
+        && state
+            .messages
+            .iter()
+            .filter(|m| target(m) && completed(m))
+            .count()
+            < local)
+        || (global && !state.messages.iter().any(completed))
+    {
+        return None;
+    }
+    Some(move |state: &mut InboxState| {
+        if global {
+            discard_history(state, 1, |_| true);
+        } else if local > 0 {
+            discard_history(state, local, target);
         }
-    }
-    if state.messages.len() >= MAX_MAILBOX_MESSAGES {
-        discard_history(state, 1, |_| true);
-    }
-    state.messages.len() < MAX_MAILBOX_MESSAGES
+    })
 }
 
 // The breaker uses one key for every bare/prefixed alias. Keep the envelopes
@@ -349,7 +385,7 @@ impl WakeInbox {
             ..Default::default()
         };
         let result = change(&mut staged);
-        encode(&mut staged)?;
+        encode(&mut staged, state.messages.back().map_or(0, |row| row.seq))?;
         state.sequence = staged.sequence;
         state.mailbox_discarded_through = staged.mailbox_discarded_through;
         state.messages = staged.messages;
@@ -366,7 +402,6 @@ impl WakeInbox {
         validate_new_message(&msg)?;
         let now_ms = now.timestamp_millis();
         self.admit_mailbox(|state| {
-            state.bot_loops.prune(now_ms);
             if let Some(key) = msg.dedupe_key.as_deref()
                 && let Some(existing) = state.messages.iter().find(|m| {
                     m.state != MessageState::Refused
@@ -382,14 +417,18 @@ impl WakeInbox {
             }
             let from = loop_endpoint(&msg.from);
             let to = loop_endpoint(&msg.to);
+            if from != to && state.bot_loops.is_held(from, to, now_ms) {
+                return Err(MailboxError::BotLoopBlocked);
+            }
+            let evict =
+                plan_eviction(state, &msg.to, false).ok_or(MailboxError::RecipientQueueFull)?;
+            state.bot_loops.prune(now_ms);
             if from != to && !state.bot_loops.admit(from, to, now_ms) {
                 state.bot_loops.trim_to(MAX_BOT_LOOP_PAIRS);
                 return Err(MailboxError::BotLoopBlocked);
             }
             state.bot_loops.trim_to(MAX_BOT_LOOP_PAIRS);
-            if !make_room(state, &msg.to, false) {
-                return Err(MailboxError::RecipientQueueFull);
-            }
+            evict(state);
             state.sequence = state.sequence.saturating_add(1);
             let seq = state.sequence;
             let envelope = MessageEnvelope {
@@ -441,7 +480,7 @@ impl WakeInbox {
             subject
         };
         self.admit_mailbox(|state| {
-            let retain = make_room(state, to, true);
+            let eviction = plan_eviction(state, to, true);
             state.sequence = state.sequence.saturating_add(1);
             let seq = state.sequence;
             let envelope = MessageEnvelope {
@@ -462,7 +501,8 @@ impl WakeInbox {
                 state: MessageState::Refused,
                 refusal_reason: Some(reason.to_owned()),
             };
-            if retain {
+            if let Some(evict) = eviction {
+                evict(state);
                 state.messages.push_back(envelope.clone());
             } else {
                 // Every global slot holds pending work. Return the refusal without
@@ -481,6 +521,7 @@ impl WakeInbox {
         since: u64,
         limit: usize,
         include_refused: bool,
+        allow_ml: bool,
     ) -> Result<MessagePage, MailboxError> {
         let limit = limit.clamp(1, MAILBOX_MAX_POLL_LIMIT);
         let mut state = self.lock_state();
@@ -491,6 +532,7 @@ impl WakeInbox {
         }
         let mut matching = state.messages.iter().filter(|m| {
             m.seq > since
+                && (allow_ml || !m.ml_tainted)
                 && (include_refused || m.state != MessageState::Refused)
                 && to.is_none_or(|target| address_matches(&m.to, target))
         });
@@ -511,6 +553,7 @@ impl WakeInbox {
         &self,
         id: &str,
         allowed_recipient: Option<&str>,
+        allow_ml: bool,
     ) -> Result<AckOutcome, MailboxError> {
         if crate::threads::validate_id(id).is_err() {
             return Err(MailboxError::InvalidInput("invalid_id"));
@@ -522,6 +565,9 @@ impl WakeInbox {
             let Some(msg) = state.messages.iter_mut().find(|m| m.id == id) else {
                 return Err(MailboxError::NotFound);
             };
+            if msg.ml_tainted && !allow_ml {
+                return Err(MailboxError::Forbidden("ack_forbidden"));
+            }
             if msg.state == MessageState::Refused {
                 return Err(MailboxError::Refused("message_refused"));
             }

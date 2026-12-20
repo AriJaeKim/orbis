@@ -405,6 +405,11 @@ mod tests {
     #[test]
     fn message_tools_validate_arguments_before_contacting_daemon() {
         let dir = Path::new(".");
+        for body in ["", " \t\n", "\u{2003}", "a\0b", " ok "] {
+            let args = json!({"to": "a", "kind": "note", "subject": "s", "body": body});
+            let valid = validate_call("message_send", args.as_object().unwrap()).is_ok();
+            assert_eq!(valid, body == " ok ");
+        }
         let bad_kind = json!({"to": "a", "kind": "invalid", "subject": "s", "body": "b"})
             .as_object()
             .cloned()

@@ -68,7 +68,8 @@ impl Disk {
             None
         };
         let mailbox_bytes = if mailbox_changed {
-            Some(mailbox::encode(state)?)
+            let previous_tail = previous.mailbox.last().map_or(0, |&(seq, _)| seq);
+            Some(mailbox::encode(state, previous_tail)?)
         } else {
             None
         };

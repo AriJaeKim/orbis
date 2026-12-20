@@ -53,7 +53,7 @@ fn send_poll_ack_roundtrip_persists_across_reopen_and_projects_to_wake_inbox() {
     // Reopen from disk and poll via mailbox API.
     let reopened = WakeInbox::open(tmp.path()).unwrap();
     let page = reopened
-        .poll_messages(Some("worker-1"), 0, 10, false)
+        .poll_messages(Some("worker-1"), 0, 10, false, true)
         .unwrap();
     assert_eq!(page.messages.len(), 1);
     assert_eq!(page.messages[0], sent.message);
@@ -63,7 +63,7 @@ fn send_poll_ack_roundtrip_persists_across_reopen_and_projects_to_wake_inbox() {
     // Pending for prompt includes queued message; ack clears pending state.
     assert_eq!(reopened.pending_for_prompt("worker-1").len(), 1);
     let acked = reopened
-        .ack_message(&sent.message.id, Some("worker-1"))
+        .ack_message(&sent.message.id, Some("worker-1"), true)
         .unwrap();
     assert!(!acked.already_acked);
     assert_eq!(acked.message.state, MessageState::Acked);
@@ -71,7 +71,7 @@ fn send_poll_ack_roundtrip_persists_across_reopen_and_projects_to_wake_inbox() {
 
     // Repeated ack is idempotent and persists across reopen.
     let reopened2 = WakeInbox::open(tmp.path()).unwrap();
-    let second = reopened2.ack_message(&sent.message.id, None).unwrap();
+    let second = reopened2.ack_message(&sent.message.id, None, true).unwrap();
     assert!(second.already_acked);
     assert_eq!(second.message.state, MessageState::Acked);
 }
@@ -97,7 +97,7 @@ fn dedupe_key_is_idempotent_without_advancing_sequence_or_bot_loop() {
     assert_eq!(inbox.latest_sequence(), 1);
     assert_eq!(
         inbox
-            .poll_messages(Some("orbis:b"), 0, 10, false)
+            .poll_messages(Some("orbis:b"), 0, 10, false, true)
             .unwrap()
             .messages
             .len(),
@@ -173,6 +173,32 @@ fn bot_loop_breaker_trips_across_all_message_kinds_and_persists_hold() {
 }
 
 #[test]
+fn full_queue_rejection_preserves_bot_loop_state_across_reopen() {
+    let tmp = TempDir::new("fw-mailbox-full-guard");
+    let inbox = WakeInbox::open(tmp.path()).unwrap();
+    let now = Utc::now();
+    let msg = sample_msg("a", "b", MessageKind::Note, "hi");
+    for _ in 0..MAX_MESSAGES_PER_RECIPIENT {
+        inbox.send_message(msg.clone(), now).unwrap();
+    }
+    let path = tmp.path().join(mailbox::FILE);
+    let before = std::fs::read(&path).unwrap();
+    let guard = serde_json::to_value(&inbox.lock_state().bot_loops).unwrap();
+    let rejected = sample_msg("c", "b", MessageKind::Note, "overflow");
+    assert_eq!(
+        inbox.send_message(rejected, now + ChronoDuration::seconds(130)),
+        Err(MailboxError::RecipientQueueFull)
+    );
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    for store in [inbox, WakeInbox::open(tmp.path()).unwrap()] {
+        assert_eq!(
+            serde_json::to_value(&store.lock_state().bot_loops).unwrap(),
+            guard
+        );
+    }
+}
+
+#[test]
 fn per_recipient_cap_and_acked_eviction_bound_storage() {
     let inbox = WakeInbox::new();
     let t0 = Utc.with_ymd_and_hms(2026, 12, 20, 10, 0, 0).unwrap();
@@ -204,7 +230,9 @@ fn per_recipient_cap_and_acked_eviction_bound_storage() {
     assert_eq!(full, Err(MailboxError::RecipientQueueFull));
 
     // Acknowledging the oldest message frees capacity by evicting it on the next insert.
-    inbox.ack_message(&ids[0], Some("orbis:target")).unwrap();
+    inbox
+        .ack_message(&ids[0], Some("orbis:target"), true)
+        .unwrap();
     let admitted = inbox
         .send_message(
             sample_msg(
@@ -251,7 +279,7 @@ fn refused_receipt_persists_without_waking_recipient_and_cannot_be_acked() {
     // Default poll and wake inbox never deliver refused receipts.
     assert!(
         inbox
-            .poll_messages(Some("orbis:claude-thread"), 0, 10, false)
+            .poll_messages(Some("orbis:claude-thread"), 0, 10, false, true)
             .unwrap()
             .messages
             .is_empty()
@@ -264,14 +292,14 @@ fn refused_receipt_persists_without_waking_recipient_and_cannot_be_acked() {
     assert_eq!(found.state, MessageState::Refused);
     assert_eq!(
         reopened
-            .poll_messages(Some("orbis:claude-thread"), 0, 10, true)
+            .poll_messages(Some("orbis:claude-thread"), 0, 10, true, true)
             .unwrap()
             .messages
             .len(),
         1
     );
     assert_eq!(
-        reopened.ack_message(&receipt.id, None),
+        reopened.ack_message(&receipt.id, None, true),
         Err(MailboxError::Refused("message_refused"))
     );
 }
@@ -352,7 +380,7 @@ fn refusal_flood_preserves_full_queue_and_delivered_notice_until_explicit_ack() 
     );
     assert!(
         !inbox
-            .ack_message(&active[0].id, Some("orbis:b"))
+            .ack_message(&active[0].id, Some("orbis:b"), true)
             .unwrap()
             .already_acked
     );
@@ -469,14 +497,14 @@ fn mailbox_eviction_preserves_older_transient_wake_on_reload() {
             .unwrap();
     }
     // Force the reader to reload the other writer's eviction, merging local events.
-    let page = reader.poll_messages(None, 0, 1, true).unwrap();
+    let page = reader.poll_messages(None, 0, 1, true, true).unwrap();
     assert_eq!(page.discarded_through, 2);
     assert_eq!(reader.pending_for_prompt("parent")[0].sequence, seq);
     assert_eq!(reader.lock_state().discarded_through, 0);
     assert_eq!(
         WakeInbox::open(tmp.path())
             .unwrap()
-            .poll_messages(None, 0, 1, true)
+            .poll_messages(None, 0, 1, true, true)
             .unwrap()
             .discarded_through,
         2
