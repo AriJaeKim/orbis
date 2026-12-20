@@ -382,7 +382,7 @@ pub(crate) fn recorded_history(
     generation: &mut String,
 ) -> Result<Option<Vec<ChatMessage>>, Response> {
     let policy = store
-        .context_policy()
+        .thread_context_policy(&thread.id)
         .map_err(|_| error(500, "context_policy_unavailable"))?;
     *generation = crate::frozen_context::generation(thread);
     let mut history_budget =

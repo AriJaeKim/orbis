@@ -237,6 +237,18 @@ impl ContextThresholdOverride {
 
 impl ContextPolicy {
     pub fn validate(&self) -> Result<(), &'static str> {
+        self.validate_with_path(crate::threads::profile::validate_bookmark_path)
+    }
+
+    /// A configured copy may go offline without invalidating the stored policy.
+    pub(crate) fn validate_persisted(&self) -> Result<(), &'static str> {
+        self.validate_with_path(crate::threads::profile::validate_bookmark_path_syntax)
+    }
+
+    fn validate_with_path(
+        &self,
+        check_path: fn(&str) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
         if !(MIN_AUTO_COMPACT_THRESHOLD_PCT..=MAX_AUTO_COMPACT_THRESHOLD_PCT)
             .contains(&self.auto_compact_threshold_pct)
             || self.context_window_k_tokens.is_some_and(|size| {
@@ -246,7 +258,7 @@ impl ContextPolicy {
             return Err("threshold must be 50..=95 percent and window must be 8..=2000 K tokens");
         }
         if let Some(path) = &self.custom_bookmark_md_path {
-            crate::threads::profile::validate_bookmark_path(path)?;
+            check_path(path)?;
         }
         if self.auto_clear_trigger == AutoClearTrigger::AfterIdleMinutes(0) {
             return Err("idle trigger must allow at least one minute");

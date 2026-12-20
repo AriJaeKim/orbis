@@ -10,6 +10,7 @@ use child_links::{ThreadEntry, ThreadPage, child_links};
 mod delegate_tests;
 
 mod thread_summary;
+mod bookmark;
 mod profile;
 
 #[cfg(test)]
@@ -114,6 +115,10 @@ pub(super) fn respond_session(
         | (Resource::ThreadHealth(id), "GET" | "HEAD") => {
             profile::respond(svc, id, head, matches!(res, Resource::ThreadHealth(_)), now)
         }
+        (Resource::ThreadBookmark(id), "GET" | "HEAD" | "POST") => {
+            bookmark::respond_bookmark(svc, id, head, now)
+        }
+        (Resource::ThreadRestore(id), "POST") => bookmark::respond_restore(svc, id, head, now),
         (Resource::ThreadClear(id), "POST") => {
             if validate_id(id).is_err() {
                 return error(400, "invalid_id");

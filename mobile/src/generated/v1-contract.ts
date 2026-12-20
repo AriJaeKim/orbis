@@ -43,22 +43,28 @@ export type {
   ProjectMemoryResponse
 };
 import type {
+  BookmarkPaths, BookmarkRestoreBundle, BookmarkRestoreState, BookmarkSaveSource, BookmarkSource,
   DependencyKind, DependencyStatus, SettlementState, T3Accepted, T3Attachment, T3CreateRequest,
   T3DetachedSummary, T3Message, T3Output, T3OutputsResponse, T3RecentOutput, T3SendRequest,
   T3Subagent, T3ThreadResponse, T3ThreadSummary, T3ThreadsResponse, T3Timestamp, T3Trace,
-  ThreadAppendRequest, ThreadAppendResponse, ThreadAssistantTrace, ThreadInterruptRequest,
-  ThreadInterruptResponse, ThreadListChild, ThreadListResponse, ThreadOutputMessage,
-  ThreadOutputResponse, ThreadReceipt, ThreadSummary, ThreadToolResult, TurnDependency, TurnEvent,
-  TurnEventKind, TurnEventPayload, TurnEventsResponse, TurnSettlementResponse
+  ThreadAppendRequest, ThreadAppendResponse, ThreadAssistantTrace, ThreadBookmark,
+  ThreadBookmarkResponse, ThreadBookmarkRestoreRequest, ThreadBookmarkSaveRequest,
+  ThreadBookmarkSaveResponse, ThreadInterruptRequest, ThreadInterruptResponse, ThreadListChild,
+  ThreadListResponse, ThreadOutputMessage, ThreadOutputResponse, ThreadReceipt, ThreadSummary,
+  ThreadToolResult, TurnDependency, TurnEvent, TurnEventKind, TurnEventPayload, TurnEventsResponse,
+  TurnSettlementResponse
 } from "./v1-threads";
 export type {
+  BookmarkPaths, BookmarkRestoreBundle, BookmarkRestoreState, BookmarkSaveSource, BookmarkSource,
   DependencyKind, DependencyStatus, SettlementState, T3Accepted, T3Attachment, T3CreateRequest,
   T3DetachedSummary, T3Message, T3Output, T3OutputsResponse, T3RecentOutput, T3SendRequest,
   T3Subagent, T3ThreadResponse, T3ThreadSummary, T3ThreadsResponse, T3Timestamp, T3Trace,
-  ThreadAppendRequest, ThreadAppendResponse, ThreadAssistantTrace, ThreadInterruptRequest,
-  ThreadInterruptResponse, ThreadListChild, ThreadListResponse, ThreadOutputMessage,
-  ThreadOutputResponse, ThreadReceipt, ThreadSummary, ThreadToolResult, TurnDependency, TurnEvent,
-  TurnEventKind, TurnEventPayload, TurnEventsResponse, TurnSettlementResponse
+  ThreadAppendRequest, ThreadAppendResponse, ThreadAssistantTrace, ThreadBookmark,
+  ThreadBookmarkResponse, ThreadBookmarkRestoreRequest, ThreadBookmarkSaveRequest,
+  ThreadBookmarkSaveResponse, ThreadInterruptRequest, ThreadInterruptResponse, ThreadListChild,
+  ThreadListResponse, ThreadOutputMessage, ThreadOutputResponse, ThreadReceipt, ThreadSummary,
+  ThreadToolResult, TurnDependency, TurnEvent, TurnEventKind, TurnEventPayload, TurnEventsResponse,
+  TurnSettlementResponse
 };
 import type {
   ActionsMode, AdHocStatus, AdHocThreadRecord, AutoClearTrigger, BacklogClosed, BacklogCounts,
@@ -380,9 +386,11 @@ export type V1Requests = {
   postSchedules: CreateScheduleRequest;
   postSchedulesIdRun: RunScheduleRequest;
   patchThreadsId: ThreadPatch;
+  postThreadsIdBookmark: ThreadBookmarkSaveRequest;
   postThreadsIdInterrupt: ThreadInterruptRequest;
   postThreadsIdMessages: ThreadAppendRequest;
   patchThreadsIdProfile: ThreadProfilePatch;
+  postThreadsIdRestore: ThreadBookmarkRestoreRequest;
   patchToggles: TogglePatch;
   postToggles: TogglePatch;
 };
@@ -443,11 +451,14 @@ export type V1Responses = {
   deleteThreadsId: ThreadDeleted;
   getThreadsId: ThreadResponse;
   patchThreadsId: ThreadPatched;
+  getThreadsIdBookmark: ThreadBookmarkResponse;
+  postThreadsIdBookmark: ThreadBookmarkSaveResponse;
   getThreadsIdHealth: ThreadHealthResponse;
   postThreadsIdInterrupt: ThreadInterruptResponse;
   postThreadsIdMessages: ThreadAppendResponse;
   getThreadsIdProfile: ThreadProfileResponse;
   patchThreadsIdProfile: ThreadProfileResponse;
+  postThreadsIdRestore: BookmarkRestoreBundle;
   getToggles: TogglesResponse;
   patchToggles: TogglesResponse;
   postToggles: TogglesResponse;

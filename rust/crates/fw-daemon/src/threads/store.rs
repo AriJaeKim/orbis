@@ -157,7 +157,7 @@ impl ThreadStore {
         }
         stored
             .context_policy
-            .validate()
+            .validate_persisted()
             .map_err(|err| StoreError::Corrupt(err.into()))?;
         Ok(stored.context_policy)
     }
@@ -413,6 +413,7 @@ impl ThreadStore {
             self.ensure_no_delegate_history(&id)?;
         }
         verify_dir_no_reparse(&self.clear_events_dir)?;
+        self.remove_native_bookmarks(&id)?;
         // Drop orphaned clear state left by an earlier thread with this ID.
         for orphan in [
             self.clear_events_path(&id)?,
@@ -482,6 +483,7 @@ impl ThreadStore {
                 crate::storage::remove_if_present(&orphan)?;
             }
         }
+        self.remove_native_bookmarks(&id)?;
         let stamp = now.to_rfc3339();
         let record = ThreadRecord {
             id,
@@ -712,6 +714,7 @@ impl ThreadStore {
         let deleting = self.deleting_thread_path(id);
         if crate::storage::regular_exists_no_follow(&deleting)? {
             self.forget_log(id);
+            self.remove_native_bookmarks(id)?;
             for path in [
                 self.messages_path(id),
                 self.clear_events_path(id)?,

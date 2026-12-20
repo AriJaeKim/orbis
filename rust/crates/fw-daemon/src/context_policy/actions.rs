@@ -100,7 +100,7 @@ pub fn evaluate_context_action_with_hysteresis(
     task_handoff_complete: bool,
     hysteresis: &mut CompactionHysteresis,
 ) -> ContextAction {
-    if policy.validate().is_err() {
+    if policy.validate_persisted().is_err() {
         return ContextAction::None;
     }
     let Some(usage_pct) = usage_pct else {
@@ -152,7 +152,7 @@ pub fn evaluate_context_action_for_tokens(
     task_handoff_complete: bool,
     hysteresis: &mut CompactionHysteresis,
 ) -> ContextAction {
-    if policy.validate().is_err() {
+    if policy.validate_persisted().is_err() {
         return ContextAction::None;
     }
     let usage_pct = policy.usage_pct(used_tokens, model_max_tokens);
@@ -225,7 +225,7 @@ pub fn evaluate_context_action_for_context(
     task_handoff_complete: bool,
     hysteresis: &mut CompactionHysteresis,
 ) -> ContextAction {
-    if policy.validate().is_err() {
+    if policy.validate_persisted().is_err() {
         return ContextAction::None;
     }
     let effective = policy.effective_for_context(model, task, effort, model_max_tokens);
@@ -318,7 +318,7 @@ pub fn should_warm_cache_compact(
     policy: &ContextPolicy,
 ) -> bool {
     if !is_continue_mode
-        || policy.validate().is_err()
+        || policy.validate_persisted().is_err()
         || evaluate_context_action_for_tokens(
             policy,
             current_tokens,

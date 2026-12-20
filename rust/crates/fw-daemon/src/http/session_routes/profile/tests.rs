@@ -93,6 +93,32 @@ fn profile_http_roundtrip_null_reset_and_read_only_health() {
 }
 
 #[test]
+fn profile_reads_and_unrelated_patches_survive_offline_bookmark_mirror() {
+    let dir = TempDir::new("profile-offline");
+    let root = dir.path();
+    let path = root.join("mirror.md");
+    let store = ThreadStore::open(root).unwrap();
+    store
+        .set_context_policy(crate::context_policy::ContextPolicy {
+            custom_bookmark_md_path: Some(path.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+    std::fs::create_dir(&path).unwrap();
+
+    let id = "main-console";
+    for route in ["profile", "health"] {
+        request(root, "GET", id, route, "", 200);
+    }
+    let patch = r#"{"overrides":{"auto_clear_enabled":true}}"#;
+    let updated = request(root, "PATCH", id, "profile", patch, 200);
+    assert_eq!(updated["effective_policy"]["auto_clear_enabled"], true);
+    let broken = json!({"overrides":{"custom_bookmark_md_path":path}});
+    request(root, "PATCH", id, "profile", &broken.to_string(), 400);
+    request(root, "PATCH", id, "profile", r#"{"overrides":null}"#, 200);
+}
+
+#[test]
 fn profile_http_rejects_bad_keys_unsafe_paths_and_runtime_edits() {
     let dir = TempDir::new("profile-invalid");
     let root = dir.path();

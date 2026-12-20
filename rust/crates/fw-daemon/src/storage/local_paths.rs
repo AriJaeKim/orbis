@@ -120,6 +120,41 @@ fn pin_directory(path: &Path, sharing: u32) -> io::Result<fs::File> {
     Ok(pin)
 }
 
+/// Resolve Windows path spelling only while the parent chain is pinned.
+/// Unix opens each path component relative to the previous descriptor.
+pub(crate) fn open_local_mirror(path: &Path) -> io::Result<fs::File> {
+    #[cfg(windows)]
+    {
+        let parent = path.parent().ok_or_else(|| super::invalid("missing parent"))?;
+        let name = path.file_name().ok_or_else(|| super::invalid("missing file"))?;
+        let _pins = pin_directories(parent)?;
+        open_local_file(&parent.canonicalize()?.join(name))
+    }
+    #[cfg(not(windows))]
+    open_local_file(path)
+}
+
+/// Undo creation of a local mirror without following a replaced ancestor.
+pub(crate) fn remove_local(path: &Path, expected: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| super::invalid("missing parent"))?;
+    #[cfg(unix)]
+    let name = path.file_name().ok_or_else(|| super::invalid("missing file"))?;
+    #[cfg(windows)]
+    let _pins = pin_directories(parent)?;
+    #[cfg(unix)]
+    let dir = crate::unix_dir::open_root(parent)?;
+    let file = open_local_mirror(path)?;
+    if super::read_bounded(file.try_clone()?, expected.len())? != expected {
+        return Err(super::invalid("local file changed before rollback"));
+    }
+    #[cfg(unix)]
+    return crate::unix_dir::unlink(&dir, name, &file);
+    #[cfg(windows)]
+    return fs::remove_file(path);
+    #[cfg(not(any(unix, windows)))]
+    Err(super::invalid("unsupported filesystem"))
+}
+
 pub(crate) fn atomic_private_local(path: &Path, bytes: &[u8]) -> io::Result<()> {
     verify_local_path(path, false)?;
     let parent = path.parent().ok_or_else(|| super::invalid("missing parent"))?;

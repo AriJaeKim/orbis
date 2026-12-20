@@ -86,6 +86,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::Backlog | Resource::FeatureRequests => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::AdHocThreads => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::ThreadProfile(_) => matches!(method, "GET" | "HEAD" | "PATCH"),
+        Resource::ThreadBookmark(_) => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Thread(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::AdHocThread(_) => matches!(method, "GET" | "HEAD" | "DELETE"),
         Resource::CustomScripts => matches!(method, "GET" | "HEAD" | "POST"),
@@ -130,6 +131,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::ThreadHandoff(_)
         | Resource::ImportHandoff
         | Resource::ThreadClear(_)
+        | Resource::ThreadRestore(_)
         | Resource::ThreadArchive(_)
         | Resource::ThreadInterrupt(_)
         | Resource::DelegateCancel(_)

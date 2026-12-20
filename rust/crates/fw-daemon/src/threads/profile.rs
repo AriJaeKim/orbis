@@ -157,19 +157,33 @@ fn validate_local_path(raw: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub fn validate_bookmark_path(raw: &str) -> Result<(), &'static str> {
+pub(crate) fn validate_bookmark_path_syntax(raw: &str) -> Result<(), &'static str> {
     validate_local_path(raw)?;
     let path = Path::new(raw);
     let error = "expected a safe absolute .md file";
-    if !raw.ends_with(".md") || path.extension().is_none() {
+    if !raw.ends_with(".md") || path.extension().is_none()
+        || path.file_name().is_some_and(|name| ["AGENTS.md", "CLAUDE.md", "GEMINI.md"]
+            .iter().any(|blocked| name.eq_ignore_ascii_case(blocked))) {
         return Err(error);
     }
+    Ok(())
+}
+
+pub fn validate_bookmark_path(raw: &str) -> Result<(), &'static str> {
+    validate_bookmark_path_syntax(raw)?;
+    let path = Path::new(raw);
+    let error = "expected a safe absolute .md file";
     storage::verify_parent_no_reparse(path).map_err(|_| error)?;
     storage::regular_exists_no_follow(path).map_err(|_| error)?;
     Ok(())
 }
 
 impl ThreadStore {
+    pub(crate) fn thread_context_policy(&self, id: &str) -> Result<ContextPolicy, StoreError> {
+        let profile = self.thread_profile(&ThreadKey::parse(id)?)?;
+        Ok(effective_policy(&self.context_policy()?, Some(&profile)).effective_policy)
+    }
+
     fn profile_path(&self, key: &ThreadKey) -> PathBuf {
         self.state_dir()
             .join(SESSIONS_DIR)
@@ -208,6 +222,15 @@ impl ThreadStore {
         edit: impl FnOnce(&mut ThreadProfile) -> Result<(), StoreError>,
     ) -> Result<ThreadProfile, StoreError> {
         let _guard = self.thread_lock()?;
+        self.edit_profile_locked(key, now, edit)
+    }
+
+    pub(super) fn edit_profile_locked(
+        &self,
+        key: &ThreadKey,
+        now: DateTime<Utc>,
+        edit: impl FnOnce(&mut ThreadProfile) -> Result<(), StoreError>,
+    ) -> Result<ThreadProfile, StoreError> {
         let mut profile = self.thread_profile(key)?;
         edit(&mut profile)?;
         profile.validate()?;
@@ -237,7 +260,12 @@ impl ThreadStore {
         }
         self.edit_profile(key, now, |profile| {
             match patch.overrides {
-                Some(Some(fields)) => profile.overrides.apply(fields),
+                Some(Some(fields)) => {
+                    if let Some(Some(path)) = &fields.custom_bookmark_md_path {
+                        validate_bookmark_path(path).map_err(invalid)?;
+                    }
+                    profile.overrides.apply(fields);
+                }
                 Some(None) => profile.reset_overrides(),
                 None => (),
             }
@@ -248,7 +276,7 @@ impl ThreadStore {
             }
             effective_policy(&self.context_policy()?, Some(profile))
                 .effective_policy
-                .validate()
+                .validate_persisted()
                 .map_err(invalid)
         })
     }

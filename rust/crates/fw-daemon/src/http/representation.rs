@@ -141,6 +141,8 @@ pub(super) fn representation_for(
         | Resource::ThreadTail(_)
         | Resource::ThreadHealth(_)
         | Resource::ThreadProfile(_)
+        | Resource::ThreadBookmark(_)
+        | Resource::ThreadRestore(_)
         | Resource::ThreadMessages(_)
         | Resource::ThreadHandoff(_)
         | Resource::ImportHandoff

@@ -42,7 +42,7 @@ pub(super) fn respond(
         Err(err) => return map_service_error(err.into()),
     };
     let resolved = effective_policy(&global, Some(&profile));
-    if resolved.effective_policy.validate().is_err() {
+    if resolved.effective_policy.validate_persisted().is_err() {
         return error(409, "invalid_effective_policy");
     }
     let mut body = json!({
@@ -56,6 +56,9 @@ pub(super) fn respond(
         let mut warnings = Vec::new();
         if profile.worktree_missing() {
             warnings.push("worktree_missing");
+        }
+        if profile.runtime.last_clear_blocked_reason.is_some() {
+            warnings.push("clear_blocked");
         }
         body["warnings"] = json!(warnings);
     } else {

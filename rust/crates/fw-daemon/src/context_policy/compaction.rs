@@ -369,7 +369,7 @@ pub fn compact_context(
     input: CompactionInput<'_>,
     summarize: impl FnOnce(CompactionSummaryRequest<'_>) -> Option<String>,
 ) -> Option<CompactedContext> {
-    if !policy.auto_compact_enabled || policy.validate().is_err() {
+    if !policy.auto_compact_enabled || policy.validate_persisted().is_err() {
         return None;
     }
     let used_tokens = input.used_tokens?;

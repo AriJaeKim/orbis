@@ -529,6 +529,7 @@ pub fn describe(
     operation: &mut BTreeMap<&str, Value>,
     schemas: &mut SchemaGenerator,
 ) {
+    use crate::thread_bookmark::*;
     use crate::thread_profile::*;
     let (request, response) = match (route.method, route.path) {
         ("GET", PROFILE) => (None, content::<ThreadProfileResponse>(schemas)),
@@ -537,6 +538,15 @@ pub fn describe(
             content::<ThreadProfileResponse>(schemas),
         ),
         ("GET", HEALTH) => (None, content::<ThreadHealthResponse>(schemas)),
+        ("GET", BOOKMARK) => (None, content::<ThreadBookmarkResponse>(schemas)),
+        ("POST", BOOKMARK) => (
+            Some(content::<ThreadBookmarkSaveRequest>(schemas)),
+            content::<ThreadBookmarkSaveResponse>(schemas),
+        ),
+        ("POST", RESTORE) => (
+            Some(content::<ThreadBookmarkRestoreRequest>(schemas)),
+            content::<BookmarkRestoreBundle>(schemas),
+        ),
         ("GET", THREAD_OUTPUT) => (None, content::<ThreadOutputResponse>(schemas)),
         ("GET", "/v1/threads") => (None, content::<ThreadListResponse>(schemas)),
         ("GET", "/v1/threads/{id}") => {
@@ -572,7 +582,7 @@ pub fn describe(
         }
         _ => return,
     };
-    if matches!(route.path, PROFILE | HEALTH) {
+    if matches!(route.path, PROFILE | HEALTH | BOOKMARK | RESTORE) {
         operation.insert("description", "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.".into());
     }
     if route.method == "GET" || route.path == T3_SEND {
@@ -582,7 +592,7 @@ pub fn describe(
         {"bearerAuth":[]}, {"sessionCookie":[]}, {"stagingSessionCookie":[]}
     ]));
     if let Some(body) = request {
-        operation.insert("requestBody", json!({"required":route.path != INTERRUPT,"content":body}));
+        operation.insert("requestBody", json!({"required": !matches!(route.path, INTERRUPT | RESTORE), "content": body}));
     }
     let responses = operation.get_mut("responses").unwrap();
     responses["2XX"]["content"] = response;

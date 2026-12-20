@@ -588,6 +588,160 @@
         },
         "type": "object"
       },
+      "BookmarkPaths": {
+        "additionalProperties": false,
+        "properties": {
+          "custom_markdown_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "json_path": {
+            "type": "string"
+          },
+          "markdown_path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "json_path",
+          "markdown_path"
+        ],
+        "type": "object"
+      },
+      "BookmarkRestoreBundle": {
+        "properties": {
+          "bookmark": {
+            "$ref": "#/components/schemas/ThreadBookmark"
+          },
+          "content_sha256": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_restore_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "markdown_sha256": {
+            "type": "string"
+          },
+          "paths": {
+            "$ref": "#/components/schemas/BookmarkPaths"
+          },
+          "restore_prompt": {
+            "type": "string"
+          },
+          "restored_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "thread_key",
+          "generation",
+          "content_sha256",
+          "markdown_sha256",
+          "bookmark",
+          "paths",
+          "restore_prompt"
+        ],
+        "type": "object"
+      },
+      "BookmarkRestoreState": {
+        "additionalProperties": false,
+        "properties": {
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_bookmark": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_bookmark_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_clear": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_clear_blocked_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_restore": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_restore_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "needs_restore": {
+            "type": "boolean"
+          },
+          "restored_bookmark_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "generation",
+          "needs_restore"
+        ],
+        "type": "object"
+      },
+      "BookmarkSaveSource": {
+        "enum": [
+          "manual",
+          "external_hook"
+        ],
+        "type": "string"
+      },
+      "BookmarkSource": {
+        "enum": [
+          "manual",
+          "auto_compact",
+          "auto_clear",
+          "pre_failover",
+          "external_hook"
+        ],
+        "type": "string"
+      },
       "CapabilityGrant": {
         "additionalProperties": false,
         "description": "What a run may do. A missing field is denied; a missing grant is\n[`CapabilityGrant::WORKER_DEFAULT`].",
@@ -5878,6 +6032,269 @@
         },
         "type": "object"
       },
+      "ThreadBookmark": {
+        "additionalProperties": false,
+        "description": "Authoritative secret-redacted bookmark record persisted in `sessions/bookmarks/<key>.json`.",
+        "properties": {
+          "active_goals": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "content_sha256": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key_decisions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_step": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "open_files": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pending_tasks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "saved_at": {
+            "type": "string"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "$ref": "#/components/schemas/BookmarkSource"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "thread_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "thread_key",
+          "generation",
+          "revision",
+          "saved_at",
+          "source",
+          "summary",
+          "content_sha256"
+        ],
+        "type": "object"
+      },
+      "ThreadBookmarkResponse": {
+        "properties": {
+          "bookmark": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ThreadBookmark"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "content_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "markdown_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "markdown_preview": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "markdown_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "paths": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BookmarkPaths"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "restore_state": {
+            "$ref": "#/components/schemas/BookmarkRestoreState"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "thread_key",
+          "restore_state"
+        ],
+        "type": "object"
+      },
+      "ThreadBookmarkRestoreRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_sha256": {
+            "default": null,
+            "description": "Optional SHA-256 precondition; returns 409 if the stored bookmark digest differs.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ThreadBookmarkSaveRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "active_goals": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "key_decisions": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_step": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "open_files": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pending_tasks": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BookmarkSaveSource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "summary"
+        ],
+        "type": "object"
+      },
+      "ThreadBookmarkSaveResponse": {
+        "properties": {
+          "bookmark": {
+            "$ref": "#/components/schemas/ThreadBookmark"
+          },
+          "content_sha256": {
+            "type": "string"
+          },
+          "markdown_preview": {
+            "type": "string"
+          },
+          "markdown_sha256": {
+            "type": "string"
+          },
+          "paths": {
+            "$ref": "#/components/schemas/BookmarkPaths"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "thread_key",
+          "bookmark",
+          "content_sha256",
+          "markdown_sha256",
+          "paths",
+          "markdown_preview"
+        ],
+        "type": "object"
+      },
       "ThreadClearEvent": {
         "properties": {
           "cleared_at": {
@@ -6804,10 +7221,27 @@
       "ThreadRuntime": {
         "additionalProperties": false,
         "properties": {
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "hysteresis_armed": {
             "type": "boolean"
           },
           "last_bookmark": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_bookmark_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_bookmark_warning": {
             "type": [
               "string",
               "null"
@@ -6832,6 +7266,12 @@
             ]
           },
           "last_restore": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_restore_sha": {
             "type": [
               "string",
               "null"
@@ -11889,6 +12329,114 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/threads/{id}/bookmark": {
+      "get": {
+        "description": "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadBookmarkResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Read the latest verified thread bookmark, markdown mirror and restore state",
+        "x-audience": "Ui"
+      },
+      "post": {
+        "description": "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThreadBookmarkSaveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadBookmarkSaveResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Save and verify a dual JSON and Markdown thread bookmark",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/threads/{id}/health": {
       "get": {
         "description": "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.",
@@ -12192,6 +12740,66 @@
           }
         ],
         "summary": "Merge thread settings. Null restores inheritance",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/threads/{id}/restore": {
+      "post": {
+        "description": "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThreadBookmarkRestoreRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BookmarkRestoreBundle"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Return a verified bookmark restore bundle and record restore state",
         "x-audience": "Ui"
       }
     },

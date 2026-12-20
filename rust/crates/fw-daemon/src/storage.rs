@@ -37,7 +37,7 @@ pub(crate) use file_stamp::{FileStamp, file_stamp};
 mod private_file;
 pub(crate) use private_file::private_dir;
 mod local_paths;
-pub(crate) use local_paths::{atomic_private_local, open_local_file, reject_hard_links, verify_local_path};
+pub(crate) use local_paths::{atomic_private_local, open_local_file, open_local_mirror, remove_local, reject_hard_links, verify_local_path};
 
 pub(crate) fn invalid(s: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s.into())
