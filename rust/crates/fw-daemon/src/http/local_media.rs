@@ -282,7 +282,7 @@ fn read_image(
     }
     let bytes = storage::read_bounded(file, MAX_LOCAL_MEDIA_BYTES)
         .map_err(|_| error(503, "media_unavailable"))?;
-    if bytes.len() as u64 != len {
+    if bytes.len() < 12 || bytes.len() as u64 != len {
         return Err(error(503, "media_unavailable"));
     }
     if image_mime_from_bytes(&bytes) != Some(mime) {
@@ -672,7 +672,6 @@ mod tests {
         fs::create_dir_all(t3_brain.join("conv1")).unwrap();
         fs::create_dir_all(gem_brain.join("conv2")).unwrap();
         fs::write(t3_brain.join("conv1").join("cat.jpg"), JPEG).unwrap();
-        fs::write(gem_brain.join("conv2").join("cat.png"), PNG).unwrap();
         fs::write(t3_brain.join("conv1").join("notes.png"), b"not an image").unwrap();
         fs::write(t3.join("statev2.sqlite"), b"SQLite format 3").unwrap();
         fs::write(t3.join("secret.png"), PNG).unwrap();
@@ -687,7 +686,11 @@ mod tests {
         let ok = get(&t3_brain.join("conv1").join("cat.jpg"));
         assert_eq!(ok.status, 200);
         assert_eq!(ok.body, JPEG);
-        let ok = get(&gem_brain.join("conv2").join("cat.png"));
+        let partial = gem_brain.join("conv2/partial.png");
+        fs::write(&partial, &PNG[..8]).unwrap();
+        assert_eq!(get(&partial).status, 503);
+        fs::write(&partial, PNG).unwrap();
+        let ok = get(&partial);
         assert_eq!(ok.status, 200);
         assert_eq!(ok.body, PNG);
         assert_eq!(get(&t3_brain.join("conv1/notes.png")).status, 415);

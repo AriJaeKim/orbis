@@ -3,7 +3,7 @@
 //! user-supplied IDs. Offsets and digests stay in the existing ownership record.
 use super::*;
 use crate::html_render_safety::image_mime_from_bytes;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 
 const INDEX: &str = "_saved_images";
 const MAX_IMAGES: usize = 512;
@@ -72,23 +72,26 @@ pub(super) fn public_row(link: &Value) -> Value {
     row
 }
 
-fn read_image(dir: &Path, thread: &str, entry: &Value) -> Option<t3_attachments::Image> {
-    let offset = entry["offset"].as_u64()?;
-    let len = entry["len"].as_u64()?;
+fn read_image(dir: &Path, thread: &str, entry: &Value) -> io::Result<t3_attachments::Image> {
+    let invalid = || storage::invalid("invalid saved image");
+    let offset = entry["offset"].as_u64().ok_or_else(invalid)?;
+    let len = entry["len"].as_u64().ok_or_else(invalid)?;
     if len == 0
         || len > local_media::MAX_LOCAL_MEDIA_BYTES as u64
-        || offset.checked_add(len)? > MAX_ARCHIVE_BYTES as u64
+        || offset.checked_add(len).is_none_or(|end| end > MAX_ARCHIVE_BYTES as u64)
     {
-        return None;
+        return Err(invalid());
     }
-    let mut reader = open_archive(dir, thread).ok()?;
-    reader.seek(SeekFrom::Start(offset)).ok()?;
+    let mut reader = open_archive(dir, thread)?;
+    reader.seek(SeekFrom::Start(offset))?;
     let mut data = vec![0; len as usize];
-    reader.read_exact(&mut data).ok()?;
-    if blake3::hash(&data).to_hex().as_str() != entry["digest"].as_str()? {
-        return None;
+    reader.read_exact(&mut data).map_err(|err| {
+        if err.kind() == ErrorKind::UnexpectedEof { invalid() } else { err }
+    })?;
+    if blake3::hash(&data).to_hex().as_str() != entry["digest"].as_str().ok_or_else(invalid)? {
+        return Err(invalid());
     }
-    Some((image_mime_from_bytes(&data)?, data))
+    Ok((image_mime_from_bytes(&data).ok_or_else(invalid)?, data))
 }
 
 /// Prepare only from projected T3 attachments. Never follow URLs or paths from
@@ -103,16 +106,19 @@ pub(super) fn prepare(
     let mut index = serde_json::Map::new();
     let mut data = Vec::new();
     for id in candidates(detail) {
-        let image = match t3_attachments::live_image(id, userdata) {
-            Ok(Some(image)) => Some(image),
-            Err(response) if matches!(response.status, 400 | 403 | 413) => None,
+        let (_, bytes) = match t3_attachments::live_image(id, userdata) {
+            Ok(Some(image)) => image,
+            Err(response) if response.status != 503 => continue,
             Ok(None) | Err(_) => {
                 let Some(entry) = link[INDEX].get(id) else { continue };
-                // If the archive itself is busy, defer the entire replacement.
-                Some(read_image(dir, thread, entry)?)
+                match read_image(dir, thread, entry) {
+                    Ok(image) => image,
+                    Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => continue,
+                    // A busy archive may contain valid copies. Retry the whole replacement later.
+                    Err(_) => return None,
+                }
             }
         };
-        let Some((_, bytes)) = image else { continue };
         if bytes.len() > MAX_ARCHIVE_BYTES - data.len() {
             continue;
         }
@@ -148,7 +154,7 @@ pub(super) fn prepare(
 // whose bytes actually reached disk, including unchanged prior snapshots.
 pub(super) fn reconcile(dir: &Path, thread: &str, row: &mut Value) {
     if let Some(index) = row.get_mut(INDEX).and_then(Value::as_object_mut) {
-        index.retain(|_, entry| read_image(dir, thread, entry).is_some());
+        index.retain(|_, entry| read_image(dir, thread, entry).is_ok());
         if index.is_empty() {
             *row = public_row(row);
         }
@@ -201,15 +207,50 @@ pub(super) fn lookup(svc: &SessionService, id: &str) -> Option<t3_attachments::I
         if !references(&detail).any(|item| item == id) {
             return None;
         }
-        read_image(&dir, thread, entry)
+        read_image(&dir, thread, entry).ok()
     })
 }
 
-#[test]
-fn projected_image_refs_keep_large_threads_and_reject_other_routes() {
-    let mut refs: Vec<_> = (0..459).map(|n| t3_chat::history::attachment_path(&format!("img{n}"))).collect();
-    refs.push("https://example.org/img".into());
-    refs.push(t3_chat::history::attachment_path("../outside"));
-    let detail = json!({"messages":[{"image_refs":refs,"attachments":[{"type":"image","id":"img0"}]}]});
-    assert_eq!(candidates(&detail).count(), 459);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_image_refs_keep_large_threads_and_reject_other_routes() {
+        let mut refs: Vec<_> = (0..459).map(|n| t3_chat::history::attachment_path(&format!("img{n}"))).collect();
+        refs.push("https://example.org/img".into());
+        refs.push(t3_chat::history::attachment_path("../outside"));
+        let detail = json!({"messages":[{"image_refs":refs,"attachments":[{"type":"image","id":"img0"}]}]});
+        assert_eq!(candidates(&detail).count(), 459);
+    }
+
+    #[test]
+    fn unusable_prior_copy_does_not_block_other_images() {
+        let root = storage::tests::TempDir::new("archive-backfill");
+        let dir = root.path();
+        let live = dir.join("attachments");
+        std::fs::create_dir(&live).unwrap();
+        let gif = b"GIF89a1234567";
+        std::fs::write(live.join("new.gif"), gif).unwrap();
+        let detail = json!({"messages":[{"attachments":[
+            {"type":"image","id":"old"}, {"type":"image","id":"new"}
+        ]}]});
+        let check = |offset: u64, digest: &str| {
+            let mut link = json!({(INDEX): {"old": {
+                "offset": offset, "len": gif.len(), "digest": digest
+            }}});
+            let bytes = prepare(dir, "t", &mut link, &detail, Some(dir)).unwrap();
+            assert_eq!(bytes, gif);
+            assert!(link[INDEX].get("old").is_none());
+            assert_eq!(link[INDEX]["new"]["offset"], 0);
+        };
+        let digest = blake3::hash(gif).to_hex();
+        check(0, &digest); // Missing archive.
+        persist(dir, "t", gif).unwrap();
+        check(0, "corrupt");
+        check(u64::MAX, &digest);
+        check(1, &digest); // Truncated entry.
+        std::fs::write(live.join("old.gif"), b"not a valid image").unwrap();
+        check(0, &digest); // A live 415 overrides a valid saved copy.
+    }
 }
