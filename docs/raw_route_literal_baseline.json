@@ -397,7 +397,6 @@
     "/v1/threads/": 4,
     "/v1/threads/import-handoff": 1,
     "/v1/threads?": 2,
-    "/v1/threads?limit=": 1,
     "/v1/threads?limit=100&archived=false": 1,
     "/v1/threads?limit=20": 1,
     "/v1/threads?limit=40": 2,
