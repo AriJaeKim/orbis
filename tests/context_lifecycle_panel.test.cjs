@@ -875,7 +875,7 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /Invalid daemon restore response/);
   assert.equal(bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
-  // Explicit expected SHA precondition mismatch must fail closed
+  // Explicit expected SHA precondition mismatch & contradictory nested bookmark identity must fail closed
   const restoreShaInp = findAll(bmPanel.forms[5], n => n.tag === "input")[0];
   restoreShaInp.value = "sha-a";
   restoreRes = {...baseBookmark("orbis:thr-a", "sha-b"), restore_prompt: "MISMATCHED SHA PROMPT"};
@@ -883,14 +883,24 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /Invalid daemon restore response/);
   assert.equal(bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
-  // Restore succeeds -> Copy enabled; then valid clear with failed reload must invalidate old prompt immediately
+  restoreRes = {
+    ...baseBookmark("orbis:thr-a", "sha-a"),
+    bookmark: {...baseBookmark("orbis:thr-wrong", "sha-wrong").bookmark},
+    restore_prompt: "NESTED MISMATCH PROMPT",
+  };
+  bmPanel.forms[5].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.match(bmPanel.status(), /Invalid daemon restore response/);
+  assert.equal(bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
+  // Restore succeeds -> Copy enabled; then valid clear with failed reload must invalidate committed state
   restoreRes = {...baseBookmark("orbis:thr-a", "sha-a"), restore_prompt: "VALID RESTORE PROMPT"};
   bmPanel.forms[5].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r));
   const copyBtn = bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0];
+  const restoreBtn = findAll(bmPanel.forms[5], n => n.tag === "button")[0];
   assert.equal(copyBtn.disabled, false);
 
-  // Wrong-thread clear response fails; valid clear invalidates old restore prompt even if follow-up GET fails
+  // Wrong-thread clear response fails; valid clear invalidates committed bookmark & prompt even if reload fails
   const [lastMsgInp, handoffInp] = findAll(bmPanel.forms[4], n => n.tag === "input" || n.tag === "textarea");
   lastMsgInp.value = "m-7"; handoffInp.value = "Done";
   bmPanel.forms[4].listeners.submit({preventDefault() {}});
@@ -902,7 +912,10 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   bmPanel.window.__fwActiveChatThreadId = unsupported;
   bmPanel.forms[4].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r));
+  assert.match(bmPanel.status(), /^Cleared orbis:thr-a \(reload failed:/);
   assert.equal(copyBtn.disabled, true, "successful clear must invalidate old restore prompt even if reload fails");
+  assert.equal(restoreBtn.disabled, true, "successful clear with failed reload must disable restore until reloaded");
+  assert.equal(restoreShaInp.value, "", "successful clear must clear stale bookmark SHA");
   assert.equal(compactInp.value, "81", "unrelated dirty profile edit must survive native clear");
   assert.equal(bmSummary.value, "Keep this bookmark draft", "unrelated bookmark draft must survive native clear");
   failReloadAfterClear = false;

@@ -86,7 +86,9 @@
   const isObj = v => Boolean(v && typeof v === "object" && !Array.isArray(v));
   const validProfile = (p, k) => isObj(p) && p.thread_key === k && isObj(p.overrides) && isObj(p.effective_policy);
   const validHealth = (h, k) => isObj(h) && h.thread_key === k;
-  const validBookmark = (b, k) => isObj(b) && b.thread_key === k && (b.bookmark == null || isObj(b.bookmark));
+  const validBookmark = (b, k) => isObj(b) && b.thread_key === k && (b.bookmark == null || (isObj(b.bookmark)
+    && (b.bookmark.thread_key == null || b.bookmark.thread_key === k)
+    && (b.content_sha256 == null || b.bookmark.content_sha256 == null || b.bookmark.content_sha256 === b.content_sha256)));
   const splitList = raw => String(raw || "").split(/\r?\n|,/).map(s => s.trim()).filter(Boolean);
   const readTri = sel => sel.value === "true" ? true : sel.value === "false" ? false : null;
   const setTri = (sel, v) => { sel.value = v === true ? "true" : v === false ? "false" : ""; };
@@ -253,13 +255,10 @@
       } catch (err) { surfacePolicyError(err); throw err; }
     }
     function setControlsDisabled(disabled) {
-      for (const ctrl of [
-        ...Object.values(fieldRows).map(r => r.control), saveProfileBtn, resetBtn,
-        bookmarkSummary, bookmarkGoals, bookmarkNext, saveBookmarkBtn, restoreShaInput, restoreBtn,
-      ]) ctrl.disabled = disabled;
+      for (const ctrl of [...Object.values(fieldRows).map(r => r.control), saveProfileBtn, resetBtn, bookmarkSummary,
+        bookmarkGoals, bookmarkNext, saveBookmarkBtn, restoreShaInput, restoreBtn]) ctrl.disabled = disabled;
       syncIdleInput(disabled);
-      if (disabled) clearBtn.disabled = clearLastMsg.disabled = clearHandoff.disabled = true;
-      else updateClearAvailability();
+      if (disabled) clearBtn.disabled = clearLastMsg.disabled = clearHandoff.disabled = true; else updateClearAvailability();
     }
     function resetThreadState() {
       threadLoaded = canResetConflict = false; loadedKey = latestProfile = latestBookmark = null; loadedBookmarkSha = "";
@@ -447,7 +446,7 @@
         next_step: bookmarkNext.value.trim() || null,
       });
       const bm = saved?.bookmark, rawSha = saved?.content_sha256 || bm?.content_sha256;
-      if (!isObj(bm) || saved.thread_key !== current.key || typeof rawSha !== "string" || !rawSha.trim()) {
+      if (!validBookmark(saved, current.key) || !isObj(bm) || typeof rawSha !== "string" || !rawSha.trim()) {
         throw new Error("Invalid daemon bookmark response");
       }
       clearRestorePrompt();
@@ -467,9 +466,12 @@
         expected_last_message_id: expectedLast, handoff_summary: handoff,
       });
       if (!isObj(cleared?.thread) || cleared.thread.id !== current.nativeId) throw new Error("Invalid daemon clear response");
-      clearRestorePrompt(); clearLastMsg.value = clearHandoff.value = ""; dirty.clear = false;
-      await loadAll({reset: false, fromForm: true});
-      return "Cleared " + targetKey;
+      clearRestorePrompt(); latestBookmark = null; loadedBookmarkSha = "";
+      bookmarkInfo.textContent = "Cleared " + targetKey + " · reload required."; bookmarkPreview.textContent = "";
+      if (!dirty.restore) restoreShaInput.value = ""; restoreBtn.disabled = true;
+      clearLastMsg.value = clearHandoff.value = ""; dirty.clear = false;
+      try { await loadAll({reset: false, fromForm: true}); return "Cleared " + targetKey; }
+      catch (err) { return "Cleared " + targetKey + " (reload failed: " + err.message + ")"; }
     });
     onSubmit(restoreForm, async () => {
       requireLoaded();
@@ -478,7 +480,7 @@
       try { bundle = await request(v1Route("postThreadsIdRestore", current.key), "POST", sha ? {expected_sha256: sha} : {}); }
       catch (err) { clearRestorePrompt(); throw err; }
       const bm = bundle?.bookmark, nextSha = bundle?.content_sha256 || bm?.content_sha256;
-      if (!isObj(bm) || bundle.thread_key !== current.key || typeof nextSha !== "string" || !nextSha.trim()
+      if (!validBookmark(bundle, current.key) || !isObj(bm) || typeof nextSha !== "string" || !nextSha.trim()
           || (sha && nextSha !== sha) || typeof bundle.restore_prompt !== "string" || !bundle.restore_prompt.trim()) {
         clearRestorePrompt(); throw new Error("Invalid daemon restore response");
       }

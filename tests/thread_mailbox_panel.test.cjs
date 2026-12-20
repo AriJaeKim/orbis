@@ -273,7 +273,7 @@ test("ml_claude_excluded non-Claude delegate is not mislabeled Claude-bound and 
     if (path.startsWith("/v1/messages?")) return {schema_version: 1, messages: [], latest_sequence: 0, discarded_through: 0, next_since: 0, has_more: false};
     if (path === "/v1/messages" && method === "POST") {
       assert.equal(body.to, "delegate:codex-ml"); assert.equal(body.ml_tainted, true);
-      return {schema_version: 1, message: {id: "msg-ml-ok", state: "queued"}};
+      return {schema_version: 1, message: {id: "msg-ml-ok", to: "delegate:codex-ml", state: "queued"}};
     }
     throw new Error("Unexpected: " + method + " " + path);
   });
@@ -348,7 +348,7 @@ test("treats unresolved or evicted reply_to parent fail-closed as ml_tainted", a
     if (path === "/v1/messages" && method === "POST") {
       assert.equal(body.ml_tainted, true);
       assert.equal(body.reply_to, "msg-evicted-99");
-      return {schema_version: 1, message: {id: "msg-reply-ok", state: "queued"}};
+      return {schema_version: 1, message: {id: "msg-reply-ok", to: "orbis:codex-main", state: "queued"}};
     }
     throw new Error("Unexpected: " + method + " " + path);
   });
@@ -950,22 +950,21 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
     }
   }
   const pctId = "thread:delegated-task:command%3A1", longT3 = "x".repeat(126);
-  let ackRes = {};
+  let ackRes = {}, sendRes = {};
   const pPct = await openMailbox((path, method) => (path.includes("main-console/profile") ? {bindings: {ml_claude_excluded: "true"}}
-    : method === "POST" ? (path.endsWith("/ack") ? ackRes : {})
+    : method === "POST" ? (path.endsWith("/ack") ? ackRes : sendRes)
     : dirStub(path, {t3: [{id: pctId, provider: "codex", model: "gpt-6.3-astra"}, {id: longT3, provider: "codex", model: "gpt-6.3-astra"}]})
       || (path.startsWith("/v1/messages?") ? {schema_version: 1, latest_sequence: 2, discarded_through: 0, next_since: 2, has_more: false,
         messages: [cleanMsg(1), {...mlMsgPage("m-pct", "t3:" + pctId, "Pct secret").messages[0], seq: 2}]} : null)), {activeThreadId: "t3:" + pctId});
   await pPct.refresh(); assert.equal(pPct.findAll(n => n.tag === "li").length, 2);
   assert.equal(pPct.findAll(n => n.tag === "option" && (n.value?.includes("%") || n.value?.includes(longT3))).length, 0);
-  assert.equal(pPct.findAll(n => n.textContent?.includes("Pct secret")).length, 0);
-  assert.equal(pPct.findAll(n => n.textContent?.includes("Sender ML-Isolated"))[0].hidden, false);
-  const ackBtn = pPct.findAll(n => n.textContent === "Acknowledge")[0]; await ackBtn.click(); assert.equal(ackBtn.disabled, false);
-  assert.match(pPct.status(), /Invalid daemon acknowledgement response/);
-  ackRes = {message: {id: "m-1", state: "queued"}}; await ackBtn.click(); assert.equal(ackBtn.disabled, false);
-  assert.match(pPct.status(), /Invalid daemon acknowledgement response/);
+  assert.equal(pPct.findAll(n => n.textContent?.includes("Pct secret")).length, 0); assert.equal(pPct.findAll(n => n.textContent?.includes("Sender ML-Isolated"))[0].hidden, false);
+  const ackBtn = pPct.findAll(n => n.textContent === "Acknowledge")[0]; await ackBtn.click(); assert.equal(ackBtn.disabled, false); assert.match(pPct.status(), /Invalid daemon acknowledgement/);
+  ackRes = {message: {id: "m-1", state: "queued"}}; await ackBtn.click(); assert.equal(ackBtn.disabled, false); assert.match(pPct.status(), /Invalid daemon acknowledgement/);
   pPct.findAll(n => n.name === "custom_to")[0].value = "delegate:codex-ml"; pPct.findAll(n => n.name === "subject")[0].value = "KeepDraft";
   pPct.findAll(n => n.name === "body")[0].value = "KeepBody"; pPct.forms[1].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.equal(pPct.findAll(n => n.name === "body")[0].value, "KeepBody"); assert.match(pPct.status(), /Invalid daemon send response/);
+  sendRes = {message: {id: "m-wrong", to: "orbis:opus-review"}}; pPct.forms[1].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.equal(pPct.findAll(n => n.name === "body")[0].value, "KeepBody"); assert.match(pPct.status(), /Invalid daemon send response/);
   for (const viaFilter of [false, true]) {
     let flipped = false, rel = null;
@@ -980,14 +979,16 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
     await Promise.resolve(); assert.equal(pf.findAll(n => n.textContent?.includes("Rebind secret")).length, 0);
     rel?.(); await pend; assert.equal(pf.findAll(n => n.textContent?.includes("Rebind secret")).length, 0);
   }
-  let reset = false, msgs = Array.from({length: 64}, (_, i) => cleanMsg(i + 1)), mode = "fail503";
+  let reset = false, msgs = Array.from({length: 64}, (_, i) => cleanMsg(i + 1)), mode = "stall";
   const pr = await openMailbox((path) => dirStub(path, {threads: twoThreads}) || (path.startsWith("/v1/messages?") ? (() => {
     const q = new URLSearchParams(path.split("?")[1]), since = Number(q.get("since") || "0"), lim = Number(q.get("limit") || "50");
+    if (mode === "stall") { mode = "fail503"; return {messages: [cleanMsg(1)], next_since: 0, has_more: true, discarded_through: 0, latest_sequence: 1}; }
     if (since > 0 && mode === "fail503") { mode = "ok"; return {__status: 503, data: {error: {code: "unavailable", message: "503"}}}; }
     if (!reset && since > 0 && mode === "reset") { reset = true; msgs = []; return {messages: [], next_since: since, has_more: false, discarded_through: 0, latest_sequence: 0}; }
     const sl = msgs.filter(m => m.seq > since).slice(0, lim), nxt = sl.length ? sl[sl.length - 1].seq : since;
     return {messages: sl, next_since: nxt, has_more: msgs.some(m => m.seq > nxt), discarded_through: 0, latest_sequence: msgs.length};
   })() : null), {activeThreadId: "orbis:codex-main"});
+  await assert.rejects(() => pr.refresh(), /Invalid mailbox page/);
   await pr.refresh(); await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click();
   assert.equal(pr.findAll(n => n.tag === "li").length, 0); assert.equal(pr.findAll(n => n.textContent?.includes("Read through seq")).length, 0);
   await pr.refresh(); await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click();

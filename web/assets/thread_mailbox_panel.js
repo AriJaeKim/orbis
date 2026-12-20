@@ -387,7 +387,8 @@
         do {
           data = await request(V1_ROUTES.getMessages + "?" + msgQuery(nextSince, PAGE_LIMIT));
           if (staleView(gen, active)) return "Mailbox view changed; discarded stale page";
-          if (!Array.isArray(data.messages) || !Number.isSafeInteger(data.next_since) || data.next_since < nextSince) {
+          if (!Array.isArray(data.messages) || !Number.isSafeInteger(data.next_since) || data.next_since < nextSince
+              || (data.has_more === true && data.next_since <= nextSince)) {
             throw new Error("Invalid mailbox page");
           }
           const disc = Number(data.discarded_through) || 0, latest = Number(data.latest_sequence) || 0;
@@ -435,9 +436,7 @@
       run(() => { toFilter = toFilterInput.value.trim(); includeRefused = refusedToggle.checked; invalidateInbox(); return verifyAndLoad("next"); });
     });
 
-    if (typeof host.addEventListener === "function") host.addEventListener(
-      "fw:active-thread-changed", () => invalidateInbox("Active thread changed; reload mailbox messages.", true),
-    );
+    if (typeof host.addEventListener === "function") host.addEventListener("fw:active-thread-changed", () => invalidateInbox("Active thread changed; reload mailbox messages.", true));
     bodyInput.addEventListener("input", updateByteCounter);
     mlToggle.addEventListener("change", syncRecipientRestrictions);
     replyToInput.addEventListener("input", syncReplyTaint);
@@ -472,8 +471,10 @@
           refusalNotice.textContent = "Delivery refused (" + code + ") · scrubbed receipt " + rid;
           refusalNotice.hidden = false; return "Refused: " + code + " (" + rid + ")";
         }
-        const sentId = typeof outcome.data?.message?.id === "string" ? outcome.data.message.id.trim() : "";
-        if (!sentId) throw new Error("Invalid daemon send response");
+        const sent = outcome.data?.message, sentId = typeof sent?.id === "string" ? sent.id.trim() : "";
+        const sentTo = typeof sent?.to === "string" ? sent.to.trim() : "";
+        const okTo = target.includes(":") ? sentTo === target : [target, "delegate:" + target, "orbis:" + target].includes(sentTo);
+        if (!sentId || !okTo) throw new Error("Invalid daemon send response");
         subjectInput.value = bodyInput.value = replyToInput.value = refsInput.value = customToInput.value = "";
         replyMlTainted = false; updateByteCounter(); syncRecipientRestrictions();
         return "Sent " + sentId;
