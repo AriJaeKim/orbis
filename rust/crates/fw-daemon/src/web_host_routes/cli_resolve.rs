@@ -362,7 +362,7 @@ pub(crate) fn build_agy_command_args_for_mode(
         },
         "--disable-slash-commands".to_owned(),
         "--mode".to_owned(),
-        "auto".to_owned(),
+        request.agy_mode.as_str().to_owned(),
         "--print-timeout".to_owned(),
         format!("{print_timeout_s}s"),
         "--model".to_owned(),

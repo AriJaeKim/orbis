@@ -299,6 +299,7 @@ fn prompt_effort_extended_levels_are_model_specific() {
             prompt: "hello".into(), provider: provider.into(), model: Some(model.into()),
             effort: Some(level.into()), project: None, attachments: vec![],
             history: vec![], prompt_id: None, permission_mode: None,
+            agy_mode: Default::default(),
         };
         let (_, args) = build_cli_command_spec_for_mode(&request, false).unwrap();
         assert!(args.iter().any(|arg| arg.contains(level)));
@@ -313,6 +314,7 @@ fn prompt_effort_matches_cli_arguments_and_validator() {
                 prompt: "hello".into(), provider: provider.into(), model: None,
                 effort: Some(level.into()), project: None, attachments: vec![],
                 history: vec![], prompt_id: None, permission_mode: None,
+                agy_mode: Default::default(),
             };
             let expected = matches!(level, "low" | "medium" | "high" | "xhigh" | "max");
             assert_eq!(valid_effort(level), expected || level == "auto");

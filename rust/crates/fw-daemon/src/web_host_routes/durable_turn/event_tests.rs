@@ -49,6 +49,7 @@ fn request() -> ResolvedPromptRequest {
         history: Vec::new(),
         prompt_id: None,
         permission_mode: None,
+        agy_mode: Default::default(),
     }
 }
 

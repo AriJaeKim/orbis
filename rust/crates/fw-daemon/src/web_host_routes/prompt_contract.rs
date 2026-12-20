@@ -84,6 +84,8 @@ pub struct ResolvedPromptRequest {
     pub prompt_id: Option<String>,
     /// Validated non-default Claude permission mode; `None` adds no CLI flag.
     pub permission_mode: Option<ClaudePermissionMode>,
+    /// Kept across provider fallbacks, independent of Claude's permission flags.
+    pub agy_mode: crate::runner::AgyMode,
 }
 
 /// Result returned by a [`PromptExecutor`] implementation.

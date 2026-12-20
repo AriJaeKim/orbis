@@ -87,6 +87,7 @@ pub(super) struct PromptTarget {
     pub resolved_model: Option<String>,
     pub effort: Option<String>,
     pub permission_mode: Option<ClaudePermissionMode>,
+    pub agy_mode: crate::runner::AgyMode,
 }
 
 pub(super) struct SelectedProvider {
@@ -314,8 +315,22 @@ pub(super) fn select_provider(
     {
         return Err(error(403, code));
     }
+    // Provider Auto is not agy's sandbox-enabling execution mode. Carry the
+    // choice even if a different provider is tried first.
+    use crate::runner::AgyMode;
+    let ceiling = managed.and_then(|p| p.limits.max_runtime_mode);
+    let mode = req.mode.as_deref().unwrap_or_default().trim();
+    let agy_mode = if req.read_only == Some(true)
+        || ["plan", "read_only", "read-only"].iter().any(|m| mode.eq_ignore_ascii_case(m))
+        || RuntimeMode::AutoAcceptEdits.is_above(ceiling)
+    {
+        AgyMode::Plan
+    } else if mode.eq_ignore_ascii_case("auto") && !RuntimeMode::Auto.is_above(ceiling) {
+        AgyMode::Auto
+    } else {
+        AgyMode::AcceptEdits
+    };
     let permission_mode = if provider == "claude" {
-        let ceiling = managed.and_then(|p| p.limits.max_runtime_mode);
         match enforce_claude_mode_ceiling(permission_mode, explicit_permission_mode, ceiling) {
             ClaudeModeCeiling::Allowed(mode) => mode,
             ClaudeModeCeiling::Refused => return Err(error(403, "runtime_mode_ceiling")),
@@ -335,6 +350,7 @@ pub(super) fn select_provider(
             resolved_model,
             effort,
             permission_mode,
+            agy_mode,
         },
         requested_model,
         auto_route_policy,

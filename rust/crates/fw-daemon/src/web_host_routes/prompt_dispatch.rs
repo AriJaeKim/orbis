@@ -269,6 +269,7 @@ pub(super) fn delegate_turn<'a>(
         prompt_id: options.prompt_id.clone(),
         effort: None,
         permission_mode: None,
+        agy_mode: Default::default(),
     };
     let user_message = match prompt_recording::record_prompt(
         admission,
@@ -395,8 +396,8 @@ pub(super) fn dispatch(
         configured_rule,
     } = dispatch;
     let trace_store = config.map(|cfg| cfg.prompt_trace_store.as_ref());
-    // An unpinned schedule inherits its thread's first choice. Keep the entire
-    // fallback chain inside this turn so recording and execution stay single-shot.
+    // A targeted chat or project can resolve Auto to a concrete first choice.
+    // Keep the fallback chain inside this turn so recording stays single-shot.
     let scheduled_auto = config.is_some_and(|cfg| cfg.schedule_auto);
     let inherited = (scheduled_auto && auto_route_policy.is_none()).then(|| {
         let mut policy = AutoRoutePolicy::from_stores(
@@ -458,7 +459,7 @@ pub(super) fn dispatch(
         {
             Ok(success) => (Ok(success.output), success.attempts),
             Err(failure) => {
-                if failure.no_eligible_cloud_after_loopback && !thread_prompt_interrupted() {
+                if failure.no_eligible_provider && !thread_prompt_interrupted() {
                     return Err(error(503, "no_eligible_provider"));
                 }
                 (Err(failure.error), Vec::new())
@@ -557,7 +558,7 @@ pub(super) fn dispatch(
                 ) {
                     Ok(success) => (Ok(success.output), success.attempts),
                     Err(failure) => {
-                        if failure.no_eligible_cloud_after_loopback && !thread_prompt_interrupted() {
+                        if failure.no_eligible_provider && !thread_prompt_interrupted() {
                             (first, Vec::new())
                         } else {
                             (Err(failure.error), Vec::new())
@@ -735,6 +736,7 @@ mod tests {
                 attachments: vec![],
                 history: vec![],
                 permission_mode: None,
+                agy_mode: Default::default(),
             };
             let outcome = dispatch_classified(
                 &FailedFirst(success),

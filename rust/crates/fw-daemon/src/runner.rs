@@ -17,7 +17,7 @@ pub(crate) mod targets;
 pub(crate) mod tests;
 
 pub use command::{
-    AgentProvider, CommandPlan, MAX_AGY_ARGV_PROMPT_BYTES, MAX_PROMPT_BYTES, PermissionMode,
+    AgentProvider, AgyMode, CommandPlan, MAX_AGY_ARGV_PROMPT_BYTES, MAX_PROMPT_BYTES, PermissionMode,
     RunRequest, build_command_plan,
 };
 pub use completion::MAX_WAKE_SUMMARY_BYTES;

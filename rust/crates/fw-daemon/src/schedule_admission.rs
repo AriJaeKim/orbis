@@ -27,7 +27,7 @@ pub(in crate::web_host_routes) fn scheduled_allowed(
 }
 
 /// Apply the same eligibility mask to initial Auto selection and every retry.
-/// An inherited thread provider may run first, but never retry loopback.
+/// Scheduled Auto runs require tools, including on retries.
 pub(crate) fn auto_providers(
     snap: &Snapshot<'_>,
     assignment: Option<&[String]>,
@@ -90,7 +90,7 @@ fn endpoint_available(status: &Value, providers: &Value, name: &str, orchestrato
             })
 }
 
-fn cloud_kind(name: &str) -> Option<ProviderKind> {
+pub(in crate::web_host_routes) fn cloud_kind(name: &str) -> Option<ProviderKind> {
     SCHEDULE_TOOL_CAPABLE_PROVIDERS
         .into_iter()
         .find(|&kind| provider_aliases(kind).contains(&name))

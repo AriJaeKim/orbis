@@ -97,6 +97,25 @@ fn mcp_tool_profile(mode: PermissionMode) -> &'static str {
     }
 }
 
+/// Antigravity execution mode, independent of automatic provider selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgyMode {
+    Plan,
+    #[default]
+    AcceptEdits,
+    Auto,
+}
+
+impl AgyMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::AcceptEdits => "accept-edits",
+            Self::Auto => "auto",
+        }
+    }
+}
+
 impl PermissionMode {
     /// All permission modes ordered from least to most permissive.
     pub const ALL: [Self; 5] = [
@@ -332,16 +351,16 @@ pub(super) fn build_command_plan_with_effort(
             let dispatch =
                 ModelFamily::Gemini.render(&packet, effort, request.permission_mode.as_str());
             let agy_mode = match request.permission_mode {
-                PermissionMode::ReadOnly | PermissionMode::Supervised => "plan",
-                PermissionMode::AutoAcceptEdits => "accept-edits",
-                PermissionMode::Auto | PermissionMode::FullAccess => "auto",
+                PermissionMode::ReadOnly | PermissionMode::Supervised => AgyMode::Plan,
+                PermissionMode::AutoAcceptEdits | PermissionMode::FullAccess => AgyMode::AcceptEdits,
+                PermissionMode::Auto => AgyMode::Auto,
             };
             let mut args = vec![
                 "--output-format".into(),
                 "json".into(),
                 "--disable-slash-commands".into(),
                 "--mode".into(),
-                agy_mode.into(),
+                agy_mode.as_str().into(),
                 "--model".into(),
                 request.model.clone(),
             ];

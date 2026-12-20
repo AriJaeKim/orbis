@@ -70,9 +70,14 @@ pub(super) fn admit_thread<'a>(
         let lead = project.as_ref().is_some_and(|row| {
             crate::threads::project_assignment::lead_id(row) == Some(id)
         });
-        let scheduled_auto_fallback = config.is_some_and(|cfg| cfg.scheduled_turn && cfg.schedule_auto)
-            && req.provider.as_deref() == Some("auto");
-        if reads_thread_route && !scheduled_target && !scheduled_auto_fallback {
+        // An explicitly targeted chat may supply a CLI. Legacy scheduled-work
+        // threads supply history only, even if the caller omitted provider.
+        let reselect = config.is_some_and(|cfg| cfg.scheduled_turn && cfg.schedule_auto)
+            && (req.provider.as_deref() == Some("auto")
+                || thread.role.as_deref() == Some(crate::threads::SCHEDULED_WORK_ROLE)
+                || schedule_runner::admission::cloud_kind(&thread.provider).is_none());
+        let inherit_route = reads_thread_route && !scheduled_target && !reselect;
+        if inherit_route {
             req.provider = Some(if interactive && lead {
                 let provider = crate::threads::project_assignment::canonical(&thread.provider)
                     .map_err(|code| error(503, code))?;
@@ -121,7 +126,7 @@ pub(super) fn admit_thread<'a>(
             }
             req.provider = Some(provider);
         }
-        if (pinned || (reads_thread_route && !scheduled_target))
+        if (pinned || inherit_route)
             && config.is_some_and(|cfg| cfg.scheduled_turn)
             && req.provider.as_deref().is_some_and(|provider| {
                 if provider != "auto" && !schedule_runner::admission::scheduled_allowed(provider, managed) {

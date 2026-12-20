@@ -23,7 +23,7 @@ pub(crate) struct AutoFallbackSuccess {
 
 pub(crate) struct AutoFallbackFailure {
     pub(crate) error: PromptError,
-    pub(crate) no_eligible_cloud_after_loopback: bool,
+    pub(crate) no_eligible_provider: bool,
 }
 
 pub(super) fn format_candidate_label(provider: &str, model: Option<&str>) -> String {
@@ -97,10 +97,14 @@ pub(crate) fn dispatch_auto(
     let mut task_fallback_exhausted = ctx.task_rule.is_none();
     let mut current_req = initial_request.clone();
     let mut last_err: Option<PromptError> = None;
-    let mut no_eligible_cloud_after_loopback = false;
+    let mut no_eligible_provider = false;
+    let mut only_local_attempts = true;
 
     for attempt_num in 1..=MAX_AUTO_FALLBACK_CANDIDATES {
         let attempt_started = Instant::now();
+        // A local model hint can try a named endpoint, then the loopback pool,
+        // before the first cloud selection. Preserve actual cloud failures.
+        only_local_attempts &= current_req.provider == "auto" || is_local_provider(&current_req.provider);
         let is_cloud_candidate = current_req.provider != "auto"
             && AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
         if ctx.policy.ml_isolation() && is_cloud_candidate {
@@ -161,7 +165,7 @@ pub(crate) fn dispatch_auto(
                     attempts.push(rec);
                     return Err(AutoFallbackFailure {
                         error: PromptError::ForbiddenModel("forbidden model".into()),
-                        no_eligible_cloud_after_loopback: false,
+                        no_eligible_provider: false,
                     });
                 }
                 let rec = PromptAttemptRecord {
@@ -241,7 +245,7 @@ pub(crate) fn dispatch_auto(
                 attempts.push(rec);
                 return Err(AutoFallbackFailure {
                     error: err,
-                    no_eligible_cloud_after_loopback: false,
+                    no_eligible_provider: false,
                 });
             }
             Err(err) => {
@@ -371,20 +375,19 @@ pub(crate) fn dispatch_auto(
                                         "forbidden model".into(),
                                     ));
                                 }
-                                Err(_) => {
-                                    if attempt_num == 1 && current_req.provider == "auto" {
-                                        no_eligible_cloud_after_loopback = true;
-                                    }
+                                Err("no_eligible_provider") => {
+                                    no_eligible_provider = ctx.scheduled_auto || only_local_attempts;
                                 }
+                                Err(_) => {}
                             }
                         } else if picked.is_none()
                             && attempt_num == 1
                             && current_req.provider == "auto"
                         {
-                            no_eligible_cloud_after_loopback = true;
+                            no_eligible_provider = true;
                         }
                         if picked.is_none()
-                            && !no_eligible_cloud_after_loopback
+                            && !no_eligible_provider
                             && !tried_loopback
                             && ctx.local_auto_fallback
                             && executor.loopback_retry_available(&ctx.policy, retry_model.as_deref())
@@ -467,6 +470,6 @@ pub(crate) fn dispatch_auto(
     }
     Err(AutoFallbackFailure {
         error: final_err,
-        no_eligible_cloud_after_loopback,
+        no_eligible_provider,
     })
 }

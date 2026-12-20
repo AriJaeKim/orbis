@@ -33,6 +33,7 @@ impl crate::feature_requests::DispatchSink for PromptExecutorFeatureRequestSink 
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         match self.executor.execute(&req) {
             Ok(_out) => Ok(crate::feature_requests::DispatchReceipt {

@@ -168,6 +168,7 @@ pub(super) fn prepare_prompt(
         history,
         prompt_id: options.prompt_id.clone(),
         permission_mode: target.permission_mode,
+        agy_mode: target.agy_mode,
     };
     Ok((
         resolved,

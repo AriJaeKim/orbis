@@ -985,6 +985,7 @@ impl AdHocStore {
             history: Vec::new(),
             prompt_id: Some(prompt_id),
             permission_mode: None,
+            agy_mode: Default::default(),
         };
 
         let store_clone = self.clone();

@@ -28,6 +28,7 @@ fn request() -> ResolvedPromptRequest {
         attachments: Vec::new(),
         prompt_id: Some("test-loopback".into()),
         permission_mode: None,
+        agy_mode: Default::default(),
     }
 }
 

@@ -530,6 +530,7 @@ fn production_catalog_probe_and_explicit_provider_dispatch() {
             history: vec![],
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         })
         .unwrap();
     assert_eq!(output.reply, "works");
