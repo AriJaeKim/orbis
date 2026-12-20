@@ -10,20 +10,34 @@ impl VerifiedDir {
         let name = std::ffi::CString::new(name)?;
         // SAFETY: the directory lives through openat and the returned fd is owned.
         let fd = unsafe {
-            libc::openat(self.fd, name.as_ptr(), libc::O_WRONLY | libc::O_CREAT |
-                libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600)
+            libc::openat(
+                self.fd,
+                name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
         };
-        if fd < 0 { return Err(io::Error::last_os_error()); }
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
     #[cfg(windows)]
     fn create_private(&self, name: &str) -> io::Result<File> {
         use std::os::windows::io::FromRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ};
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        };
         const FILE_CREATE: u32 = 2;
-        let handle = win_gate::open_at(self.handle, name, FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
-            FILE_SHARE_READ, FILE_CREATE, false)?;
+        let handle = win_gate::open_at(
+            self.handle,
+            name,
+            FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
+            FILE_SHARE_READ,
+            FILE_CREATE,
+            false,
+        )?;
         // SAFETY: open_at returns a newly owned handle on success.
         Ok(unsafe { File::from_raw_handle(handle) })
     }
@@ -33,14 +47,20 @@ impl VerifiedDir {
         let leaf = self.leaf(name)?;
         #[cfg(windows)]
         let leaf = win_gate::leaf(self.handle, name)?.map(|((dev, ino), size)| ((u64::from(dev), ino), size));
-        leaf.map(|(id, _)| id).ok_or_else(|| io::Error::other("missing regular file"))
+        leaf.map(|(id, _)| id)
+            .ok_or_else(|| io::Error::other("missing regular file"))
     }
 
     pub(crate) fn save_new(&self, name: &str, bytes: &[u8]) -> io::Result<File> {
         let mut file = self.create_private(name)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        self.verify_saved(name, &file)?;
+        if let Err(error) = file
+            .write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .and_then(|_| self.verify_saved(name, &file))
+        {
+            self.discard(name, &file);
+            return Err(error);
+        }
         Ok(file)
     }
 
@@ -53,15 +73,30 @@ impl VerifiedDir {
     }
 
     /// Check the original bytes after staging, immediately before the rename.
-    pub(crate) fn replace_unchanged(&self, path: &Path, original: &[u8], bytes: &[u8],
-        read: impl FnOnce() -> io::Result<Vec<u8>>) -> io::Result<()> {
-        let name = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| io::Error::other("invalid name"))?;
-        let tmp = format!("{name}.{}.{}.tmp", std::process::id(), TEMP_COUNTER.fetch_add(1, Ordering::Relaxed));
+    pub(crate) fn replace_unchanged(
+        &self,
+        path: &Path,
+        original: &[u8],
+        bytes: &[u8],
+        read: impl FnOnce() -> io::Result<Vec<u8>>,
+    ) -> io::Result<()> {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| io::Error::other("invalid name"))?;
+        let tmp = format!(
+            "{name}.{}.{}.tmp",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
         let file = self.save_new(&tmp, bytes)?;
         let result = (|| {
             let (regular, before) = stat_path_nofollow(path)?;
-            if !regular || read()? != original || stat_path_nofollow(path)? != (true, before)
-                || self.identity(name)? != (before.dev, before.ino) {
+            if !regular
+                || read()? != original
+                || stat_path_nofollow(path)? != (true, before)
+                || self.identity(name)? != (before.dev, before.ino)
+            {
                 return Err(io::Error::other("configuration changed since inspection"));
             }
             self.verify_saved(&tmp, &file)?;
@@ -81,22 +116,38 @@ impl VerifiedDir {
                 Ok(())
             }
         })();
-        if result.is_err() && self.verify_saved(&tmp, &file).is_ok() {
+        if result.is_err() {
+            self.discard(&tmp, &file);
+        }
+        result
+    }
+
+    fn discard(&self, tmp: &str, file: &File) {
+        if self.verify_saved(tmp, file).is_ok() {
             #[cfg(unix)]
             if let Ok(src) = std::ffi::CString::new(tmp) {
                 // SAFETY: only the verified, exclusive staging entry in this directory.
-                unsafe { libc::unlinkat(self.fd, src.as_ptr(), 0); }
+                unsafe {
+                    libc::unlinkat(self.fd, src.as_ptr(), 0);
+                }
             }
             #[cfg(windows)]
             {
                 use std::os::windows::io::AsRawHandle;
-                use windows_sys::Win32::Storage::FileSystem::{SetFileInformationByHandle, FileDispositionInfo, FILE_DISPOSITION_INFO};
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+                };
                 let info = FILE_DISPOSITION_INFO { DeleteFile: true };
                 // SAFETY: delete only our staging file by its live handle.
-                unsafe { SetFileInformationByHandle(file.as_raw_handle(), FileDispositionInfo,
-                    std::ptr::from_ref(&info).cast(), std::mem::size_of_val(&info) as u32); }
+                unsafe {
+                    SetFileInformationByHandle(
+                        file.as_raw_handle(),
+                        FileDispositionInfo,
+                        std::ptr::from_ref(&info).cast(),
+                        std::mem::size_of_val(&info) as u32,
+                    );
+                }
             }
         }
-        result
     }
 }

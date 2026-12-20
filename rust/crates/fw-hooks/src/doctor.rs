@@ -9,14 +9,17 @@
 //! * `missing` — the path does not exist (finding; the client is `broken`);
 //! * `ephemeral_worktree` — the path sits in a `*-wt` folder or linked git worktree
 //!   (finding; the client is at least `degraded`);
-//! * `outside_canonical` — a script adapter outside `the deployed adapter and tool directories` (advisory only:
+//! * `outside_canonical` — a script adapter outside the deployed adapter and tool directories (advisory only:
 //!   user hooks may live anywhere, so it never fails the doctor).
 //!
 //! Inspection is read-only. [`crate::doctor_repair::repair_hooks`] lives in [`crate::doctor_repair`].
 #![forbid(unsafe_code)]
 
+use crate::core_compat::{
+    json::{parse_strict, JsonLimits},
+    storage::{self, ReadState},
+};
 use crate::registry::{self, Client, STATUS_LINE};
-use crate::core_compat::{json::{parse_strict, JsonLimits}, storage::{self, ReadState}};
 use serde_json::Value;
 #[path = "doctor_paths.rs"]
 pub(crate) mod paths;
@@ -71,14 +74,26 @@ pub fn discover_files(
         .into_iter()
         .filter_map(|client| {
             let path = client.host_file_path(home, var)?;
-            Some(HookFile { client, scope: Scope::Host, discovery_error: None, path })
+            Some(HookFile {
+                client,
+                scope: Scope::Host,
+                discovery_error: None,
+                path,
+            })
         })
         .collect();
     for root in t3_roots {
-        let provider = |path, discovery_error| HookFile { client: Client::Antigravity, scope: Scope::T3Provider, path, discovery_error };
+        let provider = |path, discovery_error| HookFile {
+            client: Client::Antigravity,
+            scope: Scope::T3Provider,
+            path,
+            discovery_error,
+        };
         let mut homes = Vec::new();
         let mut scan = || -> std::io::Result<()> {
-            if !safe_path(root) { return Err(std::io::Error::other("unsafe provider root")); }
+            if !safe_path(root) {
+                return Err(std::io::Error::other("unsafe provider root"));
+            }
             let entries = match std::fs::read_dir(root) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
                 other => other?,
@@ -97,12 +112,16 @@ pub fn discover_files(
             }
             Ok(())
         };
-        if let Err(e) = scan() { files.push(provider(root.clone(), Some(e.to_string()))); }
+        if let Err(e) = scan() {
+            files.push(provider(root.clone(), Some(e.to_string())));
+        }
         homes.sort();
         for home in homes {
             for rel in T3_HOOK_FILES {
                 let path = home.join(rel);
-                if !safe_path(&path) || !matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                if !safe_path(&path)
+                    || !matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                {
                     files.push(provider(path, None));
                 }
             }
@@ -154,7 +173,11 @@ fn visit_events(
 fn visit_entry(entry: &mut Value, group: Option<&str>, event: &str, f: &mut dyn FnMut(&CommandLoc, &mut String)) {
     for field in COMMAND_FIELDS {
         if let Some(Value::String(command)) = entry.get_mut(field) {
-            let loc = CommandLoc { group: group.map(str::to_owned), event: event.to_owned(), field };
+            let loc = CommandLoc {
+                group: group.map(str::to_owned),
+                event: event.to_owned(),
+                field,
+            };
             f(&loc, command);
         }
     }
@@ -165,7 +188,10 @@ fn visit_entry(entry: &mut Value, group: Option<&str>, event: &str, f: &mut dyn 
 /// Double or single quotes group; `~/` expands against `home`.
 #[must_use]
 pub fn command_paths(command: &str, home: Option<&Path>) -> Vec<(String, PathBuf)> {
-    paths::tokens(command, home).into_iter().map(|t| (command[t.span].to_owned(), t.path)).collect()
+    paths::tokens(command, home)
+        .into_iter()
+        .map(|t| (command[t.span].to_owned(), t.path))
+        .collect()
 }
 
 /// Issues for one command path, in [`Issue`] order.
@@ -189,13 +215,19 @@ pub fn classify(path: &Path, skill_dir: &Path) -> Vec<Issue> {
 }
 
 pub(crate) fn safe_path(path: &Path) -> bool {
-    path.is_absolute() && !storage::is_windows_device_path(path)
+    path.is_absolute()
+        && !storage::is_windows_device_path(path)
         && !path.components().any(|c| matches!(c, std::path::Component::ParentDir))
-        && path.ancestors().last().is_some_and(|root| storage::safe_under_root(path, root))
+        && path
+            .ancestors()
+            .last()
+            .is_some_and(|root| storage::safe_under_root(path, root))
 }
 
 pub(crate) fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    if !safe_path(path) { return Err("unsafe or inaccessible path".into()); }
+    if !safe_path(path) {
+        return Err("unsafe or inaccessible path".into());
+    }
     storage::check_leaf_regular(path).map_err(|e| e.to_string())?;
     match storage::read_bytes_bounded(path, path.ancestors().last(), MAX_HOOK_FILE_BYTES as usize) {
         (None, ReadState::Missing) => Ok(None),
@@ -205,11 +237,19 @@ pub(crate) fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 pub(crate) fn snapshot(file: &HookFile) -> Result<Option<(Value, Vec<u8>)>, String> {
-    if let Some(error) = &file.discovery_error { return Err(error.clone()); }
-    let Some(bytes) = read_bytes(&file.path)? else { return Ok(None) };
+    if let Some(error) = &file.discovery_error {
+        return Err(error.clone());
+    }
+    let Some(bytes) = read_bytes(&file.path)? else {
+        return Ok(None);
+    };
     let doc = parse_strict(&bytes, JsonLimits::strict(MAX_HOOK_FILE_BYTES as usize, 96))
         .map_err(|e| format!("invalid JSON: {e:?}"))?;
-    if doc.is_object() { Ok(Some((doc, bytes))) } else { Err("expected a JSON object".into()) }
+    if doc.is_object() {
+        Ok(Some((doc, bytes)))
+    } else {
+        Err("expected a JSON object".into())
+    }
 }
 
 /// Classify every registered command in `files` against the canonical skill dir.

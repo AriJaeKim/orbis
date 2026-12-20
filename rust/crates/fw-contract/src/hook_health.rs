@@ -134,4 +134,3 @@ pub struct RepairReport {
     /// Health after the repair (dry run: unchanged current health).
     pub health: HealthReport,
 }
-
