@@ -3,7 +3,7 @@
 //! Commits follow a fail-closed 6-step transaction:
 //! 1. Snapshot & redact state (`plan_clear`).
 //! 2. Atomically persist dual `.json` + `.md` bookmarks (and optional custom `.md` mirror).
-//! 3. Read back and verify schema + SHA-256 digests (`VerifiedBookmark`); abort on any error.
+//! 3. Read back and verify schema + SHA-256 digests (`VerifiedBookmark`); abort on a canonical failure.
 //! 4. Commit the handoff message + clear audit and increment generation.
 //! 5. Record bookmark SHA, generation, and clear timestamp in `ThreadProfile` runtime state.
 //! 6. Return `BookmarkRestoreBundle` for clean next-turn or API restore.
@@ -92,7 +92,7 @@ impl ThreadRecord {
     ) -> Result<PendingClear, StoreError> {
         // Redact the entire source before the hook truncates or quotes any excerpt.
         let safe = redact_portable(assistant, MAX_MESSAGE_CONTENT_BYTES)?;
-        let safe = crate::harness_api::redact_text(&safe);
+        let safe = bookmark::escape_markers(&crate::harness_api::redact_text(&safe));
         if !safe
             .lines()
             .any(|line| !line.trim().is_empty() && line.trim() != fw_core::secrets::REDACTED)
@@ -173,7 +173,7 @@ impl ThreadStore {
 
     /// Execute the 6-step fail-closed clear transaction.
     ///
-    /// Never commits a context clear before dual `.json` + `.md` (and optional custom `.md`)
+    /// Never commits a context clear before dual `.json` + `.md`
     /// bookmark persistence and read-back digest verification succeed.
     pub(crate) fn commit_auto_clear(
         &self,
@@ -213,45 +213,7 @@ impl ThreadStore {
         }
         let count = thread.messages.len();
         let msg_id = snapshot_id(&thread, count, &plan.summary);
-        let next_generation = profile
-            .runtime
-            .generation
-            .max(thread.clear_events.len() as u64)
-            .checked_add(1)
-            .ok_or_else(|| StoreError::Corrupt("thread generation exhausted".into()))?;
-
-        // Steps 1-3: Persist dual `.json` + `.md` (+ optional custom `.md`) and read back
-        // to verify schema & SHA-256 digest BEFORE touching transcript or clear_events.
-        let bookmark_input = BookmarkInput {
-            source: BookmarkSource::AutoClear,
-            summary: plan.summary.clone(),
-            message_id: Some(msg_id.clone()),
-            active_goals: Vec::new(),
-            pending_tasks: Vec::new(),
-            open_files: Vec::new(),
-            key_decisions: Vec::new(),
-            next_step: None,
-            generation: Some(next_generation),
-        };
-        let verified = match self.save_bookmark_locked_with_writer(
-            &key,
-            bookmark_input,
-            plan.at,
-            false,
-            bookmark_writer,
-        ) {
-            Ok(verified) => verified,
-            Err(err) => {
-                let reason = format!("bookmark_verification_failed: {err}");
-                let _ = self.edit_profile_locked(&key, plan.at, |p| {
-                    p.runtime.last_clear_blocked_reason = Some(reason);
-                    Ok(())
-                });
-                return Err(err);
-            }
-        };
-
-        // Step 4: Commit context clear boundary + audit log and increment generation.
+        let prior_count = thread.clear_events.len();
         let mut audit = thread.clear_events;
         audit.push(ThreadClearEvent {
             cleared_at: plan.at.to_rfc3339(),
@@ -263,9 +225,18 @@ impl ThreadStore {
         }
         let bytes = self.serialize_clear_events(id, &audit)?;
         let audit_path = self.clear_events_path(id)?;
-        let (_, mut verified_thread) = self.append_message_locked(
+        // Steps 2-3. All fallible audit preparation precedes publication.
+        let tx = self.stage_clear_bookmark(
+            &key,
+            prior_count,
+            BookmarkInput::handoff(BookmarkSource::AutoClear, &plan.summary, &msg_id),
+            plan.at,
+            bookmark_writer,
+        )?;
+        // Step 4. An append alone cannot commit the boundary.
+        let appended = self.append_message_locked(
             id,
-            msg_id,
+            msg_id.clone(),
             "assistant".into(),
             plan.summary,
             None,
@@ -273,7 +244,11 @@ impl ThreadStore {
             Some(KIND.into()),
             None,
             plan.at,
-        )?;
+        );
+        let (_, mut verified_thread) = match appended {
+            Ok(value) => value,
+            Err(e) => return Err(tx.abort(self, &key, plan.at, e)),
+        };
         let result = (|| {
             // append_message_locked already checked the exact persisted JSONL bytes.
             verified_thread.clear_events = audit;
@@ -289,32 +264,28 @@ impl ThreadStore {
         // An atomic rename can land even on error. Reconcile against the actual
         // audit now, or on the next access if storage is temporarily unavailable.
         if let Err(err) = result {
-            if let Err(recover_err) = self.load_thread(id, &path) {
-                eprintln!(
-                    "warning: deferred automatic clear recovery for thread {id}: {recover_err}"
-                );
+            match self.load_thread(id, &path) {
+                Ok(recovered)
+                    if recovered
+                        .clear_events
+                        .last()
+                        .is_some_and(|e| e.handoff_message_id == msg_id) => {}
+                Ok(_) => return Err(tx.abort(self, &key, plan.at, err)),
+                Err(recovery) => {
+                    // Unknown outcome: preserve the only possible restore point.
+                    eprintln!(
+                        "warning: deferred automatic clear recovery for thread {id}: {recovery}"
+                    );
+                    return Err(err);
+                }
             }
-            return Err(err);
         }
 
-        // Step 5: Record bookmark SHA, generation, and clear timestamp in ThreadProfile runtime.
-        let bookmark_sha = verified.bookmark.content_sha256.clone();
-        let updated_profile = self.edit_profile_locked(&key, plan.at, |p| {
-            p.runtime.generation = next_generation;
-            p.runtime.last_clear = Some(plan.at);
-            p.runtime.last_bookmark = Some(plan.at);
-            p.runtime.last_bookmark_sha = Some(bookmark_sha);
-            p.runtime.last_clear_blocked_reason = None;
-            Ok(())
-        })?;
-
-        // Step 6: Return verified BookmarkRestoreBundle for next-turn or API restore.
+        // Steps 5-6. The restore metadata is unchanged under the writer lock.
+        let verified = tx.finish(self, &key, plan.at);
         Ok(verified.restore_bundle(
-            updated_profile.runtime.last_restore_sha.clone(),
-            updated_profile
-                .runtime
-                .last_restore
-                .map(|t| t.to_rfc3339()),
+            profile.runtime.last_restore_sha,
+            profile.runtime.last_restore.map(|t| t.to_rfc3339()),
         ))
     }
 }
@@ -355,6 +326,16 @@ fn context_policy_snapshot_write_failure_keeps_original_history() {
     let plan = before.plan_clear("still working", Utc::now()).unwrap();
     assert!(store.commit_auto_clear(plan).is_err());
     assert_eq!(store.get_thread(id).unwrap(), before);
+    let key = ThreadKey::parse(id).unwrap();
+    assert!(store.load_bookmark(&key).unwrap().is_none());
+    assert!(
+        store
+            .thread_profile(&key)
+            .unwrap()
+            .runtime
+            .last_clear_blocked_reason
+            .is_some()
+    );
 }
 
 #[test]
@@ -453,7 +434,15 @@ fn audit_rename_that_landed_despite_error_keeps_verified_boundary() {
         atomic(path, bytes, None)?;
         Err(io::Error::other("failed after rename"))
     });
-    assert!(result.is_err());
+    let bundle = result.unwrap();
+    let profile = store
+        .thread_profile(&ThreadKey::parse(&before.id).unwrap())
+        .unwrap();
+    assert_eq!(profile.runtime.generation, 1);
+    assert_eq!(
+        profile.runtime.last_bookmark_sha,
+        Some(bundle.content_sha256)
+    );
     let saved = store.get_thread(&before.id).unwrap();
     let (history, active) = saved.verified_history().unwrap();
     assert!(active);

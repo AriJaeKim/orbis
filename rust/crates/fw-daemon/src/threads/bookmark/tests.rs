@@ -101,7 +101,7 @@ fn dual_json_and_md_roundtrip_redacts_secrets_and_verifies_digests() {
 }
 
 #[test]
-fn load_bookmark_fails_closed_on_tampered_json_md_or_collision() {
+fn load_bookmark_repairs_interrupted_markdown_but_rejects_tampered_json_or_collision() {
     let dir = TempDir::new("bookmark-tamper");
     let store = ThreadStore::open(dir.path()).unwrap();
     let key = ThreadKey::parse("main-console").unwrap();
@@ -109,15 +109,11 @@ fn load_bookmark_fails_closed_on_tampered_json_md_or_collision() {
         .save_bookmark(&key, sample_input("Clean state"), Utc::now())
         .unwrap();
 
-    // Tamper .md mirror -> fail closed.
+    // Simulate a crash after publishing JSON with stale Markdown still on disk.
     let orig_md = fs::read(&saved.markdown_path).unwrap();
-    fs::write(&saved.markdown_path, b"# Tampered\n").unwrap();
-    assert!(matches!(
-        store.load_bookmark(&key),
-        Err(StoreError::Corrupt(_))
-    ));
-    fs::write(&saved.markdown_path, &orig_md).unwrap();
-    assert!(store.load_bookmark(&key).unwrap().is_some());
+    fs::write(&saved.markdown_path, b"# Older revision\n").unwrap();
+    assert_eq!(store.load_bookmark(&key).unwrap().unwrap(), saved);
+    assert_eq!(fs::read(&saved.markdown_path).unwrap(), orig_md);
 
     // Tamper .json summary without updating digest -> fail closed.
     let orig_json = fs::read(&saved.json_path).unwrap();
@@ -139,13 +135,19 @@ fn load_bookmark_fails_closed_on_tampered_json_md_or_collision() {
         Err(StoreError::Corrupt(_))
     ));
 
-    // Restore original JSON, remove .md -> incomplete dual store fails closed.
+    // A first publication may have no Markdown at all.
     fs::write(&saved.json_path, &orig_json).unwrap();
     fs::remove_file(&saved.markdown_path).unwrap();
-    assert!(matches!(
-        store.load_bookmark(&key),
-        Err(StoreError::Corrupt(_))
-    ));
+    assert_eq!(store.load_bookmark(&key).unwrap().unwrap(), saved);
+    assert_eq!(fs::read(&saved.markdown_path).unwrap(), orig_md);
+    assert_eq!(
+        store
+            .save_bookmark(&key, sample_input("retry"), Utc::now())
+            .unwrap()
+            .bookmark
+            .revision,
+        2
+    );
 }
 
 #[test]
@@ -176,7 +178,10 @@ fn custom_md_preserves_authored_content_and_appends_when_markers_absent() {
     let first = store
         .save_bookmark(&key, sample_input("First checkpoint"), now)
         .unwrap();
-    assert_eq!(first.custom_markdown_path.as_deref(), Some(custom_path.as_path()));
+    assert_eq!(
+        first.custom_markdown_path.as_deref(),
+        Some(custom_path.as_path())
+    );
     let after_first = fs::read_to_string(&custom_path).unwrap();
     assert!(after_first.starts_with(header));
     assert!(after_first.contains(MANAGED_SECTION_START));
@@ -197,11 +202,27 @@ fn custom_md_preserves_authored_content_and_appends_when_markers_absent() {
     assert!(after_second.ends_with(footer));
     assert!(!after_second.contains("First checkpoint"));
     assert!(after_second.contains("Second checkpoint"));
-    assert_eq!(
-        after_second.matches(MANAGED_SECTION_START).count(),
-        1
-    );
+    assert_eq!(after_second.matches(MANAGED_SECTION_START).count(), 1);
     assert_eq!(after_second.matches(MANAGED_SECTION_END).count(), 1);
+    assert_eq!(store.load_bookmark(&key).unwrap().unwrap(), second);
+    fs::write(&custom_path, &after_first).unwrap();
+    assert!(
+        store
+            .load_bookmark(&key)
+            .unwrap()
+            .unwrap()
+            .custom_markdown_path
+            .is_none()
+    );
+    fs::remove_file(&custom_path).unwrap();
+    assert!(
+        store
+            .restore_bookmark(&key, None, now)
+            .unwrap()
+            .paths
+            .custom_markdown_path
+            .is_none()
+    );
 }
 
 #[test]
@@ -278,6 +299,22 @@ fn custom_md_rejects_malformed_markers_and_unsafe_paths() {
         );
     }
 
+    for name in ["ClAuDe.md", "AGENTS.md", "gemini.md", "absent/notes.md"] {
+        let path = custom_dir.path().join(name);
+        assert!(matches!(
+            store.prepare_custom_mirror(path.to_str().unwrap(), &dummy),
+            Err(StoreError::InvalidInput(_))
+        ));
+    }
+    #[cfg(windows)]
+    assert!(
+        store
+            .prepare_custom_mirror(
+                dir.path().join("SESSIONS/test.md").to_str().unwrap(),
+                &dummy
+            )
+            .is_err()
+    );
     // Reject redirected custom parent directory (junction/symlink).
     let target = TempDir::new("bookmark-redir-target");
     let link = custom_dir.path().join("linked");
@@ -320,22 +357,33 @@ fn fail_closed_clear_aborts_on_bookmark_write_failure_and_leaves_thread_untouche
         let plan = before
             .plan_clear("Completed Wave 1B stage 1; next is verification.", now)
             .unwrap();
-        let err = store
-            .commit_auto_clear_with_writers(
-                plan,
-                |target, path, bytes| {
-                    if target == failing_target {
-                        Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "injected write failure",
-                        ))
-                    } else {
-                        default_bookmark_writer(target, path, bytes)
-                    }
-                },
-                |path, bytes| crate::storage::atomic(path, bytes, None),
-            )
-            .unwrap_err();
+        let result = store.commit_auto_clear_with_writers(
+            plan,
+            |target, path, bytes| {
+                if target == failing_target {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "injected write failure",
+                    ))
+                } else {
+                    default_bookmark_writer(target, path, bytes)
+                }
+            },
+            |path, bytes| crate::storage::atomic(path, bytes, None),
+        );
+        if failing_target == BookmarkWriteTarget::CustomMarkdown {
+            assert!(result.unwrap().paths.custom_markdown_path.is_none());
+            let runtime = store.thread_profile(&key).unwrap().runtime;
+            assert_eq!(runtime.generation, 1);
+            assert!(runtime.last_bookmark_warning.is_some());
+            assert!(runtime.last_clear_blocked_reason.is_none());
+            assert_eq!(
+                fs::read_to_string(&custom_path).unwrap(),
+                "# Keep untouched\n"
+            );
+            continue;
+        }
+        let err = result.unwrap_err();
         assert!(
             matches!(err, StoreError::Io(_)),
             "unexpected error for {failing_target:?}: {err}"
@@ -354,7 +402,10 @@ fn fail_closed_clear_aborts_on_bookmark_write_failure_and_leaves_thread_untouche
 
         // Canonical store rolled back cleanly with no half-written orphan files.
         assert_eq!(store.load_bookmark(&key).unwrap(), None);
-        assert_eq!(fs::read_to_string(&custom_path).unwrap(), "# Keep untouched\n");
+        assert_eq!(
+            fs::read_to_string(&custom_path).unwrap(),
+            "# Keep untouched\n"
+        );
     }
 }
 
@@ -424,4 +475,210 @@ fn fail_closed_clear_aborts_on_unwritable_bookmarks_dir_and_succeeds_when_repair
         store.restore_bookmark(&key, Some(&"0".repeat(64)), now),
         Err(StoreError::HistoryChanged)
     ));
+}
+
+#[test]
+fn auto_clear_escapes_quoted_markers_and_rolls_back_all_files_on_audit_failure() {
+    let root = TempDir::new("bookmark-audit");
+    let notes = TempDir::new("bookmark-audit-notes");
+    let path = notes.path().join("notes.md");
+    let (store, thread) = prepared_auto_clear_thread(root.path());
+    let key = ThreadKey::parse(&thread.id).unwrap();
+    let now = Utc::now();
+    store
+        .patch_thread_profile(
+            &key,
+            patch(json!({"overrides":{"custom_bookmark_md_path":path}})),
+            now,
+        )
+        .unwrap();
+    let quoted = format!("Document {MANAGED_SECTION_START} then {MANAGED_SECTION_END}");
+    let plan = || thread.plan_clear(&quoted, now).unwrap();
+    let fail = || {
+        store.commit_auto_clear_with_writers(plan(), default_bookmark_writer, |_, _| {
+            Err(io::Error::other("audit failure"))
+        })
+    };
+    assert!(fail().is_err());
+    assert!(!path.exists());
+    assert!(store.load_bookmark(&key).unwrap().is_none());
+    fs::write(&path, "authored text").unwrap();
+    let first = store
+        .save_bookmark(&key, sample_input("before"), now)
+        .unwrap();
+    let original = fs::read(&path).unwrap();
+    assert!(fail().is_err());
+    assert_eq!(store.load_bookmark(&key).unwrap().unwrap(), first);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert!(
+        store
+            .thread_profile(&key)
+            .unwrap()
+            .runtime
+            .last_clear_blocked_reason
+            .is_some()
+    );
+    let bundle = store.commit_auto_clear(plan()).unwrap();
+    assert!(bundle.bookmark.summary.contains("orbis:bookmark:start"));
+    assert!(!bundle.bookmark.summary.contains(MANAGED_SECTION_END));
+    let text = fs::read_to_string(path).unwrap();
+    assert_eq!(text.matches(MANAGED_SECTION_START).count(), 1);
+    assert_eq!(text.matches(MANAGED_SECTION_END).count(), 1);
+}
+
+#[test]
+fn bookmark_manual_clear_verifies_pair_before_replacing_history() {
+    let root = TempDir::new("bookmark-manual");
+    let (store, thread) = prepared_auto_clear_thread(root.path());
+    let key = ThreadKey::parse(&thread.id).unwrap();
+    let clear = || {
+        store.clear_with_handoff(
+            &thread.id,
+            &thread.messages.last().unwrap().id,
+            "Current work",
+            Utc::now(),
+        )
+    };
+    fs::write(store.bookmarks_dir(), "blocked").unwrap();
+    assert!(clear().is_err());
+    assert_eq!(store.get_thread(&thread.id).unwrap(), thread);
+    fs::remove_file(store.bookmarks_dir()).unwrap();
+    let after = clear().unwrap();
+    let saved = store.load_bookmark(&key).unwrap().unwrap();
+    assert_eq!(
+        saved.bookmark.message_id.as_ref(),
+        Some(&after.messages[0].id)
+    );
+    assert_eq!(saved.bookmark.summary, "Current work");
+    assert_eq!(saved.bookmark.generation, 1);
+}
+
+#[test]
+fn bookmark_rejects_bad_envelope_even_with_recomputed_digest_and_accepts_escaped_summary() {
+    let root = TempDir::new("bookmark-envelope");
+    let store = ThreadStore::open(root.path()).unwrap();
+    let key = ThreadKey::parse("thr_envelope").unwrap();
+    let summary = "\"".repeat(crate::threads::MAX_SUMMARY_BYTES);
+    let saved = store
+        .save_bookmark(&key, sample_input(&summary), Utc::now())
+        .unwrap();
+    assert_eq!(store.load_bookmark(&key).unwrap().unwrap(), saved);
+    for timestamp in [true, false] {
+        let mut bad = saved.bookmark.clone();
+        if timestamp {
+            bad.saved_at = "invalid".into();
+        } else {
+            bad.message_id = Some("../bad".into());
+        }
+        bad.content_sha256 = render::compute_content_sha256(&bad).unwrap();
+        assert!(matches!(
+            verify_bookmark_envelope(&key, &bad),
+            Err(StoreError::Corrupt(_))
+        ));
+    }
+}
+
+#[test]
+fn bookmark_reuse_removes_native_files_only() {
+    let root = TempDir::new("bookmark-delete");
+    let store = ThreadStore::open(root.path()).unwrap();
+    let key = ThreadKey::parse("thr_reused").unwrap();
+    let now = Utc::now();
+    let create = || {
+        store
+            .create_thread(
+                crate::threads::NewThread {
+                    id: Some("thr_reused".into()),
+                    title: "demo".into(),
+                    provider: "bonsai".into(),
+                    model: "demo".into(),
+                    project_id: None,
+                },
+                now,
+            )
+            .unwrap()
+    };
+    let save = || {
+        store
+            .save_bookmark(&key, sample_input("older incarnation"), now)
+            .unwrap()
+    };
+    save();
+    create();
+    assert!(store.load_bookmark(&key).unwrap().is_none());
+    let prior = save();
+    store.delete_thread("thr_reused").unwrap();
+    assert!(!prior.json_path.exists() && !prior.markdown_path.exists());
+    create();
+    assert!(store.load_bookmark(&key).unwrap().is_none());
+}
+
+#[test]
+fn manual_bookmark_profile_failure_restores_authored_and_canonical_bytes() {
+    let root = TempDir::new("bookmark-profile");
+    let notes = TempDir::new("bookmark-profile-custom");
+    let path = notes.path().join("notes.md");
+    let (store, thread) = prepared_auto_clear_thread(root.path());
+    let key = ThreadKey::parse(&thread.id).unwrap();
+    let now = Utc::now();
+    store
+        .patch_thread_profile(
+            &key,
+            patch(json!({"overrides":{"custom_bookmark_md_path":path}})),
+            now,
+        )
+        .unwrap();
+    let saved = store.save_bookmark(&key, sample_input("old"), now).unwrap();
+    let custom = fs::read(&path).unwrap();
+    {
+        let _lock = store.thread_lock().unwrap();
+        let result =
+            store.save_manual_locked(&key, sample_input("new"), now, |target, path, bytes| {
+                if target == BookmarkWriteTarget::CustomMarkdown {
+                    return default_bookmark_writer(target, path, b"failed verification");
+                }
+                default_bookmark_writer(target, path, bytes)
+            });
+        assert!(result.is_err());
+    }
+    assert_eq!(store.load_bookmark(&key).unwrap().unwrap(), saved);
+    assert_eq!(fs::read(&path).unwrap(), custom);
+    let profile_path = root
+        .path()
+        .join("sessions/profiles")
+        .join(format!("{}.json", key.storage_key()));
+    let mut profile = store.thread_profile(&key).unwrap();
+    profile.revision = u64::MAX;
+    fs::write(profile_path, serde_json::to_vec(&profile).unwrap()).unwrap();
+    assert!(store.save_bookmark(&key, sample_input("new"), now).is_err());
+    assert_eq!(store.load_bookmark(&key).unwrap().unwrap(), saved);
+    assert_eq!(fs::read(path).unwrap(), custom);
+    assert!(
+        store
+            .commit_auto_clear(thread.plan_clear("new", now).unwrap())
+            .is_err()
+    );
+    assert_eq!(store.get_thread(&thread.id).unwrap(), thread);
+}
+
+#[test]
+fn auto_clear_post_commit_profile_failure_keeps_prompt_and_recovers_generation() {
+    let root = crate::storage::tests::TempDir::new("clear-runtime");
+    let (store, before) = prepared_auto_clear_thread(root.path());
+    let profiles = root.path().join("sessions/profiles");
+    let plan = before.plan_clear("first", Utc::now()).unwrap();
+    let bundle = store
+        .commit_auto_clear_with_writers(plan, default_bookmark_writer, |path, bytes| {
+            storage::atomic(path, bytes, None)?;
+            fs::write(&profiles, "block profile writes")
+        })
+        .unwrap();
+    assert_eq!(bundle.generation, 1);
+    fs::remove_file(profiles).unwrap();
+    let recovered = store.get_thread(&before.id).unwrap();
+    assert_eq!(recovered.clear_events.len(), 1);
+    let next = store
+        .commit_auto_clear(recovered.plan_clear("next", Utc::now()).unwrap())
+        .unwrap();
+    assert_eq!(next.generation, 2);
 }

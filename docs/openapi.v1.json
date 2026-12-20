@@ -7225,7 +7225,6 @@
         "additionalProperties": false,
         "properties": {
           "generation": {
-            "default": 0,
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -7240,7 +7239,12 @@
             ]
           },
           "last_bookmark_sha": {
-            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_bookmark_warning": {
             "type": [
               "string",
               "null"
@@ -7271,7 +7275,6 @@
             ]
           },
           "last_restore_sha": {
-            "default": null,
             "type": [
               "string",
               "null"

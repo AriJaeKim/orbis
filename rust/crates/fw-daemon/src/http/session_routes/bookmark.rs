@@ -2,10 +2,10 @@
 
 use super::*;
 use crate::threads::{
-    MAX_BOOKMARK_FILE_BYTES, ThreadKey,
+    ThreadKey,
     bookmark::{
-        BOOKMARK_SCHEMA_VERSION, ThreadBookmarkRestoreRequest, ThreadBookmarkSaveRequest,
-        bookmark_restore_state,
+        BOOKMARK_SCHEMA_VERSION, BookmarkSource, MAX_JSON_BYTES, ThreadBookmarkRestoreRequest,
+        ThreadBookmarkSaveRequest, bookmark_restore_state,
     },
 };
 use fw_contract::thread_bookmark::{ThreadBookmarkResponse, ThreadBookmarkSaveResponse};
@@ -29,10 +29,16 @@ pub(super) fn respond_bookmark(
     };
     if head.method == "POST" {
         let input: ThreadBookmarkSaveRequest =
-            match parse_json_body_with_limit(head.body, MAX_BOOKMARK_FILE_BYTES) {
+            match parse_json_body_with_limit(head.body, MAX_JSON_BYTES) {
                 Ok(req) => req,
                 Err(resp) => return resp,
             };
+        if !matches!(
+            input.source,
+            None | Some(BookmarkSource::Manual | BookmarkSource::ExternalHook)
+        ) {
+            return error(400, "invalid_bookmark_source");
+        }
         let store = svc.thread_store();
         let Ok(store) = store.lock() else {
             return crate::http_guards::internal_error_response();
@@ -57,12 +63,8 @@ pub(super) fn respond_bookmark(
     let Ok(store) = store.lock() else {
         return crate::http_guards::internal_error_response();
     };
-    let profile = match store.thread_profile(&key) {
-        Ok(profile) => profile,
-        Err(err) => return map_service_error(err.into()),
-    };
-    let verified = match store.load_bookmark(&key) {
-        Ok(verified) => verified,
+    let (profile, verified) = match store.load_bookmark_with_profile(&key) {
+        Ok(pair) => pair,
         Err(err) => return map_service_error(err.into()),
     };
     let restore_state = bookmark_restore_state(&profile, verified.as_ref());

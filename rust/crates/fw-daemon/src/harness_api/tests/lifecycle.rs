@@ -49,6 +49,27 @@ fn action(response: Response) -> Value {
 }
 
 #[test]
+fn auto_clear_disabled_by_thread_override_allows_prompt_at_global_threshold() {
+    let dir = crate::storage::tests::TempDir::new("clear-override");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    store.set_context_policy(policy()).unwrap();
+    append(&store, "assistant", "latest work");
+    let key = crate::threads::ThreadKey::parse(ID).unwrap();
+    let patch = serde_json::from_value(json!({"overrides":{"auto_clear_enabled":false}})).unwrap();
+    store.patch_thread_profile(&key, patch, chrono::Utc::now()).unwrap();
+    let upstream = spawn_upstream(completion("pong", json!({})));
+    let service = Arc::new(HarnessService::from_config(config_for(
+        &upstream.base_url,
+        IO_TIMEOUT,
+    )));
+    let sessions = SessionService::without_runner(store.clone());
+    let result = action(post_with_sessions(&service, Some(&sessions), &body(9500)));
+    assert_ne!(result, "clear_with_handoff");
+    assert!(store.get_thread(ID).unwrap().clear_events.is_empty());
+    assert!(store.load_bookmark(&key).unwrap().is_none());
+}
+
+#[test]
 fn hold_compact_verified_clear_then_restore_after_reopen() {
     let dir = temp_sessions_dir("lifecycle");
     let store = ThreadStore::open(&dir).unwrap();

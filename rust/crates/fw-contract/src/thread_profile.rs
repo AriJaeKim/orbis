@@ -193,21 +193,36 @@ pub enum TokenSource {
 #[serde(deny_unknown_fields)]
 pub struct ThreadRuntime<T = String> {
     pub hysteresis_armed: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub generation: u64,
     pub last_compact: Option<T>,
     pub last_bookmark: Option<T>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_bookmark_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_bookmark_warning: Option<String>,
     pub last_clear: Option<T>,
     pub last_restore: Option<T>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_restore_sha: Option<String>,
     pub last_clear_blocked_reason: Option<String>,
     pub restored_bookmark_sha: Option<String>,
     pub observed_tokens: Option<u64>,
     pub observed_context_pct: Option<u8>,
     pub token_source: TokenSource,
+}
+
+#[test]
+fn default_runtime_omits_bookmark_extensions_for_legacy_readers() {
+    let value = serde_json::to_value(ThreadRuntime::<String>::default()).unwrap();
+    for key in ["generation", "last_bookmark_sha", "last_restore_sha", "last_bookmark_warning"] {
+        assert!(value.get(key).is_none());
+    }
+    assert_eq!(serde_json::from_value::<ThreadRuntime>(value).unwrap(), ThreadRuntime::default());
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl<T> Default for ThreadRuntime<T> {
@@ -218,6 +233,7 @@ impl<T> Default for ThreadRuntime<T> {
             last_compact: None,
             last_bookmark: None,
             last_bookmark_sha: None,
+            last_bookmark_warning: None,
             last_clear: None,
             last_restore: None,
             last_restore_sha: None,

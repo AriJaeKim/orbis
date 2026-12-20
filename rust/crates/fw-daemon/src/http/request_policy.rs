@@ -232,7 +232,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::Thread(_) | Resource::ThreadProfile(_) | Resource::ThreadRestore(_) => {
             MAX_THREAD_PATCH_BODY_BYTES
         }
-        Resource::ThreadBookmark(_) => crate::threads::MAX_BOOKMARK_FILE_BYTES,
+        Resource::ThreadBookmark(_) => crate::threads::bookmark::MAX_JSON_BYTES,
         Resource::SafeConsoleCheck | Resource::WakePoll => 0,
         Resource::WakeDelivery => crate::wake_router::MAX_WAKE_DELIVERY_BODY_BYTES,
         Resource::SchedulePreview => MAX_SCHEDULE_PREVIEW_BODY_BYTES,

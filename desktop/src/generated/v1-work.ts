@@ -468,6 +468,7 @@ export type ThreadRuntime = {
   hysteresis_armed: boolean;
   last_bookmark?: string | null;
   last_bookmark_sha?: string | null;
+  last_bookmark_warning?: string | null;
   last_clear?: string | null;
   last_clear_blocked_reason?: string | null;
   last_compact?: string | null;

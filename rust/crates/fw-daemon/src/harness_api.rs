@@ -729,7 +729,7 @@ impl HarnessService {
                 let system = context::thread_system(self, &thread, &input, budget)?;
                 let store = sessions.thread_store();
                 let source = store.lock().map_err(|_| error(500, "internal_error"))?.clone();
-                let policy = sessions.context_policy().map_err(|_| error(500, "context_policy_unavailable"))?;
+                let policy = source.thread_context_policy(&thread.id).map_err(|_| error(500, "context_policy_unavailable"))?;
                 let assembly = assemble_thread_messages(
                     &thread, system, input.prompt.clone(), budget, &input, &policy, &source,
                 )?;

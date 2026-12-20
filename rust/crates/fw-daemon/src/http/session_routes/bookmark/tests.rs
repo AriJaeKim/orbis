@@ -50,7 +50,8 @@ fn bookmark_and_restore_http_roundtrip_for_native_and_t3_keys() {
 
         // POST /bookmark saves dual .json + .md and returns verified SHA & paths.
         let payload = json!({
-            "source": "pre_failover",
+            "source": "external_hook",
+            "generation": 999,
             "summary": format!("Handoff summary without {secret}"),
             "active_goals": ["Finish Wave 1B"],
             "pending_tasks": ["Check restore endpoint"],
@@ -60,7 +61,12 @@ fn bookmark_and_restore_http_roundtrip_for_native_and_t3_keys() {
         });
         let saved = request(root, "POST", id, "bookmark", &payload.to_string(), 200);
         assert_eq!(saved["thread_key"], canonical);
-        assert_eq!(saved["bookmark"]["source"], "pre_failover");
+        assert_eq!(saved["bookmark"]["source"], "external_hook");
+        assert_eq!(saved["bookmark"]["generation"], 0);
+        for source in ["auto_clear", "auto_compact", "pre_failover"] {
+            let bad = json!({"source": source, "summary": "test"});
+            request(root, "POST", id, "bookmark", &bad.to_string(), 400);
+        }
         assert_eq!(saved["bookmark"]["revision"], 1);
         let sha = saved["content_sha256"].as_str().unwrap().to_owned();
         assert_eq!(sha.len(), 64);

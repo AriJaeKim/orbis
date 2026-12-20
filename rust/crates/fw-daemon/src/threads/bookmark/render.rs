@@ -52,6 +52,12 @@ pub(crate) fn compute_content_sha256(bookmark: &ThreadBookmark) -> Result<String
     Ok(sha256_hex(&bytes))
 }
 
+pub(crate) fn escape_markers(text: &str) -> String {
+    [MANAGED_SECTION_START, MANAGED_SECTION_END].into_iter().fold(text.to_owned(), |s, marker| {
+        s.replace(marker, &marker.replace('<', "&lt;"))
+    })
+}
+
 fn reject_markers(text: &str) -> Result<(), StoreError> {
     if text.contains(MANAGED_SECTION_START) || text.contains(MANAGED_SECTION_END) {
         return Err(StoreError::InvalidInput(

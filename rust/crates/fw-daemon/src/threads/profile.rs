@@ -161,7 +161,9 @@ pub fn validate_bookmark_path(raw: &str) -> Result<(), &'static str> {
     validate_local_path(raw)?;
     let path = Path::new(raw);
     let error = "expected a safe absolute .md file";
-    if !raw.ends_with(".md") || path.extension().is_none() {
+    if !raw.ends_with(".md") || path.extension().is_none()
+        || path.file_name().is_some_and(|name| ["AGENTS.md", "CLAUDE.md", "GEMINI.md"]
+            .iter().any(|blocked| name.eq_ignore_ascii_case(blocked))) {
         return Err(error);
     }
     storage::verify_parent_no_reparse(path).map_err(|_| error)?;
@@ -170,6 +172,11 @@ pub fn validate_bookmark_path(raw: &str) -> Result<(), &'static str> {
 }
 
 impl ThreadStore {
+    pub(crate) fn thread_context_policy(&self, id: &str) -> Result<ContextPolicy, StoreError> {
+        let profile = self.thread_profile(&ThreadKey::parse(id)?)?;
+        Ok(effective_policy(&self.context_policy()?, Some(&profile)).effective_policy)
+    }
+
     fn profile_path(&self, key: &ThreadKey) -> PathBuf {
         self.state_dir()
             .join(SESSIONS_DIR)

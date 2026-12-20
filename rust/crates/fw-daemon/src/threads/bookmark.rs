@@ -5,6 +5,11 @@
 //! (non-empty, strict JSON schema, and SHA-256 digest match) before returning [`VerifiedBookmark`].
 #![forbid(unsafe_code)]
 
+mod mirror;
+mod transaction;
+use mirror::PreparedCustomMirror;
+pub(super) use render::escape_markers;
+use transaction::BookmarkTransaction;
 mod render;
 #[cfg(test)]
 mod tests;
@@ -24,11 +29,12 @@ pub use fw_contract::thread_bookmark::{
     ThreadBookmarkRestoreRequest, ThreadBookmarkSaveRequest,
 };
 use std::{
-    fs::{self, OpenOptions},
-    io,
+    fs, io,
     path::{Path, PathBuf},
 };
 
+// JSON control escapes can occupy six bytes for each input byte.
+pub(crate) const MAX_JSON_BYTES: usize = 6 * MAX_BOOKMARK_FILE_BYTES;
 pub const BOOKMARK_PREVIEW_MAX_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Clone)]
@@ -55,7 +61,7 @@ impl From<ThreadBookmarkSaveRequest> for BookmarkInput {
             open_files: req.open_files,
             key_decisions: req.key_decisions,
             next_step: req.next_step,
-            generation: req.generation,
+            generation: None, // Only the clear transaction can advance a generation.
         }
     }
 }
@@ -125,7 +131,7 @@ pub(super) fn default_bookmark_writer(
         BookmarkWriteTarget::CanonicalJson | BookmarkWriteTarget::CanonicalMarkdown => {
             storage::atomic_private(path, bytes)
         }
-        BookmarkWriteTarget::CustomMarkdown => storage::atomic(path, bytes, None),
+        BookmarkWriteTarget::CustomMarkdown => storage::atomic_private_local(path, bytes),
     }
 }
 
@@ -150,13 +156,6 @@ pub fn bookmark_restore_state(
     }
 }
 
-struct PreparedCustomMirror {
-    path: PathBuf,
-    bytes: Vec<u8>,
-    sha256: String,
-    managed_block: String,
-}
-
 impl ThreadStore {
     pub(super) fn bookmarks_dir(&self) -> PathBuf {
         self.state_dir().join(SESSIONS_DIR).join(BOOKMARKS_DIR)
@@ -172,53 +171,11 @@ impl ThreadStore {
             .join(format!("{}.md", key.storage_key()))
     }
 
-    fn prepare_custom_mirror(
-        &self,
-        raw_path: &str,
-        bookmark: &ThreadBookmark,
-    ) -> Result<PreparedCustomMirror, StoreError> {
-        validate_bookmark_path(raw_path).map_err(|msg| StoreError::InvalidInput(msg.into()))?;
-        let path = PathBuf::from(raw_path);
-        storage::verify_local_path(&path, false)
-            .map_err(|e| StoreError::InvalidInput(e.to_string()))?;
-        if path.starts_with(self.state_dir().join(SESSIONS_DIR)) {
-            return Err(StoreError::InvalidInput(
-                "custom bookmark mirror cannot target daemon sessions storage".into(),
-            ));
-        }
-        let parent = path
-            .parent()
-            .ok_or_else(|| StoreError::InvalidInput("missing custom bookmark parent".into()))?;
-        let parent_meta = fs::symlink_metadata(parent)?;
-        if storage::is_reparse_or_symlink(&parent_meta) || !parent_meta.is_dir() {
-            return Err(StoreError::InvalidInput(
-                "custom bookmark parent must be a real directory".into(),
-            ));
-        }
-        let existing = if storage::regular_exists_no_follow(&path)? {
-            let (file, _) = storage::regular(&path, OpenOptions::new().read(true))?;
-            storage::reject_hard_links(&file)?;
-            let bytes = storage::read_bounded(file, MAX_BOOKMARK_FILE_BYTES)?;
-            String::from_utf8(bytes)
-                .map_err(|_| StoreError::Corrupt("custom bookmark markdown is not UTF-8".into()))?
-        } else {
-            String::new()
-        };
-        let managed_block = render::render_managed_section(bookmark);
-        let spliced = render::splice_managed_section(&existing, &managed_block)?;
-        if spliced.len() > MAX_BOOKMARK_FILE_BYTES {
-            return Err(StoreError::InvalidInput(
-                "custom bookmark markdown exceeds 64 KiB limit".into(),
-            ));
-        }
-        let bytes = spliced.into_bytes();
-        let sha256 = render::sha256_hex(&bytes);
-        Ok(PreparedCustomMirror {
-            path,
-            bytes,
-            sha256,
-            managed_block,
-        })
+    pub(super) fn remove_native_bookmarks(&self, id: &str) -> Result<(), StoreError> {
+        let key = ThreadKey::parse(id)?;
+        storage::remove_if_present(&self.bookmark_md_path(&key))?;
+        storage::remove_if_present(&self.bookmark_json_path(&key))?;
+        Ok(())
     }
 
     /// Save and read-back verify a dual `.json` + `.md` bookmark (and optional custom `.md` mirror).
@@ -230,36 +187,37 @@ impl ThreadStore {
         now: DateTime<Utc>,
     ) -> Result<VerifiedBookmark, StoreError> {
         let _lock = self.thread_lock()?;
-        self.save_bookmark_locked(key, input, now, true)
+        self.save_manual_locked(key, input, now, default_bookmark_writer)
     }
 
-    pub(super) fn save_bookmark_locked(
+    fn save_manual_locked(
         &self,
         key: &ThreadKey,
         input: BookmarkInput,
         now: DateTime<Utc>,
-        update_profile: bool,
+        writer: impl FnMut(BookmarkWriteTarget, &Path, &[u8]) -> io::Result<()>,
     ) -> Result<VerifiedBookmark, StoreError> {
-        self.save_bookmark_locked_with_writer(
-            key,
-            input,
-            now,
-            update_profile,
-            default_bookmark_writer,
-        )
+        let tx = self.stage_bookmark(key, input, now, false, writer)?;
+        if let Err(err) = self.edit_profile_locked(key, now, |p| {
+            p.runtime.last_bookmark = Some(now);
+            p.runtime.last_bookmark_sha = Some(tx.verified.bookmark.content_sha256.clone());
+            p.runtime.last_bookmark_warning = None;
+            Ok(())
+        }) {
+            tx.rollback()?;
+            return Err(err);
+        }
+        Ok(tx.verified)
     }
 
-    pub(super) fn save_bookmark_locked_with_writer<W>(
+    pub(super) fn stage_bookmark(
         &self,
         key: &ThreadKey,
         input: BookmarkInput,
         now: DateTime<Utc>,
-        update_profile: bool,
-        mut write_target: W,
-    ) -> Result<VerifiedBookmark, StoreError>
-    where
-        W: FnMut(BookmarkWriteTarget, &Path, &[u8]) -> io::Result<()>,
-    {
+        optional_mirror: bool,
+        mut writer: impl FnMut(BookmarkWriteTarget, &Path, &[u8]) -> io::Result<()>,
+    ) -> Result<BookmarkTransaction, StoreError> {
         if let Some(mid) = &input.message_id {
             validate_id(mid)?;
         }
@@ -271,11 +229,21 @@ impl ThreadStore {
         let revision = prev_revision
             .checked_add(1)
             .ok_or_else(|| StoreError::Corrupt("bookmark revision exhausted".into()))?;
-        let generation = input
-            .generation
-            .unwrap_or_else(|| profile.runtime.generation.max(prev_generation));
+        let generation = match input.generation {
+            // Retained clear_events are capped. A verified bookmark can be
+            // newer than both the audit count and a failed runtime update.
+            Some(next) if next <= prev_generation => prev_generation
+                .checked_add(1)
+                .ok_or_else(|| StoreError::Corrupt("thread generation exhausted".into()))?,
+            Some(next) => next,
+            None => profile.runtime.generation.max(prev_generation),
+        };
 
-        let summary = render::sanitize_summary(&input.summary)?;
+        let summary = if input.source == BookmarkSource::AutoClear {
+            render::sanitize_summary(&escape_markers(&input.summary))?
+        } else {
+            render::sanitize_summary(&input.summary)?
+        };
         let next_step = render::sanitize_next_step(input.next_step.as_deref())?;
         let active_goals = render::sanitize_items(&input.active_goals, "active_goals")?;
         let pending_tasks = render::sanitize_items(&input.pending_tasks, "pending_tasks")?;
@@ -301,9 +269,9 @@ impl ThreadStore {
         bookmark.content_sha256 = render::compute_content_sha256(&bookmark)?;
 
         let json_bytes = serde_json::to_vec_pretty(&bookmark).map_err(io::Error::other)?;
-        if json_bytes.len() > MAX_BOOKMARK_FILE_BYTES {
+        if json_bytes.len() > MAX_JSON_BYTES {
             return Err(StoreError::InvalidInput(
-                "bookmark JSON exceeds 64 KiB limit".into(),
+                "bookmark JSON exceeds storage limit".into(),
             ));
         }
         let markdown_content = render::render_canonical_markdown(&bookmark);
@@ -314,139 +282,41 @@ impl ThreadStore {
         }
         let markdown_sha256 = render::sha256_hex(markdown_content.as_bytes());
 
-        // Validate and stage custom mirror BEFORE touching canonical files so invalid paths fail early.
-        let custom = match resolved.effective_policy.custom_bookmark_md_path.as_deref() {
-            Some(raw_path) => Some(self.prepare_custom_mirror(raw_path, &bookmark)?),
-            None => None,
+        let custom = resolved
+            .effective_policy
+            .custom_bookmark_md_path
+            .as_deref()
+            .map(|raw| self.prepare_custom_mirror(raw, &bookmark))
+            .transpose();
+        let (custom, warning) = match custom {
+            Ok(custom) => (custom, None),
+            Err(_) if optional_mirror => (None, Some(transaction::MIRROR_WARNING.into())),
+            Err(e) => return Err(e),
         };
-
-        let bookmarks_dir = self.bookmarks_dir();
-        storage::ensure_dir_no_reparse(&bookmarks_dir)?;
-        let json_path = self.bookmark_json_path(key);
-        let md_path = self.bookmark_md_path(key);
-        let prev_json_bytes = if previous.is_some() {
-            Some(storage::read(&json_path, MAX_BOOKMARK_FILE_BYTES)?)
-        } else {
-            None
-        };
-        let prev_md_bytes = if previous.is_some() {
-            Some(storage::read(&md_path, MAX_BOOKMARK_FILE_BYTES)?)
-        } else {
-            None
-        };
-
-        let rollback_canonical = || {
-            match &prev_json_bytes {
-                Some(bytes) => {
-                    let _ = storage::atomic_private(&json_path, bytes);
-                }
-                None => {
-                    let _ = storage::remove_if_present(&json_path);
-                }
-            }
-            match &prev_md_bytes {
-                Some(bytes) => {
-                    let _ = storage::atomic_private(&md_path, bytes);
-                }
-                None => {
-                    let _ = storage::remove_if_present(&md_path);
-                }
-            }
-        };
-
-        let verify_result: Result<(ThreadBookmark, Option<PathBuf>, Option<String>), StoreError> =
-            (|| {
-                write_target(BookmarkWriteTarget::CanonicalJson, &json_path, &json_bytes)?;
-                write_target(
-                    BookmarkWriteTarget::CanonicalMarkdown,
-                    &md_path,
-                    markdown_content.as_bytes(),
-                )?;
-                if let Some(mirror) = &custom {
-                    write_target(
-                        BookmarkWriteTarget::CustomMarkdown,
-                        &mirror.path,
-                        &mirror.bytes,
-                    )?;
-                }
-
-                // Fail-closed read-back verification of every persisted artifact.
-                let read_json = storage::read(&json_path, MAX_BOOKMARK_FILE_BYTES)?;
-                if read_json.is_empty() || read_json != json_bytes {
-                    return Err(StoreError::Corrupt(
-                        "bookmark JSON read-back mismatch".into(),
-                    ));
-                }
-                let parsed: ThreadBookmark =
-                    parse_strict_record(&read_json, MAX_BOOKMARK_FILE_BYTES)?;
-                verify_bookmark_envelope(key, &parsed)?;
-                if parsed != bookmark {
-                    return Err(StoreError::Corrupt(
-                        "bookmark JSON read-back content mismatch".into(),
-                    ));
-                }
-
-                let read_md = storage::read(&md_path, MAX_BOOKMARK_FILE_BYTES)?;
-                if read_md.is_empty()
-                    || std::str::from_utf8(&read_md).is_err()
-                    || render::sha256_hex(&read_md) != markdown_sha256
-                    || read_md != markdown_content.as_bytes()
-                {
-                    return Err(StoreError::Corrupt(
-                        "bookmark Markdown read-back mismatch".into(),
-                    ));
-                }
-
-                let (custom_markdown_path, custom_markdown_sha256) = if let Some(mirror) = custom {
-                    let read_custom = storage::read(&mirror.path, MAX_BOOKMARK_FILE_BYTES)?;
-                    let read_text = std::str::from_utf8(&read_custom).map_err(|_| {
-                        StoreError::Corrupt(
-                            "custom bookmark Markdown read-back invalid UTF-8".into(),
-                        )
-                    })?;
-                    if read_custom.is_empty()
-                        || render::sha256_hex(&read_custom) != mirror.sha256
-                        || read_custom != mirror.bytes
-                        || !read_text.contains(&mirror.managed_block)
-                    {
-                        return Err(StoreError::Corrupt(
-                            "custom bookmark Markdown read-back mismatch".into(),
-                        ));
-                    }
-                    (Some(mirror.path), Some(mirror.sha256))
-                } else {
-                    (None, None)
-                };
-
-                Ok((parsed, custom_markdown_path, custom_markdown_sha256))
-            })();
-
-        let (parsed, custom_markdown_path, custom_markdown_sha256) = match verify_result {
-            Ok(verified) => verified,
-            Err(err) => {
-                rollback_canonical();
-                return Err(err);
-            }
-        };
-
-        if update_profile {
-            let sha = parsed.content_sha256.clone();
-            self.edit_profile_locked(key, now, |p| {
-                p.runtime.last_bookmark = Some(now);
-                p.runtime.last_bookmark_sha = Some(sha);
-                Ok(())
-            })?;
-        }
-
-        Ok(VerifiedBookmark {
-            bookmark: parsed,
-            json_path,
-            markdown_path: md_path,
-            custom_markdown_path,
+        storage::ensure_dir_no_reparse(&self.bookmarks_dir())?;
+        let verified = VerifiedBookmark {
+            bookmark,
+            json_path: self.bookmark_json_path(key),
+            markdown_path: self.bookmark_md_path(key),
+            custom_markdown_path: None,
+            custom_markdown_sha256: None,
             markdown_content,
             markdown_sha256,
-            custom_markdown_sha256,
-        })
+        };
+        let mut tx = BookmarkTransaction::new(verified, previous.is_some(), warning)?;
+        if let Err(err) = tx.publish(&json_bytes, &mut writer, custom, optional_mirror) {
+            tx.rollback()?;
+            return Err(err);
+        }
+        Ok(tx)
+    }
+
+    pub(crate) fn load_bookmark_with_profile(
+        &self,
+        key: &ThreadKey,
+    ) -> Result<(ThreadProfile, Option<VerifiedBookmark>), StoreError> {
+        let _lock = self.thread_lock()?;
+        Ok((self.thread_profile(key)?, self.load_bookmark_locked(key)?))
     }
 
     /// Load and verify the persisted dual bookmark for `key`, or `Ok(None)` if absent.
@@ -462,43 +332,47 @@ impl ThreadStore {
         let json_path = self.bookmark_json_path(key);
         let md_path = self.bookmark_md_path(key);
         storage::verify_parent_no_reparse(&json_path)?;
-        let json_exists = storage::regular_exists_no_follow(&json_path)?;
-        let md_exists = storage::regular_exists_no_follow(&md_path)?;
-        match (json_exists, md_exists) {
-            (false, false) => return Ok(None),
-            (true, false) | (false, true) => {
+        if !storage::regular_exists_no_follow(&json_path)? {
+            if storage::regular_exists_no_follow(&md_path)? {
                 return Err(StoreError::Corrupt(
-                    "incomplete dual bookmark files on disk".into(),
+                    "missing canonical bookmark JSON".into(),
                 ));
             }
-            (true, true) => {}
+            return Ok(None);
         }
-
-        let json_bytes = storage::read(&json_path, MAX_BOOKMARK_FILE_BYTES)?;
-        if json_bytes.is_empty() {
-            return Err(StoreError::Corrupt("bookmark JSON is empty".into()));
-        }
-        let bookmark: ThreadBookmark = parse_strict_record(&json_bytes, MAX_BOOKMARK_FILE_BYTES)?;
+        let json_bytes = storage::read(&json_path, MAX_JSON_BYTES).map_err(|e| match e.kind() {
+            io::ErrorKind::InvalidData => StoreError::Corrupt(e.to_string()),
+            _ => e.into(),
+        })?;
+        let bookmark: ThreadBookmark = parse_strict_record(&json_bytes, MAX_JSON_BYTES)?;
         verify_bookmark_envelope(key, &bookmark)?;
-
-        let md_bytes = storage::read(&md_path, MAX_BOOKMARK_FILE_BYTES)?;
-        if md_bytes.is_empty() {
-            return Err(StoreError::Corrupt("bookmark Markdown is empty".into()));
+        let markdown_content = render::render_canonical_markdown(&bookmark);
+        if markdown_content.len() > MAX_BOOKMARK_FILE_BYTES {
+            return Err(StoreError::Corrupt("oversized bookmark Markdown".into()));
         }
-        let markdown_content = String::from_utf8(md_bytes)
-            .map_err(|_| StoreError::Corrupt("bookmark Markdown is not UTF-8".into()))?;
-        let expected_md = render::render_canonical_markdown(&bookmark);
-        if markdown_content != expected_md {
-            return Err(StoreError::Corrupt(
-                "bookmark Markdown mirror does not match canonical JSON".into(),
-            ));
+        // The JSON rename commits the bookmark. Repair only the deterministic projection.
+        let matches = storage::regular_exists_no_follow(&md_path)?
+            && match storage::read(&md_path, MAX_BOOKMARK_FILE_BYTES) {
+                Ok(bytes) => bytes == markdown_content.as_bytes(),
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => false,
+                Err(e) => return Err(e.into()),
+            };
+        if !matches {
+            storage::atomic_private(&md_path, markdown_content.as_bytes())?;
+            if storage::read(&md_path, MAX_BOOKMARK_FILE_BYTES)? != markdown_content.as_bytes() {
+                return Err(StoreError::Corrupt(
+                    "bookmark Markdown repair failed".into(),
+                ));
+            }
         }
         let markdown_sha256 = render::sha256_hex(markdown_content.as_bytes());
         let profile = self.thread_profile(key)?;
-        let custom_markdown_path = effective_policy(&self.context_policy()?, Some(&profile))
+        let custom = effective_policy(&self.context_policy()?, Some(&profile))
             .effective_policy
             .custom_bookmark_md_path
-            .map(PathBuf::from);
+            .and_then(|raw| self.prepare_custom_mirror(&raw, &bookmark).ok())
+            .filter(|m| m.prior.as_ref() == Some(&m.bytes));
+        let custom_markdown_path = custom.as_ref().map(|m| m.path.clone());
         Ok(Some(VerifiedBookmark {
             bookmark,
             json_path,
@@ -506,7 +380,7 @@ impl ThreadStore {
             custom_markdown_path,
             markdown_content,
             markdown_sha256,
-            custom_markdown_sha256: None,
+            custom_markdown_sha256: custom.map(|m| render::sha256_hex(&m.bytes)),
         }))
     }
 
@@ -547,6 +421,10 @@ fn verify_bookmark_envelope(key: &ThreadKey, bookmark: &ThreadBookmark) -> Resul
         return Err(StoreError::Corrupt(
             "invalid thread bookmark envelope".into(),
         ));
+    }
+    super::validation::validate_timestamp(&bookmark.saved_at)?;
+    if let Some(id) = &bookmark.message_id {
+        validate_id(id).map_err(|e| StoreError::Corrupt(e.to_string()))?;
     }
     let expected = render::compute_content_sha256(bookmark)?;
     if bookmark.content_sha256 != expected {
