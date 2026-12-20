@@ -216,7 +216,6 @@ pub fn validate_bookmark_path(raw: &str) -> Result<(), &'static str> {
 }
 
 impl ThreadStore {
-    #[cfg(test)]
     pub(crate) fn thread_context_policy(&self, id: &str) -> Result<ContextPolicy, StoreError> {
         let profile = self.thread_profile(&ThreadKey::parse(id)?)?;
         Ok(effective_policy(&self.context_policy()?, Some(&profile)).effective_policy)

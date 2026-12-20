@@ -28,9 +28,12 @@ fn prepare(dir: &crate::storage::tests::TempDir, provider: &str, bookmark: bool)
 }
 
 fn send(cfg: &WebHostConfig, provider: &str, model: Option<&str>) -> Response {
-    let providers = json!({"bonsai":{"enabled":true},"qwen4":{"enabled":true},"colab":{"enabled":true},
+    let mut providers = json!({"bonsai":{"enabled":true},"qwen4":{"enabled":true},"colab":{"enabled":true},
         "codex":{"enabled":true},"antigravity":{"enabled":true}});
-    let status = if cfg.schedule_pinned_quota_fallback {
+    if cfg.schedule_auto {
+        providers["claude"] = json!({"enabled":false});
+    }
+    let status = if cfg.schedule_pinned_quota_fallback || cfg.schedule_auto {
         quota_status_with_meters(5., 5., 20., 20., 30., 30., json!({}))
     } else { json!({}) };
     let snap = Snapshot { status: &status, providers: &providers };
@@ -378,5 +381,150 @@ fn classified_schedule_skips_context_rejection_and_reaches_larger_model() {
         assert_eq!(body["attempts"][2]["model"], "gpt-6.3-astra", "{body}");
         assert_eq!(*exec.calls.lock().unwrap(), ["agy", "codex"]);
         assert_eq!(consumed(&store), bookmark);
+    }
+}
+
+#[test]
+fn explicit_recorded_pin_is_checked_even_after_restore() {
+    for (provider, model) in [("bonsai", DEFAULT_BONSAI_MODEL), ("codex", "gpt-6.3-astra")] {
+        let dir = crate::storage::tests::TempDir::new("explicit-retained");
+        let (store, cfg) = prepare(&dir, provider, true);
+        store.restore_bookmark(&ThreadKey::parse(ID).unwrap(), None, fixed_now()).unwrap();
+        store.append_message_with_metadata(ID, crate::threads::NewMessage {
+            id: None, role: "assistant".into(), content: "p".repeat(3000), finish_reason: None, partial: false,
+        }, Some(json!({"pinned":true})), fixed_now()).unwrap();
+        register(&store, provider, model, 4096);
+        let cfg = cfg.with_prompt_executor(Arc::new(HarnessPromptExecutor::unavailable()));
+        let resp = send(&cfg, provider, Some(model));
+        assert_eq!(resp.status, 413, "{}", String::from_utf8_lossy(&resp.body));
+        assert!(String::from_utf8_lossy(&resp.body).contains("protected_context_too_large"));
+        assert_eq!(store.get_thread(ID).unwrap().messages.len(), 1);
+        assert!(consumed(&store));
+    }
+}
+
+struct RefuseFirst {
+    status: u16,
+    calls: Mutex<usize>,
+    success: Arc<MockHarnessTransport>,
+}
+
+impl ChatTransport for RefuseFirst {
+    fn post_chat_completions(&self, _: &ChatTransportRequest) -> Result<ChatTransportResponse, NativeHarnessError> {
+        unreachable!()
+    }
+
+    fn post_with_handoff(&self, req: &ChatTransportRequest, _: &dyn Fn() -> bool, handoff: &mut dyn FnMut())
+        -> Result<ChatTransportResponse, NativeHarnessError>
+    {
+        handoff();
+        let mut calls = self.calls.lock().unwrap();
+        *calls += 1;
+        if *calls == 1 {
+            return Ok(ChatTransportResponse { status: self.status, body: b"{}".to_vec() });
+        }
+        self.success.post_chat_completions(req)
+    }
+}
+
+fn refusing_pool(pool: Vec<LoopbackPromptEndpoint>, status: u16) -> (HarnessPromptExecutor, Arc<RefuseFirst>) {
+    let transport = Arc::new(RefuseFirst {
+        status, calls: Mutex::new(0), success: MockHarnessTransport::ok("done", &pool.last().unwrap().model),
+    });
+    let runner = NativeHarnessRunner::new(transport.clone(), Arc::new(MapSecretProvider::new()));
+    (HarnessPromptExecutor::loopback_only(pool, Arc::new(runner)), transport)
+}
+
+fn assert_pending(store: &ThreadStore) {
+    let (profile, saved) = store.load_bookmark_with_profile(&ThreadKey::parse(ID).unwrap()).unwrap();
+    assert_eq!(saved.unwrap().bookmark.summary, "x".repeat(3000));
+    assert!(profile.runtime.restored_bookmark_sha.is_none());
+    assert!(profile.runtime.last_restore_sha.is_none());
+}
+
+#[test]
+fn pool_http_refusal_preserves_receipt_until_a_larger_endpoint_succeeds() {
+    for provider in ["local", "colab"] {
+        for (status, size) in [(413, 2), (413, 1), (503, 1)] {
+            let dir = crate::storage::tests::TempDir::new("pool-refusal");
+            let (store, cfg) = prepare(&dir, provider, true);
+            let pool: Vec<_> = default_loopback_prompt_endpoints().into_iter()
+                .filter(|ep| (ep.provider == "colab") == (provider == "colab")).take(size).collect();
+            for (index, ep) in pool.iter().enumerate() {
+                register(&store, &ep.provider, &ep.model, if index == 0 { 16384 } else { 32768 });
+            }
+            let model = pool.last().unwrap().model.clone();
+            let (exec, transport) = refusing_pool(pool, status);
+            let response = send(&cfg.with_prompt_executor(Arc::new(exec)), provider, Some("auto"));
+            let body = String::from_utf8_lossy(&response.body);
+            assert_eq!(*transport.calls.lock().unwrap(), size, "{body}");
+            if size == 2 {
+                assert_eq!(response.status, 200, "{body}");
+                let sent = transport.success.captured_bodies.lock().unwrap();
+                assert!(sent[0].contains(&model) && sent[0].contains(&"x".repeat(3000)));
+                assert!(consumed(&store));
+            } else {
+                assert!(response.status >= 400, "{body}");
+                assert_pending(&store);
+            }
+        }
+    }
+}
+
+#[test]
+fn classified_primary_defers_window_and_retries_colab_context_refusals() {
+    use crate::http::schedule_dispatch::{ComputeAttempts, ScheduledConsole};
+    use crate::dispatch_eval::{EffortLevel, FallbackRoute};
+    for (provider, window) in [("agy", 4096), ("colab", 4096), ("colab", 16384)] {
+        let dir = crate::storage::tests::TempDir::new("classified-primary");
+        let (store, mut cfg) = prepare(&dir, provider, true);
+        let ep = default_loopback_prompt_endpoints().into_iter().find(|ep| ep.provider == "colab").unwrap();
+        let model = if provider == "agy" { "gemini-4-neon".to_owned() } else { ep.model.clone() };
+        register(&store, if provider == "agy" { "antigravity" } else { provider }, &model, window);
+        register(&store, "codex", "gpt-6.3-astra", 32768);
+        let (local, transport) = refusing_pool(vec![ep], 413);
+        cfg.scheduled_turn = true;
+        cfg.scheduled_compute = Some(Arc::new(ScheduledConsole {
+            project: store.get_thread(ID).unwrap().project_id, prompt: "next".into(), attempts: ComputeAttempts {
+                local: (provider == "colab").then_some(local),
+                alternatives: vec![FallbackRoute {
+                    provider: ProviderKind::Codex, model: "gpt-6.3-astra".into(), effort: EffortLevel::Medium,
+                }],
+            },
+        }));
+        let exec = Arc::new(ScheduledRetry {
+            store: store.clone(), quota: false, succeed: true, calls: Mutex::default(),
+        });
+        let resp = send(&cfg.with_prompt_executor(exec.clone()), provider, Some(&model));
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(resp.status, 200, "{body}");
+        assert_eq!(body["attempts"][1]["model"], "gpt-6.3-astra", "{body}");
+        assert_eq!(*transport.calls.lock().unwrap(), usize::from(window == 16384));
+        assert_eq!(*exec.calls.lock().unwrap(), ["codex"]);
+        assert!(consumed(&store));
+    }
+}
+
+#[test]
+fn scheduled_quota_after_handoff_without_success_keeps_restore_pending() {
+    for auto in [false, true] {
+        let dir = crate::storage::tests::TempDir::new("quota-after-handoff");
+        let (store, mut cfg) = prepare(&dir, "agy", true);
+        cfg.scheduled_turn = true;
+        cfg.schedule_auto = auto;
+        if !auto {
+            cfg.scheduled_compute = Some(Arc::new(crate::http::schedule_dispatch::ScheduledConsole {
+                project: None, prompt: "next".into(), attempts: Default::default(),
+            }));
+        }
+        let exec = Arc::new(ScheduledRetry {
+            store: store.clone(), quota: true, succeed: false, calls: Mutex::default(),
+        });
+        let resp = send(&cfg.with_prompt_executor(exec.clone()), "agy", Some("gemini-4-neon"));
+        assert!(resp.status >= 400, "{}", String::from_utf8_lossy(&resp.body));
+        let calls = exec.calls.lock().unwrap();
+        assert!(calls.first().is_some_and(|p| matches!(p.as_str(), "agy" | "gemini")),
+            "auto={auto} calls={calls:?} {}", String::from_utf8_lossy(&resp.body));
+        assert_pending(&store);
     }
 }

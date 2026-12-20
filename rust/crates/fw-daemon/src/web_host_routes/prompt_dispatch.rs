@@ -441,16 +441,11 @@ pub(super) fn dispatch(
         id: active.id.clone(),
         provider: resolved.provider.clone(),
     }));
-    // A pinned quota refusal can follow a transport callback without running a model.
+    // Socket writes and CLI startup signal dispatch, but can still be refused.
     let pinned_fallback = config.is_some_and(|cfg| cfg.schedule_pinned_quota_fallback);
     let mut handoff = || {
         if !turn.dispatched {
             turn.dispatched = true;
-            if !pinned_fallback && let Some(sha) = turn.deferred_restore.take()
-                && let Some(source) = &restore
-            {
-                crate::http::confirm_restore(&source.store, &source.id, &sha, now);
-            }
             turn.handoff_memory();
             augmentation.handoff(config, prompt_id.as_deref());
         }
@@ -499,7 +494,7 @@ pub(super) fn dispatch(
             Vec::new(),
         )
     } else if let Some(compute) = config.and_then(|cfg| cfg.scheduled_compute.as_ref()) {
-        return Ok(dispatch_classified(
+        let outcome = dispatch_classified(
             executor,
             resolved,
             trace_store,
@@ -522,7 +517,8 @@ pub(super) fn dispatch(
                     && assignment
                         .is_none_or(|ids| crate::threads::project_assignment::permits(ids, name))
             },
-        ));
+        );
+        (outcome.result, outcome.attempts)
     } else {
         let mut policy = explicit;
         let pool = restore.as_ref().filter(|_| matches!(resolved.provider.as_str(), "local" | "colab"));
@@ -613,7 +609,7 @@ pub(super) fn dispatch(
             (first, Vec::new())
         }
     };
-    if pinned_fallback && exec_result.is_ok()
+    if exec_result.is_ok()
         && let Some(sha) = turn.deferred_restore.take()
         && let Some(source) = &restore
     {
@@ -654,9 +650,8 @@ fn dispatch_classified(
             let mut policy = restore.map(|(_, p)| p.clone());
             if let (Some((source, _)), Some(policy)) = (restore, policy.as_mut()) {
                 if let Err(err) = source.prepare_candidate(&mut candidate, policy, attempts.is_empty()) {
-                    // Only preparation proves these failures preceded transport.
-                    context_rejected = matches!(&err, PromptError::InvalidInput(code) if code == "protected_context_too_large")
-                        || matches!(&err, PromptError::Unavailable(code) if code == "fallback_context_unavailable");
+                    // Only preparation proves missing fallback context preceded transport.
+                    context_rejected = matches!(&err, PromptError::Unavailable(code) if code == "fallback_context_unavailable");
                     return Err(err);
                 }
                 // Scheduled alternatives must remain on the classified route.
@@ -704,7 +699,8 @@ fn dispatch_classified(
         if thread_prompt_interrupted() {
             break Err(PromptError::InvalidInput("prompt_interrupted".into()));
         }
-        if !context_rejected && !result.as_ref().is_err_and(schedule_can_fail_over) {
+        let oversized = matches!(&result, Err(PromptError::InvalidInput(code)) if code == "protected_context_too_large");
+        if !context_rejected && !oversized && !result.as_ref().is_err_and(schedule_can_fail_over) {
             break result;
         }
         let Some(route) = alternatives.find(|r| allowed(r.provider.as_str(), &r.model)) else {

@@ -436,11 +436,11 @@ fn recorded_auto_small_worker_keeps_receipt_and_omits_optional_project_memory() 
         permission_mode: None, effort: None, agy_mode: Default::default(),
     };
     let mut pending = None;
-    let history = {
+    let (history, _) = {
         let store = handle.lock().unwrap();
         crate::harness_api::recorded_history(
             &store, &store.get_thread(THREAD).unwrap(), &request, &command,
-            0, &mut String::new(), &mut pending, at(NOW),
+            0, false, &mut pending, at(NOW),
         ).unwrap().unwrap()
     };
     let Some(crate::harness_api::Pending::Projection { restore_receipt, .. }) = pending else { panic!() };
@@ -517,4 +517,33 @@ fn balance_tests_auto_clear_stays_pending_through_refusal_and_remote_placement()
     assert!(runs[0].plan.stdin_prompt.as_deref().unwrap().contains("Private checkpoint"));
     assert_eq!(runtime().restored_bookmark_sha, Some(sha));
     stub.finish_success(&runs[0].run_id, "done").unwrap();
+}
+
+#[test]
+fn recorded_worker_checks_retained_pin_after_bookmark_consumption() {
+    use crate::threads::{ThreadKey, NewMessage, bookmark::ThreadBookmarkSaveRequest};
+    let project = RecordedProject::new("auto", "auto");
+    let key = ThreadKey::parse(THREAD).unwrap();
+    let handle = project.svc.thread_store();
+    let before = {
+        let store = handle.lock().unwrap();
+        let input: ThreadBookmarkSaveRequest = serde_json::from_value(json!({"summary":"done"})).unwrap();
+        store.save_bookmark(&key, input.into(), at(NOW)).unwrap();
+        store.restore_bookmark(&key, None, at(NOW)).unwrap();
+        store.append_message_with_metadata(THREAD, NewMessage {
+            id: None, role: "assistant".into(), content: format!("embeddings {}", "p".repeat(2989)),
+            finish_reason: None, partial: false,
+        }, Some(json!({"pinned":true})), at(NOW)).unwrap();
+        store.registry.ingest_discovered_models("codex", [("gpt-6.3-astra", crate::model_registry::Capabilities {
+            context_window_tokens: Some(4096), ..Default::default()
+        })], at(NOW)).unwrap();
+        store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.unwrap()
+    };
+    let response = project.send(FOLLOW_UP, &dispatch_status(20., 40., 10.));
+    assert_eq!(response.status, 413, "{}", body(&response));
+    assert_eq!(body(&response)["error"]["code"], "protected_context_too_large");
+    assert!(project.runner.recorded_runs().is_empty());
+    let store = handle.lock().unwrap();
+    assert_eq!(store.get_thread(THREAD).unwrap().messages.last().unwrap().content, FOLLOW_UP);
+    assert_eq!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha, Some(before));
 }

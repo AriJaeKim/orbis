@@ -339,3 +339,32 @@ fn generated_header_is_strict_and_only_fixed_notice_and_local_label_are_exempt()
         &input, &store.context_policy().unwrap(), &store, now).err().unwrap();
     assert_eq!(err.status, 413);
 }
+
+#[test]
+fn native_retained_pin_uses_registry_with_all_lifecycle_actions_off() {
+    use crate::threads::{MAIN_CONSOLE_THREAD_ID as ID, NewMessage};
+    let dir = crate::storage::tests::TempDir::new("native-retained-window");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let now = chrono::Utc::now();
+    let policy = ContextPolicy {
+        auto_clear_enabled: false, auto_compact_enabled: false, auto_restore_enabled: false,
+        ..Default::default()
+    };
+    store.set_context_policy(policy.clone()).unwrap();
+    let (_, thread) = store.append_message_with_metadata(ID, NewMessage {
+        id: None, role: "assistant".into(), content: "p".repeat(3000), finish_reason: None, partial: false,
+    }, Some(json!({"pinned":true})), now).unwrap();
+    let input = PromptBody { target: "bonsai".into(), model: "small".into(), ..Default::default() };
+    store.registry.ingest_discovered_models("bonsai", [("small", crate::model_registry::Capabilities {
+        context_window_tokens: Some(4096), ..Default::default()
+    })], now).unwrap();
+    for (status, code) in [(413, "protected_context_too_large"), (503, "registry_unavailable")] {
+        if status == 503 {
+            std::fs::write(dir.path().join("model_registry.json"), "{").unwrap();
+        }
+        let err = assemble_thread_messages(&thread, None, "next".into(), DEFAULT_THREAD_CONTEXT_BYTES,
+            &input, &policy, &store, now).err().unwrap();
+        assert_eq!(err.status, status);
+        assert!(String::from_utf8_lossy(&err.body).contains(code));
+    }
+}

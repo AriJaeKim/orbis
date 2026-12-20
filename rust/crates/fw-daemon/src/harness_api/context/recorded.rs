@@ -56,14 +56,13 @@ pub(crate) fn recorded_history(
     request: &crate::web_host_routes::ResolvedPromptRequest,
     raw_prompt: &str,
     frozen_bytes: usize,
-    generation: &mut String,
+    defer_window: bool,
     pending: &mut Option<Pending>,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<Option<Vec<ChatMessage>>, Response> {
+) -> Result<Option<(Vec<ChatMessage>, u64)>, Response> {
     let policy = store
         .context_policy()
         .map_err(|_| error(500, "context_policy_unavailable"))?;
-    *generation = crate::frozen_context::generation(thread);
     let mut history_budget =
         crate::web_host_routes::MAX_CLI_HISTORY_BYTES.saturating_sub(frozen_bytes);
     let (profile, effective, verified) = lifecycle::load(store, thread, &policy)?;
@@ -96,7 +95,8 @@ pub(crate) fn recorded_history(
     }
     let input = PromptBody {
         prompt: raw_prompt.into(),
-        target: request.provider.clone(),
+        // Delay capacity selection without changing project authorization.
+        target: if defer_window { "auto".into() } else { request.provider.clone() },
         recorded_web: true,
         frozen_tokens: (frozen_bytes as u64).div_ceil(crate::handoff_budget::BYTES_PER_TOKEN),
         model: request
@@ -109,7 +109,7 @@ pub(crate) fn recorded_history(
             .and_then(|v| serde_json::from_value(json!(v)).ok()),
         ..Default::default()
     };
-    let mut assembly = assemble_thread_messages(
+    let mut assembly = assemble_for_provider(
         thread,
         None,
         request.prompt.clone(),
@@ -118,13 +118,13 @@ pub(crate) fn recorded_history(
         &policy,
         store,
         now,
+        &request.provider,
     )?;
     assembly.messages.pop();
     if let Some(plan) = assembly.clear {
-        *generation = plan.at.to_rfc3339();
         *pending = Some(Pending::Clear(Box::new(plan)));
     } else {
         *pending = assembly.projection;
     }
-    Ok(Some(assembly.messages))
+    Ok(Some((assembly.messages, assembly.window_tokens)))
 }

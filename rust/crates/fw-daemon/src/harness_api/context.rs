@@ -12,6 +12,7 @@ pub(crate) use lifecycle::Pending;
 
 pub(super) struct Assembly {
     pub messages: Vec<ChatMessage>,
+    pub window_tokens: u64,
     pub action: &'static str,
     pub clear: Option<PendingClear>,
     pub projection: Option<Pending>,
@@ -81,6 +82,21 @@ pub(super) fn assemble_thread_messages(
     store: &ThreadStore,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Assembly, Response> {
+    assemble_for_provider(thread, system, prompt, budget_bytes, input, policy, store, now, &input.target)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_for_provider(
+    thread: &ThreadRecord,
+    system: Option<String>,
+    prompt: String,
+    budget_bytes: usize,
+    input: &PromptBody,
+    policy: &ContextPolicy,
+    store: &ThreadStore,
+    now: chrono::DateTime<chrono::Utc>,
+    authorized_provider: &str,
+) -> Result<Assembly, Response> {
     let (post_clear, handoff_active) = thread
         .verified_history()
         .map_err(|_| error(409, "invalid_handoff"))?;
@@ -111,7 +127,7 @@ pub(super) fn assemble_thread_messages(
             let output = receipts::is_output(m).then_some(m);
             let content = if output.is_some() {
                 if !authorized {
-                    receipts::authorize(store, thread, &input.target)?;
+                    receipts::authorize(store, thread, authorized_provider)?;
                     authorized = true;
                 }
                 receipts::inline(thread, m)?
@@ -162,7 +178,8 @@ pub(super) fn assemble_thread_messages(
         remaining_history_bytes = remaining_history_bytes.checked_sub(text.len() + usize::from(handoff_active))
             .ok_or_else(|| error(413, "protected_context_too_large"))?;
     }
-    let (effective, capacity) = resolve_policy(&inherited, input, &store.registry)?;
+    let protected = eligible[..history_len].iter().any(|(_, protected, _)| *protected);
+    let (effective, capacity) = resolve_policy(&inherited, input, protected, &store.registry)?;
     let window = effective.effective_window_tokens(capacity).unwrap_or(capacity).min(capacity);
     use crate::handoff_budget::estimate_text_tokens;
     let restore_tokens = restore.as_deref().map_or(0, estimate_text_tokens);
@@ -393,7 +410,7 @@ pub(super) fn assemble_thread_messages(
     });
     // Native calls have no later placement step. Web fallback still needs the
     // untrimmed suffix to decide whether to substitute the verified bookmark.
-    let native_protected = !input.recorded_web && eligible.iter().any(|(_, protected, _)| *protected);
+    let native_protected = !input.recorded_web && protected;
     let has_handoff = handoff_active || clear.is_some();
     if has_handoff && let Some((message, _, _)) = eligible.first_mut() {
         message.verified_handoff = true;
@@ -449,6 +466,7 @@ pub(super) fn assemble_thread_messages(
     });
     Ok(Assembly {
         projection,
+        window_tokens: window,
         messages,
         action: outcome,
         clear,

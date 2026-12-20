@@ -19,13 +19,17 @@ pub(super) fn record_prompt<'a>(
     mut deferred: Option<&mut Option<(String, u64)>>,
 ) -> Result<Option<ThreadMessage>, Response> {
     let frozen_bytes = core.len();
-    // An Auto hint names only the first attempt. Do not reject its protected
-    // history against that one model before dispatch can try the rest.
-    let hinted = explicit.is_none() && deferred.is_some()
-        && (is_local_provider(&resolved.provider) || resolved.provider == COLAB_PROVIDER);
+    // A local Auto hint or classified primary names only the first attempt.
+    // Dispatch checks each candidate against its own window on a private copy.
+    let classified = config.is_some_and(|cfg| cfg.scheduled_compute.is_some());
+    let hinted = classified || (explicit.is_none() && deferred.is_some()
+        && (is_local_provider(&resolved.provider) || resolved.provider == COLAB_PROVIDER));
+    let single_target = explicit.is_some() && !classified
+        && !matches!(resolved.provider.as_str(), "local" | "colab");
     // Finish assembly inside the pre-write hook, before either log can persist the turn.
     let prepare = |resolved: &mut ResolvedPromptRequest,
                    generation,
+                   history_window: Option<u64>,
                    pending: Option<&crate::harness_api::Pending>| -> Result<(), Response> {
         if let Some(store) = config.and_then(|cfg|cfg.frozen_context.as_ref()) {
             super::routine::assemble(store, &mut core, resolved, raw_prompt, thread_id)?;
@@ -39,12 +43,13 @@ pub(super) fn record_prompt<'a>(
             Some(Pending::Projection { restore_receipt: Some((_, window)), .. }) => Some(*window),
             _ => None,
         };
-        if let Some(window) = window {
-            let (_, history) = crate::frozen_context::split_cli(&resolved.history);
-            if !history.iter().any(|m| m.verified_handoff) {
-                return Err(error(409, "restore_unavailable"));
-            }
-            resolved.trim_for_restore(window).map_err(|code| error(413, code))?;
+        let (_, history) = crate::frozen_context::split_cli(&resolved.history);
+        if window.is_some() && !history.iter().any(|m| m.verified_handoff) {
+            return Err(error(409, "restore_unavailable"));
+        }
+        let retained = history_window.filter(|_| single_target && history.iter().any(|m| m.protected()));
+        if let Some(limit) = window.or(retained) {
+            resolved.trim_for_restore(limit).map_err(|code| error(413, code))?;
         }
         if cli_arguments {
             super::cli_command_spec::check_handoff_budget(resolved)
@@ -93,27 +98,29 @@ pub(super) fn record_prompt<'a>(
                     {
                         return Err(error(409, "recovery_superseded"));
                     }
-                    let mut generation = String::new();
                     let mut pending = None;
-                    let planning = hinted.then(|| ResolvedPromptRequest {
-                        provider: "auto".into(),
-                        ..resolved.clone()
-                    });
-                    match crate::harness_api::recorded_history(
+                    let history_window = match crate::harness_api::recorded_history(
                         store,
                         &thread,
-                        planning.as_ref().unwrap_or(resolved),
+                        resolved,
                         raw_prompt,
                         frozen_bytes,
-                        &mut generation,
+                        hinted,
                         &mut pending,
                         now,
                     ) {
-                        Ok(Some(history)) => resolved.history = history,
-                        Ok(None) => {}
+                        Ok(Some((history, window))) => {
+                            resolved.history = history;
+                            Some(window)
+                        }
+                        Ok(None) => None,
                         Err(response) => return Err(response),
-                    }
-                    prepare(resolved, generation, pending.as_ref())?;
+                    };
+                    let generation = match &pending {
+                        Some(crate::harness_api::Pending::Clear(plan)) => plan.at.to_rfc3339(),
+                        _ => crate::frozen_context::generation(&thread),
+                    };
+                    prepare(resolved, generation, history_window, pending.as_ref())?;
                     // Placement may send only the raw task, or late model validation may fail.
                     // Keep compaction and the user write atomic while deferring the
                     // restore receipt until admission with the protected history.
@@ -143,7 +150,7 @@ pub(super) fn record_prompt<'a>(
         None => {
             // Only a request that passed validation and owns the thread's
             // prompt slot reaches here, so rejected sends never touch the thread.
-            prepare(resolved, String::new(), None)?;
+            prepare(resolved, String::new(), None, None)?;
             if admission.log_in_thread {
                 // Passive logs still use their existing Markdown display format.
                 let mut display = raw_prompt.to_owned();

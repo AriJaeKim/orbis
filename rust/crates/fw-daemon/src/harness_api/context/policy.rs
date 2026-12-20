@@ -3,10 +3,12 @@ use super::*;
 pub(in crate::harness_api) fn resolve_policy(
     policy: &ContextPolicy,
     input: &PromptBody,
+    protected_history: bool,
     registry: &crate::model_registry::ModelRegistry,
 ) -> Result<(ContextPolicy, u64), Response> {
     let provider = crate::web_host_routes::context_provider(&input.target, &input.model);
-    let profile = (policy.auto_compact_enabled || policy.auto_clear_enabled || policy.auto_restore_enabled)
+    let profile = (policy.auto_compact_enabled || policy.auto_clear_enabled
+        || policy.auto_restore_enabled || protected_history)
         .then(|| registry.list())
         .transpose()
         .map_err(|_| error(503, "registry_unavailable"))?

@@ -195,7 +195,8 @@ impl HarnessPromptExecutor {
                     });
                 }
                 Err(PromptError::InvalidInput(code))
-                    if request.provider == "auto" && code == "protected_context_too_large" =>
+                    if matches!(request.provider.as_str(), "auto" | "local" | "colab")
+                        && code == "protected_context_too_large" =>
                 {
                     context_err = Some(PromptError::InvalidInput(code));
                 }

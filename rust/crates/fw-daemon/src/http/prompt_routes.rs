@@ -170,14 +170,23 @@ pub(super) fn prepare_worker_restore<'a>(
     isolation: Option<&crate::runner::WorktreeIsolation>, provider: &str, model: &str, task: &str,
 ) -> Result<(Option<&'a str>, usize), Response> {
     let limit = crate::context_packet::Audience::Delegate.bytes();
-    let Some((sha, window)) = recorded.restore else { return Ok((None, limit)) };
+    if recorded.restore.is_none() && !recorded.history.iter().any(|m| m.protected()) {
+        return Ok((None, limit));
+    }
     let handle = svc.thread_store();
     let store = handle.lock().map_err(|_| error(503, "threads_unavailable"))?;
     let catalog = store.registry.list().map_err(|_| error(503, "registry_unavailable"))?;
+    let window = match recorded.restore {
+        Some((_, window)) => *window,
+        None => store.thread_context_policy(&input.parent_thread_id)
+            .map_err(|_| error(503, "context_policy_unavailable"))?
+            .effective_window_tokens(crate::handoff_budget::DEFAULT_CONTEXT_WINDOW)
+            .unwrap_or(crate::handoff_budget::DEFAULT_CONTEXT_WINDOW),
+    };
     let capacity = catalog.iter()
         .find(|m| m.provider_id == crate::model_registry::catalog_provider(provider) && m.model_id == model)
         .and_then(|m| m.capabilities.context_window_tokens)
-        .map_or(*window, |maximum| maximum.min(*window));
+        .map_or(window, |maximum| maximum.min(window));
     drop(store);
     let limit = limit.min(crate::handoff_budget::restore_budget(capacity, task, 0, 0));
     if input.prompt.len() > task.len() + limit {
@@ -188,7 +197,7 @@ pub(super) fn prepare_worker_restore<'a>(
             &mut input.prompt, None, &required, limit,
         ).map_err(map_service_error)?;
     }
-    Ok((Some(sha), limit))
+    Ok((recorded.restore.map(|(sha, _)| sha.as_str()), limit))
 }
 
 pub(crate) fn confirm_restore(
