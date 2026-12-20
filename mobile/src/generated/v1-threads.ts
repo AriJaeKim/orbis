@@ -29,6 +29,7 @@ export type BookmarkRestoreState = {
   needs_restore: boolean;
   restored_bookmark_sha?: string | null;
 };
+export type BookmarkSaveSource = "manual" | "external_hook";
 export type BookmarkSource = "manual" | "auto_compact" | "auto_clear" | "pre_failover" | "external_hook";
 export type DependencyKind = "child_delegate" | "runtime_request" | "pr_watch";
 export type DependencyStatus = "pending" | "delivered" | "consumed" | "cancelled" | "lost";
@@ -242,13 +243,12 @@ export type ThreadBookmarkRestoreRequest = {
 };
 export type ThreadBookmarkSaveRequest = {
   active_goals?: Array<string>;
-  generation?: number | null;
   key_decisions?: Array<string>;
   message_id?: string | null;
   next_step?: string | null;
   open_files?: Array<string>;
   pending_tasks?: Array<string>;
-  source?: BookmarkSource | null;
+  source?: BookmarkSaveSource | null;
   summary: string;
 };
 export type ThreadBookmarkSaveResponse = {

@@ -157,7 +157,7 @@ impl ThreadStore {
         }
         stored
             .context_policy
-            .validate()
+            .validate_persisted()
             .map_err(|err| StoreError::Corrupt(err.into()))?;
         Ok(stored.context_policy)
     }

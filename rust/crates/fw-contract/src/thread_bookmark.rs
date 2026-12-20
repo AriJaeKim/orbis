@@ -82,11 +82,27 @@ pub struct BookmarkRestoreState {
     pub needs_restore: bool,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BookmarkSaveSource {
+    Manual,
+    ExternalHook,
+}
+
+impl From<BookmarkSaveSource> for BookmarkSource {
+    fn from(source: BookmarkSaveSource) -> Self {
+        match source {
+            BookmarkSaveSource::Manual => Self::Manual,
+            BookmarkSaveSource::ExternalHook => Self::ExternalHook,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadBookmarkSaveRequest {
     #[serde(default)]
-    pub source: Option<BookmarkSource>,
+    pub source: Option<BookmarkSaveSource>,
     pub summary: String,
     #[serde(default)]
     pub message_id: Option<String>,
@@ -100,8 +116,6 @@ pub struct ThreadBookmarkSaveRequest {
     pub key_decisions: Vec<String>,
     #[serde(default)]
     pub next_step: Option<String>,
-    #[serde(default)]
-    pub generation: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

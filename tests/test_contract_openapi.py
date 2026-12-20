@@ -207,6 +207,15 @@ class ContractTests(unittest.TestCase):
         for field in ("role", "content", "timestamp"):
             self.assertEqual(message["properties"][field]["type"], "string")
 
+    def test_bookmark_save_limits_client_control(self):
+        request = self.schemas["ThreadBookmarkSaveRequest"]
+        self.assertFalse(request["additionalProperties"])
+        self.assertNotIn("generation", request["properties"])
+        source = request["properties"]["source"]["anyOf"]
+        self.assertIn({"$ref": "#/components/schemas/BookmarkSaveSource"}, source)
+        self.assertCountEqual(self.schemas["BookmarkSaveSource"]["enum"], ["manual", "external_hook"])
+        self.assertIn("auto_clear", self.schemas["BookmarkSource"]["enum"])
+
     def test_interrupt_requires_a_matching_prompt_when_specified(self):
         request = self.schemas["ThreadInterruptRequest"]
         self.assertFalse(request["additionalProperties"])

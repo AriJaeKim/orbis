@@ -51,7 +51,6 @@ fn bookmark_and_restore_http_roundtrip_for_native_and_t3_keys() {
         // POST /bookmark saves dual .json + .md and returns verified SHA & paths.
         let payload = json!({
             "source": "external_hook",
-            "generation": 999,
             "summary": format!("Handoff summary without {secret}"),
             "active_goals": ["Finish Wave 1B"],
             "pending_tasks": ["Check restore endpoint"],
@@ -116,6 +115,7 @@ fn bookmark_and_restore_http_reject_bad_keys_bodies_and_methods() {
     for bad in [
         r#"{"summary":"   "}"#,
         r#"{"summary":"ok","source":"bogus"}"#,
+        r#"{"summary":"ok","generation":999}"#,
         r#"{"summary":"ok","unknown_field":true}"#,
         "{}",
     ] {

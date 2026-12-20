@@ -603,11 +603,32 @@ fn bookmark_reuse_removes_native_files_only() {
             .save_bookmark(&key, sample_input("older incarnation"), now)
             .unwrap()
     };
-    save();
+    let seed = || {
+        let prior = save();
+        store.restore_bookmark(&key, None, now).unwrap();
+        store
+            .update_thread_runtime(&key, now, |runtime| {
+                runtime.generation = 7;
+                runtime.observed_tokens = Some(42);
+            })
+            .unwrap();
+        prior
+    };
+    let check_reset = || {
+        let runtime = store.thread_profile(&key).unwrap().runtime;
+        assert_eq!(runtime.generation, 0);
+        assert!(runtime.last_bookmark_sha.is_none() && runtime.last_restore_sha.is_none());
+        assert!(runtime.restored_bookmark_sha.is_none());
+        assert!(runtime.last_bookmark.is_none() && runtime.last_restore.is_none());
+        assert_eq!(runtime.observed_tokens, Some(42));
+    };
+    seed();
     create();
+    check_reset();
     assert!(store.load_bookmark(&key).unwrap().is_none());
-    let prior = save();
+    let prior = seed();
     store.delete_thread("thr_reused").unwrap();
+    check_reset();
     assert!(!prior.json_path.exists() && !prior.markdown_path.exists());
     create();
     assert!(store.load_bookmark(&key).unwrap().is_none());
@@ -635,7 +656,8 @@ fn manual_bookmark_profile_failure_restores_authored_and_canonical_bytes() {
         let result =
             store.save_manual_locked(&key, sample_input("new"), now, |target, path, bytes| {
                 if target == BookmarkWriteTarget::CustomMarkdown {
-                    return default_bookmark_writer(target, path, b"failed verification");
+                    default_bookmark_writer(target, path, bytes)?;
+                    return Err(io::Error::other("error after rename"));
                 }
                 default_bookmark_writer(target, path, bytes)
             });
@@ -681,4 +703,99 @@ fn auto_clear_post_commit_profile_failure_keeps_prompt_and_recovers_generation()
         .commit_auto_clear(recovered.plan_clear("next", Utc::now()).unwrap())
         .unwrap();
     assert_eq!(next.generation, 2);
+}
+
+#[test]
+fn custom_mirror_rollback_preserves_concurrent_edits_and_deletion() {
+    let root = TempDir::new("bookmark-concurrent");
+    let notes = TempDir::new("bookmark-concurrent-notes");
+    let path = notes.path().join("notes.md");
+    let (store, thread) = prepared_auto_clear_thread(root.path());
+    let key = ThreadKey::parse(&thread.id).unwrap();
+    let now = Utc::now();
+    store
+        .set_context_policy(ContextPolicy {
+            custom_bookmark_md_path: Some(path.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+    let _lock = store.thread_lock().unwrap();
+    for change in ["before", "edit", "delete"] {
+        fs::write(&path, "author").unwrap();
+        let mut expected = None;
+        let result =
+            store.save_manual_locked(&key, sample_input("new"), now, |target, dest, bytes| {
+                default_bookmark_writer(target, dest, bytes)?;
+                match (target, change) {
+                    (BookmarkWriteTarget::CanonicalMarkdown, "before") => {
+                        // Another editor publishes identical bytes before the custom write.
+                        let record =
+                            serde_json::from_slice(&fs::read(store.bookmark_json_path(&key))?)
+                                .unwrap();
+                        let copy = store
+                            .prepare_custom_mirror(path.to_str().unwrap(), &record)
+                            .unwrap();
+                        fs::write(&path, &copy.bytes)?;
+                        expected = Some(copy.bytes);
+                    }
+                    (BookmarkWriteTarget::CustomMarkdown, "edit") => {
+                        fs::write(dest, "concurrent edit")?;
+                        expected = Some(b"concurrent edit".to_vec());
+                    }
+                    (BookmarkWriteTarget::CustomMarkdown, "delete") => fs::remove_file(dest)?,
+                    (BookmarkWriteTarget::CustomMarkdown, _) => panic!("unexpected write"),
+                    _ => {}
+                }
+                Ok(())
+            });
+        assert!(matches!(result, Err(StoreError::HistoryChanged)));
+        assert_eq!(fs::read(&path).ok(), expected);
+        assert!(store.load_bookmark_locked(&key).unwrap().is_none());
+    }
+}
+
+#[test]
+fn auto_clear_warns_when_global_mirror_goes_offline_but_restore_still_works() {
+    let root = TempDir::new("bookmark-offline");
+    let notes = TempDir::new("bookmark-offline-notes");
+    let path = notes.path().join("notes.md");
+    let (store, thread) = prepared_auto_clear_thread(root.path());
+    let key = ThreadKey::parse(&thread.id).unwrap();
+    let now = Utc::now();
+    let policy = store
+        .set_context_policy(ContextPolicy {
+            auto_clear_enabled: true,
+            custom_bookmark_md_path: Some(path.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+    let prior = store
+        .save_bookmark(&key, sample_input("before"), now)
+        .unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(store.set_context_policy(policy).is_err());
+    assert!(
+        store
+            .thread_context_policy(&thread.id)
+            .unwrap()
+            .auto_clear_enabled
+    );
+    assert!(
+        store
+            .save_bookmark(&key, sample_input("blocked"), now)
+            .is_err()
+    );
+    let restored = store.restore_bookmark(&key, None, now).unwrap();
+    assert_eq!(restored.bookmark, prior.bookmark);
+    assert!(restored.paths.custom_markdown_path.is_none());
+    store
+        .commit_auto_clear(thread.plan_clear("new", now).unwrap())
+        .unwrap();
+    let runtime = store.thread_profile(&key).unwrap().runtime;
+    assert_eq!(
+        runtime.last_bookmark_warning.as_deref(),
+        Some(transaction::MIRROR_WARNING)
+    );
+    assert!(path.is_dir());
 }

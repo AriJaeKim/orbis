@@ -725,6 +725,13 @@
         ],
         "type": "object"
       },
+      "BookmarkSaveSource": {
+        "enum": [
+          "manual",
+          "external_hook"
+        ],
+        "type": "string"
+      },
       "BookmarkSource": {
         "enum": [
           "manual",
@@ -6197,15 +6204,6 @@
             },
             "type": "array"
           },
-          "generation": {
-            "default": null,
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
           "key_decisions": {
             "default": [],
             "items": {
@@ -6244,13 +6242,12 @@
           "source": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/BookmarkSource"
+                "$ref": "#/components/schemas/BookmarkSaveSource"
               },
               {
                 "type": "null"
               }
-            ],
-            "default": null
+            ]
           },
           "summary": {
             "type": "string"

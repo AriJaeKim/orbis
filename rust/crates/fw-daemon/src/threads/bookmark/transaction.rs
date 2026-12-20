@@ -6,8 +6,7 @@ pub(super) const MIRROR_WARNING: &str = "custom_bookmark_mirror_failed";
 pub(in crate::threads) struct BookmarkTransaction {
     pub verified: VerifiedBookmark,
     pub warning: Option<String>,
-    prior_json: Option<Vec<u8>>,
-    prior_md: Option<Vec<u8>>,
+    prior: Option<(Vec<u8>, Vec<u8>)>,
     mirror: Option<PreparedCustomMirror>,
 }
 
@@ -106,17 +105,18 @@ impl BookmarkTransaction {
         previous: bool,
         warning: Option<String>,
     ) -> Result<Self, StoreError> {
-        let prior_json = previous
-            .then(|| storage::read(&verified.json_path, MAX_JSON_BYTES))
-            .transpose()?;
-        let prior_md = previous
-            .then(|| storage::read(&verified.markdown_path, MAX_BOOKMARK_FILE_BYTES))
-            .transpose()?;
+        let prior = if previous {
+            Some((
+                storage::read(&verified.json_path, MAX_JSON_BYTES)?,
+                storage::read(&verified.markdown_path, MAX_BOOKMARK_FILE_BYTES)?,
+            ))
+        } else {
+            None
+        };
         Ok(Self {
             verified,
             warning,
-            prior_json,
-            prior_md,
+            prior,
             mirror: None,
         })
     }
@@ -138,14 +138,8 @@ impl BookmarkTransaction {
         }
         let parsed: ThreadBookmark = parse_strict_record(&read_json, MAX_JSON_BYTES)?;
         verify_bookmark_envelope(&ThreadKey::parse(&v.bookmark.thread_key)?, &parsed)?;
-        if let Some(mut mirror) = custom {
+        if let Some(mirror) = custom {
             if let Err(e) = mirror.publish(writer) {
-                if let Err(restore) = mirror.rollback() {
-                    eprintln!("warning: custom bookmark rollback failed: {restore}");
-                    if !optional {
-                        return Err(restore);
-                    }
-                }
                 if !optional {
                     return Err(e);
                 }
@@ -160,16 +154,17 @@ impl BookmarkTransaction {
     }
 
     pub fn rollback(self) -> Result<(), StoreError> {
-        let restore = |path: &Path, bytes: Option<Vec<u8>>| match bytes {
-            Some(bytes) => storage::atomic_private(path, &bytes),
-            None => storage::remove_if_present(path),
-        };
-        // Attempt every restoration even if one filesystem is unavailable.
-        let json = restore(&self.verified.json_path, self.prior_json);
-        let md = restore(&self.verified.markdown_path, self.prior_md);
         let custom = self.mirror.map(|m| m.rollback()).transpose();
-        json?;
-        md?;
+        if let Some((json, md)) = self.prior {
+            let restore_json = storage::atomic_private(&self.verified.json_path, &json);
+            let restore_md = storage::atomic_private(&self.verified.markdown_path, &md);
+            restore_json?;
+            restore_md?;
+        } else {
+            // Keep repairable JSON until a first publication's Markdown is gone.
+            storage::remove_if_present(&self.verified.markdown_path)?;
+            storage::remove_if_present(&self.verified.json_path)?;
+        }
         custom?;
         Ok(())
     }

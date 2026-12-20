@@ -4,7 +4,7 @@ use super::*;
 use crate::threads::{
     ThreadKey,
     bookmark::{
-        BOOKMARK_SCHEMA_VERSION, BookmarkSource, MAX_JSON_BYTES, ThreadBookmarkRestoreRequest,
+        BOOKMARK_SCHEMA_VERSION, MAX_JSON_BYTES, ThreadBookmarkRestoreRequest,
         ThreadBookmarkSaveRequest, bookmark_restore_state,
     },
 };
@@ -33,12 +33,6 @@ pub(super) fn respond_bookmark(
                 Ok(req) => req,
                 Err(resp) => return resp,
             };
-        if !matches!(
-            input.source,
-            None | Some(BookmarkSource::Manual | BookmarkSource::ExternalHook)
-        ) {
-            return error(400, "invalid_bookmark_source");
-        }
         let store = svc.thread_store();
         let Ok(store) = store.lock() else {
             return crate::http_guards::internal_error_response();

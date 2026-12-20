@@ -32,24 +32,27 @@ impl PreparedCustomMirror {
     }
 
     pub fn publish(
-        &mut self,
+        &self,
         writer: &mut impl FnMut(BookmarkWriteTarget, &Path, &[u8]) -> io::Result<()>,
     ) -> Result<(), StoreError> {
+        // Until we invoke the writer, even matching bytes may belong to another editor.
         if Self::read(&self.path)? != self.prior {
             return Err(StoreError::HistoryChanged);
         }
-        writer(BookmarkWriteTarget::CustomMarkdown, &self.path, &self.bytes)?;
-        let observed = Self::read(&self.path)?;
-        if observed.as_ref() != Some(&self.bytes) {
-            // Roll back the exact failed write only if it is still present.
-            if let Some(bytes) = observed {
-                self.bytes = bytes;
-            }
-            return Err(StoreError::Corrupt(
-                "custom bookmark read-back mismatch".into(),
-            ));
+        let result = writer(BookmarkWriteTarget::CustomMarkdown, &self.path, &self.bytes)
+            .map_err(StoreError::from)
+            .and_then(|()| {
+                if Self::read(&self.path)?.as_ref() != Some(&self.bytes) {
+                    return Err(StoreError::Corrupt(
+                        "custom bookmark read-back mismatch".into(),
+                    ));
+                }
+                Ok(())
+            });
+        if result.is_err() {
+            self.rollback()?;
         }
-        Ok(())
+        result
     }
 
     pub fn rollback(&self) -> Result<(), StoreError> {
@@ -57,7 +60,7 @@ impl PreparedCustomMirror {
         if current == self.prior {
             return Ok(());
         }
-        if current.is_some() && current.as_ref() != Some(&self.bytes) {
+        if current.as_ref() != Some(&self.bytes) {
             return Err(StoreError::HistoryChanged);
         }
         match &self.prior {

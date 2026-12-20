@@ -157,7 +157,7 @@ fn validate_local_path(raw: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub fn validate_bookmark_path(raw: &str) -> Result<(), &'static str> {
+pub(crate) fn validate_bookmark_path_syntax(raw: &str) -> Result<(), &'static str> {
     validate_local_path(raw)?;
     let path = Path::new(raw);
     let error = "expected a safe absolute .md file";
@@ -166,6 +166,13 @@ pub fn validate_bookmark_path(raw: &str) -> Result<(), &'static str> {
             .iter().any(|blocked| name.eq_ignore_ascii_case(blocked))) {
         return Err(error);
     }
+    Ok(())
+}
+
+pub fn validate_bookmark_path(raw: &str) -> Result<(), &'static str> {
+    validate_bookmark_path_syntax(raw)?;
+    let path = Path::new(raw);
+    let error = "expected a safe absolute .md file";
     storage::verify_parent_no_reparse(path).map_err(|_| error)?;
     storage::regular_exists_no_follow(path).map_err(|_| error)?;
     Ok(())

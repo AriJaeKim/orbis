@@ -53,7 +53,7 @@ pub struct BookmarkInput {
 impl From<ThreadBookmarkSaveRequest> for BookmarkInput {
     fn from(req: ThreadBookmarkSaveRequest) -> Self {
         Self {
-            source: req.source.unwrap_or(BookmarkSource::Manual),
+            source: req.source.map_or(BookmarkSource::Manual, Into::into),
             summary: req.summary,
             message_id: req.message_id,
             active_goals: req.active_goals,
@@ -175,6 +175,23 @@ impl ThreadStore {
         let key = ThreadKey::parse(id)?;
         storage::remove_if_present(&self.bookmark_md_path(&key))?;
         storage::remove_if_present(&self.bookmark_json_path(&key))?;
+        let profile = self.thread_profile(&key)?;
+        let mut runtime = profile.runtime.clone();
+        runtime.generation = 0;
+        runtime.last_bookmark = None;
+        runtime.last_bookmark_sha = None;
+        runtime.last_bookmark_warning = None;
+        runtime.last_clear = None;
+        runtime.last_clear_blocked_reason = None;
+        runtime.last_restore = None;
+        runtime.last_restore_sha = None;
+        runtime.restored_bookmark_sha = None;
+        if runtime != profile.runtime {
+            self.edit_profile_locked(&key, Utc::now(), |p| {
+                p.runtime = runtime;
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 
