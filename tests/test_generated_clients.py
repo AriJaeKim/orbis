@@ -23,6 +23,7 @@ CLIENTS = ("desktop/src/generated/v1-client.ts", "mobile/src/generated/v1-client
 THREAD_CLIENTS = tuple(path.replace("v1-client", "v1-threads") for path in CLIENTS)
 CONTRACTS = tuple(path.replace("v1-client", "v1-contract") for path in CLIENTS)
 DELEGATION_TYPES = tuple(path.replace("v1-client", "v1-delegation") for path in CLIENTS)
+LIFECYCLE_TYPES = tuple(path.replace("v1-client", "v1-lifecycle") for path in CLIENTS)
 WORK_TYPES = tuple(path.replace("v1-client", "v1-work") for path in CLIENTS)
 MEMORY_TYPES = tuple(path.replace("v1-client", "v1-project-memory") for path in CLIENTS)
 ONBOARDING_TYPES = tuple(path.replace("v1-client", "v1-onboarding") for path in CLIENTS)
@@ -83,6 +84,7 @@ AUDITED_ROUTES = {
     "/v1/threads/{id}/health": {"GET"},
     "/v1/threads/{id}/bookmark": {"GET", "POST"},
     "/v1/threads/{id}/restore": {"POST"},
+    "/v1/threads/{id}/lifecycle/evaluate": {"POST"},
     "/v1/threads/{id}/messages": {"POST"},
     "/v1/threads/{id}/interrupt": {"POST"},
     "/v1/thread-output": {"GET"},
@@ -227,7 +229,7 @@ class GeneratedClients(unittest.TestCase):
             subprocess.run([sys.executable, "-I", "tools/generate_v1_clients.py", "--output-root", tmp],
                            check=True, cwd=ROOT)
             for path in (*CLIENTS, *THREAD_CLIENTS, *CONTRACTS, *WORK_TYPES, *MEMORY_TYPES, *DELEGATION_TYPES,
-                         *ONBOARDING_TYPES, *APPROVAL_TYPES, WEB):
+                         *ONBOARDING_TYPES, *APPROVAL_TYPES, *LIFECYCLE_TYPES, WEB):
                 with self.subTest(path=path):
                     self.assertEqual((ROOT / path).read_bytes(), (Path(tmp) / path).read_bytes())
 
@@ -459,6 +461,9 @@ class GeneratedClients(unittest.TestCase):
                     const bookmark = await client.postThreadsIdBookmark(pathOnly, "t3:thread:one");
                     if (bookmark !== "/v1/threads/t3%3Athread%3Aone/bookmark")
                         throw new Error("bookmark key encoding");
+                    const evaluation = await client.postThreadsIdLifecycleEvaluate(pathOnly, "t3:thread:one");
+                    if (evaluation !== "/v1/threads/t3%3Athread%3Aone/lifecycle/evaluate")
+                        throw new Error("lifecycle key encoding");
                     const restore = await client.postThreadsIdRestore(pathOnly, "t3:thread:one");
                     if (restore !== "/v1/threads/t3%3Athread%3Aone/restore")
                         throw new Error("restore key encoding");

@@ -576,3 +576,17 @@ fn message_finish_reason_and_partial_round_trip_and_stay_legacy_compatible() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn delete_removes_projection_marker_before_thread_id_reuse() {
+    let root = crate::storage::tests::TempDir::new("delete-projection");
+    let store = ThreadStore::open(root.path()).unwrap();
+    let id = "thr_reused";
+    new_thread(&store, id);
+    let marker = store.projection_pending_path(id);
+    crate::storage::atomic_private(&marker, b"msg_pending").unwrap();
+    store.delete_thread(id).unwrap();
+    assert!(!marker.exists());
+    new_thread(&store, id);
+    assert!(store.get_thread(id).unwrap().messages.is_empty());
+}

@@ -41,7 +41,8 @@ struct ReverseTailScanState<'a> {
     stop_early: bool,
     seen_ids: HashSet<String>,
     total_valid_lines_seen: usize,
-    is_first_complete_line: bool,
+    newest_is_user: bool,
+    oversized: bool,
     newest_created_at: Option<String>,
 }
 
@@ -58,7 +59,8 @@ impl<'a> ReverseTailScanState<'a> {
             stop_early: false,
             seen_ids: HashSet::new(),
             total_valid_lines_seen: 0,
-            is_first_complete_line: true,
+            newest_is_user: false,
+            oversized: false,
             newest_created_at: None,
         }
     }
@@ -79,17 +81,27 @@ impl<'a> ReverseTailScanState<'a> {
         let message = match parsed {
             Ok(message) => message,
             Err(err) => {
-                if self.is_first_complete_line {
+                if self.total_valid_lines_seen == 0 {
                     return Ok(TailLineControl::NeedsFullRecovery);
                 }
                 return Err(err);
             }
         };
-        if self.is_first_complete_line && message.is_handoff_snapshot() {
-            // An interrupted automatic clear needs the full log and audit to reconcile.
+        // Inspect the lookahead row even on a one-row page. A clear may have
+        // appended both the snapshot and a user turn before publishing its audit.
+        if message.is_handoff_snapshot()
+            && (self.total_valid_lines_seen == 0
+                || (self.total_valid_lines_seen == 1 && self.newest_is_user))
+        {
             return Ok(TailLineControl::NeedsFullRecovery);
         }
-        self.is_first_complete_line = false;
+        if self.oversized {
+            self.stop_early = true;
+            return Ok(TailLineControl::Continue);
+        }
+        if self.total_valid_lines_seen == 0 {
+            self.newest_is_user = message.role == "user";
+        }
 
         if !self.seen_ids.insert(message.id.clone()) {
             return Err(StoreError::Corrupt("duplicate message id in log".into()));
@@ -111,9 +123,10 @@ impl<'a> ReverseTailScanState<'a> {
             .len();
         if self.collected.len() >= self.max_rows || self.page_bytes.saturating_add(msg_bytes) > self.max_bytes {
             if self.collected.is_empty() {
-                return Err(StoreError::InvalidInput(
-                    "thread message exceeds max_bytes page limit".into(),
-                ));
+                // A too-large orphan user must not hide an otherwise valid page.
+                self.oversized = true;
+                self.stop_early = !(self.total_valid_lines_seen == 1 && self.newest_is_user);
+                return Ok(TailLineControl::Continue);
             }
             self.has_more = true;
             self.stop_early = true;
@@ -172,9 +185,10 @@ impl ThreadStore {
         let path = self.thread_path(id)?;
         let _guard = self.thread_lock()?;
 
-        // Pending clear reconciliation requires inspecting the log head, so fall back to full load.
-        let pending_clear_path = self.pending_clear_events_path(id)?;
-        if crate::storage::regular_exists_no_follow(&pending_clear_path)? {
+        // Resolve interrupted writes before exposing any portion of the log.
+        if crate::storage::regular_exists_no_follow(&self.pending_clear_events_path(id)?)?
+            || crate::storage::regular_exists_no_follow(&self.projection_pending_path(id))?
+        {
             let (thread, _) = self.load_thread_state(id, &path)?;
             let log_len = fs::metadata(self.messages_path(id))
                 .map(|m| m.len())
@@ -402,6 +416,11 @@ impl ThreadStore {
             }
         }
 
+        if scan.oversized {
+            return Err(StoreError::InvalidInput(
+                "thread message exceeds max_bytes page limit".into(),
+            ));
+        }
         if !scan.stop_early {
             if scan.total_valid_lines_seen < committed_count {
                 return Err(StoreError::Corrupt(

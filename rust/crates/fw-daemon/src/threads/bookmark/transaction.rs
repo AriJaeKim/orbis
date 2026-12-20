@@ -84,10 +84,18 @@ impl BookmarkTransaction {
         store: &ThreadStore,
         key: &ThreadKey,
         now: DateTime<Utc>,
+        restored: bool,
     ) -> VerifiedBookmark {
         let bookmark = &self.verified.bookmark;
         if let Err(err) = store.edit_profile_locked(key, now, |p| {
             p.runtime.generation = bookmark.generation;
+            p.runtime.hysteresis_armed = true;
+            p.runtime.prior_compactions = 0;
+            if restored {
+                p.runtime.last_restore = Some(now);
+                p.runtime.last_restore_sha = Some(bookmark.content_sha256.clone());
+                p.runtime.restored_bookmark_sha = Some(bookmark.content_sha256.clone());
+            }
             p.runtime.last_clear = Some(now);
             p.runtime.last_bookmark = Some(now);
             p.runtime.last_bookmark_sha = Some(bookmark.content_sha256.clone());

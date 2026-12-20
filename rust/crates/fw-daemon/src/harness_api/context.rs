@@ -1,12 +1,15 @@
 use super::*;
+mod lifecycle;
 mod receipts;
 use crate::context_policy::*;
 use crate::threads::{PendingClear, ThreadStore};
+pub(crate) use lifecycle::Pending;
 
 pub(super) struct Assembly {
     pub messages: Vec<ChatMessage>,
     pub action: &'static str,
     pub clear: Option<PendingClear>,
+    pub projection: Option<Pending>,
 }
 
 pub(super) fn resolve_policy(
@@ -103,6 +106,7 @@ pub(super) fn thread_system(
 /// Honors the thread's clear boundary (including its sanitized handoff if it fits),
 /// deduplicates the current user message if already appended, and never exceeds `budget_bytes`
 /// for assembled history (nor total messages when `system` + `prompt` fit within `budget_bytes`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn assemble_thread_messages(
     thread: &ThreadRecord,
     system: Option<String>,
@@ -111,6 +115,7 @@ pub(super) fn assemble_thread_messages(
     input: &PromptBody,
     policy: &ContextPolicy,
     store: &ThreadStore,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Assembly, Response> {
     let (post_clear, handoff_active) = thread
         .verified_history()
@@ -164,12 +169,12 @@ pub(super) fn assemble_thread_messages(
         })
         .collect::<Result<_, Response>>()?;
 
-    if eligible
+    // Count the current prompt once, but retain the complete stored prefix
+    // until we know whether a committed projection needs to be replayed.
+    let duplicate = eligible
         .last()
-        .is_some_and(|(m, _, _)| m.role == ChatRole::User && m.content == prompt)
-    {
-        eligible.pop();
-    }
+        .is_some_and(|(m, _, _)| m.role == ChatRole::User && m.content == prompt);
+    let history_len = eligible.len() - usize::from(duplicate);
 
     let fixed_bytes = system
         .as_ref()
@@ -177,29 +182,54 @@ pub(super) fn assemble_thread_messages(
         .saturating_add(prompt.len());
     let mut remaining_history_bytes = budget_bytes.saturating_sub(fixed_bytes);
 
-    let (effective, capacity) = resolve_policy(policy, input, &store.registry);
+    let (profile, inherited) = lifecycle::load(store, thread, policy)?;
+    let (effective, capacity) = resolve_policy(&inherited, input, &store.registry);
     use crate::handoff_budget::estimate_text_tokens;
     let used = input.used_tokens.unwrap_or_else(|| {
         system.as_deref().map_or(0, estimate_text_tokens)
-            + eligible
+            + input.frozen_tokens
+            + eligible[..history_len]
                 .iter()
                 .map(|(m, _, _)| estimate_text_tokens(&m.content))
                 .sum::<u64>()
             + estimate_text_tokens(&prompt)
     });
-    let now = chrono::Utc::now();
     let idle = chrono::DateTime::parse_from_rfc3339(&thread.updated_at)
         .ok()
         .and_then(|t| u32::try_from(now.signed_duration_since(t).num_minutes()).ok())
         .unwrap_or(0);
-    let action = evaluate_context_action_for_tokens(
+    let latest = newer
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant" && !receipts::is_output(m));
+    let prefix_tokens = system.as_deref().map_or(0, estimate_text_tokens)
+        + input.frozen_tokens
+        + eligible[..history_len]
+            .iter()
+            .skip(usize::from(handoff_active))
+            .filter(|(_, protected, _)| *protected)
+            .map(|(msg, _, _)| estimate_text_tokens(&msg.content))
+            .sum::<u64>();
+    let mid_tool_chain = latest.is_some_and(|m| {
+        matches!(
+            m.finish_reason.as_deref(),
+            Some("tool_calls" | "tool_use" | "function_call")
+        )
+    });
+    let decision = lifecycle::decide(
+        input,
         &effective,
+        &profile,
         used,
         capacity,
         idle,
-        input.task_handoff_complete,
-        &mut CompactionHysteresis::armed(),
-    );
+        prefix_tokens,
+        mid_tool_chain,
+        store,
+        thread,
+        latest.is_some_and(|m| !m.partial && !m.content.trim().is_empty()),
+    )?;
+    let action = decision.action;
     let lookup = receipts::lookup(
         thread,
         &input.prompt,
@@ -211,23 +241,37 @@ pub(super) fn assemble_thread_messages(
             .checked_sub(data.content.len())
             .ok_or_else(|| error(413, "receipt_over_budget"))?;
     }
+    // Only reconstruct the prefix present when the latch was disarmed.
+    // New turns keep their original roles, even after the daemon restarts.
+    let replay = profile.projection.as_ref().filter(|p| {
+        action == ContextAction::None
+            && !decision.rearm
+            && !profile.runtime.hysteresis_armed
+            && p.handoff_id.as_deref() == thread.clear_events.last().map(|e| e.handoff_message_id.as_str())
+            && effective.auto_compact_enabled
+    });
+    if replay.is_none() {
+        eligible.truncate(history_len);
+    }
     let mut summary = None;
     let mut clear = None;
     let mut outcome = "hold";
     match action {
         ContextAction::ClearWithHandoff => {
             // Never turn a missing or partial completion into a metadata-only handoff.
-            let latest = newer
-                .iter()
-                .rev()
-                .find(|m| m.role == "assistant" && !receipts::is_output(m));
             if let Some(last) = latest {
                 if last.partial || last.content.trim().is_empty() {
                     return Err(error(409, "handoff_unavailable"));
                 }
-                let plan = thread
+                let mut plan = thread
                     .plan_clear(&last.content, now)
                     .map_err(|_| error(409, "handoff_unavailable"))?;
+                if decision.hard > 0
+                    && prefix_tokens + estimate_text_tokens(&plan.summary) >= decision.hard
+                {
+                    return Err(error(409, "restore_too_large"));
+                }
+                plan.expected = Some((profile.revision, Box::new(policy.clone())));
                 if handoff_active {
                     eligible.remove(0);
                 }
@@ -242,11 +286,15 @@ pub(super) fn assemble_thread_messages(
                 return Err(error(409, "handoff_unavailable"));
             }
         }
-        ContextAction::Compact => {
-            // A threshold hit need not yield a smaller safe summary (e.g. short histories).
-            outcome = "compact_skipped";
+        ContextAction::None if replay.is_none() => {}
+        ContextAction::Compact | ContextAction::None => {
+            if replay.is_none() {
+                outcome = "compact_skipped";
+            }
+            let prefix = replay.map_or(eligible.len(), |p| p.entries);
             let turns: Vec<_> = eligible
                 .iter()
+                .take(prefix)
                 .map(|(msg, pinned, output)| {
                     vec![CompactionEntry {
                         kind: match output {
@@ -264,33 +312,26 @@ pub(super) fn assemble_thread_messages(
                     }]
                 })
                 .collect();
-            if let Some(result) = compact_context(
-                &effective,
-                CompactionInput {
-                    turns: &turns,
-                    used_tokens: Some(used),
-                    model_max_tokens: Some(capacity),
-                    provider: &input.target,
-                    main_model: &input.model,
-                    explicit_model: None,
-                },
-                |_| None,
-            ) {
-                // Stage one may be sufficient, or the fallback may not fit the budget.
-                for ((msg, _, _), turn) in eligible.iter_mut().zip(&result.turns) {
-                    if let Some(entry) = turn.first()
-                        && entry.kind == CompactionEntryKind::PrunedToolResult
-                    {
-                        msg.content.clone_from(&entry.content);
+            let result = match replay {
+                Some(p) => replay_projection(&turns, p.summarized),
+                None => compact_deterministically(&turns, used, decision.trigger),
+            };
+            eligible.truncate(history_len);
+            // Stage one may be sufficient, or the fallback may not fit the budget.
+            for ((msg, _, _), turn) in eligible.iter_mut().zip(&result.turns) {
+                if let Some(entry) = turn.first()
+                    && entry.kind == CompactionEntryKind::PrunedToolResult
+                {
+                    msg.content.clone_from(&entry.content);
+                    if replay.is_none() {
                         outcome = "compact";
                     }
                 }
-                if let Some(CompactionSummary::Fallback(text)) = result.summary {
-                    summary = Some((ChatMessage::assistant(text), result.turns));
-                }
+            }
+            if let Some(CompactionSummary::Fallback(text)) = result.summary {
+                summary = Some((ChatMessage::assistant(text), result.turns));
             }
         }
-        ContextAction::None => {}
     }
 
     // Match loopback and Qwen: the frozen prefix and current prompt are outside
@@ -310,7 +351,7 @@ pub(super) fn assemble_thread_messages(
             continue;
         }
         if msg.content.len() > remaining_history_bytes {
-            if action == ContextAction::ClearWithHandoff || lookup.is_some() {
+            if action == ContextAction::ClearWithHandoff || (handoff_active && index == 0) || lookup.is_some() {
                 return Err(error(400, "protected_context_too_large"));
             }
             continue;
@@ -333,20 +374,25 @@ pub(super) fn assemble_thread_messages(
         && remaining_history_items > recent_slots
         && msg.content.len() <= remaining_history_bytes
     {
-        outcome = "compact";
+        if replay.is_none() {
+            outcome = "compact";
+        }
         remaining_history_items -= 1;
         remaining_history_bytes -= msg.content.len();
         messages.push(msg);
         Some(turns)
+    } else if replay.is_some_and(|p| p.summarized) {
+        // Never expand covered turns back into the request on a tighter budget.
+        return Err(error(413, "protected_context_too_large"));
     } else {
         None
     };
     for (index, (msg, protected, _)) in eligible.iter().enumerate().rev() {
-        // Only drop summarized turns when the summary itself will be sent.
+        // A replay only covers the original prefix, never later turns.
         if *protected
             || summarized
                 .as_ref()
-                .is_some_and(|turns| turns[index].is_empty())
+                .is_some_and(|turns| turns.get(index).is_some_and(Vec::is_empty))
         {
             continue;
         }
@@ -357,6 +403,15 @@ pub(super) fn assemble_thread_messages(
         remaining_history_bytes -= msg.content.len();
         selected[index] = true;
     }
+    let compact = (outcome == "compact").then_some(crate::threads::profile::Projection {
+        entries: eligible.len(),
+        handoff_id: thread.clear_events.last().map(|e| e.handoff_message_id.clone()),
+        summarized: summarized.is_some(),
+    });
+    let has_handoff = handoff_active || clear.is_some();
+    if has_handoff && let Some((message, _, _)) = eligible.first_mut() {
+        message.verified_handoff = true;
+    }
     messages.extend(
         eligible
             .into_iter()
@@ -365,7 +420,18 @@ pub(super) fn assemble_thread_messages(
     );
     messages.extend(lookup);
     messages.push(ChatMessage::user(prompt));
+    let projection = (compact.is_some() || (action == ContextAction::None && decision.rearm)).then(|| {
+        Pending::Projection {
+            id: thread.id.clone(),
+            revision: profile.revision,
+            global: Box::new(policy.clone()),
+            tail: thread.messages.last().map(|m| m.id.clone()),
+            compact,
+            at: now,
+        }
+    });
     Ok(Assembly {
+        projection,
         messages,
         action: outcome,
         clear,
@@ -373,6 +439,7 @@ pub(super) fn assemble_thread_messages(
 }
 
 /// Apply the same policy to recorded web prompts before appending the current user turn.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn recorded_history(
     store: &ThreadStore,
     thread: &ThreadRecord,
@@ -380,18 +447,23 @@ pub(crate) fn recorded_history(
     raw_prompt: &str,
     frozen_bytes: usize,
     generation: &mut String,
+    pending: &mut Option<Pending>,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<Vec<ChatMessage>>, Response> {
     let policy = store
-        .thread_context_policy(&thread.id)
+        .context_policy()
         .map_err(|_| error(500, "context_policy_unavailable"))?;
     *generation = crate::frozen_context::generation(thread);
     let mut history_budget =
         crate::web_host_routes::MAX_CLI_HISTORY_BYTES.saturating_sub(frozen_bytes);
-    if !policy.auto_clear_enabled && !policy.auto_compact_enabled {
+    let (_, effective) = lifecycle::load(store, thread, &policy)?;
+    {
         let (history, active) = thread
             .verified_history()
             .map_err(|_| error(409, "invalid_handoff"))?;
         if !active
+            && ((!effective.auto_clear_enabled && !effective.auto_compact_enabled)
+                || history.is_empty())
             && !history.iter().any(receipts::is_output)
             && !raw_prompt.starts_with("/receipt ")
         {
@@ -411,6 +483,7 @@ pub(crate) fn recorded_history(
     let input = PromptBody {
         prompt: raw_prompt.into(),
         target: request.provider.clone(),
+        frozen_tokens: (frozen_bytes as u64).div_ceil(crate::handoff_budget::BYTES_PER_TOKEN),
         model: request
             .model
             .clone()
@@ -429,13 +502,14 @@ pub(crate) fn recorded_history(
         &input,
         &policy,
         store,
+        now,
     )?;
     assembly.messages.pop();
     if let Some(plan) = assembly.clear {
         *generation = plan.at.to_rfc3339();
-        store
-            .commit_auto_clear(plan)
-            .map_err(|_| error(409, "handoff_commit_failed"))?;
+        *pending = Some(Pending::Clear(Box::new(plan)));
+    } else {
+        *pending = assembly.projection;
     }
     Ok(Some(assembly.messages))
 }

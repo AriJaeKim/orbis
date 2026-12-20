@@ -28,6 +28,8 @@ impl ThreadMessage {
 }
 
 pub(crate) struct PendingClear {
+    pub(crate) user_turn: Option<ThreadMessage>,
+    pub(crate) expected: Option<(u64, Box<crate::context_policy::ContextPolicy>)>,
     thread_id: String,
     created_at: String,
     tail: String,
@@ -114,6 +116,8 @@ impl ThreadRecord {
         let rendered = std::str::from_utf8(&data).map_err(io::Error::other)?;
         let summary = sanitize_handoff(&crate::harness_api::redact_text(rendered))?;
         Ok(PendingClear {
+            user_turn: None,
+            expected: None,
             thread_id: self.id.clone(),
             created_at: self.created_at.clone(),
             tail: self
@@ -137,10 +141,18 @@ impl ThreadStore {
         thread: &mut ThreadRecord,
         last_start: u64,
     ) -> Result<bool, StoreError> {
-        let Some(last) = thread.messages.last().filter(|m| m.is_handoff_snapshot()) else {
-            return Ok(false);
+        let index = match thread.messages.as_slice() {
+            [.., last] if last.is_handoff_snapshot() => thread.messages.len() - 1,
+            [.., snapshot, user]
+                if snapshot.is_handoff_snapshot()
+                    && user.role == "user"
+                    && snapshot.created_at == user.created_at =>
+            {
+                thread.messages.len() - 2
+            }
+            _ => return Ok(false),
         };
-        let index = thread.messages.len() - 1;
+        let last = &thread.messages[index];
         if index == 0
             || last.role != "assistant"
             || last.partial
@@ -153,9 +165,9 @@ impl ThreadStore {
         {
             return Ok(false);
         }
-        let orphan = thread.messages.pop().unwrap();
+        let orphan = thread.messages.split_off(index);
         if thread.verified_history().is_err() {
-            thread.messages.push(orphan);
+            thread.messages.extend(orphan);
             return Ok(false);
         }
         thread
@@ -169,6 +181,51 @@ impl ThreadStore {
         log.set_len(last_start)?;
         log.sync_all()?;
         Ok(true)
+    }
+
+    pub(crate) fn clear_blockers(
+        &self,
+        thread: &ThreadRecord,
+        profile: &profile::ThreadProfile,
+    ) -> (bool, bool) {
+        let bindings = &profile.bindings;
+        let dirty = || -> Option<bool> {
+            let project = self
+                .project_row(
+                    bindings
+                        .project_id
+                        .as_deref()
+                        .or(thread.project_id.as_deref()),
+                )
+                .ok()?;
+            let Some(raw) = bindings
+                .worktree_path
+                .as_deref()
+                .or(bindings.workspace_root.as_deref())
+                .or_else(|| project.as_ref()?.get("workspace")?.as_str())
+            else {
+                // A conversation without a checkout has no working copy to inspect.
+                return Some(false);
+            };
+            profile::validate_local_path(raw).ok()?;
+            let root = Path::new(raw);
+            crate::storage::verify_dir_no_reparse(root).ok()?;
+            let status = crate::worktrees::handoff_git(
+                root,
+                &[
+                    "--no-optional-locks",
+                    "status",
+                    "--porcelain=v1",
+                    "--untracked-files=normal",
+                ],
+            )?;
+            Some(!status.is_empty())
+        };
+        let idle = self.all_delegates(
+            || true,
+            |run| run.parent_thread_id != thread.id || run.state.is_terminal(),
+        );
+        (dirty().unwrap_or(true), !matches!(idle, Ok(true)))
     }
 
     /// Execute the 6-step fail-closed clear transaction.
@@ -203,11 +260,22 @@ impl ThreadStore {
         let thread = self.load_thread(id, &path)?;
         thread.verified_history()?;
         let profile = self.thread_profile(&key)?;
-        let effective = effective_policy(&self.context_policy()?, Some(&profile));
-        if thread.created_at != plan.created_at
+        let global = self.context_policy()?;
+        if plan
+            .expected
+            .as_ref()
+            .is_some_and(|(revision, policy)| *revision != profile.revision || **policy != global)
+        {
+            return Err(StoreError::HistoryChanged);
+        }
+        let effective = effective_policy(&global, Some(&profile));
+        if (plan.expected.is_some() && self.clear_blockers(&thread, &profile) != (false, false))
+            || thread.created_at != plan.created_at
             || thread.archived
             || thread.messages.last().is_none_or(|m| m.id != plan.tail)
             || !effective.effective_policy.auto_clear_enabled
+            || !effective.effective_policy.auto_bookmark_enabled
+            || !effective.effective_policy.auto_restore_enabled
         {
             return Err(StoreError::HistoryChanged);
         }
@@ -234,19 +302,27 @@ impl ThreadStore {
             bookmark_writer,
         )?;
         // Step 4. An append alone cannot commit the boundary.
-        let appended = self.append_message_locked(
+        let recorded = plan.user_turn.is_some();
+        let appended = self.append_batch_locked(
             id,
-            msg_id.clone(),
-            "assistant".into(),
-            plan.summary,
-            None,
-            false,
-            Some(KIND.into()),
-            None,
-            plan.at,
+            ThreadMessage {
+                id: msg_id.clone(),
+                role: "assistant".into(),
+                content: plan.summary,
+                created_at: plan.at.to_rfc3339(),
+                finish_reason: None,
+                partial: false,
+                kind: Some(KIND.into()),
+                metadata: None,
+            },
+            plan.user_turn,
         );
         let (_, mut verified_thread) = match appended {
             Ok(value) => value,
+            Err(e) if recorded => {
+                tx.rollback()?;
+                return Err(e);
+            }
             Err(e) => return Err(tx.abort(self, &key, plan.at, e)),
         };
         let result = (|| {
@@ -281,12 +357,20 @@ impl ThreadStore {
             }
         }
 
-        // Steps 5-6. The restore metadata is unchanged under the writer lock.
-        let verified = tx.finish(self, &key, plan.at);
-        Ok(verified.restore_bundle(
-            profile.runtime.last_restore_sha,
-            profile.runtime.last_restore.map(|t| t.to_rfc3339()),
-        ))
+        // Only prompt clears include the verified handoff in protected history.
+        let restored = plan.expected.is_some();
+        let verified = tx.finish(self, &key, plan.at, restored);
+        if restored {
+            Ok(verified.restore_bundle(
+                Some(verified.bookmark.content_sha256.clone()),
+                Some(plan.at.to_rfc3339()),
+            ))
+        } else {
+            Ok(verified.restore_bundle(
+                profile.runtime.last_restore_sha,
+                profile.runtime.last_restore.map(|t| t.to_rfc3339()),
+            ))
+        }
     }
 }
 
@@ -294,7 +378,9 @@ impl ThreadStore {
 fn prepared_thread(root: &Path) -> (ThreadStore, ThreadRecord) {
     let store = ThreadStore::open(root).unwrap();
     let now = Utc::now();
-    let id = MAIN_CONSOLE_THREAD_ID;
+    // Main Console is recovered eagerly by open(), before any tail read.
+    let id = "thr_auto_clear";
+    super::tests::new_thread(&store, id);
     store
         .set_context_policy(crate::context_policy::ContextPolicy {
             auto_clear_enabled: true,
@@ -347,7 +433,22 @@ fn failed_audit_rolls_back_and_interrupted_append_recovers_on_reopen() {
     let metadata = store.thread_path(id).unwrap();
     let original = fs::read(&log).unwrap();
     let mut interrupted = None;
-    let plan = before.plan_clear("still working", Utc::now()).unwrap();
+    let mut plan = before.plan_clear("still working", Utc::now()).unwrap();
+    plan.user_turn = Some(
+        store
+            .prepare_recorded_user(
+                NewMessage {
+                    id: Some("msg_interrupted".into()),
+                    role: "user".into(),
+                    content: "continue".repeat(256),
+                    partial: false,
+                    finish_reason: None,
+                },
+                None,
+                plan.at,
+            )
+            .unwrap(),
+    );
     let result = store.commit_auto_clear_with_writer(plan, |_, _| {
         interrupted = Some((fs::read(&log)?, fs::read(&metadata)?));
         Err(io::Error::other("audit publication failed"))
@@ -358,8 +459,16 @@ fn failed_audit_rolls_back_and_interrupted_append_recovers_on_reopen() {
 
     // Restore exactly the files a process exit before audit publication would leave.
     let (orphan_log, orphan_metadata) = interrupted.unwrap();
-    fs::write(&log, orphan_log).unwrap();
-    fs::write(&metadata, orphan_metadata).unwrap();
+    for budget in [4096, serde_json::to_vec(&before.messages[0]).unwrap().len()] {
+        crate::storage::atomic_private(&log, &orphan_log).unwrap();
+        crate::storage::atomic_private(&metadata, &orphan_metadata).unwrap();
+        let reopened = ThreadStore::open(&root).unwrap();
+        assert_ne!(fs::read(&log).unwrap(), original);
+        let page = reopened.get_thread_tail_limited(id, budget, 1, None).unwrap();
+        assert_eq!(page.thread.messages, before.messages);
+        assert!(!page.has_more);
+        assert_eq!(fs::read(&log).unwrap(), original);
+    }
     let reopened = ThreadStore::open(&root).unwrap();
     let recovered = reopened.get_thread(id).unwrap();
     assert_eq!(recovered, before);
@@ -448,4 +557,56 @@ fn audit_rename_that_landed_despite_error_keeps_verified_boundary() {
     assert!(active);
     assert_eq!(history.len(), 1);
     assert!(history[0].is_handoff_snapshot());
+}
+
+#[test]
+fn thread_prompt_guard_failed_user_append_preserves_clear_and_compact_state() {
+    let root = crate::storage::tests::TempDir::new("user-append-full");
+    let (mut store, before) = prepared_thread(root.path());
+    let id = &before.id;
+    let key = ThreadKey::parse(id).unwrap();
+    let profile = store.thread_profile(&key).unwrap();
+    let global = store.context_policy().unwrap();
+    let now = Utc::now();
+    let user = store
+        .prepare_recorded_user(
+            NewMessage {
+                id: Some("msg_full".into()),
+                role: "user".into(),
+                content: "a".repeat(8000),
+                partial: false,
+                finish_reason: None,
+            },
+            None,
+            now,
+        )
+        .unwrap();
+    let mut plan = before.plan_clear("work in progress", now).unwrap();
+    // The snapshot alone fits. Only the following user message exceeds the limit.
+    store.max_thread_log_bytes =
+        fs::metadata(store.messages_path(id)).unwrap().len() + plan.summary.len() as u64 + 1024;
+    plan.expected = Some((profile.revision, Box::new(global.clone())));
+    plan.user_turn = Some(user.clone());
+    assert!(store.commit_auto_clear(plan).is_err());
+    assert!(
+        store
+            .commit_projection(
+                id,
+                profile.revision,
+                &global,
+                before.messages.last().map(|m| m.id.as_str()),
+                Some(super::profile::Projection {
+                    entries: 1, handoff_id: None, summarized: false,
+                }),
+                Some(user),
+                now
+            )
+            .is_err()
+    );
+    let reopened = ThreadStore::open(root.path()).unwrap();
+    assert_eq!(reopened.get_thread(id).unwrap(), before);
+    let after = reopened.thread_profile(&key).unwrap();
+    assert_eq!(after.revision, profile.revision);
+    assert_eq!(after.runtime, profile.runtime);
+    assert!(reopened.load_bookmark(&key).unwrap().is_none());
 }

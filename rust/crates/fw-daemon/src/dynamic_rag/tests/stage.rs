@@ -15,11 +15,13 @@ fn kv_cache_safety_never_mutates_system_prefix_and_enforces_byte_cap() {
 
     let mut messages = vec![
         ChatMessage {
+            verified_handoff: false,
             role: ChatRole::System,
             content: static_system.to_owned(),
         },
         ChatMessage::user(prior_user),
         ChatMessage {
+            verified_handoff: false,
             role: ChatRole::Assistant,
             content: prior_assistant.to_owned(),
         },

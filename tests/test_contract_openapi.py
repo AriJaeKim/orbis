@@ -40,6 +40,9 @@ THREAD_READ = {
         "get": ("Ui", None, "ThreadBookmarkResponse"),
         "post": ("Ui", "ThreadBookmarkSaveRequest", "ThreadBookmarkSaveResponse"),
     },
+    "/v1/threads/{id}/lifecycle/evaluate": {
+        "post": ("Ui", "ThreadLifecycleObservation", "ThreadLifecycleEvaluation"),
+    },
     "/v1/threads/{id}/restore": {
         "post": ("Ui", "ThreadBookmarkRestoreRequest", "BookmarkRestoreBundle"),
     },

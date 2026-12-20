@@ -409,6 +409,11 @@ pub(crate) fn is_cli_failure_detail(detail: &str) -> bool {
 
 /// Injectable backend that executes validated prompts for `POST /v1/prompt`.
 pub trait PromptExecutor: Send + Sync {
+    /// Only argv-based prompt transports need the CLI handoff preflight.
+    fn uses_cli_arguments(&self, _request: &ResolvedPromptRequest, _task_routed: bool) -> bool {
+        false
+    }
+
     /// Apply once before policy evaluation so retries use the same rule snapshot.
     fn append_project_rules(&self, _project: Option<&str>, _prompt: &mut String) {}
 

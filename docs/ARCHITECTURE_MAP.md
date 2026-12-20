@@ -37,9 +37,9 @@ Line counts include inline tests.
 | Crate | Targets | Module files | Entry points and largest sources (lines) |
 | --- | --- | --- | --- |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 24 | `lib.rs (1141)`, `main.rs (15)`, `doctor.rs (2047)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
-| fw-contract | `lib fw_contract` | 17 | `lib.rs (289)`, `work.rs (635)`, `thread_api.rs (610)`, `delegation_contract.rs (545)` |
+| fw-contract | `lib fw_contract` | 18 | `lib.rs (291)`, `work.rs (635)`, `thread_api.rs (615)`, `delegation_contract.rs (545)` |
 | fw-core | `lib fw_core` | 63 | `lib.rs (58)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (1933)` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 824 | `lib.rs (173)`, `main.rs (450)`, `web_host_routes.rs (10356)`, `http.rs (9982)`, `sse.rs (3001)` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 828 | `lib.rs (173)`, `main.rs (450)`, `web_host_routes.rs (10358)`, `http.rs (9984)`, `sse.rs (3001)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 30 | `lib.rs (29)`, `main.rs (96)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2231)`, `core_compat/storage.rs (1599)` |
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 62 | `lib.rs (47)`, `main.rs (293)`, `tools/team_gate.rs (1798)`, `tools/delegate_tools.rs (1544)`, `tools/usage_history.rs (1434)` |
 | fw-meters | `lib fw_meters` | 19 | `lib.rs (36)`, `process.rs (821)`, `ledger.rs (767)`, `meter.rs (647)` |
@@ -57,7 +57,7 @@ Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` uses server-sent events (SSE). WebSocket references in the web host
 concern upstream connections.
 
-**68 API families / 259 paths / 334 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**68 API families / 260 paths / 335 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
@@ -296,6 +296,7 @@ concern upstream connections.
 | /v1/threads | `/v1/threads/{id}/handoff` | POST |
 | /v1/threads | `/v1/threads/{id}/health` | GET |
 | /v1/threads | `/v1/threads/{id}/interrupt` | POST |
+| /v1/threads | `/v1/threads/{id}/lifecycle/evaluate` | POST |
 | /v1/threads | `/v1/threads/{id}/messages` | POST |
 | /v1/threads | `/v1/threads/{id}/profile` | GET, PATCH |
 | /v1/threads | `/v1/threads/{id}/restore` | POST |

@@ -766,7 +766,9 @@ pub(crate) mod tests {
         }
         let calls = executor.recorded.lock().unwrap();
         assert_eq!(calls[0].history.len(), 1);
-        assert_eq!(calls[0].history[0], ChatMessage::assistant(summary));
+        assert_eq!(calls[0].history[0].content, summary);
+        assert!(calls[0].history[0].verified_handoff);
+        assert!(format_cli_prompt_with_history("next", &calls[0].history).contains(&summary));
         assert_eq!(calls[1].history[0], calls[0].history[0]);
         assert_eq!(calls[1].history[1], ChatMessage::user("next"));
         assert_eq!(calls[1].history[2], ChatMessage::assistant("recorded answer"));

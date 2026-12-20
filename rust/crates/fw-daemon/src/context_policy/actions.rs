@@ -25,6 +25,10 @@ impl Default for CompactionHysteresis {
 }
 
 impl CompactionHysteresis {
+    pub(crate) fn from_runtime(armed: bool) -> Self {
+        Self { armed }
+    }
+
     /// Returns a freshly armed hysteresis latch.
     pub const fn armed() -> Self {
         Self { armed: true }
@@ -164,7 +168,12 @@ pub fn evaluate_context_action_for_tokens(
                 && u128::from(used_tokens) * PERCENT_SCALE
                     <= u128::from(limit) * u128::from(rearm_pct)
         } else {
-            usage_pct.is_some_and(|pct| pct <= rearm_pct)
+            policy
+                .effective_window_tokens(model_max_tokens)
+                .is_some_and(|window| {
+                    u128::from(used_tokens) * PERCENT_SCALE
+                        <= u128::from(window) * u128::from(rearm_pct)
+                })
         };
         if should_rearm {
             hysteresis.armed = true;

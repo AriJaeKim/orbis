@@ -64,6 +64,7 @@ const PERCENT_SCALE: u128 = 100;
 mod actions;
 mod compaction;
 mod policy;
+pub(crate) mod verifier;
 
 pub use actions::*;
 pub use compaction::*;

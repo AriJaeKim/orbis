@@ -6664,6 +6664,259 @@
         ],
         "type": "object"
       },
+      "ThreadLifecycleCacheImpact": {
+        "properties": {
+          "cold_rebuild_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "prefix_bust_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "read_multiplier": {
+            "format": "double",
+            "type": "number"
+          },
+          "write_multiplier": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "read_multiplier",
+          "write_multiplier",
+          "prefix_bust_tokens",
+          "cold_rebuild_tokens"
+        ],
+        "type": "object"
+      },
+      "ThreadLifecycleCosts": {
+        "properties": {
+          "cache_impact": {
+            "$ref": "#/components/schemas/ThreadLifecycleCacheImpact"
+          },
+          "clear_restore_effective_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "compact_effective_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "drift_score": {
+            "format": "double",
+            "type": "number"
+          },
+          "estimated_savings_pct": {
+            "format": "double",
+            "type": "number"
+          },
+          "estimated_savings_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "compact_effective_tokens",
+          "clear_restore_effective_tokens",
+          "estimated_savings_tokens",
+          "estimated_savings_pct",
+          "cache_impact",
+          "drift_score"
+        ],
+        "type": "object"
+      },
+      "ThreadLifecycleDecision": {
+        "enum": [
+          "compact",
+          "clear_bookmark_restore",
+          "defer"
+        ],
+        "type": "string"
+      },
+      "ThreadLifecycleEvaluation": {
+        "properties": {
+          "cost_comparison": {
+            "$ref": "#/components/schemas/ThreadLifecycleCosts"
+          },
+          "decision": {
+            "$ref": "#/components/schemas/ThreadLifecycleDecision"
+          },
+          "hard_clear_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ideal_trigger_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "next_armed": {
+            "type": "boolean"
+          },
+          "rearm_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason_codes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "require_bookmark_verified": {
+            "type": "boolean"
+          },
+          "trigger_hit": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "trigger_hit",
+          "ideal_trigger_tokens",
+          "hard_clear_tokens",
+          "rearm_tokens",
+          "decision",
+          "reason_codes",
+          "require_bookmark_verified",
+          "next_armed",
+          "cost_comparison"
+        ],
+        "type": "object"
+      },
+      "ThreadLifecycleObservation": {
+        "additionalProperties": false,
+        "properties": {
+          "active_multi_file_diff": {
+            "default": false,
+            "type": "boolean"
+          },
+          "active_uncommitted_edit": {
+            "default": false,
+            "type": "boolean"
+          },
+          "avg_turn_growth_tokens": {
+            "default": 4000,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bookmark_tokens": {
+            "default": 3000,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bookmark_unavailable": {
+            "default": true,
+            "type": "boolean"
+          },
+          "cache_state": {
+            "default": "unknown",
+            "type": "string"
+          },
+          "cache_ttl_seconds": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "compact_mutates_prefix": {
+            "default": false,
+            "type": "boolean"
+          },
+          "context_window": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "current_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "effort": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "horizon_turns": {
+            "default": 6,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "live_subagent_wait": {
+            "default": false,
+            "type": "boolean"
+          },
+          "max_compactions_before_clear": {
+            "default": 2,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mid_tool_chain": {
+            "default": false,
+            "type": "boolean"
+          },
+          "model": {
+            "type": "string"
+          },
+          "prefix_tokens": {
+            "default": 8000,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "stale_turn_ratio": {
+            "default": 0.0,
+            "format": "double",
+            "type": "number"
+          },
+          "summary_tokens": {
+            "default": 2000,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "task_handoff_complete": {
+            "default": false,
+            "type": "boolean"
+          },
+          "task_profile": {
+            "default": "standard",
+            "type": "string"
+          },
+          "tool_output_bloat_ratio": {
+            "default": 0.0,
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "provider",
+          "model",
+          "context_window",
+          "current_tokens"
+        ],
+        "type": "object"
+      },
       "ThreadListChild": {
         "properties": {
           "delegate_id": {
@@ -7554,6 +7807,11 @@
               "integer",
               "null"
             ]
+          },
+          "prior_compactions": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           },
           "restored_bookmark_sha": {
             "type": [
@@ -12824,6 +13082,66 @@
           }
         ],
         "summary": "Request interruption of the current or specified active prompt",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/threads/{id}/lifecycle/evaluate": {
+      "post": {
+        "description": "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThreadLifecycleObservation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadLifecycleEvaluation"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Evaluate a thread lifecycle observation without committing an action",
         "x-audience": "Ui"
       }
     },

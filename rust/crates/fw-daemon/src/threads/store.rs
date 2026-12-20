@@ -39,6 +39,8 @@ pub struct ThreadStore {
     pub(super) max_thread_log_bytes: u64,
     #[cfg(test)]
     pub(super) fail_metadata_write: bool,
+    #[cfg(test)]
+    pub(super) fail_profile_write: bool,
     pub(super) clear_events_dir: PathBuf,
     /// Legacy location, read only to import files left by older binaries.
     pub(super) restart_runs_dir: PathBuf,
@@ -78,6 +80,8 @@ impl ThreadStore {
             max_thread_log_bytes: MAX_THREAD_LOG_BYTES,
             #[cfg(test)]
             fail_metadata_write: false,
+            #[cfg(test)]
+            fail_profile_write: false,
             clear_events_dir,
             restart_runs_dir: sessions.join("restart-runs"),
             lineage: Default::default(),
@@ -719,6 +723,7 @@ impl ThreadStore {
                 self.messages_path(id),
                 self.clear_events_path(id)?,
                 self.pending_clear_events_path(id)?,
+                self.projection_pending_path(id),
                 self.pre_clear_log_path(id),
                 self.permission_ceiling_path(id)?,
                 self.preferences_path(id),

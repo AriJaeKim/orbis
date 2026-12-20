@@ -118,6 +118,7 @@ pub(super) fn respond_session(
         (Resource::ThreadBookmark(id), "GET" | "HEAD" | "POST") => {
             bookmark::respond_bookmark(svc, id, head, now)
         }
+        (Resource::ThreadLifecycle(id), "POST") => profile::evaluate(svc, id, head),
         (Resource::ThreadRestore(id), "POST") => bookmark::respond_restore(svc, id, head, now),
         (Resource::ThreadClear(id), "POST") => {
             if validate_id(id).is_err() {

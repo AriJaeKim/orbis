@@ -107,7 +107,7 @@ def contract_types(spec, routes):
     exports = {}
     work = HEADER + 'import type { Delegate, TaskPacket } from "./v1-delegation";\n'
     threads = HEADER + 'import type { ThreadMessage, ThreadRecord } from "./v1-work";\n'
-    memory = delegation = onboarding = approvals = HEADER
+    memory = delegation = onboarding = approvals = lifecycle = HEADER
     for name, schema in sorted(spec["components"]["schemas"].items()):
         definition = f"export type {name} = {ts_type(schema)};\n"
         if "ProjectMemory" in name:
@@ -122,6 +122,9 @@ def contract_types(spec, routes):
         elif name in DELEGATION_TYPES:
             delegation += definition
             module = "v1-delegation"
+        elif name.startswith("ThreadLifecycle"):
+            lifecycle += definition
+            module = "v1-lifecycle"
         elif name.startswith(("T3", "Turn", "Dependency", "Settlement", "Bookmark", "ThreadBookmark",
                               "ThreadAppend", "ThreadAssistant",
                               "ThreadReceipt", "ThreadSummary", "ThreadList", "ThreadOutput",
@@ -167,7 +170,7 @@ def contract_types(spec, routes):
         output += f"\nexport type {name} = {{\n"
         output += "".join(f"  {op}: {value};\n" for op, value in table.items())
         output += "};\n"
-    return output, memory, delegation, work, onboarding, approvals, threads
+    return output, memory, delegation, work, onboarding, approvals, threads, lifecycle
 
 
 QUERY_PATHS = {
@@ -237,7 +240,7 @@ def route_helpers(typescript):
 def generate(root):
     spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
     routes = operations(spec)
-    payloads, memory, delegation, work, onboarding, approvals, threads = contract_types(spec, routes)
+    payloads, memory, delegation, work, onboarding, approvals, threads, lifecycle = contract_types(spec, routes)
     queries = query_types(spec, routes)
     entries = "".join(f'  {name}: "{path}",\n' for name, (_, path) in routes.items())
     shared = HEADER + "export const V1_ROUTES = Object.freeze({\n" + entries
@@ -317,6 +320,7 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
             "/v1/threads/{id}/health",
             "/v1/threads/{id}/bookmark",
             "/v1/threads/{id}/restore",
+            "/v1/threads/{id}/lifecycle/evaluate",
         }
         if "{id}" in path:
             if profile:
@@ -370,6 +374,8 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
         ("mobile/src/generated/v1-approvals.ts", approvals),
         ("desktop/src/generated/v1-onboarding.ts", onboarding),
         ("mobile/src/generated/v1-onboarding.ts", onboarding),
+        ("desktop/src/generated/v1-lifecycle.ts", lifecycle),
+        ("mobile/src/generated/v1-lifecycle.ts", lifecycle),
         ("desktop/src/generated/v1-work.ts", work),
         ("mobile/src/generated/v1-work.ts", work),
         ("desktop/src/generated/v1-delegation.ts", delegation),

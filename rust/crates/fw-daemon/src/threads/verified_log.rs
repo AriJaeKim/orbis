@@ -51,6 +51,7 @@ struct Hot {
 pub(super) struct Prefix {
     pub(super) end: u64,
     pub(super) last_start: u64,
+    pub(super) last_line_start: u64,
     pub(super) hash: blake3::Hasher,
     pub(super) ids: HashSet<String>,
 }
@@ -147,6 +148,7 @@ impl ThreadStore {
         Ok(Some(Prefix {
             end: hot.bytes,
             last_start: 0,
+            last_line_start: 0,
             hash,
             ids: hot.ids,
         }))

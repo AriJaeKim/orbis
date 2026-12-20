@@ -3,6 +3,20 @@
 use super::*;
 
 impl HarnessPromptExecutor {
+    fn native_target_selected(&self, request: &ResolvedPromptRequest, task_routed: bool) -> bool {
+        let prefer_loopback = request.provider == "bonsai" && is_qwen_model(request.model.as_deref());
+        !(task_routed || prefer_loopback)
+            && self.harness.as_ref().is_some_and(|s| s.config().targets.contains_key(&request.provider))
+    }
+
+    pub(super) fn selects_cli(&self, request: &ResolvedPromptRequest, task_routed: bool) -> bool {
+        self.cli_runner.is_some()
+            && (fw_core::providers::codex_api_id(&request.provider).is_some()
+                || request.attachments.iter().any(is_image_attachment)
+                || (!self.native_target_selected(request, task_routed)
+                    && matches!(request.provider.as_str(), "claude" | "codex" | "gemini" | "antigravity" | "agy")))
+    }
+
     pub(super) fn trace_dispatch(
         request: &ResolvedPromptRequest,
         trace_store: Option<&PromptTraceStore>,
@@ -76,15 +90,8 @@ impl HarnessPromptExecutor {
                     "native harness is disabled".into(),
                 ));
             }
-            let prefer_qwen_loopback = request.provider == "bonsai"
-                && request
-                    .model
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|m| m.to_ascii_lowercase().starts_with("qwen"));
-            // Named loopback targets do not accept the effort selected by a task rule.
-            if !prefer_qwen_loopback
-                && !auto_policy.is_some_and(|policy| policy.task_routing_applied)
+            // Named targets do not accept effort from a task rule.
+            if self.native_target_selected(request, auto_policy.is_some_and(|p| p.task_routing_applied))
                 && let Some(target) = config.targets.get(&request.provider)
             {
                 let Some(model) = request
@@ -250,10 +257,8 @@ impl HarnessPromptExecutor {
             ));
         }
 
-        if matches!(
-            request.provider.as_str(),
-            "claude" | "codex" | "gemini" | "antigravity" | "agy"
-        ) && let Some(cli_runner) = self.cli_runner.as_ref()
+        if self.selects_cli(request, auto_policy.is_some_and(|p| p.task_routing_applied))
+            && let Some(cli_runner) = self.cli_runner.as_ref()
         {
             return cli_runner.run_with_handoff(request, trace_store, handoff);
         }

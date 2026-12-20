@@ -78,7 +78,11 @@ impl ThreadStore {
         self.write_thread_metadata(thread)
     }
 
-    pub(super) fn read_thread_file(&self, id: &str, path: &Path) -> Result<StoredThread, StoreError> {
+    pub(super) fn read_thread_file(
+        &self,
+        id: &str,
+        path: &Path,
+    ) -> Result<StoredThread, StoreError> {
         Self::parse_thread_file(id, &Self::thread_bytes(id, path)?)
     }
 
@@ -90,7 +94,10 @@ impl ThreadStore {
         })
     }
 
-    pub(super) fn parse_thread_file(expected_id: &str, bytes: &[u8]) -> Result<StoredThread, StoreError> {
+    pub(super) fn parse_thread_file(
+        expected_id: &str,
+        bytes: &[u8],
+    ) -> Result<StoredThread, StoreError> {
         let stored: StoredThread = parse_strict_record(bytes, MAX_THREAD_FILE_BYTES)?;
         if stored.schema_version != STORE_SCHEMA_VERSION {
             return Err(StoreError::Corrupt(format!(
@@ -180,6 +187,7 @@ impl ThreadStore {
         let mut ids = HashSet::new();
         let mut complete_bytes = 0;
         let mut last_start = 0;
+        let mut last_line_start = 0;
         loop {
             line.clear();
             // A legacy message can occupy almost the entire old record.
@@ -228,7 +236,19 @@ impl ThreadStore {
                 }
             };
             hash.update(&line);
-            last_start = complete_bytes;
+            // Projection rollback removes only the user, even if it immediately
+            // follows a previously committed snapshot.
+            last_line_start = complete_bytes;
+            // A recorded automatic clear writes a snapshot and its user turn
+            // together. Recovery must truncate both if the audit never landed.
+            if !thread
+                .messages
+                .last()
+                .is_some_and(ThreadMessage::is_handoff_snapshot)
+                || message.role != "user"
+            {
+                last_start = complete_bytes;
+            }
             complete_bytes += line.len() as u64;
             thread.messages.push(message);
         }
@@ -246,6 +266,7 @@ impl ThreadStore {
         Ok(Prefix {
             end: complete_bytes,
             last_start,
+            last_line_start,
             hash,
             ids,
         })
@@ -259,7 +280,18 @@ impl ThreadStore {
     ) -> Result<Prefix, StoreError> {
         let prefix = self.read_message_log(file, thread, count)?;
         thread.clear_events = self.reconcile_clear(thread, Some(count))?;
-        if self.rollback_orphan_snapshot(thread, prefix.last_start)? {
+        if thread.messages.len() == count {
+            // Under the writer lock the validated prefix contains no pending row,
+            // even if the writer left an unterminated fragment after it.
+            let pending = self.projection_pending_path(&thread.id);
+            if crate::storage::regular_exists_no_follow(&pending)? {
+                crate::storage::remove_if_present(&pending)?;
+            }
+        }
+        if (thread.messages.len() > count
+            && self.rollback_orphan_projection(thread, prefix.last_line_start)?)
+            || self.rollback_orphan_snapshot(thread, prefix.last_start)?
+        {
             // The surviving prefix has a different digest and ID set.
             let mut file = file;
             file.rewind()?;
@@ -306,9 +338,14 @@ impl ThreadStore {
             serde_json::to_writer(&mut *key, &row.messages).map_err(io::Error::other)?;
         }
         super::project_assignment::NativeLeads::default().apply(self, &mut row)?;
-        let fields = (&row.id, &row.created_at, &row.title, &row.project_id, &row.clear_events);
-        serde_json::to_writer(key, &fields)
-            .map_err(io::Error::other)?;
+        let fields = (
+            &row.id,
+            &row.created_at,
+            &row.title,
+            &row.project_id,
+            &row.clear_events,
+        );
+        serde_json::to_writer(key, &fields).map_err(io::Error::other)?;
         Ok(row)
     }
 
@@ -416,6 +453,34 @@ impl ThreadStore {
         )
     }
 
+    pub(crate) fn prepare_recorded_user(
+        &self,
+        input: NewMessage,
+        metadata: Option<serde_json::Value>,
+        now: DateTime<Utc>,
+    ) -> Result<ThreadMessage, StoreError> {
+        if input.role != "user"
+            || input.content.is_empty()
+            || input.content.len() > MAX_MESSAGE_CONTENT_BYTES
+        {
+            return Err(StoreError::InvalidInput("invalid recorded prompt".into()));
+        }
+        let user = ThreadMessage {
+            id: input
+                .id
+                .ok_or_else(|| StoreError::InvalidInput("missing prompt id".into()))?,
+            role: input.role,
+            content: input.content,
+            created_at: now.to_rfc3339(),
+            finish_reason: input.finish_reason,
+            partial: input.partial,
+            kind: None,
+            metadata,
+        };
+        Self::validate_stored_message(&user)?;
+        Ok(user)
+    }
+
     pub(crate) fn append_message_with_metadata(
         &self,
         thread_id: &str,
@@ -469,6 +534,41 @@ impl ThreadStore {
         metadata: Option<serde_json::Value>,
         now: DateTime<Utc>,
     ) -> Result<(ThreadMessage, ThreadRecord), StoreError> {
+        let message = ThreadMessage {
+            id: msg_id,
+            role,
+            content,
+            created_at: now.to_rfc3339(),
+            partial: partial || matches!(finish_reason.as_deref(), Some("length" | "max_tokens")),
+            finish_reason,
+            kind,
+            metadata,
+        };
+        self.append_batch_locked(thread_id, message, None)
+    }
+
+    pub(super) fn append_batch_locked(
+        &self,
+        thread_id: &str,
+        message: ThreadMessage,
+        following: Option<ThreadMessage>,
+    ) -> Result<(ThreadMessage, ThreadRecord), StoreError> {
+        self.append_with_profile_locked(
+            thread_id,
+            message,
+            following,
+            None::<fn() -> Result<(), StoreError>>,
+        )
+    }
+
+    pub(super) fn append_with_profile_locked(
+        &self,
+        thread_id: &str,
+        message: ThreadMessage,
+        following: Option<ThreadMessage>,
+        publish: Option<impl FnOnce() -> Result<(), StoreError>>,
+    ) -> Result<(ThreadMessage, ThreadRecord), StoreError> {
+        let msg_id = message.id.clone();
         let path = self.thread_path(thread_id)?;
         let (mut thread, message_count) = self.read_thread_record(thread_id, &path)?;
         let count = match message_count {
@@ -498,30 +598,27 @@ impl ThreadStore {
         if !prefix.ids.insert(msg_id.clone()) {
             return Err(StoreError::AlreadyExists(format!("message {msg_id}")));
         }
-        let stamp = now.to_rfc3339();
-        let partial = partial
-            || matches!(
-                finish_reason.as_deref(),
-                Some("length" | "max_tokens")
-            );
-        let message = ThreadMessage {
-            id: msg_id,
-            role,
-            content,
-            created_at: stamp.clone(),
-            finish_reason,
-            partial,
-            kind,
-            metadata,
-        };
+        let stamp = message.created_at.clone();
         let mut line = serde_json::to_vec(&message).map_err(io::Error::other)?;
         line.push(b'\n');
+        if let Some(next) = &following {
+            if !prefix.ids.insert(next.id.clone()) {
+                return Err(StoreError::AlreadyExists(format!("message {}", next.id)));
+            }
+            serde_json::to_writer(&mut line, next).map_err(io::Error::other)?;
+            line.push(b'\n');
+        }
         self.check_log_append_size(complete_bytes + line.len() as u64)?;
         if meta.len() != complete_bytes {
             log.set_len(complete_bytes)?;
         }
         log.seek(SeekFrom::Start(complete_bytes))?;
-        let written = (|| {
+        let pending = self.projection_pending_path(thread_id);
+        if publish.is_some() {
+            crate::storage::atomic_private(&pending, msg_id.as_bytes())?;
+        }
+        let paired = publish.is_some();
+        let written = (|| -> Result<(), StoreError> {
             log.write_all(&line)?;
             log.sync_all()?;
             // Check the exact synced snapshot before raising the metadata count,
@@ -531,20 +628,38 @@ impl ThreadStore {
                 log.seek(SeekFrom::Start(complete_bytes))?;
                 log.read_exact(&mut saved)?;
                 if saved != line {
-                    return Err(io::Error::other("snapshot readback failed"));
+                    return Err(io::Error::other("snapshot readback failed").into());
                 }
             }
             Ok(())
         })();
+        // Rename commits both writes even if the subsequent directory sync fails.
+        // If the receipt cannot be read, leave the marker and log for recovery.
+        let written = match (written, publish) {
+            (Ok(()), Some(publish)) => match publish() {
+                Err(err) if self.projection_committed(thread_id, &msg_id)? => {
+                    eprintln!("warning: projection committed despite publication error: {err}");
+                    Ok(())
+                }
+                result => result,
+            },
+            (result, _) => result,
+        };
         if let Err(error) = written {
             if let Err(rollback_error) = log.set_len(complete_bytes).and_then(|()| log.sync_all()) {
                 eprintln!(
                     "warning: failed to roll back message log for thread {thread_id}: {rollback_error}"
                 );
+            } else if paired {
+                crate::storage::remove_if_present(&pending)?;
             }
-            return Err(error.into());
+            return Err(error);
+        }
+        if paired && let Err(err) = crate::storage::remove_if_present(&pending) {
+            eprintln!("warning: committed projection marker cleanup failed: {err}");
         }
         thread.messages.push(message.clone());
+        thread.messages.extend(following);
         thread.updated_at = stamp;
         if let Err(error) = self.write_thread_metadata(&thread) {
             eprintln!("warning: failed to update metadata for thread {thread_id}: {error}");

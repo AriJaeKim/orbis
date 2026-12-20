@@ -379,6 +379,7 @@ pub(super) fn respond_preflighted(
             | Resource::ThreadHealth(_)
             | Resource::ThreadProfile(_)
             | Resource::ThreadBookmark(_)
+            | Resource::ThreadLifecycle(_)
             | Resource::ThreadRestore(_)
             | Resource::LegacyThreadDetail
             | Resource::ThreadMessages(_)

@@ -27,7 +27,7 @@ fn fixed_time(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
 }
 
-fn new_thread(store: &ThreadStore, id: &str) -> ThreadRecord {
+pub(super) fn new_thread(store: &ThreadStore, id: &str) -> ThreadRecord {
     store
         .create_thread(
             NewThread {

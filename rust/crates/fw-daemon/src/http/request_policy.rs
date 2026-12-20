@@ -129,6 +129,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::ThreadHandoff(_)
         | Resource::ImportHandoff
         | Resource::ThreadClear(_)
+        | Resource::ThreadLifecycle(_)
         | Resource::ThreadRestore(_)
         | Resource::ThreadArchive(_)
         | Resource::ThreadInterrupt(_)
@@ -230,7 +231,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::ModelRefresh => crate::model_catalog_routes::MAX_MODEL_REFRESH_BODY_BYTES,
         Resource::DispatchEvaluate | Resource::DispatchT3 => MAX_DISPATCH_EVAL_BODY_BYTES,
         Resource::DispatchLedger => MAX_DISPATCH_LEDGER_BODY_BYTES,
-        Resource::Thread(_) | Resource::ThreadProfile(_) | Resource::ThreadRestore(_) => {
+        Resource::Thread(_) | Resource::ThreadProfile(_) | Resource::ThreadRestore(_) | Resource::ThreadLifecycle(_) => {
             MAX_THREAD_PATCH_BODY_BYTES
         }
         Resource::ThreadBookmark(_) => crate::threads::bookmark::MAX_JSON_BYTES,

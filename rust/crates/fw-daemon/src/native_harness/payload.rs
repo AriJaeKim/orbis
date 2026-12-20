@@ -20,6 +20,9 @@ pub enum ChatRole {
 /// Its [`fmt::Debug`] implementation omits `content` (prompts may contain pasted secrets).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
+    /// Set only after validating the persisted boundary. Never trust a wire marker.
+    #[serde(skip)]
+    pub(crate) verified_handoff: bool,
     pub role: ChatRole,
     pub content: String,
 }
@@ -38,6 +41,7 @@ impl ChatMessage {
         Self {
             role: ChatRole::System,
             content: content.into(),
+            verified_handoff: false,
         }
     }
 
@@ -45,6 +49,7 @@ impl ChatMessage {
         Self {
             role: ChatRole::User,
             content: content.into(),
+            verified_handoff: false,
         }
     }
 
@@ -52,6 +57,7 @@ impl ChatMessage {
         Self {
             role: ChatRole::Assistant,
             content: content.into(),
+            verified_handoff: false,
         }
     }
 }

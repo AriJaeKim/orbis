@@ -132,6 +132,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::ThreadHandoff(_)
         | Resource::ImportHandoff
         | Resource::ThreadClear(_)
+        | Resource::ThreadLifecycle(_)
         | Resource::ThreadRestore(_)
         | Resource::ThreadArchive(_)
         | Resource::ThreadInterrupt(_)

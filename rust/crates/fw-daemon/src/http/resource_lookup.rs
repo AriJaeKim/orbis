@@ -258,6 +258,10 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
                     return (!id.is_empty() && !id.contains('/'))
                         .then_some(Resource::ThreadRestore(id));
                 }
+                if let Some(id) = rest.strip_suffix("/lifecycle/evaluate") {
+                    return (!id.is_empty() && !id.contains('/'))
+                        .then_some(Resource::ThreadLifecycle(id));
+                }
                 if let Some(id) = rest.strip_suffix("/clear") {
                     return (!id.is_empty() && !id.contains('/'))
                         .then_some(Resource::ThreadClear(id));

@@ -23,6 +23,14 @@ export type {
   TaskIsolation, TaskKind, TaskPacket, TaskScope
 };
 import type {
+  ThreadLifecycleCacheImpact, ThreadLifecycleCosts, ThreadLifecycleDecision,
+  ThreadLifecycleEvaluation, ThreadLifecycleObservation
+} from "./v1-lifecycle";
+export type {
+  ThreadLifecycleCacheImpact, ThreadLifecycleCosts, ThreadLifecycleDecision,
+  ThreadLifecycleEvaluation, ThreadLifecycleObservation
+};
+import type {
   ClientHealth, DoctorCli, DoctorDaemon, DoctorResource, DoctorResponse, EfficiencyApply,
   EfficiencyChange, EfficiencyClaude, EfficiencyCodex, EfficiencyDiff, EfficiencyDrift,
   EfficiencyEffort, EfficiencyInspection, EfficiencyProvider, EfficiencyReport, EfficiencyRestored,
@@ -394,6 +402,7 @@ export type V1Requests = {
   patchThreadsId: ThreadPatch;
   postThreadsIdBookmark: ThreadBookmarkSaveRequest;
   postThreadsIdInterrupt: ThreadInterruptRequest;
+  postThreadsIdLifecycleEvaluate: ThreadLifecycleObservation;
   postThreadsIdMessages: ThreadAppendRequest;
   patchThreadsIdProfile: ThreadProfilePatch;
   postThreadsIdRestore: ThreadBookmarkRestoreRequest;
@@ -463,6 +472,7 @@ export type V1Responses = {
   postThreadsIdBookmark: ThreadBookmarkSaveResponse;
   getThreadsIdHealth: ThreadHealthResponse;
   postThreadsIdInterrupt: ThreadInterruptResponse;
+  postThreadsIdLifecycleEvaluate: ThreadLifecycleEvaluation;
   postThreadsIdMessages: ThreadAppendResponse;
   getThreadsIdProfile: ThreadProfileResponse;
   patchThreadsIdProfile: ThreadProfileResponse;

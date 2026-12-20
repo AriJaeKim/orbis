@@ -124,8 +124,16 @@ pub(crate) fn dispatch_auto(
         } else if current_req.provider != "auto" && !crate::managed::allows(ctx.policy.managed.as_ref(), &current_req.provider) {
             Err(PromptError::Unavailable(crate::managed::DENIED.into()))
         } else {
+            // A retry can switch from native HTTP to a bounded CLI prompt.
             current_req.prompt_id = Some(pid.to_owned());
-            executor.execute_with_handoff(&current_req, Some(store), Some(&ctx.policy), handoff)
+            let budget = if executor.uses_cli_arguments(&current_req, ctx.policy.task_routing_applied) {
+                cli_command_spec::check_attempt_budget(&current_req)
+            } else {
+                Ok(())
+            };
+            budget.and_then(|()| {
+                executor.execute_with_handoff(&current_req, Some(store), Some(&ctx.policy), handoff)
+            })
         };
         let exec_res = if is_cloud_candidate {
             raw_res.and_then(|out| {

@@ -2,19 +2,25 @@ use super::*;
 
 use serde::{Deserialize, Serialize};
 
+const POLICY_SCHEMA: u8 = 2;
+const CLAUDE_COMPACT_TOKENS: u64 = 155_000;
+const GEMINI_COMPACT_TOKENS: u64 = 250_000;
+
 const MAX_USAGE_PCT: u128 = 100;
 
 /// Settings shared by the daemon and its context controls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct ContextPolicy {
+    #[serde(default = "current_schema", deserialize_with = "read_schema")]
+    pub schema_version: u8,
     pub auto_compact_enabled: bool,
     pub auto_compact_threshold_pct: u8,
     pub auto_clear_enabled: bool,
     pub auto_clear_trigger: AutoClearTrigger,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub auto_bookmark_enabled: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub auto_restore_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_bookmark_md_path: Option<String>,
@@ -141,24 +147,61 @@ pub enum ContextAction {
     ClearWithHandoff,
 }
 
+// Before v2, false flags were omitted. Keep those omissions off on read.
+// New settings always write both flags, including explicit opt-outs.
+impl Serialize for ContextPolicy {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ContextPolicy::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ContextPolicy {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut fields = serde_json::Map::<String, serde_json::Value>::deserialize(d)?;
+        if fields
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+            == Some(POLICY_SCHEMA.into())
+        {
+            for flag in ["auto_bookmark_enabled", "auto_restore_enabled"] {
+                fields.entry(flag).or_insert(serde_json::Value::Bool(true));
+            }
+        }
+        Self::deserialize(serde_json::Value::Object(fields)).map_err(serde::de::Error::custom)
+    }
+}
+
+fn current_schema() -> u8 {
+    POLICY_SCHEMA
+}
+fn read_schema<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    match u8::deserialize(d)? {
+        1 | POLICY_SCHEMA => Ok(POLICY_SCHEMA),
+        _ => Err(serde::de::Error::custom(
+            "unsupported context policy schema",
+        )),
+    }
+}
+
 impl Default for ContextPolicy {
     fn default() -> Self {
         Self {
-            auto_compact_enabled: false,
+            schema_version: POLICY_SCHEMA,
+            auto_compact_enabled: true,
             auto_compact_threshold_pct: DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
-            auto_clear_enabled: false,
+            auto_clear_enabled: true,
             auto_clear_trigger: AutoClearTrigger::AfterTaskHandoff,
-            auto_bookmark_enabled: false,
-            auto_restore_enabled: false,
+            auto_bookmark_enabled: true,
+            auto_restore_enabled: true,
             custom_bookmark_md_path: None,
             context_window_k_tokens: None,
-            compact_rearm_pct: None,
+            compact_rearm_pct: Some(60),
             compaction_model: None,
             model_overrides: Vec::new(),
             compaction_max_output_tokens: None,
             auto_compact_threshold_tokens: None,
             auto_clear_threshold_tokens: None,
-            auto_clear_threshold_pct: None,
+            auto_clear_threshold_pct: Some(AUTO_CLEAR_AT_95_THRESHOLD_PCT),
             auto_select_window: None,
             warm_cache_compact_ttl_secs: None,
             warm_cache_min_tokens: None,
@@ -521,6 +564,26 @@ impl ContextPolicy {
         {
             effective.context_window_k_tokens =
                 recommended_context_window_k_tokens(task, model_max_tokens, effort);
+        }
+        if effective.auto_compact_threshold_tokens.is_none()
+            && effective.auto_compact_threshold_pct == DEFAULT_AUTO_COMPACT_THRESHOLD_PCT
+            && effective.auto_select_window != Some(false)
+        {
+            let window = effective
+                .effective_window_tokens(model_max_tokens)
+                .unwrap_or(0);
+            let cap = match model {
+                Some(id) if id.starts_with("claude-") => Some(CLAUDE_COMPACT_TOKENS),
+                Some(id) if id.starts_with("gemini-") => Some(GEMINI_COMPACT_TOKENS),
+                _ => None,
+            };
+            effective.auto_compact_threshold_tokens = cap.filter(|&tokens| {
+                u128::from(tokens) * 100
+                    <= u128::from(window) * u128::from(DEFAULT_AUTO_COMPACT_THRESHOLD_PCT)
+                    && effective
+                        .auto_clear_threshold_tokens
+                        .is_none_or(|clear| tokens < clear)
+            });
         }
         effective
     }

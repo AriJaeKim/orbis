@@ -368,6 +368,10 @@ mod auto_replay {
     }
 
     impl PromptExecutor for Runner {
+        fn uses_cli_arguments(&self, request: &ResolvedPromptRequest, _: bool) -> bool {
+            request.provider == "codex"
+        }
+
         fn supports_local_auto_fallback(&self) -> bool {
             true
         }
@@ -452,6 +456,37 @@ mod auto_replay {
             .err()
             .unwrap();
         assert_eq!(err.error, exec.failure);
+        assert_eq!(exec.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn auto_fallback_rejects_oversized_verified_handoff_before_cli_launch() {
+        assert_handoff_rejected("p".repeat(30 * 1024));
+    }
+
+    #[test]
+    fn auto_fallback_rejects_matching_prefix_at_byte_ceiling() {
+        assert_handoff_rejected(cli_command_spec::matching_prefix_prompt());
+    }
+
+    fn assert_handoff_rejected(prompt: String) {
+        let exec = Runner {
+            tool: false,
+            failure: PromptError::Backend(CLI_EMPTY_OUTPUT.into()),
+            calls: Mutex::default(),
+        };
+        let mut req = request();
+        req.prompt = prompt;
+        req.history.push(ChatMessage {
+            verified_handoff: true,
+            ..ChatMessage::assistant("verified snapshot")
+        });
+        let err = dispatch_auto(&exec, &req, None, context(true), &mut || {})
+            .err()
+            .unwrap();
+        assert_eq!(err.error, PromptError::InvalidInput("protected_context_too_large".into()));
+        assert_eq!(err.attempts.len(), 2);
+        assert_eq!(err.attempts[1].provider, "codex");
         assert_eq!(exec.calls.lock().unwrap().len(), 1);
     }
 

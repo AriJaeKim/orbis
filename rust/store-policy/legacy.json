@@ -1134,8 +1134,6 @@
   ],
   "crates/fw-daemon/src/threads/auto_clear.rs": [
     "2a3d8e60d81c7411a5a2",
-    "eed9ebb818ff450fee0a",
-    "5dae0be1983a92514fd7",
     "b0664c227554950eaefd"
   ],
   "crates/fw-daemon/src/threads/clear.rs": [

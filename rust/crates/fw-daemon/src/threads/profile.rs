@@ -15,6 +15,15 @@ use std::{
 
 const SCHEMA_VERSION: u32 = 1;
 const MAX_PROFILE_BYTES: usize = 64 * 1024;
+/// Rebuild the same eligible prefix without storing transcript content in the profile.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Projection {
+    pub entries: usize,
+    pub handoff_id: Option<String>,
+    pub summarized: bool,
+}
+
 pub type ThreadRuntime = fw_contract::thread_profile::ThreadRuntime<DateTime<Utc>>;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -27,6 +36,10 @@ pub struct ThreadProfile {
     pub overrides: ThreadOverrides,
     pub bindings: ThreadBindings,
     pub runtime: ThreadRuntime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) projection: Option<Projection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    projection_user: Option<String>,
 }
 
 impl ThreadProfile {
@@ -39,6 +52,8 @@ impl ThreadProfile {
             overrides: ThreadOverrides::default(),
             bindings: ThreadBindings::default(),
             runtime: ThreadRuntime::default(),
+            projection: None,
+            projection_user: None,
         }
     }
 
@@ -113,6 +128,23 @@ pub fn effective_policy(
             auto_restore_enabled,
             custom_bookmark_md_path
         );
+        // A narrower thread override may invalidate inherited watermarks. Never
+        // repair conflicting values explicitly supplied by the thread itself.
+        let o = &profile.overrides;
+        let p = &mut effective_policy;
+        if let Some(pct) = o.auto_compact_threshold_pct {
+            if o.compact_rearm_pct.is_none() {
+                p.compact_rearm_pct = p.compact_rearm_pct.map(|n| n.min(pct.saturating_sub(1)));
+            }
+            if o.auto_clear_threshold_pct.is_none() {
+                p.auto_clear_threshold_pct = p.auto_clear_threshold_pct.filter(|&n| n > pct);
+            }
+        }
+        if let Some(tokens) = o.auto_compact_threshold_tokens
+            && o.auto_clear_threshold_tokens.is_none()
+        {
+            p.auto_clear_threshold_tokens = p.auto_clear_threshold_tokens.filter(|&n| n > tokens);
+        }
     }
     EffectivePolicy {
         effective_policy,
@@ -122,7 +154,7 @@ pub fn effective_policy(
 
 // Check the full spelling before any filesystem probe. Reject device namespaces,
 // alternate streams, DOS short-name aliases and ambiguous trailing separators.
-fn validate_local_path(raw: &str) -> Result<(), &'static str> {
+pub(super) fn validate_local_path(raw: &str) -> Result<(), &'static str> {
     let path = Path::new(raw);
     let error = "unsafe local path";
     if !path.is_absolute()
@@ -161,9 +193,14 @@ pub(crate) fn validate_bookmark_path_syntax(raw: &str) -> Result<(), &'static st
     validate_local_path(raw)?;
     let path = Path::new(raw);
     let error = "expected a safe absolute .md file";
-    if !raw.ends_with(".md") || path.extension().is_none()
-        || path.file_name().is_some_and(|name| ["AGENTS.md", "CLAUDE.md", "GEMINI.md"]
-            .iter().any(|blocked| name.eq_ignore_ascii_case(blocked))) {
+    if !raw.ends_with(".md")
+        || path.extension().is_none()
+        || path.file_name().is_some_and(|name| {
+            ["AGENTS.md", "CLAUDE.md", "GEMINI.md"]
+                .iter()
+                .any(|blocked| name.eq_ignore_ascii_case(blocked))
+        })
+    {
         return Err(error);
     }
     Ok(())
@@ -179,6 +216,7 @@ pub fn validate_bookmark_path(raw: &str) -> Result<(), &'static str> {
 }
 
 impl ThreadStore {
+    #[cfg(test)]
     pub(crate) fn thread_context_policy(&self, id: &str) -> Result<ContextPolicy, StoreError> {
         let profile = self.thread_profile(&ThreadKey::parse(id)?)?;
         Ok(effective_policy(&self.context_policy()?, Some(&profile)).effective_policy)
@@ -233,6 +271,9 @@ impl ThreadStore {
     ) -> Result<ThreadProfile, StoreError> {
         let mut profile = self.thread_profile(key)?;
         edit(&mut profile)?;
+        if profile.runtime.hysteresis_armed {
+            profile.projection = None;
+        }
         profile.validate()?;
         profile.revision = profile
             .revision
@@ -245,6 +286,10 @@ impl ThreadStore {
         }
         let path = self.profile_path(key);
         storage::ensure_dir_no_reparse(path.parent().expect("profile directory"))?;
+        #[cfg(test)]
+        if self.fail_profile_write {
+            return Err(io::Error::other("injected profile write failure").into());
+        }
         storage::atomic_private(&path, &bytes)?;
         Ok(profile)
     }
@@ -279,6 +324,95 @@ impl ThreadStore {
                 .validate_persisted()
                 .map_err(invalid)
         })
+    }
+
+    /// Commit a projection only against the same policy, generation and transcript.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_projection(
+        &self,
+        id: &str,
+        revision: u64,
+        global: &ContextPolicy,
+        tail: Option<&str>,
+        compact: Option<Projection>,
+        user_turn: Option<super::ThreadMessage>,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let key = ThreadKey::parse(id)?;
+        let _guard = self.thread_lock()?;
+        let profile = self.thread_profile(&key)?;
+        let thread = self.load_thread(id, &self.thread_path(id)?)?;
+        if profile.revision != revision
+            || self.context_policy()? != *global
+            || thread.archived
+            || thread.messages.last().map(|m| m.id.as_str()) != tail
+        {
+            return Err(StoreError::HistoryChanged);
+        }
+        let user_id = user_turn.as_ref().map(|user| user.id.clone());
+        let publish = || {
+            self.edit_profile_locked(&key, now, |p| {
+                if let Some(user_id) = user_id {
+                    p.projection_user = Some(user_id);
+                }
+                p.runtime.hysteresis_armed = compact.is_none();
+                if let Some(projection) = compact {
+                    p.projection = Some(projection);
+                    p.runtime.last_compact = Some(now);
+                    p.runtime.prior_compactions = p.runtime.prior_compactions.saturating_add(1);
+                }
+                Ok(())
+            })
+            .map(|_| ())
+        };
+        if let Some(user) = user_turn {
+            self.append_with_profile_locked(id, user, None, Some(publish))?;
+        } else {
+            publish()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn projection_committed(&self, id: &str, user: &str) -> Result<bool, StoreError> {
+        let profile = self.thread_profile(&ThreadKey::parse(id)?)?;
+        Ok(profile.projection_user.as_deref() == Some(user))
+    }
+
+    /// A complete line beyond the metadata count normally survives a crash. A
+    /// paired user line needs its profile receipt too. Never truncate older rows.
+    pub(super) fn rollback_orphan_projection(
+        &self,
+        thread: &mut super::ThreadRecord,
+        last_start: u64,
+    ) -> Result<bool, StoreError> {
+        let Some(user) = thread.messages.last().filter(|m| m.role == "user") else {
+            return Ok(false);
+        };
+        let pending = self.projection_pending_path(&thread.id);
+        if !storage::regular_exists_no_follow(&pending)?
+            || storage::read(&pending, super::model::MAX_ID_LEN)? != user.id.as_bytes()
+        {
+            return Ok(false);
+        }
+        let orphan = !self.projection_committed(&thread.id, &user.id)?;
+        if orphan {
+            let (log, _) = self.open_message_log(
+                &self.messages_path(&thread.id),
+                std::fs::OpenOptions::new().write(true),
+            )?;
+            log.set_len(last_start)?;
+            log.sync_all()?;
+            thread.messages.pop();
+            if let Some(last) = thread.messages.last() {
+                thread.updated_at.clone_from(&last.created_at);
+            }
+        }
+        storage::remove_if_present(&pending)?;
+        Ok(orphan)
+    }
+
+    pub(super) fn projection_pending_path(&self, id: &str) -> PathBuf {
+        self.threads_dir.join(format!("{id}.projection-pending"))
     }
 
     /// Only the daemon can edit lifecycle receipts. Read-modify-write under the
