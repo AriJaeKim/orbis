@@ -16,11 +16,15 @@ use super::{
     AUTH_RESET as RESET, AUTH_STATUS as STATUS,
 };
 pub(super) const MAX_BODY: u64 = 8 * 1024;
+pub(super) const REMOTE_LOGIN_HELP: &str = "Remote access needs Login. On the host computer, open \
+    http://127.0.0.1:39180/#login (Settings > General > Login & Remote Access) and choose Enable Login. \
+    Terminal option: fleet-watch auth init";
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Browser {
     Peer([u8; auth_store::DIGEST_BYTES], Option<std::net::IpAddr>),
     Legacy,
     Denied,
+    RemoteLoginDisabled,
     Session([u8; auth_store::DIGEST_BYTES]),
     /// SHA-256 of a paired browser token already checked against its exact origin.
     Paired([u8; 32]),
@@ -56,7 +60,7 @@ pub(super) fn scoped(
             || has_forwarded_or_tailscale_header(&raw[..head.body_start])
         {
             let mut scoped = token.clone();
-            scoped.browser = Browser::Denied;
+            scoped.browser = Browser::RemoteLoginDisabled;
             return Some(scoped);
         }
         return None;
@@ -497,7 +501,7 @@ mod tests {
         };
         assert!(scope("").is_none());
         for extra in ["Forwarded: for=example\r\n", "X-Forwarded-For: 127.0.0.1\r\n", "Tailscale-User-Login: a\r\n"] {
-            assert!(scope(extra).is_some_and(|t| t.browser == Browser::Denied));
+            assert!(scope(extra).is_some_and(|t| t.browser == Browser::RemoteLoginDisabled));
         }
     }
 

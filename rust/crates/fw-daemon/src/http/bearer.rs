@@ -109,7 +109,8 @@ impl BearerToken {
                         Sha256::digest(self.legacy_browser_cookie().as_bytes()).into();
                     digest_eq(&expected, credential.as_bytes())
                 }
-                auth::Browser::Denied | auth::Browser::Peer(..) | auth::Browser::Paired(_) => false,
+                auth::Browser::Denied | auth::Browser::RemoteLoginDisabled
+                | auth::Browser::Peer(..) | auth::Browser::Paired(_) => false,
                 auth::Browser::Session(hash) => digest_eq(hash, credential.as_bytes()),
             }
     }

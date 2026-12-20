@@ -134,7 +134,7 @@ pub(super) fn route_full(
                 )
             }
         }
-        Err(r) => r,
+        Err(r) => preflight::browser_rejection(r, &head, token, web_host_cookie_auth),
     };
     encode_api_json(&head, &mut response);
     api_sunset::annotate(&mut response, head.path);

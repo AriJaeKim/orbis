@@ -201,6 +201,7 @@ function fwOnReconnect(recover) {
   };
 })();
 </script>
+<script src="/assets/connect_guide.js" defer></script>
 <script src="auth_gate.js" defer></script>
 <script id="fwVisibleTimers">
 const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
@@ -18340,8 +18341,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <span class="tag mono" id="fwLoginAccessTag" role="status" aria-live="polite">Checking…</span></div>
             <div class="setting-desc" id="fwLoginAccessDetail">Reading /v1/auth/status…</div>
             <div class="setting-desc" id="fwLoginAccessHelp" hidden>
-              On the host machine, run <code class="mono">fleet-watch auth init</code>
-              and enter one password line. Then sign in from this device.</div>
+              Enable Login on the host computer, then sign in from this device.</div>
+            <div id="fwLoginSetup"></div>
             <div class="setting-row">
               <span class="setting-desc mono" id="fwLoginAccessOrigin"></span>
               <button class="mini-btn" id="fwLoginAccessRefreshBtn" type="button">
@@ -38760,7 +38761,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
 
   const ONBOARD_V13_STORAGE_KEY = "fw_live_onboarded_v13";
-  let onboardTourDeferred = false; // auto-open runs before the 6-page tour script (end of body) has loaded
   const ONBOARD_SAMPLE_PROMPT = "Check my connected devices, summarize pending reviews, and inspect live quota headroom.";
 
   function markOnboardedV13() {
@@ -39028,11 +39028,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   function openOnboardingModal(preferredMode) {
     closeHeaderModeMenu();
     if (window.fwTour && window.fwTour.enabled()) { window.fwTour.open(preferredMode); return; }
-    if (!window.fwTour && document.readyState === "loading" && !onboardTourDeferred) {
-      onboardTourDeferred = true;
-      document.addEventListener("DOMContentLoaded", () => openOnboardingModal(preferredMode), { once: true });
-      return;
-    }
     syncOnboardingDraftFromState(preferredMode);
     renderOnboardingModal();
     const bd = $("onboardingBackdrop");
@@ -42172,7 +42167,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   function updateTailscaleReconnectPill() {
     const pill = $("fwTailscaleReconnectPill");
     if (!pill) return;
-    const showPill = Boolean(liveUsingCachedSnapshot || liveFetchErr);
+    const showPill = Boolean(liveUsingCachedSnapshot || liveFetchErr) && !window.fwPairing?.needsLogin?.();
     pill.hidden = !showPill;
     if (!showPill) return;
     const textEl = $("fwTailscaleReconnectText");
@@ -44531,7 +44526,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           window.dispatchEvent(new CustomEvent("fw:live-disconnected", { detail: { error: liveFetchErr } }));
         } catch (_) {}
       }
-      if (force) showToast(window.fwRemoteAccess?.pillText?.() || "Reconnecting to Tailscale (" + liveFetchErr + ")");
+      if (force && !window.fwPairing?.needsLogin?.()) {
+        showToast(window.fwRemoteAccess?.pillText?.() || "Reconnecting to Tailscale (" + liveFetchErr + ")");
+      }
     } finally {
       if (request === liveInFlight) {
         liveInFlight = false;
@@ -45567,12 +45564,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       saveLivePrefs();
     }
 
-    // Pass #13: Auto-open 3-step skippable onboarding tour once (1-tap Skip, Replay anytime in ? Guide / Settings)
-    try {
-      if (window.localStorage.getItem(ONBOARD_V13_STORAGE_KEY) !== "1") {
-        openOnboardingModal(savedMode);
-      }
-    } catch (_) {}
+    // Resolve connection setup first so the product tour never covers Login.
+    window.fwStartFirstTour = () => {
+      try {
+        if (window.localStorage.getItem(ONBOARD_V13_STORAGE_KEY) !== "1") openOnboardingModal(savedMode);
+      } catch (_) {}
+    };
 
     wireOrchestratorPage();
 
@@ -50322,9 +50319,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     shell.innerHTML =
       '<div id="fwxProviderUnlock" role="alert" hidden>Provider access requires authorization. ' +
       '<button type="button" class="mini-btn" id="fwxUnlockBtn">Sign in / Unlock</button>' +
-      '<p>New host? Only the host owner can set up access. On that computer, run <code>fleet-watch auth status</code>. ' +
-      'If disabled, supply a password through redirected standard input to <code>fleet-watch auth init</code>, ' +
-      'save the recovery codes privately, then refresh and sign in as owner. Remote registration is unavailable.</p></div>' +
+      '<p>On the host computer, open <a href="http://127.0.0.1:39180/#login" rel="noreferrer">http://127.0.0.1:39180/#login</a> and choose Enable Login. ' +
+      'Save the recovery codes privately, then return here and sign in.</p></div>' +
       '<div class="segmented fwx-subtabs" role="tablist" aria-label="Providers view">' +
       '<button class="seg-btn" type="button" role="tab" id="fwxTabQuick" aria-controls="fwxPaneQuick" data-fwx-subtab="quick">Quick Connect</button>' +
       '<button class="seg-btn" type="button" role="tab" id="fwxTabAdv" aria-controls="fwxPaneAdv" data-fwx-subtab="advanced">Advanced Granularity</button></div>' +
@@ -56787,6 +56783,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     if (!connected) return Promise.resolve();
     if (projectSync) return projectSync;
     projectSync = serialize(async () => {
+      // A remote 401 already has one interactive explanation and retry path.
+      if ((await globalThis.fwPairingReady)?.needsLogin?.()) return;
       const data = await requestProject("GET");
       if (!Array.isArray(data.projects)) throw new Error("Invalid project response");
       const nextCounts = data.counts && typeof data.counts === "object" ? data.counts : {};
@@ -56901,7 +56899,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     open: id => openProjectDetail(id)
   };
   if (connected) {
-    syncProjects();
+    window.addEventListener("DOMContentLoaded", syncProjects, { once: true });
     window.addEventListener("focus", syncProjects);
     window.addEventListener("online", syncProjects);
   }

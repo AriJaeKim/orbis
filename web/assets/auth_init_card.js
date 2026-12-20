@@ -11,25 +11,13 @@
   }
 
   function mountCard() {
-    const page = document.getElementById("settingsPageEngine");
-    if (!page || document.getElementById(CARD_ID)) return;
-
-    const card = el("div", "setting-group");
+    const page = document.getElementById("fwLoginSetup");
+    const guide = window.fwConnectGuide;
+    if (!page || document.getElementById(CARD_ID) || !guide?.isLoopbackHost(window.location.hostname)) return;
+    const card = el("div");
     card.id = CARD_ID;
-
-    const headRow = el("div", "setting-row");
-    const label = el("div", "setting-group-label", "Login & Remote Access");
-    label.style.margin = "0";
-    const badge = el("span", "tag mono", "Checking…");
-    badge.id = "fwAuthInitBadge";
-    headRow.append(label, badge);
-
-    const desc = el(
-      "div",
-      "setting-desc",
-      "Set up an owner username and password on local loopback to require sign-in before remote Tailscale access.",
-    );
-    desc.id = "fwAuthInitDesc";
+    card.hidden = true;
+    const steps = el("div");
 
     const form = el("form");
     form.id = "fwAuthInitForm";
@@ -117,14 +105,16 @@
     recoveryActions.append(copyBtn, dismissBtn);
     recoveryBox.append(recoveryTitle, recoveryHint, recoveryPre, recoveryActions);
 
-    card.append(headRow, desc, form, status, recoveryBox);
-
-    const anchor = document.getElementById("fwEngineJsonGroup");
-    if (anchor && anchor.parentElement === page) {
-      page.insertBefore(card, anchor);
-    } else {
-      page.appendChild(card);
-    }
+    card.append(steps, form, status, recoveryBox);
+    page.appendChild(card);
+    window.fwOpenLoginSetup = () => {
+      if (!window.fwOpenSettings) return false;
+      window.fwOpenSettings("general");
+      window.fwSettingsSections?.reveal(page);
+      page.scrollIntoView?.({ block: "center" });
+      userInput.focus();
+      return true;
+    };
 
     let currentCodesText = "";
     copyBtn.addEventListener("click", async () => {
@@ -140,46 +130,20 @@
       currentCodesText = "";
       recoveryPre.textContent = "";
       recoveryBox.style.display = "none";
+      card.hidden = true;
+      window.fwStartFirstTour?.();
     });
 
-    function renderEnabled() {
-      badge.className = "tag ok mono";
-      badge.textContent = "Enabled";
-      form.style.display = "none";
-      desc.textContent =
-        "Owner login is enabled. Remote Tailscale access requires signing in.";
-    }
-
-    function renderDisabled() {
-      badge.className = "tag mono";
-      badge.textContent = "Not set up";
-      form.style.display = "flex";
-      desc.textContent =
-        "Set up an owner username and password on local loopback to protect remote Tailscale access.";
-    }
-
-    async function refreshStatus() {
-      try {
-        const { V1_ROUTES } = await import("./generated/v1-routes.js");
-        const res = await fetch(V1_ROUTES.getAuthStatus, {
-          cache: "no-store",
-          credentials: "same-origin",
-        });
-        if (!res.ok) {
-          badge.textContent = "Unavailable";
-          status.textContent = "Unable to check login status.";
-          return;
-        }
-        const data = await res.json();
-        if (data && data.enabled) {
-          renderEnabled();
-        } else {
-          renderDisabled();
-        }
-      } catch (_) {
-        badge.textContent = "Offline";
+    // Use the Settings card's status read. Never hide the one-time codes on refresh.
+    window.fwRenderLoginSetup = data => {
+      if (currentCodesText) {
+        if (data?.enabled && data.authenticated) steps.replaceChildren(guide.progress(document, "connected"));
+        return;
       }
-    }
+      card.hidden = data?.enabled !== false;
+      form.style.display = card.hidden ? "none" : "flex";
+      if (!card.hidden) steps.replaceChildren(guide.progress(document, "local-setup"));
+    };
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -215,14 +179,15 @@
         });
         const data = await res.json().catch(() => null);
         if (res.ok && data && Array.isArray(data.recovery_codes)) {
-          renderEnabled();
+          form.style.display = "none";
+          steps.replaceChildren(guide.progress(document, "sign-in"));
           currentCodesText = data.recovery_codes.join("\n");
           recoveryPre.textContent = currentCodesText;
           recoveryBox.style.display = "block";
-          status.textContent = "Login enabled. Save your single-use recovery codes below.";
+          status.textContent = "Login enabled. Save the codes below. On your other device, choose Check again and sign in.";
           window.fwRemoteAccess?.refresh();
         } else if (res.status === 409) {
-          renderEnabled();
+          form.style.display = "none";
           status.textContent = "Login is already enabled on this daemon.";
           window.fwRemoteAccess?.refresh();
         } else if (res.status === 403) {
@@ -244,7 +209,7 @@
       }
     });
 
-    refreshStatus();
+    window.fwRemoteAccess?.refresh();
   }
 
   if (document.readyState === "loading") {

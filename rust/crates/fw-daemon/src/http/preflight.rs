@@ -319,11 +319,61 @@ pub(super) fn demo_read(head: &Head<'_>) -> bool {
         )
 }
 
+/// Add setup instructions only after the normal access checks have rejected
+/// an unauthenticated browser. API bearer errors retain the generic response.
+pub(super) fn browser_rejection(
+    rejection: Response,
+    head: &Head<'_>,
+    token: Option<&BearerToken>,
+    cookie_ui: bool,
+) -> Response {
+    if rejection.status != 401 || !cookie_ui || head.authorization.is_some()
+        || !token.is_some_and(|t| t.browser == auth::Browser::RemoteLoginDisabled)
+    {
+        return rejection;
+    }
+    let mut response = json_response(401, &json!({
+        "schema_version": SCHEMA_VERSION,
+        "error": { "code": "unauthorized", "message": auth::REMOTE_LOGIN_HELP },
+    }));
+    response.headers.push(("WWW-Authenticate", WWW_AUTHENTICATE.into()));
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const TOK: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn remote_login_disabled_explains_setup_only_on_browser_routes() {
+        let token = BearerToken::new(TOK).unwrap();
+        let raw = b"GET /v1/projects HTTP/1.1\r\nHost: office.example.ts.net:8444\r\n\r\n";
+        let head = parse_head(raw).unwrap();
+        let denied = auth::scoped(&token, None, &head, raw, "loopback", 1).unwrap();
+        let rejection = |token: &BearerToken, web| {
+            let err = preflight_head(&head, Some(token), false, false, web, false).err().unwrap();
+            browser_rejection(err, &head, Some(token), web)
+        };
+        let response = rejection(&denied, true);
+        assert_eq!(response.status, 401);
+        assert_eq!(response.header("WWW-Authenticate"), Some("Bearer"));
+        assert_eq!(response.header("Cache-Control"), Some("no-store"));
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["error"]["code"], "unauthorized");
+        let hint = body["error"]["message"].as_str().unwrap();
+        assert!(hint.contains("http://127.0.0.1:39180"));
+        assert!(hint.contains("Settings") && hint.contains("Login"));
+        assert!(hint.contains("fleet-watch auth init") && !hint.contains("run fleet-watch"));
+        let generic = error(401, "unauthorized").body;
+        assert_eq!(rejection(&denied, false).body, generic);
+        let bearer = parse_head(b"GET /v1/live HTTP/1.1\r\nHost: office.example.ts.net\r\nAuthorization: Bearer wrong\r\n\r\n").unwrap();
+        let response = browser_rejection(error(401, "unauthorized"), &bearer, Some(&denied), true);
+        assert_eq!(response.body, generic);
+        let signed_out = BearerToken { browser: auth::Browser::Denied, ..token };
+        assert_eq!(rejection(&signed_out, true).body, generic);
+    }
 
     #[test]
     fn custom_harnesses_get_allows_browser_cookie_while_writes_require_bearer() {

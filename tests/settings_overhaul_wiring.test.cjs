@@ -166,9 +166,11 @@ test("settings_sections honours saved state and migrates the v1 collapsed list",
 });
 
 test("remote access helpers classify only remote 401s with Login off", () => {
-  assert.equal(remote.LOGIN_REQUIRED_TEXT, "Remote access requires Login to be enabled on the host (run fleet-watch auth init)");
-  for (const h of ["localhost", "127.0.0.1", "[::1]", "app.localhost"]) assert.equal(remote.isLoopbackHost(h), true, h);
-  for (const h of ["", "remote-host.example", "10.0.0.5"]) assert.equal(remote.isLoopbackHost(h), false, h);
+  assert.equal(remote.LOGIN_REQUIRED_TEXT, "Enable Login on the host computer, then sign in here.");
+  for (const h of ["localhost", "127.0.0.1", "[::1]"]) assert.equal(remote.isLoopbackHost(h), true, h);
+  for (const h of ["", "remote-host.example", "10.0.0.5", "127.example", "app.localhost"]) {
+    assert.equal(remote.isLoopbackHost(h), false, h);
+  }
   assert.equal(remote.httpStatusFromError("HTTP 401"), 401);
   assert.equal(remote.httpStatusFromError(new Error("HTTP 503")), 503);
   assert.equal(remote.httpStatusFromError("Failed to fetch"), null);

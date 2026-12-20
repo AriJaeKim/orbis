@@ -169,14 +169,6 @@
   white-space: normal;
   text-align: right;
 }
-#settingsLoginAccessGroup #fwLoginAccessHelp code {
-  padding: 1px 5px;
-  border-radius: 6px;
-  border: 1px solid var(--u-line, var(--line));
-  background: var(--u-recess, var(--bg-inset));
-  font-size: 11.5px;
-  user-select: all;
-}
 #settingsLoginAccessGroup #fwLoginAccessOrigin {
   flex: 1 1 auto;
   min-width: 0;
@@ -197,4 +189,106 @@
 .fw-reconnect-pill[data-fw-state="login-required"] .fw-reconnect-dot {
   background: var(--danger, var(--amber));
   animation: none;
+}
+
+/* The guide owns the retry action while setup is open. */
+#fwConnectPanel[hidden],
+body:has(#fwConnectPanel:not([hidden])) #fwTailscaleReconnectPill,
+body:has(#fwAuthLoginOverlay) #fwTailscaleReconnectPill {
+  display: none !important;
+}
+#fwConnectPanel {
+  position: fixed;
+  z-index: 9000;
+  inset: auto 16px 16px auto;
+  display: grid;
+  gap: 14px;
+  box-sizing: border-box;
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  margin: 0;
+  padding: clamp(16px, 3vw, 24px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  color: var(--ink);
+  background: var(--bg-shell);
+  border: 1px solid var(--line-strong);
+  border-radius: 18px;
+  box-shadow: 0 16px 60px rgba(0, 0, 0, .36);
+}
+#fwConnectPanel[data-status="remote-setup"],
+#fwConnectPanel[data-status="local-setup"],
+#fwConnectPanel[data-status="remote-unknown"],
+#fwConnectPanel[data-status="remote-offline"] {
+  inset: 0;
+  height: fit-content;
+  margin: auto;
+  box-shadow: 0 16px 60px rgba(0, 0, 0, .4), 0 0 0 100vmax var(--backdrop);
+}
+.fw-setup-guide, .fw-setup-action, #fwSetupInstructions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+  font-size: 14px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.fw-setup-guide h2, .fw-setup-guide p, .fw-setup-steps { margin: 0; }
+.fw-setup-guide h2 { font-size: 21px; line-height: 1.25; }
+.fw-setup-steps {
+  display: flex;
+  gap: 6px;
+  padding: 0;
+  font-size: 12px;
+  list-style: none;
+}
+.fw-setup-steps li {
+  flex: 1;
+  border-top: 3px solid var(--line-strong);
+  padding-top: 6px;
+  color: var(--ink-2);
+}
+.fw-setup-steps li[aria-current] { color: inherit; border-color: var(--accent); font-weight: 650; }
+.fw-setup-steps li:has(.fw-step-done) { border-color: var(--ok); }
+.fw-step-done { color: var(--ok); }
+.fw-setup-link, #fwLoginAccessHelp a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+.fw-setup-actions, .fw-setup-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.fw-setup-guide .keycap-btn {
+  width: fit-content;
+  max-width: 100%;
+  min-height: 36px;
+  height: auto;
+  padding: 7px 10px;
+  white-space: normal;
+}
+.fw-setup-tabs .keycap-btn { flex: 1 1 42%; }
+.fw-setup-tabs [aria-selected="true"] { border-color: var(--accent); color: var(--ink); }
+#fwSetupInstructions {
+  margin-top: 10px;
+  padding: 12px;
+  background: var(--bg-inset);
+  border-radius: var(--radius-lg);
+}
+.fw-setup-guide code { user-select: all; white-space: pre-wrap; }
+.fw-setup-guide textarea { min-height: 96px; width: 100%; }
+#fwAuthLoginOverlay .fw-setup-link { color: #d8b4fe; }
+#fwAuthLoginOverlay .fw-setup-steps li { color: inherit; }
+#fwAuthLoginOverlay .fw-setup-guide { font-size: 13px; }
+#fwAuthInitCard .fw-setup-steps { margin: 12px 0; }
+#fwConnectRecovery { border-top: 1px solid var(--line-strong); padding-top: 12px; }
+@media (max-width: 420px) {
+  .fw-setup-tabs .keycap-btn { font-size: 12px; padding-inline: 4px; }
+  .fw-setup-actions .keycap-btn { width: 100%; }
 }

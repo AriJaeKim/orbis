@@ -8,12 +8,14 @@ const approval = require("../web/assets/pairing_approval.js");
 const cards = require("../web/assets/onboarding_cards.js");
 
 const ROUTES = {
+  getAuthStatus: "/v1/auth/status",
   getHealth: "/v1/health", getDoctor: "/v1/doctor", getProjects: "/v1/projects",
   postPairingBegin: "/v1/pairing/begin", postPairingApprove: "/v1/pairing/approve",
   postPairingDisconnect: "/v1/pairing/disconnect", getPairingSessions: "/v1/pairing/sessions",
 };
 const DAEMON = "http://127.0.0.1:39180";
 const PAGE = "https://app.example.test";
+const REMOTE = "https://office.example.test:8444";
 const GRANT = "0123456789abcdef0123456789abcdef";
 const CHROME_WIN = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36";
 
@@ -104,7 +106,7 @@ test("OS detection picks the PowerShell or shell one-line command", () => {
   for (const os of ["macos", "linux", "unknown"]) {
     const unix = connect.bootstrapCommand(os);
     assert.match(unix.command, /^curl -fsSL https:\/\/raw\.githubusercontent\.com\/.+install\.sh \| sh && /);
-    assert.match(unix.command, /fw-daemon" --run$/);
+    assert.match(unix.command, /fw-daemon" --run --web --port 39180$/);
     assert.ok(!unix.command.includes("\n"), "one line");
   }
   assert.equal(connect.bootstrapCommand("macos").shell, "Terminal");
@@ -127,18 +129,38 @@ test("browser permission recovery names the Chrome, Edge and Brave fixes", () =>
   assert.match(connect.recoverySteps("brave")[1].text, /pop-ups/);
 });
 
-test("daemon address: saved override, then a loopback page, then the default", () => {
+test("the page origin is checked before saved overrides or the hosted fallback", () => {
   const win = (origin, saved) => ({
     location: { origin }, localStorage: { getItem: () => saved || null },
   });
   assert.equal(connect.daemonBase(win("http://127.0.0.1:8447")), "http://127.0.0.1:8447");
   assert.equal(connect.daemonBase(win("http://localhost:39280")), "http://localhost:39280");
-  assert.equal(connect.daemonBase(win(PAGE)), connect.DEFAULT_DAEMON_BASE);
-  assert.equal(connect.daemonBase(win(PAGE, "http://127.0.0.1:39280/x")), "http://127.0.0.1:39280");
-  assert.equal(connect.daemonBase(win(PAGE, "javascript:alert(1)")), connect.DEFAULT_DAEMON_BASE);
+  assert.equal(connect.daemonBase(win(REMOTE, DAEMON)), REMOTE);
+  assert.equal(connect.daemonBase(win(PAGE), true), connect.DEFAULT_DAEMON_BASE);
+  assert.equal(connect.daemonBase(win(PAGE, "http://127.0.0.1:39280/x"), true), "http://127.0.0.1:39280");
+  assert.equal(connect.daemonBase(win(PAGE, "javascript:alert(1)"), true), connect.DEFAULT_DAEMON_BASE);
 });
 
-test("unreachable daemon shows Show command, Copy, Connect retry and recovery help", async () => {
+test("a remote host with Login off never probes the viewer or suggests a local install", async () => {
+  const env = makeEnv({
+    origin: REMOTE,
+    respond(url) {
+      if (url === REMOTE + ROUTES.getAuthStatus) return json(200, { enabled: false });
+      if (url.startsWith(REMOTE)) return json(401, { error: { code: "unauthorized" } });
+      throw new TypeError("Failed to fetch");
+    },
+  });
+  const controller = connect.createController(env);
+  await controller.start();
+  const panel = env.document.getElementById("fwConnectPanel");
+  assert.doesNotMatch(text(panel), /isn't running|install\.ps1/);
+  assert.equal(controller.base(), REMOTE);
+  assert.ok(env.calls.every(c => new URL(c.url).origin === REMOTE));
+  assert.match(text(panel), /office\.example\.test/);
+  assert.match(text(panel), /Enable Login/);
+});
+
+test("unreachable daemon shows Browser first, Copy, Connect retry and recovery help", async () => {
   let up = false;
   const env = makeEnv({
     origin: "http://127.0.0.1:39180",
@@ -154,10 +176,10 @@ test("unreachable daemon shows Show command, Copy, Connect retry and recovery he
   assert.equal(env.document.getElementById("fwConnectCommandText"), null, "command starts collapsed");
   assert.equal(env.document.getElementById("fwConnectRemember"), null, "no pairing on the daemon's own page");
 
-  env.document.getElementById("fwConnectShowCommandBtn").onclick();
+  env.document.getElementById("fwSetupTab1").onclick();
   const command = env.document.getElementById("fwConnectCommandText");
   assert.equal(command.textContent, connect.bootstrapCommand("windows").command);
-  assert.match(text(panel), /Paste this into PowerShell/);
+  assert.match(text(panel), /Open PowerShell/);
   await env.document.getElementById("fwConnectCopyBtn").onclick();
   assert.deepEqual(env.copied, [command.textContent]);
   assert.equal(env.document.getElementById("fwConnectCopyBtn").textContent, "Copied");
@@ -175,6 +197,7 @@ test("unreachable daemon shows Show command, Copy, Connect retry and recovery he
 test("pairing: Connect, pending prompt with the exact origin, remember, then Disconnect", async () => {
   const env = makeEnv({
     respond: (url, init) => {
+      if (url.startsWith(PAGE)) return json(404, {});
       if (url === DAEMON + ROUTES.postPairingBegin) {
         const sent = JSON.parse(init.body);
         return json(200, { grant_id: GRANT, origin: sent.origin, remember: sent.remember, expires_at: 1 });
@@ -185,7 +208,10 @@ test("pairing: Connect, pending prompt with the exact origin, remember, then Dis
   const controller = connect.createController(env);
   await controller.start();
   assert.equal(controller.state.status, "needs-pairing");
-  assert.equal(env.calls[0].init.mode, "no-cors", "cross-origin reachability probe");
+  assert.equal(env.calls[0].init.mode, "same-origin");
+  const probe = env.calls.find(c => c.url === DAEMON + ROUTES.getHealth);
+  assert.equal(probe.init.mode, "no-cors", "cross-origin reachability probe");
+  assert.equal(probe.init.credentials, "omit");
 
   const remember = env.document.getElementById("fwConnectRemember");
   remember.checked = true;
@@ -222,6 +248,7 @@ test("pairing: session-only token, blocked pop-up hint, refusal and denial", asy
   let beginStatus = 200;
   const env = makeEnv({
     respond: url => {
+      if (url.startsWith(PAGE)) return json(404, {});
       if (!url.endsWith(ROUTES.postPairingBegin)) return json(200, {});
       return beginStatus === 200 ? json(200, { grant_id: GRANT, origin: PAGE, remember: false, expires_at: 1 })
         : json(beginStatus, { error: { code: "too_many_pending_pairings" } });
