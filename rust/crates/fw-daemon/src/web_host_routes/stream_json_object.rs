@@ -702,7 +702,8 @@ pub(super) fn parse_stream_json_object(
                 };
                 let failure = cli_runner_io::agy_result_error(obj);
                 let is_err = failure.is_some();
-                let text = failure.map(|err| err.to_string()).unwrap_or_else(|| extract_result_text_from_obj(obj));
+                let text = failure.map(|err| err.to_string())
+                    .unwrap_or_else(|| agy_reply_text(obj).unwrap_or_default().to_owned());
                 return vec![PromptTraceEvent::new(
                     if is_err { "error" } else { "done" },
                     if is_err { "Error" } else { "Done" },

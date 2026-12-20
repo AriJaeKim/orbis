@@ -73,6 +73,44 @@ pub struct PromptRequest {
     pub max_agents: Option<String>,
 }
 
+/// A mode alone cannot grant blanket tool permission. Internal and scheduled
+/// requests default to ordinary provider checks, even in accept-edits mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgyPromptMode {
+    pub(crate) mode: crate::runner::AgyMode,
+    pub(crate) skip_permissions: bool,
+    pub(super) thread_full_access: bool,
+}
+
+impl AgyPromptMode {
+    pub(crate) fn resolve(
+        requested: Option<&str>,
+        read_only: bool,
+        ceiling: Option<RuntimeMode>,
+        allow_skip: bool,
+    ) -> Self {
+        use crate::runner::AgyMode;
+        let mode = AgyMode::resolve(requested, read_only, ceiling);
+        Self {
+            mode,
+            skip_permissions: allow_skip
+                && mode != AgyMode::Plan
+                && ceiling == Some(RuntimeMode::FullAccess),
+            thread_full_access: false,
+        }
+    }
+
+    /// Re-reading managed policy at launch may narrow but never widen admission.
+    pub(super) fn clamp(self, ceiling: Option<RuntimeMode>) -> Self {
+        // A missing managed limit can only preserve an explicit thread grant.
+        let ceiling = ceiling.or(self.thread_full_access.then_some(RuntimeMode::FullAccess));
+        Self {
+            thread_full_access: self.thread_full_access,
+            ..Self::resolve(Some(self.mode.as_str()), false, ceiling, self.skip_permissions)
+        }
+    }
+}
+
 /// Validated, provider-resolved prompt request passed to [`PromptExecutor`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedPromptRequest {
@@ -87,7 +125,7 @@ pub struct ResolvedPromptRequest {
     /// Validated non-default Claude permission mode; `None` adds no CLI flag.
     pub permission_mode: Option<ClaudePermissionMode>,
     /// Kept across provider fallbacks, independent of Claude's permission flags.
-    pub agy_mode: crate::runner::AgyMode,
+    pub agy_mode: AgyPromptMode,
 }
 
 /// Result returned by a [`PromptExecutor`] implementation.
@@ -186,6 +224,8 @@ impl PromptError {
     }
 }
 
+pub(super) const AGY_NEEDS_PERMISSION: &str = "agy_status_needs_permission";
+
 /// Stable, user-safe classification of a [`PromptError::Backend`] message.
 ///
 /// Backend messages can carry redacted provider stderr, so the HTTP layer never echoes them.
@@ -205,6 +245,8 @@ pub(super) enum BackendFailure {
     CliError,
     /// The cloud CLI produced more output than the daemon accepts.
     OutputTooLarge,
+    /// A headless tool call needed interactive approval.
+    AgyNeedsPermission,
     /// The Antigravity CLI returned malformed JSON or an error status.
     AgyError,
     /// The local model returned an error.
@@ -230,6 +272,7 @@ impl BackendFailure {
             "missing content in harness response" => Self::HarnessResponse,
             m if m.starts_with("cli_failed") => Self::CliFailed,
             m if m.starts_with("cli_status_") || m.starts_with("cli_error") => Self::CliError,
+            AGY_NEEDS_PERMISSION => Self::AgyNeedsPermission,
             m if m.starts_with("agy_") => Self::AgyError,
             m if m.starts_with("invalid harness response") => Self::HarnessResponse,
             _ => Self::Unknown,
@@ -244,6 +287,7 @@ impl BackendFailure {
             Self::CliIo => "cli_io_error",
             Self::CliError => "cli_error",
             Self::OutputTooLarge => "output_too_large",
+            Self::AgyNeedsPermission => AGY_NEEDS_PERMISSION,
             Self::AgyError => "agy_error",
             Self::LocalModel => "local_model_error",
             Self::HarnessResponse => "harness_bad_response",
@@ -269,6 +313,9 @@ impl BackendFailure {
                 "The provider reported an error for this prompt. Try again or pick another model."
             }
             Self::OutputTooLarge => "The reply was too large to return. Ask for a shorter answer.",
+            Self::AgyNeedsPermission => {
+                "Antigravity blocked a tool because it could not ask for permission in this session. Try again in an interactive session."
+            }
             Self::AgyError => {
                 "The Antigravity provider returned an error. Try again or pick another model."
             }
@@ -337,6 +384,7 @@ pub(crate) fn is_backend_failure_reason(reason: &str) -> bool {
         CliIo,
         CliError,
         OutputTooLarge,
+        AgyNeedsPermission,
         AgyError,
         LocalModel,
         HarnessResponse,

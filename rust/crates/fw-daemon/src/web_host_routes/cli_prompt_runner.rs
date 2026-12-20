@@ -136,10 +136,10 @@ impl CliPromptRunner for StdCliPromptRunner {
                 let policy = fw_core::managed_policy::read_managed_policy_file(&self.managed_policy_path)
                     .map_err(|_| PromptError::Unavailable(crate::managed::UNAVAILABLE.into()))?;
                 let mut agy = request.clone();
-                agy.agy_mode = crate::runner::AgyMode::resolve(
-                    Some(request.agy_mode.as_str()), false,
-                    policy.and_then(|p| p.limits.max_runtime_mode),
-                );
+                agy.agy_mode = request.agy_mode.clamp(policy.and_then(|p| p.limits.max_runtime_mode));
+                if self.scheduled {
+                    agy.agy_mode.skip_permissions = false;
+                }
                 let (agy_args, agy_model) =
                     build_agy_command_args_for_mode(&agy, self.agy_timeout, stream_json)?;
                 program = "agy";

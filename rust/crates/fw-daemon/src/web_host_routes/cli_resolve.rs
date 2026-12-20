@@ -362,12 +362,17 @@ pub(crate) fn build_agy_command_args_for_mode(
         },
         "--disable-slash-commands".to_owned(),
         "--mode".to_owned(),
-        request.agy_mode.as_str().to_owned(),
+        request.agy_mode.mode.as_str().to_owned(),
         "--print-timeout".to_owned(),
         format!("{print_timeout_s}s"),
         "--model".to_owned(),
         model.clone(),
     ];
+    // agy --print cannot display an approval prompt. Only a ceiling that
+    // permits full access can authorize skipping all permission checks.
+    if request.agy_mode.skip_permissions && request.agy_mode.mode != crate::runner::AgyMode::Plan {
+        args.push("--dangerously-skip-permissions".to_owned());
+    }
     // A daemon prompt must not attach to a desktop server running in another Windows session.
     #[cfg(windows)]
     args.push("--no-server".to_owned());
@@ -378,6 +383,21 @@ pub(crate) fn build_agy_command_args_for_mode(
     let effective_prompt = cli_prompt_with_image_names(request)?;
     args.push(format!("--print={effective_prompt}"));
     Ok((args, model))
+}
+
+/// Only reply fields count. Provider error messages and denied tool names
+/// must never become successful replies or trace details.
+pub(super) fn agy_reply_text(obj: &serde_json::Map<String, Value>) -> Option<&str> {
+    fn text(obj: &serde_json::Map<String, Value>) -> Option<&str> {
+        ["response", "result", "text", "output", "content", "delta", "text_delta"]
+            .into_iter()
+            .filter_map(|key| obj.get(key))
+            .chain(obj.get("message").and_then(|m| m.get("content")))
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+    }
+    obj.get("result").and_then(Value::as_object).and_then(text).or_else(|| text(obj))
 }
 
 pub(crate) fn parse_agy_json_reply(stdout: &str) -> Result<String, PromptError> {
@@ -399,24 +419,10 @@ pub(crate) fn parse_agy_json_reply(stdout: &str) -> Result<String, PromptError> 
     let Some(outer_obj) = parsed.as_object() else {
         return Err(PromptError::Backend("agy_bad_json".into()));
     };
-    let obj = outer_obj
-        .get("result")
-        .and_then(Value::as_object)
-        .unwrap_or(outer_obj);
     if let Some(error) = cli_runner_io::agy_result_error(outer_obj) {
         return Err(error);
     }
-    let raw_reply = ["response", "result", "text", "output", "content"]
-        .iter()
-        .find_map(|key| obj.get(*key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
-        .or_else(|| {
-            obj.get("message")
-                .and_then(Value::as_object)
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
+    let raw_reply = agy_reply_text(outer_obj)
         .ok_or_else(|| PromptError::Backend(AGY_EMPTY_REPLY.into()))?;
     Ok(secrets::redact_string(raw_reply))
 }
