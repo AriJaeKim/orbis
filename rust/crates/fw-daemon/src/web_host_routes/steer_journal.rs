@@ -108,72 +108,87 @@ impl SteerJournal {
         }
     }
 
-    fn committed_path(&self) -> PathBuf {
-        self.state_dir.join("steer_committed.json")
+    fn committed_marker_path(&self, id: &str) -> PathBuf {
+        let key = blake3::hash(id.as_bytes()).to_hex();
+        self.state_dir.join(format!("steer-committed-{key}.done"))
     }
 
-    /// Persist accepted steer IDs independently of `steer_queue.lock` when a
-    /// post-acceptance save fails, so a crash before the next transaction never
-    /// replays already-accepted instructions on restart. Fails closed on error.
+    /// Persist accepted steer IDs as lock-free per-item markers when a
+    /// post-acceptance save fails, so neither `steer_queue.lock` nor a shared
+    /// tombstone lock can block recording and a crash never replays them.
     pub(super) fn record_committed(&self, ids: &[String]) {
         if ids.is_empty() || self.disabled.load(Ordering::SeqCst) {
             return;
         }
-        let persist = || -> Result<(), String> {
-            ensure_dir_no_reparse(&self.state_dir).map_err(|err| err.to_string())?;
-            let path = self.committed_path();
-            let _lock = crate::storage::store_lock(&path.with_extension("lock"))
-                .map_err(|err| err.to_string())?;
-            let mut all = self.load_committed_unlocked()?;
-            all.extend(ids.iter().cloned());
-            let bytes = serde_json::to_vec(&all).map_err(|err| err.to_string())?;
-            atomic(&path, &bytes, None).map_err(|err| err.to_string())
-        };
-        if let Err(err) = persist() {
-            eprintln!("[web-host] {}", self.disable(&format!("steer committed tombstone failed: {err}")));
+        if let Err(err) = ensure_dir_no_reparse(&self.state_dir) {
+            eprintln!("[web-host] {}", self.disable(&format!("steer committed marker failed: {err}")));
+            return;
         }
-    }
-
-    fn load_committed_unlocked(&self) -> Result<HashSet<String>, String> {
-        let path = self.committed_path();
-        match regular_exists_no_follow(&path) {
-            Ok(false) => return Ok(HashSet::new()),
-            Ok(true) => {}
-            Err(err) => return Err(err.to_string()),
+        for id in ids {
+            let path = self.committed_marker_path(id);
+            if let Err(err) = atomic(&path, id.as_bytes(), None) {
+                eprintln!("[web-host] {}", self.disable(&format!("steer committed marker failed: {err}")));
+                return;
+            }
         }
-        let bytes = read(&path, 256 * 1024).map_err(|err| err.to_string())?;
-        serde_json::from_slice::<HashSet<String>>(&bytes).map_err(|err| err.to_string())
     }
 
     fn load_committed(&self) -> Result<HashSet<String>, String> {
-        let path = self.committed_path();
-        match regular_exists_no_follow(&path) {
-            Ok(false) => return Ok(HashSet::new()),
-            Ok(true) => {}
-            Err(err) => return Err(self.disable(&err.to_string())),
-        }
-        let _lock = crate::storage::store_lock(&path.with_extension("lock"))
+        let entries = std::fs::read_dir(&self.state_dir)
             .map_err(|err| self.disable(&err.to_string()))?;
-        self.load_committed_unlocked()
-            .map_err(|err| self.disable(&err))
+        let mut committed = HashSet::new();
+        for entry in entries {
+            let entry = entry.map_err(|err| self.disable(&err.to_string()))?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("steer-committed-") || !name_str.ends_with(".done") {
+                continue;
+            }
+            let path = entry.path();
+            match regular_exists_no_follow(&path) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(err) => return Err(self.disable(&err.to_string())),
+            }
+            let bytes = read(&path, MAX_STEER_ID_LEN)
+                .map_err(|err| self.disable(&err.to_string()))?;
+            let id = String::from_utf8(bytes)
+                .map_err(|err| self.disable(&err.to_string()))?;
+            if id.is_empty() {
+                return Err(self.disable("empty steer committed marker"));
+            }
+            committed.insert(id);
+        }
+        Ok(committed)
     }
 
     fn clear_committed(&self, remaining_pending: &HashSet<&str>) {
-        let path = self.committed_path();
-        if !matches!(regular_exists_no_follow(&path), Ok(true)) {
-            return;
-        }
-        let Ok(_lock) = crate::storage::store_lock(&path.with_extension("lock")) else {
+        let Ok(entries) = std::fs::read_dir(&self.state_dir) else {
             return;
         };
-        let Ok(mut all) = self.load_committed_unlocked() else {
-            return;
-        };
-        all.retain(|id| remaining_pending.contains(id.as_str()));
-        if all.is_empty() {
-            let _ = std::fs::remove_file(&path);
-        } else if let Ok(bytes) = serde_json::to_vec(&all) {
-            let _ = atomic(&path, &bytes, None);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("steer-committed-") || !name_str.ends_with(".done") {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(true) = regular_exists_no_follow(&path) else {
+                continue;
+            };
+            let Ok(bytes) = read(&path, MAX_STEER_ID_LEN) else {
+                continue;
+            };
+            let Ok(id) = String::from_utf8(bytes) else {
+                continue;
+            };
+            if !remaining_pending.contains(id.as_str()) {
+                let _ = crate::storage::remove_if_present(&path);
+            }
         }
     }
 
