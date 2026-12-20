@@ -171,6 +171,9 @@ class StoreRegistry(unittest.TestCase):
             ("steer_queue_lock", "steer_queue.lock", "LockOrLog", "web_host_routes::steer_journal"),
             # Only created when a provider reserves pending user input.
             ("steer_reservation", "steer/steer-reservation-<hash>.lock", "LockOrLog", "web_host_routes::steer_journal"),
+            # Created only when a failover group is configured.
+            ("failover_leases", "failover-leases.json", "CanonicalJson", "failover_leases"),
+            ("failover_leases_lock", "failover-leases.json.lock", "LockOrLog", "failover_leases"),
             # Written on the first outbound remote delegate claim only.
             ("delegation_placement_claims", "delegation-placement-claims.json", "CanonicalJson", "workload_balancer::claims"),
         ):

@@ -388,6 +388,10 @@ impl ScheduleService {
                 if run.routing_violation().is_some() {
                     return Err("invalid_routing".into());
                 }
+                if self.failover.get().is_some_and(|b|
+                    !b.reserve_launch("schedules", &run.schedule_id, run.scheduled_for_ms)) {
+                    return Err("lease_fenced".into());
+                }
                 if backlog {
                     let dir = self.store.path.as_deref().and_then(Path::parent);
                     return crate::backlog::enqueue_scheduled(dir, run);
@@ -407,6 +411,7 @@ impl ScheduleService {
                     if admission_expired() {
                         return Err(admission_timeout(effective_mode).into());
                     }
+                    self.check_lease()?;
                     let reply = self.dispatcher.dispatch(&task)?;
                     if evidence && !crate::cores::verified(&reply) {
                         return Err("core_evidence_missing".into());

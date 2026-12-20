@@ -316,6 +316,7 @@ struct PeerObservation {
 
 #[derive(Default)]
 struct PeerCache {
+    links_unavailable: bool,
     state_dir: Option<PathBuf>,
     links: BTreeMap<String, PeerEndpoint>,
     reports: BTreeMap<String, linked::Report>,
@@ -349,12 +350,14 @@ pub(crate) struct WorkloadBalancer {
     peers: Arc<Mutex<PeerCache>>,
     policy_write: Mutex<()>,
     claim_write: Mutex<()>,
+    pub(crate) fence: crate::failover_leases::Fence,
 }
 
 impl WorkloadBalancer {
     pub(crate) fn new(state_dir: PathBuf) -> Self {
         let cache = PeerCache::restore(&state_dir);
         Self {
+            fence: crate::failover_leases::Fence::new(&state_dir),
             state_dir,
             recent: Mutex::default(),
             peers: Arc::new(Mutex::new(cache)),

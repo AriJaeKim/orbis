@@ -133,6 +133,9 @@ def evidence(settings, tools):
         ("web/index.html", "/assets/peer_nodes.js"),
         ("web/assets/peer_failover.js", "await healthy(target)"),
         ("rust/crates/fw-daemon/src/runtime/daemon_loop.rs", "server.announce_shutdown()"),
+        ("rust/crates/fw-daemon/src/runtime/daemon_loop.rs", "b.drain_lease()"),
+        ("rust/crates/fw-daemon/src/schedule_output.rs", 'reserve_launch("schedules"'),
+        ("rust/crates/fw-daemon/src/backlog/slot_refill_dispatch.rs", 'reserve_launch("backlog"'),
         ("android/fw-app/src/com/fleetwatch/app/MainActivity.java", "history.firstHealthy("),
         *(("web/assets/peer_nodes.js", f"V1_ROUTES.{route}")
           for route in ("postPeers", "postDelegates", "getDelegates", "postPeersPairingCode")),
@@ -158,6 +161,7 @@ def evidence(settings, tools):
         "GET /v1/peers reports capacity and worker metadata. POST /v1/delegates with target_node "
         "set to auto and permission_mode set to read_only can place portable tasks from project-free threads. "
         "Full Fleet with mesh preference also supports implicit auto placement. "
+        "Reciprocal per-peer Schedules opt-in enables fenced schedule and backlog takeover after drain or lease expiry. "
         "Choose shared projects on the receiver. Send read-only tasks or view results on its peer card. "
         "On disconnect, web and Android try saved peers. Use the banner to switch back. See [peer setup](PEER_NODES.md)."
     )

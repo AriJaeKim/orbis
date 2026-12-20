@@ -4,11 +4,7 @@ use super::*;
 use std::{
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{
-        Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+    sync::{Arc, Condvar, Mutex, MutexGuard},
 };
 
 mod catalog;
@@ -26,6 +22,7 @@ struct LoopScheduleState {
 /// handlers only touch the store and the backlog; every dispatch happens in
 /// [`ScheduleService::tick`], with no store or backlog lock held.
 pub struct ScheduleService {
+    pub(crate) failover: std::sync::OnceLock<Arc<crate::workload_balancer::WorkloadBalancer>>,
     pub(super) store: ScheduleStore,
     pub(super) dispatcher: Box<dyn ScheduleDispatcher>,
     pending: Mutex<VecDeque<DueScheduleRun>>,
@@ -92,6 +89,7 @@ impl ScheduleService {
         Self {
             store,
             dispatcher,
+            failover: Default::default(),
             pending: Mutex::new(VecDeque::new()),
             worker_lock: Mutex::new(None),
             wake: Condvar::new(),
@@ -128,7 +126,7 @@ impl ScheduleService {
         self
     }
 
-    /// Why cadence runs were last held back (`"ram_ceiling"`), for status.
+    /// Last cadence deferral reason, including RAM pressure and lease fencing.
     pub fn last_deferred_reason(&self) -> Option<String> {
         self.last_deferred_reason
             .lock()
@@ -412,7 +410,15 @@ impl ScheduleService {
         Ok(())
     }
 
+    pub(super) fn check_lease(&self) -> Result<(), &'static str> {
+        if self.failover.get().is_some_and(|b| !b.can_dispatch()) {
+            return Err("lease_fenced");
+        }
+        Ok(())
+    }
+
     fn reserve_pending(&self) -> Result<MutexGuard<'_, VecDeque<DueScheduleRun>>, ScheduleError> {
+        self.check_lease().map_err(|reason| ScheduleError::Io(reason.into()))?;
         let pending = self.lock_pending();
         if pending
             .len()
@@ -660,6 +666,11 @@ impl ScheduleService {
             return report;
         }
         self.flush_pending_commits(&mut report);
+        if let Err(reason) = self.check_lease() {
+            *self.last_deferred_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(reason.into());
+            return report;
+        }
         self.reconcile_pending(now_ms, &mut report);
         if let Err(err) = self.store.retire_one_shots(now_ms) {
             report.store_error.get_or_insert_with(|| format_error_outcome(&err));
@@ -771,21 +782,6 @@ impl ScheduleService {
             || windows.get_or_init(|| self.dispatcher.quota_windows(now_ms)),
         );
         self.dispatch_runs(runs, now_ms, started, report)
-    }
-
-    /// Block until a manual run is queued, `stop` is set, or `timeout` passes.
-    fn wait_for_work(&self, timeout: Duration, stop: &AtomicBool) {
-        let pending = self.lock_pending();
-        let _ = self.wake.wait_timeout_while(pending, timeout, |pending| {
-            pending.is_empty() && !stop.load(Ordering::Relaxed)
-        });
-    }
-
-    /// Wake a waiting scheduler thread. Taking the backlog lock first closes the
-    /// gap between the waiter's check and its wait, so a stop is never missed.
-    fn wake_waiter(&self) {
-        let _pending = self.lock_pending();
-        self.wake.notify_all();
     }
 }
 

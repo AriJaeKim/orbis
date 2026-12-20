@@ -461,6 +461,7 @@ impl HeldCursor {
 }
 
 pub(crate) struct SlotRefillRuntime {
+    pub failover: Option<std::sync::Arc<crate::workload_balancer::WorkloadBalancer>>,
     sample_heavy: fn() -> Option<usize>,
     pub queue: crate::backlog::QueueSync,
     pub worktrees: Option<std::sync::Arc<crate::worktrees::WorktreeService>>,
@@ -479,7 +480,7 @@ impl SlotRefillRuntime {
     }
 
     pub(crate) fn with_providers(store: crate::auto_policy::AutoPolicyStore, providers: Value) -> Self {
-        Self { sample_heavy: jobs::sample, store, providers, cursor: None, queue: Default::default(), worktrees: None, pr_snapshot: None, repos: Default::default() }
+        Self { failover: None, sample_heavy: jobs::sample, store, providers, cursor: None, queue: Default::default(), worktrees: None, pr_snapshot: None, repos: Default::default() }
     }
 }
 
@@ -639,6 +640,7 @@ pub(crate) fn tick(
                             &candidate.provider,
                             (&route.model, route.effort),
                             &route.revision,
+                            runtime.failover.as_deref(),
                             |prompt, settings| {
                                 approval_held = !routes.admission(settings, prompt).is_some_and(|policy| {
                                     policy.allows_endpoint(&candidate.provider)

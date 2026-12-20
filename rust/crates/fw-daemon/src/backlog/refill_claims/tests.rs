@@ -226,6 +226,31 @@ fn durable_refill_live_owner_cannot_renew_missing_worker() {
 }
 
 #[test]
+fn failover_previously_reserved_refill_never_launches_on_standby() {
+    let (a, b) = crate::failover_leases::tests::pair();
+    let mut f = Fixture::claim();
+    f.store.reconcile_interrupted_runs(Utc::now()).unwrap();
+    let stub = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(f.store.clone(), stub.clone());
+    let checkout = f.store.state_dir().join("checkout");
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&checkout).status().unwrap().success());
+    f.ledger.0.execute("UPDATE backlog_items SET worktree=? WHERE id=?",
+        params![checkout.to_string_lossy(), f.item]).unwrap();
+    f.ledger.write(|tx| event(tx, &f.item, &Utc::now().to_rfc3339(), "upsert")).unwrap();
+    let revision: String = f.ledger.0.query_row(
+        "SELECT updated_at FROM backlog_items WHERE id=?", [&f.item], |row| row.get(0)
+    ).unwrap();
+    assert!(a.reserve_launch("backlog", &f.item, 0));
+    crate::failover_leases::tests::transfer(&a, &b);
+    for (node, expected) in [(a, "lease_fenced"), (b, "conflict")] {
+        let result = f.ledger.refill_checked(&mut Default::default(), &f.item, |_, _| Ok(()),
+            &svc, "codex", ("gpt-6.2-sol", None), &revision, Some(&node), |_, _| true).unwrap();
+        assert_eq!(result, expected);
+    }
+    assert!(stub.recorded_runs().is_empty());
+}
+
+#[test]
 fn slot_refill_missing_row_is_conflict_but_sql_errors_propagate() {
     let mut f = Fixture::claim();
     let svc = SessionService::without_runner(f.store);

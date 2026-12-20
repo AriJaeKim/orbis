@@ -33,8 +33,8 @@ fn result_id(query: &str) -> Option<&str> {
 
 pub(super) fn peer_scope(head: &Head<'_>) -> bool {
     match (head.method, head.query) {
-        ("GET", Some("scope=local" | "scope=projects"))
-        | ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff")) => true,
+        ("GET", Some("scope=local" | "scope=projects" | "scope=lease"))
+        | ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff" | "scope=lease_handoff")) => true,
         ("GET", Some(query)) => result_id(query).is_some(),
         _ => false,
     }
@@ -71,6 +71,7 @@ fn shared_projects(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, tag = "action", rename_all = "snake_case")]
 enum Change {
+    YieldLease,
     Link {
         url: String,
         username: Option<String>,
@@ -84,6 +85,12 @@ enum Change {
 
 pub(super) fn change(body: &[u8], b: &WorkloadBalancer) -> Result<Response, Response> {
     let revoked = match parse_json_body_with_limit(body, 8192)? {
+        Change::YieldLease => {
+            let notified = b.yield_lease().ok_or_else(|| error(409, "lease_fenced"))?;
+            return Ok(json_response(200, &json!({
+                "schema_version": SCHEMA_VERSION, "draining": true, "notified": notified
+            })));
+        }
         Change::Link {
             url,
             username,
@@ -394,7 +401,7 @@ pub(super) fn respond(
         return error(503, "balance_unavailable");
     };
     let sharing = crate::toggles::FleetSharingConfig::from_store(toggles);
-    if head.query.is_some() && !inbound_allowed(token, b, live, &sharing, head.query == Some("scope=schedule")) {
+    if head.query.is_some() && !inbound_allowed(token, b, live, &sharing, matches!(head.query, Some("scope=schedule" | "scope=lease" | "scope=lease_handoff"))) {
         return error(403, "service_sharing_disabled");
     }
     let handle = || -> Result<Response, Response> {
@@ -407,6 +414,18 @@ pub(super) fn respond(
             )),
             // Direct in-process callers. Socket requests use the bounded worker.
             ("POST", None) => change(head.body, b),
+            ("GET", Some("scope=lease")) | ("POST", Some("scope=lease_handoff")) => {
+                owner()?;
+                let Some(auth::Browser::Peer(_, Some(source))) = token.map(|t| &t.browser) else {
+                    return Err(error(403, "peer_session_required"));
+                };
+                let names = b.linked_names_at(&source.to_canonical().to_string());
+                let [name] = names.as_slice() else { return Err(error(403, "unlinked_peer")); };
+                let lease = (head.method == "POST").then(||
+                    parse_json_body_with_limit(head.body, crate::failover_leases::MAX_BYTES)).transpose()?;
+                let view = b.peer_lease(name, lease, now.timestamp()).ok_or_else(|| error(409, "lease_fenced"))?;
+                Ok(json_response(200, &json!(view)))
+            }
             ("GET", Some("scope=projects")) => {
                 owner()?;
                 if sharing.shared_project_ids.is_empty() {

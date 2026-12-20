@@ -286,6 +286,7 @@ fn resolve(url: &str) -> Option<PeerEndpoint> {
     })
 }
 
+mod leases;
 mod persistence;
 
 impl PeerCache {

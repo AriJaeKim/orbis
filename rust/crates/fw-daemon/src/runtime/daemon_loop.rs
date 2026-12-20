@@ -1,6 +1,7 @@
 use super::{
     LicenseConfig, Options, RunOutcome, WORKTREES_CONFIG_KEY,
     paths::{default_runtime_fw_dir, default_skills_dirs, detect_local_rag_index},
+    phone_pwa::PhonePwaWorker,
     resolve_skill_dir_for_state_dir,
     status::{empty_status, schedule_cloud_snapshot},
 };
@@ -16,7 +17,6 @@ use crate::{
     hook_timers::{HookTimerAccess, HookTimerWorker},
     http::Snapshot,
     live_routes::{LiveServices, LocalRagBackend, TailscalePeersBackend},
-    phone_pwa::PhonePwaServer,
     runner::{AgentRunner, SessionService},
     schedules::{ScheduleAccess, SchedulerWorker},
     slot_refill_publisher,
@@ -50,40 +50,6 @@ const CANCEL_INTENT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 /// Host RAM reader for the scheduler's ceiling guard; shares the RAG auto-sync source.
 fn host_ram_probe() -> crate::schedules::RamProbe {
     Arc::new(|| crate::host::sample_memory().map(|snap| snap.used_percent))
-}
-
-struct PhonePwaWorker {
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-impl PhonePwaWorker {
-    fn spawn(server: PhonePwaServer) -> io::Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop);
-        let handle = thread::Builder::new()
-            .name("fw-phone-pwa".into())
-            .spawn(move || {
-                server.serve_until(&worker_stop);
-            })?;
-        Ok(Self {
-            stop,
-            handle: Some(handle),
-        })
-    }
-
-    fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for PhonePwaWorker {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
 }
 
 pub(super) fn run_loop<P>(
@@ -437,6 +403,13 @@ where
             .unwrap_or_else(|| crate::auto_policy::AutoPolicyStore::new(dir)),
         options.providers.clone(),
     );
+    let failover = http.as_ref().and_then(|server| server.lease_balancer());
+    if let Some(b) = &failover {
+        refill.failover = Some(b.clone());
+        if let Some(service) = schedule_access.service().or_else(|| schedule_access.manual_run_service()) {
+            let _ = service.failover.set(b.clone());
+        }
+    }
     refill.queue.root = Some(fw_dir.clone());
     refill.pr_snapshot = Some(pr_snapshot);
     let mut phone_pwa_worker = phone_pwa.map(PhonePwaWorker::spawn).transpose()?;
@@ -629,6 +602,7 @@ where
         let _ = slot_refill_publisher::clear(dir);
     }
     let mut next = Instant::now();
+    let mut next_lease_poll = next;
     let mut next_refill = next;
     let mut next_cancel_poll = Instant::now();
     let mut status_observed_at = None;
@@ -636,6 +610,10 @@ where
     while !stop.load(Ordering::Relaxed) {
         if stop_check_due(&mut stop_check, Instant::now()) && regular_exists_no_follow(&stopped)? {
             break;
+        }
+        if !options.shared_state && Instant::now() >= next_lease_poll {
+            if let Some(b) = &failover { b.poll_lease(); }
+            next_lease_poll = Instant::now() + Duration::from_secs(10);
         }
         if Instant::now() >= next {
             let started = Instant::now();
@@ -756,6 +734,13 @@ where
             Duration::from_millis(20).min(next.saturating_duration_since(Instant::now())),
         );
     }
+    // Overlap the one-second peer RPC with worker shutdown.
+    const HANDOFF_BUDGET: Duration = Duration::from_millis(1500);
+    let handoff = failover
+        .as_ref()
+        .filter(|_| !options.shared_state)
+        .and_then(|b| b.drain_lease())
+        .map(|done| (done, Instant::now() + HANDOFF_BUDGET));
     if let Some(server) = &http {
         server.announce_shutdown();
     }
@@ -778,6 +763,9 @@ where
     }
     if let Some(worker) = phone_pwa_worker.as_mut() {
         worker.shutdown();
+    }
+    if let Some((done, deadline)) = handoff {
+        let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     }
     Ok(RunOutcome::Finished)
 }

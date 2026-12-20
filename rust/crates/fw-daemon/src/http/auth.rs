@@ -565,6 +565,10 @@ mod tests {
         assert!(allowed("GET","/v1/peers?scope=local"));
         assert!(allowed("POST","/v1/peers?scope=delegate"));
         assert!(allowed("POST","/v1/peers?scope=handoff"));
+        assert!(allowed("GET","/v1/peers?scope=lease"));
+        assert!(allowed("POST","/v1/peers?scope=lease_handoff"));
+        assert!(!allowed("GET","/v1/peers?scope=lease_handoff"));
+        assert!(!allowed("POST","/v1/peers?scope=lease"));
         assert!(allowed("GET","/v1/peers?scope=projects"));
         assert!(allowed("GET","/v1/peers?scope=result&id=one"));
         assert!(!allowed("GET","/v1/peers?scope=result&id=one&id=two"));
