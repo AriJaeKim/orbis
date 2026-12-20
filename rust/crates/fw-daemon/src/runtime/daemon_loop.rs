@@ -632,7 +632,11 @@ where
     let mut next_refill = next;
     let mut next_cancel_poll = Instant::now();
     let mut status_observed_at = None;
-    while !stop.load(Ordering::Relaxed) && !regular_exists_no_follow(&stopped)? {
+    let mut stop_check = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        if stop_check_due(&mut stop_check, Instant::now()) && regular_exists_no_follow(&stopped)? {
+            break;
+        }
         if Instant::now() >= next {
             let started = Instant::now();
             let observed_at = crate::clock::epoch_now();
@@ -776,4 +780,20 @@ where
         worker.shutdown();
     }
     Ok(RunOutcome::Finished)
+}
+
+fn stop_check_due(deadline: &mut Instant, now: Instant) -> bool {
+    if now < *deadline {
+        return false;
+    }
+    *deadline = now + Duration::from_millis(250);
+    true
+}
+
+#[test]
+fn stop_checks_are_throttled_independently_of_api_ticks() {
+    let start = Instant::now();
+    let mut deadline = start;
+    let ticks = (0..50).map(|i| start + Duration::from_millis(i * 20));
+    assert_eq!(ticks.filter(|&at| stop_check_due(&mut deadline, at)).count(), 4);
 }

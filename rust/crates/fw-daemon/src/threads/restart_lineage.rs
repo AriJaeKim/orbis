@@ -9,7 +9,7 @@
 use super::*;
 use crate::restart_continuation::{ContinuationPlan, DEFAULT_MAX_CONSECUTIVE_RESTARTS, RunRecord};
 use crate::web_host_routes::durable_turn::{Lineage, LineageEvent, LineageRecord};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 const MAX_RESTART_RECORD_BYTES: usize = 4096;
@@ -77,9 +77,7 @@ impl ThreadStore {
 
     /// Move one thread's legacy file into the database. The caller holds `thread_lock`.
     fn import_legacy_restart_run(&self, lineage: &Lineage, thread_id: &str) -> Result<(), StoreError> {
-        if !self.legacy_restart_threads()?.iter().any(|id| id == thread_id) {
-            return Ok(());
-        }
+        crate::storage::verify_dir_no_reparse(&self.restart_runs_dir)?;
         let path = self.restart_runs_dir.join(format!("{thread_id}.json"));
         let raw = match read(&path, MAX_RESTART_RECORD_BYTES) {
             Ok(raw) => raw,
@@ -106,7 +104,16 @@ impl ThreadStore {
         lineage: &Lineage,
         thread_id: &str,
     ) -> Result<Option<LineageRecord>, StoreError> {
-        self.import_legacy_restart_run(lineage, thread_id)?;
+        self.load_restart_run(lineage, thread_id, true)
+    }
+
+    pub(super) fn load_restart_run(
+        &self, lineage: &Lineage, thread_id: &str, check_legacy: bool,
+    ) -> Result<Option<LineageRecord>, StoreError> {
+        validate_id(thread_id)?;
+        if check_legacy {
+            self.import_legacy_restart_run(lineage, thread_id)?;
+        }
         lineage.load(thread_id).map_err(sqlite)?.map(validated).transpose()
     }
 
@@ -130,8 +137,10 @@ impl ThreadStore {
     }
 
     /// Threads whose newest run is still `Running` or halted (for note repair), legacy files included.
-    pub(super) fn unsettled_restart_threads(&self, lineage: &Lineage) -> Result<BTreeSet<String>, StoreError> {
-        let mut threads: BTreeSet<String> = self.legacy_restart_threads()?.into_iter().collect();
+    pub(super) fn unsettled_restart_threads(
+        &self, lineage: &Lineage, legacy: &HashSet<String>,
+    ) -> Result<BTreeSet<String>, StoreError> {
+        let mut threads: BTreeSet<String> = legacy.iter().cloned().collect();
         threads.extend(lineage.running_threads().map_err(sqlite)?);
         threads.extend(lineage.halted_threads().map_err(sqlite)?);
         Ok(threads)

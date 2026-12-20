@@ -266,3 +266,19 @@ fn remembered_connection_ends_after_thirty_days() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].token_sha256, hex::encode(Sha256::digest(fresh.token.as_bytes())));
 }
+
+#[test]
+fn remembered_cache_tracks_peer_replacement_and_removal() {
+    let root = temp_root("pairing-peer");
+    let approved = paired(&root, true);
+    let resolve_now = || resolve(Some(&root), &approved.token, NOW);
+    assert!(resolve_now().is_some());
+    let path = store_path(&root);
+    let original = std::fs::read(&path).unwrap();
+    storage::atomic_private(&path, br#"{"schema_version":1,"remembered":[]}"#).unwrap();
+    assert!(resolve_now().is_none());
+    storage::atomic_private(&path, &original).unwrap();
+    assert!(resolve_now().is_some());
+    std::fs::remove_file(&path).unwrap();
+    assert!(resolve_now().is_none());
+}

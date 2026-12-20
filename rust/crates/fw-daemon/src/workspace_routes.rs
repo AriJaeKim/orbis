@@ -797,8 +797,8 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<(Ve
 
 pub(crate) fn run_git_bounded(root_dir: &Path, args: &[&str]) -> Option<(String, bool)> {
     let mut cmd = build_readonly_git_command(root_dir, args);
-    let mut child = cmd.spawn().ok()?;
-    let stdout_pipe = child.stdout.take()?;
+    let mut child = fw_meters::ChildGuard::spawn_in_tree(&mut cmd).ok()?;
+    let stdout_pipe = child.child_mut().stdout.take()?;
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let out = read_bounded(stdout_pipe, MAX_GIT_OUTPUT_BYTES);
@@ -807,23 +807,23 @@ pub(crate) fn run_git_bounded(root_dir: &Path, args: &[&str]) -> Option<(String,
 
     let deadline = Instant::now() + GIT_COMMAND_TIMEOUT;
     let status = loop {
-        match child.try_wait() {
+        match child.try_wait_exited() {
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    child.terminate_tree();
                     return None;
                 }
                 thread::sleep(GIT_POLL_INTERVAL);
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                child.terminate_tree();
                 return None;
             }
         }
     };
+    // Descendants may still own the output pipe after Git exits.
+    child.terminate_tree();
     if !status.success() {
         return None;
     }
@@ -1358,6 +1358,16 @@ mod tests {
         assert_eq!(v.get("dirty"), Some(&Value::Null));
         assert_eq!(v["status"], json!([]));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_reader_finishes_when_a_descendant_inherits_stdout() {
+        let tmp = crate::storage::tests::TempDir::new("git-pipe");
+        let output = run_git_bounded(tmp.path(), &[
+            "-c", "alias.orbis-pipe-test=!sleep 10 & echo done", "orbis-pipe-test",
+        ]).expect("descendant should release the pipe before the reader deadline");
+        assert_eq!(output.0.trim(), "done");
+        assert!(!output.1);
     }
 
     #[test]

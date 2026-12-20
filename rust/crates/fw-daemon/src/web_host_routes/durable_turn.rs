@@ -104,6 +104,13 @@ fn connect(dir: &std::path::Path) -> rusqlite::Result<Connection> {
         db.execute_batch(dependencies::V4_SCHEMA)?;
         db.pragma_update(None, "user_version", TURNS_USER_VERSION)?;
     }
+    // Compatible with v4 peers: they insert named columns and ignore the receipt.
+    if !db.prepare("SELECT 1 FROM pragma_table_info('continuation_runs')
+                    WHERE name='halt_note_appended_at'")?.exists([])? {
+        db.execute_batch("ALTER TABLE continuation_runs ADD COLUMN halt_note_appended_at TEXT")?;
+    }
+    db.execute_batch("CREATE INDEX IF NOT EXISTS turn_events_lookup
+                      ON turn_events(thread_id, prompt_id, kind, seq)")?;
     // SQLite stores rowid after thread_id. A reverse scan yields the newest
     // inserted turn first, including on databases already at v4.
     db.execute_batch("CREATE INDEX IF NOT EXISTS idx_turns_thread ON turns(thread_id)")?;

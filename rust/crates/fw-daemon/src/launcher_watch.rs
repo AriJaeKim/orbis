@@ -114,12 +114,31 @@ fn current_parent_pid() -> Option<u32> {
     None
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn exited_proc_stat(stat: &[u8]) -> bool {
+    // comm can contain spaces, closing parentheses and non-UTF8 bytes.
+    stat.iter().rposition(|&byte| byte == b')')
+        .is_some_and(|end| matches!(stat.get(end + 2), Some(b'Z' | b'X')))
+}
+
+#[test]
+fn proc_stat_uses_state_after_final_paren() {
+    assert!(exited_proc_stat(b"12 (test ) R) Z 1"));
+    assert!(exited_proc_stat(b"12 (gone) X 1"));
+    assert!(!exited_proc_stat(b"12 (test ) Z) S 1"));
+    assert!(!exited_proc_stat(b"truncated"));
+}
+
 #[cfg(unix)]
 pub(crate) fn is_process_alive(pid: u32) -> bool {
     let Ok(raw_pid) = i32::try_from(pid) else {
         return false;
     };
     if raw_pid <= 1 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if std::fs::read(format!("/proc/{pid}/stat")).is_ok_and(|stat| exited_proc_stat(&stat)) {
         return false;
     }
     // SAFETY: `kill(pid, 0)` performs a signal-0 existence check without sending a signal.
