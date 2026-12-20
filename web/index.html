@@ -69103,8 +69103,8 @@ function fwRecentWork(host, work) {
     const thread = cleared && cleared.thread && typeof cleared.thread === "object" ? cleared.thread : cleared;
     const key = String(tid || thread?.id || "");
     if (!key) return;
-    const msgs = Array.isArray(cleared?.messages) ? cleared.messages
-      : Array.isArray(thread?.messages) ? thread.messages : [];
+    const msgs = Array.isArray(thread?.messages) ? thread.messages
+      : Array.isArray(cleared?.messages) ? cleared.messages : [];
     fwSyncThreadCache(localThreadsCache, key, msgs);
     budgetConfirmedHistory(key);
     if (key === MAIN_CONSOLE_ID) window.__fwSavedMainConsoleHtml = "";

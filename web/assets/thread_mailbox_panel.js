@@ -97,7 +97,7 @@
     const { V1_ROUTES } = await import("./generated/v1-routes.js");
     const { v1Route } = await import("./generated/v1-routes.js");
     let cursor = 0, lastDiscarded = 0, lastLatest = 0, toFilter = "", includeRefused = false, senderMlExcluded = false;
-    let replyMlTainted = false, directoryVerified = false, viewGen = 0, recipients = [];
+    let replyMlTainted = false, directoryVerified = false, viewGen = 0, dirSeq = 0, renderedClaudeView = true, recipients = [];
     const recipientMap = new Map(), messageById = new Map();
     const currentActiveThreadId = () => typeof host.__fwActiveChatThreadId === "string" ? host.__fwActiveChatThreadId.trim() : "";
     let lastActiveThreadId = currentActiveThreadId();
@@ -179,8 +179,8 @@
     }
 
     function invalidateInbox(summary, resetDir) {
-      if (resetDir || currentActiveThreadId() !== lastActiveThreadId) directoryVerified = false;
-      viewGen++; cursor = 0; lastDiscarded = 0; lastLatest = 0; lastActiveThreadId = currentActiveThreadId();
+      if (resetDir || currentActiveThreadId() !== lastActiveThreadId) { directoryVerified = false; dirSeq++; }
+      viewGen++; renderedClaudeView = true; cursor = 0; lastDiscarded = 0; lastLatest = 0; lastActiveThreadId = currentActiveThreadId();
       inboxList.replaceChildren(); messageById.clear();
       nextBtn.disabled = true; discardedNotice.hidden = true;
       if (summary) inboxSummary.textContent = summary;
@@ -251,7 +251,7 @@
     }
 
     async function loadDirectory() {
-      const dirGen = viewGen, activeAtStart = currentActiveThreadId(), filterAtStart = toFilter.trim(), list = [];
+      const dirGen = viewGen, seq = ++dirSeq, activeAtStart = currentActiveThreadId(), filterAtStart = toFilter.trim(), list = [];
       directoryVerified = false; syncRenderedPayloads(true);
       const [threadsRes, t3Res, delRes, profileRes] = await Promise.all([
         request(V1_ROUTES.getThreads + "?view=summary").catch(() => null),
@@ -259,7 +259,7 @@
         request(V1_ROUTES.getDelegates).catch(() => null),
         request(v1Route("getThreadsIdProfile", "orbis:main-console")).catch(() => null),
       ]);
-      if (dirGen !== viewGen || currentActiveThreadId() !== activeAtStart || toFilter.trim() !== filterAtStart) {
+      if (dirGen !== viewGen || seq !== dirSeq || currentActiveThreadId() !== activeAtStart || toFilter.trim() !== filterAtStart) {
         directoryVerified = false; return false;
       }
       const delItems = delRes?.delegates || delRes?.items;
@@ -308,7 +308,7 @@
         const profs = await Promise.all(keys.map(k => k === "orbis:main-console"
           ? Promise.resolve(profileRes)
           : Promise.resolve().then(() => request(v1Route("getThreadsIdProfile", k))).catch(() => null)));
-        if (dirGen !== viewGen || currentActiveThreadId() !== activeAtStart || toFilter.trim() !== filterAtStart) {
+        if (dirGen !== viewGen || seq !== dirSeq || currentActiveThreadId() !== activeAtStart || toFilter.trim() !== filterAtStart) {
           directoryVerified = false; return false;
         }
         keys.forEach((k, i) => {
@@ -422,7 +422,7 @@
       } catch (err) { invalidateInbox("Mailbox load failed; reload mailbox messages.", false); syncReplyTaint(); throw err; }
       if (reconcile) { inboxList.replaceChildren(); messageById.clear(); }
       for (const msg of collected) if (!messageById.has(msg.id)) inboxList.append(renderMessageRow(msg));
-      cursor = data.next_since; lastDiscarded = Number(data.discarded_through) || 0; lastLatest = Number(data.latest_sequence) || 0;
+      cursor = data.next_since; renderedClaudeView = isClaudeBoundView(); lastDiscarded = Number(data.discarded_through) || 0; lastLatest = Number(data.latest_sequence) || 0;
       nextBtn.disabled = data.has_more !== true; syncReplyTaint();
       discardedNotice.hidden = !(lastDiscarded > 0);
       if (lastDiscarded > 0) discardedNotice.textContent = "Older messages discarded through sequence " + lastDiscarded + ".";
@@ -436,7 +436,7 @@
     });
     if (typeof host.addEventListener === "function") host.addEventListener("fw:active-thread-changed", () => {
       if (currentActiveThreadId() !== lastActiveThreadId) invalidateInbox("Active thread changed; reload mailbox messages.", true);
-      else { directoryVerified = false; syncRenderedPayloads(true); }
+      else { dirSeq++; directoryVerified = false; syncRenderedPayloads(true); }
     });
     bodyInput.addEventListener("input", updateByteCounter);
     mlToggle.addEventListener("change", syncRecipientRestrictions);
@@ -483,14 +483,13 @@
     });
 
     async function verifyAndLoad(mode) {
-      const wasClaudeView = isClaudeBoundView();
       if (currentActiveThreadId() !== lastActiveThreadId) invalidateInbox(null, true);
       if (!(await loadDirectory()) || currentActiveThreadId() !== lastActiveThreadId) {
         invalidateInbox("Active thread changed; reload mailbox messages.", true);
         return "Mailbox view changed; discarded stale refresh";
       }
       const prevCursor = cursor;
-      if (prevCursor > 0 && isClaudeBoundView() !== wasClaudeView) { invalidateInbox(); return loadPage(0); }
+      if (prevCursor > 0 && isClaudeBoundView() !== renderedClaudeView) { invalidateInbox(); return loadPage(0); }
       return loadPage(mode === "refresh" ? prevCursor : null);
     }
 
