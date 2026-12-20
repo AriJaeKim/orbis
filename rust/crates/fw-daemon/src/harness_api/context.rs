@@ -125,13 +125,6 @@ pub(super) fn assemble_thread_messages(
 
     // Replay the verified bookmark first, followed by retained pins and newer turns.
     // Never use a pre-clear assistant message as the source for another snapshot.
-    let pinned = |m: &crate::threads::ThreadMessage| {
-        m.metadata
-            .as_ref()
-            .and_then(|v| v.get("pinned"))
-            .and_then(Value::as_bool)
-            == Some(true)
-    };
     let (bookmark, newer) = post_clear.split_at(usize::from(handoff_active));
     let earlier = &thread.messages[..thread.messages.len() - post_clear.len()];
     let mut authorized = false;
@@ -481,6 +474,10 @@ pub(super) fn assemble_thread_messages(
     })
 }
 
+fn pinned(m: &crate::threads::ThreadMessage) -> bool {
+    m.metadata.as_ref().is_some_and(|meta| meta["pinned"] == true || meta["protected"] == true)
+}
+
 fn snapshot_covers(
     v: &crate::threads::bookmark::VerifiedBookmark,
     snapshot: Option<&crate::threads::ThreadMessage>,
@@ -497,10 +494,20 @@ fn snapshot_covers(
 }
 
 /// Propagate the restriction before either inline selection or worker placement.
-pub(crate) fn recorded_ml_context(store: &ThreadStore, thread: &ThreadRecord) -> Result<bool, Response> {
+pub(crate) fn recorded_ml_context(
+    store: &ThreadStore,
+    thread: &ThreadRecord,
+    effective_provider: &str,
+) -> Result<bool, Response> {
     let policy = store.context_policy().map_err(|_| error(500, "context_policy_unavailable"))?;
     let (profile, effective, verified) = lifecycle::load(store, thread, &policy)?;
     if profile.bindings.ml_claude_excluded == Some(true) {
+        return Ok(true);
+    }
+    let (history, active) = thread.verified_history().map_err(|_| error(409, "invalid_handoff"))?;
+    if active && !crate::auto_router::is_local_provider(effective_provider)
+        && history.first().is_some_and(|m| crate::dispatch_eval::ml_isolation::marker(&m.content))
+    {
         return Ok(true);
     }
     let Some(v) = verified.as_ref().filter(|_| effective.auto_restore_enabled
@@ -508,7 +515,6 @@ pub(crate) fn recorded_ml_context(store: &ThreadStore, thread: &ThreadRecord) ->
     else {
         return Ok(false);
     };
-    let (history, active) = thread.verified_history().map_err(|_| error(409, "invalid_handoff"))?;
     // A matching clear replays just the summary, without the bundle's thread key.
     Ok(if active && snapshot_covers(v, history.first()) {
         crate::dispatch_eval::ml_isolation::marker(&v.bookmark.summary)
@@ -544,6 +550,9 @@ pub(crate) fn recorded_history(
             && !(effective.auto_restore_enabled && crate::threads::bookmark::bookmark_restore_state(&profile, verified.as_ref()).needs_restore)
             && ((!effective.auto_clear_enabled && !effective.auto_compact_enabled)
                 || history.is_empty())
+            // The short web history is untrusted role/content only. Rebuild from
+            // storage for pins, even when no lifecycle action is pending.
+            && !history.iter().any(pinned)
             && !history.iter().any(receipts::is_output)
             && !raw_prompt.starts_with("/receipt ")
         {

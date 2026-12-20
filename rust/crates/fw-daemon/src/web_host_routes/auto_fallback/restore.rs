@@ -83,10 +83,11 @@ impl RestoreSource {
         // Keep the frozen prefix, ordinary instructions and protected turns in order.
         // Build separately so a rejected attempt leaves the original history untouched.
         let mut required: Vec<_> = history.iter().filter(|m| m.protected()).cloned().collect();
-        if !required
-            .iter()
-            .any(|m| m.verified_handoff && m.content.contains(&text))
-        {
+        let summary = verified.bookmark.summary.trim();
+        if !required.iter().any(|m| {
+            m.verified_handoff && (m.content.contains(&text)
+                || (!summary.is_empty() && m.content.contains(summary)))
+        }) {
             required.push(ChatMessage {
                 verified_handoff: true,
                 ..ChatMessage::assistant(text)

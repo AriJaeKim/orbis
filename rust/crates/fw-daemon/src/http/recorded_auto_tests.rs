@@ -278,3 +278,32 @@ fn recorded_auto_worker_places_restricted_context_on_eligible_model() {
         assert!(!sent.contains("markdown_path:"));
     }
 }
+
+#[test]
+fn recorded_auto_codex_assignment_rechecks_active_clear_on_second_turn() {
+    let project = RecordedProject::new("auto", "auto");
+    let handle = project.svc.thread_store();
+    let bundle = {
+        let store = handle.lock().unwrap();
+        let thread = store.get_thread(THREAD).unwrap();
+        store.commit_auto_clear(thread.plan_clear("review embeddings", at(NOW)).unwrap()).unwrap()
+    };
+    for prompt in [FOLLOW_UP, "Check again"] {
+        let response = project.send(prompt, &dispatch_status(5., 20., 40.));
+        assert_eq!(response.status, 200, "{}", body(&response));
+        let result = body(&response);
+        assert_eq!(result["provider"], "codex", "{result}");
+        assert_eq!(result["model"], "gpt-6.3-astra", "{result}");
+        // A protected snapshot can keep an assigned turn inline.
+        if result["reply"] != "inline" {
+            let runs = project.runner.recorded_runs();
+            let run = runs.last().unwrap();
+            let sent = run.plan.stdin_prompt.as_deref().unwrap();
+            assert!(sent.contains("review embeddings") && sent.contains(prompt));
+            project.runner.finish_success(&run.run_id, "done").unwrap();
+        }
+        let key = crate::threads::ThreadKey::parse(THREAD).unwrap();
+        let profile = handle.lock().unwrap().thread_profile(&key).unwrap();
+        assert_eq!(profile.runtime.restored_bookmark_sha.as_ref(), Some(&bundle.content_sha256));
+    }
+}

@@ -60,6 +60,7 @@ pub(crate) fn dispatch(svc: &SessionService, live: Option<&LiveServices>) {
         }
     }
     let (tx, rx) = mpsc::sync_channel(1);
+    let profiles = svc.thread_store();
     let weak = Arc::downgrade(&inbox);
     let live = live.clone();
     if std::thread::Builder::new()
@@ -70,7 +71,7 @@ pub(crate) fn dispatch(svc: &SessionService, live: Option<&LiveServices>) {
                 let Some(inbox) = weak.upgrade() else { break };
                 for msg in inbox.pending_t3_deliveries(after) {
                     after = msg.seq;
-                    attempt(&inbox, &live, &msg, t3_chat::mailbox_send);
+                    attempt(&inbox, &profiles, &live, &msg, t3_chat::mailbox_send);
                 }
                 drop(inbox);
                 if let Err(mpsc::RecvTimeoutError::Disconnected) =
@@ -86,7 +87,7 @@ pub(crate) fn dispatch(svc: &SessionService, live: Option<&LiveServices>) {
     }
 }
 
-fn mailbox_mode(urgency: MessageUrgency) -> t3_chat::DeliveryMode {
+pub(crate) fn mailbox_mode(urgency: MessageUrgency) -> t3_chat::DeliveryMode {
     match urgency {
         MessageUrgency::Queue => t3_chat::DeliveryMode::Queue,
         MessageUrgency::Steer => t3_chat::DeliveryMode::Steer,
@@ -96,6 +97,7 @@ fn mailbox_mode(urgency: MessageUrgency) -> t3_chat::DeliveryMode {
 
 fn attempt(
     inbox: &WakeInbox,
+    profiles: &Mutex<ThreadStore>,
     live: &LiveServices,
     msg: &MessageEnvelope,
     send: impl FnOnce(
@@ -118,12 +120,10 @@ fn attempt(
         inbox
             .message_by_id(&msg.id)
             .is_some_and(|m| m.state == MessageState::Queued)
-            && (!msg.ml_tainted
-                || live
-                    .bridge_userdata
-                    .as_deref()
-                    .and_then(|dir| t3_chat::thread_binding(dir, id))
-                    .is_some_and(|(provider, model)| mailbox::verified_binding(&provider, &model)))
+            && ((!msg.ml_tainted && !profile_excluded(profiles, &msg.to))
+                || live.bridge_userdata.as_deref().is_some_and(|dir| {
+                    t3_chat::thread_binding(dir, id, mailbox_mode(msg.urgency)).is_some()
+                }))
     };
     if send(
         live,
@@ -154,6 +154,15 @@ mod tests {
 
     #[test]
     fn offline_and_rebound_targets_never_settle_until_confirmed() {
+        rebound(true);
+    }
+
+    #[test]
+    fn clean_follow_up_checks_profile_and_live_binding_at_delivery() {
+        rebound(false);
+    }
+
+    fn rebound(tainted: bool) {
         let dir = TempDir::new("adapter");
         let inbox = WakeInbox::open(dir.path()).unwrap();
         let mut live = LiveServices::new();
@@ -163,6 +172,7 @@ mod tests {
             INSERT INTO projection_projects VALUES ('p',NULL,NULL);
             CREATE TABLE orchestration_v2_projection_threads(thread_id, project_id, archived_at, deleted_at, payload_json);
             INSERT INTO orchestration_v2_projection_threads VALUES ('opaque','p',NULL,NULL,'{}');").unwrap();
+        let profiles = Mutex::new(ThreadStore::open(dir.path()).unwrap());
         let msg = inbox
             .send_message(
                 NewMessage {
@@ -171,8 +181,8 @@ mod tests {
                     kind: MessageKind::Note,
                     urgency: MessageUrgency::Queue,
                     subject: "review".into(),
-                    body: "embeddings".into(),
-                    ml_tainted: true,
+                    body: if tainted { "embeddings" } else { "continue" }.into(),
+                    ml_tainted: tainted,
                     refs: vec![],
                     dedupe_key: None,
                     reply_to: None,
@@ -195,14 +205,21 @@ mod tests {
             assert_eq!(inbox.pending_t3_deliveries(0), std::slice::from_ref(&msg));
             attempt(
                 &inbox,
+                &profiles,
                 &live,
                 &msg,
                 |_, id, key, input, mode, authorized| {
                     assert_eq!(mode, t3_chat::DeliveryMode::Queue);
                     assert_eq!(id, "opaque");
                     assert_eq!(key, format!("mbx:{}", msg.id));
+                    if !tainted && provider == "claudeAgent" {
+                        assert!(authorized(), "ordinary Claude thread accepts clean follow-ups");
+                        profiles.lock().unwrap().patch_thread_profile(&ThreadKey::parse(&msg.to).unwrap(),
+                            serde_json::from_value(json!({"bindings":{"ml_claude_excluded":true}})).unwrap(),
+                            chrono::Utc::now()).unwrap();
+                    }
                     assert_eq!(authorized(), allowed);
-                    assert!(String::from_utf8(input).unwrap().contains("embeddings"));
+                    assert!(String::from_utf8(input).unwrap().contains(&msg.body));
                     allowed && online
                 },
             );

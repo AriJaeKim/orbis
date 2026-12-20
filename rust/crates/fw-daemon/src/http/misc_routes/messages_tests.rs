@@ -383,6 +383,10 @@ fn http_ml_tainted_message_to_claude_recipient_returns_409_and_persists_refused_
     assert_eq!(parsed2["error"]["code"], "claude_ml_context_excluded");
     assert_eq!(parsed2["receipt"]["state"], "refused");
 
+    let mut follow_up: Value = serde_json::from_str(&explicit_ml).unwrap();
+    follow_up["ml_tainted"] = json!(false);
+    assert_eq!(console_http(&reopened, "POST", "/v1/messages", &follow_up.to_string(), now).status, 409);
+
     // Non-ML message to Claude thread succeeds normally.
     let clean = json!({
         "to": "orbis:reviewer-opus",
@@ -573,7 +577,7 @@ fn t3_requires_active_non_claude_selection_even_for_opaque_ids() {
         CREATE TABLE orchestration_v2_projection_threads(thread_id, project_id, archived_at, deleted_at, payload_json);
         INSERT INTO orchestration_v2_projection_threads VALUES ('opaque','p',NULL,NULL,'{}');").unwrap();
     mark_excluded(&svc, &ThreadKey::parse("t3:opaque").unwrap(), Utc::now());
-    let verified = || recipient_verified_non_claude(&svc, "t3:opaque", Some(tmp.path()));
+    let verified = || recipient_verified_non_claude(&svc, "t3:opaque", Some(tmp.path()), crate::wake_inbox::MessageUrgency::Queue);
     assert!(!verified());
     for (provider, model, expected) in [
         ("claudeAgent", "opus5", false),
@@ -634,7 +638,7 @@ fn t3_requires_active_non_claude_selection_even_for_opaque_ids() {
         assert_eq!(verified(), expected, "{payload}");
     }
     db.execute("UPDATE orchestration_v2_projection_threads SET thread_id='external-claude-1'", []).unwrap();
-    assert!(recipient_verified_non_claude(&svc, "t3:external-claude-1", Some(tmp.path())));
+    assert!(recipient_verified_non_claude(&svc, "t3:external-claude-1", Some(tmp.path()), crate::wake_inbox::MessageUrgency::Queue));
     db.execute(
         "UPDATE orchestration_v2_projection_threads SET thread_id='opaque', archived_at=1",
         [],

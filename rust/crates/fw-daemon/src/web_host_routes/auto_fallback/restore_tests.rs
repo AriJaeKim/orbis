@@ -244,3 +244,65 @@ fn fallback_deduplicates_bookmark_inside_clear_snapshot() {
         1
     );
 }
+
+#[test]
+fn auto_fallback_does_not_repeat_verified_clear_summary() {
+    let dir = crate::storage::tests::TempDir::new("fallback-clear");
+    let (source, save) = source(&dir, 4096);
+    let summary = "keep ".repeat(200);
+    save(summary.trim());
+    let mut req = request();
+    req.provider = "codex".into();
+    req.model = Some("gpt-6.3-astra".into());
+    let snapshot = ChatMessage {
+        verified_handoff: true,
+        ..ChatMessage::assistant(summary.trim())
+    };
+    req.history = vec![snapshot.clone(), ChatMessage::user("old ".repeat(3000))];
+    source.prepare(&mut req, &mut context(true).policy).unwrap();
+    assert_eq!(req.history, [snapshot]);
+}
+
+#[test]
+fn auto_fallback_retains_persisted_pin_with_clear_and_compaction_off() {
+    use crate::threads::{NewThread, NewMessage};
+    let dir = crate::storage::tests::TempDir::new("fallback-off");
+    let (source, save) = source(&dir, 4096);
+    let mut req = request();
+    req.provider = "codex".into();
+    req.model = Some("gpt-6.3-astra".into());
+    {
+        let store = source.store.lock().unwrap();
+        store.set_context_policy(crate::context_policy::ContextPolicy {
+            auto_clear_enabled: false, auto_compact_enabled: false, auto_restore_enabled: true,
+            ..Default::default()
+        }).unwrap();
+        store.create_thread(NewThread {
+            id: Some(source.id.clone()), title: "Test".into(), provider: "auto".into(),
+            model: "auto".into(), project_id: None,
+        }, fixed_now()).unwrap();
+        save("earlier progress");
+        let history = |pending: &mut Option<_>| {
+            crate::harness_api::recorded_history(&store, &store.get_thread(&source.id).unwrap(),
+                &req, &req.prompt, 0, &mut String::new(), pending, fixed_now()).unwrap()
+        };
+        let mut pending = None;
+        history(&mut pending);
+        pending.unwrap().commit(&store).unwrap();
+        for (content, meta) in [
+            ("keep branch".into(), Some(json!({"pinned":true}))),
+            ("keep tests".into(), Some(json!({"protected":true}))),
+            ("old ".repeat(2500), None),
+        ] {
+            store.append_message_with_metadata(&source.id, NewMessage {
+                id: None, role: "assistant".into(), content, finish_reason: None, partial: false,
+            }, meta, fixed_now()).unwrap();
+        }
+        req.history = history(&mut None).expect("pins require persisted history");
+    }
+    source.prepare(&mut req, &mut context(true).policy).unwrap();
+    assert_eq!(req.history.len(), 3);
+    assert!(req.history[0].pinned && req.history[0].content == "keep branch");
+    assert!(req.history[1].pinned && req.history[1].content == "keep tests");
+    assert!(req.history[2].verified_handoff);
+}

@@ -54,9 +54,6 @@ pub(super) fn admit_thread<'a>(
         {
             return Err(error(409, "recovery_superseded"));
         }
-        if crate::harness_api::recorded_ml_context(&threads, &thread)? {
-            req.touches_ml = Some(true);
-        }
         req.history = Some(recent_thread_history(&thread));
         // Ordinary chats keep their saved route unless the project has
         // explicitly selected a target for this lead. Feeds have no real pin.
@@ -90,10 +87,10 @@ pub(super) fn admit_thread<'a>(
                 }
                 provider
             } else {
-                thread.provider
+                thread.provider.clone()
             });
             if !thread.model.eq_ignore_ascii_case("auto") {
-                req.model = Some(thread.model);
+                req.model = Some(thread.model.clone());
             }
         }
         // Use the latest project configuration even for clients sending just a thread ID.
@@ -172,6 +169,11 @@ pub(super) fn admit_thread<'a>(
             // The inherited route is unhealthy. Re-select without its model hint.
             req.provider = Some("auto".into());
             req.model = None;
+        }
+        if crate::harness_api::recorded_ml_context(
+            &threads, &thread, req.provider.as_deref().unwrap_or("auto"),
+        )? {
+            req.touches_ml = Some(true);
         }
         req.resolved_model = None;
         req.project = thread.project_id;

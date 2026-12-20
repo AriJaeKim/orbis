@@ -275,3 +275,40 @@ fn ml_isolation_recorded_auto_routes_before_history_and_ignores_passive_threads(
         }
     }
 }
+
+#[test]
+fn ml_isolation_inline_auto_rechecks_active_clear_on_second_turn() {
+    let root = crate::storage::tests::TempDir::new("inline-ml-clear");
+    let store = ThreadStore::open(root.path()).unwrap();
+    let thread = store.create_thread(crate::threads::NewThread {
+        id: Some("inline".into()), title: "Test".into(), provider: "auto".into(),
+        model: "auto".into(), project_id: None,
+    }, fixed_now()).unwrap();
+    let (_, thread) = store.append_message(&thread.id, crate::threads::NewMessage {
+        id: None, role: "assistant".into(), content: "ready".into(), partial: false, finish_reason: None,
+    }, fixed_now()).unwrap();
+    let bundle = store.commit_auto_clear(thread.plan_clear("review embeddings", fixed_now()).unwrap()).unwrap();
+    let exec = Arc::new(StubPromptExecutor::new("done"));
+    let store = Arc::new(Mutex::new(store));
+    let cfg = WebHostConfig::new().with_prompt_threads(store.clone()).with_prompt_executor(exec.clone());
+    let snap = Snapshot {
+        status: &quota_status_with_meters(5., 5., 20., 20., 40., 40., json!({})),
+        providers: &json!({"claude":{"enabled":true},"codex":{"enabled":true},
+            "antigravity":{"enabled":false},"bonsai":{"enabled":false}}),
+    };
+    for prompt in ["Continue", "Check again"] {
+        let body = json!({"prompt":prompt, "thread_id":thread.id, "provider":"auto",
+            "record_in_thread":true, "model":"claude-opus-5-5"});
+        let req = http_post("/v1/prompt", &serde_json::to_vec(&body).unwrap(), "");
+        let resp = route_with_web_host(&req, &snap, &cfg, None, fixed_now());
+        assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+        let calls = exec.recorded.lock().unwrap();
+        let call = calls.last().unwrap();
+        assert_eq!(call.provider, "codex");
+        assert_eq!(call.model.as_deref(), Some("gpt-6.3-astra"));
+        assert!(call.history.iter().any(|m| m.verified_handoff && m.content.contains("review embeddings")));
+        let key = crate::threads::ThreadKey::parse(&thread.id).unwrap();
+        let profile = store.lock().unwrap().thread_profile(&key).unwrap();
+        assert_eq!(profile.runtime.restored_bookmark_sha.as_ref(), Some(&bundle.content_sha256));
+    }
+}

@@ -53,32 +53,9 @@ pub(crate) fn open(dir: &Path) -> rusqlite::Result<Connection> {
     db.execute_batch("BEGIN")?;
     Ok(db)
 }
-fn verified_binding_from_payload(raw: &str) -> Option<(String, String)> {
-    // Preserve duplicate keys for strict validation, including the top-level instance.
-    let payload = fw_core::json::parse_strict(raw.as_bytes(), Default::default()).ok()?;
-    let selection = payload.get("modelSelection")?;
-    let model = selection.get("model")?.as_str()?;
-    let mut provider = None;
-    for field in [
-        payload.get("providerInstanceId"),
-        selection.get("instanceId"),
-        selection.get("providerInstanceId"),
-        selection.get("provider"),
-        selection.get("driverKind"),
-    ].into_iter().flatten() {
-        let value = field.as_str()?;
-        if !crate::wake_inbox::mailbox::verified_binding(value, model) { return None; }
-        provider.get_or_insert(value);
-    }
-    Some((provider?.to_owned(), model.to_owned()))
-}
-/// Read only the active recipient's selected provider and model from one snapshot.
-pub(crate) fn thread_binding(dir: &Path, id: &str) -> Option<(String, String)> {
-    let db = open(dir).ok()?;
-    let sql = format!("SELECT t.payload_json {ACTIVE} AND t.thread_id=?1");
-    let raw: String = db.query_row(&sql, [id], |row| row.get(0)).ok()?;
-    verified_binding_from_payload(&raw)
-}
+mod binding;
+pub(crate) use binding::thread_binding;
+use binding::binding as verified_binding_from_payload;
 
 fn rows(db: &Connection, sql: &str, args: impl rusqlite::Params) -> rusqlite::Result<Vec<Value>> {
     db.prepare(sql)?
@@ -303,6 +280,7 @@ pub(crate) fn respond(
     target: Target<'_>,
     live: Option<&LiveServices>,
     uploads: Option<&Path>,
+    profiles: Option<&std::sync::Mutex<crate::threads::ThreadStore>>,
     export: impl FnOnce(&str) -> Result<Vec<u8>, Response>,
 ) -> Response {
     let request = match history::Request::parse(target, head) {
@@ -364,13 +342,7 @@ pub(crate) fn respond(
         None => false,
     };
     let mode = push.mode.unwrap_or_default();
-    let no_question = || id.is_some_and(|thread| open(dir)
-        .is_ok_and(|db| matches!(active_question(&db, thread), Ok(false))));
-    let options = Delivery {
-        port: service.port, mode,
-        request_id, retry_only: push.retry_only, waiting,
-        recheck: (mode == DeliveryMode::Queue && !waiting).then_some(&no_question),
-    };
+    let address = id.map(|v| format!("t3:{v}")).or_else(|| push.thread_id.clone());
     let (verb, target, input) = match (id, push.project_id, push.message, push.thread_id) {
         (Some(id), None, Some(mut m), None)
             if !m.trim().is_empty() || !push.upload_ids.is_empty() =>
@@ -420,6 +392,24 @@ pub(crate) fn respond(
         _ => return error(400, "invalid_request"),
     };
     drop(db);
+    let marked = std::str::from_utf8(&input).map_or(true, crate::dispatch_eval::ml_isolation::marker);
+    let allowed = || {
+        let restricted = marked || address.as_deref().is_some_and(|key| {
+            profiles.is_none_or(|store| crate::wake_inbox::delivery_adapter::profile_excluded(store, key))
+        });
+        // Project starts use the CLI default and cannot pin a model.
+        !restricted || id.is_some_and(|thread| thread_binding(dir, thread, mode).is_some())
+    };
+    if !allowed() {
+        return error(409, "claude_ml_context_excluded");
+    }
+    let recheck = || allowed() && (mode != DeliveryMode::Queue || waiting
+        || id.is_some_and(|thread| open(dir)
+            .is_ok_and(|db| matches!(active_question(&db, thread), Ok(false)))));
+    let options = Delivery {
+        port: service.port, mode, request_id, retry_only: push.retry_only, waiting,
+        recheck: Some(&recheck),
+    };
     if !local_runtime(dir, service.port) {
         return error(503, "t3_local_runtime_unavailable");
     }
@@ -563,6 +553,7 @@ mod tests {
     fn projects_threads_messages_and_push_over_local_bridge() {
         let fix = TempGitFixture::new("t3-chat");
         let state = crate::storage::tests::TempDir::new("t3-chat-state");
+        let profiles = std::sync::Mutex::new(crate::threads::ThreadStore::open(state.path()).unwrap());
         let dir = &fix.outside;
         let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = server.local_addr().unwrap();
@@ -601,6 +592,7 @@ mod tests {
                 id,
                 Some(&live),
                 None,
+                Some(&profiles),
                 |_| panic!(),
             )
         };
@@ -630,7 +622,7 @@ mod tests {
         unavailable.daemon_dir = Some(dir.join("statev2.sqlite"));
         let send = parse_head(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}").unwrap();
         let blocked = respond(
-            |_, _, _, _, _| panic!(), &send, id, Some(&unavailable), None, |_| panic!(),
+            |_, _, _, _, _| panic!(), &send, id, Some(&unavailable), None, None, |_| panic!(),
         );
         assert_eq!(blocked.status, 503);
         assert_eq!(serde_json::from_slice::<Value>(&blocked.body).unwrap()["error"]["code"], "t3_store_unavailable");
@@ -693,7 +685,7 @@ mod tests {
                     assert_eq!(options.request_id, Some("ui-1"));
                     assert_eq!(input, format!("follow up\nAttached file: {}", image.display()).as_bytes());
                     Ok(json!({"accepted":true,"source":"t3","delivery":"steered"}))
-                }, &head, target, Some(&live), Some(dir), |_| panic!(),
+                }, &head, target, Some(&live), Some(dir), Some(&profiles), |_| panic!(),
             );
             assert_eq!(response.status, expected);
             let receipt = serde_json::from_slice::<Value>(&response.body).unwrap();
@@ -731,6 +723,7 @@ mod tests {
                 id,
                 Some(&live),
                 Some(dir),
+                Some(&profiles),
                 |_| panic!(),
             );
             assert_eq!(response.status, status);
@@ -766,6 +759,7 @@ mod tests {
                 target,
                 Some(&live),
                 None,
+                Some(&profiles),
                 |source| {
                     assert_eq!(source, "local");
                     Ok(b"packet".to_vec())
@@ -783,6 +777,7 @@ mod tests {
                 id,
                 Some(&live),
                 None,
+                Some(&profiles),
                 |_| panic!()
             )
             .status,
@@ -795,5 +790,7 @@ mod tests {
 
 #[cfg(test)]
 mod list_tests;
+#[cfg(test)]
+mod isolation_tests;
 #[cfg(test)]
 mod fallback_tests;

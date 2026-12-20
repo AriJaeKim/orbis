@@ -201,6 +201,7 @@ fn recipient_verified_non_claude(
     svc: &SessionService,
     to: &str,
     t3_dir: Option<&std::path::Path>,
+    urgency: crate::wake_inbox::MessageUrgency,
 ) -> bool {
     // The address can outlive a provider change. Only live bindings
     // identify recipients, including threads resumed under a new provider.
@@ -211,9 +212,8 @@ fn recipient_verified_non_claude(
             .is_ok_and(|run| verified_binding(&run.provider, &run.model));
     }
     if let Some(id) = to.strip_prefix("t3:") {
-        return t3_dir
-            .and_then(|dir| crate::t3_chat::thread_binding(dir, id))
-            .is_some_and(|(provider, model)| verified_binding(&provider, &model));
+        let mode = crate::wake_inbox::delivery_adapter::mailbox_mode(urgency);
+        return t3_dir.is_some_and(|dir| crate::t3_chat::thread_binding(dir, id, mode).is_some());
     }
     to.strip_prefix("orbis:").is_some_and(|id| {
         svc.get_thread(id)
@@ -309,7 +309,9 @@ fn handle_send(
         return error(403, "send_forbidden");
     }
     let t3_dir = live.and_then(|l| l.bridge_userdata.as_deref());
-    if ml_tainted && !recipient_verified_non_claude(svc, &req.to, t3_dir) {
+    let restricted = ml_tainted
+        || (!req.to.starts_with("delegate:") && thread_profile_ml_excluded(svc, &req.to));
+    if restricted && !recipient_verified_non_claude(svc, &req.to, t3_dir, req.urgency) {
         return match svc.wake_inbox().record_refused_message(
             &from,
             &req.to,
@@ -358,7 +360,7 @@ fn handle_send(
                 if msg.to.starts_with("t3:") {
                     crate::wake_inbox::delivery_adapter::dispatch(svc, live);
                 } else if msg.urgency == crate::wake_inbox::MessageUrgency::Urgent
-                    && (!msg.ml_tainted || recipient_verified_non_claude(svc, &msg.to, None)) {
+                    && (!restricted || recipient_verified_non_claude(svc, &msg.to, None, msg.urgency)) {
                     crate::wake_inbox::delivery_adapter::signal(&svc.wake_inbox(), web, msg, now);
                 }
             }
