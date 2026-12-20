@@ -52,11 +52,7 @@ pub(crate) fn open(dir: &Path) -> rusqlite::Result<Connection> {
     db.execute_batch("BEGIN")?;
     Ok(db)
 }
-/// Read only the active recipient's selected provider and model from one snapshot.
-pub(crate) fn thread_binding(dir: &Path, id: &str) -> Option<(String, String)> {
-    let db = open(dir).ok()?;
-    let sql = format!("SELECT t.payload_json {ACTIVE} AND t.thread_id=?1");
-    let raw: String = db.query_row(&sql, [id], |row| row.get(0)).ok()?;
+fn verified_binding_from_payload(raw: &str) -> Option<(String, String)> {
     // Preserve duplicate keys for strict validation, including the top-level instance.
     let payload = fw_core::json::parse_strict(raw.as_bytes(), Default::default()).ok()?;
     let selection = payload.get("modelSelection")?;
@@ -69,15 +65,18 @@ pub(crate) fn thread_binding(dir: &Path, id: &str) -> Option<(String, String)> {
         selection.get("provider"),
         selection.get("driverKind"),
     ].into_iter().flatten() {
-        // Each verified family has exactly one distinct allowed model. This accepts
-        // aliases (e.g. codex_2 and codex) but rejects any contradictory field.
         let value = field.as_str()?;
-        if !crate::wake_inbox::mailbox::verified_binding(value, model) {
-            return None;
-        }
+        if !crate::wake_inbox::mailbox::verified_binding(value, model) { return None; }
         provider.get_or_insert(value);
     }
     Some((provider?.to_owned(), model.to_owned()))
+}
+/// Read only the active recipient's selected provider and model from one snapshot.
+pub(crate) fn thread_binding(dir: &Path, id: &str) -> Option<(String, String)> {
+    let db = open(dir).ok()?;
+    let sql = format!("SELECT t.payload_json {ACTIVE} AND t.thread_id=?1");
+    let raw: String = db.query_row(&sql, [id], |row| row.get(0)).ok()?;
+    verified_binding_from_payload(&raw)
 }
 
 fn rows(db: &Connection, sql: &str, args: impl rusqlite::Params) -> rusqlite::Result<Vec<Value>> {
@@ -202,7 +201,17 @@ fn list(db: &Connection, offset: u32) -> rusqlite::Result<Value> {
         "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages
          WHERE rowid=?1",
     )?;
+    let mut binding_stmt = db.prepare(
+        "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+    )?;
     for thread in &mut threads {
+        if let Some(id) = thread["id"].as_str()
+            && let Ok(raw) = binding_stmt.query_row([id], |row| row.get::<_, String>(0))
+            && let Some((provider, model)) = verified_binding_from_payload(&raw)
+        {
+            thread["provider"] = Value::String(provider);
+            thread["model"] = Value::String(model);
+        }
         redact_field(&mut thread["title"], MAX_TITLE_CHARS);
         redact_field(&mut thread["project"], MAX_TITLE_CHARS);
         redact_field(&mut thread["preview"], PREVIEW_CHARS);

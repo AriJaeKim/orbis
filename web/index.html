@@ -19133,6 +19133,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <details class="setting-group fw-monitor" id="prWatchPanel"><summary class="setting-group-label">PR Watch &amp; CI Logs</summary></details>
           <details class="setting-group fw-monitor" id="xWatchPanel"><summary class="setting-group-label">Account Watch</summary></details>
           <details class="setting-group fw-monitor" id="turnEventsPanel"><summary class="setting-group-label">Turn Events</summary></details>
+          <details class="setting-group fw-monitor" id="contextLifecyclePanel"><summary class="setting-group-label">Context Lifecycle &amp; Clear/Restore</summary></details>
+          <details class="setting-group fw-monitor" id="threadMailboxPanel"><summary class="setting-group-label">Thread Mailbox</summary></details>
           <div class="setting-group"
             data-settings-subtitle="Default model for text generation.">
             <div class="setting-group-label">Default Text-Gen / Local Model</div>
@@ -21680,6 +21682,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="/assets/pr_watch_panel.js"></script>
 <script src="/assets/x_watch_panel.js"></script>
 <script src="/assets/turn_events_panel.js"></script>
+<script src="/assets/context_lifecycle_panel.js"></script>
+<script src="/assets/thread_mailbox_panel.js"></script>
 <script id="fwReviewProcessScript" src="/assets/review_process_ui.js"></script>
 <script id="fwMcpServersScript" src="/assets/mcp_servers_panel.js"></script>
 <script>
@@ -69094,6 +69098,38 @@ function fwRecentWork(host, work) {
     localThreadsCache.set(key, list.slice(-100));
     const thr = (allThreads || []).find((t) => String(t && (t.thread_id || t.id) || "") === key);
     if (thr && content) thr.snippet = String(content).slice(0, 120);
+  };
+  window.__fwApplyClearedThread = function applyClearedThread(tid, cleared) {
+    const thread = cleared && cleared.thread && typeof cleared.thread === "object" ? cleared.thread : cleared;
+    const key = String(tid || thread?.id || "");
+    if (!key) return;
+    const msgs = Array.isArray(thread?.messages) ? thread.messages
+      : Array.isArray(cleared?.messages) ? cleared.messages : [];
+    fwSyncThreadCache(localThreadsCache, key, msgs);
+    budgetConfirmedHistory(key);
+    if (key === MAIN_CONSOLE_ID) window.__fwSavedMainConsoleHtml = "";
+    if (Array.isArray(thread?.clear_events) && thread.clear_events.length > 0) {
+      const lastClear = thread.clear_events[thread.clear_events.length - 1];
+      const marker = String(lastClear?.handoff_message_id || lastClear?.cleared_at || thread.clear_events.length);
+      (window.__fwThreadClearEpoch = window.__fwThreadClearEpoch || new Map()).set(key, marker);
+    }
+    const thr = (allThreads || []).find((t) => String(t && (t.thread_id || t.id) || "") === key);
+    if (thr) {
+      thr.messages = msgs;
+      if (Array.isArray(thread?.clear_events)) thr.clear_events = thread.clear_events;
+      const lastMsg = msgs.at(-1);
+      thr.snippet = lastMsg?.content ? String(lastMsg.content).slice(0, 120) : "";
+      thr.preview = thr.snippet;
+    }
+    if (String(activeThreadId || "") === key) {
+      if (typeof loadThread !== "undefined" && loadThread?._abort) {
+        try { loadThread._abort.abort("cleared"); } catch (_) {}
+        loadThread._abort = null;
+      }
+      window.chatContext?.select(thread || {});
+      renderConversation(key, thread || {}, msgs, [], false, thread?.traces, null, { keepDelegates: true });
+      if (key === MAIN_CONSOLE_ID && typeof renderMainConsoleLiveFeed === "function") renderMainConsoleLiveFeed();
+    }
   };
 
   async function ensureConversationThread(promptText, pendingRow, afterPaint, hasAttachments, displayText) {

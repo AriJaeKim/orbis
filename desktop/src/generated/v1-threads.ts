@@ -31,6 +31,10 @@ export type BookmarkRestoreState = {
 };
 export type BookmarkSaveSource = "manual" | "external_hook";
 export type BookmarkSource = "manual" | "auto_compact" | "auto_clear" | "pre_failover" | "external_hook";
+export type ClearThreadBody = {
+  expected_last_message_id: string;
+  handoff_summary: string;
+};
 export type DependencyKind = "child_delegate" | "runtime_request" | "pr_watch";
 export type DependencyStatus = "pending" | "delivered" | "consumed" | "cancelled" | "lost";
 export type SettlementState = "settled" | "waiting_for_dependencies" | "waiting_for_input";
@@ -146,6 +150,7 @@ export type T3ThreadSummary = {
   preview: string | null;
   project: string | null;
   project_id: string | null;
+  provider?: string | null;
   recent_outputs: Array<T3RecentOutput>;
   source: "t3";
   starred?: boolean | null;
@@ -259,6 +264,10 @@ export type ThreadBookmarkSaveResponse = {
   paths: BookmarkPaths;
   schema_version: number;
   thread_key: string;
+};
+export type ThreadClearResponse = {
+  schema_version: number;
+  thread: ThreadRecord;
 };
 export type ThreadInterruptRequest = {
   expected_prompt_id?: string;
@@ -449,6 +458,8 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
       return request("GET", V1_ROUTES.getThreadsIdBookmark.replace("{id}", threadKey(id))); },
     async postThreadsIdBookmark<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", V1_ROUTES.postThreadsIdBookmark.replace("{id}", threadKey(id))); },
+    async postThreadsIdClear<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postThreadsIdClear, id)); },
     async getThreadsIdHealth<T>(request: Request<"GET", string, T>, id: string) {
       return request("GET", V1_ROUTES.getThreadsIdHealth.replace("{id}", threadKey(id))); },
     async postThreadsIdInterrupt<T>(request: Request<"POST", string, T>, id: string) {

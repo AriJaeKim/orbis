@@ -1,5 +1,18 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
+export type AuthInitRequest = {
+  password: string;
+  username: string;
+};
+export type AuthInitResponse = {
+  enabled: boolean;
+  recovery_codes: Array<string>;
+};
+export type AuthStatus = {
+  authenticated: boolean;
+  enabled: boolean;
+  lockout_remaining_s: number;
+};
 export type ClientHealth = {
   checked: number;
   client: string;
@@ -117,6 +130,17 @@ export type HookRepairRequest = {
   apply?: boolean;
 };
 export type Issue = "ephemeral_worktree" | "outside_canonical" | "missing";
+export type LoginRequest = {
+  password: string;
+  stay_logged_in?: boolean;
+  username: string;
+};
+export type PaceModel = {
+  burn_mode: boolean;
+  model: string;
+  provider: string;
+  tier: string;
+};
 export type PairingApproveRequest = {
   grant_id: string;
   remember?: boolean | null;
@@ -155,6 +179,53 @@ export type PairingSessions = {
   pending: Array<PairingGrant>;
   sessions: Array<PairingSession>;
 };
+export type Provider = {
+  auth_mode?: string | null;
+  display_name?: string | null;
+  enabled?: boolean | null;
+  [key: string]: unknown;
+};
+export type ProviderAuth = {
+  auth_method?: string | null;
+  auth_ready: boolean;
+  authenticated?: boolean | null;
+  enabled: boolean;
+  endpoint?: string | null;
+  installed?: boolean | null;
+  status: string;
+};
+export type ProviderAuthResponse = {
+  ok: boolean;
+  providers: Record<string, ProviderAuth>;
+  schema_version: number;
+};
+export type ProviderPacingMode = "auto" | "normal" | "catch_up" | "slow" | "burn" | "hold" | "never_hold" | "never_hold_slow";
+export type ProviderPacingRequest = {
+  mode: ProviderPacingMode;
+  provider_id: string;
+};
+export type ProviderPacingResponse = {
+  provider_pacing_modes: Record<string, string>;
+};
+export type ProviderRegistry = {
+  anthropic?: Provider | null;
+  antigravity?: Provider | null;
+  claude?: Provider | null;
+  codex?: Provider | null;
+  gemini?: Provider | null;
+  openai?: Provider | null;
+  [key: string]: unknown;
+};
+export type ProviderSettings = {
+  always_active?: boolean | null;
+  burn_mode?: boolean | null;
+  daily_cu_cap?: number | null;
+  step_down_enabled?: boolean | null;
+};
+export type ProvidersResponse = {
+  providers: ProviderRegistry;
+  schema_version: number;
+};
 export type RepairChange = {
   client: string;
   event: string;
@@ -178,6 +249,9 @@ export type RepairReport = {
   unrepairable: Array<Unrepairable>;
 };
 export type Scope = "host" | "t3_provider";
+export type SessionResponse = {
+  authenticated: boolean;
+};
 export type Unrepairable = {
   client: string;
   event: string;

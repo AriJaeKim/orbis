@@ -221,3 +221,45 @@ fn t3_handoff_deleted_source_is_stopped_but_missing_is_unknown() {
     assert_eq!(transfer::stop(&live, "mcp:launch:2"), Some(()));
     assert_eq!(transfer::stop(&live, "absent"), None);
 }
+
+#[test]
+fn list_emits_verified_provider_only_for_verified_non_claude_t3_threads() {
+    let db = list_fixture();
+    for (id, payload) in [
+        (
+            "t3-neon",
+            r#"{"modelSelection":{"provider":"antigravity","model":"gemini-4-neon"}}"#,
+        ),
+        (
+            "t3-claude",
+            r#"{"modelSelection":{"provider":"claudeAgent","model":"claude-opus-5-5"}}"#,
+        ),
+        (
+            "t3-conflict",
+            r#"{"providerInstanceId":"claudeAgent","modelSelection":{"provider":"codex","model":"gpt-6.3-astra"}}"#,
+        ),
+    ] {
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_threads
+             VALUES(?1,'T','p','2026-12-16T00:00:00Z',?2,NULL,NULL)",
+            params![id, payload],
+        )
+        .unwrap();
+    }
+    let listed = list(&db, 0).unwrap();
+    let by_id = |target: &str| {
+        listed["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == target)
+            .unwrap()
+            .clone()
+    };
+    let neon = by_id("t3-neon");
+    assert_eq!(neon["provider"], "antigravity");
+    assert_eq!(neon["model"], "gemini-4-neon");
+    assert!(by_id("t3-claude").get("provider").is_none());
+    assert!(by_id("t3-conflict").get("provider").is_none());
+    assert!(by_id("mcp:launch:2").get("provider").is_none());
+}
