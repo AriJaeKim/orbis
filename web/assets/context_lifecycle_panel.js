@@ -26,7 +26,7 @@
       method, credentials: "same-origin", cache: "no-store", redirect: "error", headers, body,
     });
     const data = await res.json().catch(() => null);
-    if (!res.ok || !data || typeof data !== "object" || data.error) {
+    if (!res.ok || !isObj(data) || data.error) {
       const msg = data?.error?.message || data?.error?.code || data?.error || "Invalid daemon response";
       throw Object.assign(new Error("HTTP " + res.status + " · " + msg), {status: res.status, data});
     }
@@ -72,9 +72,7 @@
   }
   function fieldWrap(labelText, control, fieldName) {
     const label = el("label", labelText), tag = el("span", "", "setting-desc");
-    if (fieldName) label.dataset.field = fieldName;
-    label.append(" ", tag, control);
-    return {label, tag, control};
+    if (fieldName) label.dataset.field = fieldName; label.append(" ", tag, control); return {label, tag, control};
   }
   function makeForm(fields, ...tail) {
     const form = el("form");
@@ -86,6 +84,9 @@
   const fmtPct = v => v == null ? "—" : v + "%";
   const fmtCount = v => v == null ? "—" : String(v);
   const isObj = v => Boolean(v && typeof v === "object" && !Array.isArray(v));
+  const validProfile = (p, k) => isObj(p) && p.thread_key === k && isObj(p.overrides) && isObj(p.effective_policy);
+  const validHealth = (h, k) => isObj(h) && h.thread_key === k;
+  const validBookmark = (b, k) => isObj(b) && b.thread_key === k && (b.bookmark == null || isObj(b.bookmark));
   const splitList = raw => String(raw || "").split(/\r?\n|,/).map(s => s.trim()).filter(Boolean);
   const readTri = sel => sel.value === "true" ? true : sel.value === "false" ? false : null;
   const setTri = (sel, v) => { sel.value = v === true ? "true" : v === false ? "false" : ""; };
@@ -223,10 +224,7 @@
       clearNote, clearForm, restoreForm, restorePromptBox,
     );
     content.append(keyForm, healthSection, profileSection, evalSection, actionSection);
-    function clearRestorePrompt() {
-      restorePromptBox.textContent = "";
-      copyPromptBtn.disabled = true;
-    }
+    const clearRestorePrompt = () => { restorePromptBox.textContent = ""; copyPromptBtn.disabled = true; };
     const isConflict = err => {
       const msg = String(err?.message || "");
       return err?.status === 409 || /\b409\b/.test(msg) || msg.includes("invalid_effective_policy");
@@ -247,9 +245,7 @@
       const targetKey = current.key; profileError.hidden = true;
       try {
         const saved = await request(v1Route("patchThreadsIdProfile", targetKey), "PATCH", {overrides});
-        if (!saved || saved.thread_key !== targetKey || !isObj(saved.overrides) || !isObj(saved.effective_policy)) {
-          throw new Error("Invalid daemon profile response");
-        }
+        if (!validProfile(saved, targetKey)) throw new Error("Invalid daemon profile response");
         dirtyProfile.clear();
         if (recovering) { await loadAll({reset: true, fromForm: true}); return prefix + targetKey; }
         renderProfile(saved); await refreshHealth(saved);
@@ -349,7 +345,9 @@
       bookmarkPreview.textContent = data.markdown_preview || bm.summary || "";
     }
     async function refreshHealth(profile = latestProfile) {
-      const health = await request(v1Route("getThreadsIdHealth", current.key)); renderHealth(health, profile); return health;
+      const targetKey = current.key, health = await request(v1Route("getThreadsIdHealth", targetKey));
+      if (!validHealth(health, targetKey)) throw new Error("Invalid daemon health response");
+      renderHealth(health, profile); return health;
     }
     async function loadAll({reset = false, fromForm = false} = {}) {
       const liveActive = activeThreadId();
@@ -376,6 +374,8 @@
         ]);
         if (seq !== loadSeq) return "Superseded load for " + targetKey;
         if (!fromForm && activeThreadId() !== liveActive) return loadAll({reset: true});
+        if (!validProfile(profile, targetKey) || !validHealth(health, targetKey) || !validBookmark(bookmark, targetKey))
+          throw new Error("Invalid daemon lifecycle response");
         renderProfile(profile, {preserveDirty: preserveDrafts});
         renderHealth(health, profile);
         renderBookmark(bookmark, {skipRestoreSha: preserveDrafts && dirty.restore});
@@ -423,6 +423,7 @@
         cache_state: evalCache.value || "unknown", cache_ttl_seconds: null,
         bookmark_unavailable: evalUnavailable.checked, task_handoff_complete: evalHandoff.checked,
       });
+      if (typeof res.decision !== "string" || !res.decision.trim()) throw new Error("Invalid daemon evaluate response");
       const cost = res.cost_comparison || {};
       const reasons = Array.isArray(res.reason_codes) && res.reason_codes.length
         ? res.reason_codes.join(", ") : "none";
@@ -466,7 +467,7 @@
         expected_last_message_id: expectedLast, handoff_summary: handoff,
       });
       if (!isObj(cleared?.thread) || cleared.thread.id !== current.nativeId) throw new Error("Invalid daemon clear response");
-      clearLastMsg.value = clearHandoff.value = ""; dirty.clear = false;
+      clearRestorePrompt(); clearLastMsg.value = clearHandoff.value = ""; dirty.clear = false;
       await loadAll({reset: false, fromForm: true});
       return "Cleared " + targetKey;
     });
@@ -478,7 +479,7 @@
       catch (err) { clearRestorePrompt(); throw err; }
       const bm = bundle?.bookmark, nextSha = bundle?.content_sha256 || bm?.content_sha256;
       if (!isObj(bm) || bundle.thread_key !== current.key || typeof nextSha !== "string" || !nextSha.trim()
-          || typeof bundle.restore_prompt !== "string" || !bundle.restore_prompt.trim()) {
+          || (sha && nextSha !== sha) || typeof bundle.restore_prompt !== "string" || !bundle.restore_prompt.trim()) {
         clearRestorePrompt(); throw new Error("Invalid daemon restore response");
       }
       dirty.restore = false;
