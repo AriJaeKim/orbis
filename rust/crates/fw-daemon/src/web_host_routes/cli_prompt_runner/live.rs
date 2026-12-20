@@ -160,7 +160,7 @@ impl Session {
         store: &PromptTraceStore,
         started: Instant,
         handoff: &mut dyn FnMut(),
-        image_base: Option<PathBuf>,
+        outputs: generated_media::Outputs,
     ) -> Result<PromptExecutionOutput, PromptError> {
         let process = child.child_mut();
         let stdin = process.stdin.take().ok_or_else(failed)?;
@@ -198,7 +198,7 @@ impl Session {
             let _ = events.send(None);
         });
         self.exchange(
-            runner, request, prompt, store, started, handoff, image_base, writes, incoming,
+            runner, request, prompt, store, started, handoff, outputs, writes, incoming,
         )
     }
 
@@ -211,7 +211,7 @@ impl Session {
         store: &PromptTraceStore,
         started: Instant,
         handoff: &mut dyn FnMut(),
-        image_base: Option<PathBuf>,
+        outputs: generated_media::Outputs,
         writes: mpsc::SyncSender<Value>,
         incoming: mpsc::Receiver<Option<Value>>,
     ) -> Result<PromptExecutionOutput, PromptError> {
@@ -445,10 +445,7 @@ impl Session {
         } else {
             Ok(secrets::redact_string(reply.trim()))
         };
-        let reply = match (image_base, runner.media_state.as_deref()) {
-            (Some(base), Some(state)) => generated_media::merge(parsed, &images, &base, state)?,
-            _ => parsed?,
-        };
+        let reply = outputs.merge(parsed, &images, runner.media_state.as_deref())?;
         if let Some(actual) = model.as_deref() {
             usage["model"] = json!(actual);
         }

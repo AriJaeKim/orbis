@@ -252,13 +252,18 @@ pub(crate) fn bytes_match_ext(ext: &str, b: &[u8]) -> bool {
 
 /// Maximum aggregate bytes retained in the uploads directory.
 pub(crate) const MAX_UPLOADS_DIR_BYTES: u64 = 128 * 1024 * 1024;
-/// Uploaded files older than this are evicted before accepting a new upload.
+/// Only unreferenced uploads older than this are eligible for eviction.
 pub(crate) const UPLOAD_TTL_SECS: u64 = 24 * 60 * 60;
 /// Prefix of every daemon-issued upload id / file name.
 pub(crate) const UPLOAD_ID_PREFIX: &str = "att-";
 
-/// Evict expired daemon-issued uploads and return the remaining aggregate size in bytes.
-pub(super) fn evict_and_measure_uploads(dir: &Path) -> io::Result<u64> {
+mod retention;
+pub(crate) use retention::expire_uploads;
+
+/// Only sweep with a snapshot of thread references. Other writers still charge
+/// every byte against the cap, even when the store is unavailable.
+fn evict_and_measure_uploads(dir: &Path, store: Option<&ThreadStore>, keep: &[Value]) -> io::Result<u64> {
+    let mut candidates = std::collections::HashMap::new();
     let ttl = std::time::Duration::from_secs(UPLOAD_TTL_SECS);
     let now = std::time::SystemTime::now();
     let mut total = 0u64;
@@ -279,10 +284,18 @@ pub(super) fn evict_and_measure_uploads(dir: &Path) -> io::Result<u64> {
             .ok()
             .and_then(|m| now.duration_since(m).ok())
             .is_some_and(|age| age > ttl);
-        if expired && std::fs::remove_file(entry.path()).is_ok() {
-            continue;
+        if expired && store.is_some() && let Some(id) = name.to_str() {
+            candidates.insert(id.to_owned(), meta.len());
         }
         total = total.saturating_add(meta.len());
+    }
+    if let Some(store) = store && !candidates.is_empty() {
+        retention::exclude_references(store, keep, &mut candidates)?;
+        for (id, size) in candidates {
+            if std::fs::remove_file(dir.join(id)).is_ok() {
+                total = total.saturating_sub(size);
+            }
+        }
     }
     Ok(total)
 }
@@ -321,7 +334,7 @@ impl<'a> UploadBatch<'a> {
             }
         })?;
         let guard = UPLOAD_WRITER.lock().unwrap_or_else(|e| e.into_inner());
-        let used = evict_and_measure_uploads(uploads_dir)
+        let used = evict_and_measure_uploads(uploads_dir, None, &[])
             .map_err(|e| ImageAttachmentError::Io(e.to_string()))?;
         Ok(Self {
             dir: uploads_dir,

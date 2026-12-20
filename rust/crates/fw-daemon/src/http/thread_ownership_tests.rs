@@ -578,10 +578,21 @@ fn offline_image_rejects_corrupt_data_and_live_denials_and_expires_removed_refer
     let snapshot_now = || own(dir, Some(&live), "t", ThreadPatch::default(), None).unwrap();
     snapshot_now();
     let source = dir.join("attachments/photo.gif");
-    std::fs::write(&source, b"not a gif").unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _lock = std::fs::File::options().write(true).share_mode(0).open(&source).unwrap();
+        snapshot_now();
+        assert_eq!(offline_asset(&svc, "photo", Some(dir)).body, RASTER);
+    }
+    std::fs::write(&source, b"GIF").unwrap();
+    snapshot_now();
+    assert_eq!(offline_asset(&svc, "photo", Some(dir)).body, RASTER);
+    assert_eq!(offline_asset(&svc, "photo", None).body, RASTER);
+    std::fs::write(&source, b"not a gif at all").unwrap();
     assert_eq!(offline_asset(&svc, "photo", Some(dir)).status, 415);
-    std::fs::write(&source, b"GIF87alive").unwrap();
-    assert_eq!(offline_asset(&svc, "photo", Some(dir)).body, b"GIF87alive");
+    std::fs::write(&source, b"GIF87alive123").unwrap();
+    assert_eq!(offline_asset(&svc, "photo", Some(dir)).body, b"GIF87alive123");
     std::fs::remove_file(&source).unwrap();
     assert_eq!(offline_asset(&svc, "photo", Some(dir)).body, RASTER);
     snapshot_now();
@@ -644,6 +655,7 @@ fn recovery_backfills_missing_media_without_journaling_binary_content() {
     stage(dir, Some(bytes), prepared).unwrap();
     storage::atomic(&dir.join("projects.json"), bytes, None).unwrap();
     recover_appointment(dir).unwrap();
+    assert!(links(dir).unwrap()["t"].get("_saved_images").is_none());
     assert!(!archive_path(dir).exists());
     assert_eq!(offline_asset(&svc, "photo", None).status, 503);
     let page = t3_chat::history::RecentPage::parse("").unwrap();

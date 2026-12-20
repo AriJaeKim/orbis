@@ -266,7 +266,11 @@ pub(super) fn respond_session(
                                     let content: String = text.chars().take(768).collect();
                                     let truncated = content.len() < text.len();
                                     msg["content"] = json!(content);
-                                    msg.as_object_mut().unwrap().remove("metadata");
+                                    if let Some(metadata) = msg.as_object_mut().unwrap().remove("metadata")
+                                        && let Some(ids) = metadata["upload_ids"].as_array()
+                                    {
+                                        msg["metadata"] = json!({"upload_ids": ids});
+                                    }
                                     body["preview"] = json!(true);
                                     body["content_truncated"] = json!(truncated);
                                 }

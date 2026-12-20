@@ -341,7 +341,7 @@ pub(super) fn append_prompt_with_metadata(
 pub(super) fn prompt_message(role: &str, content: &str) -> NewMessage {
     let clean = fw_core::secrets::redact_rule(content);
     let truncated = clean.len() > MAX_MESSAGE_CONTENT_BYTES;
-    let bounded = if role == "assistant" {
+    let bounded = if matches!(role, "assistant" | "user") {
         generated_media::bounded_content(clean)
     } else {
         truncate_utf8_bytes(&clean, MAX_MESSAGE_CONTENT_BYTES).to_owned()

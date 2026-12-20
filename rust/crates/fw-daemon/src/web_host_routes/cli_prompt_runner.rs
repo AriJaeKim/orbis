@@ -283,7 +283,7 @@ impl CliPromptRunner for StdCliPromptRunner {
         if thread_prompt_interrupted() {
             return Err(PromptError::InvalidInput("prompt_interrupted".into()));
         }
-        let _private_home = auth.as_ref().map(|a| a.configure(&mut cmd)).transpose()
+        let private_home = auth.as_ref().map(|a| a.configure(&mut cmd)).transpose().map(Option::flatten)
             .map_err(|_| PromptError::Unavailable("provider_home_unavailable".into()))?;
         // API profiles run with a private CODEX_HOME set by profile.configure.
         let image_base = if stream_json && program == "codex" {
@@ -295,6 +295,9 @@ impl CliPromptRunner for StdCliPromptRunner {
         } else {
             None
         };
+        let outputs = generated_media::Outputs::new(
+            program, image_base, private_home.as_ref().map(|h| h.path()),
+        );
         let mut child = match ChildGuard::spawn_in_tree(&mut cmd) {
             Ok(child) => child,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -349,7 +352,7 @@ impl CliPromptRunner for StdCliPromptRunner {
         ).with_execution(route));
 
         if let (Some(session), Some(prompt), Some(store)) = (live, live_prompt, effective_trace) {
-            return session.run(self, &mut child, request, prompt, store, started, handoff, image_base);
+            return session.run(self, &mut child, request, prompt, store, started, handoff, outputs);
         }
         let input = if let Some(prompt) = stdin_prompt {
             Some(write_input(child.child_mut().stdin.take(), prompt, handoff)?)
@@ -613,11 +616,7 @@ impl CliPromptRunner for StdCliPromptRunner {
         let reply = if stream_json {
             let counters = api_key.is_some().then_some(&mut api_usage);
             let parsed = extract_cli_stream_reply_with_usage(&raw_out, counters);
-            let parsed = if let (Some(base), Some(state)) = (image_base, self.media_state.as_deref()) {
-                super::generated_media::merge(parsed, &images, &base, state)
-            } else {
-                parsed
-            };
+            let parsed = outputs.merge(parsed, &images, self.media_state.as_deref());
             match parsed {
                 Ok(text) => text,
                 Err(_) if api_key.is_some() => {
@@ -638,14 +637,18 @@ impl CliPromptRunner for StdCliPromptRunner {
                     return Err(err);
                 }
             }
-        } else if is_agy_json {
-            parse_agy_json_reply(&raw_out)?
         } else {
-            let redacted = secrets::redact_string(raw_out.trim());
-            if redacted.is_empty() {
-                return Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()));
-            }
-            redacted
+            let parsed = if is_agy_json {
+                parse_agy_json_reply(&raw_out)
+            } else {
+                let redacted = secrets::redact_string(raw_out.trim());
+                if redacted.is_empty() {
+                    Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()))
+                } else {
+                    Ok(redacted)
+                }
+            };
+            outputs.merge(parsed, &images, self.media_state.as_deref())?
         };
         let reply = match api_key {
             Some(key) => reply.replace(key.expose(), secrets::REDACTED),

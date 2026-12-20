@@ -280,7 +280,7 @@ fn bounded_reply_preserves_crossing_link_and_skips_unmanaged_targets() {
     assert_eq!(message.content.matches("![").count(), 2);
     assert_eq!(
         prompt_message("user", &raw).content,
-        raw[..MAX_MESSAGE_CONTENT_BYTES]
+        message.content
     );
     let short = format!("{first}\n{second}");
     assert_eq!(prompt_message("assistant", &short).content, short);
@@ -298,4 +298,41 @@ fn persisted_images_stay_outside_truncated_code_fence() {
             .content
             .ends_with("\n```\n\n![result](media/plot.png)")
     );
+}
+
+#[test]
+fn private_outputs_survive_home_cleanup_without_importing_invalid_or_deep_files() {
+    let temp = storage::tests::TempDir::new("private-outputs");
+    let state = temp.path();
+    for (program, leaf, ext, bytes) in [
+        ("agy", ".gemini/antigravity/brain", "jpeg", &b"\xff\xd8\xff\xe0jpeg"[..]),
+        ("gemini", ".gemini/antigravity-cli/brain", "gif", b"GIF89a123456"),
+        ("codex", "generated_images", "webp", b"RIFF1234WEBP"),
+    ] {
+        let home = crate::t3_provider::PrivateHome::create(state, if program == "codex" { "codex" } else { "gemini" }).unwrap();
+        let dir = home.path().join(leaf);
+        let nested = dir.join("a/b/c");
+        std::fs::create_dir_all(nested.join("d")).unwrap();
+        let src = nested.join(format!("shot.{ext}"));
+        std::fs::write(&src, bytes).unwrap();
+        std::fs::write(dir.join("spoof.png"), bytes).unwrap();
+        std::fs::write(nested.join("d/deep.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let outputs = Outputs::new(program, None, Some(home.path()));
+        let reply = outputs.merge(Ok(format!("![shot]({})", src.display())), &[], Some(state)).unwrap();
+        drop(home);
+        assert!(!src.exists());
+        let url = reply.strip_prefix("![shot](").unwrap().strip_suffix(')').unwrap();
+        assert!(url.ends_with(ext));
+        assert_eq!(fetch(state, url), bytes);
+    }
+}
+
+#[test]
+fn long_user_prompts_keep_complete_managed_uploads() {
+    let link = "![Attached image](/v1/uploads/att-one.png)";
+    let text = format!("{}\n\n{link}", "a ".repeat(MAX_MESSAGE_CONTENT_BYTES));
+    for stored in [prompt_message("user", &text).content, super::super::passive_thread_log::stored_text(&text)] {
+        assert!(stored.len() <= MAX_MESSAGE_CONTENT_BYTES);
+        assert!(stored.ends_with(link));
+    }
 }

@@ -197,6 +197,12 @@ pub(super) fn respond_preflighted(
     if let Some(action) = res.local_llm_action() {
         return respond_local_llm(action, head, web_host, live_services, token);
     }
+    if matches!(res, Resource::Attachments | Resource::Transcribe | Resource::DeviceScreenshot(_) | Resource::PreviewScreenshot)
+        && let Some(dir) = web_host.and_then(|web| web.uploads_dir.as_deref())
+        && let Some(svc) = sessions
+    {
+        crate::web_host_routes::expire_uploads(dir, &svc.thread_store(), &[]);
+    }
     if let Some(response) = interaction_routes::respond(
         res, head, web_host, effective_daemon_dir, preview_sessions, clarify_backend, now,
     ) {

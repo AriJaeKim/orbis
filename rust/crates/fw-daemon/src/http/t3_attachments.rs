@@ -32,10 +32,10 @@ pub(super) fn respond(
     }
     let (mime, body) = match live_image(id, userdata) {
         Ok(Some(image)) => image,
-        Err(response) => return response,
-        Ok(None) => match sessions.and_then(|svc| super::thread_ownership::saved_image(svc, id)) {
+        Err(response) if response.status != 503 => return response,
+        missing => match sessions.and_then(|svc| super::thread_ownership::saved_image(svc, id)) {
             Some(image) => image,
-            None if userdata.is_none() => return error(503, "t3_state_unavailable"),
+            None if userdata.is_none() || missing.is_err() => return unavailable(),
             None => return error(404, "t3_attachment_not_found"),
         },
     };
@@ -52,77 +52,79 @@ struct LiveImage {
     len: u64,
 }
 
-/// Only an absent source allows a local copy. A rejected live file is authoritative.
+fn unavailable() -> Response {
+    error(503, "t3_state_unavailable")
+}
+
+fn io_error(err: std::io::Error) -> Response {
+    if err.kind() == std::io::ErrorKind::InvalidData {
+        error(403, "media_denied")
+    } else {
+        unavailable()
+    }
+}
+
+// Probe each candidate before choosing an extension. Never follow a redirect,
+// and never treat an incomplete header as a permanent rejection.
 fn open_image(id: &str, userdata: Option<&Path>) -> Result<Option<LiveImage>, Response> {
+    use std::io::{Read, Seek};
     if !crate::t3_chat::attachment_id(id) {
         return Err(error(400, "invalid_id"));
     }
     let Some(dir) = userdata.map(|dir| dir.join(ATTACHMENTS_DIR)) else {
         return Ok(None);
     };
-    if storage::verify_local_path(&dir, false).is_err() || storage::verify_dir_no_reparse(&dir).is_err() {
-        return Err(error(503, "t3_state_unavailable"));
-    }
-    let mut found = None;
+    storage::verify_local_path(&dir, false).map_err(io_error)?;
+    storage::verify_dir_no_reparse(&dir).map_err(io_error)?;
+    let mut mismatch = false;
+    let mut incomplete = false;
     for (ext, mime) in IMAGE_EXTENSIONS {
-        let path = dir.join(format!("{id}.{ext}"));
-        match storage::regular_exists_no_follow(&path) {
-            Ok(false) => {}
-            Ok(true) => {
-                found = Some((path, mime));
-                break;
-            }
-            Err(_) => return Err(error(403, "media_denied")),
+        let name = format!("{id}.{ext}");
+        if !storage::regular_exists_no_follow(&dir.join(&name)).map_err(io_error)? {
+            continue;
         }
+        let root = dir.canonicalize().map_err(io_error)?;
+        let path = dir.join(name).canonicalize().map_err(io_error)?;
+        if path.parent() != Some(root.as_path()) {
+            return Err(error(403, "media_denied"));
+        }
+        let mut file = storage::open_local_file(&path).map_err(io_error)?;
+        let len = file.metadata().map_err(io_error)?.len();
+        if len > MAX_LOCAL_MEDIA_BYTES as u64 {
+            return Err(error(413, "media_too_large"));
+        }
+        let mut header = [0; 12];
+        if len < header.len() as u64 || file.read_exact(&mut header).is_err() {
+            incomplete = true;
+            continue;
+        }
+        if image_mime_from_bytes(&header) != Some(mime) {
+            mismatch = true;
+            continue;
+        }
+        file.rewind().map_err(io_error)?;
+        return Ok(Some(LiveImage { mime, file, len }));
     }
-    let Some((path, mime)) = found else {
-        return Ok(None);
-    };
-    // Open the canonical path so the post-open path check compares like with like.
-    let Some(path) = std::fs::canonicalize(&dir)
-        .ok()
-        .zip(std::fs::canonicalize(&path).ok())
-        .filter(|(root, target)| target.parent() == Some(root.as_path()))
-        .map(|(_, target)| target)
-    else {
-        return Err(error(403, "media_denied"));
-    };
-    let Ok(file) = storage::open_local_file(&path) else {
-        return Err(error(403, "media_denied"));
-    };
-    let len = file.metadata().map_err(|_| error(413, "media_too_large"))?.len();
-    if len > MAX_LOCAL_MEDIA_BYTES as u64 {
-        return Err(error(413, "media_too_large"));
+    if incomplete {
+        Err(unavailable())
+    } else if mismatch {
+        Err(error(415, "unsupported_media_type"))
+    } else {
+        Ok(None)
     }
-    Ok(Some(LiveImage { mime, file, len }))
 }
 
-/// A projected attachment may arrive after the message. Probe its signature only,
-/// without buffering denied, incomplete or over-budget images on every poll.
 pub(super) fn ready_for_archive(id: &str, userdata: &Path, remaining: u64) -> bool {
-    use std::io::Read;
-    let Ok(Some(LiveImage { mime, mut file, len })) = open_image(id, Some(userdata)) else {
-        return false;
-    };
-    if len > remaining {
-        return false;
-    }
-    // The longest supported signature is RIFF + size + WEBP.
-    let mut header = [0_u8; 12];
-    let n = header.len().min(len as usize);
-    file.read_exact(&mut header[..n]).is_ok() && image_mime_from_bytes(&header[..n]) == Some(mime)
+    matches!(open_image(id, Some(userdata)), Ok(Some(image)) if image.len <= remaining)
 }
 
 pub(super) fn live_image(id: &str, userdata: Option<&Path>) -> Result<Option<Image>, Response> {
-    let Some(LiveImage { mime, file, .. }) = open_image(id, userdata)? else {
+    let Some(LiveImage { mime, file, len }) = open_image(id, userdata)? else {
         return Ok(None);
     };
-    let Ok(body) = storage::read_bounded(file, MAX_LOCAL_MEDIA_BYTES) else {
-        return Err(error(413, "media_too_large"));
-    };
-    // The extension only picks a candidate. The bytes must agree with it.
-    if image_mime_from_bytes(&body) != Some(mime) {
-        return Err(error(415, "unsupported_media_type"));
+    let body = storage::read_bounded(file, MAX_LOCAL_MEDIA_BYTES).map_err(|_| unavailable())?;
+    if body.len() as u64 != len || image_mime_from_bytes(&body) != Some(mime) {
+        return Err(unavailable());
     }
     Ok(Some((mime, body)))
 }
@@ -178,6 +180,11 @@ mod tests {
         fs::create_dir(&redirected).unwrap();
         let _dir_link = RedirectGuard::new(redirected.join(ATTACHMENTS_DIR), &attachments);
 
+        fs::write(attachments.join("partial.png"), &PNG[..8]).unwrap();
+        assert_eq!(get(&url("partial"), Some(dir.path())).status, 503);
+        fs::write(attachments.join("mixed.png"), b"invalid raster").unwrap();
+        fs::write(attachments.join("mixed.gif"), b"GIF89a123456").unwrap();
+        assert_eq!(get(&url("mixed"), Some(dir.path())).body, b"GIF89a123456");
         let ok = get(&url("thread-1-img"), Some(dir.path()));
         assert_eq!(ok.status, 200);
         assert_eq!(ok.body, PNG);
@@ -204,7 +211,7 @@ mod tests {
             assert_eq!(get(&path, Some(dir.path())).status, status, "{path}");
         }
         assert_eq!(get(&url("thread-1-img"), None).status, 503);
-        assert_eq!(get(&url("thread-1-img"), Some(&redirected)).status, 503);
+        assert_eq!(get(&url("thread-1-img"), Some(&redirected)).status, 403);
     }
 
     #[test]
