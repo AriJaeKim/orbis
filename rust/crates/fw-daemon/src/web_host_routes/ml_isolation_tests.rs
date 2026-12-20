@@ -354,7 +354,7 @@ fn recorded_restore_trims_optional_turns_after_image_reservation() {
 }
 
 #[test]
-fn ml_isolation_inline_auto_late_promotion_preserves_pending_bookmark() {
+fn ml_isolation_inline_auto_promotes_retained_pin_before_recording() {
     use crate::threads::{NewMessage, ThreadKey, bookmark::ThreadBookmarkSaveRequest};
     let root = crate::storage::tests::TempDir::new("late-model-restore");
     let store = ThreadStore::open(root.path()).unwrap();
@@ -367,7 +367,7 @@ fn ml_isolation_inline_auto_late_promotion_preserves_pending_bookmark() {
     let input: ThreadBookmarkSaveRequest =
         serde_json::from_value(json!({"summary":"saved progress ".repeat(180)})).unwrap();
     store.save_bookmark(&key, input.into(), fixed_now()).unwrap();
-    // The marker is outside recent_thread_history. Only recorded assembly recovers the pin.
+    // The pin is outside recent history. Placement must still see it before recording.
     for (content, pinned) in [("review embeddings".into(), true), ("notes ".repeat(2200), false)] {
         store.append_message_with_metadata(id, NewMessage {
             id: None, role: "assistant".into(), content, partial: false, finish_reason: None,
@@ -389,7 +389,8 @@ fn ml_isolation_inline_auto_late_promotion_preserves_pending_bookmark() {
     let resp = route_with_web_host(&req, &snap, &cfg, None, fixed_now());
     assert_eq!(resp.status, 413, "{}", parse_json_body(&resp));
     assert!(exec.recorded.lock().unwrap().is_empty());
-    assert_eq!(store.get_thread(id).unwrap().messages.last().unwrap().content, "Continue");
+    // Early placement now rejects the small target before appending the prompt.
+    assert_eq!(store.get_thread(id).unwrap().messages.len(), 2);
     assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
 }
 
