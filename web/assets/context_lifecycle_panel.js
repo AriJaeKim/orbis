@@ -249,18 +249,14 @@
     async function patchProfile(overrides, prefix) {
       const recovering = overrides === null && resetMatches();
       if (!recovering) requireLoaded();
-      profileError.hidden = true;
+      const targetKey = current.key; profileError.hidden = true;
       try {
-        const saved = await request(v1Route("patchThreadsIdProfile", current.key), "PATCH", {overrides});
+        const saved = await request(v1Route("patchThreadsIdProfile", targetKey), "PATCH", {overrides});
         dirtyProfile.clear();
-        if (recovering) { await loadAll({reset: true}); return prefix + current.key; }
-        renderProfile(saved);
-        await refreshHealth(saved);
-        return prefix + current.key;
-      } catch (err) {
-        surfacePolicyError(err);
-        throw err;
-      }
+        if (recovering) { await loadAll({reset: true, fromForm: true}); return prefix + targetKey; }
+        renderProfile(saved); await refreshHealth(saved);
+        return prefix + targetKey;
+      } catch (err) { surfacePolicyError(err); throw err; }
     }
     function setControlsDisabled(disabled) {
       for (const ctrl of [
@@ -359,7 +355,8 @@
     }
     async function loadAll({reset = false, fromForm = false} = {}) {
       const liveActive = activeThreadId();
-      if (!fromForm && liveActive !== lastActiveId) {
+      if (fromForm) { lastActiveId = liveActive; }
+      else if (liveActive !== lastActiveId) {
         lastActiveId = liveActive; initSel = initialThreadSelection(); current = initSel.parsed; keyInput.value = initSel.raw; resetThreadState();
       }
       if (!current) {
@@ -380,20 +377,19 @@
           request(v1Route("getThreadsIdBookmark", targetKey)),
         ]);
         if (seq !== loadSeq) return "Superseded load for " + targetKey;
+        if (!fromForm && activeThreadId() !== liveActive) return loadAll({reset: true});
         renderProfile(profile, {preserveDirty: preserveDrafts});
         renderHealth(health, profile);
         renderBookmark(bookmark, {skipRestoreSha: preserveDrafts && dirty.restore});
-        threadLoaded = true;
-        loadedKey = targetKey;
+        threadLoaded = true; loadedKey = targetKey;
         setControlsDisabled(keyInput.value.trim() !== targetKey);
         return "Loaded lifecycle state for " + targetKey;
       } catch (err) {
+        if (seq === loadSeq && !fromForm && activeThreadId() !== liveActive) return loadAll({reset: true});
         if (seq === loadSeq && !preserveDrafts) {
           resetThreadState();
           if (isConflict(err)) {
-            surfacePolicyError(err);
-            canResetConflict = true;
-            loadedKey = targetKey;
+            surfacePolicyError(err); canResetConflict = true; loadedKey = targetKey;
             resetBtn.disabled = keyInput.value.trim() !== targetKey;
           }
         }
@@ -451,6 +447,10 @@
         source: "manual", summary, active_goals: splitList(bookmarkGoals.value),
         next_step: bookmarkNext.value.trim() || null,
       });
+      const bm = saved?.bookmark, rawSha = saved?.content_sha256 || bm?.content_sha256;
+      if (!bm || typeof bm !== "object" || Array.isArray(bm) || saved.thread_key !== current.key || typeof rawSha !== "string" || !rawSha.trim()) {
+        throw new Error("Invalid daemon bookmark response");
+      }
       clearRestorePrompt();
       bookmarkSummary.value = bookmarkGoals.value = bookmarkNext.value = "";
       dirty.bookmark = dirty.restore = false;
@@ -461,15 +461,15 @@
     onSubmit(clearForm, async () => {
       requireLoaded();
       if (current.kind !== "orbis" || !current.nativeId) throw new Error("Clear is only available for native orbis:* threads");
-      const expectedLast = clearLastMsg.value.trim(), handoff = clearHandoff.value.trim();
+      const expectedLast = clearLastMsg.value.trim(), handoff = clearHandoff.value.trim(), targetKey = current.key;
       if (!expectedLast || !handoff) throw new Error("Expected last message ID and handoff summary are required");
-      if (!host.confirm("Clear native thread " + current.key + " and keep only the handoff summary?")) return "Clear canceled";
+      if (!host.confirm("Clear native thread " + targetKey + " and keep only the handoff summary?")) return "Clear canceled";
       await request(v1Route("postThreadsIdClear", current.nativeId), "POST", {
         expected_last_message_id: expectedLast, handoff_summary: handoff,
       });
       dirty.clear = false;
-      await loadAll({reset: true});
-      return "Cleared " + current.key;
+      await loadAll({reset: true, fromForm: true});
+      return "Cleared " + targetKey;
     });
     onSubmit(restoreForm, async () => {
       requireLoaded();

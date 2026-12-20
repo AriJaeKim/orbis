@@ -927,7 +927,8 @@ test("enforces active namespace, fails closed on numeric directory ID, and retri
 test("fails closed on malformed dir, re-verifies filter/next, detects seq reset, and recovers after 503", async () => {
   const ok = {id: "codex-main", provider: "codex", model: "gpt-6.3-astra"};
   for (const bad of [[ok, {id: null}], [ok, {}], [ok, {id: "   "}], [ok, {id: null, source: "t3"}], 123,
-    {threads: [ok], has_more: "true"}, {threads: [ok], has_more: 1}, {threads: [ok], has_more: null}, {threads: [ok], has_more: false, next_cursor: []},
+    {threads: [ok], has_more: "true"}, {threads: [ok], has_more: 1}, {threads: [ok], has_more: null},
+    {threads: [ok], has_more: false, next_cursor: []}, {threads: [ok], has_more: false, next_cursor: " "},
     {prof: {thread_key: "orbis:codex-main", bindings: {ml_claude_excluded: true}}}, {prof: null}, {prof: {}}, {prof: []},
     {prof: {thread_key: "orbis:codex-main", bindings: {ml_claude_excluded: "true"}}},
     {prof: {thread_key: "orbis:wrong", bindings: {ml_claude_excluded: false}}}]) {
@@ -948,16 +949,20 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
       assert.match(p.status(), /Subject exceeds 256 UTF-8 byte cap/);
     }
   }
-  const pctId = "thread:delegated-task:command%3A1";
+  const pctId = "thread:delegated-task:command%3A1", longT3 = "x".repeat(126);
+  let ackRes = {};
   const pPct = await openMailbox((path, method) => (path.includes("main-console/profile") ? {bindings: {ml_claude_excluded: "true"}}
-    : method === "POST" ? {} : dirStub(path, {t3: [{id: pctId, provider: "codex", model: "gpt-6.3-astra"}]})
+    : method === "POST" ? (path.endsWith("/ack") ? ackRes : {})
+    : dirStub(path, {t3: [{id: pctId, provider: "codex", model: "gpt-6.3-astra"}, {id: longT3, provider: "codex", model: "gpt-6.3-astra"}]})
       || (path.startsWith("/v1/messages?") ? {schema_version: 1, latest_sequence: 2, discarded_through: 0, next_since: 2, has_more: false,
         messages: [cleanMsg(1), {...mlMsgPage("m-pct", "t3:" + pctId, "Pct secret").messages[0], seq: 2}]} : null)), {activeThreadId: "t3:" + pctId});
   await pPct.refresh(); assert.equal(pPct.findAll(n => n.tag === "li").length, 2);
-  assert.equal(pPct.findAll(n => n.tag === "option" && n.value?.includes("%")).length, 0);
+  assert.equal(pPct.findAll(n => n.tag === "option" && (n.value?.includes("%") || n.value?.includes(longT3))).length, 0);
   assert.equal(pPct.findAll(n => n.textContent?.includes("Pct secret")).length, 0);
   assert.equal(pPct.findAll(n => n.textContent?.includes("Sender ML-Isolated"))[0].hidden, false);
   const ackBtn = pPct.findAll(n => n.textContent === "Acknowledge")[0]; await ackBtn.click(); assert.equal(ackBtn.disabled, false);
+  assert.match(pPct.status(), /Invalid daemon acknowledgement response/);
+  ackRes = {message: {id: "m-1", state: "queued"}}; await ackBtn.click(); assert.equal(ackBtn.disabled, false);
   assert.match(pPct.status(), /Invalid daemon acknowledgement response/);
   pPct.findAll(n => n.name === "custom_to")[0].value = "delegate:codex-ml"; pPct.findAll(n => n.name === "subject")[0].value = "KeepDraft";
   pPct.findAll(n => n.name === "body")[0].value = "KeepBody"; pPct.forms[1].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));

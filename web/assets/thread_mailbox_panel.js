@@ -54,7 +54,7 @@
   function isCompletePage(res, items, cap) {
     if (!res || typeof res !== "object" || Array.isArray(res) || !Array.isArray(items)) return false;
     if (res.has_more !== undefined && res.has_more !== false) return false;
-    if (res.next_cursor !== undefined && res.next_cursor !== null && (typeof res.next_cursor !== "string" || res.next_cursor.trim() !== "")) return false;
+    if (res.next_cursor !== undefined && res.next_cursor !== null && res.next_cursor !== "") return false;
     if (res.next_offset !== undefined && res.next_offset !== null) return false;
     return !(items.length >= cap && res.has_more !== false);
   }
@@ -231,12 +231,13 @@
           ...seen, provider: "", model: "", claude_bound: isClaudeRecipient(seen) || isClaudeRecipient(entry),
         } : entry);
       }
+      const deliverable = a => !a.includes("%") && utf8Bytes(a) <= 128;
       for (const entry of recipientMap.values()) {
-        if (entry.address.includes("%")) continue;
+        if (!deliverable(entry.address)) continue;
         const claude = isClaudeRecipient(entry), opt = el("option", entry.label + (claude ? " [Claude-bound]" : ""));
         opt.value = entry.address; opt.dataset.claudeBound = claude ? "true" : "false"; recipientSelect.append(opt);
       }
-      if (prev && !prev.includes("%") && recipientMap.has(prev)) recipientSelect.value = prev;
+      if (prev && deliverable(prev) && recipientMap.has(prev)) recipientSelect.value = prev;
       syncRecipientRestrictions();
     }
 
@@ -347,17 +348,17 @@
       const replyBtn = button("Reply", () => {
         replyToInput.value = msg.id;
         const sender = String(msg.from || "").trim();
-        if (sender && !sender.includes("%") && recipientMap.has(sender)) {
+        if (sender && !sender.includes("%") && utf8Bytes(sender) <= 128 && recipientMap.has(sender)) {
           recipientSelect.value = sender; customToInput.value = "";
         } else { recipientSelect.value = ""; customToInput.value = sender; }
         syncReplyTaint();
       });
       const ackBtn = button("Acknowledge", () => run(async () => {
         const acked = await request(v1Route("postMessagesIdAck", msg.id), "POST", {});
-        const m = acked?.message, state = typeof m?.state === "string" ? m.state.trim() : "";
-        if (!m || typeof m !== "object" || m.id !== msg.id || !state) throw new Error("Invalid daemon acknowledgement response");
-        msg.state = state; stateBadge.textContent = "[" + state + "]"; ackBtn.disabled = true;
-        return "Acknowledged " + msg.id + " (" + state + ")";
+        const m = acked?.message;
+        if (!m || typeof m !== "object" || m.id !== msg.id || m.state !== "acked") throw new Error("Invalid daemon acknowledgement response");
+        msg.state = m.state; stateBadge.textContent = "[" + m.state + "]"; ackBtn.disabled = true;
+        return "Acknowledged " + msg.id + " (" + m.state + ")";
       }));
       ackBtn.disabled = msg.state === "acked" || msg.state === "refused";
       actions.append(replyBtn, ackBtn);

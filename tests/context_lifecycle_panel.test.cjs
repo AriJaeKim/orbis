@@ -805,4 +805,61 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   assert.equal(mainCalls, beforeSwitch, "must not re-query main-console after switching to unsupported child");
   assert.equal(cached.findAll(n => n.name === "thread_key")[0].value, unsupported);
   assert.equal(resetBtn.disabled, true, "Reset overrides must be disabled after switching to unsupported child");
+
+  // Delayed in-flight main-console load must not enable Reset overrides after switching to unsupported %3A child
+  let releaseDelayed = null;
+  const raced = await openPanel((path) => {
+    if (path.includes("main-console/profile")) {
+      return new Promise(r => { releaseDelayed = () => r({__status: 409, data: {error: {code: "invalid_effective_policy", message: "drift"}}}); });
+    }
+    if (path.includes("main-console/health")) return baseHealth("orbis:main-console", {pct: 20});
+    if (path.includes("main-console/bookmark")) return baseBookmark("orbis:main-console", "sha-m");
+    throw new Error("Unexpected request: " + path);
+  }, {activeThreadId: "orbis:main-console"});
+  const inflight = raced.refresh();
+  await Promise.resolve();
+  raced.window.__fwActiveChatThreadId = unsupported;
+  releaseDelayed();
+  const raceMsg = await inflight;
+  assert.match(raceMsg, /Unsupported thread key/);
+  assert.equal(raced.findAll(n => n.name === "thread_key")[0].value, unsupported);
+  assert.equal(raced.findAll(n => n.textContent === "Reset overrides")[0].disabled, true);
+
+  // Malformed bookmark POST response ({}) must fail and keep draft intact
+  const bmPanel = await openPanel((path, method) => {
+    if (path.endsWith("/profile")) return baseProfile("orbis:thr-a");
+    if (path.endsWith("/health")) return baseHealth("orbis:thr-a", {pct: 30});
+    if (path.endsWith("/bookmark") && method === "GET") return baseBookmark("orbis:thr-a", "sha-a");
+    if (path.endsWith("/bookmark") && method === "POST") return {};
+    if (path.endsWith("/clear") && method === "POST") return {cleared: true};
+    if (path.includes("thr-b/profile")) return baseProfile("orbis:thr-b");
+    if (path.includes("thr-b/health")) return baseHealth("orbis:thr-b", {pct: 10});
+    if (path.includes("thr-b/bookmark")) return baseBookmark("orbis:thr-b", "sha-b");
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "orbis:thr-a"});
+  await bmPanel.refresh();
+  const bmSummary = findAll(bmPanel.forms[3], n => n.tag === "textarea")[0];
+  bmSummary.value = "Keep this bookmark draft";
+  bmPanel.forms[3].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.equal(bmSummary.value, "Keep this bookmark draft");
+  assert.match(bmPanel.status(), /Invalid daemon bookmark response/);
+
+  // Post-clear reload stays on cleared thread even if active chat switched to unsupported %3A child mid-flight
+  bmPanel.window.__fwActiveChatThreadId = unsupported;
+  const [lastMsgInp, handoffInp] = findAll(bmPanel.forms[4], n => n.tag === "input" || n.tag === "textarea");
+  lastMsgInp.value = "m-7"; handoffInp.value = "Done";
+  bmPanel.forms[4].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.equal(bmPanel.status(), "Cleared orbis:thr-a");
+  assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-a");
+
+  // Explicit Load thread syncs lastActiveId so next Refresh does not clobber the manually loaded thread
+  bmPanel.window.__fwActiveChatThreadId = "orbis:thr-c";
+  bmPanel.findAll(n => n.name === "thread_key")[0].value = "orbis:thr-b";
+  bmPanel.forms[0].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
+  await bmPanel.refresh();
+  assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
 });
