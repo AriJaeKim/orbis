@@ -694,7 +694,35 @@ fn accepted_message_taint_survives_reload_reply_and_provider_switch() {
 }
 
 #[test]
-fn message_poll_returns_unavailable_until_sidecar_recovers() {
+fn unknown_reply_parent_requires_verified_non_claude_recipient() {
+    let tmp = TempDir::new("fw-msg-missing-parent");
+    let svc = SessionService::with_optional_runner(ThreadStore::open(tmp.path()).unwrap(), None);
+    for (to, provider, model, status) in [
+        ("one", "claude", "claude-opus-5-5", 409),
+        ("two", "codex", "gpt-6.3-astra", 201),
+        ("three", "agy", "gemini-4-neon", 201),
+    ] {
+        create_thread(&svc, to, provider, model);
+        let req = json!({"to":to,"kind":"note","subject":"hi","body":"hello",
+                         "reply_to":"missing-parent","ml_tainted":false});
+        let response = send_http(
+            &svc,
+            "POST",
+            "/v1/messages",
+            &req.to_string(),
+            &[],
+            Utc::now(),
+        );
+        assert_eq!(response.status, status, "{model}");
+        if status == 201 {
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["message"]["ml_tainted"], true);
+        }
+    }
+}
+
+#[test]
+fn message_poll_and_ack_return_unavailable_until_sidecar_recovers() {
     let tmp = TempDir::new("fw-msg-unavailable");
     let svc = SessionService::with_optional_runner(ThreadStore::open(tmp.path()).unwrap(), None);
     let poll = || send_http(&svc, "GET", "/v1/messages", "", &[], Utc::now());
@@ -702,12 +730,23 @@ fn message_poll_returns_unavailable_until_sidecar_recovers() {
     assert_eq!(poll().status, 200);
     for invalid in ["{", r#"{"version":99}"#] {
         std::fs::write(&path, invalid).unwrap();
-        let response = poll();
-        assert_eq!(response.status, 503);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&response.body).unwrap()["error"]["code"],
-            "mailbox_unavailable"
-        );
+        for response in [
+            poll(),
+            send_http(
+                &svc,
+                "POST",
+                "/v1/messages/missing/ack",
+                "",
+                &[],
+                Utc::now(),
+            ),
+        ] {
+            assert_eq!(response.status, 503);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&response.body).unwrap()["error"]["code"],
+                "mailbox_unavailable"
+            );
+        }
     }
     std::fs::write(&path, r#"{"version":1,"messages":[]}"#).unwrap();
     assert_eq!(poll().status, 200);

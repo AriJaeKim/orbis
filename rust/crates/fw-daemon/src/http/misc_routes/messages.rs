@@ -216,7 +216,8 @@ fn is_ml_tainted(svc: &SessionService, caller: &CallerIdentity, req: &SendMessag
         || req.dedupe_key.as_deref().is_some_and(ml_isolation::marker)
         || req.reply_to.as_deref().is_some_and(|id| {
             ml_isolation::marker(id)
-                || svc.wake_inbox().message_by_id(id).is_some_and(|m| {
+                // Eviction can hide a tainted ancestor.
+                || svc.wake_inbox().message_by_id(id).is_none_or(|m| {
                     m.ml_tainted
                         || (m.state == fw_contract::mailbox::MessageState::Refused
                             && m.refusal_reason.as_deref() == Some(CLAUDE_ML_EXCLUDED_CODE))

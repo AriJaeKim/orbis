@@ -139,11 +139,16 @@ pub struct MessageEnvelope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dedupe_key: Option<String>,
     /// Effective ML context, including inherited reply and sender signals.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default = "default_ml_tainted_true")]
     pub ml_tainted: bool,
     pub state: MessageState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal_reason: Option<String>,
+}
+
+// Legacy v1 envelopes can lack ancestry information. Always persist explicit false.
+fn default_ml_tainted_true() -> bool {
+    true
 }
 
 /// Inbound request DTO for `POST /v1/messages`.
@@ -214,6 +219,23 @@ pub struct AckMessageResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_v1_envelope_fails_closed_but_explicit_false_round_trips() {
+        let mut envelope: MessageEnvelope = serde_json::from_value(serde_json::json!({
+            "id": "msg-1", "seq": 1, "ts": "2026-12-20T00:00:00Z",
+            "from": "sender", "to": "target", "kind": "note",
+            "subject": "hi", "body": "hello", "state": "queued"
+        }))
+        .unwrap();
+        assert!(envelope.ml_tainted);
+        envelope.ml_tainted = false;
+        let bytes = serde_json::to_vec(&envelope).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<MessageEnvelope>(&bytes).unwrap(),
+            envelope
+        );
+    }
 
     #[test]
     fn address_and_dedupe_validation_rejects_traversal_and_oversize() {

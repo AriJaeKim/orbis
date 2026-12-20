@@ -499,6 +499,9 @@ impl WakeInbox {
             return Err(MailboxError::InvalidInput("invalid_id"));
         }
         self.update(&mut self.lock_state(), |state| {
+            if state.mailbox_unavailable {
+                return Err(MailboxError::StoreUnavailable);
+            }
             let Some(msg) = state.messages.iter_mut().find(|m| m.id == id) else {
                 return Err(MailboxError::NotFound);
             };
