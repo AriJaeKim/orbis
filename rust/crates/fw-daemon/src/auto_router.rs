@@ -12,9 +12,9 @@
 
 use crate::{
     auto_policy::{
-        AutoDelegateMode, AutoPolicy, CATEGORY_GENERAL_CHAT, CATEGORY_HIGH_RISK_SENSITIVE,
-        CATEGORY_TESTING_VERIFICATION, ClassifyPromptResponse, PeerRole,
-        RiskLevel as PolicyRiskLevel, validate_peer_id,
+        AutoClassification, AutoDelegateMode, AutoPolicy, CATEGORY_GENERAL_CHAT,
+        CATEGORY_HIGH_RISK_SENSITIVE, CATEGORY_TESTING_VERIFICATION, ClassifyPromptResponse,
+        PeerRole, RiskLevel as PolicyRiskLevel, validate_peer_id,
     },
     model_drift::routing::{LiveSnapshot, effective_capability_score},
     provider_eval::{BASELINE_OUTCOME_SCORE, ProviderCapabilitiesFile},
@@ -404,6 +404,9 @@ impl Drop for LocalConcurrencyPermit {
 /// Injectable Colab availability & CU-budget checker.
 pub trait ColabAvailabilityChecker: Send + Sync {
     fn is_colab_available(&self) -> bool;
+    fn endpoint_available(&self, _url:&str) -> bool {
+        self.is_colab_available()
+    }
 }
 
 /// Injectable cloud auto-provider selector (`gemini` / `claude` / `codex`).
@@ -411,7 +414,7 @@ pub trait CloudAutoSelector: Send + Sync {
     fn select_cloud(&self) -> Result<(String, Option<String>), &'static str>;
 }
 
-/// Endpoint candidate descriptor used by [`resolve_auto_route`].
+/// Endpoint candidate descriptor used by [`resolve_auto_route_with_policy`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoRouteEndpoint {
     pub provider: String,
@@ -419,7 +422,7 @@ pub struct AutoRouteEndpoint {
     pub model: String,
 }
 
-/// Resolved target selected by [`resolve_auto_route`].
+/// Resolved target selected by [`resolve_auto_route_with_policy`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutoRouteTarget {
     Local {
@@ -473,6 +476,11 @@ impl AutoRouteTier {
 /// Policy and capability constraints applied during `"auto"` route selection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AutoRoutePolicy {
+    pub(crate) task: Option<crate::dispatch_eval::DispatchEvalRequest>,
+    pub(crate) claude_ml_context_isolation: bool,
+    pub(crate) feedback: crate::model_registry::Feedback,
+    pub(crate) revision: i64,
+    pub(crate) delegate_mode: crate::auto_policy::AutoDelegateMode,
     pub is_high_risk: bool,
     pub requires_action_confirmation: bool,
     pub category: String,
@@ -483,6 +491,7 @@ pub struct AutoRoutePolicy {
     pub(crate) drift: BTreeMap<(String, String), LiveSnapshot>,
     pub(crate) calibration: crate::calibration::Rankings,
     pub(crate) task_routing_applied: bool,
+    pub(crate) managed: Option<fw_core::managed_policy::ManagedPolicy>,
 }
 
 impl Default for AutoRoutePolicy {
@@ -501,9 +510,45 @@ impl Default for AutoRoutePolicy {
             capability_scores: BTreeMap::new(),
             drift: BTreeMap::new(),
             calibration: Default::default(),
+            task: None,
+            claude_ml_context_isolation: true,
+            feedback: Default::default(),
+            revision: 0,
+            delegate_mode: Default::default(),
             task_routing_applied: false,
+            managed: None,
         }
     }
+}
+
+fn provider_allowed(allowed: &[String], provider: &str) -> bool {
+    if is_local_provider(provider) {
+        allowed
+            .iter()
+            .any(|p| p == LOCAL_PROVIDER_GENERIC || p == provider)
+    } else if provider == COLAB_PROVIDER {
+        allowed.iter().any(|p| p == COLAB_PROVIDER)
+    } else {
+        allowed.iter().any(|p| {
+            p == "cloud"
+                || p == provider
+                || (provider == "antigravity" && p == "gemini")
+                || (provider == "gemini" && p == "antigravity")
+        })
+    }
+}
+
+fn intersect_providers(base: &[String], selected: &[String]) -> Vec<String> {
+    let mut common = Vec::new();
+    for provider in selected.iter().chain(base) {
+        if provider_allowed(base, provider)
+            && provider_allowed(selected, provider)
+            && !common.contains(provider)
+        {
+            common.push(provider.clone());
+        }
+    }
+    common
 }
 
 impl AutoRoutePolicy {
@@ -516,12 +561,20 @@ impl AutoRoutePolicy {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Self {
         let Ok(policy) = policy_store.map(|s| s.load()).transpose() else {
-            return Self::fail_safe_cloud("auto_policy_unavailable");
+            let mut route = Self::fail_safe_cloud("auto_policy_unavailable");
+            route.set_task_context(prompt, touched_paths);
+            return route;
         };
         let policy = policy.unwrap_or_default();
         let profiles = eval_store.and_then(|s| s.load_profiles().ok());
-        let mut route =
-            Self::from_policy_and_prompt(&policy, prompt, touched_paths, profiles.as_ref());
+        let classified = policy.classify_for_auto(policy_store, prompt, touched_paths);
+        let mut route = Self::from_classification(&policy, classified, profiles.as_ref());
+        route.set_task_context(prompt, touched_paths);
+        if let Some(store) = policy_store
+            && let Ok(state) = crate::toggles::ToggleStore::new(store.state_dir()).load()
+        {
+            route.claude_ml_context_isolation = state.safety_guardrails.claude_ml_context_isolation;
+        }
         if policy.auto_adjust_capabilities
             && let Some(store) = eval_store
         {
@@ -555,17 +608,57 @@ impl AutoRoutePolicy {
         touched_paths: &[String],
         capabilities: Option<&ProviderCapabilitiesFile>,
     ) -> Self {
-        let classification = policy.classify_prompt(prompt, touched_paths);
+        let classified = policy.classify_for_auto(None, prompt, touched_paths);
+        let mut route = Self::from_classification(policy, classified, capabilities);
+        route.set_task_context(prompt, touched_paths);
+        route
+    }
+
+    pub(crate) fn sync_ml_isolation(&mut self, state: Option<&crate::toggles::ToggleState>) {
+        if let Some(state) = state {
+            self.claude_ml_context_isolation = state.safety_guardrails.claude_ml_context_isolation;
+        }
+    }
+
+    pub(crate) fn excludes_ml_endpoint(&self, provider: &str) -> bool {
+        self.claude_ml_context_isolation
+            && self.task.as_ref().is_some_and(|task| task.excludes_claude_endpoint(provider))
+    }
+
+    pub(crate) fn set_task_context(&mut self, prompt: &str, touched_paths: &[String]) {
+        let mut task = crate::dispatch_eval::DispatchEvalRequest::inferred(&self.category, touched_paths);
+        task.inspect_prompt(prompt);
+        self.task = Some(task);
+    }
+
+    pub(crate) fn from_classification(
+        policy: &AutoPolicy,
+        classified: AutoClassification,
+        capabilities: Option<&ProviderCapabilitiesFile>,
+    ) -> Self {
+        let classification = classified.response;
         let is_high_risk = classification.risk_level == PolicyRiskLevel::High;
-        let allowed_providers = if is_high_risk {
-            vec!["cloud".to_owned()]
-        } else {
+        let providers = |id: &str| {
             policy
                 .categories
                 .iter()
-                .find(|c| c.id == classification.suggested_category)
-                .map(|c| c.allowed_providers.clone())
-                .unwrap_or_else(|| vec!["cloud".to_owned()])
+                .find(|c| c.id == id)
+                .map(|c| &c.allowed_providers)
+        };
+        let allowed_providers = match providers(&classification.suggested_category) {
+            Some(selected) if !is_high_risk => {
+                if let Some(original) = classified.original_category.as_deref()
+                    && original != classification.suggested_category
+                {
+                    // Intersect endpoints, including tier wildcards and provider aliases.
+                    providers(original)
+                        .map(|base| intersect_providers(base, selected))
+                        .unwrap_or_default()
+                } else {
+                    selected.clone()
+                }
+            }
+            _ => vec!["cloud".to_owned()],
         };
         let capability_scores = capabilities
             .map(|file| {
@@ -584,9 +677,9 @@ impl AutoRoutePolicy {
             max_concurrent_local_requests: policy.resource_guards.max_concurrent_local_requests
                 as usize,
             capability_scores,
-            drift: BTreeMap::new(),
-            calibration: Default::default(),
-            task_routing_applied: false,
+            revision: policy.updated_at_ms,
+            delegate_mode: policy.auto_delegate_mode,
+            ..Self::default()
         }
     }
 
@@ -599,11 +692,7 @@ impl AutoRoutePolicy {
             category: CATEGORY_HIGH_RISK_SENSITIVE.to_owned(),
             matched_rules: vec![reason_rule.to_owned()],
             allowed_providers: vec!["cloud".to_owned()],
-            max_concurrent_local_requests: MAX_CONCURRENT_LOCAL_REQUESTS,
-            capability_scores: BTreeMap::new(),
-            drift: BTreeMap::new(),
-            calibration: Default::default(),
-            task_routing_applied: false,
+            ..Self::default()
         }
     }
 
@@ -628,23 +717,35 @@ impl AutoRoutePolicy {
     /// Returns `true` when a specific loopback/cloud provider ID is permitted by this policy.
     #[must_use]
     pub fn allows_endpoint(&self, provider: &str) -> bool {
+        if !crate::managed::allows(self.managed.as_ref(), provider)
+            || self.excludes_ml_endpoint(provider)
+            || (self.ml_isolation()
+                && crate::runner::targets::ml_model(provider).is_none())
+        {
+            return false;
+        }
         if self.is_high_risk {
             return !is_local_provider(provider) && provider != COLAB_PROVIDER;
         }
-        if is_local_provider(provider) {
-            self.allowed_providers
-                .iter()
-                .any(|p| p == LOCAL_PROVIDER_GENERIC || p == provider)
-        } else if provider == COLAB_PROVIDER {
-            self.allowed_providers.iter().any(|p| p == COLAB_PROVIDER)
-        } else {
-            self.allowed_providers.iter().any(|p| {
-                p == "cloud"
-                    || p == provider
-                    || (provider == "antigravity" && p == "gemini")
-                    || (provider == "gemini" && p == "antigravity")
-            })
+        provider_allowed(&self.allowed_providers, provider)
+    }
+
+    pub(crate) fn ml_isolation(&self) -> bool {
+        self.matched_rules.iter().any(|rule| rule == "ml_isolation")
+            || self.task.as_ref().is_some_and(crate::dispatch_eval::DispatchEvalRequest::has_ml_context)
+    }
+
+    pub(crate) fn apply_delegate_constraints(
+        &mut self, ml: bool, task: &crate::dispatch_eval::DispatchEvalRequest,
+    ) {
+        if ml {
+            self.matched_rules.push("ml_isolation".into());
         }
+        self.is_high_risk |= crate::dispatch_eval::resolve_risk(task).0 == crate::dispatch_eval::RiskLevel::High;
+    }
+
+    pub(crate) fn needs_delegate_approval(&self) -> bool {
+        self.requires_action_confirmation || self.is_high_risk
     }
 
     /// Lookup evaluated `overall_score` for `(provider, model)` if recorded.
@@ -718,25 +819,7 @@ impl AutoRoutePolicy {
 /// 1. Healthy, non-saturated local endpoint (`qwen4` / `bonsai` / `local`)
 /// 2. Active, healthy Colab endpoint within CU budget
 /// 3. Cloud auto-selection (`gemini` / `claude` / `codex`)
-pub fn resolve_auto_route(
-    endpoints: &[AutoRouteEndpoint],
-    probe: &CachedLoopbackHealthProbe,
-    concurrency: &LocalConcurrencyTracker,
-    colab_checker: &dyn ColabAvailabilityChecker,
-    cloud_selector: &dyn CloudAutoSelector,
-    now: Instant,
-) -> Result<AutoRouteTarget, &'static str> {
-    resolve_auto_route_with_policy(
-        endpoints,
-        probe,
-        concurrency,
-        colab_checker,
-        cloud_selector,
-        &AutoRoutePolicy::default(),
-        now,
-    )
-}
-
+///
 /// Resolve `"auto"` routing honoring [`AutoRoutePolicy`] (`is_high_risk`, category
 /// `allowed_providers`, dynamic `max_concurrent_local_requests`, and
 /// [`MIN_AUTO_CAPABILITY_SCORE`] capability filtering/ranking).
@@ -841,7 +924,7 @@ pub struct AutoDelegateDecision {
     pub requires_action_confirmation: bool,
 }
 
-fn is_verification_category(category: &str) -> bool {
+pub(crate) fn is_verification_category(category: &str) -> bool {
     let lower = category.trim().to_ascii_lowercase();
     lower == CATEGORY_TESTING_VERIFICATION || lower == "testing"
 }
@@ -854,6 +937,16 @@ pub fn evaluate_auto_delegate(
     resources: &AutoDelegateResources,
     classification: &ClassifyPromptResponse,
     online_peers: &[AutoDelegatePeer],
+) -> AutoDelegateDecision {
+    evaluate_delegate_resources(policy, resources, classification, online_peers, false)
+}
+
+pub(crate) fn evaluate_delegate_resources(
+    policy: &AutoPolicy,
+    resources: &AutoDelegateResources,
+    classification: &ClassifyPromptResponse,
+    online_peers: &[AutoDelegatePeer],
+    read_only: bool,
 ) -> AutoDelegateDecision {
     let is_high_risk = classification.risk_level == PolicyRiskLevel::High
         || classification.requires_action_confirmation;
@@ -943,7 +1036,7 @@ pub fn evaluate_auto_delegate(
             requires_action_confirmation: false,
         };
     };
-    if open_prs >= policy.resource_guards.max_open_prs_per_repo {
+    if !read_only && open_prs >= policy.resource_guards.max_open_prs_per_repo {
         return AutoDelegateDecision {
             allow_delegate: false,
             mode: policy.auto_delegate_mode,
@@ -1005,6 +1098,16 @@ pub fn evaluate_auto_delegate(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn auto_category_predictions_cannot_expand_provider_access() {
+        let base = ["codex".into(), "local".into()];
+        let selected = ["cloud".into(), "qwen4".into(), "colab".into()];
+        assert_eq!(intersect_providers(&base, &selected), ["qwen4", "codex"]);
+        assert_eq!(intersect_providers(&selected, &base), ["codex", "qwen4"]);
+        assert!(intersect_providers(&base, &["claude".into()]).is_empty());
+        assert!(!intersect_providers(&["gemini".into()], &["antigravity".into()]).is_empty());
+    }
 
     struct MockProbe {
         healthy_urls: Vec<String>,
@@ -1088,12 +1191,13 @@ mod tests {
             "http://127.0.0.1:8099",
         ])));
         let concurrency = Arc::new(LocalConcurrencyTracker::default());
-        let target = resolve_auto_route(
+        let target = resolve_auto_route_with_policy(
             &sample_endpoints(),
             &probe,
             &concurrency,
             &MockColab(true),
             &MockCloud(Ok(("gemini".into(), None))),
+            &AutoRoutePolicy::default(),
             Instant::now(),
         )
         .unwrap();
@@ -1120,12 +1224,13 @@ mod tests {
             "http://127.0.0.1:8089",
             "http://127.0.0.1:8099",
         ])));
-        let target = resolve_auto_route(
+        let target = resolve_auto_route_with_policy(
             &endpoints,
             &probe,
             &concurrency,
             &MockColab(true),
             &MockCloud(Ok(("gemini".into(), None))),
+            &AutoRoutePolicy::default(),
             Instant::now(),
         )
         .unwrap();
@@ -1142,12 +1247,13 @@ mod tests {
             vec!["http://127.0.0.1:8099"],
         )));
         let idle = Arc::new(LocalConcurrencyTracker::default());
-        let target2 = resolve_auto_route(
+        let target2 = resolve_auto_route_with_policy(
             &endpoints,
             &offline_probe,
             &idle,
             &MockColab(true),
             &MockCloud(Ok(("gemini".into(), None))),
+            &AutoRoutePolicy::default(),
             Instant::now(),
         )
         .unwrap();
@@ -1164,12 +1270,13 @@ mod tests {
     fn auto_falls_back_to_cloud_when_local_and_colab_unavailable() {
         let probe = CachedLoopbackHealthProbe::with_defaults(Arc::new(MockProbe::new(vec![])));
         let concurrency = Arc::new(LocalConcurrencyTracker::default());
-        let target = resolve_auto_route(
+        let target = resolve_auto_route_with_policy(
             &sample_endpoints(),
             &probe,
             &concurrency,
             &MockColab(false),
             &MockCloud(Ok(("gemini".into(), Some("gemini-4-neon".into())))),
+            &AutoRoutePolicy::default(),
             Instant::now(),
         )
         .unwrap();
@@ -1437,12 +1544,14 @@ mod tests {
         assert_eq!(d_disk.reason, "disk_space_low");
 
         let pr_cap = AutoDelegateResources {
-            open_prs_in_repo: Some(10),
+            open_prs_in_repo: Some(30),
             ..healthy
         };
         let d_pr = evaluate_auto_delegate(&policy, &pr_cap, &normal_code, &peers);
         assert!(!d_pr.allow_delegate);
         assert_eq!(d_pr.reason, "open_prs_limit_reached");
+        assert!(evaluate_delegate_resources(&policy, &pr_cap, &normal_code, &peers, true).allow_delegate);
+        assert!(!evaluate_delegate_resources(&policy, &ram_high, &normal_code, &peers, true).allow_delegate);
 
         for unknown_ram in [None, Some(f64::NAN), Some(f64::INFINITY)] {
             let res = AutoDelegateResources {
@@ -1549,12 +1658,13 @@ mod tests {
             "http://127.0.0.1:8089",
             "http://127.0.0.1:8099",
         ])));
-        let target = resolve_auto_route(
+        let target = resolve_auto_route_with_policy(
             &sample_endpoints(),
             &probe,
             &tracker,
             &MockColab(true),
             &MockCloud(Ok(("gemini".into(), Some("gemini-2.5-pro".into())))),
+            &AutoRoutePolicy::default(),
             Instant::now(),
         )
         .unwrap();

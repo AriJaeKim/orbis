@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { V1_ROUTES } from "../generated/v1-client";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildFleetSharingTogglePayload,
@@ -72,6 +73,28 @@ function makeSampleResponse(overrides?: Partial<FleetPeersResponse>): FleetPeers
 }
 
 describe("FleetMeshSharingCard", () => {
+  it.each(["success", "error"])("keeps a confirmed toggle after a late peer load (%s)", async (result) => {
+    const sample = makeSampleResponse();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const loadPeers = async () => {
+      await gate;
+      if (result === "error") throw new Error("stale load");
+      return sample;
+    };
+    const saveSharing = vi.fn(async () => ({ ...sample.fleet_sharing, rag: false }));
+    render(<FleetMeshSharingCard loadPeers={loadPeers} saveSharing={saveSharing} />);
+    const toggle = screen.getByRole("checkbox", { name: "Default RAG" }) as HTMLInputElement;
+    await act(async () => { fireEvent.click(toggle); });
+    expect(saveSharing).toHaveBeenCalledWith({ rag: false });
+    expect(toggle.disabled).toBe(false);
+    await act(async () => { release(); });
+    expect(toggle.checked).toBe(false);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/Loading Tailscale fleet peers/)).toBeNull();
+    if (result === "success") expect(screen.getByText("alpha-node")).toBeTruthy();
+  });
+
   it("renders all 6 global defaults, per-peer rows, CGNAT IPs, and live local_llms badges", async () => {
     const loadPeers = vi.fn<() => Promise<FleetPeersResponse>>().mockResolvedValue(makeSampleResponse());
     render(<FleetMeshSharingCard loadPeers={loadPeers} />);
@@ -102,10 +125,10 @@ describe("FleetMeshSharingCard", () => {
     const sample = makeSampleResponse();
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url === "/api/fleet/peers") {
+      if (url === V1_ROUTES.getFleetPeers) {
         return new Response(JSON.stringify(sample), { status: 200 });
       }
-      if (url === "/api/toggles" && init?.method === "PATCH") {
+      if (url === V1_ROUTES.patchToggles && init?.method === "PATCH") {
         const body = JSON.parse(String(init.body)) as { fleet_sharing: Record<string, unknown> };
         const nextConfig: FleetSharingConfig = {
           ...sample.fleet_sharing,
@@ -136,7 +159,7 @@ describe("FleetMeshSharingCard", () => {
     fireEvent.click(defaultLlms);
 
     await waitFor(() => {
-      const patchCall = fetchMock.mock.calls.find(([url, init]) => url === "/api/toggles" && init?.method === "PATCH");
+      const patchCall = fetchMock.mock.calls.find(([url, init]) => url === V1_ROUTES.patchToggles && init?.method === "PATCH");
       expect(patchCall).toBeTruthy();
       const sent = JSON.parse(String(patchCall?.[1]?.body));
       expect(sent).toEqual({
@@ -149,7 +172,7 @@ describe("FleetMeshSharingCard", () => {
     fireEvent.click(alphaSkills);
 
     await waitFor(() => {
-      const patchCalls = fetchMock.mock.calls.filter(([url, init]) => url === "/api/toggles" && init?.method === "PATCH");
+      const patchCalls = fetchMock.mock.calls.filter(([url, init]) => url === V1_ROUTES.patchToggles && init?.method === "PATCH");
       const lastSent = JSON.parse(String(patchCalls[patchCalls.length - 1]?.[1]?.body));
       expect(lastSent).toEqual({
         fleet_sharing: {
@@ -166,7 +189,7 @@ describe("FleetMeshSharingCard", () => {
     fireEvent.click(resetBtn);
 
     await waitFor(() => {
-      const patchCalls = fetchMock.mock.calls.filter(([url, init]) => url === "/api/toggles" && init?.method === "PATCH");
+      const patchCalls = fetchMock.mock.calls.filter(([url, init]) => url === V1_ROUTES.patchToggles && init?.method === "PATCH");
       const lastSent = JSON.parse(String(patchCalls[patchCalls.length - 1]?.[1]?.body));
       expect(lastSent).toEqual({
         fleet_sharing: {
@@ -202,7 +225,7 @@ describe("FleetMeshSharingCard", () => {
     expect(defaultRag.checked).toBe(true);
   });
 
-  it("handles missing /api/fleet/peers endpoint and normalizes payloads safely", async () => {
+  it("handles missing fleet peers endpoint and normalizes payloads safely", async () => {
     const fetchMock = vi.fn(async () => new Response("Not Found", { status: 404 }));
     vi.stubGlobal("fetch", fetchMock);
 

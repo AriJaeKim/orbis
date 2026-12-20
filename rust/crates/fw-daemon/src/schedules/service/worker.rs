@@ -9,7 +9,9 @@ use std::{
     thread,
 };
 
-/// Only the primary may expose the scheduler worker and run-now endpoint.
+/// Only the primary exposes the background-ticking scheduler worker.
+/// `EditOnly` (shared-state) daemons never run background ticks, and only
+/// permit manual `Run Now` when an executing dispatcher is wired.
 #[derive(Clone, Default)]
 pub enum ScheduleAccess {
     /// `daemon_schedules.enabled` is not `true` (the default).
@@ -70,11 +72,16 @@ impl ScheduleAccess {
         }
     }
 
-    pub(crate) fn edit_only(state_dir: &Path) -> Self {
-        match Self::open(state_dir) {
+    pub(crate) fn into_edit_only(self) -> Self {
+        match self {
             Self::Ready(service) => Self::EditOnly(service),
             other => other,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn edit_only(state_dir: &Path) -> Self {
+        Self::open(state_dir).into_edit_only()
     }
 
     pub fn service(&self) -> Option<&Arc<ScheduleService>> {
@@ -82,6 +89,317 @@ impl ScheduleAccess {
             Self::Ready(service) => Some(service),
             Self::Disabled | Self::StoreUnavailable | Self::EditOnly(_) => None,
         }
+    }
+
+    /// Manual-run service for `EditOnly` daemons with an executing dispatcher.
+    /// Returns `None` for record-only or non-`EditOnly` accesses.
+    pub(crate) fn manual_run_service(&self) -> Option<&Arc<ScheduleService>> {
+        match self {
+            Self::EditOnly(service) if service.dispatcher_executes() => Some(service),
+            _ => None,
+        }
+    }
+}
+
+impl ScheduleService {
+    /// Block until a manual run is queued, a deferred manual retry/commit is
+    /// due, or `stop` is set. Idle queues wait indefinitely with zero polling.
+    fn wait_for_manual_work(&self, stop: &AtomicBool) {
+        const RETRY_FLOOR_MS: i64 = 250;
+        const RETRY_CEILING_MS: i64 = 5_000;
+        const COMMIT_RETRY_MS: u64 = 1_000;
+
+        let pending = self.lock_pending();
+        if !pending.is_empty() || stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let retry_wait = {
+            let retries = self.lock_retries();
+            if let Some(earliest) = retries.waiting.iter().map(|e| e.ready_at_ms).min() {
+                let delta_ms = earliest.saturating_sub(Utc::now().timestamp_millis());
+                Some(Duration::from_millis(
+                    delta_ms.clamp(RETRY_FLOOR_MS, RETRY_CEILING_MS) as u64,
+                ))
+            } else if !retries.pending_commits.is_empty()
+                || !retries.pending_outputs.is_empty()
+                || !retries.orphan_retries.is_empty()
+                || (retries.recover_orphans && !retries.manual_occurrences.is_empty())
+            {
+                Some(Duration::from_millis(COMMIT_RETRY_MS))
+            } else {
+                None
+            }
+        };
+        if let Some(timeout) = retry_wait {
+            drop(self.wake.wait_timeout_while(pending, timeout, |pending| {
+                pending.is_empty() && !stop.load(Ordering::Relaxed)
+            }));
+        } else {
+            drop(self.wake.wait_while(pending, |pending| {
+                pending.is_empty() && !stop.load(Ordering::Relaxed)
+            }));
+        }
+    }
+
+    pub(super) fn reconcile_orphan_threads_and_delegates(
+        &self,
+        recovered: Vec<RecoveredOrphan>,
+        now_ms: i64,
+    ) {
+        let Some(state_dir) = self.store.path.as_deref().and_then(Path::parent) else {
+            return;
+        };
+        let mut orphans = std::mem::take(&mut self.lock_retries().orphan_retries);
+        for orphan in recovered {
+            orphans.entry(orphan.delegate_root.clone()).or_insert(orphan);
+        }
+        if orphans.is_empty() {
+            return;
+        }
+        let before = orphans.clone();
+        let now = chrono::DateTime::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
+        match crate::threads::ThreadStore::reconcile_orphaned_schedule_runs_in_dir(
+            state_dir, &mut orphans, now,
+        ) {
+            Ok(retry) => orphans.retain(|root, orphan| {
+                if retry.contains(root) {
+                    return true;
+                }
+                if let Err(err) = self.store.finish_deleted_claim(orphan) {
+                    eprintln!("warning: deleted schedule claim cleanup failed: {err}");
+                    return true;
+                }
+                false
+            }),
+            Err(err) => eprintln!("warning: orphaned schedule thread/delegate recovery failed: {err}"),
+        }
+        if let Err(err) = self.store.save_recovery_progress(&before, &orphans) {
+            eprintln!("warning: failed to persist schedule recovery progress: {err}");
+        }
+        self.lock_retries().orphan_retries.extend(orphans);
+    }
+
+    fn has_manual_orphans(&self) -> bool {
+        let retries = self.lock_retries();
+        retries.recover_orphans && !retries.manual_occurrences.is_empty()
+    }
+
+    fn has_ready_manual_work(&self, now_ms: i64) -> bool {
+        if !self.lock_pending().is_empty() {
+            return true;
+        }
+        self.lock_retries()
+            .waiting
+            .iter()
+            .any(|entry| entry.ready_at_ms <= now_ms)
+    }
+
+    /// Scoped busy-expiration and orphan recovery for `EditOnly` manual runs.
+    /// Only touches occurrences enqueued by this service (or tracked in its
+    /// `busy_since` map), never touching another daemon's background runs.
+    fn reconcile_manual(&self, now_ms: i64, report: &mut ScheduleTickReport) {
+        self.reconcile_orphan_threads_and_delegates(Vec::new(), now_ms);
+        let pending = self.lock_pending();
+        let mut state = self.lock_retries();
+        if !state.recover_orphans && state.busy_since.is_empty() {
+            return;
+        }
+        let timeout = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
+        let queued: BTreeSet<String> = state
+            .waiting
+            .iter()
+            .map(|e| e.run.occurrence_id.clone())
+            .collect();
+        state.busy_since.retain(|id, _| queued.contains(id));
+        let mut expired: BTreeSet<String> = state
+            .busy_since
+            .iter()
+            .filter(|(_, start)| now_ms.saturating_sub(**start) >= timeout)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let owned: BTreeSet<String> = pending
+            .iter()
+            .map(|run| run.occurrence_id.clone())
+            .chain(
+                state
+                    .waiting
+                    .iter()
+                    .filter(|e| !expired.contains(&e.run.occurrence_id))
+                    .map(|e| e.run.occurrence_id.clone()),
+            )
+            .chain(
+                state
+                    .pending_commits
+                    .iter()
+                    .map(|(outcome, _)| outcome.occurrence_id.clone()),
+            )
+            .collect();
+        let mut targets = expired.clone();
+        if state.recover_orphans {
+            for id in &state.manual_occurrences {
+                if !owned.contains(id) {
+                    targets.insert(id.clone());
+                }
+            }
+        }
+        if targets.is_empty() {
+            state.recover_orphans = false;
+            return;
+        }
+        let self_held: BTreeSet<String> = targets
+            .iter()
+            .filter(|id| state.manual_claims.contains_key(*id))
+            .cloned()
+            .collect();
+        let recovered = match self.store.reconcile_scoped_pending(
+            now_ms,
+            &targets,
+            &self_held,
+            &mut expired,
+            "interrupted by scheduler restart or panic; outcome unknown, replay suppressed",
+            report,
+        ) {
+            Ok((failed, active, recovered)) => {
+                report.failed += failed;
+                state
+                    .waiting
+                    .retain(|e| !targets.contains(&e.run.occurrence_id));
+                for id in &targets {
+                    state.busy_since.remove(id);
+                    state.attempted.remove(id);
+                    state.manual_claims.remove(id);
+                }
+                if !active {
+                    for id in &targets {
+                        state.manual_occurrences.remove(id);
+                    }
+                }
+                state.recover_orphans = active;
+                recovered
+            }
+            Err(err) => {
+                state.recover_orphans = true;
+                report
+                    .store_error
+                    .get_or_insert_with(|| format_error_outcome(&err));
+                Vec::new()
+            }
+        };
+        drop((state, pending));
+        self.reconcile_orphan_threads_and_delegates(recovered, now_ms);
+    }
+
+    /// Settle every remaining `pending`, `retries.waiting`, and orphaned manual
+    /// occurrence on manual worker shutdown so nothing is discarded Pending.
+    fn settle_manual_shutdown(&self, now_ms: i64) -> ScheduleTickReport {
+        let mut report = ScheduleTickReport::default();
+        self.flush_pending_commits(&mut report);
+        let mut pending = self.lock_pending();
+        let mut state = self.lock_retries();
+        let timeout = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
+        let committing: BTreeSet<String> = state
+            .pending_commits
+            .iter()
+            .map(|(outcome, _)| outcome.occurrence_id.clone())
+            .collect();
+        let mut targets = BTreeSet::new();
+        for run in pending.drain(..) {
+            if !committing.contains(&run.occurrence_id) {
+                targets.insert(run.occurrence_id);
+            }
+        }
+        for entry in state.waiting.drain(..) {
+            if !committing.contains(&entry.run.occurrence_id) {
+                targets.insert(entry.run.occurrence_id);
+            }
+        }
+        for id in &state.manual_occurrences {
+            if !committing.contains(id) {
+                targets.insert(id.clone());
+            }
+        }
+        let mut expired: BTreeSet<String> = state
+            .busy_since
+            .iter()
+            .filter(|(id, start)| {
+                targets.contains(*id) && now_ms.saturating_sub(**start) >= timeout
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        // Even an empty target set must reach the deferred reconciliation below.
+        let self_held: BTreeSet<String> = targets
+            .iter()
+            .filter(|id| state.manual_claims.contains_key(*id))
+            .cloned()
+            .collect();
+        let recovered = match self.store.reconcile_scoped_pending(
+            now_ms,
+            &targets,
+            &self_held,
+            &mut expired,
+            "interrupted by scheduler shutdown; outcome unknown, replay suppressed",
+            &mut report,
+        ) {
+            Ok((failed, active, recovered)) => {
+                report.failed += failed;
+                for id in &targets {
+                    state.busy_since.remove(id);
+                    state.attempted.remove(id);
+                    state.manual_claims.remove(id);
+                    if !active {
+                        state.manual_occurrences.remove(id);
+                    }
+                }
+                state.recover_orphans = active;
+                recovered
+            }
+            Err(err) => {
+                state.manual_occurrences.extend(targets);
+                state.recover_orphans = true;
+                report
+                    .store_error
+                    .get_or_insert_with(|| format_error_outcome(&err));
+                Vec::new()
+            }
+        };
+        drop((state, pending));
+        self.reconcile_orphan_threads_and_delegates(recovered, now_ms);
+        report
+    }
+
+    /// Drain only manually queued runs (and their retries/pending commits)
+    /// without taking the primary worker lock, reconciling another daemon's
+    /// pending entries, or polling cadence-due schedules/loops.
+    pub fn drain_manual(&self, now_ms: i64) -> ScheduleTickReport {
+        let started = std::time::Instant::now();
+        let mut report = ScheduleTickReport::default();
+        self.flush_pending_commits(&mut report);
+        self.reconcile_manual(now_ms, &mut report);
+        let windows = OnceCell::new();
+        let ram = OnceCell::new();
+        let runs = self.take_queued(
+            now_ms,
+            &mut report,
+            &|| *ram.get_or_init(|| self.ram_above_ceiling()),
+            || windows.get_or_init(|| self.dispatcher.quota_windows(now_ms)),
+        );
+        if runs.is_empty() {
+            return report;
+        }
+        let mut report = self.dispatch_runs(runs, now_ms, started, report);
+        if self.has_manual_orphans() {
+            // Settle occurrences orphaned during this pass (e.g. journal admission
+            // failure or replay) without double-counting failures already tallied above.
+            let mut post = ScheduleTickReport::default();
+            self.reconcile_manual(now_ms, &mut post);
+            if report.failed == 0 {
+                report.failed = post.failed;
+            }
+            if let Some(err) = post.store_error {
+                report.store_error.get_or_insert(err);
+            }
+        }
+        report
     }
 }
 
@@ -130,6 +448,88 @@ impl SchedulerWorker {
                     worker_service.flush_pending_commits(&mut r);
                     r
                 });
+            })?;
+        Ok(Self {
+            service,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    /// Manual-only worker for `EditOnly` (shared-state) daemons: wakes only for
+    /// explicit manual runs queued on this process, never acquires the primary
+    /// scheduler's `schedules.worker.lock`, never reconciles another daemon's
+    /// pending entries, and never polls cadence-due schedules or catalog loops.
+    pub fn spawn_manual(service: Arc<ScheduleService>) -> io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker_service = Arc::clone(&service);
+        let handle = thread::Builder::new()
+            .name(SCHEDULER_THREAD_NAME.into())
+            .spawn(move || {
+                let run_guarded =
+                    |f: &dyn Fn() -> ScheduleTickReport| match catch_unwind(AssertUnwindSafe(f)) {
+                        Ok(report) => {
+                            if let Some(err) = &report.store_error {
+                                eprintln!("fw-daemon: manual schedule run store error: {err}");
+                            }
+                            Some(report)
+                        }
+                        Err(_) => {
+                            eprintln!("fw-daemon: manual schedule run panicked");
+                            worker_service.lock_retries().recover_orphans = true;
+                            None
+                        }
+                    };
+                while !worker_stop.load(Ordering::Relaxed) {
+                    worker_service.wait_for_manual_work(&worker_stop);
+                    if worker_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    run_guarded(&|| worker_service.drain_manual(Utc::now().timestamp_millis()));
+                }
+                while worker_service.has_ready_manual_work(Utc::now().timestamp_millis()) {
+                    let Some(report) = run_guarded(&|| {
+                        worker_service.drain_manual(Utc::now().timestamp_millis())
+                    }) else {
+                        break;
+                    };
+                    if report.succeeded == 0 && report.failed == 0 {
+                        break;
+                    }
+                }
+                run_guarded(&|| {
+                    worker_service.settle_manual_shutdown(Utc::now().timestamp_millis())
+                });
+                run_guarded(&|| {
+                    let mut r = ScheduleTickReport::default();
+                    worker_service.flush_pending_commits(&mut r);
+                    r
+                });
+                if worker_service.has_manual_orphans() {
+                    run_guarded(&|| {
+                        worker_service.settle_manual_shutdown(Utc::now().timestamp_millis())
+                    });
+                }
+                let (unpersisted_commits, unpersisted_orphans, orphan_retries) = {
+                    let retries = worker_service.lock_retries();
+                    (
+                        retries.pending_commits.len(),
+                        if retries.recover_orphans {
+                            retries.manual_occurrences.len()
+                        } else {
+                            0
+                        },
+                        retries.orphan_retries.len(),
+                    )
+                };
+                if unpersisted_commits > 0 || unpersisted_orphans > 0 || orphan_retries > 0 {
+                    eprintln!(
+                        "fw-daemon: manual schedule worker exiting with unfinished work \
+                         (pending_commits={unpersisted_commits}, unrecovered_orphans={unpersisted_orphans}, \
+                         orphan_retries={orphan_retries})"
+                    );
+                }
             })?;
         Ok(Self {
             service,

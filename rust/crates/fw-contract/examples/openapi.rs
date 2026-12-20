@@ -1,0 +1,356 @@
+#![forbid(unsafe_code)]
+//! Run cargo run --manifest-path rust/Cargo.toml -p fw-contract --example openapi
+//! to regenerate docs/openapi.v1.json. Pass -- --stdout for drift checks.
+
+use fw_contract::{
+    AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
+    operations::*, pairing::*, payload::*, project_memory::*, settings::*, turn_events::*, turn_settlement::*,
+    work::*,
+};
+use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
+use serde_json::json;
+use serde_json::{Value, to_value};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+// Serialize sorted entries even if another crate enables serde_json/preserve_order.
+fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
+    to_value(BTreeMap::from(entries)).unwrap()
+}
+
+const SESSION: &str = "sessionCookie";
+const STAGING_SESSION: &str = "stagingSessionCookie";
+
+fn cookie(name: &str) -> Value {
+    object([
+        ("type", "apiKey".into()),
+        ("in", "cookie".into()),
+        ("name", name.into()),
+    ])
+}
+
+fn content<T: JsonSchema>(schemas: &mut SchemaGenerator) -> Value {
+    json!({"application/json": {"schema": schemas.subschema_for::<T>()}})
+}
+
+// Generate the operation references and their transitive definitions together.
+fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Option<Value>) {
+    let read = |response| (None, Some(response));
+    let write = |request, response| (Some(request), Some(response));
+    match (route.method, route.path) {
+        ("GET", "/v1/rag/threads/search") => read(content::<ThreadRagSearchResult>(schemas)),
+        ("POST", "/v1/rag/threads/search") => write(
+            content::<ThreadRagQuery>(schemas),
+            content::<ThreadRagSearchResult>(schemas),
+        ),
+        ("GET", "/v1/rag/engine") => read(content::<RagEngineResponse>(schemas)),
+        ("POST", "/v1/rag/engine") => write(
+            content::<RagEngineUpdate>(schemas),
+            content::<RagEngineUpdated>(schemas),
+        ),
+        ("POST", "/v1/prompt") => write(
+            content::<PromptRequest>(schemas),
+            content::<PromptResponse>(schemas),
+        ),
+        ("GET", "/v1/threads/{id}") => read(content::<ThreadResponse>(schemas)),
+        ("PATCH", "/v1/threads/{id}") => write(
+            content::<ThreadPatch>(schemas),
+            content::<ThreadPatched>(schemas),
+        ),
+        ("DELETE", "/v1/threads/{id}") => read(content::<ThreadDeleted>(schemas)),
+        ("POST", "/v1/backlog/{id}/close") => write(
+            content::<CloseBacklogRequest>(schemas),
+            content::<BacklogClosed>(schemas),
+        ),
+        ("POST", "/v1/schedules/{id}/run") => write(
+            content::<RunScheduleRequest>(schemas),
+            content::<ScheduleQueued>(schemas),
+        ),
+        ("GET", "/v1/projects/{project_id}/memory") => read(content::<ProjectMemoryList>(schemas)),
+        ("POST", "/v1/projects/{project_id}/memory") => write(
+            content::<CreateProjectMemory>(schemas),
+            content::<ProjectMemoryResponse>(schemas),
+        ),
+        ("PATCH", "/v1/projects/{project_id}/memory/{id}") => write(
+            content::<PatchProjectMemory>(schemas),
+            content::<ProjectMemoryResponse>(schemas),
+        ),
+        ("DELETE", "/v1/projects/{project_id}/memory/{id}") => {
+            read(content::<ProjectMemoryDeleted>(schemas))
+        }
+        ("GET", TURN_EVENTS) => read(content::<TurnEventsResponse>(schemas)),
+        ("GET", TURN_SETTLEMENT) => read(content::<TurnSettlementResponse>(schemas)),
+        ("GET", "/v1/health") => read(content::<HealthResponse>(schemas)),
+        ("GET", "/v1/ready") => read(content::<ReadyResponse>(schemas)),
+        ("GET", "/v1/status") => read(content::<StatusResponse>(schemas)),
+        ("GET", AUTH_STATUS) => read(content::<AuthStatus>(schemas)),
+        ("POST", AUTH_INIT) => write(
+            content::<AuthInitRequest>(schemas),
+            content::<AuthInitResponse>(schemas),
+        ),
+        ("POST", AUTH_LOGIN) => write(
+            content::<LoginRequest>(schemas),
+            content::<SessionResponse>(schemas),
+        ),
+        ("POST", AUTH_LOGOUT) => read(content::<SessionResponse>(schemas)),
+        ("POST", PAIRING_BEGIN) => write(
+            content::<PairingBeginRequest>(schemas),
+            content::<PairingGrant>(schemas),
+        ),
+        ("POST", PAIRING_APPROVE) => write(
+            content::<PairingApproveRequest>(schemas),
+            content::<PairingApproved>(schemas),
+        ),
+        ("POST", PAIRING_DISCONNECT) => write(
+            content::<PairingDisconnectRequest>(schemas),
+            content::<PairingDisconnected>(schemas),
+        ),
+        ("GET", PAIRING_SESSIONS) => read(content::<PairingSessions>(schemas)),
+        ("GET", DOCTOR) => read(content::<DoctorResponse>(schemas)),
+        ("GET", "/v1/providers") => read(content::<ProvidersResponse>(schemas)),
+        ("GET", "/v1/providers/auth") => read(content::<ProviderAuthResponse>(schemas)),
+        ("POST", "/v1/providers/pacing-mode") => write(
+            content::<ProviderPacingRequest>(schemas),
+            content::<ProviderPacingResponse>(schemas),
+        ),
+        ("GET", "/v1/toggles") => read(content::<TogglesResponse>(schemas)),
+        ("POST" | "PATCH", "/v1/toggles") => write(
+            content::<TogglePatch>(schemas),
+            content::<TogglesResponse>(schemas),
+        ),
+        ("GET", "/v1/schedules") => read(content::<SchedulesResponse>(schemas)),
+        ("POST", "/v1/schedules") => write(
+            content::<CreateScheduleRequest>(schemas),
+            content::<ScheduleResponse>(schemas),
+        ),
+        ("GET", "/v1/loops/catalog") => read(content::<LoopCatalogResponse>(schemas)),
+        ("POST", "/v1/loops/toggle") => write(
+            content::<LoopRequest>(schemas),
+            content::<LoopResponse>(schemas),
+        ),
+        ("GET", "/v1/backlog") => read(content::<BacklogResponse>(schemas)),
+        ("POST", "/v1/backlog") => write(
+            content::<BacklogRequest>(schemas),
+            content::<BacklogMutationResponse>(schemas),
+        ),
+        ("GET", "/v1/delegates") => read(content::<DelegatesResponse>(schemas)),
+        ("POST", "/v1/delegates") => write(
+            content::<DelegateRequest>(schemas),
+            content::<DelegateResponse>(schemas),
+        ),
+        ("GET", "/v1/approvals") => read(content::<ApprovalsResponse>(schemas)),
+        ("POST", "/v1/approvals/{id}/decide") => write(
+            content::<DecisionInput>(schemas),
+            content::<DecisionResponse>(schemas),
+        ),
+        ("GET", "/v1/runtime-requests") => read(content::<RuntimeRequestsResponse>(schemas)),
+        ("POST", "/v1/runtime-requests") => write(
+            content::<RuntimeRequestInput>(schemas),
+            content::<RuntimeRequestResponse>(schemas),
+        ),
+        ("POST", "/v1/runtime-requests/{id}/cancel") => write(
+            content::<RuntimeRequestCancel>(schemas),
+            content::<RuntimeRequestResponse>(schemas),
+        ),
+        ("POST", "/v1/runtime-requests/{id}/consume") => write(
+            content::<RuntimeRequestConsume>(schemas),
+            content::<RuntimeRequestResponse>(schemas),
+        ),
+        _ => (None, None),
+    }
+}
+
+fn main() {
+    let mut settings = SchemaSettings::draft2020_12();
+    settings.definitions_path = "/components/schemas".into();
+    let mut schemas = settings.into_generator();
+    let error = content::<ErrorEnvelope>(&mut schemas);
+    let mut paths = BTreeMap::new();
+    for route in CANONICAL_V1_ROUTES {
+        let security = if route.path == AUTH_LOGOUT {
+            // Logout also clears a stale or missing cookie. A bearer cannot select the session.
+            vec![
+                object([(SESSION, Value::Array(vec![]))]),
+                object([(STAGING_SESSION, Value::Array(vec![]))]),
+                object([]),
+            ]
+        } else if route.path == "/v1/peers/pairing-code" {
+            vec![
+                object([(SESSION, Value::Array(vec![]))]),
+                object([(STAGING_SESSION, Value::Array(vec![]))]),
+            ]
+        } else if matches!(
+            route.path,
+            "/v1/rag/threads/search"
+                | "/v1/rag/engine"
+                | "/v1/prompt"
+                | "/v1/threads/{id}"
+                | "/v1/backlog/{id}/close"
+                | "/v1/schedules/{id}/run"
+        ) {
+            // Web hosts also accept session cookies, with Origin checks on mutations.
+            vec![
+                object([("bearerAuth", Value::Array(vec![]))]),
+                object([(SESSION, Value::Array(vec![]))]),
+                object([(STAGING_SESSION, Value::Array(vec![]))]),
+            ]
+        } else if route.requires_auth {
+            vec![object([("bearerAuth", Value::Array(vec![]))])]
+        } else {
+            vec![]
+        };
+        let (request, body) = bodies(route, &mut schemas);
+        let mut responses = json!({"2XX": {"description": "Successful operation"}});
+        if route.method == "GET"
+            && matches!(
+                route.path,
+                "/v1/status"
+                    | "/v1/providers"
+                    | "/v1/delegates"
+                    | "/v1/pacing"
+                    | "/v1/capabilities"
+                    | "/v1/live"
+                    | "/v1/threads/{id}"
+                    | "/v1/threads"
+                    | fw_contract::thread_api::T3_THREAD
+                    | "/v1/rag/query"
+            )
+        {
+            responses["304"] = json!({"description": "Not Modified"});
+        }
+        if let Some(body) = body {
+            if route.path == "/v1/ready" {
+                responses["503"] =
+                    json!({"description": "Snapshot unavailable or stale", "content": body});
+            }
+            responses["2XX"]["content"] = body;
+            responses["default"] = json!({"description": "Daemon error", "content": error});
+        }
+        let mut operation = BTreeMap::from([
+            ("summary", route.summary.into()),
+            ("x-audience", format!("{:?}", route.audience).into()),
+            ("security", Value::Array(security)),
+            ("responses", responses),
+        ]);
+        match (route.method, route.path) {
+            ("GET", "/v1/rag/threads/search") => {
+                operation.insert("description", "Supply q or its alias query.".into());
+            }
+            ("GET", "/v1/threads/{id}") => {
+                operation.insert(
+                    "description",
+                    concat!(
+                        "Returns up to 20 messages by default. Use cursor for older messages ",
+                        "with or without max_bytes. Setting max_bytes replaces the row limit. ",
+                        "Use full=1 alone for a full export or preview=1 for a single truncated ",
+                        "message preview. Preview accepts cursor but excludes max_bytes."
+                    ).into(),
+                );
+            }
+            _ => {}
+        }
+        if let Some(request) = request {
+            let required = route.path != "/v1/schedules/{id}/run";
+            operation.insert(
+                "requestBody",
+                json!({"required": required, "content": request}),
+            );
+        }
+        let mut parameters = Vec::new();
+        for name in ["project_id", "id"] {
+            if route.path.contains(&format!("{{{name}}}")) {
+                parameters.push(object([
+                    ("name", name.into()),
+                    ("in", "path".into()),
+                    ("required", true.into()),
+                    ("schema", object([("type", "string".into())])),
+                ]));
+            }
+        }
+        if route.method == "GET" {
+            let query: &[(&str, &str)] = match route.path {
+                ROUTE_MEDIA_LOCAL => &[("path", "string")],
+                "/v1/projects/{project_id}/memory" => &[("q", "string"), ("limit", "integer")],
+                TURN_EVENTS => &[
+                    ("after_seq", "integer"),
+                    ("limit", "integer"),
+                    ("thread_id", "string"),
+                ],
+                TURN_SETTLEMENT => &[("thread_id", "string"), ("prompt_id", "string")],
+                "/v1/threads/{id}" => &[
+                    ("max_bytes", "integer"),
+                    ("cursor", "string"),
+                    ("full", "integer"),
+                    ("preview", "integer"),
+                ],
+                "/v1/rag/threads/search" => &[
+                    ("q", "string"),
+                    ("query", "string"),
+                    ("project_id", "string"),
+                    ("thread_id", "string"),
+                    ("role", "string"),
+                    ("limit", "integer"),
+                    ("include_delegates", "boolean"),
+                ],
+                _ => &[],
+            };
+            for &(name, kind) in query {
+                let schema = if name == "max_bytes" {
+                    json!({"type": kind, "minimum": 1, "maximum": 768 * 1024})
+                } else if matches!(name, "full" | "preview") {
+                    json!({"type": kind, "enum": [1]})
+                } else {
+                    json!({"type": kind})
+                };
+                parameters.push(object([
+                    ("name", name.into()),
+                    ("in", "query".into()),
+                    ("required", (route.path == ROUTE_MEDIA_LOCAL).into()),
+                    ("schema", schema),
+                ]));
+            }
+        }
+        if !parameters.is_empty() {
+            operation.insert("parameters", Value::Array(parameters));
+        }
+        if let Some(target) = route.alias_of {
+            operation.insert("x-alias-of", target.into());
+        }
+        fw_contract::thread_api::describe(route, &mut operation, &mut schemas);
+        let methods = paths.entry(route.path).or_insert_with(BTreeMap::new);
+        let previous = methods.insert(route.method.to_ascii_lowercase(), operation);
+        assert!(previous.is_none(), "duplicate operation: {route:?}");
+    }
+    let bearer = object([("type", "http".into()), ("scheme", "bearer".into())]);
+    let schemes = object([
+        ("bearerAuth", bearer),
+        (SESSION, cookie("fw_session")),
+        (STAGING_SESSION, cookie("fw_session_staging")),
+    ]);
+    let mut doc = object([
+        ("openapi", "3.1.0".into()),
+        (
+            "info",
+            object([
+                ("title", "Orbis daemon core operations".into()),
+                ("version", "1.0.0".into()),
+            ]),
+        ),
+        (
+            "components",
+            object([
+                ("securitySchemes", schemes),
+                ("schemas", Value::Object(schemas.take_definitions(true))),
+            ]),
+        ),
+        ("paths", to_value(paths).unwrap()),
+    ]);
+    doc.sort_all_objects();
+    let output = serde_json::to_string_pretty(&doc).unwrap() + "\n";
+    if std::env::args().nth(1).as_deref() == Some("--stdout") {
+        print!("{output}");
+    } else {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        std::fs::write(root.join("docs/openapi.v1.json"), output).unwrap();
+    }
+}

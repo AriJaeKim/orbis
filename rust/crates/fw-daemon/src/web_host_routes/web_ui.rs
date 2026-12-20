@@ -10,6 +10,55 @@ pub(super) fn clear_web_ui_index_cache(cfg: &WebHostConfig) {
     guard.entry = None;
 }
 
+fn cached_index(
+    cfg: &WebHostConfig,
+    path: &Path,
+    mtime: SystemTime,
+    len: u64,
+) -> Option<Arc<CachedWebUiIndex>> {
+    let mut guard = cfg
+        .index_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = guard.entry.as_ref()
+        && entry.demo_mode == cfg.demo_mode
+        && entry.path == path
+        && entry.raw_bytes.len() <= cfg.max_web_ui_bytes
+        && entry.mtime == mtime
+        && entry.len == len
+    {
+        let hit = Arc::clone(entry);
+        guard.hits = guard.hits.saturating_add(1);
+        return Some(hit);
+    }
+    None
+}
+
+fn load_web_ui_index(cfg: &WebHostConfig) -> Result<Arc<CachedWebUiIndex>, Response> {
+    // An explicit overlay must pass the disk checks, even when it disappears.
+    if cfg.ui_dir.is_some() || cfg.web_ui_index_path.is_some() {
+        return load_or_cache_web_ui_index(cfg, &resolve_web_ui_index_path(cfg)?);
+    }
+    if !cfg.has_web_ui() {
+        return Err(error(404, "not_found"));
+    }
+    load_embedded_index(cfg)
+}
+
+fn load_embedded_index(cfg: &WebHostConfig) -> Result<Arc<CachedWebUiIndex>, Response> {
+    let bytes = embedded_assets::EMBEDDED_WEB_UI_INDEX;
+    if bytes.len() > cfg.max_web_ui_bytes {
+        return Err(error(503, "web_ui_too_large"));
+    }
+    // An empty cache key cannot match a validated regular file. Never open it.
+    let key = Path::new("");
+    let mtime = SystemTime::UNIX_EPOCH;
+    if let Some(hit) = cached_index(cfg, key, mtime, bytes.len() as u64) {
+        return Ok(hit);
+    }
+    prepare_web_ui_index(cfg, key, bytes.to_vec(), Some(mtime))
+}
+
 pub(super) fn load_or_cache_web_ui_index(
     cfg: &WebHostConfig,
     path: &Path,
@@ -44,20 +93,8 @@ pub(super) fn load_or_cache_web_ui_index(
         return Err(error(503, "web_ui_too_large"));
     }
     let disk_mtime = meta.modified().ok();
-    if let Some(mtime) = disk_mtime {
-        let mut guard = cfg
-            .index_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = guard.entry.as_ref()
-            && entry.path == path
-            && entry.mtime == mtime
-            && entry.len == disk_len
-        {
-            let hit = Arc::clone(entry);
-            guard.hits = guard.hits.saturating_add(1);
-            return Ok(hit);
-        }
+    if let Some(hit) = disk_mtime.and_then(|mtime| cached_index(cfg, path, mtime, disk_len)) {
+        return Ok(hit);
     }
 
     let mut open_opts = OpenOptions::new();
@@ -86,7 +123,30 @@ pub(super) fn load_or_cache_web_ui_index(
         return Err(error(503, "web_ui_too_large"));
     }
 
+    let cache_mtime = file_meta.modified().ok().or(disk_mtime)
+        .filter(|_| raw.len() as u64 == file_meta.len());
+    prepare_web_ui_index(cfg, path, raw, cache_mtime)
+}
+
+fn prepare_web_ui_index(
+    cfg: &WebHostConfig,
+    path: &Path,
+    mut raw: Vec<u8>,
+    cache_mtime: Option<SystemTime>,
+) -> Result<Arc<CachedWebUiIndex>, Response> {
+    let max_bytes = cfg.max_web_ui_bytes;
     let actual_len = raw.len() as u64;
+    // Mark the document before hashing/compression and before any startup script runs.
+    if cfg.demo_mode {
+        let Some(start) = raw.windows(5).position(|w| w.eq_ignore_ascii_case(b"<html")) else {
+            return Err(error(500, "web_ui_missing_html"));
+        };
+        let marker = br#" data-fw-demo-mode="true" data-fw-demo-daemon="true""#;
+        if raw.len().saturating_add(marker.len()) > max_bytes {
+            return Err(error(503, "web_ui_too_large"));
+        }
+        raw.splice(start + 5..start + 5, marker.iter().copied());
+    }
     // Only legacy dashboards need the fallback controls in General.
     if cfg.ui_dir.is_none()
         && let Ok(html) = std::str::from_utf8(&raw)
@@ -105,8 +165,8 @@ pub(super) fn load_or_cache_web_ui_index(
 
     let tag = etag(&raw);
     let raw_bytes: Arc<[u8]> = Arc::from(raw);
-    let cache_mtime = file_meta.modified().ok().or(disk_mtime);
     let entry = Arc::new(CachedWebUiIndex {
+        demo_mode: cfg.demo_mode,
         path: path.to_path_buf(),
         mtime: cache_mtime.unwrap_or(SystemTime::UNIX_EPOCH),
         len: actual_len,
@@ -120,7 +180,7 @@ pub(super) fn load_or_cache_web_ui_index(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.misses = guard.misses.saturating_add(1);
-    if cache_mtime.is_some() && actual_len == file_meta.len() {
+    if cache_mtime.is_some() {
         guard.entry = Some(Arc::clone(&entry));
     } else {
         guard.entry = None;
@@ -177,11 +237,7 @@ pub(super) fn serve_web_ui_index_response(
     if_none_match: Option<&str>,
     secure_cookie: bool,
 ) -> Response {
-    let path = match resolve_web_ui_index_path(cfg) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let cached = match load_or_cache_web_ui_index(cfg, &path) {
+    let cached = match load_web_ui_index(cfg) {
         Ok(entry) => entry,
         Err(resp) => return resp,
     };
@@ -218,7 +274,7 @@ pub(super) fn serve_web_ui_index_response(
         let secure = if secure_cookie { "; Secure" } else { "" };
         ("Set-Cookie", format!(
             "{}={}; HttpOnly; SameSite=Strict; Path=/{secure}",
-            tok.environment.session_cookie(), tok.legacy_browser_cookie()
+            tok.session_cookie(), tok.legacy_browser_cookie()
         ))
     });
     if if_none_match.is_some_and(|h| none_match(h, tag)) {
@@ -268,7 +324,8 @@ pub(super) fn serve_web_ui_index_response(
 /// Serves the configured Vite/Tauri `<ui_dir>/index.html` or falls back to the legacy
 /// single-file `web_ui_index_path` with `Content-Type: text/html; charset=utf-8`,
 /// `ETag`, and `Cache-Control: no-cache`, enforcing strict regular-file, no-reparse,
-/// zero-traversal, and bounded-size checks. Returns `404` when unconfigured.
+/// zero-traversal, and bounded-size checks. Only an enabled dashboard or demo
+/// without disk paths can use the embedded page. Disabled hosts return 404.
 pub fn respond_web_ui_index(query: Option<&str>, config: Option<&WebHostConfig>) -> Response {
     respond_web_ui_index_with_token(query, config, None, None, None, false)
 }
@@ -290,7 +347,9 @@ pub(crate) fn respond_web_ui_index_with_token(
     if_none_match: Option<&str>,
     secure_cookie: bool,
 ) -> Response {
-    if query.is_some_and(|q| !q.is_empty()) {
+    if query.is_some_and(|q| {
+        !q.is_empty() && !q.split('&').all(|p| crate::demo::is_demo_query(Some(p)))
+    }) {
         return error(400, "unknown_query_parameter");
     }
     let Some(cfg) = config else {
@@ -334,6 +393,8 @@ pub(crate) fn is_spa_fallback_path(path: &str) -> bool {
         || path.starts_with(APK_DOWNLOAD_PREFIX)
         || path == "/assets"
         || path.starts_with(WEB_UI_ASSETS_PREFIX)
+        || path == "/vendor/three"
+        || path.starts_with(WEB_UI_VENDOR_THREE_PREFIX)
     {
         return false;
     }
@@ -402,7 +463,7 @@ pub(super) fn parse_safe_asset_segments(rel_path: &str) -> Option<Vec<&str>> {
 /// Enforces strict relative path validation, allowlisted MIME types (`.js`, `.css`,
 /// `.svg`, `.png`, `.woff2`, `.json`, `.ico`), zero symlinks/reparse points, canonical
 /// path containment inside `ui_dir/assets`, bounded file size, and
-/// `Cache-Control: public, max-age=31536000, immutable`.
+/// revalidation for stable filenames. Only Vite fingerprinted bundles are immutable.
 pub fn respond_web_ui_asset(
     rel_path: &str,
     query: Option<&str>,
@@ -413,120 +474,9 @@ pub fn respond_web_ui_asset(
     respond_web_ui_asset_conditional(rel_path, query, config, accept_encoding, if_none_match, None)
 }
 
-/// Bundled dashboard assets embedded for single-file installs without a separate `ui_dir/assets/`.
-/// Every entry must remain strictly allowlisted and pass [`parse_safe_asset_segments`].
-pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
-    (
-        "review_process_ui.js",
-        WEB_UI_CONTENT_TYPE_JS,
-        include_bytes!("../../../../../web/assets/review_process_ui.js"),
-    ),
-    (
-        "styles/projects-overhaul.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/projects-overhaul.css"),
-    ),
-    (
-        "styles/ux-polish-wave.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/ux-polish-wave.css"),
-    ),
-    (
-        "styles/wave4-layout.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/wave4-layout.css"),
-    ),
-    (
-        "styles/thread-inspector.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/thread-inspector.css"),
-    ),
-    (
-        "styles/desktop-resize-universal.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/desktop-resize-universal.css"),
-    ),
-    (
-        "styles/viz-guide-pm-flow.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/viz-guide-pm-flow.css"),
-    ),
-    (
-        "styles/pinned-blocks.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/pinned-blocks.css"),
-    ),
-    (
-        "styles/main-chat-t3-drawers.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/main-chat-t3-drawers.css"),
-    ),
-    (
-        "styles/clarify-flow.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/clarify-flow.css"),
-    ),
-    (
-        "styles/t3-markdown-subagents.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/t3-markdown-subagents.css"),
-    ),
-    (
-        "styles/fleet-mesh.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/fleet-mesh.css"),
-    ),
-    (
-        "styles/webview-quick-wins.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/webview-quick-wins.css"),
-    ),
-    (
-        "styles/wave-de-controls.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/wave-de-controls.css"),
-    ),
-    (
-        "styles/custom-config.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/custom-config.css"),
-    ),
-    (
-        "styles/visual-consistency-sweep.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/visual-consistency-sweep.css"),
-    ),
-    (
-        "styles/header-bubble-polish.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/header-bubble-polish.css"),
-    ),
-    (
-        "styles/orbit-timeline-pass3.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/orbit-timeline-pass3.css"),
-    ),
-    (
-        "styles/polish-batch-10items.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/polish-batch-10items.css"),
-    ),
-    (
-        "styles/header-gestures-polish.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/header-gestures-polish.css"),
-    ),
-    (
-        "styles/orbis-2d-grid.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/orbis-2d-grid.css"),
-    ),
-    (
-        "styles/polish-batch-8items.css",
-        WEB_UI_CONTENT_TYPE_CSS,
-        include_bytes!("../../../../../web/assets/styles/polish-batch-8items.css"),
-    ),
-];
+mod asset_cache;
+mod embedded_assets;
+use embedded_assets::EMBEDDED_WEB_UI_ASSETS;
 
 fn respond_embedded_web_ui_asset(
     rel_path: &str,
@@ -544,14 +494,8 @@ fn respond_embedded_web_ui_asset(
     if raw.len() > cfg.max_web_ui_asset_bytes {
         return Some(error(503, "web_ui_asset_too_large"));
     }
-    let (body, coding) = if let Some(coding) = negotiate(accept_encoding, raw.len())
-        && let Ok(bytes) = coding.compress(raw)
-    {
-        (bytes, Some(coding))
-    } else {
-        (raw.to_vec(), None)
-    };
-    let tag = etag(&body);
+    let variant = asset_cache::representation(raw, negotiate(accept_encoding, raw.len()));
+    let (body, coding, tag) = variant.parts(raw);
     if crate::http_guards::not_modified(&tag, None, if_none_match, None, chrono::Utc::now()) {
         return Some(Response {
             status: 304,
@@ -580,7 +524,7 @@ fn respond_embedded_web_ui_asset(
     Some(Response {
         status: 200,
         headers,
-        body,
+        body: body.to_vec(),
     })
 }
 
@@ -667,20 +611,31 @@ pub(crate) fn respond_web_ui_asset_conditional(
     {
         return error(400, "web_ui_asset_mime_mismatch");
     }
-    let (body, coding) = if compressible
-        && let Some(coding) = negotiate(accept_encoding, raw.len())
-        && let Ok(bytes) = coding.compress(&raw)
-    {
-        (bytes, Some(coding))
+    let requested = compressible
+        .then(|| negotiate(accept_encoding, raw.len()))
+        .flatten();
+    let variant = asset_cache::representation(&raw, requested);
+    let (body, coding, tag) = variant.parts(&raw);
+    // Vite emits name-<8 character hash>.ext. Stable dashboard assets can
+    // change in place on upgrade, including when served from a UI directory.
+    let fingerprinted = candidate.file_stem().and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.rsplit_once('-'))
+        .is_some_and(|(_, hash)| {
+            hash.len() == 8
+                && hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && hash.bytes().any(|b| b.is_ascii_digit())
+                && hash.bytes().any(|b| b.is_ascii_alphabetic())
+        });
+    let cache_control = if fingerprinted {
+        WEB_UI_ASSET_CACHE_CONTROL
     } else {
-        (raw, None)
+        WEB_UI_INDEX_CACHE_CONTROL
     };
-    let tag = etag(&body);
     let modified = metadata.modified().ok().map(chrono::DateTime::<chrono::Utc>::from);
     let last_modified = modified.map(|m| m.format(crate::http_guards::HTTP_DATE).to_string());
     if crate::http_guards::not_modified(&tag, modified, if_none_match, if_modified_since, chrono::Utc::now()) {
         let mut headers = vec![
-            ("Cache-Control", WEB_UI_ASSET_CACHE_CONTROL.into()),
+            ("Cache-Control", cache_control.into()),
             ("X-Content-Type-Options", "nosniff".into()),
             ("Connection", "close".into()),
             ("ETag", tag),
@@ -698,7 +653,7 @@ pub(crate) fn respond_web_ui_asset_conditional(
         };
     }
     let mut headers = vec![
-        ("Cache-Control", WEB_UI_ASSET_CACHE_CONTROL.into()),
+        ("Cache-Control", cache_control.into()),
         ("X-Content-Type-Options", "nosniff".into()),
         ("Connection", "close".into()),
         ("Content-Type", content_type.into()),
@@ -717,7 +672,7 @@ pub(crate) fn respond_web_ui_asset_conditional(
     Response {
         status: 200,
         headers,
-        body,
+        body: if coding.is_some() { body.to_vec() } else { raw },
     }
 }
 
@@ -725,6 +680,68 @@ pub(crate) fn respond_web_ui_asset_conditional(
 mod embedded_tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn embedded_index_keeps_normal_and_demo_bytes_separate() {
+        let mut cfg = WebHostConfig::new();
+        let normal = load_embedded_index(&cfg).unwrap();
+        assert_eq!(normal.raw_bytes.as_ref(), embedded_assets::EMBEDDED_WEB_UI_INDEX);
+        cfg.demo_mode = true;
+        let demo = load_embedded_index(&cfg).unwrap();
+        assert_ne!(normal.etag, demo.etag);
+        assert_eq!(cfg.index_cache_stats(), (0, 2));
+    }
+
+    #[test]
+    fn demo_without_disk_serves_marked_index_and_only_known_assets() {
+        let mut cfg = WebHostConfig::new();
+        assert_eq!(respond_web_ui_index(Some("demo=1"), Some(&cfg)).status, 404);
+        cfg.demo_mode = true;
+        let page = respond_web_ui_index(None, Some(&cfg));
+        assert_eq!(page.status, 200);
+        assert_eq!(page.header("Content-Type"), Some(WEB_UI_CONTENT_TYPE_HTML));
+        let html = std::str::from_utf8(&page.body).unwrap();
+        assert!(html.contains(r#"<html data-fw-demo-mode="true" data-fw-demo-daemon="true""#));
+        assert!(html.contains("assets/peer_nodes.js"));
+        let cached = respond_web_ui_index_with_token(
+            None, Some(&cfg), None, None, page.header("ETag"), false,
+        );
+        assert_eq!(cached.status, 304);
+        assert!(cached.body.is_empty());
+        assert_eq!(cfg.index_cache_stats(), (1, 1));
+
+        for name in ["peer_nodes.js", "generated/v1-routes.js", "styles/projects-overhaul.css"] {
+            let asset = respond_web_ui_asset(name, None, Some(&cfg), None, None);
+            assert_eq!(asset.status, 200, "{name}");
+            assert!(!asset.body.is_empty());
+        }
+        for name in ["unknown.js", "index.html", "../index.html"] {
+            assert_eq!(respond_web_ui_asset(name, None, Some(&cfg), None, None).status, 404);
+        }
+        let spa = respond_web_ui_spa_fallback_with_token(Some(&cfg), None, None, None, false);
+        assert_eq!(spa.status, 404);
+        // A clone sharing the warm cache must still enforce its own limit after marking.
+        let small = cfg.clone().with_max_web_ui_bytes(embedded_assets::EMBEDDED_WEB_UI_INDEX.len());
+        assert_eq!(respond_web_ui_index(None, Some(&small)).status, 503);
+    }
+
+    #[test]
+    fn demo_explicit_index_and_directory_never_mask_disk_errors_with_embedded_html() {
+        let dir = crate::storage::tests::temp_root("fw-demo-overlay");
+        fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("index.html");
+        let mut cfg = WebHostConfig::new();
+        cfg.demo_mode = true;
+        for host in [cfg.clone().with_ui_dir(&dir), cfg.with_web_ui_index_path(&index)] {
+            fs::write(&index, "<html>overlay</html>").unwrap();
+            let page = respond_web_ui_index(None, Some(&host));
+            assert_eq!(page.status, 200);
+            assert!(page.body.ends_with(b">overlay</html>"));
+            fs::remove_file(&index).unwrap();
+            assert_eq!(respond_web_ui_index(None, Some(&host)).status, 404);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn embedded_web_ui_assets_are_unique_safe_and_served_with_etag_and_fallback() {
@@ -743,38 +760,26 @@ mod embedded_tests {
             assert_eq!(not_mod.status, 304, "304 ETag check failed for {rel_path}");
             assert!(not_mod.body.is_empty());
         }
-        // Unconfigured host fails closed with 404.
-        assert_eq!(
-            respond_web_ui_asset("styles/projects-overhaul.css", None, Some(&WebHostConfig::new()), None, None).status,
-            404
-        );
-        // Oversized check returns 503.
-        assert_eq!(
-            respond_web_ui_asset(
-                "styles/projects-overhaul.css",
-                None,
-                Some(&single_file.clone().with_max_web_ui_asset_bytes(1)),
-                None,
-                None
-            ).status,
-            503
-        );
-        // Disk ui_dir overrides embedded when present; missing file falls back; traversal fails 403.
+        for asset in ["oss_onboarding.js", "schedule-compute.js", "thread_documents.js",
+            "thread_media.js", "styles/thread_media.css",
+                      "safety_guardrails_panel.js", "rich_text_markdown.js", "mcp_servers_panel.js",
+                      "connect_onboarding.js", "pairing_approval.js", "onboarding_cards.js"] {
+            assert!(seen.contains(asset), "missing embedded asset {asset}");
+        }
+        let css = "styles/projects-overhaul.css";
+        assert_eq!(respond_web_ui_asset(css, None, Some(&WebHostConfig::new()), None, None).status, 404);
+        let tiny = single_file.clone().with_max_web_ui_asset_bytes(1);
+        assert_eq!(respond_web_ui_asset(css, None, Some(&tiny), None, None).status, 503);
         let dir = crate::storage::tests::temp_root("fw-embedded-css");
         let styles = dir.join(WEB_UI_ASSETS_SUBDIR).join("styles");
         fs::create_dir_all(&styles).unwrap();
         fs::write(styles.join("projects-overhaul.css"), b"/* disk override */\n").unwrap();
         let dir_cfg = WebHostConfig::new().with_ui_dir(&dir);
-        let disk_resp = respond_web_ui_asset("styles/projects-overhaul.css", None, Some(&dir_cfg), None, None);
-        assert_eq!(disk_resp.status, 200);
-        assert_eq!(disk_resp.body, b"/* disk override */\n");
-        let fallback_resp = respond_web_ui_asset("styles/thread-inspector.css", None, Some(&dir_cfg), Some("gzip"), None);
-        assert_eq!(fallback_resp.status, 200);
-        assert_eq!(fallback_resp.header("Content-Encoding"), Some("gzip"));
-        assert_eq!(
-            respond_web_ui_asset("../index.html", None, Some(&dir_cfg), None, None).status,
-            403
-        );
+        let disk_resp = respond_web_ui_asset(css, None, Some(&dir_cfg), None, None);
+        assert_eq!((disk_resp.status, disk_resp.body.as_slice()), (200, b"/* disk override */\n".as_slice()));
+        let fb = respond_web_ui_asset("styles/thread-inspector.css", None, Some(&dir_cfg), Some("gzip"), None);
+        assert_eq!((fb.status, fb.header("Content-Encoding")), (200, Some("gzip")));
+        assert_eq!(respond_web_ui_asset("../index.html", None, Some(&dir_cfg), None, None).status, 403);
         let _ = fs::remove_dir_all(&dir);
     }
 }

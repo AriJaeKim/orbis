@@ -2,9 +2,9 @@ use super::{
     CANCEL_WAIT_DEADLINE_MS, MAX_CAPTURE_BYTES, OUTPUT_QUEUE_CHUNKS, PIPE_DRAIN_GRACE_MS,
     build_std_command,
     capture::{
-        ExitReason, MonitorCompletionGuard, OutputDispatchGuard, StreamCapture, StreamOutput,
-        count_in_flight, format_failure_summary, format_success_summary, format_timeout_summary,
-        truncate_summary, truncate_utf8_str,
+        ExitReason, MonitorCompletionGuard, OutputDispatchGuard, ProviderSuccessOutcome,
+        StreamCapture, StreamOutput, count_in_flight, extract_provider_success_output,
+        format_failure_summary, format_timeout_summary, truncate_summary, truncate_utf8_str,
     },
     config::{ActiveRun, ControlState, RunOutput, has_persisted_session_id},
     env::{effective_stdin_prompt, normalized_plan_env, validate_plan_for_spawn},
@@ -32,7 +32,37 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn scheduled_reply(run_id: &str, state: DelegateState, stdout: &str) -> Option<String> {
+    (run_id.starts_with("sched-") && state.has_reply()).then(|| stdout.to_owned())
+}
+
+fn verified_agy(exe: &std::path::Path) -> bool {
+    use crate::gemini::{Cli, SystemCli};
+    exe.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("agy"))
+        && SystemCli(None).help(exe).is_ok_and(|(ok, help)| ok && advertises_agy_modes(&help))
+}
+
+fn advertises_agy_modes(help: &str) -> bool {
+    help.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        words.next() == Some("--mode") && ["plan", "accept-edits", "auto"].iter().all(|mode|
+            line.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').any(|token| token == *mode))
+    })
+}
+
 impl AgentRunner for SubprocessAgentRunner {
+    fn supports_program(&self, program: &str) -> bool {
+        self.config.allowed_programs.iter().any(|p| p == program)
+            && (program != "agy" || super::env::resolve_program(program, &self.config)
+                .is_ok_and(|(exe, shim)| shim.is_none() && verified_agy(&exe)))
+    }
+
+    fn refill_occupancy(&self, persisted: usize, own_permit: bool) -> Option<usize> {
+        let runs = self.runs.lock().ok()?;
+        let pending = runs.reserved_slots.checked_sub(usize::from(own_permit))?;
+        persisted.max(count_in_flight(&runs)).checked_add(pending)
+    }
+
     fn active_delegate_count(&self) -> Option<usize> {
         let runs = self.runs.lock().ok()?;
         Some(count_in_flight(&runs) + runs.reserved_slots)
@@ -91,12 +121,8 @@ impl AgentRunner for SubprocessAgentRunner {
         sink: Arc<dyn CompletionSink>,
         mut permit: RunnerPermit,
     ) -> Result<RunHandle, RunnerError> {
-        if self.config.timeout_ms == 0 {
-            return Err(RunnerError::InvalidInput(
-                "timeout_ms must be greater than 0".into(),
-            ));
-        }
         validate_id(&request.run_id).map_err(|e| RunnerError::InvalidInput(e.to_string()))?;
+        plan.verify_agy(request)?;
         let plan_env = normalized_plan_env(&plan.env)?;
         if let Some(raw_mode) = plan_env.get("FW_PERMISSION_MODE") {
             let plan_mode = PermissionMode::parse(raw_mode)?;
@@ -107,7 +133,20 @@ impl AgentRunner for SubprocessAgentRunner {
                 )));
             }
         }
-        let (resolved_program, shim_script) = validate_plan_for_spawn(plan, &self.config)?;
+        let (resolved_program, shim_script) = validate_plan_for_spawn(plan, &self.config)
+            .map_err(|err| match err {
+                // Resolution failed before spawning. Later execution errors are ambiguous.
+                RunnerError::ExecutionFailed(_) if request.run_id.starts_with("sched-") => {
+                    RunnerError::CliNotFound
+                }
+                other => other,
+            })?;
+        let is_agy = request.provider == crate::runner::AgentProvider::Agy;
+        if is_agy && (shim_script.is_some() || !verified_agy(&resolved_program))
+            || !is_agy && resolved_program.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("agy"))
+        {
+            return Err(RunnerError::InvalidInput("unverified agy executable".into()));
+        }
         let workspace = if let Some(cwd) = &plan.cwd {
             let reservation = crate::workspace_lease::GLOBAL_COORDINATOR
                 .reserve(cwd, crate::workspace_lease::ReservationKind::Delegate);
@@ -183,10 +222,33 @@ impl AgentRunner for SubprocessAgentRunner {
             plan_env.as_ref(),
             request.permission_mode,
         );
-        let mut child_guard = match ChildGuard::spawn_in_tree(&mut cmd) {
+        // Never hand subscription state to an alternate allowlisted program.
+        let quota = self.config.t3_quota.as_ref().filter(|_| {
+            plan.program == request.provider.as_str() && plan.provider == request.provider
+        });
+        let private_home = crate::t3_provider::configure_delegate(&mut cmd, plan.provider.as_str(), quota)
+            .map_err(|_| {
+                abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
+                RunnerError::ExecutionFailed("provider home unavailable".into())
+            })?;
+        if let Err(e) = sink.worker_launching(&request.run_id) {
+            abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
+            return Err(RunnerError::ExecutionFailed(format!("worker launch: {e}")));
+        }
+        let spawned = sink.launch_guard(request).and_then(|guard| {
+            let control = entry.control.lock().map_err(|_| std::io::Error::other("control poisoned"))?;
+            if control.cancel_requested {
+                return Err(std::io::Error::other("delegate cancelled before spawn"));
+            }
+            ChildGuard::spawn_in_tree(&mut cmd).map(|child| (child, guard.map(|g| g.live)))
+        });
+        let (mut child_guard, live) = match spawned {
             Ok(guard) => guard,
             Err(err) => {
                 abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
+                if request.run_id.starts_with("sched-") && err.kind() == std::io::ErrorKind::NotFound {
+                    return Err(RunnerError::CliNotFound);
+                }
                 return Err(RunnerError::ExecutionFailed(format!(
                     "failed to spawn {}: {err}",
                     plan.program
@@ -194,6 +256,11 @@ impl AgentRunner for SubprocessAgentRunner {
             }
         };
 
+        if let Err(e) = sink.worker_started(&request.run_id, child_guard.child_mut().id()) {
+            drop(child_guard);
+            abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
+            return Err(RunnerError::ExecutionFailed(format!("worker ownership: {e}")));
+        }
         let stdin_pipe = child_guard.child_mut().stdin.take();
         let stdout_pipe = child_guard.child_mut().stdout.take();
         let stderr_pipe = child_guard.child_mut().stderr.take();
@@ -337,19 +404,23 @@ impl AgentRunner for SubprocessAgentRunner {
 
         let run_id = request.run_id.clone();
         let parent_thread_id = request.parent_thread_id.clone();
-        let provider = request.provider.as_str().to_owned();
+        let program = request.provider.as_str();
+        let provider = program.to_owned();
         let model = request.model.clone();
         let timeout_ms = self.config.timeout_ms;
         let max_retained_finished_runs = self.config.max_retained_finished_runs;
         let runs_weak = Arc::downgrade(&self.runs);
 
         // Keep a second reference until monitor startup succeeds or abort reaps the child.
-        let workspace = Arc::new(workspace);
+        let workspace = Arc::new((workspace, private_home));
         let monitor_workspace = Arc::clone(&workspace);
+        let live = Arc::new(live);
+        let monitor_live = Arc::clone(&live);
         let monitor_entry = Arc::clone(&entry);
         let monitor_spawn = thread::Builder::new()
             .name(format!("fw-subproc-mon-{}", truncate_utf8_str(&run_id, 16)))
             .spawn(move || {
+                let _live = monitor_live;
                 let _completion_guard = MonitorCompletionGuard {
                     run_id: run_id.clone(),
                     seq,
@@ -358,7 +429,8 @@ impl AgentRunner for SubprocessAgentRunner {
                     max_retained_finished_runs,
                 };
 
-                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                let deadline = (timeout_ms > 0)
+                    .then(|| Instant::now() + Duration::from_millis(timeout_ms));
                 let reason = monitor_child(&monitor_entry, deadline);
 
                 let drain_deadline = Instant::now() + Duration::from_millis(PIPE_DRAIN_GRACE_MS);
@@ -378,13 +450,14 @@ impl AgentRunner for SubprocessAgentRunner {
                 drop(guard);
                 drop(monitor_workspace);
 
-                let (state, exit_code, timed_out, cancelled, summary) = match reason {
+                let (state, exit_code, timed_out, cancelled, summary, reply_source) = match reason {
                     ExitReason::Cancelled => (
                         DelegateState::Cancelled,
                         None,
                         false,
                         true,
                         Some("cancelled".to_owned()),
+                        String::new(),
                     ),
                     ExitReason::IdleReaped(idle_secs) => (
                         DelegateState::Cancelled,
@@ -392,10 +465,11 @@ impl AgentRunner for SubprocessAgentRunner {
                         false,
                         true,
                         Some(format!("idle reaped after {idle_secs}s")),
+                        String::new(),
                     ),
                     ExitReason::TimedOut => {
                         let detail = format_timeout_summary(timeout_ms, &stderr);
-                        (DelegateState::Failed, None, true, false, Some(detail))
+                        (DelegateState::Failed, None, true, false, Some(detail), String::new())
                     }
                     ExitReason::WaitError(err) => (
                         DelegateState::Failed,
@@ -403,23 +477,53 @@ impl AgentRunner for SubprocessAgentRunner {
                         false,
                         false,
                         Some(truncate_summary(&format!("wait failed: {err}"))),
+                        String::new(),
                     ),
                     ExitReason::Exited(status) => {
                         let code = status.code();
                         if status.success() {
-                            let summary = format_success_summary(&stdout, stdout_truncated);
-                            (DelegateState::Completed, code, false, false, Some(summary))
+                            match extract_provider_success_output(
+                                program,
+                                &stdout,
+                                stdout_truncated,
+                            ) {
+                                ProviderSuccessOutcome::Reply {
+                                    summary,
+                                    reply_text,
+                                } => {
+                                    let state = if stdout_truncated {
+                                        DelegateState::Completed
+                                    } else {
+                                        sink.successful_state(program, &reply_text)
+                                    };
+                                    (state, code, false, false, Some(summary), reply_text)
+                                }
+                                ProviderSuccessOutcome::Failed(reason) => (
+                                    DelegateState::Failed,
+                                    code,
+                                    false,
+                                    false,
+                                    Some(reason),
+                                    String::new(),
+                                ),
+                            }
                         } else {
-                            let summary = format_failure_summary(code, &stderr, &stdout);
-                            (DelegateState::Failed, code, false, false, Some(summary))
+                            let summary = if run_id.starts_with("sched-") {
+                                // Pass actual stdout so cli_exit_failure refuses replay after output.
+                                crate::web_host_routes::cli_exit_failure(
+                                    program, code, stderr.as_bytes(), stdout.as_bytes(),
+                                ).to_string()
+                            } else {
+                                format_failure_summary(code, &stderr, &stdout)
+                            };
+                            (DelegateState::Failed, code, false, false, Some(summary), String::new())
                         }
                     }
                 };
 
                 // wait_and_snapshot already redacted stdout. Keep the normal
                 // 32 KiB delegate summary independent of scheduled output.
-                let reply = (state == DelegateState::Completed && run_id.starts_with("sched-"))
-                    .then(|| stdout.clone());
+                let reply = scheduled_reply(&run_id, state, &reply_source);
                 let run_output = RunOutput {
                     run_id: run_id.clone(),
                     state,
@@ -533,5 +637,30 @@ impl AgentRunner for SubprocessAgentRunner {
             Some(other) => Ok(CancelOutcome::AlreadyTerminal(other)),
             None => Ok(CancelOutcome::Cancelled),
         }
+    }
+}
+
+#[test]
+fn only_scheduled_reports_retain_full_stdout() {
+    use DelegateState::*;
+    let full = "reply".repeat(10_000);
+    for state in [Completed, NoChange, Blocked] {
+        assert_eq!(
+            scheduled_reply("sched-run", state, &full).as_deref(),
+            Some(full.as_str())
+        );
+        assert_eq!(scheduled_reply("del-run", state, &full), None);
+    }
+    for state in [Failed, Cancelled, Starting, Working] {
+        assert_eq!(scheduled_reply("sched-run", state, &full), None);
+    }
+}
+
+#[test]
+fn agy_help_requires_the_complete_mode_vocabulary() {
+    assert!(advertises_agy_modes("  --mode   Set mode (accept-edits, auto, plan)"));
+    for help in ["", "--model plan auto accept-edits", "--mode auto accept-edits",
+        "--mode plan automatic accept-edits", "--mode unsupported\n--other plan auto accept-edits"] {
+        assert!(!advertises_agy_modes(help));
     }
 }

@@ -3,7 +3,9 @@ const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 
-const html = readFileSync(join(__dirname, "../web/index.html"), "utf8");
+const html = ["a", "b"]
+  .map(s => readFileSync(join(__dirname, `../web/assets/styles/theme-surface-parity-20261211-${s}.css`), "utf8"))
+  .join("");
 const ultra = ':root[data-fw-surface="ultra_clear"]';
 const layer = html.split("@layer ultra-overlays {")[1]?.split("@layer appearance-dialogs {")[0];
 
@@ -14,7 +16,9 @@ test("Ultra Clear overlay fills stay frosted and legible in dark and light", () 
     const [, color, alpha] = tokens.match(/--u-overlay: rgba\(([\d, ]+), ([\d.]+)\);\r\n/);
     assert.equal(color, rgb);
     assert.ok(Number(alpha) >= floor && Number(alpha) < 1);
-    if (!theme) assert.match(tokens, /--u-surface-blur: blur\(22px\)/);
+    // Pointer devices keep the 22px frost; coarse-pointer touch devices may swap it for --fw-touch-filter
+    // (blur off for scroll performance), where the opaque --u-overlay floor above keeps text legible.
+    if (!theme) assert.match(tokens, /--u-surface-blur: (?:var\(--fw-touch-filter, )?blur\(22px\)/);
   }
 });
 

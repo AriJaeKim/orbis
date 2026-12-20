@@ -13,7 +13,7 @@ function section(start, end) {
   return html.slice(i, j);
 }
 const script = id => section('<script id="' + id + '">', "</script>").replace(/^[^>]+>/, "");
-const ensure = section("async function ensureConversationThread(", "window.__fwEnsureConversationThread =");
+const ensure = require("./chat_thread_selection.cjs")(html) + section("async function ensureConversationThread(", "window.__fwEnsureConversationThread =");
 const live = section("function isAdhocRoutingActive()", "window.__fwOrchAddEntry =");
 const noop = () => {};
 const topic = { thread_id: "sky", title: "Ocean shaders", project_id: "SkySeas" };
@@ -79,7 +79,7 @@ test("permission mode storage key, Claude/Auto scoping and older-daemon fallback
 // ---- Stay in the console ----
 
 test("Settings lists Stay in the console right under Main Console Send Routing", () => {
-  const group = section('<div class="setting-group-label">Main Console</div>', "<!-- Default Text-Gen");
+  const group = section('<div class="setting-group-label">Main Console</div>', '<div class="setting-group" id="modelCatalogPanel">');
   assert.ok(group.indexOf("mainConsoleRoute") < group.indexOf("stayInConsoleToggle"));
   assert.match(group, />Stay in the console</);
   assert.match(group, /Keep Main Console open after sending a message instead of switching into the new or routed thread\./);
@@ -109,7 +109,7 @@ test("default behavior still switches into the new thread", async () => {
   await ctx.dispatchLiveOrchPrompt("unrelated payroll");
   assert.deepEqual(calls, ["POST /v1/threads"]);
   assert.equal(ctx.window.__fwActiveChatThreadId, "fresh");
-  assert.deepEqual(prompts, [{ active: "fresh", target: undefined }]);
+  assert.deepEqual(prompts, [{ active: "fresh", target: "fresh" }]);
   assert.deepEqual(toasts, []);
 });
 
@@ -209,6 +209,6 @@ test("unified CSS: 36px controls, shared focus ring, responsive wrap, theme toke
 test("CRLF line endings are preserved in the edited sections", () => {
   assert.ok(raw.includes("\r\n"));
   assert.ok(!/[^\r]\n/.test(unified), "unified CSS block is CRLF");
-  const group = section('<div class="setting-group-label">Main Console</div>', "<!-- Default Text-Gen");
+  const group = section('<div class="setting-group-label">Main Console</div>', '<div class="setting-group" id="modelCatalogPanel">');
   assert.ok(!/[^\r]\n/.test(group), "Main Console settings group is CRLF");
 });

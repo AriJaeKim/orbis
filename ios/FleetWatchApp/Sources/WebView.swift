@@ -162,22 +162,21 @@ final class WebViewController: ObservableObject {
     }
 
     fileprivate func markNavigationFinished(id: Int) {
-        isLoading = false
         guard id == currentNavigationID, id > failedNavigationID else {
             return
         }
+        isLoading = false
         failedNavigationID = -1
         loadFailure = nil
     }
 
     fileprivate func markNavigationFailed(id: Int, error: NSError) {
+        guard id == currentNavigationID else { return }
         isLoading = false
         if error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled {
             return
         }
-        if id == currentNavigationID {
-            failedNavigationID = id
-        }
+        failedNavigationID = id
         let tlsErrorCodes: Set<Int> = [
             NSURLErrorSecureConnectionFailed,
             NSURLErrorServerCertificateHasBadDate,
@@ -250,6 +249,9 @@ struct WebView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.uiDelegate = nil
+        uiView.navigationDelegate = nil
+        coordinator.cancelDialog()
         uiView.configuration.userContentController.removeScriptMessageHandler(
             forName: WebViewController.chromeMessageName
         )
@@ -258,7 +260,78 @@ struct WebView: UIViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         private let controller: WebViewController
-        private var activeNavigationID: Int = 0
+        private var activeNavigation: (navigation: WKNavigation, id: Int)?
+        private var dialog: UIAlertController?
+        private var reply: ((String?) -> Void)?
+
+        private func takeNavigation(_ navigation: WKNavigation?) -> Int? {
+            guard let active = activeNavigation, active.navigation === navigation else { return nil }
+            activeNavigation = nil
+            return active.id
+        }
+
+        fileprivate func cancelDialog() {
+            dialog?.dismiss(animated: false)
+            finishDialog(nil)
+        }
+
+        private func finishDialog(_ result: String?) {
+            let completion = reply
+            reply = nil
+            dialog = nil
+            completion?(result)
+        }
+
+        private func presentDialog(_ webView: WKWebView, frame: WKFrameInfo, message: String,
+                                   cancellable: Bool, input: Bool = false, defaultText: String? = nil,
+                                   completion: @escaping (String?) -> Void) {
+            guard dialog == nil, frame.isMainFrame,
+                  let trusted = controller.trustedOriginURL, let origin = frame.request.url,
+                  ServerURLValidator.isSameOrigin(trusted, origin),
+                  let presenter = webView.window?.rootViewController,
+                  presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil,
+                  !presenter.isBeingDismissed else {
+                completion(nil)
+                return
+            }
+            let alert = UIAlertController(title: origin.host, message: message, preferredStyle: .alert)
+            if input { alert.addTextField { $0.text = defaultText } }
+            if cancellable {
+                alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self, weak alert] _ in
+                    guard let alert, self?.dialog === alert else { return }
+                    self?.finishDialog(nil)
+                })
+            }
+            alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self, weak alert] _ in
+                guard let alert, self?.dialog === alert else { return }
+                self?.finishDialog(alert.textFields?.first?.text ?? "")
+            })
+            dialog = alert
+            reply = completion
+            presenter.present(alert, animated: true)
+            if alert.presentingViewController == nil { cancelDialog() }
+        }
+
+        func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+            presentDialog(webView, frame: frame, message: message, cancellable: false) { _ in
+                completionHandler()
+            }
+        }
+
+        func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+            presentDialog(webView, frame: frame, message: message, cancellable: true) {
+                completionHandler($0 != nil)
+            }
+        }
+
+        func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
+                     defaultText: String?, initiatedByFrame frame: WKFrameInfo,
+                     completionHandler: @escaping (String?) -> Void) {
+            presentDialog(webView, frame: frame, message: prompt, cancellable: true,
+                          input: true, defaultText: defaultText, completion: completionHandler)
+        }
 
         init(controller: WebViewController) {
             self.controller = controller
@@ -305,11 +378,14 @@ struct WebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-            activeNavigationID = controller.markNavigationStarted()
+            guard let navigation else { return }
+            activeNavigation = (navigation, controller.markNavigationStarted())
+            cancelDialog()
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            controller.markNavigationFinished(id: activeNavigationID)
+            guard let id = takeNavigation(navigation) else { return }
+            controller.markNavigationFinished(id: id)
         }
 
         func webView(
@@ -317,7 +393,8 @@ struct WebView: UIViewRepresentable {
             didFailProvisionalNavigation navigation: WKNavigation!,
             withError error: Error
         ) {
-            controller.markNavigationFailed(id: activeNavigationID, error: error as NSError)
+            guard let id = takeNavigation(navigation) else { return }
+            controller.markNavigationFailed(id: id, error: error as NSError)
         }
 
         func webView(
@@ -325,7 +402,8 @@ struct WebView: UIViewRepresentable {
             didFail navigation: WKNavigation!,
             withError error: Error
         ) {
-            controller.markNavigationFailed(id: activeNavigationID, error: error as NSError)
+            guard let id = takeNavigation(navigation) else { return }
+            controller.markNavigationFailed(id: id, error: error as NSError)
         }
 
         func webView(

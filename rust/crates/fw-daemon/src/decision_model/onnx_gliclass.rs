@@ -1,6 +1,6 @@
 //! Prompt-first GLiClass (ModernBERT v2). Single-label routing, one row per
 //! question. Use a blocking worker for loading and synchronous classification.
-use super::{Backend, DecisionBackendKind, MIN_CONFIDENCE_THRESHOLD, Question};
+use super::{Backend, DecisionBackendKind, MIN_CONFIDENCE_THRESHOLD, Prediction, Question};
 use crate::storage;
 use ort::{session::Session, value::Tensor};
 use sha2::{Digest, Sha256};
@@ -21,7 +21,15 @@ const SEP: &str = "<<SEP>>";
 /// Load only a trusted, self-contained model.onnx and tokenizer.json under
 /// an absolute directory. Pins are raw SHA-256 digests. ORT_DYLIB_PATH must
 /// name a trusted absolute ORT 1.24+ library. Failure leaves an abstaining backend.
-pub struct OnnxGliClassClassifier(Option<Model>);
+pub struct OnnxGliClassClassifier(Result<Model, &'static str>);
+
+impl std::fmt::Debug for OnnxGliClassClassifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnnxGliClassClassifier")
+            .field("loaded", &self.0.is_ok())
+            .finish()
+    }
+}
 
 struct Model {
     tokenizer: Tokenizer,
@@ -110,12 +118,29 @@ fn artifact(path: &Path, limit: usize, pin: Option<[u8; 32]>) -> Option<Vec<u8>>
 }
 
 impl OnnxGliClassClassifier {
+    /// Opt in with FW_DECISION_MODEL_DIR and ORT_DYLIB_PATH at daemon startup.
+    pub(crate) fn configured() -> Self {
+        match std::env::var_os("FW_DECISION_MODEL_DIR").filter(|d| !d.is_empty()) {
+            Some(dir) => Self::load(Path::new(&dir), None, None),
+            None => Self(Err("model_not_configured")),
+        }
+    }
+
     pub fn load(
         root: &Path,
         model_sha256: Option<[u8; 32]>,
         tokenizer_sha256: Option<[u8; 32]>,
     ) -> Self {
-        Self(Model::load(root, model_sha256, tokenizer_sha256))
+        // Dynamic runtime initialization can unwind on an incompatible library.
+        // Cache the abstention just like a missing or invalid artifact.
+        let model = std::panic::catch_unwind(|| Model::load(root, model_sha256, tokenizer_sha256))
+            .ok()
+            .flatten();
+        Self(model.ok_or("model_or_runtime_unavailable"))
+    }
+
+    pub(crate) fn availability(&self) -> Result<(), &'static str> {
+        self.0.as_ref().map(|_| ()).map_err(|&reason| reason)
     }
 }
 
@@ -170,8 +195,8 @@ impl Backend for OnnxGliClassClassifier {
     const KIND: DecisionBackendKind = DecisionBackendKind::OnnxEncoder;
     const MIN_CONFIDENCE: f64 = MIN_CONFIDENCE_THRESHOLD;
 
-    fn predict(&self, q: &Question) -> Option<(String, f64)> {
-        let model = self.0.as_ref()?;
+    fn predict(&self, q: &Question) -> Option<Prediction> {
+        let model = self.0.as_ref().ok()?;
         let mut text = String::new();
         for label in &q.allowed_labels {
             text.push_str(LABEL);
@@ -211,7 +236,10 @@ impl Backend for OnnxGliClassClassifier {
             return None;
         }
         let (index, confidence) = best(logits)?;
-        Some((q.allowed_labels.get(index)?.clone(), confidence))
+        Some(Prediction {
+            label: q.allowed_labels.get(index)?.clone(),
+            confidence: Some(confidence),
+        })
     }
 }
 

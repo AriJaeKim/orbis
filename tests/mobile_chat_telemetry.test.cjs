@@ -37,7 +37,8 @@ test("quota subtitle uses the displayed meters through a raw background refresh"
 });
 
 test("Qwen4 shows independent host and commit measurements and keeps port in footer", () => {
-  const ctx = vm.createContext({ state: { providers: [] }, fmtClockShort: () => "" });
+  // buildLiveProviders also paints the slot-refill status line when the page has one.
+  const ctx = vm.createContext({ state: { providers: [] }, fmtClockShort: () => "", document: { getElementById: () => null } });
   const start = html.indexOf("function buildLiveProviders(");
   const body = html.slice(html.indexOf("    const provs = (data && data.providers)", start), html.indexOf("  function buildLiveInbox(", start));
   vm.runInContext(section("function fmtPctOrUnknown(", "function buildLiveProviders(") + "function cards(data) {" + body, ctx);
@@ -49,24 +50,43 @@ test("Qwen4 shows independent host and commit measurements and keeps port in foo
   }
 });
 
-function nativeChat(fetch) {
-  const stream = { children: [], appendChild(node) { this.children.push(node); } };
+function nativeChat(fetch, window = {}) {
+  const stream = { children: [], appendChild(node) { this.children.push(node); }, querySelector() { return null; },
+    replaceChildren() { this.children = []; }, addEventListener() {},
+    // Class selectors only, enough for the inline subagent card upsert/remove helpers.
+    querySelectorAll(sel) {
+      const cls = sel.startsWith(".") ? sel.slice(1) : null;
+      return this.children.filter(node => cls && node.className === cls).map(node => Object.assign(node, {
+        remove: () => { this.children = this.children.filter(child => child !== node); },
+        replaceWith: next => { this.children = this.children.map(child => child === node ? next : child); },
+      }));
+    } };
   const ctx = vm.createContext({
-    fetch, AbortSignal, URL, state: { attachments: [] }, renderAttachments() {},
-    window: {}, activeThreadId: null, MAIN_CONSOLE_ID: "main-console",
+    fetch, AbortSignal, URL, crypto: require("node:crypto").webcrypto, state: { attachments: [] }, renderAttachments() {},
+    window, createReplyActivityDetails() { return null; }, activeThreadId: null, MAIN_CONSOLE_ID: "main-console",
     allThreads: [], titleEl: {}, orchTitleEl: {}, srcTagEl: {}, isDockedOrch: true, orchStream: stream,
-    document: { getElementById() {}, createElement: () => ({ dataset: {}, append(...children) { this.children = children; } }) },
+    document: { getElementById() {}, createElement: () => ({
+      dataset: {}, style: {}, children: [], listeners: {},
+      addEventListener(type, fn) { this.listeners[type] = fn; },
+      append(...children) { this.children.push(...children); },
+      appendChild(child) { this.append(child); return child; }
+    }) },
     $: () => ctx.inline, renderThreadList() {}, saveMainConsoleSnapshot() {}, restoreMainConsoleView() {}, setDrawerOpen() {},
     isMainConsoleThread: () => false, draft: {}, inline: {}, updateGoalClarity() {}
   });
-  vm.runInContext(section("function esc(s) {", "function setDrawerOpen(") +
+  vm.runInContext(require("./chat_thread_selection.cjs")(html) + section("function esc(s) {", "function setDrawerOpen(") +
+    section("function normStatus(obj) {", "function isCompletedStatus(st) {") +
+    section("function fwThreadMessageKind(role) {", "window.__fwRecordLocalThreadMessage =") +
     section("async function sendT3Draft(", "function renderAttachments(") +
     section("const T3_ROOT =", "function t3List(") +
-    section("let nativeT3 =", "window.__fwLoadChatThread =") +
+    require("./chat_thread_rows.cjs")(html) + section("let nativeT3 =", "window.__fwLoadChatThread =") +
     section("async function submitComposer(", "    if (!(submitOpts && submitOpts.skipNlRoute)") +
     "throw Error('Unexpected overview dispatch'); }" +
     "async function submit() {" + section("let message = draft.value.trim();", "// With Ad-Hoc on") +
-    "throw Error('Unexpected local dispatch'); }", ctx);
+    "throw Error('Unexpected local dispatch'); }", ctx, {
+    // Generated route constants load by dynamic import, relative to the page.
+    filename: require("node:path").join(__dirname, "../web/index.html"),
+    importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER });
   return ctx;
 }
 
@@ -83,13 +103,351 @@ test("native composer reads and replies to the same encoded T3 thread", async ()
   ctx.draft.value = "Continue";
   await ctx.submit();
   const path = "/v1/integrations/t3/threads/a%2Fb";
-  assert.equal(requests[0].url, path);
+  assert.equal(requests[0].url, path + "?max_chars=32768");
   assert.equal(requests[1].url, path + "/send");
   assert.equal(requests[1].init.method, "POST");
-  assert.deepEqual(JSON.parse(requests[1].init.body), { message: "Continue" });
+  const body = JSON.parse(requests[1].init.body);
+  assert.match(body.client_request_id, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(body, { message: "Continue", mode: "auto", client_request_id: body.client_request_id });
+  assert.equal(ctx.srcTagEl.textContent, "T3 · Accepted");
   assert.equal(ctx.draft.value, "");
   await ctx.loadThread("main-console");
   assert.equal(ctx.window.__fwCurrentT3(), null);
+});
+
+function replyHarness(post) {
+  const posts = [], alerts = [], toasts = [];
+  const ctx = nativeChat(async (url, init) => {
+    if (init.method !== "POST") return { ok: true, json: async () => ({ messages: [] }) };
+    posts.push({ url, ...JSON.parse(init.body) });
+    return post(posts.at(-1));
+  });
+  ctx.window.alert = text => alerts.push(text);
+  ctx.window.showToast = text => toasts.push(text);
+  return { ctx, posts, alerts, toasts };
+}
+
+const t3Response = (body, status = 200) => ({ ok: status === 200, status, json: async () => body });
+const t3Receipt = delivery => ({ accepted: true, source: "t3", thread_id: "a/b", delivery,
+  message_id: "msg", run_id: "run", status: "running" });
+
+test("both T3 composers report the receipt, independent of preference and running status", async () => {
+  for (const [pref, delivery, label] of [
+    ["steer", "queued", "Queued"], ["queue", "started", "Started"],
+    ["auto", "steered", "Steered"], ["unknown", "accepted", "Accepted"]
+  ]) {
+    const { ctx, posts, toasts } = replyHarness(() => t3Response(t3Receipt(delivery)));
+    ctx.window.__fwSteerQueuePref = () => pref;
+    await ctx.loadThread("t3:a/b", null, { id: "a/b" });
+    ctx.draft.value = ctx.inline.value = "Hello";
+    if (pref === "steer" || pref === "auto") await ctx.submit();
+    else assert.equal((await ctx.submitComposer()).ok, true);
+    assert.equal(posts[0].mode, pref === "unknown" ? "auto" : pref);
+    await ctx.refreshNativeT3(ctx.window.__fwCurrentT3());
+    assert.equal(ctx.srcTagEl.textContent, "T3 · " + label);
+    assert.deepEqual(toasts, ["T3 · " + label]);
+    assert.equal(ctx.inline.value, "");
+  }
+});
+
+test("unconfirmed sends never replay automatically and only identical retries reuse an ID", async () => {
+  let success = false;
+  const { ctx, posts, alerts } = replyHarness(() => {
+    if (success) return t3Response(t3Receipt("queued"));
+    throw new Error("disconnected");
+  });
+  const open = id => ctx.loadThread("t3:" + id, null, { id });
+  await open("a/b");
+  ctx.state.attachments = [{ upload_id: "one" }];
+  ctx.inline.value = "Continue";
+  const attempt = async () => {
+    const count = posts.length;
+    assert.equal((await ctx.submitComposer()).ok, success);
+    assert.equal(posts.length, count + 1);
+    return posts.at(-1).client_request_id;
+  };
+  const original = await attempt();
+  assert.ok(original);
+  assert.match(alerts.at(-1), /unconfirmed/);
+  assert.equal(await attempt(), original);
+  ctx.inline.value = "New";
+  assert.notEqual(await attempt(), original);
+  ctx.inline.value = "Continue";
+  ctx.state.attachments[0].upload_id = "two";
+  let warnings = 0;
+  ctx.window.confirm = note => {
+    assert.match(note, /different send mode or attachment/);
+    ++warnings;
+    return true;
+  };
+  assert.notEqual(await attempt(), original);
+  ctx.state.attachments[0].upload_id = "one";
+  ctx.window.__fwSteerQueuePref = () => "queue";
+  assert.notEqual(await attempt(), original);
+  assert.equal(warnings, 2);
+  ctx.window.__fwSteerQueuePref = () => "auto";
+  await open("other");
+  assert.notEqual(await attempt(), original);
+  await open("a/b");
+  success = true;
+  assert.equal(await attempt(), original);
+  ctx.inline.value = "Continue";
+  ctx.state.attachments.push({ upload_id: "one" });
+  assert.notEqual(await attempt(), original);
+});
+
+test("missing, rejected or mismatched receipts never confirm steering or consume uploads", async () => {
+  for (const patch of [{ accepted: false }, { thread_id: "t3:a/b" }, { source: "other" },
+    { delivery: "unknown" }, { thread_id: undefined }, { source: undefined }]) {
+    const { ctx, posts, alerts, toasts } = replyHarness(() => t3Response({ ...t3Receipt("steered"), ...patch }));
+    await ctx.loadThread("t3:a/b", null, { id: "a/b" });
+    ctx.draft.value = "hello";
+    ctx.state.attachments.push({ upload_id: "one" });
+    await ctx.submit();
+    assert.equal(posts.length, 1);
+    assert.match(alerts[0], /unconfirmed/);
+    assert.equal(ctx.draft.value, "hello");
+    assert.equal(ctx.state.attachments.length, 1);
+    assert.deepEqual(toasts, []);
+    assert.equal(ctx.srcTagEl.textContent, "T3");
+  }
+});
+
+test("legacy payload fallback requires a definite schema rejection on the first Auto send", async () => {
+  for (const [mode, status, code, fallback] of [
+    ["auto", 400, "invalid_request", true], ["queue", 400, "invalid_request", false],
+    ["steer", 400, "invalid_request", false], ["auto", 503, "invalid_request", false],
+    ["auto", 400, "attachment_not_found", false], ["auto", 503, "t3_delivery_unconfirmed", false]
+  ]) {
+    const { ctx, posts } = replyHarness(body => body.mode
+      ? t3Response({ error: { code } }, status) : t3Response({ accepted: true, source: "t3" }));
+    ctx.window.__fwSteerQueuePref = () => mode;
+    await ctx.loadThread("t3:a/b", null, { id: "a/b" });
+    ctx.inline.value = "go";
+    ctx.state.attachments.push({ upload_id: "img" });
+    assert.equal((await ctx.submitComposer()).ok, fallback);
+    assert.equal(posts.length, fallback ? 2 : 1);
+    if (fallback) {
+      assert.deepEqual(posts[1], { url: posts[0].url, message: "go", upload_ids: ["img"] });
+      assert.equal(ctx.srcTagEl.textContent, "T3 · Accepted");
+    } else assert.equal(ctx.inline.value, "go");
+  }
+});
+
+test("T3 refusals preserve the draft, explain the next step and never change the requested mode", async () => {
+  for (const [status, code, label] of [
+    [403, "t3_runtime_restricted", /access level/],
+    [409, "t3_thread_not_sendable", /Auto or Queue/],
+    [503, "t3_send_unavailable", /local T3 connection/],
+    [503, "t3_send_journal_unavailable", /local storage/],
+    [409, "t3_request_conflict", /different message/],
+    [503, "constructor", /unconfirmed/],
+  ]) {
+    const { ctx, posts, alerts } = replyHarness(() => t3Response({ error: { code } }, status));
+    ctx.window.__fwSteerQueuePref = () => "steer";
+    await ctx.loadThread("t3:a/b", null, { id: "a/b" });
+    ctx.inline.value = "preserve this";
+    ctx.state.attachments.push({ upload_id: "img" });
+    assert.equal((await ctx.submitComposer()).ok, false);
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].mode, "steer");
+    assert.equal(ctx.inline.value, "preserve this");
+    assert.equal(ctx.state.attachments.length, 1);
+    assert.match(alerts.at(-1), label);
+  }
+});
+
+test("a retry after an unreadable receipt cannot downgrade to unkeyed delivery", async () => {
+  let first = true;
+  const { ctx, posts, alerts } = replyHarness(() => {
+    if (!first) return t3Response({ error: "invalid_request" }, 400);
+    first = false;
+    return { ok: true, json: async () => { throw new SyntaxError("truncated"); } };
+  });
+  await ctx.loadThread("t3:a/b", null, { id: "a/b" });
+  ctx.inline.value = "keep";
+  assert.equal((await ctx.submitComposer()).ok, false);
+  assert.equal(posts.length, 1);
+  assert.equal((await ctx.submitComposer()).ok, false);
+  assert.equal(posts.length, 2);
+  assert.deepEqual(posts[1], { ...posts[0], retry_only: true });
+  assert.match(alerts.at(-1), /unconfirmed/);
+  assert.equal(ctx.inline.value, "keep");
+});
+
+function reloadT3(post, store) {
+  const harness = replyHarness(post);
+  Object.assign(harness.ctx, {
+    TextEncoder,
+    sessionStorage: { getItem: name => store.get(name), setItem: (name, value) => store.set(name, value),
+      removeItem: name => store.delete(name) }
+  });
+  return harness;
+}
+
+test("T3 reload can confirm a stored acceptance without repeating the send or storing the draft", async () => {
+  const storage = new Map();
+  const first = reloadT3(() => { throw new Error("connection lost"); }, storage);
+  const open = async h => {
+    await h.ctx.loadThread("t3:a/b", null, { id: "a/b" });
+    h.ctx.inline.value = "private draft";
+    h.ctx.state.attachments = [{ upload_id: "att-personal.png" }];
+  };
+  await open(first);
+  const results = await Promise.all([first.ctx.submitComposer(), first.ctx.submitComposer()]);
+  assert.ok(results.every(r => !r.ok));
+  assert.equal(first.posts.length, 1);
+  assert.equal(storage.size, 1);
+  const raw = [...storage.values()][0];
+  assert.ok(raw.includes(first.posts[0].client_request_id));
+  assert.doesNotMatch(raw, /private draft|att-personal|a\/b/);
+  const second = reloadT3(() => t3Response({ ...t3Receipt("accepted"), replayed: true }), storage);
+  await open(second);
+  assert.equal((await second.ctx.submitComposer()).ok, true);
+  assert.deepEqual(second.posts, [{ ...first.posts[0], retry_only: true }]);
+  assert.equal(second.ctx.inline.value, "");
+  assert.equal(storage.size, 0);
+});
+
+test("a reload without the upload or with a new mode cannot silently resend the caption", async () => {
+  const storage = new Map();
+  const lost = reloadT3(() => { throw new Error("timeout"); }, storage);
+  await lost.ctx.loadThread("t3:a/b", null, { id: "a/b" });
+  lost.ctx.inline.value = "private caption";
+  lost.ctx.state.attachments = [{ upload_id: "att-private.png" }];
+  assert.equal((await lost.ctx.submitComposer()).ok, false);
+  const persisted = [...storage.values()][0];
+  assert.doesNotMatch(persisted, /caption|private|a\/b/);
+  const other = reloadT3(() => assert.fail("a changed send requires confirmation"), storage);
+  await other.ctx.loadThread("t3:a/b", null, { id: "a/b" });
+  other.ctx.inline.value = "private caption";
+  let warnings = 0;
+  other.ctx.window.confirm = message => {
+    assert.match(message, /Check T3 first/);
+    warnings++;
+    return false;
+  };
+  assert.equal((await other.ctx.submitComposer()).ok, false);
+  other.ctx.state.attachments = [{ upload_id: "att-private.png" }];
+  other.ctx.window.__fwSteerQueuePref = () => "queue";
+  assert.equal((await other.ctx.submitComposer()).ok, false);
+  assert.equal(warnings, 2);
+  assert.equal(other.posts.length, 0);
+  assert.equal(other.ctx.inline.value, "private caption");
+  assert.equal(other.ctx.state.attachments.length, 1);
+  assert.equal([...storage.values()][0], persisted);
+});
+
+test("missing T3 receipts require checking and explicit clearing without dispatch", async () => {
+  let missing = false;
+  const { ctx, posts } = replyHarness(() => {
+    if (missing) return t3Response({ error: { code: "t3_receipt_missing" } }, 409);
+    missing = true;
+    throw Error("lost");
+  });
+  await ctx.loadThread("t3:a/b", null, { id: "a/b" });
+  ctx.inline.value = "keep";
+  let clear = false, confirms = 0;
+  ctx.window.confirm = text => { confirms++; assert.match(text, /without sending/); return clear; };
+  for (let i = 0; i < 3; ++i) {
+    clear = i === 2;
+    assert.equal((await ctx.submitComposer()).ok, false);
+  }
+  assert.equal(confirms, 2);
+  assert.equal(posts.length, 3);
+  assert.deepEqual(posts[1], { ...posts[0], retry_only: true });
+  assert.deepEqual(posts[1], posts[2]);
+  assert.equal(ctx.inline.value, "keep");
+  await ctx.submitComposer();
+  assert.notEqual(posts.at(-1).client_request_id, posts[0].client_request_id);
+  assert.equal(posts.at(-1).retry_only, undefined);
+});
+
+test("an unconfirmed legacy T3 fallback stays blocked after reload", async () => {
+  const storage = new Map();
+  const first = reloadT3(body => {
+    if (body.mode) return t3Response({ error: { code: "invalid_request" } }, 400);
+    throw Error("lost after dispatch");
+  }, storage);
+  await first.ctx.loadThread("t3:a/b", null, { id: "a/b" });
+  first.ctx.inline.value = "legacy";
+  assert.equal((await first.ctx.submitComposer()).ok, false);
+  assert.equal(first.posts.length, 2);
+  const next = reloadT3(() => assert.fail("an unkeyed send must not be replayed"), storage);
+  await next.ctx.loadThread("t3:a/b", null, { id: "a/b" });
+  next.ctx.inline.value = "legacy";
+  assert.equal((await next.ctx.submitComposer()).ok, false);
+  assert.equal(next.posts.length, 0);
+  assert.match(next.alerts[0], /unconfirmed/);
+  assert.equal(next.ctx.inline.value, "legacy");
+});
+
+test("T3 acceptance removes only the original thread's uploads even if the view changed", async () => {
+  let finish;
+  const { ctx } = replyHarness(() => new Promise(resolve => { finish = resolve; }));
+  await ctx.loadThread("t3:a/b", null, { id: "a/b" });
+  const original = { attachments: [{ upload_id: "one" }] };
+  const other = { attachments: [{ upload_id: "one" }] };
+  ctx.window.__fwAttachmentDraft = () => original;
+  ctx.draft.value = "continue";
+  const pending = ctx.submit();
+  await ctx.loadThread("t3:other", null, { id: "other" });
+  ctx.window.__fwAttachmentDraft = () => other;
+  finish(t3Response(t3Receipt("queued")));
+  await pending;
+  assert.equal(original.attachments.length, 0);
+  assert.equal(other.attachments.length, 1);
+  assert.equal(ctx.draft.value, "continue");
+});
+
+test("a late reply never clears another conversation or a retyped identical draft", async () => {
+  for (const change of ["switch", "reopen", "retype", "space"]) {
+    let finish;
+    const { ctx, posts, toasts } = replyHarness(() => new Promise(resolve => { finish = resolve; }));
+    await ctx.loadThread("t3:a/b", null, { id: "a/b" });
+    ctx.draft = Object.assign(new EventTarget(), { value: "Continue" });
+    ctx.inline.value = ctx.draft.value;
+    const pending = ctx.submit();
+    if (change === "retype") ctx.draft.dispatchEvent(new Event("input"));
+    else if (change === "space") ctx.draft.value += " ";
+    else {
+      await ctx.loadThread("t3:other", null, { id: "other" });
+      if (change === "reopen") {
+        await ctx.loadThread("t3:a/b", null, { id: "a/b" });
+        await ctx.submit();
+      }
+    }
+    finish(t3Response(t3Receipt("steered")));
+    await pending;
+    assert.equal(posts.length, 1);
+    assert.equal(ctx.draft.value, change === "space" ? "Continue " : change === "reopen" ? "" : "Continue");
+    assert.equal(ctx.inline.value, change === "reopen" ? "" : "Continue");
+    if (change === "switch" || change === "reopen") assert.deepEqual(toasts, []);
+  }
+});
+
+test("a T3 send during a poll refreshes immediately and coalesces extra events", async () => {
+  let reads = 0, sent = 0, finish;
+  const ctx = nativeChat(async (_, init) => {
+    if (init.method === "POST") {
+      sent++;
+      return t3Response({ ...t3Receipt("steered"), thread_id: "work" });
+    }
+    if (++reads === 2) return new Promise(resolve => { finish = resolve; });
+    return { ok: true, json: async () => ({ messages: [{ role: "user", content: sent ? "New" : "First" }] }) };
+  });
+  await ctx.loadThread("t3:work", null, { id: "work" });
+  const chat = ctx.window.__fwCurrentT3();
+  const pending = ctx.refreshNativeT3(chat);
+  assert.equal(await ctx.window.__fwReplyT3(chat, "New"), true);
+  ctx.refreshNativeT3(chat);
+  assert.equal(reads, 2);
+  finish({ ok: true, json: async () => ({ messages: [{ role: "user", content: "First" }] }) });
+  await pending;
+  await new Promise(setImmediate);
+  assert.equal(reads, 3);
+  assert.equal(sent, 1);
+  assert.equal(ctx.orchStream.children[0].dataset.rawMessage, "New");
 });
 
 test("a late T3 transcript cannot replace the main console", async () => {
@@ -137,7 +495,8 @@ test("image alone enables docked T3 Send and only confirmed uploads are removed"
   assert.equal(ctx.send.disabled, false);
   const pending = ctx.submit();
   await ctx.submit();
-  assert.deepEqual(posts, [{ message: "", upload_ids: ["att-photo.png"] }]);
+  assert.deepEqual(posts, [{ message: "", upload_ids: ["att-photo.png"], mode: "auto",
+    client_request_id: posts[0].client_request_id }]);
   const later = { upload_id: "att-later.png" };
   ctx.state.attachments.push(later);
   ctx.draft.value = "Next";
@@ -146,6 +505,84 @@ test("image alone enables docked T3 Send and only confirmed uploads are removed"
   assert.deepEqual(ctx.state.attachments, [later]);
   assert.equal(ctx.draft.value, "Next");
   assert.equal(ctx.window.__fwCurrentT3().sending, false);
+});
+
+test("image alone enables Main Console Send once its upload is ready", () => {
+  const ctx = nativeChat(() => assert.fail("button state should not send a request"));
+  Object.assign(ctx, { liveRunning: () => false, demoRunning: false, stopInlineBtn: null,
+    send: { classList: { remove() {} }, setAttribute() {} } });
+  vm.runInContext(section("function syncRunningComposerButtons()", "function setOrchSendRunning("), ctx);
+  ctx.draft.value = "";
+  ctx.state.attachmentUploads = 1;
+  ctx.syncRunningComposerButtons();
+  assert.equal(ctx.send.disabled, true);
+  ctx.state.attachments.push({ upload_id: "att-photo.png" });
+  ctx.state.attachmentUploads = 0;
+  ctx.syncRunningComposerButtons();
+  assert.equal(ctx.send.disabled, false);
+});
+
+test("photo intake holds Send until upload finishes and reports a rejected image", async () => {
+  let finish;
+  const alerts = [];
+  const ctx = nativeChat((url, request) => {
+    assert.equal(url, "/v1/attachments");
+    assert.equal(JSON.parse(request.body).data_url, "data:image/png;base64,iVBORw0KGgo=");
+    return new Promise(resolve => { finish = resolve; });
+  });
+  Object.assign(ctx, {
+    state: { attachments: [], attachmentUploads: 0 },
+    showToast: message => alerts.push(message),
+    isTextLikeFile: () => false,
+    FileReader: class {
+      readAsDataURL() {
+        this.result = "data:image/png;base64,iVBORw0KGgo=";
+        this.onload();
+      }
+    }
+  });
+  vm.runInContext(section("async function ingestAttachedFiles(", "    // Composer Ask Clarifying Questions"), ctx);
+  const pending = ctx.window.fwAttachFiles([{ name: "screen.png", size: 8, type: "image/png" }]);
+  assert.equal(ctx.state.attachmentUploads, 1);
+  ctx.inline.value = "Check this screenshot";
+  assert.equal((await ctx.submitComposer()).error, "attachment_upload_pending");
+  assert.equal(ctx.inline.value, "Check this screenshot");
+  finish({ ok: false, status: 400 });
+  assert.equal(await pending, 0);
+  assert.equal(ctx.state.attachments.length, 0);
+  assert.equal(ctx.state.attachmentUploads, 0);
+  assert.match(alerts.at(-1), /Could not attach screen.png/);
+});
+
+test("photo chips appear before upload, stay in order and respect removal", async () => {
+  const uploads = [], released = [], paints = [];
+  const ctx = nativeChat(() => new Promise(resolve => uploads.push(resolve)));
+  Object.assign(ctx, {
+    state: { attachments: [], attachmentUploads: 0 },
+    showToast() {}, isTextLikeFile: () => false,
+    renderAttachments: () => paints.push(ctx.state.attachments.map(item => item.previewUrl)),
+    URL: { createObjectURL: file => "blob:" + file.name, revokeObjectURL: url => released.push(url) },
+    FileReader: class {
+      readAsDataURL() { this.result = "data:image/png;base64,iVBORw0KGgo="; this.onload(); }
+    }
+  });
+  vm.runInContext(section("async function ingestAttachedFiles(", "    // Composer Ask Clarifying Questions"), ctx);
+  const pick = names => ctx.window.fwAttachFiles(names.map(name => ({ name, size: 8, type: "image/png" })));
+  const first = pick(["a.png", "b.png"]);
+  const second = pick(["c.png"]);
+  assert.deepEqual(paints.at(-1), ["blob:a.png", "blob:b.png", "blob:c.png"]);
+  assert.equal(ctx.state.attachmentUploads, 2);
+  await new Promise(setImmediate);
+  ctx.removeAttachments([ctx.state.attachments[0]]);
+  uploads[2]({ ok: true, json: async () => ({ upload_id: "att-c.png" }) });
+  assert.equal(await second, 1);
+  assert.equal(ctx.state.attachmentUploads, 1);
+  uploads[0]({ ok: true, json: async () => ({ upload_id: "att-a.png" }) });
+  uploads[1]({ ok: true, json: async () => ({ upload_id: "att-b.png" }) });
+  assert.equal(await first, 1);
+  assert.equal(ctx.state.attachmentUploads, 0);
+  assert.deepEqual(ctx.state.attachments.map(item => item.upload_id), ["att-b.png", "att-c.png"]);
+  assert.deepEqual(released, ["blob:a.png"]);
 });
 
 test("overview preserves failed uploads and retries an image without a caption", async () => {
@@ -181,7 +618,7 @@ test("native wake summaries hide encoded IDs and preserve escaped details in bot
   ].map(content => ({ role: "user", content }));
   const ctx = nativeChat(async () => ({ ok: true, json: async () => ({ messages }) }));
   await ctx.loadThread("t3:events", null, { id: "events" });
-  const bodies = ctx.orchStream.children.map(row => row.children.at(-1));
+  const bodies = ctx.orchStream.children.map(row => row.children.find(el => el.className === "fw-md"));
   assert.match(bodies[0].innerHTML, /^<details class="fw-t3-wake"><summary>Delegate completed · Slice &lt;two&gt;<\/summary>/);
   assert.match(bodies[0].innerHTML, /command%3Amcp%3Aabc.*\n&lt;img onerror=bad&gt;/);
   assert.match(bodies[1].innerHTML, /<summary>PR #175 update<\/summary>/);
@@ -191,13 +628,12 @@ test("native wake summaries hide encoded IDs and preserve escaped details in bot
   ctx.MAIN_CONSOLE_TITLE = "Main";
   const rich = [];
   ctx.window.fwRenderRichText = (_, text) => rich.push(text);
-  ctx.streamEl = { querySelectorAll: selector => selector.includes("fw-chat-bubble")
-    ? bodies.map(body => ({ querySelector: () => body.innerHTML })) : [] };
+  ctx.streamEl = { ...ctx.orchStream, children: [] };
   ctx.renderConversation("t3:events", {}, messages, [], true);
-  assert.ok(ctx.streamEl.innerHTML.includes(bodies[0].innerHTML));
+  assert.equal(ctx.streamEl.children[0].children[1].innerHTML, bodies[0].innerHTML);
   assert.deepEqual(rich, [messages.at(-1).content]);
   ctx.renderConversation("other", {}, messages, []);
-  assert.doesNotMatch(ctx.streamEl.innerHTML, /<details/);
+  assert.deepEqual(rich.slice(1), messages.map(m => m.content));
 });
 
 const CHILD = "thread:delegated-task:abc123";
@@ -244,6 +680,33 @@ test("delegate wake escapes hostile titles and thread ids and drops unsafe ids",
   assert.doesNotMatch(ctx.t3WakeMarkup(wakeHeader("Ok", "completed", "thread:<b>")), /fw-t3-wake-link/);
 });
 
+test("one delegated message Copy handler copies raw text and resets after the feedback delay", async () => {
+  const ctx = wakeCtx();
+  const handlers = [], writes = [], timers = [];
+  ctx.stream = {
+    contains: () => true,
+    addEventListener(type, fn) { if (type === "click") handlers.push(fn); }
+  };
+  ctx.navigator = { clipboard: { async writeText(text) { writes.push(text); } } };
+  ctx.setTimeout = (reset, ms) => timers.push({ reset, ms });
+  vm.runInContext(section("const COPY_FEEDBACK_DURATION_MS =", "(function () {"), ctx);
+  const bindCopy = section("if (!stream.__fwDelegatedCopyBound)", "const stamp = history ?");
+  vm.runInContext(bindCopy, ctx);
+  vm.runInContext(bindCopy, ctx); // Rendering the next row must not add another handler.
+  ctx.bindT3WakeLinks(ctx.stream);
+  assert.equal(handlers.length, 2); // wake navigation and message copy
+  const entry = { dataset: { rawMessage: "**raw**" } };
+  const button = { textContent: "Copy", closest: sel => sel === ".orch-entry" ? entry : null };
+  for (const click of handlers) click({ target: { closest: sel => sel === ".fw-md-copy" ? button : null } });
+  await Promise.resolve();
+  assert.equal(button.textContent, "Copied");
+  const timer = timers.shift();
+  assert.equal(timer.ms, 1400);
+  timer.reset();
+  assert.equal(button.textContent, "Copy");
+  assert.deepEqual(writes, ["**raw**"]);
+});
+
 test("delegate wake link opens the child T3 thread without toggling the details", () => {
   const ctx = wakeCtx();
   const handlers = [];
@@ -276,6 +739,168 @@ test("delegate wake link renders in the docked stream and binds the stream once"
   ctx.orchStream.addEventListener = () => { binds++; };
   await ctx.loadThread("t3:events", null, { id: "events" });
   await ctx.loadThread("t3:events", null, { id: "events" });
-  assert.equal(binds, 1);
-  assert.match(ctx.orchStream.children[0].children.at(-1).innerHTML, /class="fw-t3-wake-link"/);
+  assert.equal(binds, 2); // one wake handler and one copy handler, across both loads
+  assert.match(ctx.orchStream.children[0].children.find(el => el.className === "fw-md").innerHTML, /class="fw-t3-wake-link"/);
+});
+
+test("idle T3 polls skip parsing and rendering, and a new chat starts without a tag", async () => {
+  const tags = [];
+  let parsed = 0;
+  const ctx = nativeChat(async (url, init) => {
+    const tag = init.headers?.["If-None-Match"];
+    tags.push(tag);
+    if (tag) return { status: 304, json() { parsed++; } };
+    return { ok: true, headers: { get: name => name === "ETag" ? '"page"' : null },
+      json() { parsed++; return { messages: [{ role: "assistant", content: url }] }; } };
+  });
+  await ctx.loadThread("t3:one", null, { id: "one" });
+  const row = ctx.orchStream.children[0];
+  await ctx.refreshNativeT3(ctx.window.__fwCurrentT3());
+  assert.equal(parsed, 1);
+  assert.equal(ctx.orchStream.children[0], row);
+  await ctx.loadThread("t3:two", null, { id: "two" });
+  assert.deepEqual(tags, [undefined, '"page"', undefined]);
+});
+
+test("a cut T3 reply expands in place from the single-message route and stays expanded across polls", async () => {
+  const requests = [];
+  const page = { messages: [{ message_id: "m/1", role: "assistant", content: "Head", truncated: true, total_chars: 9, content_revision: "v1" }] };
+  const ctx = nativeChat(async (url, init) => {
+    requests.push(url);
+    if (requests.length === 3) assert.equal(init.headers?.["If-None-Match"], undefined);
+    return { ok: true, headers: { get: () => '"preview"' }, json: async () => url.includes("/messages/")
+      ? { message_id: "m/1", content: "Head tail", total_chars: 9, truncated: false, content_revision: "v1" } : page };
+  });
+  await ctx.loadThread("t3:work", null, { id: "work" });
+  const row = ctx.orchStream.children[0];
+  assert.equal(row.dataset.rawMessage, "Head");
+  const button = row.children.find(child => child.className === "fw-chat-expand-message");
+  assert.equal(button.textContent, "Expand full message (9 characters)");
+  await button.listeners.click();
+  const path = "/v1/integrations/t3/threads/work";
+  assert.deepEqual(requests, [path + "?max_chars=32768", path + "/messages/m%2F1", path + "?max_chars=32768"]);
+  const expanded = ctx.orchStream.children[0];
+  assert.equal(expanded.dataset.rawMessage, "Head tail");
+  assert.equal(expanded.children.some(child => child.className === "fw-chat-expand-message"), false);
+  await ctx.refreshNativeT3(ctx.window.__fwCurrentT3());
+  assert.equal(ctx.orchStream.children[0].dataset.rawMessage, "Head tail");
+  // Only the hidden suffix changed. The preview and total length stayed identical.
+  page.messages[0] = { ...page.messages[0], content_revision: "v2" };
+  await ctx.refreshNativeT3(ctx.window.__fwCurrentT3());
+  assert.equal(ctx.orchStream.children[0].dataset.rawMessage, "Head");
+  assert.equal(ctx.window.__fwCurrentT3().expanded.size, 0);
+});
+
+test("T3 expansion requires matching length, prefix and revision, including capped messages", () => {
+  const ctx = nativeChat();
+  const preview = { message_id: "m", content: "Head", total_chars: 10, truncated: true, content_revision: "v1" };
+  const full = { ...preview, content: "Head tail" };
+  const expanded = ctx.t3ExpandedMessage({ expanded: new Map([["m", full]]) },
+    { ...preview, image_refs: ["/v1/integrations/t3/attachments/image"] });
+  assert.equal(expanded.image_refs, undefined, "an expanded image is rendered only from the full content");
+  for (const change of [{ total_chars: 11 }, { content: "Edit" }, { content_revision: undefined }, { content_revision: "" }]) {
+    const chat = { expanded: new Map([["m", full]]) };
+    const next = { ...preview, ...change };
+    assert.equal(ctx.t3ExpandedMessage(chat, next), next);
+    assert.equal(chat.expanded.size, 0);
+  }
+  const chat = { expanded: new Map([["m", full]]) };
+  assert.match(ctx.t3ExpandedMessage(chat, preview).content, /^Head tail\n\n\[Message exceeds/);
+});
+
+test("a failed expand keeps the preview and lets the reader retry", async () => {
+  let fail = true;
+  const ctx = nativeChat(async url => url.includes("/messages/")
+    ? { ok: !fail, json: async () => fail ? { error: "message_not_found" } : { content: "Head tail", total_chars: 9 } }
+    : { ok: true, json: async () => ({ messages: [{ message_id: "m1", role: "assistant", content: "Head", truncated: true, total_chars: 9 }] }) });
+  await ctx.loadThread("t3:work", null, { id: "work" });
+  const button = ctx.orchStream.children[0].children.find(child => child.className === "fw-chat-expand-message");
+  await button.listeners.click();
+  assert.equal(button.disabled, false);
+  assert.match(button.textContent, /Try again/);
+  assert.equal(ctx.orchStream.children[0].dataset.rawMessage, "Head");
+  fail = false;
+  await button.listeners.click();
+  assert.equal(ctx.orchStream.children[0].dataset.rawMessage, "Head tail");
+  // A legacy daemon cannot prove that an unseen suffix is still current.
+  await ctx.refreshNativeT3(ctx.window.__fwCurrentT3());
+  assert.equal(ctx.orchStream.children[0].dataset.rawMessage, "Head");
+});
+
+test("late delegate reads cannot restore a finished card or overwrite another thread's tray", async () => {
+  let nextRequest, threadChanged;
+  const ctx = nativeChat(url => new Promise(resolve => nextRequest({ url, resolve })), {
+    addEventListener(name, callback) { if (name === "fw:active-thread-changed") threadChanged = callback; },
+  });
+  vm.runInContext(section("function classifySubStatus(", "// Aliases bridge") +
+    "function openInspector() {} activeThreadId = 'thr-1';", ctx);
+  const tray = [];
+  ctx.window.fwSubthreadsTray = { upsert: (_, tid, run) => tray.push([tid, run.id, run.state]) };
+  async function start(id) {
+    const pending = new Promise(resolve => { nextRequest = resolve; });
+    const result = ctx.refreshNativeDelegateCard(id);
+    const { url, resolve } = await Promise.race([pending, result]);
+    assert.equal(url, "/v1/delegates/" + id);
+    return state => {
+      resolve({ ok: state !== null, json: async () => ({ delegate: { id, parent_thread_id: "thr-1", state } }) });
+      return result;
+    };
+  }
+  const old = await start("a");
+  const other = await start("b");
+  const latest = await start("a");
+  assert.equal(await latest("completed"), true);
+  assert.equal(await old("running"), false);
+  assert.equal(ctx.orchStream.children.length, 0);
+  assert.equal(await other("running"), true);
+  const away = await start("b");
+  ctx.setActiveChatThread("thr-2");
+  assert.equal(await away("completed"), false);
+  ctx.setActiveChatThread("thr-1");
+  const beforeNavigation = await start("b");
+  threadChanged(); // Leave the thread and come back before the response arrives.
+  assert.equal(await beforeNavigation("completed"), false);
+  const superseded = await start("a");
+  const retry = await start("a");
+  assert.equal(await superseded("running"), false);
+  assert.equal(vm.runInContext("nativeDelegateRequests.size", ctx), 1);
+  assert.equal(await retry(null), false);
+  assert.deepEqual(tray, [["thr-1", "a", "completed"], ["thr-1", "b", "running"]]);
+  assert.equal(vm.runInContext("nativeDelegateRequests.size", ctx), 0);
+});
+
+test("a delegate event adds the spawned run's card to its open parent chat and ignores other threads", async () => {
+  const requests = [];
+  const delegate = { id: "run-1", parent_thread_id: "thr-1", provider: "codex", model: "gpt-6.3-astra",
+    state: "running", started_at: "2026-12-18T01:00:00Z", updated_at: "2026-12-18T01:00:00Z" };
+  const ctx = nativeChat(async url => {
+    requests.push(url);
+    return { ok: true, json: async () => ({ delegate }) };
+  });
+  vm.runInContext(section("function classifySubStatus(", "// Aliases bridge") +
+    "function openInspector() {} activeThreadId = 'thr-1';", ctx);
+  let strip = 0;
+  ctx.window.__fwRefreshOrchSubagentStrip = () => strip++;
+  assert.equal(await ctx.refreshNativeDelegateCard("run-1"), true);
+  assert.deepEqual(requests, ["/v1/delegates/run-1"]);
+  const card = ctx.orchStream.children.at(-1);
+  assert.equal(card.className, "fw-chat-subagent-card");
+  assert.equal(card.dataset.subagentId, "run-1");
+  assert.equal(card.children[2].textContent, "Running");
+  assert.equal(card.children[2].className, "fw-chat-subagent-status is-accent");
+  const clock = node => node.children[3].children.find(child => child.className === "fw-chat-subagent-elapsed");
+  assert.ok(clock(card).dataset.startedMs, "a running card ticks");
+  const inlineCards = () => ctx.orchStream.children.filter(child => child.className === "fw-chat-subagent-card");
+  // Idle, queued and finished runs leave the stream and live only in the Subthreads tray.
+  for (const state of ["idle", "queued", "waiting", "completed", "mystery"]) {
+    delegate.state = state;
+    assert.equal(await ctx.refreshNativeDelegateCard("run-1"), true, state);
+    assert.equal(inlineCards().length, 0, state);
+  }
+  delegate.parent_thread_id = "thr-other";
+  const before = ctx.orchStream.children.length;
+  assert.equal(await ctx.refreshNativeDelegateCard("run-1"), false);
+  assert.equal(ctx.orchStream.children.length, before);
+  ctx.window.__fwOnDelegateEvents([{ task_id: "run-1", state: "completed" }]);
+  assert.equal(strip, 1);
 });

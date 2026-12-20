@@ -1,3 +1,5 @@
+export const MAX_PARALLEL_STREAMS = 64;
+
 export const providerNames = {
   claude: "Claude",
   codex: "Codex",
@@ -11,8 +13,12 @@ export const providerIds = Object.keys(providerNames) as ProviderId[];
 
 export const paceModes = {
   auto: "Auto",
+  normal: "Normal",
+  slow: "Slow",
   burn: "Burn",
   hold: "Hold",
+  never_hold: "Never hold",
+  never_hold_slow: "Never hold (slow)",
   catch_up: "Catch up",
 } as const;
 
@@ -23,47 +29,77 @@ export interface ProviderPacing {
   maxParallelStreams: number | null;
 }
 
-export type ProviderPacingConfig = Record<ProviderId, ProviderPacing>;
+export type ProviderPacingConfig = Record<ProviderId, ProviderPacing> & Record<string, ProviderPacing>;
 
-export function createDefaultProviderPacing(): ProviderPacingConfig {
-  const defaults: ProviderPacing = {
+export function isBuiltInProviderId(id: string): id is ProviderId {
+  return Object.prototype.hasOwnProperty.call(providerNames, id);
+}
+
+export function providerDisplayName(id: string): string {
+  return isBuiltInProviderId(id) ? providerNames[id] : id;
+}
+
+export function createDefaultProviderPacingEntry(): ProviderPacing {
+  return {
     mode: "auto",
     reserve5hPct: 80,
     hardCapPct: 95,
     maxParallelStreams: null,
   };
+}
+
+export function createDefaultProviderPacing(): ProviderPacingConfig {
   return {
-    claude: { ...defaults },
-    codex: { ...defaults },
-    gemini: { ...defaults },
-    bonsai: { ...defaults },
-    ollama: { ...defaults },
+    claude: createDefaultProviderPacingEntry(),
+    codex: createDefaultProviderPacingEntry(),
+    gemini: createDefaultProviderPacingEntry(),
+    bonsai: createDefaultProviderPacingEntry(),
+    ollama: createDefaultProviderPacingEntry(),
   };
 }
 
-export function validateProviderPacing(pacing: ProviderPacing): string[] {
+export function pacingProviderIds(...configs: Array<ProviderPacingConfig | undefined>): string[] {
+  const seen = new Set<string>(providerIds);
+  const out: string[] = [...providerIds];
+  for (const config of configs) {
+    if (!config) continue;
+    for (const id of Object.keys(config)) {
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+  }
+  return out;
+}
+
+export function validateProviderPacing(pacing: ProviderPacing, saved?: ProviderPacing): string[] {
   const { mode, reserve5hPct, hardCapPct, maxParallelStreams } = pacing;
   const errors: string[] = [];
   if (!Object.hasOwnProperty.call(paceModes, mode)) errors.push("Select a pace mode.");
-  if (!(reserve5hPct >= 50 && reserve5hPct <= 99)) {
+  // The daemon accepts a wider range than the editor. Only validate limits
+  // that this patch will write, so a saved alias limit cannot block a hold.
+  if (reserve5hPct !== saved?.reserve5hPct && !(reserve5hPct >= 50 && reserve5hPct <= 99)) {
     errors.push("5h reserve must be between 50% and 99%.");
   }
-  if (!(hardCapPct >= 50 && hardCapPct <= 100)) {
+  if (hardCapPct !== saved?.hardCapPct && !(hardCapPct >= 50 && hardCapPct <= 100)) {
     errors.push("Hard cap must be between 50% and 100%.");
-  } else if (hardCapPct < reserve5hPct) {
+  } else if ((hardCapPct !== saved?.hardCapPct || reserve5hPct !== saved?.reserve5hPct) && hardCapPct < reserve5hPct) {
     errors.push("Hard cap must be at least the 5h reserve.");
   }
-  if (maxParallelStreams !== null &&
-      (!Number.isSafeInteger(maxParallelStreams) || maxParallelStreams < 1)) {
-    errors.push("Max parallel streams must be a positive whole number or unlimited.");
+  const streamsChanged = !saved || !Object.is(maxParallelStreams, saved.maxParallelStreams);
+  if (streamsChanged && maxParallelStreams !== null &&
+      (!Number.isSafeInteger(maxParallelStreams) || maxParallelStreams < 1 || maxParallelStreams > MAX_PARALLEL_STREAMS)) {
+    errors.push(`Max parallel streams must be a whole number from 1 to ${MAX_PARALLEL_STREAMS} or unlimited.`);
   }
   return errors;
 }
 
 export function isProviderPacingDirty(saved: ProviderPacingConfig, draft: ProviderPacingConfig): boolean {
-  return providerIds.some((id) => {
+  return pacingProviderIds(saved, draft).some((id) => {
     const before = saved[id];
     const after = draft[id];
+    if (!before || !after) return before !== after;
     return before.mode !== after.mode ||
       !Object.is(before.reserve5hPct, after.reserve5hPct) ||
       !Object.is(before.hardCapPct, after.hardCapPct) ||

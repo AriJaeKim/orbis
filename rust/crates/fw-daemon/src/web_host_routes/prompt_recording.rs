@@ -1,0 +1,114 @@
+//! Record an admitted prompt, attach frozen context and clear superseded holds.
+
+use super::*;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_prompt<'a>(
+    admission: &prompt_thread_admission::ThreadAdmission<'_>,
+    thread_id: Option<&str>,
+    raw_prompt: &str,
+    resolved: &mut ResolvedPromptRequest,
+    mut core: crate::frozen_context::Core,
+    has_harness: bool,
+    config: Option<&'a WebHostConfig>,
+    now: DateTime<Utc>,
+    recovery: Option<&HeldPrompt>,
+    turn: &mut PromptTurn<'a>,
+    explicit: Option<&mut AutoRoutePolicy>,
+) -> Result<Option<ThreadMessage>, Response> {
+    let frozen_bytes = core.len();
+    // Finish assembly inside the pre-write hook, before either log can persist the turn.
+    let prepare = |resolved: &mut ResolvedPromptRequest, generation| -> Result<(), Response> {
+        if let Some(store) = config.and_then(|cfg|cfg.frozen_context.as_ref()) {
+            super::routine::assemble(store, &mut core, resolved, raw_prompt, thread_id)?;
+        }
+        core.attach(resolved, thread_id, generation, has_harness);
+        if let Some(policy) = explicit {
+            prompt_dispatch::check_explicit(policy, resolved)?;
+        }
+        if let Some(journal) = config.and_then(|cfg| cfg.journal.as_ref()) {
+            let generated = resolved.prompt_id.is_none().then(crate::storage::nonce).and_then(Result::ok);
+            if let Some(id) = resolved.prompt_id.as_deref().or(generated.as_deref()) {
+                match journal.start(id, thread_id, resolved, turn.payload_sha256.as_deref()) {
+                    Ok(running) => turn.durable = Some(running),
+                    // Never launch a second attempt beside a live or completed one.
+                    Err(refused) if turn.asynchronous || refused.duplicate => return Err(refused.response),
+                    Err(_) => eprintln!("prompt turn journal unavailable"),
+                }
+            }
+        }
+        Ok(())
+    };
+    // Staging strips caller-supplied saved_path values and resolves upload_id.
+    // Keep request order (staged paths are grouped by cleanup ownership).
+    let image_ids: Vec<String> = resolved.attachments.iter().filter_map(|attachment| {
+        let path = Path::new(attachment["saved_path"].as_str()?);
+        let id = path.file_name()?.to_str()?;
+        let ext = path.extension()?.to_str()?;
+        (id.starts_with(UPLOAD_ID_PREFIX)
+            && matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "webp"))
+            .then(|| id.to_owned())
+    }).collect();
+    let user_message = match admission.recording {
+        Some((_, id)) => {
+            let active = turn
+                .active
+                .as_ref()
+                .expect("recording requires an active thread prompt");
+            Some(
+                active.record_run(raw_prompt, &image_ids, now, &mut turn.mutated, |store| {
+                    let Ok(thread) = store.get_thread(id) else {
+                        return Err(error(500, "thread_read_failed"));
+                    };
+                    if let Some(recovery) = recovery
+                        && (!recovery.matches_thread(&thread)
+                            || !store.allows_limit_recovery(id, now.timestamp_millis()))
+                    {
+                        return Err(error(409, "recovery_superseded"));
+                    }
+                    let mut generation = String::new();
+                    match crate::harness_api::recorded_history(
+                        store,
+                        &thread,
+                        resolved,
+                        raw_prompt,
+                        frozen_bytes,
+                        &mut generation,
+                    ) {
+                        Ok(Some(history)) => resolved.history = history,
+                        Ok(None) => {}
+                        Err(response) => return Err(response),
+                    }
+                    prepare(resolved, generation)
+                })?,
+            )
+        }
+        None => {
+            // Only a request that passed validation and owns the thread's
+            // prompt slot reaches here, so rejected sends never touch the thread.
+            prepare(resolved, String::new())?;
+            if admission.log_in_thread {
+                // Passive logs still use their existing Markdown display format.
+                let mut display = raw_prompt.to_owned();
+                for id in image_ids {
+                    display.push_str(&format!("\n\n![Attached image](/v1/uploads/{id})"));
+                }
+                turn.log =
+                    passive_thread_log::PassiveThreadLog::begin(thread_id, &display, config, now);
+                turn.mutated = turn.log.is_some();
+            }
+            None
+        }
+    };
+    if recovery.is_none()
+        && user_message.is_some()
+        && let Some((id, held)) = thread_id.zip(config.and_then(|cfg| cfg.held_prompts.as_ref()))
+        && let Ok(mut held) = held.lock()
+    {
+        held.remove(id);
+    }
+    Ok(user_message)
+}
+
+#[cfg(test)]
+mod tests;

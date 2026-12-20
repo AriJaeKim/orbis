@@ -1,4 +1,5 @@
 /** Pure model for the full-screen Orchestrator page. No DOM, no network. */
+import type { TranscriptMedia, TranscriptStep } from "../../threadTranscript";
 import type { RagTraceData } from "../rag-trace";
 import {
   COMPACT_ELLIPSIS,
@@ -48,7 +49,7 @@ export interface OrchestratorState {
   ctxPct?: number;
 }
 
-export interface StreamEntry {
+export interface StreamEntry extends TranscriptMedia {
   seq: number;
   replyId?: string;
   streaming?: boolean;
@@ -60,6 +61,7 @@ export interface StreamEntry {
   partial?: boolean;
   finishReason?: string;
   ragTrace?: RagTraceData;
+  activity?: readonly TranscriptStep[];
 }
 
 export interface ThreadPillItem {
@@ -96,16 +98,26 @@ export function formatEntryTimestamp(createdAt?: string): string | null {
 }
 
 /** "auto" lets the orchestrator choose the stream count. */
-export type DelegateStreams = number | "auto";
+export type DelegateStreams = number | "auto" | "unlimited";
 
 export interface DelegateSetting {
+  always?: boolean;
   mode: DelegateMode;
   streams: DelegateStreams;
 }
 
-export const DELEGATE_STREAM_OPTIONS: readonly DelegateStreams[] = ["auto", 2, 4, 6, 8] as const;
+export const DELEGATE_STREAM_OPTIONS: readonly DelegateStreams[] = ["auto", 2, 4, 6, 8, "unlimited"] as const;
 
 export interface PromptRequest {
+  /** Pin follow-ups to the thread that received the original turn. */
+  targetThreadId?: string;
+  files?: readonly File[];
+  /** Move an attachment draft when the first send creates its destination. */
+  onThreadCreated?: (threadId: string) => void;
+  /** Stable client_request_id immediately before the recorded prompt is posted. */
+  onRequestId?: (id: string) => void;
+  model?: string;
+  effort?: string;
   text: string;
   clarify: boolean;
   delegate: DelegateSetting;
@@ -142,7 +154,7 @@ export function formatDelegateLabel(d: DelegateSetting): string {
   const mode = DELEGATE_MODES.find((m) => m.value === d.mode)?.label ?? "Off";
   return d.mode === "off"
     ? "Auto-Delegate: Off"
-    : `Auto-Delegate: ${mode} · ${d.streams === "auto" ? "Auto" : `${d.streams}x`}`;
+    : `Auto-Delegate: ${mode} · ${typeof d.streams === "number" ? `${d.streams}x` : formatStreamsOption(d.streams)}`;
 }
 
 export function formatClarifyLabel(on: boolean): string {
@@ -158,8 +170,8 @@ export function shouldSendOnKey(e: { key: string; shiftKey?: boolean; isComposin
   return e.key === "Enter" && !e.shiftKey && !e.isComposing;
 }
 
-export function canSend(text: string, readOnly: boolean, sending: boolean): boolean {
-  return !readOnly && !sending && text.trim().length > 0;
+export function canSend(text: string, readOnly: boolean, sending: boolean, fileCount = 0): boolean {
+  return !readOnly && !sending && (text.trim().length > 0 || fileCount > 0);
 }
 
 interface StorageLike {
@@ -195,7 +207,7 @@ export function saveDraft(text: string, storage: StorageLike | undefined = defau
 }
 
 export function formatStreamsOption(s: DelegateStreams): string {
-  return s === "auto" ? "Auto" : String(s);
+  return s === "auto" ? "Auto" : s === "unlimited" ? "Unlimited" : String(s);
 }
 
 /** Escape closes the delegate menu first; only with the menu closed does it go back. */

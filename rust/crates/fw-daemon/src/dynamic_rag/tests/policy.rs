@@ -37,7 +37,7 @@ fn policy_json_fail_closed_validation_and_atomic_store() {
         .replace(
             RagPolicyUpdate {
                 schema_version: Some(DYNAMIC_RAG_POLICY_SCHEMA_VERSION),
-                rag_auto_inject: true,
+                rag_auto_inject: Some(true),
                 device_tier: DeviceTier::ThinWearable,
                 max_inject_bytes: 2_048,
                 stage_timeout_ms: 800,
@@ -54,6 +54,9 @@ fn policy_json_fail_closed_validation_and_atomic_store() {
         )
         .expect("replace valid");
     assert_eq!(store.load().expect("reload"), saved);
+    let partial = serde_json::from_value(json!({"stage_timeout_ms":800})).unwrap();
+    assert!(store.replace(partial, 1_700_000_000_001).unwrap().rag_auto_inject);
+    assert!(!RagPolicyConfig::from_json_bytes(br#"{"schema_version":1}"#).unwrap().rag_auto_inject);
 
     // Corrupt on-disk store fails closed without overwriting
     std::fs::write(store.policy_path(), b"{corrupt").expect("write corrupt");
@@ -62,7 +65,7 @@ fn policy_json_fail_closed_validation_and_atomic_store() {
         store.replace(
             RagPolicyUpdate {
                 schema_version: None,
-                rag_auto_inject: true,
+                rag_auto_inject: Some(true),
                 device_tier: DeviceTier::Desktop,
                 max_inject_bytes: MAX_RAG_INJECT_BYTES,
                 stage_timeout_ms: RAG_STAGE_TIMEOUT_MS,
@@ -95,6 +98,7 @@ fn http_rag_policy_route_reads_validates_and_persists_fail_closed() {
         method,
         path: DYNAMIC_RAG_POLICY_PATH,
         query: None,
+        if_match: None,
         if_none_match: None,
         if_modified_since: None,
         authorization: None,
@@ -102,6 +106,8 @@ fn http_rag_policy_route_reads_validates_and_persists_fail_closed() {
         accept: None,
         accept_encoding: None,
         last_event_id: None,
+        fw_run_id: None,
+        content_type: None,
         content_length: None,
         body_start: 0,
         body,
@@ -112,7 +118,7 @@ fn http_rag_policy_route_reads_validates_and_persists_fail_closed() {
     assert_eq!(get_resp.status, HTTP_OK);
     let get_json: serde_json::Value = serde_json::from_slice(&get_resp.body).expect("json");
     assert_eq!(get_json["ok"], true);
-    assert_eq!(get_json["policy"]["rag_auto_inject"], true);
+    assert_eq!(get_json["policy"]["rag_auto_inject"], false);
     assert_eq!(get_json["limits"]["max_inject_bytes"], MAX_RAG_INJECT_BYTES);
     assert_eq!(get_json["limits"]["stage_timeout_ms"], RAG_STAGE_TIMEOUT_MS);
 

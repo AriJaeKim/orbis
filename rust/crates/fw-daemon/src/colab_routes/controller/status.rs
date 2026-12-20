@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Clone, Debug)]
 struct TogglesColabSettings {
+    limit: u8,
     daily_cu_cap: Option<f64>,
     daily_cu_cap_explicit: bool,
     always_active: bool,
@@ -9,6 +10,7 @@ struct TogglesColabSettings {
 
 #[derive(Clone, Debug)]
 struct ProfileReading {
+    runtime: RuntimeInfo,
     tier: GpuTier,
     profile_name: &'static str,
     priority: u8,
@@ -20,7 +22,7 @@ struct ProfileReading {
     modified: SystemTime,
 }
 
-pub(super) fn read_strict_json_object(
+pub(crate) fn read_strict_json_object(
     path: &Path,
 ) -> io::Result<Option<(Map<String, Value>, SystemTime)>> {
     verify_parent_no_reparse(path)?;
@@ -47,7 +49,7 @@ fn parse_runtime_state_str(raw: &str) -> ColabRuntimeState {
     match raw.trim().to_ascii_lowercase().as_str() {
         "ready" | "running" => ColabRuntimeState::Running,
         "starting" => ColabRuntimeState::Starting,
-        "stopped" | "stopping" => ColabRuntimeState::Stopped,
+        "stopped" | "stopping" | "cleared" => ColabRuntimeState::Stopped,
         _ => ColabRuntimeState::Unknown,
     }
 }
@@ -56,103 +58,45 @@ fn parse_nonneg_finite(val: &Value) -> Option<f64> {
     val.as_f64().filter(|v| v.is_finite() && *v >= 0.0)
 }
 
-fn parse_toggles_colab_settings(toggles_path: &Path) -> Result<TogglesColabSettings, ColabError> {
-    let Some((root, _)) = read_strict_json_object(toggles_path)
-        .map_err(|_| ColabError::Unavailable("toggles store unreadable or redirected".into()))?
-    else {
-        return Ok(TogglesColabSettings {
-            daily_cu_cap: Some(DEFAULT_COLAB_DAILY_CU_CAP),
-            daily_cu_cap_explicit: false,
-            always_active: false,
-        });
-    };
-
-    let pacing = match root.get("provider_pacing") {
-        None | Some(Value::Null) => {
-            return Ok(TogglesColabSettings {
-                daily_cu_cap: Some(DEFAULT_COLAB_DAILY_CU_CAP),
-                daily_cu_cap_explicit: false,
-                always_active: false,
-            });
-        }
-        Some(Value::Object(map)) => map,
-        Some(_) => {
-            return Err(ColabError::Unavailable(
-                "corrupt provider_pacing in toggles.json".into(),
-            ));
-        }
-    };
-
-    let colab = match pacing.get("colab") {
-        None | Some(Value::Null) => {
-            return Ok(TogglesColabSettings {
-                daily_cu_cap: Some(DEFAULT_COLAB_DAILY_CU_CAP),
-                daily_cu_cap_explicit: false,
-                always_active: false,
-            });
-        }
-        Some(Value::Object(map)) => map,
-        Some(_) => {
-            return Err(ColabError::Unavailable(
-                "corrupt provider_pacing.colab in toggles.json".into(),
-            ));
-        }
-    };
-
-    let always_active = match colab.get("always_active") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => {
-            return Err(ColabError::Unavailable(
-                "corrupt provider_pacing.colab.always_active".into(),
-            ));
-        }
-    };
-
-    let (daily_cu_cap, daily_cu_cap_explicit) = match colab.get("daily_cu_cap") {
-        None | Some(Value::Null) => (Some(DEFAULT_COLAB_DAILY_CU_CAP), false),
-        Some(v) => {
-            let cap = v
-                .as_f64()
-                .filter(|c| validate_local_daily_cu_cap(*c))
-                .ok_or_else(|| {
-                    ColabError::Unavailable("corrupt provider_pacing.colab.daily_cu_cap".into())
-                })?;
-            (Some(cap), true)
-        }
-    };
-
-    Ok(TogglesColabSettings {
-        daily_cu_cap,
-        daily_cu_cap_explicit,
-        always_active,
-    })
-}
-
-// The warm server resolves its own profile root and checks these settings in order.
-// Never assume a custom daemon state directory controls the Python runner.
+// A runner-side cap is an independent admission check, never a fallback
+// configuration source. A legacy personal-live file cannot authorize a start.
 pub(super) fn warm_runner_cap(home: &Path, fw_dir: &Path) -> Option<f64> {
     if fw_dir != home.join(".fleet-watch") {
         return None;
     }
     verify_file_no_reparse(&fw_dir.join(COLAB_WARM_SCRIPT_REL)).ok()?;
-    for path in [
-        home.join("Documents/Skills/usage-ledger/daemon/toggles.json"),
-        fw_dir.join("personal-live/toggles.json"),
-    ] {
-        let settings = parse_toggles_colab_settings(&path).ok()?;
-        if settings.daily_cu_cap_explicit {
-            return settings.daily_cu_cap;
-        }
-    }
-    None
+    ToggleStore::new(home.join("Documents/Skills/usage-ledger/daemon"))
+        .load()
+        .ok()?
+        .provider_pacing
+        .get("colab")?
+        .daily_cu_cap
 }
 
 impl LocalColabController {
     // Only a complete scan with no profile records can establish a first start.
     // The public status alone cannot distinguish missing spend from a failed read.
     pub(super) fn scan_status_unlocked(&self) -> (ColabStatus, Option<f64>) {
-        let toggles = parse_toggles_colab_settings(&self.toggles_path).ok();
+        let toggles = self
+            .toggle_store()
+            .ok()
+            .and_then(|store| store.load().ok())
+            .map(|state| {
+                let (always_active, cap) = colab_settings(&state);
+                TogglesColabSettings {
+                    limit: state
+                        .provider_pacing
+                        .get("colab")
+                        .and_then(|p| p.max_concurrent_runtimes)
+                        .unwrap_or(1),
+                    always_active,
+                    daily_cu_cap: Some(cap),
+                    daily_cu_cap_explicit: state
+                        .provider_pacing
+                        .get("colab")
+                        .is_some_and(|p| p.daily_cu_cap.is_some()),
+                }
+            });
         if verify_dir_no_reparse(&self.fw_dir).is_err() {
             return (ColabStatus::unknown(), None);
         }
@@ -428,7 +372,78 @@ impl LocalColabController {
                 .and_then(|s| s.idle_timeout_s)
                 .or_else(|| parsed_last.as_ref().and_then(|s| s.idle_timeout_s));
 
+            let active = budget
+                .as_ref()
+                .and_then(|(doc, _)| doc.get("active"))
+                .and_then(Value::as_object);
+            let doc = status_file
+                .as_ref()
+                .or(last_result.as_ref())
+                .map(|(doc, _)| doc);
+            let field = |key: &str| active.and_then(|a| a.get(key));
+            let label = |key: &str| {
+                field(key)
+                    .and_then(Value::as_str)
+                    .filter(|v| validate_project_name(v))
+                    .map(str::to_owned)
+            };
+            let lease_id = label("lease_id");
+            let managed = lease_id.is_some();
+            let pinned = spec.profile_name == "t4-qwen4-abliterated"
+                || field("pinned").is_some_and(|v| v.as_bool() != Some(false))
+                || doc
+                    .and_then(|d| d.get("pinned"))
+                    .is_some_and(|v| v.as_bool() != Some(false));
+            let verified = !budget_active
+                && state == ColabRuntimeState::Stopped
+                && doc.is_some_and(|d| {
+                    d.get("teardown_verified") == Some(&Value::Bool(true))
+                        && d.get("target_assignments").and_then(Value::as_u64) == Some(0)
+                        && d.get("target_cu_per_hour").and_then(Value::as_f64) == Some(0.0)
+                });
+            let fresh = status_file.as_ref().is_some_and(|(d, mtime)| {
+                mtime.elapsed().is_ok_and(|age| age.as_secs() < 90)
+                    && d.get("lease_id").and_then(Value::as_str) == lease_id.as_deref()
+            });
+            let bad_receipt = doc.is_some_and(|d| d.contains_key("teardown_verified")) && !verified;
+            let state = if (managed && !fresh)
+                || (budget_active && state == ColabRuntimeState::Stopped)
+                || bad_receipt
+            {
+                ColabRuntimeState::Unknown
+            } else {
+                state
+            };
+            let positive = |key: &str| field(key).and_then(parse_nonneg_finite).filter(|n| *n > 0.);
+            let runtime = RuntimeInfo {
+                runtime_id: spec.profile_name.into(),
+                tier: spec.tier,
+                status: state,
+                endpoint_url: (spec.priority == 0).then(|| probe::endpoint(spec.tier).to_owned()),
+                endpoint_health: if managed && fresh && state == ColabRuntimeState::Running {
+                    "ready"
+                } else {
+                    "unknown"
+                }
+                .into(),
+                pinned,
+                lease_id,
+                job: label("job"),
+                busy: fresh.then(|| doc?.get("busy")?.as_bool()).flatten(),
+                idle_timeout_s,
+                settled_cu,
+                committed_cu: positive("committed_cu"),
+                cu_per_hour: if verified {
+                    Some(0.)
+                } else if fresh {
+                    positive("cu_per_hour")
+                } else {
+                    None
+                },
+                teardown_verified: verified,
+            };
             readings.push(ProfileReading {
+                runtime,
                 tier: spec.tier,
                 profile_name: spec.profile_name,
                 priority: spec.priority,
@@ -489,10 +504,20 @@ impl LocalColabController {
 
         let _ = selected.map(|r| (r.profile_name, r.settled_cu));
 
+        let fleet = RuntimeFleet::collect(
+            toggles.as_ref().map_or(1, |t| t.limit),
+            readings.iter().map(|r| r.runtime.clone()).collect(),
+            !any_corrupt
+                && saw_cu_ledger
+                && readings
+                    .iter()
+                    .all(|r| r.state != ColabRuntimeState::Unknown),
+        );
         let first_start_cap = toggles
             .filter(|t| !any_corrupt && !saw_cu_ledger && t.daily_cu_cap_explicit)
             .and_then(|t| t.daily_cu_cap);
         let status = ColabStatus {
+            fleet: Some(fleet),
             status,
             gpu_tier: selected.map(|r| r.tier),
             model: selected.and_then(|r| r.model.clone()),
@@ -513,7 +538,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn warm_runner_requires_its_profile_root_script_and_explicit_cap_in_priority_order() {
+    fn warm_runner_requires_its_profile_root_script_and_canonical_cap() {
         let home = crate::storage::tests::temp_root("colab-runner-cap");
         let fw = home.join(".fleet-watch");
         let primary = home.join("Documents/Skills/usage-ledger/daemon/toggles.json");
@@ -529,7 +554,7 @@ mod tests {
         .unwrap();
         assert_eq!(warm_runner_cap(&home, &fw), None);
         fs::write(&script, "# fixture only").unwrap();
-        assert_eq!(warm_runner_cap(&home, &fw), Some(10.0));
+        assert_eq!(warm_runner_cap(&home, &fw), None);
         fs::write(
             &primary,
             r#"{"provider_pacing":{"colab":{"daily_cu_cap":20}}}"#,

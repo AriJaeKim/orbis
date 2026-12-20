@@ -94,7 +94,7 @@ impl RagPolicyStore {
         let previous = self.load_unlocked()?;
         let mut next = RagPolicyConfig {
             schema_version: DYNAMIC_RAG_POLICY_SCHEMA_VERSION,
-            rag_auto_inject: update.rag_auto_inject,
+            rag_auto_inject: update.rag_auto_inject.unwrap_or(previous.rag_auto_inject),
             device_tier: update.device_tier,
             max_inject_bytes: update.max_inject_bytes,
             stage_timeout_ms: update.stage_timeout_ms,
@@ -171,7 +171,7 @@ impl RagPolicyStore {
     }
 }
 
-/// Handle `GET` / `HEAD` / `PUT /v1/rag/policy` (and `/api/rag/policy`).
+/// Handle `GET` / `HEAD` / `PUT /v1/rag/policy`.
 pub(crate) fn respond_rag_policy(
     head: &Head<'_>,
     store: Option<&RagPolicyStore>,

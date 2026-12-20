@@ -70,6 +70,7 @@ where
     let port = listener.local_addr().expect("local addr").port();
     let handler = Arc::new(handler);
     let handle = thread::spawn(move || {
+        let mut responses = Vec::new();
         for _ in 0..expected_requests {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
@@ -122,21 +123,30 @@ where
                 })
                 .unwrap_or("");
 
-            let (status, payload) = handler(route, auth, &format!("{method}|{body_str}"));
-            let encoded = serde_json::to_vec(&payload).expect("encode response");
-            let reason = match status {
-                200 => "OK",
-                401 => "Unauthorized",
-                404 => "Not Found",
-                503 => "Service Unavailable",
-                _ => "Error",
-            };
-            let response_head = format!(
-                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                encoded.len()
-            );
-            let _ = stream.write_all(response_head.as_bytes());
-            let _ = stream.write_all(&encoded);
+            let handler = handler.clone();
+            let route = route.to_owned();
+            let auth = auth.to_owned();
+            let method = method.to_owned();
+            responses.push(thread::spawn(move || {
+                let (status, payload) = handler(&route, &auth, &format!("{method}|{body_str}"));
+                let encoded = serde_json::to_vec(&payload).expect("encode response");
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    404 => "Not Found",
+                    503 => "Service Unavailable",
+                    _ => "Error",
+                };
+                let response_head = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    encoded.len()
+                );
+                let _ = stream.write_all(response_head.as_bytes());
+                let _ = stream.write_all(&encoded);
+            }));
+        }
+        for response in responses {
+            response.join().unwrap();
         }
     });
     (port, handle)
@@ -727,4 +737,68 @@ fn rag_search_redacts_source_kind_and_created_at_and_masks_endpoint_debug() {
     let serialized = serde_json::to_string(&resp["result"]["structuredContent"]).unwrap();
     assert!(!serialized.contains(leaked_secret), "source_kind leaked secret");
     assert!(!serialized.contains(leaked_path), "created_at leaked path");
+}
+
+#[test]
+fn rag_document_sends_scoped_toc_and_section_to_loopback() {
+    let tmp = TempSkill::new("document");
+    let (port, server) = spawn_mock_daemon(2, |route, auth, request| {
+        assert_eq!(route, "/v1/rag/document");
+        assert_eq!(auth, format!("Bearer {}", synthetic_bearer_token()));
+        let args: Value = serde_json::from_str(request.strip_prefix("POST|").unwrap()).unwrap();
+        assert_eq!(args["project_id"], "demo");
+        assert_eq!(args["path"], "guide.md");
+        if args.get("section").is_none() {
+            (200, json!({"toc":[{"section":0}]}))
+        } else {
+            assert_eq!(args["section"], 0);
+            (200, json!({"text":"# café\r\n"}))
+        }
+    });
+    tmp.write("daemon/local-api.json", &json!({
+        "http_port":port, "token":synthetic_bearer_token()
+    }).to_string());
+    let call = |args: Value| fw_mcp::tools::call_tool(
+        "rag_document", args.as_object().unwrap(), &tmp.path, None, 0.0
+    );
+    assert!(call(json!({"path":"guide.md"})).is_err());
+    let mut args = json!({"project_id":"demo","path":"guide.md"});
+    let toc = call(args.clone()).unwrap();
+    assert!(!toc.is_error);
+    args["section"] = toc.payload["toc"][0]["section"].clone();
+    assert_eq!(call(args).unwrap().payload["text"], "# café\r\n");
+    server.join().unwrap();
+}
+
+#[test]
+fn rag_search_preserves_either_source_when_its_peer_and_engine_stall() {
+    for slow in [RAG_THREADS_SEARCH_PATH, RAG_PROBE_PATH] {
+        let (port, server) = spawn_mock_daemon(3, move |route, _, _| {
+            if route.starts_with(slow) || route == RAG_ENGINE_PATH {
+                thread::sleep(Duration::from_millis(550));
+                return (200, json!({"engine":"late"}));
+            }
+            if route == RAG_THREADS_SEARCH_PATH {
+                (200, json!({"hits":[{"thread_id":"abc","snippet":"found"}]}))
+            } else {
+                (200, json!({"available":true,"hits":[{"path":"found.rs"}]}))
+            }
+        });
+        let endpoint = LocalApiEndpoint {
+            addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            token: synthetic_bearer_token(),
+        };
+        let args = parse_args(json!({"query":"found","scope":"all"}).as_object().unwrap()).unwrap();
+        let out = execute_search(&endpoint, &args, Duration::from_millis(350));
+        assert!(!out.is_error, "{:?}", out.payload);
+        assert_eq!(out.payload["hits"].as_array().unwrap().len(), 1);
+        assert!(out.payload["engine"].is_null());
+        let provenance = &out.payload["provenance"];
+        let fast = if slow == RAG_PROBE_PATH { RAG_THREADS_SEARCH_PATH } else { RAG_PROBE_PATH };
+        assert_eq!(provenance["endpoints_available"], json!([fast]));
+        for path in [fast, slow, RAG_ENGINE_PATH] {
+            assert!(provenance["endpoint_elapsed_ms"][path].is_number());
+        }
+        server.join().unwrap();
+    }
 }

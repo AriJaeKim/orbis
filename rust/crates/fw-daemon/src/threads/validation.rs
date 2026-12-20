@@ -100,7 +100,7 @@ pub fn validate_model(model: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-pub(super) fn validate_title(title: &str) -> Result<String, StoreError> {
+pub(crate) fn validate_title(title: &str) -> Result<String, StoreError> {
     let trimmed = title.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_TITLE_LEN {
         return Err(StoreError::InvalidInput(
@@ -247,7 +247,7 @@ pub(super) fn validate_provider_name(provider: &str) -> Result<String, StoreErro
 
 pub(super) fn validate_thread_provider_name(provider: &str) -> Result<String, StoreError> {
     let normalized = provider.trim().to_ascii_lowercase();
-    if normalized == MAIN_ORCHESTRATOR_PROVIDER {
+    if normalized == MAIN_ORCHESTRATOR_PROVIDER || normalized == "auto" {
         Ok(normalized)
     } else {
         validate_provider_name(provider)

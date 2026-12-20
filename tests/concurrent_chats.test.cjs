@@ -13,7 +13,7 @@ const TICK_MS = 7000;
 
 function element() {
   return {
-    dataset: {}, children: [], setAttribute() {}, addEventListener() {},
+    dataset: {}, style: {}, children: [], setAttribute() {}, addEventListener() {},
     set innerHTML(value) { this.children = []; },
     append(...nodes) { this.children.push(...nodes); },
     appendChild(node) { this.append(node); },
@@ -55,6 +55,7 @@ function harness() {
     }
   };
   const ctx = vm.createContext({
+    $: () => null,
     window, AbortSignal, AbortController, Date: class extends Date { static now() { return now; } },
     CustomEvent: class { constructor(type, { detail }) { Object.assign(this, { type, detail }); } },
     document: { createElement: element, createTextNode: String, hidden: true },
@@ -68,10 +69,16 @@ function harness() {
     fwVisibleInterval(fn) { const id = ++nextTimer; timers.set(id, fn); return id; },
     fwStopInterval(id) { timers.delete(id); }
   });
-  vm.runInContext(section("function summarizeOneLine(text, maxLen)", "  wrapOrbitEmit();") + "wrapOrbitEmit();" +
+  // The trace feed and thread loader call the page's real fwRecentWork and the chats workspace helpers.
+  vm.runInContext(section("function fwRecentWork(host, work) {", "(function initFwChatsWorkspace() {") +
+    section("  function esc(s) {", "  function setDrawerOpen(open) {") +
+    section("  function normStatus(obj) {", "  function isCompletedStatus(st) {") +
+    section("  function fwThreadMessageKind(role) {", "  window.__fwRecordLocalThreadMessage =") +
+    section("function summarizeOneLine(text, maxLen)", "  wrapOrbitEmit();") + "wrapOrbitEmit();" +
     section("const fwWorkingTurns =", "function getTraceIconMeta(") +
     section("function syncOrchWorkingBubble(", "function syncRunningComposerButtons(") +
-    section("let nativeT3 =", "window.__fwLoadChatThread =") +
+    require("./chat_thread_selection.cjs")(html) +
+    require("./chat_thread_rows.cjs")(html) + section("let nativeT3 =", "window.__fwLoadChatThread =") +
     "let activePromptAbort = null;\n" +
     section("function stopActivePrompt(turn)", "window.fwSubmitProjectPrompt"), ctx);
   const start = (threadId, promptId) => {
@@ -243,6 +250,19 @@ test("the main console keeps its own turn alongside chat threads", () => {
 
 test("the daemon still rejects a second prompt on the same thread", () => {
   const routes = require("node:fs").readFileSync(
-    require("node:path").join(__dirname, "../rust/crates/fw-daemon/src/web_host_routes.rs"), "utf8");
+    require("node:path").join(__dirname, "../rust/crates/fw-daemon/src/web_host_routes/prompt_api.rs"), "utf8");
   assert.match(routes, /thread_prompt_already_running/);
+});
+
+test("terminal error stops the dot and a changed thread key releases only the matching prompt", () => {
+  const { start, emit, turns, ctx, sources } = harness();
+  start("a", "pa");
+  const a = turns.get("a");
+  emit("pa", 1, { kind: "error", title: "cli_empty_output" });
+  assert.equal(a.wrap.querySelector(".fw-gem-dot").className, "fw-gem-dot is-warn");
+  start("b", "pb");
+  ctx.syncOrchWorkingBubble(false, "pa", "b");
+  assert.equal(turns.has("a"), false);
+  assert.equal(sources.get("pa").readyState, 2);
+  assert.equal(turns.get("b").promptId, "pb");
 });

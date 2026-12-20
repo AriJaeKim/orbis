@@ -16,8 +16,6 @@ use crate::storage::{is_reparse_or_symlink, read as read_bounded_no_follow, veri
 
 /// Primary API route for recent regression/gate receipt summaries.
 pub const REGRESSION_SUMMARY_PATH: &str = "/v1/regression/summary";
-/// Legacy `/api/*` alias for [`REGRESSION_SUMMARY_PATH`].
-pub const LEGACY_REGRESSION_SUMMARY_PATH: &str = "/api/regression/summary";
 
 /// Maximum number of newest `.json` receipt files inspected per request.
 pub const MAX_REGRESSION_RECEIPTS: usize = 25;
@@ -266,7 +264,7 @@ pub fn summarize_receipts(state_dir: Option<&Path>) -> RegressionSummaryResponse
     }
 }
 
-/// Handle `GET` / `HEAD` `/v1/regression/summary` (and `/api/regression/summary`).
+/// Handle `GET` / `HEAD` `/v1/regression/summary`.
 pub(crate) fn respond_summary(state_dir: Option<&Path>) -> Response {
     let summary = summarize_receipts(state_dir);
     let value = serde_json::to_value(&summary).expect("serializable regression summary");

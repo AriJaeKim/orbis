@@ -17,8 +17,9 @@ const request = vi.fn();
 beforeEach(() => {
   request.mockReset();
   localStorage.clear();
+  const fullDoc = new DOMParser().parseFromString(html, "text/html");
   document.body.innerHTML = html.slice(html.indexOf('<div class="panel dfh-panel"'), html.indexOf("<!-- Maximize Usage Mode omitted")) +
-    html.slice(html.indexOf('<div class="setting-group" id="t3DisplaySettings"'), html.indexOf("<!-- Component Design Style"));
+    (fullDoc.getElementById("t3DisplaySettings")?.outerHTML ?? "");
 });
 const reply = (data: unknown) => ({ ok: true, json: async () => data });
 const read = (id: string) => document.getElementById(id)!.textContent!;
@@ -77,7 +78,7 @@ function mountViews() {
     ${section("function t3Button(", "function t3Render()")}
     ${section("function parseScheduledTimestampMs(", "function firstScheduledTimestampMs(")}
     ${section("function formatTimestamp(raw)", "function sanitizeRelativePath(")}
-    ${section("function collectOrchestratorOutputItems()", 'window.addEventListener("fw:orch-prompt-finished"')}
+    ${section("function formatOutputTime(ms)", 'window.addEventListener("fw:orch-prompt-finished"')}
     return t3Monitor;
   `)(request, list, stream, open, (tid: string, _b: unknown, thread: unknown) => open(thread || { id: tid }));
   return { list, stream, open, refresh };

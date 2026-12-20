@@ -1,0 +1,219 @@
+// GENERATED — DO NOT EDIT
+// Source: docs/openapi.v1.json via tools/generate_v1_clients.py
+export const V1_ROUTES = Object.freeze({
+  getAgentRules: "/v1/agent-rules",
+  putAgentRules: "/v1/agent-rules",
+  getApprovals: "/v1/approvals",
+  postApprovalsIdDecide: "/v1/approvals/{id}/decide",
+  postAttachments: "/v1/attachments",
+  postAuthInit: "/v1/auth/init",
+  postAuthLogin: "/v1/auth/login",
+  postAuthLogout: "/v1/auth/logout",
+  getAuthStatus: "/v1/auth/status",
+  getBacklog: "/v1/backlog",
+  postBacklog: "/v1/backlog",
+  getBacklogBookmarks: "/v1/backlog/bookmarks",
+  putBacklogBookmarks: "/v1/backlog/bookmarks",
+  getBacklogStatusSummary: "/v1/backlog/status-summary",
+  postBacklogIdClose: "/v1/backlog/{id}/close",
+  getCapabilities: "/v1/capabilities",
+  postClarify: "/v1/clarify",
+  getCoachLessons: "/v1/coach/lessons",
+  postCoachTick: "/v1/coach/tick",
+  getColabPacing: "/v1/colab/pacing",
+  getColabStatus: "/v1/colab/status",
+  postCoresVerify: "/v1/cores/verify",
+  getCustomScripts: "/v1/custom-scripts",
+  postCustomScripts: "/v1/custom-scripts",
+  getCustomScriptsConfig: "/v1/custom-scripts/config",
+  getCutoverReadiness: "/v1/cutover/readiness",
+  getDashboardSnapshot: "/v1/dashboard/snapshot",
+  getDelegates: "/v1/delegates",
+  postDelegates: "/v1/delegates",
+  getDelegatesId: "/v1/delegates/{id}",
+  getDelegationBalance: "/v1/delegation/balance",
+  putDelegationBalancePolicy: "/v1/delegation/balance/policy",
+  postDiagnosticsExport: "/v1/diagnostics/export",
+  postDispatchEvaluate: "/v1/dispatch/evaluate",
+  postDispatchT3: "/v1/dispatch/t3",
+  getDoctor: "/v1/doctor",
+  getEventsStream: "/v1/events/stream",
+  getFeatureRequests: "/v1/feature-requests",
+  postFeatureRequests: "/v1/feature-requests",
+  getFilePolicy: "/v1/file-policy",
+  postFilePolicy: "/v1/file-policy",
+  getFleetPeers: "/v1/fleet/peers",
+  getGlassesHud: "/v1/glasses/hud",
+  getGrants: "/v1/grants",
+  getHarnesses: "/v1/harnesses",
+  postHarnesses: "/v1/harnesses",
+  getHealth: "/v1/health",
+  postHookModulesToggle: "/v1/hook-modules/toggle",
+  getHookTimers: "/v1/hook-timers",
+  postHookTimers: "/v1/hook-timers",
+  getIntegrationsT3: "/v1/integrations/t3",
+  getIntegrationsT3AttachmentsId: "/v1/integrations/t3/attachments/{id}",
+  getIntegrationsT3Outputs: "/v1/integrations/t3/outputs",
+  getIntegrationsT3Threads: "/v1/integrations/t3/threads",
+  postIntegrationsT3Threads: "/v1/integrations/t3/threads",
+  getIntegrationsT3ThreadsId: "/v1/integrations/t3/threads/{id}",
+  getIntegrationsT3ThreadsIdMessagesMessageId: "/v1/integrations/t3/threads/{id}/messages/{message_id}",
+  postIntegrationsT3ThreadsIdSend: "/v1/integrations/t3/threads/{id}/send",
+  getLicense: "/v1/license",
+  postLicenseImport: "/v1/license/import",
+  getLive: "/v1/live",
+  putLocalLlmConfig: "/v1/local-llm/config",
+  postLocalLlmStart: "/v1/local-llm/start",
+  getLocalLlmStatus: "/v1/local-llm/status",
+  postLocalLlmStop: "/v1/local-llm/stop",
+  getLoopsCatalog: "/v1/loops/catalog",
+  postLoopsToggle: "/v1/loops/toggle",
+  getMcp: "/v1/mcp",
+  postMcpServers: "/v1/mcp/servers",
+  deleteMcpServersId: "/v1/mcp/servers/{id}",
+  patchMcpServersId: "/v1/mcp/servers/{id}",
+  getMediaLocal: "/v1/media/local",
+  getMemoryFiles: "/v1/memory-files",
+  getModelsCatalog: "/v1/models/catalog",
+  getModelsDrift: "/v1/models/drift",
+  patchModelsDriftConfig: "/v1/models/drift/config",
+  postModelsDriftOutcome: "/v1/models/drift/outcome",
+  postModelsProbe: "/v1/models/probe",
+  getModelsRegistry: "/v1/models/registry",
+  getPacing: "/v1/pacing",
+  postPairingApprove: "/v1/pairing/approve",
+  postPairingBegin: "/v1/pairing/begin",
+  postPairingDisconnect: "/v1/pairing/disconnect",
+  getPairingSessions: "/v1/pairing/sessions",
+  getPeers: "/v1/peers",
+  postPeers: "/v1/peers",
+  postPeersPairingCode: "/v1/peers/pairing-code",
+  getProjects: "/v1/projects",
+  getProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
+  postProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
+  deleteProjectsProjectIdMemoryId: "/v1/projects/{project_id}/memory/{id}",
+  patchProjectsProjectIdMemoryId: "/v1/projects/{project_id}/memory/{id}",
+  postPrompt: "/v1/prompt",
+  getProviders: "/v1/providers",
+  getProvidersAuth: "/v1/providers/auth",
+  postProvidersPacingMode: "/v1/providers/pacing-mode",
+  postProvidersTest: "/v1/providers/test",
+  getPrs: "/v1/prs",
+  postPrsLinks: "/v1/prs/links",
+  deletePrsLinksId: "/v1/prs/links/{id}",
+  putPrsSettings: "/v1/prs/settings",
+  postPrsWatch: "/v1/prs/watch",
+  deletePrsWatchId: "/v1/prs/watch/{id}",
+  getPrsIdCiLogs: "/v1/prs/{id}/ci-logs",
+  postPrsIdCiRerun: "/v1/prs/{id}/ci-rerun",
+  getRagContents: "/v1/rag/contents",
+  postRagDocument: "/v1/rag/document",
+  getRagEngine: "/v1/rag/engine",
+  postRagEngine: "/v1/rag/engine",
+  getRagPolicy: "/v1/rag/policy",
+  postRagPolicy: "/v1/rag/policy",
+  putRagPolicy: "/v1/rag/policy",
+  getRagProbe: "/v1/rag/probe",
+  getRagQuery: "/v1/rag/query",
+  postRagQuery: "/v1/rag/query",
+  getRagRebuild: "/v1/rag/rebuild",
+  postRagRebuild: "/v1/rag/rebuild",
+  getRagTelemetry: "/v1/rag/telemetry",
+  getRagThreadsSearch: "/v1/rag/threads/search",
+  postRagThreadsSearch: "/v1/rag/threads/search",
+  getReady: "/v1/ready",
+  getRuntimeRequests: "/v1/runtime-requests",
+  postRuntimeRequests: "/v1/runtime-requests",
+  postRuntimeRequestsIdCancel: "/v1/runtime-requests/{id}/cancel",
+  postRuntimeRequestsIdConsume: "/v1/runtime-requests/{id}/consume",
+  getSchedules: "/v1/schedules",
+  postSchedules: "/v1/schedules",
+  postSchedulesIdRun: "/v1/schedules/{id}/run",
+  getSecretsPending: "/v1/secrets/pending",
+  postSecretsIdCancel: "/v1/secrets/{id}/cancel",
+  postSecretsIdSubmit: "/v1/secrets/{id}/submit",
+  getSkills: "/v1/skills",
+  putSkills: "/v1/skills",
+  getStandaloneCutover: "/v1/standalone/cutover",
+  getStatus: "/v1/status",
+  getTailscaleStatus: "/v1/tailscale/status",
+  postTeamInvite: "/v1/team/invite",
+  postTeamRole: "/v1/team/role",
+  getTeamRoster: "/v1/team/roster",
+  getTelemetryResources: "/v1/telemetry/resources",
+  getThreadOutput: "/v1/thread-output",
+  getThreads: "/v1/threads",
+  postThreads: "/v1/threads",
+  deleteThreadsId: "/v1/threads/{id}",
+  getThreadsId: "/v1/threads/{id}",
+  patchThreadsId: "/v1/threads/{id}",
+  postThreadsIdInterrupt: "/v1/threads/{id}/interrupt",
+  postThreadsIdMessages: "/v1/threads/{id}/messages",
+  getToggles: "/v1/toggles",
+  patchToggles: "/v1/toggles",
+  postToggles: "/v1/toggles",
+  getTokenEconomics: "/v1/token-economics",
+  postTranscribe: "/v1/transcribe",
+  getTurnsEvents: "/v1/turns/events",
+  getTurnsSettlement: "/v1/turns/settlement",
+  getUiTheme: "/v1/ui/theme",
+  patchUiTheme: "/v1/ui/theme",
+  postUpdaterCheck: "/v1/updater/check",
+  postUpdaterRemove: "/v1/updater/remove",
+  postUpdaterRestore: "/v1/updater/restore",
+  getUpdaterStatus: "/v1/updater/status",
+  getWakeInbox: "/v1/wake/inbox",
+  postWorktreesPrune: "/v1/worktrees/prune",
+  getXWatch: "/v1/x-watch",
+  patchXWatch: "/v1/x-watch",
+});
+
+/** @param {string} path @param {Record<string, string | number | boolean | undefined>} [query] */
+function withQuery(path, query) {
+  const pairs = Object.entries(query ?? {}).filter(([, value]) => value !== undefined);
+  if (!pairs.length) return path;
+  return path + "?" + pairs.map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(String(value))).join("&");
+}
+
+/** @param {string} path @param {string | undefined} id */
+function threadOutputPath(path, id) {
+  if (typeof id !== "string" || !id || id.length > 128 || id === "." || id.includes("..") || /[^a-zA-Z0-9:_.-]/.test(id))
+    throw new Error("Invalid thread output identifier");
+  return withQuery(path, { id });
+}
+
+/** @param {string | undefined} id */
+function t3Id(id, message = false) {
+  const valid = message ? /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%[0-9a-fA-F]{2})*$/ : /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%3A)*$/;
+  if (!id || id.length > (message ? 1024 : 256) || id.includes("..") || !valid.test(id)) throw new Error("Invalid T3 identifier");
+  return encodeURIComponent(id);
+}
+
+/**
+ * @param {keyof typeof V1_ROUTES} operation
+ * @param {string} [id] First path parameter, required thread output ID or local media path
+ * @param {string} [itemId] Optional second path parameter
+ * @param {Record<string, string | number | boolean | undefined>} [query] Optional paging parameters
+ */
+export function v1Route(operation, id, itemId, query) {
+  /** @type {string} */
+  let path = V1_ROUTES[operation];
+  if (operation === "getThreadOutput") return threadOutputPath(path, id);
+  if (operation === "getMediaLocal") {
+    if (!id) throw new Error("Missing media path");
+    return withQuery(path, { path: id });
+  }
+  if (path.startsWith("/v1/integrations/t3/threads/")) {
+    path = path.replace("{id}", t3Id(id));
+    if (path.includes("{message_id}")) path = path.replace("{message_id}", t3Id(itemId, true));
+    return withQuery(path, query);
+  }
+  if (path.includes("{project_id}")) {
+    if (!id || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid project identifier");
+    path = path.replace("{project_id}", id);
+    id = itemId;
+  }
+  if (!path.includes("{id}")) return withQuery(path, query);
+  if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
+  return withQuery(path.replace("{id}", id), query);
+}

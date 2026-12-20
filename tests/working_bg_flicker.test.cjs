@@ -46,8 +46,43 @@ function liveFeed() {
   });
   const render = vm.runInContext(section("let lastMainFeedSig =", 'window.addEventListener("fw:orch-prompt-finished"') +
     "renderMainConsoleLiveFeed", ctx);
-  return { stream, running, outputs, render };
+  return { stream, running, outputs, render, ctx };
 }
+
+test("T3 image-only outputs render right away and retain previews on text-only updates", () => {
+  const { ctx, stream, render } = liveFeed();
+  const shown = [];
+  const reply = { id: "reply", text: "", attachments: [{ type: "image", id: "preview-1" }] };
+  ctx.t3Console = { checked: true };
+  ctx.t3Snapshot = [{ id: "a", recent_outputs: [reply, { text: "" }] }];
+  ctx.window.fwThreadMedia = { async t3Attachments(parent, items) {
+    assert.equal(parent.className, "fw-md", "attachments share the reply disclosure");
+    shown.push(items[0].id);
+    parent.appendChild(node("img")).className = "fw-media-thumb";
+  } };
+  ctx.collectOrchestratorOutputItems = vm.runInContext(
+    section("function t3Outputs()", "let t3Pending;") + "t3Outputs", ctx);
+  render();
+  const rows = () => stream.querySelectorAll(".orch-feed-output");
+  assert.equal(rows().length, 1);
+  const card = rows()[0];
+  const image = card.querySelector(".fw-md").querySelector(".fw-media-thumb");
+  assert.equal(image.tag, "img");
+  assert.deepEqual(shown, ["preview-1"]);
+  reply.text = "Look";
+  render();
+  assert.equal(rows()[0], card);
+  assert.equal(card.querySelector(".orch-feed-body").textContent, "Look");
+  assert.equal(card.querySelector(".fw-md").querySelector(".fw-media-thumb"), image);
+  assert.deepEqual(shown, ["preview-1"]);
+  reply.attachments = [{ type: "image", id: "preview-2" }];
+  render();
+  assert.deepEqual(shown, ["preview-1", "preview-2"]);
+  assert.notEqual(rows()[0], card);
+  reply.attachments = [];
+  render();
+  assert.equal(rows()[0].lastChild.tag, "button");
+});
 
 test("live feed polls with changed streaming text patch the same nodes without recreating them", () => {
   const { stream, running, outputs, render } = liveFeed();

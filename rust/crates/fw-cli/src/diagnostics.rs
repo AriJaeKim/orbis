@@ -321,7 +321,7 @@ fn validate_export_path(output_path: &Path, skill_root: &Path) -> Result<PathBuf
 }
 
 #[cfg(windows)]
-fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
 
@@ -336,7 +336,7 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::rename(src, dst)
 }
 

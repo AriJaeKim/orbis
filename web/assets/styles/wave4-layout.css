@@ -34,7 +34,7 @@
   .fw4-tier-hidden { display: none !important; }
   @media (min-width: 1100px) {
     #settingsSheet, #settingsBackdrop .settings-sheet { max-width: min(1280px, 96vw) !important; width: min(1280px, 96vw) !important; }
-    #settingsSheet .settings-page.is-active { display: grid !important; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px 18px; align-items: start; }
+    #settingsSheet .settings-page.is-active { display: grid !important; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 14px 18px; align-items: start; }
     #settingsSheet .settings-page.is-active > .fwx-apply-bar,
     #settingsSheet .settings-page.is-active > #settingsModeCompareCard,
     #settingsSheet .settings-page.is-active > .fwx-prov-shell,
@@ -49,7 +49,7 @@
 
   /* 5. Safety: Rules, Hooks & Routing */
   .fw4-safety-section { margin-top: 22px; }
-  .fw4-safety-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; align-items: start; }
+  .fw4-safety-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 14px; align-items: start; }
   .fw4-safety-cols > .setting-group { margin: 0; }
   .fw4-ai-create-drop {
     margin-top: 16px;
@@ -123,6 +123,11 @@
     gap: 10px; flex-wrap: nowrap; cursor: pointer; padding: 11px 13px;
     transition: border-color 140ms ease, background 140ms ease;
   }
+  @media (max-width: 620px) {
+    .fws-compact-row { flex-wrap: wrap; }
+    .fws-compact-row .list-row-main { flex-basis: 100%; }
+    .fws-compact-row .fws-compact-right { flex-wrap: wrap; max-width: 100%; }
+  }
   .fws-compact-row:hover { border-color: var(--accent, #ec4899); }
   .fws-compact-row .list-row-main { min-width: 0; flex: 1; }
   .fws-compact-row .list-row-title { font-weight: 600; font-size: 13.5px; display: block; }
@@ -151,6 +156,7 @@
   .fws-dlg-foot { justify-content: flex-end; padding-top: 4px; }
   .fws-dlg-title, .fws-menu-meta { overflow-wrap: anywhere; } .fws-dlg-title { font-size: 1.05rem; }
   .fws-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .fws-field[hidden] { display: none; }
   .fws-label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--ink-3, #9097A1); }
   .fws-label-inline { font-size: 13px; color: var(--ink-2, #C9CDD3); }
   .fws-input {

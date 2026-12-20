@@ -1,0 +1,168 @@
+//! Local T3 MCP delivery. A busy thread can be steered in its current turn.
+//! Never retry or switch transports after the tools/call attempt boundary.
+use super::{Delivery, DeliveryMode, Path, Value, json};
+use crate::native_harness::SecretValue;
+use std::time::{Duration, Instant};
+
+mod client;
+#[cfg(test)]
+mod tests;
+mod wire;
+
+const PROTOCOL: &str = "2025-06-18";
+const SEND_TIMEOUT: Duration = Duration::from_secs(12);
+const CLEANUP_TIMEOUT: Duration = Duration::from_millis(750);
+
+use super::DeliveryError as Failure;
+
+pub(super) fn send(
+    dir: &Path,
+    thread: &str,
+    message: &str,
+    options: Delivery<'_>,
+) -> Result<Value, Failure> {
+    let session = client::LocalClient::open(dir).ok_or(Failure::Unavailable)?;
+    // The CLI and daemon must still agree on the local server after issuance.
+    if !super::local_runtime(dir, options.port) {
+        // No tools/call was sent, but do not switch transports on a different runtime.
+        return Err(Failure::RuntimeChanged);
+    }
+    send_on_port(thread, message, options, &session.token)
+}
+
+fn send_on_port(
+    thread: &str,
+    message: &str,
+    options: Delivery<'_>,
+    token: &SecretValue,
+) -> Result<Value, Failure> {
+    let deadline = Instant::now() + SEND_TIMEOUT;
+    let mut transport = wire::Transport::new(options.port, token);
+    let initialization = json!({
+        "jsonrpc":"2.0", "id":1, "method":"initialize",
+        "params":{
+            "protocolVersion": PROTOCOL, "capabilities": {},
+            "clientInfo":{"name":"orbis-chat","version":env!("CARGO_PKG_VERSION")}
+        }
+    });
+    let result = (|| {
+        let initial = transport
+            .post(initialization, deadline)
+            .ok_or(Failure::Unavailable)?;
+        let version = initial["protocolVersion"]
+            .as_str()
+            .ok_or(Failure::Unavailable)?;
+        transport.version = match version {
+            PROTOCOL => PROTOCOL,
+            "2025-03-26" => "2025-03-26",
+            _ => return Err(Failure::Unavailable),
+        };
+        transport
+            .post(
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                deadline,
+            )
+            .ok_or(Failure::Unavailable)?;
+        let mut args = json!({"threadId":thread, "message":message, "mode":options.mode});
+        if let Some(id) = options.request_id {
+            args["clientRequestId"] = json!(id);
+        }
+        let call = json!({
+            "jsonrpc":"2.0", "id":2, "method":"tools/call",
+            "params":{"name":"t3_thread_send","arguments":args}
+        });
+        // From this point a lost response can mean the turn is already running.
+        let tool = transport.post(call, deadline).ok_or(Failure::Unconfirmed)?;
+        receipt(&tool, thread, options.mode).ok_or_else(|| refusal(&tool))
+    })();
+    transport.close(Instant::now() + CLEANUP_TIMEOUT);
+    result
+}
+
+// Only errors known to precede submission may release an idempotency claim.
+// Do not forward upstream text, which may contain thread details or paths.
+fn refusal(tool: &Value) -> Failure {
+    if tool["isError"] != true {
+        return Failure::Unconfirmed;
+    }
+    let text = tool["content"]
+        .as_array()
+        .filter(|parts| parts.len() == 1 && parts[0]["type"] == "text")
+        .and_then(|parts| parts[0]["text"].as_str())
+        .and_then(|raw| wire::parse(raw.as_bytes()));
+    let Some(data) = tool.get("structuredContent").or(text.as_ref()) else {
+        return Failure::Unconfirmed;
+    };
+    let code = data["code"]
+        .as_str()
+        .or_else(|| data["error"]["code"].as_str());
+    match code {
+        Some("runtime_mode_escalation_denied" | "interaction_mode_escalation_denied") => {
+            Failure::Runtime
+        }
+        Some("thread_not_sendable") => Failure::NotSendable,
+        _ => Failure::Unconfirmed,
+    }
+}
+
+fn receipt(tool: &Value, thread: &str, mode: DeliveryMode) -> Option<Value> {
+    if tool.get("isError").is_some_and(|e| e != false) {
+        return None;
+    }
+    let text;
+    let data = if let Some(data) = tool.get("structuredContent") {
+        data
+    } else {
+        let [only] = tool.get("content")?.as_array()?.as_slice() else {
+            return None;
+        };
+        if only["type"] != "text" {
+            return None;
+        }
+        text = wire::parse(only["text"].as_str()?.as_bytes())?;
+        &text
+    };
+    if data["threadId"].as_str()? != thread {
+        return None;
+    }
+    let delivery = data["delivery"].as_str()?;
+    match (mode, delivery) {
+        (DeliveryMode::Steer | DeliveryMode::Auto, "steered")
+        | (DeliveryMode::Queue | DeliveryMode::Auto, "queued" | "started") => {}
+        _ => return None,
+    }
+    let status = data["status"].as_str()?;
+    if !matches!(
+        status,
+        "preparing"
+            | "queued"
+            | "starting"
+            | "running"
+            | "waiting"
+            | "completed"
+            | "interrupted"
+            | "failed"
+            | "cancelled"
+            | "rolled_back"
+    ) {
+        return None;
+    }
+    let message = data["messageId"].as_str()?;
+    let run = data["runId"].as_str()?;
+    if !id_field(message) || !id_field(run) {
+        return None;
+    }
+    Some(json!({
+        "accepted":true, "source":"t3", "delivery":delivery,
+        "thread_id":thread,"message_id":message,"run_id":run,"status":status
+    }))
+}
+
+fn id_field(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 2048
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b":.-_%".contains(&b))
+}

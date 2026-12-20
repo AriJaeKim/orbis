@@ -1,6 +1,7 @@
 //! End-to-end tests for `POST /v1/harness/prompt`: a mock OpenAI-compatible loopback
 //! server behind the real [`LoopbackServer`], [`LoopbackHttpTransport`] and [`EventBus`].
 use super::*;
+mod receipts;
 use crate::{
     http::{BearerToken, LoopbackServer, Snapshot},
     sse::{EventSubscription, RecvOutcome},
@@ -17,6 +18,21 @@ const PROMPT_TEXT: &str = "PROMPT-MARKER say pong";
 const SYSTEM_TEXT: &str = "SYSTEM-MARKER be brief";
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const HEAD_END: &[u8] = b"\r\n\r\n";
+
+#[test]
+fn schedule_dispatch_harness_distinguishes_connect_from_response_failure() {
+    for (message, retry) in [
+        ("failed to connect to localhost: connection refused", true),
+        ("failed to read HTTP response: connection reset", false),
+        ("failed to write HTTP request: broken pipe", false),
+    ] {
+        let err = NativeHarnessError::TransportIo(message.into());
+        let failure = classify(&err, Duration::ZERO, Duration::from_secs(1));
+        assert_eq!(failure.status, 502);
+        let prompt = crate::web_host_routes::PromptError::Backend(failure.code.into());
+        assert_eq!(crate::web_host_routes::schedule_can_fail_over(&prompt), retry);
+    }
+}
 
 /// A fake key that trips the redactor; split so the OSS privacy guard never sees a
 /// contiguous credential-shaped literal in source.
@@ -377,6 +393,23 @@ fn redact_text_scrubs_only_secret_words() {
     assert!(out.ends_with(" done"), "{out}");
     assert!(out.contains(REDACTED), "{out}");
     assert_eq!(redact_text("plain pong\n"), "plain pong\n");
+}
+
+/// `redact_secrets_only` scrubs the same credentials as `redact_text` but keeps home paths;
+/// `redact_text` (exports, events) still rewrites them.
+#[test]
+fn redact_secrets_only_keeps_home_paths_and_redact_text_does_not() {
+    let key = fake_key();
+    let user = ["sam", "ple"].concat();
+    let path = format!("C:/Users/{user}/Documents/a.png");
+    let unix = format!("/home/{user}/b.rs");
+    let text = format!("{path} {unix} {key} Bearer {key} password={key}");
+    let local = redact_secrets_only(&text);
+    assert!(local.starts_with(&format!("{path} {unix} ")), "{local}");
+    assert!(!local.contains(&key), "{local}");
+    let export = redact_text(&text);
+    assert!(!export.contains(&user) && export.contains("%USERPROFILE%"), "{export}");
+    assert!(!export.contains(&key), "{export}");
 }
 
 /// An opaque credential with no known prefix, so only context (a scheme or an
@@ -1350,7 +1383,7 @@ fn thread_context_excludes_other_threads_metadata_and_pre_clear_while_honoring_h
         DEFAULT_THREAD_CONTEXT_BYTES,
         &input,
         &policy,
-        &store.registry,
+        &store,
     ).unwrap();
     let handoff = prepared.clear.unwrap().summary;
     assert!(handoff.contains("work completed"));
@@ -1597,7 +1630,7 @@ fn standalone_prompt_without_thread_id_unchanged_and_bad_thread_id_fails_closed(
 fn main_console_history_only_loads_when_named_and_default_target_accepts_it() {
     let dir = temp_sessions_dir("main-console-privacy");
     let store = crate::threads::ThreadStore::open(&dir).unwrap();
-    let main = store.ensure_main_console().unwrap();
+    assert_eq!(store.ensure_main_console().unwrap().provider, "auto");
     store
         .append_message(
             crate::threads::MAIN_CONSOLE_THREAD_ID,
@@ -1629,10 +1662,10 @@ fn main_console_history_only_loads_when_named_and_default_target_accepts_it() {
         .contains("PRIVATE_MAIN_CONSOLE_TURN")));
     assert_eq!(msgs.len(), 2);
 
-    // The Main Console's own stored target/model must be accepted by the default harness config.
+    // The native harness takes a concrete target even when the console routes automatically.
     let body = json!({
-        "target": main.provider,
-        "model": main.model,
+        "target": DEFAULT_HARNESS_TARGET,
+        "model": DEFAULT_BONSAI_MODEL,
         "prompt": "follow up",
         "thread_id": "main-console"
     })
@@ -1648,4 +1681,63 @@ fn main_console_history_only_loads_when_named_and_default_target_accepts_it() {
         .iter()
         .any(|m| m["content"] == "PRIVATE_MAIN_CONSOLE_TURN"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn frozen_context_reserved_before_native_thread_history() {
+    let dir = temp_sessions_dir("frozen-budget");
+    let store = crate::threads::ThreadStore::open(&dir).unwrap();
+    let now = chrono::Utc::now();
+    let project = json!({"id":"demo","name":"Demo","rules":[{"enabled":true,"text":"Run checks"}]});
+    std::fs::write(dir.join("projects.json"), json!([project]).to_string()).unwrap();
+    store
+        .create_thread(
+            crate::threads::NewThread {
+                id: Some("thr_frozen".into()),
+                title: "Frozen".into(),
+                provider: "bonsai".into(),
+                model: DEFAULT_BONSAI_MODEL.into(),
+                project_id: Some("demo".into()),
+            },
+            now,
+        )
+        .unwrap();
+    store
+        .append_message(
+            "thr_frozen",
+            crate::threads::NewMessage {
+                id: Some("previous".into()),
+                role: "user".into(),
+                content: "previous turn".into(),
+                finish_reason: None,
+                partial: false,
+            },
+            now,
+        )
+        .unwrap();
+    let sessions = crate::runner::SessionService::without_runner(store);
+    let frozen =
+        crate::frozen_context::Store::new(crate::project_rules::Source(dir, Default::default()));
+    let service = HarnessService::from_config(config_for("http://127.0.0.1:1234", IO_TIMEOUT))
+        .with_frozen_context(frozen);
+    let prepare = |budget| {
+        let body = json!({"target":"bonsai","model":DEFAULT_BONSAI_MODEL,"prompt":"question",
+            "system":"caller","thread_id":"thr_frozen","max_context_bytes":budget});
+        service.prepare_with_sessions(body.to_string().as_bytes(), Some(&sessions))
+    };
+    let full = prepare(DEFAULT_THREAD_CONTEXT_BYTES)
+        .ok()
+        .unwrap()
+        .request
+        .messages;
+    assert_eq!(full[0].role, ChatRole::System);
+    assert!(full[0].content.contains("Run checks") && full[0].content.ends_with("caller"));
+    assert_eq!(full[1], ChatMessage::user("previous turn"));
+    let minimum = full[0].content.len() + "question".len();
+    let bounded = prepare(minimum).ok().unwrap().request.messages;
+    assert_eq!(
+        bounded,
+        vec![full[0].clone(), ChatMessage::user("question")]
+    );
+    assert_eq!(prepare(minimum - 1).err().unwrap().status, 400);
 }

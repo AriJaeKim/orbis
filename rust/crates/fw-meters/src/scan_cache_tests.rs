@@ -1,5 +1,7 @@
 use super::*;
+use crate::PromptCacheSummary;
 use crate::ledger::read_ledger_file;
+use fw_core::turn_meter::prompt_cache::LARGE_PROMPT_TOKENS as LARGE;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -141,6 +143,93 @@ fn codex_pending_state_survives_resume_through_a_saved_cache() {
 }
 
 #[test]
+fn prompt_evidence_matches_full_scan_at_every_saved_boundary() {
+    let dir = TempDir::new();
+    let path = dir.path("rollout.jsonl");
+    let cache_path = dir.path(SCAN_CACHE_FILE_NAME);
+    let mut warm = codex_response("warm", LARGE);
+    warm["payload"]["usage"]["cached_input_tokens"] = json!(LARGE);
+    let cold = codex_response("cold", LARGE);
+    let mut unknown = codex_response("unknown", LARGE);
+    unknown["payload"]["usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cached_input_tokens");
+    let streamed = |id, cached| {
+        let mut row = claude(id);
+        row["message"]["usage"] = json!({"input_tokens":LARGE,"output_tokens":1,
+            "cache_read_input_tokens":cached,"cache_creation_input_tokens":0});
+        row
+    };
+    let expected = Some(PromptCacheSummary {
+        repeated_misses: 1,
+        possible_invalidations: 1,
+    });
+    for (format, rows) in [
+        (
+            LedgerFormat::Codex,
+            vec![
+                warm.clone(),
+                cold.clone(),
+                cold,
+                codex_legacy(LARGE, LARGE * 2),
+                json!({"type":"compacted"}),
+                codex_response("next", LARGE),
+                unknown,
+                codex_response("a", LARGE),
+                codex_response("b", LARGE),
+            ],
+        ),
+        (
+            LedgerFormat::Codex,
+            vec![
+                json!({"type":"turn_context","payload":{"model":"m"}}),
+                codex_legacy(LARGE, LARGE),
+                codex_legacy(LARGE, LARGE),
+                codex_legacy(LARGE, LARGE * 2),
+                json!({"type":"compacted"}),
+                warm,
+                codex_response("last", LARGE),
+            ],
+        ),
+        (
+            LedgerFormat::Claude,
+            vec![
+                streamed(1, 0),
+                streamed(2, 0),
+                streamed(1, LARGE),
+                json!({"type":"system","subtype":"compact_boundary"}),
+                streamed(3, 0),
+                streamed(4, 0),
+            ],
+        ),
+    ] {
+        let mut cache = ScanCache::new();
+        std::fs::write(&path, "").unwrap();
+        let mut offset = 0;
+        for row in rows {
+            let body = lines(&[row]);
+            append(&path, &body);
+            let scan = cache.scan_file(&path, format).unwrap();
+            assert_eq!(scan.resumed_from, offset);
+            assert_eq!(scan.ledger, full(&path, format));
+            offset += body.len() as u64;
+            cache.save(&cache_path).unwrap();
+            cache = ScanCache::load(&cache_path);
+            assert_eq!(cache.load_status(), CacheLoad::Loaded { dropped: 0 });
+        }
+        assert_eq!(
+            cache
+                .scan_file(&path, format)
+                .unwrap()
+                .ledger
+                .prompt_cache(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn truncation_triggers_a_full_rescan() {
     let dir = TempDir::new();
     let path = dir.path("t.jsonl");
@@ -269,7 +358,11 @@ fn tampered_entries_are_dropped_individually_and_rescanned() {
     cache.save(&cache_path).unwrap();
     let saved: Value = serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
 
-    let tamper: [fn(&mut Value); 4] = [
+    let tamper: [fn(&mut Value); 6] = [
+        |entry| {
+            entry["state"].as_object_mut().unwrap().remove("evidence");
+        },
+        |entry| entry["state"]["evidence"]["samples"] = json!([]),
         |entry| entry["prefix_sha256"] = json!("zz"),
         |entry| entry["state"]["entries"][0]["model"] = json!("bad model!"),
         |entry| entry["state"]["identities"][0][2] = json!(42),

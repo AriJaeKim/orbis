@@ -59,6 +59,8 @@ pub enum Effort {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Observation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) worker: Option<worker::WorkerSample>,
     pub input_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -73,7 +75,8 @@ impl Observation {
             && self
                 .cached_tokens
                 .is_none_or(|n| self.input_tokens.is_some_and(|i| n <= i))
-            && (self.ttft_ms.is_some()
+            && (self.worker.is_some()
+                || self.ttft_ms.is_some()
                 || self.first_pass_accepted.is_some()
                 || self.capabilities != Capabilities::default()
                 || (self.input_tokens.is_some_and(|n| n > 0)
@@ -89,6 +92,12 @@ pub struct Profile {
     pub ttft_ms_p50: Option<u64>,
     pub first_pass_accept_rate: Option<f64>,
     pub sample_count: usize,
+    #[serde(default)]
+    pub worker_success_rate: Option<f64>,
+    #[serde(default)]
+    pub worker_latency_ms_p50: Option<u64>,
+    #[serde(default)]
+    pub worker_502_count: Option<usize>,
     pub recommended_compact_threshold_tokens: Option<u64>,
     pub recommended_reasoning_effort: Option<Effort>,
     pub recommended_roles: Vec<Role>,
@@ -99,10 +108,14 @@ impl Profile {
     pub(super) fn valid(&self, c: &Capabilities) -> bool {
         self.recommended_compact_threshold_tokens
             .is_none_or(|n| n > 0 && c.context_window_tokens.is_none_or(|v| n <= v))
-            && [self.cache_hit_rate, self.first_pass_accept_rate]
-                .into_iter()
-                .flatten()
-                .all(|x| (0.0..=1.0).contains(&x))
+            && [
+                self.cache_hit_rate,
+                self.first_pass_accept_rate,
+                self.worker_success_rate,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|x| (0.0..=1.0).contains(&x))
             && self
                 .output_to_input_ratio
                 .is_none_or(|x| x.is_finite() && x >= 0.0)
@@ -156,6 +169,16 @@ impl Model {
         let samples = &self.samples;
         let p = &mut self.efficiency_profile;
         p.sample_count = samples.len();
+        let workers: Vec<_> = samples.iter().filter_map(|s| s.worker.as_ref()).collect();
+        p.worker_success_rate = (!workers.is_empty())
+            .then(|| workers.iter().filter(|w| w.success).count() as f64 / workers.len() as f64);
+        p.worker_502_count =
+            (!workers.is_empty()).then(|| workers.iter().filter(|w| w.status == 502).count());
+        let mut latencies: Vec<_> = workers.iter().filter_map(|w| w.latency_ms).collect();
+        latencies.sort_unstable();
+        p.worker_latency_ms_p50 = latencies
+            .get(latencies.len().saturating_sub(1) / 2)
+            .copied();
         p.cache_hit_rate = ratio(samples, |s| s.cached_tokens);
         p.output_to_input_ratio = ratio(samples, |s| s.output_tokens);
         let mut times: Vec<_> = samples.iter().filter_map(|s| s.ttft_ms).collect();

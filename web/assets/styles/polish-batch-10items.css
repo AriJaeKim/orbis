@@ -89,7 +89,12 @@ html body #orchPage.is-docked-main #orchRightDrawerBtn.fw-right-drawer-btn.is-ac
   border-color: var(--u-accent) !important;
   color: var(--u-ink) !important;
 }
-html body.fw-right-drawer-open #fwRightDrawerEdgeHandle {
+html body.fw-right-drawer-open #fwRightDrawerEdgeHandle,
+html body.fw-right-drawer-open #fwMobileCornerTools,
+html body.fw-right-drawer-open .fw-mobile-corner-tools,
+html body:has(#inboxBackdrop.is-open) .fw-mobile-corner-tools,
+html body:has(.sheet-backdrop.is-open) .fw-mobile-corner-tools,
+html body:has(.modal-backdrop.is-open) .fw-mobile-corner-tools {
   display: none !important;
 }
 html body #fwRightDrawerEdgeHandle {

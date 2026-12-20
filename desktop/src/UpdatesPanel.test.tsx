@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { V1_ROUTES } from "./generated/v1-client";
 import type { ShellError } from "./types";
 
 const tauriMocks = vi.hoisted(() => ({
@@ -16,6 +17,7 @@ import { OFFLINE } from "./api";
 import { CheckResult, UpdatesView, type UpdatesViewProps } from "./UpdatesPanel";
 import {
   classifySource,
+  daemonUpdater,
   DEFAULT_AIRGAP,
   DEFAULT_CHANNEL,
   demoUpdateCheck,
@@ -195,6 +197,37 @@ function view(overrides: Partial<UpdatesViewProps> = {}): string {
   );
 }
 
+describe("Daemon auto-updater", () => {
+  it("keeps managed checks disabled after restore and rejects contradictory state", async () => {
+    tauriMocks.isTauri.mockReturnValue(true);
+    const disabled = { enabled: false, removed: false };
+    tauriMocks.invoke.mockResolvedValueOnce(disabled)
+      .mockResolvedValueOnce({ ...disabled, ok: true })
+      .mockResolvedValueOnce({ enabled: true, removed: true });
+    expect(await daemonUpdater()).toMatchObject(disabled);
+    expect(await daemonUpdater("restore")).toMatchObject(disabled);
+    await expect(daemonUpdater()).rejects.toThrow();
+  });
+
+  it("uses empty action bodies and displays only acknowledged rollback state", async () => {
+    tauriMocks.isTauri.mockReturnValue(true);
+    const state = { enabled: true, removed: false, rollback_sha: "abc123", rollback_binary_sha256: "digest" };
+    tauriMocks.invoke.mockResolvedValueOnce(state)
+      .mockResolvedValueOnce({ ...state, ok: true, enabled: false, removed: true, cleared_schedules: 2 })
+      .mockResolvedValueOnce({ ...state, ok: true });
+    expect(await daemonUpdater()).toMatchObject({ removed: false, rollbackSha: "abc123", binarySha: "digest" });
+    expect(await daemonUpdater("remove")).toMatchObject({ removed: true, cleared: 2 });
+    expect(await daemonUpdater("restore")).toMatchObject({ removed: false });
+    for (const route of [V1_ROUTES.postUpdaterRemove, V1_ROUTES.postUpdaterRestore]) {
+      expect(tauriMocks.invoke).toHaveBeenCalledWith("daemon_panel_request", {
+        request: { method: "POST", route, body: {} },
+      });
+    }
+    tauriMocks.invoke.mockResolvedValueOnce({ ...state, ok: true });
+    await expect(daemonUpdater("remove")).rejects.toThrow();
+  });
+});
+
 describe("UpdatesView", () => {
   it("defaults to the stable channel with airgap mode on", () => {
     expect(DEFAULT_CHANNEL).toBe("stable");
@@ -212,7 +245,8 @@ describe("UpdatesView", () => {
     expect(html).toContain("Available");
     expect(html).toContain("0.1.0-20261201-120000");
     expect(html).toContain(ROLLBACK_COMMAND);
-    expect(html).toContain("never rolls back");
+    expect(html).toContain("manual rollback");
+    expect(html).toContain("Daemon auto-updater");
   });
 
   it("marks demo status and live load errors", () => {

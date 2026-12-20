@@ -199,7 +199,7 @@ describe("AgentBrainPanel", () => {
     });
 
     const html = renderTab(withNote, "skills");
-    expect(html).toContain("Installed Skills (4/4 enabled)");
+    expect(html).toContain("Skills (4/4 enabled)");
     expect(html).toContain("Coach Loop Lessons (0 pending)");
     expect(html).toContain("Approved");
     expect(html).toContain("Rejected");
@@ -402,7 +402,7 @@ describe("AgentBrainPanel", () => {
     expect(loaded.mcpServers).toEqual(initial.mcpServers.slice(0, 1));
     expect(renderTab(loaded, "mcp")).toContain("0/1 connected");
     expect(renderTab(loaded, "agents")).toContain("Draft / Pending Apply");
-    expect(renderTab(loaded, "skills")).toContain("Apply Coach decisions");
+    expect(renderTab(loaded, "skills")).toContain("Apply skills");
   });
 
   it("ships mobile-first stacked CSS with forced-colors support", async () => {

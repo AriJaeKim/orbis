@@ -357,3 +357,7 @@
     color: ButtonText;
   }
 }
+
+.cn-bar-msg.cn-bad {
+  color: var(--bad, #f2686b);
+}

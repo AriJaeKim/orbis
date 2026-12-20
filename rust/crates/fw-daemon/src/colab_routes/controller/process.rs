@@ -146,7 +146,106 @@ impl ColabProcessRunner for StdColabProcessRunner {
         expected_daily_cap: Option<f64>,
     ) -> Result<ColabCommandOutput, ColabError> {
         let home = std::env::var_os(fw_core::skill_dir::HOME_ENV).map(PathBuf::from);
-        let mut cmd = Self::prepare_command(spec, expected_daily_cap, home.as_deref())?;
+        let cmd = Self::prepare_command(spec, expected_daily_cap, home.as_deref())?;
+        Self::execute(spec, cmd)
+    }
+
+    fn run_multi(
+        &self,
+        spec: &ColabCommandSpec,
+        cap: f64,
+        limit: u8,
+        label: Option<&str>,
+    ) -> Result<ColabCommandOutput, ColabError> {
+        let home = std::env::var_os(fw_core::skill_dir::HOME_ENV).map(PathBuf::from);
+        if home
+            .as_ref()
+            .map(|h| h.join(".fleet-watch").join(COLAB_WARM_SCRIPT_REL))
+            .as_deref()
+            != Some(Path::new(&spec.args[3]))
+        {
+            return Err(ColabError::Unavailable("noncanonical runtime root".into()));
+        }
+        let _validated = Self::prepare_command(
+            spec,
+            (spec.action == ColabAction::Start).then_some(cap),
+            home.as_deref(),
+        )?;
+        let mut cmd = Command::new(&spec.program);
+        // Only the validated warm-server tools directory is added to isolated Python's imports.
+        cmd.current_dir(
+            Path::new(&spec.args[3])
+                .parent()
+                .ok_or(ColabError::CuBudgetUnknown)?,
+        );
+        cmd.args([
+            "-I",
+            "-B",
+            "-X",
+            "utf8",
+            "-c",
+            include_str!("pool.py"),
+            &spec.args[3],
+            spec.action.as_str(),
+            spec.profile,
+            &cap.to_string(),
+            &limit.to_string(),
+            label.unwrap_or(""),
+        ]);
+        if spec.action == ColabAction::Stop {
+            return Self::execute(spec, cmd);
+        }
+        let profile = COLAB_PROFILE_SPECS
+            .iter()
+            .find(|p| p.profile_name == spec.profile)
+            .ok_or_else(|| ColabError::InvalidRequest("unknown profile".into()))?;
+        let dir = home
+            .ok_or(ColabError::CuBudgetUnknown)?
+            .join(".fleet-watch")
+            .join(profile.dir_name);
+        Self::serve(cmd, &dir)
+    }
+}
+
+impl StdColabProcessRunner {
+    // The warm service owns its watchdog and cleanup. Never kill it on a startup timeout.
+    fn serve(mut cmd: Command, dir: &Path) -> Result<ColabCommandOutput, ColabError> {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let unavailable = || ColabError::Unavailable("managed Colab startup unverified".into());
+        let mut child = cmd.spawn().map_err(|_| unavailable())?;
+        let deadline = Instant::now() + COLAB_PROCESS_TIMEOUT;
+        while Instant::now() < deadline {
+            if child.try_wait().map_err(|_| unavailable())?.is_some() {
+                return Err(unavailable());
+            }
+            if let Ok(Some((doc, _))) = read_strict_json_object(&dir.join("status.json"))
+                && doc.get("status").and_then(Value::as_str) == Some("ready")
+                && doc.get("server_pid").and_then(Value::as_u64) == Some(child.id() as u64)
+            {
+                thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(ColabCommandOutput::default());
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Err(unavailable())
+    }
+
+    fn execute(
+        spec: &ColabCommandSpec,
+        mut cmd: Command,
+    ) -> Result<ColabCommandOutput, ColabError> {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

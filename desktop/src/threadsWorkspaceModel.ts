@@ -1,4 +1,5 @@
 import type { ThreadRunState, ThreadSummaryView } from "./threadsWorkspaceTypes";
+import { isChildLinkId } from "./threadChildLinks";
 
 export type { ThreadFilter, ThreadRunState, ThreadSummaryView } from "./threadsWorkspaceTypes";
 export * from "./threadFilters";
@@ -26,9 +27,9 @@ export function resolveSelectedThreadId(
   selectedId: string | null,
   threadIds: readonly string[],
 ): string | null {
-  if (selectedId && threadIds.includes(selectedId)) return selectedId;
+  if (selectedId && !isChildLinkId(selectedId) && threadIds.includes(selectedId)) return selectedId;
   if (threadIds.includes(MAIN_CONSOLE_THREAD_ID)) return MAIN_CONSOLE_THREAD_ID;
-  return threadIds[0] ?? null;
+  return threadIds.find(id => !isChildLinkId(id)) ?? null;
 }
 
 /** Wire payload returned by `fw-daemon` `GET /v1/threads` or summary projections. */
@@ -114,7 +115,7 @@ function asStringOrDefault(value: unknown, fallback: string): string {
   return asNonEmptyString(value) ?? fallback;
 }
 
-function normalizeRunState(value: unknown): ThreadRunState {
+export function normalizeRunState(value: unknown): ThreadRunState {
   if (typeof value !== "string") {
     return "idle";
   }
@@ -126,8 +127,10 @@ function normalizeRunState(value: unknown): ThreadRunState {
       return "working";
     case "waiting":
       return "waiting";
+    case "no_change":
     case "completed":
       return "completed";
+    case "blocked":
     case "failed":
       return "failed";
     case "cancelled":
@@ -152,7 +155,8 @@ function parseEpochSeconds(value: unknown): number {
 }
 
 function parseMessageCount(raw: Record<string, unknown>): number | null {
-  if (Array.isArray(raw.messages)) {
+  // A transcript page is only a window. An explicit null total stays unknown.
+  if (!("message_count" in raw) && Array.isArray(raw.messages)) {
     return raw.messages.length;
   }
   if (
@@ -197,6 +201,7 @@ export function fromDaemonThreadSummary(wire: unknown): ThreadSummaryView | null
     return null;
   }
   const category = asNonEmptyString(wire.category);
+  const project = wire.role === "project_feed" && asNonEmptyTrimmed(wire.project_id);
   const isMain = isMainConsoleThread({ id, role: wire.role });
   return {
     id,
@@ -206,15 +211,16 @@ export function fromDaemonThreadSummary(wire: unknown): ThreadSummaryView | null
     createdAtEpochS: parseEpochSeconds(wire.created_at),
     updatedAtEpochS: parseEpochSeconds(wire.updated_at),
     messageCount: parseMessageCount(wire),
-    runState: normalizeRunState(wire.run_state ?? wire.state),
+    runState: normalizeRunState(wire.run_state ?? wire.state ?? wire.status),
     parentThreadId: asNonEmptyTrimmed(wire.parent_thread_id),
     unreadCount: parseUnreadCount(wire.unread_count),
-    persisted: true,
+    persisted: !isChildLinkId(id),
     ...(wire.pinned === true ? { pinned: true } : {}),
     ...(wire.starred === true ? { starred: true } : {}),
     ...(wire.archived === true ? { archived: true } : {}),
     ...(category ? { category } : {}),
     ...(isMain ? { isMain: true } : {}),
+    ...(project ? { orchestratorProject: project } : {}),
   };
 }
 
@@ -273,6 +279,7 @@ export function fromDaemonThreads(
   for (const rawDelegate of delegates) {
     const adaptedDelegate = fromDaemonDelegateRun(rawDelegate);
     if (!adaptedDelegate) continue;
+    byId.delete(`delegate:${adaptedDelegate.id}`);
     const existing = byId.get(adaptedDelegate.id);
     if (!existing) {
       byId.set(adaptedDelegate.id, adaptedDelegate);
@@ -293,6 +300,10 @@ export function fromDaemonThreads(
   }
 
   return Array.from(byId.values());
+}
+
+export function threadPinRank(thread: ThreadSummaryView): number {
+  return thread.isMain ? 3 : thread.orchestratorProject ? 2 : thread.pinned ? 1 : 0;
 }
 
 /** Deterministic comparator: `updatedAtEpochS desc`, then `id asc` (ASCII code-unit order). */

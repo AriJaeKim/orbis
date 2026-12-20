@@ -70,6 +70,7 @@ impl MockColabController {
 
     fn stopped_with_headroom() -> Arc<Self> {
         Self::new(ColabStatus {
+            fleet: None,
             status: ColabRuntimeState::Stopped,
             gpu_tier: Some(GpuTier::T4),
             model: Some("qwen3-32b".into()),
@@ -137,6 +138,7 @@ fn wait_until(mut predicate: impl FnMut() -> bool) {
 }
 
 mod background;
+mod fleet;
 mod lifecycle;
 mod local;
 mod settings_and_transport;

@@ -17,6 +17,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn delegate_status(pct: f64) -> Value {
+    let now = chrono::Utc::now();
+    let meter = json!({
+        "ok": true, "as_of": now,
+        "five_hour": {"pct": pct}, "seven_day": {"pct": pct}
+    });
+    json!({
+        "snapshot_at": now, "weekly_pct": pct,
+        "meters": {"claude": meter, "codex": meter, "antigravity": meter}
+    })
+}
+
 struct TempState(PathBuf);
 impl TempState {
     fn new() -> Self {
@@ -214,7 +226,7 @@ fn loopback_http_threads_and_delegates_persist_across_daemon_restart() {
             &dir,
             Duration::from_millis(50),
             &flag,
-            || Ok(json!({"weekly_pct": 12.0})),
+            || Ok(delegate_status(12.0)),
             &opts,
             runner_arg,
         )
@@ -312,7 +324,7 @@ fn loopback_http_threads_and_delegates_persist_across_daemon_restart() {
             &dir2,
             Duration::from_millis(50),
             &flag2,
-            || Ok(json!({"weekly_pct": 13.0})),
+            || Ok(delegate_status(13.0)),
             &options,
             Arc::new(StubAgentRunner::new()),
         )
@@ -328,7 +340,25 @@ fn loopback_http_threads_and_delegates_persist_across_daemon_restart() {
     // Thread, message, and delegates survived restart cleanly.
     let (status, list) = http_exchange(port2, "GET", "/v1/threads", &bearer2, b"");
     assert_eq!(status, 200);
-    assert_eq!(list["threads"].as_array().unwrap().len(), 2);
+    let rows = list["threads"].as_array().unwrap();
+    // The unfiltered list includes both delegate links. The isolated test
+    // runner must not append real T3 chats from the machine running CI.
+    assert_eq!(rows.len(), 4);
+    for query in ["limit=100", "view=summary"] {
+        let (status, native) = http_exchange(port2, "GET", &format!("/v1/threads?{query}"), &bearer2, b"");
+        assert_eq!(status, 200);
+        assert_eq!(native["threads"].as_array().unwrap().len(), 2);
+        assert_eq!(native["threads"][0]["id"], "main-console");
+        assert_eq!(native["threads"][1]["id"], thread_id);
+    }
+    assert_eq!(rows.iter().filter(|row| row.get("parent_thread_id").is_none()).count(), 2);
+    let delegates: Vec<_> = rows.iter().filter(|row| row["source"] == "delegate").collect();
+    assert_eq!(delegates.len(), 2);
+    for id in [&del1_id, &del2_id] {
+        assert!(delegates.iter().any(|row| {
+            row["id"] == format!("delegate:{id}") && row["parent_thread_id"] == thread_id
+        }));
+    }
     assert_eq!(list["threads"][0]["id"], "main-console");
     assert_eq!(list["threads"][1]["id"], thread_id);
 
@@ -471,7 +501,7 @@ fn loopback_http_dispatches_supported_providers_and_rejects_unverified_permissio
             &dir,
             Duration::from_millis(50),
             &flag,
-            || Ok(json!({"weekly_pct": 5.0})),
+            || Ok(delegate_status(5.0)),
             &opts,
             runner_arg,
         )
@@ -509,33 +539,42 @@ fn loopback_http_dispatches_supported_providers_and_rejects_unverified_permissio
         assert_eq!(status, 201, "{provider}: {resp}");
         assert_eq!(resp["command_plan"]["program"], expected_program);
         assert_eq!(resp["command_plan"]["env"]["FW_PROVIDER"], provider);
-        if uses_stdin {
-            assert_eq!(
-                resp["command_plan"]["stdin_prompt"],
-                format!("Task for {provider}")
-            );
+        let public = &resp["command_plan"];
+        assert!(public.get("stdin_prompt").is_none());
+        assert!(!resp.to_string().contains(&format!("Task for {provider}")));
+        let plans = stub.recorded_plans();
+        let plan = plans.last().unwrap();
+        assert_eq!(plan.program, expected_program);
+        let packet = if uses_stdin {
+            plan.stdin_prompt.as_deref().unwrap()
         } else {
-            assert!(resp["command_plan"]["stdin_prompt"].is_null());
-        }
+            assert!(plan.stdin_prompt.is_none());
+            assert!(public["args"].as_array().unwrap().contains(&json!("--print=[redacted]")));
+            plan.args.iter().find_map(|arg| arg.strip_prefix("--print=")).unwrap()
+        };
+        assert!(packet.starts_with("Worker only."));
+        assert_eq!(packet.matches(&format!("Task for {provider}")).count(), 1);
+        assert!(packet.contains("Return a receipt"));
     }
-    for (provider, model) in [
-        ("bonsai", "bonsai-2.5-27b"),
-        ("freehand", "claude-opus-4-6"),
+    for (provider, model, mode, expected, code) in [
+        ("freehand", "claude-opus-4-6", "supervised", 400, "invalid_request"),
+        ("bonsai", "bonsai-2.5-27b", "supervised", 400, "invalid_text_only"),
+        ("bonsai", "bonsai-2.5-27b", "read_only", 503, "bonsai_unavailable"),
     ] {
         let req = json!({
-            "id": format!("del_{provider}"),
+            "id": format!("del_{provider}_{mode}"),
             "parent_thread_id": "thr_providers",
             "provider": provider,
             "model": model,
-            "prompt": format!("Task for {provider}")
-        })
-        .to_string();
+            "permission_mode": mode,
+            "prompt": "Summarize the notes"
+        }).to_string();
         let (status, response) =
             http_exchange(port, "POST", "/v1/delegates", &bearer, req.as_bytes());
-        assert_eq!(status, 400, "{provider}: {response}");
-        assert_eq!(response["error"]["code"], "invalid_request");
+        assert_eq!(status, expected, "{provider}: {response}");
+        assert_eq!(response["error"]["code"], code);
+        assert_eq!(stub.recorded_plans().len(), 3);
     }
-    assert_eq!(stub.recorded_plans().len(), 3);
 
     // Runner start failure returns 502 and persists `failed` state rather than leaving `starting`.
     stub.set_behavior(StubBehavior::FailStart {
@@ -595,7 +634,7 @@ fn default_runtime_fails_closed_on_delegates_with_501_and_no_phantom_run() {
             &dir,
             Duration::from_millis(50),
             &flag,
-            || Ok(json!({"weekly_pct": 8.0})),
+            || Ok(delegate_status(8.0)),
             &opts,
         )
     });
@@ -689,7 +728,7 @@ fn projects_browser_loopback() {
         .with_workspace_roots(roots)
         .with_web_host(WebHostConfig::new().with_prompt_executor(Arc::new(Echo)));
     let port = server.local_addr().unwrap().port();
-    let sessions = SessionService::without_runner(ThreadStore::open(&root.0).unwrap());
+    let sessions = Arc::new(SessionService::without_runner(ThreadStore::open(&root.0).unwrap()));
     let running = Arc::new(AtomicBool::new(true));
     let active = running.clone();
     let worker = thread::spawn(move || {
@@ -708,7 +747,7 @@ fn projects_browser_loopback() {
         }
     });
     let auth = format!("Authorization: Bearer {token}\r\n");
-    let (status, data) = http_exchange(port, "GET", "/api/projects", &auth, b"");
+    let (status, data) = http_exchange(port, "GET", "/v1/projects", &auth, b"");
     assert_eq!(status, 200);
     assert_eq!(data["roots"], json!(["demo"]));
     if std::env::var("ORBIS_PROJECT_VITEST").as_deref() == Ok("1") {

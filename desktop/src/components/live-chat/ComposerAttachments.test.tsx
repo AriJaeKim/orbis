@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
+import { asset, html as dashboard } from "../../webDashboardFixture";
 import { useReducer } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { createInitialLiveChatState, liveChatReducer, LiveChatComposerView } from "./index";
 
 afterEach(() => {
@@ -9,16 +10,9 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
-let page: Document;
-let html: string;
-beforeAll(async () => {
-  const moduleName = "node:fs";
-  const fs = await import(/* @vite-ignore */ moduleName);
-  html = fs.readFileSync("../web/index.html", "utf8");
-  page = new DOMParser().parseFromString(html, "text/html");
-});
+const page = new DOMParser().parseFromString(dashboard, "text/html");
 
-function between(start: string, end: string) {
+function between(start: string, end: string, html = dashboard) {
   const from = html.indexOf(start);
   const to = html.indexOf(end, from);
   if (from < 0 || to < 0) throw new Error("Missing web script section " + start);
@@ -37,7 +31,7 @@ function setup() {
   const urls = { createObjectURL: vi.fn((file: File) => "blob:" + file.name), revokeObjectURL: vi.fn() };
   const fetch = vi.fn(async (url: string, _options: RequestInit) => ({
     ok: true,
-    json: async () => url === "/api/attachments" ? { upload_id: "uploaded" } : { ok: true, detached: true },
+    json: async () => url === "/v1/attachments" ? { upload_id: "uploaded" } : { ok: true, detached: true },
   }));
   const clipboard = { read: vi.fn(), readText: vi.fn() };
   const script = [
@@ -48,8 +42,8 @@ function setup() {
     between("function formatAttachSize(", "const promptConsoleState ="),
     between("async function ingestAttachedFiles(", "// Composer Ask Clarifying"),
     between("async function submitComposer(", "const onboardingDraft ="),
-    between("const ovComp = ", "// Also mount matching toggle"),
-    page.getElementById("fwSafeAttachMenuScript")!.textContent,
+    between("const ovComp = ", "// Also mount matching toggle", asset("project_overview")),
+    asset("safe_attach_menu"),
     between("(function installPullToRefresh()", "  })();") + "})();",
     "return { attach: ingestAttachedFiles, send: submitComposer };",
   ].join("\n");
@@ -95,7 +89,7 @@ it("retains previews on failure and clears only the submitted files on success",
     return { ok: true, json: async () => ({ ok: true, detached: true }) };
   });
   expect((await send("again")).ok).toBe(true);
-  const body = fetch.mock.calls.find(([url]) => url === "/api/prompt")![1].body as string;
+  const body = fetch.mock.calls.find(([url]) => url === "/v1/prompt")![1].body as string;
   expect(JSON.parse(body).attachments[0].upload_id).toBe("uploaded");
   expect(body).not.toContain("blob:");
   expect(urls.revokeObjectURL.mock.calls).toEqual([["blob:screen.jpg"], ["blob:two.PNG"]]);

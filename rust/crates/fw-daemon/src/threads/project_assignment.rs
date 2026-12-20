@@ -1,5 +1,68 @@
-use crate::threads::ThreadStore;
+use crate::threads::{StoreError, ThreadRecord, ThreadStore, validate_project_id};
 use serde_json::Value;
+use std::collections::HashMap;
+
+pub(crate) fn lead_id(row: &Value) -> Option<&str> {
+    row["orchestrator_thread_id"]
+        .as_str()
+        .or_else(|| row["mainThreadId"].as_str())
+}
+
+// Only the committed project row owns a temporary appointment. Resolve it
+// after log recovery so metadata repairs cannot make the association permanent.
+// A list shares one lookup table across all its rows.
+#[derive(Default)]
+pub(super) struct NativeLeads(Option<HashMap<String, Value>>);
+
+impl NativeLeads {
+    pub(super) fn project(
+        &mut self,
+        store: &ThreadStore,
+        thread: &ThreadRecord,
+    ) -> Result<Option<&str>, StoreError> {
+        if thread.project_id.is_some()
+            || thread.role.is_some()
+            || super::is_main_console_id(&thread.id)
+        {
+            return Ok(None);
+        }
+        if self.0.is_none() {
+            let mut leads = HashMap::new();
+            let rows = store
+                .project_rows()
+                .map_err(|code| StoreError::Corrupt(code.into()))?;
+            for row in rows {
+                if let Some(id) = lead_id(&row) {
+                    // Do not pick an owner by file order when the registry conflicts.
+                    leads
+                        .entry(id.to_owned())
+                        .and_modify(|entry| *entry = Value::Null)
+                        .or_insert(row);
+                }
+            }
+            self.0 = Some(leads);
+        }
+        match self.0.as_ref().and_then(|leads| leads.get(&thread.id)) {
+            None => Ok(None),
+            Some(row) => row["id"]
+                .as_str()
+                .filter(|id| validate_project_id(id).is_ok())
+                .map(Some)
+                .ok_or_else(|| StoreError::Corrupt("ambiguous or invalid project lead".into())),
+        }
+    }
+
+    pub(super) fn apply(
+        &mut self,
+        store: &ThreadStore,
+        thread: &mut ThreadRecord,
+    ) -> Result<(), StoreError> {
+        if let Some(id) = self.project(store, thread)? {
+            thread.project_id = Some(id.to_owned());
+        }
+        Ok(())
+    }
+}
 
 pub(crate) fn canonical(raw: &str) -> Result<String, &'static str> {
     let id = raw.trim().to_ascii_lowercase();
@@ -54,11 +117,36 @@ pub(crate) fn assignment(row: &Value) -> Result<Vec<String>, &'static str> {
 }
 
 impl ThreadStore {
+    /// Return the policy from the same snapshot that supplied an appointment.
+    /// Threads with permanent membership continue to use project_row.
+    pub(crate) fn get_thread_with_lead(
+        &self,
+        id: &str,
+    ) -> Result<(ThreadRecord, Option<Value>), StoreError> {
+        let path = self.thread_path(id)?;
+        let _guard = self.thread_lock()?;
+        let (mut thread, _) = self.load_thread_state(id, &path)?;
+        let mut leads = NativeLeads::default();
+        leads.apply(self, &mut thread)?;
+        Ok((thread, leads.0.and_then(|mut rows| rows.remove(id))))
+    }
+
     pub(crate) fn project_assignment(
         &self,
         project: Option<&str>,
     ) -> Result<Option<Vec<String>>, &'static str> {
+        self.project_row(project)?.as_ref().map(assignment).transpose()
+    }
+
+    pub(crate) fn project_row(
+        &self,
+        project: Option<&str>,
+    ) -> Result<Option<Value>, &'static str> {
         let Some(id) = project else { return Ok(None) };
+        Ok(self.project_rows()?.into_iter().find(|r| r["id"] == id))
+    }
+
+    fn project_rows(&self) -> Result<Vec<Value>, &'static str> {
         let path = self
             .threads_dir
             .parent()
@@ -66,16 +154,11 @@ impl ThreadStore {
             .ok_or("unsafe_project_store")?
             .join("projects.json");
         if !crate::storage::regular_exists_no_follow(&path).map_err(|_| "unsafe_project_store")? {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let bytes =
             crate::storage::read(&path, 16 * 1024 * 1024).map_err(|_| "invalid_project_store")?;
-        let rows: Vec<Value> =
-            serde_json::from_slice(&bytes).map_err(|_| "invalid_project_store")?;
-        rows.iter()
-            .find(|r| r["id"] == id)
-            .map(assignment)
-            .transpose()
+        serde_json::from_slice(&bytes).map_err(|_| "invalid_project_store")
     }
 }
 

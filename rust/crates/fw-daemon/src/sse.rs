@@ -881,8 +881,28 @@ pub enum RecvOutcome {
     Closed,
 }
 
+// Preserve the owned public receive API. Live writers and replay cursors
+// share one immutable payload and one lazily encoded frame outside the bus lock.
+struct Broadcast {
+    event: SequencedEvent,
+    frame: std::sync::OnceLock<String>,
+}
+
+impl Broadcast {
+    fn frame(&self) -> &str {
+        self.frame.get_or_init(|| self.event.to_sse_frame())
+    }
+}
+
+enum Delivery {
+    Event(Arc<Broadcast>),
+    Timeout,
+    Closed,
+    Lagged,
+}
+
 struct SubscriberQueue {
-    queue: VecDeque<SequencedEvent>,
+    queue: VecDeque<Arc<Broadcast>>,
     closed: bool,
     lagged: bool,
 }
@@ -910,7 +930,7 @@ struct BusState {
     revisions: HashMap<&'static str, u64>,
     next_sub_id: u64,
     closed: bool,
-    replay: VecDeque<SequencedEvent>,
+    replay: VecDeque<Arc<Broadcast>>,
     delta_keys: HashMap<DeltaKey, u64>,
     delta_evicted_through_seq: u64,
     subscribers: HashMap<u64, Arc<SubscriberInner>>,
@@ -1084,13 +1104,17 @@ impl EventBus {
             }
             sequenced.event = truncate_oversized_event(sequenced.event, MAX_EVENT_PAYLOAD_BYTES);
         }
+        let broadcast = Arc::new(Broadcast {
+            event: sequenced.clone(),
+            frame: Default::default(),
+        });
         state.next_id = sequenced.id;
         state.revisions.insert(domain, sequenced.revision);
         if self.inner.config.replay_capacity > 0 {
             if state.replay.len() >= self.inner.config.replay_capacity {
                 state.replay.pop_front();
             }
-            state.replay.push_back(sequenced.clone());
+            state.replay.push_back(Arc::clone(&broadcast));
         }
         if let Some(key) = sequenced.event.delta_key() {
             record_delta_key(&mut state, key, sequenced.id, SSE_DELTA_KEY_RING_CAPACITY);
@@ -1111,7 +1135,7 @@ impl EventBus {
                 sub.condvar.notify_all();
                 evict.push(sub_id);
             } else {
-                q.queue.push_back(sequenced.clone());
+                q.queue.push_back(Arc::clone(&broadcast));
                 sub.condvar.notify_one();
             }
         }
@@ -1157,12 +1181,18 @@ impl EventBus {
                 let ring_covers = state
                     .replay
                     .front()
-                    .is_some_and(|oldest| oldest.id <= first_needed);
+                    .is_some_and(|oldest| oldest.event.id <= first_needed);
                 if !ring_covers {
                     replay_truncated = true;
                     stream_reset_reason = Some(StreamResetReason::ReplayEvicted);
                 }
-                replay_backlog.extend(state.replay.iter().filter(|ev| ev.id > cursor.seq).cloned());
+                replay_backlog.extend(
+                    state
+                        .replay
+                        .iter()
+                        .filter(|ev| ev.event.id > cursor.seq)
+                        .cloned(),
+                );
             }
         }
 
@@ -1181,6 +1211,7 @@ impl EventBus {
             replay_truncated,
             stream_reset_reason,
             reset_frame_emitted: false,
+            session: None,
         })
     }
 
@@ -1190,8 +1221,8 @@ impl EventBus {
         state
             .replay
             .iter()
-            .filter(|ev| ev.id > last_event_id)
-            .cloned()
+            .filter(|ev| ev.event.id > last_event_id)
+            .map(|ev| ev.event.clone())
             .collect()
     }
 
@@ -1289,10 +1320,11 @@ pub struct EventSubscription {
     bus: EventBus,
     sub_id: u64,
     inner: Arc<SubscriberInner>,
-    replay_backlog: VecDeque<SequencedEvent>,
+    replay_backlog: VecDeque<Arc<Broadcast>>,
     replay_truncated: bool,
     stream_reset_reason: Option<StreamResetReason>,
     reset_frame_emitted: bool,
+    pub(crate) session: Option<crate::auth_store::StreamSession>,
 }
 
 #[derive(Serialize)]
@@ -1307,7 +1339,7 @@ impl EventSubscription {
         let state = self.bus.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let recovery = ResnapshotRequired {
             reason,
-            oldest_available_cursor: state.replay.front().map(SequencedEvent::wire_id),
+            oldest_available_cursor: state.replay.front().map(|ev| ev.event.wire_id()),
             current_cursor: format_event_id(self.bus.epoch(), state.next_id),
         };
         drop(state);
@@ -1342,10 +1374,10 @@ impl EventSubscription {
             return Some(RecvOutcome::Lagged);
         }
         if let Some(ev) = self.replay_backlog.pop_front() {
-            return Some(RecvOutcome::Event(Box::new(ev)));
+            return Some(RecvOutcome::Event(Box::new(ev.event.clone())));
         }
         if let Some(ev) = state.queue.pop_front() {
-            return Some(RecvOutcome::Event(Box::new(ev)));
+            return Some(RecvOutcome::Event(Box::new(ev.event.clone())));
         }
         if state.closed {
             return Some(RecvOutcome::Closed);
@@ -1365,31 +1397,40 @@ impl EventSubscription {
         timeout: Duration,
         shutdown: Option<&AtomicBool>,
     ) -> RecvOutcome {
+        match self.next_delivery(timeout, shutdown) {
+            Delivery::Event(ev) => RecvOutcome::Event(Box::new(ev.event.clone())),
+            Delivery::Timeout => RecvOutcome::Timeout,
+            Delivery::Lagged => RecvOutcome::Lagged,
+            Delivery::Closed => RecvOutcome::Closed,
+        }
+    }
+
+    fn next_delivery(&mut self, timeout: Duration, shutdown: Option<&AtomicBool>) -> Delivery {
         if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return RecvOutcome::Closed;
+            return Delivery::Closed;
         }
         let deadline = Instant::now() + timeout;
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                return RecvOutcome::Closed;
+                return Delivery::Closed;
             }
             if state.lagged {
                 self.replay_backlog.clear();
-                return RecvOutcome::Lagged;
+                return Delivery::Lagged;
             }
             if let Some(ev) = self.replay_backlog.pop_front() {
-                return RecvOutcome::Event(Box::new(ev));
+                return Delivery::Event(ev);
             }
             if let Some(ev) = state.queue.pop_front() {
-                return RecvOutcome::Event(Box::new(ev));
+                return Delivery::Event(ev);
             }
             if state.closed {
-                return RecvOutcome::Closed;
+                return Delivery::Closed;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return RecvOutcome::Timeout;
+                return Delivery::Timeout;
             }
             let (next_state, _) = self
                 .inner
@@ -1447,6 +1488,8 @@ pub enum StreamExit {
     BusClosed,
     /// Shutdown signal was raised by the owning server.
     Shutdown,
+    /// Browser session expired, was revoked, or could no longer be verified.
+    SessionEnded,
     /// Socket write or flush failed (client disconnected or timed out).
     IoError,
 }
@@ -1552,6 +1595,9 @@ pub fn stream_to_writer<W: Write>(
 
     let mut last_activity = Instant::now();
 
+    if subscription.session.as_mut().is_some_and(|s| s.revoked()) {
+        return StreamExit::SessionEnded;
+    }
     if let Some(reason) = subscription.take_pending_reset_reason() {
         let frame = format_stream_reset_frame(reason) + &subscription.recovery_frame(reason.as_str());
         if writer.write_all(frame.as_bytes()).is_err() || writer.flush().is_err() {
@@ -1564,16 +1610,24 @@ pub fn stream_to_writer<W: Write>(
         if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return StreamExit::Shutdown;
         }
-        let wait = next_stream_wait(last_activity, Instant::now(), config.heartbeat_interval);
-        match subscription.recv_timeout_until(wait, shutdown) {
-            RecvOutcome::Event(ev) => {
-                let frame = ev.to_sse_frame();
+        let mut wait = next_stream_wait(last_activity, Instant::now(), config.heartbeat_interval);
+        if let Some(session) = &subscription.session {
+            wait = wait.min(session.remaining());
+        }
+        let delivery = subscription.next_delivery(wait, shutdown);
+        // Check after waking, before writing even a queued replay or lag frame.
+        if subscription.session.as_mut().is_some_and(|s| s.revoked()) {
+            return StreamExit::SessionEnded;
+        }
+        match delivery {
+            Delivery::Event(ev) => {
+                let frame = ev.frame();
                 if writer.write_all(frame.as_bytes()).is_err() || writer.flush().is_err() {
                     return StreamExit::IoError;
                 }
                 last_activity = Instant::now();
             }
-            RecvOutcome::Timeout => {
+            Delivery::Timeout => {
                 if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     return StreamExit::Shutdown;
                 }
@@ -1588,13 +1642,13 @@ pub fn stream_to_writer<W: Write>(
                     }
                 }
             }
-            RecvOutcome::Lagged => {
+            Delivery::Lagged => {
                 let frame = format_lagged_frame() + &subscription.recovery_frame("subscriber_lagged");
                 let _ = writer.write_all(frame.as_bytes());
                 let _ = writer.flush();
                 return StreamExit::Lagged;
             }
-            RecvOutcome::Closed => {
+            Delivery::Closed => {
                 return if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     StreamExit::Shutdown
                 } else {
@@ -1665,6 +1719,26 @@ mod tests {
             assert_eq!(data["transport"]["revision"], actual.revision);
         }
         assert_eq!(sub.try_recv(), None);
+    }
+
+    #[test]
+    fn fanout_and_replay_share_a_single_encoded_frame() {
+        let bus = EventBus::default();
+        let mut a = bus.subscribe(None).unwrap();
+        let mut b = bus.subscribe(None).unwrap();
+        let original = bus.publish(LiveEvent::heartbeat_now());
+        let mut replay = bus
+            .subscribe(Some(LastEventId::with_epoch(bus.epoch(), 0)))
+            .unwrap();
+        let receive = |s: &mut EventSubscription| match s.next_delivery(Duration::ZERO, None) {
+            Delivery::Event(ev) => ev,
+            _ => panic!("missing event"),
+        };
+        let first = receive(&mut a);
+        assert!(first.frame.get().is_none());
+        assert_eq!(first.frame(), original.to_sse_frame());
+        assert!(Arc::ptr_eq(&first, &receive(&mut b)));
+        assert!(Arc::ptr_eq(&first, &receive(&mut replay)));
     }
 
     #[test]

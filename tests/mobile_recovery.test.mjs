@@ -33,16 +33,16 @@ test("login overlay suppresses cookie refresh until sign-in clears it", async t 
     return response(url === "/" ? 200 : 401);
   });
   ctx.document.getElementById = id => id === "fwAuthLoginOverlay" ? {} : null;
-  await assert.rejects(ctx.fwPanelRead("/api/live"), /HTTP 401/);
+  await assert.rejects(ctx.fwPanelRead("/v1/live"), /HTTP 401/);
   assert.deepEqual(calls, []);
   const check = t.mock.fn();
   ctx.__fwCheckAuthGate = check;
-  for (const url of ["/api/live", "/v1/loops/catalog"]) assert.equal((await ctx.fetch(url)).status, 401);
-  assert.deepEqual(calls, ["/api/live", "/v1/loops/catalog"]);
+  for (const url of ["/v1/live", "/v1/loops/catalog"]) assert.equal((await ctx.fetch(url)).status, 401);
+  assert.deepEqual(calls, ["/v1/live", "/v1/loops/catalog"]);
   assert.equal(check.mock.callCount(), 0);
   ctx.document.getElementById = () => null;
-  await ctx.fetch("/api/live");
-  assert.deepEqual(calls.slice(-3), ["/api/live", "/", "/api/live"]);
+  await ctx.fetch("/v1/live");
+  assert.deepEqual(calls.slice(-3), ["/v1/live", "/", "/v1/live"]);
   assert.equal(check.mock.callCount(), 1);
 });
 
@@ -50,8 +50,8 @@ test("panel readers share one bounded retry sequence, then release failed reads"
   let calls = 0;
   const ctx = setup(t, async () => response(++calls <= 3 ? 503 : 200, "ok"));
   vm.runInContext("Math.random = () => 0.9999", ctx);
-  const pending = ctx.fwPanelRead("/api/live");
-  assert.equal(ctx.fwPanelRead("/api/live"), pending);
+  const pending = ctx.fwPanelRead("/v1/live");
+  assert.equal(ctx.fwPanelRead("/v1/live"), pending);
   const failure = assert.rejects(pending, /HTTP 503/);
   for (const delay of [999, 1749]) {
     await tick();
@@ -63,7 +63,7 @@ test("panel readers share one bounded retry sequence, then release failed reads"
     assert.equal(calls, before + 1);
   }
   await failure;
-  assert.equal((await ctx.fwPanelRead("/api/live")).data, "ok");
+  assert.equal((await ctx.fwPanelRead("/v1/live")).data, "ok");
   assert.equal(calls, 4);
 });
 
@@ -107,9 +107,10 @@ test("overview and hub label the 24h count and retain every old conflict ahead o
   const rows = [];
   const elements = { ragStage1Stat: {}, ragStage2Stat: {}, openPrsLed: {}, dfhPendingCountTag: {},
     ragChunksList: { appendChild: row => rows.push(row.innerHTML) }, dfhReviewsList: {} };
-  const ctx = vm.createContext({ $: id => elements[id], document: { createElement: () => ({}) },
+  const ctx = vm.createContext({ window: {}, $: id => elements[id], document: { createElement: () => ({}) },
     escapeHtml: String, safeHttpUrl: () => "#" });
   vm.runInContext(between("  const STALE_PR_WINDOW_MS", "  function buildCompanionLocalReply") +
+    between("  function fwNormalizeWorktrees(", "  function saveInbox(") +
     between("  function renderLiveOverviewStream", "  function applySwimlaneZoom") +
     between("  const DEFAULT_VISIBLE_DEVICES", "  function syncPlainEnglishLabels"), ctx);
   ctx.renderLiveOverviewStream(data);
@@ -131,9 +132,9 @@ test("forced live refresh bypasses an older shared read and ignores late poll co
     saveLiveSnapshotCache() {}, hydrateFromLive: data => rendered.push(data), showToast() {}, fmtClockShort() {} });
   vm.runInContext(between("  async function fetchLive(force)", "  function buildAuxFetchInit"), ctx);
   const poll = ctx.fetchLive(false);
-  const shared = ctx.fwPanelRead("/api/live?refresh=1");
+  const shared = ctx.fwPanelRead("/v1/live?refresh=1");
   const forced = ctx.fetchLive(true);
-  assert.deepEqual(reads.map(r => r.url), ["/api/live", "/api/live?refresh=1", "/api/live?refresh=1"]);
+  assert.deepEqual(reads.map(r => r.url), ["/v1/live", "/v1/live?refresh=1", "/v1/live?refresh=1"]);
   reads[2].resolve(response(200, "new"));
   await forced;
   reads[0].resolve(response(200, "old"));
@@ -189,14 +190,14 @@ test("aborting one waiter leaves a single refresh and one retry for the other", 
     return response(calls.length > 3 ? 200 : 401);
   });
   const controller = new AbortController();
-  const cancelled = ctx.fetch("/api/status", { signal: controller.signal });
+  const cancelled = ctx.fetch("/v1/status", { signal: controller.signal });
   const other = ctx.fetch("/v1/threads");
   await tick();
   controller.abort();
   await assert.rejects(cancelled, { name: "AbortError" });
   release(response(200));
   assert.equal((await other).status, 200);
-  assert.deepEqual(calls, ["/api/status", "/v1/threads", "/", "/v1/threads"]);
+  assert.deepEqual(calls, ["/v1/status", "/v1/threads", "/", "/v1/threads"]);
 });
 
 function chats(t, fetch) {
@@ -205,6 +206,7 @@ function chats(t, fetch) {
   const banner = { hidden: true, querySelector: () => retry };
   ctx.document.getElementById = id => id === "chatsThreadError" ? banner : null;
   Object.assign(ctx, {
+    mainConsoleBtn: new EventTarget(), mainConsoleStar: {},
     banner, retry, searchInput: null, pendingThreadPress: null, renderedThreads: new Map(),
     listEl: { innerHTML: "Loading threads…", querySelectorAll: () => [], querySelector: () => null },
     collectRunningIdSet: () => new Set(), collectSubagentEntries: () => [], normStatus: () => "idle",
@@ -287,7 +289,7 @@ test("online, pageshow, bfcache restore, visibility and resume recover status an
     [ctx, "pageshow", true], [ctx.document, "visibilitychange"], [ctx.document, "resume"]]) {
     calls.length = 0;
     target.dispatchEvent(Object.assign(new Event(type), { persisted }));
-    assert.ok(calls.includes("/api/status") && calls.includes("/v1/threads"));
+    assert.ok(calls.includes("/v1/status") && calls.includes("/v1/threads"));
     await tick();
     assert.equal(ctx.status, "Connected");
   }
@@ -297,7 +299,7 @@ test("reconnect during stale status and thread reads queues just one fresh read 
   const status = [], threads = [];
   const ctx = chats(t, async url => {
     if (url.startsWith("/v1/delegates")) return response(200, []);
-    const pending = url === "/api/status" ? status : threads;
+    const pending = url === "/v1/status" ? status : threads;
     return new Promise((resolve, reject) => pending.push({ resolve, reject }));
   });
   ctx.isOrchVisible = () => true;
@@ -369,11 +371,11 @@ test("an uncertain prompt stays out of the offline queue and retries once in its
   ctx.dispatchEvent(new Event("online"));
   ctx.dispatchEvent(new Event("fw:live-connected"));
   await tick();
-  assert.deepEqual(sent, [["same-id", undefined]]);
+  assert.deepEqual(sent, [["same-id", "one"]]);
   receipt.retry.dispatchEvent(new Event("click"));
   receipt.retry.dispatchEvent(new Event("click"));
   await tick();
-  assert.deepEqual(sent, [["same-id", undefined], ["same-id", "one"]]);
+  assert.deepEqual(sent, [["same-id", "one"], ["same-id", "one"]]);
   assert.equal(receipt.textContent, "Sent");
 });
 
@@ -391,4 +393,25 @@ test("a successful response from before a thread edit cannot undo the edit", asy
   await first;
   assert.match(ctx.listEl.innerHTML, /Edited/);
   assert.doesNotMatch(ctx.listEl.innerHTML, /Old title/);
+});
+
+test("Overview distinguishes open from recent PRs and queue totals from previews", () => {
+  const elements = { ragQueryText: {}, backlogSummaryText: {}, backlogQueueLabel: {},
+    backlogBranchesList: {}, backlogQueueList: { appendChild() {} } };
+  const ctx = vm.createContext({ $: id => elements[id], document: { createElement: () => ({}) }, escapeHtml: String });
+  vm.runInContext(between("  const STALE_PR_WINDOW_MS", "  function buildCompanionLocalReply") +
+    between("  function renderLiveOverviewStream", "  function applySwimlaneZoom"), ctx);
+  ctx.renderLiveOverviewStream({ open_prs: { ok: true, count: 1, items: [{ updatedAt: "2020-01-01" }] },
+    backlog: { staged_count: null, staged_branches: [], queue_count: 75, queue_items: [{ title: "preview" }] } });
+  assert.match(elements.ragQueryText.textContent, /1 open PR · 0 recent/);
+  assert.equal(elements.backlogSummaryText.textContent, "Backlog · Unknown staged · 75 queued");
+  assert.match(elements.backlogQueueLabel.textContent, /75/);
+  assert.match(elements.backlogBranchesList.innerHTML, /unavailable/);
+  ctx.renderLiveOverviewStream({ open_prs: { ok: true, count: 2, items: [] }, backlog: null });
+  assert.match(elements.ragQueryText.textContent, /unavailable/);
+  assert.doesNotMatch(elements.backlogSummaryText.textContent, /0/);
+  assert.match(elements.backlogQueueList.innerHTML, /unavailable/);
+  ctx.renderLiveOverviewStream({ open_prs: { ok: true, items: [] }, backlog: { staged_count: 0, queue_count: 0 } });
+  assert.match(elements.ragQueryText.textContent, /0 open PRs/);
+  assert.match(elements.backlogSummaryText.textContent, /0 staged · 0 queued/);
 });

@@ -115,6 +115,50 @@ fn local_rag_backend_caches_sqlite_stats_non_blocking_and_fails_closed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn rag_contents_merges_sibling_docs_when_symbols_empty() {
+    let dir = crate::storage::tests::temp_root("rag-merge-docs");
+    let sym_path = dir.join("symbols.sqlite3");
+    let docs_path = dir.join("docs.sqlite3");
+    {
+        let sym_db = rusqlite::Connection::open(&sym_path).unwrap();
+        sym_db
+            .execute_batch(
+                "CREATE TABLE files(repo TEXT, file TEXT, language TEXT);
+                 CREATE TABLE symbols(id INTEGER PRIMARY KEY, repo TEXT, file TEXT, name TEXT);",
+            )
+            .unwrap();
+        let docs_db = rusqlite::Connection::open(&docs_path).unwrap();
+        docs_db
+            .execute_batch(
+                "CREATE TABLE files(root TEXT, file TEXT, chunk_count INTEGER);
+                 CREATE TABLE chunks(id INTEGER PRIMARY KEY, root TEXT, file TEXT, text TEXT);
+                 INSERT INTO files VALUES ('notes', 'guide.md', 4), ('notes', 'todo.txt', 2);
+                 INSERT INTO chunks VALUES (1, 'notes', 'guide.md', 'a'), (2, 'notes', 'todo.txt', 'b');",
+            )
+            .unwrap();
+    }
+
+    let backend = LocalRagBackend::new(&sym_path);
+    let mut report = backend.contents(true);
+    let start = Instant::now();
+    while report.total_files.is_none() && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+        report = backend.contents(false);
+    }
+    assert_eq!(report.total_files, Some(2));
+    assert_eq!(report.total_chunks, Some(6));
+    assert_eq!(
+        report.sources,
+        vec![json!({"name": "notes", "files": 2, "chunks": 6})]
+    );
+    let langs = report.languages.expect("inferred doc languages should be present");
+    assert_eq!(langs.get("markdown"), Some(&1));
+    assert_eq!(langs.get("text"), Some(&1));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 
 #[test]
 fn coach_activity_requires_recent_success_and_configuration() {
@@ -244,7 +288,7 @@ return {'ran': True}"#,
             now,
         )
     };
-    let path = "/api/coach/tick";
+    let path = "/v1/coach/tick";
     let file = root.join("coach_manual_tick.json");
     assert_eq!(send(http_post(path, b"{}", "")).status, 401);
     assert_eq!(send(http_get(path, &auth_hdr())).status, 405);
@@ -472,7 +516,7 @@ fn rag_rebuild_authenticates_and_replaces_only_search_rows() {
         400
     );
     let status = || {
-        let resp = route(http_get("/api/rag/rebuild", &auth_hdr()));
+        let resp = route(http_get("/v1/rag/rebuild", &auth_hdr()));
         assert_eq!(resp.status, 200);
         serde_json::from_slice::<Value>(&resp.body).unwrap()
     };
@@ -525,7 +569,7 @@ fn rag_collections_authenticates_and_persists_project_settings() {
     let body = br#"{"action":"configure","collection":{"key":{"domain":"docs","project_id":"demo","id":"adr"},"name":"Design","enabled":true}}"#;
     assert_eq!(route(http_post(path, body, "")).status, 401);
     assert_eq!(route(http_post(path, body, &auth_hdr())).status, 200);
-    let response = route(http_get("/api/rag/collections", &auth_hdr()));
+    let response = route(http_get("/v1/rag/collections", &auth_hdr()));
     assert_eq!(response.status, 200);
     let data: Value = serde_json::from_slice(&response.body).unwrap();
     assert!(data["collections"].as_array().unwrap().iter().any(|row| {
@@ -611,7 +655,7 @@ INSERT INTO vectors VALUES ('s', '1', X'00'), ('s', '2', X'01'), ('s', '3', X'02
         assert_eq!(cols[1]["vectors"], 3);
 
         let refresh = crate::http::route_with_toggles_and_live(
-            &http_get("/api/rag/contents?refresh=1", &auth_hdr()),
+            &http_get("/v1/rag/contents?refresh=1", &auth_hdr()),
             &snap,
             None,
             Some(&services),

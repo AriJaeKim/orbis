@@ -1,0 +1,364 @@
+﻿// Peer sessions live on the daemon. The browser only talks to its own daemon.
+(() => {
+  "use strict";
+  const settings = document.getElementById("settingsPageGeneral");
+  if (settings && !document.getElementById("peerPairing")) {
+    const group = document.createElement("div");
+    group.className = "setting-group";
+    group.id = "peerPairing";
+    group.innerHTML = `<div class="setting-group-label">Peer Nodes</div>
+      <p>Share only with a trusted sender. Each code works once for five minutes and replaces the previous code.</p>
+      <button class="mini-btn" type="button">Generate pairing code</button>
+      <output class="mono" style="overflow-wrap:anywhere"></output>`;
+    settings.append(group);
+    const button = group.querySelector("button");
+    const output = group.querySelector("output");
+    const backdrop = document.getElementById("settingsBackdrop");
+    let timer;
+    let version = 0;
+    function clearCode() {
+      version++;
+      window.clearTimeout(timer);
+      output.textContent = "";
+    }
+    button.onclick = async () => {
+      clearCode();
+      const current = version;
+      button.disabled = true;
+      try {
+        const { V1_ROUTES } = await import("./generated/v1-routes.js");
+        const result = await request(V1_ROUTES.postPeersPairingCode, {});
+        if (current !== version) return;
+        output.textContent = result.pairing_code;
+        timer = window.setTimeout(clearCode, result.expires_in_s * 1000);
+      } catch {
+        if (current === version) output.textContent = "Sign in to Orbis and try again.";
+      } finally { button.disabled = false; }
+    };
+    if (backdrop) {
+      new MutationObserver(() => {
+        if (!backdrop.classList.contains("is-open")) clearCode();
+      }).observe(backdrop, {attributes:true, attributeFilter:["class"]});
+    }
+    window.addEventListener("pagehide", clearCode);
+  }
+  const panel = document.getElementById("overviewParallelLanesPanel");
+  if (!panel || document.getElementById("peerNodes")) return;
+  const section = document.createElement("details");
+  section.id = "peerNodes";
+  section.className = "stack";
+  section.innerHTML = `
+    <summary class="panel-title">Peer computers</summary>
+    <p>Use a code from the other computer’s Settings → Peer Nodes or its Orbis login. Link from both computers for two-way access.
+    Links last until sign-out, expiry or daemon restart. Only share work with trusted computers.</p>
+    <form class="stack" autocomplete="off">
+      <label>Peer HTTPS address <input name="url" type="url" placeholder="https://worker.example.net:8444" required></label>
+      <label>Pairing code <input name="pairing_code" type="password" autocomplete="off" maxlength="32"></label>
+      <label>Orbis username <input name="username" autocomplete="off"></label>
+      <label>Orbis password <input name="password" type="password" autocomplete="new-password"></label>
+      <div><button class="mini-btn is-accent" type="submit">Link computer</button></div>
+    </form>
+    <p role="status"></p>
+    <div class="stack" data-linked></div>
+    <details><summary>Allow incoming read-only work</summary>
+      <p>Choose the providers this computer offers. Full Fleet with mesh preference can send portable read-only tasks automatically.</p>
+      <form class="stack" data-share>
+        <label><input type="checkbox" value="codex"> Codex</label>
+        <label><input type="checkbox" value="claude"> Claude</label>
+        <label><input type="checkbox" value="agy"> Gemini</label>
+        <button class="mini-btn" type="submit" disabled>Save providers</button>
+      </form>
+      <form class="stack" data-projects>
+        <p>Share selected project names and repository tags with signed-in peers. They can send read-only tasks to these projects.</p>
+        <div data-options></div>
+        <button class="mini-btn" type="submit" disabled>Save shared projects</button>
+      </form>
+    </details>
+    <pre data-output hidden aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>`;
+  panel.append(section);
+  const form = section.querySelector("form");
+  const share = section.querySelector("[data-share]");
+  const status = section.querySelector("[role=status]");
+  const list = section.querySelector("[data-linked]");
+  const boxes = Array.from(share.querySelectorAll("input"));
+  const projectForm = section.querySelector("[data-projects]");
+  const output = section.querySelector("[data-output]");
+  const routes = () => import("./generated/v1-routes.js");
+  const intervalMs = 10000;
+  let busy = false;
+  let generation = 0;
+
+  function element(tag, text, className) {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    node.className = className;
+    return node;
+  }
+  function button(title, handler) {
+    const node = element("button", title, "mini-btn");
+    node.type = "button";
+    node.onclick = handler;
+    return node;
+  }
+
+  let viewing = 0;
+  async function viewResult(peer, agent) {
+    const current = ++viewing;
+    output.hidden = false;
+    output.textContent = "Loading result…";
+    try {
+      const { V1_ROUTES } = await routes();
+      const id = peer.node_id + ":" + agent.id;
+      const {delegate} = await request(V1_ROUTES.getDelegates + "/" + id);
+      if (current !== viewing) return;
+      if (delegate.id !== id) throw Error();
+      output.textContent = [...new Set([
+        id + " · " + delegate.state, delegate.summary, delegate.peer_receipt?.summary,
+        delegate.transcript, delegate.truncated && "Output truncated."
+      ].filter(Boolean))].join("\n\n");
+    } catch {
+      if (current === viewing) output.textContent = "Result unavailable. Check the link and sign-in.";
+    }
+  }
+
+  function addProjects(row, peer) {
+    if (!peer.projects?.length) return;
+    const task = document.createElement("textarea");
+    task.placeholder = "Read-only task from the current thread. Only this text is sent.";
+    task.setAttribute("aria-label", "Task for " + peer.node_id);
+    const models = document.createElement("select");
+    models.setAttribute("aria-label", "Worker for " + peer.node_id);
+    const choices = [];
+    for (const [provider, ids] of Object.entries(peer.models || {})) {
+      if (!peer.capacity?.capabilities.includes("provider:" + provider)) continue;
+      for (const model of ids) {
+        choices.push({provider, model});
+        models.append(element("option", provider + " · " + model, ""));
+      }
+    }
+    row.append(element("strong", "Shared projects", "lane-title"));
+    if (choices.length) row.append(models, task);
+    else row.append(element("p", "No worker model available.", "lane-sub"));
+    for (const project of peer.projects) {
+      const title = [project.name, project.repoTag].filter(Boolean).join(" · ");
+      row.append(element("div", title, "lane-sub"));
+      if (!choices.length) continue;
+      row.append(button("Hand off to " + project.name, async () => {
+        if (busy) return;
+        const prompt = task.value.trim();
+        if (!prompt) { task.focus(); return; }
+        busy = true;
+        generation++;
+        const parent_thread_id = window.__fwActiveChatThreadId || "main-console";
+        status.textContent = "Sending read-only task…";
+        try {
+          const { V1_ROUTES } = await routes();
+          const result = await request(V1_ROUTES.postDelegates, {
+            id: "del_" + window.crypto.randomUUID(), parent_thread_id, prompt,
+            ...choices[models.selectedIndex], target_node: peer.node_id,
+            remote_project_id: project.id, task_kind: "research", permission_mode: "read_only"
+          });
+          if (!result.delegate?.id) throw Error();
+          task.value = "";
+          status.textContent = "Sent " + result.delegate.id + " to " + peer.node_id + ".";
+          window.refreshParallelWorkLanes?.();
+        } catch {
+          status.textContent = "Handoff unconfirmed. Check peer workers before retrying.";
+        } finally { busy = false; }
+      }));
+    }
+  }
+
+  function render(peers) {
+    list.replaceChildren();
+    if (!peers.length) list.append(element("p", "No computers linked.", "lane-sub"));
+    for (const peer of peers) {
+      const row = document.createElement("div");
+      row.className = "stack";
+      const c = peer.capacity;
+      const ram = Number.isFinite(c?.ram_pct) ? Math.round(c.ram_pct) + "%" : "unknown";
+      const state = peer.status === "login_required" ? "Sign in again" : peer.status;
+      row.append(element("strong", peer.node_id + " · " + state, "lane-title"));
+      if (c) {
+        row.append(element("div", "RAM " + ram + " · Active jobs " + (c.active_heavy_jobs ?? "unknown"), "mono"));
+        for (const key of c.capabilities.filter(k => k.startsWith("provider:"))) {
+          const provider = key.slice(9);
+          const models = peer.models?.[provider]?.join(", ") || "models unknown";
+          row.append(element("div", provider + " · " + models, "lane-sub"));
+        }
+      }
+      for (const agent of peer.agents || []) {
+        row.append(element("div", [agent.id, agent.model, agent.state].join(" · "), "lane-sub mono"));
+        if (peer.results) row.append(button("View result", () => viewResult(peer, agent)));
+      }
+      addProjects(row, peer);
+      const login = element("button", "Sign in again", "mini-btn");
+      login.type = "button";
+      login.onclick = () => {
+        form.elements.url.value = "https://" + peer.node_id + ":" + peer.port;
+        form.elements.username.focus();
+      };
+      const remove = element("button", "Unlink", "mini-btn");
+      remove.type = "button";
+      remove.onclick = () => change({action: "unlink", node_id: peer.node_id});
+      row.append(login, remove);
+      list.append(row);
+    }
+  }
+  async function request(url, body, method = "POST") {
+    const options = {credentials: "same-origin", cache: "no-store", redirect: "error"};
+    if (body) Object.assign(options, {method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    const response = await fetch(url, options);
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    return response.json();
+  }
+  async function change(body) {
+    if (busy) return;
+    busy = true;
+    generation++;
+    viewing++;
+    if (output) { output.hidden = true; output.textContent = ""; }
+    status.textContent = "Connecting…";
+    try {
+      const { V1_ROUTES } = await import("./generated/v1-routes.js");
+      const result = await request(V1_ROUTES.postPeers, body);
+      render(result.peers);
+      status.textContent = result.revoked === false ? "Unlinked locally. Remote sign-out unconfirmed." :
+        body.action === "link" ? "Computer linked." : "Unlinked.";
+      window.refreshParallelWorkLanes?.();
+    } catch {
+      status.textContent = "Could not update peer. Check the private HTTPS address, certificate and code or login.";
+    } finally { busy = false; }
+  }
+  form.onsubmit = event => {
+    event.preventDefault();
+    const {url, username, password, pairing_code} = form.elements;
+    const code = pairing_code.value.trim();
+    const body = {action: "link", url: url.value.trim(), ...(code
+      ? {pairing_code: code} : {username: username.value, password: password.value})};
+    pairing_code.value = "";
+    password.value = "";
+    return change(body);
+  };
+  async function refresh() {
+    if (busy || !section.open || document.hidden || list.contains?.(document.activeElement)
+        || Array.from(list.querySelectorAll?.("textarea") || []).some(t => t.value)) return;
+    const current = ++generation;
+    try {
+      const { V1_ROUTES } = await import("./generated/v1-routes.js");
+      const result = await request(V1_ROUTES.getPeers);
+      if (current === generation) render(result.peers);
+    } catch {
+      if (current === generation) list.replaceChildren(element("p", "Peer status unavailable.", "lane-sub"));
+    }
+  }
+  share.onsubmit = async event => {
+    event.preventDefault();
+    try {
+      const { V1_ROUTES } = await import("./generated/v1-routes.js");
+      const {policy} = await request(V1_ROUTES.getDelegationBalance);
+      const managed = boxes.map(box => "provider:" + box.value);
+      const caps = policy.local_capabilities.filter(key => !managed.includes(key));
+      for (const box of boxes) if (box.checked) caps.push("provider:" + box.value);
+      await request(V1_ROUTES.putDelegationBalancePolicy, {local_capabilities: caps}, "PUT");
+      status.textContent = "Shared providers saved.";
+    } catch { status.textContent = "Could not save shared providers."; }
+  };
+  let projectBoxes = [];
+  if (projectForm) projectForm.onsubmit = async event => {
+    event.preventDefault();
+    const shared_project_ids = projectBoxes.filter(b => b.checked).map(b => b.value);
+    try {
+      const { V1_ROUTES } = await routes();
+      await request(V1_ROUTES.patchToggles, {fleet_sharing: {shared_project_ids}}, "PATCH");
+      status.textContent = "Project sharing saved.";
+    } catch { status.textContent = "Could not save project sharing."; }
+  };
+  async function loadProjects(routes) {
+    const save = projectForm.querySelector("button");
+    save.disabled = true;
+    const options = projectForm.querySelector("[data-options]");
+    options.replaceChildren();
+    try {
+      const [{projects}, data] = await Promise.all([request(routes.getProjects), request(routes.getToggles)]);
+      const selected = (data.toggles || data).fleet_sharing.shared_project_ids || [];
+      projectBoxes = projects.filter(p => !p.archived).map(project => {
+        const label = document.createElement("label");
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.value = project.id;
+        box.checked = selected.includes(project.id);
+        label.append(box, " " + project.name);
+        options.append(label);
+        return box;
+      });
+      save.disabled = false;
+    } catch { options.textContent = "Project sharing unavailable."; }
+  }
+  const startVisibleInterval = typeof window.fwVisibleInterval === "function"
+    ? window.fwVisibleInterval
+    : (typeof fwVisibleInterval === "function" ? fwVisibleInterval : null); // eslint-disable-line no-undef
+  const stopVisibleInterval = typeof window.fwStopInterval === "function"
+    ? window.fwStopInterval
+    : (typeof fwStopInterval === "function" ? fwStopInterval : null); // eslint-disable-line no-undef
+  let polling = false;
+  let pollHandle = null;
+  let pollUsesVisible = false;
+  function stopPolling() {
+    if (!polling) return;
+    polling = false;
+    const handle = pollHandle;
+    pollHandle = null;
+    if (pollUsesVisible && stopVisibleInterval) {
+      stopVisibleInterval(handle);
+    } else if (handle != null && typeof window.clearInterval === "function") {
+      window.clearInterval(handle);
+    }
+    pollUsesVisible = false;
+  }
+  function syncPolling() {
+    if (!section.open || document.hidden) {
+      stopPolling();
+      return;
+    }
+    if (polling) return;
+    polling = true;
+    const tick = () => {
+      if (!section.open || document.hidden) {
+        stopPolling();
+        return;
+      }
+      return refresh();
+    };
+    if (startVisibleInterval) {
+      pollUsesVisible = true;
+      pollHandle = startVisibleInterval(tick, intervalMs);
+    } else {
+      pollUsesVisible = false;
+      pollHandle = window.setInterval(tick, intervalMs);
+    }
+  }
+  section.ontoggle = async () => {
+    if (!section.open) {
+      stopPolling();
+      form.elements.password.value = form.elements.pairing_code.value = "";
+      viewing++;
+      if (output) { output.hidden = true; output.textContent = ""; }
+      return;
+    }
+    syncPolling();
+    refresh();
+    const save = share.querySelector("button");
+    save.disabled = true;
+    try {
+      const { V1_ROUTES } = await import("./generated/v1-routes.js");
+      const {policy} = await request(V1_ROUTES.getDelegationBalance);
+      if (projectForm) await loadProjects(V1_ROUTES);
+      for (const box of boxes) box.checked = policy.local_capabilities.includes("provider:" + box.value);
+      save.disabled = false;
+    } catch { status.textContent = "Shared provider settings unavailable."; }
+  };
+  document.addEventListener?.("visibilitychange", syncPolling);
+  window.addEventListener?.("pagehide", stopPolling);
+  syncPolling();
+})();

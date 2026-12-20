@@ -17,15 +17,17 @@
 //! - Strict URL scheme validation: only `http://` (strictly canonical loopback
 //!   `127.0.0.1`, `localhost`, `[::1]`) and `https://` (non-unspecified, non-link-local,
 //!   non-multicast, no embedded credentials, no query/fragment, no path traversal).
-//! - Model denylist (`gemini-4-carbon`, etc.) is enforced on defaults and ingestion.
+//! - Model denylist is enforced on defaults and ingestion.
 //! - Ingestion is strictly bounded (`sample_models <= 5`, capped response bytes,
 //!   bounded timeouts).
 #![forbid(unsafe_code)]
 use std::time::Duration;
 
 mod discovery;
+pub(crate) use discovery::catalog_capabilities;
 mod ingest;
 mod routes;
+pub(crate) mod runtime;
 mod store;
 mod transport;
 mod types;
@@ -79,8 +81,17 @@ pub const MAX_TRANSPORT_RESPONSE_BYTES: usize = 512 * 1024;
 /// Default timeout for each bounded HTTP probe call.
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Canonical five-tier Fleet Watch effort scale mapped per model.
-pub const CANONICAL_EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// Canonical Fleet Watch effort scale mapped per model.
+pub const CANONICAL_EFFORT_LEVELS: [&str; 8] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+    "ultrathink",
+];
 
 const MAX_PROBE_ERROR_LEN: usize = 256;
 

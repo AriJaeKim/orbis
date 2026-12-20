@@ -77,7 +77,30 @@ test("composer settings expose exactly the allow-listed modes and the prompt bod
     assert.match(menu, /Bypass Permissions/);
   }
   assert.match(html, /<span class="fw-perm-label">Permission Mode<\/span>/);
-  assert.match(html, /\.\.\.promptPayload,\s*\.\.\.\(window\.fwClaudePermissionMode \? window\.fwClaudePermissionMode\.promptFields\(\{\s*provider: promptPayload\.provider,\s*adHoc: promptPayload\.ad_hoc === true,\s*backlog: promptPayload\.save_to_backlog === true/);
+  const body = section("let promptBody = JSON.stringify({", "const postBody = (body)");
+  const { api } = permContext({ [PERM_KEY]: "acceptEdits" });
+  function send(payload, recoverReply = true) {
+    const promptPayload = { provider: "claude", log_in_thread: true, ...payload };
+    return JSON.parse(vm.runInNewContext(body + "\npromptBody", {
+      window: { fwClaudePermissionMode: api },
+      promptPayload,
+      liveTurn: { recoverReply, threadId: "thread", promptId: "prompt" },
+      replyThreadId: "thread",
+      activePromptId: "prompt"
+    }));
+  }
+  assert.deepEqual(send({}), {
+    provider: "claude", log_in_thread: true, async: true, permission_mode: "acceptEdits"
+  });
+  assert.deepEqual(send({}, false), {
+    provider: "claude", log_in_thread: true, permission_mode: "acceptEdits"
+  });
+  assert.equal(send({ provider: "codex" }).permission_mode, undefined);
+  for (const flag of ["ad_hoc", "save_to_backlog"]) {
+    const serialized = send({ [flag]: true });
+    assert.equal(serialized.permission_mode, undefined);
+    assert.equal(serialized.async, undefined);
+  }
 });
 
 function routeContext() {
@@ -97,8 +120,8 @@ function routeContext() {
 
 test("Thinking & Telemetry shows the executed provider/model instead of the pre-route guess", () => {
   const ctx = routeContext();
-  // Before the daemon resolves a route, Auto keeps the pre-route estimate.
-  assert.match(ctx.getLiveRoutingTelemetry().modelChip, /^Auto → Gemini \(pace-aware\)$/);
+  // Before the daemon resolves a route, Auto stays pending.
+  assert.match(ctx.getLiveRoutingTelemetry().modelChip, /^Auto · awaiting decision$/);
 
   // `Session · <model>` status event from the stream resolves the executed route.
   const route = ctx.fwRouteFromTraceEvent({ kind: "status", title: "Session · claude-sonnet-5-5", detail: "claude-sonnet-5-5" });
@@ -127,14 +150,14 @@ test("Thinking & Telemetry shows the executed provider/model instead of the pre-
 });
 
 test("live trace ingestion and the finished reply footer both apply the executed route", () => {
-  const ingest = section("function ingestTraceEvent(raw) {", "if (kind === \"done\") {");
+  const ingest = section("function ingestTraceEvent(raw) {", "function acceptTrace(item, seq)");
   assert.match(ingest, /fwRouteFromTraceEvent\(/);
-  assert.match(ingest, /fwResolvedRoute = /);
+  assert.match(ingest, /if \(turn\.key === fwViewedTurnKey\(\)\) fwResolvedRoute = turn\.route;/);
   const footer = section("function createReplyActivityDetails(snap, meta) {", "const extraThink");
   assert.match(footer, /fwApplyRouteToTelemetryLines\(/);
   assert.match(footer, /meta\.provider \|\| meta\.model/);
-  // Each new working bubble starts from an unresolved route.
-  assert.match(html, /if \(turn\.wrap\) return;\s*fwResolvedRoute = null;/);
+  // A background turn must not clear the route displayed for the selected chat.
+  assert.match(html, /if \(turn\.wrap\) return;\s*if \(key === fwViewedTurnKey\(\)\) \{\s*fwResolvedRoute = null;/);
 });
 
 function fakeResponse(status, body) {

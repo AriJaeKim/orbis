@@ -154,8 +154,9 @@ describe("App SubagentInspectorDrawer mount & toggle", () => {
           return makeProviders();
         case "get_providers_pacing":
           return DEMO_PROVIDERS_PACING;
-        case "daemon_list_threads":
-          return SAMPLE_THREADS;
+        case "daemon_list_thread_summaries":
+          return { schema_version: 1, has_more: false, next_cursor: null,
+            threads: SAMPLE_THREADS.map(({ messages, ...thread }) => ({ ...thread, message_count: messages.length })) };
         case "daemon_list_delegates":
           return SAMPLE_DELEGATES;
         case "daemon_get_thread_page": {

@@ -1,7 +1,7 @@
-//! HTTP handlers for `/v1/live` and `/v1/fleet/peers` (and legacy `/api/*` aliases).
-use super::backlog_schedules::{read_backlog_summary, read_scheduled_tasks};
+//! HTTP handlers for `/v1/live` and `/v1/fleet/peers`.
+use super::backlog_schedules::{live_backlog, read_scheduled_tasks};
 use super::coach_stores::{build_coach_loop_projection, read_local_stores};
-use super::colab::{build_live_colab_pacing, scan_colab_profiles};
+use super::colab::{build_live_colab_pacing, live_profiles};
 use super::fleet_peers::effective_peer_local_llms;
 use super::gate_queue::{GateQueueSummary, read_gate_queue_summary, read_team_gate};
 use super::hardware::{HardwareProbeBackend, LocalHardwareProber};
@@ -10,10 +10,7 @@ use super::probes::{LocalServiceProber, ServiceProbeBackend};
 use super::prs::{PrSnapshots, read_pr_snapshots_from_cache_files};
 use super::rag::{LocalRagBackend, RagBackend};
 use super::rag_vectors::populate_vector_stats;
-use super::services::{
-    CachedLiveSnapshot, LiveServices, MAX_LIVE_SNAPSHOT_CACHE_BYTES,
-    build_live_snapshot_fingerprint,
-};
+use super::services::{BuildState, LiveServices, SnapshotRequest, build_live_snapshot_fingerprint};
 use super::workspace::{
     build_live_worktrees, default_worktree_roots, read_live_collab, scan_installed_skills,
 };
@@ -26,10 +23,11 @@ use crate::{
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-/// Handle `GET/HEAD /v1/fleet/peers` and `/api/fleet/peers`.
+const LIVE_BUILD_WAIT: Duration = Duration::from_secs(5);
+
+/// Handle `GET/HEAD /v1/fleet/peers`.
 pub(crate) fn respond_fleet_peers(
     head: &Head<'_>,
     toggles: Option<&ToggleStore>,
@@ -38,10 +36,7 @@ pub(crate) fn respond_fleet_peers(
     if head.query.is_some_and(|q| !q.is_empty()) {
         return error(400, "unknown_query_parameter");
     }
-    let fleet_sharing = toggles
-        .and_then(|store| store.load().ok())
-        .map(|state| state.fleet_sharing)
-        .unwrap_or_default();
+    let fleet_sharing = crate::toggles::FleetSharingConfig::from_store(toggles);
     let share_tailscale_local_llms = fleet_sharing.local_llms;
     let mut nodes = live
         .and_then(|s| s.fleet_peers.as_ref())
@@ -65,7 +60,7 @@ pub(crate) fn respond_fleet_peers(
     )
 }
 
-/// Handle `GET/HEAD /v1/live` and `/api/live`.
+/// Handle `GET/HEAD /v1/live`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn respond_live(
     head: &Head<'_>,
@@ -78,6 +73,23 @@ pub(crate) fn respond_live(
     schedules: Option<&ScheduleAccess>,
     now: DateTime<Utc>,
 ) -> Response {
+    if crate::demo::is_demo_snapshot(snap.status) || crate::demo::is_demo_query(head.query) {
+        for pair in head.query.unwrap_or_default().split('&') {
+            if !crate::demo::is_demo_query(Some(pair))
+                && let Err(response) = parse_refresh_query(Some(pair))
+            {
+                return response;
+            }
+        }
+        let mut value = json!({
+            "schema_version": SCHEMA_VERSION,
+            "generated_at": now.to_rfc3339(),
+            "status": crate::demo::synthetic_status(now),
+            "providers": crate::demo::synthetic_providers(),
+        });
+        crate::demo::label(&mut value);
+        return json_response(200, &value);
+    }
     // The snapshot cache is shared across connections. Attach the group only
     // to the outgoing JSON object, including on cache hits.
     let respond = |mut body: Vec<u8>| {
@@ -102,48 +114,67 @@ pub(crate) fn respond_live(
     let effective_lessons_path =
         coach_lessons_path.or_else(|| live.and_then(|s| s.coach_lessons_path.as_deref()));
 
-    let cache_fingerprint = live.map(|_| {
-        build_live_snapshot_fingerprint(
-            effective_daemon_dir,
-            effective_skill_dir,
-            effective_fw_dir,
-            effective_lessons_path,
-            toggles,
-            live,
-            schedules,
-        )
-    });
-    let cache_generation = if let Some(services) = live {
+    let producer = if let Some(services) = live {
+        let cache = || {
+            services
+                .snapshot_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
         if refresh {
-            let mut guard = services
-                .snapshot_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.generation = guard.generation.wrapping_add(1);
-            guard.entry = None;
+            let mut guard = cache();
+            guard.invalidate();
             guard.misses = guard.misses.saturating_add(1);
-            Some(guard.generation)
-        } else if let Some(ref fp) = cache_fingerprint {
-            let mut guard = services
-                .snapshot_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(cached) = guard.entry.as_ref()
-                && cached.generation == guard.generation
-                && cached.cached_at.elapsed() < services.snapshot_cache_ttl
-                && cached.fingerprint == *fp
-                && cached.snap_status == *snap.status
-                && cached.snap_providers == *snap.providers
-            {
-                let body = Arc::clone(&cached.body);
-                guard.hits = guard.hits.saturating_add(1);
-                drop(guard);
-                return respond(body.to_vec());
-            }
-            guard.misses = guard.misses.saturating_add(1);
-            Some(guard.generation)
-        } else {
             None
+        } else {
+            let fingerprint = || {
+                build_live_snapshot_fingerprint(
+                    effective_daemon_dir,
+                    effective_skill_dir,
+                    effective_fw_dir,
+                    effective_lessons_path,
+                    toggles,
+                    live,
+                    schedules,
+                )
+            };
+            let deadline = Instant::now() + LIVE_BUILD_WAIT;
+            let mut fp = fingerprint();
+            loop {
+                let mut guard = cache();
+                if let Some(body) = guard.hit(
+                    &fp,
+                    snap.status,
+                    snap.providers,
+                    services.snapshot_cache_ttl,
+                ) {
+                    drop(guard);
+                    return respond(body.to_vec());
+                }
+                let generation = guard.generation;
+                let result = match guard.build(&fp, snap.status, snap.providers) {
+                    SnapshotRequest::Produce(build) => break Some(build),
+                    SnapshotRequest::Wait(result) => result,
+                };
+                drop(guard);
+                let outcome = result.wait(deadline.saturating_duration_since(Instant::now()));
+                if matches!(outcome, BuildState::Pending) || Instant::now() >= deadline {
+                    return error(503, "live_snapshot_timeout");
+                }
+                let current = fingerprint();
+                if let BuildState::Complete(body) = outcome
+                    && fp == current
+                {
+                    let mut guard = cache();
+                    if generation == guard.generation {
+                        guard.hits = guard.hits.saturating_add(1);
+                        drop(guard);
+                        return respond(body.to_vec());
+                    }
+                }
+                // A mutation or a changed file stamp requires a fresh lookup.
+                fp = current;
+            }
         }
     } else {
         None
@@ -159,8 +190,9 @@ pub(crate) fn respond_live(
         crate::dispatch_eval::pre_reset_burn_status(&status, snap.providers, now)
     });
     let toggles_val = toggle_state
+        .as_ref()
         .ok()
-        .flatten()
+        .and_then(Option::as_ref)
         .map(|state| serde_json::to_value(state).unwrap_or(Value::Null))
         .unwrap_or(Value::Null);
 
@@ -243,9 +275,15 @@ pub(crate) fn respond_live(
     });
 
     let colab_profiles = effective_fw_dir
-        .map(scan_colab_profiles)
+        .map(live_profiles)
         .unwrap_or_default();
-    let colab_pacing = build_live_colab_pacing(effective_fw_dir, effective_daemon_dir, now);
+    let mut colab_pacing = build_live_colab_pacing(
+        effective_fw_dir,
+        effective_daemon_dir,
+        toggle_state.as_ref().ok().and_then(Option::as_ref),
+        now,
+    );
+    crate::colab_routes::project_fleet(&mut colab_pacing,live.and_then(|s|s.colab.as_ref()));
     let mut providers_val = snap.providers.clone();
     if let Some(map) = providers_val.as_object_mut()
         && (!map.contains_key("colab") || map.get("colab").is_some_and(Value::is_null))
@@ -258,12 +296,12 @@ pub(crate) fn respond_live(
             .and_then(|dir| read_pr_snapshots_from_cache_files(dir, now))
             .unwrap_or_else(PrSnapshots::unavailable),
     };
-    let backlog = read_backlog_summary(effective_skill_dir);
+    let backlog = live_backlog(effective_daemon_dir);
     let coach_loop = build_coach_loop_projection(
         now,
         effective_daemon_dir,
         effective_skill_dir,
-        effective_fw_dir,
+        live.and_then(|s| s.fw_dir.as_deref()),
         effective_lessons_path,
         colab_profiles,
     );
@@ -308,11 +346,17 @@ pub(crate) fn respond_live(
             match service.store().list() {
                 Ok(items) => {
                     let with_status = |status| items.iter().filter(|s| s.status == status).count();
+                    let annotate = service.run_annotator();
+                    let rows = items.iter().map(|item| {
+                        let mut row = json!(item);
+                        annotate(&mut row);
+                        row
+                    }).collect::<Vec<_>>();
                     json!({
                         "available": true,
                         "executes": scheduler.executes,
                         "scheduler": scheduler,
-                        "items": items,
+                        "items": rows,
                         "counts": {
                             "total": items.len(),
                             "active": with_status(ScheduleStatus::Active),
@@ -343,6 +387,12 @@ pub(crate) fn respond_live(
     payload.insert("status".into(), snap.status.clone());
     payload.insert("providers".into(), providers_val);
     payload.insert("colab".into(), colab_pacing);
+    if let Some(dir) = effective_daemon_dir {
+        payload.insert(
+            "slot_refill".into(),
+            crate::slot_refill_publisher::live::summary(dir),
+        );
+    }
     payload.insert("toggles".into(), toggles_val);
     payload.insert(
         "pre_reset_burn".into(),
@@ -369,10 +419,7 @@ pub(crate) fn respond_live(
         "merged_prs".into(),
         serde_json::to_value(&pr_snapshots.merged_prs).unwrap_or(Value::Null),
     );
-    payload.insert(
-        "backlog".into(),
-        serde_json::to_value(backlog).unwrap_or(Value::Null),
-    );
+    payload.insert("backlog".into(), backlog);
     payload.insert(
         "hardware".into(),
         serde_json::to_value(hardware).unwrap_or(Value::Null),
@@ -398,28 +445,12 @@ pub(crate) fn respond_live(
     payload.insert("worktrees".into(), worktrees);
     payload.insert("collab".into(), collab);
     let body = serde_json::to_vec(&Value::Object(payload)).expect("serializable JSON response");
-    if !refresh
-        && body.len() <= MAX_LIVE_SNAPSHOT_CACHE_BYTES
-        && let (Some(services), Some(fingerprint), Some(observed_gen)) =
-            (live, cache_fingerprint, cache_generation)
-    {
-        let entry = CachedLiveSnapshot {
-            cached_at: Instant::now(),
-            generation: observed_gen,
-            fingerprint,
-            snap_status: snap.status.clone(),
-            snap_providers: snap.providers.clone(),
-            body: Arc::from(body.as_slice()),
-        };
-        let mut guard = services
+    if let (Some(services), Some(build)) = (live, producer) {
+        services
             .snapshot_cache
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.generation == observed_gen {
-            let previous = guard.entry.replace(entry);
-            drop(guard);
-            drop(previous);
-        }
+            .unwrap_or_else(|e| e.into_inner())
+            .publish(build, &body);
     }
     respond(body)
 }

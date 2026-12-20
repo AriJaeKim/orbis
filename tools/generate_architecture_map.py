@@ -7,8 +7,15 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+from tools import daemon_routes
+
 CRATES = ROOT / "rust/crates"
 OUTPUT = ROOT / "docs/ARCHITECTURE_MAP.md"
+ROUTE_LITERAL = r'"(/(?:api|v1)/[a-z0-9_/-]+)"'
+ROUTE_CONSTANT = r'const (\w+):\s*&str\s*=\s*' + ROUTE_LITERAL
+WEBHOOK_PREFIXES = {"API_HOOKS_PREFIX", "V1_HOOKS_PREFIX"}
 
 
 def read(path):
@@ -61,28 +68,51 @@ def production(path):
     return re.split(r"(?m)^(?:pub\(crate\) )?mod tests\s*\{", read(path), maxsplit=1)[0]
 
 
-def route_groups():
+def routing_source(daemon):
+    source = daemon("http")
+    for module in (
+        "resource_lookup", "method_policy", "route_pipeline", "interaction_routes", "preflighted_dispatch",
+        "live_rag_routes", "prompt_routes", "web_delivery", "workspace_routes",
+    ):
+        if f"mod {module};" in source:
+            source += "\n" + daemon("http/" + module)
+    return source
+
+
+def route_operations():
     src = CRATES / "fw-daemon/src"
-    dispatch = "\n".join(production(src / n) for n in ("http.rs", "web_host_routes.rs"))
-    dispatch = re.sub(r"(?m)^\s*//.*$", "", dispatch)
-    names = set(re.findall(r"\b[A-Z][A-Z_0-9]+\b", dispatch))
-    pattern = r'(/(?:api|v1)/[a-z0-9_/-]+)'
-    paths = set(re.findall('"' + pattern + '"', dispatch))
-    # Resolve imported route constants in their owning modules.
-    for file in src.glob("*.rs"):
-        for key, path in re.findall(r'const (\w+):\s*&str\s*=\s*"' + pattern + '"', production(file)):
-            if key in names:
-                paths.add(path)
+    http = routing_source(lambda name: daemon_routes.rust(src / f"{name}.rs"))
+    return daemon_routes.operations(src, http)
+
+
+def route_groups(operations=None):
+    if operations is None:
+        operations = route_operations()
     groups = defaultdict(list)
-    for path in sorted(paths):
+    for path in sorted({p for _, p in operations}):
         _, family, topic, *tail = path.split("/")
         groups[f"/{family}/" + (topic if tail else "(root)")].append(path)
     return groups
 
 
+def webhook_formats():
+    """Prefixes consumed by the URL redactor, independent of HTTP dispatch."""
+    source = production(CRATES / "fw-daemon/src/webhook_triggers.rs")
+    return sorted(path for key, path in re.findall(ROUTE_CONSTANT, source) if key in WEBHOOK_PREFIXES)
+
+
 def routes():
-    groups = route_groups()
-    return table(["Family", "Route literals"], [[k, codes(groups[k])] for k in sorted(groups)])
+    operations = route_operations()
+    groups = route_groups(operations)
+    methods = defaultdict(list)
+    for method, path in sorted(operations):
+        methods[path].append(method)
+    summary = (f"**{len(groups)} API families / {len(methods)} paths / {len(operations)} operations**. "
+               "Each operation pairs a method with a path template. HEAD is excluded. "
+               "Single-segment paths share the namespace's root family.")
+    rows = [[family, f"`{path}`", ", ".join(methods[path])]
+            for family in sorted(groups) for path in groups[family]]
+    return summary + "\n\n" + table(["Family", "Path", "Methods"], rows)
 
 
 def tool_groups():
@@ -95,6 +125,7 @@ def tool_groups():
         constants = dict(re.findall(r'const (\w+):\s*&str\s*=\s*"([a-z_0-9]+)"', source))
         names = set(re.findall(r'(?:"name":\s*|descriptor\(\s*)"([a-z_0-9]+)"', source))
         names.update(constants[k] for k in re.findall(r'"name":\s*(\w+)', source) if k in constants)
+        names.update(constants[k] for k in re.findall(r"\b(?:watch|unwatch)\(([A-Z_]+)", source) if k in constants)
         for block in re.findall(r"const NAMES:.*?=\s*&\[(.*?)\]", source, re.S):
             names.update(re.findall(r'"([a-z_0-9]+)"', block))
         if names:
@@ -122,6 +153,35 @@ def commands():
     return table(["Binary", "Under rust/crates", "Commands or options"], rows)
 
 
+def web_assets(page):
+    return re.findall(r'<script\b[^>]*src="/?(assets/(?:[\w-]+/)*[\w.-]+\.js)"', page)
+
+
+def setting_label(line):
+    match = re.search(r'class="setting-group-label"[^>]*>([^<]+)<', line)
+    if not match:
+        match = re.search(r'el\("div", (?:\{ class: )?"setting-group-label", '
+                          r'(?:style: "[^"]*" \}, \[)?"([^"]+)"', line)
+    if match:
+        value = html.unescape(match[1]).strip()
+        if re.fullmatch(r"[\w &+()/,-]{1,80}", value):
+            return value
+    return None
+
+
+def asset_settings(line):
+    """Keep a generated group's evidence inside the script that defines it."""
+    for path in web_assets(line):
+        content = read(ROOT / "web" / path)
+        if "setting-group-label" not in content:
+            continue
+        lines = content.splitlines()
+        starts = [(i, label) for i, row in enumerate(lines) if (label := setting_label(row))]
+        for index, (i, label) in enumerate(starts):
+            end = starts[index + 1][0] if index + 1 < len(starts) else len(lines)
+            yield label, (lines[i - 1] if i else "", "\n".join(lines[i:end]))
+
+
 def web_inventory():
     page = read(ROOT / "web/index.html")
     lines = page.splitlines()
@@ -134,27 +194,29 @@ def web_inventory():
         if current and "</script>" in line:
             name, first = current
             block = "\n".join(lines[first - 1:number])
+            if assets := web_assets(block):
+                block = read(ROOT / "web" / assets[0])
             exports = sorted(set(re.findall(r"window\.(__fw\w+)\s*=(?!=)", block)))
             scripts.append([name, f"{first}–{number}", codes(exports) or "—"])
             current = None
         for tab in re.findall(r'<button\b[^>]*data-tab="([\w-]+)"', line):
             tabs.setdefault(tab, number)
-        label = re.search(r'class="setting-group-label"[^>]*>([^<]+)<', line)
-        if not label:
-            label = re.search(r'el\("div", (?:\{ class: )?"setting-group-label", '
-                              r'(?:style: "[^"]*" \}, \[)?"([^"]+)"', line)
-        if label:
-            value = html.unescape(label[1]).strip()
-            if re.fullmatch(r"[\w &+()/,-]{1,80}", value):
-                settings.setdefault(value, number)
-    contracts = sorted(set(re.findall(r"window\.(__fw\w+)\s*=(?!=)", page)))
+        if label := setting_label(line):
+            settings.setdefault(label, number)
+        if "<script" in line and "src=" in line:
+            for label, _ in asset_settings(line):
+                settings.setdefault(label, number)
+    sources = [page, *(read(ROOT / "web" / asset) for asset in web_assets(page))]
+    contracts = sorted(set(re.findall(r"window\.(__fw\w+)\s*=(?!=)", "\n".join(sources))))
     return tabs, settings, scripts, contracts
 
 
 def web():
     tabs, settings, scripts, contracts = web_inventory()
     return "\n\n".join([
-        "Main tabs (first button) · " + codes(f"{k} L{v}" for k, v in tabs.items()),
+        "Tab IDs (first button, Orbis uses the constellation ID) · " + codes(f"{k} L{v}" for k, v in tabs.items()),
+        "### Dashboard assets in document order",
+        codes(web_assets(read(ROOT / "web/index.html"))),
         "### Named scripts",
         table(["Script ID", "Inclusive lines", "Direct window assignments"], scripts),
         "### Settings groups",
@@ -177,7 +239,7 @@ See the [Feature Catalog](FEATURE_CATALOG.md) for capabilities and [Architecture
 
 ```mermaid
 flowchart TD
-    Clients["Web UI / Android / Desktop Tauri"] --> Proxy["Local / Tailscale reverse proxy"]
+    Clients["Web UI / Android / iOS / Expo / Tauri"] --> Proxy["Local / Tailscale reverse proxy"]
     Proxy --> Daemon["fw-daemon · HTTP / IPC"]
     CLI["fleet-watch CLI"] --> Daemon
     MCP["fw-mcp · stdio"] --> Daemon
@@ -187,13 +249,14 @@ flowchart TD
     Daemon --> Schedules["Schedules"]
     Daemon --> RAG["RAG Engine"]
     Daemon --> Meters["Meters / Pacing"]
-    Daemon --> Bridge["T3 Bridge · HTTP / WebSocket"]
+    Daemon --> Bridge["T3 bridge · SQLite reads / CLI delivery"]
     Schedules --> Router
     Delegates --> Router
     RAG --> Router
     Meters --> Router
+    Router --> Pacing["Never hold / Never hold (slow) - slow admits one worker on an idle host"]
     Router --> Providers["External / local providers · Claude / Codex / Gemini (AGY) / Qwen4 / Bonsai / Colab"]
-    Bridge --> Providers
+    Bridge --> ClientCLI["T3 Code"]
 ```
 
 The proxy is optional. Local clients can connect directly. The CLI and MCP server also read local state.
@@ -205,15 +268,35 @@ Line counts include inline tests.
 
 {workspace()}
 
-## Daemon HTTP / WebSocket API Surface
+## Daemon HTTP API Surface
 
 Start at `fw-daemon/src/http.rs` for dispatch and `web_host_routes.rs` for web handlers.
-The table includes referenced constants and literal paths. Trailing slashes mark prefixes for
-dynamic resources. Check the handler for verbs, suffixes and access rules.
+The table follows `http/resource_lookup.rs`, `http/method_policy.rs`, browser auth and the
+desktop, experiment, model drift, review profile and custom core handlers. It covers
+the /v1 and /api namespaces, including aliases. Braces mark dynamic segments.
+The typed OpenAPI contract covers a subset of these operations.
+Webhook URL redaction in `webhook_triggers.rs` recognizes {", ".join(webhook_formats())}.
+These formats are listed separately from HTTP dispatch.
+Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` uses server-sent events (SSE). WebSocket references in the web host
 concern upstream connections.
 
 {routes()}
+
+### Typed v1 payloads
+
+The core request and response types live in `rust/crates/fw-contract/src/`. The OpenAPI 3.1
+generator builds component schemas and operation references together with `schemars`.
+Regenerate from the repository root in this order.
+
+```sh
+cargo run --locked --manifest-path rust/Cargo.toml -p fw-contract --example openapi
+python -I -X utf8 tools/generate_v1_clients.py
+```
+
+The second command reads `docs/openapi.v1.json` and writes the web route table and both
+clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use `V1Requests` and
+`V1Responses` by operation name. Callers still validate incoming data at runtime.
 
 ## CLI & MCP Surface
 
@@ -232,7 +315,8 @@ concern upstream connections.
 - Desktop starts at `desktop/src/main.tsx` → `App.tsx`. Top-level directories include {codes(folders)}.
 - Native entry at `desktop/src-tauri/src/main.rs`. Follow `lib.rs` and `daemon_client.rs` for daemon calls.
 - Android APK build entrypoints include {codes(builds)}. Each shell has its own AndroidManifest.xml.
-- Mobile starts at `mobile/index.ts` → `mobile/src/App.tsx`. Build profiles live in `mobile/eas.json`.
+- The iOS WebView shell starts at `ios/FleetWatchApp/Sources/FleetWatchApp.swift` and embeds the web UI in WKWebView.
+- Expo Mobile starts at `mobile/index.ts` → `mobile/src/App.tsx`. Build profiles live in `mobile/eas.json`.
 
 ## RAG & Storage Architecture
 
@@ -241,19 +325,30 @@ concern upstream connections.
 | `config.json` | The daemon_rag_sync section controls the opt-in incremental ticker. |
 | `daemon/local-api.json` | Local connection discovery. Keep its contents private. |
 | `index/symbols.sqlite3` | Registered roots, files, symbols and FTS5 search. |
-| `index/docs.sqlite3` | Document chunks and lexical lookup. |
+| `index/docs.sqlite3` | Document chunks and lexical lookup. Project entries and routine preferences have private tables outside general document search. |
 
-1. `rag_indexer.rs` scans registered roots. `rag_indexer/purge.rs` removes withdrawn documents and unused managed vectors. Check `GET /v1/rag/sync` for progress and skipped ticks.
+1. `rag_indexer/sweep.rs` scans each available repository in its own transaction and registers project collections. `rag_indexer/purge.rs` removes withdrawn data.
+   `POST /v1/rag/rebuild` scans sources when symbols are missing or `reindex` is true. Check `GET /v1/rag/sync` for sync progress.
 2. `rag_sqlite.rs` reads the SQLite indexes. Keep WAL and shared-memory sidecars with a live database.
 3. `rag_vector_provider.rs` handles vector retrieval. A local loopback embedder supplies query vectors for compact int8 shard search.
 4. `dynamic_rag.rs` combines ranked candidates with reciprocal rank fusion (RRF) in hybrid mode. `fw-core/src/rag_compact.rs` defines the compact format.
+5. The shared packet builder in context_packet.rs reserves mandatory rules first. The daemon reads excluded_paths from rag-policy.json before source access.
+6. project_memory/routine.rs saves explicit browser preferences at dispatch. Task completion archives them. The project memory API returns audit rows and accepts restore requests.
+7. http/peer_export.rs checks the original task before tailnet serialization. Only sanitized learning deltas up to 4 KiB may accompany a peer receipt.
+8. http/peers.rs binds workers to a peer session and rechecks the receiver's project allowlist on handoff.
+   workload_balancer/linked.rs filters results and limits each summary and log excerpt to 8 KiB.
+
+Tool receipts use the admitted thread's JSONL log. `harness_api/context/receipts.rs` builds a
+request-local FTS5 index from one redacted result. It stays out of the shared RAG indexes.
+Native prompts and recorded web prompts both use `assemble_thread_messages`.
 
 ## Test Suites & CI Verification Gates
 
 | Scope | Discovery or command |
 | --- | --- |
 | Rust workspace | `cargo test --manifest-path rust/Cargo.toml --workspace --locked` |
-| Web | {len(list((ROOT / 'tests').glob('*.test.cjs'))) + len(list((ROOT / 'tests').glob('*.test.mjs')))} files matching `tests/*.test.cjs` and `tests/*.test.mjs` |
+| Web | {len(list((ROOT / 'tests').glob('*.test.*')))} files matching `tests/*.test.*` |
+| Android web settings | `tests/fw_android/phone_settings.test.js` is counted separately from Web. |
 | Live daemon E2E | `tests/test_live_daemon_regression.py` starts a built `fw-daemon` on a loopback port with a temporary state directory and checks the HTTP and dashboard contract |
 | Desktop | {len(list(desktop.rglob('*.test.*')))} files matching `desktop/src/**/*.test.*` |
 | OSS metadata and privacy | {len(list((ROOT / 'tests').glob('test_oss_*.py')))} files matching `tests/test_oss_*.py` |

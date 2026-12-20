@@ -382,13 +382,16 @@ fn options_loads_t3_provider_instance_ids_when_http_enabled() {
     assert_eq!(on.t3_quota.provider_instance_id("codex"), "codex-pro");
     assert_eq!(on.t3_quota.provider_instance_id("gemini"), "antigravity");
 
-    // Enabled HTTP fails closed on invalid t3_provider_instance_ids.
+    // Invalid mappings disable the bridge without disabling HTTP.
     fs::write(
         skill.join(CONFIG_FILE),
         br#"{"daemon_http":{"enabled":true},"t3_provider_instance_ids":{"claude":""}}"#,
     )
     .unwrap();
-    assert!(Options::for_daemon_dir(&daemon).is_err());
+    let invalid = Options::for_daemon_dir(&daemon).unwrap();
+    assert!(invalid.http.enabled);
+    assert_eq!(invalid.t3_quota, T3QuotaConfig::disabled());
+    assert!(invalid.t3_quota.codex_api_instance_id().is_none());
 
     let _ = fs::remove_dir_all(&skill);
 }
@@ -463,6 +466,7 @@ fn parity_endpoint_config_requires_explicit_boolean_opt_in() {
         assert_eq!(options.delegate_logs_enabled, enabled);
         assert_eq!(options.verify_endpoint_enabled, enabled);
         assert_eq!(options.pr_watch_enabled, enabled);
+        assert_eq!(options.pr_watch_config, Some(skill.join("config.json")));
     }
 }
 

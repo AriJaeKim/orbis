@@ -19,11 +19,13 @@ import {
   type QuickConnectProviderRow,
   type StorageLike,
 } from "./providerConnectPanelModel";
+import { useProviderLimits } from "../streamSettings";
 import { renderAdvancedPanel } from "./renderAdvancedPanel";
 import "./provider-connect.css";
 
 export interface ProviderConnectPanelProps extends ProviderConnectOptions {
   observations?: ConnectProviderObservations;
+  syncStreams?: boolean;
   initialTab?: ProviderConnectTab;
   activeTab?: ProviderConnectTab;
   onTabChange?: (tab: ProviderConnectTab) => void;
@@ -57,6 +59,7 @@ export function ProviderConnectPanel({
   platform,
   staleAfterMs,
   futureSkewToleranceMs,
+  syncStreams = false,
   initialTab = "quick",
   activeTab: controlledTab,
   onTabChange,
@@ -70,6 +73,7 @@ export function ProviderConnectPanel({
   const baseId = useId();
   const [uncontrolledTab, setUncontrolledTab] = useState<ProviderConnectTab>(initialTab);
   const currentTab = controlledTab ?? uncontrolledTab;
+  const limits = useProviderLimits(syncStreams && currentTab === "advanced");
 
   const [state, setState] = useState(() =>
     createInitialPanelState(loadProviderConnectConfigs(storage, initialConfigs)),
@@ -299,7 +303,7 @@ export function ProviderConnectPanel({
 
                 <div className="pc-card-meta">
                   <span className="pc-chip">{CONNECT_AUTH_METHOD_LABELS[row.config.authMethod]}</span>
-                  {row.config.defaultModel && <span className="pc-chip mono">{row.config.defaultModel}</span>}
+                  {!syncStreams && row.config.defaultModel && <span className="pc-chip mono">{row.config.defaultModel}</span>}
                   {row.config.baseUrl && <span className="pc-chip mono wrap">{row.config.baseUrl}</span>}
                   {row.config.authMethod === "api_key_env" && row.config.apiKeyEnv && (
                     <span className="pc-chip mono">env: {row.config.apiKeyEnv}</span>
@@ -360,7 +364,9 @@ export function ProviderConnectPanel({
         </div>
       )}
 
+      {currentTab === "advanced" && limits.error && <p role="alert">{limits.error}</p>}
       {currentTab === "advanced" && renderAdvancedPanel({
+        limits: syncStreams ? limits : undefined,
         advancedPanelId,
         advancedTabId,
         baseId,

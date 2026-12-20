@@ -27,8 +27,8 @@ const TAILSCALE_ULA_SEGMENT_2: u16 = 0xa1e0;
 /// brackets) and an optional non-zero port.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Authority {
-    name: String,
-    port: Option<u16>,
+    pub(crate) name: String,
+    pub(crate) port: Option<u16>,
 }
 
 impl Authority {

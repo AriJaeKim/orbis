@@ -1,12 +1,7 @@
 // @vitest-environment jsdom
-import { beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { asset, html, modelSheetScript } from "./webDashboardFixture";
+import { beforeEach, expect, it, vi } from "vitest";
 
-let html: string;
-beforeAll(async () => {
-  const fsMod = "node:fs";
-  const fs = await import(/* @vite-ignore */ fsMod);
-  html = fs.readFileSync("../web/index.html", "utf8");
-});
 const rows = new Map<string, Record<string, unknown>>();
 const turns: Record<string, unknown>[] = [];
 beforeEach(() => { rows.clear(); turns.length = 0; localStorage.clear(); });
@@ -23,7 +18,7 @@ async function mount() {
   doc.body.innerHTML = section('<button class="keycap-btn is-accent" id="fwNewProjectToggleBtn"', '<details class="fw-declutter-details" id="fwProjDirectoryDetails"')
     + '<div id="fwProjDetTitle"></div><button id="fwProjDetOrchSel"></button><button id="fwProjContinue"></button>'
     + '<div class="orch-t3-quick-bar"></div><div id="settingsPageGeneral"></div><div id="fwProjDocsList"></div>'
-    + section('<dialog id="fwModelSheet"', '<script id="fwModelSheetScript">');
+    + section('<dialog id="fwModelSheet"', '</dialog>') + '</dialog>';
   const get = (id: string) => doc.getElementById(id) as HTMLInputElement;
   const app = Object.assign(new EventTarget(), {
     location: { protocol: "http:" }, showToast: vi.fn(),
@@ -43,7 +38,7 @@ async function mount() {
       const result = await response.clone().json();
       if (!response.ok) throw Error(url + " " + JSON.stringify(result));
       if (result.project) rows.set(result.project.id, result.project);
-      if (url === "/api/prompt") {
+      if (url === "/v1/prompt") {
         turns.push(data);
         const thread = await transport("/v1/threads/" + data.thread_id, { method: "GET" });
         const transcript = await thread.json();
@@ -52,7 +47,7 @@ async function mount() {
       return response;
     }
     const ok = (value: unknown) => ({ ok: true, json: async () => JSON.parse(JSON.stringify(value)) });
-    if (url === "/api/prompt") {
+    if (url === "/v1/prompt") {
       turns.push(data);
       return ok({ ok: true, reply: "Ready", model: data.model, thread_id: data.thread_id });
     }
@@ -65,8 +60,8 @@ async function mount() {
     rows.set(id, project);
     return ok({ project });
   };
-  for (const name of ["fwProjectsOverhaulScript", "fwModelSheetScript", "fwProjectCreateScript"]) {
-    const code = html.split('<script id="' + name + '">')[1].split("</script>")[0];
+  const overhaul = html.split('<script id="fwProjectsOverhaulScript">')[1].split("</script>")[0];
+  for (const code of [overhaul, modelSheetScript(), asset("project_overview") + "\n" + asset("project_create")]) {
     new Function("window", "document", "fetch", "requestAnimationFrame", "setTimeout", code)(app, doc, transport, vi.fn(), vi.fn());
   }
   const send = new Function("window", "document", "$", "fetch", [
@@ -109,7 +104,8 @@ it("migrates a legacy queue and docs, creates manually and resumes the selected 
   const result = await second.send("Continue");
   expect(result.ok, result.error).toBe(true);
   expect(turns[0]).toMatchObject({ project: p.id, provider: "codex", model: "example-model", effort: "High",
-    thread_id: p.mainThreadId, record_in_thread: true, rag_auto_inject: true });
+    thread_id: p.mainThreadId, record_in_thread: true });
+  expect(turns[0]).not.toHaveProperty("rag_auto_inject");
 });
 
 it("creates once from Tools, saves Clarify answers and continues in the same thread", async () => {

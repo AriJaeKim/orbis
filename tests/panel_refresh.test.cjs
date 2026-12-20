@@ -63,12 +63,12 @@ test("Git shows the shell, starts both requests, and retains unchanged cards", a
   const requests = [];
   const win = drawers(t, async url => {
     requests.push(url);
-    return reply(url === "/api/live" ? { open_prs: [], worktrees: [] } : { ok: true, branch: "dev" });
+    return reply(url === "/v1/live" ? { open_prs: [], worktrees: [] } : { ok: true, branch: "dev" });
   });
   const panel = win.document.getElementById("orchGitBody");
   const first = win.__fwLoadRightGit(), joined = win.__fwLoadRightGit();
   assert.match(panel.textContent, /Loading/);
-  assert.deepEqual(requests, ["/api/workspace/git?root=", "/api/live"]);
+  assert.deepEqual(requests, ["/v1/workspace/git?root=", "/v1/live"]);
   await Promise.all([first, joined]);
   const card = panel.querySelector(".orch-t3-card");
   assert.match(card.textContent, /dev/);
@@ -116,10 +116,12 @@ test("inspector coalesces both reads, skips matching versions and handles partia
       return reply({ delegates: [{ id: "child", parent_thread_id: "t" }] });
     }
   });
-  vm.runInContext(reads + section("let inspectorVersion;", 'dlg.addEventListener("close"'), ctx);
+  const title = section("function deriveDelegateTitle(", "function deriveDelegateEffort(");
+  vm.runInContext(reads + title + section("let inspectorVersion;", 'dlg.addEventListener("close"'), ctx);
   await Promise.all([ctx.loadThreads(), ctx.loadThreads()]);
   assert.equal(calls, 2);
   assert.equal(ctx.currentThreads[0].children[0].id, "child");
+  assert.equal(ctx.currentThreads[0].children[0].title, "child");
   await ctx.loadThreads();
   assert.equal(renders, 1);
   fail = true;
@@ -155,7 +157,7 @@ test("Subs paints a placeholder before work, and ignores a superseded open", () 
     renderThreadList: () => events.push("threads"), renderSubsConsoleStream: () => events.push("subs"),
     pollChatList: () => events.push("poll")
   });
-  vm.runInContext(section("async function loadThread(", 'if (String(tid).startsWith("schedule:"))') + "}", ctx);
+  vm.runInContext(require("./chat_thread_selection.cjs")(html) + section("async function loadThread(", 'if (String(tid).startsWith("schedule:"))') + "}", ctx);
   ctx.loadThread("subs-console");
   assert.match(ctx.streamEl.textContent, /Loading/);
   assert.deepEqual(events, []);
@@ -191,7 +193,7 @@ test("a read started after delegate cancel never joins the pre-cancel in-flight 
   const again = ctx.read(url);
   await after;
   assert.equal(requests.length, 3);
-  ctx.invalidate("/api/live");
+  ctx.invalidate("/v1/live");
   assert.equal(ctx.read(url), again);
   assert.equal(requests.length, 3);
   requests[2].resolve(reply({ delegates: [] }));

@@ -5,12 +5,11 @@
 // so a change made here, in Web, or by the daemon shows identically everywhere. This module must not import `api.ts`.
 
 import { browserDaemonFetchJson } from "./browserDaemonTransport";
+import { PACING_MODES, pacingAliases } from "./registry";
 import type { PacingMode, ProvidersPacingView } from "./types";
 
 export const ROUTE_PACING_MODE = "/v1/providers/pacing-mode";
 export const ROUTE_STATUS = "/v1/status";
-
-const PACING_MODES: readonly PacingMode[] = ["normal", "catch_up", "burn", "hold"];
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -29,8 +28,10 @@ export function withPersistedModes(view: ProvidersPacingView, modes: Record<stri
   return {
     ...view,
     overrides_persisted: true,
+    persisted_modes: modes,
     pacing: view.pacing.map((row) => {
-      const mode = modes[row.provider_id] ?? row.configured_mode;
+      const mode = pacingAliases(row.provider_id).some(id => modes[id] === "hold")
+        ? "hold" : modes[row.provider_id] ?? row.configured_mode;
       return { ...row, mode, session_override: mode !== row.configured_mode };
     }),
   };

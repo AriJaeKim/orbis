@@ -35,9 +35,37 @@ pub struct OutputChunk {
     pub text: String,
 }
 
+/// The store lock fences spawn. The per-run lock follows the live worker.
+pub struct LaunchGuard {
+    pub(crate) _store: std::fs::File,
+    pub(crate) live: crate::storage::FileLock,
+}
+
 /// Receiver for delegate output and completion events.
 pub trait CompletionSink: Send + Sync {
     fn emit(&self, event: CompletionEvent);
+
+    /// Only successful executions are eligible. Errors, timeouts and cancellations bypass this.
+    fn successful_state(&self, provider: &str, output: &str) -> DelegateState {
+        super::completion::reported_exit(provider, output)
+            .filter(|_| self.intentional_exits_enabled())
+            .unwrap_or(DelegateState::Completed)
+    }
+
+    fn intentional_exits_enabled(&self) -> bool {
+        true
+    }
+
+    /// Hold the shared store lock across spawn for persisted delegates.
+    fn launch_guard(&self, _request: &RunRequest) -> std::io::Result<Option<LaunchGuard>> {
+        Ok(None)
+    }
+
+    /// Fence argv-based launches before the child can execute.
+    fn worker_launching(&self, _id: &str) -> std::io::Result<()> { Ok(()) }
+
+    /// Persist child ownership before feeding it the prompt.
+    fn worker_started(&self, _id:&str, _pid:u32) -> std::io::Result<()> { Ok(()) }
 
     /// A captured result may exceed the persisted delegate summary. Standard
     /// wakeups and listeners continue to receive only the bounded event.
@@ -122,6 +150,7 @@ pub enum CancelOutcome {
 /// Errors produced by command planning or an [`AgentRunner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunnerError {
+    CliNotFound,
     InvalidInput(String),
     NotFound(String),
     AlreadyTerminal(DelegateState),
@@ -132,6 +161,7 @@ pub enum RunnerError {
 impl fmt::Display for RunnerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CliNotFound => f.write_str("cli_not_found"),
             Self::InvalidInput(msg) => write!(f, "invalid runner input: {msg}"),
             Self::NotFound(msg) => write!(f, "delegate run not found: {msg}"),
             Self::AlreadyTerminal(state) => {
@@ -202,6 +232,17 @@ impl fmt::Debug for RunnerPermit {
 
 /// Mockable boundary for starting and cancelling delegated provider runs.
 pub trait AgentRunner: Send + Sync {
+    /// Program admission for preview and before creating a durable run.
+    fn supports_program(&self, program: &str) -> bool {
+        program != "agy"
+    }
+
+    /// Unlimited runners have no separate reservations. Bounded runners must
+    /// include other pending permits even when the shared store has more runs.
+    fn refill_occupancy(&self, persisted: usize, _own_permit: bool) -> Option<usize> {
+        Some(persisted.max(self.active_delegate_count()?))
+    }
+
     /// Active execution slots, including reservations. Unknown if the runner cannot measure load.
     fn active_delegate_count(&self) -> Option<usize> {
         None

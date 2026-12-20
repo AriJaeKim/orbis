@@ -6,8 +6,7 @@
 //! *values* are never read into it, only `api_key_env` names and a presence flag. Any invalid entry blocks the
 //! whole registry (`ok: false`, `providers: {}`), exactly like the Python reference.
 //!
-//! Pacing modes are window-session overrides held by the Rust host. Schema v1 persists only `enabled` and
-//! `burn_mode`, so the configured mode is derived from those and an override is never written back to config.json.
+//! The daemon persists pacing overrides separately from the registry defaults.
 
 use std::collections::BTreeMap;
 
@@ -927,19 +926,22 @@ pub fn parse_strict_config(bytes: &[u8]) -> Result<Value, ShellError> {
 
 // ---------------------------------------------------------------------------------------------- pacing
 
-/// How the balancer may spend a provider: follow even pace, spend faster to get back to it, bypass over-pace holds
-/// (the hard cap still applies), or start no new work.
+/// Pacing modes accepted by the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PacingMode {
+    Auto,
     Normal,
     CatchUp,
+    Slow,
     Burn,
     Hold,
+    NeverHold,
+    NeverHoldSlow,
 }
 
 /// The mode config.json implies under schema v1: a disabled provider holds, `burn_mode: true` burns, anything else
-/// is normal. Catch-up has no v1 field, so it exists only as a session override.
+/// is normal. Persisted pacing overrides take precedence.
 pub fn configured_mode(provider: &NormalizedProviderV1) -> PacingMode {
     if !provider.enabled {
         PacingMode::Hold
@@ -968,6 +970,8 @@ pub struct ProvidersPacingView {
     pub registry: ProviderRegistryEnvelopeV1,
     /// One row per registry provider, in registry (id) order; empty when the registry is blocked.
     pub pacing: Vec<ProviderPacing>,
+    /// Preserve daemon modes even for providers without a registry row.
+    pub persisted_modes: BTreeMap<String, PacingMode>,
     /// Always true: modes are written through the daemon (`POST /v1/providers/pacing-mode`) and read back from it, so
     /// every surface (Web, Desktop, dispatch) sees the same value.
     pub overrides_persisted: bool,
@@ -976,7 +980,7 @@ pub struct ProvidersPacingView {
     pub effective_verified: bool,
 }
 
-/// Parse a `provider_pacing_modes` object (`{ provider_id: "normal"|"catch_up"|"burn"|"hold" }`); ids and modes that
+/// Parse a `provider_pacing_modes` object. IDs and modes that
 /// are not valid are skipped.
 pub fn modes_from_value(value: &Value) -> BTreeMap<String, PacingMode> {
     value
@@ -1004,7 +1008,18 @@ pub fn pacing_view(registry: ProviderRegistryEnvelopeV1, persisted: &BTreeMap<St
             .values()
             .map(|p| {
                 let configured = configured_mode(p);
-                let mode = persisted.get(&p.id).copied().unwrap_or(configured);
+                // The daemon checks every alias, including keys absent from the registry.
+                let aliases: &[&str] = match p.id.as_str() {
+                    "claude" | "anthropic" => &["claude", "anthropic"],
+                    "codex" | "openai" => &["codex", "openai"],
+                    "gemini" | "agy" | "antigravity" => &["gemini", "agy", "antigravity"],
+                    _ => &[],
+                };
+                let mode = if aliases.iter().any(|&id| persisted.get(id) == Some(&PacingMode::Hold)) {
+                    PacingMode::Hold
+                } else {
+                    persisted.get(&p.id).copied().unwrap_or(configured)
+                };
                 ProviderPacing {
                     provider_id: p.id.clone(),
                     configured_mode: configured,
@@ -1018,7 +1033,7 @@ pub fn pacing_view(registry: ProviderRegistryEnvelopeV1, persisted: &BTreeMap<St
     } else {
         Vec::new()
     };
-    ProvidersPacingView { registry, pacing, overrides_persisted: true, effective_verified: true }
+    ProvidersPacingView { registry, pacing, persisted_modes: persisted.clone(), overrides_persisted: true, effective_verified: true }
 }
 
 // ---------------------------------------------------------------------------------------------- tests
@@ -1316,6 +1331,19 @@ mod tests {
     }
 
     #[test]
+    fn unregistered_alias_hold_wins_over_registered_auto() {
+        let registry = validate_providers(&doc_example(), &no_env, Some(SOURCE_PRESENT));
+        assert!(!registry.providers.contains_key("claude"));
+        assert!(!registry.providers.contains_key("openai") && !registry.providers.contains_key("codex"));
+        let orphan = pacing_view(registry.clone(), &BTreeMap::from([("openai".into(), PacingMode::Hold)]));
+        assert_eq!(orphan.persisted_modes.get("openai"), Some(&PacingMode::Hold));
+        let modes = modes_from_config(&json!({"provider_pacing_modes": {"claude": "hold", "anthropic": "auto"}}));
+        let view = pacing_view(registry, &modes);
+        let row = view.pacing.iter().find(|p| p.provider_id == "anthropic").unwrap();
+        assert_eq!(row.mode, PacingMode::Hold);
+    }
+
+    #[test]
     fn configured_modes_and_persisted_modes() {
         let mut cfg = doc_example();
         cfg["providers"]["anthropic"]["enabled"] = json!(false);
@@ -1358,9 +1386,9 @@ mod tests {
 
     #[test]
     fn pacing_modes_serialize_snake_case() {
-        let modes = [PacingMode::Normal, PacingMode::CatchUp, PacingMode::Burn, PacingMode::Hold];
-        assert_eq!(serde_json::to_value(modes).unwrap(), json!(["normal", "catch_up", "burn", "hold"]));
-        assert_eq!(serde_json::from_value::<PacingMode>(json!("catch_up")).unwrap(), PacingMode::CatchUp);
+        let modes = [PacingMode::Auto, PacingMode::Normal, PacingMode::CatchUp, PacingMode::Slow, PacingMode::Burn, PacingMode::Hold, PacingMode::NeverHold, PacingMode::NeverHoldSlow];
+        assert_eq!(serde_json::to_value(modes).unwrap(), json!(["auto", "normal", "catch_up", "slow", "burn", "hold", "never_hold", "never_hold_slow"]));
+        assert_eq!(serde_json::from_value::<[PacingMode; 8]>(json!(["auto", "normal", "catch_up", "slow", "burn", "hold", "never_hold", "never_hold_slow"])).unwrap(), modes);
         assert!(serde_json::from_value::<PacingMode>(json!("turbo")).is_err());
     }
 

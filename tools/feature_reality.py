@@ -1,52 +1,45 @@
 """Static wiring evidence for the feature catalog. No host state or network access."""
 from collections import Counter
+from functools import cache
 import json
 from pathlib import Path
 import re
 
+from tools import catalog_wiring
+from tools.daemon_routes import ROUTE, code, rust
+from tools import feature_reality_callers
 from tools import generate_architecture_map as atlas
+from tools.tauri_calls import invocations
 from tools.settings_bindings import has_binding, script_controls
+from tools.wiring_ratchet import (
+    DEBT_BASELINE,
+    check_base_debt,
+    check_shrink_only,
+    check_wiring,
+    wiring_debt,
+)
 
 ROOT, CRATES = atlas.ROOT, atlas.CRATES
 DAEMON = CRATES / "fw-daemon/src"
 MANIFEST = ROOT / "docs/feature_reality_manifest.json"
 LIVE, BUILT, PARTIAL, DEAD = STATUSES = (
     "Live & Wired", "Built / Unwired", "Partially Wired / Drifted", "Dead / Legacy")
-ROUTE = r"/(?:api|v1)/[a-z0-9_/-]+"
+HOOK_SURFACE = "Hook modes"
+LOOP_SURFACE = "Curated loops"
 
 
-def code(text):
-    # Anchor comment starts so string literals such as image/* cannot swallow scripts.
-    return re.sub(r"(?ms)(?<!\S)(?:/\*.*?\*/|//[^\n]*)", "", text)
-
-
-def rust(path):
-    source = atlas.production(path)
-    # Some crates put test-only functions or differently named test modules inline.
-    source = re.sub(r"(?ms)^#\[cfg\(test\)\]\s*(?:#\[[^\n]+\]\s*)*(?:pub )?(?:fn|mod) \w+[^\n]*?\{.*?^}",
-                    "", source)
-    return code(source)
+def routing_source():
+    return atlas.routing_source(lambda name: rust(DAEMON / f"{name}.rs"))
 
 
 def handlers():
-    """Require a dispatch arm, not just a path declared in a route module."""
-    http = rust(DAEMON / "http.rs")
-    dispatch = http.split("fn resource(", 1)[1].split("\n}", 1)[0]
-    paths = set(re.findall(f'"({ROUTE})"', dispatch))
-    keys = set(re.findall(r"\b[A-Z][A-Z_0-9]+\b", dispatch))
-    if "auth::respond(" in http:
-        auth = rust(DAEMON / "http/auth.rs")
-        for key, alias in re.findall(r"(AUTH_\w+) as (\w+)", auth):
-            if re.search(rf"\b{alias} =>", auth):
-                keys.add(key)
-    for file in DAEMON.glob("*.rs"):
-        for key, path in re.findall(r'const (\w+):\s*&str\s*=\s*"(' + ROUTE + ')"', rust(file)):
-            if key in keys:
-                paths.add(path)
-    # User cores dispatch through a suffix parser outside the atlas literal inventory.
-    if "cores::suffix(p)" in dispatch:
-        paths.update(re.findall(r'strip_prefix\("(' + ROUTE + r')"\)', rust(DAEMON / "cores.rs")))
-    return paths
+    """Use the same mounted path templates as the architecture map."""
+    return {path for _, path in atlas.route_operations()}
+
+
+def request_keys(paths):
+    """Callers prove a dynamic prefix, not every possible action or method."""
+    return {path.partition("{")[0] for path in paths}
 
 
 # Match a request argument, including query strings, format! and dynamic item prefixes.
@@ -61,13 +54,14 @@ def requests(source):
     if "/v1/" not in source and "/api/" not in source:
         return set()
     paths = set(re.findall(CALL + LITERAL, source))
+    paths.update(feature_reality_callers.deadline_callers(source))
     arguments = set(re.findall(CALL + r"&?([\w.]+)", source))
     arguments.update(re.findall(r"\b(?:path|route):\s*(\w+)", source))
     declarations = re.findall(r"\b(?:const|let(?: mut)?)\s+(\w+)(?::\s*&str)?\s*=\s*"
                               r"(?:format!\()?" + LITERAL, source)
     arguments.update(re.findall(r'"(?:GET|POST|PATCH|DELETE|PUT) \{(\w+)\} HTTP/', source))
     paths.update(path for key, path in re.findall(r"(\w+):\s*" + LITERAL, source)
-                 if "IE.api." + key in arguments)
+                 if "IE.api." + key in arguments or "CFG.api." + key in arguments)
     # Rust clients also pass route fields and method/path tuples to their transport.
     if re.search(r"\b(?:loopback_request|loopback_exchange|client\.request|daemon_request)\(", source):
         paths.update(re.findall(r'\broute:\s*(?:format!\()?' + LITERAL, source))
@@ -87,6 +81,20 @@ def requests(source):
 
 def web_requests(script):
     paths = requests(script)
+    # Trace actual request arguments through the web client's generated route map.
+    # Neither importing the module nor mentioning a route in a label is a call.
+    if re.search(r'const\s*{\s*V1_ROUTES\s*}\s*=\s*await import\("\./assets/generated/v1-routes\.js"\)', script):
+        exports = atlas.read(ROOT / "web/assets/generated/v1-routes.js")
+        routes = dict(re.findall(r'^  (\w+): "(' + ROUTE + ')",$', exports, re.M))
+        for key in re.findall(CALL + r"V1_ROUTES\.(\w+)(?=\s*[,)+])", script):
+            if key in routes:
+                paths.add(routes[key])
+        # Substituting an encoded ID proves use of the item prefix, not a static route.
+        items = dict(re.findall(r'^  (\w+): "(' + ROUTE + r')\{id\}/[a-z0-9_-]+",$', exports, re.M))
+        replace_id = r'V1_ROUTES\.(\w+)\.replace\("\{id\}",\s*encodeURIComponent\(\w+\)\)(?=\s*[,)])'
+        for key in re.findall(CALL + replace_id, script):
+            if key in items:
+                paths.add(items[key])
     # Resolve the page's local request helpers within their own script. A
     # suffix argument is evidence only when the helper passes it to fetch.
     for match in re.finditer(r"function request\(([^)]*)\)\s*\{", script):
@@ -111,6 +119,15 @@ def native_callers():
                 yield rust(path)
 
 
+def migrated_aliases(registry, registered, called):
+    """Only retire unused compatibility paths with a verified live replacement."""
+    return {
+        row["path"]: row["alias_of"] for row in registry["routes"]
+        if row.get("successor_live", True) and row["path"] in registered
+        and row["path"] not in called and row["alias_of"] in registered and row["alias_of"] in called
+    }
+
+
 def family_status(routes, registered, called):
     wired = set(routes) & registered & called
     if not wired:
@@ -120,9 +137,16 @@ def family_status(routes, registered, called):
 
 def mounted(entry):
     """Follow relative runtime imports, checking component use at each JSX edge."""
-    entry = entry.resolve()
-    pending, seen = [entry], {}
-    while pending:
+    entry, pending, seen, deferred = entry.resolve(), [entry.resolve()], {}, []
+    while pending or deferred:
+        if not pending:
+            ready = [t for t, ns in deferred if t not in seen and any(
+                re.search(rf"<{re.escape(n)}(?=[\s/>])", s) for n in ns for s in seen.values())]
+            if not ready:
+                break
+            pending.extend(ready)
+            deferred = [(t, ns) for t, ns in deferred if t not in ready]
+            continue
         path = pending.pop()
         if path in seen:
             continue
@@ -132,33 +156,45 @@ def mounted(entry):
                 r"""["'](\.[\w./-]+)["']""", source):
             names, relative = match.groups()
             base = (path.parent / relative).resolve()
-            target = next((file for file in (base.with_suffix(".tsx"), base.with_suffix(".ts"),
-                                             base / "index.ts", base / "index.tsx") if file.is_file()), None)
-            if not target or not target.is_relative_to(entry.parent) or "__tests__" in target.parts:
+            exts = (".tsx", ".ts", ".jsx", ".js")
+            stem = base.with_suffix("") if base.suffix in exts else base
+            target = next((f for p in (stem, base / "index") for e in exts if (f := Path(f"{p}{e}")).is_file()), None)
+            if not target or not target.is_relative_to(entry.parent) or "__tests__" in target.parts or ({"test", "spec"} & set(target.stem.split("."))):
                 continue
-            if {"test", "spec"} & set(target.stem.split(".")):
-                continue
-            if target.suffix == ".tsx":
+            if target.suffix in (".tsx", ".jsx"):
                 if match[0].startswith("export"):
-                    # An index can re-export unused siblings. Require JSX in an importer.
                     if not any(re.search(rf"<{target.stem}(?=[\s/>])", text) for text in seen.values()):
+                        deferred.append((target, [target.stem]))
                         continue
                     pending.append(target)
                     continue
                 if names:
-                    local = [part.strip().split()[-1] for part in names.strip("{} \n").split(",")
-                             if part.strip() and not part.strip().startswith("type ")]
-                    haystacks = (source,)
+                    local, haystacks = [p.strip().split()[-1] for p in names.strip("{} \n").split(",") if p.strip() and not p.strip().startswith("type ")], (source,)
                 else:
-                    prefix = source[max(0, match.start() - 300):match.start()]
-                    lazy = re.search(r"(export\s+const\s+\{[^;]*?)?Panel:\s*(\w+)[^;]*$", prefix)
-                    local = [lazy[2] if lazy else target.stem]
-                    haystacks = seen.values() if (lazy and lazy[1]) else (source,)
-                if not any(re.search(r"<" + re.escape(name) + r"(?=[\s/>])", text)
-                           for name in local for text in haystacks):
+                    lazy = re.search(r"(export\s+const\s+\{[^;]*?)?Panel:\s*(\w+)[^;]*$", source[max(0, match.start() - 300):match.start()])
+                    local, haystacks = [lazy[2] if lazy else target.stem], (seen.values() if (lazy and lazy[1]) else (source,))
+                if not any(re.search(r"<" + re.escape(n) + r"(?=[\s/>])", t) for n in local for t in haystacks):
+                    if not names and lazy and lazy[1]:
+                        deferred.append((target, local))
                     continue
             pending.append(target)
     return seen
+
+
+def tauri_commands(directory, graph):
+    defined, registered = set(), set()
+    for path in directory.rglob("*.rs"):
+        source = rust(path)
+        defined.update(re.findall(
+            r"#\[tauri::command(?:\([^]]*\))?\]\s*(?:#\[[^]]+\]\s*)*"
+            r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)", source))
+        for block in re.findall(r"\bgenerate_handler!\s*\[([^]]*)\]", source):
+            registered.update(re.findall(r"(\w+)\s*(?=,|$)", block))
+    called = set().union(*(invocations(source) for source in graph.values()))
+    # A definition keeps its inventory slot even if a caller lacks registration.
+    return {name: PARTIAL if name not in defined else
+            LIVE if name in registered and name in called else BUILT
+            for name in sorted(defined | called)}
 
 
 def desktop(views, panels, graph):
@@ -184,8 +220,12 @@ def web_tabs(tabs, script, page):
 
 def web_scripts(page):
     scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", page, re.S)
-    scripts.extend(atlas.read(ROOT / "web" / path) for path in
-                   re.findall(r'<script\b[^>]*src="(assets/(?:[\w-]+/)*[\w.-]+\.js)"', page))
+    for path in atlas.web_assets(page):
+        source = atlas.read(ROOT / "web" / path)
+        # Resolve the generated module relative to the script that imports it.
+        if Path(path).parent == Path("assets"):
+            source = source.replace('import("./generated/v1-routes.js")', 'import("./assets/generated/v1-routes.js")')
+        scripts.append(source)
     return [code(block) for block in scripts]
 
 
@@ -208,7 +248,12 @@ def settings_status(settings, page, script, endpoints, bindings):
     for i, label in enumerate(sorted(settings, key=settings.get)):
         start = starts[i] - 1
         end = starts[i + 1] - 1 if i + 1 < len(starts) else len(lines)
-        block = re.split(r"</?script\b", "\n".join(lines[start:end]), maxsplit=1)[0]
+        previous = lines[start - 1] if start else ""
+        generated = dict(atlas.asset_settings(lines[start])).get(label)
+        if generated:
+            previous, block = generated
+        else:
+            block = re.split(r"</?script\b", "\n".join(lines[start:end]), maxsplit=1)[0]
         block = re.sub(r"<!--.*?-->", "", block, flags=re.S)
         if label in bindings:
             control, event, route = bindings[label]
@@ -219,7 +264,7 @@ def settings_status(settings, page, script, endpoints, bindings):
                         r"""(?:setting-group|sheet-backdrop)(?:\s|["'])""")
             block = re.split(boundary, block, maxsplit=1)[0]
             actions = re.findall(r"""on(?:click|change|input)=(["'])(.*?)\1""", block)
-            wired = has_binding(block, bound, lines[start - 1] if start else "") or any(
+            wired = has_binding(block, bound, previous) or any(
                 requests(action) & endpoints for _, action in actions)
         result[label] = LIVE if wired else BUILT
     return result
@@ -244,7 +289,7 @@ def mcp(modules):
                 selected = re.search(rf'"{name}"[^=]*=>\s*\{{?\s*{module}::', registry)
             else:
                 keys = [f'"{name}"', *(k for k, v in constants if v == name)]
-                selected = any(re.search(rf"(?<!\w){key}\s*=>|\bname == {key}", handler) for key in keys)
+                selected = any(re.search(rf'(?<!\w){key}(?:\s*\|\s*(?:\w+|"\w+"))*\s*=>|\bname == {key}', handler) for key in keys)
                 # Worktree removal is the validated third branch after list and create.
                 if name == "worktree_remove":
                     selected = 'client.request("DELETE", &format!("/v1/worktrees/' in handler
@@ -265,34 +310,40 @@ def cli(commands):
     return result
 
 
+def _proof(surface, page, scripts, rows, read):
+    if scripts is None:
+        page = atlas.read(ROOT / "web/index.html")
+        scripts = web_scripts(page)
+
+    @cache
+    def daemon(module):
+        return read(DAEMON / f"{module}.rs")
+
+    if surface == HOOK_SURFACE:
+        @cache
+        def hook(module):
+            path = CRATES / f"fw-hooks/src/{module}.rs"
+            return read(path) if path.is_file() else ""
+
+        installer = read(CRATES / "fw-cli/src/hooks.rs")
+        gaps, drift = catalog_wiring.hooks(hook, installer, daemon, page, scripts, cli(["hooks"])["hooks"] == LIVE)
+    else:
+        gaps, drift = catalog_wiring.loops(daemon, page, scripts)
+    grouped = {}
+    for name, reasons in gaps.items():
+        if reasons:
+            grouped.setdefault(tuple(reasons), []).append(name)
+    for reasons, names in grouped.items():
+        rows.append([surface, atlas.codes(sorted(names)), "Missing or inconsistent evidence for " + ", ".join(reasons) + "."])
+    return {name: PARTIAL if name in drift else BUILT if reasons else LIVE for name, reasons in gaps.items()}
+
+
 def hooks():
-    folder = CRATES / "fw-hooks/src"
-    modes = rust(folder / "main.rs").split("match module.as_str() {", 1)[1].split("_ =>", 1)[0]
-    guards = dict(re.findall(r'const (\w+): &str = "(\w+)"', rust(folder / "guards.rs")))
-    names = re.findall(r'"(\w+)" =>', modes)
-    names.extend(value for key, value in guards.items() if re.search(rf"\b{key}\b", modes))
-    for module in re.findall(r"(\w+)::MODULE_NAME\s*(?:\||=>)", modes):
-        names.append(re.search(r'const MODULE_NAME: &str = "(\w+)"', rust(folder / f"{module}.rs"))[1])
-    # The shim offers these modes. Registration belongs to an external host.
-    return dict.fromkeys(names, BUILT)
+    return _proof(HOOK_SURFACE, None, None, [], rust)
 
 
 def loops():
-    source = rust(DAEMON / "modular_choices.rs")
-    constants = dict(re.findall(r'const (\w+): &str = "([\w-]+)"', source))
-    for module in re.findall(r"use crate::(\w+)::", source):
-        path = DAEMON / f"{module}.rs"
-        if path.is_file():
-            constants.update(re.findall(r'const (\w+): &str = "([\w-]+)"', rust(path)))
-    catalog = source.split("const LOOP_CATALOG:", 1)[1].split("];", 1)[0]
-    enrolled = "!entry.opted_in" in rust(DAEMON / "schedules/service.rs")
-    result = {}
-    for spec in catalog.split("LoopCatalogSpec {")[1:]:
-        key = re.search(r'id: ("?[\w-]+"?),', spec)[1]
-        name = key.strip('"') if key.startswith('"') else constants[key]
-        enabled = "default_enabled: true" in spec
-        result[name] = (PARTIAL if enrolled else LIVE) if enabled else BUILT
-    return result
+    return _proof(LOOP_SURFACE, None, None, [], rust)
 
 
 def mobile():
@@ -305,6 +356,12 @@ def mobile():
             entry = build.parent / "src" / package.replace(".", "/") / "MainActivity.java"
             launches = 'android.intent.action.MAIN' in xml and '".MainActivity"' in xml
             result[package] = LIVE if launches and entry.is_file() else BUILT
+    ios = ROOT / "ios/FleetWatchApp/Sources"
+    if (ios / "FleetWatchApp.swift").is_file():
+        mounted = all((ios / file).is_file() and token in code(atlas.read(ios / file)) for file, token in (
+            ("FleetWatchApp.swift", "ContentView()"), ("ContentView.swift", "WebView(controller:"),
+            ("WebView.swift", "WKWebView(")))
+        result["iOS WebView shell"] = LIVE if mounted else BUILT
     entry = ROOT / "mobile/src/App.tsx"
     app = code(atlas.read(entry))
     for screen in re.findall(r"""from ['"]\./screens/(\w+)['"]""", app):
@@ -359,28 +416,40 @@ def classify(families, modules, commands, tabs, settings, views, panels):
     for label, (_, _, route) in manifest["bindings"].items():
         if route not in registered:
             raise ValueError(f"Unregistered settings route for {label}: {route}")
-    web = web_calls(page, scripts)
+    web = web_calls(page, scripts) | feature_reality_callers.web_callers(page, scripts)
     called = web.copy()
+    called.update(feature_reality_callers.desktop_callers(graph))
     for source in graph.values():
         called.update(requests(source))
     for source in native_callers():
         called.update(requests(source))
+    client_routes = {key: request_keys(paths) for key, paths in families.items()}
+    registered_keys = request_keys(registered)
+    migrated = migrated_aliases(json.loads(atlas.read(ROOT / "docs/api_sunset.json")), registered_keys, called)
+    # Score a compatibility family through its successors only after every caller has migrated.
+    retired = sorted(key for key, paths in client_routes.items() if paths and paths <= migrated.keys())
+    for key in retired:
+        client_routes[key] = {migrated[path] for path in client_routes[key]}
+    proof_rows = []
     matrix = {
-        "API route families": {key: family_status(paths, registered, called) for key, paths in families.items()},
+        "API route families": {key: family_status(paths, registered_keys, called) for key, paths in client_routes.items()},
         "MCP tools": mcp(modules),
         "CLI commands": cli(commands),
         "Web tabs": web_tabs(tabs, script, page),
         "Settings groups": settings_status(settings, page, scripts, registered & web, manifest["bindings"]),
+        "Tauri commands": tauri_commands(ROOT / "desktop/src-tauri/src", graph),
         **desktop(views, panels, graph),
-        "Hook modes": hooks(),
-        "Curated loops": loops(),
+        HOOK_SURFACE: _proof(HOOK_SURFACE, page, scripts, proof_rows, rust),
+        LOOP_SURFACE: _proof(LOOP_SURFACE, page, scripts, proof_rows, rust),
         "Mobile shells and screens": mobile(),
     }
     mounted_count = sum(s == LIVE for s in matrix["Desktop panels"].values())
-    routes = {route for paths in families.values() for route in paths}
-    signals = (f"Found client requests for **{len(routes & registered & called)} of {len(routes)}** "
-               f"cataloged routes and reachable mounts for **{mounted_count} of {len(panels)}** desktop panels "
-               "before applying behavioral overrides.")
+    routes = request_keys(path for paths in families.values() for path in paths)
+    signals = (f"Found client requests for **{len(routes & registered_keys & called)} of {len(routes)}** "
+               "distinct literals or dynamic prefixes across the full API. "
+               f"**{mounted_count} of {len(panels)}** desktop panels have reachable mounts before behavioral overrides.")
+    if retired:
+        signals += " The scorecard uses registered, called successors for " + ", ".join(retired) + ". The legacy URLs have no callers."
     raw = {surface: items.copy() for surface, items in matrix.items()}
     rows = apply_gaps(matrix, manifest["gaps"], registered, manifest["bindings"])
     changed = sum(status != raw[surface][name] for surface, items in matrix.items()
@@ -388,7 +457,7 @@ def classify(families, modules, commands, tabs, settings, views, panels):
     total = sum(map(len, matrix.values()))
     signals += (f" Static checks determine **{total - changed}** entries. "
                 f"Manifest overrides determine **{changed}** entries.")
-    return matrix, rows, signals
+    return matrix, rows + proof_rows, signals
 
 
 def scorecard(matrix, gaps, signals):
@@ -406,10 +475,14 @@ def scorecard(matrix, gaps, signals):
     return "\n\n".join([
         "## Feature Reality Scorecard & Open Gaps",
         "These counts describe source wiring. Deployment and runtime behavior require separate checks. "
-        "Each surface counts once per inventory. "
-        "API families need dispatch and a client request for every literal or prefix. Mixed coverage is partial. "
+        "Each surface counts once per inventory. Tauri commands need registration and a reachable "
+        "literal call (including known bridges). Caller-only names indicate drift. "
+        "API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. "
         "A settings group needs a bound control, which can act locally. Dynamic calls can be missed. "
-        "Built includes external hooks and opt-in features. "
+        "Hook modes need shim dispatch, compatible CLI events, matching config consumption, "
+        "an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved "
+        "Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler "
+        "that collects due work and executes prompts. Record-only dispatch cannot qualify. "
         "Legacy includes duplicate controls and aliases that may still serve callers.",
         signals,
         atlas.table(["Surface", *STATUSES, "Total"], counts),
@@ -418,7 +491,8 @@ def scorecard(matrix, gaps, signals):
         "</details>",
         "### Open gaps",
         "The [classifier](../tools/feature_reality.py) checks client requests, command and tool dispatch, "
-        "control bindings, app mounts and loop defaults. Review the [manifest](feature_reality_manifest.json) "
+        "control bindings and app mounts. [Hook and loop checks](../tools/catalog_wiring.py) report "
+        "missing links per item. Review the [manifest](feature_reality_manifest.json) "
         "when controls change or a behavioral gap closes. Each override requires a registered route or "
         "an exact source excerpt. Remove the override after verifying the fix.",
         atlas.table(["Surface", "Affected entries", "Evidence and follow-up"], gaps),

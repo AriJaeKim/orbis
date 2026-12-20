@@ -10,17 +10,25 @@
 #![forbid(unsafe_code)]
 
 mod auto_clear;
+mod cancel_intent;
 mod clear;
+mod continuation_gate;
 mod dedup;
+mod delegate_lineage;
 mod delegates;
 pub(crate) mod project_assignment;
 mod handoff;
 mod log_io;
+mod listing;
+mod verified_log;
 mod model;
 mod restart;
+mod restart_lineage;
+mod scheduled;
 mod store;
 mod tail;
 mod validation;
+pub(crate) use validation::validate_title;
 mod wake;
 
 #[cfg(test)]
@@ -31,8 +39,10 @@ pub use dedup::{
 };
 pub(crate) use auto_clear::PendingClear;
 pub(crate) use handoff::redact_portable;
+pub(crate) use model::CancelIntent;
+pub(crate) use listing::ThreadMetadata;
 pub use model::{
-    CreateThreadRequest, DelegateRun, DelegateState, MAIN_CONSOLE_MODEL, MAIN_CONSOLE_PROVIDER,
+    CreateThreadRequest, DelegateLineage, DelegateRun, DelegateState, MAIN_CONSOLE_MODEL, MAIN_CONSOLE_PROVIDER,
     MAIN_CONSOLE_ROLE, MAIN_CONSOLE_THREAD_ID, MAIN_CONSOLE_THREAD_TITLE,
     MAIN_ORCHESTRATOR_PROVIDER, MAX_CLEAR_EVENTS, MAX_CLEAR_EVENTS_FILE_BYTES,
     MAX_DELEGATE_FILE_BYTES, MAX_ID_LEN, MAX_MESSAGE_CONTENT_BYTES, MAX_MESSAGE_METADATA_BYTES,
@@ -41,6 +51,10 @@ pub use model::{
     PROJECT_FEED_MODEL, PROJECT_FEED_ROLE, SETTLED_PREVIEW_MAX_CHARS, STORE_SCHEMA_VERSION,
     StoreError, TAIL_SEEK_CHUNK_BYTES, ThreadClearEvent, ThreadMessage, ThreadPatch, ThreadRecord,
     ThreadTailPage, VALID_MESSAGE_ROLES, is_main_console, is_main_console_id,
+};
+pub use scheduled::{
+    SCHEDULED_WORK_ROLE, ensure_scheduled_work_thread, is_reserved_scheduled_id,
+    scheduled_work_thread_id,
 };
 pub use store::ThreadStore;
 pub(crate) use validation::generate_id;
@@ -54,11 +68,13 @@ pub use wake::{
 };
 
 // Re-exports used internally by `restart.rs` (via `use super::*;`) and test submodules.
-use crate::storage::{atomic, ensure_dir_no_reparse, read, verify_dir_no_reparse};
+use crate::storage::{atomic, read};
 use chrono::{DateTime, Utc};
 #[cfg(test)]
 use model::ThreadPreferences;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+#[cfg(test)]
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::path::PathBuf;

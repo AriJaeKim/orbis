@@ -16,7 +16,7 @@ const MAX_ERROR_SNIPPET_BYTES: usize = 512;
 pub enum NativeHarnessError {
     /// Target URL, model, env-var name, or request parameters failed validation.
     InvalidConfig(String),
-    /// Requested model is explicitly forbidden by policy (e.g., `gemini-4-carbon`).
+    /// Requested model is explicitly forbidden by policy.
     ForbiddenModel(String),
     /// Required API key was missing or empty in the configured [`SecretProvider`].
     MissingSecret { env_var: String },
@@ -63,6 +63,13 @@ impl fmt::Display for NativeHarnessError {
 }
 
 impl std::error::Error for NativeHarnessError {}
+
+impl NativeHarnessError {
+    /// Only connect_candidates_with_deadline emits this prefix, before any request bytes.
+    pub(crate) fn connect_failed(&self) -> bool {
+        matches!(self, Self::TransportIo(msg) if msg.starts_with("failed to connect to "))
+    }
+}
 
 const MAX_ERROR_IDENTIFIER_BYTES: usize = 64;
 

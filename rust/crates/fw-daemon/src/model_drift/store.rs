@@ -193,6 +193,12 @@ impl fmt::Debug for ModelDriftStore {
 }
 
 impl ModelDriftStore {
+    pub(super) fn canary_guard_enabled(&self) -> Result<bool, DriftError> {
+        crate::toggles::ToggleStore::new(self.state_dir()).load()
+            .map(|state| state.safety_guardrails.mutation_and_drift_canaries)
+            .map_err(|_| DriftError::StoreUnavailable)
+    }
+
     /// Store with the fail-closed [`UnconfiguredCanaryRunner`].
     #[must_use]
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
@@ -367,7 +373,7 @@ impl ModelDriftStore {
                 entry.canary_failed = false;
             }
             entry.refresh(&assessment);
-            let plan = if passive_only {
+            let plan = if passive_only || (cfg.canaries_enabled && !self.canary_guard_enabled()?) {
                 Err(CanarySkip::Disabled)
             } else {
                 plan_canary(entry, &mut file.canary_budgets, &cfg, &key, now_ms)

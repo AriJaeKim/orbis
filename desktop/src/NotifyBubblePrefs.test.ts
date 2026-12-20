@@ -1,13 +1,9 @@
 // @vitest-environment jsdom
-import { beforeAll, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
+import { asset, html } from "./webDashboardFixture";
 
 const key = "fw.notifyBubblePrefs.v1";
-let html: string;
-beforeAll(async () => {
-  const moduleName = "node:fs";
-  const fs = await import(/* @vite-ignore */ moduleName);
-  html = fs.readFileSync("../web/index.html", "utf8");
-});
+const prefs = asset("notify_bubble_prefs");
 
 function mount(saved = "{}", blocked = false) {
   const document = window.document.implementation.createHTMLDocument();
@@ -26,11 +22,11 @@ function mount(saved = "{}", blocked = false) {
     FW_PROJECTS_API: { list: () => [{ id: "p", name: "Custom", threads: [{ id: "linked" }] }] },
   });
   function run(id: string) {
-    const source = html.split(`<script id="${id}">`)[1]?.split("</script>")[0];
+    const source = id === "fwNotifyBubblePrefs" ? prefs : html.split(`<script id="${id}">`)[1]?.split("</script>")[0];
     if (!source) throw new Error("Missing script " + id);
     new Function("window", "document", "localStorage", "setTimeout", source)(app, document, localStorage, vi.fn());
   }
-  const settings = html.match(/<div class="setting-group" id="fwReplySettings">[\s\S]*?<!-- End reply settings -->/);
+  const settings = html.match(/<div class="setting-group" id="fwReplySettings"[^>]*>[\s\S]*?<!-- End reply settings -->/);
   document.body.innerHTML = (settings?.[0] || "") + '<div id="project"></div>';
   run("fwNotifyBubblePrefs");
   return { app, document, run, ui: Reflect.get(app, "fwReplySettings"), saved: () => saved, resolve: Reflect.get(app, "resolveNotifyBubblePolicy") };
@@ -93,7 +89,7 @@ it("keeps edits for this session when storage throws and ignores invalid saved d
 function chat(saved: string) {
   const page = mount(saved);
   const { app, document, run } = page;
-  const notifyMessageBubble = vi.fn(() => true);
+  const notifyMessageBubble = vi.fn((_payload: string) => true);
   Object.assign(app, {
     __fwActiveChatThreadId: "other",
     __fwAllThreads: [{ id: "t", title: "Thread", project_id: "p" }],
@@ -254,7 +250,7 @@ it("consolidates automatic replies into the single main-console bubble while kee
     expect(payload.title).toBe("Main Console");
   }
   document.getElementById("orchMessageBubble")!.click();
-  const manualPayload = JSON.parse(notifyMessageBubble.mock.calls.at(-1)![0]);
+  const manualPayload = JSON.parse(notifyMessageBubble.mock.calls[notifyMessageBubble.mock.calls.length - 1][0]);
   expect(manualPayload.manual).toBe(true);
   expect(manualPayload.threadId).toBe("other");
 });

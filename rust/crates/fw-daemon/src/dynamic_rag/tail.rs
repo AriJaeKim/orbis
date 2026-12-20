@@ -4,8 +4,71 @@ use super::{
 };
 use crate::native_harness::{ChatMessage, ChatRole};
 use fw_core::{redact::scrub_for_export, secrets};
+use std::collections::HashSet;
 
 pub(super) const TAIL_OVERHEAD: usize = RAG_TAIL_MARKER_BEGIN.len() + RAG_TAIL_MARKER_END.len() + 1;
+
+/// Normalize a hit snippet for pre-limit deduplication (trim, collapse whitespace, lowercase).
+pub(super) fn normalize_snippet_key(snippet: &str) -> String {
+    snippet
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_probe_stats_snippet(normalized: &str) -> bool {
+    let mut parts = normalized.split(' ');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none()
+        && first
+            .strip_prefix("lines=")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        && second
+            .strip_prefix("est_tokens=")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn dedup_key(
+    source: &str,
+    kind: &str,
+    path_or_id: &str,
+    snippet: &str,
+    metadata_only: bool,
+) -> String {
+    if !metadata_only {
+        let normalized = normalize_snippet_key(snippet);
+        if !normalized.is_empty() && !is_probe_stats_snippet(&normalized) {
+            return format!("snippet:{normalized}");
+        }
+    }
+    format!(
+        "meta:{}\0{}\0{}",
+        source.trim().to_lowercase(),
+        kind.trim().to_lowercase(),
+        path_or_id.trim()
+    )
+}
+
+/// Deduplicate hits in place by normalized snippet (or metadata identity when snippet-less),
+/// preserving original rank order before hit limits are applied.
+pub(super) fn dedup_hits(hits: &mut Vec<RagHitItem>, metadata_only: bool) {
+    let mut seen = HashSet::new();
+    hits.retain(|hit| {
+        seen.insert(dedup_key(
+            &hit.source,
+            &hit.kind,
+            &hit.path_or_id,
+            &hit.snippet,
+            metadata_only,
+        ))
+    });
+}
 
 pub(super) fn format_hits_for_tail(
     engine: RagEngineKind,
@@ -17,12 +80,17 @@ pub(super) fn format_hits_for_tail(
     let body_cap = max_bytes
         .min(MAX_RAG_INJECT_BYTES)
         .saturating_sub(TAIL_OVERHEAD);
+    let hit_limit = max_hits.max(1);
     let mut out = String::new();
     out.push_str(&format!("engine={}\n", engine.as_str()));
     let mut sources = Vec::new();
+    let mut seen = HashSet::new();
     let mut count = 0usize;
 
-    for hit in hits.iter().take(max_hits.max(1)) {
+    for hit in hits {
+        if count >= hit_limit {
+            break;
+        }
         let src = sanitize_single_line(&hit.source);
         let loc = sanitize_single_line(&hit.path_or_id);
         let kind = sanitize_single_line(&hit.kind);
@@ -33,6 +101,9 @@ pub(super) fn format_hits_for_tail(
             let redacted = secrets::redact_string(&scrubbed);
             truncate_utf8_bytes(redacted.trim(), MAX_SNIPPET_BYTES_PER_HIT).to_owned()
         };
+        if !seen.insert(dedup_key(&src, &kind, &loc, &snippet_raw, metadata_only)) {
+            continue;
+        }
         let score = if hit.score.is_finite() {
             hit.score
         } else {
@@ -150,4 +221,67 @@ pub fn attach_rag_context_to_messages(
         attach_rag_context_to_user_tail(&last_user.content, rag_context_body, max_inject_bytes);
     last_user.content = updated;
     injected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(path: &str, snippet: &str, score: f64) -> RagHitItem {
+        RagHitItem {
+            source: "docs".into(),
+            path_or_id: path.into(),
+            kind: "chunk".into(),
+            score,
+            snippet: snippet.into(),
+        }
+    }
+
+    #[test]
+    fn format_hits_deduplicates_normalized_snippets_before_hit_limit() {
+        let hits = vec![
+            hit("docs/a.md", "  Hybrid   RAG\nResilience ", 0.95),
+            hit("docs/a_copy.md", "hybrid rag resilience", 0.90),
+            hit("docs/b.md", "Distinct second snippet", 0.85),
+            hit("docs/c.md", "Third snippet beyond limit", 0.80),
+        ];
+        let (body, count, sources) =
+            format_hits_for_tail(RagEngineKind::Hybrid, &hits, 2, false, MAX_RAG_INJECT_BYTES);
+        assert_eq!(count, 2);
+        assert!(body.contains("docs/a.md"));
+        assert!(!body.contains("docs/a_copy.md"));
+        assert!(body.contains("docs/b.md"));
+        assert!(!body.contains("docs/c.md"));
+        assert_eq!(sources, vec!["docs:docs/a.md", "docs:docs/b.md"]);
+    }
+
+    #[test]
+    fn format_hits_preserves_distinct_files_for_probe_stats_and_metadata_only() {
+        let probe_hits = vec![
+            hit("src/a.rs", "lines=10 est_tokens=40", 1.0),
+            hit("src/a.rs", "lines=10 est_tokens=40", 0.9),
+            hit("src/b.rs", "lines=10 est_tokens=40", 0.8),
+        ];
+        let (body, count, _) = format_hits_for_tail(
+            RagEngineKind::SymbolAst,
+            &probe_hits,
+            2,
+            false,
+            MAX_RAG_INJECT_BYTES,
+        );
+        assert_eq!(count, 2);
+        assert!(body.contains("src/a.rs"));
+        assert!(body.contains("src/b.rs"));
+
+        let (meta_body, meta_count, _) = format_hits_for_tail(
+            RagEngineKind::Hybrid,
+            &probe_hits,
+            2,
+            true,
+            MAX_RAG_INJECT_BYTES,
+        );
+        assert_eq!(meta_count, 2);
+        assert!(meta_body.contains("src/a.rs"));
+        assert!(meta_body.contains("src/b.rs"));
+    }
 }

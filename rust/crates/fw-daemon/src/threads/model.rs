@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+use fw_contract::delegation_contract::{
+    CapabilityGrant, ExecutionRole, MAX_DELEGATION_DEPTH, ResultReceipt, TaskPacket,
+};
 use crate::context_policy::ContextPolicy;
 use serde::{Deserialize, Serialize};
 use std::{fmt, io};
@@ -37,11 +40,10 @@ pub const MAIN_CONSOLE_THREAD_ID: &str = "main-console";
 pub const MAIN_CONSOLE_THREAD_TITLE: &str = "Main Console";
 /// Thread `role` marking the Main Console (pinned first, never deletable or archivable).
 pub const MAIN_CONSOLE_ROLE: &str = "main";
-/// Harness target recorded on the auto-created Main Console thread: the daemon's real
-/// default target, so default-config sends never hit `unknown_target`.
-pub const MAIN_CONSOLE_PROVIDER: &str = crate::harness_api::DEFAULT_HARNESS_TARGET;
-/// Harness model recorded on the auto-created Main Console thread (the default target's model).
-pub const MAIN_CONSOLE_MODEL: &str = crate::native_harness::DEFAULT_BONSAI_MODEL;
+/// Leave routing open until dispatch chooses a concrete target.
+pub const MAIN_CONSOLE_PROVIDER: &str = "auto";
+/// Auto is a valid nonempty model identifier.
+pub const MAIN_CONSOLE_MODEL: &str = "auto";
 
 /// True when `id` names the permanent Main Console thread.
 pub fn is_main_console_id(id: &str) -> bool {
@@ -86,6 +88,8 @@ pub enum DelegateState {
     Starting,
     Working,
     Completed,
+    Blocked,
+    NoChange,
     Failed,
     Cancelled,
 }
@@ -96,23 +100,31 @@ impl DelegateState {
             Self::Starting => "starting",
             Self::Working => "working",
             Self::Completed => "completed",
+            Self::Blocked => "blocked",
+            Self::NoChange => "no_change",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
         }
     }
 
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+        !matches!(self, Self::Starting | Self::Working)
+    }
+
+    pub(crate) fn succeeded(self) -> bool {
+        matches!(self, Self::Completed | Self::NoChange)
+    }
+
+    /// A blocked worker delivered a report even though the task did not succeed.
+    pub(crate) fn has_reply(self) -> bool {
+        self.succeeded() || self == Self::Blocked
     }
 
     pub fn can_transition_to(self, next: Self) -> bool {
         match self {
-            Self::Starting => matches!(
-                next,
-                Self::Working | Self::Completed | Self::Failed | Self::Cancelled
-            ),
-            Self::Working => matches!(next, Self::Completed | Self::Failed | Self::Cancelled),
-            Self::Completed | Self::Failed | Self::Cancelled => false,
+            Self::Starting => next == Self::Working || next.is_terminal(),
+            Self::Working => next.is_terminal(),
+            Self::Completed | Self::Blocked | Self::NoChange | Self::Failed | Self::Cancelled => false,
         }
     }
 }
@@ -165,6 +177,8 @@ pub struct ThreadRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub starred: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
@@ -194,6 +208,7 @@ impl ThreadRecord {
 pub struct ThreadPatch {
     pub title: Option<String>,
     pub pinned: Option<bool>,
+    pub settled: Option<bool>,
     pub starred: Option<bool>,
     pub archived: Option<bool>,
 }
@@ -233,9 +248,53 @@ pub struct DelegateRun {
     pub state: DelegateState,
     #[serde(default)]
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_continuation: Option<crate::restart_continuation::ContinuationPlan>,
+    /// Server-assigned role. A delegated run is always a worker; the field is
+    /// stored so that a restart or rename can never turn it into an orchestrator.
+    #[serde(default)]
+    pub execution_role: ExecutionRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<String>,
+    /// Records written before lineage existed are direct orchestrator children.
+    #[serde(default = "legacy_delegation_depth")]
+    pub delegation_depth: u8,
+    #[serde(default)]
+    pub capability_grant: CapabilityGrant,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_packet: Option<TaskPacket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_receipt: Option<ResultReceipt>,
+    /// Digest of the original keyed prompt, retained beyond journal expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_fingerprint: Option<String>,
+}
+
+/// Depth given to delegate records stored before lineage was tracked. Every
+/// such record was started by the orchestrator, so it sits at the depth limit
+/// and may not delegate further.
+pub(crate) const fn legacy_delegation_depth() -> u8 {
+    MAX_DELEGATION_DEPTH
+}
+
+/// Verified lineage attached to a delegate when it is created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegateLineage {
+    pub prompt_fingerprint: Option<String>,
+    pub seat_id: Option<String>,
+    /// `None` uses the new run's id as the root task.
+    pub root_task_id: Option<String>,
+    pub parent_run_id: Option<String>,
+    pub delegation_depth: u8,
+    pub capability_grant: CapabilityGrant,
+    pub task_packet: Option<TaskPacket>,
 }
 
 /// Bounded tail page of a thread loaded via reverse-EOF chunked seeking (`#48522`, `#48472`, `#48483`).
@@ -391,9 +450,20 @@ pub(super) struct StoredClearEvents {
     pub(super) clear_events: Vec<ThreadClearEvent>,
 }
 
+/// Durable request to cancel a delegate, written before any process is signalled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelIntent {
+    pub cancel_requested_at: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct StoredDelegate {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) pending_delivery: bool,
+    // Envelope-level so binaries without the field still read the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cancel_intent: Option<CancelIntent>,
     pub(super) schema_version: u8,
     pub(super) delegate: DelegateRun,
 }

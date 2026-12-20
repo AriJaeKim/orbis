@@ -73,3 +73,15 @@ test("delegate previews unwrap string results before truncation and preserve oth
     assert.equal(ctx.collectOrchestratorOutputItems()[0].text, summary);
   }
 });
+
+test("a T3 child already listed as a delegate contributes one navigable live run", () => {
+  const ctx = setup();
+  ctx.collectRunningItems = () => [{ thread_id: "t3:child", title: "Child" }];
+  ctx.threads = [{ id: "child", openRun: true }, { id: "child", openRun: true }];
+  vm.runInContext("t3Snapshot = threads; refreshT3Views()", ctx);
+  assert.equal(ctx.collectLiveRuns().runningItems.length, 1);
+  const [header, child] = ctx.streamEl.children[0].children;
+  assert.equal(header.textContent, "Running now (1)");
+  child.click();
+  assert.equal(ctx.opened.tid, "t3:child");
+});

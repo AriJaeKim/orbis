@@ -17,11 +17,12 @@ function extractBlock(source, signature, endMarker) {
 
 test("finishedClip redacts credentials before clipping (DCA1 P1)", () => {
   const redactFn = extractBlock(html, "  function redactAgentPreview(value) {", "\n  }");
-  const clipFn = extractBlock(html, "  const finishedClip = (value) => {", "\n  };");
+  const clipFn = extractBlock(html, "  function feedText(value) {", "\n  const outputClip =");
+  const finished = clipFn.slice(0, clipFn.lastIndexOf("\n"));
   const ctx = {};
   vm.createContext(ctx);
   vm.runInContext(
-    `const FINISHED_PREVIEW_CHARS = 400;\n${redactFn}\n${clipFn}\nthis.finishedClip = finishedClip;`,
+    `const FINISHED_PREVIEW_CHARS = 400;\n${redactFn}\n${finished}\nthis.finishedClip = finishedClip;`,
     ctx
   );
 

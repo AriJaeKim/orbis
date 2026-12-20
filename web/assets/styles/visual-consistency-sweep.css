@@ -309,3 +309,97 @@ dialog[open] {
     justify-content: center;
   }
 }
+
+/* Keep variable-length names readable even in a narrow pane on a wide screen. */
+#fwShBody .setting-row, #fwShBody .setting-row > *,
+#fwSafetyHooksLivePanel :is(.panel-head,.panel-title,.fw-head-right,.setting-desc),
+#fleetWorktreesList :is(.tag,div), .orch-t3-meta, .fw-chats-thread-meta,
+.fw-proj-card-top > *, .fw-proj-chip, .fw-proj-row-title, .fw-proj-name,
+#fwW4SafetyRules .setting-group, #tokenEconomicsBody .tok-subsec {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  height: auto;
+  box-sizing: border-box;
+}
+#fwShBody .setting-row > .setting-desc { flex: 1 1 14rem; user-select: text; line-height: 1.45; }
+#fwShBody .sh-actions, #fwSafetyHooksLivePanel :is(.panel-head,.panel-title,.fw-head-right),
+.fw-proj-card-top, .fw-proj-sec-head, .fw-chats-thread-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+}
+#fwShBody .sh-actions { margin-inline-start: auto; align-items: center; }
+#fwShBody .mini-btn.sh-danger { border: 1px solid currentColor !important; color: var(--status-danger) !important; }
+#fwShBody .sh-actions button { min-height: 2rem; }
+#fleetWorktreesList .tag { white-space: normal !important; user-select: text; }
+#tokenEconomicsBody .tok-subsec { overflow-x: auto; }
+#tokenEconomicsBody .tok-table :is(td,th):first-child { overflow-wrap: anywhere; }
+#tokenEconomicsBody :is(.tok-table th,.tok-section-title) { opacity: 1; }
+html body #toast { z-index: 11000; white-space: normal; overflow-wrap: anywhere; max-height: 45dvh; overflow-y: auto; }
+html body #fwSidebarMainTabs { flex-wrap: wrap !important; height: auto !important; overflow: visible !important; }
+html body #fwSidebarMainTabs .fw-chats-sb-tab { min-width: 0; flex-wrap: wrap; height: auto !important; }
+#fwChatsSidebar { container: chats / inline-size; }
+@container chats (max-width: 310px) {
+  #fwSidebarMainTabs .worker-suffix { display: none; }
+  html body #fwSidebarMainTabs .fw-chats-sb-tab { padding-inline: .25rem !important; }
+}
+
+/* The composer and disclosure share the available chat column. */
+html body #tab-overview .fw-chats-main.has-docked-orch > #orchPage.is-docked-main {
+  flex: 1 1 0% !important;
+  height: auto !important;
+  min-height: 0 !important;
+}
+html body #tab-overview .fw-chats-main > #newAdvancedOverview {
+  order: 1;
+  flex: 0 0 auto;
+  margin: 0 !important;
+  max-height: 35dvh;
+  overflow-y: auto;
+  width: 100%;
+  box-sizing: border-box;
+}
+#newAdvancedOverview > summary { cursor: pointer; padding-block: .5rem; }
+#newAdvancedOverview[open] > summary { position: sticky; top: 0; background: var(--bg-card); z-index: 1; }
+
+:root {
+  --status-good: #6ee7b7;
+  --status-warning: #fcd34d;
+  --status-info: #7dd3fc;
+  --status-danger: #ffabb2;
+}
+:root[data-theme="light"] {
+  --status-good: #105638;
+  --status-warning: #693b00;
+  --status-info: #104878;
+  --status-danger: #8c1726;
+}
+html body .orch-t3-pill.is-ok, html body #demoBrandBadge.is-live {
+  color: var(--status-good);
+  background: rgba(16,185,129,.14);
+}
+html body .orch-t3-pill.is-warn, html body #demoBrandBadge.is-warn {
+  color: var(--status-warning);
+  background: rgba(245,158,11,.14);
+}
+html body #demoBrandBadge.is-err { color: var(--status-danger); background: rgba(230,65,80,.12); }
+html body .orch-t3-pill.is-acc { color: var(--status-info); }
+html body #demoBrandBadge::before { background: currentColor; }
+html body #orchPage.is-docked-main .orch-subtitle, html body .orch-t3-meta {
+  opacity: 1 !important;
+  color: var(--ink-2) !important;
+}
+html body :is(input,textarea,select,button,summary,[tabindex],[role="button"]):focus-visible,
+html body #chatsRagSearchInput:focus-visible, html body #fwCmdInput:focus-visible {
+  outline: 2px solid var(--ink, CanvasText) !important;
+  outline-offset: 2px !important;
+}
+
+dialog:is(#fwCmdPalette,#fwModePickerBackdrop) {
+  width: 100%; height: 100%; max-height: 100dvh; max-width: 100%;
+  box-sizing: border-box; border: 0; margin: 0; color: inherit;
+}
+dialog:is(#fwCmdPalette,#fwModePickerBackdrop)::backdrop { background: transparent; }
+dialog:is(#fwCmdPalette,#fwModePickerBackdrop):not([open]) { display: none !important; }

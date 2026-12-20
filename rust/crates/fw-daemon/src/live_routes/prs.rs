@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 /// Maximum byte size read for `<daemon_dir>/open_prs_cache.json` or `gh pr list` stdout (1 MiB).
 pub const MAX_PR_CACHE_BYTES: usize = MIB_BYTES;
-/// Cache TTL for live PR snapshots so `/v1/live` & `/api/live` stay <5ms on the hot path.
+/// Cache TTL for live PR snapshots so `/v1/live` stays <5ms on the hot path.
 pub const PR_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Subprocess timeout for `gh pr list` background refresh.
 const GH_PR_TIMEOUT: Duration = Duration::from_secs(8);
@@ -51,7 +51,7 @@ pub struct OpenPrItem {
     pub url: String,
 }
 
-/// Open PR snapshot projected into `/v1/live` and `/api/live` (`open_prs`).
+/// Open PR snapshot projected into `/v1/live` (`open_prs`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenPrsSnapshot {
     pub ok: bool,
@@ -89,7 +89,7 @@ pub struct MergedPrItem {
     pub url: String,
 }
 
-/// Merged PR snapshot projected into `/v1/live` and `/api/live` (`merged_prs`).
+/// Merged PR snapshot projected into `/v1/live` (`merged_prs`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergedPrsSnapshot {
     pub count: Option<usize>,
@@ -126,7 +126,7 @@ impl PrSnapshots {
     }
 }
 
-/// Injectable backend providing `open_prs` and `merged_prs` snapshots for `/v1/live` & `/api/live`.
+/// Injectable backend providing `open_prs` and `merged_prs` snapshots for `/v1/live`.
 pub trait PrSnapshotBackend: Send + Sync {
     fn pr_snapshot(
         &self,
@@ -260,7 +260,7 @@ struct PrCacheState {
 ///
 /// Reads optional `<daemon_dir>/open_prs_cache.json` (and `merged_prs_cache.json`) fail-closed;
 /// when absent and a [`PrCommandRunner`] is configured, refreshes asynchronously in a single
-/// background thread with a 60s TTL cache so `/v1/live` and `/api/live` stay <5ms on the hot path.
+/// background thread with a 60s TTL cache so `/v1/live` stays <5ms on the hot path.
 #[derive(Clone)]
 pub struct LocalPrSnapshotBackend {
     runner: Option<Arc<dyn PrCommandRunner>>,

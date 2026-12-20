@@ -69,7 +69,7 @@ fn auto_routing_rules_patch_round_trips_and_rejects_invalid_updates() {
     }));
     let saved = route(
         "PATCH",
-        "/api/toggles",
+        "/v1/toggles",
         Some(json!({"auto_routing_rules": rules})),
     );
     assert_eq!(saved.status, 200);
@@ -144,7 +144,7 @@ fn default_schedule_provider_and_model_legacy_load_set_clear_and_routes() {
     assert_eq!(loaded.default_schedule_provider, None);
     assert_eq!(loaded.default_schedule_model, None);
 
-    for path in [TOGGLES_PATH, "/api/toggles"] {
+    for path in [TOGGLES_PATH, "/v1/toggles"] {
         let get_resp = route_with_toggles(
             &req_bytes("GET", path, &hdr, b""),
             &snap,
@@ -177,8 +177,8 @@ fn default_schedule_provider_and_model_legacy_load_set_clear_and_routes() {
         "claude-opus-5-5"
     );
 
-    // Exposed via both GET /v1/toggles and GET /api/toggles, and persisted on disk.
-    for path in [TOGGLES_PATH, "/api/toggles"] {
+    // Exposed via GET /v1/toggles, and persisted on disk.
+    for path in [TOGGLES_PATH, "/v1/toggles"] {
         let get_resp = route_with_toggles(
             &req_bytes("GET", path, &hdr, b""),
             &snap,
@@ -205,7 +205,7 @@ fn default_schedule_provider_and_model_legacy_load_set_clear_and_routes() {
     let keep_payload = br#"{"auto_clear":true}"#;
     let keep_hdr = format!("{hdr}Content-Length: {}\r\n", keep_payload.len());
     let keep_resp = route_with_toggles(
-        &req_bytes("PATCH", "/api/toggles", &keep_hdr, keep_payload),
+        &req_bytes("PATCH", "/v1/toggles", &keep_hdr, keep_payload),
         &snap,
         Some(&store),
         Some(&tok),
@@ -224,7 +224,7 @@ fn default_schedule_provider_and_model_legacy_load_set_clear_and_routes() {
     let clear_payload = br#"{"default_schedule_provider":"","default_schedule_model":""}"#;
     let clear_hdr = format!("{hdr}Content-Length: {}\r\n", clear_payload.len());
     let clear_resp = route_with_toggles(
-        &req_bytes("PATCH", "/api/toggles", &clear_hdr, clear_payload),
+        &req_bytes("PATCH", "/v1/toggles", &clear_hdr, clear_payload),
         &snap,
         Some(&store),
         Some(&tok),
@@ -279,7 +279,7 @@ fn default_schedule_settings_reject_oversized_and_invalid_strings() {
             serde_json::to_vec(&json!({ "default_schedule_provider": bad_provider })).unwrap();
         let req_hdr = format!("{hdr}Content-Length: {}\r\n", payload.len());
         let resp = route_with_toggles(
-            &req_bytes("PATCH", "/api/toggles", &req_hdr, &payload),
+            &req_bytes("PATCH", "/v1/toggles", &req_hdr, &payload),
             &snap,
             Some(&store),
             Some(&tok),
@@ -307,7 +307,7 @@ fn default_schedule_settings_reject_oversized_and_invalid_strings() {
         let payload = serde_json::to_vec(&json!({ "default_schedule_model": bad_model })).unwrap();
         let req_hdr = format!("{hdr}Content-Length: {}\r\n", payload.len());
         let resp = route_with_toggles(
-            &req_bytes("PATCH", "/api/toggles", &req_hdr, &payload),
+            &req_bytes("PATCH", "/v1/toggles", &req_hdr, &payload),
             &snap,
             Some(&store),
             Some(&tok),

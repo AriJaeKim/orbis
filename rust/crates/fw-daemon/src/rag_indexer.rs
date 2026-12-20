@@ -43,7 +43,7 @@ const AUTO_SYNC_THREAD_NAME: &str = "rag-auto-sync";
 pub(crate) const MAX_CONFIG_BODY_BYTES: usize = 256;
 /// `config.json` file name inside the skill directory (the daemon's persistent configuration).
 const CONFIG_FILE: &str = "config.json";
-const MAX_FILE: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_FILE: usize = 4 * 1024 * 1024;
 const MAX_BYTES: usize = 512 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
 const MAX_SYMBOLS: usize = 500_000;
@@ -87,6 +87,7 @@ impl AutoStatus {
 }
 #[derive(Default)]
 struct Job {
+    projects_pending: bool,
     id: u64,
     running: bool,
     error: Option<&'static str>,
@@ -241,6 +242,9 @@ fn persist_config(skill_dir: &Path, interval: Option<Duration>) -> Result<(), &'
 }
 
 /// Starts a detached `rag-sync` worker; the caller holds the job lock and has checked `!running`.
+mod projects;
+pub(crate) use projects::projects_changed;
+
 fn launch(
     job: &mut Job,
     state: &Arc<SyncJob>,
@@ -255,6 +259,15 @@ fn launch(
             let result = std::panic::catch_unwind(|| sync(&path, &store, &state, fw_dir.as_deref()))
                 .unwrap_or(Err("worker_failed"));
             let mut job = state.0.lock().unwrap_or_else(|e| e.into_inner());
+            if job.projects_pending {
+                job.projects_pending = false;
+                if launch(&mut job, &state, path, fw_dir, store).is_ok() {
+                    return;
+                }
+                job.running = false;
+                job.error = Some("worker_unavailable");
+                return;
+            }
             job.running = false;
             match result {
                 Ok(progress) => job.progress = progress,
@@ -587,17 +600,11 @@ fn extract(text: &str, lang: &str, limit: usize) -> rusqlite::Result<Vec<Symbol>
     let mut stack: Vec<(usize, usize)> = Vec::new();
     let mut depth = 0usize;
     let mut lexer = Lexer::default();
-    let mut fence = None;
     let mut last = 0;
     for (i, raw) in text.lines().enumerate() {
         last = i + 1;
-        let md = lang == "markdown";
         let py = lang == "python";
-        let code = if md {
-            raw.to_owned()
-        } else {
-            lexer.code(raw, lang)
-        };
+        let code = lexer.code(raw, lang);
         let line = code.trim();
         if line.len() > 8192 {
             continue;
@@ -606,29 +613,9 @@ fn extract(text: &str, lang: &str, limit: usize) -> rusqlite::Result<Vec<Symbol>
             continue;
         }
         let indent = code.len() - code.trim_start().len();
-        let (level, decl) = if md {
-            if line.starts_with("```") || line.starts_with("~~~") {
-                if fence == Some(line.as_bytes()[0]) {
-                    fence = None;
-                } else if fence.is_none() {
-                    fence = Some(line.as_bytes()[0]);
-                }
-                continue;
-            }
-            if fence.is_some() {
-                continue;
-            }
-            let Some((hash, title)) = line.split_once(char::is_whitespace) else {
-                continue;
-            };
-            if !matches!(hash, "#" | "##" | "###") {
-                continue;
-            }
-            (hash.len(), Some(("heading", title.trim())))
-        } else {
-            (indent, declaration(line, lang))
-        };
-        if md || py {
+        let level = indent;
+        let decl = declaration(line, lang);
+        if py {
             while stack.last().is_some_and(|&(n, _)| level <= n) {
                 let (_, id) = stack.pop().unwrap();
                 out[id].end = i;
@@ -640,12 +627,8 @@ fn extract(text: &str, lang: &str, limit: usize) -> rusqlite::Result<Vec<Symbol>
             if out.len() >= limit {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            let signature = if md {
-                line
-            } else {
-                line.split(['{', ';', '=']).next().unwrap_or(line)
-            };
-            if md || py {
+            let signature = line.split(['{', ';', '=']).next().unwrap_or(line);
+            if py {
                 stack.push((level, out.len()));
             } else if line.contains('{')
                 || (!line.contains([';', '=']) && !matches!(kind, "const" | "type"))
@@ -660,7 +643,7 @@ fn extract(text: &str, lang: &str, limit: usize) -> rusqlite::Result<Vec<Symbol>
                 end: last,
             });
         }
-        if !md && !py {
+        if !py {
             for c in line.chars() {
                 if c == '{' {
                     depth += 1;
@@ -675,7 +658,7 @@ fn extract(text: &str, lang: &str, limit: usize) -> rusqlite::Result<Vec<Symbol>
             }
         }
     }
-    if matches!(lang, "python" | "markdown") {
+    if lang == "python" {
         for (_, id) in stack {
             out[id].end = last;
         }
@@ -683,222 +666,19 @@ fn extract(text: &str, lang: &str, limit: usize) -> rusqlite::Result<Vec<Symbol>
     Ok(out)
 }
 
+pub(crate) mod documents;
+mod markdown;
+#[cfg(test)]
+mod document_tests;
 mod purge;
+use purge::remove;
 
-fn sync(
-    path: &Path,
-    store: &RagPolicyStore,
-    state: &SyncJob,
-    fw_dir: Option<&Path>,
-) -> Result<Progress, &'static str> {
-    let deadline = Instant::now() + SYNC_TIMEOUT;
-    let policy = purge::Policy::load(store)?;
-    let mut progress = Progress::default();
-    let mut entries = 0;
-    let mut bytes = 0;
-    let docs = path.with_file_name("docs.sqlite3");
-    let sync_docs = |repos, removed| {
-        purge::documents(&docs, repos, removed, deadline, &policy, fw_dir)
-    };
-    if path == docs {
-        progress.files_pruned = sync_docs(&Default::default(), &BTreeSet::new())?;
-        return Ok(progress);
-    }
-    let (repos, removed, pending) = crate::rag_rebuild::write_index(path, deadline, "sync_timeout", true, |tx| {
-        let repos = file_policy::registered_roots(tx, "repos")?;
-        let edges: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='edges')",
-            [],
-            |r| r.get(0),
-        )?;
-        if edges {
-            tx.execute_batch("CREATE INDEX IF NOT EXISTS edges_source ON edges(repo,caller_file)")?;
-        }
-        let vectors = purge::capture(tx, "symbols", "repo")?;
-        let mut insert_file = tx.prepare(
-            "INSERT INTO files(repo,file,language,sha,mtime_ns,size,is_test) VALUES(?,?,?,?,?,?,?)",
-        )?;
-        let mut insert = tx.prepare(
-            "INSERT INTO symbols(repo,file,name,qualname,kind,start_line,end_line,signature,is_private,is_test,sha,name_words)
-             VALUES(?1,?2,?3,?3,?4,?5,?6,?7,?8,?9,?10,?3)"
-        )?;
-        let mut project = tx.prepare(
-            "INSERT INTO symbols_fts(rowid,name,signature,doc_summary,path)
-             SELECT id,name_words,signature,doc_summary,file FROM symbols WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?",
-        )?;
-        for (repo, root) in &repos {
-            let allowed = |p: &Path| policy.allows(p, root);
-            let mut old = tx
-                .prepare("SELECT file,sha FROM files WHERE repo COLLATE BINARY=? LIMIT ?")?
-                .query_map(params![repo, (MAX_ENTRIES + 1) as i64], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?
-                .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-            if old.len() > MAX_ENTRIES {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            let mut dirs = Vec::new();
-            if allowed(root)? {
-                storage::verify_dir_no_reparse(root).map_err(io_error)?;
-                if root.try_exists().map_err(io_error)? {
-                    dirs.push(root.to_owned());
-                }
-            }
-            while let Some(dir) = dirs.pop() {
-                storage::verify_dir_no_reparse(&dir).map_err(io_error)?;
-                for entry in fs::read_dir(&dir).map_err(io_error)? {
-                    entries += 1;
-                    if entries > MAX_ENTRIES || Instant::now() >= deadline {
-                        return Err(rusqlite::Error::InvalidQuery);
-                    }
-                    let path = entry.map_err(io_error)?.path();
-                    if !allowed(&path)? {
-                        continue;
-                    }
-                    let meta = fs::symlink_metadata(&path).map_err(io_error)?;
-                    if storage::is_reparse_or_symlink(&meta) {
-                        continue;
-                    }
-                    if meta.is_dir() {
-                        dirs.push(path);
-                        continue;
-                    }
-                    let Some(lang) = language(&path) else {
-                        continue;
-                    };
-                    if !meta.is_file() || meta.len() > MAX_FILE as u64 {
-                        continue;
-                    }
-                    let file = path
-                        .strip_prefix(root)
-                        .unwrap()
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    let data = storage::read(&path, MAX_FILE).map_err(io_error)?;
-                    if !allowed(&path)? || !storage::regular_exists_no_follow(&path).map_err(io_error)?
-                    {
-                        continue;
-                    }
-                    bytes += data.len();
-                    if bytes > MAX_BYTES {
-                        return Err(rusqlite::Error::InvalidQuery);
-                    }
-                    progress.files_scanned += 1;
-                    progress.languages.insert(lang);
-                    state.0.lock().unwrap_or_else(|e| e.into_inner()).progress = progress.clone();
-                    let hash = format!("blake3:{}", blake3::hash(&data).to_hex());
-                    if old.get(&file) == Some(&hash) {
-                        old.remove(&file);
-                        progress.files_skipped_unchanged += 1;
-                        continue;
-                    }
-                    let Ok(text) = std::str::from_utf8(&data) else {
-                        continue;
-                    };
-                    if text.contains('\0') {
-                        continue;
-                    }
-                    if old.remove(&file).is_some() {
-                        remove(tx, repo, &file, edges)?;
-                    }
-                    let symbols = extract(text, lang, MAX_SYMBOLS - progress.symbols_indexed)?;
-                    let test = file.split('/').any(|part| {
-                        matches!(part, "test" | "tests")
-                            || part.starts_with("test_")
-                            || part.contains(".test.")
-                            || part.ends_with("_test.py")
-                    });
-                    let modified = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_nanos() as i64);
-                    insert_file.execute(params![
-                        repo,
-                        file,
-                        lang,
-                        hash,
-                        modified,
-                        data.len() as i64,
-                        test
-                    ])?;
-                    progress.files_updated += 1;
-                    progress.symbols_indexed += symbols.len();
-                    for sym in symbols {
-                        insert.execute(params![
-                            repo,
-                            file,
-                            sym.name,
-                            sym.kind,
-                            sym.start as i64,
-                            sym.end as i64,
-                            sym.signature,
-                            sym.name.starts_with('_'),
-                            test,
-                            hash
-                        ])?;
-                    }
-                    project.execute(params![repo, file])?;
-                }
-            }
-            // Only prune after successfully enumerating this entire repository.
-            for file in old.keys() {
-                let target = root.join(file);
-                // A failed probe aborts enumeration above. Remaining supported
-                // files are absent or excluded, including below redirects.
-                if language(Path::new(file)).is_some()
-                    || !allowed(&target)?
-                    || (Path::new(file).components().all(|c| matches!(c, std::path::Component::Normal(_)))
-                        && storage::verify_parent_no_reparse(&target).is_ok()
-                        && !storage::regular_exists_no_follow(&target).map_err(io_error)?)
-                {
-                    remove(tx, repo, file, edges)?;
-                    progress.files_pruned += 1;
-                }
-            }
-        }
-        let (pruned, removed) = purge::unregistered(tx, edges)?;
-        progress.files_pruned += pruned;
-        let pending = vectors && purge::stage_vectors(tx, "symbols", "repo")?;
-        policy.revalidate()?;
-        Ok((repos, removed, pending))
-    })?;
-    // A separate producer owns docs. Report its failure after finishing the
-    // already committed symbol work, so neither store can roll back the other.
-    let documents = sync_docs(&repos, &removed);
-    if pending {
-        purge::prune_vectors(path, deadline, true, fw_dir)?;
-    }
-    progress.files_pruned += documents?;
-    if !removed.is_empty() {
-        crate::rag_rebuild::write_index(path, deadline, "sync_timeout", true, |tx| {
-            let mut done = tx.prepare("DELETE FROM rag_pending_doc_purge WHERE repo=?")?;
-            for repo in removed {
-                done.execute([repo])?;
-            }
-            Ok(())
-        })?;
-    }
-    Ok(progress)
-}
+mod sweep;
+use sweep::sync;
+pub(crate) use sweep::reindex;
 
 fn io_error(err: std::io::Error) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(err))
-}
-
-fn remove(tx: &Transaction<'_>, repo: &str, file: &str, edges: bool) -> rusqlite::Result<()> {
-    for sql in [
-        "DELETE FROM symbols_fts WHERE rowid IN (SELECT id FROM symbols WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?)",
-        "DELETE FROM symbols WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?",
-        "DELETE FROM files WHERE repo COLLATE BINARY=? AND file COLLATE BINARY=?",
-    ] {
-        tx.prepare(sql)?.execute([repo, file])?;
-    }
-    if edges {
-        tx.prepare("DELETE FROM edges WHERE repo COLLATE BINARY=? AND caller_file COLLATE BINARY=?")?
-            .execute([repo, file])?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -972,11 +752,6 @@ mod tests {
                 "class Box:\n    async def read(self):\n        pass\ndef start(): pass",
                 "Box read start",
             ),
-            (
-                "md",
-                "# Title\n## First step\n### Part\n```md\n# example\n```\n#### deeper",
-                "Title First step Part",
-            ),
         ] {
             let lang = language(Path::new(&format!("source.{ext}"))).unwrap();
             let found = extract(src, lang, 100).unwrap();
@@ -993,7 +768,6 @@ mod tests {
             match ext {
                 "rs" => assert_eq!((found[0].start, found[0].end, found[0].kind), (4, 6, "fn")),
                 "py" => assert_eq!((found[0].end, found[1].end), (3, 3)),
-                "md" => assert_eq!(found[1].end, 7),
                 _ => {}
             }
         }
@@ -1015,7 +789,7 @@ mod tests {
         )
         .unwrap();
         let job = SyncJob::default();
-        let run = || sync(&path, &store, &job, None).unwrap();
+        let run = || sync(&path, &store, &job, Some(store.state_dir())).unwrap();
         fs::write(root.join("one.rs"), "pub fn before() {}").unwrap();
         fs::write(
             root.join("two.py"),
@@ -1075,7 +849,7 @@ mod tests {
             "CREATE UNIQUE INDEX force_failure ON symbols((1)) WHERE name='afters' OR name='safe'",
         )
         .unwrap();
-        assert!(sync(&path, &store, &job, None).is_err());
+        assert!(sync(&path, &store, &job, Some(store.state_dir())).is_err());
         assert_eq!((hits("before"), hits("afters")), (1, 0));
         db.execute_batch("DROP INDEX force_failure").unwrap();
         assert_eq!(run().files_updated, 1);
@@ -1132,6 +906,10 @@ mod tests {
                 store: RagPolicyStore::new(&dir),
                 state: Arc::default(),
             }
+        }
+
+        pub(super) fn symbols_db(&self) -> rusqlite::Connection {
+            rusqlite::Connection::open(&self.path).unwrap()
         }
 
         pub(super) fn sync(&self) -> Result<Progress, &'static str> {
@@ -1202,8 +980,13 @@ mod tests {
         fs::write(fx.root.join("two.py"), "def second(): pass").unwrap();
         fx.wait("new file indexed", |f| f.files() == 2);
         fx.wait_unchanged_tick(2);
-        assert_eq!(fx.skipped(), None);
         worker.shutdown();
+        // A periodic tick can legitimately skip while the previous scan is still running.
+        // Check the skip reason after an uncontended tick with the timer stopped.
+        fx.wait("idle indexer", |f| !f.job().1);
+        fx.tick(Some(10.0));
+        assert_eq!(fx.skipped(), None);
+        fx.wait_unchanged_tick(2);
     }
 
     #[test]

@@ -249,9 +249,11 @@ fn corpus() -> Vec<Chunk> {
     chunks
 }
 
-fn build_symbols(path: &std::path::Path) {
+fn build_symbols(path: &std::path::Path, chunks: &[Chunk]) {
     let conn = Connection::open(path).unwrap();
     conn.execute_batch(SYMBOL_SCHEMA).unwrap();
+    conn.execute_batch("ALTER TABLE symbols ADD COLUMN embed_digest TEXT DEFAULT '';")
+        .unwrap();
     conn.execute(
         "INSERT INTO repos(name, root) VALUES ('orbis', 'orbis')",
         [],
@@ -285,6 +287,20 @@ fn build_symbols(path: &std::path::Path) {
         )
         .unwrap();
     }
+    // The synthetic embedder emits one digest per source file, shared by its symbols.
+    for (i, c) in chunks
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.domain == "symbols")
+    {
+        let updated = conn
+            .execute(
+                "UPDATE symbols SET embed_digest=?1 WHERE repo=?2 AND file=?3",
+                params![digest(i), c.project, c.file],
+            )
+            .unwrap();
+        assert!(updated > 0, "missing symbol fixture for {}", c.file);
+    }
 }
 
 fn build_docs(path: &std::path::Path, chunks: &[Chunk]) {
@@ -298,8 +314,9 @@ fn build_docs(path: &std::path::Path, chunks: &[Chunk]) {
     .unwrap();
     for (i, c) in chunks.iter().enumerate() {
         let id = i as i64 + 1;
-        // Source-file chunks are findable through the symbol index; only prose and config
-        // are full-text indexed, so exact-symbol queries exercise the symbol path.
+        if c.domain != "docs" {
+            continue;
+        }
         conn.execute(
             "INSERT INTO files VALUES (?2, ?1, 4000, 1)",
             params![c.file, c.project],
@@ -310,13 +327,11 @@ fn build_docs(path: &std::path::Path, chunks: &[Chunk]) {
             params![id, c.file, c.body, digest(i), c.project],
         )
         .unwrap();
-        if c.domain == "docs" {
-            conn.execute(
-                "INSERT INTO chunks_fts(rowid,heading,body,path) VALUES (?1,?2,?3,?4)",
-                params![id, c.heading, c.body, c.file],
-            )
-            .unwrap();
-        }
+        conn.execute(
+            "INSERT INTO chunks_fts(rowid,heading,body,path) VALUES (?1,?2,?3,?4)",
+            params![id, c.heading, c.body, c.file],
+        )
+        .unwrap();
     }
 }
 
@@ -469,11 +484,23 @@ struct Fixture {
     provider: Arc<CompactCollectionVectorProvider>,
 }
 
+impl Fixture {
+    fn search(&self, query: &str, project: &str) -> VectorSearch {
+        self.provider.search_until(
+            query,
+            Some(project),
+            false,
+            RECALL_K,
+            Instant::now() + GOLDEN_EVAL_VECTOR_TIMEOUT,
+        )
+    }
+}
+
 fn fixture_with(embedder: Arc<dyn QueryEmbedder>, cross_project: bool) -> Fixture {
     let root = temp_root("golden-rag");
     let chunks = corpus();
     let symbols_db = root.join("symbols.sqlite3");
-    build_symbols(&symbols_db);
+    build_symbols(&symbols_db, &chunks);
     build_docs(&root.join("docs.sqlite3"), &chunks);
     let vectors = root.join("index").join("vectors");
     std::fs::create_dir_all(&vectors).unwrap();
@@ -537,7 +564,9 @@ fn rank_of(hits: &[RagHitItem], file: &str) -> Option<usize> {
 #[test]
 fn golden_queries_hybrid_recall_beats_lexical_without_regressions() {
     let fx = fixture_with(synthetic(), false);
-    let hybrid_retriever = fx.hybrid.with_vector_stage_timeout(GOLDEN_EVAL_VECTOR_TIMEOUT);
+    let hybrid_retriever = fx
+        .hybrid
+        .with_vector_stage_timeout(GOLDEN_EVAL_VECTOR_TIMEOUT);
     let cases = cases();
     assert!(
         cases.len() >= 15,
@@ -626,12 +655,9 @@ fn golden_queries_hybrid_recall_beats_lexical_without_regressions() {
 #[test]
 fn test_and_log_paths_are_demoted_in_vector_ranking() {
     let fx = fixture_with(synthetic(), false);
-    let VectorSearch::Verified { hits, stale: 0 } = fx.provider.search(
-        "which vendor does the scheduler pick",
-        Some(PROJECT),
-        false,
-        RECALL_K,
-    ) else {
+    let VectorSearch::Verified { hits, stale: 0 } =
+        fx.search("which vendor does the scheduler pick", PROJECT)
+    else {
         panic!("vector search should run")
     };
     // Raw cosine puts the decoys first; demotion must put the real document ahead of both.
@@ -644,7 +670,7 @@ fn test_and_log_paths_are_demoted_in_vector_ranking() {
 }
 
 #[test]
-fn project_shards_isolate_vectors_and_cross_project_merge_is_explicit() {
+fn project_shards_isolate_documents_even_with_cross_project_patterns() {
     const QUERY: &str = "quarterly outlook for the sibling effort";
     let vectors: HashMap<String, Vec<f32>> =
         HashMap::from([(QUERY.to_owned(), embed(OTHER_ROADMAP, 0.2))]);
@@ -652,9 +678,7 @@ fn project_shards_isolate_vectors_and_cross_project_merge_is_explicit() {
     let VectorSearch::Verified {
         hits: own,
         stale: 0,
-    } = isolated
-        .provider
-        .search(QUERY, Some(PROJECT), false, RECALL_K)
+    } = isolated.search(QUERY, PROJECT)
     else {
         panic!("project shards exist")
     };
@@ -665,9 +689,7 @@ fn project_shards_isolate_vectors_and_cross_project_merge_is_explicit() {
     let VectorSearch::Verified {
         hits: theirs,
         stale: 0,
-    } = isolated
-        .provider
-        .search(QUERY, Some(OTHER_PROJECT), false, RECALL_K)
+    } = isolated.search(QUERY, OTHER_PROJECT)
     else {
         panic!("other project has its own shard")
     };
@@ -681,22 +703,18 @@ fn project_shards_isolate_vectors_and_cross_project_merge_is_explicit() {
     let VectorSearch::Verified {
         hits: all,
         stale: 0,
-    } = merged
-        .provider
-        .search(QUERY, Some(PROJECT), false, RECALL_K)
+    } = merged.search(QUERY, PROJECT)
     else {
         panic!("cross-project search should run")
     };
-    assert_eq!(rank_of(&all, OTHER_DOC), Some(0), "{all:?}");
+    assert_eq!(rank_of(&all, OTHER_DOC), None, "{all:?}");
     assert!(
         all.len() > 1,
         "cross-project merge also keeps the project's own rows"
     );
 
     assert_eq!(
-        isolated
-            .provider
-            .search(QUERY, Some("ghost"), false, RECALL_K),
+        isolated.search(QUERY, "ghost"),
         VectorSearch::Fallback(VectorFallbackReason::NoCollection)
     );
 }

@@ -248,6 +248,7 @@ impl ThreadStore {
             discard_staged();
             return Err(err.into());
         }
+        self.forget_log(thread_id);
         write_file(&messages_path, &messages_bytes)?;
         if let Err(err) = write_file(&audit_path, &audit_bytes) {
             eprintln!("warning: deferred clear audit publish for thread {thread_id}: {err}");

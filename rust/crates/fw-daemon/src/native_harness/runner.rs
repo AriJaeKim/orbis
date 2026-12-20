@@ -189,6 +189,23 @@ impl NativeHarnessRunner {
         &self,
         request: &NativeChatRequest,
     ) -> Result<NativeChatResponse, NativeHarnessError> {
+        self.complete_until(request, self.deadline()?, &|| false, &mut || {})
+    }
+
+    pub(crate) fn deadline(&self) -> Result<Instant, NativeHarnessError> {
+        Instant::now().checked_add(self.request_timeout).ok_or_else(|| {
+            NativeHarnessError::InvalidConfig("invalid request timeout".into())
+        })
+    }
+
+    /// The caller shares one deadline across all candidates in a loopback dispatch.
+    pub(crate) fn complete_until(
+        &self,
+        request: &NativeChatRequest,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+        handoff: &mut dyn FnMut(),
+    ) -> Result<NativeChatResponse, NativeHarnessError> {
         let endpoint = request
             .target
             .validate_with_allowed_origins(&self.allowed_origins)?;
@@ -235,13 +252,19 @@ impl NativeHarnessRunner {
         })?;
 
         let transport_req = ChatTransportRequest {
-            deadline: Instant::now() + self.request_timeout,
+            deadline: deadline.min(self.deadline()?),
             ..ChatTransportRequest::new(endpoint, body_json, authorization_bearer)
         };
 
+        if cancelled() {
+            return Err(NativeHarnessError::TransportIo("prompt interrupted".into()));
+        }
+        if Instant::now() >= transport_req.deadline {
+            return Err(NativeHarnessError::TransportIo("HTTP request deadline exceeded".into()));
+        }
         let resp = self
             .transport
-            .post_chat_completions(&transport_req)
+            .post_with_handoff(&transport_req, cancelled, handoff)
             .map_err(|err| sanitize_error(err, transport_req.authorization_bearer.as_ref()))?;
 
         // Fail closed on a transport that ignored the byte limit or deadline, before the
@@ -267,9 +290,14 @@ impl NativeHarnessRunner {
             });
         }
 
-        let response =
+        let response = if transport_req.endpoint.is_loopback() && request.tools.is_empty() {
+            super::response::parse_response(&resp.body, request.target.model(), false, true)
+        } else {
             parse_chat_completions_response(&resp.body, request.target.model(), is_openrouter)
-                .map_err(|err| sanitize_error(err, transport_req.authorization_bearer.as_ref()))?;
+        }.map_err(|err| sanitize_error(err, transport_req.authorization_bearer.as_ref()))?;
+        if cancelled() {
+            return Err(NativeHarnessError::TransportIo("prompt interrupted".into()));
+        }
         if let Some((key, snapshot)) = pending
             && let Ok(mut cache) = self.prefixes.lock()
         {

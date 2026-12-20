@@ -1,5 +1,4 @@
-//! Native `/v1/live`, `/v1/providers/test`, and `/v1/rag/{contents,probe}` routes
-//! (with legacy `/api/*` aliases for `:8444` web-UI cutover parity).
+//! Native `/v1/live`, `/v1/providers/test`, and `/v1/rag/{contents,probe}` routes.
 //!
 //! Zero new dependencies, fail-closed on invalid input or missing backends, never reads or echoes
 //! provider secret values or raw RAG chunk text.
@@ -7,7 +6,7 @@
 
 mod backlog_schedules;
 mod coach_stores;
-mod colab;
+pub(crate) mod colab;
 mod fleet_peers;
 mod gate_queue;
 mod hardware;
@@ -23,28 +22,16 @@ mod workspace;
 
 /// Canonical versioned live snapshot route (`GET`/`HEAD`).
 pub const LIVE_PATH: &str = "/v1/live";
-/// Legacy web-UI alias for `/v1/live`.
-pub const LEGACY_LIVE_PATH: &str = "/api/live";
 /// Canonical versioned fleet peers route (`GET`/`HEAD`).
 pub const FLEET_PEERS_PATH: &str = "/v1/fleet/peers";
-/// Legacy web-UI alias for `/v1/fleet/peers`.
-pub const LEGACY_FLEET_PEERS_PATH: &str = "/api/fleet/peers";
 /// Canonical versioned provider connection test route (`POST`).
 pub const PROVIDERS_TEST_PATH: &str = "/v1/providers/test";
-/// Legacy web-UI alias for `/v1/providers/test`.
-pub const LEGACY_PROVIDERS_TEST_PATH: &str = "/api/providers/test";
 /// Canonical versioned provider diagnostic script route (`POST`).
 pub const PROVIDERS_SCRIPT_PATH: &str = "/v1/providers/script";
-/// Legacy web-UI alias for `/v1/providers/script`.
-pub const LEGACY_PROVIDERS_SCRIPT_PATH: &str = "/api/providers/script";
 /// Canonical versioned RAG contents inspection route (`GET`/`HEAD`).
 pub const RAG_CONTENTS_PATH: &str = "/v1/rag/contents";
-/// Legacy web-UI alias for `/v1/rag/contents`.
-pub const LEGACY_RAG_CONTENTS_PATH: &str = "/api/rag/contents";
 /// Canonical versioned RAG probe route (`GET`/`HEAD`).
 pub const RAG_PROBE_PATH: &str = "/v1/rag/probe";
-/// Legacy web-UI alias for `/v1/rag/probe`.
-pub const LEGACY_RAG_PROBE_PATH: &str = "/api/rag/probe";
 
 pub use backlog_schedules::{
     BacklogBranchItem, BacklogReport, BacklogTodoItem, MAX_BACKLOG_FILE_BYTES, MAX_BACKLOG_ITEMS,
@@ -90,6 +77,7 @@ pub use rag::{
     RagContentsReport, RagProbeHit, RagProbeReport, RagSqliteProbeRunner, RagSqliteStats,
     RawRagProbeHit, extract_rag_terms,
 };
+pub(crate) use probes::find_on_path;
 pub(crate) use rag::scrub_rag_probe_field;
 #[allow(unused_imports)]
 pub(crate) use rag_vectors::scan_vector_collections;

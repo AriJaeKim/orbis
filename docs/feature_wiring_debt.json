@@ -1,0 +1,74 @@
+{
+  "API route families": {
+    "Built / Unwired": [
+      "/v1/harness"
+    ],
+    "Partially Wired / Drifted": [
+      "/v1/(root)",
+      "/v1/loops",
+      "/v1/providers",
+      "/v1/schedules"
+    ],
+    "Dead / Legacy": []
+  },
+  "MCP tools": {
+    "Built / Unwired": [],
+    "Partially Wired / Drifted": [],
+    "Dead / Legacy": []
+  },
+  "CLI commands": {
+    "Built / Unwired": [],
+    "Partially Wired / Drifted": [],
+    "Dead / Legacy": []
+  },
+  "Web tabs": {
+    "Built / Unwired": [],
+    "Partially Wired / Drifted": [],
+    "Dead / Legacy": []
+  },
+  "Settings groups": {
+    "Built / Unwired": [],
+    "Partially Wired / Drifted": [
+      "Pro Routing Rules",
+      "Quick Connect",
+      "RAG Engine Type"
+    ],
+    "Dead / Legacy": []
+  },
+  "Tauri commands": {
+    "Built / Unwired": [],
+    "Partially Wired / Drifted": [],
+    "Dead / Legacy": []
+  },
+  "Desktop views": {
+    "Built / Unwired": [
+      "Schedules"
+    ],
+    "Partially Wired / Drifted": [],
+    "Dead / Legacy": []
+  },
+  "Desktop panels": {
+    "Built / Unwired": [],
+    "Partially Wired / Drifted": [
+      "ProPowerPanel"
+    ],
+    "Dead / Legacy": []
+  },
+  "Hook modes": {
+    "Built / Unwired": [],
+    "Partially Wired / Drifted": [],
+    "Dead / Legacy": []
+  },
+  "Curated loops": {
+    "Built / Unwired": [],
+    "Partially Wired / Drifted": [],
+    "Dead / Legacy": []
+  },
+  "Mobile shells and screens": {
+    "Built / Unwired": [
+      "cuw.companion"
+    ],
+    "Partially Wired / Drifted": [],
+    "Dead / Legacy": []
+  }
+}

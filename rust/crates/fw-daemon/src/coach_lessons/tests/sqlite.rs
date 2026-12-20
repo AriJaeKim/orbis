@@ -24,7 +24,7 @@ finally:
 }
 
 #[test]
-fn sqlite_fallback_populates_snapshot_and_http_coach_lessons_when_json_absent() {
+fn sqlite_owns_snapshot_and_http_even_with_competing_json() {
     use crate::http::{BearerToken, LoopbackServer, Snapshot};
     use crate::live_routes::LiveServices;
     use std::{
@@ -67,7 +67,7 @@ INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
 
     let fw_db = fw_dir.join("lessons").join("lessons.sqlite3");
     if create_sqlite_fixture(&fw_db, sql) {
-        // 1) HTTP GET /v1/coach/lessons falls back to fw_dir/lessons/lessons.sqlite3 when JSON/JSONL are absent.
+        // Runtime HTTP reads the intake ledger, including while legacy files exist.
         let secret = "0123456789abcdef0123456789abcdef";
         let token = BearerToken::new(secret).unwrap();
         let status_val = json!({});
@@ -125,7 +125,7 @@ INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
         assert_eq!(fparsed["lessons"].as_array().unwrap().len(), 1);
         assert_eq!(fparsed["lessons"][0]["id"], "L000003");
 
-        // 2) load_snapshot_for_dirs also falls back to skill_dir/lessons/lessons.sqlite3.
+        // Standalone access without a runtime root resolves the skill ledger.
         let skill_db = skill.join("lessons").join("lessons.sqlite3");
         assert!(create_sqlite_fixture(&skill_db, sql));
         let dir_snap = load_snapshot_for_dirs(&daemon, &skill, None).unwrap();
@@ -135,7 +135,7 @@ INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
         assert_eq!(dir_snap.pending_l2_count, Some(1));
         assert_eq!(dir_snap.lessons.len(), 4);
 
-        // 3) JSON store takes precedence over SQLite fallback when present.
+        // A competing JSON snapshot cannot mask SQLite or become writable.
         fs::write(
             daemon.join("coach-lessons.json"),
             serde_json::to_vec(&json!({
@@ -149,16 +149,37 @@ INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
             .unwrap(),
         )
         .unwrap();
-        let json_snap = load_snapshot_for_dirs(&daemon, &skill, None).unwrap();
-        assert_eq!(json_snap.lessons.len(), 1);
-        assert_eq!(json_snap.lessons[0].id, "L900001");
-        fs::remove_file(daemon.join("coach-lessons.json")).unwrap();
+        assert_eq!(
+            load_snapshot_for_dirs(&daemon, &skill, None)
+                .unwrap()
+                .lessons
+                .len(),
+            4
+        );
+        let legacy = daemon.join("coach-lessons.json");
+        assert_eq!(
+            resolve_write_store_path(Some((&daemon, &skill)), Some(&fw_dir), Some(&legacy)),
+            Err(CoachWriteError::UnsupportedStoreFormat)
+        );
+        assert!(exchange("/v1/coach/lessons").contains("L000004"));
+        let live = exchange("/v1/live?refresh=1");
+        let projection: Value =
+            serde_json::from_str(live.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(projection["coach_loop"]["pending_l2_count"], 1);
+        assert!(!projection["coach_loop"].to_string().contains("L900001"));
 
         // 4) Corrupt SQLite store fails closed (Err -> 503 over HTTP).
         fs::write(&skill_db, b"not a sqlite database").unwrap();
         assert!(load_snapshot_for_dirs(&daemon, &skill, None).is_err());
+        assert!(exchange("/v1/coach/lessons").starts_with("HTTP/1.1 200"));
+        fs::write(&fw_db, b"not a sqlite database").unwrap();
         let corrupt_resp = exchange("/v1/coach/lessons");
         assert!(corrupt_resp.starts_with("HTTP/1.1 503"));
+        let live = exchange("/v1/live?refresh=1");
+        let projection: Value =
+            serde_json::from_str(live.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(projection["coach_loop"]["lessons_available"], false);
+        assert!(projection["coach_loop"]["active_count"].is_null());
         fs::remove_dir_all(skill.join("lessons")).unwrap();
     }
 
@@ -359,7 +380,7 @@ fn sqlite_missing_events_table_fails_closed_with_503() {
 
     let fw_db = fw_dir.join("lessons").join("lessons.sqlite3");
     if create_sqlite_fixture(&fw_db, "CREATE TABLE other_table (id INTEGER PRIMARY KEY);") {
-        assert!(load_sqlite_snapshot_in_dir(&fw_dir, None).is_err());
+        assert!(load_canonical_snapshot(None, Some(&fw_dir), None, None).is_err());
         assert!(load_snapshot_from_path(&fw_db, None).is_err());
 
         let secret = "0123456789abcdef0123456789abcdef";

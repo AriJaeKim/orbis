@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{
+    settings_handle::{SettingsHandle, SubsystemRuntimeState},
     storage::{
         atomic, ensure_dir_no_reparse, nonce, read, regular_exists_no_follow, verify_dir_no_reparse,
     },
@@ -832,6 +833,9 @@ pub trait DispatchSink: Send + Sync {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeatureRequestDispatcherStatus {
     pub enabled: bool,
+    /// Settings evaluated at the last worker tick, absent before the first tick.
+    #[serde(default)]
+    pub runtime: Option<SubsystemRuntimeState>,
     pub in_flight: bool,
     pub dispatched_count: u64,
     pub last_tick_at: Option<i64>,
@@ -846,7 +850,7 @@ struct RetryBackoffState {
 
 #[derive(Debug, Default)]
 struct DispatcherInternalState {
-    enabled: bool,
+    runtime: Option<SubsystemRuntimeState>,
     in_flight: bool,
     dispatched_count: u64,
     last_tick_at: Option<i64>,
@@ -878,7 +882,7 @@ fn compute_retry_backoff_ms(attempts: u32) -> i64 {
 /// Bounded auto-dispatcher that drains ready `queued` items from [`FeatureRequestStore`].
 pub struct FeatureRequestDispatcher {
     store: Arc<FeatureRequestStore>,
-    toggles: Option<ToggleStore>,
+    settings: Option<Arc<SettingsHandle>>,
     sink: Arc<dyn DispatchSink>,
     state: Mutex<DispatcherInternalState>,
 }
@@ -890,33 +894,28 @@ impl FeatureRequestDispatcher {
         toggles: Option<ToggleStore>,
         sink: Arc<dyn DispatchSink>,
     ) -> Self {
-        let initial_enabled = toggles
-            .as_ref()
-            .map(|t| t.load().map(|s| s.auto_dispatch_feature_requests).unwrap_or(false))
-            .unwrap_or(true);
         Self {
             store,
-            toggles,
+            settings: toggles.map(SettingsHandle::new),
             sink,
-            state: Mutex::new(DispatcherInternalState {
-                enabled: initial_enabled,
-                ..DispatcherInternalState::default()
-            }),
+            state: Mutex::default(),
         }
     }
 
     /// Return the current dispatcher status snapshot.
     pub fn status(&self) -> FeatureRequestDispatcherStatus {
-        let live_enabled = self
-            .toggles
-            .as_ref()
-            .map(|t| t.load().map(|s| s.auto_dispatch_feature_requests).unwrap_or(false));
+        let enabled = self.settings.as_ref().is_none_or(|settings| {
+            settings
+                .reload()
+                .is_ok_and(|s| s.auto_dispatch_feature_requests())
+        });
         let st = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         FeatureRequestDispatcherStatus {
-            enabled: live_enabled.unwrap_or(st.enabled),
+            runtime: st.runtime.clone(),
+            enabled,
             in_flight: st.in_flight,
             dispatched_count: st.dispatched_count,
             last_tick_at: st.last_tick_at,
@@ -934,36 +933,26 @@ impl FeatureRequestDispatcher {
         st.last_error = Some(msg.into());
     }
 
-    /// Execute one bounded dispatch tick at `now_ms`.
-    ///
+    /// Run one bounded dispatch tick at `now_ms`.
     /// Picks at most one highest-priority `queued` item whose `depends_on` are all `done`
     /// and whose retry backoff has elapsed, transitions it atomically `queued -> dispatched`,
     /// invokes [`DispatchSink::dispatch`], and on transient error rolls it back to `queued`
     /// with bounded exponential retry backoff.
     pub fn tick(&self, now_ms: i64) -> Option<FeatureRequestRecord> {
-        if let Some(ref toggles) = self.toggles {
-            match toggles.load() {
-                Ok(cfg) => {
-                    let mut st = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    st.enabled = cfg.auto_dispatch_feature_requests;
-                    if !cfg.auto_dispatch_feature_requests {
-                        st.last_tick_at = Some(now_ms);
-                        return None;
-                    }
-                }
-                Err(err) => {
-                    let mut st = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    st.enabled = false;
-                    st.last_tick_at = Some(now_ms);
-                    st.last_error = Some(format!("toggle store unavailable: {err}"));
-                    return None;
-                }
+        if let Some(settings) = &self.settings {
+            let (runtime, error) = settings.evaluate_dispatch(now_ms);
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let enabled = runtime.effective;
+            if let Some(err) = error {
+                st.last_error = Some(format!("toggle store unavailable: {err}"));
+            }
+            st.runtime = Some(runtime);
+            if !enabled {
+                st.last_tick_at = Some(now_ms);
+                return None;
             }
         }
 
@@ -972,7 +961,6 @@ impl FeatureRequestDispatcher {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.enabled = true;
             st.backoff_by_id
                 .retain(|_, entry| entry.next_retry_at_ms > now_ms);
             st.backoff_by_id.keys().cloned().collect()
@@ -1167,6 +1155,7 @@ impl Drop for FeatureRequestDispatcherWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings_handle::BlockingReason;
     use crate::storage::tests::{RedirectFixture, temp_root};
     use std::fs;
 
@@ -1685,7 +1674,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatcher_respects_auto_dispatch_toggle_false() {
+    fn settings_handle_dispatcher_respects_auto_dispatch_toggle_false() {
         let dir = temp_root("fw-fr-dispatch-toggle");
         let store = Arc::new(FeatureRequestStore::new(&dir));
         let toggles = ToggleStore::new(&dir);
@@ -1718,6 +1707,10 @@ mod tests {
         assert!(sink.calls().is_empty());
         let status = dispatcher.status();
         assert!(!status.enabled);
+        let runtime = status.runtime.unwrap();
+        assert_eq!(runtime.requested, Some(false));
+        assert!(!runtime.effective);
+        assert_eq!(runtime.persisted_revision, Some(1));
         assert_eq!(status.dispatched_count, 0);
         assert_eq!(
             store.list(None, None).unwrap().items[0].status,
@@ -1737,7 +1730,14 @@ mod tests {
         let dispatched = dispatcher.tick(2_000).expect("dispatched once enabled");
         assert_eq!(dispatched.id, "fr_gated");
         assert_eq!(dispatched.status, FeatureRequestStatus::Dispatched);
-        assert!(dispatcher.status().enabled);
+        let status = dispatcher.status();
+        assert!(status.enabled);
+        let runtime = status.runtime.unwrap();
+        assert_eq!(runtime.requested, Some(true));
+        assert!(runtime.effective);
+        assert_eq!(runtime.persisted_revision, Some(2));
+        assert_eq!(runtime.last_evaluation_at, 2_000);
+        assert_eq!(runtime.blocking_reason, BlockingReason::None);
 
         let _ = fs::remove_dir_all(&dir);
     }

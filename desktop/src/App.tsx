@@ -1,27 +1,27 @@
 import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
-import { api, isLiveTauri, isOfflineError } from "./api";
+import {
+  api, OFFLINE, importAndReloadLicense, importedLicenseSnapshot, isLiveTauri, isOfflineError, keepSamePanels, loadReleasePanels,
+  type LiveReleasePanels, type ReleasePanelsInput, type TokenEconomicsPayload,
+} from "./api";
 import { isBrowserDaemonActive, isBrowserHostedOrigin, probeBrowserDaemon } from "./browserDaemonTransport";
 import { ErrorBanner, OfflineBanner } from "./Banners";
 import {
-  CACHED_SNAPSHOT_REASON, describeCatchingUpStatus, loadCachedSnapshot, saveCachedSnapshot,
+  CACHED_SNAPSHOT_REASON, computeSnapshotAgeLabel, describeCatchingUpStatus, loadCachedSnapshot, saveCachedSnapshot,
 } from "./cachedSnapshot";
 import { CollapsibleCard, GUIDE_CARD_ID, GuideBanner } from "./CollapsibleCard";
-import { SettingsGroup, SettingsPage } from "./SettingsPrimitives";
 import { AddProviderModal } from "./components/add-provider";
 import { NewProjectModal, type CreatedProjectPayload } from "./components/project-create";
+import { firstProjectPayload } from "./components/onboarding/readinessModel";
 import {
   PUBLIC_BRAND_TITLE,
   formatOrchestratorLabel,
   formatPriorityLabel,
   isDefaultUiMode,
 } from "./releaseUx";
-import { AutoTaskRoutingSettings } from "./components/auto-task-routing/AutoTaskRoutingSettings";
 import { BURN_MODE_MODELS_CARD_ID, BurnModeModelsCard } from "./components/burn-mode-models";
 import { COLAB_CONTROLS_CARD_ID, ColabControlsCard } from "./components/colab-controls";
-import { FleetMeshSharingCard } from "./components/FleetMeshSharingCard";
-import { TAILSCALE_PAIRING_CARD_ID, TailscalePairingCard } from "./components/tailscale-qr";
 import { CommandPalette, useCommandPaletteShortcut, type CommandPaletteAction } from "./components/CommandPalette";
-import { DYNAMIC_RAG_CARD_ID, DynamicRagSettingsCard } from "./components/dynamic-rag";
+import { DYNAMIC_RAG_CARD_ID } from "./components/dynamic-rag";
 import {
   applyThemeVarsToElement, loadThemeStudioState, themeTokensToCssVars, type ThemeStudioState,
 } from "./components/theme-studio/themeStudioState";
@@ -30,49 +30,58 @@ import {
   FRESHNESS_LABEL, TRANSPORT_LABEL, connectionStatus, connectionStatusText, createConnectionRuntime,
   type ConnectionSnapshot, type ConnectionStatus, type WakeTrigger,
 } from "./connectionRuntime";
+import { delegateTargets, delegateFields, type DelegateTarget } from "./delegateTargets";
 import { createDelegateDetailCoalescer } from "./delegateDetailCoalescer";
 import {
   LIVE_METERS_UNAVAILABLE_TEXT, LIVE_SNAPSHOT_TEXT, SOURCE_LABEL, cancelDaemonDelegate, changeDaemonThread, connectionOutcome,
   createDaemonDelegate, createDaemonThread, fetchSourcedDashboard, getDaemonDelegate, getDaemonThreadPage,
-  listDaemonDelegates, listDaemonThreads, liveSourceText, metersUnavailable, sourceFromResult, startDaemonEventStream,
-  type DaemonDelegateRun, type DaemonThreadRecord, type DataSource, type ParsedSseEvent, type ThreadChange,
+  listDaemonDelegates, liveSourceText, metersUnavailable, sourceFromResult, startDaemonEventStream,
+  type DaemonDelegateRun, type DaemonThreadPage, type DataSource, type ParsedSseEvent, type ThreadChange,
 } from "./daemonApi";
 import { DEMO_PROVIDERS, DEMO_PROVIDERS_PACING, demoSnapshot } from "./demo";
 import {
   AUTH_LABEL, BURN_LABEL, BURN_POLICIES, HEALTH_LABEL, LICENSE_LABEL, PACE_LABEL,
-  UNAVAILABLE, UNKNOWN, age, barWidth, countdown, errorCode, errorText, millions, paceOf, pct, reasonText,
+  UNAVAILABLE, UNKNOWN, barWidth, countdown, errorCode, errorText, millions, paceOf, pct, reasonText,
 } from "./format";
 import { ModeSwitcher } from "./ModeSwitcher";
 import { NavTabs, panelId, tabId } from "./NavTabs";
-import { LicenseCard as EditionLicenseCard, type LicenseFields, type LicenseSnapshot } from "./components/license";
-import type { OrbisDependencyNode, OrbisFlowSnapshot } from "./components/orbis-flowchart";
-import { TokenEconomicsCard, type TokenEconomicsCardProps } from "./components/token-economics";
+import { type LicenseSnapshot } from "./components/license";
+import { TokenEconomicsCard } from "./components/token-economics";
 import type { SendPromptHandler, StreamEntry } from "./components/orchestrator-page/orchestratorPageModel";
 import {
   DEFAULT_THREAD_MODEL, DEFAULT_THREAD_PROVIDER, INITIAL_DAEMON_WORKSPACE, PROMPTER_CLOSED, PROMPTER_LABEL,
-  applyPromptThreadUpdate,
+  applyPromptThreadUpdate, updateLocalPromptCount, DEFAULT_DAEMON_DEPS,
   promptUpdateMaySelectThread,
   applyAuthoritativeDelegate, applyDaemonLiveEvent, closePrompter, formatDaemonError, triageDaemonError,
   hydrateDaemonDelegatesSnapshot, openPrompter, prompterLive, prompterSendHandler, reconcileThreadsSnapshot,
   prompterStateFromThread, selectViewClosingPrompter, sendPromptToDaemonThread, createStreamSelector,
   togglePrompter, upsertDaemonDelegate, type DaemonWorkspaceState,
 } from "./prompterShell";
+import {
+  AUTOMATIC_OVERLAP_MESSAGES, applyHistoryAppend, applyHistoryPage, applyWorkspaceEvent,
+  coalesceSnapshots, expiredCursor, extendHistory, readWorkspaceSummaries,
+  type WorkspaceHistory,
+} from "./workspaceSnapshots";
+import { DaemonEventStreamClosed } from "./daemonEvents";
 import { ThreadsToggleButton } from "./ThreadsToggleButton";
+import { buildDelegateSwimlanes } from "./timeline/swimlanes";
 import {
   compareThreadsDesc,
+  threadPinRank,
   fromDaemonThreads,
   type ThreadFilter,
   resolveSelectedThreadId,
 } from "./threadsWorkspaceModel";
 import { buildSubagentInspectorTree, countWorkingSubagents } from "./components/subagentTreeAdapter";
+import { isChildLinkId } from "./threadChildLinks";
 import { mapThreadRunStateToSideChatStatus, type SideChatItem } from "./components/orchestrator-page/SideChatsStrip";
 import { ProvidersPacing } from "./ProvidersPacingPanel";
 import { usePersistedDaemonLists } from "./usePersistedDaemonLists";
 import { changePacing } from "./providersPacing";
 import {
   countActiveHooks, getBrowserStorage, loadGuideDismissed, loadMinimizedMap, loadMode, loadOnboardingState,
-  PRO_HOOK_DEFS, saveGuideDismissed, saveMinimizedMap, saveMode, saveOnboardingState, shouldShowOnboarding,
-  toggleMinimizedId, type ExperienceMode, type OnboardingState, type ProOperatorEnvelope,
+  MODE_LABELS, PRO_HOOK_DEFS, saveGuideDismissed, saveMinimizedMap, saveMode, saveOnboardingState,
+  shouldShowOnboarding, toggleMinimizedId, type ExperienceMode, type OnboardingState, type ProOperatorEnvelope,
 } from "./shellState";
 import type {
   BurnPolicy, DashboardSnapshot, LicenseStatus, MeterRow, PacingMode, ProviderConfig, ProvidersPacingView,
@@ -82,16 +91,22 @@ import {
   TimelinePanel, preloadTimeline,
   FleetGraphPanel, preloadGraph,
   ScheduledTasksPanel, preloadSchedules,
+  ImprovementLoops, preloadLoops,
   OrbisFlowchartView, preloadFlowchart,
-  LicenseDiagnosticsPanel, preloadDiagnostics,
-  UpdatesPanel, preloadUpdates,
-  ThemeStudioPanel, preloadThemeStudio,
+  preloadDiagnostics,
+  preloadUpdates,
+  preloadThemeStudio,
   ThreadsWorkspaceDrawer, preloadThreads,
   OrchestratorPage, preloadPrompter,
   OnboardingModal, preloadOnboarding,
   SubagentInspectorDrawer, preloadSubagents,
   PanelWorkbench, preloadWorkbench,
 } from "./lazyPanels";
+import { WorkbenchChatContext } from "./components/live-chat/WorkbenchChatContext";
+import { FleetSettingsView } from "./settings/FleetSettingsView";
+import { ProvidersSettingsSection } from "./settings/ProvidersSettingsSection";
+import { SafetySettingsView } from "./settings/SafetySettingsView";
+import { useCustomThreadLayout, useThreadDensity } from "./threadDensity";
 
 export type View = "overview" | "providers" | "graph" | "flowchart" | "diagnostics" | "updates" | "schedules" | "panels";
 
@@ -101,7 +116,7 @@ const viewPreloaders: Partial<Record<View, () => void>> = {
   flowchart: preloadFlowchart,
   diagnostics: preloadDiagnostics,
   updates: () => { preloadUpdates(); preloadThemeStudio(); },
-  schedules: preloadSchedules,
+  schedules: () => { preloadSchedules(); preloadLoops(); },
   panels: preloadWorkbench,
 };
 
@@ -109,63 +124,7 @@ function preloadView(view: View) {
   viewPreloaders[view]?.();
 }
 
-export interface ThreadPageWindowState {
-  cursor: string | null;
-  hasMore: boolean;
-  loading: boolean;
-}
-
-export type CompletionPageRefresh =
-  | { kind: "clear"; thread: DaemonThreadRecord; pageState: ThreadPageWindowState }
-  | { kind: "merge"; thread: DaemonThreadRecord; pageState: ThreadPageWindowState }
-  | { kind: "gap" };
-
-function threadClearGeneration(thread: DaemonThreadRecord): string {
-  const events = thread.clear_events ?? [];
-  const latest = events[events.length - 1];
-  return latest ? `${latest.handoff_message_id}:${latest.cleared_at}:${latest.cleared_count}` : "";
-}
-
-/** Keep a loaded window when a bounded completion page can be joined to it safely. */
-export function refreshLoadedThreadPage(
-  current: DaemonThreadRecord | undefined,
-  currentPageState: ThreadPageWindowState | undefined,
-  page: { thread: DaemonThreadRecord; older_cursor: string | null; has_more: boolean },
-): CompletionPageRefresh {
-  if (!current || threadClearGeneration(current) !== threadClearGeneration(page.thread)) {
-    return {
-      kind: "clear",
-      thread: page.thread,
-      pageState: { cursor: page.older_cursor, hasMore: page.has_more, loading: false },
-    };
-  }
-
-  const loadedIds = new Set(current.messages.map((message) => message.id));
-  if (!page.thread.messages.some((message) => loadedIds.has(message.id))) return { kind: "gap" };
-
-  const latestById = new Map(page.thread.messages.map((message) => [message.id, message]));
-  const merged: DaemonThreadRecord["messages"] = [];
-  const mergedIds = new Set<string>();
-  for (const message of current.messages) {
-    if (mergedIds.has(message.id)) continue;
-    merged.push(latestById.get(message.id) ?? message);
-    mergedIds.add(message.id);
-  }
-  for (const message of page.thread.messages) {
-    if (!mergedIds.has(message.id)) {
-      merged.push(message);
-      mergedIds.add(message.id);
-    }
-  }
-
-  return {
-    kind: "merge",
-    thread: { ...page.thread, messages: merged },
-    pageState: currentPageState
-      ? { ...currentPageState, loading: false }
-      : { cursor: page.older_cursor, hasMore: page.has_more, loading: false },
-  };
-}
+export { refreshLoadedThreadPage, type ThreadPageWindowState, type CompletionPageRefresh } from "./workspaceSnapshots";
 export const VIEWS: { id: View; label: string }[] = [
   { id: "overview", label: "Overview" },
   { id: "providers", label: "Timeline" },
@@ -176,24 +135,7 @@ export const VIEWS: { id: View; label: string }[] = [
   { id: "schedules", label: "Schedules" },
   { id: "panels", label: "Panels" },
 ];
-/// Live token-economics payload as the card accepts it; `null` until a live source feeds one (renders Unknown).
-export type TokenEconomicsPayload = TokenEconomicsCardProps["payload"];
-
-/// Host-fed data for the release panels. Every field is optional and fails closed when absent:
-/// token economics reads Unknown (never 0), the license reads Perpetual Fallback (never Commercial),
-/// and the flowchart reads "Snapshot unavailable".
-export interface ReleasePanelsInput {
-  tokenEconomics?: TokenEconomicsPayload;
-  license?: LicenseSnapshot | null;
-  orbisSnapshot?: OrbisFlowSnapshot | null;
-  orbisDependencies?: readonly OrbisDependencyNode[];
-}
-
-/// A pasted license has passed only the local screen, not the Rust verifier: it stays "unverified",
-/// so the card can never show Commercial Active from an import alone.
-export function importedLicenseSnapshot(fields: LicenseFields): LicenseSnapshot {
-  return { fields, verification: "unverified" };
-}
+export { importedLicenseSnapshot, type ReleasePanelsInput, type TokenEconomicsPayload } from "./api";
 /// How often the countdowns re-render.
 const TICK_MS = 30_000;
 /// The polite live region that carries the data-source reason.
@@ -254,9 +196,11 @@ export function App(
   } = {},
 ) {
   const [view, setView] = useState<View>(initialView);
-  // A local import only ever records an unverified license; the host's verified snapshot wins when given.
+  // Panels the host leaves out come from the daemon. A pasted license shows as unverified until the daemon has
+  // persisted it and been re-read; the host's snapshot wins when given.
   const [importedLicense, setImportedLicense] = useState<LicenseSnapshot | null>(null);
-  const licenseSnapshot = releasePanels.license ?? importedLicense;
+  const [livePanels, setLivePanels] = useState<LiveReleasePanels>({});
+  const licenseSnapshot = releasePanels.license ?? importedLicense ?? livePanels.license ?? null;
   const [prompter, setPrompter] = useState(PROMPTER_CLOSED);
   const [threadsOpen, setThreadsOpen] = useState(false);
   const [subagentsOpen, setSubagentsOpen] = useState(false);
@@ -275,20 +219,35 @@ export function App(
   delegateDraftsRef.current = delegateDrafts;
   const delegateDraftRevRef = useRef(0);
   const [delegateBusyByThread, setDelegateBusyByThread] = useState<Record<string, number>>({});
-  const [workspace, setWorkspace] = useState<DaemonWorkspaceState>(INITIAL_DAEMON_WORKSPACE);
+  const [history, setHistory] = useState<WorkspaceHistory>({
+    workspace: INITIAL_DAEMON_WORKSPACE, pages: {}, recent: [],
+  });
+  const { workspace, pages: threadPageById } = history;
+  const setWorkspace = useCallback((update: (state: DaemonWorkspaceState) => DaemonWorkspaceState) => {
+    setHistory(prev => ({ ...prev, workspace: update(prev.workspace) }));
+  }, []);
+  const setThreadPageById = useCallback((update: (pages: WorkspaceHistory["pages"]) => WorkspaceHistory["pages"]) => {
+    setHistory(prev => {
+      const pages = update(prev.pages);
+      return pages === prev.pages ? prev : { ...prev, pages };
+    });
+  }, []);
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
   const navigationIntentRef = useRef(0);
-  const [threadPageById, setThreadPageById] = useState<Record<string, ThreadPageWindowState>>({});
-  const threadPageByIdRef = useRef(threadPageById);
-  threadPageByIdRef.current = threadPageById;
-  const [threadRefreshNeeded, setThreadRefreshNeeded] = useState<Record<string, boolean>>({});
   const threadPageGenerationRef = useRef<Record<string, number>>({});
-  const nextThreadPageGeneration = (threadId: string) => {
+  const nextThreadPageGeneration = useCallback((threadId: string) => {
     const generation = (threadPageGenerationRef.current[threadId] ?? 0) + 1;
     threadPageGenerationRef.current[threadId] = generation;
     return generation;
-  };
+  }, []);
+  const clearPageLoading = useCallback((threadId: string, generation: number) => {
+    if (threadPageGenerationRef.current[threadId] !== generation) return;
+    setThreadPageById((prev) => {
+      const state = prev[threadId];
+      return state?.loading ? { ...prev, [threadId]: { ...state, loading: false } } : prev;
+    });
+  }, []);
   const lastEventIdRef = useRef<string | null>(null);
   const delegateSeqRef = useRef(0);
   const [mode, setMode] = useState<ExperienceMode>(() => loadMode());
@@ -375,10 +334,11 @@ export function App(
     `Created project "${project.name}" (${formatPriorityLabel(project.priority, mode)} · Orchestrator: ${formatOrchestratorLabel(project.orchestrator)}).`,
   [mode]);
   // Saves go to fw-daemon (/v1/projects, /v1/providers/custom) and are rehydrated from it, so they survive a restart.
+  const browserDaemonSeen = useRef(false);
   const {
     createdProjects, projectNotice, setProjectNotice, savedProviders, savedProviderNotice, setSavedProviderNotice,
     rehydrate: rehydrateSavedLists, createProject: handleCreateProject, saveProvider: handleSaveProvider,
-  } = usePersistedDaemonLists(describeCreatedProject);
+  } = usePersistedDaemonLists(describeCreatedProject, browserDaemonSeen);
 
   const handleToggleMinimize = useCallback((id: string) => {
     setMinimized((prev) => {
@@ -402,7 +362,9 @@ export function App(
     initialCachedRef.current ? { kind: "snapshot", reason: CACHED_SNAPSHOT_REASON } : null,
   );
   const inFlight = useRef(false);
-  const browserDaemonSeen = useRef(false);
+  const mounted = useRef(false);
+  const earlyWakeUsed = useRef(false);
+  const pacingRevision = useRef(0);
   // Step 13: the single owner of daemon retry state, and its one pending retry timer.
   const connection = useRef(createConnectionRuntime());
   const retryTimer = useRef<number | null>(null);
@@ -410,56 +372,71 @@ export function App(
 
   const runCycle = useCallback(async (trigger: WakeTrigger) => {
     if (inFlight.current) return;
-    let liveHost = isLiveTauri() || isBrowserDaemonActive() || browserDaemonSeen.current;
-    if (!liveHost && isBrowserHostedOrigin() && trigger === "manual") {
-      inFlight.current = true;
-      try {
-        if (await probeBrowserDaemon()) {
-          browserDaemonSeen.current = true;
-          liveHost = true;
-        }
-      } finally {
-        inFlight.current = false;
-      }
-    }
-    const offlineEnv = !liveHost;
-    if (!offlineEnv) {
-      if (connection.current.wake(trigger) === "wait") {
+    const tauri = isLiveTauri();
+    const browser = !tauri && isBrowserHostedOrigin();
+    const tracked = tauri || browser;
+    if (tracked) {
+      // Give a resumed browser one immediate probe without letting focus storms bypass backoff.
+      const resume = browser && (trigger === "online" || trigger === "focus");
+      const early = resume && !earlyWakeUsed.current && connection.current.retryDelayMs() !== null;
+      if (connection.current.wake(early ? "manual" : trigger) === "wait") {
         rearmRetry();
         return;
       }
+      earlyWakeUsed.current = early;
     } else if (trigger !== "manual") {
       return;
     }
     inFlight.current = true;
     setBusy(true);
-    const [sourcedRes, provRes, pacingRes] = await Promise.allSettled([
-      fetchSourcedDashboard(api.liveView, api.dashboard), api.providers(), api.providersPacing(),
-    ]);
+    // A suspended tab may have missed the clock tick that made its last snapshot stale.
+    if (browser) setNow(Date.now());
+    // Revalidate even a cached positive or negative probe. Provider calls require an active browser transport.
+    const reachable = !browser || await probeBrowserDaemon({ force: true });
+    if (!mounted.current) return;
+    if (browser && reachable) browserDaemonSeen.current = true;
+    const offlineEnv = !tracked || (browser && !browserDaemonSeen.current);
+    const unavailable: PromiseRejectedResult = {
+      status: "rejected",
+      reason: offlineEnv ? OFFLINE : { code: "unreachable", message: "The daemon health check failed." },
+    };
+    const readRevision = pacingRevision.current;
+    const [sourcedRes, provRes, pacingRes] = reachable ? await Promise.allSettled([
+      fetchSourcedDashboard(api.liveView, api.dashboard).then((result) => ({
+        ...result, receivedAtMs: result.receivedAtMs ?? Date.now(),
+      })),
+      api.providers(), api.providersPacing(),
+    ]) : [unavailable, unavailable, unavailable] as const;
+    if (!mounted.current) return;
     const dashRes: PromiseSettledResult<DashboardSnapshot> =
       sourcedRes.status === "fulfilled" ? { status: "fulfilled", value: sourcedRes.value.snapshot } : sourcedRes;
-    if (!offlineEnv) {
+    if (tracked) {
       const outcome = connectionOutcome(sourcedRes, Date.now());
-      if (outcome === null) connection.current.cancel();
+      if (outcome === null && browser) connection.current.fail("transient");
+      else if (outcome === null) connection.current.cancel();
       else if (outcome.ok) connection.current.deliver(outcome.dataAsOfMs);
       else connection.current.fail(outcome.kind);
       setConn(connection.current.snapshot());
       rearmRetry();
     }
     const completedAtMs = Date.now();
-    if (
-      sourcedRes.status === "fulfilled" &&
-      sourcedRes.value.source.kind === "live" &&
-      !sourcedRes.value.snapshot.demo
-    ) {
-      saveCachedSnapshot(sourcedRes.value.snapshot, completedAtMs, getBrowserStorage());
-      setCachedSnapshotAtMs(null);
+    // Failed polls retain both the displayed snapshot and its original receipt time.
+    if (sourcedRes.status === "fulfilled") {
+      const { snapshot, source, receivedAtMs } = sourcedRes.value;
+      setCachedSnapshotAtMs(snapshot.demo ? null : receivedAtMs);
+      if (source.kind === "live" && !snapshot.demo) {
+        saveCachedSnapshot(snapshot, receivedAtMs, getBrowserStorage());
+      }
     }
     setSnap((prev) => applyLoadResult(dashRes, prev, () => demoSnapshot(), offlineEnv));
     setSource((prev) => sourceFromResult(sourcedRes, prev, offlineEnv));
     setProviders((prev) => applyLoadResult(provRes, prev, () => DEMO_PROVIDERS, offlineEnv));
-    setPacing((prev) => applyLoadResult(pacingRes, prev, () => DEMO_PROVIDERS_PACING, offlineEnv));
-    setPacingError(null);
+    if (readRevision === pacingRevision.current) {
+      setPacing((prev) => offlineEnv && prev?.offline
+        ? prev
+        : applyLoadResult(pacingRes, prev, () => DEMO_PROVIDERS_PACING, offlineEnv));
+      setPacingError(null);
+    }
     setNow(completedAtMs);
     setBusy(false);
     inFlight.current = false;
@@ -478,17 +455,32 @@ export function App(
     setPendingId(providerId);
     setPacingError(null);
     const change = await changePacing(pacing, providerId, mode, !isLiveTauri() && !isBrowserDaemonActive());
-    setPacing(change.state);
+    // A refresh started before the save settled may still carry the old mode.
+    pacingRevision.current++;
+    if (!change.actionError) setPacing(change.state);
     setPacingError(change.actionError);
     setPendingId(null);
   }, [pacing]);
 
-  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    mounted.current = true;
+    void refresh();
+    return () => { mounted.current = false; };
+  }, [refresh]);
   useEffect(() => {
     if (!isLiveTauri() && !isBrowserHostedOrigin()) return undefined;
+    const refreshTimer = window.setInterval(
+      () => void runCycle("periodic"), connection.current.config.staleThresholdMs / 2,
+    );
     const handlers = WAKE_EVENTS.map((name) => [name, () => void runCycle(name)] as const);
     handlers.forEach(([name, h]) => window.addEventListener(name, h));
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void runCycle("focus");
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      window.clearInterval(refreshTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
       handlers.forEach(([name, h]) => window.removeEventListener(name, h));
       if (retryTimer.current !== null) window.clearTimeout(retryTimer.current);
       retryTimer.current = null;
@@ -499,45 +491,115 @@ export function App(
     const id = window.setInterval(() => setNow(Date.now()), TICK_MS);
     return () => window.clearInterval(id);
   }, []);
+  useEffect(() => { // Re-read the daemon-fed release panels on every tick; the commands are Tauri-only.
+    if (!isLiveTauri()) return undefined;
+    let current = true;
+    void loadReleasePanels(releasePanels).then((next) => { if (current) setLivePanels((prev) => keepSamePanels(prev, next)); });
+    return () => { current = false; };
+  }, [now, releasePanels.tokenEconomics, releasePanels.license, releasePanels.orbisSnapshot]);
 
   const live = prompterLive(source, connStatus);
+  // Lazily mount each composer once, then retain its drafts, files and pending
+  // receipts across navigation. Closing during preparation cancels that send.
+  const visited = useRef({ prompter: false, workbench: false });
+  const composer = useRef({ live, open: prompter.open, generation: 0 });
+  useLayoutEffect(() => {
+    visited.current.prompter ||= prompter.open;
+    visited.current.workbench ||= view === "panels";
+    const previous = composer.current;
+    const stale = previous.live !== live || (previous.open && !prompter.open);
+    composer.current = { live, open: prompter.open, generation: previous.generation + Number(stale) };
+  }, [live, prompter.open, view]);
+  const canSetPacing = isLiveTauri() || live || Boolean(pacing?.offline);
   useEffect(() => { if (live) void rehydrateSavedLists(); }, [live, rehydrateSavedLists]);
-  const defaultProvider = providers?.data?.providers[0]?.meter_source || DEFAULT_THREAD_PROVIDER;
+  const defaultProvider = DEFAULT_THREAD_PROVIDER;
   const defaultModel = DEFAULT_THREAD_MODEL;
 
-  const threadChangeEpoch = useRef(0);
-  const refreshDaemonWorkspace = useCallback(async () => {
-    if ((!isLiveTauri() && !isBrowserDaemonActive()) || !live) return;
-    const snapshotStartSeq = delegateSeqRef.current;
-    const threadSnapshotEpoch = threadChangeEpoch.current;
+  const editsDuringScan = useRef<Set<string> | null>(null);
+  const requestLatest = useRef<(() => Promise<void>) | null>(null);
+  const [snapshotRevision, setSnapshotRevision] = useState(0);
+  const [pageError, setPageError] = useState<string | null>(null);
+  const retrySummaries = useRef<(() => Promise<void>) | null>(null);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [delegateError, setDelegateError] = useState<string | null>(null);
+  const refreshSelectedPage = useCallback(async (id: string, replace = false) => {
+    const generation = nextThreadPageGeneration(id);
+    const current = () => threadPageGenerationRef.current[id] === generation
+      && workspaceRef.current.selectedThreadId === id;
     try {
-      const [threadsList, delegatesList] = await Promise.all([
-        listDaemonThreads(),
-        listDaemonDelegates(),
-      ]);
-      setWorkspace((prev) => {
-        const reconciled = threadSnapshotEpoch === threadChangeEpoch.current
-          ? reconcileThreadsSnapshot(prev, threadsList)
-          : prev;
-        return hydrateDaemonDelegatesSnapshot(
-          { ...reconciled, error: null },
-          delegatesList,
-          snapshotStartSeq,
-        );
-      });
+      const page = await getDaemonThreadPage(id);
+      if (!current()) return;
+      if (page.thread.id !== id) throw new Error("Received a page for a different thread.");
+      setPageError(null);
+      // Invalidate any older request still using the previous cursor.
+      nextThreadPageGeneration(id);
+      setHistory(prev => prev.workspace.selectedThreadId === id ? applyHistoryPage(prev, page, replace) : prev);
     } catch (err) {
-      setWorkspace((prev) => ({
-        ...prev,
-        sseStatus: "fallback",
-        error: formatDaemonError(err, "Unable to reach live daemon threads."),
-      }));
+      if (!current()) return;
+      setThreadPageById(prev => ({ ...prev, [id]: {
+        ...(prev[id] ?? { cursor: null, hasMore: false }), loading: false, refreshNeeded: true,
+      } }));
+      setPageError(formatDaemonError(err, "Failed to load thread."));
     }
-  }, [live]);
+  }, [nextThreadPageGeneration, setThreadPageById]);
+
+  // Scope queued completions to this selection. Leaving and returning to the same
+  // thread must not revive a request from the previous visit.
+  useLayoutEffect(() => {
+    const id = workspace.selectedThreadId;
+    setPageError(null);
+    if (!id || !live || (!isLiveTauri() && !isBrowserDaemonActive())) return;
+    let active = true;
+    requestLatest.current = coalesceSnapshots(() => refreshSelectedPage(id), () => active);
+    return () => {
+      active = false;
+      requestLatest.current = null;
+      clearPageLoading(id, nextThreadPageGeneration(id));
+    };
+  }, [workspace.selectedThreadId, live, refreshSelectedPage, nextThreadPageGeneration, clearPageLoading]);
+
+  // Cold start, explicit selection, archive/delete fallback and replay recovery.
+  useEffect(() => {
+    void requestLatest.current?.();
+  }, [live, workspace.selectedThreadId, snapshotRevision]);
 
   useEffect(() => {
     if ((!isLiveTauri() && !isBrowserDaemonActive()) || !live) return undefined;
-    void refreshDaemonWorkspace();
-    if (!isLiveTauri()) return undefined;
+    let disposed = false;
+    const active = () => !disposed;
+    const refreshThreads = coalesceSnapshots(async () => {
+      const changed = new Set<string>();
+      editsDuringScan.current = changed;
+      const intent = navigationIntentRef.current;
+      const { rows, error } = await readWorkspaceSummaries(active);
+      if (disposed) return;
+      editsDuringScan.current = null;
+      const selected = workspaceRef.current.selectedThreadId;
+      if (selected && intent !== navigationIntentRef.current && !rows.some(row => row.id === selected)) {
+        changed.add(selected);
+      }
+      setWorkspace(prev => reconcileThreadsSnapshot(prev, rows, error === null, changed));
+      setSummaryError(error);
+      setSnapshotRevision(revision => revision + 1);
+    }, active);
+    const refreshDelegates = coalesceSnapshots(async () => {
+      const seq = delegateSeqRef.current;
+      try {
+        const delegates = await listDaemonDelegates();
+        if (disposed) return;
+        setWorkspace(prev => hydrateDaemonDelegatesSnapshot(prev, delegates, seq));
+        setDelegateError(null);
+      } catch (err) {
+        if (!disposed) setDelegateError(formatDaemonError(err, "Unable to load delegates."));
+      }
+    }, active);
+    const refreshDaemonWorkspace = () => {
+      void refreshThreads();
+      void refreshDelegates();
+    };
+    retrySummaries.current = refreshThreads;
+    refreshDaemonWorkspace();
+    if (!isLiveTauri()) return () => { disposed = true; retrySummaries.current = null; };
     const delegateDetails = createDelegateDetailCoalescer({
       fetchDelegate: getDaemonDelegate,
       onDelegate: (d, atSeq) => setWorkspace((prev) => applyAuthoritativeDelegate(prev, d, atSeq)),
@@ -545,135 +607,98 @@ export function App(
     const handle = startDaemonEventStream({
       lastEventId: lastEventIdRef.current,
       onEvent: (parsed: ParsedSseEvent) => {
-        if (parsed.id) lastEventIdRef.current = parsed.id;
+        if (parsed.id || parsed.event.type === "stream_reset" || parsed.event.type === "lagged") {
+          lastEventIdRef.current = parsed.id;
+        }
         if (parsed.event.type === "delegate_state_changed") {
           const eventSeq = ++delegateSeqRef.current;
           setWorkspace((prev) => applyDaemonLiveEvent(prev, parsed.event, parsed.id, eventSeq));
           delegateDetails.request(parsed.event.task_id, eventSeq);
           return;
         }
-        setWorkspace((prev) => applyDaemonLiveEvent(prev, parsed.event, parsed.id));
+        setWorkspace((prev) => applyWorkspaceEvent(prev, parsed));
         if (parsed.event.type === "thread_message_delta" && parsed.event.done) {
           const threadId = parsed.event.thread_id;
-          const generation = nextThreadPageGeneration(threadId);
-          void getDaemonThreadPage(threadId)
-            .then((page) => {
-              if (threadPageGenerationRef.current[threadId] !== generation) return;
-              // A user may start paging while this refresh is in flight. Invalidate that
-              // request now that the refreshed window (and its cursor) is authoritative.
-              nextThreadPageGeneration(threadId);
-              const outcome = refreshLoadedThreadPage(
-                workspaceRef.current.threads[page.thread.id],
-                threadPageByIdRef.current[page.thread.id],
-                page,
-              );
-              if (outcome.kind === "gap") {
-                setThreadPageById((prev) => {
-                  const state = prev[page.thread.id];
-                  return state ? { ...prev, [page.thread.id]: { ...state, loading: false } } : prev;
-                });
-                setThreadRefreshNeeded((pending) => ({ ...pending, [page.thread.id]: true }));
-                return;
-              }
-              setWorkspace((prev) => ({ ...prev, threads: { ...prev.threads, [page.thread.id]: outcome.thread } }));
-              setThreadPageById((prev) => ({ ...prev, [page.thread.id]: outcome.pageState }));
-              setThreadRefreshNeeded((pending) => ({ ...pending, [page.thread.id]: false }));
-            })
-            .catch(() => undefined);
-        } else if (parsed.event.type === "stream_reset" || parsed.event.type === "lagged") {
-          void refreshDaemonWorkspace();
+          if (workspaceRef.current.selectedThreadId === threadId) void requestLatest.current?.();
+          else if (!workspaceRef.current.threads[threadId]) void refreshThreads();
         }
       },
-      onError: () => {
-        setWorkspace((prev) => ({ ...prev, sseStatus: "fallback" }));
+      onResnapshot: refreshDaemonWorkspace,
+      onError: (err) => {
+        const recovery = err instanceof DaemonEventStreamClosed ? err.recovery : null;
+        if (recovery) lastEventIdRef.current = recovery.id;
+        void refreshDaemonWorkspace();
+        setWorkspace((prev) => ({
+          ...(recovery ? applyDaemonLiveEvent(prev, recovery.event, recovery.id) : prev),
+          sseStatus: "fallback",
+        }));
       },
     });
     return () => {
-      const id = handle.lastEventId();
-      if (id) lastEventIdRef.current = id;
+      disposed = true;
+      retrySummaries.current = null;
+      lastEventIdRef.current = handle.lastEventId();
       handle.stop();
       delegateDetails.dispose();
     };
-  }, [live, refreshDaemonWorkspace]);
+  }, [live]);
 
   const handleSelectThread = useCallback((threadId: string) => {
+    const { threads, delegates } = workspaceRef.current;
+    if (isChildLinkId(threadId) || (!threads[threadId] && delegates[threadId])) {
+      setSelectedSubagentId(threadId);
+      setSubagentsOpen(true);
+      return;
+    }
     navigationIntentRef.current += 1;
     setWorkspace((prev) => ({ ...prev, selectedThreadId: threadId, error: null }));
     setPrompter(openPrompter());
-    if ((isLiveTauri() || isBrowserDaemonActive()) && live) {
-      const generation = nextThreadPageGeneration(threadId);
-      void getDaemonThreadPage(threadId)
-        .then((page) => {
-          if (threadPageGenerationRef.current[threadId] !== generation) return;
-          const t = page.thread;
-          setWorkspace((prev) => ({ ...prev, threads: { ...prev.threads, [t.id]: t } }));
-          setThreadPageById((prev) => ({ ...prev, [t.id]: { cursor: page.older_cursor, hasMore: page.has_more, loading: false } }));
-        })
-        .catch((err) => setWorkspace((prev) => ({ ...prev, error: formatDaemonError(err, "Failed to load thread.") })));
+    if (live && workspaceRef.current.selectedThreadId === threadId) {
+      const state = threadPageById[threadId];
+      if (state?.loading || state?.refreshNeeded) void requestLatest.current?.();
     }
-  }, [live]);
+  }, [live, threadPageById]);
 
-  const handleLoadOlderMessages = useCallback(async () => {
+  // Onboarding "Pick a project folder & start": the normal project save, then straight into its live thread.
+  const handleStartFirstProject = useCallback(async (workspace: string): Promise<string | null> => {
+    const id = `proj-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const outcome = handleCreateProject(firstProjectPayload(workspace, id), (saved) => {
+      handleCompleteOnboarding(mode, onboarding.proEnvelope);
+      if (saved.orchestratorThreadId) handleSelectThread(saved.orchestratorThreadId);
+    });
+    if (outcome === undefined) return "Orbis is not connected, so the project was not saved.";
+    return outcome;
+  }, [handleCreateProject, handleCompleteOnboarding, handleSelectThread, mode, onboarding.proEnvelope]);
+
+  const handleLoadOlderMessages = useCallback(async (fillGap = false) => {
     const threadId = workspace.selectedThreadId;
     const pageState = threadId ? threadPageById[threadId] : undefined;
-    if (!threadId || !pageState?.hasMore || !pageState.cursor || pageState.loading) return;
+    const cursor = fillGap ? pageState?.gapCursor : pageState?.hasMore && pageState.cursor;
+    if (!live || !threadId || !pageState || !cursor || pageState.loading) return;
     const generation = threadPageGenerationRef.current[threadId] ?? 0;
-    const cursor = pageState.cursor;
     setThreadPageById((prev) => ({ ...prev, [threadId]: { ...pageState, loading: true } }));
     try {
       const page = await getDaemonThreadPage(threadId, cursor);
+      if (page.thread.id !== threadId) throw new Error("Received a page for a different thread.");
       if (threadPageGenerationRef.current[threadId] !== generation) return;
-      setWorkspace((prev) => {
-        const current = prev.threads[threadId];
-        if (!current) return prev;
-        const seen = new Set(current.messages.map((message) => message.id));
-        const older = page.thread.messages.filter((message) => !seen.has(message.id));
-        return { ...prev, threads: { ...prev.threads, [threadId]: { ...page.thread, messages: [...older, ...current.messages] } } };
-      });
-      setThreadPageById((prev) => ({ ...prev, [threadId]: { cursor: page.older_cursor, hasMore: page.has_more, loading: false } }));
+      setHistory(prev => extendHistory(prev, page, fillGap));
     } catch (err) {
       if (threadPageGenerationRef.current[threadId] !== generation) return;
-      const errorText = formatDaemonError(err, "Failed to load older messages.");
-      const expiredCursor = errorText.includes("cursor_expired")
-        || (typeof err === "object" && err !== null && "daemon_code" in err && (err as { daemon_code?: unknown }).daemon_code === "cursor_expired");
-      if (expiredCursor) {
-        const refreshGeneration = nextThreadPageGeneration(threadId);
-        try {
-          const page = await getDaemonThreadPage(threadId);
-          if (threadPageGenerationRef.current[threadId] !== refreshGeneration) return;
-          setWorkspace((prev) => ({ ...prev, threads: { ...prev.threads, [threadId]: page.thread } }));
-          setThreadPageById((prev) => ({ ...prev, [threadId]: { cursor: page.older_cursor, hasMore: page.has_more, loading: false } }));
-          setWorkspace((prev) => ({ ...prev, error: null }));
-          return;
-        } catch (refreshErr) {
-          if (threadPageGenerationRef.current[threadId] !== refreshGeneration) return;
-          setThreadPageById((prev) => ({ ...prev, [threadId]: { cursor: null, hasMore: false, loading: false } }));
-          setWorkspace((prev) => ({ ...prev, error: formatDaemonError(refreshErr, "Failed to refresh thread.") }));
-          return;
-        }
+      if (expiredCursor(err)) {
+        await refreshSelectedPage(threadId, true);
+        return;
       }
       setThreadPageById((prev) => ({ ...prev, [threadId]: { ...pageState, loading: false } }));
       setWorkspace((prev) => ({ ...prev, error: formatDaemonError(err, "Failed to load older messages.") }));
     }
-  }, [threadPageById, workspace.selectedThreadId]);
+  }, [live, threadPageById, workspace.selectedThreadId, refreshSelectedPage]);
 
   const handleRefreshThreadHistory = useCallback(async () => {
     const threadId = workspace.selectedThreadId;
-    if (!threadId) return;
-    const generation = nextThreadPageGeneration(threadId);
-    setThreadPageById((prev) => ({ ...prev, [threadId]: { ...(prev[threadId] ?? { cursor: null, hasMore: false }), loading: true } }));
-    try {
-      const page = await getDaemonThreadPage(threadId);
-      if (threadPageGenerationRef.current[threadId] !== generation) return;
-      setWorkspace((prev) => ({ ...prev, threads: { ...prev.threads, [threadId]: page.thread } }));
-      setThreadPageById((prev) => ({ ...prev, [threadId]: { cursor: page.older_cursor, hasMore: page.has_more, loading: false } }));
-      setThreadRefreshNeeded((prev) => ({ ...prev, [threadId]: false }));
-    } catch (err) {
-      if (threadPageGenerationRef.current[threadId] !== generation) return;
-      setThreadPageById((prev) => ({ ...prev, [threadId]: { ...(prev[threadId] ?? { cursor: null, hasMore: false }), loading: false } }));
-      setWorkspace((prev) => ({ ...prev, error: formatDaemonError(err, "Failed to refresh thread.") }));
-    }
-  }, [workspace.selectedThreadId]);
+    if (!live || !threadId) return;
+    setThreadPageById(prev => ({ ...prev, [threadId]: { ...(prev[threadId] ?? { cursor: null, hasMore: false }), loading: true } }));
+    await refreshSelectedPage(threadId, true);
+  }, [live, workspace.selectedThreadId, refreshSelectedPage]);
 
   const handleChangeThread = async (id: string, change: ThreadChange) => {
     if (change.type === "delete" && workspaceRef.current.promptInFlight) {
@@ -682,13 +707,13 @@ export function App(
     const updated = await changeDaemonThread(id, change).catch((error) => {
       throw new Error(formatDaemonError(error, "Unable to update this thread."));
     });
-    threadChangeEpoch.current += 1;
-    nextThreadPageGeneration(id);
+    editsDuringScan.current?.add(id);
+    if (!updated || updated.archived) nextThreadPageGeneration(id);
     setThreadPageById((previous) => {
       const page = previous[id];
       if (!page) return previous;
       const next = { ...previous };
-      if (updated) next[id] = { ...page, loading: false };
+      if (updated) next[id] = updated.archived ? { ...page, loading: false } : page;
       else delete next[id];
       return next;
     });
@@ -708,59 +733,86 @@ export function App(
       setWorkspace((prev) => ({ ...prev, error: "Live daemon is not connected." }));
       return;
     }
-    navigationIntentRef.current += 1;
+    const intent = ++navigationIntentRef.current;
     try {
       const created = await createDaemonThread({
         title: "New Thread",
         provider: defaultProvider,
         model: defaultModel,
       });
+      editsDuringScan.current?.add(created.id);
       setWorkspace((prev) => ({
         ...prev,
         threads: { ...prev.threads, [created.id]: created },
-        selectedThreadId: created.id,
+        selectedThreadId: intent === navigationIntentRef.current ? created.id : prev.selectedThreadId,
         error: null,
       }));
-      setPrompter(openPrompter());
+      if (intent === navigationIntentRef.current) setPrompter(openPrompter());
     } catch (err) {
       setWorkspace((prev) => ({ ...prev, error: formatDaemonError(err, "Failed to create thread.") }));
     }
   }, [defaultModel, defaultProvider, live]);
 
   const handleDaemonSendPrompt: SendPromptHandler = useCallback(async (request) => {
-    const active = workspace.selectedThreadId ? (workspace.threads[workspace.selectedThreadId] ?? null) : null;
+    const id = request.targetThreadId ?? workspaceRef.current.selectedThreadId;
+    const active = id ? workspaceRef.current.threads[id] : null;
+    if (id && (!active || active.id !== id || active.archived)) {
+      return { accepted: false, error: "Original thread unavailable. Check the thread before retrying." };
+    }
     const navigationIntent = navigationIntentRef.current;
-    setWorkspace((prev) => ({ ...prev, promptInFlight: true, error: null }));
+    const generation = composer.current.generation;
+    const isCurrent = () => {
+      if (!mounted.current || !composer.current.live || composer.current.generation !== generation) return false;
+      if (!id) return navigationIntentRef.current === navigationIntent;
+      const current = workspaceRef.current.threads[id];
+      return !!current && !current.archived && current.created_at === active?.created_at;
+    };
+    setWorkspace((prev) => ({ ...updateLocalPromptCount(prev, 1), error: null }));
     try {
+      // The shell returns just a thread. Keep this send's page envelope alongside
+      // it so the callback can commit messages and the corresponding cursor once.
+      let recordedPage: DaemonThreadPage | undefined;
       const res = await sendPromptToDaemonThread({
+        isCurrent,
         thread: active,
         request,
         provider: defaultProvider,
         model: defaultModel,
         onThreadUpdated: (updated, stage) => {
-          setWorkspace((prev) => applyPromptThreadUpdate(
-            prev,
-            updated,
-            promptUpdateMaySelectThread(stage, navigationIntent, navigationIntentRef.current),
-          ));
+          editsDuringScan.current?.add(updated.id);
+          if (stage === "created") {
+            const select = promptUpdateMaySelectThread(stage, navigationIntent, navigationIntentRef.current);
+            setWorkspace(prev => applyPromptThreadUpdate(prev, updated, select));
+            return;
+          }
+          const page = recordedPage?.thread === updated ? recordedPage : undefined;
+          if (!page && updated.messages.length > AUTOMATIC_OVERLAP_MESSAGES) {
+            // Large appends carry no page boundary. Reuse the bounded reader.
+            if (workspaceRef.current.selectedThreadId === updated.id) void requestLatest.current?.();
+            return;
+          }
+          nextThreadPageGeneration(updated.id);
+          setHistory(prev => page ? applyHistoryPage(prev, page) : applyHistoryAppend(prev, updated));
+        },
+      }, {
+        ...DEFAULT_DAEMON_DEPS,
+        getThread: async id => {
+          recordedPage = await getDaemonThreadPage(id);
+          if (recordedPage.thread.id !== id) throw new Error("Received a page for a different thread.");
+          return recordedPage.thread;
         },
       });
-      setWorkspace((prev) => ({
-        ...prev,
-        promptInFlight: false,
-        threads: { ...prev.threads, [res.thread.id]: res.thread },
-      }));
+      setWorkspace(prev => updateLocalPromptCount(prev, -1));
       return { accepted: res.accepted };
     } catch (err) {
       const triage = triageDaemonError(err, "Prompt failed; check daemon connection.");
       setWorkspace((prev) => ({
-        ...prev,
-        promptInFlight: false,
+        ...updateLocalPromptCount(prev, -1),
         error: triage.guidance,
       }));
       return { accepted: false, error: triage.guidance };
     }
-  }, [defaultModel, defaultProvider, workspace.selectedThreadId, workspace.threads]);
+  }, [nextThreadPageGeneration, defaultModel, defaultProvider]);
 
   const handleDelegateDraftChange = useCallback((parentThreadId: string, text: string) => {
     const nextRevision = ++delegateDraftRevRef.current;
@@ -774,6 +826,7 @@ export function App(
     });
   }, []);
 
+  const [delegateTarget, setDelegateTarget] = useState<DelegateTarget>();
   const handleLaunchDelegate = useCallback(async (parentThreadId: string, prompt: string) => {
     if (!live) return;
     const parent = workspace.threads[parentThreadId];
@@ -785,8 +838,8 @@ export function App(
     try {
       const res = await createDaemonDelegate({
         parent_thread_id: parentThreadId,
-        provider: parent?.provider || defaultProvider,
-        model: parent?.model || defaultModel,
+        ...delegateFields(delegateTarget ?? { provider: parent?.provider || defaultProvider,
+          model: parent?.model || defaultModel, label: "Parent" }),
         prompt,
       });
       const seq = ++delegateSeqRef.current;
@@ -814,7 +867,7 @@ export function App(
         return { ...prev, [parentThreadId]: count };
       });
     }
-  }, [defaultModel, defaultProvider, live, workspace.threads]);
+  }, [defaultModel, defaultProvider, delegateTarget, live, workspace.threads]);
 
   const handleCancelDelegate = useCallback(async (delegateId: string, reportToCaller = false) => {
     if (!live) return;
@@ -828,7 +881,7 @@ export function App(
     }
   }, [live]);
 
-  const threadList = Object.values(workspace.threads);
+  const threadList = [...Object.values(workspace.threads), ...(workspace.childLinks ?? [])];
   const delegateList: DaemonDelegateRun[] = Object.values(workspace.delegates);
   const threadSummaries = fromDaemonThreads(threadList, delegateList);
   const activeThread = workspace.selectedThreadId ? (workspace.threads[workspace.selectedThreadId] ?? null) : null;
@@ -838,10 +891,11 @@ export function App(
     workspace.threads,
     delegateList,
     workspace.promptInFlight,
+    workspace.childLinks,
   );
   const delegateIdSet = new Set(delegateList.map((d) => d.id));
   const sortedSummaries = threadSummaries.filter((thread) => !thread.archived).sort((a, b) =>
-    Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || compareThreadsDesc(a, b),
+    threadPinRank(b) - threadPinRank(a) || compareThreadsDesc(a, b),
   );
   const sideChatItems: SideChatItem[] = sortedSummaries.length > 1 || delegateList.length > 0
     ? sortedSummaries.map((summary) => {
@@ -849,7 +903,7 @@ export function App(
         const delegate = workspace.delegates[summary.id];
         return {
           id: summary.id,
-          title: isThread ? summary.title : undefined,
+          title: summary.orchestratorProject ? "Orchestrator · " + summary.title : isThread || isChildLinkId(summary.id) ? summary.title : undefined,
           subtitle: !isThread ? (delegate?.summary ?? null) : null,
           kind: delegateIdSet.has(summary.id) || summary.parentThreadId !== null ? "subagent" : "thread",
           status: mapThreadRunStateToSideChatStatus(summary.runState),
@@ -910,7 +964,10 @@ export function App(
   }));
   const activeDelegateDraft = selectedThreadId ? (delegateDrafts[selectedThreadId]?.text ?? "") : "";
   const activeDelegateBusy = selectedThreadId ? (delegateBusyByThread[selectedThreadId] ?? 0) > 0 : false;
+  const [threadDensity, setThreadDensity] = useThreadDensity();
+  const [customThreadLayout, setCustomThreadLayout] = useCustomThreadLayout();
   const threadsDrawerProps = {
+    delegateTargets: delegateTargets(savedProviders), delegateTarget, onTarget: setDelegateTarget,
     open: threadsOpen,
     threads: threadSummaries,
     selectedThreadId,
@@ -930,7 +987,9 @@ export function App(
       : undefined,
     delegateBusy: activeDelegateBusy,
     statusText: sseStatusText,
-    errorText: workspace.error,
+    errorText: workspace.error ?? pageError ?? delegateError,
+    density: threadDensity, onDensityChange: setThreadDensity,
+    customLayout: customThreadLayout, onCustomLayoutChange: setCustomThreadLayout,
   };
 
   const selectView = (id: View) => {
@@ -1157,6 +1216,11 @@ export function App(
             />
           </div>
         </nav>
+        {summaryError && (threadsOpen || prompter.open) && (
+          <div role="status">
+            {summaryError} <button type="button" disabled={!live} onClick={() => void retrySummaries.current?.()}>Retry thread list</button>
+          </div>
+        )}
         {threadsOpen && !prompter.open && (
           <div className="content threads-host" role="region" aria-label="Threads drawer">
             <Suspense fallback={null}>
@@ -1164,10 +1228,11 @@ export function App(
             </Suspense>
           </div>
         )}
-        {prompter.open && (
-          <div className="content prompter-host" role="region" aria-label={PROMPTER_LABEL}>
+        {(prompter.open || visited.current.prompter) && (
+          <div className="content prompter-host" role="region" aria-label={PROMPTER_LABEL}
+            hidden={!prompter.open} style={prompter.open ? undefined : { display: "none" }}>
             <div style={{ display: "flex", gap: "12px", height: "100%", minHeight: 0 }}>
-              {threadsOpen && (
+              {prompter.open && threadsOpen && (
                 <Suspense fallback={null}>
                   <ThreadsWorkspaceDrawer {...threadsDrawerProps} />
                 </Suspense>
@@ -1175,13 +1240,15 @@ export function App(
               <div style={{ flex: 1, minWidth: 0 }}>
                 <Suspense fallback={null}>
                   <OrchestratorPage
+                    syncDelegation={live}
+                    routeThread={live && activeThread?.role !== "project_feed" ? activeThread ?? undefined : undefined}
                     state={prompterStateFromThread(snap?.data ?? null, live, activeThread, workspace.promptInFlight)}
                     entries={activeEntries}
                     onSendPrompt={effectiveSendHandler}
                     threadPills={threadsOpen ? undefined : prompterThreadPills}
                     onSelectThread={handleSelectThread}
                     executionStage={activeExecutionStage}
-                    disableEscape={Boolean(onboardingOpen) || subagentsOpen || cmdkOpen || addProviderOpen || newProjectOpen}
+                    disableEscape={!prompter.open || Boolean(onboardingOpen) || subagentsOpen || cmdkOpen || addProviderOpen || newProjectOpen}
                     onBack={() => setPrompter(closePrompter())}
                     sideChats={threadsOpen ? undefined : sideChatItems}
                     activeSideChatId={selectedThreadId}
@@ -1190,13 +1257,18 @@ export function App(
                     experienceMode={mode}
                   />
                 </Suspense>
+                {selectedThreadId && threadPageById[selectedThreadId]?.gapCursor && (
+                  <button type="button" onClick={() => void handleLoadOlderMessages(true)} disabled={!live || threadPageById[selectedThreadId].loading}>
+                    Load missing messages
+                  </button>
+                )}
                 {selectedThreadId && threadPageById[selectedThreadId]?.hasMore && (
-                  <button type="button" onClick={() => void handleLoadOlderMessages()} disabled={threadPageById[selectedThreadId]?.loading}>
+                  <button type="button" onClick={() => void handleLoadOlderMessages()} disabled={!live || threadPageById[selectedThreadId]?.loading}>
                     {threadPageById[selectedThreadId]?.loading ? "Loading older messages…" : "Load older messages"}
                   </button>
                 )}
-                {selectedThreadId && threadRefreshNeeded[selectedThreadId] && (
-                  <button type="button" onClick={() => void handleRefreshThreadHistory()} disabled={threadPageById[selectedThreadId]?.loading}>
+                {selectedThreadId && threadPageById[selectedThreadId]?.refreshNeeded && (
+                  <button type="button" onClick={() => void handleRefreshThreadHistory()} disabled={!live || threadPageById[selectedThreadId]?.loading}>
                     {threadPageById[selectedThreadId]?.loading ? "Refreshing thread history…" : "Refresh thread history"}
                   </button>
                 )}
@@ -1220,12 +1292,13 @@ export function App(
               guideDismissed={guideDismissed}
               onDismissGuide={handleDismissGuide}
               onRestoreGuide={handleRestoreGuide}
-              tokenEconomics={releasePanels.tokenEconomics ?? null}
+              tokenEconomics={releasePanels.tokenEconomics ?? livePanels.tokenEconomics ?? null}
               cachedSnapshotAtMs={cachedSnapshotAtMs}
               onNewProject={() => setNewProjectOpen(true)}
               projectNotice={projectNotice}
               onDismissProjectNotice={() => setProjectNotice(null)}
               createdProjects={createdProjects}
+              onOpenProject={handleSelectThread}
             />
           )}
           {view === "providers" && (
@@ -1241,38 +1314,28 @@ export function App(
                   + New Project
                 </button>
               </div>
-              <Suspense fallback={null}>
-                <TimelinePanel snapshot={snap?.data} nowMs={now} />
-              </Suspense>
-              <ProvidersPacing loaded={pacing} meters={snap?.data?.meters ?? null} busy={busy} pendingId={pendingId}
-                               actionError={pacingError} onSetMode={setPacingMode} onRefresh={refresh} />
-              <BurnModeModelsCard
-                minimized={Boolean(minimized[BURN_MODE_MODELS_CARD_ID])}
-                onToggleMinimize={handleToggleMinimize}
+              <ProjectThreads projects={createdProjects} mode={mode} onOpen={handleSelectThread} />
+              <Suspense fallback={null}><TimelinePanel snapshot={snap?.data} nowMs={now} swimlanes={{ lanes: buildDelegateSwimlanes(delegateList, now) }} /></Suspense>
+              <ProvidersSettingsSection
+                pacingCard={
+                  <ProvidersPacing loaded={pacing} meters={snap?.data?.meters ?? null} busy={busy} pendingId={pendingId}
+                                   actionError={pacingError} onSetMode={canSetPacing ? setPacingMode : undefined} onRefresh={refresh} />
+                }
+                burnModeCard={
+                  <BurnModeModelsCard
+                    minimized={Boolean(minimized[BURN_MODE_MODELS_CARD_ID])}
+                    onToggleMinimize={handleToggleMinimize}
+                  />
+                }
+                detectedProvidersCard={<Providers loaded={providers} />}
+                savedProvidersCount={savedProviders.length}
+                savedProviderNotice={savedProviderNotice}
+                onAddProvider={() => setAddProviderOpen(true)}
+                onDismissProviderNotice={() => setSavedProviderNotice(null)}
+                colabCard={
+                  <ColabControlsCard minimized={Boolean(minimized[COLAB_CONTROLS_CARD_ID])} onToggleMinimize={handleToggleMinimize} />
+                }
               />
-              <Providers loaded={providers} />
-              <div className="head-actions">
-                <button type="button" className="btn" onClick={() => setAddProviderOpen(true)}>+ Add Provider</button>
-                {savedProviders.length > 0 && (
-                  <span className="muted small" data-testid="saved-provider-count">
-                    {savedProviders.length} custom provider{savedProviders.length === 1 ? "" : "s"} saved
-                  </span>
-                )}
-              </div>
-              {savedProviderNotice && (
-                <div className="banner" role="status" data-testid="saved-provider-notice">
-                  <span>{savedProviderNotice}</span>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => setSavedProviderNotice(null)}
-                    aria-label="Dismiss saved provider notice"
-                  >
-                    Dismiss
-                  </button>
-                </div>
-              )}
-              <ColabControlsCard minimized={Boolean(minimized[COLAB_CONTROLS_CARD_ID])} onToggleMinimize={handleToggleMinimize} />
             </div>
           )}
           {view === "graph" && (
@@ -1283,88 +1346,64 @@ export function App(
           {view === "schedules" && (
             <Suspense fallback={null}>
               <ScheduledTasksPanel client={scheduleClient} />
+              <ImprovementLoops />
             </Suspense>
           )}
-          {view === "panels" && <Suspense fallback={null}><PanelWorkbench sourceKind={source?.kind ?? null} live={connStatus?.live === true} /></Suspense>}
+          {(view === "panels" || visited.current.workbench) && (
+            <Suspense fallback={null}>
+              <WorkbenchChatContext.Provider value={{ thread: activeThread, live }}>
+                <PanelWorkbench sourceKind={source?.kind ?? null} live={connStatus?.live === true}
+                  visible={view === "panels" && !prompter.open} />
+              </WorkbenchChatContext.Provider>
+            </Suspense>
+          )}
           {view === "flowchart" && (
             <Suspense fallback={null}>
               <OrbisFlowchartView
-                snapshot={releasePanels.orbisSnapshot ?? null}
+                snapshot={releasePanels.orbisSnapshot ?? livePanels.orbisSnapshot ?? null}
                 isDemo={Boolean(releasePanels.orbisSnapshot) && source?.kind === "demo"}
                 dependencyNodes={releasePanels.orbisDependencies}
               />
             </Suspense>
           )}
           {view === "diagnostics" && (
-            <SettingsPage>
-              <SettingsGroup id="license" title="License" description="Edition, entitlements and license diagnostics.">
-                <EditionLicenseCard
-                  snapshot={licenseSnapshot}
-                  nowUnixSecs={Math.floor(now / 1000)}
-                  onImport={(fields) => setImportedLicense(importedLicenseSnapshot(fields))}
-                />
-                <Suspense fallback={null}>
-                  <LicenseDiagnosticsPanel />
-                </Suspense>
-              </SettingsGroup>
-              <SettingsGroup id="safety" title="Safety" description="Limits that keep automated work inside the approved envelope.">
+            <SafetySettingsView
+              licenseSnapshot={licenseSnapshot}
+              nowUnixSecs={Math.floor(now / 1000)}
+              onImportLicense={(fields, raw) => {
+                setImportedLicense(importedLicenseSnapshot(fields));
+                // Settled either way: the pending preview goes, and the card shows a refusal or disconnection.
+                return importAndReloadLicense(raw)
+                  .then((license) => setLivePanels((prev) => ({ ...prev, license })))
+                  .finally(() => setImportedLicense(null));
+              }}
+              safetyEnvelopeCard={
                 <SafetyEnvelopeCard
                   envelope={onboarding.proEnvelope}
                   minimized={Boolean(minimized["safety-envelope"])}
                   onToggleMinimize={handleToggleMinimize}
                 />
-              </SettingsGroup>
-            </SettingsPage>
+              }
+              onOpenOnboarding={() => setOnboardingOpen(true)}
+            />
           )}
           {view === "updates" && (
-            <SettingsPage>
-              <Suspense fallback={null}>
-                <UpdatesPanel />
-              </Suspense>
-              <SettingsGroup id="fleet" title="Fleet" description="Pro envelope limits, paired hosts and mesh sharing.">
+            <FleetSettingsView
+              envelope={onboarding.proEnvelope}
+              minimized={minimized}
+              onToggleMinimize={handleToggleMinimize}
+              themeState={themeState}
+              onThemeChange={setThemeState}
+              modeLabel={MODE_LABELS[mode]}
+              onOpenOnboarding={() => setOnboardingOpen(true)}
+              fleetEnvelopeCard={
                 <FleetEnvelopeCard
                   envelope={onboarding.proEnvelope}
                   minimized={Boolean(minimized["fleet-envelope"])}
                   onToggleMinimize={handleToggleMinimize}
                 />
-                <TailscalePairingCard
-                  configuredHosts={onboarding.proEnvelope.tailscaleHosts}
-                  minimized={Boolean(minimized[TAILSCALE_PAIRING_CARD_ID])}
-                  onToggleMinimize={handleToggleMinimize}
-                />
-                <FleetMeshSharingCard
-                  minimized={Boolean(minimized["fleet-mesh-sharing"])}
-                  onToggleMinimize={handleToggleMinimize}
-                />
-              </SettingsGroup>
-              <SettingsGroup id="routing" title="Routing and knowledge" description="How tasks pick a model and which context they can retrieve.">
-                <DynamicRagSettingsCard
-                  minimized={Boolean(minimized[DYNAMIC_RAG_CARD_ID])}
-                  onToggleMinimize={handleToggleMinimize}
-                />
-                <CollapsibleCard
-                  id="auto-task-routing"
-                  title="Auto-Mode Task Routing"
-                  minimized={minimized["auto-task-routing"] ?? true}
-                  onToggleMinimize={handleToggleMinimize}
-                >
-                  <AutoTaskRoutingSettings />
-                </CollapsibleCard>
-              </SettingsGroup>
-              <SettingsGroup id="appearance" title="Appearance" description="Theme, colors and density for Dark and Light modes.">
-                <CollapsibleCard
-                  id="fleet-theme-studio"
-                  title="Theme Studio & Appearance"
-                  summary={themeState.themeName}
-                  minimized={minimized["fleet-theme-studio"] ?? true}
-                  onToggleMinimize={handleToggleMinimize}
-                >
-                  <Suspense fallback={null}>
-                    <ThemeStudioPanel onThemeChange={setThemeState} />
-                  </Suspense>
-                </CollapsibleCard>
-              </SettingsGroup>
-            </SettingsPage>
+              }
+            />
           )}
         </main>
         <nav className="bottom-nav" aria-label="Mobile navigation">
@@ -1413,6 +1452,7 @@ export function App(
             onComplete={handleCompleteOnboarding}
             onSkip={handleSkipOnboarding}
             onCancel={handleCancelOnboarding}
+            onStartProject={handleStartFirstProject}
           />
         </Suspense>
       )}
@@ -1459,6 +1499,7 @@ export function Overview(props: {
   projectNotice?: string | null;
   onDismissProjectNotice?: () => void;
   createdProjects?: readonly CreatedProjectPayload[];
+  onOpenProject?: (id: string) => void;
 }) {
   const {
     snap,
@@ -1480,10 +1521,12 @@ export function Overview(props: {
     projectNotice = null,
     onDismissProjectNotice,
     createdProjects = [],
+    onOpenProject,
   } = props;
   const s = snap?.data ?? null;
   const hasLiveData = s !== null && snap?.offline === null;
-  const liveWithoutAge = s && source?.kind === "live" && s.snapshot_age_s === null;
+  const ageLabel = computeSnapshotAgeLabel(s, cachedSnapshotAtMs, now);
+  const liveWithoutAge = s && source?.kind === "live" && ageLabel === null;
   // Step 13: once the connection runtime says the data is not live, the subtitle must never claim "Live daemon data".
   const notLive = connection !== null && !connection.live;
   const snapshotText = (fallback: string): string => {
@@ -1495,7 +1538,7 @@ export function Overview(props: {
       ? notLive && connection
         ? `${snapshotText(LIVE_SNAPSHOT_TEXT)} · ${FRESHNESS_LABEL[connection.freshness]}`
         : snapshotText(LIVE_SNAPSHOT_TEXT)
-      : `${snapshotText("Snapshot")} · updated ${age(s.snapshot_age_s)}`
+      : `${snapshotText("Snapshot")} · updated ${ageLabel ?? UNKNOWN}`
     : snap?.error
       ? "Live data unavailable"
       : "Loading…";
@@ -1555,15 +1598,7 @@ export function Overview(props: {
           )}
         </div>
       )}
-      {createdProjects.length > 0 && (
-        <div className="chips start" aria-label="Created projects" data-testid="created-projects-strip">
-          {createdProjects.map((project) => (
-            <span key={project.id} className="chip" data-project-priority={project.priority}>
-              {project.name} · {formatPriorityLabel(project.priority, mode)} · {formatOrchestratorLabel(project.orchestrator)}
-            </span>
-          ))}
-        </div>
-      )}
+      <ProjectThreads projects={createdProjects} mode={mode} onOpen={onOpenProject} />
       <GuideBanner
         snap={s}
         mode={mode}
@@ -1955,5 +1990,26 @@ export function LicenseCard({
         </dl>
       )}
     </article>
+  );
+}
+
+export function ProjectThreads({ projects, mode, onOpen }: {
+  projects: readonly CreatedProjectPayload[];
+  mode: ExperienceMode;
+  onOpen?: (id: string) => void;
+}) {
+  if (!projects.length) return null;
+  return (
+    <div className="chips start" aria-label="Created projects" data-testid="created-projects-strip">
+      {projects.map(({ id, name, priority, orchestrator, orchestratorThreadId }) => (
+        <span key={id} className="chip" data-project-priority={priority}>
+          {name} · {formatPriorityLabel(priority, mode)} · {formatOrchestratorLabel(orchestrator)}
+          {orchestratorThreadId && onOpen && (
+            <button type="button" className="btn" aria-label={`Open Orchestrator for ${name}`}
+              onClick={() => onOpen(orchestratorThreadId)}>Open Orchestrator</button>
+          )}
+        </span>
+      ))}
+    </div>
   );
 }

@@ -7,7 +7,7 @@
 use super::{HistoryEvent, ModelEntry, TransitionCause, model_key};
 use crate::model_drift::{
     DriftError,
-    canary::CanaryBudget,
+    canary::{CanaryBudget, NONCE_HEX_LEN},
     config::{DriftConfig, MAX_CANARY_COOLDOWN_SECS, MS_PER_DAY},
     routing::LiveSnapshot,
     state::Transition,
@@ -65,6 +65,12 @@ impl DriftFile {
             if *key != model_key(&e.provider, &e.model, &e.task_kind)
                 || !valid_timestamp_ms(e.last_seen_ms)
                 || !valid_timestamp_ms(e.tracker.since_ms)
+                || e.canary.canary_id.is_some() != e.canary.last_checked_at.is_some()
+                || e.canary.last_checked_at.is_some_and(|t| !valid_timestamp_ms(t))
+                || e.canary.canary_id.as_ref().is_some_and(|id| {
+                    id.len() != NONCE_HEX_LEN || !id.bytes().all(|b| b.is_ascii_hexdigit())
+                        || e.canary.last_result.is_none()
+                })
             {
                 return Err(DriftError::StoreUnavailable);
             }

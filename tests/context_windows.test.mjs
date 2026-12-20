@@ -168,7 +168,9 @@ test("context windows card uses themed sections, grouped fields and a single act
   for (const part of ['aria-label="Starting preset"', "data-add", 'type="submit"', "data-reload"]) {
     assert.ok(actions.includes(part), part + " belongs to the action row");
   }
-  const css = html.slice(html.indexOf("/* Collapsible cards"), html.indexOf(".fw-wave-status.is-ok"));
+  assert.match(html, /href="assets\/styles\/wave-abc-logo-a\.css"/);
+  const waveCss = readFileSync(new URL("../web/assets/styles/wave-abc-logo-a.css", import.meta.url), "utf8");
+  const css = waveCss.slice(waveCss.indexOf("/* Collapsible cards"), waveCss.indexOf(".fw-wave-status.is-ok"));
   assert.match(css, /\[data-window-row\] \{[^}]*border: 1px solid var\(--line\)[^}]*background: var\(--bg-raised\)/);
   assert.match(css, /\[data-window-row\] \{[^}]*grid-template-columns: repeat\(auto-fit/);
   assert.match(css, /\.fw-cw-flag input \{[^}]*accent-color: var\(--accent\)/);

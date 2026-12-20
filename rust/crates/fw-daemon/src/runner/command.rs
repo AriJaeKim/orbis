@@ -3,10 +3,12 @@ use crate::dispatch_mode_limit::{
     DispatchModes, InteractionMode, RuntimeMode, exceeded_dispatch_mode_limit,
 };
 use crate::threads::{validate_id, validate_model};
+use fw_contract::tool_profile;
+use fw_core::family_adapter::{ModelFamily, WorkerPacket, agy_print};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Maximum prompt length accepted for a single delegated run (128 KiB).
 pub const MAX_PROMPT_BYTES: usize = 128 * 1024;
@@ -25,9 +27,9 @@ pub enum AgentProvider {
 impl AgentProvider {
     pub fn parse(raw: &str) -> Result<Self, RunnerError> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "claude" => Ok(Self::Claude),
-            "codex" => Ok(Self::Codex),
-            "agy" => Ok(Self::Agy),
+            "claude" | "anthropic" | "claude code" => Ok(Self::Claude),
+            "codex" | "openai" | "openai codex" => Ok(Self::Codex),
+            "agy" | "antigravity" | "gemini" => Ok(Self::Agy),
             "bonsai" => Ok(Self::Bonsai),
             "freehand" => Ok(Self::Freehand),
             _ => Err(RunnerError::InvalidInput(
@@ -61,7 +63,7 @@ impl fmt::Display for AgentProvider {
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", from = "fw_contract::work::PermissionMode")]
 pub enum PermissionMode {
     ReadOnly,
     #[default]
@@ -69,6 +71,30 @@ pub enum PermissionMode {
     AutoAcceptEdits,
     Auto,
     FullAccess,
+}
+
+impl From<fw_contract::work::PermissionMode> for PermissionMode {
+    fn from(mode: fw_contract::work::PermissionMode) -> Self {
+        use fw_contract::work::PermissionMode as Wire;
+        match mode {
+            Wire::ReadOnly => Self::ReadOnly,
+            Wire::Supervised => Self::Supervised,
+            Wire::AutoAcceptEdits => Self::AutoAcceptEdits,
+            Wire::Auto => Self::Auto,
+            Wire::FullAccess => Self::FullAccess,
+        }
+    }
+}
+
+/// `fw-mcp` catalog scope for a worker: a read-only run gets the read-only catalog.
+fn mcp_tool_profile(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::ReadOnly => tool_profile::RESEARCH,
+        PermissionMode::Supervised
+        | PermissionMode::AutoAcceptEdits
+        | PermissionMode::Auto
+        | PermissionMode::FullAccess => tool_profile::IMPLEMENTATION,
+    }
 }
 
 impl PermissionMode {
@@ -174,10 +200,36 @@ pub struct RunRequest {
 pub struct CommandPlan {
     pub provider: AgentProvider,
     pub program: String,
+    #[serde(serialize_with = "serialize_public_args")]
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub env: BTreeMap<String, String>,
+    #[serde(skip_serializing)]
     pub stdin_prompt: Option<String>,
+}
+
+fn serialize_public_args<S: serde::Serializer>(args: &[String], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(args.iter().map(|arg| {
+        if arg.starts_with("--print=") { "--print=[redacted]" } else { arg.as_str() }
+    }))
+}
+
+impl CommandPlan {
+    /// Rebuild Agy argv from the ceiling-checked request. Never accept a second
+    /// --mode, a different CLI, or a bypass flag smuggled in via an alternate plan.
+    pub(crate) fn verify_agy(&self, request: &RunRequest) -> Result<(), RunnerError> {
+        let agy = Path::new(&self.program).file_stem()
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("agy"));
+        if request.provider != AgentProvider::Agy && self.provider != AgentProvider::Agy && !agy {
+            return Ok(());
+        }
+        let effort = self.args.windows(2).find(|p| p[0] == "--effort")
+            .and_then(|p| crate::dispatch_eval::EffortLevel::parse(&p[1]));
+        if request.provider != AgentProvider::Agy || *self != build_command_plan_with_effort(request, effort)? {
+            return Err(RunnerError::InvalidInput("unverified agy permission plan".into()));
+        }
+        Ok(())
+    }
 }
 
 /// Build an explicit, validated [`CommandPlan`] for `claude`, `codex`, `agy`, `bonsai`, or
@@ -187,7 +239,7 @@ pub fn build_command_plan(request: &RunRequest) -> Result<CommandPlan, RunnerErr
 }
 
 /// Maximum prompt length passed on argv for `agy` (stays safely under Windows' 32 KiB CreateProcess limit).
-pub const MAX_AGY_ARGV_PROMPT_BYTES: usize = 28 * 1024;
+pub use fw_core::family_adapter::MAX_AGY_ARGV_PROMPT_BYTES;
 
 pub(super) fn build_command_plan_with_effort(
     request: &RunRequest,
@@ -216,6 +268,10 @@ pub(super) fn build_command_plan_with_effort(
         }
     }
 
+    let packet = WorkerPacket {
+        task: &request.prompt,
+        ..Default::default()
+    };
     let (program, args, stdin_prompt) = match request.provider {
         AgentProvider::Claude => {
             let claude_mode = match request.permission_mode {
@@ -225,6 +281,7 @@ pub(super) fn build_command_plan_with_effort(
                 PermissionMode::Auto => "dontAsk",
                 PermissionMode::FullAccess => "bypassPermissions",
             };
+            let dispatch = ModelFamily::Anthropic.render(&packet, effort, claude_mode);
             let mut args = vec![
                 "--print".into(),
                 "--output-format".into(),
@@ -232,21 +289,23 @@ pub(super) fn build_command_plan_with_effort(
                 "--model".into(),
                 request.model.clone(),
                 "--permission-mode".into(),
-                claude_mode.into(),
+                dispatch.permission_mode.expect("Claude mode").into(),
             ];
-            if let Some(effort) = effort {
+            if let Some((_, effort)) = dispatch.effort_option {
                 effort.append_cli_args("claude", &mut args);
             }
-            ("claude".to_owned(), args, Some(request.prompt.clone()))
+            ("claude".to_owned(), args, Some(dispatch.prompt))
         }
         AgentProvider::Codex => {
+            let dispatch =
+                ModelFamily::OpenAi.render(&packet, effort, request.permission_mode.as_str());
             let mut args = vec![
                 "exec".into(),
                 "--json".into(),
                 "--model".into(),
                 request.model.clone(),
             ];
-            if let Some(effort) = effort {
+            if let Some((_, effort)) = dispatch.effort_option {
                 effort.append_cli_args("codex", &mut args);
             }
             // Approval is a global Codex option, before exec. Never grant an
@@ -267,14 +326,11 @@ pub(super) fn build_command_plan_with_effort(
                 args.push("--dangerously-bypass-approvals-and-sandbox".into());
             }
             args.push("-".into());
-            ("codex".to_owned(), args, Some(request.prompt.clone()))
+            ("codex".to_owned(), args, Some(dispatch.prompt))
         }
         AgentProvider::Agy => {
-            if request.prompt.len() > MAX_AGY_ARGV_PROMPT_BYTES {
-                return Err(RunnerError::InvalidInput(format!(
-                    "agy prompt exceeds {MAX_AGY_ARGV_PROMPT_BYTES}-byte argv limit"
-                )));
-            }
+            let dispatch =
+                ModelFamily::Gemini.render(&packet, effort, request.permission_mode.as_str());
             let agy_mode = match request.permission_mode {
                 PermissionMode::ReadOnly | PermissionMode::Supervised => "plan",
                 PermissionMode::AutoAcceptEdits => "accept-edits",
@@ -292,12 +348,12 @@ pub(super) fn build_command_plan_with_effort(
             if request.permission_mode == PermissionMode::FullAccess {
                 args.push("--dangerously-skip-permissions".into());
             }
-            if let Some(effort) = effort {
-                args.push("--effort".into());
-                args.push(effort.as_str().into());
+            if let Some((_, effort)) = dispatch.effort_option {
+                effort.append_cli_args("agy", &mut args);
             }
-            args.push(format!("--print={}", request.prompt));
-            ("agy".to_owned(), args, None)
+            let (print, stdin) = agy_print(&args, dispatch.prompt);
+            args.push(print);
+            ("agy".to_owned(), args, stdin)
         }
         AgentProvider::Bonsai | AgentProvider::Freehand => {
             return Err(RunnerError::InvalidInput(format!(
@@ -318,6 +374,10 @@ pub(super) fn build_command_plan_with_effort(
     env.insert(
         "FW_PERMISSION_MODE".into(),
         request.permission_mode.as_str().into(),
+    );
+    env.insert(
+        tool_profile::TOOL_PROFILE_ENV.into(),
+        mcp_tool_profile(request.permission_mode).into(),
     );
 
     Ok(CommandPlan {

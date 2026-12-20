@@ -13,12 +13,25 @@ fn now() -> DateTime<Utc> {
 fn store() -> CustomProviderStore {
     CustomProviderStore::new(temp_root("model-registry"))
 }
+#[test]
+fn carbon_view_after_discovery() {
+    let r = store().registry;
+    let id = "gemini-4-carbon";
+    r.ingest_discovered_models("antigravity", [(id, Capabilities::default())], now()).unwrap();
+    let row = r.list().unwrap()[0].view();
+    assert_eq!(row["model_id"], id);
+    assert_eq!(row["supported_effort_levels"], json!(["low", "medium", "high"]));
+    assert_eq!(row["default_effort"], "high");
+    assert_eq!(row["option_key"], "thought_level");
+}
+
 fn seed_astra(r: &ModelRegistry) -> usize {
     r.ingest_discovered_models(PROVIDER, [(ID, Capabilities::default())], now())
         .unwrap()
 }
 fn sample() -> Observation {
     Observation {
+        worker: None,
         input_tokens: Some(100),
         cached_tokens: Some(40),
         output_tokens: Some(20),
@@ -82,6 +95,26 @@ const PROBE: &str = "/v1/models/registry/probe";
 const SELECT: &str = r#"{"model_id":"gpt-6.3-astra"}"#;
 
 #[test]
+fn completion_updates_only_the_executing_catalog_provider() {
+    let r = store().registry;
+    for provider in ["claudeAgent", "antigravity"] {
+        r.ingest_discovered_models(provider, [("claude-fable-5-2", Capabilities::default())], now()).unwrap();
+    }
+    r.record_completion("claude", "claude-fable-5-2", None, now()).unwrap();
+    let rows = r.list().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].probe_status, Status::Observed);
+    assert_eq!(rows[0].efficiency_profile.sample_count, 0);
+    assert_eq!(rows[1].probe_status, Status::Pending);
+    r.record_completion("codex", ID, Some(&json!({"input_tokens": 10, "output_tokens": 3})), now()).unwrap();
+    let row = r.list().unwrap().pop().unwrap();
+    assert_eq!(row.probe_status, Status::Observed);
+    assert_eq!(row.efficiency_profile.sample_count, 1);
+    assert_eq!(row.efficiency_profile.cache_hit_rate, None);
+    assert_eq!(row.efficiency_profile.ttft_ms_p50, None);
+}
+
+#[test]
 fn discovery_is_idempotent_scoped_and_conservative() {
     let r = store().registry;
     assert_eq!(seed_astra(&r), 1);
@@ -120,6 +153,7 @@ fn discovery_is_idempotent_scoped_and_conservative() {
 fn injected_probe_requires_evidence_and_refreshes_recommendations() {
     let mut s = store();
     seed_astra(&s.registry);
+    s.registry.runner = None;
     request(&s, "POST", PROBE, SELECT, 503);
     assert_eq!(s.registry.list().unwrap()[0].probe_status, Status::Pending);
     s.registry = s.registry.with_runner(Arc::new(Runner(sample())));
@@ -270,6 +304,7 @@ fn refresh_auto_profiles_once_but_cache_reads_do_not() {
                 fetched_at: now(),
                 live: refresh,
                 models: vec![DiscoveredModel {
+                    capabilities: Default::default(),
                     id: ID.into(),
                     label: ID.into(),
                     supported_effort_levels: vec![],
@@ -388,4 +423,141 @@ fn astra_discovery_to_bounded_profile() {
         Role::Coding,
         Role::Research
     ]));
+}
+
+#[test]
+fn model_catalog_panel_scopes_tagged_model_edits_by_provider() {
+    let store = store();
+    for provider in ["ollama", "lab"] {
+        let model = json!({"provider_id":provider,"model_id":"qwen4:latest"});
+        request(&store, "POST", ROOT, &model.to_string(), 200);
+    }
+    let updated = request(
+        &store,
+        "PUT",
+        &format!("{ROOT}/qwen4:latest?provider_id=ollama"),
+        r#"{"family":"qwen","capabilities":{"supports_tools":true},"pinned_by_user":true}"#,
+        200,
+    );
+    assert_eq!(updated["provider_id"], "ollama");
+    assert_eq!(updated["capabilities"]["supports_tools"], true);
+    let other = request(&store, "GET", &format!("{ROOT}?provider_id=lab"), "", 200);
+    assert_eq!(other["models"].as_array().unwrap().len(), 1);
+    assert!(other["models"][0]["capabilities"]["supports_tools"].is_null());
+}
+
+#[test]
+fn production_catalog_probe_and_explicit_provider_dispatch() {
+    use crate::web_host_routes::{PromptExecutor, ResolvedPromptRequest};
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let s = store();
+    s.upsert(
+        serde_json::from_value(json!({
+            "id":"lab","display_name":"Lab","base_url":url,
+            "kind":"openai_compatible","default_model":"tiny"
+        }))
+        .unwrap(),
+        now(),
+    )
+    .unwrap();
+    s.registry
+        .ingest_discovered_models("lab", [("tiny", Capabilities::default())], now())
+        .unwrap();
+    let server = std::thread::spawn(move || {
+        for (path, body) in [
+            ("GET /v1/models ", r#"{"data":[{"id":"tiny"}]}"#),
+            (
+                "POST /v1/chat/completions ",
+                concat!(
+                    r#"{"choices":[{"message":{"content":"works"}}],"model":"tiny","#,
+                    r#""usage":{"prompt_tokens":1200,"prompt_tokens_details":{"cached_tokens":1000}}}"#
+                ),
+            ),
+        ] {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0; 4096];
+            let n = socket.read(&mut buf).unwrap();
+            assert!(buf[..n].starts_with(path.as_bytes()));
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        }
+    });
+    let model = request(
+        &s,
+        "POST",
+        "/v1/models/probe",
+        r#"{"provider_id":"lab","model_id":"tiny"}"#,
+        200,
+    );
+    assert_eq!(model["probe_status"], "observed");
+    assert_eq!(model["efficiency_profile"]["sample_count"], 0);
+    let target = crate::provider_ingest::runtime::candidate(s.state_dir(), "lab").unwrap();
+    use fw_core::cache_warming::CacheTtl;
+    let mut state = crate::toggles::ToggleState {
+        maximize_usage: Some(serde_json::from_value(json!({
+        "enabled":true, "modules":{"kickoff":false,"glidePath":false,"endBurn":false,"cacheBatch":true,"spillover":false},
+        "cache_quote":{"provider":"lab","model":"tiny","next_turn_probability":0.9,"refresh_output_tokens":1,
+            "input_usd_per_token":0.00001,"cache_read_usd_per_token":0.000001,"output_usd_per_token":0.00002}
+    })).unwrap()),
+        ..Default::default()
+    };
+    let monitor = crate::cache_advice::Monitor::default();
+    assert!(
+        monitor
+            .tick(std::time::Instant::now(), || panic!("no observation"))
+            .is_none()
+    );
+    let target = crate::provider_ingest::runtime::CustomPrompt {
+        record: target,
+        quote: crate::cache_advice::armed(&state).cloned(),
+        monitor: Some(&monitor),
+    };
+    let output = target
+        .execute(&ResolvedPromptRequest {
+            prompt: "hello".into(),
+            provider: "lab".into(),
+            model: None,
+            effort: None,
+            project: None,
+            attachments: vec![],
+            history: vec![],
+            prompt_id: None,
+            permission_mode: None,
+        })
+        .unwrap();
+    assert_eq!(output.reply, "works");
+    let now = std::time::Instant::now();
+    let due = now + CacheTtl::FiveMinutes.refresh_after();
+    let advice = monitor.tick(due, || Some(state.clone())).unwrap();
+    assert_eq!(advice["decision"], "warm");
+    assert_eq!(advice["advisory_only"], true);
+    assert!(advice["expected_net_savings_usd"].as_f64().unwrap() > 0.0);
+    state.maximize_usage.as_mut().unwrap().enabled = false;
+    assert!(monitor.tick(due, || Some(state)).is_none());
+    assert!(monitor.tick(due, || panic!("disarmed")).is_none());
+    server.join().unwrap();
+}
+
+#[test]
+fn batch_keys_include_provider_and_merge_duplicate_discoveries() {
+    let registry = store().registry;
+    let caps = Capabilities { supports_tools: Some(true), ..Default::default() };
+    let batch = [
+        ("first", ID, Capabilities::default()),
+        ("second", ID, Capabilities::default()),
+        ("first", ID, caps),
+    ];
+    assert_eq!(registry.ingest_catalog(batch, now()).unwrap(), 2);
+    let rows = registry.list().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row.capabilities.supports_tools, (row.provider_id == "first").then_some(true));
+    }
 }

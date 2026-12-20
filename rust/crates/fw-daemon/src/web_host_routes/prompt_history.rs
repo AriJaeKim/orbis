@@ -15,6 +15,8 @@ pub struct PromptHistoryItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rag_trace: Option<RagTracePayload>,
@@ -124,7 +126,7 @@ pub(super) fn append_prompt_history(path: &Path, entry: PromptHistoryItem) -> io
     atomic(path, &encoded, None)
 }
 
-/// Handle `GET` or `HEAD` `/v1/prompt/history` (and legacy `/api/prompt/history`).
+/// Handle `GET` or `HEAD` `/v1/prompt/history`.
 pub(crate) fn respond_prompt_history(
     query: Option<&str>,
     config: Option<&WebHostConfig>,

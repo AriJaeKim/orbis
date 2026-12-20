@@ -1,5 +1,5 @@
 use super::{
-    AgentProvider, MAX_AGY_ARGV_PROMPT_BYTES, MAX_PROMPT_BYTES, PermissionMode, RunnerError,
+    AgentProvider, MAX_PROMPT_BYTES, PermissionMode, RunnerError,
 };
 use crate::threads::{StoreError, validate_model};
 use serde::{Deserialize, Serialize};
@@ -162,6 +162,7 @@ pub enum ServiceError {
     Conflict(String),
     RunnerUnconfigured,
     RuntimeModeCeiling,
+    ManagedProviderDenied,
     Runner(RunnerError),
     Internal(String),
     /// A requested optional capability (such as worktree isolation) is not configured.
@@ -175,6 +176,7 @@ impl fmt::Display for ServiceError {
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::Conflict(msg) => write!(f, "conflict: {msg}"),
             Self::RunnerUnconfigured => write!(f, "no delegate runner configured"),
+            Self::ManagedProviderDenied => f.write_str(crate::managed::DENIED),
             Self::RuntimeModeCeiling => f.write_str("managed runtime mode ceiling exceeded"),
             Self::Runner(err) => write!(f, "runner error: {err}"),
             Self::Internal(msg) => write!(f, "internal error: {msg}"),
@@ -201,11 +203,7 @@ impl From<StoreError> for ServiceError {
     }
 }
 
-pub(crate) fn validate_delegate_fields(
-    provider: &str,
-    model: &str,
-    prompt: &str,
-) -> Result<AgentProvider, ServiceError> {
+pub(crate) fn delegate_provider(provider: &str) -> Result<AgentProvider, ServiceError> {
     let provider =
         AgentProvider::parse(provider).map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
     if matches!(provider, AgentProvider::Bonsai | AgentProvider::Freehand) {
@@ -214,16 +212,23 @@ pub(crate) fn validate_delegate_fields(
             provider.as_str()
         )));
     }
+    Ok(provider)
+}
+
+pub(crate) fn validate_delegate_fields(
+    provider: &str,
+    model: &str,
+    prompt: &str,
+) -> Result<AgentProvider, ServiceError> {
+    let provider = delegate_provider(provider)?;
+    if super::targets::ml_work(prompt, &[]) && !super::targets::ml_target(provider.as_str(), model) {
+        return Err(ServiceError::InvalidInput("ml_provider_excluded".into()));
+    }
     validate_model(model)?;
     if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
         return Err(ServiceError::InvalidInput(
             "prompt must be 1..=131072 bytes and non-blank".into(),
         ));
-    }
-    if provider == AgentProvider::Agy && prompt.len() > MAX_AGY_ARGV_PROMPT_BYTES {
-        return Err(ServiceError::InvalidInput(format!(
-            "agy prompt exceeds {MAX_AGY_ARGV_PROMPT_BYTES}-byte argv limit"
-        )));
     }
     if prompt.bytes().any(|b| b == 0) {
         return Err(ServiceError::InvalidInput(

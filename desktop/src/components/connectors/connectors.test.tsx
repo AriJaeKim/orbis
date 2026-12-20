@@ -15,6 +15,7 @@ import {
   hasCredentialBearingWebhookPath,
   loadConnectorsConfig,
   looksLikeRawSecret,
+  MAX_CONNECTORS,
   REDACTED_MARKER,
   redactText,
   saveConnectorsConfig,
@@ -165,6 +166,26 @@ describe("endpoint URL validation", () => {
     expect(validateEndpointUrl("http://127.0.0.1:8787/hook")).toEqual({ ok: true });
     expect(validateEndpointUrl("http://localhost:8080/events")).toEqual({ ok: true });
     expect(validateEndpointUrl("http://[::1]:8080/events")).toEqual({ ok: true });
+  });
+
+  it("agrees with the daemon: lowercase scheme, ASCII host, port 1-65535, no '@', backslash or whitespace", () => {
+    for (const url of [
+      "HTTPS://hooks.example.test/v1",
+      "Https://hooks.example.test/v1",
+      "HTTP://localhost:8080/events",
+      "https://bücher.example/v1",
+      "https://xn--bcher-kva.example:0/v1",
+      "https://hooks.example.test:65536/v1",
+      "https://hooks_x.example.test/v1",
+      "https://hooks.example.test/a b",
+      "https://hooks.example.test/a@b",
+      "https://hooks.example.test\\v1",
+      "https:/hooks.example.test/v1",
+    ]) {
+      expect(validateEndpointUrl(url).ok, url).toBe(false);
+    }
+    expect(validateEndpointUrl("https://xn--bcher-kva.example:8443/v1")).toEqual({ ok: true });
+    expect(validateEndpointUrl("http://LocalHost:8080/events")).toEqual({ ok: true });
   });
 
   it("rejects query strings, fragments, userinfo, raw secrets, and non-local HTTP", () => {
@@ -373,6 +394,18 @@ describe("custom connectors, reducer lifecycle, and persistence safety", () => {
     mem.store.set(CONNECTORS_STORAGE_KEY, JSON.stringify(hacked));
     const loaded = loadConnectorsConfig(mem);
     expect(loaded[0].redactPayloads).toBe(true);
+  });
+
+  it("keeps every stored custom connector and never merges past MAX_CONNECTORS", () => {
+    const mem = makeMemoryStorage();
+    const stored = Array.from({ length: MAX_CONNECTORS }, (_, i) => ({
+      id: `custom-jira-${i}`, providerId: "jira", kind: "work_tracker", builtin: false, label: `Jira ${i}`,
+      enabled: false, requireHumanApproval: true, redactPayloads: true, credentialEnv: "", target: "", endpointUrl: "",
+    }));
+    mem.store.set(CONNECTORS_STORAGE_KEY, JSON.stringify({ schemaVersion: 1, connectors: stored }));
+    const loaded = loadConnectorsConfig(mem);
+    expect(loaded.map((c) => c.id)).toEqual(stored.map((c) => c.id));
+    expect(saveConnectorsConfig(loaded, null).connectors.map((c) => c.id)).toEqual(stored.map((c) => c.id));
   });
 
   it("scrubs credential-bearing webhook URLs and wildcard bind hosts from persistence and load", () => {

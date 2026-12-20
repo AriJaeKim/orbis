@@ -95,14 +95,10 @@ pub struct TurnMeterSnapshot {
 /// Normalize an untrusted pace state string against [`ALLOWED_PACE_STATES`].
 /// Any missing, unrecognized, or control-character-bearing value becomes `"unknown"`.
 pub fn normalize_pace_state(pace_state: Option<&str>) -> &'static str {
-    match pace_state {
-        Some("catch_up") => "catch_up",
-        Some("even") => "even",
-        Some("step_down") => "step_down",
-        Some("hold") => "hold",
-        Some("unknown") => "unknown",
-        _ => "unknown",
-    }
+    ALLOWED_PACE_STATES
+        .into_iter()
+        .find(|&state| Some(state) == pace_state)
+        .unwrap_or("unknown")
 }
 
 /// Sanitize a non-negative finite `f64`, rejecting `NaN`, infinities, and negatives,

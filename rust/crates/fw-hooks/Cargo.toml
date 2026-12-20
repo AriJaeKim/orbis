@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 caseless.workspace = true
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
+fw-contract = { path = "../fw-contract" }
 fw-core = { path = "../fw-core", default-features = false }
 regex.workspace = true
 serde.workspace = true

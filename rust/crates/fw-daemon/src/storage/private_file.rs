@@ -2,17 +2,106 @@
 //!
 //! Unix: mode `0600`, forced even when an older copy of the file was looser.
 //! Windows: the staged file is created with a protected DACL whose only entry
-//! grants full access to the file's owner, so it inherits nothing from its
-//! directory. The policy travels with the file through the atomic rename.
+//! grants full access to the current process's `TokenUser` SID, so it inherits
+//! nothing from its directory and stays readable by both elevated (Session 0
+//! `S4U`) and non-elevated processes of the same user account. The policy
+//! travels with the file through the atomic rename.
 use std::fs::{File, OpenOptions, Permissions};
 use std::io;
 use std::path::Path;
 
 #[cfg(unix)]
 const OWNER_ONLY_MODE: u32 = 0o600;
-/// Protected DACL (`P`) with one allow ACE: file-all access for Owner Rights.
+
+/// Protected DACL (`P`) with one allow ACE granting file-all access to the
+/// current process's `TokenUser` SID (`D:P(A;;FA;;;<user_sid>)`). Using the
+/// explicit user SID rather than `OW` (`Owner Rights`) prevents elevated
+/// Session 0 writes (whose default file owner is `BUILTIN\Administrators`)
+/// from locking out non-elevated processes of the same user.
 #[cfg(windows)]
-pub(super) const OWNER_ONLY_SDDL: &str = "D:P(A;;FA;;;OW)";
+pub(super) fn owner_only_sddl() -> io::Result<String> {
+    let sid = current_user_sid_string()?;
+    Ok(format!("D:P(A;;FA;;;{sid})"))
+}
+
+#[cfg(windows)]
+fn current_user_sid_string() -> io::Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid handle from `OpenProcessToken`.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    let mut raw_token: HANDLE = std::ptr::null_mut();
+    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `raw_token` is a valid out-pointer.
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let token = OwnedHandle(raw_token);
+
+    let mut needed: u32 = 0;
+    // SAFETY: First call queries required buffer size for `TokenUser`.
+    let _ = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || needed == 0 {
+        return Err(err);
+    }
+
+    let mut buf = vec![0u8; needed as usize];
+    // SAFETY: `buf` has at least `needed` bytes and stays alive while reading `TOKEN_USER`.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if buf.len() < std::mem::size_of::<TOKEN_USER>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short TokenUser buffer",
+        ));
+    }
+    // SAFETY: `GetTokenInformation(TokenUser)` initializes a `TOKEN_USER` header at `buf.as_ptr()`.
+    let user_sid = unsafe { (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+    let mut sid_ptr: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `user_sid` points inside `buf`; on success `sid_ptr` is freed via `LocalFree`.
+    let ok = unsafe { ConvertSidToStringSidW(user_sid, &mut sid_ptr) };
+    if ok == 0 || sid_ptr.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string.
+    let sid = unsafe {
+        let len = (0..).take_while(|&i| *sid_ptr.add(i) != 0).count();
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
+        LocalFree(sid_ptr.cast());
+        text
+    };
+    Ok(sid)
+}
 
 pub(crate) struct OwnerOnly {
     #[cfg(windows)]
@@ -27,11 +116,16 @@ impl OwnerOnly {
 
     #[cfg(windows)]
     pub(crate) fn new() -> io::Result<Self> {
+        Self::from_sddl(&owner_only_sddl()?)
+    }
+
+    #[cfg(windows)]
+    fn from_sddl(sddl_text: &str) -> io::Result<Self> {
         use windows_sys::Win32::Security::Authorization::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
         };
         use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-        let sddl: Vec<u16> = OWNER_ONLY_SDDL.encode_utf16().chain(Some(0)).collect();
+        let sddl: Vec<u16> = sddl_text.encode_utf16().chain(Some(0)).collect();
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: `sddl` is NUL-terminated and outlives the call. On success the
         // system allocates `descriptor`; `Drop` releases it with `LocalFree`.
@@ -52,6 +146,56 @@ impl OwnerOnly {
             bInheritHandle: 0,
         });
         Ok(Self { attributes })
+    }
+
+    /// Re-applies this user-only protected DACL to an existing regular file
+    /// (Windows only; no-op on Unix). Used at startup to migrate legacy `OW`
+    /// files written under Session 0 to the process `TokenUser` SID.
+    #[cfg(not(windows))]
+    pub(crate) fn repair_existing(&self, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn repair_existing(&self, path: &Path) -> io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
+        use windows_sys::Win32::Security::{
+            ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+            PROTECTED_DACL_SECURITY_INFORMATION,
+        };
+        let mut dacl_present: i32 = 0;
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut dacl_defaulted: i32 = 0;
+        // SAFETY: `self.attributes.lpSecurityDescriptor` is a valid security descriptor owned by `self`.
+        let ok = unsafe {
+            GetSecurityDescriptorDacl(
+                self.attributes.lpSecurityDescriptor,
+                &mut dacl_present,
+                &mut dacl,
+                &mut dacl_defaulted,
+            )
+        };
+        if ok == 0 || dacl_present == 0 || dacl.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: `wide` is NUL-terminated and `dacl` remains valid for the duration of the call.
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                wide.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(())
     }
 
     /// Mode to set after writing; `None` where the DACL carries the policy.
@@ -122,6 +266,47 @@ impl Drop for OwnerOnly {
     }
 }
 
+/// Create atomically with an inheritable owner-only policy. Only the shared
+/// staging parent may already exist, in which case restore its policy.
+pub(crate) fn private_dir(path: &Path, reuse: bool) -> io::Result<()> {
+    super::verify_parent_no_reparse(path)?;
+    #[cfg(windows)]
+    let policy = OwnerOnly::from_sddl(&format!("D:P(A;OICI;FA;;;{})", current_user_sid_string()?))?;
+    #[cfg(windows)]
+    let result = {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: The path and security descriptor remain valid until return.
+        if unsafe { CreateDirectoryW(wide.as_ptr(), &*policy.attributes) } == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    };
+    #[cfg(unix)]
+    let result = {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let result = Err(super::invalid("unsupported filesystem"));
+    match result {
+        Err(e) if reuse && e.kind() == io::ErrorKind::AlreadyExists => {
+            super::verify_dir_no_reparse(path)?;
+            #[cfg(windows)]
+            policy.repair_existing(path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{atomic, atomic_private, tests::temp_root};
@@ -172,6 +357,33 @@ mod tests {
     }
 
     #[test]
+    fn t3_provider_directory_is_private_at_creation_and_on_reuse() {
+        let tmp = super::super::tests::TempDir::new("private-directory");
+        let dir = tmp.path().join("private");
+        for reuse in [false, true] {
+            super::private_dir(&dir, reuse).unwrap();
+            #[cfg(windows)]
+            {
+                let expected = format!(
+                    "D:P(A;OICI;FA;;;{})",
+                    super::current_user_sid_string().unwrap()
+                );
+                let acl = dacl_sddl(&dir);
+                assert!(acl == expected || acl == expected.replace("D:P(", "D:PAI("));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
+        }
+        assert!(super::private_dir(&dir, false).is_err());
+    }
+
+    #[test]
     fn private_files_replace_looser_existing_files_with_owner_only_access() {
         let dir = temp_root("fw-private-file");
         let path = dir.join("local-api.json");
@@ -185,11 +397,9 @@ mod tests {
         let loose = None;
         atomic(&path, b"old", loose).unwrap();
         #[cfg(windows)]
-        assert_ne!(
-            dacl_sddl(&path),
-            super::OWNER_ONLY_SDDL,
-            "fixture already private"
-        );
+        let expected_sddl = super::owner_only_sddl().unwrap();
+        #[cfg(windows)]
+        assert_ne!(dacl_sddl(&path), expected_sddl, "fixture already private");
 
         atomic_private(&path, b"{\"token\":\"t\"}").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"{\"token\":\"t\"}");
@@ -201,7 +411,19 @@ mod tests {
             assert_eq!(mode, super::OWNER_ONLY_MODE);
         }
         #[cfg(windows)]
-        assert_eq!(dacl_sddl(&path), super::OWNER_ONLY_SDDL);
+        {
+            assert_eq!(dacl_sddl(&path), expected_sddl);
+            let loose_path = dir.join("legacy-auth.enc");
+            atomic(&loose_path, b"cipher", None).unwrap();
+            assert_ne!(dacl_sddl(&loose_path), expected_sddl);
+            super::super::repair_private_acl(&loose_path).unwrap();
+            let repaired = dacl_sddl(&loose_path);
+            let expected_ai = expected_sddl.replacen("D:P(", "D:PAI(", 1);
+            assert!(
+                repaired == expected_sddl || repaired == expected_ai,
+                "unexpected repaired DACL: {repaired}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

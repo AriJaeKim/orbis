@@ -131,6 +131,96 @@ mod schedule_compute_tests {
     }
 
     #[test]
+    fn schedule_auto_switches_after_auth_but_never_replays_a_timeout() {
+        struct FailedFirst(Mutex<Vec<String>>, bool);
+        impl PromptExecutor for FailedFirst {
+            fn execute(&self, req: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+                let mut calls = self.0.lock().unwrap();
+                calls.push(req.provider.clone());
+                if self.1 {
+                    return Err(PromptError::Timeout("ambiguous".into()));
+                }
+                if calls.len() == 1 {
+                    return Err(cli_exit_failure("claude", Some(1), b"not logged in", b""));
+                }
+                StubPromptExecutor::new("recovered").execute(req)
+            }
+        }
+        for compute in [None, Some(ComputeContext::default())] {
+            for timeout in [false, true] {
+                let exec = Arc::new(FailedFirst(Mutex::new(Vec::new()), timeout));
+                let mut run = schedule_run_for_fallback_test();
+                run.compute = compute;
+                assert_eq!(dispatcher(exec.clone()).dispatch(&run).is_err(), timeout);
+                let calls = exec.0.lock().unwrap();
+                assert_eq!(calls.len(), if timeout { 1 } else { 2 });
+                if !timeout {
+                    assert_ne!(calls[0], calls[1]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn schedule_auto_never_replays_ambiguous_cli_failures() {
+        struct Failed(Mutex<usize>, PromptError);
+        impl PromptExecutor for Failed {
+            fn execute(&self, _: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+                *self.0.lock().unwrap() += 1;
+                Err(self.1.clone())
+            }
+        }
+        for compute in [None, Some(ComputeContext::default())] {
+            let mut run = schedule_run_for_fallback_test();
+            run.compute = compute;
+            for err in [
+                cli_exit_failure("codex", Some(1), b"", b"the tool says unauthorized"),
+                cli_exit_failure("gemini", Some(2), b"not logged in", b"tool_call: saved"),
+                cli_exit_failure("codex", Some(1), b"broken pipe", b""),
+                cli_exit_failure("codex", Some(1), b"quota exceeded", b""),
+                PromptError::Backend(CLI_EMPTY_OUTPUT.into()),
+                PromptError::Backend("cli_stdout_read_failed".into()),
+                PromptError::Backend("cli_wait_failed".into()),
+            ] {
+                let exec = Arc::new(Failed(Mutex::new(0), err));
+                assert!(dispatcher(exec.clone()).dispatch(&run).is_err());
+                assert_eq!(*exec.0.lock().unwrap(), 1);
+            }
+            let exec = Arc::new(Failed(Mutex::new(0), PromptError::Unavailable("cli_not_found".into())));
+            assert_eq!(dispatcher(exec.clone()).dispatch(&run).unwrap_err(), NO_TOOL_CAPABLE_PROVIDER);
+            assert!(*exec.0.lock().unwrap() > 1);
+        }
+    }
+
+    #[test]
+    fn schedule_default_is_a_preference_but_explicit_provider_is_a_pin() {
+        use crate::toggles::{TogglePatch, ToggleStore};
+        let store = ToggleStore::new(crate::storage::tests::temp_root("schedule-default"));
+        store.apply_patch(&TogglePatch {
+            default_schedule_provider: Some("claude".into()),
+            ..Default::default()
+        }, 1).unwrap();
+        for disabled in [true, false] {
+            let exec = Arc::new(ModelRecordingExecutor {
+                calls: Mutex::new(vec![]), missing: vec!["claude"],
+            });
+            let d = dispatcher(exec.clone()).with_toggle_store(store.clone())
+                .with_cloud_fallback_snapshot(Arc::new(move || {
+                    let (status, mut providers) = cloud_snapshot_for_test()()?;
+                    providers["claude"]["enabled"] = json!(!disabled);
+                    Some((status, providers))
+                }));
+            let mut run = schedule_run_for_fallback_test();
+            d.dispatch(&run).unwrap();
+            assert_ne!(exec.calls.lock().unwrap().last().unwrap().0, "claude");
+            exec.calls.lock().unwrap().clear();
+            run.provider = Some("claude".into());
+            assert!(d.dispatch(&run).is_err());
+            assert!(exec.calls.lock().unwrap().iter().all(|(name, _)| name == "claude"));
+        }
+    }
+
+    #[test]
     fn missing_fast_cli_reselects_and_explicit_pins_stay_pinned() {
         let exec = Arc::new(ModelRecordingExecutor {
             calls: Mutex::new(vec![]),
@@ -151,15 +241,38 @@ mod schedule_compute_tests {
         assert_ne!(calls[1].1.as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(calls[2], ("codex".into(), Some("pinned".into())));
     }
+
+    #[test]
+    fn pinned_schedule_normalizes_and_preserves_explicit_reasoning_effort() {
+        let exec = Arc::new(StubPromptExecutor::new("ok"));
+        let d = dispatcher(exec.clone());
+        let mut run = schedule_run_for_fallback_test();
+        run.provider = Some("codex".into());
+        run.compute = None;
+        run.reasoning_effort = Some("  HIGH  ".into());
+        d.dispatch(&run).unwrap();
+        run.reasoning_effort = Some("   ".into());
+        d.dispatch(&run).unwrap();
+        let calls = exec.recorded.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].provider, "codex");
+        assert_eq!(calls[0].effort.as_deref(), Some("high"));
+        assert_eq!(calls[1].effort, None);
+    }
 }
 
 /// A healthy probe with a separately observable transport for scheduled route tests.
 pub(crate) fn schedule_test_harness(
-    status: u16,
+    response: Result<u16, &str>,
     snapshot: Arc<ScheduleCloudSnapshot>,
 ) -> (PromptExecutorScheduleDispatcher, impl Fn() -> Vec<String>) {
-    let transport = MockHarnessTransport::ok("local", DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL);
-    transport.reply.lock().unwrap().as_mut().unwrap().status = status;
+    let transport = MockHarnessTransport::ok("local", DEFAULT_QWEN4_LOCAL_MODEL);
+    match response {
+        Ok(status) => transport.reply.lock().unwrap().as_mut().unwrap().status = status,
+        Err(message) => {
+            *transport.reply.lock().unwrap() = Err(NativeHarnessError::TransportIo(message.into()));
+        }
+    }
     let harness = (*delegate_executor(true, false))
         .clone()
         .with_loopback_runner(Arc::new(NativeHarnessRunner::new(

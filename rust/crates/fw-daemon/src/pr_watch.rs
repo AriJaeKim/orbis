@@ -3,7 +3,7 @@
 //! A watch follows one GitHub pull request through `gh pr view --json ...`. A bounded,
 //! non-blocking background tick re-polls watched PRs and pushes a `pr_update` wake into the
 //! shared [`WakeInbox`] for the watching thread when checks reach a terminal pass or fail,
-//! when reviews change, or when the PR merges or closes (which also removes the watch).
+//! when conflicts arise, when reviews change, or when the PR merges or closes (which also removes the watch).
 //! Failed CI logs and failed-job reruns go through `gh run view --log-failed`,
 //! `gh pr checks` and `gh run rerun --failed`. A missing or failing `gh` never panics
 //! the daemon: requests answer `gh_unavailable`, background ticks run asynchronously
@@ -11,6 +11,7 @@
 //! by [`GH_TIMEOUT`] and [`MAX_REQUEST_GH_BUDGET`].
 #![forbid(unsafe_code)]
 
+use crate::pr_links::{self, PrLink};
 use crate::wake_inbox::{KIND_PR_UPDATE, WakeInbox};
 use chrono::{DateTime, Utc};
 use fw_core::storage::VerifiedDir;
@@ -453,6 +454,9 @@ pub struct PrSnapshot {
     pub review_decision: Option<String>,
     /// Sorted `login:STATE` pairs from `latestReviews`.
     pub reviews: Vec<String>,
+    /// Older persisted watches establish a baseline on the first poll after upgrade.
+    #[serde(default)]
+    pub review_ids: Option<Vec<String>>,
     pub merge_state: Option<String>,
     pub checks: ChecksSummary,
     /// Names of failing checks (capped).
@@ -530,6 +534,7 @@ pub fn snapshot_from_view(view: &Value) -> Result<PrSnapshot, GhError> {
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().take(256).collect::<String>())
     };
+    let mut review_ids = Vec::new();
     let mut reviews: Vec<String> = view
         .get("latestReviews")
         .and_then(Value::as_array)
@@ -540,11 +545,16 @@ pub fn snapshot_from_view(view: &Value) -> Result<PrSnapshot, GhError> {
                 .filter_map(|r| {
                     let login = r.pointer("/author/login").and_then(Value::as_str)?;
                     let state = r.get("state").and_then(Value::as_str)?;
+                    // A reviewer can submit the same verdict twice.
+                    if let Some(id) = r["id"].as_str().or_else(|| r["submittedAt"].as_str()) {
+                        review_ids.push(id.chars().take(128).collect());
+                    }
                     Some(format!("{login}:{state}"))
                 })
                 .collect()
         })
         .unwrap_or_default();
+    review_ids.sort();
     reviews.sort();
     reviews.dedup();
 
@@ -592,7 +602,8 @@ pub fn snapshot_from_view(view: &Value) -> Result<PrSnapshot, GhError> {
             }
         }
     }
-    checks.overall = if checks.total == 0 {
+    // Only a passed check proves green. No checks, or only skipped ones, is no baseline.
+    checks.overall = if checks.total == 0 || checks.pending + checks.failed + checks.passed == 0 {
         ChecksOverall::None
     } else if checks.pending > 0 {
         ChecksOverall::Pending
@@ -613,6 +624,7 @@ pub fn snapshot_from_view(view: &Value) -> Result<PrSnapshot, GhError> {
         head_sha: text("headRefOid").unwrap_or_default(),
         review_decision: text("reviewDecision"),
         reviews,
+        review_ids: Some(review_ids),
         merge_state: text("mergeStateStatus"),
         checks,
         failed_checks,
@@ -626,6 +638,7 @@ pub fn snapshot_from_view(view: &Value) -> Result<PrSnapshot, GhError> {
 pub enum PrTransition {
     ChecksPassed,
     ChecksFailed,
+    Conflict,
     ReviewChanged,
     Merged,
     Closed,
@@ -636,6 +649,7 @@ impl PrTransition {
         match self {
             Self::ChecksPassed => "checks_passed",
             Self::ChecksFailed => "checks_failed",
+            Self::Conflict => "conflict",
             Self::ReviewChanged => "review_changed",
             Self::Merged => "merged",
             Self::Closed => "closed",
@@ -671,7 +685,16 @@ pub fn diff(prev: Option<&PrSnapshot>, next: &PrSnapshot) -> Vec<PrTransition> {
             PrTransition::ChecksFailed
         });
     }
-    if prev.review_decision != next.review_decision || prev.reviews != next.reviews {
+    if next.state == PrLifecycle::Open
+        && next.merge_state.as_deref() == Some("DIRTY")
+        && (prev.merge_state != next.merge_state || prev.head_sha != next.head_sha)
+    {
+        out.push(PrTransition::Conflict);
+    }
+    if prev.review_decision != next.review_decision
+        || prev.reviews != next.reviews
+        || (prev.review_ids.is_some() && prev.review_ids != next.review_ids)
+    {
         out.push(PrTransition::ReviewChanged);
     }
     if prev.state != next.state {
@@ -723,6 +746,16 @@ impl PrWatch {
 struct PersistedState {
     version: u32,
     watches: Vec<PrWatch>,
+    /// Older binaries ignore this field and drop it on their next write.
+    #[serde(default)]
+    links: Vec<PrLink>,
+}
+
+/// In-memory mirror of [`PersistedState`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Live {
+    watches: Vec<PrWatch>,
+    links: Vec<PrLink>,
 }
 
 /// Outcome of one background tick (for logs and tests).
@@ -749,7 +782,9 @@ pub struct PrWatcher {
     gh: Arc<dyn GhBackend>,
     inbox: Arc<WakeInbox>,
     dir: Option<VerifiedDir>,
-    watches: Mutex<Vec<PrWatch>>,
+    lock_path: Option<std::path::PathBuf>,
+    toggles: Option<crate::toggles::ToggleStore>,
+    watches: Mutex<Live>,
     running: AtomicBool,
     last_tick: Mutex<Option<Instant>>,
 }
@@ -776,64 +811,145 @@ impl PrWatcher {
         let (dir, watches) = match state_dir {
             Some(path) => {
                 let dir = VerifiedDir::strict(&std::path::absolute(path)?)?;
-                let watches = match dir.bounded_read(STATE_FILE, MAX_STATE_BYTES) {
-                    Ok(data) => {
-                        let state: PersistedState = serde_json::from_slice(&data)
-                            .map_err(|_| io::Error::other("invalid pr watch state"))?;
-                        if state.version != STATE_VERSION || state.watches.len() > MAX_WATCHES {
-                            return Err(io::Error::other("invalid pr watch state"));
-                        }
-                        state.watches
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-                    Err(e) => return Err(e),
-                };
+                let watches = Self::read(&dir)?.unwrap_or_default();
                 (Some(dir), watches)
             }
-            None => (None, Vec::new()),
+            None => (None, Live::default()),
         };
         Ok(Self {
             gh,
             inbox,
             dir,
+            lock_path: state_dir.map(|p| p.join("pr_watches.lock")),
+            toggles: state_dir.map(crate::toggles::ToggleStore::new),
             watches: Mutex::new(watches),
             running: AtomicBool::new(false),
             last_tick: Mutex::new(None),
         })
     }
 
-    fn persist(&self, watches: &[PrWatch]) {
-        let Some(dir) = self.dir.as_ref() else {
-            return;
-        };
-        let state = PersistedState {
-            version: STATE_VERSION,
-            watches: watches.to_vec(),
-        };
-        if let Ok(bytes) = serde_json::to_vec(&state)
-            && bytes.len() <= MAX_STATE_BYTES
-        {
-            let _ = dir.atomic_replace(STATE_FILE, &bytes);
+    fn read(dir: &VerifiedDir) -> io::Result<Option<Live>> {
+        Ok(match dir.bounded_read(STATE_FILE, MAX_STATE_BYTES) {
+            Ok(data) => {
+                let state: PersistedState = serde_json::from_slice(&data)
+                    .map_err(|_| io::Error::other("invalid pr watch state"))?;
+                if state.version != STATE_VERSION
+                    || state.watches.len() > MAX_WATCHES
+                    || !pr_links::valid(&state.links)
+                {
+                    return Err(io::Error::other("invalid pr watch state"));
+                }
+                Some(Live { watches: state.watches, links: state.links })
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        })
+    }
+
+    // Hold the local mutex first, then the sidecar through atomic replacement.
+    // Never retain either guard across a GitHub request.
+    fn refresh(&self, live: &mut Live) -> Result<Option<fw_core::storage::SidecarLock>, PrWatchError> {
+        let failure = |_| PrWatchError::new(503, "pr_watch_persistence_failed");
+        if let (Some(dir), Some(path)) = (&self.dir, &self.lock_path) {
+            let guard = crate::storage::store_lock(path).map_err(failure)?;
+            // A peer removing the last watch persists an explicit empty list.
+            // Keep the last good snapshot if a failed replacement left no file.
+            if let Some(rows) = Self::read(dir).map_err(failure)? {
+                *live = rows;
+            }
+            return Ok(Some(guard));
         }
+        Ok(None)
+    }
+
+    fn snapshot(&self) -> Result<Live, PrWatchError> {
+        let mut live = lock(&self.watches);
+        let _guard = self.refresh(&mut live)?;
+        Ok(live.clone())
+    }
+
+    fn commit(&self, live: &mut Live, next: Live) -> Result<(), PrWatchError> {
+        if let Some(dir) = &self.dir {
+            let state = PersistedState {
+                version: STATE_VERSION,
+                watches: next.watches,
+                links: next.links,
+            };
+            let failure = || PrWatchError::new(503, "pr_watch_persistence_failed");
+            let bytes = serde_json::to_vec(&state).map_err(|_| failure())?;
+            if bytes.len() > MAX_STATE_BYTES {
+                return Err(failure());
+            }
+            dir.atomic_replace(STATE_FILE, &bytes).map_err(|_| failure())?;
+            *live = Live { watches: state.watches, links: state.links };
+        } else {
+            *live = next;
+        }
+        Ok(())
     }
 
     /// Number of active watches.
     pub fn len(&self) -> usize {
-        lock(&self.watches).len()
+        self.snapshot()
+            .map_or_else(|_| lock(&self.watches).watches.len(), |live| live.watches.len())
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// `GET /v1/prs`.
+    /// `GET /v1/prs`: active watches plus thread links (which outlive watches).
     pub fn list(&self) -> Value {
-        let watches = lock(&self.watches);
+        let Live { watches, links } =
+            self.snapshot().unwrap_or_else(|_| lock(&self.watches).clone());
+        let watching = |link: &PrLink| {
+            watches.iter().any(|w| w.pr == link.pr && w.thread_id.as_deref() == Some(&link.thread_id))
+        };
         json!({
             "watches": watches.iter().map(PrWatch::to_json).collect::<Vec<_>>(),
             "count": watches.len(),
             "max_watches": MAX_WATCHES,
+            "links": links.iter().map(|l| l.to_json(watching(l))).collect::<Vec<_>>(),
+            "link_count": links.len(),
+            "max_links": pr_links::MAX_LINKS,
         })
+    }
+
+    /// `POST /v1/prs/links`: link a PR to a thread without watching it. Idempotent.
+    pub fn link(&self, url: &str, thread_id: &str, now: DateTime<Utc>) -> Result<Value, PrWatchError> {
+        let pr = parse_pr_url(url)?;
+        crate::threads::validate_id(thread_id)
+            .map_err(|_| PrWatchError::new(400, "invalid_thread_id"))?;
+        let mut live = lock(&self.watches);
+        let _guard = self.refresh(&mut live)?;
+        let mut next = live.clone();
+        let snapshot = next
+            .watches
+            .iter()
+            .find(|w| w.pr == pr && w.thread_id.as_deref() == Some(thread_id))
+            .and_then(|w| w.snapshot.clone());
+        let created = pr_links::upsert(&mut next.links, &pr, thread_id, &now.to_rfc3339(), snapshot.as_ref(), None)?;
+        let id = pr_links::link_id(&pr, thread_id);
+        let watching = snapshot.is_some();
+        let mut body = next.links.iter().find(|l| l.id == id).map(|l| l.to_json(watching)).unwrap_or_default();
+        if created {
+            self.commit(&mut live, next)?;
+        }
+        body["created"] = json!(created);
+        Ok(body)
+    }
+
+    /// `DELETE /v1/prs/links/{id}`: remove a link. An active watch is left untouched.
+    pub fn unlink(&self, id: &str) -> Result<Value, PrWatchError> {
+        let mut live = lock(&self.watches);
+        let _guard = self.refresh(&mut live)?;
+        let mut next = live.clone();
+        let index = next.links.iter().position(|l| l.id == id).ok_or(PrWatchError::new(404, "not_found"))?;
+        let removed = next.links.remove(index);
+        self.commit(&mut live, next)?;
+        let mut body = removed.to_json(false);
+        body["linked"] = json!(false);
+        Ok(body)
     }
 
     /// `POST /v1/prs/watch`: validate, observe once, and store the watch. Idempotent per
@@ -851,7 +967,7 @@ impl PrWatcher {
         }
         let id = watch_id(&pr, thread_id);
         {
-            let watches = lock(&self.watches);
+            let watches = self.snapshot()?.watches;
             if let Some(existing) = watches.iter().find(|w| w.id == id) {
                 let mut body = existing.to_json();
                 body["watching"] = json!(true);
@@ -873,14 +989,24 @@ impl PrWatcher {
             last_event: None,
             snapshot: Some(snapshot.clone()),
         };
+        let stamp = now.to_rfc3339();
         if snapshot.state != PrLifecycle::Open {
             watch.last_event = diff(None, &snapshot).first().copied();
+            if let Some(thread) = thread_id {
+                let mut live = lock(&self.watches);
+                let _guard = self.refresh(&mut live)?;
+                let mut next = live.clone();
+                pr_links::upsert(&mut next.links, &watch.pr, thread, &stamp, Some(&snapshot), watch.last_event)?;
+                self.commit(&mut live, next)?;
+            }
             let mut body = watch.to_json();
             body["watching"] = json!(false);
             body["created"] = json!(false);
             return Ok(body);
         }
-        let mut watches = lock(&self.watches);
+        let mut live = lock(&self.watches);
+        let _guard = self.refresh(&mut live)?;
+        let watches = &live.watches;
         if let Some(existing) = watches.iter().find(|w| w.id == id) {
             let mut body = existing.to_json();
             body["watching"] = json!(true);
@@ -890,9 +1016,23 @@ impl PrWatcher {
         if watches.len() >= MAX_WATCHES {
             return Err(PrWatchError::new(409, "watch_limit_reached"));
         }
+        // Only a new PR consumes capacity. Multiple parent threads may follow the same PR.
+        if let Some(store) = &self.toggles {
+            let tracked: std::collections::HashSet<_> = watches.iter().map(|w| w.pr.url()).collect();
+            if !tracked.contains(&watch.pr.url()) {
+                let state = store.load().map_err(|_| PrWatchError::new(503, "engine_settings_unavailable"))?;
+                crate::engine_limits_gate::admit_open_pr(&state, Some(tracked.len()))
+                    .map_err(|_| PrWatchError::new(409, "open_pr_limit_reached"))?;
+            }
+        }
         let mut body = watch.to_json();
-        watches.push(watch);
-        self.persist(&watches);
+        let mut next = live.clone();
+        // A full link table never blocks a watch; the response reports it.
+        body["linked"] = json!(thread_id.is_some_and(|thread| {
+            pr_links::upsert(&mut next.links, &watch.pr, thread, &stamp, Some(&snapshot), None).is_ok()
+        }));
+        next.watches.push(watch);
+        self.commit(&mut live, next)?;
         body["watching"] = json!(true);
         body["created"] = json!(true);
         Ok(body)
@@ -900,20 +1040,24 @@ impl PrWatcher {
 
     /// `DELETE /v1/prs/watch/{id}`.
     pub fn unwatch(&self, id: &str) -> Result<Value, PrWatchError> {
-        let mut watches = lock(&self.watches);
-        let index = watches
+        let mut live = lock(&self.watches);
+        let _guard = self.refresh(&mut live)?;
+        let index = live
+            .watches
             .iter()
             .position(|w| w.id == id)
             .ok_or(PrWatchError::new(404, "not_found"))?;
-        let removed = watches.remove(index);
-        self.persist(&watches);
+        let mut next = live.clone();
+        let removed = next.watches.remove(index);
+        self.commit(&mut live, next)?;
         let mut body = removed.to_json();
         body["watching"] = json!(false);
         Ok(body)
     }
 
     fn watched_pr(&self, id: &str) -> Result<PrRef, PrWatchError> {
-        lock(&self.watches)
+        self.snapshot()?
+            .watches
             .iter()
             .find(|w| w.id == id)
             .map(|w| w.pr.clone())
@@ -1024,21 +1168,17 @@ impl PrWatcher {
     /// `pr_update` wake per transition, and drop merged or closed PRs. `gh` runs outside
     /// the watch lock so HTTP requests never wait on it.
     pub fn tick(&self, now: DateTime<Utc>) -> TickReport {
-        let mut due: Vec<(String, PrRef, Option<String>)> = {
-            let watches = lock(&self.watches);
-            let mut order: Vec<&PrWatch> = watches.iter().collect();
-            order.sort_by(|a, b| a.last_polled_at.cmp(&b.last_polled_at));
-            order
-                .into_iter()
-                .take(MAX_POLLS_PER_TICK)
-                .map(|w| (w.id.clone(), w.pr.clone(), w.last_polled_at.clone()))
-                .collect()
+        let failed = || TickReport { errors: 1, ..TickReport::default() };
+        let Ok(Live { watches: mut due, .. }) = self.snapshot() else {
+            return failed();
         };
+        due.sort_by(|a, b| a.last_polled_at.cmp(&b.last_polled_at));
+        due.truncate(MAX_POLLS_PER_TICK);
         let mut results = Vec::with_capacity(due.len());
-        for (id, pr, _) in due.drain(..) {
-            let result = self.gh.pr_view(&pr).and_then(|v| snapshot_from_view(&v));
+        for original in due {
+            let result = self.gh.pr_view(&original.pr).and_then(|v| snapshot_from_view(&v));
             let gh_missing = matches!(result, Err(GhError::Unavailable));
-            results.push((id, result));
+            results.push((original, result));
             if gh_missing {
                 break;
             }
@@ -1048,10 +1188,16 @@ impl PrWatcher {
             ..TickReport::default()
         };
         let stamp = now.to_rfc3339();
-        let mut watches = lock(&self.watches);
-        for (id, result) in results {
-            let Some(index) = watches.iter().position(|w| w.id == id) else {
-                continue; // unwatched while polling
+        let mut live = lock(&self.watches);
+        let Ok(_guard) = self.refresh(&mut live) else {
+            report.errors += 1;
+            return report;
+        };
+        let mut next = live.clone();
+        let Live { watches, links } = &mut next;
+        'watch: for (original, result) in results {
+            let Some(index) = watches.iter().position(|w| w == &original) else {
+                continue; // removed or changed by a peer while polling
             };
             let watch = &mut watches[index];
             watch.last_polled_at = Some(stamp.clone());
@@ -1065,16 +1211,22 @@ impl PrWatcher {
             };
             watch.last_error = None;
             let transitions = diff(watch.snapshot.as_ref(), &snapshot);
+            if let Some(thread) = watch.thread_id.as_deref() {
+                pr_links::observe(links, &watch.pr, thread, &stamp, &snapshot, transitions.last().copied());
+            }
             let ends = transitions.iter().any(|t| t.ends_watch());
             for transition in &transitions {
                 watch.last_event = Some(*transition);
                 if let Some(thread) = watch.thread_id.as_deref() {
-                    self.inbox.push(
+                    if self.inbox.push(
                         thread,
                         KIND_PR_UPDATE,
                         wake_payload(watch, &snapshot, *transition, ends),
                         stamp.clone(),
-                    );
+                    ) == 0 {
+                        report.errors += 1;
+                        continue 'watch;
+                    }
                     report.wakes += 1;
                 }
             }
@@ -1084,32 +1236,35 @@ impl PrWatcher {
                 report.unwatched += 1;
             }
         }
-        self.persist(&watches);
+        // Inbox delivery precedes removal. A failed commit may replay a wake,
+        // but cannot silently retire a watch without delivering it.
+        if self.commit(&mut live, next).is_err() {
+            report.errors += 1;
+            report.unwatched = 0;
+        }
         report
     }
 
-    /// Start a background tick when one is due (`interval` since the last one), there is at
-    /// least one watch, and no tick is running. Never blocks the caller.
+    /// Return true when a due worker starts. Only the worker reads watch state.
     pub fn spawn_tick_if_due(self: &Arc<Self>, interval: Duration) -> bool {
         {
             let mut last = lock(&self.last_tick);
             if last.is_some_and(|at| at.elapsed() < interval) {
                 return false;
             }
-            if self.is_empty() {
-                return false;
-            }
+            *last = Some(Instant::now());
             if self.running.swap(true, Ordering::AcqRel) {
                 return false;
             }
-            *last = Some(Instant::now());
         }
         let slot = TickSlot(Arc::clone(self));
         thread::Builder::new()
             .name("fw-pr-watch-tick".into())
             .spawn(move || {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    slot.0.tick(Utc::now());
+                    if !slot.0.is_empty() {
+                        slot.0.tick(Utc::now());
+                    }
                 }));
                 drop(slot);
             })
@@ -1137,6 +1292,7 @@ fn wake_payload(
         "failed_runs": snapshot.failed_runs,
         "review_decision": snapshot.review_decision,
         "reviews": snapshot.reviews,
+        "merge_state": snapshot.merge_state,
         "unwatched": unwatched,
     })
 }
@@ -1374,75 +1530,7 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn watch_is_idempotent_and_validates_inputs() {
-        let gh = Arc::new(FakeGh::default());
-        gh.push_view(URL, Ok(view("OPEN", "a", pending(), "")));
-        let (watcher, _) = watcher(gh.clone());
-        let first = watcher.watch(URL, Some("thr_parent"), now()).unwrap();
-        assert_eq!(first["created"], true);
-        assert_eq!(first["watching"], true);
-        assert_eq!(first["snapshot"]["checks"]["overall"], "pending");
-        let again = watcher
-            .watch("https://github.com/acme/widgets/pull/42/", Some("thr_parent"), now())
-            .unwrap();
-        assert_eq!(again["created"], false);
-        assert_eq!(again["id"], first["id"]);
-        assert_eq!(*lock(&gh.view_calls), 1, "idempotent watch must not re-poll");
-        // A different thread watching the same PR is a separate watch.
-        watcher.watch(URL, None, now()).unwrap();
-        assert_eq!(watcher.len(), 2);
-        assert_eq!(watcher.list()["count"], 2);
-
-        assert_eq!(
-            watcher.watch("nope", None, now()).unwrap_err().code,
-            "invalid_pr_url"
-        );
-        assert_eq!(
-            watcher.watch(URL, Some("../x"), now()).unwrap_err().code,
-            "invalid_thread_id"
-        );
-        assert_eq!(watcher.unwatch("pr_missing").unwrap_err().status, 404);
-        let id = first["id"].as_str().unwrap();
-        assert_eq!(watcher.unwatch(id).unwrap()["watching"], false);
-        assert_eq!(watcher.len(), 1);
-    }
-
-    #[test]
-    fn watch_reports_already_merged_pr_without_storing() {
-        let gh = Arc::new(FakeGh::default());
-        gh.push_view(URL, Ok(view("MERGED", "a", passing(), "APPROVED")));
-        let (watcher, inbox) = watcher(gh);
-        let body = watcher.watch(URL, Some("thr_parent"), now()).unwrap();
-        assert_eq!(body["watching"], false);
-        assert_eq!(body["last_event"], "merged");
-        assert!(watcher.is_empty());
-        assert_eq!(inbox.latest_sequence(), 0);
-    }
-
-    #[test]
-    fn watch_fails_closed_when_gh_is_missing() {
-        let gh = Arc::new(FakeGh::default());
-        gh.push_view(URL, Err(GhError::Unavailable));
-        let (watcher, _) = watcher(gh);
-        let err = watcher.watch(URL, None, now()).unwrap_err();
-        assert_eq!((err.status, err.code), (503, "gh_unavailable"));
-        assert!(watcher.is_empty());
-    }
-
-    #[test]
-    fn watch_limit_is_enforced() {
-        let gh = Arc::new(FakeGh::default());
-        gh.push_view(URL, Ok(view("OPEN", "a", pending(), "")));
-        let (watcher, _) = watcher(gh);
-        for i in 0..MAX_WATCHES {
-            watcher.watch(URL, Some(&format!("thr{i}")), now()).unwrap();
-        }
-        assert_eq!(
-            watcher.watch(URL, Some("thr_over"), now()).unwrap_err().code,
-            "watch_limit_reached"
-        );
-    }
+    include!("pr_watch_limits_tests.rs");
 
     #[test]
     fn tick_emits_wakes_on_transitions_and_auto_unwatches_on_merge() {
@@ -1516,9 +1604,23 @@ pub(crate) mod tests {
         let gh = Arc::new(FakeGh::default());
         gh.push_view(URL, Ok(view("OPEN", "a", pending(), "")));
         let (watcher, _) = watcher(gh);
-        assert!(!watcher.spawn_tick_if_due(Duration::ZERO), "no watches");
+        // Keep the worker in the empty probe while testing single-flight.
+        let guard = lock(&watcher.watches);
+        let other = Arc::clone(&watcher);
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || tx.send(other.spawn_tick_if_due(Duration::ZERO)).unwrap());
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(!watcher.spawn_tick_if_due(Duration::ZERO));
+        drop(guard);
+        let start = Instant::now();
+        while watcher.running.load(Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
         watcher.watch(URL, None, now()).unwrap();
-        assert!(watcher.spawn_tick_if_due(Duration::from_secs(3600)));
+        // The empty probe started the interval, so the next loop pass does not re-probe.
+        assert!(!watcher.spawn_tick_if_due(Duration::from_secs(3600)), "empty probe throttled");
+        assert!(watcher.spawn_tick_if_due(Duration::ZERO));
         assert!(
             !watcher.spawn_tick_if_due(Duration::from_secs(3600)),
             "interval not elapsed"
@@ -1526,24 +1628,46 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn watches_persist_across_restarts() {
-        let root = temp_root("pr-watch");
+    fn skipped_only_or_missing_checks_are_never_green() {
+        let skipped = json!({"name":"s","status":"COMPLETED","conclusion":"SKIPPED"});
+        let only_skipped = snapshot_from_view(&view("OPEN", "a", vec![skipped.clone()], "")).unwrap();
+        assert_eq!(only_skipped.checks.overall, ChecksOverall::None);
+        let mut missing = view("OPEN", "a", vec![], "");
+        missing.as_object_mut().unwrap().remove("statusCheckRollup");
+        let missing = snapshot_from_view(&missing).unwrap();
+        assert_eq!(missing.checks.overall, ChecksOverall::None);
+        let mut with_pass = passing();
+        with_pass.push(skipped);
+        let green = snapshot_from_view(&view("OPEN", "a", with_pass, "")).unwrap();
+        assert_eq!(green.checks.overall, ChecksOverall::Passing);
+        // A watch with no baseline never emits checks_passed.
+        assert!(diff(Some(&missing), &only_skipped).is_empty());
+    }
+
+    #[test]
+    fn thread_links_outlive_unwatch_and_merge() {
         let gh = Arc::new(FakeGh::default());
         gh.push_view(URL, Ok(view("OPEN", "a", pending(), "")));
-        let inbox = Arc::new(WakeInbox::new());
-        let first = PrWatcher::new(gh.clone(), inbox.clone(), Some(&root)).unwrap();
-        let id = first.watch(URL, Some("thr_parent"), now()).unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let reopened = PrWatcher::new(gh.clone(), inbox.clone(), Some(&root)).unwrap();
-        assert_eq!(reopened.len(), 1);
-        assert_eq!(reopened.list()["watches"][0]["id"], id.as_str());
-        reopened.unwatch(&id).unwrap();
-        assert!(PrWatcher::new(gh, inbox, Some(&root)).unwrap().is_empty());
-        std::fs::write(root.join(STATE_FILE), b"{not json").unwrap();
-        assert!(PrWatcher::new(Arc::new(FakeGh::default()), Arc::new(WakeInbox::new()), Some(&root)).is_err());
-        let _ = std::fs::remove_dir_all(root);
+        gh.push_view(URL, Ok(view("MERGED", "a", passing(), "")));
+        let (watcher, _) = watcher(gh);
+        let body = watcher.watch(URL, Some("thr_parent"), now()).unwrap();
+        assert_eq!(body["linked"], true);
+        assert_eq!(watcher.list()["links"][0]["watching"], true);
+        watcher.tick(now());
+        let list = watcher.list();
+        assert_eq!(list["count"], 0);
+        assert_eq!(list["links"][0]["state"], "merged");
+        assert_eq!(list["links"][0]["last_event"], "merged");
+        assert_eq!(list["links"][0]["watching"], false);
+        let id = list["links"][0]["id"].as_str().unwrap().to_owned();
+        let again = watcher.link(URL, "thr_parent", now()).unwrap();
+        assert_eq!(again["id"], json!(id));
+        assert_eq!(again["created"], false);
+        assert_eq!(watcher.link(URL, "thr_other", now()).unwrap()["created"], true);
+        assert_eq!(watcher.link(URL, "../x", now()).unwrap_err().code, "invalid_thread_id");
+        watcher.unlink(&id).unwrap();
+        assert_eq!(watcher.unlink(&id).unwrap_err().code, "not_found");
+        assert_eq!(watcher.list()["link_count"], 1);
     }
 
     #[test]

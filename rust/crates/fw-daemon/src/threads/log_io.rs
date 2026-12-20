@@ -12,6 +12,7 @@ use super::{
         validate_message_metadata, validate_output_kind, validate_project_id, validate_role,
         validate_thread_role, validate_timestamp,
     },
+    verified_log::Prefix,
 };
 use crate::storage::{atomic, read};
 use chrono::{DateTime, Utc};
@@ -77,13 +78,20 @@ impl ThreadStore {
         self.write_thread_metadata(thread)
     }
 
-    pub(super) fn read_thread_file(&self, expected_id: &str, path: &Path) -> Result<StoredThread, StoreError> {
-        let bytes = read(path, MAX_THREAD_FILE_BYTES).map_err(|e| match e.kind() {
+    pub(super) fn read_thread_file(&self, id: &str, path: &Path) -> Result<StoredThread, StoreError> {
+        Self::parse_thread_file(id, &Self::thread_bytes(id, path)?)
+    }
+
+    pub(super) fn thread_bytes(expected_id: &str, path: &Path) -> Result<Vec<u8>, StoreError> {
+        read(path, MAX_THREAD_FILE_BYTES).map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => StoreError::NotFound(format!("thread {expected_id}")),
             io::ErrorKind::InvalidData => StoreError::Corrupt(e.to_string()),
             _ => StoreError::Io(e),
-        })?;
-        let stored: StoredThread = parse_strict_record(&bytes, MAX_THREAD_FILE_BYTES)?;
+        })
+    }
+
+    pub(super) fn parse_thread_file(expected_id: &str, bytes: &[u8]) -> Result<StoredThread, StoreError> {
+        let stored: StoredThread = parse_strict_record(bytes, MAX_THREAD_FILE_BYTES)?;
         if stored.schema_version != STORE_SCHEMA_VERSION {
             return Err(StoreError::Corrupt(format!(
                 "unsupported thread schema_version {}",
@@ -157,7 +165,11 @@ impl ThreadStore {
         file: &File,
         thread: &mut ThreadRecord,
         message_count: usize,
-    ) -> Result<(u64, u64), StoreError> {
+    ) -> Result<Prefix, StoreError> {
+        if let Some(prefix) = self.cached_prefix(file, thread, message_count)? {
+            return Ok(prefix);
+        }
+        let mut hash = blake3::Hasher::new();
         if file.metadata()?.len() > self.max_thread_log_bytes {
             return Err(StoreError::Corrupt(
                 "message log exceeds storage limit".into(),
@@ -187,6 +199,10 @@ impl ThreadStore {
             if line.last() != Some(&b'\n') {
                 break;
             }
+            #[cfg(test)]
+            {
+                self.logs.lock().unwrap().parsed += 1;
+            }
             let message = parse_strict_record::<ThreadMessage>(&line, MAX_THREAD_FILE_BYTES)
                 .and_then(|message| {
                     Self::validate_stored_message(&message)?;
@@ -208,6 +224,7 @@ impl ThreadStore {
                     break;
                 }
             };
+            hash.update(&line);
             last_start = complete_bytes;
             complete_bytes += line.len() as u64;
             thread.messages.push(message);
@@ -223,7 +240,12 @@ impl ThreadStore {
                 .updated_at
                 .clone_from(&thread.messages.last().unwrap().created_at);
         }
-        Ok((complete_bytes, last_start))
+        Ok(Prefix {
+            end: complete_bytes,
+            last_start,
+            hash,
+            ids,
+        })
     }
 
     fn read_reconciled_log(
@@ -231,13 +253,35 @@ impl ThreadStore {
         file: &File,
         thread: &mut ThreadRecord,
         count: usize,
-    ) -> Result<u64, StoreError> {
-        let (end, last_start) = self.read_message_log(file, thread, count)?;
+    ) -> Result<Prefix, StoreError> {
+        let prefix = self.read_message_log(file, thread, count)?;
         thread.clear_events = self.reconcile_clear(thread, Some(count))?;
-        if self.rollback_orphan_snapshot(thread, last_start)? {
-            return Ok(last_start);
+        if self.rollback_orphan_snapshot(thread, prefix.last_start)? {
+            // The surviving prefix has a different digest and ID set.
+            let mut file = file;
+            file.rewind()?;
+            let committed = thread.messages.len();
+            thread.messages.clear();
+            return self.read_message_log(file, thread, committed);
         }
-        Ok(end)
+        Ok(prefix)
+    }
+
+    pub(super) fn load_log(
+        &self,
+        thread: &mut ThreadRecord,
+        count: usize,
+        hot: bool,
+    ) -> Result<(), StoreError> {
+        let (log, _) = self.open_message_log(
+            &self.messages_path(&thread.id),
+            OpenOptions::new().read(true),
+        )?;
+        let prefix = self.read_reconciled_log(&log, thread, count)?;
+        if prefix.end == log.metadata()?.len() && thread.messages.len() == count {
+            self.remember(thread, prefix, hot);
+        }
+        Ok(())
     }
 
     // Read metadata only; callers load the log and reconcile clear events under the lock.
@@ -246,12 +290,21 @@ impl ThreadStore {
         id: &str,
         path: &Path,
     ) -> Result<(ThreadRecord, Option<usize>), StoreError> {
+        Ok(Self::thread_record(
+            self.read_thread_file(id, path)?,
+            self.read_preferences(id)?,
+        ))
+    }
+
+    pub(super) fn thread_record(
+        stored: StoredThread,
+        preferences: super::model::ThreadPreferences,
+    ) -> (ThreadRecord, Option<usize>) {
         let StoredThread {
             thread: body,
             message_count,
             ..
-        } = self.read_thread_file(id, path)?;
-        let preferences = self.read_preferences(id)?;
+        } = stored;
         let thread = ThreadRecord {
             id: body.id,
             title: preferences.title.unwrap_or(body.title),
@@ -264,10 +317,11 @@ impl ThreadStore {
             project_id: body.project_id,
             role: body.role,
             pinned: preferences.pinned,
+            settled: preferences.settled_override,
             starred: preferences.starred,
             archived: preferences.archived,
         };
-        Ok((thread, message_count))
+        (thread, message_count)
     }
 
     pub(super) fn load_thread_state(
@@ -277,9 +331,7 @@ impl ThreadStore {
     ) -> Result<(ThreadRecord, Option<usize>), StoreError> {
         let (mut thread, message_count) = self.read_thread_record(id, path)?;
         if let Some(count) = message_count {
-            let (log, _) =
-                self.open_message_log(&self.messages_path(id), OpenOptions::new().read(true))?;
-            self.read_reconciled_log(&log, &mut thread, count)?;
+            self.load_log(&mut thread, count, true)?;
         } else {
             thread.clear_events = self.reconcile_clear(&thread, None)?;
         }
@@ -287,7 +339,9 @@ impl ThreadStore {
     }
 
     pub(super) fn load_thread(&self, id: &str, path: &Path) -> Result<ThreadRecord, StoreError> {
-        self.load_thread_state(id, path).map(|(thread, _)| thread)
+        let (mut thread, _) = self.load_thread_state(id, path)?;
+        super::project_assignment::NativeLeads::default().apply(self, &mut thread)?;
+        Ok(thread)
     }
 
     /// Append a message to an existing thread. Syncing the log commits the message.
@@ -298,6 +352,52 @@ impl ThreadStore {
         input: NewMessage,
         now: DateTime<Utc>,
     ) -> Result<(ThreadMessage, ThreadRecord), StoreError> {
+        self.append_message_with_metadata(thread_id, input, None, now)
+    }
+
+    /// Only typed assistant output, never a role inferred from transcript text.
+    pub(crate) fn append_tool_output(
+        &self,
+        id: &str,
+        project: &str,
+        content: &str,
+        mut metadata: serde_json::Value,
+        now: DateTime<Utc>,
+    ) -> Result<(ThreadMessage, ThreadRecord), StoreError> {
+        validate_project_id(project)?;
+        metadata["project_id"] = serde_json::json!(project);
+        validate_message_metadata(&metadata)?;
+        if content.is_empty() || content.len() > MAX_MESSAGE_CONTENT_BYTES {
+            return Err(StoreError::InvalidInput("invalid tool output size".into()));
+        }
+        let _guard = self.thread_lock()?;
+        let thread = self.load_thread(id, &self.thread_path(id)?)?;
+        if thread.archived || thread.project_id.as_deref() != Some(project) {
+            return Err(StoreError::InvalidInput("invalid tool output scope".into()));
+        }
+        self.append_message_locked(
+            id,
+            generate_id("msg")?,
+            "assistant".into(),
+            content.into(),
+            None,
+            false,
+            Some("tool_output".into()),
+            Some(metadata),
+            now,
+        )
+    }
+
+    pub(crate) fn append_message_with_metadata(
+        &self,
+        thread_id: &str,
+        input: NewMessage,
+        metadata: Option<serde_json::Value>,
+        now: DateTime<Utc>,
+    ) -> Result<(ThreadMessage, ThreadRecord), StoreError> {
+        if let Some(meta) = &metadata {
+            validate_message_metadata(meta)?;
+        }
         validate_role(&input.role)?;
         if let Some(reason) = input.finish_reason.as_deref() {
             validate_finish_reason(reason)?;
@@ -323,7 +423,7 @@ impl ThreadStore {
             input.finish_reason,
             input.partial,
             None,
-            None,
+            metadata,
             now,
         )
     }
@@ -365,8 +465,9 @@ impl ThreadStore {
             &self.messages_path(thread_id),
             OpenOptions::new().read(true).write(true),
         )?;
-        let complete_bytes = self.read_reconciled_log(&log, &mut thread, count)?;
-        if thread.messages.iter().any(|m| m.id == msg_id) {
+        let mut prefix = self.read_reconciled_log(&log, &mut thread, count)?;
+        let complete_bytes = prefix.end;
+        if !prefix.ids.insert(msg_id.clone()) {
             return Err(StoreError::AlreadyExists(format!("message {msg_id}")));
         }
         let stamp = now.to_rfc3339();
@@ -419,6 +520,12 @@ impl ThreadStore {
         thread.updated_at = stamp;
         if let Err(error) = self.write_thread_metadata(&thread) {
             eprintln!("warning: failed to update metadata for thread {thread_id}: {error}");
+        } else if parse_strict_record::<ThreadMessage>(&line, MAX_THREAD_FILE_BYTES).is_ok_and(
+            |decoded| decoded == message && Self::validate_stored_message(&decoded).is_ok(),
+        ) {
+            prefix.end += line.len() as u64;
+            prefix.hash.update(&line);
+            self.remember(&thread, prefix, true);
         }
         Ok((message, thread))
     }

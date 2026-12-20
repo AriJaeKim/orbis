@@ -23,6 +23,7 @@ export interface ThreadSummaryView {
   category?: string;
   /** True for the permanent Main Console thread (pinned first, shown with a "Main" pill). */
   isMain?: boolean;
+  orchestratorProject?: string;
   pinned?: boolean;
   starred?: boolean;
   archived?: boolean;

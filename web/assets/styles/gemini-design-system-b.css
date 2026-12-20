@@ -1,0 +1,512 @@
+/* Full Chat Tools Popover & Floating Pills -> Gemini Blue Accent (replaces old pink) */
+.orch-tools-pill[aria-expanded="true"],
+.orch-tools-pill.has-active {
+  border-color: var(--gem-accent-line) !important;
+  background: var(--gem-accent-soft) !important;
+  color: var(--gem-accent) !important;
+}
+.orch-t3-quick-bar .orch-starter-chip.is-on,
+.orch-t3-quick-bar .orch-starter-chip[aria-pressed="true"],
+.orch-t3-quick-bar .orch-starter-chip[aria-checked="true"] {
+  border-color: var(--gem-accent-line) !important;
+  background: var(--gem-accent-soft) !important;
+  color: var(--gem-accent) !important;
+}
+.orch-floating-pill,
+.fw-chats-floating-pill {
+  border-radius: 999px !important;
+  background: color-mix(in srgb, var(--gem-surface) 92%, transparent) !important;
+  border: 1px solid var(--gem-accent-line) !important;
+  box-shadow: var(--gem-shadow) !important;
+}
+
+/* Settings tabs, Toasts, Tooltips, Trust pills */
+.settings-tab,
+.settings-nav-btn,
+.trust-pill {
+  border-radius: 999px !important;
+}
+.settings-tab.is-active,
+.settings-nav-btn.is-active {
+  background: var(--gem-accent-soft) !important;
+  color: var(--gem-accent) !important;
+}
+.toast {
+  border-radius: 999px !important;
+  background: color-mix(in srgb, var(--gem-surface-2) 96%, transparent) !important;
+  border: 1px solid var(--gem-line-strong) !important;
+  color: var(--ink) !important;
+  box-shadow: var(--gem-shadow-lg) !important;
+  padding: 10px 18px !important;
+}
+
+/* Mobile: dissolve heavy sticky top bar — controls live in Chat header, Threads sidebar footer, and floating pill */
+@media (max-width: 1023px) {
+  .app-header {
+    display: none !important;
+  }
+  .app-main {
+    padding-top: calc(env(safe-area-inset-top, 0px) + 14px) !important;
+  }
+  #tab-overview .fw-chats-shell,
+  #tab-overview .fw-chats-main {
+    height: calc(100dvh - env(safe-area-inset-top, 0px) - 14px) !important;
+    min-height: calc(100dvh - env(safe-area-inset-top, 0px) - 14px) !important;
+    max-height: calc(100dvh - env(safe-area-inset-top, 0px) - 14px) !important;
+  }
+  .app-main {
+    padding-bottom: max(12px, env(safe-area-inset-bottom, 12px)) !important;
+  }
+  body.fw-on-chats-tab .app-main {
+    padding-bottom: 0 !important;
+  }
+  html body #toast.toast {
+    top: calc(env(safe-area-inset-top, 0px) + 12px); bottom: auto !important; width: max-content; box-sizing: border-box;
+    background: #182234 !important; color: #fff !important; border-radius: 14px !important; white-space: normal; overflow-wrap: anywhere;
+  }
+  html body #toast.toast:has(+ #fwTailscaleReconnectPill:not([hidden])) { top: calc(env(safe-area-inset-top, 0px) + 52px); }
+  html body #orchPage #fwScrollBottomBtn.fw-scroll-bottom-btn { left: auto !important; right: 12px !important; transform: none !important; }
+  #orchPage.is-docked-main #orchStream > .orch-schedule-run { align-self: stretch; min-width: 0; }
+  #tab-constellation #orbInspectorPanel .orb-panel-head { padding-inline-end: calc(68px * var(--fw-menu-scale, 1)) !important; }
+  /* Draggable floating Orbit bubble: primary mobile navigation across ALL tabs (replaces bottom banner) */
+  #fwNavOrbToggle,
+  #fwNavPillClose {
+    display: none;
+  }
+  .bottom-nav {
+    position: fixed !important;
+    top: auto !important;
+    left: auto !important;
+    right: var(--fw-nav-orb-inset, 14px) !important;
+    bottom: calc(var(--fw-composer-h, 156px) + 76px) !important;
+    width: var(--fw-nav-orb-size, 50px) !important;
+    height: var(--fw-nav-orb-size, 50px) !important;
+    min-height: var(--fw-nav-orb-size, 50px) !important;
+    padding: 0 !important;
+    border-radius: 999px !important;
+    border: 1px solid color-mix(in srgb, var(--gem-accent, #8ab4f8) 46%, var(--gem-line-strong)) !important;
+    background: color-mix(in srgb, var(--gem-surface-2) 92%, transparent) !important;
+    backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(160%)) !important;
+    -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(160%)) !important;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48), 0 0 0 1px color-mix(in srgb, var(--gem-accent, #8ab4f8) 32%, transparent) !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    z-index: 48 !important;
+    transform: none !important;
+    opacity: 1 !important;
+    pointer-events: auto !important;
+    touch-action: none !important;
+    user-select: none !important;
+    -webkit-user-select: none !important;
+    cursor: grab !important;
+    transition: opacity 180ms ease !important;
+  }
+  .bottom-nav.has-custom-pos:not(.is-pill-open) {
+    right: auto !important;
+    bottom: auto !important;
+    left: var(--fw-orb-x, 14px) !important;
+    top: var(--fw-orb-y, 55%) !important;
+  }
+  .bottom-nav.is-dragging {
+    transition: none !important;
+    transform: scale(1.08) !important;
+    cursor: grabbing !important;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.56), 0 0 0 2px var(--gem-accent, #8ab4f8) !important;
+  }
+  body.fw-composer-focused .bottom-nav:not(.is-pill-open) {
+    opacity: 0 !important;
+    pointer-events: none !important;
+    transform: scale(0.84) !important;
+  }
+  .bottom-nav:not(.is-pill-open) :is(.bottom-tab, .bottom-orb-action) {
+    display: none !important;
+  }
+  .bottom-nav #fwNavOrbToggle {
+    display: inline-flex !important;
+    align-items: center;
+    justify-content: center;
+    width: 48px;
+    height: 48px;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--gem-accent, #8ab4f8);
+    cursor: inherit;
+    touch-action: none;
+    padding: 0;
+  }
+  .bottom-nav.is-pill-open {
+    left: 12px !important;
+    right: 12px !important;
+    /* Two 58px rows, 2px gap, 12px padding and 2px border. */
+    --pill-limit: max(0px, 100% - 132px - 8px);
+    top: auto !important;
+    bottom: min(var(--pill-limit), var(--fw-composer-h, 156px) + 76px) !important;
+    width: auto !important;
+    height: auto !important;
+    min-height: 58px !important;
+    padding: 6px 8px !important;
+    border-radius: 26px !important;
+    display: grid !important;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    align-items: center !important;
+    gap: 2px !important;
+    overflow: visible !important;
+    touch-action: auto !important;
+    cursor: default !important;
+  }
+  .bottom-nav.has-custom-pos.is-pill-open {
+    top: min(var(--pill-limit), var(--fw-orb-y)) !important;
+    bottom: auto !important;
+  }
+  .bottom-nav.is-pill-open .bottom-tab-orbit {
+    grid-area: 1 / 3;
+  }
+  .bottom-nav.is-pill-open .bottom-mode { grid-area: 2 / 2; }
+  .bottom-nav.is-pill-open .bottom-settings { grid-area: 2 / 3; }
+  .bottom-nav.is-pill-open .bottom-new-chat { grid-area: 2 / 4; }
+  .bottom-nav.is-pill-open .bottom-orb-action svg {
+    width: 17px;
+    height: 17px;
+  }
+  .bottom-nav.is-pill-open #fwNavOrbToggle {
+    display: none !important;
+  }
+  .bottom-nav.is-pill-open.is-pill-morphing #fwNavOrbToggle {
+    display: inline-flex !important;
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    pointer-events: none;
+    visibility: hidden;
+  }
+  .bottom-nav.is-pill-open :is(.bottom-tab, .bottom-orb-action) {
+    display: flex !important;
+    min-width: 0;
+    padding: 4px 2px !important;
+  }
+  .bottom-nav.is-pill-open .bottom-tab-orbit .orbit-medallion {
+    margin-top: 0 !important;
+    width: 30px !important;
+    height: 30px !important;
+  }
+  .bottom-nav.is-pill-open #fwNavPillClose {
+    position: absolute;
+    bottom: calc(100% + 8px);
+    right: 11px;
+    display: inline-flex !important;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    width: 32px;
+    height: 32px;
+    border-radius: 999px;
+    border: 1px solid var(--gem-line);
+    background: var(--gem-surface);
+    color: var(--ink-2);
+    font-size: 16px;
+    line-height: 1;
+    cursor: pointer;
+    padding: 0;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
+  }
+  .bottom-nav.has-custom-pos.is-pill-open #fwNavPillClose {
+    left: clamp(0px, calc(var(--fw-orb-x, 14px) - 3px), calc(100% - 32px));
+    right: auto;
+  }
+  @media (max-width: 410px) {
+    .bottom-nav.is-pill-open {
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      padding-inline: 4px !important;
+    }
+    .bottom-nav.is-pill-open :is(.bottom-tab, .bottom-orb-action) svg {
+      padding-inline: 8px;
+    }
+  }
+  @media (max-width: 320px) {
+    /* Leave room for the longest labels even at 130% menu scale. */
+    .bottom-nav.is-pill-open {
+      left: 4px !important;
+      right: 4px !important;
+      column-gap: 0 !important;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .bottom-nav, .bottom-nav.is-pill-open, .bottom-nav.is-pill-open :is(.bottom-tab, .bottom-orb-action) {
+      transition: none !important;
+      animation: none !important;
+    }
+  }
+  .fw-chats-sidebar {
+    transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1) !important;
+    will-change: transform;
+  }
+  .inbox-drawer {
+    will-change: transform;
+  }
+  #liveRefreshBtn,
+  .app-header .live-refresh-btn,
+  .fw-mobile-reload-btn,
+  .fw-mobile-update-btn {
+    display: none !important;
+  }
+  .fw-mobile-corner-tools {
+    position: fixed;
+    top: calc(env(safe-area-inset-top, 0px) + 10px);
+    right: 12px;
+    z-index: 45;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--gem-surface) 88%, transparent);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border: 1px solid var(--gem-line);
+    box-shadow: var(--gem-shadow);
+  }
+  body.fw-on-chats-tab .fw-mobile-corner-tools {
+    display: none !important;
+  }
+  .fw-mobile-corner-btn {
+    width: 34px;
+    height: 34px;
+    border-radius: 999px;
+    border: none;
+    background: transparent;
+    color: var(--ink-2);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    font-size: 15px;
+  }
+  .fw-mobile-corner-btn:hover {
+    background: var(--gem-surface-hover);
+    color: var(--ink);
+  }
+  .fw-mob-guide-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+  }
+  .fw-mob-guide-wrap.is-dismissed {
+    display: none !important;
+  }
+  .fw-mob-guide-wrap .fw-guide-dismiss-x {
+    position: absolute;
+    top: -6px;
+    left: -6px;
+    right: auto;
+    width: 18px;
+    height: 18px;
+    font-size: 11px;
+    z-index: 2;
+    background: var(--bg-inset, #16181d);
+    box-shadow: 0 1px 4px rgba(0,0,0,0.45);
+  }
+}
+@media (max-width: 768px) {
+  /* Keep corner tools in reserved top clearance on mobile tabs so panel actions never overlap. */
+  body:not(.fw-on-chats-tab) .fw-mobile-corner-tools {
+    position: absolute;
+  }
+  #tab-quotas,
+  #tab-constellation,
+  #tab-monitor,
+  #tab-fleet {
+    padding-top: calc(env(safe-area-inset-top, 0px) + 56px);
+  }
+  #tab-fleet .panel-head,
+  #tab-fleet .fw-section-head,
+  #tab-monitor .panel-head {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+}
+@media (min-width: 1024px) {
+  .fw-mobile-corner-tools {
+    display: none !important;
+  }
+}
+.fw-chats-sb-footer {
+  margin-top: auto;
+  padding: 10px 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--gem-line);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.fw-chats-sb-footer .mini-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 5px;
+  font-size: 12px;
+  padding: 7px 10px;
+}
+/* Unified Right Drawer (Inbox + Files + Git / PRs) — smooth glass slide-in & touch drag */
+.inbox-backdrop {
+  display: flex !important;
+  opacity: 0;
+  pointer-events: none;
+  background: rgba(5, 7, 13, 0.56) !important;
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  transition: opacity 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.inbox-backdrop.is-open,
+.inbox-backdrop.is-dragging {
+  opacity: 1;
+  pointer-events: auto;
+}
+.inbox-drawer {
+  position: relative;
+  width: min(92vw, 430px) !important;
+  max-width: 430px !important;
+  height: 100%;
+  border-radius: 22px 0 0 22px !important;
+  background: color-mix(in srgb, var(--bg-shell, #11131a) 92%, transparent) !important;
+  backdrop-filter: blur(26px) saturate(150%) !important;
+  -webkit-backdrop-filter: blur(26px) saturate(150%) !important;
+  border-left: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.14)) !important;
+  box-shadow: -18px 0 48px rgba(0, 0, 0, 0.55) !important;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  transform: translateX(100%);
+  transition: transform 240ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  will-change: transform;
+}
+.inbox-backdrop.is-open .inbox-drawer {
+  transform: translateX(0);
+}
+.inbox-backdrop.is-dragging .inbox-drawer {
+  transition: none !important;
+}
+.fw-rdrawer-handle {
+  position: absolute;
+  left: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 4px;
+  height: 38px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  pointer-events: none;
+  z-index: 3;
+}
+.fw-rdrawer-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px 10px 18px;
+  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  background: color-mix(in srgb, var(--bg-card, #161822) 78%, transparent);
+  flex-shrink: 0;
+}
+.fw-rdrawer-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg-inset, #0c0e14) 80%, transparent);
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.fw-rdrawer-tab {
+  flex: 1 1 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 150ms ease, color 150ms ease;
+}
+.fw-rdrawer-tab.is-active {
+  background: color-mix(in srgb, var(--gem-accent, #8ab4f8) 18%, var(--bg-card, #1d2030));
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--gem-accent, #8ab4f8) 38%, transparent);
+}
+.fw-rdrawer-tab .inbox-count-pill {
+  font-size: 10px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+}
+.fw-rdrawer-close-btn {
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.1));
+  background: var(--gem-surface, rgba(255, 255, 255, 0.05));
+  color: var(--ink-2);
+  font-size: 18px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.fw-rdrawer-close-btn:hover {
+  color: var(--ink);
+  background: var(--gem-surface-hover, rgba(255, 255, 255, 0.1));
+}
+.fw-rdrawer-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+.fw-rdrawer-pane[hidden] {
+  display: none !important;
+}
+.fw-rdrawer-pane .inbox-head {
+  padding: 10px 16px 8px 18px;
+  background: transparent;
+  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.06));
+}
+.fw-rdrawer-pane .orch-t3-drawer.is-in-right-drawer {
+  position: static !important;
+  inset: auto !important;
+  width: 100% !important;
+  max-width: none !important;
+  height: 100% !important;
+  border: none !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  display: flex !important;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding-left: 4px;
+}
+.fw-rdrawer-pane .orch-t3-drawer.is-in-right-drawer .orch-t3-head {
+  display: none !important;
+}
+.fw-rdrawer-pane .orch-t3-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}

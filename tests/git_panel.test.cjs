@@ -28,7 +28,7 @@ async function render(snapshot, response, gitResponse) {
   await panel.runInNewContext({
     AbortController, setTimeout, clearTimeout, document: { createElement: element }, gBody, isDemo: false, curRoot: "", liveData: snapshot,
     async fetch(url, options) {
-      if (url === "/api/live") {
+      if (url === "/v1/live") {
         assert.ok(options.signal instanceof AbortSignal);
         requests.push({ credentials: options.credentials, cache: options.cache });
         if (!response) throw new Error("offline");
@@ -77,12 +77,15 @@ test("known empty arrays stay zero and missing PRs leave worktrees visible", asy
   assert.match(partial, /feature/);
 });
 
-test("failed worktree scans hide zero and partial counts", async () => {
-  for (const items of [[], [{ name: "partial" }]]) {
-    const text = await render({ worktrees: { ok: false, items, total_count: items.length } });
-    assert.match(text, /Active Worktrees \(\?\)\nWorktree status unavailable\./);
-    assert.doesNotMatch(text, /No active|partial/);
-  }
+test("failed worktree scans preserve partial items with warning and keep empty scans unavailable", async () => {
+  const emptyFail = await render({ worktrees: { ok: false, items: [], total_count: 0 } });
+  assert.match(emptyFail, /Active Worktrees \(\?\)\nWorktree status unavailable\./);
+  assert.doesNotMatch(emptyFail, /No active/);
+  const partialFail = await render({ worktrees: { ok: false, items: [{ name: "partial", repo: "orbis", path: "/wt/partial" }], total_count: 1 } });
+  assert.match(partialFail, /Active Worktrees \(1\+ · partial\)/);
+  assert.match(partialFail, /Warning: partial worktree scan/);
+  assert.match(partialFail, /partial/);
+  assert.match(partialFail, /orbis · \/wt\/partial/);
 });
 
 test("Git failures cannot claim a clean checkout or zero divergence", async () => {

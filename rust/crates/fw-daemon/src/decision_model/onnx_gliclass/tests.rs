@@ -16,7 +16,7 @@ const GRAPH: &str = concat!(
 const JSON: &str = r#"{"version":"1.0","added_tokens":[
 {"id":5,"content":"<<LABEL>>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
 {"id":6,"content":"<<SEP>>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],
-"model":{"type":"WordLevel","vocab":{"unk":0,"low":1,"mid":2,"other":3,"high":4},"unk_token":"unk"}}"#;
+"model":{"type":"WordLevel","vocab":{"unk":0,"low":1,"mid":2,"high_risk_sensitive":3,"high":4},"unk_token":"unk"}}"#;
 
 fn decide(c: &dyn DecisionClassifier, labels: &[&str], min_confidence: f64) -> Decision {
     let q = Question {
@@ -62,7 +62,13 @@ fn mapped_drives_fail_before_file_inspection() {
 #[test]
 fn canonical_drive_must_also_be_local() {
     let path = Path::new(r"C:\models\model.onnx");
-    let resolve = |letter| if letter == b'C' { DRIVE_FIXED } else { DRIVE_REMOTE };
+    let resolve = |letter| {
+        if letter == b'C' {
+            DRIVE_FIXED
+        } else {
+            DRIVE_REMOTE
+        }
+    };
     for target in [
         r"Z:\model.onnx",
         r"\\?\Z:\model.onnx",
@@ -137,6 +143,7 @@ fn missing_or_mismatched_artifacts_escalate() {
         let c = OnnxGliClassClassifier::load(&f.target, model, tokenizer);
         let d = decide(&c, &["high", "low"], 0.);
         assert!(d.escalated && d.predicted_label.is_none());
+        assert_eq!(d.confidence, None);
         assert_eq!(d.label, "review");
         assert_eq!(d.provenance, DecisionBackendKind::OnnxEncoder);
     };
@@ -172,4 +179,290 @@ fn runtime_routes_by_label_order_and_enforces_floor() {
     assert_eq!(d.label, "review");
     assert!(decide(&c, &["high", "<<SEP>>"], 0.).escalated);
     assert!(decide(&c, &["high", "low", "mid"], 0.).escalated);
+}
+
+// Configure the model only in a fresh process so parallel tests keep their environment.
+fn with_configured_model(test: impl FnOnce(&crate::auto_policy::AutoPolicyStore)) {
+    const CHILD: &str = "FW_TEST_GLICLASS_CONFIGURED";
+    if std::env::var_os(CHILD).is_some() {
+        let state = RedirectFixture::new("gli-state");
+        let store = crate::auto_policy::AutoPolicyStore::new(&state.target);
+        assert!(store.model.get().is_none());
+        test(&store);
+        return;
+    }
+
+    let f = RedirectFixture::new("gli-configured");
+    fs::write(f.target.join("tokenizer.json"), JSON).unwrap();
+    fs::write(f.target.join("model.onnx"), hex::decode(GRAPH).unwrap()).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env(CHILD, "1")
+        .env("FW_DECISION_MODEL_DIR", &f.target)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn write_two_label_policy(store: &crate::auto_policy::AutoPolicyStore) {
+    use crate::auto_policy::AutoPolicy;
+
+    let mut policy = AutoPolicy::default();
+    policy.categories.truncate(2);
+    for (category, id) in policy.categories.iter_mut().zip(["low", "high"]) {
+        category.id = id.into();
+        category.allowed_providers = vec!["cloud".into()];
+    }
+    fs::write(store.policy_path(), serde_json::to_vec(&policy).unwrap()).unwrap();
+}
+
+#[test]
+fn configured_auto_classify_keeps_ml_isolation() {
+    use crate::auto_policy::tests::post_classify;
+    use crate::auto_router::AutoRoutePolicy;
+
+    with_configured_model(|store| {
+        write_two_label_policy(store);
+        let response = post_classify(store, br#"{"prompt":"Review GLiClass"}"#);
+        assert!(store.model.get().is_some());
+        assert_eq!(response.status, 200);
+        let result: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        if std::env::var_os("ORT_DYLIB_PATH").is_some() {
+            assert_eq!(result["backend"], "local_onnx");
+            assert_eq!(result["suggested_category"], "high");
+        } else {
+            assert_eq!(result["backend"], "deterministic_heuristic");
+            assert_eq!(result["fallback_reason"], "model_or_runtime_unavailable");
+            assert_eq!(result["suggested_category"], "low");
+        }
+        let route = AutoRoutePolicy::from_stores(
+            Some(store),
+            None,
+            "Review GLiClass",
+            &[],
+            chrono::Utc::now(),
+        );
+        assert_eq!(result["suggested_category"], route.category);
+        for endpoint in ["claude", "claudeAgent", "anthropic"] {
+            assert!(!route.allows_endpoint(endpoint));
+        }
+        assert!(route.allows_endpoint("codex"));
+    });
+}
+
+#[test]
+fn auto_classify_loads_configured_model_and_recovers_after_shape_mismatch() {
+    use crate::auto_policy::tests::post_classify;
+
+    with_configured_model(|store| {
+        let classify = || {
+            let response = post_classify(store, br#"{"prompt":"notes"}"#);
+            assert_eq!(response.status, 200);
+            serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()
+        };
+        // The graph has two columns, fewer than the default policy's categories.
+        let fallback = classify();
+        assert!(store.model.get().is_some());
+        assert_eq!(fallback["backend"], "deterministic_heuristic");
+        assert_eq!(
+            fallback["suggested_category"],
+            crate::auto_policy::CATEGORY_GENERAL_CHAT
+        );
+        assert_eq!(fallback.get("confidence"), Some(&serde_json::Value::Null));
+        if std::env::var_os("ORT_DYLIB_PATH").is_none() {
+            assert_eq!(fallback["fallback_reason"], "model_or_runtime_unavailable");
+            return;
+        }
+        assert_eq!(fallback["fallback_reason"], "prediction_unavailable");
+        write_two_label_policy(store);
+        let recovered = classify();
+        assert_eq!(recovered["backend"], "local_onnx");
+        assert_eq!(recovered["suggested_category"], "high");
+        assert_eq!(
+            recovered.get("fallback_reason"),
+            Some(&serde_json::Value::Null)
+        );
+    });
+}
+
+#[test]
+fn auto_classify_dispatches_to_gliclass_and_abstains_on_low_confidence() {
+    use crate::auto_policy::{
+        AutoPolicy, AutoPolicyStore, CATEGORY_HIGH_RISK_SENSITIVE, tests::post_classify,
+    };
+    let f = RedirectFixture::new("gli-http");
+    fs::write(f.target.join("tokenizer.json"), JSON).unwrap();
+    fs::write(f.target.join("model.onnx"), hex::decode(GRAPH).unwrap()).unwrap();
+    let store = AutoPolicyStore::new(&f.target);
+    store
+        .model
+        .set(OnnxGliClassClassifier::load(&f.target, None, None))
+        .unwrap();
+    let classify = |first: &str, label: &str| {
+        let mut policy = AutoPolicy::default();
+        const FIXTURE_LABELS: usize = 2;
+        policy.categories.truncate(FIXTURE_LABELS);
+        policy.categories[0].id = first.into();
+        policy.categories[0].allowed_providers = vec!["codex".into()];
+        policy.categories[1].id = label.into();
+        policy.categories[1].allowed_providers = vec!["cloud".into(), "colab".into()];
+        fs::write(store.policy_path(), serde_json::to_vec(&policy).unwrap()).unwrap();
+        let response = post_classify(&store, br#"{"prompt":"notes"}"#);
+        assert_eq!(response.status, 200);
+        let result: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        let expected = result["suggested_category"].as_str().unwrap();
+        let route = crate::auto_router::AutoRoutePolicy::from_stores(
+            Some(&store),
+            None,
+            "notes",
+            &[],
+            chrono::Utc::now(),
+        );
+        assert_eq!(route.category, expected);
+        assert_eq!(route.allowed_providers, ["codex"]);
+        assert_auto_web_and_detached_category(&store, expected);
+        result
+    };
+    let result = classify("low", "high");
+    if std::env::var_os("ORT_DYLIB_PATH").is_some() {
+        assert_eq!(result["backend"], "local_onnx");
+        assert_eq!(result["suggested_category"], "high");
+        assert_eq!(
+            result.get("fallback_reason"),
+            Some(&serde_json::Value::Null)
+        );
+        // The fixture emits logits [1, 4] for the two labels.
+        let expected = 1.0 / (1.0 + (-3.0_f64).exp());
+        assert!((result["confidence"].as_f64().unwrap() - expected).abs() < 1e-12);
+    } else {
+        assert_eq!(result["backend"], "deterministic_heuristic");
+        assert_eq!(result["suggested_category"], "low");
+        assert_eq!(result["fallback_reason"], "model_or_runtime_unavailable");
+        assert_eq!(result.get("confidence"), Some(&serde_json::Value::Null));
+    }
+    let abstained = classify("low", "mid");
+    assert_eq!(abstained["backend"], "deterministic_heuristic");
+    assert_eq!(abstained["suggested_category"], "low");
+    assert_eq!(abstained.get("confidence"), Some(&serde_json::Value::Null));
+    if std::env::var_os("ORT_DYLIB_PATH").is_some() {
+        assert_eq!(abstained["fallback_reason"], "low_confidence");
+        let rejected = post_classify(&store, br#"{"prompt":"notes <<SEP>>"}"#);
+        assert_eq!(rejected.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&rejected.body).unwrap();
+        assert_eq!(body["suggested_category"], "low");
+        assert_eq!(body["backend"], "deterministic_heuristic");
+        assert_eq!(body["fallback_reason"], "prediction_unavailable");
+        assert_eq!(body.get("confidence"), Some(&serde_json::Value::Null));
+
+        // Even a confident model escalation cannot rewrite deterministic risk.
+        let escalated = classify("low", CATEGORY_HIGH_RISK_SENSITIVE);
+        assert_eq!(escalated["risk_level"], "normal");
+        assert_eq!(escalated["suggested_category"], "low");
+        assert_eq!(escalated["fallback_reason"], "model_escalated");
+        assert_eq!(escalated.get("confidence"), Some(&serde_json::Value::Null));
+        // Logits [2, 3] select the sensitive label below the confidence threshold.
+        let uncertain = classify("mid", CATEGORY_HIGH_RISK_SENSITIVE);
+        assert_eq!(uncertain["fallback_reason"], "low_confidence");
+        assert_eq!(uncertain["suggested_category"], "mid");
+        assert_eq!(uncertain.get("confidence"), Some(&serde_json::Value::Null));
+        let protected = post_classify(&store, br#"{"prompt":"notes","touched_paths":["auth.rs"]}"#);
+        assert_eq!(protected.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&protected.body).unwrap();
+        assert_eq!(body["backend"], "deterministic_heuristic");
+        assert_eq!(body["fallback_reason"], "high_risk_policy");
+        assert_eq!(body["suggested_category"], CATEGORY_HIGH_RISK_SENSITIVE);
+        assert_eq!(body["requires_action_confirmation"], true);
+        assert_eq!(body.get("confidence"), Some(&serde_json::Value::Null));
+    }
+}
+
+fn assert_auto_web_and_detached_category(
+    store: &crate::auto_policy::AutoPolicyStore,
+    expected: &str,
+) {
+    use crate::{
+        ad_hoc::{AdHocStatus, AdHocStore},
+        http::Snapshot,
+        web_host_routes::{
+            PromptError, PromptExecutionOutput, PromptExecutor, ResolvedPromptRequest,
+            WebHostConfig, respond_api_prompt_with_stores,
+        },
+    };
+    use serde_json::json;
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    struct Echo;
+    impl PromptExecutor for Echo {
+        fn execute(
+            &self,
+            request: &ResolvedPromptRequest,
+        ) -> Result<PromptExecutionOutput, PromptError> {
+            Ok(PromptExecutionOutput {
+                provider: request.provider.clone(),
+                model: "test".into(),
+                reply: "ok".into(),
+                latency_ms: None,
+            })
+        }
+    }
+
+    let now = chrono::Utc::now();
+    const USED_PCT: f64 = 10.0;
+    const WEEK_MINUTES: i64 = chrono::Duration::weeks(1).num_minutes();
+    let reset = now + chrono::Duration::hours(1);
+    let status = json!({
+        "snapshot_at": now,
+        "meters": {"codex": {
+            "ok": true, "as_of": now,
+            "five_hour": {"pct": USED_PCT, "resets_at": reset},
+            "weekly": {"pct": USED_PCT, "resets_at": reset, "window_min": WEEK_MINUTES}
+        }}
+    });
+    let providers = json!({"codex": {"enabled": true}});
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let config = WebHostConfig::new().with_prompt_executor(Arc::new(Echo));
+    let payload = br#"{"prompt":"notes","provider":"auto"}"#;
+    let web =
+        respond_api_prompt_with_stores(None, payload, &snap, Some(&config), Some(store), None, now);
+    let body: serde_json::Value = serde_json::from_slice(&web.body).unwrap();
+    assert_eq!(web.status, 200, "{body}");
+    assert_eq!(body["auto_classification"]["category"], expected);
+    assert_eq!(body["provider"], "codex");
+
+    let detached = AdHocStore::new(store.state_dir());
+    let mut record = detached
+        .spawn_detached(
+            serde_json::from_slice(payload).unwrap(),
+            &snap,
+            Some(&config),
+            Some(store),
+            None,
+            now,
+        )
+        .unwrap();
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const POLL: Duration = Duration::from_millis(10);
+    let deadline = Instant::now() + TIMEOUT;
+    while !record.status.is_terminal() {
+        assert!(
+            Instant::now() < deadline,
+            "detached prompt did not complete"
+        );
+        std::thread::sleep(POLL);
+        record = detached.get(&record.id).unwrap();
+    }
+    assert_eq!(record.status, AdHocStatus::Completed);
+    assert_eq!(record.category.as_deref(), Some(expected));
+    assert_eq!(record.provider, "codex");
 }

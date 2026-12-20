@@ -4,6 +4,7 @@ pub mod contract;
 pub mod daemon_client;
 pub mod daemon_state;
 pub mod license_diag;
+pub mod panel_ipc;
 pub mod providers;
 pub mod release_ipc;
 pub mod runner;
@@ -465,8 +466,20 @@ async fn daemon_schedule(request: daemon_client::ScheduleRequest) -> Result<serd
 }
 
 #[tauri::command]
+async fn daemon_panel_request(request: panel_ipc::PanelRequest) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| panel_ipc::daemon_request(api, request)).await
+}
+
+#[tauri::command]
 async fn daemon_list_threads() -> Result<serde_json::Value, daemon_client::DaemonClientError> {
     blocking_daemon(daemon_client::list_threads).await
+}
+
+#[tauri::command]
+async fn daemon_list_thread_summaries(
+    cursor: Option<String>,
+) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| daemon_client::list_thread_summaries(api, cursor.as_deref())).await
 }
 
 #[tauri::command]
@@ -534,6 +547,49 @@ async fn daemon_cancel_delegate(
 }
 
 #[tauri::command]
+async fn daemon_upload_attachment(
+    data_url: String,
+    name: Option<String>,
+) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| {
+        daemon_client::media::upload_attachment(api, &data_url, name.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn daemon_read_image(
+    kind: String,
+    value: String,
+) -> Result<String, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| daemon_client::media::read_image(api, &kind, &value)).await
+}
+
+#[tauri::command]
+async fn daemon_steer_thread(
+    thread_id: String,
+    message: String,
+    request_id: String,
+    expected_request_id: Option<String>,
+) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| {
+        daemon_client::steer::steer_thread(
+            api,
+            &thread_id,
+            &message,
+            &request_id,
+            expected_request_id.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn daemon_web_prompt(payload: serde_json::Value) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| daemon_client::post_web_prompt(api, &payload)).await
+}
+
+#[tauri::command]
 async fn daemon_harness_prompt(payload: serde_json::Value) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
     blocking_daemon(move |api| daemon_client::post_harness_prompt(api, &payload)).await
 }
@@ -557,6 +613,11 @@ async fn daemon_patch_toggles(
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
     blocking_daemon(move |api| daemon_client::patch_toggles(api, &payload)).await
+}
+
+#[tauri::command]
+async fn daemon_get_fleet_peers() -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(daemon_client::get_fleet_peers).await
 }
 
 #[tauri::command]
@@ -631,7 +692,9 @@ pub fn run() {
             get_dashboard_snapshot,
             get_daemon_live_view,
             daemon_schedule,
+            daemon_panel_request,
             daemon_list_threads,
+            daemon_list_thread_summaries,
             daemon_create_thread,
             daemon_get_thread,
             daemon_change_thread,
@@ -642,9 +705,14 @@ pub fn run() {
             daemon_get_delegate,
             daemon_cancel_delegate,
             daemon_harness_prompt,
+            daemon_steer_thread,
+            daemon_web_prompt,
+            daemon_upload_attachment,
+            daemon_read_image,
             daemon_poll_events,
             daemon_get_toggles,
             daemon_patch_toggles,
+            daemon_get_fleet_peers,
             get_provider_config,
             get_providers_pacing,
             set_provider_pacing_mode,
@@ -663,7 +731,6 @@ pub fn run() {
             release_ipc::get_daemon_license_status,
             release_ipc::import_license_json,
             release_ipc::get_token_economics,
-            release_ipc::send_harness_prompt,
             release_ipc::get_orbis_snapshot,
             updates::get_update_status,
             updates::check_update_manifest

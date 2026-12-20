@@ -1,0 +1,400 @@
+#[test]
+fn panel_routes_auth_and_persisted_round_trips() {
+    use crate::approval_inbox::{ApprovalCategory, ApprovalInboxStore, ApprovalRisk, NewApproval};
+    let dir = crate::storage::tests::temp_root("panel-routes");
+    let choices = ModularChoicesStore::new(&dir);
+    let snapshot = Snapshot {
+        status: &status(),
+        providers: &json!({"claude":{"weekly_pct":23}}),
+    };
+    let now = Utc::now();
+    let hdr = auth(&format!("Bearer {TOKEN}"));
+    let send = |raw: Vec<u8>| {
+        route_full(
+            &raw,
+            &snapshot,
+            RouteServices {
+                modular_choices: Some(&choices),
+                ..Default::default()
+            },
+            Some(&bearer()),
+            &T3QuotaConfig::default(),
+            now,
+        )
+    };
+    for path in [
+        "/v1/approvals",
+        "/v1/approvals/apr-x/decide",
+        "/v1/runtime-requests",
+        "/v1/runtime-requests/apr-x/cancel",
+        "/v1/runtime-requests/apr-x/consume",
+        "/v1/backlog/bookmarks",
+        "/v1/skills",
+        "/v1/ui/theme",
+        "/v1/rag/telemetry",
+        "/v1/team/roster",
+        "/v1/team/invite",
+        "/v1/team/role",
+        "/v1/glasses/hud",
+    ] {
+        assert_eq!(send(get(path, "")).status, 401, "{path}");
+        assert_eq!(
+            send(json_request("DELETE", path, &hdr, b"")).status,
+            405,
+            "{path}"
+        );
+    }
+    let read = |path| {
+        let response = send(get(path, &hdr));
+        assert_eq!(response.status, 200, "{path}");
+        let value = body(&response);
+        assert_eq!(value["schema_version"], SCHEMA_VERSION);
+        value
+    };
+    let write = |method, path, data: Value| {
+        let response = send(json_request(
+            method,
+            path,
+            &hdr,
+            data.to_string().as_bytes(),
+        ));
+        assert_eq!(response.status, 200, "{path}: {:?}", body(&response));
+        body(&response)
+    };
+    let pending = ApprovalInboxStore::new(&dir)
+        .enqueue_approval(
+            NewApproval {
+                category: ApprovalCategory::PolicyChange,
+                risk: ApprovalRisk::High,
+                title: "Change policy".into(),
+                summary: "Review settings".into(),
+                requested_by: "test".into(),
+            },
+            now.timestamp_millis(),
+        )
+        .unwrap();
+    let inbox: fw_contract::payload::ApprovalsResponse =
+        serde_json::from_value(read("/v1/approvals")).unwrap();
+    assert_eq!(inbox.pending[0].id, pending.id);
+    let path = format!("/v1/approvals/{}/decide", pending.id);
+    let decision = json!({"revision":pending.revision, "attemptId":"attempt", "actor":"desktop", "decision":"reject"});
+    let confirmed: fw_contract::payload::DecisionResponse =
+        serde_json::from_value(write("POST", &path, decision.clone())).unwrap();
+    assert_eq!(confirmed.status, "confirmed");
+    assert_eq!(write("POST", &path, decision)["attemptId"], "attempt");
+    assert_eq!(read("/v1/approvals")["count"], 0);
+    let input = json!({
+        "kind": "clarification", "category": "prod_deploy", "risk": "low",
+        "title": "Which branch?", "requested_by": "run-worker", "run_id": "run-1",
+    });
+    let created = send(json_request(
+        "POST",
+        "/v1/runtime-requests",
+        &hdr,
+        input.to_string().as_bytes(),
+    ));
+    assert_eq!(created.status, 201, "{:?}", body(&created));
+    let request: fw_contract::payload::RuntimeRequestResponse =
+        serde_json::from_value(body(&created)).unwrap();
+    assert_eq!(request.request.state.as_deref(), Some("waiting_for_input"));
+    assert_eq!(read("/v1/runtime-requests?run_id=run-1")["count"], 1);
+    assert_eq!(read("/v1/runtime-requests?run_id=run-2")["count"], 0);
+    let cancel = format!("/v1/runtime-requests/{}/cancel", request.request.id);
+    assert_eq!(write("POST", &cancel, json!({"reason": "run_cancelled"}))["request"]["state"], "cancelled");
+    let list = json!({"bookmarks":[{"id":"b","title":"docs","url":"https://example.org","track":"docs","verdict":"bookmark","summary":"","tags":[]}]});
+    let saved = write("PUT", "/v1/backlog/bookmarks", list.clone());
+    assert_eq!(saved["bookmarks"], list["bookmarks"]);
+    assert_eq!(read("/v1/backlog/bookmarks"), saved);
+    let ui_theme_default = read("/v1/ui/theme");
+    assert_eq!(ui_theme_default["theme_preset"], "obsidian");
+    assert_eq!(ui_theme_default["interface_style"], "glass");
+    let ui_theme_patch = json!({
+        "theme_preset": "midnight-neon",
+        "interface_style": "instrument",
+        "sidebar_rows": { "density": "compact", "show_snippet": false }
+    });
+    let ui_theme_saved = write("PATCH", "/v1/ui/theme", ui_theme_patch);
+    assert_eq!(ui_theme_saved["theme_preset"], "midnight-neon");
+    assert_eq!(ui_theme_saved["interface_style"], "instrument");
+    assert_eq!(ui_theme_saved["sidebar_rows"]["density"], "compact");
+    assert_eq!(ui_theme_saved["sidebar_rows"]["show_snippet"], false);
+    assert_eq!(read("/v1/ui/theme"), ui_theme_saved);
+    let skills = "/v1/skills";
+    assert_eq!(read(skills)["configured"], false);
+    let entry = json!({"id":"skill-a","name":"a","path":".agents/skills/a/SKILL.md","triggerDescription":"A","enabled":true});
+    let list = json!({"skills":[entry]});
+    assert_eq!(send(json_request("PUT", skills, "", b"{}")).status, 401);
+    assert_eq!(route_with_auth(&get(skills, ""), &snapshot, None).status, 401);
+    let saved = write("PUT", skills, list.clone());
+    assert_eq!(saved["skills"], list["skills"]);
+    assert_eq!(saved["configured"], true);
+    let mut bad = entry.clone();
+    bad["path"] = json!(".agents/skills/../SKILL.md");
+    for invalid in [
+        json!({"skills":[bad]}),
+        json!({"skills":[entry,entry]}),
+        json!({"skills":[entry],"extra":true}),
+        json!({"skills":vec![entry;129]}),
+    ] {
+        assert_eq!(send(json_request("PUT", skills, &hdr, invalid.to_string().as_bytes())).status, 400);
+    }
+    assert_eq!(read(skills), saved);
+    assert_eq!(write("PUT", skills, json!({"skills":[]}))["skills"], json!([]));
+    assert_eq!(read(skills)["configured"], true);
+    let file = dir.join("skills.json");
+    std::fs::write(&file, b"corrupt").unwrap();
+    assert_eq!(send(get(skills, &hdr)).status, 503);
+    assert_eq!(send(json_request("PUT", skills, &hdr, b"{}")).status, 400);
+    assert_eq!(std::fs::read(&file).unwrap(), b"corrupt");
+    assert_eq!(write("PUT", skills, list), saved);
+    assert_eq!(read(skills), saved);
+    let invite = write(
+        "POST",
+        "/v1/team/invite",
+        json!({"name":"Test","handle":"test@example.org","role":"Viewer"}),
+    );
+    let id = &invite["teammate"]["id"];
+    assert_eq!(read("/v1/team/roster")["roster"][0]["id"], *id);
+    write("POST", "/v1/team/role", json!({"id":id,"role":"Reviewer"}));
+    assert_eq!(read("/v1/team/roster")["roster"][0]["role"], "Reviewer");
+    assert_eq!(read("/v1/glasses/hud")["providers"][0]["usedPct"], 23.0);
+    assert!(read("/v1/rag/telemetry")["query_count"].is_number());
+}
+
+#[test]
+fn skills_reject_redirected_storage_and_excessive_bodies() {
+    let fixture = crate::storage::tests::RedirectFixture::new("skills-redirect");
+    let choices = ModularChoicesStore::new(&fixture.link);
+    let snapshot = Snapshot { status: &status(), providers: &json!({}) };
+    let send = |raw: Vec<u8>| route_full(
+        &raw, &snapshot, RouteServices { modular_choices: Some(&choices), ..Default::default() },
+        Some(&bearer()), &T3QuotaConfig::default(), Utc::now(),
+    );
+    let hdr = auth(&format!("Bearer {TOKEN}"));
+    let put = |body| send(json_request("PUT", "/v1/skills", &hdr, body));
+    assert_eq!(send(get("/v1/skills", &hdr)).status, 503);
+    assert_eq!(put(br#"{"skills":[]}"#).status, 503);
+    assert!(!fixture.target.join("skills.json").exists());
+    assert_eq!(put(&vec![b' '; MAX_BODY_BYTES + 1]).status, 413);
+}
+
+#[test]
+fn panel_engine_limits_block_growth_and_allow_updates() {
+    let (dir, svc, stub) = session_harness();
+    let toggles = ToggleStore::new(&dir);
+    let patch = serde_json::from_value(json!({"engine_settings":{
+        "disk_free_gb":50,"tailscale_enabled":false,"tailscale_hosts":"","phone_https_bridge":false,
+        "parallel_streams":null,"slot_refill":{"enabled":false,"min_active_streams":1},
+        "limits":{"max_concurrent_agents":1,"max_open_prs":1,"max_backlog_items":1}
+    }}))
+    .unwrap();
+    toggles
+        .apply_patch(&patch, Utc::now().timestamp_millis())
+        .unwrap();
+    let requests = FeatureRequestStore::new(&dir);
+    let mut usage = dispatch_status(10., 10., 10.);
+    usage["meters"]["codex"]["as_of"] = json!(Utc::now());
+    usage["snapshot_at"] = usage["meters"]["codex"]["as_of"].clone();
+    let snapshot = Snapshot {
+        status: &usage,
+        providers: &providers(),
+    };
+    let hdr = auth(&format!("Bearer {TOKEN}"));
+    let send = |path, payload: Value, prs| {
+        let live = delegate_guards::sample(Some(20.0), Some(100.0), prs);
+        route_full(
+            &post(path, &hdr, payload.to_string().as_bytes()),
+            &snapshot,
+            RouteServices {
+                sessions: Some(&svc),
+                toggles: Some(&toggles),
+                feature_requests: Some(&requests),
+                live_services: Some(&live),
+                ..Default::default()
+            },
+            Some(&bearer()),
+            &T3QuotaConfig::default(),
+            Utc::now(),
+        )
+    };
+    let add = |pr| {
+        send(
+            "/v1/backlog",
+            json!({"repo":"org/fw","title":"test","pr_number":pr}),
+            None,
+        )
+    };
+    assert_eq!(add(1).status, 200);
+    assert_eq!(add(1).status, 200);
+    assert_eq!(add(2).status, 409);
+    assert_eq!(
+        send(
+            "/v1/threads",
+            json!({"id":"thr_w","title":"Parent","provider":"claude","model":"claude-opus-4-6"}),
+            None
+        )
+        .status,
+        201
+    );
+    let start = |id, prs| {
+        send(
+            "/v1/delegates",
+            json!({"id":id,"parent_thread_id":"thr_w","provider":"codex","model":"gpt-5.3-codex","prompt":"go"}),
+            prs,
+        )
+    };
+    assert_eq!(code(&start("del_a", None)), "engine_count_unavailable");
+    assert_eq!(code(&start("del_a", Some(1))), "engine_limit_reached");
+    let started = start("del_a", Some(0));
+    assert_eq!(started.status, 201);
+    let run: fw_contract::work::DelegateResponse = serde_json::from_slice(&started.body).unwrap();
+    assert_eq!(run.delegate.id, "del_a");
+    assert_eq!(code(&start("del_b", Some(0))), "engine_limit_reached");
+    stub.finish_success("del_a", "done").unwrap();
+    assert_eq!(start("del_b", Some(0)).status, 201);
+}
+
+#[test]
+fn pr_watch_settings_require_auth_and_persist_before_changing_the_live_poller() {
+    let (root, mut svc, _) = session_harness();
+    let path = root.join("config.json");
+    let hdr = auth(&format!("Bearer {TOKEN}"));
+    let put = |svc: &SessionService, auth: &str, data: Value| {
+        send_session(
+            Some(svc),
+            &json_request(
+                "PUT",
+                "/v1/prs/settings",
+                auth,
+                &serde_json::to_vec(&data).unwrap(),
+            ),
+        )
+    };
+    let on = json!({"enabled":true});
+    assert_eq!(put(&svc, &hdr, on.clone()).status, 503);
+    svc.pr_watch_config = Some(path.clone());
+    assert_eq!(put(&svc, "", on.clone()).status, 401);
+    assert_eq!(put(&svc, &hdr, on.clone()).status, 503);
+    assert!(!path.exists());
+    std::fs::write(&path, br#"{"other":7,"pr_watch":{"keep":1}}"#).unwrap();
+    for invalid in [json!({"enabled":1}), json!({"enabled":true,"other":1})] {
+        assert_eq!(put(&svc, &hdr, invalid).status, 400);
+    }
+    assert!(svc.pr_watcher().is_none());
+    assert_eq!(put(&svc, &hdr, on.clone()).status, 200);
+    let watcher = svc.pr_watcher().unwrap();
+    let caps = || body(&send_session(Some(&svc), &get("/v1/capabilities", &hdr)));
+    assert_eq!(caps()["runtime"]["prs"]["enabled"], true);
+    assert_eq!(send_session(Some(&svc), &get("/v1/prs", &hdr)).status, 200);
+    assert_eq!(
+        read_existing_json_object(&path).unwrap()["pr_watch"],
+        json!({"keep":1,"enabled":true})
+    );
+    assert_eq!(put(&svc, &hdr, json!({"enabled":false})).status, 200);
+    assert!(svc.pr_watcher().is_none());
+    assert_eq!(caps()["runtime"]["prs"]["status"], "disabled");
+    assert_eq!(send_session(Some(&svc), &get("/v1/prs", &hdr)).status, 503);
+    let saved = read_existing_json_object(&path).unwrap();
+    assert_eq!(saved["other"], 7);
+    assert_eq!(saved["pr_watch"]["enabled"], false);
+    assert_eq!(put(&svc, &hdr, on).status, 200);
+    assert!(std::sync::Arc::ptr_eq(watcher, svc.pr_watcher().unwrap()));
+    std::fs::write(&path, b"bad").unwrap();
+    assert_eq!(put(&svc, &hdr, json!({"enabled":false})).status, 503);
+    assert!(svc.pr_watcher().is_some());
+}
+
+#[test]
+fn panel_capabilities_reflect_the_attached_runner() {
+    let mut options = crate::runtime::Options::default();
+    options.http.enabled = true;
+    let mut server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+    let workers = crate::runtime_capabilities::RuntimeWiring {
+        runner_attached: true,
+        ..Default::default()
+    };
+    server.capture_runtime(&options, workers);
+    let reply = route_full(
+        &get("/v1/capabilities", &auth(&format!("Bearer {TOKEN}"))),
+        &Snapshot {
+            status: &status(),
+            providers: &providers(),
+        },
+        RouteServices {
+            live_services: server.live_services.as_ref(),
+            ..Default::default()
+        },
+        Some(&bearer()),
+        &T3QuotaConfig::default(),
+        Utc::now(),
+    );
+    assert_eq!(reply.status, 200);
+    assert_eq!(body(&reply)["runtime"]["delegates"]["status"], "active");
+    assert_eq!(body(&reply)["runtime"]["harness"]["status"], "disabled");
+    assert_eq!(body(&reply)["runtime"]["slot_refill"]["status"], "unavailable");
+    assert_eq!(body(&reply)["runtime"]["schedules"]["status"], "disabled");
+}
+
+#[test]
+fn v1_contract_decodes_daemon_payloads() {
+    use fw_contract::{payload::*, settings::*, work::*};
+    use serde::de::DeserializeOwned;
+
+    fn decode<T: DeserializeOwned>(response: Response) -> T {
+        serde_json::from_slice(&response.body).unwrap_or_else(|e| {
+            panic!("HTTP {} did not match {}: {e}", response.status, std::any::type_name::<T>())
+        })
+    }
+
+    let (dir, sessions, _runner) = session_harness();
+    let (schedules, _service) = ready_schedules();
+    let choices = ModularChoicesStore::new(&dir);
+    let requests = FeatureRequestStore::new(&dir);
+    let toggles = ToggleStore::new(&dir);
+    let hdr = schedule_auth();
+    let send = |raw: Vec<u8>| route_full(
+        &raw, &Snapshot { status: &status(), providers: &providers() },
+        RouteServices {
+            sessions: Some(&sessions),
+            schedules: Some(&schedules),
+            modular_choices: Some(&choices),
+            feature_requests: Some(&requests),
+            toggles: Some(&toggles),
+            ..Default::default()
+        },
+        Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
+    );
+    let read = |path| send(get(path, &hdr));
+    let write = |path, data: &[u8]| send(post(path, &hdr, data));
+    assert!(decode::<HealthResponse>(read("/v1/health")).ok);
+    let ready = read("/v1/ready");
+    let expected = ready.status == 200;
+    assert_eq!(decode::<ReadyResponse>(ready).ready, expected);
+    assert!(decode::<StatusResponse>(read("/v1/status")).status.is_some());
+    assert_eq!(decode::<ProvidersResponse>(read("/v1/providers")).providers.anthropic.unwrap().enabled, Some(true));
+    assert!(!decode::<AuthStatus>(read("/v1/auth/status")).authenticated);
+    assert_eq!(decode::<ErrorEnvelope>(send(get("/v1/status", ""))).error.code, "unauthorized");
+    assert!(decode::<DelegatesResponse>(read("/v1/delegates")).delegates.is_empty());
+
+    let patch: TogglePatch = serde_json::from_value(json!({"auto_clear": true})).unwrap();
+    let saved = write("/v1/toggles", &serde_json::to_vec(&patch).unwrap());
+    assert!(decode::<TogglesResponse>(saved).toggles.auto_clear);
+    assert!(decode::<TogglesResponse>(read("/v1/toggles")).toggles.auto_clear);
+
+    let input: CreateScheduleRequest = serde_json::from_slice(&hourly_schedule("example")).unwrap();
+    let saved = write(SCHEDULES_PATH, &serde_json::to_vec(&input).unwrap());
+    let schedule = decode::<ScheduleResponse>(saved).schedule;
+    for path in [SCHEDULES_PATH, "/v1/schedules?compact=1"] {
+        let page = decode::<SchedulesResponse>(read(path));
+        assert_eq!(page.schedules[0].id, schedule.id);
+    }
+
+    let edit = write("/v1/loops/toggle", br#"{"id":"rag_quality","enabled":true}"#);
+    assert!(matches!(decode::<LoopResponse>(edit), LoopResponse::Updated { ok: true, .. }));
+    let catalog = decode::<LoopCatalogResponse>(read("/v1/loops/catalog"));
+    assert!(catalog.loops.iter().any(|row| row.id == "rag_quality" && row.enabled));
+
+    let added = write("/v1/backlog", br#"{"repo":"org/fw","title":"check"}"#);
+    let id = decode::<BacklogMutationResponse>(added).id;
+    assert_eq!(decode::<BacklogResponse>(read("/v1/backlog")).items[0].id, id);
+}

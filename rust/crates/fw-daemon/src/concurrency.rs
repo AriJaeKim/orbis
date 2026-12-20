@@ -57,6 +57,15 @@ impl<K: Clone + Eq + Hash> KeyedLock<K> {
         KeyedLockGuard { lock: self, key }
     }
 
+    fn try_lock(&self, key: K) -> Option<KeyedLockGuard<'_, K>> {
+        let mut slots = self.slots.lock().unwrap();
+        let std::collections::hash_map::Entry::Vacant(slot) = slots.entry(key.clone()) else {
+            return None;
+        };
+        slot.insert(VecDeque::new());
+        Some(KeyedLockGuard { lock: self, key })
+    }
+
     /// Returns the held keys, including keys with callers waiting.
     pub fn active_keys(&self) -> Vec<K> {
         self.slots.lock().unwrap().keys().cloned().collect()
@@ -108,6 +117,26 @@ impl FileMutationQueue {
     pub fn lock_file(&self, path: &Path) -> io::Result<KeyedLockGuard<'_, Vec<OsString>>> {
         let resolved = canonicalize_nearest_ancestor(path)?;
         Ok(self.files.lock(workspace_path_components(&resolved)))
+    }
+
+    /// Return None on deadline expiry without leaving a queued waiter.
+    pub(crate) fn lock_file_until(
+        &self,
+        path: &Path,
+        deadline: std::time::Instant,
+    ) -> io::Result<Option<KeyedLockGuard<'_, Vec<OsString>>>> {
+        use std::time::{Duration, Instant};
+        let key = workspace_path_components(&canonicalize_nearest_ancestor(path)?);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            if let Some(guard) = self.files.try_lock(key.clone()) {
+                return Ok(Some(guard));
+            }
+            thread::sleep(left.min(Duration::from_millis(1)));
+        }
     }
 }
 

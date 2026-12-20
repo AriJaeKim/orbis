@@ -79,7 +79,7 @@ fn is_transient_accept_error(e: &io::Error) -> bool {
 impl Api {
     #[cfg(test)]
     pub(crate) fn bind(dir: &Path) -> io::Result<Self> {
-        Ok(Self::bind_with_listeners(dir, "local-api.json", None, None)?.0)
+        Ok(Self::bind_with_listeners(dir, "local-api.json", true, None, None)?.0)
     }
     /// Bind the line API and, when enabled, the bearer-authenticated loopback HTTP API
     /// and/or Phone PWA listener. All enabled listeners share the per-launch private
@@ -89,6 +89,7 @@ impl Api {
     pub(crate) fn bind_with_listeners(
         dir: &Path,
         descriptor: &str,
+        allow_env_tls: bool,
         http_port: Option<u16>,
         phone_pwa_config: Option<&PhonePwaRuntimeConfig>,
     ) -> io::Result<(Self, Option<LoopbackServer>, Option<PhonePwaServer>)> {
@@ -102,7 +103,9 @@ impl Api {
                 let bearer = BearerToken::new(&token)
                     .map_err(|_| invalid("loopback HTTP API requires a valid private token"))?;
                 let mut server = LoopbackServer::bind(port, Some(bearer))?;
-                server.tls = crate::tls::Listener::from_env()?;
+                if allow_env_tls {
+                    server.tls = crate::tls::Listener::from_env()?;
+                }
                 if !server.local_addr()?.ip().is_loopback() {
                     return Err(invalid("loopback HTTP API bound a non-loopback address"));
                 }

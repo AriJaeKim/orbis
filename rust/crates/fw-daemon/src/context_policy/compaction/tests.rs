@@ -129,6 +129,16 @@ fn sufficient_stage_one_skips_summarizer_and_keeps_exact_tool_receipt() {
 }
 
 #[test]
+fn first_failed_test_and_multiline_stderr_survive_pruning() {
+    let log = format!("test alpha ... FAILED\nstderr:\nfirst detail\nsecond detail\nstdout:\n{}", "noise\n".repeat(1000));
+    let mut turns = with_recent(vec![tool_result(log)]);
+    prune_tool_results(&mut turns);
+    let receipt: serde_json::Value = serde_json::from_str(&turns[0][0].content).unwrap();
+    assert_eq!(receipt["first_failure"], "test alpha ... FAILED");
+    assert_eq!(receipt["stderr"], serde_json::json!(["stderr:", "first detail", "second detail"]));
+}
+
+#[test]
 fn stale_small_tool_outputs_demote_only_if_the_stub_is_smaller() {
     let old = vec![
         entry(
@@ -450,7 +460,7 @@ fn model_overrides_round_trip_and_resolve_by_precedence() {
 fn model_overrides_validate_and_forbidden_explicit_model_never_calls_transport() {
     let forbidden = CompactionModelOverride {
         provider: TEST_PROVIDER.into(),
-        model: "gemini-4-carbon".into(),
+        model: "gemini-4-blocked".into(),
     };
     let good = CompactionModelOverride {
         provider: TEST_PROVIDER.into(),

@@ -40,6 +40,7 @@ fn thread_rag_scoped_projection_matches_live_messages_delegates_and_ties() {
         (Some("delegate"), 10, vec!["d-000001", "d-000002"], 2),
     ] {
         let req = ThreadRagQuery {
+            source: None,
             query: "alpha beta".into(),
             project_id: Some("ok".into()),
             thread_id: None,

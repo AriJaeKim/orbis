@@ -1,7 +1,7 @@
 use super::*;
 use crate::{storage, workspace_routes::WorkspaceRoots};
 use serde_json::Value;
-use std::sync::Mutex;
+use std::{path::Path, sync::Mutex, time::Duration};
 
 pub(super) const LIMIT: usize = 512 * 1024;
 pub(crate) const STORE_LIMIT: usize = 16 * 1024 * 1024;
@@ -63,6 +63,107 @@ pub(crate) fn valid(p: &Value) -> bool {
         })
 }
 
+pub(super) fn lock_writer(dir: &Path) -> Result<fw_core::storage::SidecarLock, Response> {
+    let writer = fw_core::storage::lock_sidecar(
+        &dir.join("projects.json.lock"),
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+    )
+    .map_err(|_| error(503, "project_lock"))?;
+    thread_ownership::recover_appointment(dir)?;
+    Ok(writer)
+}
+
+pub(crate) fn read_projects(path: &Path) -> Result<Vec<Value>, Response> {
+    match storage::regular_exists_no_follow(path) {
+        Ok(false) => Ok(Vec::new()),
+        Ok(true) => storage::read(path, STORE_LIMIT)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok())
+            .filter(|rows| valid_store(rows))
+            .ok_or_else(|| error(500, "invalid_project_store")),
+        Err(_) => Err(error(500, "unsafe_project_store")),
+    }
+}
+
+// One writer owns the registry lock. An interrupted delete either left the row
+// intact (cancel the intent) or committed its removal (retry the purge before
+// accepting another mutation, especially a create reusing the same id).
+const DELETE_INTENT: &str = "projects.json.deleting";
+
+fn reconcile_delete(dir: &Path, rows: &[Value]) -> Result<Option<String>, Response> {
+    let marker = dir.join(DELETE_INTENT);
+    let failed = || error(503, "project_delete_pending");
+    if !storage::regular_exists_no_follow(&marker).map_err(|_| failed())? {
+        return Ok(None);
+    }
+    let id = String::from_utf8(storage::read(&marker, 320).map_err(|_| failed())?)
+        .map_err(|_| failed())?;
+    // A missing registry is not evidence that the project was deleted.
+    if !storage::regular_exists_no_follow(&dir.join("projects.json")).map_err(|_| failed())? {
+        return Err(failed());
+    }
+    let removed = !rows.iter().any(|row| row["id"] == id);
+    if removed {
+        thread_ownership::forget_project(dir, &id)?;
+        crate::project_memory::delete_project_memories(dir, &id)
+            .map_err(|_| error(503, "project_memory_unavailable"))?;
+    }
+    storage::remove_if_present(&marker).map_err(|_| failed())?;
+    Ok(removed.then_some(id))
+}
+
+pub(super) fn commit_delete(
+    dir: &Path,
+    rows: &[Value],
+    id: &str,
+    save: impl FnOnce() -> std::io::Result<()>,
+) -> Response {
+    if storage::atomic(&dir.join(DELETE_INTENT), id.as_bytes(), None).is_err() || save().is_err() {
+        return error(500, "project_write_failed");
+    }
+    match reconcile_delete(dir, rows) {
+        Ok(_) => json_response(200, &json!({"ok":true})),
+        Err(response) => response,
+    }
+}
+
+// Reuse the canonical project feed so upgrading never forks an existing transcript.
+fn backfill(dir: &Path, sessions: &SessionService, now: DateTime<Utc>) -> Result<Vec<Value>, Response> {
+    let _writer = lock_writer(dir)?;
+    let path = dir.join("projects.json");
+    let mut rows = read_projects(&path)?;
+    let store = sessions.thread_store();
+    let store = store.lock().map_err(|_| error(500, "thread_lock"))?;
+    for row in &mut rows {
+        if row.get("orchestrator_thread_id").is_some() {
+            continue;
+        }
+        // Older registries have only the UI alias. Preserve the appointment
+        // (including a deliberate clear) before considering a new feed.
+        if let Some(legacy) = row.get("mainThreadId")
+            && (legacy.is_null() || legacy.as_str().is_some_and(|id| !id.trim().is_empty()))
+        {
+            row["orchestrator_thread_id"] = legacy.clone();
+            continue;
+        }
+        let id = row["id"].as_str().unwrap();
+        let tid = crate::threads::canonical_project_thread_id(id).map_err(|e| map_service_error(e.into()))?;
+        store.ensure_project_thread_at(id, row["name"].as_str(), now)
+            .map_err(|e| map_service_error(e.into()))?;
+        row["orchestrator_thread_id"] = json!(tid);
+        row["mainThreadId"] = json!(tid);
+    }
+    drop(store);
+    let bytes = serde_json::to_vec(&rows).map_err(|_| error(500, "project_encoding"))?;
+    if bytes.len() > STORE_LIMIT {
+        return Err(error(413, "project_too_large"));
+    }
+    storage::atomic(&path, &bytes, None).map_err(|_| error(500, "project_write_failed"))?;
+    Ok(rows)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn respond(
     res: Resource<'_>,
     head: &Head<'_>,
@@ -71,6 +172,7 @@ pub(super) fn respond(
     roots: Option<&WorkspaceRoots>,
     policy_dir: Option<&std::path::Path>,
     now: DateTime<Utc>,
+    live: Option<&crate::live_routes::LiveServices>,
 ) -> Response {
     let Some(docs) = docs else {
         return error(503, "projects_unavailable");
@@ -91,29 +193,36 @@ pub(super) fn respond(
     }
     // WRITE only orders requests within this process. A shared staging daemon
     // must take the same disk lock before reading a revision for mutation.
-    let _writer = if matches!(head.method, "GET" | "HEAD") {
+    let writer = if matches!(head.method, "GET" | "HEAD") {
         None
     } else {
-        let Ok(guard) = fw_core::storage::lock_sidecar(
-            &dir.join("projects.json.lock"),
-            std::time::Duration::from_secs(2),
-            std::time::Duration::from_millis(10),
-        ) else {
-            return error(503, "project_lock");
+        match lock_writer(dir) {
+            Ok(guard) => Some(guard),
+            Err(response) => return response,
+        }
+    };
+    let mut rows = match read_projects(&path) {
+        Ok(rows) => rows,
+        Err(response) => return response,
+    };
+    if head.method == "GET" && !matches!(res, Resource::ProjectRules(_))
+        && let Some(svc) = sessions
+        && rows.iter().any(|row| row.get("orchestrator_thread_id").is_none())
+    {
+        rows = match backfill(dir, svc, now) {
+            Ok(updated) => updated,
+            Err(response) => return response,
         };
-        Some(guard)
-    };
-    let mut rows: Vec<Value> = match storage::regular_exists_no_follow(&path) {
-        Ok(false) => Vec::new(),
-        Ok(true) => match storage::read(&path, STORE_LIMIT)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok())
-        {
-            Some(v) if valid_store(&v) => v,
-            _ => return error(500, "invalid_project_store"),
-        },
-        Err(_) => return error(500, "unsafe_project_store"),
-    };
+    }
+    if writer.is_some() {
+        match reconcile_delete(dir, &rows) {
+            Err(response) => return response,
+            Ok(Some(id)) if head.method == "DELETE" && res == Resource::Project(&id) => {
+                return json_response(200, &json!({"ok":true}));
+            }
+            _ => {}
+        }
+    }
     let index = if let Resource::Project(id) | Resource::ProjectRules(id) = res {
         let Some(i) = rows.iter().position(|v| v["id"] == id) else {
             return error(404, "project_not_found");
@@ -123,30 +232,49 @@ pub(super) fn respond(
         None
     };
     if matches!(head.method, "GET" | "HEAD") {
+        let counts = if matches!(res, Resource::ProjectRules(_)) {
+            None
+        } else {
+            Some(super::project_counts::compute(dir, &rows, sessions))
+        };
         return match index {
             Some(i) if matches!(res, Resource::ProjectRules(_)) => {
                 json_response(200, &json!({"active_rules":crate::project_rules::section(&rows[i])}))
             }
-            Some(i) => json_response(200, &json!({"project":rows[i], "active_rules":crate::project_rules::section(&rows[i])})),
+            Some(i) => {
+                let id = rows[i]["id"].as_str().unwrap_or_default();
+                let project_counts = counts.as_ref().and_then(|map| map.get(id)).cloned().unwrap_or_default();
+                json_response(200, &json!({"project":rows[i], "active_rules":crate::project_rules::section(&rows[i]), "counts":project_counts}))
+            }
             None => json_response(
                 200,
-                &json!({"projects":rows,"roots":roots.map(WorkspaceRoots::names).unwrap_or_default().into_iter().filter(|name| allowed(name)).collect::<Vec<_>>()}),
+                &json!({"projects":rows,"roots":roots.map(WorkspaceRoots::names).unwrap_or_default().into_iter().filter(|name| allowed(name)).collect::<Vec<_>>(),"counts":counts.unwrap_or_default()}),
             ),
         };
     }
-    let result = if let (Some(i), "DELETE") = (index, head.method) {
+    if let (Some(i), Resource::Project(id), "DELETE") = (index, res, head.method) {
         rows.remove(i);
-        json!({"ok":true})
-    } else {
+        let Ok(bytes) = serde_json::to_vec(&rows) else {
+            return error(500, "project_encoding");
+        };
+        if bytes.len() > STORE_LIMIT {
+            return error(413, "project_too_large");
+        }
+        return commit_delete(dir, &rows, id, || storage::atomic(&path, &bytes, None));
+    }
+    let mut change = None;
+    let result = {
         let Ok(Value::Object(mut fields)) = parse_json_body_with_limit(head.body, LIMIT) else {
             return error(400, "invalid_project");
         };
         if fields.contains_key("mainThreadId")
+            || (index.is_none() && fields.contains_key("orchestrator_thread_id"))
             || fields.contains_key("revision")
             || fields.contains_key("ragProjectId")
         {
             return error(400, "reserved_project_field");
         }
+        let appointment = fields.get("orchestrator_thread_id").cloned();
         let mut p = if let Some(i) = index {
             let mut old = rows[i].clone();
             if fields.contains_key("id") {
@@ -157,6 +285,9 @@ pub(super) fn respond(
                 .is_some_and(|v| v != old["revision"])
             {
                 return error(409, "project_changed");
+            }
+            if let Some(value) = fields.get("orchestrator_thread_id") {
+                old["mainThreadId"] = value.clone();
             }
             let old_fields = old.as_object_mut().unwrap();
             let keys = ["target", "providers", "assigned_providers", "default_provider"];
@@ -240,6 +371,14 @@ pub(super) fn respond(
         p["revision"] = json!(p["revision"].as_u64().unwrap_or_default().saturating_add(1));
         p["ragProjectId"] = json!(id);
         if let Some(i) = index {
+            if let Some(value) = appointment {
+                let Some(svc) = sessions else { return error(503, "threads_unavailable") };
+                if p.to_string().len() > LIMIT { return error(413, "project_too_large") }
+                change = match thread_ownership::appoint(dir, live, svc, &rows, i, &value) {
+                    Ok(plan) => plan,
+                    Err(response) => return response,
+                };
+            }
             rows[i] = p.clone();
         } else {
             let Some(svc) = sessions else {
@@ -261,6 +400,7 @@ pub(super) fn respond(
                 return error(400, "invalid_project_id");
             };
             p["mainThreadId"] = json!(tid);
+            p["orchestrator_thread_id"] = json!(tid);
             if p.to_string().len() > LIMIT
                 || rows
                     .iter()
@@ -298,8 +438,10 @@ pub(super) fn respond(
     if bytes.len() > STORE_LIMIT || result["project"].to_string().len() > LIMIT {
         return error(413, "project_too_large");
     }
-    if storage::atomic(&path, &bytes, None).is_err() {
-        return error(500, "project_write_failed");
+    if let Err(response) = thread_ownership::commit_project(dir, &bytes, change, || {
+        storage::atomic(&path, &bytes, None)
+    }) {
+        return response;
     }
     json_response(if head.method == "POST" { 201 } else { 200 }, &result)
 }

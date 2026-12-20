@@ -179,9 +179,8 @@ impl Runner {
         let mut outcome = result["outcome"].as_str().unwrap_or("error");
         let mut detail = result["detail"].as_str().map(process::diagnostic);
         let pending = manual_fw.and_then(|fw| {
-            crate::coach_lessons::load_sqlite_snapshot_in_dir(fw, None)
-                .ok()
-                .flatten()?
+            crate::coach_lessons::load_canonical_snapshot(None, Some(fw), None, None)
+                .ok()?
                 .pending_l2_count
         });
         if manual_fw.is_some() && pending.is_none() && outcome == "success" {

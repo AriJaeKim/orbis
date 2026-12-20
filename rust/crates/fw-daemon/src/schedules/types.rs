@@ -6,7 +6,9 @@ use std::io;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScheduleError {
+    RequestConflict,
     InvalidInput(String),
+    PinnedBonsaiQwen,
     NotFound(String),
     CapacityExceeded,
     /// The manual-run backlog is full; the scheduler tick has not drained it yet.
@@ -17,7 +19,9 @@ pub enum ScheduleError {
 impl std::fmt::Display for ScheduleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::RequestConflict => write!(f, "client request ID conflict"),
             Self::InvalidInput(msg) => write!(f, "invalid schedule input: {msg}"),
+            Self::PinnedBonsaiQwen => write!(f, "Bonsai cannot be pinned to a Qwen model"),
             Self::NotFound(id) => write!(f, "schedule not found: {id}"),
             Self::CapacityExceeded => write!(f, "schedule limit ({MAX_SCHEDULES}) reached"),
             Self::Backlogged => {
@@ -36,28 +40,26 @@ impl From<io::Error> for ScheduleError {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ScheduleCadence {
-    Interval { interval_secs: u64 },
-    Cron { expression: String },
-}
+pub use fw_contract::work::{
+    ActionsMode, ExecutionMode, RunRoute, ScheduleCadence, ScheduleCategory, ScheduleStatus,
+};
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScheduleStatus {
-    Active,
-    Paused,
-    Completed,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScheduleCategory {
-    Autopilot,
-    ModelCalibration,
-    #[default]
-    Custom,
+/// Request metadata belongs to the create call, never the recurring schedule.
+/// Reject unmatched keys at the outer boundary after extracting schedule fields.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateScheduleBody {
+    /// Private one-shot schedules only. Never infer retirement from a name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_retire: bool,
+    #[serde(
+        default,
+        deserialize_with = "crate::http::client_request_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub client_request_id: Option<String>,
+    #[serde(flatten)]
+    pub schedule: CreateScheduleRequest,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -67,6 +69,17 @@ pub struct CreateScheduleRequest {
     pub compute: Option<ComputeContext>,
     #[serde(default)]
     pub execution_mode: ExecutionMode,
+    /// Where each occurrence goes; see [`RunRoute`]. Absent means `thread`.
+    #[serde(default, skip_serializing_if = "RunRoute::is_default")]
+    pub route: RunRoute,
+    #[serde(default, skip_serializing_if = "ActionsMode::is_off")]
+    pub actions_mode: ActionsMode,
+    /// Backlog repo for `route: backlog`, normalized like `/v1/backlog`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backlog_repo: Option<String>,
+    /// Use the saved provider and model for a Console run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_schedule_provider: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_id: Option<String>,
     pub name: String,
@@ -99,7 +112,11 @@ pub struct CreateScheduleRequest {
 #[serde(deny_unknown_fields)]
 pub struct UpdateScheduleRequest {
     /// Replace the complete context, or clear it with JSON null.
-    #[serde(default, deserialize_with = "schedule_output::present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "schedule_output::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub compute: Option<Option<ComputeContext>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -109,6 +126,15 @@ pub struct UpdateScheduleRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub execution_mode: Option<ExecutionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_schedule_provider: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<RunRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions_mode: Option<ActionsMode>,
+    /// Backlog repo for `route: backlog`; an empty string clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backlog_repo: Option<String>,
     #[serde(
         default,
         deserialize_with = "schedule_output::present",
@@ -140,12 +166,25 @@ pub struct UpdateScheduleRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ScheduleRecord {
+    /// Private one-shot schedules only. Never infer retirement from a name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_retire: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stall: Option<super::stall::StallState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute: Option<ComputeContext>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub legacy_target: bool,
     #[serde(default)]
     pub execution_mode: ExecutionMode,
+    #[serde(default, skip_serializing_if = "RunRoute::is_default")]
+    pub route: RunRoute,
+    #[serde(default, skip_serializing_if = "ActionsMode::is_off")]
+    pub actions_mode: ActionsMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backlog_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_schedule_provider: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_id: Option<String>,
     pub id: String,
@@ -186,10 +225,20 @@ pub struct ScheduleRecord {
 /// exposes `prompt_len` (UTF-8 byte length) plus a bounded single-line `prompt_preview`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CompactScheduleRecord {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_retire: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute: Option<ComputeContext>,
     #[serde(default)]
     pub execution_mode: ExecutionMode,
+    #[serde(default, skip_serializing_if = "RunRoute::is_default")]
+    pub route: RunRoute,
+    #[serde(default, skip_serializing_if = "ActionsMode::is_off")]
+    pub actions_mode: ActionsMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backlog_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_schedule_provider: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_id: Option<String>,
     pub id: String,
@@ -255,7 +304,29 @@ pub fn compact_prompt_preview(prompt: &str) -> String {
 }
 
 impl ScheduleRecord {
-    pub(super) fn validate_delegate_provider(&self) -> Result<(), ScheduleError> {
+    pub(super) fn validate_provider(&self) -> Result<(), ScheduleError> {
+        if self.use_schedule_provider
+            && (self.execution_mode != ExecutionMode::Console
+                || self.core_id.is_some()
+                || self
+                    .provider
+                    .as_deref()
+                    .and_then(explicit_schedule_provider)
+                    .is_none())
+        {
+            return Err(ScheduleError::InvalidInput(
+                "pinning a provider requires Console mode and an explicit provider".into(),
+            ));
+        }
+        if self.use_schedule_provider
+            && self
+                .provider
+                .as_deref()
+                .is_some_and(|p| p.trim().eq_ignore_ascii_case("bonsai"))
+            && crate::web_host_routes::is_qwen_model(self.model.as_deref())
+        {
+            return Err(ScheduleError::PinnedBonsaiQwen);
+        }
         if self.execution_mode == ExecutionMode::Delegate
             && self.provider.as_deref().is_some_and(|p| {
                 p.eq_ignore_ascii_case("bonsai")
@@ -288,6 +359,7 @@ impl ScheduleRecord {
     /// Project this record into a compact list row without serializing the full `prompt`.
     pub fn to_compact(&self) -> CompactScheduleRecord {
         CompactScheduleRecord {
+            auto_retire: self.auto_retire,
             core_id: self.core_id.clone(),
             id: self.id.clone(),
             name: self.name.clone(),
@@ -297,6 +369,10 @@ impl ScheduleRecord {
             status: self.status.clone(),
             category: self.category,
             execution_mode: self.execution_mode,
+            route: self.route,
+            actions_mode: self.actions_mode,
+            backlog_repo: self.backlog_repo.clone(),
+            use_schedule_provider: self.use_schedule_provider,
             target_thread_id: self.target_thread_id.clone(),
             provider: self.provider.clone(),
             model: self.model.clone(),
@@ -322,6 +398,10 @@ pub struct DueScheduleRun {
     pub legacy_target: bool,
     #[serde(default)]
     pub execution_mode: ExecutionMode,
+    #[serde(default, skip_serializing_if = "ScheduleRouting::is_default")]
+    pub routing: ScheduleRouting,
+    #[serde(default)]
+    pub use_schedule_provider: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core_id: Option<String>,
     pub category: ScheduleCategory,
@@ -340,11 +420,44 @@ pub struct DueScheduleRun {
     pub occurrence_id: String,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutionMode {
-    #[default]
-    Console,
-    Delegate,
-    Direct,
+/// Routing carried from a [`ScheduleRecord`] onto each [`DueScheduleRun`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ScheduleRouting {
+    #[serde(skip_serializing_if = "RunRoute::is_default")]
+    pub route: RunRoute,
+    #[serde(default, skip_serializing_if = "ActionsMode::is_off")]
+    pub actions_mode: ActionsMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backlog_repo: Option<String>,
+}
+
+impl ScheduleRouting {
+    // Keep the opening fence at the start of a line for the core parser.
+    pub(crate) fn provider_reply(&self, provider: &str, model: &str, reply: &str) -> String {
+        let separator = if self.actions_mode.is_off() {
+            " "
+        } else {
+            "\n"
+        };
+        format!("[{provider}/{model}]{separator}{reply}")
+    }
+
+    #[must_use]
+    pub fn of(record: &ScheduleRecord) -> Self {
+        Self {
+            route: record.route,
+            actions_mode: record.actions_mode,
+            backlog_repo: record.backlog_repo.clone(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self.actions_mode.is_off() && self.route.is_default() && self.backlog_repo.is_none()
+    }
+}
+
+pub(crate) fn explicit_schedule_provider(provider: &str) -> Option<&str> {
+    let provider = provider.trim();
+    (!provider.is_empty() && !provider.eq_ignore_ascii_case("auto")).then_some(provider)
 }

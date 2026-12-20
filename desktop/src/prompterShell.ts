@@ -1,8 +1,12 @@
+import { providerDefaults, resolveThreadRoute } from "./threadRoute";
+import { ATTACHMENT_ONLY_PROMPT, uploadComposerFiles } from "./composerUploads";
+import { sendRecordedTurn } from "./components/orchestrator-page/recordedTurn";
 import { isTokenLimitFinishReason } from "./prompterStream";
 export * from "./prompterStream";
 /** Shell-side model and daemon orchestration helpers for the Prompter (OrchestratorPage) and Threads workspace. */
-import type { OrchestratorState, PromptRequest, SendPromptHandler } from "./components/orchestrator-page/orchestratorPageModel";
+import type { OrchestratorState, PromptRequest } from "./components/orchestrator-page/orchestratorPageModel";
 import { resolveSelectedThreadId } from "./threadsWorkspaceModel";
+import { isChildLinkId, type ThreadChildLink } from "./threadChildLinks";
 import {
   appendDaemonThreadMessage,
   cancelDaemonDelegate,
@@ -11,8 +15,8 @@ import {
   getDaemonDelegate,
   getDaemonThread,
   listDaemonDelegates,
-  listDaemonThreads,
   sendDaemonHarnessPrompt,
+  sendDaemonWebPrompt,
   triageDaemonError,
   type AppendThreadMessageRequest,
   type AppendThreadMessageResponse,
@@ -25,59 +29,21 @@ import {
   type DaemonNextAction,
   type DaemonThreadMessage,
   type DaemonThreadRecord,
+  type DaemonThreadSummary,
   type DelegateState,
   type HarnessPromptRequest,
   type HarnessPromptResponse,
 } from "./daemonApi";
 import type { DashboardSnapshot } from "./types";
 
-export const PROMPTER_LABEL = "Prompter";
-export const PROMPTER_MODEL_UNKNOWN = "n/a";
-export const DEFAULT_THREAD_PROVIDER = "claude";
-export const DEFAULT_THREAD_MODEL = "claude-sonnet-4-6";
-
-export interface PrompterShellState {
-  open: boolean;
-}
-
-export const PROMPTER_CLOSED: PrompterShellState = { open: false };
-
-export const openPrompter = (): PrompterShellState => ({ open: true });
-export const closePrompter = (): PrompterShellState => ({ open: false });
-export const togglePrompter = (s: PrompterShellState): PrompterShellState => ({ open: !s.open });
-
-/**
- * Orchestrator state from the dashboard snapshot. The snapshot carries no model or context data, so both stay
- * unknown ("n/a" / undefined) rather than invented or shown as 0.
- */
-export function prompterStateFromSnapshot(snap: DashboardSnapshot | null, live: boolean): OrchestratorState {
-  // Never claim "running" unless the data is live and fresh right now.
-  const status = snap === null || !live ? "idle" : snap.level === "HOLD" ? "blocked" : "running";
-  return { status, model: PROMPTER_MODEL_UNKNOWN };
-}
-
-/** Actual live transport: a live source AND a connection runtime that currently counts the data as live. */
-export function prompterLive(source: { kind: string } | null | undefined, conn: { live: boolean } | null | undefined): boolean {
-  return source?.kind === "live" && conn?.live === true;
-}
-
-/** Selecting any shell nav item leaves the Prompter and shows that view. */
-export function selectViewClosingPrompter<V>(_prompter: PrompterShellState, id: V): { prompter: PrompterShellState; view: V } {
-  return { prompter: closePrompter(), view: id };
-}
-
-/** Fail closed: only a real host handler on a live connection enables send; otherwise the page is read-only. */
-export function prompterSendHandler(
-  onSendPrompt: SendPromptHandler | undefined,
-  connected: boolean,
-): SendPromptHandler | undefined {
-  return connected && typeof onSendPrompt === "function" ? onSendPrompt : undefined;
-}
+import { DEFAULT_THREAD_MODEL, DEFAULT_THREAD_PROVIDER, prompterStateFromSnapshot } from "./prompterVisibility";
+export * from "./prompterVisibility";
 
 export type SseConnectionState = "idle" | "connected" | "fallback";
 
 export interface DaemonWorkspaceState {
-  threads: Record<string, DaemonThreadRecord>;
+  childLinks?: readonly ThreadChildLink[];
+  threads: Record<string, DaemonThreadRecord & { message_count?: number | null }>;
   delegates: Record<string, DaemonDelegateRun>;
   /** Monotonic sequence counter for delegate live events and local mutations. */
   delegateEventSeq: number;
@@ -88,6 +54,10 @@ export interface DaemonWorkspaceState {
   selectedThreadId: string | null;
   streamingMessages: Record<string, Record<string, string>>;
   promptInFlight: boolean;
+  /** Outstanding SSE starts, keyed by request so replayed events are idempotent. */
+  activePromptIds?: readonly string[];
+  /** Local requests can start before SSE connects and settle after a server finish. */
+  localPromptCount?: number;
   sseStatus: SseConnectionState;
   lastEventId: string | null;
   error: string | null;
@@ -107,6 +77,11 @@ export const INITIAL_DAEMON_WORKSPACE: DaemonWorkspaceState = {
   error: null,
 };
 
+export function updateLocalPromptCount(state: DaemonWorkspaceState, change: 1 | -1): DaemonWorkspaceState {
+  const localPromptCount = Math.max(0, (state.localPromptCount ?? 0) + change);
+  return { ...state, localPromptCount, promptInFlight: localPromptCount > 0 || Boolean(state.activePromptIds?.length) };
+}
+
 /** Keep prompt results attached to their source thread; selection is an explicit caller decision. */
 export function applyPromptThreadUpdate(
   state: DaemonWorkspaceState,
@@ -120,21 +95,34 @@ export function applyPromptThreadUpdate(
   };
 }
 
-/**
- * Replace cached threads with the authoritative daemon snapshot: IDs that disappeared are pruned,
- * and the selection falls back to the Main Console when the selected thread is gone.
+/** A partial scan cannot prove absence. Local mutations win per ID, without
+ * discarding unrelated rows or mistaking page hydration for a local edit.
  */
 export function reconcileThreadsSnapshot(
   prev: DaemonWorkspaceState,
-  threadsList: readonly DaemonThreadRecord[],
+  summaries: readonly (DaemonThreadSummary | ThreadChildLink)[],
+  complete = true,
+  changed: ReadonlySet<string> = new Set(),
 ): DaemonWorkspaceState {
-  const threads: Record<string, DaemonThreadRecord> = {};
-  for (const t of threadsList) threads[t.id] = t;
-  const selectedThreadId = resolveSelectedThreadId(
-    prev.selectedThreadId,
-    threadsList.filter((thread) => !thread.archived).map((thread) => thread.id),
-  );
-  return { ...prev, threads, selectedThreadId };
+  const threads: DaemonWorkspaceState["threads"] = complete ? {} : { ...prev.threads };
+  const links = new Map((complete ? [] : prev.childLinks ?? []).map(link => [link.id, link]));
+  for (const summary of summaries) {
+    if ("parent_thread_id" in summary) {
+      links.set(summary.id, summary);
+      continue;
+    }
+    if (changed.has(summary.id)) continue;
+    const current = prev.threads[summary.id];
+    threads[summary.id] = { ...current, ...summary, messages: current?.messages ?? [] };
+  }
+  for (const id of changed) {
+    if (prev.threads[id]) threads[id] = prev.threads[id];
+  }
+  const selectedThreadId = prev.selectedThreadId && !isChildLinkId(prev.selectedThreadId) && (!complete || changed.has(prev.selectedThreadId))
+    ? prev.selectedThreadId
+    : resolveSelectedThreadId(prev.selectedThreadId,
+        Object.values(threads).filter((thread) => !thread.archived).map((thread) => thread.id));
+  return { ...prev, threads, childLinks: [...links.values()], selectedThreadId };
 }
 
 export function prompterStateFromThread(
@@ -162,6 +150,10 @@ function normalizeDelegateState(raw: string): DelegateState {
     case "working":
     case "running":
       return "working";
+    case "blocked":
+      return "blocked";
+    case "no_change":
+      return "no_change";
     case "completed":
       return "completed";
     case "failed":
@@ -181,16 +173,14 @@ export function applyDaemonLiveEvent(
   eventId: string | null = null,
   seq?: number,
 ): DaemonWorkspaceState {
-  const nextEventId = eventId && eventId.length > 0 ? eventId : state.lastEventId;
+  const connection = { sseStatus: "connected" as const, lastEventId: eventId || state.lastEventId };
 
   switch (event.type) {
     case "thread_message_delta": {
       const prevThreadDeltas = state.streamingMessages[event.thread_id] ?? {};
       const prevText = prevThreadDeltas[event.message_id] ?? "";
       return {
-        ...state,
-        sseStatus: "connected",
-        lastEventId: nextEventId,
+        ...state, ...connection,
         streamingMessages: {
           ...state.streamingMessages,
           [event.thread_id]: {
@@ -210,9 +200,7 @@ export function applyDaemonLiveEvent(
       if (!existing) {
         // Never guess parent_thread_id for an unseen delegate; wait for authoritative getDaemonDelegate.
         return {
-          ...state,
-          sseStatus: "connected",
-          lastEventId: nextEventId,
+          ...state, ...connection,
           delegateEventSeq: Math.max(state.delegateEventSeq, nextSeq),
           delegateLiveSeqById: nextLiveSeqById,
         };
@@ -224,9 +212,7 @@ export function applyDaemonLiveEvent(
         updated_at: new Date().toISOString(),
       };
       return {
-        ...state,
-        sseStatus: "connected",
-        lastEventId: nextEventId,
+        ...state, ...connection,
         delegateEventSeq: Math.max(state.delegateEventSeq, nextSeq),
         delegateLiveSeqById: nextLiveSeqById,
         delegates: {
@@ -236,14 +222,23 @@ export function applyDaemonLiveEvent(
       };
     }
     case "harness_prompt_started":
-      return { ...state, sseStatus: "connected", lastEventId: nextEventId, promptInFlight: true };
-    case "harness_prompt_finished":
-      return { ...state, sseStatus: "connected", lastEventId: nextEventId, promptInFlight: false };
-    case "heartbeat":
-    case "local_reading_updated":
+    case "harness_prompt_finished": {
+      const active = new Set(state.activePromptIds);
+      if (event.type === "harness_prompt_started") active.add(event.request_id);
+      else if (!active.delete(event.request_id)) {
+        // An unmatched finish cannot release the deletion guard for a local send.
+        return { ...state, ...connection };
+      }
+      return { ...state, ...connection, activePromptIds: [...active], promptInFlight: active.size > 0 || Boolean(state.localPromptCount) };
+    }
     case "stream_reset":
     case "lagged":
-      return { ...state, sseStatus: "connected", lastEventId: nextEventId };
+      // A lost finish or restarted daemon can otherwise pin the UI in Running.
+      return { ...state, ...connection, lastEventId: eventId, activePromptIds: [],
+        promptInFlight: Boolean(state.localPromptCount) };
+    case "heartbeat":
+    case "local_reading_updated":
+      return { ...state, ...connection };
   }
 }
 
@@ -333,19 +328,20 @@ export function upsertDaemonDelegate(
 }
 
 export interface DaemonClientDeps {
-  listThreads: () => Promise<DaemonThreadRecord[]>;
   listDelegates: () => Promise<DaemonDelegateRun[]>;
   createThread: (payload: CreateThreadRequest) => Promise<DaemonThreadRecord>;
   getThread: (id: string) => Promise<DaemonThreadRecord>;
-  appendMessage: (id: string, payload: AppendThreadMessageRequest) => Promise<AppendThreadMessageResponse>;
+  appendMessage: (id: string, payload: AppendThreadMessageRequest,
+    current?: DaemonThreadRecord) => Promise<AppendThreadMessageResponse>;
   createDelegate: (payload: CreateDelegateRequest) => Promise<CreateDelegateResponse>;
   getDelegate: (id: string) => Promise<DaemonDelegateRun>;
   cancelDelegate: (id: string, reason?: string) => Promise<DaemonDelegateRun>;
+  webPrompt?: typeof sendDaemonWebPrompt;
+  providerDefaults?: (id: string) => Promise<{ model?: string; effort?: string }>;
   harnessPrompt: (payload: HarnessPromptRequest) => Promise<HarnessPromptResponse>;
 }
 
 export const DEFAULT_DAEMON_DEPS: DaemonClientDeps = {
-  listThreads: listDaemonThreads,
   listDelegates: listDaemonDelegates,
   createThread: createDaemonThread,
   getThread: getDaemonThread,
@@ -354,6 +350,8 @@ export const DEFAULT_DAEMON_DEPS: DaemonClientDeps = {
   getDelegate: getDaemonDelegate,
   cancelDelegate: cancelDaemonDelegate,
   harnessPrompt: sendDaemonHarnessPrompt,
+  webPrompt: sendDaemonWebPrompt,
+  providerDefaults,
 };
 
 export interface SendPromptResult {
@@ -374,37 +372,72 @@ export function promptUpdateMaySelectThread(
   return stage === "created" && sendNavigationIntent === currentNavigationIntent;
 }
 
-/** Append user prompt, invoke `daemon_harness_prompt`, and append assistant reply to the active thread. */
+/** A send can lose its destination or live connection during asynchronous preparation. */
 export async function sendPromptToDaemonThread(
   options: {
     thread: DaemonThreadRecord | null;
     request: PromptRequest;
     provider?: string;
     model?: string;
+    effort?: string;
+    isCurrent?: () => boolean;
     onThreadUpdated?: (thread: DaemonThreadRecord, stage: PromptThreadUpdateStage) => void;
   },
   deps: DaemonClientDeps = DEFAULT_DAEMON_DEPS,
 ): Promise<SendPromptResult> {
+  const requireCurrent = () => {
+    if (options.isCurrent && !options.isCurrent()) throw new Error("Prompt not sent. Check the thread and connection.");
+  };
   const provider = options.thread?.provider || options.provider || DEFAULT_THREAD_PROVIDER;
   const model = options.thread?.model || options.model || DEFAULT_THREAD_MODEL;
+  const files = options.request.files;
+  if (files?.length) requireCurrent();
+  const attachments = files?.length ? await uploadComposerFiles(files) : [];
+  requireCurrent();
+  const request = attachments.length && !options.request.text.trim()
+    ? { ...options.request, text: ATTACHMENT_ONLY_PROMPT } : options.request;
   let thread = options.thread;
 
   if (!thread) {
-    const title = options.request.text.trim().slice(0, 48) || "New Thread";
+    const title = request.text.trim().slice(0, 48) || "New Thread";
     thread = await deps.createThread({ title, provider, model });
+    requireCurrent();
+    request.onThreadCreated?.(thread.id);
     options.onThreadUpdated?.(thread, "created");
+  }
+
+  const { automatic, selected, effort } = await resolveThreadRoute(
+    thread, request, deps.providerDefaults, options.model, options.effort);
+  requireCurrent();
+  // The harness has no Clarify, delegation or parent request ID for steering.
+  const { onRequestId } = request;
+  if (automatic || effort || attachments.length || request.clarify || request.delegate.mode !== "off" || onRequestId) {
+    const pinnedProvider = automatic ? undefined : thread.provider;
+    // Do not release queued steering for a draft that went stale during hashing.
+    const guardedRequest = onRequestId && options.isCurrent
+      ? { ...request, onRequestId: (id: string) => { requireCurrent(); onRequestId(id); } }
+      : request;
+    const webPrompt: typeof sendDaemonWebPrompt = (body) => {
+      // Recorded admission hashes the draft asynchronously before calling the transport.
+      requireCurrent();
+      return (deps.webPrompt ?? sendDaemonWebPrompt)(pinnedProvider ? { ...body, provider: pinnedProvider } : body);
+    };
+    thread = await sendRecordedTurn(thread, guardedRequest, { ...deps, webPrompt }, attachments, selected, effort);
+    options.onThreadUpdated?.(thread, "updated");
+    return { accepted: true, thread };
   }
 
   const afterUser = await deps.appendMessage(thread.id, {
     role: "user",
     content: options.request.text,
-  });
+  }, thread);
   thread = afterUser.thread;
   options.onThreadUpdated?.(thread, "updated");
 
+  requireCurrent();
   const reply = await deps.harnessPrompt({
     target: thread.provider || provider,
-    model: thread.model || model,
+    model: selected || model,
     prompt: options.request.text,
     thread_id: thread.id,
   });
@@ -424,7 +457,7 @@ export async function sendPromptToDaemonThread(
     ...(normalizedFinishReason ? { finish_reason: normalizedFinishReason } : {}),
     ...(isPartial ? { partial: true } : {}),
     ...(replyMetadata ? { metadata: replyMetadata } : {}),
-  });
+  }, thread);
   thread = afterAssistant.thread;
   options.onThreadUpdated?.(thread, "updated");
 

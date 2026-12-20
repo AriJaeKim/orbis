@@ -1,3 +1,6 @@
+import { indexedImages } from "../../threadTranscript";
+import { MAX_COMPOSER_FILE_BYTES } from "../../composerUploads";
+import { modelEffort } from "../../carbon";
 import {
   MAX_ATTACHMENT_BYTES,
   type AutoDelegatePreset,
@@ -50,13 +53,15 @@ export function createInitialLiveChatState(
   threadId: string,
   overrides: Partial<Omit<LiveChatState, "threadId">> = {},
 ): LiveChatState {
+  const config = { ...DEFAULT_COMPOSER_CONFIG, ...overrides.config };
+  config.effort = modelEffort(config.model, config.effort);
   return {
     threadId,
     messages: overrides.messages ?? [],
     draft: overrides.draft ?? "",
     attachments: overrides.attachments ?? [],
     attachmentError: overrides.attachmentError ?? null,
-    config: { ...DEFAULT_COMPOSER_CONFIG, ...overrides.config },
+    config,
     autoDelegateOpen: overrides.autoDelegateOpen ?? false,
     toolsOpen: overrides.toolsOpen ?? false,
     streamingRunId: overrides.streamingRunId ?? null,
@@ -95,7 +100,8 @@ export function validateAttachment(candidate: {
   sizeBytes: number;
   mimeType?: string;
   sha256?: string;
-}): AttachmentValidation {
+}, recordedThread = false): AttachmentValidation {
+  const limit = recordedThread ? MAX_COMPOSER_FILE_BYTES : MAX_ATTACHMENT_BYTES;
   const safeName = sanitizeAttachmentFilename(candidate.filename);
   if (!safeName) {
     return { ok: false, reason: "Attachment filename is invalid or uses a reserved device name." };
@@ -103,10 +109,10 @@ export function validateAttachment(candidate: {
   if (!Number.isFinite(candidate.sizeBytes) || candidate.sizeBytes < 0) {
     return { ok: false, reason: "Attachment size is invalid." };
   }
-  if (candidate.sizeBytes > MAX_ATTACHMENT_BYTES) {
+  if (candidate.sizeBytes > limit) {
     return {
       ok: false,
-      reason: `Attachment "${safeName}" exceeds the ${formatBytes(MAX_ATTACHMENT_BYTES)} limit.`,
+      reason: `Attachment "${safeName}" exceeds the ${formatBytes(limit)} limit.`,
     };
   }
   return {
@@ -176,18 +182,31 @@ export type LiveChatAction =
   | { type: "SET_CLARIFY"; mode: ClarifyMode }
   | { type: "SET_SAVE_TO_BACKLOG"; on: boolean }
   | { type: "SET_AUTO_DELEGATE"; preset: AutoDelegatePreset }
-  | { type: "ADD_ATTACHMENT"; candidate: { id: string; filename: string; sizeBytes: number; mimeType?: string; sha256?: string } }
+  | { type: "ADD_ATTACHMENT"; recordedThread?: boolean; candidate: { id: string; filename: string; sizeBytes: number; mimeType?: string; sha256?: string } }
   | { type: "REMOVE_ATTACHMENT"; id: string }
-  | { type: "SEND_PROMPT"; runId: string; userMessageId: string; assistantMessageId: string; createdAt: string }
-  | { type: "SUBMISSION_ACCEPTED"; userMessageId: string }
-  | { type: "SUBMISSION_FAILED"; userMessageId: string; assistantMessageId: string; outcome: "rejected" | "unknown"; reason: string }
+  | {
+      type: "SEND_PROMPT";
+      waiting?: boolean;
+      restoringParent?: boolean;
+      clientRequestId?: string;
+      afterRecordedId?: string;
+      runId: string;
+      userMessageId: string;
+      assistantMessageId: string;
+      createdAt: string;
+    }
+  | { type: "START_WAITING"; userMessageId: string; assistantMessageId: string; runId: string; createdAt: string; afterRecordedId?: string }
+  | { type: "STEER_STATUS"; userMessageId: string; delivery: "steering" | "queued" | "waiting" | "unknown" | "rejected"; reason?: string }
+  | { type: "SUBMISSION_UPLOADED"; userMessageId: string; uploadIds: string[] }
+  | { type: "SUBMISSION_ACCEPTED"; userMessageId: string; uploadIds?: string[]; endedAtMs: number }
+  | { type: "SUBMISSION_FAILED"; userMessageId: string; assistantMessageId: string; outcome: "rejected" | "unknown"; reason: string; endedAtMs: number }
   | { type: "STREAM_INTERRUPTED"; assistantMessageId: string; reason: string }
   | { type: "RESTORE_SUBMISSION"; messageId: string }
   | { type: "APPEND_STREAM_CHUNK"; messageId: string; chunk: string }
   | { type: "UPSERT_TOOL_CALL"; messageId: string; card: ToolCallCard }
   | { type: "TOGGLE_TOOL_CARD"; messageId: string; cardId: string }
   | { type: "DECIDE_TOOL_APPROVAL"; messageId: string; cardId: string; decision: "approved" | "rejected"; decidedAt: string }
-  | { type: "COMPLETE_STREAM"; messageId: string }
+  | { type: "COMPLETE_STREAM"; messageId: string; notice?: string }
   | { type: "CANCEL_RUN" }
   | { type: "SET_CONTEXT_USAGE"; usedTokens: number | null; windowTokens?: number | null }
   | { type: "COMPACT_START" }
@@ -214,13 +233,13 @@ export function liveChatReducer(state: LiveChatState, action: LiveChatAction): L
     case "SET_MODEL":
       return {
         ...state,
-        config: { ...state.config, model: action.model },
+        config: { ...state.config, model: action.model, effort: modelEffort(action.model, state.config.effort) },
       };
 
     case "SET_EFFORT":
       return {
         ...state,
-        config: { ...state.config, effort: action.effort },
+        config: { ...state.config, effort: modelEffort(state.config.model, action.effort) },
       };
 
     case "TOGGLE_AUTO_DELEGATE_POPOVER": {
@@ -248,7 +267,7 @@ export function liveChatReducer(state: LiveChatState, action: LiveChatAction): L
       };
 
     case "ADD_ATTACHMENT": {
-      const checked = validateAttachment(action.candidate);
+      const checked = validateAttachment(action.candidate, action.recordedThread);
       if (!checked.ok) {
         return { ...state, attachmentError: checked.reason };
       }
@@ -272,7 +291,7 @@ export function liveChatReducer(state: LiveChatState, action: LiveChatAction): L
     case "SEND_PROMPT": {
       const trimmed = state.draft.trim();
       if (!trimmed && state.attachments.length === 0) return state;
-      if (state.streamingRunId !== null) return state;
+      if (!action.waiting && state.streamingRunId !== null) return state;
 
       const userMessage: ChatMessage = {
         id: action.userMessageId,
@@ -280,7 +299,9 @@ export function liveChatReducer(state: LiveChatState, action: LiveChatAction): L
         text: trimmed,
         createdAt: action.createdAt,
         attachments: state.attachments.length > 0 ? [...state.attachments] : undefined,
-        delivery: "pending",
+        delivery: action.waiting ? "waiting" : "pending",
+        clientRequestId: action.clientRequestId,
+        afterRecordedId: action.afterRecordedId,
       };
       const assistantMessage: ChatMessage = {
         id: action.assistantMessageId,
@@ -289,13 +310,19 @@ export function liveChatReducer(state: LiveChatState, action: LiveChatAction): L
         createdAt: action.createdAt,
         streaming: true,
       };
+      const messages = state.messages.filter(msg => !action.clientRequestId || msg.clientRequestId !== action.clientRequestId);
+      const firstWaiting = action.restoringParent ? messages.findIndex(msg => msg.delivery === "waiting") : -1;
+      if (firstWaiting >= 0) messages.splice(firstWaiting, 0, userMessage);
+      else messages.push(userMessage);
+      if (!action.waiting) messages.push(assistantMessage);
       return {
         ...state,
-        messages: [...state.messages, userMessage, assistantMessage],
+        messages,
         draft: "",
+        retryOf: undefined,
         attachments: [],
         attachmentError: null,
-        streamingRunId: action.runId,
+        streamingRunId: action.waiting ? state.streamingRunId : action.runId,
         autoDelegateOpen: false,
         toolsOpen: false,
         statusNotice: null,
@@ -303,12 +330,36 @@ export function liveChatReducer(state: LiveChatState, action: LiveChatAction): L
       };
     }
 
+    case "START_WAITING": {
+      const index = state.messages.findIndex(msg => msg.id === action.userMessageId && msg.delivery === "waiting");
+      if (index < 0 || state.streamingRunId !== null) return state;
+      const messages = [...state.messages];
+      messages[index] = { ...messages[index], delivery: "pending", createdAt: action.createdAt,
+        afterRecordedId: action.afterRecordedId };
+      messages.splice(index + 1, 0, {
+        id: action.assistantMessageId, role: "assistant", text: "", createdAt: action.createdAt, streaming: true,
+      });
+      return { ...state, messages, streamingRunId: action.runId };
+    }
+
+    case "STEER_STATUS": {
+      const messages = state.messages.map(msg => msg.id !== action.userMessageId ? msg : {
+        ...msg, delivery: action.delivery, deliveryReason: action.reason,
+        // Never turn a lost steer acknowledgement into a recorded prompt retry.
+        clientRequestId: action.delivery === "waiting" || action.delivery === "steering" ? msg.clientRequestId : undefined,
+      });
+      return { ...state, messages, error: action.reason ?? state.error };
+    }
+
+    case "SUBMISSION_UPLOADED":
     case "SUBMISSION_ACCEPTED": {
       let changed = false;
       const messages = state.messages.map((msg) => {
         if (msg.id !== action.userMessageId || msg.delivery !== "pending") return msg;
         changed = true;
-        return { ...msg, delivery: "accepted" as const };
+        const images = action.uploadIds && indexedImages({ metadata: { upload_ids: action.uploadIds } });
+        if (action.type === "SUBMISSION_UPLOADED") return images?.length ? { ...msg, images } : msg;
+        return { ...msg, delivery: "accepted" as const, submissionEndedAtMs: action.endedAtMs, ...(images?.length ? { images } : {}) };
       });
       return changed ? { ...state, messages } : state;
     }
@@ -321,7 +372,7 @@ export function liveChatReducer(state: LiveChatState, action: LiveChatAction): L
         .filter((msg) => !(msg.id === action.assistantMessageId && msg.text === "" && !msg.toolCalls?.length))
         .map((msg) =>
           msg.id === action.userMessageId
-            ? { ...msg, delivery: action.outcome, deliveryReason: action.reason }
+            ? { ...msg, delivery: action.outcome, deliveryReason: action.reason, submissionEndedAtMs: action.endedAtMs }
             : msg.id === action.assistantMessageId
               ? { ...msg, streaming: false }
               : msg,
@@ -339,7 +390,12 @@ export function liveChatReducer(state: LiveChatState, action: LiveChatAction): L
 
     case "RESTORE_SUBMISSION": {
       const target = state.messages.find((msg) => msg.id === action.messageId);
-      if (target?.role !== "user" || target.delivery !== "rejected" || target.restored) return state;
+      if (target?.role !== "user" || target.restored) return state;
+      if (target.delivery === "unknown" && target.clientRequestId) {
+        if (state.draft.trim() || state.attachments.length) {
+          return { ...state, error: "Finish or clear your newer draft before restoring an unconfirmed message." };
+        }
+      } else if (target.delivery !== "rejected") return state;
       const restoredAttachments = target.attachments ?? [];
       const known = new Set(restoredAttachments.map((att) => att.id));
       // Never overwrite a newer draft: restored prompt goes first, newer text is appended.
@@ -348,6 +404,7 @@ export function liveChatReducer(state: LiveChatState, action: LiveChatAction): L
       return {
         ...state,
         draft,
+        retryOf: target.id,
         attachments: [...restoredAttachments, ...state.attachments.filter((att) => !known.has(att.id))],
         attachmentError: null,
         messages: state.messages.map((msg) => (msg.id === action.messageId ? { ...msg, restored: true } : msg)),
@@ -419,6 +476,10 @@ export function liveChatReducer(state: LiveChatState, action: LiveChatAction): L
       const nextMessages = state.messages.map((msg) =>
         msg.id === action.messageId ? { ...msg, streaming: false } : msg,
       );
+      if (action.notice) {
+        const messages = nextMessages.filter(msg => msg.id !== action.messageId || msg.text || msg.toolCalls?.length);
+        return { ...state, messages, streamingRunId: null, statusNotice: action.notice };
+      }
       return { ...state, messages: nextMessages, streamingRunId: null };
     }
 

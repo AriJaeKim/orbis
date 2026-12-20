@@ -42,10 +42,15 @@ Huge thank-you to everyone who tested, gave feedback, and helped shape Orbis:
 ## Local AI & Embeddings
 
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp)** (`ggml-org/llama.cpp`) — Local GGUF inference and embedding server runtime that makes running models on your own hardware practical.
+- **[JustVugg/colibri](https://github.com/JustVugg/colibri)** (Apache-2.0) — Serves local Qwen4 models with Vulkan.
 - **[Qwen](https://github.com/QwenLM/Qwen)** — Open-weight models used in local agent, summarization, and assistant workflows.
 - **[Unsloth](https://github.com/unslothai/unsloth)** — Accessible fine-tuning and GGUF quantization tooling for local model experimentation.
 - **[BAAI/bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5)** — Compact, fast text embeddings powering local hybrid code, doc, and thread search.
 - **[Ollama](https://github.com/ollama/ollama)** — Clean local model serving and runtime support.
+
+## Guardrails & Token Efficiency
+
+- **[zackruce/antigravity-token-guard](https://github.com/zackruce/antigravity-token-guard)** (MIT) — Prompt-cache warming, rule editing, command-output limits, and surgical read guards. See [NOTICE](NOTICE) for the MIT permission notice.
 
 ## Infrastructure & Design Inspiration
 
@@ -59,6 +64,7 @@ Huge thank-you to everyone who tested, gave feedback, and helped shape Orbis:
 
 - **[earendil-works/pi](https://github.com/earendil-works/pi)** by Mario Zechner and Earendil Works (MIT, Copyright (c) 2026 Earendil Inc.) informed Orbis's prompt cache warming policy. See [NOTICE](NOTICE) for the MIT permission notice.
 - **[NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)** (MIT, Copyright (c) 2025 Nous Research) informed Orbis's repetition detection. See [NOTICE](NOTICE) for the MIT permission notice. The adaptation excludes upstream credentials, the Google Cloud OAuth Client ID, Nous Portal endpoints, and upstream branding.
+- **[azakhary/humanoit](https://github.com/azakhary/humanoit)** (MIT) — its companion pairing flow (`companion/pairing.mjs`) inspired Orbis's origin-bound browser pairing: short-lived grants, a local approval step, and remembered connections stored only as token digests. Reimplemented in Rust; no code was copied.
 
 ## X Posts, Write-Ups & Community Concepts
 
@@ -67,7 +73,6 @@ A lot of what shaped Orbis started as a single idea someone shared in public —
 - **Hybrid Search & Reciprocal Rank Fusion (RRF)** — Combining SQLite FTS5 keyword matching with local vector embeddings so code and thread lookup stays fast and offline.
 - **Context Lifecycle Hooks & Handoff Snapshots** — Community patterns for keeping long-running agent sessions bounded, clearable, and recoverable without losing state.
 - **Fail-Closed Gates & Quota Pacing** — Treating unknown telemetry as unknown (never zero) and pacing work evenly across provider reset windows.
-- *Add X posts, threads, handles, or concept credits below as new ideas land in Orbis (strip tracking query parameters like `?s=` or `?t=` from links).*
 
 ---
 

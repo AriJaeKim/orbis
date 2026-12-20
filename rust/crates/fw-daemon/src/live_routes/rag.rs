@@ -170,6 +170,10 @@ pub struct RagSqliteStats {
 pub trait RagSqliteProbeRunner: Send + Sync {
     fn probe_sqlite(&self, db_path: &Path) -> Option<RagSqliteStats>;
 
+    fn query_symbols(&self, path: &Path, terms: &[String], limit: usize) -> Option<Vec<RawRagProbeHit>> {
+        self.query_terms(path, None, terms, limit)
+    }
+
     /// Execute a bounded read-only term search against `db_path` (and optional `docs_path`).
     /// Returns `None` when the DB cannot be queried or the runner does not support term search.
     fn query_terms(
@@ -217,6 +221,10 @@ pub use crate::rag_sqlite::NativeSqliteRagProber;
 pub struct PythonSqliteRagProber;
 
 impl RagSqliteProbeRunner for PythonSqliteRagProber {
+    fn query_symbols(&self, path: &Path, terms: &[String], limit: usize) -> Option<Vec<RawRagProbeHit>> {
+        NativeSqliteRagProber.query_symbols(path, terms, limit)
+    }
+
     fn probe_sqlite(&self, db_path: &Path) -> Option<RagSqliteStats> {
         NativeSqliteRagProber.probe_sqlite(db_path)
     }
@@ -288,6 +296,76 @@ impl fmt::Debug for LocalRagBackend {
     }
 }
 
+fn merge_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.saturating_add(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn merge_rag_sqlite_stats(mut primary: RagSqliteStats, secondary: RagSqliteStats) -> RagSqliteStats {
+    primary.files_indexed = merge_opt_u64(primary.files_indexed, secondary.files_indexed);
+    primary.chunks = merge_opt_u64(primary.chunks, secondary.chunks);
+    primary.vectors = merge_opt_u64(primary.vectors, secondary.vectors);
+
+    for (lang, cnt) in secondary.languages {
+        *primary.languages.entry(lang).or_insert(0) += cnt;
+    }
+
+    let mut by_source: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for entry in primary.sources.into_iter().chain(secondary.sources) {
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let files = entry.get("files").and_then(Value::as_u64).unwrap_or(0);
+        let chunks = entry.get("chunks").and_then(Value::as_u64).unwrap_or(0);
+        let slot = by_source.entry(name).or_insert((0, 0));
+        slot.0 = slot.0.saturating_add(files);
+        slot.1 = slot.1.saturating_add(chunks);
+    }
+    primary.sources = by_source
+        .into_iter()
+        .map(|(name, (files, chunks))| {
+            serde_json::json!({ "name": name, "files": files, "chunks": chunks })
+        })
+        .collect();
+
+    primary.files_truncated |= secondary.files_truncated;
+    primary.files.extend(secondary.files);
+    if primary.files.len() > MAX_RAG_CONTENT_FILES {
+        primary.files.truncate(MAX_RAG_CONTENT_FILES);
+        primary.files_truncated = true;
+    }
+    primary
+}
+
+fn sibling_docs_path(path: &Path) -> Result<Option<PathBuf>, ()> {
+    if path.file_name() == Some(OsStr::new("docs.sqlite3")) {
+        return Ok(None);
+    }
+    let Some(dp) = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|parent| parent.join("docs.sqlite3"))
+        .filter(|p| p != path)
+    else {
+        return Ok(None);
+    };
+    match regular_exists_no_follow(&dp) {
+        Ok(true) => {
+            if !validate_sqlite_sidecars_no_reparse(&dp) {
+                return Err(());
+            }
+            Ok(Some(dp))
+        }
+        Ok(false) => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
 impl LocalRagBackend {
     pub fn new(index_path: impl Into<PathBuf>) -> Self {
         Self::with_prober_and_ttl(
@@ -339,7 +417,16 @@ impl LocalRagBackend {
             if thread::Builder::new()
                 .name("fw-rag-probe".into())
                 .spawn(move || {
-                    let probed = prober.probe_sqlite(&owned_path);
+                    let primary = prober.probe_sqlite(&owned_path);
+                    let secondary = sibling_docs_path(&owned_path)
+                        .ok()
+                        .flatten()
+                        .and_then(|docs_path| prober.probe_sqlite(&docs_path));
+                    let probed = match (primary, secondary) {
+                        (Some(p), Some(s)) => Some(merge_rag_sqlite_stats(p, s)),
+                        (Some(p), None) | (None, Some(p)) => Some(p),
+                        (None, None) => None,
+                    };
                     let mut guard = state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -359,27 +446,10 @@ impl LocalRagBackend {
         if !validate_sqlite_sidecars_no_reparse(path) {
             return None;
         }
-        let docs_path = if !include_docs || path.file_name() == Some(OsStr::new("docs.sqlite3")) {
+        let docs_path = if !include_docs {
             None
         } else {
-            match path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(|parent| parent.join("docs.sqlite3"))
-                .filter(|p| p != path)
-            {
-                Some(dp) => match regular_exists_no_follow(&dp) {
-                    Ok(true) => {
-                        if !validate_sqlite_sidecars_no_reparse(&dp) {
-                            return None;
-                        }
-                        Some(dp)
-                    }
-                    Ok(false) => None,
-                    Err(_) => return None,
-                },
-                None => None,
-            }
+            sibling_docs_path(path).ok()?
         };
         Some((path, docs_path))
     }
@@ -408,14 +478,16 @@ impl LocalRagBackend {
             return RagProbeReport::unavailable(terms.to_vec());
         };
         let raw = match project {
-            Some(id) => crate::rag_sqlite::query_scoped_terms(
+            Some(id) => crate::rag_sqlite::query(
                 path,
                 docs_path.as_deref(),
                 &bounded_terms,
                 RAG_PROBE_TOP_K,
                 Some(id),
                 false,
+                include_docs,
             ),
+            None if !include_docs => prober.query_symbols(path, &bounded_terms, RAG_PROBE_TOP_K),
             None => prober.query_terms(path, docs_path.as_deref(), &bounded_terms, RAG_PROBE_TOP_K),
         };
         let Some(raw_hits) = raw else {

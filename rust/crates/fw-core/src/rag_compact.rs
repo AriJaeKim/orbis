@@ -20,6 +20,9 @@ use pulp::{Arch, Simd, WithSimd};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+static NEXT_INDEX_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Largest quantization level. Levels are symmetric (`-QUANT_MAX..=QUANT_MAX`); `i8::MIN` is never
 /// produced, so negating a level can never overflow.
@@ -57,6 +60,8 @@ pub enum RagCompactError {
     DimensionMismatch { expected: usize, actual: usize },
     /// A row selection that is out of range or not strictly ascending at `position`.
     InvalidSelection { position: usize },
+    /// A search sidecar no longer matches the target index contents or identity.
+    StaleSidecar,
 }
 
 impl fmt::Display for RagCompactError {
@@ -72,6 +77,7 @@ impl fmt::Display for RagCompactError {
             Self::InvalidSelection { position } => {
                 write!(f, "invalid row selection at position {position}")
             }
+            Self::StaleSidecar => f.write_str("sidecar does not match index generation"),
         }
     }
 }
@@ -213,7 +219,7 @@ fn scalar_products(a: &[i8], b: &[i8]) -> (i32, i32) {
 
 /// Returns (a . b, b . b). Equal lengths and MAX_DIMENSIONS bound every partial sum.
 /// Widen signed bytes before multiplying and sum adjacent products in i32.
-fn dot_and_norm_sq(arch: Arch, a: &[i8], b: &[i8]) -> (i32, i32) {
+pub(crate) fn dot_and_norm_sq(arch: Arch, a: &[i8], b: &[i8]) -> (i32, i32) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     macro_rules! x86_products {
         ($simd:ident, $width:literal, $extend:ident, $madd:ident) => {
@@ -272,7 +278,7 @@ fn dot_and_norm_sq(arch: Arch, a: &[i8], b: &[i8]) -> (i32, i32) {
     }
 }
 
-fn cosine_from_parts(dot: i32, norm_sq_a: i32, norm_sq_b: i32) -> f32 {
+pub(crate) fn cosine_from_parts(dot: i32, norm_sq_a: i32, norm_sq_b: i32) -> f32 {
     // A zero norm implies a zero dot product.
     if dot == 0 {
         return 0.0;
@@ -354,11 +360,33 @@ pub struct SearchHit {
 ///
 /// Rows live in two arenas (levels and step sizes) rather than one heap allocation per vector, so
 /// the per-row cost is exactly [`QuantizedIndex::row_byte_size`] with no allocator overhead.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct QuantizedIndex {
+    id: u64,
+    version: u64,
     dimensions: usize,
     scales: Vec<f32>,
     codes: Vec<i8>,
+}
+
+impl Clone for QuantizedIndex {
+    fn clone(&self) -> Self {
+        Self {
+            id: NEXT_INDEX_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            version: 0,
+            dimensions: self.dimensions,
+            scales: self.scales.clone(),
+            codes: self.codes.clone(),
+        }
+    }
+}
+
+impl PartialEq for QuantizedIndex {
+    fn eq(&self, other: &Self) -> bool {
+        self.dimensions == other.dimensions
+            && self.scales == other.scales
+            && self.codes == other.codes
+    }
 }
 
 impl QuantizedIndex {
@@ -366,10 +394,16 @@ impl QuantizedIndex {
     pub fn new(dimensions: usize) -> Result<Self, RagCompactError> {
         check_dimensions(dimensions)?;
         Ok(Self {
+            id: NEXT_INDEX_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            version: 0,
             dimensions,
             scales: Vec::new(),
             codes: Vec::new(),
         })
+    }
+
+    pub(crate) fn identity(&self) -> (u64, u64) {
+        (self.id, self.version)
     }
 
     pub fn dimensions(&self) -> usize {
@@ -388,6 +422,7 @@ impl QuantizedIndex {
     pub fn clear(&mut self) {
         self.scales.clear();
         self.codes.clear();
+        self.version = self.version.wrapping_add(1);
     }
 
     /// Quantizes and appends one vector, returning its row. The index is unchanged on error.
@@ -400,6 +435,7 @@ impl QuantizedIndex {
         }
         let scale = quantize_into(values, &mut self.codes)?;
         self.scales.push(scale);
+        self.version = self.version.wrapping_add(1);
         Ok(self.scales.len() - 1)
     }
 
@@ -418,6 +454,7 @@ impl QuantizedIndex {
         self.codes
             .extend(bytes.iter().map(|&b| i8::from_ne_bytes([b])));
         self.scales.push(scale);
+        self.version = self.version.wrapping_add(1);
         Ok(self.scales.len() - 1)
     }
 
@@ -628,6 +665,7 @@ impl QuantizedIndex {
         self.codes.truncate(keep.len() * self.dimensions);
         self.scales.shrink_to_fit();
         self.codes.shrink_to_fit();
+        self.version = self.version.wrapping_add(1);
         Ok(())
     }
 }

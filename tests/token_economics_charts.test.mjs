@@ -326,3 +326,58 @@ test("Orbis toggle preserves a flowchart view it interrupted", () => {
   api.orbisView.setView("orbit");
   assert.ok(ids["orb-stage-wrap"].classList.contains("is-flowchart"), "flowchart restored");
 });
+
+test("priced shares keep tiny, zero and unknown amounts distinct and give concrete next steps", () => {
+  const { api } = load();
+  const payload = partialPayload();
+  payload.priced_cost_by_type = { input: 1, output: 3, cache_read: 0.001, cache_write: 0, unsplit: null };
+  const root = api.buildCharts(payload, "all");
+  const legend = byClass(root, "fwte-donut-legend")[0];
+  const values = byClass(legend, "fwte-dim").map(el => el.textContent);
+  assert.deepEqual(values, ["25.0%", "<0.1%", "0.0%", "75.0%", "—"]);
+  assert.match(legend.textContent, /\$1\.0025\.0%/);
+  const guide = byClass(root, "tok-split-guide")[0].textContent;
+  for (const tip of ["same order", "trim logs", "request a diff"]) assert.ok(guide.includes(tip));
+});
+
+test("token mix shows each type's share and flags uncached input above the 20% target", () => {
+  const { api } = load();
+  const scope = { totals: { processed_tokens: 1000, uncached_input_tokens: 250, cached_input_tokens: 600,
+    cache_write_tokens: 50, output_tokens: 100, cost_complete: true },
+    cost_by_type: { input: 5, cache_read: 2, cache_write: 1, output: 2, unsplit: 0 } };
+  const mix = api.tokenTypeShares(scope);
+  assert.equal(api.UNCACHED_INPUT_TARGET_PCT, 20);
+  assert.deepEqual(JSON.parse(JSON.stringify(mix.rows.map(r => [r.key, r.tokenPct, r.costPct]))),
+    [["input", 25, 50], ["cache_read", 60, 20], ["cache_write", 5, 10], ["output", 10, 20]]);
+  assert.equal(mix.overTarget, true);
+  const panel = api.tokenMixPanel(scope);
+  assert.ok(panel.classList.contains("is-over-target"));
+  const flagged = byClass(panel, "fwte-mix-row").filter(r => r.classList.contains("is-over-target"));
+  assert.deepEqual(flagged.map(r => r.dataset.type), ["input"]);
+  assert.match(byClass(panel, "fwte-mix-note")[0].textContent, /above the 20% target \(25\.0% of tokens, 50\.0% of cost\)/);
+
+  scope.totals.uncached_input_tokens = 200;
+  scope.totals.cached_input_tokens = 650;
+  scope.cost_by_type = { input: 2, cache_read: 5, cache_write: 1, output: 2, unsplit: 0 };
+  const within = api.tokenMixPanel(scope);
+  assert.equal(api.tokenTypeShares(scope).overTarget, false, "exactly 20% is within target");
+  assert.match(byClass(within, "fwte-mix-note")[0].textContent, /within the 20% target/);
+});
+
+test("token mix reports missing fields as unknown and never as 0%", () => {
+  const { api } = load();
+  const partial = api.tokenTypeShares({ totals: { processed_tokens: 1000, uncached_input_tokens: 100, output_tokens: 0,
+    cost_complete: false }, cost_by_type: null, priced_cost_by_type: { input: 1, cache_read: 1, cache_write: 1, output: 1, unsplit: 0 } });
+  assert.deepEqual(JSON.parse(JSON.stringify(partial.rows.map(r => r.tokenPct))), [10, null, null, 0]);
+  assert.equal(partial.costScope, "partial");
+  assert.deepEqual(JSON.parse(JSON.stringify(partial.rows.map(r => r.costPct))), [25, 25, 25, 25]);
+  assert.equal(partial.overTarget, true, "a known cost share above target is flagged");
+
+  const empty = api.tokenMixPanel({ totals: { processed_tokens: 0 }, cost_by_type: { input: 1 } });
+  const cells = byClass(empty, "mono").map(n => n.textContent);
+  assert.equal(cells.length, 8);
+  assert.ok(cells.every(c => c === "unknown"), cells.join());
+  assert.equal(empty.classList.contains("is-over-target"), false);
+  assert.match(byClass(empty, "fwte-mix-note")[0].textContent, /share is unknown/);
+  assert.doesNotMatch(empty.textContent, /\b0%/);
+});

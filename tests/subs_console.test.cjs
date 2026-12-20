@@ -26,7 +26,7 @@ test("Subs scroll arrow follows the threshold and scrolls the active list smooth
   const stream = Object.assign(element(), { scrollHeight: 900, clientHeight: 300, scrollTop: 48,
     scrollTo(options) { this.options = options; } });
   const window = { ...element(), __fwActiveChatThreadId: "subs-console" };
-  const nodes = { fwSubsScrollTopBtn: top, fwScrollBottomBtn: bottom, orchStream: stream };
+  const nodes = { fwSubsScrollTopBtn: top, fwScrollBottomBtn: bottom, chatsMessageStream: stream };
   new Function("window", "document", between("(function initFwPolishBatch10Items()", "</script>"))(
     window, { getElementById: id => nodes[id] });
   assert.equal(top.hidden, true);
@@ -64,9 +64,9 @@ test("Subs refresh renders real Ad-Hoc cards, dispatches and clears stale failed
   const stream = { querySelector() {}, replaceChildren(toggle) { this.firstElementChild = toggle; } };
   let opened, failed = false;
   const fetch = async url => ({
-    ok: !failed || url !== "/api/adhoc", status: 503,
+    ok: !failed || url !== "/v1/adhoc", status: 503,
     json: async () => url.includes("delegates") ? { delegates: [] } :
-      { threads: url === "/api/adhoc" ? [{ id: "adhoc_7", updated_at_ms: Date.now(), status: "completed", reply: "OK" }] : [] }
+      { threads: url === "/v1/adhoc" ? [{ id: "adhoc_7", updated_at_ms: Date.now(), status: "completed", reply: "OK" }] : [] }
   });
   new Function("window", "document", "fetch", "loadThread", "streamEl", [
     'let orchThreadsLastActive, orchThreadsLastCount; const activeThreadId = "subs-console", isDockedOrch = false, allDelegates = [];',
@@ -92,6 +92,7 @@ test("Subs refresh renders real Ad-Hoc cards, dispatches and clears stale failed
 test("Ad-Hoc details never claim running without status and surface errors without falling through to saved threads", async () => {
   const open = new Function("fetch", "tsDirect", "document", "window", `return async tid => {
     const activeThreadId = tid, titleEl = null, orchTitleEl = null, srcTagEl = null;
+    const ctrl = new AbortController();
     ${between("const adhocViewKey", "async function loadThread")}
     ${between("const adhocErrText", "function mergeAdhocThreads")}
     ${between('if (String(tid).startsWith("adhoc_"))', 'if (String(tid).startsWith("t3del_")')}
@@ -104,4 +105,64 @@ test("Ad-Hoc details never claim running without status and surface errors witho
   assert.notEqual(stream.rows.at(-1).dataset.rawMessage, "Running…");
   await open(async () => ({ status: 404, json: async () => null }), stream, doc, {})("adhoc_1");
   assert.match(stream.error.textContent, /HTTP 404/);
+});
+
+for (const [state, label, tone] of [
+  ["blocked", "Blocked", "danger"],
+  ["no_change", "No change", "ok"],
+]) {
+  test("Thread Inspector and Subs treat " + state + " as finished", () => {
+    function element() {
+      return {
+        children: [], setAttribute() {}, addEventListener() {},
+        append(...nodes) { this.children.push(...nodes); },
+        appendChild(node) { this.append(node); },
+        replaceChildren(...nodes) { this.children = nodes; },
+      };
+    }
+    const body = element();
+    const inspector = new Function("document", "body", "window", [
+      between("function classifySubStatus", "</script>"),
+      between("let agentTimes = new Map()", "function renderRagHits"),
+      between("function statusTone(st)", "function fmtTime(iso)"),
+      between("function agentStatus(node)", "async function openThreadInFullChatById"),
+      `const filterBar = null, currentFilter = "completed";
+       const agents = collectAgentRows([{ thread_id: "other", status: "working" }], [window.run]);
+       renderTree();
+       return { sub: classifySubStatus(window.run), tone: statusTone(window.run.state) };`,
+    ].join("\n"))({ createElement: element }, body, { run: {
+      id: "finished", parent_thread_id: "parent", provider: "codex", model: "gpt-6.3-astra",
+      state, summary: "Final result", worktree: null,
+      started_at: "2026-12-15T12:00:00+00:00", updated_at: "2026-12-15T12:01:05+00:00",
+    } });
+    assert.deepEqual(inspector.sub, { bucket: "done", label: state, tone });
+    assert.equal(inspector.tone, tone);
+    const rows = body.children[0].children;
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].className, "fw-agent-row fw-agent-row--" + state);
+    const [header, , summary] = rows[0].children[0].children;
+    assert.ok(header.children.find(el => el.className === "fw-agent-status").textContent.endsWith(label));
+    assert.equal(header.children.find(el => el.className === "fw-agent-time").textContent, "1m 5s");
+    assert.equal(summary.textContent, "Final result");
+  });
+}
+test("bottom button follows docking with no optional Subs button", () => {
+  const node = () => ({ addEventListener(name, handler) { this[name] = handler; },
+    scrollHeight: 700, clientHeight: 200, scrollTop: 0 });
+  let docked = false;
+  const nodes = { orchPage: { classList: { contains: () => docked } },
+    orchStream: node(), chatsMessageStream: node(), fwScrollBottomBtn: node() };
+  const win = { ...node(), setTimeout(fn) { fn(); } };
+  new Function("window", "document", between("function getActiveStream()", "if (document.readyState") + "initScrollBottom();")(
+    win, { getElementById: id => nodes[id] });
+  const click = () => nodes.fwScrollBottomBtn.click({ preventDefault() {} });
+  click();
+  assert.equal(nodes.chatsMessageStream.scrollTop, 700);
+  assert.equal(nodes.orchStream.scrollTop, 0);
+  assert.equal(nodes.fwScrollBottomBtn.hidden, true);
+  docked = true;
+  win.__fwSyncScrollBottomBtn();
+  assert.equal(nodes.fwScrollBottomBtn.hidden, false);
+  click();
+  assert.equal(nodes.orchStream.scrollTop, 700);
 });

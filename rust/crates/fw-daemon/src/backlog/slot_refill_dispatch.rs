@@ -1,0 +1,308 @@
+use super::*;
+use crate::runner::{ServiceError, SessionService, StartDelegateRequest};
+use crate::threads::NewThread;
+
+impl SessionService {
+    // The shared store includes local runs too. Keep the runner count as a
+    // floor for reservations and fail closed on incomplete observations.
+    pub(crate) fn refill_delegate_count(&self, item: Option<&str>) -> Option<usize> {
+        let key = item.map(|id| format!("refill-{id}"));
+        let mut active = 0;
+        let complete = self
+            .thread_store()
+            .lock()
+            .ok()?
+            .all_delegates(
+                || true,
+                |run| {
+                    if !run.state.is_terminal() {
+                        active += 1;
+                        if let Some(key) = &key
+                            && let Some(suffix) = run.id.strip_prefix(key)
+                            && (suffix.is_empty() || suffix.starts_with('-'))
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                },
+            )
+            .ok()?;
+        complete.then_some(())?;
+        self.refill_occupancy(active, false)
+    }
+}
+
+// Immutable history survives claim deletion and daemon restarts. An explicit
+// backlog edit starts a new attempt sequence. Reconciliation is not an edit.
+const RETRY_DELAYS_S: [i64; 2] = [60, 300];
+
+pub(crate) fn retry_allowed(db: &Connection, id: &str, now: chrono::DateTime<Utc>) -> Result<bool> {
+    let mut stmt = db.prepare(
+        "SELECT event_kind,at FROM backlog_events WHERE item_id=?
+         AND event_kind IN ('auto_refill_failed','auto_refill_recovered','upsert')
+         ORDER BY event_id DESC LIMIT 3",
+    )?;
+    let mut rows = stmt.query([id])?;
+    let mut failures = 0;
+    let mut last = None;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(0)? == "upsert" {
+            break;
+        }
+        failures += 1;
+        if last.is_none() {
+            last = Some(chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(1)?)
+                .map_err(|_| Error::Invalid)?);
+        }
+    }
+    Ok(last.is_none_or(|at| RETRY_DELAYS_S.get(failures - 1)
+        .is_some_and(|delay| now.signed_duration_since(at).num_seconds() >= *delay)))
+}
+
+pub(crate) fn refill_prompt(id: &str, repo: &str, branch: &str, title: &str, notes: &str) -> String {
+    format!("Work on backlog item {id} in repository {repo} (branch {branch}): {title}\n{notes}")
+}
+
+impl Ledger {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refill(
+        &mut self,
+        checks: &mut crate::worktrees::RefillChecks,
+        id: &str,
+        mut admit: impl FnMut(usize) -> std::result::Result<(), &'static str>,
+        svc: &SessionService,
+        provider: &str,
+        (model, effort): (&str, Option<crate::dispatch_eval::EffortLevel>),
+        revision: &str,
+    ) -> Result<&'static str> {
+        self.refill_checked(checks, id, |load, _| admit(load), svc, provider, (model, effort), revision, |_, _| true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refill_checked(
+        &mut self,
+        checks: &mut crate::worktrees::RefillChecks,
+        id: &str,
+        mut admit: impl FnMut(usize, Option<&crate::toggles::ToggleState>) -> std::result::Result<(), &'static str>,
+        svc: &SessionService,
+        provider: &str,
+        (model, effort): (&str, Option<crate::dispatch_eval::EffortLevel>),
+        revision: &str,
+        approve_prompt: impl FnMut(&str, &crate::toggles::ToggleState) -> bool,
+    ) -> Result<&'static str> {
+        // The delegate rechecks policy at dispatch. Avoid durable claims and
+        // parent threads for providers already known to be ineligible.
+        let Ok(target) = crate::runner::delegate_provider(provider) else {
+            return Ok("conflict");
+        };
+        let provider = target.as_str();
+        match svc.delegate_policy(Some(provider)) {
+            Ok(_) => {}
+            Err(ServiceError::ManagedProviderDenied) => return Ok(crate::managed::DENIED),
+            Err(_) => return Ok(crate::managed::UNAVAILABLE),
+        }
+        let now = Utc::now();
+        let Some((path, old_branch, repo, head, pr, imported)) = self.0.query_row(
+            "SELECT worktree,branch,repo,head_sha,pr_number IS NOT NULL,
+            EXISTS(SELECT 1 FROM queue_links WHERE item_id=backlog_items.id) FROM backlog_items WHERE id=? AND updated_at=?",
+            params![id,revision], |row| Ok((row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, bool>(4)?, row.get::<_, bool>(5)?))
+        ).optional()? else {
+            return Ok("conflict");
+        };
+        if !retry_allowed(&self.0, id, now)? {
+            return Ok("conflict");
+        }
+        let (worktree, plan) = match path.as_deref().filter(|p| !p.trim().is_empty()) {
+            Some(p) => {
+                let Some(verified) = checks.checkout(Path::new(p)) else { return Ok("conflict") };
+                if imported && !checks.repos.matches_checkout(
+                    &repo, Path::new(&verified), old_branch.as_deref(), head.as_deref(), pr,
+                ) {
+                    return Ok("conflict");
+                }
+                (verified, None)
+            }
+            None => {
+                let Some(plan) = checks.repos.plan(&repo, id, old_branch.as_deref(), head.as_deref(), pr) else { return Ok("conflict") };
+                (plan.path.clone(), Some(plan))
+            }
+        };
+        let stamp = now.to_rfc3339();
+        let owner = crate::execution_journal::Owner::new().map_err(|_| Error::Unavailable)?;
+        let run_id = format!("refill-{id}-{}", owner.epoch);
+        let mut denied = None;
+        let claim = self.write(|tx| {
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM refill_claims WHERE item_id=?)", [id], |r| r.get::<_,bool>(0))? {
+                return Ok(None);
+            }
+            if !retry_allowed(tx, id, now)? {
+                return Ok(None);
+            }
+            {
+                use crate::workspace_lease::{workspace_key, workspace_keys_overlap};
+                let key = workspace_key(Path::new(&worktree));
+                let mut active = tx.prepare(
+                    "SELECT worktree FROM backlog_items WHERE status='in_progress' AND worktree IS NOT NULL"
+                )?;
+                for row in active.query_map([], |r| r.get::<_, String>(0))? {
+                    let other = workspace_key(Path::new(&row?));
+                    if workspace_keys_overlap(&key, &other) {
+                        return Ok(None);
+                    }
+                }
+            }
+            // The primary serializes ticks, but live occupancy and RAM may
+            // change between launches. Check both before committing a claim.
+            let Some(delegates) = svc.refill_delegate_count(Some(id)) else {
+                return Ok(None);
+            };
+            if let Err(reason) = admit(delegates, None) {
+                denied = Some(reason);
+                return Ok(None);
+            }
+            let changed = tx.execute(
+                "UPDATE backlog_items AS q SET status='in_progress', updated_at=?,
+                 worktree=coalesce(?,worktree), branch=coalesce(?,branch)
+                 WHERE id=? AND updated_at=? AND worktree IS ? AND status='todo' AND terminal_receipt_json IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM refill_claims WHERE item_id=q.id)",
+                params![stamp, plan.as_ref().map(|p| &p.path), plan.as_ref().map(|p| &p.branch),
+                    id, revision, path],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            let task = tx.query_row(
+                "SELECT repo,title,coalesce(notes,''),coalesce(branch,''),coalesce(queue_id,id)
+                 FROM backlog_items LEFT JOIN queue_links ON item_id=id WHERE id=?",
+                [id],
+                |r| {
+                    let repo: String = r.get(0)?;
+                    let title: String = r.get(1)?;
+                    let notes: String = r.get(2)?;
+                    let branch: String = r.get(3)?;
+                    Ok(refill_prompt(&r.get::<_, String>(4)?, &repo, &branch, &title, &notes))
+                },
+            )?;
+            tx.execute("INSERT INTO refill_claims(item_id,run_id,claimed_at,owner_pid,owner_start,epoch,heartbeat_ms)
+                VALUES (?,?,?,?,?,?,?)", params![id,run_id,stamp,owner.pid,owner.start_s.map(i64::try_from).transpose().map_err(|_|Error::Invalid)?,owner.epoch,owner.heartbeat_ms])?;
+            event(tx, id, &stamp, "auto_refill_claimed")?;
+            Ok(Some(task))
+        })?;
+        let Some(prompt) = claim else {
+            return Ok(denied.unwrap_or("conflict"));
+        };
+        let mut parent_id = None;
+        let mut persisted = false;
+        // Never hold SQLite's writer lock while running Git. Only the winner
+        // of the revision-checked claim may create the planned checkout.
+        let mut created = None;
+        let result = plan.as_ref().map(|p| p.create()).transpose()
+            .map_err(|_| ServiceError::Unavailable("provision_failed"))
+            .and_then(|info| {
+                created = info;
+                svc.create_thread(
+                    NewThread {
+                        id: None,
+                        title: format!("Backlog {id}"),
+                        provider: provider.into(),
+                        model: model.into(),
+                        project_id: None,
+                    },
+                    now,
+                )
+            })
+            .and_then(|parent| {
+                parent_id = Some(parent.id.clone());
+                svc.create_refill_delegate(
+                    StartDelegateRequest {
+                        id: Some(run_id.clone()),
+                        parent_thread_id: parent.id,
+                        provider: provider.into(),
+                        model: model.into(),
+                        prompt,
+                        worktree: Some(worktree),
+                        ..Default::default()
+                    },
+                    effort,
+                    approve_prompt,
+                    &mut |active, settings| {
+                        // Inside create_delegate_checked, our own permit is already held.
+                        let load = svc.refill_occupancy(active, true);
+                        load.ok_or("occupancy_unavailable").and_then(|n| admit(n, Some(settings))).map_err(|reason| {
+                            denied = Some(reason);
+                            ServiceError::Unavailable(reason)
+                        })
+                    },
+                    now,
+                ).map_err(|failure| {
+                    persisted = failure.persisted;
+                    failure.error
+                })
+            });
+        if result.is_ok() {
+            return Ok("launched");
+        }
+        // A post-start store failure must never make a possibly running job retryable.
+        // A failed atomic write can still leave a record (e.g. directory sync).
+        // Only confirmed absence before persistence permits cleanup on Internal.
+        let mut uncertain = match svc.get_delegate(&run_id) {
+            Ok(run) => !run.state.is_terminal() || matches!(result, Err(ServiceError::Internal(_))),
+            Err(ServiceError::NotFound(_)) => persisted,
+            Err(_) => true,
+        };
+        // Policy holds are not failed attempts. Leave the item retryable after a rules edit.
+        if matches!(result, Err(ServiceError::Unavailable("refill_requires_approval"))) {
+            denied = Some("conflict");
+        }
+        let at_capacity = denied.is_some() || matches!(
+            result,
+            Err(ServiceError::Runner(crate::runner::RunnerError::AtCapacity { .. }))
+        );
+        let status = if matches!(result, Err(ServiceError::Unavailable("provision_failed"))) {
+            "provision_failed"
+        } else if at_capacity {
+            denied.unwrap_or("stream_limit")
+        } else if matches!(
+            result,
+            Err(ServiceError::RunnerUnconfigured | ServiceError::Unavailable(_))
+        ) {
+            "executor_unavailable"
+        } else {
+            "launch_failed"
+        };
+        let mut released = false;
+        let outcome = self.write(|tx|{
+            // A worker may already have consumed argv before PID registration
+            // failed. Let reconciliation quarantine ambiguous launches.
+            uncertain = uncertain || tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM refill_launching JOIN refill_claims USING(run_id)
+                 WHERE run_id=? AND worker_pid IS NULL)", [&run_id], |r| r.get::<_,bool>(0)
+            )?;
+            let at=Utc::now().to_rfc3339();
+            if !uncertain && tx.execute("DELETE FROM refill_claims WHERE run_id=?", [&run_id])? == 1 {
+                released = tx.execute(
+                    "UPDATE backlog_items SET status='todo',updated_at=?,worktree=?,branch=?
+                     WHERE id=? AND status='in_progress' AND updated_at=?",
+                    params![at,path,old_branch,id,stamp],
+                )? == 1;
+            }
+            if uncertain || !at_capacity {
+                event(tx,id,&at,if uncertain {"auto_refill_uncertain"}else{"auto_refill_failed"})?;
+            }
+            Ok(if uncertain { "launch_uncertain" } else { status })
+        });
+        if !uncertain && (!persisted || outcome.is_ok()) && let Some(pid) = parent_id {
+            let _ = crate::http::delete_native(svc, &pid);
+        }
+        if released && outcome.is_ok()
+            && let (Some(plan), Some(info)) = (plan, created)
+            && plan.rollback(&info).is_err()
+        {
+            return Ok("cleanup_failed");
+        }
+        outcome
+    }
+}

@@ -41,6 +41,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+// The PreToolUse hook rejects observations older than 60 seconds. Heartbeats
+// can be configured up to five minutes apart, so refill needs its own deadline.
+const SLOT_REFILL_INTERVAL: Duration = Duration::from_secs(15);
+// How soon a lease owner sees a cancel that a peer daemon recorded for its child.
+const CANCEL_INTENT_POLL_INTERVAL: Duration = Duration::from_secs(15);
+
 /// Host RAM reader for the scheduler's ceiling guard; shares the RAG auto-sync source.
 fn host_ram_probe() -> crate::schedules::RamProbe {
     Arc::new(|| crate::host::sample_memory().map(|snap| snap.used_percent))
@@ -95,11 +101,15 @@ where
     if interval.is_zero() || interval > Duration::from_secs(300) {
         return Err(invalid("poll interval must be in (0, 300] seconds"));
     }
+    if options.demo_mode {
+        return crate::demo::run(interval, stop, options);
+    }
     if options.harness.enabled && !options.http.enabled {
         return Err(invalid(
             "native_harness.enabled requires daemon_http.enabled",
         ));
     }
+    crate::auth_store::repair_acl_if_present(dir);
     ensure_dir_no_reparse(dir)?;
     let stopped = dir.join("stopped.json");
     if regular_exists_no_follow(&stopped)? {
@@ -131,6 +141,7 @@ where
     let (api, http, phone_pwa) = Api::bind_with_listeners(
         dir,
         descriptor,
+        true,
         options.http.enabled.then_some(options.http.port),
         options
             .phone_pwa
@@ -147,26 +158,42 @@ where
     }
     let skill_dir = resolve_skill_dir_for_state_dir(dir).unwrap_or_else(|| PathBuf::from("."));
     let fw_dir = default_runtime_fw_dir().unwrap_or_else(|| skill_dir.clone());
+    // Built before `fw_dir` moves into the RAG indexer; it spawns nothing until ticked.
+    let x_watcher = crate::x_watch::XWatcher::new(fw_dir.clone(), Arc::new(crate::x_watch::CurlFetch));
+    let rag_path = detect_local_rag_index(Some(&fw_dir), dir, &skill_dir);
+    let rules = crate::project_rules::Source(dir.to_path_buf(), options.workspace_roots.clone());
+    let frozen = crate::frozen_context::Store::new(rules.clone());
     let harness_service = http.as_ref().and_then(|server| {
         if options.harness.enabled {
             Some(Arc::new(
                 HarnessService::from_config(options.harness.clone())
+                    .with_frozen_context(Arc::clone(&frozen))
                     .with_events(server.event_bus().clone()),
             ))
         } else {
             None
         }
     });
+    let colab_fw_dir = options
+        .colab_fw_dir
+        .clone()
+        .unwrap_or_else(|| skill_dir.clone());
+    let colab = Arc::new(LocalColabController::new(
+        colab_fw_dir,
+        dir.join("toggles.json"),
+        Arc::new(StdColabProcessRunner),
+    ));
     let shared_local_concurrency = Arc::new(crate::auto_router::LocalConcurrencyTracker::default());
-    let rules = crate::project_rules::Source(dir.to_path_buf(), options.workspace_roots.clone());
     let shared_harness = harness_service.as_ref().map(|service| {
         let mut executor = HarnessPromptExecutor::from_service(Arc::clone(service))
-                .with_cli_runner(Arc::new(
-                    crate::web_host_routes::StdCliPromptRunner::new()
-                        .with_codex_api_dir(skill_dir.clone()),
-                ))
-                .with_fw_dir(&fw_dir)
-                .with_local_concurrency(Arc::clone(&shared_local_concurrency));
+            .with_cli_runner(Arc::new(
+                crate::web_host_routes::StdCliPromptRunner::new()
+                    .with_media_state(dir.to_path_buf())
+                    .with_codex_api_dir(skill_dir.clone()),
+            ))
+            .with_fw_dir(&fw_dir)
+            .with_colab_controller(colab.clone())
+            .with_local_concurrency(Arc::clone(&shared_local_concurrency));
         executor.project_rules = Some(rules.clone());
         Arc::new(executor)
     });
@@ -174,38 +201,38 @@ where
         .clone()
         .map(|executor| executor as Arc<dyn crate::web_host_routes::PromptExecutor>);
     let schedule_routes = crate::http::schedule_dispatch::Routes::default();
+    let open_schedules = || {
+        let dispatcher: Box<dyn crate::schedules::ScheduleDispatcher> =
+            if let Some(ref service) = harness_service {
+                let mut dispatcher =
+                    PromptExecutorScheduleDispatcher::for_harness(Arc::clone(service), &fw_dir)
+                        .with_colab_controller(colab.clone())
+                        .with_local_concurrency(Arc::clone(&shared_local_concurrency))
+                        .with_toggle_store(ToggleStore::new(dir))
+                        .with_cloud_fallback_snapshot(schedule_cloud_snapshot(
+                            dir,
+                            options.providers.clone(),
+                        ));
+                dispatcher.routes = schedule_routes.clone();
+                Box::new(dispatcher)
+            } else {
+                Box::new(crate::schedules::RecordOnlyDispatcher)
+            };
+        ScheduleAccess::open_with_limits(
+            dir,
+            dispatcher,
+            options.schedule_limits,
+            Some(host_ram_probe()),
+        )
+    };
     let schedule_access = if options.shared_state && http.is_some() {
-        ScheduleAccess::edit_only(dir)
+        open_schedules().into_edit_only()
     } else if options.schedules.enabled && http.is_some() {
-        if let Some(ref service) = harness_service {
-            ScheduleAccess::open_with_limits(
-                dir,
-                Box::new({
-                    let mut dispatcher =
-                        PromptExecutorScheduleDispatcher::for_harness(Arc::clone(service), &fw_dir)
-                            .with_local_concurrency(Arc::clone(&shared_local_concurrency))
-                            .with_toggle_store(ToggleStore::new(dir))
-                            .with_cloud_fallback_snapshot(schedule_cloud_snapshot(
-                                dir,
-                                options.providers.clone(),
-                            ));
-                    dispatcher.routes = schedule_routes.clone();
-                    dispatcher
-                }),
-                options.schedule_limits,
-                Some(host_ram_probe()),
-            )
-        } else {
-            ScheduleAccess::open_with_limits(
-                dir,
-                Box::new(crate::schedules::RecordOnlyDispatcher),
-                options.schedule_limits,
-                Some(host_ram_probe()),
-            )
-        }
+        open_schedules()
     } else {
         ScheduleAccess::Disabled
     };
+    let schedules_execute = harness_service.is_some();
     let hook_timer_access = if options.hook_timers.enabled && http.is_some() {
         HookTimerAccess::open(dir)
     } else {
@@ -238,37 +265,34 @@ where
         && options.environment == super::RuntimeEnvironment::Production)
         .then(|| Arc::new(super::coach::Runner::new(dir, &skill_dir)));
     let mut rag_auto_sync_plan = None;
+    let mut refill_web = None;
+    let has_runner = runner.is_some();
     let mut schedule_web = None;
-    let http = http.map(|server| {
+    let pr_snapshot: Arc<dyn crate::live_routes::PrSnapshotBackend> = Arc::new(
+        crate::live_routes::LocalPrSnapshotBackend::with_gh(),
+    );
+    let journal = http.as_ref().map(|_| crate::web_host_routes::durable_turn::Journal::open(dir))
+        .transpose().map_err(io::Error::other)?.map(Arc::new);
+    let mut http = http.map(|server| {
         let license = options
             .license
             .clone()
             .unwrap_or_else(|| LicenseConfig::for_skill_dir(&skill_dir));
-        let colab_fw_dir = options
-            .colab_fw_dir
-            .clone()
-            .unwrap_or_else(|| skill_dir.clone());
-        let colab = Arc::new(LocalColabController::new(
-            colab_fw_dir,
-            dir.join("toggles.json"),
-            Arc::new(StdColabProcessRunner),
-        ));
         let mut live_services = LiveServices::new()
             .with_hardware_prober(Arc::new(crate::live_routes::LocalHardwareProber))
             .with_daemon_dir(dir.to_path_buf())
             .with_skill_dir(skill_dir.clone())
             .with_skills_dirs(default_skills_dirs(&skill_dir))
-            .with_pr_snapshot(Arc::new(
-                crate::live_routes::LocalPrSnapshotBackend::with_gh(),
-            ))
+            .with_pr_snapshot(Arc::clone(&pr_snapshot))
             .with_fleet_peers(Arc::new(TailscalePeersBackend::new_warmed_with_toggles(
                 crate::toggles::ToggleStore::new(dir),
             )));
+        live_services.colab = Some(colab.clone());
         live_services.coach = coach.clone();
-        live_services.bridge_userdata = crate::t3_integration::userdata();
+        live_services.bridge_userdata.clone_from(&options.bridge_userdata);
         live_services = live_services.with_fw_dir(&fw_dir);
         let local_rag_backend: Option<Arc<dyn crate::live_routes::RagBackend>> =
-            detect_local_rag_index(Some(&fw_dir), dir, &skill_dir).map(|rag_index| {
+            rag_path.clone().map(|rag_index| {
                 Arc::new(LocalRagBackend::new(rag_index)) as Arc<dyn crate::live_routes::RagBackend>
             });
         if let Some(ref backend) = local_rag_backend {
@@ -325,7 +349,20 @@ where
             crate::dynamic_rag::RagPolicyStore::new(dir),
             Some(Arc::new(composite_rag)),
         ));
+        // One durable steer queue for every web host config: they share the file.
+        let steer_queue = Arc::new(crate::web_host_routes::PromptSteerQueue::durable(dir));
+        if !options.shared_state
+            && let Some(journal) = &journal
+        {
+            let moved = steer_queue.reconcile_finished(journal);
+            if moved > 0 {
+                eprintln!("[web-host] carried {moved} steer(s) from finished prompts to their threads");
+            }
+        }
         let configure = |mut web_host: WebHostConfig| {
+            web_host.journal = journal.clone();
+            web_host.prompt_steer_queue = Arc::clone(&steer_queue);
+            web_host.frozen_context = Some(Arc::clone(&frozen));
             web_host.task_routing_toggles = Some(ToggleStore::new(dir));
             let web_host = if let Some(ref executor) = shared_prompt_executor {
                 web_host.with_prompt_executor(Arc::clone(executor))
@@ -344,6 +381,7 @@ where
                 web
             }
         });
+        refill_web = web_host_config.clone();
         let wake_router =
             match crate::wake_router::WakeRouter::open(options.wake_router.clone(), dir) {
                 Ok(router) => router,
@@ -394,6 +432,13 @@ where
             server
         }
     });
+    let mut refill = slot_refill_publisher::live::SlotRefillRuntime::with_providers(
+        http.as_ref().and_then(|server| server.auto_policy_store()).cloned()
+            .unwrap_or_else(|| crate::auto_policy::AutoPolicyStore::new(dir)),
+        options.providers.clone(),
+    );
+    refill.queue.root = Some(fw_dir.clone());
+    refill.pr_snapshot = Some(pr_snapshot);
     let mut phone_pwa_worker = phone_pwa.map(PhonePwaWorker::spawn).transpose()?;
     let mut hook_timer_worker = hook_timer_access
         .service()
@@ -452,7 +497,7 @@ where
     } else {
         None
     };
-    let mut pr_watcher: Option<Arc<crate::pr_watch::PrWatcher>> = None;
+    crate::execution_journal::reconcile(dir)?;
     let sessions = if http.is_some() {
         let store = ThreadStore::open(dir).map_err(|e| invalid(e.to_string()))?;
         // A second process starting does not imply that the primary's runs ended.
@@ -461,7 +506,13 @@ where
         {
             eprintln!("warning: interrupted run recovery failed: {error}");
         }
-        let mut sessions = SessionService::with_optional_runner(store, runner);
+        // Child dependencies are delivered when their completion reaches the inbox,
+        // including completions recovered while the service starts.
+        let delivered = journal.as_ref().map(|journal| {
+            crate::web_host_routes::durable_turn::child_delivery_recorder(Arc::clone(journal))
+        });
+        let mut sessions =
+            SessionService::for_daemon(store, runner, options.shared_state, delivered);
         sessions.project_rules = Some(rules);
         sessions.loopback_executor = shared_harness;
         sessions.delegate_logs_enabled = options.delegate_logs_enabled;
@@ -472,32 +523,55 @@ where
                 .clone()
                 .map(|service| service as Arc<dyn crate::runner::DelegateWorktrees>),
         );
+        if !options.shared_state && !options.demo_mode {
+            sessions.pr_watch_config = options.pr_watch_config.clone();
+        }
         if options.pr_watch_enabled {
-            let watcher = crate::pr_watch::PrWatcher::new(
-                Arc::new(crate::pr_watch::GhCli::default()),
-                sessions.wake_inbox(),
-                Some(dir),
-            )
-            .map(Arc::new)
-            .map_err(|e| invalid(format!("pr_watch: {e}")))?;
-            sessions.set_pr_watcher(Some(Arc::clone(&watcher)));
-            pr_watcher = Some(watcher);
+            sessions.prepare_pr_watcher()?;
+            *sessions.pr_watch_enabled.get_mut() = true;
+        }
+        if let Some(journal) = &journal {
+            // A child run that ended without delivery, or disappeared, is lost.
+            journal.set_child_probe(crate::web_host_routes::durable_turn::delegate_store_probe(
+                sessions.thread_store(),
+            ));
+            // A second process starting does not imply that the primary's child runs ended.
+            if !options.shared_state {
+                match journal.reconcile_dependencies() {
+                    Ok(0) => {}
+                    Ok(lost) => eprintln!("[web-host] {lost} child dependenc(ies) marked lost"),
+                    Err(err) => eprintln!("warning: dependency reconciliation failed: {err:?}"),
+                }
+            }
         }
         let sessions = Arc::new(sessions);
         if let Some(service) = &worktrees {
+            if !options.shared_state {
+                refill.worktrees = Some(service.clone());
+            }
             service.start_cleanup(dir, &sessions, options.shared_state)?;
         }
         if let Some(server) = &http {
+            // Live subagent cards refresh on these events. Polling stays as the fallback.
+            sessions.subscribe(Arc::new(crate::delegate_events::DelegateEventSink::new(
+                server.event_bus().clone(),
+            )));
             server.attach_schedule_routes(&schedule_routes, sessions.clone(), schedule_web);
         }
         Some(sessions)
     } else {
         None
     };
-    let mut scheduler = schedule_access
-        .service()
-        .map(|service| SchedulerWorker::spawn(Arc::clone(service), options.schedules.tick_interval))
-        .transpose()?;
+    let mut scheduler = if let Some(service) = schedule_access.service() {
+        Some(SchedulerWorker::spawn(
+            Arc::clone(service),
+            options.schedules.tick_interval,
+        )?)
+    } else if let Some(service) = schedule_access.manual_run_service() {
+        Some(SchedulerWorker::spawn_manual(Arc::clone(service))?)
+    } else {
+        None
+    };
     let path = dir.join("status.json");
     let mut status = match read(&path, 192 * 1024)
         .ok()
@@ -506,6 +580,23 @@ where
         Some(s) if s.is_object() => s,
         _ => empty_status(),
     };
+    // HTTP serves this snapshot before the first poll. The runtime environment
+    // is already known, even though the cached readings have no fresh evidence.
+    status["environment"] = json!(options.environment.as_str());
+    if let Some(server) = &mut http {
+        let workers = crate::runtime_capabilities::RuntimeWiring {
+            runner_attached: has_runner,
+            refill_web_attached: refill_web.is_some(),
+            pr_watcher_attached: sessions
+                .as_ref()
+                .is_some_and(|svc| svc.pr_watcher().is_some()),
+            hook_timer_worker_running: hook_timer_worker.is_some(),
+            schedule_executor_attached: schedules_execute,
+            scheduler_running: scheduler.is_some() && schedule_access.service().is_some(),
+            ..Default::default()
+        };
+        server.capture_runtime(options, workers);
+    }
     let http = http.map(Arc::new);
     // Publish immutable snapshots to HTTP workers. Start accepting before
     // even the first provider poll, which may block on external tools.
@@ -533,14 +624,18 @@ where
         .transpose()?;
     let mut poll = start_poll();
     let mut telemetry = crate::telemetry_sqlite::Store::from_env(dir);
-    if !options.shared_state && !options.slot_refill {
+    if !options.shared_state && !slot_refill_publisher::live::enabled(dir) {
         // Feature off: never leave an old observation for the hook to read.
         let _ = slot_refill_publisher::clear(dir);
     }
     let mut next = Instant::now();
+    let mut next_refill = next;
+    let mut next_cancel_poll = Instant::now();
+    let mut status_observed_at = None;
     while !stop.load(Ordering::Relaxed) && !regular_exists_no_follow(&stopped)? {
         if Instant::now() >= next {
             let started = Instant::now();
+            let observed_at = crate::clock::epoch_now();
             let sample = poll();
             let valid = matches!(sample, Ok(Value::Object(_)));
             match sample {
@@ -551,7 +646,21 @@ where
                 Ok(_) => status["error"] = json!("invalid poll snapshot"),
                 Err(e) => status["error"] = json!(e.to_string()),
             }
+            // Heartbeat updated_at also advances on errors. Never renew refill
+            // evidence from a failed poll or from the previous on-disk status.
+            status_observed_at = (valid && status["error"].is_null()).then_some(observed_at);
             let poll_duration = started.elapsed();
+            if let Some(snapshot) = status.as_object_mut() {
+                snapshot.remove("cache_warming");
+                if !options.shared_state && status_observed_at.is_some()
+                    && let Some(web) = &refill_web
+                    && let Some(advice) = web.cache_monitor.tick(Instant::now(), || {
+                        web.task_routing_toggles.as_ref()?.load().ok()
+                    })
+                {
+                    snapshot.insert("cache_warming".into(), advice);
+                }
+            }
             status["pid"] = json!(std::process::id());
             status["start_time_s"] = json!(start_time_s);
             status["interval_s"] = json!(interval.as_secs_f64());
@@ -598,21 +707,43 @@ where
                 }
                 server.refresh_token_economics();
             }
-            // Advisory data only: a publish failure must not stop the daemon.
-            // Run every tick regardless of the startup flag: `tick` re-reads the
-            // config, so enabling publishes and disabling clears, both live.
-            if !options.shared_state {
-                let _ = slot_refill_publisher::tick(dir);
-            }
             next = Instant::now() + interval;
+        }
+        // Only the primary dispatches. Re-read settings even when disabled at startup.
+        if !options.shared_state && Instant::now() >= next_refill {
+            if let Err(e) = slot_refill_publisher::live::tick(
+                &mut refill,
+                &status,
+                status_observed_at,
+                || slot_refill_publisher::live::prompt_count(refill_web.as_ref()),
+                sessions.as_deref().filter(|_| has_runner),
+                || crate::host::sample_memory().map(|m| m.used_percent),
+            ) {
+                eprintln!("refill tick failed: {e}");
+            }
+            next_refill = Instant::now() + SLOT_REFILL_INTERVAL;
+        }
+        // Every daemon, primary or peer, honors cancels recorded for children it owns.
+        if Instant::now() >= next_cancel_poll {
+            if let Some(sessions) = &sessions {
+                sessions.honor_cancel_intents(Utc::now());
+            }
+            next_cancel_poll = Instant::now() + CANCEL_INTENT_POLL_INTERVAL;
         }
         api.serve_one(&status)?;
         if !options.shared_state
-            && let Some(watcher) = &pr_watcher
+            && let Some(watcher) = sessions.as_ref().and_then(|svc| svc.pr_watcher())
         {
             // Bounded and non-blocking: runs `gh` on a worker thread at most once per
             // interval, and only while at least one PR is watched.
             watcher.spawn_tick_if_due(crate::pr_watch::DEFAULT_TICK_INTERVAL);
+        }
+        if !options.shared_state
+            && let Some(svc) = sessions.as_ref()
+        {
+            // Checks once a minute on a worker thread; per-account intervals (hourly by
+            // default) decide what is fetched. Nothing runs without x-watch-config.json.
+            x_watcher.spawn_tick_if_due(&svc.wake_inbox());
         }
         if let Some(dispatch) = &mut dispatch {
             dispatch.check()?;

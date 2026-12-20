@@ -3,6 +3,7 @@
 use fw_mcp::compact::{
     env_flag_on, CompactOptions, COMPACT_ENV, DEFAULT_MAX_TOOL_TEXT_BYTES, MIN_MAX_TOOL_TEXT_BYTES,
 };
+use fw_mcp::tool_profile::{ToolProfile, TOOL_PROFILE_ENV};
 use fw_mcp::{
     load_sources_config, serve_stdio, ServerConfig, DEFAULT_MAX_LINE_BYTES, DEFAULT_SERVER_NAME,
     SERVER_VERSION,
@@ -33,6 +34,8 @@ fn print_help() {
            --max-line-bytes N     Maximum bytes per JSON-RPC input line (default: {DEFAULT_MAX_LINE_BYTES})\n\
            --max-output-bytes N   Maximum bytes per JSON-RPC output line (default: 4194304)\n\
            --defer-tools          Discover additional tools with tool_search (opt-in)\n\
+           --tool-profile NAME    Catalog scope: implementation (all tools), research or review\n\
+                                  (read-only tools only; also {TOOL_PROFILE_ENV})\n\
            --compact-default      Default tools to compact answers (also {COMPACT_ENV}=1)\n\
            --max-tool-text-bytes N  Cap one tool answer; a cut answer ends in [truncated] (default: {DEFAULT_MAX_TOOL_TEXT_BYTES})\n\
            --keep-delivery-receipts  Keep collab delivery receipt lines (default: stripped)\n\
@@ -72,6 +75,7 @@ fn parse_args() -> Result<Option<ServerConfig>, String> {
     let mut max_line_bytes = DEFAULT_MAX_LINE_BYTES;
     let mut max_output_bytes = fw_mcp::strict_json::MAX_OUTPUT_FRAME_BYTES;
     let mut tool_exposure = false;
+    let mut tool_profile: Option<ToolProfile> = None;
     let mut compact = CompactOptions {
         compact_default: env_flag_on(env::var(COMPACT_ENV).ok().as_deref()),
         ..CompactOptions::default()
@@ -151,6 +155,14 @@ fn parse_args() -> Result<Option<ServerConfig>, String> {
                 }
             }
             "--defer-tools" => tool_exposure = true,
+            "--tool-profile" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--tool-profile requires a value".to_owned())?;
+                tool_profile = Some(ToolProfile::parse(&val).ok_or_else(|| {
+                    format!("--tool-profile must be one of {}", ToolProfile::NAMES.join(", "))
+                })?);
+            }
             "--compact-default" => compact.compact_default = true,
             "--keep-delivery-receipts" => compact.strip_delivery_receipts = false,
             "--omit-empty-metadata" => compact.omit_empty_metadata = true,
@@ -216,6 +228,14 @@ fn parse_args() -> Result<Option<ServerConfig>, String> {
     cfg.max_output_bytes = max_output_bytes;
     cfg.compact = compact;
     cfg.tool_exposure = tool_exposure;
+    cfg.tool_profile = tool_profile.unwrap_or_else(|| {
+        let (profile, warning) =
+            ToolProfile::from_env_value(env::var(TOOL_PROFILE_ENV).ok().as_deref());
+        if let Some(warning) = warning {
+            eprintln!("fw-mcp: {warning}");
+        }
+        profile
+    });
     Ok(Some(cfg))
 }
 

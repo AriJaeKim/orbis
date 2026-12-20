@@ -56,6 +56,10 @@ fw-daemon --run --staging --shared-state --state-dir "<daemon-dir>" --port 39280
 
 This grants dev write access to the primary's data. Changes persist after dev exits. The primary owns the heartbeat and scheduled runs. Dev can edit schedules but cannot run them manually. Stop the dev process directly. Service commands and the shared stop marker belong to the primary.
 
+New Console schedules follow their target thread’s provider and model by default. Legacy Codex schedules targeting the main console with no saved provider preference keep using Codex. You can turn off **Use the schedule's provider and model** to follow the console instead. To keep a job on a specific provider while recording its output in that thread, edit the schedule, enable **Use the schedule's provider and model**, and select a provider. The API accepts `use_schedule_provider: true` with `execution_mode: "console"` and an explicit `provider`. A blank `model` uses the provider default. Update both daemons before enabling the option when dev and production share the schedule store. Cron expressions use UTC. The preview also shows the upcoming times in Pacific time.
+
+For loopback API clients, resolve the daemon's actual `--state-dir` first. In shared-state mode, read `local-api.json` for production and `local-api.staging.json` for staging from that same directory. Pair each descriptor's `http_port` with its own `token` as an Authorization bearer. Mixing ports and tokens returns HTTP 401. Do not copy descriptors into the binary installation directory or log their contents.
+
 The secondary uses `daemon.staging.lock`, `daemon.staging.log` and its own bearer in `local-api.staging.json`. Its default port is 39280 even if the shared config sets a production port. Use `--config <file>` to select a daemon startup config. Relative paths inside it resolve from the skill directory. For shared staging, `--web-index` takes precedence over `FW_WEB_INDEX_HTML`, then the configured index and normal bundle discovery. Omit `--shared-state` and use the default staging directory for isolated testing.
 
 ## Schedule compute routing
@@ -206,6 +210,24 @@ For clients using `mcpServers`, replace both example paths with your executable 
 
 For Gemini on Windows, add `"gemini"` to `meters`. The daemon uses `AGY_BIN` exclusively when set. Otherwise it checks `%LOCALAPPDATA%\agy\bin\agy.exe` and then searches its PATH for `agy.exe`. Restart the daemon after changing its environment.
 
+### T3 Code sign-in
+
+Orbis uses explicit CLI environment settings and standalone sign-ins first.
+If those are absent, it looks under `.t3/userdata/providers` in your home directory
+for an Antigravity, Codex subscription or Claude file-based sign-in. Use
+`t3_provider_instance_ids` in Orbis to select a specific T3 instance.
+The model list comes from T3's local discovery cache. The provider CLI still needs to be installed.
+
+CLI home overrides must use local absolute paths outside `~/.t3/userdata`.
+Orbis rejects redirected paths and parent traversal. Legacy named profiles
+need a matching authenticated, enabled and ready T3 discovery cache.
+
+Orbis creates a private directory under `~/.orbis-provider-homes` for each
+bridged call. Codex and Claude receive no refresh token. If the access token
+expires, refresh the sign-in in T3. Orbis removes the temporary home after
+the CLI exits and retries abandoned homes at daemon startup. Keychain-only
+sign-ins and Codex API profiles use their existing setup.
+
 ## Hook and review settings
 
 Installing the shim does not register client events. Check the client's hook
@@ -223,9 +245,22 @@ has no host registration or invocation evidence.
   evidence of client registration.
 * Handoff snapshots, lesson and RAG injection have independent opt-ins.
   Usage advice, status lines and dispatch gates need their own client commands.
-  Auto-refill is advisory. With `slot_refill.enabled`, an external producer must
-  supply fresh timestamped snapshots and candidates in
-  `daemon/slot_refill_input.json`. Missing or stale input yields no advice.
+  Enabling Refill Hook in Engine lets the primary daemon start queued backlog
+  delegates up to Min Active Streams and the configured concurrency cap.
+  It counts web prompts and shared delegate runs. Missing web occupancy,
+  unknown RAM or RAM usage at or above 90% blocks automatic launches.
+  Engine settings take precedence over legacy `slot_refill` configuration.
+  Only advisory mode accepts a fresh `daemon/slot_refill_input.json` override.
+  Automatic mode imports actionable `todo` items from
+  `~/.fleet-watch/backlog-queue.json`. Queue IDs are mapped to local ledger
+  IDs. Withdrawing an item pauses pending work and preserves its history.
+  To provision missing checkouts, enable `daemon_worktrees` with a root
+  outside Documents. The repository must match one allowed path or its
+  GitHub origin. Refill uses the local origin/dev ref, then the remote
+  default or a local default branch. A confirmed launch failure rolls back
+  the new clean checkout. Retries wait one minute, then five minutes, and
+  stop after three failures. Parallel Work Lanes omits failed refill runs
+  without a checkout. Their records remain available in delegate history.
 * Review profiles preview scope selection only. Saving a profile never starts
   reviewers or gates a run. Authenticated worktree review receipts are separate.
 
@@ -253,3 +288,18 @@ Measured pure-Rust v0.1.0 footprints on Windows x64 across the four release prof
 | **Full** (`full`) | Headless binaries + `fw-hook-shim` (2.37 MB) | Essential add-ons + Desktop Tauri app (3.45 MB) + Orbis topology + 2D grid + Theme Studio + all 24/7 loops + sanitized presets (zero secrets or personal paths) | 16.6 MB uncompressed (16.58 MB; ~6.4 MB zip) | 23.5 MB (23.49 MB) + local SQLite repo RAG index | ~45-80 MB daemon RSS + ~120-220 MB while Desktop WebView2 window is open | 512 MB (optional local LLMs like Bonsai/Qwen separate) |
 
 Choose `headless` for small VPS/container hosts running only the daemon, CLI, and MCP server; `barebones` to add hook integration, Main Console Web UI, pacing/burn gates, and Auto routing; `essential` for mobile remote control, safety/guard hooks, local SQLite repo RAG index, Coach Loop, and starter 24/7 loops; and `full` when you also want the Desktop Tauri app, Orbis topology, 2D customizable grid, Theme Studio, all 24/7 improvement loops, and sanitized presets.
+
+## Offline storage retention
+
+From the repository root, run `python -B -m tools.storage_retention --dry-run` to review the JSON plan.
+For custom state or a junctioned usage-ledger install, pass `--state-dir PATH` pointing directly
+to the real daemon state directory. This overrides only the `gates/receipts` location.
+Scratch entries containing `*.sha256`, `SHA256SUMS` or `*-receipt.json` are preserved.
+The command checks the current user's default paths unless overridden. It selects whole scratch entries older than
+7 days, completed rollback tags beyond the newest three by directory modification time and name,
+and gate receipt JSON files older than 30 days. It leaves unrecognized backup layouts alone.
+
+For authorized cleanup, stop writers and deployments first and keep them stopped throughout the run.
+Use `python -B -m tools.storage_retention --apply` for a single pass or as the command for a scheduled
+offline maintenance window. No schedule is installed. The command recomputes the plan on each run.
+Deletion is permanent. Check `errors` on a nonzero exit because some files may already be gone.

@@ -1,10 +1,8 @@
 // @vitest-environment jsdom
+import { asset, html as dashboard } from "./webDashboardFixture";
 import { beforeEach, expect, test, vi } from "vitest";
 
-const fsMod = "node:fs";
-const fs = await import(/* @vite-ignore */ fsMod);
-const html = fs.readFileSync("../web/index.html", "utf8");
-const part = (start: string, end: string) => {
+const part = (start: string, end: string, html = dashboard) => {
   const i = html.indexOf(start);
   const j = html.indexOf(end, i + start.length);
   if (i < 0 || j < 0) throw Error(start);
@@ -58,7 +56,7 @@ test("generate, save, edit, restore and delete a palette through the theme engin
 });
 
 test("working indicator and per-surface controls survive remount", () => {
-  const mount = () => run(part('const appPage = document.getElementById("settingsPageAppearance")', 'card.append(title, desc, sel, reset)'));
+  const mount = () => run(part('const appPage = document.getElementById("settingsPageAppearance")', 'card.append(title, desc, sel, reset)', asset("project_overview")));
   mount();
   get("fwThinkingAnimSeg").querySelector<HTMLElement>('[data-anim="bar"]')!.click();
   get("fwSurfaceStyleSeg").querySelector<HTMLElement>('[data-surf="liquid"]')!.click();

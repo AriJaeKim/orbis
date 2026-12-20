@@ -1,0 +1,126 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { V1_ROUTES } from "../generated/v1-client";
+import { PanelWorkbench } from "./PanelWorkbench";
+
+vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => false, invoke: vi.fn() }));
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  localStorage.clear();
+});
+
+const skill = { id: "skill-a", name: "a", path: ".agents/skills/a/SKILL.md", triggerDescription: "Analyze", enabled: false };
+const skillsReply = { schema_version: 1, ok: true, configured: true, skills: [skill] };
+const airGap = { name: "Offline Air-Gap Mode" };
+
+async function openSkills() {
+  render(<PanelWorkbench sourceKind="live" initialPanelId="agent-brain" />);
+  fireEvent.click(await screen.findByRole("tab", { name: "Skills & Memory" }));
+  return screen.getByRole("button", { name: "Apply skills" }) as HTMLButtonElement;
+}
+
+describe("Agent brain skill settings", () => {
+  it("loads daemon skills, applies the changed list and keeps Coach decisions local", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json(skillsReply))
+      .mockResolvedValueOnce(Response.json({ ...skillsReply, skills: [{ ...skill, enabled: true }] }));
+    const apply = await openSkills();
+    const toggle = await screen.findByRole("switch", { name: "Toggle skill a" });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(apply.disabled).toBe(true);
+    fireEvent.click(toggle);
+    expect(apply.disabled).toBe(false);
+    fireEvent.click(apply);
+    await screen.findByText("Skills saved");
+    expect(apply.disabled).toBe(true);
+    expect(fetch.mock.calls.map(([path, init]) => [path, init?.method])).toEqual([
+      [V1_ROUTES.getSkills, "GET"], [V1_ROUTES.putSkills, "PUT"],
+    ]);
+    expect(JSON.parse(String(fetch.mock.calls[1][1]?.body))).toEqual({ skills: [{ ...skill, enabled: true }] });
+    fireEvent.click(screen.getAllByRole("button", { name: "Approve" })[0]);
+    expect(screen.getByText(/Draft .*Approved/)).toBeTruthy();
+    expect(apply.disabled).toBe(true);
+  });
+
+  it("only seeds drafts when no saved list exists, and rejects a mismatched save echo", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ ...skillsReply, configured: false, skills: [] }))
+      .mockResolvedValueOnce(Response.json(skillsReply));
+    const apply = await openSkills();
+    await screen.findByRole("switch", { name: "Toggle skill deploy" });
+    fireEvent.click(apply);
+    await screen.findByText("The host did not apply this draft.");
+    expect(apply.disabled).toBe(false);
+  });
+
+  it("preserves an explicitly empty collection", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ ...skillsReply, skills: [] }));
+    const apply = await openSkills();
+    await screen.findByText("Skills saved");
+    expect(screen.queryByRole("switch", { name: /Toggle skill/ })).toBeNull();
+    expect(apply.disabled).toBe(true);
+  });
+
+  it.each([null, { ...skillsReply, skills: [{ ...skill, path: "../SKILL.md" }] }])("blocks apply after an unavailable or unsafe read", async (reply) => {
+    const fetch = vi.spyOn(globalThis, "fetch");
+    if (reply) fetch.mockResolvedValueOnce(Response.json(reply));
+    else fetch.mockRejectedValueOnce(new Error("offline"));
+    const apply = await openSkills();
+    await screen.findByText(/Skills unavailable/);
+    expect(apply.disabled).toBe(true);
+    fireEvent.click(apply);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Pro power air-gap preference", () => {
+  function daemon(initial: unknown, confirm: boolean) {
+    const patches: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (path, init) => {
+      if (path !== V1_ROUTES.getToggles) throw new Error("unrelated feed");
+      if (init?.method === "PATCH") {
+        const patch = JSON.parse(String(init.body));
+        patches.push(patch);
+        if (confirm) initial = patch.air_gap_mode;
+      }
+      return Response.json({ schema_version: 1, toggles: { air_gap_mode: initial }, ok: true });
+    });
+    render(<PanelWorkbench sourceKind="live" initialPanelId="pro-power" />);
+    return patches;
+  }
+
+  it("reads and patches only the preference without asserting dispatcher enforcement", async () => {
+    const patches = daemon(true, true);
+    // First mount includes the real lazy chunk, which competes with parallel test workers on cold starts.
+    const getToggle = async () => await screen.findByRole("checkbox", airGap, { timeout: 3000 }) as HTMLInputElement;
+    expect((await getToggle()).checked).toBe(true);
+    fireEvent.click(await getToggle());
+    expect((await getToggle()).checked).toBe(false);
+    fireEvent.click(await getToggle());
+    expect((await getToggle()).checked).toBe(true);
+    expect(patches).toEqual([{ air_gap_mode: false }, { air_gap_mode: true }]);
+    expect(screen.queryByText(/AIR-GAPPED/)).toBeNull();
+    expect(screen.queryByText(/Cloud \+ Local Routing/)).toBeNull();
+  });
+
+  it("refuses an unconfirmed disable until the preference is reloaded", async () => {
+    const patches = daemon(true, false);
+    fireEvent.click(await screen.findByRole("checkbox", airGap, { timeout: 3000 }));
+    await screen.findByText(/Could not confirm all changes/);
+    expect(patches).toEqual([{ air_gap_mode: false }]);
+    expect(screen.queryByRole("checkbox", airGap)).toBeNull();
+  });
+
+  it("offers no local fallback when the setting is missing or the daemon is down", async () => {
+    const patches = daemon(undefined, false);
+    await screen.findByText(/Air-gap preference could not be read/);
+    expect(screen.queryByRole("checkbox", airGap)).toBeNull();
+    vi.mocked(globalThis.fetch).mockRejectedValue(new Error("offline"));
+    const failed = screen.getByText(/Air-gap preference could not be read/);
+    fireEvent.click(failed.querySelector("button")!);
+    await waitFor(() => expect(screen.getByText(/Air-gap preference could not be read/)).toBeTruthy());
+    expect(screen.queryByRole("checkbox", airGap)).toBeNull();
+    expect(patches).toEqual([]);
+  });
+});

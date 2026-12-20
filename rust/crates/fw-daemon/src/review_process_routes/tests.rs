@@ -336,3 +336,191 @@ fn writer_waits_for_another_process_before_loading_the_schema() {
     assert_eq!(data["error"]["code"], "review_process_schema_unsupported");
     assert_eq!(std::fs::read_to_string(path).unwrap(), future);
 }
+
+#[test]
+fn blind_review_commit_and_reveal_bind_identity_head_verdict_and_nonce() {
+    use sha2::{Digest, Sha256};
+    let dir = temp_root("review-receipts");
+    let post = |path: &str, value: &Value| {
+        http(&CustomProviderStore::new(&dir), "POST", path, value, true)
+    };
+    let store = CustomProviderStore::new(&dir);
+    let get = || {
+        http(
+            &store,
+            "GET",
+            "/v1/review-process/receipts/review-1",
+            &Value::Null,
+            true,
+        )
+    };
+    let head = "a".repeat(40);
+    let nonce = "independent-random-test-nonce";
+    let payload = format!(r#"["review-1","{head}","codex","gemini","ACCEPT"]{nonce}"#);
+    let mut commit = json!({
+        "review_id": "review-1", "pr_or_head_sha": head,
+        "author_family": "gpt-6.3-astra", "reviewer_family": "codex",
+        "verdict_commitment_sha256": hex::encode(Sha256::digest(payload))
+    });
+    assert_eq!(
+        http(&store, "POST", receipts::COMMIT, &commit, false).0,
+        401
+    );
+    assert_eq!(post(receipts::COMMIT, &commit).0, 409);
+    commit["reviewer_family"] = json!("unknown");
+    assert_eq!(post(receipts::COMMIT, &commit).0, 400);
+    assert_eq!(get().0, 404);
+    commit["reviewer_family"] = json!("gemini-4-neon");
+    let (status, saved) = post(receipts::COMMIT, &commit);
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["receipt"]["author_family"], "codex");
+    assert_eq!(saved["receipt"]["reviewer_family"], "gemini");
+    assert!(saved["receipt"].get("verdict").is_none());
+    assert!(saved["receipt"].get("nonce").is_none());
+    assert_eq!(post(receipts::COMMIT, &commit).0, 409);
+    let mut reveal = json!({"review_id":"review-1","verdict":"REVISE","nonce":nonce});
+    assert_eq!(post(receipts::REVEAL, &reveal).0, 409);
+    reveal["verdict"] = json!("ACCEPT");
+    reveal["nonce"] = json!("wrong");
+    assert_eq!(post(receipts::REVEAL, &reveal).0, 409);
+    assert_eq!(get().1, saved);
+    reveal["nonce"] = json!(nonce);
+    let (status, result) = post(receipts::REVEAL, &reveal);
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["receipt"]["verdict"], "ACCEPT");
+    assert_eq!(
+        result["receipt"]["receipt_sha256"].as_str().unwrap().len(),
+        64
+    );
+    assert_eq!(post(receipts::REVEAL, &reveal).0, 409);
+    assert_eq!(get().1, result);
+    crate::toggles::ToggleStore::new(&dir)
+        .apply_patch(
+            &serde_json::from_value(
+                json!({"safety_guardrails":{"commit_reveal_blind_review_receipts":false}}),
+            )
+            .unwrap(),
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .unwrap();
+    assert_eq!(
+        post(receipts::COMMIT, &commit).1["error"]["code"],
+        "blind_review_receipts_disabled"
+    );
+    assert_eq!(get().1, result);
+}
+
+#[test]
+fn full_ledger_rotates_only_revealed_receipts_and_preserves_lookup() {
+    use sha2::{Digest, Sha256};
+    let dir = temp_root("review-rotation");
+    let store = CustomProviderStore::new(&dir);
+    let post = |path, body: &Value| http(&store, "POST", path, body, true);
+    let digest = Sha256::digest(br##"["old","#42","gemini","codex","REVISE"]nonce"##);
+    let mut commit = json!({"review_id":"old","pr_or_head_sha":"#42",
+        "author_family":"gemini","reviewer_family":"codex",
+        "verdict_commitment_sha256":hex::encode(digest)});
+    assert_eq!(post(receipts::COMMIT, &commit).0, 200);
+    let path = dir.join("blind-review-receipts.json");
+    let mut ledger: Value = serde_json::from_slice(&read(&path, MAX_BODY_BYTES).unwrap()).unwrap();
+    let pending = ledger["records"]["old"].clone();
+    for index in 1..crate::reviews::MAX_RECEIPTS {
+        let id = format!("pending-{index}");
+        let mut row = pending.clone();
+        row["commit"]["review_id"] = json!(id);
+        ledger["records"][&id] = row;
+    }
+    atomic(&path, ledger.to_string().as_bytes(), None).unwrap();
+    commit["review_id"] = json!("new");
+    assert_eq!(post(receipts::COMMIT, &commit).1["error"]["code"], "review_receipt_limit");
+    let reveal = json!({"review_id":"old","verdict":"REVISE","nonce":"nonce"});
+    let result = post(receipts::REVEAL, &reveal);
+    assert_eq!(result.0, 200);
+    let before_rotation = read(&path, 8 << 20).unwrap();
+    assert_eq!(post(receipts::COMMIT, &commit).0, 200);
+    // Simulate interruption after publishing the archive but before replacing the ledger.
+    atomic(&path, &before_rotation, None).unwrap();
+    assert_eq!(post(receipts::COMMIT, &commit).0, 200);
+    let active: Value = serde_json::from_slice(&read(&path, 8 << 20).unwrap()).unwrap();
+    assert!(active["records"].get("old").is_none());
+    assert!(active["records"].get("new").is_some());
+    assert_eq!(active["records"].as_object().unwrap().len(), crate::reviews::MAX_RECEIPTS);
+    let reopened = CustomProviderStore::new(&dir);
+    assert_eq!(http(&reopened, "GET", "/v1/review-process/receipts/old", &Value::Null, true), result);
+    commit["review_id"] = json!("old");
+    assert_eq!(post(receipts::COMMIT, &commit).1["error"]["code"], "review_already_committed");
+    assert_eq!(post(receipts::REVEAL, &reveal).1["error"]["code"], "review_already_revealed");
+    let archive = dir.join(format!("blind-review-archive-{}.json", hex::encode(Sha256::digest(b"old"))));
+    let mut row: Value = serde_json::from_slice(&read(&archive, MAX_BODY_BYTES).unwrap()).unwrap();
+    row["revealed"]["verdict"] = json!("ACCEPT");
+    atomic(&archive, row.to_string().as_bytes(), None).unwrap();
+    assert_eq!(http(&reopened, "GET", "/v1/review-process/receipts/old", &Value::Null, true).0, 503);
+    assert_eq!(post(receipts::COMMIT, &commit).0, 503);
+}
+
+#[test]
+fn archived_receipt_lookup_handles_serialized_record_over_request_body_cap() {
+    use sha2::{Digest, Sha256};
+    let dir = temp_root("review-rotation-large");
+    let store = CustomProviderStore::new(&dir);
+    let post = |path, body: &Value| http(&store, "POST", path, body, true);
+    let padded_pr = format!("#{}42", "0".repeat(3800));
+    let payload = format!(r#"["big","{padded_pr}","gemini","codex","ACCEPT"]nonce"#);
+    let digest = Sha256::digest(payload.as_bytes());
+    let mut commit = json!({"review_id":"big","pr_or_head_sha":padded_pr,
+        "author_family":"gemini","reviewer_family":"codex",
+        "verdict_commitment_sha256":hex::encode(digest)});
+    assert_eq!(post(receipts::COMMIT, &commit).0, 200);
+    let reveal = json!({"review_id":"big","verdict":"ACCEPT","nonce":"nonce"});
+    let revealed = post(receipts::REVEAL, &reveal);
+    assert_eq!(revealed.0, 200);
+    let path = dir.join("blind-review-receipts.json");
+    let mut ledger: Value = serde_json::from_slice(&read(&path, 8 << 20).unwrap()).unwrap();
+    let template = ledger["records"]["big"].clone();
+    for index in 1..crate::reviews::MAX_RECEIPTS {
+        let id = format!("pending-{index}");
+        let mut row = template.clone();
+        row["commit"]["review_id"] = json!(id);
+        row["commit"]["pr_or_head_sha"] = json!("#42");
+        row["revealed"] = Value::Null;
+        ledger["records"][&id] = row;
+    }
+    atomic(&path, ledger.to_string().as_bytes(), None).unwrap();
+    commit["review_id"] = json!("next");
+    commit["pr_or_head_sha"] = json!("#43");
+    assert_eq!(post(receipts::COMMIT, &commit).0, 200);
+    let archive = dir.join(format!("blind-review-archive-{}.json", hex::encode(Sha256::digest(b"big"))));
+    assert!(std::fs::metadata(&archive).unwrap().len() as usize > crate::reviews::MAX_REVIEW_BODY_BYTES);
+    assert_eq!(http(&store, "GET", "/v1/review-process/receipts/big", &Value::Null, true), revealed);
+}
+
+#[test]
+fn corrupted_blind_receipts_fail_closed_on_reopen() {
+    use sha2::{Digest, Sha256};
+    let dir = temp_root("review-receipts-corrupt");
+    let store = CustomProviderStore::new(&dir);
+    let digest = Sha256::digest(br##"["r2","#42","gemini","codex","REVISE"]nonce"##);
+    let commit = json!({"review_id":"r2","pr_or_head_sha":"#42",
+        "author_family":"neon","reviewer_family":"codex",
+        "verdict_commitment_sha256":hex::encode(digest)});
+    let reveal = json!({"review_id":"r2","verdict":"REVISE","nonce":"nonce"});
+    assert_eq!(http(&store, "POST", receipts::COMMIT, &commit, true).0, 200);
+    assert_eq!(http(&store, "POST", receipts::REVEAL, &reveal, true).0, 200);
+    let path = dir.join("blind-review-receipts.json");
+    let mut ledger: Value = serde_json::from_slice(&read(&path, MAX_BODY_BYTES).unwrap()).unwrap();
+    ledger["records"]["r2"]["revealed"]["verdict"] = json!("ACCEPT");
+    let corrupt = ledger.to_string();
+    atomic(&path, corrupt.as_bytes(), None).unwrap();
+    assert_eq!(http(&store, "POST", receipts::REVEAL, &reveal, true).0, 503);
+    assert_eq!(read(&path, MAX_BODY_BYTES).unwrap(), corrupt.as_bytes());
+}
+
+#[test]
+fn review_route_modules_forbid_unsafe_code() {
+    for source in [
+        include_str!("../review_process_routes.rs"),
+        include_str!("receipts.rs"),
+    ] {
+        assert!(source.lines().any(|line| line.trim() == "#![forbid(unsafe_code)]"));
+    }
+}

@@ -1,7 +1,7 @@
 use super::{Response, error};
 use crate::{
     auto_policy::{AutoDelegateMode, AutoPolicy},
-    auto_router::{AutoDelegatePeer, AutoDelegateResources, evaluate_auto_delegate},
+    auto_router::{AutoDelegatePeer, AutoDelegateResources, evaluate_delegate_resources},
     live_routes::*,
     runner::SessionService,
     web_host_routes::PromptExecutor,
@@ -17,20 +17,8 @@ impl FleetPeersBackend for Eligible {
     }
 }
 
-pub(super) fn admit(
-    policy: &AutoPolicy,
-    prompt: &str,
-    svc: &SessionService,
-    live: Option<&LiveServices>,
-    now: DateTime<Utc>,
-) -> Result<LiveServices, Response> {
-    let mut services = live.cloned().unwrap_or_default();
-    let hw = services
-        .hardware_prober
-        .as_ref()
-        .map(|p| p.probe_hardware())
-        .unwrap_or_default();
-    let open_prs_in_repo = services.pr_snapshot.as_ref().and_then(|p| {
+pub(super) fn open_count(services: &LiveServices, now: DateTime<Utc>) -> Option<u32> {
+    services.pr_snapshot.as_ref().and_then(|p| {
         let prs = p
             .pr_snapshot(services.daemon_dir.as_deref(), now, false)
             .open_prs;
@@ -40,7 +28,102 @@ pub(super) fn admit(
             return None;
         }
         u32::try_from(prs.count?).ok()
+    })
+}
+
+// Hold through the service's reservation so concurrent placements cannot take the last slot twice.
+pub(super) fn reserve(
+    store: Option<&crate::toggles::ToggleStore>,
+    svc: &SessionService,
+    live: Option<&LiveServices>,
+    status: &serde_json::Value,
+    provider: &str,
+    read_only: bool,
+    now: DateTime<Utc>,
+) -> Result<Option<std::sync::MutexGuard<'static, ()>>, Response> {
+    use crate::engine_limits_gate::{Denial, admit_agent};
+    use fw_core::{policy_eval::CallerRole, slot_refill::ProviderGateDecision};
+    static PLACEMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Some(store) = store else { return Ok(None) };
+    let mut state = store
+        .load()
+        .map_err(|_| error(503, "engine_settings_unavailable"))?;
+    let mut modes = serde_json::json!({"provider_pacing_modes":status["provider_pacing_modes"]});
+    crate::runtime::overlay_persisted_pacing_modes(
+        &mut modes,
+        &serde_json::Value::Null,
+        Some(&state),
+    );
+    let mut pacing = ProviderGateDecision::Allow;
+    for &key in std::iter::once(&provider).chain(crate::web_host_routes::provider_name_aliases(provider)) {
+        match modes["provider_pacing_modes"][key].as_str() {
+            Some(mode) if mode.trim().eq_ignore_ascii_case("hold") => {
+                pacing = ProviderGateDecision::Hold;
+                break;
+            }
+            Some("slow" | "step_down") => pacing = ProviderGateDecision::StepDown,
+            _ => {}
+        }
+    }
+    if pacing == ProviderGateDecision::StepDown
+        && crate::web_host_routes::never_hold(&modes, None, provider)
+    {
+        pacing = ProviderGateDecision::Allow;
+    }
+    // Only alter the request-local snapshot. Worker pacing and slot limits still apply.
+    if read_only && let Some(settings) = state.engine_settings.as_mut() {
+        settings.limits.max_open_prs = None;
+    }
+    let limits = state.engine_settings.as_ref().map(|s| &s.limits);
+    let prs = limits
+        .and_then(|l| l.max_open_prs)
+        .and_then(|_| open_count(live?, now))
+        .map(|n| n as usize);
+    let slow = crate::web_host_routes::never_hold_slow(&modes, None, provider);
+    let guard = limits
+        .and_then(|l| l.max_concurrent_agents)
+        .is_some() || slow;
+    let guard = guard.then(|| PLACEMENT.lock().unwrap_or_else(|p| p.into_inner()));
+    let active = guard.as_ref().and_then(|_| {
+        let local = match &svc.loopback_executor {
+            Some(exec) => exec.provider_slot_snapshot()?.local_in_flight,
+            None => 0,
+        };
+        let t3 = crate::execution_journal::worker::active_count(store.state_dir()).ok()?;
+        svc.active_delegate_count()?.checked_add(local)?.checked_add(t3)
     });
+    admit_agent(&state, active, prs, CallerRole::Worker, pacing).map_err(
+        |reason| match reason {
+            Denial::LimitReached { .. } => error(409, "engine_limit_reached"),
+            Denial::CountUnavailable { .. } => error(503, "engine_count_unavailable"),
+            Denial::ProviderPacing { .. } => error(503, "provider_pacing_denied"),
+        },
+    )?;
+    if slow {
+        match active {
+            Some(0) => {}
+            Some(_) => return Err(error(409, "engine_limit_reached")),
+            None => return Err(error(503, "engine_count_unavailable")),
+        }
+    }
+    Ok(guard)
+}
+
+pub(super) fn admit(
+    policy: &AutoPolicy,
+    classification: &crate::auto_policy::ClassifyPromptResponse,
+    svc: &SessionService,
+    live: Option<&LiveServices>,
+    now: DateTime<Utc>,
+    read_only: bool,
+) -> Result<(LiveServices, f64), Response> {
+    let mut services = live.cloned().unwrap_or_default();
+    let hw = services
+        .hardware_prober
+        .as_ref()
+        .map(|p| p.probe_hardware())
+        .unwrap_or_default();
+    let open_prs_in_repo = open_count(&services, now);
     let resources = AutoDelegateResources {
         ram_pct: hw.ram.used_pct,
         disk_free_gb: hw.disk_c.free_gb,
@@ -51,11 +134,12 @@ pub(super) fn admit(
         _ => Vec::new(),
     };
     let observed: Vec<_> = peers.iter().map(AutoDelegatePeer::from).collect();
-    let decision = evaluate_auto_delegate(
+    let decision = evaluate_delegate_resources(
         policy,
         &resources,
-        &policy.classify_prompt(prompt, &[]),
+        classification,
         &observed,
+        read_only,
     );
     if !decision.allow_delegate {
         return Err(error(503, &decision.reason));
@@ -77,7 +161,7 @@ pub(super) fn admit(
                 .contains(&AutoDelegatePeer::from(p).peer_id)
     });
     services.fleet_peers = Some(Arc::new(Eligible(peers)));
-    Ok(services)
+    Ok((services, resources.ram_pct.ok_or_else(|| error(503, "ram_telemetry_unavailable"))?))
 }
 
 #[cfg(test)]
@@ -107,9 +191,12 @@ pub(super) fn sample(ram: Option<f64>, disk: Option<f64>, count: Option<usize>) 
             snap.open_prs.fetched_at = Some(now.to_rfc3339());
             snap.open_prs.count = self.2;
             for number in 1..=self.2.unwrap_or_default() {
-                snap.open_prs.items.push(serde_json::from_value(serde_json::json!({
-                    "number": number, "title": "test"
-                })).unwrap());
+                snap.open_prs.items.push(
+                    serde_json::from_value(serde_json::json!({
+                        "number": number, "title": "test"
+                    }))
+                    .unwrap(),
+                );
             }
             snap
         }
@@ -136,7 +223,9 @@ fn admission_denied_during_merged_fetch_after_open_pr_failure() {
     }
     impl PrCommandRunner for Runner {
         fn fetch_open_prs_json(&self) -> Option<Vec<u8>> {
-            self.first_fetch.swap(false, Ordering::SeqCst).then(|| b"[]".to_vec())
+            self.first_fetch
+                .swap(false, Ordering::SeqCst)
+                .then(|| b"[]".to_vec())
         }
 
         fn fetch_merged_prs_json(&self) -> Option<Vec<u8>> {
@@ -168,10 +257,11 @@ fn admission_denied_during_merged_fetch_after_open_pr_failure() {
     let check = || {
         admit(
             &AutoPolicy::default(),
-            "Adjust the palette",
+            &AutoPolicy::default().classify_prompt("Adjust the palette", &[]),
             &svc,
             Some(&live),
             Utc::now(),
+            false,
         )
     };
 

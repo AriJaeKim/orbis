@@ -414,7 +414,8 @@ class FwAndroidBuildSdkSmokeTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="fw-app-sdk-smoke-") as tmp:
             tmp_path = Path(tmp)
-            app_copy = tmp_path / "fw-app"
+            shutil.copyfile(ROOT / "VERSION", tmp_path / "VERSION")
+            app_copy = tmp_path / "android" / "fw-app"
             shutil.copytree(FW_APP, app_copy, ignore=shutil.ignore_patterns("build", "__pycache__"))
             script = app_copy / "build_fw_apk.py"
 
@@ -447,6 +448,7 @@ class FwAndroidBuildSdkSmokeTests(unittest.TestCase):
             )
             self.assertEqual(p_badging.returncode, 0, p_badging.stdout + p_badging.stderr)
             self.assertIn("package: name='com.fleetwatch.app'", p_badging.stdout)
+            self.assertIn(f"versionName='{BFA.VERSION_NAME}'", p_badging.stdout)
             with zipfile.ZipFile(unsigned_apk) as z:
                 dex = z.read("classes.dex")
                 self.assertIn("res/raw/page_bubbles.js", z.namelist())
@@ -772,7 +774,7 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
 
         html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
         self.assertIn("autoExpand: manual || document.hidden || autoFloat", html)
-        self.assertIn("window.__fwMessageBubblePoll?.(data.threads || [], true)", html)
+        self.assertIn("window.__fwMessageBubblePoll?.(list, true)", html)
 
         node = shutil.which("node")
         if node:

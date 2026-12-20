@@ -51,7 +51,10 @@ pub(super) fn has_persisted_session_id(plan: &CommandPlan) -> bool {
 /// Configuration for [`SubprocessAgentRunner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubprocessRunnerConfig {
-    /// Maximum wall-clock duration in milliseconds before a run is killed and failed.
+    /// T3 instance selectors shared with model discovery and metering.
+    pub t3_quota: Option<crate::t3_quota::T3QuotaConfig>,
+    /// Maximum wall-clock duration in milliseconds before a run is killed and failed
+    /// (`0` = unlimited / no wall-clock timeout).
     pub timeout_ms: u64,
     /// Hard byte cap per stream (stdout and stderr).
     pub max_capture_bytes: usize,
@@ -72,6 +75,7 @@ pub struct SubprocessRunnerConfig {
 impl Default for SubprocessRunnerConfig {
     fn default() -> Self {
         Self {
+            t3_quota: Some(Default::default()),
             timeout_ms: DEFAULT_TIMEOUT_MS,
             max_capture_bytes: MAX_CAPTURE_BYTES,
             allowed_programs: DEFAULT_ALLOWED_PROGRAMS

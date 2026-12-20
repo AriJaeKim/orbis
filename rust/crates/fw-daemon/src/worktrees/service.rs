@@ -251,6 +251,16 @@ impl WorktreeService {
         base_ref: Option<&str>,
         repo_path: Option<&Path>,
     ) -> Result<WorktreeInfo, WorktreeError> {
+        self.checkout_branch(worktree_id, branch_name, Some(base_ref.unwrap_or("HEAD")), repo_path)
+    }
+
+    pub(super) fn checkout_branch(
+        &self,
+        worktree_id: &str,
+        branch_name: &str,
+        base_ref: Option<&str>,
+        repo_path: Option<&Path>,
+    ) -> Result<WorktreeInfo, WorktreeError> {
         let (canonical_root, resolved_repo) = self.resolve_repository(repo_path)?;
         let _mutation = DiffCacheMutation::begin(&self.diff_cache);
         create_worktree_with_timeout(
@@ -258,7 +268,7 @@ impl WorktreeService {
             &canonical_root,
             worktree_id,
             branch_name,
-            base_ref.unwrap_or("HEAD"),
+            base_ref,
             self.bridge_db.as_deref(),
             self.git_timeout,
         )

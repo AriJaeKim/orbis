@@ -1,10 +1,14 @@
 import { useEffect, useId, useRef, useState } from "react";
 import {
+  MAX_PARALLEL_STREAMS,
   buildProviderInstallScript,
   createDefaultProviderPacing,
+  createDefaultProviderPacingEntry,
+  isBuiltInProviderId,
   isProviderPacingDirty,
   paceModes,
-  providerIds,
+  pacingProviderIds,
+  providerDisplayName,
   providerNames,
   validateProviderPacing,
   type InstallPlatform,
@@ -103,8 +107,9 @@ export function ProviderPacingAndInstallPanel({
   const heading = useId();
   const saved = value ?? localValue;
   const draft = suppliedDraft ?? localDraft ?? saved;
+  const rowIds = pacingProviderIds(saved, draft);
   const dirty = isProviderPacingDirty(saved, draft);
-  const valid = providerIds.every((id) => validateProviderPacing(draft[id]).length === 0);
+  const valid = rowIds.every((id) => validateProviderPacing(draft[id] ?? createDefaultProviderPacingEntry(), saved[id]).length === 0);
 
   function setDraft(next: ProviderPacingConfig) {
     setLocalDraft(next);
@@ -123,14 +128,15 @@ export function ProviderPacingAndInstallPanel({
   return (
     <section className="provider-pacing" aria-labelledby={heading}>
       <h2 id={heading}>Provider pacing and setup</h2>
-      {providerIds.map((id) => {
-        const pacing = draft[id];
-        const errors = validateProviderPacing(pacing);
-        const { command } = buildProviderInstallScript(id, platform);
+      {rowIds.map((id) => {
+        const pacing = draft[id] ?? createDefaultProviderPacingEntry();
+        const errors = validateProviderPacing(pacing, saved[id]);
+        const builtIn = isBuiltInProviderId(id);
+        const command = builtIn ? buildProviderInstallScript(id, platform).command : null;
         const update = (patch: Partial<ProviderPacing>) => setDraft({ ...draft, [id]: { ...pacing, ...patch } });
         return (
-          <fieldset key={id}>
-            <legend>{providerNames[id]}</legend>
+          <fieldset key={id} data-provider-id={id}>
+            <legend>{providerDisplayName(id)}</legend>
             <div className="provider-pacing-controls">
               <div>
                 <span id={`${heading}-${id}-mode`}>Pace mode</span>
@@ -151,7 +157,7 @@ export function ProviderPacingAndInstallPanel({
               </label>
               <div>
                 <label>Max Parallel Streams
-                  <input type="number" min={1} step={1} disabled={pacing.maxParallelStreams === null}
+                  <input type="number" min={1} max={MAX_PARALLEL_STREAMS} step={1} disabled={pacing.maxParallelStreams === null}
                     value={pacing.maxParallelStreams === null ? "" : displayNumber(pacing.maxParallelStreams)}
                     onChange={(event) => update({ maxParallelStreams: event.currentTarget.valueAsNumber })} />
                 </label>
@@ -163,13 +169,15 @@ export function ProviderPacingAndInstallPanel({
               </div>
             </div>
             {errors.length > 0 && <ul className="provider-pacing-errors">{errors.map((error) => <li key={error}>{error}</li>)}</ul>}
-            <div className="provider-pacing-install">
-              <span>{id === "bonsai" ? "Run MCP harness" : "Install CLI"}</span>
-              <code>{command}</code>
-              <button type="button" onClick={() => void copy(id, command)}>Copy</button>
-              <button type="button" onClick={() => setDialogProvider(id)}>Run as Script</button>
-              {copyStatus?.id === id && <span role="status">{copyStatus.message}</span>}
-            </div>
+            {builtIn && command && (
+              <div className="provider-pacing-install">
+                <span>{id === "bonsai" ? "Run MCP harness" : "Install CLI"}</span>
+                <code>{command}</code>
+                <button type="button" onClick={() => void copy(id, command)}>Copy</button>
+                <button type="button" onClick={() => setDialogProvider(id)}>Run as Script</button>
+                {copyStatus?.id === id && <span role="status">{copyStatus.message}</span>}
+              </div>
+            )}
           </fieldset>
         );
       })}

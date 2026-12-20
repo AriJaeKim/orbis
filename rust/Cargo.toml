@@ -1,15 +1,16 @@
 [workspace]
 resolver = "2"
-members = ["crates/fw-core", "crates/fw-hooks", "crates/fw-meters", "crates/fw-cli", "crates/fw-daemon", "crates/fw-mcp"]
-default-members = ["crates/fw-core", "crates/fw-hooks", "crates/fw-meters", "crates/fw-cli", "crates/fw-daemon", "crates/fw-mcp"]
+members = ["crates/fw-contract", "crates/fw-core", "crates/fw-hooks", "crates/fw-meters", "crates/fw-cli", "crates/fw-daemon", "crates/fw-mcp"]
+default-members = ["crates/fw-contract", "crates/fw-core", "crates/fw-hooks", "crates/fw-meters", "crates/fw-cli", "crates/fw-daemon", "crates/fw-mcp"]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 publish = false
 
 [workspace.dependencies]
+schemars = "=1.2.3"
 criterion = { version = "=0.5.1", default-features = false }
 sysinfo = { version = "=0.39.3", default-features = false, features = ["system"] }
 serde = { version = "=1.0.229", features = ["derive"] }
@@ -31,6 +32,12 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+[profile.release-fast]
+inherits = "release"
+# Parallel thin LTO for fast local DEV/PROD deploys (keep release for shipped builds).
+lto = "thin"
+codegen-units = 16
 
 [profile.test]
 # Emit line tables for test backtraces without full PDB/DWARF debug overhead.

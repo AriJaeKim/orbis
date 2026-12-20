@@ -48,11 +48,17 @@ fn failure(err: Error) -> Response {
         Error::Unavailable => error(503, "backlog_unavailable"),
     }
 }
-fn open(store: Option<&crate::feature_requests::FeatureRequestStore>) -> Result<Ledger> {
+fn with_ledger<T>(
+    store: Option<&crate::feature_requests::FeatureRequestStore>,
+    action: impl FnOnce(&mut Ledger) -> Result<T>,
+) -> Result<T> {
     let path = store.ok_or(Error::Unavailable)?.path();
-    Ledger::open(path.parent().ok_or(Error::Unavailable)?)
+    let shared = Ledger::shared(path.parent().ok_or(Error::Unavailable)?)?;
+    let mut db = shared.lock().map_err(|_| Error::Unavailable)?;
+    action(&mut db)
 }
 pub(crate) fn save_prompt(
+    mutated: &mut bool,
     store: &crate::feature_requests::FeatureRequestStore,
     repo: String,
     title: String,
@@ -65,16 +71,20 @@ pub(crate) fn save_prompt(
         notes: thread,
         ..Entry::default()
     };
-    add(Some(store), e, 202).unwrap_or_else(failure)
+    add(Some(store), e, 202, mutated).unwrap_or_else(failure)
 }
 fn add(
     store: Option<&crate::feature_requests::FeatureRequestStore>,
     e: Entry,
     status: u16,
+    mutated: &mut bool,
 ) -> Result<Response> {
-    let mut db = open(store)?;
-    let id = db.upsert(&e)?;
-    let item = snapshot::item(&db.0, &id)?;
+    let (id, item) = with_ledger(store, |db| {
+        let id = db.upsert(&e)?;
+        *mutated = true;
+        let item = snapshot::item(&db.0, &id)?;
+        Ok((id, item))
+    })?;
     Ok(json_response(
         status,
         &json!({"ok":true,"backlogged":true,"item":item,"id":id}),
@@ -86,12 +96,26 @@ pub(crate) fn respond(
 ) -> Response {
     handle(head, store).unwrap_or_else(failure)
 }
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Mutation {
+    Create(Box<Entry>),
+    Transition(Transition),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transition {
+    id: String,
+    action: String,
+}
+
 fn handle(
     head: &Head,
     store: Option<&crate::feature_requests::FeatureRequestStore>,
 ) -> Result<Response> {
     if head.path.ends_with("/status-summary") {
-        let body = open(store)?.summary()?.into_bytes();
+        let body = with_ledger(store, Ledger::summary)?.into_bytes();
         return Ok(Response {
             status: 200,
             headers: vec![
@@ -108,12 +132,36 @@ fn handle(
         if let Some(path) = head.path.strip_suffix("/close") {
             let id = path.rsplit('/').next().ok_or(Error::Invalid)?;
             let c = parse_json_body_with_limit(head.body, limit).map_err(|_| Error::Invalid)?;
-            open(store)?.close(id, c)?;
+            with_ledger(store, |db| db.close(id, c))?;
             return Ok(json_response(200, &json!({"ok":true,"id":id})));
         }
         let e = parse_json_body_with_limit(head.body, limit).map_err(|_| Error::Invalid)?;
-        return add(store, e, 200);
+        let change = match e {
+            Mutation::Create(entry) => return add(store, *entry, 200, &mut false),
+            Mutation::Transition(change) => change,
+        };
+        let (from, to) = match change.action.as_str() {
+            "unblock" => ("blocked", "todo"),
+            "approve" => ("todo", "in_progress"),
+            _ => return Err(Error::Invalid),
+        };
+        with_ledger(store, |db| {
+            db.write(|tx| {
+                let now = Utc::now().to_rfc3339();
+                if tx.execute(
+                    "UPDATE backlog_items SET status=?,updated_at=? \
+                     WHERE id=? AND status=? AND terminal_receipt_json IS NULL",
+                    params![to, now, change.id, from],
+                )? != 1
+                {
+                    return Err(Error::Conflict);
+                }
+                event(tx, &change.id, &now, &change.action)
+            })
+        })?;
+        return Ok(json_response(200, &json!({"ok":true,"id":change.id})));
     }
     let f = filter(head.query)?;
-    Ok(json_response(200, &snapshot::list(&mut open(store)?.0, f)?))
+    let listed = with_ledger(store, |db| snapshot::list(&mut db.0, f))?;
+    Ok(json_response(200, &listed))
 }

@@ -6,6 +6,11 @@ use std::{
     time::Duration,
 };
 
+/// True only when the platform can positively establish process exit.
+pub fn process_dead(pid: u32) -> bool {
+    pid != 0 && platform::dead(pid)
+}
+
 mod locks;
 pub use locks::{
     LOCK_STALE, LOCK_WAIT, ReadingsLock, START_TIME_TOLERANCE_S, SidecarLock, lock_readings,
@@ -17,6 +22,8 @@ mod platform;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod platform;
+#[cfg(windows)]
+pub use platform::{file_link_count, file_path_matches};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {

@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
+use fw_contract::delegation_contract::{CapabilityGrant, ExecutionRole, MAX_DELEGATION_DEPTH};
 use super::{
     model::{
-        DelegateRun, DelegateState, MAX_DELEGATE_FILE_BYTES, MAX_SUMMARY_BYTES, NewDelegate,
-        STORE_SCHEMA_VERSION, StoreError, StoredDelegate,
+        DelegateLineage, DelegateRun, DelegateState, MAX_DELEGATE_FILE_BYTES, MAX_SUMMARY_BYTES,
+        NewDelegate, STORE_SCHEMA_VERSION, StoreError, StoredDelegate,
     },
     store::ThreadStore,
     validation::{
@@ -11,46 +12,97 @@ use super::{
         validate_timestamp, validate_worktree,
     },
 };
-use crate::storage::{atomic, read, verify_dir_no_reparse};
+use crate::storage::{read, verify_dir_no_reparse};
 use chrono::{DateTime, Utc};
-use std::{fs, io, path::Path};
+use std::{
+    collections::HashMap,
+    fs, io,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+// Bound both the number of retained runs and their serialized payload.
+const MAX_CACHED_RUNS: usize = 16_384;
+const MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
+
+pub(super) type DelegateCache = Arc<Mutex<Arc<Listing>>>;
+#[derive(Default)]
+pub(super) struct Listing {
+    entries: HashMap<String, (blake3::Hash, Arc<DelegateRun>)>,
+    #[cfg(test)]
+    pub(super) hits: usize,
+}
+
+impl std::fmt::Debug for Listing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Listing").field("entries", &self.entries.len()).finish()
+    }
+}
+
+fn delegate_error(expected_id: &str, e: io::Error) -> StoreError {
+    match e.kind() {
+        io::ErrorKind::NotFound => StoreError::NotFound(format!("delegate {expected_id}")),
+        io::ErrorKind::InvalidData => StoreError::Corrupt(e.to_string()),
+        _ => StoreError::Io(e),
+    }
+}
 
 impl ThreadStore {
-    pub(super) fn write_delegate(&self, delegate: &DelegateRun) -> Result<(), StoreError> {
-        let path = self.delegate_path(&delegate.id)?;
-        let envelope = StoredDelegate {
-            schema_version: STORE_SCHEMA_VERSION,
-            delegate: delegate.clone(),
-        };
-        let bytes = serde_json::to_vec(&envelope)
-            .map_err(|e| StoreError::Io(io::Error::other(e.to_string())))?;
-        if bytes.len() > MAX_DELEGATE_FILE_BYTES {
-            return Err(StoreError::InvalidInput(
-                "delegate record exceeds maximum storage size".into(),
-            ));
-        }
-        atomic(&path, &bytes, None)?;
-        Ok(())
+    /// Mark a terminal run's completion as still owed, as a crash before
+    /// acknowledgement leaves it.
+    #[cfg(test)]
+    pub(crate) fn set_delivery_pending_for_test(&self, id: &str) {
+        let run = self.get_delegate(id).unwrap();
+        self.write_delegate(&run, true).unwrap();
     }
 
-    fn read_delegate_file(
+    pub(super) fn write_delegate(
+        &self,
+        delegate: &DelegateRun,
+        pending_delivery: bool,
+    ) -> Result<(), StoreError> {
+        let path = self.delegate_path(&delegate.id)?;
+        // Every rewrite keeps a recorded cancel intent. Callers serialize on `thread_lock`.
+        let cancel_intent = match self.read_delegate_file(&delegate.id, &path) {
+            Ok(stored) => stored.cancel_intent,
+            Err(StoreError::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
+        self.write_stored(&path, &StoredDelegate {
+            pending_delivery,
+            cancel_intent,
+            schema_version: STORE_SCHEMA_VERSION,
+            delegate: delegate.clone(),
+        })
+    }
+
+    pub(super) fn read_delegate_file(
         &self,
         expected_id: &str,
         path: &Path,
-    ) -> Result<DelegateRun, StoreError> {
-        let bytes = read(path, MAX_DELEGATE_FILE_BYTES).map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => StoreError::NotFound(format!("delegate {expected_id}")),
-            io::ErrorKind::InvalidData => StoreError::Corrupt(e.to_string()),
-            _ => StoreError::Io(e),
-        })?;
-        let stored: StoredDelegate = parse_strict_record(&bytes, MAX_DELEGATE_FILE_BYTES)?;
+    ) -> Result<StoredDelegate, StoreError> {
+        let bytes = Self::delegate_bytes(expected_id, path)?;
+        Self::parse_delegate(expected_id, &bytes)
+    }
+
+    fn delegate_bytes(id: &str, path: &Path) -> Result<Vec<u8>, StoreError> {
+        read(path, MAX_DELEGATE_FILE_BYTES).map_err(|e| delegate_error(id, e))
+    }
+
+    fn parse_delegate(expected_id: &str, bytes: &[u8]) -> Result<StoredDelegate, StoreError> {
+        let stored: StoredDelegate = parse_strict_record(bytes, MAX_DELEGATE_FILE_BYTES)?;
         if stored.schema_version != STORE_SCHEMA_VERSION {
             return Err(StoreError::Corrupt(format!(
                 "unsupported delegate schema_version {}",
                 stored.schema_version
             )));
         }
-        let delegate = stored.delegate;
+        let delegate = &stored.delegate;
+        if stored.pending_delivery && !delegate.state.is_terminal() {
+            return Err(StoreError::Corrupt(
+                "invalid delegate delivery state".into(),
+            ));
+        }
         validate_id(&delegate.id).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         if delegate.id != expected_id {
             return Err(StoreError::Corrupt(
@@ -58,8 +110,32 @@ impl ThreadStore {
             ));
         }
         validate_id(&delegate.parent_thread_id).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        if let Some(start) = &delegate.started_at {
+            validate_timestamp(start)?;
+        }
         validate_timestamp(&delegate.updated_at)?;
-        Ok(delegate)
+        if let Some(intent) = &stored.cancel_intent {
+            validate_timestamp(&intent.cancel_requested_at)?;
+            if intent.reason.len() > MAX_SUMMARY_BYTES {
+                return Err(StoreError::Corrupt("cancel reason exceeds maximum size".into()));
+            }
+        }
+        super::delegate_lineage::validate_stored(delegate)?;
+        Ok(stored)
+    }
+
+    pub(crate) fn delivery_pending(&self, id: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .read_delegate_file(id, &self.delegate_path(id)?)?
+            .pending_delivery)
+    }
+
+    pub(crate) fn acknowledge_delivery(&self, run: &DelegateRun) -> Result<(), StoreError> {
+        let _guard = self.thread_lock()?;
+        if !run.state.is_terminal() || self.get_delegate(&run.id)? != *run {
+            return Err(StoreError::HistoryChanged);
+        }
+        self.write_delegate(run, false)
     }
 
     /// Create and atomically persist a new delegate run in [`DelegateState::Starting`].
@@ -69,17 +145,53 @@ impl ThreadStore {
         input: NewDelegate,
         now: DateTime<Utc>,
     ) -> Result<DelegateRun, StoreError> {
-        // Parent thread must exist and be readable.
-        let parent_path = self.thread_path(&input.parent_thread_id)?;
+        self.create_delegate_with_lineage(input, None, now)
+    }
+
+    /// Like [`Self::create_delegate`], writing verified `lineage` in the same
+    /// first write. `None` keeps the default worker lineage at depth 1.
+    pub fn create_delegate_with_lineage(
+        &self,
+        input: NewDelegate,
+        lineage: Option<DelegateLineage>,
+        now: DateTime<Utc>,
+    ) -> Result<DelegateRun, StoreError> {
+        self.create_delegate_checked(input, lineage, now, |_| Ok(()))
+    }
+
+    /// Serialize admission and the Starting write across all daemons sharing this store.
+    pub(crate) fn create_delegate_checked<E: From<StoreError>>(
+        &self,
+        input: NewDelegate,
+        lineage: Option<DelegateLineage>,
+        now: DateTime<Utc>,
+        admit: impl FnOnce(&str) -> Result<(), E>,
+    ) -> Result<DelegateRun, E> {
         let _guard = self.thread_lock()?;
+        admit(&input.provider)?;
+        Ok(self.create_delegate_locked(input, lineage, now)?)
+    }
+
+    fn create_delegate_locked(
+        &self,
+        input: NewDelegate,
+        lineage: Option<DelegateLineage>,
+        now: DateTime<Utc>,
+    ) -> Result<DelegateRun, StoreError> {
+        let parent_path = self.thread_path(&input.parent_thread_id)?;
         let parent = self.load_thread(&input.parent_thread_id, &parent_path)?;
-        if let Some(ids) = self.project_assignment(parent.project_id.as_deref())
+        if let Some(ids) = self
+            .project_assignment(parent.project_id.as_deref())
             .map_err(|code| StoreError::InvalidInput(code.into()))?
             && !ids.is_empty()
-            && !ids.contains(&super::project_assignment::canonical(&input.provider)
-                .map_err(|code| StoreError::InvalidInput(code.into()))?)
+            && !ids.contains(
+                &super::project_assignment::canonical(&input.provider)
+                    .map_err(|code| StoreError::InvalidInput(code.into()))?,
+            )
         {
-            return Err(StoreError::InvalidInput("project_provider_not_assigned".into()));
+            return Err(StoreError::InvalidInput(
+                "project_provider_not_assigned".into(),
+            ));
         }
         let id = match input.id {
             Some(id) => {
@@ -94,11 +206,15 @@ impl ThreadStore {
         }
         let provider = match input.provider.as_str() {
             "qwen4" | "colab" => input.provider,
+            id if input.worktree.is_none()
+                && lineage.as_ref().is_some_and(|l| l.capability_grant == CapabilityGrant::NONE)
+                && crate::provider_ingest::validate_custom_provider_id(id).is_ok()
+                && id != "auto" => input.provider,
             _ => validate_provider_name(&input.provider)?,
         };
         validate_model(&input.model)?;
         let worktree = validate_worktree(input.worktree)?;
-        let record = DelegateRun {
+        let mut record = DelegateRun {
             id,
             parent_thread_id: input.parent_thread_id,
             provider,
@@ -107,41 +223,176 @@ impl ThreadStore {
             state: DelegateState::Starting,
             restart_continuation: None,
             summary: None,
+            started_at: Some(now.to_rfc3339()),
             updated_at: now.to_rfc3339(),
+            execution_role: ExecutionRole::Worker,
+            seat_id: None,
+            root_task_id: None,
+            parent_run_id: None,
+            delegation_depth: MAX_DELEGATION_DEPTH,
+            capability_grant: CapabilityGrant::WORKER_DEFAULT,
+            task_packet: None,
+            prompt_fingerprint: None,
+            result_receipt: None,
         };
-        self.write_delegate(&record)?;
+        if let Some(lineage) = lineage {
+            super::delegate_lineage::apply_lineage(&mut record, lineage)?;
+        }
+        self.write_delegate(&record, false)?;
         Ok(record)
     }
 
     /// Fetch one persisted delegate run by ID. Fails closed on malformed JSON or unsafe IDs.
     pub fn get_delegate(&self, id: &str) -> Result<DelegateRun, StoreError> {
         let path = self.delegate_path(id)?;
-        self.read_delegate_file(id, &path)
+        Ok(self.read_delegate_file(id, &path)?.delegate)
     }
 
     /// List all persisted delegate runs, sorted newest-updated first.
     pub fn list_delegates(&self) -> Result<Vec<DelegateRun>, StoreError> {
-        let mut runs = Vec::new();
+        self.latest_delegates(usize::MAX)
+    }
+
+    pub(crate) fn latest_delegates(&self, limit: usize) -> Result<Vec<DelegateRun>, StoreError> {
+        self.latest_matching_delegates(limit, |_| true)
+    }
+
+    pub(crate) fn latest_peer_delegates(
+        &self,
+        limit: usize,
+        owner: &str,
+    ) -> Result<Vec<DelegateRun>, StoreError> {
+        self.latest_matching_delegates(limit, |run| crate::workload_balancer::linked::owned(owner, run))
+    }
+
+    fn latest_matching_delegates(
+        &self,
+        limit: usize,
+        matches: impl Fn(&DelegateRun) -> bool,
+    ) -> Result<Vec<DelegateRun>, StoreError> {
+        let mut runs = std::collections::BTreeMap::new();
+        // Keep full recovery scans independent of the polling cache. Always open
+        // safely, including on hits, so permission and redirect errors propagate.
+        // Snapshot before I/O so concurrent polls never queue behind a cold scan.
+        let cache = self.delegate_cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut next = Listing::default();
+        let mut bytes = 0;
+        self.visit_delegate_files(
+            || true,
+            |id, path| {
+                let raw = Self::delegate_bytes(id, path)?;
+                // A peer can replace a file without changing its length or timestamp.
+                let digest = (limit != usize::MAX).then(|| blake3::hash(&raw));
+                let cached = cache.entries.get(id).filter(|(hash, _)| Some(*hash) == digest);
+                let run = if let Some((_, run)) = cached {
+                    #[cfg(test)]
+                    {
+                        next.hits += 1;
+                    }
+                    Arc::clone(run)
+                } else {
+                    Arc::new(Self::parse_delegate(id, &raw)?.delegate)
+                };
+                if let Some(hash) = digest
+                    && next.entries.len() < MAX_CACHED_RUNS
+                    && bytes + raw.len() <= MAX_CACHED_BYTES
+                {
+                    bytes += raw.len();
+                    next.entries.insert(id.to_owned(), (hash, Arc::clone(&run)));
+                }
+                if !matches(&run) {
+                    return Ok(true);
+                }
+                runs.insert(
+                    (std::cmp::Reverse(run.updated_at.clone()), run.id.clone()),
+                    run,
+                );
+                if runs.len() > limit {
+                    runs.pop_last();
+                }
+                Ok(true)
+            },
+        )?;
+        if limit != usize::MAX {
+            *self.delegate_cache.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+        }
+        Ok(runs.into_values().map(Arc::unwrap_or_clone).collect())
+    }
+
+    /// Delegate history identifies its parent by ID alone, even after deletion.
+    /// Call under the thread lock before assigning a deterministic or supplied ID.
+    pub(super) fn ensure_no_delegate_history(&self, id: &str) -> Result<(), StoreError> {
+        if !self.all_delegates(|| true, |run| run.parent_thread_id != id)? {
+            return Err(StoreError::AlreadyExists(format!(
+                "retained delegate history for thread {id} prevents ID reuse"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn latest_delegates_for_parent(
+        &self,
+        parent_thread_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DelegateRun>, StoreError> {
+        let mut runs = std::collections::BTreeMap::new();
         self.all_delegates(
             || true,
             |run| {
-                runs.push(run);
+                if run.parent_thread_id == parent_thread_id {
+                    runs.insert(
+                        (std::cmp::Reverse(run.updated_at.clone()), run.id.clone()),
+                        run,
+                    );
+                    if runs.len() > limit {
+                        runs.pop_last();
+                    }
+                }
                 true
             },
         )?;
-        runs.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        Ok(runs)
+        Ok(runs.into_values().collect())
     }
 
     /// Stream records without sorting. An incomplete scan never authorizes cleanup.
     pub(crate) fn all_delegates(
         &self,
-        mut within_budget: impl FnMut() -> bool,
+        within_budget: impl FnMut() -> bool,
         mut accept: impl FnMut(DelegateRun) -> bool,
+    ) -> Result<bool, StoreError> {
+        self.scan_delegates(within_budget, |row| accept(row.delegate))
+    }
+
+    pub(crate) fn pending_completions(
+        &self,
+        mut deliver: impl FnMut(DelegateRun),
+    ) -> Result<(), StoreError> {
+        self.scan_delegates(
+            || true,
+            |row| {
+                if row.pending_delivery {
+                    deliver(row.delegate);
+                }
+                true
+            },
+        )?;
+        Ok(())
+    }
+
+    fn scan_delegates(
+        &self,
+        within_budget: impl FnMut() -> bool,
+        mut accept: impl FnMut(StoredDelegate) -> bool,
+    ) -> Result<bool, StoreError> {
+        self.visit_delegate_files(within_budget, |id, path| {
+            Ok(accept(self.read_delegate_file(id, path)?))
+        })
+    }
+
+    fn visit_delegate_files(
+        &self,
+        mut within_budget: impl FnMut() -> bool,
+        mut accept: impl FnMut(&str, &Path) -> Result<bool, StoreError>,
     ) -> Result<bool, StoreError> {
         verify_dir_no_reparse(&self.delegates_dir)?;
         for entry in fs::read_dir(&self.delegates_dir)? {
@@ -160,7 +411,7 @@ impl ThreadStore {
                 continue;
             };
             validate_id(stem).map_err(|e| StoreError::Corrupt(e.to_string()))?;
-            if !accept(self.read_delegate_file(stem, &path)?) {
+            if !accept(stem, &path)? {
                 return Ok(false);
             }
         }
@@ -182,6 +433,7 @@ impl ThreadStore {
                 "summary exceeds maximum size".into(),
             ));
         }
+        let _guard = self.thread_lock()?;
         let mut run = self.get_delegate(id)?;
         if !run.state.can_transition_to(next) {
             return Err(StoreError::InvalidTransition {
@@ -194,7 +446,10 @@ impl ThreadStore {
             run.summary = summary;
         }
         run.updated_at = now.to_rfc3339();
-        self.write_delegate(&run)?;
+        self.write_delegate(&run, next.is_terminal())?;
+        if next.is_terminal() && crate::project_memory::Store::new(self.state_dir()).archive_task(id).is_err() {
+            eprintln!("task archive unavailable");
+        }
         Ok(run)
     }
 }

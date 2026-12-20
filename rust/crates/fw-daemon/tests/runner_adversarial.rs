@@ -257,7 +257,10 @@ fn maximum_size_prompt_stays_in_stdin_and_immediate_completion_emits_once() {
             .get_envs()
             .all(|(_, value)| !value.unwrap().to_string_lossy().contains(prefix))
     );
-    assert!(plan.stdin_prompt.as_deref() == Some(prompt.as_str()));
+    let packet = plan.stdin_prompt.as_deref().unwrap();
+    assert!(packet.starts_with("Worker only."));
+    assert_eq!(packet.matches(&prompt).count(), 1);
+    assert!(packet.split_once(&prompt).unwrap().1.starts_with("\nReturn a receipt"));
     assert_eq!(stub.recorded_plans(), vec![plan]);
     assert_eq!(run.state, DelegateState::Completed);
     assert!(matches!(

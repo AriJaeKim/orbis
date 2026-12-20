@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::worktrees::{WorktreeError, WorktreeService};
 
 pub(crate) const MAX_REVIEW_BODY_BYTES: usize = 4096;
-const MAX_RECEIPTS: usize = 4096;
+pub(crate) const MAX_RECEIPTS: usize = 4096;
 const PACKET_FORMAT_VERSION: &str = "review_diff_packet.v3";
 
 #[derive(Deserialize)]

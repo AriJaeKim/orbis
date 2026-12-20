@@ -1,4 +1,4 @@
-//! Read-only `/v1/standalone/cutover` and `/api/standalone/cutover` route.
+//! Read-only `/v1/standalone/cutover` route.
 //!
 //! Probes live T3-cutover readiness on the local host using
 //! [`fw_core::standalone_cutover`]:
@@ -44,8 +44,6 @@ use std::{
 
 /// Canonical versioned standalone cutover readiness route (`GET`/`HEAD`).
 pub const STANDALONE_CUTOVER_PATH: &str = "/v1/standalone/cutover";
-/// Web-UI `/api/*` alias for `/v1/standalone/cutover`.
-pub const API_STANDALONE_CUTOVER_PATH: &str = "/api/standalone/cutover";
 
 /// Providers audited for native auth independence from `~/.t3/userdata`.
 pub const AUDITED_PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
@@ -890,7 +888,7 @@ pub fn collect_cutover_readiness(
     }
 }
 
-/// Handle `GET`/`HEAD /v1/standalone/cutover` and `/api/standalone/cutover`.
+/// Handle `GET`/`HEAD /v1/standalone/cutover`.
 pub(crate) fn respond(
     head: &Head,
     snap: &Snapshot,
@@ -1370,7 +1368,7 @@ mod tests {
     }
 
     #[test]
-    fn http_routes_enforce_auth_methods_cache_control_and_api_alias() {
+    fn http_routes_enforce_auth_methods_and_cache_control() {
         let tmp = TempDirGuard::new("http-routes");
         let home = tmp.path.join("home");
         fs::create_dir_all(&home).expect("home");
@@ -1397,7 +1395,9 @@ mod tests {
         };
         let token = BearerToken::new(TEST_TOKEN).expect("token");
 
-        for path in [STANDALONE_CUTOVER_PATH, API_STANDALONE_CUTOVER_PATH] {
+        {
+
+            let path = STANDALONE_CUTOVER_PATH;
             // 1. No configured token -> 401 fail-closed
             let no_cfg = route_with_standalone_cutover_paths(
                 &http_req("GET", path, ""),

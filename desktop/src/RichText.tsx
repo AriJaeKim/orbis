@@ -51,7 +51,8 @@ export function renderInline(input: string, depth: number = 0): ReactNode[] {
     } else if (match[2] !== undefined && match[3] !== undefined) {
       const label = match[2];
       const url = match[3];
-      if (isSafeHttpUrl(url)) {
+      // Image syntax stays inert here. Only the transcript's private reader can load previews.
+      if (input[match.index - 1] !== "!" && isSafeHttpUrl(url)) {
         nodes.push(
           <a
             key={key}

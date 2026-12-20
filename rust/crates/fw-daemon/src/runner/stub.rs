@@ -97,7 +97,17 @@ impl StubAgentRunner {
         run_id: &str,
         summary: impl Into<String>,
     ) -> Result<CompletionEvent, RunnerError> {
-        self.finish_terminal(run_id, DelegateState::Completed, Some(summary.into()))
+        // The sink can read settings. Never call it while holding the runs lock.
+        let (provider, sink) = {
+            let runs = self.runs.lock()
+                .map_err(|_| RunnerError::ExecutionFailed("stub runner lock poisoned".into()))?;
+            let entry = runs.get(run_id)
+                .ok_or_else(|| RunnerError::NotFound(run_id.to_owned()))?;
+            (entry.record.provider, entry.sink.clone())
+        };
+        let summary = summary.into();
+        let state = sink.successful_state(provider.as_str(), &summary);
+        self.finish_terminal(run_id, state, Some(summary))
     }
 
     /// Deterministically fail an active stub run and emit its parent wakeup event.
@@ -145,6 +155,10 @@ impl StubAgentRunner {
 }
 
 impl AgentRunner for StubAgentRunner {
+    fn supports_program(&self, _: &str) -> bool {
+        true // This runner only records plans.
+    }
+
     fn active_delegate_count(&self) -> Option<usize> {
         let runs = self.runs.lock().ok()?;
         Some(
@@ -173,7 +187,7 @@ impl AgentRunner for StubAgentRunner {
         let (state, summary, emit_now) = match behavior {
             StubBehavior::StayWorking => (DelegateState::Working, None, false),
             StubBehavior::CompleteImmediately { summary } => {
-                (DelegateState::Completed, Some(summary), true)
+                (sink.successful_state(request.provider.as_str(), &summary), Some(summary), true)
             }
             StubBehavior::FailImmediately { summary } => {
                 (DelegateState::Failed, Some(summary), true)
@@ -192,6 +206,8 @@ impl AgentRunner for StubAgentRunner {
         };
 
         {
+            let _guard = sink.launch_guard(request)
+                .map_err(|e| RunnerError::ExecutionFailed(format!("worker launch: {e}")))?;
             let mut runs = self
                 .runs
                 .lock()

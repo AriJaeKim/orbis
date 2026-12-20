@@ -1,4 +1,4 @@
-// Regression coverage for the Web UI Ad-Hoc inbox: /api/adhoc records must survive /api/threads
+// Regression coverage for the Web UI Ad-Hoc inbox: /v1/adhoc records must survive /v1/threads
 // polls, track live status, open as threads, and surface backend errors instead of hiding them.
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -52,7 +52,7 @@ function setup({ responses = {}, adhoc } = {}) {
     },
     fwPanelReadsInvalidate: noop, reattachWorkingTurn: noop, syncRemoteWork: noop,
     allThreads: [], streamEl: el("div"), orchStream: null, isDockedOrch: false,
-    titleEl: el("h2"), orchTitleEl: null, srcTagEl: el("span"), activeThreadId: null,
+    titleEl: el("h2"), orchTitleEl: null, srcTagEl: el("span"), activeThreadId: null, ctrl: new AbortController(),
     sbWorkersList: list, sbWorkerDetail: detail, sbWorkersBadge: badge,
     activeWorkerFilter: "all", selectedWorkerKey: null, adhocLoadError: "",
     withMainConsole: (rows) => rows, isMainConsoleThread: (t) => t && t.id === "main-console",
@@ -99,7 +99,7 @@ test("every inline <script> in web/index.html parses", () => {
   assert.ok(count > 10, "found inline scripts: " + count);
 });
 
-test("a created Ad-Hoc thread survives /api/threads polls until /api/adhoc lists it, then tracks its status", () => {
+test("a created Ad-Hoc thread survives /v1/threads polls until /v1/adhoc lists it, then tracks its status", () => {
   const { ctx, window, run } = setup({ adhoc: [] });
   const entry = run('registerAdhocThread({ id: "adhoc_1", status: "running", prompt_preview: "inbox", created_at_ms: ' + T0 + " })");
   assert.equal(entry.thread_id, "adhoc_1");
@@ -117,7 +117,7 @@ test("a created Ad-Hoc thread survives /api/threads polls until /api/adhoc lists
   assert.equal(ids(ctx.pollActive(server)), "t1", "dismissed record drops out");
 });
 
-test("before /api/adhoc has ever loaded, existing ad-hoc rows are not discarded", () => {
+test("before /v1/adhoc has ever loaded, existing ad-hoc rows are not discarded", () => {
   const { ctx, run } = setup();
   run('registerAdhocThread({ id: "adhoc_2", status: "running", created_at_ms: ' + T0 + " })");
   assert.equal(ids(ctx.pollActive([])), "adhoc_2");
@@ -125,7 +125,7 @@ test("before /api/adhoc has ever loaded, existing ad-hoc rows are not discarded"
 
 test("failed records show their real error in the sidebar snippet and thread view", async () => {
   const failed = rec("adhoc_3", "failed", { error: "interrupted: worker no longer running (daemon restarted)" });
-  const { ctx } = setup({ responses: { "GET /api/adhoc/adhoc_3": ok({ ok: true, thread: failed }) } });
+  const { ctx } = setup({ responses: { "GET /v1/adhoc/adhoc_3": ok({ ok: true, thread: failed }) } });
   assert.match(ctx.adhocThreadEntry(failed).snippet, /^interrupted/);
   ctx.activeThreadId = "adhoc_3";
   const view = el("div");
@@ -136,9 +136,9 @@ test("failed records show their real error in the sidebar snippet and thread vie
 
 test("opening an Ad-Hoc thread renders it, and a backend error is shown instead of falling through", async () => {
   const { ctx, calls } = setup({ responses: {
-    "GET /api/adhoc/adhoc_4": ok({ ok: true, thread: rec("adhoc_4", "running") }),
-    "GET /api/adhoc/adhoc_5": { status: 404, body: { schema_version: 1, error: { code: "not_found" } } },
-    "GET /api/adhoc/adhoc_6": new Error("Failed to fetch")
+    "GET /v1/adhoc/adhoc_4": ok({ ok: true, thread: rec("adhoc_4", "running") }),
+    "GET /v1/adhoc/adhoc_5": { status: 404, body: { schema_version: 1, error: { code: "not_found" } } },
+    "GET /v1/adhoc/adhoc_6": new Error("Failed to fetch")
   } });
   const view = el("div");
   ctx.activeThreadId = "adhoc_4";
@@ -167,10 +167,10 @@ test("a status change in the polled list re-renders the open Ad-Hoc thread", () 
   assert.equal(ctx.streamEl.dataset.adhocKey, "adhoc_7|completed|" + (T0 + 5000));
 });
 
-test("Workers tab loads /api/adhoc, offers Open Thread, and shows load errors", async () => {
+test("Workers tab loads /v1/adhoc, offers Open Thread, and shows load errors", async () => {
   let fail = false;
   const env = setup({ responses: {
-    "GET /api/adhoc": () => fail
+    "GET /v1/adhoc": () => fail
       ? { status: 503, body: { schema_version: 1, error: { code: "adhoc_unavailable", message: "store unreadable" } } }
       : ok({ ok: true, threads: [rec("adhoc_8", "completed", { reply: "r" })] })
   } });
@@ -199,10 +199,10 @@ test("Workers tab loads /api/adhoc, offers Open Thread, and shows load errors", 
 test("a failed Dismiss is surfaced, a successful one refreshes the list", async () => {
   let deleted = false;
   const env = setup({ responses: {
-    "DELETE /api/adhoc/adhoc_9": () => deleted
+    "DELETE /v1/adhoc/adhoc_9": () => deleted
       ? ok({ ok: true, deleted: true })
       : { status: 409, body: { schema_version: 1, error: { code: "adhoc_still_running" } } },
-    "GET /api/adhoc": () => ok({ ok: true, threads: deleted ? [] : [rec("adhoc_9", "completed")] })
+    "GET /v1/adhoc": () => ok({ ok: true, threads: deleted ? [] : [rec("adhoc_9", "completed")] })
   }, adhoc: [rec("adhoc_9", "completed")] });
   env.run('selectedWorkerKey = "adhoc:adhoc_9"; renderWorkersTab();');
   await env.buttons.fwSbWdDismissBtn.onclick();
@@ -229,10 +229,10 @@ test("the poll, subagent strip and scope chip use the real Ad-Hoc fields and set
   assert.equal(read({ adhocMode: "always" }, "off"), "always");
 });
 
-test("an older /api/adhoc response never overwrites newer completed state (out-of-order race)", async () => {
+test("an older /v1/adhoc response never overwrites newer completed state (out-of-order race)", async () => {
   const gates = [defer(), defer()];
   let n = 0;
-  const env = setup({ responses: { "GET /api/adhoc": () => gates[n++].p } });
+  const env = setup({ responses: { "GET /v1/adhoc": () => gates[n++].p } });
   const older = env.run("fetchAdhocWorkers()");
   const newer = env.run("fetchAdhocWorkers()");
   gates[1].resolve(ok({ ok: true, threads: [rec("adhoc_a", "completed", { reply: "done", updated_at_ms: T0 + 9000 })] }));
@@ -244,10 +244,10 @@ test("an older /api/adhoc response never overwrites newer completed state (out-o
   assert.equal(env.window.__fwAllAdhocThreads[0].status, "completed", "older running response discarded");
 });
 
-test("an older failed /api/adhoc response cannot flag an error after a newer read succeeded", async () => {
+test("an older failed /v1/adhoc response cannot flag an error after a newer read succeeded", async () => {
   const gates = [defer(), defer()];
   let n = 0;
-  const env = setup({ responses: { "GET /api/adhoc": () => gates[n++].p } });
+  const env = setup({ responses: { "GET /v1/adhoc": () => gates[n++].p } });
   const older = env.run("fetchAdhocWorkers()");
   const newer = env.run("fetchAdhocWorkers()");
   gates[1].resolve(ok({ ok: true, threads: [rec("adhoc_b", "completed")] }));
@@ -258,11 +258,11 @@ test("an older failed /api/adhoc response cannot flag an error after a newer rea
   assert.equal(env.window.__fwAllAdhocThreads.length, 1);
 });
 
-test("a stale empty /api/adhoc read cannot erase a thread created after it started", async () => {
+test("a stale empty /v1/adhoc read cannot erase a thread created after it started", async () => {
   const gate = defer();
   let n = 0;
   const env = setup({ adhoc: [], responses: {
-    "GET /api/adhoc": () => (n++ === 0 ? gate.p : ok({ ok: true, threads: [rec("adhoc_new", "completed", { reply: "r" })] }))
+    "GET /v1/adhoc": () => (n++ === 0 ? gate.p : ok({ ok: true, threads: [rec("adhoc_new", "completed", { reply: "r" })] }))
   } });
   const older = env.run("fetchAdhocWorkers()");
   env.run('registerAdhocThread({ id: "adhoc_new", status: "running", prompt_preview: "x", created_at_ms: ' + T0 + " })");
@@ -275,7 +275,7 @@ test("a stale empty /api/adhoc read cannot erase a thread created after it start
   assert.equal(env.window.__fwAllAdhocThreads.length, 1);
 
   const gate2 = defer();
-  const env2 = setup({ adhoc: [], responses: { "GET /api/adhoc": () => gate2.p } });
+  const env2 = setup({ adhoc: [], responses: { "GET /v1/adhoc": () => gate2.p } });
   const stale = env2.run("fetchAdhocWorkers()");
   env2.run('registerAdhocThread({ id: "adhoc_p", status: "running", prompt_preview: "x", created_at_ms: ' + T0 + " })");
   const before = env2.window.__fwAllAdhocThreads;
@@ -289,8 +289,8 @@ test("a read started before a Dismiss cannot resurrect the dismissed thread", as
   const gate = defer();
   let n = 0;
   const env = setup({ adhoc: [rec("adhoc_9", "completed")], responses: {
-    "GET /api/adhoc": () => (n++ === 0 ? gate.p : ok({ ok: true, threads: [] })),
-    "DELETE /api/adhoc/adhoc_9": ok({ ok: true, deleted: true })
+    "GET /v1/adhoc": () => (n++ === 0 ? gate.p : ok({ ok: true, threads: [] })),
+    "DELETE /v1/adhoc/adhoc_9": ok({ ok: true, deleted: true })
   } });
   const older = env.run("fetchAdhocWorkers()");
   env.run('selectedWorkerKey = "adhoc:adhoc_9"; renderWorkersTab();');
@@ -302,13 +302,13 @@ test("a read started before a Dismiss cannot resurrect the dismissed thread", as
   assert.equal(env.window.__fwAllAdhocThreads.length, 0, "stale pre-dismiss response discarded");
 });
 
-test("the subagent-strip /api/adhoc reader honours the same epoch", async () => {
+test("the subagent-strip /v1/adhoc reader honours the same epoch", async () => {
   const gates = { adhoc: defer() };
   const adhocWindow = { __fwSyncAdhocThreads(list) { adhocWindow.__fwAllAdhocThreads = list; } };
   const reply = (body) => ({ ok: true, json: async () => body });
   const ctx = vm.createContext({
     window: adhocWindow, Array, Number, Promise, AbortController, setTimeout, clearTimeout,
-    fetch: (url) => url === "/api/adhoc" ? gates.adhoc.p : Promise.resolve(reply({}))
+    fetch: (url) => url === "/v1/adhoc" ? gates.adhoc.p : Promise.resolve(reply({}))
   });
   vm.runInContext(section("async function fwTimedRequest", "function fwOnReconnect") + "let stripRequest = 0;\nasync function strip() {\nconst request = ++stripRequest;\n" + strip + "\n}", ctx);
   const staleRun = ctx.strip();
@@ -329,8 +329,8 @@ test("untrusted failure and load-error text is rendered as plain text, never ric
   const evil = "<img src=x onerror=alert(1)> **bold** [x](javascript:alert(1))";
   const failed = rec("adhoc_x", "failed", { error: evil });
   const env = setup({ responses: {
-    "GET /api/adhoc/adhoc_x": ok({ ok: true, thread: failed }),
-    "GET /api/adhoc": { status: 503, body: { error: { message: evil } } }
+    "GET /v1/adhoc/adhoc_x": ok({ ok: true, thread: failed }),
+    "GET /v1/adhoc": { status: 503, body: { error: { message: evil } } }
   } });
   const rich = [];
   env.window.fwRenderRichText = (node, md) => { rich.push(md); node.innerHTML = md; };
@@ -358,12 +358,12 @@ test("untrusted failure and load-error text is rendered as plain text, never ric
 });
 
 test("a fresh subagent-strip refresh clears a stale Workers-tab load error and renders the fresh records", async () => {
-  const env = setup({ responses: { "GET /api/adhoc": { status: 503, body: { error: { message: "backend down" } } } } });
+  const env = setup({ responses: { "GET /v1/adhoc": { status: 503, body: { error: { message: "backend down" } } } } });
   await env.run("fetchAdhocWorkers()");
   assert.equal(env.list.children[0].textContent, "Ad-Hoc threads unavailable: backend down", "banner shown after failed fetch");
   assert.equal(env.ctx.adhocLoadError, "Ad-Hoc threads unavailable: backend down");
 
-  // The subagent strip applies a fresh successful /api/adhoc read through the shared sync hook.
+  // The subagent strip applies a fresh successful /v1/adhoc read through the shared sync hook.
   env.window.__fwSyncAdhocThreads([rec("adhoc_fresh", "running")]);
   assert.equal(env.ctx.adhocLoadError, "", "error state cleared");
   assert.equal(env.list.children.length, 0, "error banner removed");

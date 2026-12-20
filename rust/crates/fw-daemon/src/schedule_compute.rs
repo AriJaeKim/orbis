@@ -9,7 +9,7 @@ use fw_core::policy_eval::compute::{
     Trigger, evaluate,
 };
 
-const ASTRA_MODEL: &str = "gpt-6.3-astra";
+use crate::dispatch_eval::ASTRA_MODEL;
 
 impl PromptExecutorScheduleDispatcher {
     pub(super) fn dispatch_compute(
@@ -43,6 +43,9 @@ impl PromptExecutorScheduleDispatcher {
             &[],
             now,
         );
+        let toggle_state = self.toggles.as_ref().and_then(|store| store.load().ok());
+        policy.sync_ml_isolation(toggle_state.as_ref());
+        request.inspect_outbound(&mut policy);
         if policy
             .matched_rules
             .iter()
@@ -55,17 +58,16 @@ impl PromptExecutorScheduleDispatcher {
             .max_concurrent_local_requests
             .min(MAX_CONCURRENT_LOCAL_REQUESTS);
         let memory = (self.memory_fn)();
+        let memory = admission::safe_memory(&status, &providers, memory)?;
         let ram_used_pct = memory.map(|m| m.used_percent.floor() as u8);
         let mut skip_qwen = ram_used_pct.is_none_or(|p| p >= LOCAL_RAM_CEILING_PCT);
         let mut skip_colab = false;
+        let mut last_failure = None;
         // A retry permanently excludes one endpoint from this occurrence.
         loop {
             let enabled = |name: &str| {
                 crate::threads::project_assignment::permits(&assigned, name)
-                    && !endpoint_is_held(&status, &providers, None, name)
-                    && provider_name_aliases(name).iter().all(|key| {
-                        providers[*key]["enabled"] != false && providers[*key]["available"] != false
-                    })
+                    && admission::scheduled_available(&status, &providers, name, is_orchestrator)
             };
             let local = match &self.executor {
                 SchedulePromptExecutor::Harness(exec)
@@ -86,23 +88,15 @@ impl PromptExecutorScheduleDispatcher {
             // Use the same fresh meters, hold, host, cap and reserve checks as
             // other CLI dispatches. Astra needs Codex itself to be eligible.
             let cloud = evaluate_for_tier(
-                &DispatchEvalRequest {
-                    task_kind: if context.blind_review {
-                        TaskKind::BlindReview
-                    } else {
-                        TaskKind::Implementation
-                    },
-                    risk_level: RiskLevel::Medium,
-                    scope_size: Some(ScopeSize::Medium),
-                    author_provider: context.author_provider,
-                    touched_paths: None,
-                },
+                &admission::request(context, ProviderKind::Codex),
                 &status,
                 &providers,
                 memory,
                 now,
                 TierSelection {
+                    is_orchestrator,
                     tier: Some(ModelTier::MidWeight),
+                    rule: None,
                     policy: Some(&policy),
                 },
                 |kind| {
@@ -161,17 +155,29 @@ impl PromptExecutorScheduleDispatcher {
                         .into(),
                     );
                 }
-                ComputeDecision::NoProvider => return Err(NO_TOOL_CAPABLE_PROVIDER.into()),
+                ComputeDecision::NoProvider => {
+                    return Err(last_failure.unwrap_or_else(|| NO_TOOL_CAPABLE_PROVIDER.into()));
+                }
                 ComputeDecision::AstraUnavailable(_) => return Err("astra_unavailable".into()),
                 ComputeDecision::ReplanRequired => return Err("replan_required".into()),
             }
             if run.execution_mode != ExecutionMode::Direct {
+                // Reuse only the alternatives admitted at this tier. An Astra
+                // trigger must never be downgraded to a fast provider.
+                let mut attempts = crate::http::schedule_dispatch::ComputeAttempts::default();
+                if !matches!(decision, ComputeDecision::Astra(_)) {
+                    attempts.local = local.map(|(_, exec, _)| exec);
+                    if attempts.local.is_some() {
+                        attempts.alternatives.extend(fast);
+                    }
+                    attempts.alternatives.extend(cloud.eligible_fallbacks);
+                }
                 return routes.ok_or("schedule_routes_unavailable")?.dispatch(
                     run,
                     &request,
                     true,
                     is_orchestrator,
-                    local.map(|(_, exec, _)| (exec, fast)),
+                    attempts,
                     &Snapshot {
                         status: &status,
                         providers: &providers,
@@ -185,18 +191,21 @@ impl PromptExecutorScheduleDispatcher {
             };
             match result {
                 Ok(out) if !out.reply.trim().is_empty() => {
-                    return Ok(format!("[{}/{}] {}", out.provider, out.model, out.reply));
+                    return Ok(run.routing.provider_reply(&out.provider, &out.model, &out.reply));
                 }
-                Err(PromptError::Unavailable(ref msg))
-                    if decision == ComputeDecision::FastCloud && msg == "cli_not_found" =>
-                {
+                Err(err) if decision == ComputeDecision::FastCloud && schedule_can_fail_over(&err) => {
+                    if !matches!(&err, PromptError::Unavailable(m) if m == "cli_not_found") {
+                        last_failure = Some(err.to_string());
+                    }
+                    skip_qwen = true;
+                    skip_colab = true;
                     disable_provider_in_map(&mut providers, &request.provider);
                 }
-                Err(err @ (PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_))) => {
+                Err(err) if !schedule_can_fail_over(&err) => {
                     return Err(err.to_string());
                 }
-                _ if endpoint == Some(LOCAL_PROVIDER_QWEN4) => skip_qwen = true,
-                _ if endpoint == Some(COLAB_PROVIDER) => skip_colab = true,
+                Err(_) if endpoint == Some(LOCAL_PROVIDER_QWEN4) => skip_qwen = true,
+                Err(_) if endpoint == Some(COLAB_PROVIDER) => skip_colab = true,
                 Err(err) => return Err(err.to_string()),
                 Ok(_) => return Err(CLI_EMPTY_OUTPUT.into()),
             }

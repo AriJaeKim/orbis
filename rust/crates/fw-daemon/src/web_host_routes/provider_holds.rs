@@ -1,0 +1,286 @@
+//! Feature-request sink and provider hold checks.
+
+use super::*;
+
+/// [`crate::feature_requests::DispatchSink`] backed by a [`PromptExecutor`] (such as
+/// [`HarnessPromptExecutor`]). Dispatches queued feature requests through `"auto"`
+/// provider routing for the item's `project_id`.
+pub struct PromptExecutorFeatureRequestSink {
+    pub(super) executor: Arc<dyn PromptExecutor>,
+}
+
+impl PromptExecutorFeatureRequestSink {
+    #[must_use]
+    pub fn new(executor: Arc<dyn PromptExecutor>) -> Self {
+        Self { executor }
+    }
+}
+
+impl crate::feature_requests::DispatchSink for PromptExecutorFeatureRequestSink {
+    fn dispatch(
+        &self,
+        record: &crate::feature_requests::FeatureRequestRecord,
+    ) -> Result<crate::feature_requests::DispatchReceipt, String> {
+        let mut prompt = record.prompt.clone();
+        self.executor.append_project_rules(Some(&record.project_id), &mut prompt);
+        let req = ResolvedPromptRequest {
+            prompt,
+            provider: "auto".to_owned(),
+            model: None,
+            effort: None,
+            project: Some(record.project_id.clone()),
+            attachments: Vec::new(),
+            history: Vec::new(),
+            prompt_id: None,
+            permission_mode: None,
+        };
+        match self.executor.execute(&req) {
+            Ok(_out) => Ok(crate::feature_requests::DispatchReceipt {
+                target_thread_id: record.target_thread_id.clone(),
+            }),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+}
+
+pub(super) fn provider_aliases(provider: ProviderKind) -> &'static [&'static str] {
+    match provider {
+        ProviderKind::Claude => &["claude", "anthropic"],
+        ProviderKind::Codex => &["codex", "openai"],
+        ProviderKind::Antigravity => &["antigravity", "gemini", "agy"],
+        ProviderKind::Bonsai => &["bonsai"],
+        ProviderKind::Qwen4 => provider_name_aliases("qwen4"),
+    }
+}
+
+pub(super) fn value_is_hold_mode(val: &Value) -> bool {
+    val.as_str()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("hold"))
+}
+
+pub(super) fn value_is_burn_mode(val: &Value) -> bool {
+    val.as_str()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("burn"))
+}
+
+pub(crate) fn provider_name_aliases(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "claude" | "anthropic" => &["claude", "anthropic"],
+        "codex" | "openai" => &["codex", "openai"],
+        "antigravity" | "gemini" | "agy" => &["antigravity", "gemini", "agy"],
+        "bonsai" => &["bonsai"],
+        "qwen4" | "qwen4_local" => &["qwen4", "qwen4_local", "local"],
+        "local" => &["local", "qwen4", "qwen4_local", "bonsai"],
+        "colab" | "qwen4_colab" => &["colab", "qwen4_colab"],
+        _ => &[],
+    }
+}
+
+/// Only an operator mode may override a meter's pacing recommendation.
+pub(crate) fn never_hold(status: &Value, toggles: Option<&ToggleState>, provider: &str) -> bool {
+    pacing_override(status, toggles, provider, &["never_hold", "never_hold_slow"])
+}
+
+pub(crate) fn never_hold_slow(status: &Value, toggles: Option<&ToggleState>, provider: &str) -> bool {
+    pacing_override(status, toggles, provider, &["never_hold_slow"])
+}
+
+fn pacing_override(status: &Value, toggles: Option<&ToggleState>, provider: &str, modes: &[&str]) -> bool {
+    let mut keys = std::iter::once(provider).chain(provider_name_aliases(provider).iter().copied());
+    if let Some(state) = toggles {
+        let mut explicit = keys.clone().filter_map(|key| state.provider_pacing.get(key)?.mode.as_deref()).peekable();
+        if explicit.peek().is_some() {
+            return explicit.all(|mode| modes.contains(&mode));
+        }
+    }
+    keys.any(|key| status["provider_pacing_modes"][key].as_str().is_some_and(|mode| modes.contains(&mode)))
+}
+
+pub(crate) fn endpoint_is_held(
+    status: &Value,
+    providers: &Value,
+    toggles: Option<&ToggleState>,
+    provider: &str,
+) -> bool {
+    held_with_modes(status, providers, toggles, provider, status)
+}
+
+pub(crate) fn held_with_modes(
+    status: &Value,
+    providers: &Value,
+    toggles: Option<&ToggleState>,
+    provider: &str,
+    effective_modes: &Value,
+) -> bool {
+    let aliases = provider_name_aliases(provider);
+    let has_toggle = toggles.is_some_and(|t| {
+        std::iter::once(provider).chain(aliases.iter().copied())
+            .any(|key| t.provider_pacing.get(key).is_some_and(|p| p.mode.is_some()))
+    });
+    let check_name = |k: &str| {
+        if value_is_hold_mode(&effective_modes["provider_pacing_modes"][k])
+            || (!has_toggle && value_is_hold_mode(&status["provider_pacing_modes"][k]))
+        {
+            return true;
+        }
+        if let Some(meters) = status.get("meters").and_then(Value::as_object)
+            && meters.get(k).is_some_and(|m| {
+                m.get("hold") == Some(&Value::Bool(true))
+                    || (m.get("pacing_mode").is_some_and(value_is_hold_mode)
+                        && !never_hold(effective_modes, toggles, provider))
+            })
+        {
+            return true;
+        }
+        if let Some(map) = providers.as_object()
+            && map.get(k).is_some_and(|p| {
+                p.get("hold") == Some(&Value::Bool(true))
+                    || p.get("pacing_mode").is_some_and(value_is_hold_mode)
+            })
+        {
+            return true;
+        }
+        if let Some(t) = toggles
+            && t.provider_pacing
+                .get(k)
+                .and_then(|p| p.mode.as_deref())
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("hold"))
+        {
+            return true;
+        }
+        false
+    };
+    if aliases.is_empty() {
+        check_name(provider)
+    } else {
+        aliases.iter().any(|k| check_name(k))
+    }
+}
+
+/// Applies explicit `hold` pacing modes (from status, providers, and live toggles) onto a
+/// cloned providers map so [`crate::dispatch_eval::evaluate_at`] skips every held provider
+/// alongside capped, disabled, stale, and limit-reached providers.
+pub(super) fn providers_with_hold_overlay(status: &Value, providers: &Value) -> Value {
+    providers_with_effective_holds(status, providers, None)
+}
+
+#[test]
+fn qwen_hold_disables_all_local_aliases() {
+    let result = providers_with_effective_holds(
+        &serde_json::json!({"provider_pacing_modes":{"qwen4":"hold"}}),
+        &serde_json::json!({}), None,
+    );
+    for alias in provider_name_aliases("qwen4") {
+        assert_eq!(result[*alias]["enabled"], false);
+    }
+}
+
+pub(super) fn providers_with_effective_holds(
+    status: &Value,
+    providers: &Value,
+    toggles: Option<&ToggleState>,
+) -> Value {
+    let mut map = providers.as_object().cloned().unwrap_or_default();
+    for provider in [
+        ProviderKind::Claude,
+        ProviderKind::Codex,
+        ProviderKind::Antigravity,
+        ProviderKind::Bonsai,
+        ProviderKind::Qwen4,
+    ] {
+        if endpoint_is_held(status, providers, toggles, provider.as_str()) {
+            for &alias in provider_aliases(provider) {
+                let entry = map
+                    .entry(alias.to_owned())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("enabled".to_owned(), Value::Bool(false));
+                } else {
+                    let mut obj = Map::new();
+                    obj.insert("enabled".to_owned(), Value::Bool(false));
+                    *entry = Value::Object(obj);
+                }
+            }
+        }
+    }
+    Value::Object(map)
+}
+
+pub(crate) fn apply_pacing_holds_to_policy(
+    policy: &mut AutoRoutePolicy,
+    status: &Value,
+    providers: &Value,
+    toggles: Option<&ToggleState>,
+) {
+    let qwen_held = endpoint_is_held(status, providers, toggles, "qwen4");
+    let bonsai_held = endpoint_is_held(status, providers, toggles, "bonsai");
+    let colab_held = endpoint_is_held(status, providers, toggles, "colab");
+    if qwen_held || bonsai_held {
+        let mut expanded = Vec::new();
+        for item in &policy.allowed_providers {
+            if item == "local" {
+                if !qwen_held {
+                    expanded.push("qwen4".to_owned());
+                }
+                if !bonsai_held {
+                    expanded.push("bonsai".to_owned());
+                }
+            } else if (item == "qwen4" && qwen_held) || (item == "bonsai" && bonsai_held) {
+                continue;
+            } else {
+                expanded.push(item.clone());
+            }
+        }
+        policy.allowed_providers = expanded;
+    }
+    if colab_held {
+        policy.allowed_providers.retain(|p| p != "colab");
+    }
+}
+
+pub(super) fn provider_is_burn_mode(
+    status: &Value,
+    providers: &Value,
+    toggles: Option<&ToggleState>,
+    provider: ProviderKind,
+) -> bool {
+    let aliases = provider_aliases(provider);
+    if let Some(modes) = status.get("provider_pacing_modes").and_then(Value::as_object)
+        && aliases
+            .iter()
+            .any(|k| modes.get(*k).is_some_and(value_is_burn_mode))
+    {
+        return true;
+    }
+    if let Some(meters) = status.get("meters").and_then(Value::as_object)
+        && aliases.iter().any(|k| {
+            meters
+                .get(*k)
+                .is_some_and(|m| m.get("pacing_mode").is_some_and(value_is_burn_mode))
+        })
+    {
+        return true;
+    }
+    if let Some(map) = providers.as_object()
+        && aliases.iter().any(|k| {
+            map.get(*k).is_some_and(|p| {
+                p.get("burn_mode") == Some(&Value::Bool(true))
+                    || p.get("pacing_mode").is_some_and(value_is_burn_mode)
+            })
+        })
+    {
+        return true;
+    }
+    if let Some(t) = toggles
+        && aliases.iter().any(|k| {
+            t.provider_pacing
+                .get(*k)
+                .and_then(|p| p.mode.as_deref())
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("burn"))
+                || t.providers.get(*k).is_some_and(|s| s.burn_mode)
+        })
+    {
+        return true;
+    }
+    false
+}

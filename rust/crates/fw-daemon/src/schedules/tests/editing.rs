@@ -319,6 +319,9 @@ fn compact_schedule_projection_omits_prompt_and_bounds_preview_utf8() {
     let short = store
         .create(
             CreateScheduleRequest {
+                route: Default::default(),
+                actions_mode: Default::default(),
+                backlog_repo: None,
                 core_id: None,
                 name: "Short prompt".into(),
                 prompt: "  check\tqueue\nnow  ".into(),
@@ -327,6 +330,7 @@ fn compact_schedule_projection_omits_prompt_and_bounds_preview_utf8() {
                 },
                 category: Some(ScheduleCategory::Autopilot),
                 execution_mode: ExecutionMode::Direct,
+                use_schedule_provider: false,
                 target_thread_id: None,
                 provider: Some("claude".into()),
                 model: None,
@@ -355,6 +359,9 @@ fn compact_schedule_projection_omits_prompt_and_bounds_preview_utf8() {
     let long = store
         .create(
             CreateScheduleRequest {
+                route: Default::default(),
+                actions_mode: Default::default(),
+                backlog_repo: None,
                 core_id: None,
                 name: "Long unicode prompt".into(),
                 prompt: long_prompt.clone(),
@@ -363,6 +370,7 @@ fn compact_schedule_projection_omits_prompt_and_bounds_preview_utf8() {
                 },
                 category: None,
                 execution_mode: ExecutionMode::Direct,
+                use_schedule_provider: false,
                 target_thread_id: None,
                 provider: None,
                 model: None,

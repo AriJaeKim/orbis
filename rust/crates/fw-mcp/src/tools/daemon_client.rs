@@ -7,6 +7,9 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// Canonical daemon prompt dispatch route (shares the extended prompt timeout).
+pub(super) const WEB_PROMPT_PATH: &str = "/v1/prompt";
+
 pub(super) struct DaemonClient(LocalApiEndpoint);
 
 impl DaemonClient {
@@ -20,7 +23,7 @@ impl DaemonClient {
         route: &str,
         body: Option<&Value>,
     ) -> Result<Value, ToolOutput> {
-        let deadline = if route == "/api/prompt" {
+        let deadline = if route == WEB_PROMPT_PATH {
             Duration::from_secs(3600)
         } else {
             Duration::from_secs(30)
@@ -111,6 +114,16 @@ pub(super) fn id() -> Value {
     json!({"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"})
 }
 
+pub(super) fn client_request_id() -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": super::delegate_tools::MAX_ID_BYTES,
+        "pattern": super::delegate_tools::SAFE_ID_PATTERN,
+        "description": "Optional caller-supplied idempotency key for deduplicating retries."
+    })
+}
+
 pub(super) fn boolean() -> Value {
     json!({"type": "boolean"})
 }
@@ -135,10 +148,27 @@ pub(super) fn validate(descriptor: &Value, args: &Map<String, Value>) -> Result<
             .ok_or_else(|| BadArguments("unknown argument".into()))?;
         let valid = match prop["type"].as_str() {
             Some("string") => value.as_str().is_some_and(|text| {
+                let pattern_ok = match prop["pattern"].as_str() {
+                    None => true,
+                    Some(fw_contract::thread_api::OUTPUT_ID_PATTERN) => {
+                        fw_contract::thread_api::is_valid_thread_output_id(text)
+                    }
+                    Some(super::delegate_tools::SAFE_ID_PATTERN) => {
+                        super::delegate_tools::is_safe_id(text)
+                    }
+                    Some(_) => valid_id(text),
+                };
                 !text.trim().is_empty()
                     && !text.contains('\0')
                     && (text.len() as u64) <= prop["maxLength"].as_u64().unwrap_or(64)
-                    && (prop["pattern"].is_null() || valid_id(text))
+                    && pattern_ok
+            }),
+            Some("array") => value.as_array().is_some_and(|items| {
+                items.len() as u64 <= prop["maxItems"].as_u64().unwrap_or_default()
+                    && items.iter().all(|item| item.as_str().is_some_and(|s| {
+                        !s.trim().is_empty() && !s.chars().any(char::is_control)
+                            && s.len() as u64 <= prop["items"]["maxLength"].as_u64().unwrap_or_default()
+                    }))
             }),
             Some("boolean") => value.is_boolean(),
             Some("integer") => value.as_u64().is_some_and(|n| {
@@ -182,4 +212,14 @@ pub(super) fn select(value: &Value, fields: &[&str]) -> Value {
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_route_uses_canonical_v1_path() {
+        assert_eq!(WEB_PROMPT_PATH, "/v1/prompt");
+    }
 }

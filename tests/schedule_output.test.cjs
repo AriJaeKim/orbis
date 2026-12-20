@@ -1,16 +1,18 @@
-﻿"use strict";
+"use strict";
 const test = require("node:test");
+require("../web/assets/schedule-run.js");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
 const slice = (a,b) => html.slice(html.indexOf(a),html.indexOf(b,html.indexOf(a)));
-const scheduleSource = slice("function scheduleActivity(", "function collectScheduledItems(")
+const scheduleSource = require("./chat_thread_selection.cjs")(html)
+  + slice("function scheduleActivity(", "function collectScheduledItems(")
   + slice("function openScheduleAsThread(", "function collectSubagentEntries(");
 function el(tag, className, textContent) {
   return { tag, className, textContent, dataset:{}, children:[], style:{}, classList:{toggle(){}},
-    append(...items){ this.children.push(...items); }, appendChild(item){ this.append(item); },
+    add(item){ this.append(item); }, append(...items){ this.children.push(...items); }, appendChild(item){ this.append(item); },
     replaceChildren(...items){ this.children=items; }, get options(){ return this.children; },
-    addEventListener(name,fn){ this[name]=fn; }, setAttribute(){}, close(){} };
+    addEventListener(name,fn){ this[name]=fn; }, setAttribute(){}, close(){}, focus(){} };
 }
 const document = { createElement:el, body:el("body") };
 test("schedule detail renders complete replies and preserves collapse data and legacy fallback",async()=>{
@@ -39,6 +41,24 @@ test("schedule detail renders complete replies and preserves collapse data and l
   context.fetchChatList=async()=>{throw Error("legacy daemon");};
   await open("daily","");
   assert.equal(streamEl.children[0].dataset.rawMessage,"old");
+});
+test("queued history stays idle until the same occurrence starts running", () => {
+  const stream = el("div");
+  const {renderScheduleHistory, scheduleRunChanged} = vm.runInNewContext(
+    scheduleSource + ";({renderScheduleHistory, scheduleRunChanged})",
+    {document, window:{}, reattachWorkingTurn(){}}
+  );
+  const queued = {run_number:1, status:"pending", run_status:"queued"};
+  renderScheduleHistory(stream, {run_history:[queued]});
+  const [row] = stream.children;
+  assert.match(row.children[0].textContent, /queued/);
+  assert.equal(row.dataset.rawMessage, "Queued");
+  assert.equal(row.dataset.streaming, "false");
+  const running = {...queued, run_status:"running"};
+  assert.equal(scheduleRunChanged(running, queued), true);
+  renderScheduleHistory(stream, {run_history:[running]});
+  assert.equal(stream.children[0].dataset.streaming, "true");
+  assert.match(stream.children[0].dataset.rawMessage, /Currently running/);
 });
 test("drawer schedules load full artifacts without discarding previews or trusting file paths", async () => {
   const streamEl = el("div"), requests = [];
@@ -87,14 +107,21 @@ test("drawer schedules load full artifacts without discarding previews or trusti
   assert.equal(clipped.children[1].textContent, "start … end");
   assert.match(clipped.children[0].textContent, /clipped at 4 MiB/);
 });
-test("console and delegate labels default to the main thread",()=>{
+test("console and delegate labels use the dedicated thread unless a target is specified",()=>{
   const label=vm.runInNewContext(slice("function fwsOutputLabel(", "function openScheduleActionMenu(")+";fwsOutputLabel");
-  assert.equal(label({execution_mode:"console"}),"main-console");
-  assert.equal(label({execution_mode:"delegate",target_thread_id:""}),"Delegate \u00b7 main-console");
+  assert.equal(label({execution_mode:"console"}),"Dedicated thread");
+  assert.equal(label({execution_mode:"console",target_thread_id:"main-console"}),"Dedicated thread");
+  assert.equal(label({execution_mode:"delegate",target_thread_id:""}),"Delegate \u00b7 Dedicated thread");
+  assert.equal(label({execution_mode:"delegate",target_thread_id:"team"}),"Delegate \u00b7 team");
+  assert.equal(label({route:"work_thread",execution_mode:"console"}),"Dedicated Work Thread");
+  assert.equal(label({route:"backlog",backlog_repo:"owner/repo"}),"Backlog \u00b7 owner/repo");
 });
-test("native schedule editor sends console defaults and round-trips all modes",async()=>{
+test("native schedule editor defaults new schedules to a work thread and round-trips all modes",async()=>{
   const fields={}, calls=[];
-  const ctx={document,el,$:()=>null,TextEncoder,clearTimeout(){},setTimeout(){},fwsBtn:()=>el("button"),
+  const catalog = { bonsai: ["bonsai-27b", "qwen4-35b"], ollama: ["qwen4-35b"], codex: ["gpt-6.3-astra"] };
+  const window = { fwScheduleModels: provider =>
+    new Map([["", "Auto"], ...(catalog[provider] || []).map(id => [id, id])]) };
+  const ctx={document,el,window,Option:function(text,value){return {...el("option","",text),value};},$:()=>null,TextEncoder,clearTimeout(){},setTimeout(){},fwsBtn:()=>el("button"),
     fwsField:(label,input)=>fields[label]=input,fwsToast(){},fwsRefresh(){},fwsEnabled:s=>s.status==="active",
     fwsCall:(...args)=>calls.push(args),FWS:{presets:[],providers:["auto","bonsai","ollama","codex"],providerLabels:{},units:[["hours",3600]],promptMaxBytes:8192}};
   const dialog=vm.runInNewContext(slice("function fwsBuildDialog()", "function fwsOpenDialog(")+";fwsBuildDialog()",ctx);
@@ -106,9 +133,27 @@ test("native schedule editor sends console defaults and round-trips all modes",a
   await submit();
   assert.equal(calls[0][0],"POST");
   assert.equal(calls[0][2].execution_mode,"console");
-  assert.equal(calls[0][2].target_thread_id,"main-console");
+  assert.equal(calls[0][2].route,"work_thread");
+  assert.equal("target_thread_id" in calls[0][2],false);
   assert.equal(calls[0][2].cadence.interval_secs,3600);
-  dialog.fwsLoad({...calls[0][2],id:"daily",execution_mode:"delegate",target_thread_id:"team"});
+  assert.equal(calls[0][2].use_schedule_provider,undefined);
+  const route=fields.Route;
+  mode.value="direct";
+  await submit();
+  assert.equal(calls.length,1); // A work thread needs Console or Delegate.
+  route.value="backlog"; route.change();
+  await submit();
+  assert.equal(calls.length,1); // Backlog needs a repo.
+  fields["Backlog Repo"].value=" owner/repo ";
+  await submit();
+  assert.equal(calls[1][2].route,"backlog");
+  assert.equal(calls[1][2].backlog_repo,"owner/repo");
+  assert.equal("target_thread_id" in calls[1][2],false);
+  calls.length=1;
+  // Schedules saved before routes existed load as the legacy thread route.
+  const {route:_omit,...legacy}=calls[0][2];
+  dialog.fwsLoad({...legacy,id:"daily",execution_mode:"delegate",target_thread_id:"team"});
+  assert.equal(route.value,"thread");
   assert.equal(mode.value,"delegate");
   const provider=fields.Provider;
   const choices=()=>provider.options.filter(o=>!o.hidden && !o.disabled).map(o=>o.value);
@@ -125,7 +170,46 @@ test("native schedule editor sends console defaults and round-trips all modes",a
   assert.equal(calls[1][0],"PATCH");
   assert.equal(calls[1][1],"/daily");
   assert.equal(calls[1][2].execution_mode,"direct");
+  assert.equal(calls[1][2].route,"thread");
   assert.equal(calls[1][2].target_thread_id,"another");
+
+  dialog.fwsLoad({...calls[0][2],id:"daily",provider:"codex",model:"gpt-6.3-astra",use_schedule_provider:true});
+  const pin = dialog.children[0].children.find(node =>
+    node.children.some(child => child.textContent === "Use the schedule's provider and model")).children[0];
+  assert.equal(pin.checked,true);
+  assert.equal(provider.disabled,false);
+  await submit();
+  assert.equal(calls[2][2].use_schedule_provider,true);
+  assert.equal(calls[2][2].model,"gpt-6.3-astra");
+  let focused=false;
+  provider.focus=()=>{ focused=true; };
+  provider.value="auto";
+  await submit();
+  assert.equal(calls.length,3);
+  assert.equal(focused,true);
+  pin.checked=false; pin.change();
+  assert.equal(provider.disabled,true);
+  await submit();
+  assert.equal(calls[3][2].use_schedule_provider,false);
+  const bonsai = {...calls[0][2],id:"daily",provider:"bonsai",model:"Qwen4-custom"};
+  dialog.fwsLoad({...bonsai,use_schedule_provider:true});
+  const models = () => fields.Model.options.map(o=>o.value);
+  assert.deepEqual(models(),["","bonsai-27b"]);
+  assert.equal(fields.Model.value,"");
+  dialog.fwsLoad(bonsai);
+  assert.ok(models().includes("Qwen4-custom"));
+  pin.checked=true; pin.change();
+  assert.deepEqual(models(),["","bonsai-27b"]);
+  provider.value="ollama"; provider.change();
+  assert.ok(models().includes("qwen4-35b"));
+  provider.value="bonsai"; provider.change();
+  assert.deepEqual(models(),["","bonsai-27b"]);
+  for (const stale of ["auto","codex"]) {
+    dialog.fwsLoad({...calls[0][2],id:"daily",provider:stale,model:"old"});
+    await submit();
+    const patch=calls.at(-1)[2];
+    for (const key of ["provider","model","use_schedule_provider"]) assert.equal(key in patch,false);
+  }
 });
 
 test("custom schedules filter Delegate providers and keep rejected edits open", async () => {
@@ -162,7 +246,7 @@ test("custom schedules filter Delegate providers and keep rejected edits open", 
 test("Schedules opens the linked chat while retaining separate menu and keyboard controls", () => {
   const opened = [], menus = [];
   const ctx = {
-    FWX_W4_DEMO:false, window:{__fwLoadChatThread:(...args)=>opened.push(args)},
+    ScheduleRun, FWX_W4_DEMO:false, window:{__fwLoadChatThread:(...args)=>opened.push(args)},
     fwsBtn:(_label,_cls,click)=>({click}), openScheduleActionMenu:(kind, item)=>menus.push([kind,item])
   };
   const wire = vm.runInNewContext(slice("function wireScheduleRow(", "function openScheduleActionMenu(")+"wireScheduleRow",ctx);
@@ -170,7 +254,7 @@ test("Schedules opens the linked chat while retaining separate menu and keyboard
   for (const [kind, item] of [["fw",native],["t3",t3]]) {
     const row = el("div"), right = el("div");
     wire(row, right, kind, item, "Task");
-    right.children[0].click({stopPropagation(){}});
+    right.children.at(-1).click({stopPropagation(){}});
     row.keydown({target:right.children[0], key:"Enter"});
     row.keydown({target:row, key:"Enter", preventDefault(){}});
     assert.equal(row.dataset.runSchedule, kind === "fw" ? native.id : undefined);
@@ -184,13 +268,14 @@ test("Schedules opens the linked chat while retaining separate menu and keyboard
 test("Fleet keeps full native and T3 names, destinations and run summaries", () => {
   const name = "????".repeat(60), output = "destination".repeat(40), summary = (name + "\n").repeat(6);
   const list = el("div");
-  const context = { el, document, CFG:{schedMax:10}, T3S:{}, FWX_W4_DEMO:true,
+  const context = { el, document, ScheduleRun, idle:false, CFG:{schedMax:10}, T3S:{}, FWX_W4_DEMO:true,
     $:()=>({querySelector:sel=>sel.endsWith("list") ? list : el("span")}),
     t3SchedLabel:()=>"daily", fwsCadenceLabel:()=>"daily", fwsOutputLabel:s=>s.output_thread,
     fwsEnabled:()=>false, fwsIsoFrom:()=>null, FWS:{nameMax:96} };
   vm.runInNewContext(slice("function wireScheduleRow(", "function openScheduleActionMenu("), Object.assign(context, { fwsBtn: el }));
   const render = vm.runInNewContext(slice("function renderSched(st,", "function t3LocalInput(")+"renderSched",context);
   render({items:[{task_id:"t3",title:name,output_thread:output}]});
+  vm.runInNewContext(slice("function fwsStatus(s)", "async function fwsRun("), context);
   const native = vm.runInNewContext(slice("const renderRow = (s) =>", "const validItems = items.filter")+"renderRow",context);
   for (const row of [list.children[0],native({id:"fw",name,output_thread:output})]) {
     const [title,sub] = row.children[0].children;
@@ -199,8 +284,8 @@ test("Fleet keeps full native and T3 names, destinations and run summaries", () 
   }
   for (const isFw of [true,false]) {
     const wrap = el("div");
-    vm.runInNewContext(slice("const summaryText = isFw", 'const acts = el("div", "fws-menu-actions"'),
-      { el, wrap, isFw, item:isFw ? {last_run_summary:summary} : {last_run_error:summary} });
+    vm.runInNewContext(slice("const failed = stv[1]", 'const acts = el("div", "fws-menu-actions"'),
+      { el, wrap, isFw, stv:["", "PAUSED"], item:isFw ? {last_run_summary:summary} : {last_run_error:summary} });
     assert.equal(wrap.children[0].textContent,summary);
   }
 });
@@ -214,7 +299,7 @@ test("orchestrator disclosure follows the thread action and toggles only the rep
   action.append(body);
   body.closest = () => null;
   row.querySelector = () => body;
-  const stream = { querySelectorAll: () => [row] };
+  const stream = { querySelector: () => null, querySelectorAll: () => [row] };
   const doc = { createElement: el, getElementById: id => id === "orchStream" ? stream : toolbar };
   vm.runInNewContext(slice('<script id="orchReplyDisclosure">', '</script>').replace(/^[^>]*>/, ""), {
     document: doc, window: {}, MutationObserver: class { observe() {} }
@@ -229,4 +314,11 @@ test("orchestrator disclosure follows the thread action and toggles only the rep
   assert.equal(action.hidden, false);
   toggle.click();
   assert.equal(body.hidden, false);
+});
+
+test("hidden schedule editor fields stay hidden despite the flex layout", () => {
+  const css = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/assets/styles/wave4-layout.css"), "utf8");
+  assert.match(css, /\.fws-field\s*\{[^}]*display:\s*flex/);
+  assert.match(css, /\.fws-field\[hidden\]\s*\{\s*display:\s*none;?\s*\}/);
+  assert.ok(css.indexOf(".fws-field[hidden]") > css.indexOf(".fws-field {"), "hidden rule must follow the flex rule");
 });

@@ -1,0 +1,451 @@
+/* ── Reduced-Motion Static Orbital / Step Fallback ──────────────────────── */
+
+.fw-oto-static-view {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  min-height: var(--oto-viewport-h);
+}
+
+.fw-oto-static-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--oto-ink-3);
+}
+
+.fw-oto-static-diagram {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 10px;
+}
+
+.fw-oto-static-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--oto-radius-md);
+  border: 1px solid var(--oto-border);
+  background: color-mix(in srgb, var(--oto-surface) 88%, transparent);
+  color: var(--oto-ink);
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.fw-oto-static-card:hover {
+  border-color: var(--oto-border-strong);
+}
+
+.fw-oto-static-card:focus-visible {
+  outline: 2px solid var(--oto-accent);
+  outline-offset: 2px;
+}
+
+.fw-oto-static-card[data-status="active"] {
+  border-color: var(--oto-accent);
+  background: var(--oto-accent-soft);
+}
+
+.fw-oto-static-card[data-status="completed"] {
+  border-color: color-mix(in srgb, var(--oto-ok) 45%, transparent);
+}
+
+.fw-oto-static-card[data-status="needs_input"],
+.fw-oto-static-card[data-status="pending_connection"] {
+  border-color: color-mix(in srgb, var(--oto-amber) 55%, transparent);
+  background: color-mix(in srgb, var(--oto-amber-soft) 55%, var(--oto-surface));
+}
+
+.fw-oto-static-card[data-status="failed"] {
+  border-color: color-mix(in srgb, var(--oto-danger) 55%, transparent);
+}
+
+.fw-oto-static-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 6px;
+}
+
+.fw-oto-static-card-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--oto-ink);
+}
+
+.fw-oto-static-card-meta {
+  font-family: var(--oto-font-mono);
+  font-size: 10.5px;
+  color: var(--oto-ink-3);
+  width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fw-oto-static-sats {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fw-oto-static-sats-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--oto-ink-2);
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.fw-oto-static-sat-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* ── Console / Raw Trace View ───────────────────────────────────────────── */
+
+.fw-oto-console-view {
+  display: flex;
+  flex-direction: column;
+  height: var(--oto-viewport-h);
+  background: color-mix(in srgb, var(--oto-bg) 92%, var(--oto-surface) 8%);
+}
+
+.fw-oto-console-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--oto-border);
+  background: color-mix(in srgb, var(--oto-surface) 64%, transparent);
+}
+
+.fw-oto-console-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--oto-font-mono);
+  font-size: 11px;
+  color: var(--oto-ink-2);
+}
+
+.fw-oto-console-list {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-family: var(--oto-font-mono);
+  font-size: 11.5px;
+}
+
+.fw-oto-console-row {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--oto-radius-sm);
+  border: 1px solid color-mix(in srgb, var(--oto-ink) 8%, transparent);
+  background: color-mix(in srgb, var(--oto-surface) 64%, transparent);
+}
+
+.fw-oto-console-ts {
+  color: var(--oto-ink-3);
+  font-size: 10.5px;
+}
+
+.fw-oto-console-kind {
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  background: var(--oto-accent-soft);
+  color: var(--oto-accent);
+}
+
+.fw-oto-console-kind[data-status="completed"] {
+  background: var(--oto-ok-soft);
+  color: var(--oto-ok);
+}
+
+.fw-oto-console-kind[data-status="needs_input"],
+.fw-oto-console-kind[data-status="pending_connection"] {
+  background: var(--oto-amber-soft);
+  color: var(--oto-amber);
+}
+
+.fw-oto-console-kind[data-status="failed"] {
+  background: var(--oto-danger-soft);
+  color: var(--oto-danger);
+}
+
+.fw-oto-console-msg {
+  color: var(--oto-ink);
+  word-break: break-word;
+  line-height: 1.4;
+}
+
+.fw-oto-console-detail {
+  display: block;
+  margin-top: 2px;
+  color: var(--oto-ink-2);
+  font-size: 11px;
+}
+
+.fw-oto-console-empty {
+  margin: auto;
+  padding: 20px;
+  text-align: center;
+  color: var(--oto-ink-3);
+  font-family: var(--oto-font-sans);
+  font-size: 12.5px;
+}
+
+/* ── Glass Drill-Down Inspector Card ────────────────────────────────────── */
+
+.fw-oto-inspector {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 5;
+  width: min(332px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--oto-radius-md);
+  border: 1px solid color-mix(in srgb, var(--oto-accent) 32%, var(--oto-border));
+  background: color-mix(in srgb, var(--oto-surface) 88%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: 0 16px 40px color-mix(in srgb, var(--oto-bg) 78%, transparent);
+  overflow-y: auto;
+}
+
+.fw-oto-inspector-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.fw-oto-inspector-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.fw-oto-inspector-icon-wrap {
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--oto-accent-soft);
+  color: var(--oto-accent);
+  border: 1px solid var(--oto-border-strong);
+}
+
+.fw-oto-inspector-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--oto-ink);
+  line-height: 1.25;
+}
+
+.fw-oto-inspector-kind {
+  font-size: 11px;
+  color: var(--oto-ink-3);
+}
+
+.fw-oto-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--oto-radius-pill);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid var(--oto-border);
+  background: color-mix(in srgb, var(--oto-surface-2) 80%, transparent);
+  color: var(--oto-ink-2);
+  align-self: flex-start;
+}
+
+.fw-oto-status-pill[data-status="active"] {
+  background: var(--oto-accent-soft);
+  border-color: var(--oto-border-strong);
+  color: var(--oto-accent);
+}
+
+.fw-oto-status-pill[data-status="completed"] {
+  background: var(--oto-ok-soft);
+  border-color: color-mix(in srgb, var(--oto-ok) 44%, transparent);
+  color: var(--oto-ok);
+}
+
+.fw-oto-status-pill[data-status="needs_input"],
+.fw-oto-status-pill[data-status="pending_connection"] {
+  background: var(--oto-amber-soft);
+  border-color: color-mix(in srgb, var(--oto-amber) 48%, transparent);
+  color: var(--oto-amber);
+}
+
+.fw-oto-status-pill[data-status="failed"] {
+  background: var(--oto-danger-soft);
+  border-color: color-mix(in srgb, var(--oto-danger) 48%, transparent);
+  color: var(--oto-danger);
+}
+
+.fw-oto-inspector-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.fw-oto-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 8px;
+  border-radius: var(--oto-radius-sm);
+  border: 1px solid var(--oto-border);
+  background: color-mix(in srgb, var(--oto-bg) 52%, transparent);
+  min-width: 0;
+}
+
+.fw-oto-kv-label {
+  font-size: 10px;
+  color: var(--oto-ink-3);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.fw-oto-kv-val {
+  font-family: var(--oto-font-mono);
+  font-size: 11px;
+  color: var(--oto-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fw-oto-snippet-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fw-oto-snippet-label {
+  font-size: 10px;
+  color: var(--oto-ink-3);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.fw-oto-snippet {
+  margin: 0;
+  padding: 8px 9px;
+  border-radius: var(--oto-radius-sm);
+  border: 1px solid var(--oto-border);
+  background: color-mix(in srgb, var(--oto-bg) 68%, transparent);
+  color: var(--oto-ink-2);
+  font-family: var(--oto-font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 112px;
+  overflow-y: auto;
+}
+
+.fw-oto-inspector-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* ── Animations & Reduced Motion ────────────────────────────────────────── */
+
+@keyframes fw-oto-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.18);
+    opacity: 0.72;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fw-oto-beacon,
+  .fw-oto-btn,
+  .fw-oto-stage-pill {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* ── Mobile-First Responsive Adjustments ────────────────────────────────── */
+
+@media (max-width: 640px) {
+  .fw-oto-root {
+    --oto-viewport-h: 320px;
+    border-radius: 14px;
+  }
+
+  .fw-oto-header {
+    padding: 9px 10px;
+    gap: 8px;
+  }
+
+  .fw-oto-controls {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .fw-oto-btn {
+    min-height: 34px;
+    padding: 6px 10px;
+  }
+
+  .fw-oto-btn--icon {
+    min-width: 34px;
+    min-height: 34px;
+  }
+
+  .fw-oto-inspector {
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+    width: auto;
+    max-height: 68%;
+  }
+
+  .fw-oto-console-row {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+}
