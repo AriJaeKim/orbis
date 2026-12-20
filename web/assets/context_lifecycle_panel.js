@@ -158,8 +158,9 @@
       profileForm.append(fieldRows[name].label);
     }
     const triggerSelect = makeSelect("auto_clear_trigger", CLEAR_TRIGGERS);
-    const idleInput = makeInput({type: "number", name: "auto_clear_idle_minutes", min: "1", placeholder: "Idle minutes", hidden: true});
-    triggerSelect.addEventListener("change", () => { dirtyProfile.add("auto_clear_trigger"); idleInput.hidden = triggerSelect.value !== "after_idle_minutes"; });
+    const idleInput = makeInput({type: "number", name: "auto_clear_idle_minutes", min: "1", placeholder: "Idle minutes", hidden: true, disabled: true});
+    const syncIdleInput = (panelDisabled = false) => { const hide = triggerSelect.value !== "after_idle_minutes"; idleInput.hidden = hide; idleInput.disabled = panelDisabled || hide; };
+    triggerSelect.addEventListener("change", () => { dirtyProfile.add("auto_clear_trigger"); syncIdleInput(); });
     fieldRows.auto_clear_trigger = fieldWrap("Auto-clear trigger", triggerSelect, "auto_clear_trigger");
     const customPathInput = makeInput({name: "custom_bookmark_md_path", placeholder: "Absolute .md path (blank to inherit)"});
     fieldRows.custom_bookmark_md_path = fieldWrap("Custom bookmark .md path", customPathInput, "custom_bookmark_md_path");
@@ -260,9 +261,10 @@
     }
     function setControlsDisabled(disabled) {
       for (const ctrl of [
-        ...Object.values(fieldRows).map(r => r.control), idleInput, saveProfileBtn, resetBtn,
+        ...Object.values(fieldRows).map(r => r.control), saveProfileBtn, resetBtn,
         bookmarkSummary, bookmarkGoals, bookmarkNext, saveBookmarkBtn, restoreShaInput, restoreBtn,
       ]) ctrl.disabled = disabled;
+      syncIdleInput(disabled);
       if (disabled) clearBtn.disabled = clearLastMsg.disabled = clearHandoff.disabled = true;
       else updateClearAvailability();
     }
@@ -325,7 +327,7 @@
         const trig = decodeTrigger(overrides.auto_clear_trigger);
         triggerSelect.value = trig.mode;
         idleInput.value = trig.minutes;
-        idleInput.hidden = trig.mode !== "after_idle_minutes";
+        syncIdleInput();
       }
       if (!keep("custom_bookmark_md_path")) customPathInput.value = overrides.custom_bookmark_md_path || "";
       for (const [name, row] of Object.entries(fieldRows)) {

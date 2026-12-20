@@ -5968,6 +5968,12 @@
               }
             ]
           },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "recent_outputs": {
             "items": {
               "$ref": "#/components/schemas/T3RecentOutput"

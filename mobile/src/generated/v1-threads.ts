@@ -150,6 +150,7 @@ export type T3ThreadSummary = {
   preview: string | null;
   project: string | null;
   project_id: string | null;
+  provider?: string | null;
   recent_outputs: Array<T3RecentOutput>;
   source: "t3";
   starred?: boolean | null;

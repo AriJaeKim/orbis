@@ -258,12 +258,8 @@
     }
 
     function renderRecipients() {
-      recipientMap.clear();
-      const prev = recipientSelect.value;
-      recipientSelect.replaceChildren();
-      const blank = el("option", "-- Select recipient --");
-      blank.value = "";
-      recipientSelect.append(blank);
+      recipientMap.clear(); const prev = recipientSelect.value; recipientSelect.replaceChildren();
+      const blank = el("option", "-- Select recipient --"); blank.value = ""; recipientSelect.append(blank);
       for (const entry of recipients) {
         const seen = recipientMap.get(entry.address);
         recipientMap.set(entry.address, seen ? {
@@ -272,16 +268,26 @@
       }
       for (const entry of recipientMap.values()) {
         const claude = isClaudeRecipient(entry), opt = el("option", entry.label + (claude ? " [Claude-bound]" : ""));
-        opt.value = entry.address;
-        opt.dataset.claudeBound = claude ? "true" : "false";
-        recipientSelect.append(opt);
+        opt.value = entry.address; opt.dataset.claudeBound = claude ? "true" : "false"; recipientSelect.append(opt);
       }
       if (prev && recipientMap.has(prev)) recipientSelect.value = prev;
       syncRecipientRestrictions();
     }
 
+    function syncRenderedPayloads(forceWithhold) {
+      const withhold = forceWithhold || isClaudeBoundView();
+      for (const li of inboxList.children) {
+        const msg = messageById.get(li.dataset.msgId), p = li.children[2];
+        if (msg && msg.ml_tainted !== false && p) {
+          p.textContent = withhold ? "[ML-tainted payload withheld in Claude-bound view]"
+            : (msg.subject || "(no subject)") + " — " + (msg.body || "");
+        }
+      }
+    }
+
     async function loadDirectory() {
       const dirGen = viewGen, activeAtStart = currentActiveThreadId(), list = [];
+      directoryVerified = false; syncRenderedPayloads(true);
       const [threadsRes, t3Res, delRes, profileRes] = await Promise.all([
         request(V1_ROUTES.getThreads + "?view=summary").catch(() => null),
         request(V1_ROUTES.getIntegrationsT3Threads).catch(() => null),
@@ -313,13 +319,13 @@
       }
       for (const t of Array.isArray(t3Res?.threads) ? t3Res.threads : []) addEntry(t, "t3:");
       for (const d of Array.isArray(delItems) ? delItems : []) addEntry(d ? {...d, title: ""} : d, "delegate:");
-      senderMlExcluded = nextSenderExcluded; recipients = list; renderRecipients(); directoryVerified = verified;
+      senderMlExcluded = nextSenderExcluded; recipients = list; renderRecipients(); directoryVerified = verified; syncRenderedPayloads(false);
       return true;
     }
 
     function renderMessageRow(msg) {
       messageById.set(msg.id, msg);
-      const li = el("li");
+      const li = el("li"); li.dataset.msgId = msg.id;
       const tainted = msg.ml_tainted !== false;
       const claudeView = isClaudeBoundView();
       const withheld = tainted && claudeView;
@@ -415,7 +421,7 @@
           }
           break;
         } while (true);
-      } catch (err) { invalidateInbox(null, false); syncReplyTaint(); throw err; }
+      } catch (err) { invalidateInbox("Mailbox load failed; reload mailbox messages.", false); syncReplyTaint(); throw err; }
       if (reconcile) { inboxList.replaceChildren(); messageById.clear(); }
       for (const msg of collected) if (!messageById.has(msg.id)) inboxList.append(renderMessageRow(msg));
       cursor = data.next_since; lastDiscarded = Number(data.discarded_through) || 0; lastLatest = Number(data.latest_sequence) || 0;

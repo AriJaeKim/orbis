@@ -310,6 +310,7 @@ pub struct T3ThreadSummary {
     pub project: Nullable<String>,
     pub project_id: Nullable<String>,
     pub status: String,
+    pub provider: Option<String>,
     pub model: Nullable<String>,
     pub updated_at: T3Timestamp,
     pub subagents_count: usize,

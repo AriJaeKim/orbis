@@ -922,21 +922,17 @@ test("restarts refresh on eviction, reconciles unchanged watermark, fails closed
   }, {activeThreadId: "orbis:codex-main"});
   const ml = panel.findAll(n => n.name === "ml_tainted")[0], sel = panel.findAll(n => n.name === "recipient_select")[0];
   await panel.refresh(); await panel.findAll(n => n.textContent === "Reply")[0].click();
-  await panel.findAll(n => n.textContent.startsWith("Load next"))[0].click();
-  assert.equal(ml.checked, false); assert.equal(sel.value, "orbis:claude-main");
+  await panel.findAll(n => n.textContent.startsWith("Load next"))[0].click(); assert.equal(ml.checked, false); assert.equal(sel.value, "orbis:claude-main");
   phase = "mid_same_wm"; await panel.refresh(); assert.equal(ml.checked, true); assert.equal(sel.value, "");
-  ml.checked = false; phase = "reconcile_retained"; await panel.refresh();
-  await panel.findAll(n => n.textContent === "Reply")[0].click();
+  ml.checked = false; phase = "reconcile_retained"; await panel.refresh(); await panel.findAll(n => n.textContent === "Reply")[0].click();
   assert.equal(ml.checked, false); assert.equal(sel.value, "orbis:claude-main");
   phase = "mid_evict"; await panel.refresh(); assert.equal(page1Calls, 2); assert.equal(ml.checked, true); assert.equal(sel.value, "");
   phase = "drift_cap"; await assert.rejects(() => panel.refresh(), /Mailbox changed during reconciliation/);
-  ml.checked = false; phase = "init"; await panel.refresh();
-  await panel.findAll(n => n.textContent === "Reply")[0].click(); failSince0 = true;
+  ml.checked = false; phase = "init"; await panel.refresh(); await panel.findAll(n => n.textContent === "Reply")[0].click(); failSince0 = true;
   await panel.findAll(n => n.textContent.startsWith("Load next"))[0].click(); assert.equal(ml.checked, true); assert.equal(sel.value, "");
   failSince0 = false; phase = "empty_ml"; panel.window.__fwActiveChatThreadId = ""; await panel.refresh();
   assert.equal(panel.findAll(n => n.textContent && n.textContent.includes("Hidden New Chat secret")).length, 0);
 });
-
 test("enforces active namespace, fails closed on numeric directory ID, and retries reply-recheck drift", async () => {
   const p1 = await openMailbox((path) => dirStub(path, {delegates: [{id: "shared-id", provider: "codex", model: "gpt-6.3-astra"}]})
     || (path.startsWith("/v1/messages?") ? mlMsgPage("m-ns", "delegate:shared-id", "Delegate-only secret") : null), {activeThreadId: "shared-id"});
@@ -958,11 +954,9 @@ test("enforces active namespace, fails closed on numeric directory ID, and retri
     return {messages: slice, next_since: next, has_more: msgs.some(m => m.seq > next), discarded_through: disc, latest_sequence: latest};
   })() : null), {activeThreadId: "orbis:codex-main"});
   await p3.refresh(); await p3.findAll(n => n.textContent === "Reply")[0].click();
-  await p3.findAll(n => n.textContent.startsWith("Load next"))[0].click();
-  assert.equal(p3.findAll(n => n.tag === "li").length, 64); assert.equal(p3.findAll(n => n.name === "ml_tainted")[0].checked, true);
-  assert.ok(p3.findAll(n => n.textContent?.includes("#65 m-65")).length >= 1);
+  await p3.findAll(n => n.textContent.startsWith("Load next"))[0].click(); assert.equal(p3.findAll(n => n.tag === "li").length, 64);
+  assert.equal(p3.findAll(n => n.name === "ml_tainted")[0].checked, true); assert.ok(p3.findAll(n => n.textContent?.includes("#65 m-65")).length >= 1);
 });
-
 test("fails closed on malformed dir, re-verifies filter/next, detects seq reset, and recovers after 503", async () => {
   const ok = {id: "codex-main", provider: "codex", model: "gpt-6.3-astra"};
   for (const bad of [[ok, {id: null}], [ok, {}], [ok, {id: "   "}], [ok, {id: null, source: "t3"}], 123]) {
@@ -973,14 +967,18 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
     broken = true; await p.refresh(); assert.equal(p.findAll(n => n.textContent?.includes("BadDir secret")).length, 0);
   }
   for (const viaFilter of [false, true]) {
-    let flipped = false;
-    const pf = await openMailbox((path) => dirStub(path, {threads: [flipped ? {id: "codex-main", provider: "claude", model: "claude-opus-5-5"} : ok]})
-      || (path.startsWith("/v1/messages?") ? {...mlMsgPage("m-f", "orbis:codex-main", "Rebind secret"), has_more: true} : null), {activeThreadId: "orbis:codex-main"});
+    let flipped = false, rel = null;
+    const pf = await openMailbox((path) => (flipped && path.includes("/profile")
+      ? new Promise(r => { rel = () => r({bindings: {ml_claude_excluded: false}}); })
+      : dirStub(path, {threads: [flipped ? {id: "codex-main", provider: "claude", model: "claude-opus-5-5"} : ok]})
+        || (path.startsWith("/v1/messages?") ? {...mlMsgPage("m-f", "orbis:codex-main", "Rebind secret"), has_more: true} : null)),
+    {activeThreadId: "orbis:codex-main"});
     await pf.refresh(); assert.equal(pf.findAll(n => n.textContent?.includes("Rebind secret")).length, 1);
     flipped = true;
-    if (viaFilter) { pf.forms[0].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r)); }
-    else { await pf.findAll(n => n.textContent.startsWith("Load next"))[0].click(); }
-    assert.equal(pf.findAll(n => n.textContent?.includes("Rebind secret")).length, 0);
+    const pend = viaFilter ? (pf.forms[0].listeners.submit({preventDefault() {}}), new Promise(r => setImmediate(r)))
+      : pf.findAll(n => n.textContent.startsWith("Load next"))[0].click();
+    await Promise.resolve(); assert.equal(pf.findAll(n => n.textContent?.includes("Rebind secret")).length, 0);
+    rel?.(); await pend; assert.equal(pf.findAll(n => n.textContent?.includes("Rebind secret")).length, 0);
   }
   let reset = false, msgs = Array.from({length: 64}, (_, i) => cleanMsg(i + 1)), mode = "fail503";
   const pr = await openMailbox((path) => dirStub(path, {threads: twoThreads}) || (path.startsWith("/v1/messages?") ? (() => {
@@ -990,9 +988,11 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
     const sl = msgs.filter(m => m.seq > since).slice(0, lim), nxt = sl.length ? sl[sl.length - 1].seq : since;
     return {messages: sl, next_since: nxt, has_more: msgs.some(m => m.seq > nxt), discarded_through: 0, latest_sequence: msgs.length};
   })() : null), {activeThreadId: "orbis:codex-main"});
-  await pr.refresh(); await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click(); assert.equal(pr.findAll(n => n.tag === "li").length, 0);
+  await pr.refresh(); await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click();
+  assert.equal(pr.findAll(n => n.tag === "li").length, 0); assert.equal(pr.findAll(n => n.textContent?.includes("Read through seq")).length, 0);
   await pr.refresh(); await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click();
   await pr.findAll(n => n.textContent === "Reply")[0].click(); assert.equal(pr.findAll(n => n.name === "ml_tainted")[0].checked, false);
-  pr.findAll(n => n.name === "reply_to")[0].value = ""; mode = "reset"; await pr.refresh();
-  await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click(); assert.equal(pr.findAll(n => n.tag === "li").length, 0);
+  pr.findAll(n => n.name === "reply_to")[0].value = ""; pr.forms[0].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.equal(pr.findAll(n => n.tag === "li").length, 50); mode = "reset";
+  await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click(); assert.equal(reset, true); assert.equal(pr.findAll(n => n.tag === "li").length, 0);
 });

@@ -745,6 +745,12 @@ test("default lifecycle evaluator submits supported codex/gpt-6.3-astra payload"
     const inp = panel.findAll(n => n.type === "number" && n.name === name)[0];
     assert.deepEqual([inp?.min, inp?.max], pair, name);
   }
+  const trigSel = panel.findAll(n => n.tag === "select" && n.name === "auto_clear_trigger")[0];
+  const idleInp = panel.findAll(n => n.name === "auto_clear_idle_minutes")[0];
+  assert.equal(idleInp.disabled, true);
+  trigSel.value = "after_idle_minutes"; trigSel.listeners.change(); assert.equal(idleInp.disabled, false);
+  idleInp.value = "0"; trigSel.value = "manual"; trigSel.listeners.change();
+  assert.equal(idleInp.hidden, true); assert.equal(idleInp.disabled, true);
   // Editing keyInput without reloading must block evaluation against the stale thread
   evalPayload = null;
   panel.findAll(n => n.tag === "input" && n.value === "orbis:thr-eval")[0].value = "orbis:thr-other";
