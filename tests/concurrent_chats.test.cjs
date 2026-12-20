@@ -250,7 +250,7 @@ test("the main console keeps its own turn alongside chat threads", () => {
 
 test("the daemon still rejects a second prompt on the same thread", () => {
   const routes = require("node:fs").readFileSync(
-    require("node:path").join(__dirname, "../rust/crates/fw-daemon/src/web_host_routes.rs"), "utf8");
+    require("node:path").join(__dirname, "../rust/crates/fw-daemon/src/web_host_routes/prompt_api.rs"), "utf8");
   assert.match(routes, /thread_prompt_already_running/);
 });
 

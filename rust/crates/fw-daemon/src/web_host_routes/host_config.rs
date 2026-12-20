@@ -74,6 +74,8 @@ impl WebHostConfig {
         let signal = Arc::new(AtomicU8::new(PROMPT_RUNNING));
         self.active_prompt_count.fetch_add(1, Ordering::Release);
         entry.insert(ThreadPromptState {
+            client_request_id: None,
+            prompt_id: None,
             signal: Arc::clone(&signal),
             recorded: false,
         });
@@ -175,7 +177,7 @@ impl WebHostConfig {
         Ok(())
     }
 
-    pub(crate) fn interrupt_thread_prompt(&self, id: &str) -> Response {
+    pub(crate) fn interrupt_thread_prompt(&self, id: &str, expected_prompt_id: Option<&str>) -> Response {
         let mut active = self
             .active_thread_prompts
             .lock()
@@ -183,6 +185,11 @@ impl WebHostConfig {
         let Some(state) = active.get_mut(id) else {
             return error(409, "no_active_thread_prompt");
         };
+        // Check the accepted identity while holding the same lock that protects
+        // cancellation. A replacement turn cannot slip between lookup and signal.
+        if expected_prompt_id.is_some_and(|expected| state.prompt_id.as_deref() != Some(expected)) {
+            return error(409, "interrupt_turn_mismatch");
+        }
         if state.signal.load(Ordering::Acquire) == PROMPT_FINISHING {
             return error(409, "no_active_thread_prompt");
         }
@@ -229,6 +236,7 @@ impl WebHostConfig {
     pub fn new() -> Self {
         Self {
             demo_mode: false,
+            bundled_web_ui: false,
             web_ui_index_path: None,
             ui_dir: None,
             max_web_ui_bytes: DEFAULT_MAX_WEB_UI_BYTES,
@@ -317,11 +325,11 @@ impl WebHostConfig {
         self
     }
 
-    /// Returns `true` when either a Vite/Tauri `ui_dir` bundle directory or a
-    /// legacy single-file `web_ui_index_path` is configured.
+    /// Only a configured disk bundle, explicitly enabled embedded UI or demo
+    /// host serves browser content. A default disabled config stays inert.
     #[must_use]
     pub fn has_web_ui(&self) -> bool {
-        self.ui_dir.is_some() || self.web_ui_index_path.is_some()
+        self.bundled_web_ui || self.demo_mode || self.ui_dir.is_some() || self.web_ui_index_path.is_some()
     }
 
     /// Returns the effective `index.html` path (`<ui_dir>/index.html` when present,

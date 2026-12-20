@@ -41,9 +41,42 @@ pub(super) struct CreateThreadBody {
     pub(super) initial_message: Option<String>,
 }
 
+#[derive(Default, Deserialize, PartialEq)]
+#[serde(try_from = "String")]
+pub(super) enum MessageResponseView {
+    #[default]
+    Full,
+    Receipt,
+}
+
+impl TryFrom<String> for MessageResponseView {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "full" => Ok(Self::Full),
+            "receipt" => Ok(Self::Receipt),
+            _ => Err("invalid message response view"),
+        }
+    }
+}
+
+// The explicit harness includes these fields on assistant replies. Never
+// accept arbitrary server-owned metadata (e.g. attachment references).
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AssistantTrace {
+    rag_trace: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rag_context_preview: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CreateMessageBody {
+    #[serde(default)]
+    pub(super) response_view: MessageResponseView,
+    pub(super) metadata: Option<AssistantTrace>,
     #[serde(default)]
     pub(super) id: Option<String>,
     pub(super) role: String,
@@ -52,6 +85,17 @@ pub(super) struct CreateMessageBody {
     pub(super) finish_reason: Option<String>,
     #[serde(default)]
     pub(super) partial: bool,
+    pub(super) tool_result: Option<ToolOutputBody>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ToolOutputBody {
+    pub(super) project_id: String,
+    pub(super) tool: String,
+    pub(super) exit_status: Option<i32>,
+    pub(super) verdict: Option<String>,
+    pub(super) stderr: Option<String>,
 }
 
 #[derive(Deserialize)]

@@ -8,15 +8,15 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | --- | --- |
 | Workspace crates | 7 |
 | API route families | 67 |
-| API paths | 249 |
-| API operations (excluding HEAD) | 322 |
+| API paths | 250 |
+| API operations (excluding HEAD) | 323 |
 | MCP tools | 65 |
 | CLI commands | 15 |
 | Web tabs | 5 |
-| Settings groups | 58 |
+| Settings groups | 60 |
 | Desktop views | 8 |
 | Desktop panels | 31 |
-| Test suites (files) | 413 |
+| Test suites (files) | 448 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -26,7 +26,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **209 of 222** distinct literals or dynamic prefixes across the full API. **31 of 31** desktop panels have reachable mounts before behavioral overrides. The scorecard uses registered, called successors for /api/(root), /api/hooks, /api/local-llm. The legacy URLs have no callers. Static checks determine **316** entries. Manifest overrides determine **9** entries.
+Found client requests for **209 of 222** distinct literals or dynamic prefixes across the full API. **31 of 31** desktop panels have reachable mounts before behavioral overrides. The scorecard uses registered, called successors for /api/(root), /api/hooks, /api/local-llm. The legacy URLs have no callers. Static checks determine **322** entries. Manifest overrides determine **9** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -34,14 +34,14 @@ Found client requests for **209 of 222** distinct literals or dynamic prefixes a
 | MCP tools | 65 | 0 | 0 | 0 | 65 |
 | CLI commands | 15 | 0 | 0 | 0 | 15 |
 | Web tabs | 5 | 0 | 0 | 0 | 5 |
-| Settings groups | 55 | 0 | 3 | 0 | 58 |
-| Tauri commands | 41 | 0 | 0 | 0 | 41 |
+| Settings groups | 57 | 0 | 3 | 0 | 60 |
+| Tauri commands | 45 | 0 | 0 | 0 | 45 |
 | Desktop views | 7 | 1 | 0 | 0 | 8 |
 | Desktop panels | 30 | 0 | 1 | 0 | 31 |
 | Hook modes | 12 | 0 | 0 | 0 | 12 |
 | Curated loops | 16 | 0 | 0 | 0 | 16 |
 | Mobile shells and screens | 6 | 1 | 0 | 0 | 7 |
-| **Total** | 314 | 3 | 8 | 0 | 325 |
+| **Total** | 320 | 3 | 8 | 0 | 331 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -53,9 +53,9 @@ Found client requests for **209 of 222** distinct literals or dynamic prefixes a
 | MCP tools | Live & Wired | `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `create_threads`, `delegate_task`, `device_action`, `device_list`, `device_screenshot`, `dispatch_evaluate`, `dispatch_t3`, `environment_link`, `html_preview`, `html_render`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `link_pull_request`, `mcp_server_update`, `orchestrator_capabilities`, `pace_status`, `pr_list`, `pr_unwatch`, `pr_watch`, `preview_open`, `preview_screenshot`, `preview_status`, `project_memory_delete`, `project_memory_list`, `project_memory_upsert`, `project_rules`, `queue_status`, `rag_document`, `rag_search`, `request_secret`, `roster_status`, `schedule_delete`, `schedule_list`, `schedule_task`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `theme_set`, `thread_interrupt`, `thread_launch`, `thread_list`, `thread_organize`, `thread_read`, `thread_send`, `unlink_pull_request`, `unwatch_pull_request`, `usage_history`, `usage_status`, `watch_pull_request`, `worktree_create`, `worktree_list`, `worktree_remove` |
 | CLI commands | Live & Wired | `auth`, `compact-output`, `demo`, `diagnostics`, `doctor`, `harness`, `hooks`, `license`, `ops`, `pace`, `providers`, `status`, `update`, `version`, `watch` |
 | Web tabs | Live & Wired | `chats`, `constellation`, `fleet`, `monitor`, `project` |
-| Settings groups | Live & Wired | `Account Watch`, `App & Connection`, `Auto Mode Policy & Routing Matrix`, `Auto Task Delegation`, `Backgrounds & Local Wallpaper`, `Built-in SVG Avatars (Zero External URLs)`, `Custom Color Pickers`, `Custom Harnesses`, `Customizability Prompt`, `Default Text-Gen / Local Model`, `Diagnostics & Reset`, `Drawer Swipes`, `Engine Limits & Refill`, `Experience Presets`, `FW Review Process`, `File Visibility & Access`, `Font Size`, `Guide & Help`, `Hook Timers & Custom Scripts`, `Import & Export`, `Improvement & 24/7 Autopilot Loops`, `Install / Connect Your Own Core`, `Interface Style`, `License & Build`, `Live Background & Wallpaper`, `Live Subsystem JSON Inspector`, `Login & Remote Access`, `MCP Servers`, `Main Console`, `Menu Size`, `Model + Effort Routing`, `Model Drift`, `Orbis Display & Nodes`, `Orbis Ring Order`, `Overview Blocks`, `PR Watch & CI Logs`, `Per-Provider Granularity`, `Phone Settings`, `Polymath Packs`, `Pro Operator Envelope`, `Provider & Compute Blocks`, `Providers & Models`, `Quick Jump & Live Commands`, `Reply defaults`, `Reset Layout (Per Page)`, `Safety & Hooks`, `Saved Themes`, `Subscription Optimization`, `T3 Code`, `Theme Presets`, `Theme Studio`, `Turn Events`, `Universal Providers (+ Add Any Provider)`, `User Cores`, `Vibe a Theme` |
+| Settings groups | Live & Wired | `Account Watch`, `App & Connection`, `Auto Mode Policy & Routing Matrix`, `Auto Task Delegation`, `Backgrounds & Local Wallpaper`, `Built-in SVG Avatars (Zero External URLs)`, `Custom Color Pickers`, `Custom Harnesses`, `Customizability Prompt`, `Default Text-Gen / Local Model`, `Diagnostics & Reset`, `Drawer Swipes`, `Engine Limits & Refill`, `Experience Presets`, `FW Review Process`, `File Visibility & Access`, `Font Size`, `Guide & Help`, `Hook Timers & Custom Scripts`, `Import & Export`, `Improvement & 24/7 Autopilot Loops`, `Install / Connect Your Own Core`, `Interface Style`, `License & Build`, `Live Background & Wallpaper`, `Live Subsystem JSON Inspector`, `Login & Remote Access`, `MCP Servers`, `Main Console`, `Menu Size`, `Model + Effort Routing`, `Model Drift`, `OSS reuse`, `Orbis Display & Nodes`, `Orbis Ring Order`, `Overview Blocks`, `PR Watch & CI Logs`, `Peer Nodes`, `Per-Provider Granularity`, `Phone Settings`, `Polymath Packs`, `Pro Operator Envelope`, `Provider & Compute Blocks`, `Providers & Models`, `Quick Jump & Live Commands`, `Reply defaults`, `Reset Layout (Per Page)`, `Safety & Hooks`, `Saved Themes`, `Subscription Optimization`, `T3 Code`, `Theme Presets`, `Theme Studio`, `Turn Events`, `Universal Providers (+ Add Any Provider)`, `User Cores`, `Vibe a Theme` |
 | Settings groups | Partially Wired / Drifted | `Pro Routing Rules`, `Quick Connect`, `RAG Engine Type` |
-| Tauri commands | Live & Wired | `activate_license_token`, `check_update_manifest`, `daemon_append_thread_message`, `daemon_cancel_delegate`, `daemon_change_thread`, `daemon_create_delegate`, `daemon_create_thread`, `daemon_get_balance`, `daemon_get_delegate`, `daemon_get_fleet_peers`, `daemon_get_thread`, `daemon_get_thread_page`, `daemon_get_toggles`, `daemon_harness_prompt`, `daemon_list_custom_providers`, `daemon_list_delegates`, `daemon_list_projects`, `daemon_list_threads`, `daemon_panel_request`, `daemon_patch_toggles`, `daemon_poll_events`, `daemon_put_balance_policy`, `daemon_save_custom_provider`, `daemon_save_project`, `daemon_schedule`, `daemon_web_prompt`, `export_diagnostics_bundle`, `export_diagnostics_report`, `get_daemon_license_status`, `get_daemon_live_view`, `get_dashboard_snapshot`, `get_license_details`, `get_license_status`, `get_orbis_snapshot`, `get_provider_config`, `get_providers_pacing`, `get_token_economics`, `get_update_status`, `import_license_json`, `set_provider_pacing_mode`, `verify_license_token` |
+| Tauri commands | Live & Wired | `activate_license_token`, `check_update_manifest`, `daemon_append_thread_message`, `daemon_cancel_delegate`, `daemon_change_thread`, `daemon_create_delegate`, `daemon_create_thread`, `daemon_get_balance`, `daemon_get_delegate`, `daemon_get_fleet_peers`, `daemon_get_thread`, `daemon_get_thread_page`, `daemon_get_toggles`, `daemon_harness_prompt`, `daemon_list_custom_providers`, `daemon_list_delegates`, `daemon_list_projects`, `daemon_list_thread_summaries`, `daemon_list_threads`, `daemon_panel_request`, `daemon_patch_toggles`, `daemon_poll_events`, `daemon_put_balance_policy`, `daemon_read_image`, `daemon_save_custom_provider`, `daemon_save_project`, `daemon_schedule`, `daemon_steer_thread`, `daemon_upload_attachment`, `daemon_web_prompt`, `export_diagnostics_bundle`, `export_diagnostics_report`, `get_daemon_license_status`, `get_daemon_live_view`, `get_dashboard_snapshot`, `get_license_details`, `get_license_status`, `get_orbis_snapshot`, `get_provider_config`, `get_providers_pacing`, `get_token_economics`, `get_update_status`, `import_license_json`, `set_provider_pacing_mode`, `verify_license_token` |
 | Desktop views | Live & Wired | `Fleet`, `Flowchart`, `Orbit`, `Overview`, `Panels`, `Safety`, `Timeline` |
 | Desktop views | Built / Unwired | `Schedules` |
 | Desktop panels | Live & Wired | `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `ContextWindowPanel`, `FleetGraphPanel`, `HardwareResourceGatesPanel`, `LicenseDiagnosticsPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `ProviderPacingAndInstallPanel`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RagDirectoryPanel`, `RagVisualizerPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `ScheduledTasksPanel`, `TeamCloudCollaborationPanel`, `ThemeStudioPanel`, `TimelinePanel`, `UpdatesPanel`, `VisualizerPanel`, `XrealGlassesHudPanel` |
@@ -108,6 +108,8 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 
 With PR watching enabled, call `watch_pull_request` with `url` and `thread_id`. The daemon persists the watch and wakes that thread on check pass or failure, a merge conflict, a new review, merge or closure. Check, conflict and review wakes persist in `pr-wake-events.json`, so a restart delivers each once. A watch with `thread_id` also links the PR to that thread; the link stays listed by `pr_list` after unwatch or merge. `link_pull_request` adds a link without polling; `unlink_pull_request` and the PR Watch panel remove it. Use the returned `id` for `ci_logs`, `ci_rerun` or `unwatch_pull_request`. The [PR Watch panel](../web/assets/pr_watch_panel.js) shows polling status and failure logs. Enable or disable polling in Settings → PR Watch & CI Logs. The primary daemon saves `pr_watch.enabled` and applies it immediately.
 
+**Account Watch** · Live & Wired. Use Settings > Account Watch to add accounts, edit feeds and change polling intervals. The first poll records existing posts. New alerts wait in the saved configuration until the target thread’s inbox accepts the batch. Restarting retries the same batch without fetching those posts again.
+
 Source · [auth_store](../rust/crates/fw-daemon/src/auth_store.rs), [tailscale](../rust/crates/fw-daemon/src/tailscale.rs), [updater](../rust/crates/fw-daemon/src/updater.rs), [secrets_prompt](../rust/crates/fw-daemon/src/secrets_prompt.rs), [sse](../rust/crates/fw-daemon/src/sse.rs), [pr_watch](../rust/crates/fw-daemon/src/pr_watch.rs)
 
 ## Multi-Agent Orchestration & Routing
@@ -127,11 +129,15 @@ Source · [auth_store](../rust/crates/fw-daemon/src/auth_store.rs), [tailscale](
 | Polymath Packs | `/v1/packs`, `/v1/packs/{id}`, `/v1/packs/{id}/export` |
 | Prompt router, steering & queue | `/v1/adhoc`, `/v1/adhoc/{id}`, `/v1/clarify`, `/v1/prompt`, `/v1/prompt/history`, `/v1/prompt/steer`, `/v1/prompt/trace` |
 | Schedules | `/v1/schedules`, `/v1/schedules/preview`, `/v1/schedules/{id}`, `/v1/schedules/{id}/run`, `/v1/schedules/{id}/runs/{run}/artifact` |
-| T3 SQLite reads & CLI delivery | `/v1/integrations/t3`, `/v1/integrations/t3/attachments/{id}`, `/v1/integrations/t3/outputs`, `/v1/integrations/t3/quota-source`, `/v1/integrations/t3/threads`, `/v1/integrations/t3/threads/{id}`, `/v1/integrations/t3/threads/{id}/send` |
+| T3 SQLite reads & CLI delivery | `/v1/integrations/t3`, `/v1/integrations/t3/attachments/{id}`, `/v1/integrations/t3/outputs`, `/v1/integrations/t3/quota-source`, `/v1/integrations/t3/threads`, `/v1/integrations/t3/threads/{id}`, `/v1/integrations/t3/threads/{id}/messages/{message_id}`, `/v1/integrations/t3/threads/{id}/send` |
 | Threads & output | `/api/thread`, `/api/thread-output`, `/v1/thread-output`, `/v1/threads`, `/v1/threads/import-handoff`, `/v1/threads/{id}`, `/v1/threads/{id}/archive`, `/v1/threads/{id}/clear`, `/v1/threads/{id}/handoff`, `/v1/threads/{id}/interrupt`, `/v1/threads/{id}/messages`, `/v1/threads/{id}/tail` |
 | Wake delivery | `/v1/wake/delivery`, `/v1/wake/inbox`, `/v1/wake/poll`, `/v1/wake/status` |
 
 **Peer computers** · Live & Wired. Open Parallel Work Lanes, then Peer computers. Choose providers and generate a single-use code under Settings > Peer Nodes. Enter the private HTTPS address and code or Orbis login on the sender or use environment_link with a code. Link in both directions for reciprocal work. Links last for the daemon session. GET /v1/peers reports capacity and worker metadata. POST /v1/delegates with target_node set to auto and permission_mode set to read_only can place portable tasks from project-free threads. Full Fleet with mesh preference also supports implicit auto placement. Choose shared projects on the receiver. Hand off a read-only task or view a worker result on its peer card. See [peer setup](PEER_NODES.md).
+
+**Auto classification** · Live & Wired. `POST /v1/auto/classify` uses local GLiClass when built with `onnx-decision` and started with `FW_DECISION_MODEL_DIR` and `ORT_DYLIB_PATH`. The model directory contains `model.onnx` and `tokenizer.json`. High-risk prompts bypass inference. Missing or incompatible models and uncertain predictions keep the policy category and report `fallback_reason` with null confidence.
+
+**OSS reuse check** · Live & Wired. Settings > General saves `oss_reuse_check` (default on) through /v1/toggles. Implementation and fix workers receive a pre-build search directive. Workers perform the search, locally only in air-gap mode. The daemon does not download code. Set `oss_reuse_licenses` to a nonempty subset of MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC and Unlicense. The [attribution helper](../rust/crates/fw-daemon/src/oss_reuse.rs) returns THANKS.md and NOTICE metadata for exact matches only.
 
 The [Model Drift panel](../web/assets/model_drift_panel.js) reads health, saves thresholds, records observed turns and probes models. Alert acknowledgments last for the browser tab.
 
@@ -139,19 +145,21 @@ The [Model Drift panel](../web/assets/model_drift_panel.js) reads health, saves 
 
 Delegate targets include Claude, Codex and Gemini (Agy). Qwen4/Colibri, Bonsai, Colab and registered loopback HTTP providers receive bounded text only. Text-only requests never fall back to a CLI. Custom CLIs need a loopback text bridge. Add endpoints under Providers and select a worker in Web delegation settings or Desktop Threads.
 
+Interactive Codex turns send queued text through `turn/steer`. Only a matching turn acknowledgment removes the message. Unaccepted input stays available for the next turn. Hosts sharing a queue can append while a provider receives input. If a client gets HTTP 503 when confirming receipt, retry the same message IDs.
+
+Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. Pro rules can be saved and reloaded, but dispatch ignores those rows.
+
 **Never hold (Live & Wired).** Select Never hold per provider in pacing settings (`never_hold` via `POST /v1/providers/pacing-mode` or `provider_pacing` in `POST /v1/toggles`). Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. Both skip meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. Select Auto to return to automatic pacing.
 
 **Model discovery (Live & Wired).** Web and Desktop use the provider catalog. Reported capabilities and successful prompt or delegate completions confirm provider-specific models. Only measured samples contribute to performance profiles. A name alone stays pending. Lightweight Antigravity tasks use Helium. Explicit Hydrogen and Fable pins remain available.
 
 **Worker routing (Live & Wired).** Workers stop at 85% session or weekly usage. Blind reviews require `author_provider` and `reviewer_family`. ML work is restricted to Astra 6.3 and Neon. Auto delegates check ranked alternatives before launch. The `routing` receipt records the selected provider, model, effort, node, mode, reason and failed candidates.
 
-Auto routing uses task tiers. Pro rules can be saved and reloaded, but dispatch ignores those rows.
-
 **Auto classification (Live & Wired).** `POST /v1/auto/classify`, Auto prompts, dispatch and slot refill share [category selection](../rust/crates/fw-daemon/src/auto_policy/classification.rs). Standard daemon builds include GLiClass. To opt in, set `FW_DECISION_MODEL_DIR` to a trusted absolute local directory containing `model.onnx` and `tokenizer.json` and `ORT_DYLIB_PATH` to the absolute local ONNX Runtime 1.24+ library. Restart after changes. The daemon caches the first load result. High-risk work skips inference. Missing artifacts, uncertain predictions and builds without `onnx-decision` use deterministic rules. Check `backend`, `confidence` and `fallback_reason` in the response. Category suggestions cannot relax confirmation, provider restrictions or Claude ML isolation.
 
 Auto classification stays in process. The loopback logprob classifier and decision receipt writer remain unused here to avoid forwarding prompts or creating a second log. Policy-only callers use the full risk and touched-path rules, since the generic heuristic predicts tiers. Dispatch uses `fw_core::routing_receipt::prepare_eligible_menu`. `revalidate_and_decide` handles provider selections, which GLiClass never makes.
 
-The T3 bridge reads SQLite projections in read-only mode and delivers messages through the installed CLI.
+The T3 bridge reads SQLite projections in read-only mode and delivers messages through the installed CLI. Native chat polls send the active thread ETag and skip transcript parsing and rendering on HTTP 304. The web client displays the last transcript for up to 16 recently viewed T3 threads while refreshing from the daemon. This cache lives only in page memory.
 
 Custom core verification checks an HTTP health endpoint, connects to a Unix socket or checks for an executable binary without launching it.
 
@@ -191,11 +199,15 @@ Web Settings includes **Subscription Optimization**.
 | Retrieval & collections | `/v1/rag/collections`, `/v1/rag/contents`, `/v1/rag/document`, `/v1/rag/engine`, `/v1/rag/policy`, `/v1/rag/probe`, `/v1/rag/query`, `/v1/rag/rebuild`, `/v1/rag/telemetry` |
 | Thread search | `/v1/rag/threads/search` |
 
+**Search pruned tool output** · Live & Wired. With auto-compaction enabled, use `/receipt <message_id> <phrase>` or `/receipt <message_id> #12` in the same project thread. Native and recorded web prompts receive up to eight redacted lines as quoted data. Lookup expires 24 hours after the output was recorded and stops at clear or deletion. [Input and limits](tool-receipts.md).
+
 Source · [rag_indexer](../rust/crates/fw-daemon/src/rag_indexer.rs), [rag_sqlite](../rust/crates/fw-daemon/src/rag_sqlite.rs), [rag_vector_provider](../rust/crates/fw-daemon/src/rag_vector_provider.rs), [dynamic_rag](../rust/crates/fw-daemon/src/dynamic_rag.rs), [thread_rag](../rust/crates/fw-daemon/src/thread_rag.rs)
 
 SQLite FTS5 supports lexical lookup.
 
 Hybrid RRF combines ranked results with compact int8 vector search.
+
+Hybrid retrieval searches conversations and the code index concurrently. Slow conversation scans yield to indexed results within the existing stage budget.
 
 Each project has a pinned **Orchestrator** thread. Project Prompter and Chat share its history on web, mobile and desktop.
 
@@ -223,12 +235,12 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 
 | Suite | Files | Discovery |
 | --- | --- | --- |
-| Python | 70 | `tests/test_*.py` |
-| Web | 110 | `tests/*.test.*` |
+| Python | 72 | `tests/test_*.py` |
+| Web | 122 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
 | Rust integration | 50 | `rust/crates/*/tests/*.rs` |
-| Desktop | 173 | `desktop/src/**/*.test.*` |
-| Mobile | 1 | `mobile/tests/*.test.*` |
+| Desktop | 190 | `desktop/src/**/*.test.*` |
+| Mobile | 5 | `mobile/tests/*.test.*` |
 | Android Java | 7 | `android/*/test/**/*Test.java` |
 | Android JS | 1 | `android/*/test/*.test.js` |
 
@@ -263,7 +275,7 @@ Tab IDs · `chats`, `project`, `constellation`, `monitor`, `fleet`
 | Appearance & layout | `Interface Style`, `Theme Presets`, `Font Size`, `Menu Size`, `Backgrounds & Local Wallpaper`, `Built-in SVG Avatars (Zero External URLs)`, `Theme Studio`, `Vibe a Theme`, `Custom Color Pickers`, `Saved Themes`, `Live Background & Wallpaper`, `Orbis Display & Nodes`, `Orbis Ring Order`, `Reset Layout (Per Page)`, `Drawer Swipes` |
 | Automation & governance | `File Visibility & Access`, `FW Review Process`, `Auto Task Delegation`, `Improvement & 24/7 Autopilot Loops`, `Safety & Hooks`, `Hook Timers & Custom Scripts`, `Auto Mode Policy & Routing Matrix` |
 | Connections & operations | `App & Connection`, `Phone Settings`, `T3 Code`, `Pro Operator Envelope`, `Live Subsystem JSON Inspector`, `Diagnostics & Reset`, `License & Build`, `Quick Connect`, `Import & Export` |
-| General & experience | `Experience Presets`, `Reply defaults`, `Login & Remote Access`, `Overview Blocks`, `MCP Servers`, `Main Console`, `PR Watch & CI Logs`, `Account Watch`, `Turn Events`, `Customizability Prompt`, `Guide & Help`, `Quick Jump & Live Commands` |
+| General & experience | `Peer Nodes`, `OSS reuse`, `Experience Presets`, `Reply defaults`, `Login & Remote Access`, `Overview Blocks`, `MCP Servers`, `Main Console`, `PR Watch & CI Logs`, `Account Watch`, `Turn Events`, `Customizability Prompt`, `Guide & Help`, `Quick Jump & Live Commands` |
 | Providers & routing | `Subscription Optimization`, `Providers & Models`, `Custom Harnesses`, `Polymath Packs`, `Model Drift`, `Default Text-Gen / Local Model`, `Universal Providers (+ Add Any Provider)`, `RAG Engine Type`, `User Cores`, `Provider & Compute Blocks`, `Install / Connect Your Own Core`, `Model + Effort Routing`, `Engine Limits & Refill`, `Pro Routing Rules`, `Per-Provider Granularity` |
 
 ### Desktop Tauri views, panels & components
@@ -275,7 +287,7 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 | Folder | TSX components |
 | --- | --- |
 | . | `App`, `Banners`, `CollapsibleCard`, `DelegatePicker`, `FleetGraphPanel`, `LicenseDiagnosticsPanel`, `ModeSwitcher`, `NavTabs`, `OnboardingModal`, `ProviderConfigEditor`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RichText`, `SettingsPrimitives`, `ThreadActionScope`, `ThreadDensityToggle`, `ThreadsToggleButton`, `ThreadsWorkspace`, `ThreadsWorkspaceRows`, `UpdatesPanel` |
-| components | `ChatMessageContent`, `CommandPalette`, `CoreGateWaterfall`, `DaemonControls`, `FleetMeshSharingCard`, `MasterDetailPane`, `RagCorpusStrip`, `ReplyDisclosure`, `StateViews`, `SubagentInspectorDrawer`, `TufteMicroCharts` |
+| components | `ChatMessageContent`, `CommandPalette`, `CoreGateWaterfall`, `DaemonControls`, `FleetMeshSharingCard`, `MasterDetailPane`, `RagCorpusStrip`, `ReplyDisclosure`, `StateViews`, `SubagentInspectorDrawer`, `TranscriptImages`, `TufteMicroCharts` |
 | components/add-provider | `AddProviderModal` |
 | components/agent-brain | `AgentBrainPanel` |
 | components/approval-inbox | `ApprovalInboxPanel` |
@@ -290,13 +302,13 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 | components/fleet-telemetry-bar | `FleetTelemetryBar` |
 | components/layout-canvas | `DesktopLayoutCanvas` |
 | components/license | `LicenseCard` |
-| components/live-chat | `LiveChatComposerPanel`, `LiveChatDensityFrame` |
+| components/live-chat | `LiveChatAttachments`, `LiveChatComposerPanel`, `LiveChatDensityFrame` |
 | components/miro-flowchart | `MiroFlowchartCanvas` |
 | components/onboarding | `CohortFeedbackModal`, `ProviderConnectCard`, `ReadinessCards` |
 | components/operator-controls | `ContextWindowPanel`, `HardwareResourceGatesPanel`, `ProSafetyHooksPanel` |
 | components/orbis-flowchart | `OrbisFlowchartView` |
 | components/orbit | `OrbitAndFleetGuideModal`, `OrbitConstellationPanel` |
-| components/orchestrator-page | `CopyEntryButton`, `DelegateActivityRow`, `OrchestratorPage`, `SideChatsStrip`, `ThreadRouteFields` |
+| components/orchestrator-page | `CopyEntryButton`, `DelegateActivityRow`, `OrchestratorPage`, `PromptInput`, `SideChatsStrip`, `ThreadRouteFields` |
 | components/pretool-settings | `PreToolSettingsPanel` |
 | components/pro-power | `AirGapAndRollbackCard`, `DaemonUpdaterCard`, `ProPowerPanel`, `QuietHoursAutonomyCard`, `StorageSweeperCard`, `TokenEfficiencyAndResetsCard` |
 | components/pro-routing | `ModelPickers`, `ProRoutingPanel` |
@@ -316,7 +328,7 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 | components/timeline | `AgentWorkSwimlanes`, `MaximizeUsageControl`, `PrioritizationMvpBoard`, `TimelinePanel` |
 | components/token-economics | `TokenEconomicsCard` |
 | components/visualizer | `MultiVisualizerDeck`, `VisualizerPanel` |
-| panelWorkbench | `HostSummary`, `LiveFeed`, `PanelWorkbench` |
+| panelWorkbench | `AccountWatch`, `HostSummary`, `LiveFeed`, `PanelWorkbench`, `TurnEvents` |
 | settings | `FleetSettingsView`, `ProvidersSettingsSection`, `SafetySettingsView` |
 
 ### Android APK, iOS WebView shell & Expo Mobile

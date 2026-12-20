@@ -92,7 +92,7 @@ public final class MainActivity extends Activity {
     private static final String TEST_BUBBLE_PREVIEW_TEXT = "Test message from Orbis";
     private static final int PIP_ASPECT_WIDTH = 2;
     private static final int PIP_ASPECT_HEIGHT = 3;
-    private static final String APP_VERSION = "0.2.1";
+    private static final String APP_VERSION = BuildConfig.VERSION_NAME;
     private static final int CANVAS_BG_COLOR = 0xFF0B0F17;
     private static final int ACCENT = 0xFF38BDF8;
     private static final int CARD_BG_COLOR = 0xFF151D2B;
@@ -384,12 +384,21 @@ public final class MainActivity extends Activity {
                 String saved = savedUrl(MainActivity.this);
                 if (uri != null && !saved.isEmpty()
                         && ApkUpdateVerifier.isSameOrigin(saved, uri.toString())) {
-                    String path = uri.getPath();
-                    if (path != null && (path.startsWith("/download/") || path.endsWith(".apk"))) {
+                    if ("/download/fleet-watch.apk".equals(uri.getEncodedPath())) {
+                        if (!request.isForMainFrame()) return true;
                         triggerApkUpdate();
                         return true;
                     }
                     return false;
+                }
+                if (uri != null && request.isForMainFrame() && request.hasGesture()
+                        && ApkUpdateVerifier.isReleaseLink(uri.toString())) {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, uri)
+                                .addCategory(Intent.CATEGORY_BROWSABLE));
+                    } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+                        Toast.makeText(MainActivity.this, "Cannot open release link", Toast.LENGTH_SHORT).show();
+                    }
                 }
                 return true;
             }

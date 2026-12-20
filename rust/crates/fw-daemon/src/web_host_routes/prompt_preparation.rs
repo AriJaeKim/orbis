@@ -13,8 +13,14 @@ pub(super) struct PromptAugmentation {
 }
 
 impl PromptAugmentation {
-    pub(super) fn handoff(&mut self, config: Option<&WebHostConfig>, prompt_id: Option<&str>) {
+    /// Retain the staged batch independently of provider submission. A recorded
+    /// image can already be visible to a reader before steers are consumed.
+    pub(super) fn commit_uploads(&mut self) {
         self.uploads.commit();
+    }
+
+    pub(super) fn handoff(&mut self, config: Option<&WebHostConfig>, prompt_id: Option<&str>) {
+        self.commit_uploads();
         let Some(reservation) = self.reservation.take() else {
             return;
         };
@@ -50,6 +56,7 @@ pub(super) fn prepare_prompt(
     truncate_to: Option<usize>,
     options: &PromptOptions,
     auto_route_policy: Option<&AutoRoutePolicy>,
+    settings: Option<&ToggleState>,
     target: PromptTarget,
     history: Vec<ChatMessage>,
 ) -> Result<(ResolvedPromptRequest, PromptAugmentation), Response> {
@@ -88,9 +95,9 @@ pub(super) fn prepare_prompt(
     }
 
     let (reservation, applied_wakes) = if let Some((tid, cfg)) = thread_id.zip(config) {
-        let (batch, wakes) =
-            cfg.prompt_steer_queue
-                .apply_to_prompt(tid, &cfg.prompt_wake_inbox, &mut prompt_text);
+        let (batch, wakes) = cfg.prompt_steer_queue
+            .try_apply_to_prompt(tid, &cfg.prompt_wake_inbox, &mut prompt_text)
+            .map_err(|(status, code)| error(status, code))?;
         if let Some(journal) = cfg.journal.as_deref() && !wakes.is_empty() {
             let events = cfg.prompt_wake_inbox.events_for(tid);
             let children = super::durable_turn::completed_children(
@@ -138,6 +145,11 @@ pub(super) fn prepare_prompt(
     let rag_trace_payload =
         build_rag_trace_payload(&rag_result.trace, pre_rag_prompt_len, &rag_result.prompt);
     prompt_text = rag_result.prompt;
+    if req.read_only != Some(true) && crate::oss_reuse::is_build(&rag_category, raw_prompt)
+        && let Some(settings) = settings
+    {
+        crate::oss_reuse::append(&mut prompt_text, settings);
+    }
     if let (Some(pid), Some(cfg)) = (prompt_id, config) {
         cfg.prompt_trace_store.record_rag_stage_with_trace(
             pid,

@@ -23,6 +23,9 @@ fn delegate_lineage_enforces_depth_one_and_worker_grants() {
     assert_eq!(delegate["root_task_id"], "task-9");
     assert_eq!(delegate["capability_grant"]["delegate"], false);
     let id = delegate["id"].as_str().unwrap().to_owned();
+    let list = send_session(Some(&svc), &get("/v1/threads", &hdr));
+    assert!(body(&list)["threads"].as_array().unwrap().iter().any(|row|
+        row["id"] == format!("delegate:{id}") && row["parent_thread_id"] == "main-console"));
     let stored = svc.get_delegate(&id).unwrap();
     assert_eq!(stored.task_packet.as_ref().map(|p| p.task_id.as_str()), Some("task-9"));
     assert_eq!(stored.seat_id.as_deref(), Some("seat-a"));

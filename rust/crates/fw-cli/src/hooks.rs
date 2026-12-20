@@ -59,6 +59,21 @@ struct Request {
     dry: bool,
 }
 
+pub(crate) fn option_value(value: Option<&str>) -> Option<&str> {
+    value.filter(|s| !s.trim().is_empty() && !s.starts_with('-'))
+}
+
+#[test]
+fn install_requires_a_value_before_dry_run() {
+    for flag in ["--skill-dir", "--host-home", "--module"] {
+        for value in ["--dry-run", "-x", ""] {
+            let args = ["install", "--client", "codex", flag, value].map(String::from);
+            assert!(parse(&args).is_err());
+            assert!(parse(&args[..4]).is_err());
+        }
+    }
+}
+
 fn parse(args: &[String]) -> BoxResult<Request> {
     let mut args = args.iter().map(String::as_str);
     if args.next() != Some("install") {
@@ -67,12 +82,12 @@ fn parse(args: &[String]) -> BoxResult<Request> {
     let (mut client, mut home, mut skill, mut module, mut dry) = (None, None, None, None, false);
     while let Some(flag) = args.next() {
         match flag {
-            "--client" if client.is_none() => client = Some(args.next().ok_or(HELP)?),
-            "--host-home" if home.is_none() => home = Some(PathBuf::from(args.next().ok_or(HELP)?)),
+            "--client" if client.is_none() => client = Some(option_value(args.next()).ok_or(HELP)?),
+            "--host-home" if home.is_none() => home = Some(PathBuf::from(option_value(args.next()).ok_or(HELP)?)),
             "--skill-dir" if skill.is_none() => {
-                skill = Some(PathBuf::from(args.next().ok_or(HELP)?))
+                skill = Some(PathBuf::from(option_value(args.next()).ok_or(HELP)?))
             }
-            "--module" if module.is_none() => module = Some(args.next().ok_or(HELP)?),
+            "--module" if module.is_none() => module = Some(option_value(args.next()).ok_or(HELP)?),
             "--dry-run" => dry = true,
             _ => return Err(HELP.into()),
         }

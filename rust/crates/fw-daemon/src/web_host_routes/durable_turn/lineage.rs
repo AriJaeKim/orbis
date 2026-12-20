@@ -18,6 +18,7 @@ pub(crate) struct LineageRecord {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum LineageEvent<'a> {
     Scheduled,
+    ScheduledWithPlan(&'a ContinuationPlan),
     Halted { quota_pct: Option<f64>, provider: &'a str },
 }
 
@@ -57,6 +58,10 @@ fn emit(
         LineageEvent::Scheduled => (
             "continuation_scheduled",
             json!({"consecutive_restarts": consecutive_restarts}),
+        ),
+        LineageEvent::ScheduledWithPlan(plan) => (
+            "continuation_scheduled",
+            json!({"consecutive_restarts": consecutive_restarts, "plan": plan}),
         ),
         // A missing reading is reported as null, never as zero.
         LineageEvent::Halted { quota_pct, provider } => (
@@ -196,5 +201,41 @@ impl Lineage {
         )?
         .query_map([running], |row| row.get(0))?
         .collect()
+    }
+
+    /// Threads whose newest recorded run has a halt reason (for notification repair).
+    pub(crate) fn halted_threads(&self) -> rusqlite::Result<Vec<String>> {
+        let db = self.db()?;
+        db.prepare(
+            "SELECT thread_id FROM continuation_runs AS run WHERE halt_reason IS NOT NULL AND ordinal=
+             (SELECT MAX(ordinal) FROM continuation_runs WHERE thread_id=run.thread_id)
+             ORDER BY thread_id",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect()
+    }
+
+    /// Earliest recorded continuation lifecycle event for `(thread_id, run_id)`.
+    pub(crate) fn recorded_continuation_event(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+    ) -> rusqlite::Result<Option<(String, Option<Value>)>> {
+        let db = self.db()?;
+        let mut statement = db.prepare(
+            "SELECT kind, payload_json FROM turn_events
+             WHERE thread_id=?1 AND prompt_id=?2
+               AND kind IN ('continuation_scheduled', 'continuation_halted')
+             ORDER BY seq LIMIT 1",
+        )?;
+        let mut rows = statement.query(params![thread_id, run_id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let kind: String = row.get(0)?;
+        let payload = row
+            .get::<_, Option<String>>(1)?
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        Ok(Some((kind, payload)))
     }
 }

@@ -53,6 +53,12 @@ export const V1_ROUTES = Object.freeze({
   postHookTimers: "/v1/hook-timers",
   getIntegrationsT3: "/v1/integrations/t3",
   getIntegrationsT3AttachmentsId: "/v1/integrations/t3/attachments/{id}",
+  getIntegrationsT3Outputs: "/v1/integrations/t3/outputs",
+  getIntegrationsT3Threads: "/v1/integrations/t3/threads",
+  postIntegrationsT3Threads: "/v1/integrations/t3/threads",
+  getIntegrationsT3ThreadsId: "/v1/integrations/t3/threads/{id}",
+  getIntegrationsT3ThreadsIdMessagesMessageId: "/v1/integrations/t3/threads/{id}/messages/{message_id}",
+  postIntegrationsT3ThreadsIdSend: "/v1/integrations/t3/threads/{id}/send",
   getLicense: "/v1/license",
   postLicenseImport: "/v1/license/import",
   getLive: "/v1/live",
@@ -66,6 +72,7 @@ export const V1_ROUTES = Object.freeze({
   postMcpServers: "/v1/mcp/servers",
   deleteMcpServersId: "/v1/mcp/servers/{id}",
   patchMcpServersId: "/v1/mcp/servers/{id}",
+  getMediaLocal: "/v1/media/local",
   getMemoryFiles: "/v1/memory-files",
   getModelsCatalog: "/v1/models/catalog",
   getModelsDrift: "/v1/models/drift",
@@ -140,6 +147,8 @@ export const V1_ROUTES = Object.freeze({
   deleteThreadsId: "/v1/threads/{id}",
   getThreadsId: "/v1/threads/{id}",
   patchThreadsId: "/v1/threads/{id}",
+  postThreadsIdInterrupt: "/v1/threads/{id}/interrupt",
+  postThreadsIdMessages: "/v1/threads/{id}/messages",
   getToggles: "/v1/toggles",
   patchToggles: "/v1/toggles",
   postToggles: "/v1/toggles",
@@ -159,20 +168,52 @@ export const V1_ROUTES = Object.freeze({
   patchXWatch: "/v1/x-watch",
 });
 
+/** @param {string} path @param {Record<string, string | number | boolean | undefined>} [query] */
+function withQuery(path, query) {
+  const pairs = Object.entries(query ?? {}).filter(([, value]) => value !== undefined);
+  if (!pairs.length) return path;
+  return path + "?" + pairs.map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(String(value))).join("&");
+}
+
+/** @param {string} path @param {string | undefined} id */
+function threadOutputPath(path, id) {
+  if (typeof id !== "string" || !id || id.length > 128 || id === "." || id.includes("..") || /[^a-zA-Z0-9:_.-]/.test(id))
+    throw new Error("Invalid thread output identifier");
+  return withQuery(path, { id });
+}
+
+/** @param {string | undefined} id */
+function t3Id(id, message = false) {
+  const valid = message ? /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%[0-9a-fA-F]{2})*$/ : /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%3A)*$/;
+  if (!id || id.length > (message ? 1024 : 256) || id.includes("..") || !valid.test(id)) throw new Error("Invalid T3 identifier");
+  return encodeURIComponent(id);
+}
+
 /**
  * @param {keyof typeof V1_ROUTES} operation
- * @param {string} [id] First path parameter
+ * @param {string} [id] First path parameter, required thread output ID or local media path
  * @param {string} [itemId] Optional second path parameter
+ * @param {Record<string, string | number | boolean | undefined>} [query] Optional paging parameters
  */
-export function v1Route(operation, id, itemId) {
+export function v1Route(operation, id, itemId, query) {
   /** @type {string} */
   let path = V1_ROUTES[operation];
+  if (operation === "getThreadOutput") return threadOutputPath(path, id);
+  if (operation === "getMediaLocal") {
+    if (!id) throw new Error("Missing media path");
+    return withQuery(path, { path: id });
+  }
+  if (path.startsWith("/v1/integrations/t3/threads/")) {
+    path = path.replace("{id}", t3Id(id));
+    if (path.includes("{message_id}")) path = path.replace("{message_id}", t3Id(itemId, true));
+    return withQuery(path, query);
+  }
   if (path.includes("{project_id}")) {
     if (!id || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid project identifier");
     path = path.replace("{project_id}", id);
     id = itemId;
   }
-  if (!path.includes("{id}")) return path;
+  if (!path.includes("{id}")) return withQuery(path, query);
   if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
-  return path.replace("{id}", id);
+  return withQuery(path.replace("{id}", id), query);
 }

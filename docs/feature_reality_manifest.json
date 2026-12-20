@@ -1,5 +1,10 @@
 {
   "bindings": {
+    "Peer Nodes": [
+      "Generate pairing code",
+      "request(V1_ROUTES.postPeersPairingCode,",
+      "/v1/peers/pairing-code"
+    ],
     "Import & Export": [
       "openExportConfigs",
       "btn(\"Export Configs (MD)\", \"\", openExportConfigs",

@@ -15,18 +15,22 @@ pub(super) struct ThreadPageQuery {
     pub(super) max_rows: usize,
     pub(super) cursor: Option<String>,
     pub(super) preview: bool,
+    pub(super) include_delegates: bool,
 }
 
 pub(super) fn thread_page_query(query: Option<&str>) -> Result<Option<ThreadPageQuery>, &'static str> {
     let query = query.unwrap_or_default();
     if query == "full=1" { return Ok(None); }
     let mut preview = false;
+    let mut include_delegates = true;
     let mut max_bytes = None;
     let mut cursor = None;
     for pair in query.split('&').filter(|_| !query.is_empty()) {
         let Some((key, value)) = pair.split_once('=') else { return Err("invalid_query_parameter") };
         match key {
             "preview" if value == "1" && !preview => preview = true,
+            "include_delegates" if value == "0" && include_delegates => include_delegates = false,
+            "include_delegates" => return Err("invalid_query_parameter"),
             "max_bytes" => {
                 let parsed = value.parse::<usize>().map_err(|_| "invalid_thread_page_limit")?;
                 if !(1..=THREAD_PAGE_MAX_BYTES).contains(&parsed) || max_bytes.replace(parsed).is_some() {
@@ -41,13 +45,16 @@ pub(super) fn thread_page_query(query: Option<&str>) -> Result<Option<ThreadPage
             _ => return Err("unknown_query_parameter"),
         }
     }
+    if !include_delegates && (preview || cursor.is_none()) {
+        return Err("invalid_query_parameter");
+    }
     let (max_bytes, max_rows) = match (preview, max_bytes) {
         (true, Some(_)) => return Err("invalid_query_parameter"),
         (true, None) => (usize::MAX, 1),
         (false, Some(bytes)) => (bytes, usize::MAX),
         (false, None) => (THREAD_PAGE_MAX_BYTES, 20),
     };
-    Ok(Some(ThreadPageQuery { max_bytes, max_rows, cursor, preview }))
+    Ok(Some(ThreadPageQuery { max_bytes, max_rows, cursor, preview, include_delegates }))
 }
 
 pub(super) fn thread_tail_query(query: Option<&str>) -> Result<(usize, Option<String>), &'static str> {
@@ -76,11 +83,16 @@ pub(super) fn thread_tail_query(query: Option<&str>) -> Result<(usize, Option<St
     Ok((max_bytes.unwrap_or(THREAD_PAGE_MAX_BYTES), before_id))
 }
 
+const MAX_THREAD_LIST_CURSOR_BYTES: usize = 4 * 1024;
+
 #[derive(Default)]
 pub(super) struct ThreadsListQuery {
     pub(super) project: Option<String>,
     pub(super) limit: Option<usize>,
     pub(super) archived: Option<bool>,
+    pub(super) summary: bool,
+    pub(super) include_children: bool,
+    pub(super) cursor: Option<String>,
 }
 
 pub(super) fn threads_list_query(query: Option<&str>) -> Result<ThreadsListQuery, &'static str> {
@@ -88,11 +100,39 @@ pub(super) fn threads_list_query(query: Option<&str>) -> Result<ThreadsListQuery
         return Ok(ThreadsListQuery::default());
     };
     let mut result = ThreadsListQuery::default();
+    let mut view = None;
     for pair in query.split('&') {
         let Some((key, value)) = pair.split_once('=') else {
             return Err("invalid_query_parameter");
         };
         match key {
+            "view" => {
+                if !matches!(value, "full" | "summary") {
+                    return Err("invalid_view");
+                }
+                if view.replace(value).is_some() {
+                    return Err("duplicate_query_parameter");
+                }
+            }
+            "include_children" => {
+                if value != "1" {
+                    return Err("invalid_query_parameter");
+                }
+                if result.include_children {
+                    return Err("duplicate_query_parameter");
+                }
+                result.include_children = true;
+            }
+            "cursor" => {
+                if value.is_empty() || value.len() > MAX_THREAD_LIST_CURSOR_BYTES
+                    || !value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                {
+                    return Err("invalid_thread_list_cursor");
+                }
+                if result.cursor.replace(value.to_owned()).is_some() {
+                    return Err("duplicate_query_parameter");
+                }
+            }
             "project" => {
                 validate_thread_project_id(value).map_err(|_| "invalid_project_id")?;
                 if result.project.replace(value.to_owned()).is_some() {
@@ -113,6 +153,13 @@ pub(super) fn threads_list_query(query: Option<&str>) -> Result<ThreadsListQuery
             }
             _ => return Err("unknown_query_parameter"),
         }
+    }
+    result.summary = view == Some("summary");
+    if result.include_children && !result.summary {
+        return Err("invalid_query_parameter");
+    }
+    if !result.summary && result.cursor.is_some() {
+        return Err("invalid_thread_list_cursor");
     }
     Ok(result)
 }

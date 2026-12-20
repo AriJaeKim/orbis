@@ -104,6 +104,25 @@ test("a thread filter restarts the cursor and an empty journal says so", async (
   assert.deepEqual(panel.text(), ["7 · 2026-12-18T00:00:07Z · running · thr_2 · p_7"]);
 });
 
+test("MCP thread filters use the same literal ID in both requests", async () => {
+  const panel = await open(path => path.includes("settlement")
+    ? {state: "settled", dependencies: [], waiting_runtime_requests: [], truncated: false}
+    : {events: [], next_after_seq: 0, has_more: false});
+  const submit = async id => {
+    panel.input.value = id;
+    panel.form.listeners.submit({preventDefault() {}});
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await submit("mcp:launch:a.b-c_d");
+  assert.deepEqual(panel.calls, [
+    "/v1/turns/settlement?thread_id=mcp:launch:a.b-c_d",
+    "/v1/turns/events?after_seq=0&limit=100&thread_id=mcp:launch:a.b-c_d",
+  ]);
+  await submit("abc&limit=5");
+  assert.equal(panel.status(), "failed: Invalid thread ID");
+  assert.equal(panel.calls.length, 2);
+});
+
 test("truncated settlement does not present open dependency count as exact", async () => {
   const panel = await open(path => {
     if (path.startsWith("/v1/turns/settlement")) {

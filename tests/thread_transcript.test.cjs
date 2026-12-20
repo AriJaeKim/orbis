@@ -34,6 +34,139 @@ function client(t, docked) {
   return ctx;
 }
 
+async function mediaClient(t) {
+  const ctx = client(t, false);
+  // Use the generated route builder inside the browser fixture.
+  ctx.routeModule = await import("data:text/javascript;base64," +
+    Buffer.from(read("assets/generated/v1-routes.js")).toString("base64"));
+  vm.runInContext(read("assets/thread_media.js").replace('import("./generated/v1-routes.js")', "window.routeModule"), ctx);
+  // jsdom has no modal methods. Keep the real DOM and MutationObserver.
+  ctx.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  ctx.HTMLDialogElement.prototype.close = function () {
+    if (!this.open) return;
+    this.open = false;
+    this.dispatchEvent(new ctx.Event("close"));
+  };
+  return ctx;
+}
+
+test("recorded upload IDs and passive Markdown render once per message without changing copy text", async t => {
+  const ctx = await mediaClient(t);
+  const legacy = "Look\n\n![Front](/v1/uploads/att-front.png)";
+  const rows = [
+    { role: "user", id: "photo", content: "", metadata: { upload_ids: ["att-front.png"] } },
+    { role: "user", id: "mixed", content: legacy, metadata: { upload_ids: ["att-front.png", "att-back.jpg", "att-back.jpg"] } },
+    { role: "user", id: "legacy", content: "![Old](uploads/att-old.gif)" },
+  ];
+  const route = "/v1/media/local?path=%2Fv1%2Fuploads%2F";
+  let first;
+  for (let poll = 0; poll < 2; poll++) {
+    ctx.renderConversation("chat", {}, rows, []);
+    assert.deepEqual([...ctx.stream.querySelectorAll("img")].map(img => img.src),
+      ["att-front.png", "att-front.png", "att-back.jpg", "att-old.gif"].map(id => route + id));
+    assert.deepEqual([...ctx.stream.querySelectorAll(".orch-entry")].map(row => row.dataset.rawMessage),
+      ["", legacy, rows[2].content]);
+    assert.equal(ctx.stream.querySelectorAll(".fw-media-download").length, 4);
+    const current = ctx.stream.querySelector("img");
+    if (first) assert.equal(current, first);
+    first = current;
+  }
+  rows[0].metadata.upload_ids = ["att-replaced.webp"];
+  ctx.renderConversation("chat", {}, rows, []);
+  assert.equal(ctx.stream.querySelector("img").src, route + "att-replaced.webp");
+  assert.equal(first.isConnected, false);
+});
+
+test("T3 image-only turns and assistant images survive transcript refresh", async t => {
+  const ctx = await mediaClient(t);
+  const rows = ["user", "assistant"].map((role, i) => ({
+    role, message_id: "row-" + i, content: i ? "Done" : "", attachments: [{ type: "image", id: "pic_" + i, name: "demo.png" }]
+  }));
+  let first;
+  for (let i = 0; i < 2; i++) {
+    ctx.renderConversation("t3:1", {}, rows, [], true);
+    await new Promise(setImmediate);
+    assert.deepEqual(Array.from(ctx.stream.querySelectorAll("img"), img => img.getAttribute("src")),
+      rows.map(row => "/v1/integrations/t3/attachments/" + row.attachments[0].id));
+    const current = ctx.stream.querySelector("img");
+    if (first) assert.equal(current, first);
+    first = current;
+  }
+  first.closest("article").querySelector("button").focus();
+  const previous = ctx.document.activeElement;
+  rows[1].attachments[0].id = "changed";
+  ctx.renderConversation("t3:1", {}, rows, [], true);
+  await new Promise(setImmediate);
+  assert.equal(ctx.stream.querySelector("img"), first);
+  assert.equal(ctx.document.activeElement, previous);
+  assert.match(ctx.stream.querySelectorAll("img")[1].src, /attachments\/changed$/);
+  ctx.renderConversation("t3:2", {}, rows.slice(0, 1), [], true);
+  await new Promise(setImmediate);
+  assert.notEqual(ctx.stream.querySelector("img"), first);
+  assert.equal(ctx.stream.querySelectorAll("img").length, 1);
+});
+
+test("image-only zoom survives reorder and closes on removal, replacement and thread switches", async t => {
+  const ctx = await mediaClient(t);
+  const photo = { role: "user", message_id: "photo", content: "", attachments: [{ type: "image", id: "pic" }] };
+  const reply = { role: "assistant", message_id: "reply", content: "Done" };
+  const render = async (tid, rows) => {
+    ctx.renderConversation(tid, {}, rows, [], true);
+    await new Promise(setImmediate);
+  };
+  for (const [tid, rows] of [
+    ["t3:1", [reply]],
+    ["t3:1", [{ ...photo, attachments: [{ type: "image", id: "new" }] }]],
+    ["t3:2", [photo]],
+    ["t3:empty", []],
+  ]) {
+    await render("t3:1", [reply, photo]);
+    const thumb = ctx.stream.querySelector(".fw-media-thumb");
+    const image = thumb.querySelector("img");
+    thumb.click();
+    const dialog = ctx.document.querySelector("dialog");
+    await render("t3:1", [photo, reply]);
+    assert.equal(dialog.open, true);
+    assert.equal(dialog.querySelector("img"), image);
+    assert.equal(ctx.stream.querySelector(".fw-media-thumb"), thumb);
+    await render(tid, rows);
+    assert.equal(dialog.open, false, tid);
+    assert.equal(ctx.document.querySelector("dialog"), null);
+  }
+});
+
+test("replacing the first row leaves the unchanged tail mounted", t => {
+  const ctx = client(t, false);
+  const rows = ["a", "b", "c"].map(id => ({ role: "assistant", id, content: id }));
+  ctx.renderConversation("t3:1", {}, rows, [], true);
+  const observer = new ctx.MutationObserver(() => {});
+  observer.observe(ctx.stream, { childList: true });
+  rows[0].content = "edited";
+  ctx.renderConversation("t3:1", {}, rows, [], true);
+  const removed = Array.from(observer.takeRecords()).flatMap(record => [...record.removedNodes]);
+  observer.disconnect();
+  assert.deepEqual(removed.map(row => row.dataset.replyId), ["a"]);
+  assert.equal(ctx.stream.firstChild.dataset.rawMessage, "edited");
+});
+
+test("a focused Copy stays mounted across earlier edits, removal and reorder", t => {
+  const ctx = client(t, true);
+  const rows = ["a", "b", "c", "d"].map(id => ({ role: "assistant", id, content: id }));
+  const [a, b, c, d] = rows;
+  const render = list => ctx.renderConversation("t3:1", {}, list, [], true);
+  render(rows);
+  const copy = ctx.stream.querySelector('[data-reply-id="c"] .fw-md-copy');
+  copy.focus();
+  let blurs = 0;
+  copy.addEventListener("blur", () => blurs++);
+  for (const list of [[{ ...a, content: "edited" }, b, c, d], [b, c, d], [c, d, b], [b, d, c]]) {
+    render(list);
+    assert.deepEqual(Array.from(ctx.stream.children, row => row.dataset.replyId), list.map(m => m.id));
+    assert.equal(ctx.document.activeElement, copy);
+    assert.equal(blurs, 0);
+  }
+});
+
 const now = "2026-12-15T10:15:00Z";
 const messages = [
   { message_id: "u", role: "user", content: "Review", created_at: Date.parse(now) },
@@ -186,4 +319,141 @@ test("renderConversation marks finished and running T3 children and offers expan
   // Without an expand handler the cut stays visible as text.
   ctx.renderConversation("t3:parent", {}, [{ message_id: "m1", role: "assistant", content: "Head", truncated: true }], [], true);
   assert.equal(ctx.stream.querySelector(".orch-entry").dataset.rawMessage, "Head [truncated]");
+});
+
+test("completed commands expand to exact timing, observed exit code and plain text output", t => {
+  const ctx = client(t, true);
+  const output = "<img src=x onerror=bad> &amp;\n" + "x".repeat(16000);
+  ctx.renderConversation("t3:1", {}, messages, [], true, [
+    { id: "c", type: "command_execution", summary: "check", status: "completed",
+      elapsed_ms: 0, exit_code: 0, output, updated_at: now },
+  ]);
+  const row = ctx.stream.querySelector(".fw-trace-row");
+  assert.equal(row.dataset.status, "done");
+  assert.equal(row.open, false);
+  assert.doesNotMatch(row.querySelector("summary").textContent, /<img|xxx/);
+  row.querySelector("summary").click();
+  assert.ok(row.open);
+  assert.equal(row.querySelector(".fw-trace-row-detail").textContent,
+    "check\nElapsed 0 ms · Exit code 0\nOutput\n" + output);
+  assert.equal(row.querySelector("img"), null);
+});
+
+test("trace details use only reported terminal fields and keep other tool results private", t => {
+  const ctx = client(t, false);
+  const command = { type: "command_execution", status: "completed", summary: "check" };
+  const [row] = ctx.fwThreadTranscript.project([], [
+    command,
+    { ...command, output: "ok", elapsed_ms: null, exit_code: null },
+    { ...command, exit_code: 3, elapsed_ms: -1, output: { raw: "private" } },
+    { ...command, status: "running", elapsed_ms: 10, exit_code: 0, output: "pending" },
+    { ...command, type: "dynamic_tool", elapsed_ms: 1225, output: "private", exit_code: 0 },
+    { ...command, status: "error", elapsed_ms: 7, stderr: "failed" },
+  ], true);
+  assert.deepEqual(Array.from(row.activity, step => step.detail), [
+    "check", "check\nOutput\nok", "check\nExit code 3", "check",
+    "Tool call · check\nElapsed 1225 ms", "check\nElapsed 7 ms\nstderr\nfailed",
+  ]);
+});
+
+test("long traces expand without splitting a word and show failure output safely", t => {
+  const ctx = client(t, true);
+  const summary = "check ".repeat(39) + "uninterrupted 🧪 tail";
+  ctx.renderConversation("t3:1", {}, messages, [], true, [
+    { id: "r", type: "reasoning", summary, updated_at: now },
+    { id: "c", type: "command_execution", summary, status: "failed", exit_code: 17,
+      elapsed_ms: 19, stderr: "<img src=x>", output: "log", updated_at: now },
+  ]);
+  const rows = ctx.stream.querySelectorAll(".fw-trace-row");
+  assert.equal(rows.length, 2);
+  for (const row of rows) {
+    assert.match(row.querySelector("summary").textContent, /check…/);
+    row.querySelector("summary").click();
+    assert.ok(row.open);
+    assert.ok(row.querySelector(".fw-trace-row-detail").textContent.startsWith(summary));
+    row.querySelector("summary").click();
+    assert.equal(row.open, false);
+  }
+  assert.equal(rows[1].dataset.status, "error");
+  assert.match(rows[1].textContent, /Elapsed 19 ms · Exit code 17\nstderr\n<img src=x>\nOutput\nlog/);
+  assert.equal(rows[1].querySelector("img"), null);
+});
+
+test("delegate traces open the exact T3 child and retain its model and title", t => {
+  const ctx = client(t, true);
+  const child = "thread:delegated-task:command%3A1";
+  let opened;
+  ctx.__fwLoadChatThread = id => { opened = id; };
+  ctx.renderConversation("t3:1", {}, messages, [], true, [
+    { id: "d", type: "dynamic_tool", summary: "t3-code.delegate_task", task_title: "Check",
+      provider: "codex", model: "astra", child_thread_id: child, updated_at: now },
+  ]);
+  const row = ctx.stream.querySelector(".fw-trace-row");
+  assert.equal(row.querySelector(".fw-trace-title").textContent, "Check · codex / astra");
+  row.querySelector(".orch-starter-chip").click();
+  assert.equal(opened, "t3:" + child);
+});
+
+test("children follow parents and orphans and cycles remain accessible once", t => {
+  const ctx = client(t, true);
+  const items = [["child","parent"], ["parent"], ["orphan","outside"], ["a","b"], ["b","a"]]
+    .map(([id, parent_thread_id]) => ({ id, parent_thread_id }));
+  assert.deepEqual(Array.from(ctx.fwThreadTranscript.nested(items), x => x.id),
+    ["parent", "child", "orphan", "a", "b"]);
+});
+
+test("native Markdown thumbnails and zoom survive older pages, fresh snapshots and new replies", async t => {
+  const ctx = await mediaClient(t);
+  const rows = ["user", "assistant"].map((role, i) => ({
+    role, id: "frame" + i, content: "![Photo](C:/local/frame_" + i + ".png)",
+  }));
+  const render = async (tid = "chat") => {
+    ctx.renderConversation(tid, {}, rows.map(row => ({ ...row })), []);
+    await new Promise(setImmediate);
+  };
+  await render();
+  const [first, second] = ctx.stream.querySelectorAll("img");
+  assert.ok(first && second);
+  second.closest("button").click();
+  const dialog = ctx.document.querySelector("dialog");
+  assert.equal(dialog.querySelector("img"), second);
+  rows.unshift({ role: "assistant", id: "before", content: "Earlier" });
+  rows.push({ role: "user", id: "after", content: "New" });
+  await render();
+  assert.equal(ctx.stream.querySelector("img"), first);
+  assert.equal(dialog.open, true);
+  assert.equal(dialog.querySelector("img"), second);
+  rows[2].content = "![New](C:/local/replacement.png)";
+  await render();
+  assert.equal(dialog.open, false);
+  assert.equal(ctx.stream.querySelector("img"), first);
+  assert.match(ctx.stream.querySelectorAll("img")[1].src, /replacement\.png$/);
+  await render("other");
+  assert.equal(first.isConnected, false);
+});
+
+test("timestamped pages reuse one local clock and untouched polls create none", t => {
+  const ctx = client(t, true);
+  const formatter = vm.runInContext("Intl.DateTimeFormat", ctx);
+  let count = 0;
+  vm.runInContext("Intl", ctx).DateTimeFormat = new Proxy(formatter, {
+    construct(target, args) {
+      count++;
+      return Reflect.construct(target, args);
+    }
+  });
+  const times = ["2026-12-15T10:15:00Z", 1797329700, 1797329701000, "", "invalid"];
+  const rows = times.map((created_at, id) => ({ role: "user", id: "t" + id, content: "Note", created_at }));
+  const render = () => ctx.renderConversation("t3:one", {}, rows, [], true);
+  render();
+  const label = value => new Date(value).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  assert.deepEqual([...ctx.stream.querySelectorAll(".fw-md-ts")].map(el => el.textContent),
+    [label(times[0]), label(times[1] * 1000), label(times[2])]);
+  assert.equal(count, 1);
+  render();
+  assert.equal(count, 1);
+  rows[1].created_at = "2026-12-15T12:59:00Z";
+  render();
+  assert.equal(count, 2);
+  assert.equal(ctx.stream.children[1].querySelector(".fw-md-ts").textContent, label(rows[1].created_at));
 });

@@ -283,6 +283,29 @@ pub(super) fn read_http_response<R: Read + SocketTimeoutControl>(
     read_deadline: Instant,
     active_secret: Option<&SecretValue>,
 ) -> Result<ChatTransportResponse, NativeHarnessError> {
+    read_with_headers(stream, max_response_bytes, read_deadline, active_secret, |_| {})
+}
+
+/// Run one request over a connected local socket. A caller that needs session
+/// metadata sees only the final header block, never intermediate 1xx frames.
+pub(crate) fn exchange_loopback_http(
+    stream: &mut std::net::TcpStream,
+    request: &[u8],
+    max_response_bytes: usize,
+    deadline: Instant,
+    headers: impl FnOnce(&[u8]),
+) -> Result<ChatTransportResponse, NativeHarnessError> {
+    super::transport::write_all_with_deadline(stream, request, deadline, None)?;
+    read_with_headers(stream, max_response_bytes, deadline, None, headers)
+}
+
+fn read_with_headers<R: Read + SocketTimeoutControl>(
+    stream: &mut R,
+    max_response_bytes: usize,
+    read_deadline: Instant,
+    active_secret: Option<&SecretValue>,
+    headers: impl FnOnce(&[u8]),
+) -> Result<ChatTransportResponse, NativeHarnessError> {
     let mut reader = DeadlineReader {
         inner: stream,
         deadline: read_deadline,
@@ -320,9 +343,9 @@ pub(super) fn read_http_response<R: Read + SocketTimeoutControl>(
         };
 
         let candidate = parse_response_headers(&raw[..header_end_pos], max_response_bytes)?;
-        raw.drain(..header_end_pos + HEADER_END.len());
-
+        let body_start = header_end_pos + HEADER_END.len();
         if (100..=199).contains(&candidate.status) {
+            raw.drain(..body_start);
             informational_count += 1;
             if informational_count > MAX_INFORMATIONAL_RESPONSES {
                 return Err(NativeHarnessError::ProtocolError(
@@ -331,6 +354,8 @@ pub(super) fn read_http_response<R: Read + SocketTimeoutControl>(
             }
             continue;
         }
+        headers(&raw[..body_start]);
+        raw.drain(..body_start);
         break candidate;
     };
 

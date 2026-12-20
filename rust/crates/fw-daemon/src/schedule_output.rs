@@ -415,6 +415,11 @@ impl ScheduleService {
                 }
                 self.dispatcher.dispatch(run)
             }));
+            // Anchor retry backoff to the dispatch result. Releasing the durable
+            // receipt and settling the claim can each block on filesystem I/O.
+            let failed_at_ms = now_ms.saturating_add(
+                i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+            );
             self.lock_retries().running.remove(&run.occurrence_id);
             let mut journal_release_failed = false;
             if let Some(ticket) = ticket
@@ -518,9 +523,6 @@ impl ScheduleService {
                             continue;
                         }
                         if release_ok {
-                            let refused_at_ms = now_ms.saturating_add(
-                                i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
-                            );
                             let mut state = self.lock_retries();
                             if was_preclaimed && let Some(lock) = run_claim.take() {
                                 state.manual_claims.insert(run.occurrence_id.clone(), lock);
@@ -528,12 +530,15 @@ impl ScheduleService {
                             state
                                 .busy_since
                                 .entry(run.occurrence_id.clone())
-                                .or_insert(refused_at_ms);
-                            let delay = if reason == STALE_TELEMETRY { STALE_TELEMETRY_RETRY_DELAY_MS } else { 0 };
-                            state.waiting.push(RetryEntry {
-                                run: run.clone(),
-                                ready_at_ms: now_ms.saturating_add(delay),
-                            });
+                                .or_insert(failed_at_ms);
+                            // Busy console work is eligible on the very next tick, even
+                            // when several admissions shared one logical tick time.
+                            let ready_at_ms = if reason == STALE_TELEMETRY {
+                                failed_at_ms.saturating_add(STALE_TELEMETRY_RETRY_DELAY_MS)
+                            } else {
+                                now_ms
+                            };
+                            state.waiting.push(RetryEntry { run: run.clone(), ready_at_ms });
                             report.deferred_busy += 1;
                             continue;
                         }
@@ -541,7 +546,7 @@ impl ScheduleService {
                     if effective_mode == ExecutionMode::Direct
                         // A provider error cannot establish that submission never happened.
                         && !durable
-                        && self.schedule_transient_retry(run, &reason, now_ms)
+                        && self.schedule_transient_retry(run, &reason, failed_at_ms)
                     {
                         if was_preclaimed && let Some(lock) = run_claim.take() {
                             self.lock_retries()

@@ -596,15 +596,6 @@ pub(super) fn parse_stream_json_object(
                                 elapsed_ms,
                             )];
                         }
-                        if step_state.eq_ignore_ascii_case("DONE") {
-                            return vec![PromptTraceEvent::new(
-                                "thinking",
-                                "Thinking",
-                                "Planning next step",
-                                "running",
-                                elapsed_ms,
-                            )];
-                        }
                         return Vec::new();
                     }
                     "thinking" | "thought" | "planner_thought" => {
@@ -628,6 +619,8 @@ pub(super) fn parse_stream_json_object(
                         return Vec::new();
                     }
                     "tool" | "tool_call" | "tool_use" | "run_command" => {
+                        let call_id = step_obj.get("step_index").and_then(Value::as_u64)
+                            .map(|index| format!("agy-step-{index}"));
                         let tool_info = step_obj.get("tool_info").and_then(Value::as_object);
                         let name = step_obj
                             .get("tool_name")
@@ -646,26 +639,24 @@ pub(super) fn parse_stream_json_object(
                                 step_state.to_ascii_uppercase().as_str(),
                                 "FAILED" | "ERROR"
                             );
-                            let dur_detail = step_obj
-                                .get("duration_seconds")
-                                .and_then(Value::as_f64)
-                                .filter(|s| s.is_finite() && *s >= 0.0)
-                                .map(|s| format!("{s:.2}s"))
-                                .unwrap_or_default();
-                            return vec![PromptTraceEvent::new(
+                            let mut event = PromptTraceEvent::new(
                                 "tool_result",
                                 if is_err { "Tool error" } else { name },
-                                &dur_detail,
+                                &agy_tool_result_detail(step_obj, tool_info),
                                 if is_err { "error" } else { "ok" },
                                 elapsed_ms,
-                            )];
+                            );
+                            event.tool_call_id = call_id;
+                            return vec![event];
                         }
                         let input = tool_info
                             .and_then(|t| t.get("parameters"))
                             .or_else(|| step_obj.get("input"))
                             .or_else(|| step_obj.get("arguments"))
                             .or_else(|| step_obj.get("args"));
-                        return vec![format_tool_call_event(name, input, elapsed_ms)];
+                        let mut event = format_tool_call_event(name, input, elapsed_ms);
+                        event.tool_call_id = call_id;
+                        return vec![event];
                     }
                     "tool_result" => {
                         let err_val = step_obj.get("error").filter(|v| !v.is_null());

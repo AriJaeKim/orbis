@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import plistlib
+import re
 import struct
 import unittest
 from pathlib import Path
@@ -39,6 +40,23 @@ class IosFleetWatchAppContractTests(unittest.TestCase):
         self.assertIn("Sources", spec)
         self.assertIn("Assets.xcassets", spec)
         self.assertIn("ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon", spec)
+
+    def test_bundle_versions_follow_orbis_release(self) -> None:
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        spec = (IOS_APP / "project.yml").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r'^ +MARKETING_VERSION: "([^"]+)"$', spec, re.M), [version])
+        builds = re.findall(r'^ +CURRENT_PROJECT_VERSION: "([0-9]+)"$', spec, re.M)
+        self.assertEqual(len(builds), 1)
+        self.assertGreater(int(builds[0]), 1)  # The original 0.1.0 app used build 1.
+        plist = plistlib.loads((IOS_APP / "Info.plist").read_bytes())
+        self.assertEqual(plist["CFBundleShortVersionString"], "$(MARKETING_VERSION)")
+        self.assertEqual(plist["CFBundleVersion"], "$(CURRENT_PROJECT_VERSION)")
+
+    def test_remote_guide_distinguishes_ios_app_from_offline_sample(self) -> None:
+        guide = (ROOT / "docs" / "REMOTE.md").read_text(encoding="utf-8")
+        self.assertIn("../ios/FleetWatchApp/", guide)
+        self.assertIn("FWDashboardSample.swift", guide)
+        self.assertNotIn("would require an app project", " ".join(guide.split()))
 
     def test_app_icon_asset_catalog_and_opaque_1024_png(self) -> None:
         icon_set = IOS_APP / "Assets.xcassets" / "AppIcon.appiconset"

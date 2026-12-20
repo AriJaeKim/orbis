@@ -116,10 +116,12 @@ test("inspector coalesces both reads, skips matching versions and handles partia
       return reply({ delegates: [{ id: "child", parent_thread_id: "t" }] });
     }
   });
-  vm.runInContext(reads + section("let inspectorVersion;", 'dlg.addEventListener("close"'), ctx);
+  const title = section("function deriveDelegateTitle(", "function deriveDelegateEffort(");
+  vm.runInContext(reads + title + section("let inspectorVersion;", 'dlg.addEventListener("close"'), ctx);
   await Promise.all([ctx.loadThreads(), ctx.loadThreads()]);
   assert.equal(calls, 2);
   assert.equal(ctx.currentThreads[0].children[0].id, "child");
+  assert.equal(ctx.currentThreads[0].children[0].title, "child");
   await ctx.loadThreads();
   assert.equal(renders, 1);
   fail = true;

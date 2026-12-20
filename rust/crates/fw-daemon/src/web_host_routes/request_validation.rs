@@ -19,21 +19,7 @@ pub fn is_forbidden_model(model: &str) -> bool {
     })
 }
 
-/// Validates a `thread_id` for `GET /api/thread-output?id=<thread_id>`.
-///
-/// Accepts only ASCII alphanumeric characters plus `:`, `_`, `-`, `.` (length `1..=128`),
-/// and strictly rejects `..`, `/`, `\`, `%`, whitespace, and all control characters.
-#[must_use]
-pub fn is_valid_thread_output_id(id: &str) -> bool {
-    if id.is_empty() || id.len() > MAX_THREAD_ID_LEN {
-        return false;
-    }
-    if id.contains("..") || id == "." {
-        return false;
-    }
-    id.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.'))
-}
+pub use fw_contract::thread_api::is_valid_thread_output_id;
 
 pub(crate) fn has_parent_dir_component(path: &Path) -> bool {
     path.components()

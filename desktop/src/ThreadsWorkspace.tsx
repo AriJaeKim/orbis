@@ -7,6 +7,7 @@ import { DelegatePicker, type DelegatePickerProps } from "./DelegatePicker";
 import type { CSSProperties } from "react";
 import type { ThreadChange } from "./daemonApi";
 import { ThreadActionScope } from "./ThreadActionScope";
+import { isChildLinkId } from "./threadChildLinks";
 import {
   filterThreads,
   groupThreadsByParent,
@@ -233,7 +234,7 @@ export function ThreadsWorkspaceDrawer({
                 >
                   {group.children.map((child) => {
                     const cancellable =
-                      Boolean(onCancelDelegate) &&
+                      Boolean(onCancelDelegate) && !isChildLinkId(child.id) &&
                       (child.runState === "starting" || child.runState === "working" || child.runState === "waiting");
                     return (
                       <li key={child.id}>

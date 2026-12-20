@@ -26,6 +26,22 @@ SESSION_SCHEMES = {"sessionCookie": "fw_session", "stagingSessionCookie": "fw_se
 
 
 # Pin the daemon surface independently of the generated OpenAPI and clients.
+T3 = "/v1/integrations/t3"
+MEDIA = {"/v1/media/local", T3 + "/attachments/{id}"}
+THREAD_READ = {
+    "/v1/thread-output": {"get": ("Ui", None, "ThreadOutputResponse")},
+    "/v1/threads": {"get": ("Ui", None, "ThreadListResponse")},
+    "/v1/threads/{id}/interrupt": {"post": ("Ui", "ThreadInterruptRequest", "ThreadInterruptResponse")},
+    "/v1/threads/{id}/messages": {"post": ("Ui", "ThreadAppendRequest", "ThreadAppendResponse")},
+    T3 + "/threads": {
+        "get": ("Ui", None, "T3ThreadsResponse"),
+        "post": ("Ui", "T3CreateRequest", "T3Accepted"),
+    },
+    T3 + "/threads/{id}": {"get": ("Ui", None, "T3ThreadResponse")},
+    T3 + "/threads/{id}/send": {"post": ("Ui", "T3SendRequest", "T3Accepted")},
+    T3 + "/threads/{id}/messages/{message_id}": {"get": ("Ui", None, "T3Message")},
+    T3 + "/outputs": {"get": ("Ui", None, "T3OutputsResponse")},
+}
 SESSION_OR_BEARER = {
     "/v1/rag/threads/search": {
         "get": ("Ui", None, "ThreadRagSearchResult"),
@@ -44,6 +60,19 @@ SESSION_OR_BEARER = {
     "/v1/backlog/{id}/close": {"post": ("Operator", "CloseBacklogRequest", "BacklogClosed")},
     "/v1/schedules/{id}/run": {"post": ("Operator", "RunScheduleRequest", "ScheduleQueued")},
 }
+
+
+class NestedRouteTests(unittest.TestCase):
+    def test_expansion_requires_mounted_read_and_parser(self):
+        http = routing_source()
+        expansion = ("GET", T3 + "/threads/{id}/messages/{message_id}")
+        actual = daemon_operations(DAEMON, http)
+        self.assertIn(expansion, actual)
+        self.assertNotIn(("POST", expansion[1]), actual)
+        for token in ("crate::t3_chat::respond(", "Target::Thread(rest)", "Resource::T3Read(_) => matches!"):
+            with self.subTest(token=token):
+                self.assertIn(token, http)
+                self.assertNotIn(expansion, daemon_operations(DAEMON, http.replace(token, "removed")))
 
 
 class ContractTests(unittest.TestCase):
@@ -74,7 +103,7 @@ class ContractTests(unittest.TestCase):
                     security = [] if path in public else [{"bearerAuth": []}]
                     if path == "/v1/peers/pairing-code":
                         security = [{name: []} for name in SESSION_SCHEMES]
-                    if path in SESSION_OR_BEARER:
+                    if path in SESSION_OR_BEARER or path in MEDIA or verb in THREAD_READ.get(path, {}):
                         security.extend({name: []} for name in SESSION_SCHEMES)
                     if path == LOGOUT:
                         security = [{name: []} for name in SESSION_SCHEMES] + [{}]
@@ -87,8 +116,9 @@ class ContractTests(unittest.TestCase):
         routes = [(ROOT / "web/assets/generated/v1-routes.js").read_text(encoding="utf-8")]
         routes.extend((app / "v1-client.ts").read_text(encoding="utf-8") for app in apps)
         contracts = [(app / "v1-contract.ts").read_text(encoding="utf-8") for app in apps]
-        for path, methods in SESSION_OR_BEARER.items():
-            self.assertEqual(set(self.paths[path]), set(methods), path)
+        for path, methods in (SESSION_OR_BEARER | THREAD_READ).items():
+            extra = {"post"} if path == "/v1/threads" else set()
+            self.assertEqual(set(self.paths[path]), set(methods) | extra, path)
             for verb, (audience, request, response) in methods.items():
                 with self.subTest(path=path, verb=verb):
                     op = self.paths[path][verb]
@@ -99,7 +129,8 @@ class ContractTests(unittest.TestCase):
                     self.assertEqual("requestBody" in op, request is not None)
                     parts = [(op["responses"]["2XX"], response, "V1Responses")]
                     if request:
-                        self.assertEqual(op["requestBody"]["required"], request != "RunScheduleRequest")
+                        self.assertEqual(op["requestBody"]["required"],
+                                         request not in ("RunScheduleRequest", "ThreadInterruptRequest"))
                         parts.append((op["requestBody"], request, "V1Requests"))
                     for part, schema, table in parts:
                         ref = part["content"]["application/json"]["schema"]["$ref"]
@@ -111,13 +142,132 @@ class ContractTests(unittest.TestCase):
     def test_search_and_paging_parameters(self):
         for path, names in (
             ("rag/threads/search", {"q", "query", "project_id", "thread_id", "role", "limit", "include_delegates"}),
-            ("threads/{id}", {"max_bytes", "cursor", "full", "preview"}),
+            ("threads", {"view", "include_children", "project", "archived", "limit", "cursor"}),
+            ("threads/{id}", {"max_bytes", "cursor", "full", "preview", "include_delegates"}),
+            ("integrations/t3/threads", {"offset"}),
+            ("integrations/t3/threads/{id}",
+             {"limit", "max_bytes", "max_chars", "before_id", "before_seq", "before_trace_id"}),
+            ("integrations/t3/outputs", {"limit", "cursor"}),
         ):
             params = self.paths["/v1/" + path]["get"]["parameters"]
             self.assertEqual({p["name"] for p in params if p["in"] == "query"}, names)
         self.assertEqual(self.schemas["ThreadRagQuery"]["required"], ["query"])
         self.assertEqual(self.schemas["PromptRequest"]["required"], ["prompt"])
         self.assertFalse(self.schemas["RunScheduleRequest"]["additionalProperties"])
+
+    def test_thread_output(self):
+        param, = self.paths["/v1/thread-output"]["get"]["parameters"]
+        self.assertEqual((param["name"], param["in"], param["required"]), ("id", "query", True))
+        schema = param["schema"]
+        self.assertEqual((schema["type"], schema["minLength"], schema["maxLength"]), ("string", 1, 128))
+        for valid in ("a:b", "mcp:launch:abc_123-v1.0", "_local"):
+            self.assertRegex(valid, schema["pattern"])
+        for invalid in ("", ".", "a..b", "a%3Ab", "a/b", "a&id=b"):
+            self.assertNotRegex(invalid, schema["pattern"])
+        output = self.schemas["ThreadOutputResponse"]
+        self.assertCountEqual(output["required"], ["ok", "thread_id", "messages"])
+        self.assertIs(output["properties"]["ok"]["const"], True)
+        self.assertEqual(output["properties"]["thread_id"]["type"], "string")
+        messages = output["properties"]["messages"]
+        self.assertEqual(messages["maxItems"], 200)
+        self.assertEqual(messages["items"]["$ref"], "#/components/schemas/ThreadOutputMessage")
+        message = self.schemas["ThreadOutputMessage"]
+        self.assertCountEqual(message["required"], ["role", "content"])
+        for field in ("role", "content", "timestamp"):
+            self.assertEqual(message["properties"][field]["type"], "string")
+
+    def test_interrupt_requires_a_matching_prompt_when_specified(self):
+        request = self.schemas["ThreadInterruptRequest"]
+        self.assertFalse(request["additionalProperties"])
+        self.assertFalse(request.get("required"))
+        expected = request["properties"]["expected_prompt_id"]
+        output = self.paths["/v1/thread-output"]["get"]["parameters"][0]["schema"]
+        for key in ("type", "minLength", "maxLength", "pattern"):
+            self.assertEqual(expected[key], output[key])
+        response = self.schemas["ThreadInterruptResponse"]
+        self.assertCountEqual(response["required"], ["thread_id", "interrupt_requested"])
+        self.assertIs(response["properties"]["interrupt_requested"]["const"], True)
+        codes = self.paths["/v1/threads/{id}/interrupt"]["post"]["responses"]
+        self.assertEqual(codes["202"]["content"], codes["2XX"]["content"])
+        self.assertEqual(codes["409"]["content"], codes["default"]["content"])
+
+    def test_thread_views_and_delivery(self):
+        def query(path):
+            return {p["name"]: p["schema"] for p in self.paths[path]["get"]["parameters"] if p["in"] == "query"}
+
+        summary = self.schemas["ThreadSummary"]
+        self.assertNotIn("messages", summary["properties"])
+        self.assertIn("message_count", summary["required"])
+        self.assertIn('"null"', json.dumps(summary["properties"]["message_count"]))
+        self.assertEqual(query("/v1/threads")["view"]["enum"], ["full", "summary"])
+        self.assertEqual(query("/v1/threads")["include_children"]["enum"], ["1"])
+        self.assertEqual(query("/v1/threads/{id}")["include_delegates"]["enum"], [0])
+        reads = self.schemas["ThreadResponse"]["properties"]
+        self.assertIn("/schemas/Delegate", json.dumps(reads["delegates"]))
+        self.assertIs(reads["delegates_unavailable"]["const"], True)
+        summaries = self.schemas["T3ThreadsResponse"]["properties"]["threads"]["items"]
+        self.assertCountEqual([v["$ref"].split("/")[-1] for v in summaries["anyOf"]],
+                              ["T3ThreadSummary", "T3DetachedSummary"])
+        self.assertIn("parent_thread_id", self.schemas["T3ThreadSummary"]["properties"])
+        self.assertEqual(self.schemas["T3ThreadResponse"]["properties"]["snapshot_status"]["const"], "degraded")
+        for key in ("T3ThreadsResponse", "T3ThreadResponse", "T3DetachedSummary"):
+            self.assertIs(self.schemas[key]["properties"]["detached"]["const"], True)
+        child = self.schemas["ThreadListChild"]
+        self.assertEqual(child["properties"]["source"]["enum"], ["t3", "delegate"])
+        self.assertIn("parent_thread_id", child["required"])
+        for view in self.schemas["ThreadListResponse"]["anyOf"]:
+            self.assertIn("ThreadListChild", json.dumps(view["properties"]["threads"]["items"]))
+        for name in ("T3RecentOutput", "T3Message", "T3Output"):
+            self.assertEqual(self.schemas[name]["properties"]["image_refs"]["maxItems"], 16)
+            self.assertNotIn("image_refs", self.schemas[name]["required"])
+        self.assertEqual(query("/v1/threads")["cursor"]["pattern"], "^[0-9a-f]{80}$")
+        for path in ("/v1/threads/{id}", T3 + "/outputs"):
+            pattern = query(path)["cursor"]["pattern"]
+            self.assertRegex("010a", pattern)
+            for bad in ("0", "zz", "a-b"):
+                self.assertNotRegex(bad, pattern)
+        self.assertEqual(query(T3 + "/threads/{id}")["max_bytes"]["maximum"], 256 * 1024)
+        self.assertEqual(query("/v1/threads/{id}")["max_bytes"]["maximum"], 768 * 1024)
+        for path in (T3 + "/threads", T3 + "/threads/{id}/send"):
+            self.assertFalse(any(p["in"] == "query" for p in self.paths[path]["post"].get("parameters", [])))
+        send = self.schemas["T3SendRequest"]
+        self.assertEqual(send["required"], ["message"])
+        self.assertEqual(send["properties"]["mode"]["enum"], ["auto", "queue", "steer"])
+        self.assertIn("client_request_id", send["properties"])
+        retry = send["properties"]["retry_only"]
+        self.assertEqual(retry["type"], "boolean")
+        self.assertIs(retry["default"], False)
+        self.assertIn("client_request_id", retry["description"])
+        self.assertNotIn("client_request_id", json.dumps(self.schemas["T3CreateRequest"]))
+        expansion = self.paths[T3 + "/threads/{id}/messages/{message_id}"]["get"]
+        self.assertEqual([(p["name"], p["in"], p["required"]) for p in expansion["parameters"]],
+                         [("id", "path", True), ("message_id", "path", True)])
+
+    def test_append_views_and_media(self):
+        plain, trace, tool = self.schemas["ThreadAppendRequest"]["anyOf"]
+        self.assertFalse(tool["additionalProperties"])
+        self.assertCountEqual(tool["required"], ["role", "content", "tool_result"])
+        self.assertEqual(tool["properties"]["role"]["const"], "assistant")
+        self.assertIs(tool["properties"]["partial"]["const"], False)
+        for field in ("id", "metadata", "finish_reason"):
+            self.assertNotIn(field, tool["properties"])
+        result = self.schemas["ThreadToolResult"]
+        self.assertCountEqual(result["required"], ["project_id", "tool"])
+        self.assertFalse(result["additionalProperties"])
+        self.assertEqual(plain["properties"]["response_view"]["enum"], ["full", "receipt"])
+        self.assertNotIn("response_view", plain["required"])
+        self.assertFalse(plain["additionalProperties"])
+        self.assertEqual(trace["properties"]["role"]["const"], "assistant")
+        self.assertEqual(trace["properties"]["response_view"]["const"], "receipt")
+        self.assertEqual(self.schemas["ThreadAssistantTrace"]["required"], ["rag_trace"])
+        self.assertIn("rag_context_preview", self.schemas["ThreadAssistantTrace"]["properties"])
+        responses = self.paths["/v1/threads/{id}/messages"]["post"]["responses"]
+        self.assertEqual(responses["201"]["content"], responses["2XX"]["content"])
+        self.assertEqual(set(self.schemas["ThreadReceipt"]["required"]), {"thread_id", "updated_at", "message_count"})
+        for path in MEDIA:
+            content = self.paths[path]["get"]["responses"]["2XX"]["content"]
+            self.assertEqual(set(content), {"image/png", "image/jpeg", "image/gif", "image/webp"})
+            self.assertTrue(all(part["schema"]["format"] == "binary" for part in content.values()))
 
     def test_core_payload_references(self):
         # A regeneration must not silently drop a request, response or nested definition.
@@ -198,7 +348,7 @@ class ContractTests(unittest.TestCase):
 
     def test_conditional_reads_have_bodyless_not_modified_responses(self):
         for resource in ("status", "providers", "delegates", "pacing", "capabilities",
-                         "live", "threads", "threads/{id}", "rag/query"):
+                         "live", "threads", "threads/{id}", "integrations/t3/threads/{id}", "rag/query"):
             responses = self.paths["/v1/" + resource]["get"]["responses"]
             self.assertNotIn("content", responses["304"])
             if resource in ("status", "providers", "delegates"):

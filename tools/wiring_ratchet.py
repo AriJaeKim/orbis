@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import subprocess
 
+from tools.ratchet_history import matches_pin
+
 ROOT = Path(__file__).resolve().parents[1]
 DEBT_BASELINE = ROOT / "docs/feature_wiring_debt.json"
 LIVE = "Live & Wired"
@@ -52,7 +54,7 @@ def base_inventory(file, baseline, initial_sha256, *, require_base=False):
             except Exception:
                 continue
             cand_digest = hashlib.sha256(json.dumps(candidate, sort_keys=True).encode()).hexdigest()
-            if cand_digest == initial_sha256:
+            if matches_pin(commit, path, cand_digest, initial_sha256):
                 return candidate
         return None
 

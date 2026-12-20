@@ -92,7 +92,15 @@ impl SteerJournal {
                     .map_err(|err| err.to_string())
             });
         match parsed {
-            Ok(file) if file.schema_version == STEER_QUEUE_SCHEMA_VERSION && valid(&file.targets) => {
+            Ok(mut file) if file.schema_version == STEER_QUEUE_SCHEMA_VERSION && valid(&file.targets) => {
+                let committed = self.load_committed()?;
+                if !committed.is_empty() {
+                    for target in &mut file.targets {
+                        target.pending.retain(|item| !committed.contains(&item.id));
+                    }
+                    file.targets
+                        .retain(|target| !target.pending.is_empty() || !target.delivered.is_empty());
+                }
                 Ok(file.targets)
             }
             Ok(_) => Err(self.disable("invalid snapshot")),
@@ -100,15 +108,126 @@ impl SteerJournal {
         }
     }
 
-    /// Replace the snapshot atomically under the sidecar lock.
-    pub(super) fn save(&self, targets: &[SteerTargetSnapshot]) -> Result<(), String> {
+    fn committed_marker_path(&self, id: &str) -> PathBuf {
+        let key = blake3::hash(id.as_bytes()).to_hex();
+        self.state_dir.join(format!("steer-committed-{key}.done"))
+    }
+
+    /// Persist accepted steer IDs as lock-free per-item markers when a
+    /// post-acceptance save fails, so neither `steer_queue.lock` nor a shared
+    /// tombstone lock can block recording and a crash never replays them.
+    pub(super) fn record_committed(&self, ids: &[String]) {
+        if ids.is_empty() || self.disabled.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Err(err) = ensure_dir_no_reparse(&self.state_dir) {
+            eprintln!("[web-host] {}", self.disable(&format!("steer committed marker failed: {err}")));
+            return;
+        }
+        for id in ids {
+            let path = self.committed_marker_path(id);
+            if let Err(err) = atomic(&path, id.as_bytes(), None) {
+                eprintln!("[web-host] {}", self.disable(&format!("steer committed marker failed: {err}")));
+                return;
+            }
+        }
+    }
+
+    pub(super) fn load_committed(&self) -> Result<HashSet<String>, String> {
+        let entries = std::fs::read_dir(&self.state_dir)
+            .map_err(|err| self.disable(&err.to_string()))?;
+        let mut committed = HashSet::new();
+        for entry in entries {
+            let entry = entry.map_err(|err| self.disable(&err.to_string()))?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("steer-committed-") || !name_str.ends_with(".done") {
+                continue;
+            }
+            let path = entry.path();
+            match regular_exists_no_follow(&path) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(err) => return Err(self.disable(&err.to_string())),
+            }
+            let bytes = read(&path, MAX_STEER_ID_LEN)
+                .map_err(|err| self.disable(&err.to_string()))?;
+            let id = String::from_utf8(bytes)
+                .map_err(|err| self.disable(&err.to_string()))?;
+            let expected = format!("steer-committed-{}.done", blake3::hash(id.as_bytes()).to_hex());
+            if id.is_empty() || expected != name_str {
+                return Err(self.disable("corrupt steer committed marker"));
+            }
+            committed.insert(id);
+        }
+        Ok(committed)
+    }
+
+    fn clear_committed(&self, remaining_pending: &HashSet<&str>) {
+        let Ok(entries) = std::fs::read_dir(&self.state_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("steer-committed-") || !name_str.ends_with(".done") {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(true) = regular_exists_no_follow(&path) else {
+                continue;
+            };
+            let Ok(bytes) = read(&path, MAX_STEER_ID_LEN) else {
+                continue;
+            };
+            let Ok(id) = String::from_utf8(bytes) else {
+                continue;
+            };
+            if !remaining_pending.contains(id.as_str()) {
+                let _ = crate::storage::remove_if_present(&path);
+            }
+        }
+    }
+
+    /// Keep this guard across reload, edit and replacement, in that order.
+    pub(super) fn begin(&self) -> Result<fw_core::storage::SidecarLock, String> {
         if self.disabled.load(Ordering::SeqCst) {
             return Err("steer queue store disabled".to_owned());
         }
         ensure_dir_no_reparse(&self.state_dir).map_err(|err| err.to_string())?;
+        crate::storage::store_lock(&self.path().with_extension("lock"))
+            .map_err(|err| err.to_string())
+    }
+
+    /// A provider handoff can outlast the queue transaction. A separate OS
+    /// lock pins just this target, and is released automatically after a crash.
+    /// Never use the user-provided target itself as a filename.
+    pub(super) fn reservation_path(&self, target: &str) -> PathBuf {
+        let key = blake3::hash(target.as_bytes()).to_hex();
+        self.state_dir.join(format!("steer-reservation-{key}.lock"))
+    }
+
+    pub(super) fn stamp(&self) -> Option<crate::storage::FileStamp> {
+        crate::storage::file_stamp(&self.path())
+    }
+
+    pub(super) fn has_snapshot(&self) -> bool {
+        !matches!(regular_exists_no_follow(&self.path()), Ok(false))
+    }
+
+    pub(super) fn save(
+        &self,
+        _guard: &fw_core::storage::SidecarLock,
+        targets: &[SteerTargetSnapshot],
+    ) -> Result<(), String> {
+        if self.disabled.load(Ordering::SeqCst) || !valid(targets) {
+            return Err("invalid or disabled steer queue".to_owned());
+        }
         let path = self.path();
-        let _guard = crate::storage::store_lock(&path.with_extension("lock"))
-            .map_err(|err| err.to_string())?;
         regular_exists_no_follow(&path).map_err(|err| err.to_string())?;
         let bytes = serde_json::to_vec(&SteerQueueFile {
             schema_version: STEER_QUEUE_SCHEMA_VERSION,
@@ -118,7 +237,13 @@ impl SteerJournal {
         if bytes.len() > MAX_STEER_QUEUE_FILE_BYTES {
             return Err("steer queue snapshot too large".to_owned());
         }
-        atomic(&path, &bytes, None).map_err(|err| err.to_string())
+        atomic(&path, &bytes, None).map_err(|err| err.to_string())?;
+        let remaining_pending: HashSet<&str> = targets
+            .iter()
+            .flat_map(|t| t.pending.iter().map(|i| i.id.as_str()))
+            .collect();
+        self.clear_committed(&remaining_pending);
+        Ok(())
     }
 }
 
@@ -134,6 +259,7 @@ fn valid(targets: &[SteerTargetSnapshot]) -> bool {
                     item.target_id == target.target_id
                         && !item.id.is_empty()
                         && item.id.len() <= MAX_STEER_ID_LEN
+                        && item.request_id.as_deref().is_none_or(|id| super::validate_id(id).is_ok())
                         && !item.message.trim().is_empty()
                         && item.message.len() <= MAX_STEER_MESSAGE_BYTES
                         && ids.insert(item.id.clone())

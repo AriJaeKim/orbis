@@ -17,6 +17,52 @@
     return Number.isFinite(n) ? new Date(n < 1e11 ? n * 1000 : n).getTime() : Date.parse(value);
   }
 
+  function preview(value, limit = 240) {
+    const text = value.trim().replace(/\s+/gu, " ");
+    if (text.length <= limit) return text;
+    const boundary = text.lastIndexOf(" ", limit);
+    return (boundary < 0 ? "" : text.slice(0, boundary)) + "…";
+  }
+
+  // Keep siblings ordered, including orphans across pages and cyclic input.
+  function nested(items) {
+    const ids = new Set(items.map(item => item.thread_id || item.id));
+    const children = new Map(), result = [], seen = new Set();
+    for (const item of items) {
+      if (!children.has(item.parent_thread_id)) children.set(item.parent_thread_id, []);
+      children.get(item.parent_thread_id).push(item);
+    }
+    function visit(root) {
+      const stack = [root];
+      while (stack.length) {
+        const item = stack.pop();
+        if (seen.has(item)) continue;
+        seen.add(item);
+        result.push(item);
+        const kids = children.get(item.thread_id || item.id) || [];
+        for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+      }
+    }
+    for (const item of items) if (!ids.has(item.parent_thread_id)) visit(item);
+    items.forEach(visit);
+    return result;
+  }
+
+  function traceDetail(body, item, type, status, failed) {
+    const completed = status === "completed";
+    if (!failed && !completed && status !== "interrupted" && status !== "cancelled") return body;
+    // Keep existing failure diagnostics. Only completed commands expose new output.
+    const diagnostics = failed || (completed && type === "command_execution");
+    const timing = Number.isSafeInteger(item.elapsed_ms) && item.elapsed_ms >= 0
+      ? "Elapsed " + item.elapsed_ms + " ms" : "";
+    const exit = diagnostics && Number.isSafeInteger(item.exit_code) ? "Exit code " + item.exit_code : "";
+    const stderr = failed && typeof item.stderr === "string" && item.stderr;
+    const output = diagnostics && typeof item.output === "string" && item.output;
+    if (!timing && !exit && !stderr && !output) return body;
+    const metadata = timing && exit ? timing + " · " + exit : timing || exit;
+    return [body, metadata, stderr && "stderr", stderr, output && "Output", output].filter(Boolean).join("\n");
+  }
+
   function event(item, type, detail, id) {
     const value = String(item.status || "").toLowerCase();
     const status = /^[a-z_]{1,32}$/.test(value) ? value : "unknown";
@@ -26,13 +72,20 @@
     const label = labels.get(type) || type.replaceAll("_", " ");
     const summary = ["dynamic_tool", "file_change", "file_search", "web_search"].includes(type)
       ? String(detail ?? "").split("\n", 1)[0].trim() : "";
-    const title = String(item.toolName || item.name || summary || label);
+    const target = [item.provider, item.model].filter(Boolean).join(" / ");
+    const delegate = type === "dynamic_tool" && (item.task_title || item.child_thread_id || target);
+    const title = delegate ? [item.task_title || "Delegate", target].filter(Boolean).join(" · ")
+      : String(item.toolName || item.name || summary || label);
+    const failed = status === "failed" || status === "error";
+    const body = delegate ? title : summary ? label + " · " + detail : String(detail ?? "");
     return {
       id: String(item.id ?? item.message_id ?? id),
       kind,
-      title: title.length > 80 ? title.slice(0, 79) + "…" : title,
-      detail: summary ? label + " · " + detail : String(detail ?? ""),
-      status: ["failed", "error"].includes(status) ? "error"
+      title: preview(title, delegate ? 240 : 80),
+      preview: !delegate && body.length > 240 ? preview(body) : "",
+      childThreadId: delegate && item.child_thread_id,
+      detail: traceDetail(body, item, type, status, failed),
+      status: failed ? "error"
         : ["running", "working", "in_progress", "streaming"].includes(status) ? "running"
         : status === "completed" ? "done" : status,
     };
@@ -88,6 +141,63 @@
   }
   // The bridge polls full snapshots. Preserve expanded steps even when a
   // previously standalone trace is moved under its newly arrived answer.
+  // Keep unchanged transcript rows mounted. In particular, a poll that changes
+  // the tail should not restart image fetches, decoding or an open preview.
+  const rowVersions = new WeakMap();
+  function reconcile(stream, tid, tray) {
+    const mounted = typeof stream.insertBefore === "function";
+    const previous = new Map();
+    if (mounted) {
+      for (let row = stream.firstChild; row; row = row.nextSibling) {
+        const key = row.dataset?.replyId;
+        if (key && row.dataset.replyThread === String(tid) && rowVersions.has(row)) previous.set(key, row);
+      }
+    } else {
+      stream.replaceChildren();
+    }
+    root.fwSubthreadsTray?.mount(stream, tray);
+    const ordered = new Set();
+    function place(row) {
+      if (mounted) ordered.add(row);
+      else stream.appendChild(row);
+    }
+    function retain(message, version) {
+      if (!version) return false;
+      const key = String(message.id ?? message.message_id ?? "");
+      const row = previous.get(key);
+      previous.delete(key);
+      if (!row || rowVersions.get(row) !== version || row.dataset.mediaFailed) return false;
+      place(row);
+      return true;
+    }
+    return {
+      retain,
+      add(row, version) {
+        if (version) rowVersions.set(row, version);
+        place(row);
+      },
+      finish() {
+        if (!mounted) return;
+        // Prune first so one obsolete row doesn't move the entire retained tail.
+        const first = () => tray?.parentNode === stream ? tray.nextSibling : stream.firstChild;
+        let cursor = first();
+        while (cursor) {
+          const old = cursor;
+          cursor = old.nextSibling;
+          if (!ordered.has(old)) old.remove();
+        }
+        cursor = first();
+        const active = stream.ownerDocument?.activeElement;
+        for (const row of ordered) {
+          // insertBefore blurs a moved subtree. Leave the focused row in place
+          // and move any skipped siblings past it when their turn comes.
+          if (row === cursor || (active && row.parentNode === stream && row.contains(active))) cursor = row.nextSibling;
+          else stream.insertBefore(row, cursor);
+        }
+      }
+    };
+  }
+
   function captureOpen(stream) {
     const opened = new Set();
     const key = el => {
@@ -180,6 +290,6 @@
     return !!old;
   }
 
-  root.fwThreadTranscript = { project, time, captureOpen, subagentCard, expandControl, elapsed,
+  root.fwThreadTranscript = { project, time, reconcile, captureOpen, subagentCard, nested, expandControl, elapsed,
     tickElapsed, upsertSubagentCard, removeSubagentCard };
 })(globalThis);

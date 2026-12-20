@@ -1,15 +1,36 @@
-# Fleet Watch phone app (Android, v0)
+# Orbis for Android
 
-A small Android app with one big **Remote into desktop** button. It opens your PC in Windows App, over Tailscale.
-Set up the PC and the phone first: [docs/REMOTE.md](../docs/REMOTE.md). There is no iPhone version.
+## Native phone app
 
-## What v0 does
+[Orbis](fw-app/) (`com.fleetwatch.app`) opens your private dashboard in a WebView and supports bubbles on compatible devices.
+
+The [release workflow](../.github/workflows/release.yml) copies the same unsigned APK to `Orbis-android.apk` and `fleet-watch.apk`. The preview is `Orbis-android-preview.apk`. Verify the download against the matching checksum list, then sign it before installation. Android cannot install an unsigned APK, even with `adb install`.
+
+Build the unsigned APK from the repository root with Python 3.12, `JAVA_HOME` pointing to JDK 17 and `ANDROID_SDK_ROOT` pointing to an SDK with platform 35 and build-tools 35.0.0.
+
+```bash
+python3 -I -B -X utf8 android/fw-app/build_fw_apk.py --unsigned
+```
+
+The output is `android/fw-app/build/fleet-watch-<version>-unsigned.apk`. The version comes from the Android builder, independently of the repository version.
+
+The [test suite](../tests/test_fw_android_app.py) runs Java and Node checks from [fw-app/test/](fw-app/test/) and [tests/fw_android/](../tests/fw_android/). With a complete SDK and JDK it also builds test APKs.
+
+```bash
+python3 -I -B -X utf8 -m unittest discover -s tests -p "test_fw_android_app.py" -v
+```
+
+## Legacy companion
+
+**FW** (`cuw.companion`) opens your PC in Windows App over Tailscale. Follow [docs/REMOTE.md](../docs/REMOTE.md) to set up the PC and phone. The rest of this guide applies only to this companion.
+
+### What the companion does
 
 - **One button.** Tap it and Windows App opens your PC, using the PC's link.
 - **The link.** You type the PC's full Tailscale name (`<pc>.<tailnet>.ts.net`) or its `100.` address. The app
   makes the link from it: `rdp://full%20address=s:<pc>.<tailnet>.ts.net:3389`. You can also paste a full `rdp://`
   link. Spaces, tabs and line breaks around what you type are dropped; nothing else is.
-- **The same check as the PC.** The app runs the check from `remote_desk.py check`
+- **Link validation.** The app applies the same rules as [the test validator](../tests/support/remote_desk.py)
   ([docs/REMOTE.md](../docs/REMOTE.md#checking-a-link)) before it saves a link, and again on every tap. A link
   that fails is not saved or opened, and the app says why. It takes only `rdp://` links; open Chrome Remote Desktop
   from its own app.
@@ -29,7 +50,7 @@ Set up the PC and the phone first: [docs/REMOTE.md](../docs/REMOTE.md). There is
 - **No screenshots.** Every screen sets `FLAG_SECURE`, so screenshots, screen recording and the Recents preview
   stay blank.
 
-## What it never does
+### What it never does
 
 - It never shows the PC's status. It doesn't know if the PC is on, locked or ready, and never says so.
 - It asks for no permissions at all, not even internet, so it can't send anything over the network.
@@ -38,15 +59,13 @@ Set up the PC and the phone first: [docs/REMOTE.md](../docs/REMOTE.md). There is
   was opened with; other apps can't read that log. Removing the app removes the link.
 - It never stores a Windows password or a user name. Windows App asks for them.
 
-## Building it (WSL or Linux)
+### Building it (WSL or Linux)
 
 For a synthetic dashboard preview, add `--sample` to the build command. It uses
 sample-specific APK filenames and prints a warning; do not distribute that build.
 Normal builds do not show sample readings.
 
-The app's source is in the Fleet Watch source repository only. The release zip leaves out `android/` (it
-is in `build_zip.py`'s `SKIP_DIRS`) and Fleet Watch's updater never ships an APK, so build from a source checkout. The
-build reads `tests/generate_link_fixtures.py` and `tests/fixtures/remote_links.json` from it for the self-test.
+Build from a source checkout. The old `build_zip.py` packaging script and its `SKIP_DIRS` list are gone. The companion build uses `tests/generate_link_fixtures.py` and `tests/fixtures/remote_links.json` for the self-test.
 
 You need a JDK 11 or newer and the Android SDK with `build-tools/35.0.0` and `platforms/android-35`. There is no
 Gradle, and the build downloads nothing.
@@ -64,33 +83,31 @@ The app is signed with the standard Android debug key, `~/.android/debug.keystor
 build makes it with the JDK's `keytool`. It works on macOS too. On Windows it uses the tools' `.exe` and `.bat`
 files.
 
-### Unsigned builds (your own release key)
+#### Unsigned builds (your own release key)
 
 ```bash
 python3 android/build_apk.py --unsigned
 ```
 
-This stops after `zipalign` and writes `android/build/cuw-companion-0.1.0-unsigned.apk`. It never looks for
-`keytool` or `apksigner` and never reads or makes a keystore, so an agent can build it. Android installs no
-unsigned APK: sign it yourself, in your own terminal, with your own release key, for example
-`apksigner sign --ks <your keystore> --out cuw-companion-0.1.0.apk cuw-companion-0.1.0-unsigned.apk`. Keep that
-key outside every repository and synced folder, with an offline backup: Android refuses an update signed with any
-other key, so losing it means uninstalling (which removes the link) and setting the app up again. A signed APK from
-an earlier build is left as it is.
+This stops after `zipalign` and writes `android/build/cuw-companion-0.1.0-unsigned.apk`. It leaves any signed APK untouched and skips the keystore. Before installing, sign the output with your own key. From `android/build/`, run the following command with `KEYSTORE` set to your keystore path.
 
-## Installing it on the phone
+```bash
+apksigner sign --ks "$KEYSTORE" --out cuw-companion-0.1.0.apk cuw-companion-0.1.0-unsigned.apk
+```
 
-1. Copy the APK to the phone, for example by USB or to your own cloud drive.
+Keep the key outside repositories and synced folders, with an offline backup.
+
+### Installing the signed companion
+
+1. Copy the signed APK to the phone, for example by USB or to your own cloud drive.
 2. Open the APK in the phone's Files app, or in your cloud drive's app.
 3. Android asks to allow **Install unknown apps** for that app (Settings > Apps > Special app access > Install
    unknown apps). Allow it, go back, and tap **Install**.
 4. Turn **Install unknown apps** off again afterwards.
 
-Google Play Protect may warn that it doesn't know the app. That is because you built it yourself. Tap **Scan app**
-or **Install without scanning** (on some phones, **More details > Install anyway**). The APK holds no link, so a
-scan sends nothing private.
+If Google Play Protect offers to scan the APK, review the result before installing.
 
-## First run
+### First run
 
 1. Turn on Tailscale on the phone.
 2. Open **FW** and tap **Remote into desktop**. With no link set, the app asks for one.
@@ -100,21 +117,18 @@ scan sends nothing private.
 
 **Change your PC's link** on the main screen sets a new link or removes it.
 
-## Updates
+### Updates
 
-- A new APK installs over the old one only if it is signed with the same debug key. That means you build it on
-  the same machine, with the same `~/.android/debug.keystore`.
-- Built anywhere else, Android refuses the update. Uninstall the app first, then install the new APK. Uninstalling
-  removes the saved link, so set it again.
+Use the same signing key for updates. For debug builds, keep the original `~/.android/debug.keystore`. Switching keys requires uninstalling the old app first, which removes the saved link.
 
-## Tests
+### Companion tests
 
 ```bash
 python3 -I -B -X utf8 -m unittest discover -s tests -p "test_android_*.py" -v
 ```
 
 `tests/test_android_linkcheck.py` compiles the app's link check and runs it over every case in
-`tests/fixtures/remote_links.json`, comparing it with `remote_desk.py`. It needs a JDK and skips without one.
+`tests/fixtures/remote_links.json`, comparing it with `tests/support/remote_desk.py`. It needs a JDK and skips without one.
 `tests/test_android_static.py` checks the manifest, the code and the files, with no JDK or SDK.
 `tests/test_android_launch_choice.py` runs `LaunchChoice` (the tap and the one-time question) and `SelfTest` on a
 desktop JDK through `tests/android/LaunchChoiceCli.java`; it skips without one. `tests/test_android_build.py` runs
@@ -122,7 +136,7 @@ desktop JDK through `tests/android/LaunchChoiceCli.java`; it skips without one. 
 `tests/test_android_build_smoke.py` builds an unsigned APK for real from a temporary copy of the sources; it runs
 only when `ANDROID_SDK_ROOT` (or `ANDROID_HOME`) and a JDK 11 or newer are set, and skips otherwise.
 
-### Link validation contract (R3a)
+#### Link validation contract
 
 `remote_desk.RULES` and `LinkCheck.RULES` are both 1. Change them together when the validation contract changes.
 `tests/test_android_rules_parity.py` checks constants, regex sources and every shared reason template against
@@ -135,15 +149,10 @@ python3 -I -B -X utf8 -m unittest discover -s tests -p test_android_rules_parity
 python3 -I -B -X utf8 -m unittest discover -s tests -p test_android_linkcheck.py -v
 ```
 
-In a source checkout, R3b can generate its on-device fixture input before Java compilation:
+To generate the self-test fixtures separately from the APK build, run this from the repository root.
 
 ```bash
 python3 -B tests/generate_link_fixtures.py --out android/build/generated/LinkFixtures.java
 ```
 
-The developer-only generator is excluded from release archives. It also exposes `generate(out)` and returns the output path. It reads only the repository
-fixture and validator. The generated `cuw.companion.LinkFixtures` has `RULES` and `String[][] CASES`; each row holds
-`link`, `ok` (`"1"` or `"0"`), nullable `kind`, and the exact `reason`. These are `LinkCheck.validate` results;
-`checkForApp` deliberately refuses CRD links. The JVM tests compile and execute this generated input. Wiring the
-generator into APK builds and showing the on-device self-test result are R3b's: `build_apk.py` writes it to
-`android/build/obj/gen/` before `javac`, and `MainActivity` runs `SelfTest` over it at launch.
+The builder generates `cuw.companion.LinkFixtures` under `android/build/obj/gen/` before `javac`. Each row contains a link, the expected result, kind and reason. The JVM tests and the launch self-test use the same cases. `LinkCheck.validate` checks both link types. `checkForApp` accepts only Remote Desktop links.

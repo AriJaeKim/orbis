@@ -89,6 +89,119 @@ fn delegate_lifecycle_and_state_transitions_are_enforced() {
     let _ = fs::remove_dir_all(&root);
 }
 
+fn complete_delegate(store: &ThreadStore, parent: &str, now: DateTime<Utc>) -> DelegateRun {
+    let run = store
+        .create_delegate(
+            NewDelegate {
+                id: None,
+                parent_thread_id: parent.into(),
+                provider: "codex".into(),
+                model: "m".into(),
+                worktree: None,
+            },
+            now,
+        )
+        .unwrap();
+    store
+        .transition_delegate(&run.id, DelegateState::Completed, None, now)
+        .unwrap()
+}
+
+#[test]
+fn retained_delegate_reserves_deleted_parent_id_even_at_the_same_timestamp() {
+    let root = temp_root("fw-delegate-retained-parent");
+    let store = ThreadStore::open(&root).unwrap();
+    let now = fixed_time("2026-12-06T10:00:00Z");
+    let input = NewThread {
+        id: Some(canonical_project_thread_id("demo").unwrap()),
+        title: "Parent".into(),
+        provider: "codex".into(),
+        model: "m".into(),
+        project_id: None,
+    };
+    let parent = store.create_thread(input.clone(), now).unwrap();
+    let done = complete_delegate(&store, &parent.id, now);
+    store.acknowledge_delivery(&done).unwrap();
+    store.delete_thread(&parent.id).unwrap();
+    drop(store);
+
+    let store = ThreadStore::open(&root).unwrap();
+    for result in [
+        store.create_thread(input.clone(), now),
+        store.create_thread_with_user_message(input, "replacement", false, now),
+        store.ensure_project_thread_at("demo", None, now),
+    ] {
+        assert!(matches!(
+            result,
+            Err(StoreError::AlreadyExists(reason))
+                if reason.contains("delegate history") && reason.contains(&parent.id)
+        ));
+    }
+    assert!(matches!(
+        store.get_thread(&parent.id),
+        Err(StoreError::NotFound(_))
+    ));
+    assert_eq!(store.get_delegate(&done.id).unwrap(), done);
+    assert_eq!(store.list_delegates().unwrap(), [done]);
+
+    new_thread(&store, "unrelated");
+    store.delete_thread("unrelated").unwrap();
+    new_thread(&store, "unrelated");
+    assert!(
+        store
+            .latest_delegates_for_parent("unrelated", 1)
+            .unwrap()
+            .is_empty()
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn scheduled_work_reuses_the_existing_parent_but_cannot_replace_it_with_history() {
+    let root = temp_root("fw-delegate-scheduled-parent");
+    let store = ThreadStore::open(&root).unwrap();
+    let now = fixed_time("2026-12-06T10:00:00Z");
+    let ensure = || ensure_scheduled_work_thread(&store, "daily", "Daily", None, None, now);
+    let id = ensure().unwrap();
+    let done = complete_delegate(&store, &id, now);
+    assert_eq!(ensure().unwrap(), id);
+    assert_eq!(
+        store.latest_delegates_for_parent(&id, 1).unwrap(),
+        std::slice::from_ref(&done)
+    );
+    store.delete_thread(&id).unwrap();
+    assert!(matches!(ensure(), Err(StoreError::AlreadyExists(_))));
+    assert!(matches!(
+        store.get_thread(&id),
+        Err(StoreError::NotFound(_))
+    ));
+    assert_eq!(store.get_delegate(&done.id).unwrap(), done);
+    assert!(store.delivery_pending(&done.id).unwrap());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn generated_thread_ids_do_not_scan_delegate_records() {
+    let root = temp_root("fw-delegate-generated-parent");
+    let store = ThreadStore::open(&root).unwrap();
+    let now = fixed_time("2026-12-06T10:00:00Z");
+    fs::write(store.delegates_dir().join("broken.json"), b"{").unwrap();
+    let mut input = NewThread {
+        id: None,
+        title: "Generated".into(),
+        provider: "codex".into(),
+        model: "m".into(),
+        project_id: None,
+    };
+    store.create_thread(input.clone(), now).unwrap();
+    input.id = Some("explicit".into());
+    assert!(matches!(
+        store.create_thread(input, now),
+        Err(StoreError::Corrupt(_))
+    ));
+    let _ = fs::remove_dir_all(root);
+}
+
 #[test]
 fn malformed_json_wrong_schema_and_id_mismatch_fail_closed() {
     let root = temp_root("fw-threads-corrupt");

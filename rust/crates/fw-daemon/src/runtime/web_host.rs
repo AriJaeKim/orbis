@@ -304,6 +304,7 @@ impl WebHostRuntimeConfig {
         }
         self.validate_paths()?;
         let mut cfg = WebHostConfig::new();
+        cfg.bundled_web_ui = self.index_html_path.is_none() && self.ui_dir.is_none();
         if let Some(ref path) = self.index_html_path {
             cfg = cfg.with_web_ui_index_path(path);
         }

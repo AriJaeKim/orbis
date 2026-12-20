@@ -4,6 +4,10 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## [0.4.0] - 2026-12-16
 
+- Send a correction during a turn. For T3, choose Auto, Steer or Queue. Check an unconfirmed delivery without sending the message again.
+- Stop checks the accepted prompt ID so a delayed request cannot cancel the next turn. The interrupt API still accepts an empty request to stop the current turn.
+- Open child conversations from the subthreads tray, load earlier messages and expand long replies. Orbis reuses unchanged T3 history.
+- Locally saved T3 conversations retain supported image attachments for offline reading, up to 64 images and 32 MiB per thread.
 - The daemon verifies execution roles before applying pacing rules. Delegated workers cannot start another worker. Task packets specify permissions and worktree requirements. Result receipts record the outcome.
 - `POST /v1/dispatch/evaluate` and the `dispatch_evaluate` MCP tool return a proposed worker, model, effort and fallback choices without starting a run. The daemon records outcomes for later routing decisions.
 - Added prompt adapters for four model families. The execution journal tracks T3 requests across retries and HTTP 502 responses.

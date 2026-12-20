@@ -476,6 +476,13 @@ async fn daemon_list_threads() -> Result<serde_json::Value, daemon_client::Daemo
 }
 
 #[tauri::command]
+async fn daemon_list_thread_summaries(
+    cursor: Option<String>,
+) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| daemon_client::list_thread_summaries(api, cursor.as_deref())).await
+}
+
+#[tauri::command]
 async fn daemon_create_thread(payload: serde_json::Value) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
     blocking_daemon(move |api| daemon_client::create_thread(api, &payload)).await
 }
@@ -537,6 +544,44 @@ async fn daemon_cancel_delegate(
     reason: Option<String>,
 ) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
     blocking_daemon(move |api| daemon_client::cancel_delegate(api, &id, reason.as_deref())).await
+}
+
+#[tauri::command]
+async fn daemon_upload_attachment(
+    data_url: String,
+    name: Option<String>,
+) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| {
+        daemon_client::media::upload_attachment(api, &data_url, name.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn daemon_read_image(
+    kind: String,
+    value: String,
+) -> Result<String, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| daemon_client::media::read_image(api, &kind, &value)).await
+}
+
+#[tauri::command]
+async fn daemon_steer_thread(
+    thread_id: String,
+    message: String,
+    request_id: String,
+    expected_request_id: Option<String>,
+) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| {
+        daemon_client::steer::steer_thread(
+            api,
+            &thread_id,
+            &message,
+            &request_id,
+            expected_request_id.as_deref(),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -649,6 +694,7 @@ pub fn run() {
             daemon_schedule,
             daemon_panel_request,
             daemon_list_threads,
+            daemon_list_thread_summaries,
             daemon_create_thread,
             daemon_get_thread,
             daemon_change_thread,
@@ -659,7 +705,10 @@ pub fn run() {
             daemon_get_delegate,
             daemon_cancel_delegate,
             daemon_harness_prompt,
+            daemon_steer_thread,
             daemon_web_prompt,
+            daemon_upload_attachment,
+            daemon_read_image,
             daemon_poll_events,
             daemon_get_toggles,
             daemon_patch_toggles,

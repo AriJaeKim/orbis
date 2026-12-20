@@ -21,14 +21,14 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 
 // Runs the real attachment intake against a stub upload route.
 async function attach(file, upload, dataUrl = "data:image/jpeg;base64," + "A".repeat(200)) {
-  const toasts = [], bodies = [];
+  const toasts = [], bodies = [], released = [];
   const ctx = vm.createContext({
     window: { __fwSyncComposerButtons() {} },
     state: { attachments: [], attachmentUploads: 0 },
     isTextLikeFile: () => false,
     renderAttachments() {},
     showToast: message => toasts.push(message),
-    URL: { createObjectURL: f => "blob:" + f.name },
+    URL: { createObjectURL: f => "blob:" + f.name, revokeObjectURL: url => released.push(url) },
     FileReader: class { readAsDataURL() { this.result = dataUrl; this.onload(); } },
     Image: class {
       set src(_) { this.naturalWidth = 4032; this.naturalHeight = 3024; setImmediate(() => this.onload()); }
@@ -39,7 +39,7 @@ async function attach(file, upload, dataUrl = "data:image/jpeg;base64," + "A".re
   });
   vm.runInContext(section("    async function ingestAttachedFiles(", "    // Composer Ask Clarifying Questions"), ctx);
   const added = await ctx.window.fwAttachFiles([file]);
-  return { added, toasts, bodies, attachments: ctx.state.attachments };
+  return { added, toasts, bodies, released, attachments: ctx.state.attachments };
 }
 
 test("a 1.2 MB photo is resized before upload and a smaller one is sent as picked", async () => {
@@ -58,6 +58,8 @@ test("a daemon without an uploads folder is named instead of failing later as to
   const big = "data:image/jpeg;base64," + "A".repeat(64 * 1024);
   const photo = await attach({ name: "photo.jpg", size: 500 * 1024, type: "image/jpeg" }, off, big);
   assert.equal(photo.added, 0);
+  assert.deepEqual(photo.released, ["blob:photo.jpg"]);
+  assert.equal(photo.attachments.length, 0);
   assert.match(photo.toasts.at(-1), /Photo uploads are not set up on this daemon/);
   assert.match(photo.toasts.at(-1), /photo\.jpg/);
   // A tiny image still fits the text prompt body and stays attached inline.
@@ -139,4 +141,20 @@ test("the page loads the event client and wires it to the strip, the open chat a
   const assets = fs.readFileSync(path.join(ROOT,
     "rust/crates/fw-daemon/src/web_host_routes/web_ui/embedded_assets.rs"), "utf8");
   assert.ok(assets.includes('"delegate_events.js"'));
+});
+
+test("delegate bursts refresh T3 only for matching or unknown threads", () => {
+  const { api } = eventClient();
+  let refreshes = 0;
+  const ctx = vm.createContext({ window: {}, currentT3: () => ({ id: "a", tid: "t3:a" }),
+    allDelegates: [{ id: "other", parent_thread_id: "b" }],
+    refreshNativeT3() { refreshes++; } });
+  vm.runInContext(section("  function onDelegateEvents(", "  window.__fwOnDelegateEvents"), ctx);
+  const change = fields => api.parse(JSON.stringify({ task_id: "new", ...fields }));
+  ctx.onDelegateEvents([change({ parent_thread_id: "b" }), change({ thread_id: "b" }), change({ task_id: "other" })]);
+  assert.equal(refreshes, 0);
+  ctx.onDelegateEvents([change({ thread_id: "b" }), change({ parent_thread_id: "t3:a" })]);
+  ctx.onDelegateEvents([change({ thread_id: "a" })]);
+  ctx.onDelegateEvents([change({})]);
+  assert.equal(refreshes, 3);
 });

@@ -19,18 +19,49 @@ const IMAGE_EXTENSIONS: [(&str, &str); 5] = [
     ("webp", MIME_WEBP),
 ];
 
-pub(super) fn respond(head: &Head<'_>, id: &str, userdata: Option<&Path>) -> Response {
+pub(super) type Image = (&'static str, Vec<u8>);
+
+pub(super) fn respond(
+    head: &Head<'_>,
+    id: &str,
+    userdata: Option<&Path>,
+    sessions: Option<&super::SessionService>,
+) -> Response {
     if head.query.is_some_and(|q| !q.is_empty()) {
         return error(400, "invalid_query");
     }
+    let (mime, body) = match live_image(id, userdata) {
+        Ok(Some(image)) => image,
+        Err(response) => return response,
+        Ok(None) => match sessions.and_then(|svc| super::thread_ownership::saved_image(svc, id)) {
+            Some(image) => image,
+            None if userdata.is_none() => return error(503, "t3_state_unavailable"),
+            None => return error(404, "t3_attachment_not_found"),
+        },
+    };
+    let mut headers = base_headers(MEDIA_CACHE);
+    headers.push(("Content-Type", mime.into()));
+    headers.push(("Content-Length", body.len().to_string()));
+    headers.push(("Cross-Origin-Resource-Policy", "same-origin".into()));
+    Response { status: 200, headers, body }
+}
+
+struct LiveImage {
+    mime: &'static str,
+    file: std::fs::File,
+    len: u64,
+}
+
+/// Only an absent source allows a local copy. A rejected live file is authoritative.
+fn open_image(id: &str, userdata: Option<&Path>) -> Result<Option<LiveImage>, Response> {
     if !crate::t3_chat::attachment_id(id) {
-        return error(400, "invalid_id");
+        return Err(error(400, "invalid_id"));
     }
     let Some(dir) = userdata.map(|dir| dir.join(ATTACHMENTS_DIR)) else {
-        return error(503, "t3_state_unavailable");
+        return Ok(None);
     };
     if storage::verify_local_path(&dir, false).is_err() || storage::verify_dir_no_reparse(&dir).is_err() {
-        return error(503, "t3_state_unavailable");
+        return Err(error(503, "t3_state_unavailable"));
     }
     let mut found = None;
     for (ext, mime) in IMAGE_EXTENSIONS {
@@ -41,11 +72,11 @@ pub(super) fn respond(head: &Head<'_>, id: &str, userdata: Option<&Path>) -> Res
                 found = Some((path, mime));
                 break;
             }
-            Err(_) => return error(403, "media_denied"),
+            Err(_) => return Err(error(403, "media_denied")),
         }
     }
     let Some((path, mime)) = found else {
-        return error(404, "t3_attachment_not_found");
+        return Ok(None);
     };
     // Open the canonical path so the post-open path check compares like with like.
     let Some(path) = std::fs::canonicalize(&dir)
@@ -54,26 +85,46 @@ pub(super) fn respond(head: &Head<'_>, id: &str, userdata: Option<&Path>) -> Res
         .filter(|(root, target)| target.parent() == Some(root.as_path()))
         .map(|(_, target)| target)
     else {
-        return error(403, "media_denied");
+        return Err(error(403, "media_denied"));
     };
     let Ok(file) = storage::open_local_file(&path) else {
-        return error(403, "media_denied");
+        return Err(error(403, "media_denied"));
     };
-    if file.metadata().map_or(true, |m| m.len() > MAX_LOCAL_MEDIA_BYTES as u64) {
-        return error(413, "media_too_large");
+    let len = file.metadata().map_err(|_| error(413, "media_too_large"))?.len();
+    if len > MAX_LOCAL_MEDIA_BYTES as u64 {
+        return Err(error(413, "media_too_large"));
     }
+    Ok(Some(LiveImage { mime, file, len }))
+}
+
+/// A projected attachment may arrive after the message. Probe its signature only,
+/// without buffering denied, incomplete or over-budget images on every poll.
+pub(super) fn ready_for_archive(id: &str, userdata: &Path, remaining: u64) -> bool {
+    use std::io::Read;
+    let Ok(Some(LiveImage { mime, mut file, len })) = open_image(id, Some(userdata)) else {
+        return false;
+    };
+    if len > remaining {
+        return false;
+    }
+    // The longest supported signature is RIFF + size + WEBP.
+    let mut header = [0_u8; 12];
+    let n = header.len().min(len as usize);
+    file.read_exact(&mut header[..n]).is_ok() && image_mime_from_bytes(&header[..n]) == Some(mime)
+}
+
+pub(super) fn live_image(id: &str, userdata: Option<&Path>) -> Result<Option<Image>, Response> {
+    let Some(LiveImage { mime, file, .. }) = open_image(id, userdata)? else {
+        return Ok(None);
+    };
     let Ok(body) = storage::read_bounded(file, MAX_LOCAL_MEDIA_BYTES) else {
-        return error(413, "media_too_large");
+        return Err(error(413, "media_too_large"));
     };
     // The extension only picks a candidate. The bytes must agree with it.
     if image_mime_from_bytes(&body) != Some(mime) {
-        return error(415, "unsupported_media_type");
+        return Err(error(415, "unsupported_media_type"));
     }
-    let mut headers = base_headers(MEDIA_CACHE);
-    headers.push(("Content-Type", mime.into()));
-    headers.push(("Content-Length", body.len().to_string()));
-    headers.push(("Cross-Origin-Resource-Policy", "same-origin".into()));
-    Response { status: 200, headers, body }
+    Ok(Some((mime, body)))
 }
 
 #[cfg(test)]
@@ -99,7 +150,7 @@ mod tests {
             return error(400, "invalid_request");
         };
         match super::super::resource_lookup::resource(head.path) {
-            Some(super::super::Resource::T3Attachment(id)) => respond(&head, id, userdata),
+            Some(super::super::Resource::T3Attachment(id)) => respond(&head, id, userdata, None),
             _ => error(404, "not_found"),
         }
     }

@@ -469,6 +469,10 @@ class FeatureCatalogTests(unittest.TestCase):
                       "Reset Layout (Per Page)", "Quick Connect"):
             self.assertEqual(statuses[label], reality.LIVE, label)
             self.assertNotIn(label, manifest["bindings"])
+        self.assertEqual(statuses["Peer Nodes"], reality.LIVE)
+        missing = (routes & called) - {"/v1/peers/pairing-code"}
+        incomplete = reality.settings_status(settings, page, scripts, missing, manifest["bindings"])
+        self.assertEqual(incomplete["Peer Nodes"], reality.BUILT)
         gaps = [gap for gap in manifest["gaps"] if gap["surface"] == "Settings groups"]
         reality.apply_gaps({"Settings groups": statuses}, gaps, routes, manifest["bindings"])
         self.assertEqual(statuses["Quick Connect"], reality.PARTIAL)

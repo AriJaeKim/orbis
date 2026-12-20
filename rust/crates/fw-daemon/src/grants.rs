@@ -24,6 +24,13 @@ const TEMPLATE: &str = "# Standing Grants\n\nRecord actions you explicitly autho
 #[serde(deny_unknown_fields)]
 struct Update {
     content: String,
+    // Omitted keeps legacy PUT behavior. Explicit null requires an empty store.
+    #[serde(default, deserialize_with = "revision")]
+    expected_sha256: Option<Option<String>>,
+}
+
+fn revision<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
 }
 
 fn state(status: &str, content: Option<&str>, sha256: Option<&str>) -> Response {
@@ -66,14 +73,29 @@ fn read_grants(dir: &Path) -> Response {
     state("tampered", None, None)
 }
 
-fn write_grants(dir: &Path, content: &str) -> io::Result<Response> {
+fn write_grants(dir: &Path, content: &str, expected: Option<Option<&str>>) -> io::Result<Response> {
     ensure_dir_no_reparse(dir)?;
     let _guard = lock(&dir.join(WRITE_LOCK_FILE))?
         .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "grants update in progress"))?;
     let grants_path = dir.join(GRANTS_FILE);
     let digest_path = dir.join(DIGEST_FILE);
-    regular_exists_no_follow(&grants_path)?;
-    regular_exists_no_follow(&digest_path)?;
+    let present = regular_exists_no_follow(&grants_path)?;
+    let signed = regular_exists_no_follow(&digest_path)?;
+    if let Some(revision) = expected {
+        let matches = match revision {
+            None => !present && !signed,
+            Some(sha) => {
+                present
+                    && signed
+                    && read(&grants_path, MAX_GRANTS_BYTES).is_ok_and(|bytes| digest(&bytes) == sha)
+                    && read(&digest_path, SHA256_HEX_BYTES)
+                        .is_ok_and(|bytes| bytes == sha.as_bytes())
+            }
+        };
+        if !matches {
+            return Ok(error(409, "grants_conflict"));
+        }
+    }
     // A crash between these replacements leaves a mismatch, which readers fail closed on.
     atomic(&grants_path, content.as_bytes(), None)?;
     atomic(&digest_path, digest(content.as_bytes()).as_bytes(), None)?;
@@ -99,11 +121,53 @@ pub(crate) fn respond(head: &Head<'_>, dir: Option<&Path>) -> Response {
             if update.content.len() > MAX_GRANTS_BYTES {
                 return error(413, "grants_too_large");
             }
-            match write_grants(dir, &update.content) {
+            let mut expected = update.expected_sha256.as_ref().map(Option::as_deref);
+            if let Some(tag) = head.if_match {
+                let sha = tag
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(tag);
+                if expected.is_some_and(|value| value != Some(sha)) {
+                    return error(409, "grants_conflict");
+                }
+                expected = Some(Some(sha));
+            }
+            match write_grants(dir, &update.content, expected) {
                 Ok(response) => response,
                 Err(_) => error(503, "grants_unavailable"),
             }
         }
         _ => error_with_allow(405, "method_not_allowed", Some("GET, HEAD, PUT")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grants_reject_stale_writers_without_replacing_content() {
+        let dir = crate::storage::tests::temp_root("grants-revision");
+        let put = |body: serde_json::Value, headers: &str| {
+            let raw = format!("PUT /v1/grants HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n{body}");
+            let head = crate::http::parse_head(raw.as_bytes()).unwrap();
+            respond(&head, Some(&dir)).status
+        };
+        let first = json!({"content":"one","expected_sha256":null});
+        assert_eq!(put(first.clone(), ""), 200);
+        assert_eq!(put(first, ""), 409);
+        let old = digest(b"one");
+        let tag = format!("If-Match: \"{old}\"\r\n");
+        assert_eq!(put(json!({"content":"two"}), &tag), 200);
+        assert_eq!(put(json!({"content":"lost"}), &tag), 409);
+        assert_eq!(
+            put(json!({"content":"lost","expected_sha256":old}), ""),
+            409
+        );
+        assert_eq!(
+            read(&dir.join(GRANTS_FILE), MAX_GRANTS_BYTES).unwrap(),
+            b"two"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -52,7 +52,7 @@ function setup({ responses = {}, adhoc } = {}) {
     },
     fwPanelReadsInvalidate: noop, reattachWorkingTurn: noop, syncRemoteWork: noop,
     allThreads: [], streamEl: el("div"), orchStream: null, isDockedOrch: false,
-    titleEl: el("h2"), orchTitleEl: null, srcTagEl: el("span"), activeThreadId: null,
+    titleEl: el("h2"), orchTitleEl: null, srcTagEl: el("span"), activeThreadId: null, ctrl: new AbortController(),
     sbWorkersList: list, sbWorkerDetail: detail, sbWorkersBadge: badge,
     activeWorkerFilter: "all", selectedWorkerKey: null, adhocLoadError: "",
     withMainConsole: (rows) => rows, isMainConsoleThread: (t) => t && t.id === "main-console",

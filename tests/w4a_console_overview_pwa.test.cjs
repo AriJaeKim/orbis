@@ -97,7 +97,7 @@ test("steerActiveTurn retains draft on HTTP 409 and 413 without uncertain tracki
 
 test("routed steer clears original draft on success, keeps new user edits, and retains on 409", async () => {
   const submitBlock = section(
-    '    form.addEventListener("submit", async (event) => {',
+    '    async function steerComposerDraft(message) {',
     "      if (!message && (demo || !state.attachments.length)) return;"
   ) + "    });";
 
@@ -235,6 +235,15 @@ test("side-chat deliver includes a stable requestId across retries", async () =>
   assert.equal(bodies[0].requestId, bodies[1].requestId);
   assert.equal(bodies[0].prompt_id, "p_live");
   assert.equal(bodies[0].message, "Check retry idempotency");
+
+  // A dispatch lock makes isRunHere true even before this thread owns a prompt.
+  ctx.window.__fwActivePromptId = "p_other";
+  ctx.window.__fwWorkingTurn = null;
+  ctx.window.__fwSideChat.routeNote("thr_side", "while preparing");
+  const next = JSON.parse(storage.get("fw_side_chat_v1:thread:thr_side")).notes[1];
+  await ctx.window.__fwSideChat.steer("thr_side", next.id);
+  assert.equal(bodies[2].thread_id, "thr_side");
+  assert.equal(bodies[2].prompt_id, undefined);
 });
 
 test("leftover simulated voice handler and dead #orchSideChatsBar wiring are removed", () => {

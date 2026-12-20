@@ -7,7 +7,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 try:
-    from tools.feature_reality_callers import desktop_callers, web_callers
+    from tools.feature_reality_callers import deadline_callers, desktop_callers, web_callers
 finally:
     sys.path.pop(0)
 
@@ -202,11 +202,33 @@ class WebCallers(unittest.TestCase):
                 self.assertFalse(web_callers("", [script.replace(old, new)]))
 
 
+class NativeCallers(unittest.TestCase):
+    def test_image_transport_requires_a_returned_route_and_its_consumer(self):
+        source = read(ROOT / "desktop/src-tauri/src/daemon_client/media.rs")
+        local = "/v1/media/local"
+        attachment = "/v1/integrations/t3/attachments/"
+        self.assertEqual(deadline_callers(source), {local, attachment})
+        for old, new, expected in (
+            ("&target,", "&other,", set()),
+            ("let target = image_target(", "let target = unused(", set()),
+            ("exchange_with_stage_deadline(", "debug(", set()),
+            ("Ok(target)", "Ok(other)", {attachment}),
+            ('Ok(T3_ATTACHMENT.replace(', 'debug(T3_ATTACHMENT.replace(', {local}),
+            ('/attachments/{id}"', '/attachments/old"', {local}),
+            ('"{ROUTE_MEDIA_LOCAL}?', '"{UNKNOWN}?', {attachment}),
+            ("let reply = exchange_", "let target = other();\n    let reply = exchange_", set()),
+        ):
+            with self.subTest(old=old):
+                self.assertIn(old, source)
+                self.assertEqual(deadline_callers(source.replace(old, new)), expected)
+
+
 class DesktopCallers(unittest.TestCase):
     def test_mounted_panel_and_browser_transport(self):
         graph = {file: read(file) for file in (FEEDS, CLIENT, BROWSER)}
         self.assertTrue({"/v1/backlog", "/v1/providers/auth"} <= desktop_callers(graph))
-        for broken in (graph[BROWSER].replace("fetch(url,", "log(url,"),
+        for broken in (graph[BROWSER].replace("authenticatedRequest(options)", "log(options)"),
+                       graph[BROWSER].replace("fetch(url,", "log(url,"),
                        graph[BROWSER].replace("fetchWithTimeout(", "log(", 2)):
             self.assertFalse(desktop_callers({**graph, BROWSER: broken}))
 

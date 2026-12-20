@@ -83,6 +83,8 @@ export interface DataSource {
 export interface SourcedSnapshot {
   snapshot: DashboardSnapshot;
   source: DataSource;
+  /** Clock used to interpret the live response's age, before other panel requests settle. */
+  receivedAtMs?: number;
 }
 
 /** Badge text per source. */
@@ -324,7 +326,10 @@ export async function fetchSourcedDashboard(
       throw snapshotErr;
     }
   }
-  if (view.source === "live") return { snapshot: liveViewToSnapshot(view), source: { kind: "live", reason: null } };
+  if (view.source === "live") {
+    const receivedAtMs = Date.now();
+    return { snapshot: liveViewToSnapshot(view, receivedAtMs), source: { kind: "live", reason: null }, receivedAtMs };
+  }
   const reason = liveSourceText(view);
   return { snapshot: view.snapshot ?? (await fetchSnapshot()), source: { kind: "snapshot", reason } };
 }
@@ -337,7 +342,8 @@ export function sourceFromResult(
 ): DataSource | null {
   if (result.status === "fulfilled") return result.value.source;
   if (offlineEnv && isOfflineError(result.reason)) return { kind: "demo", reason: DEMO_SOURCE_TEXT };
-  return previous;
+  // Once a host answers, a failed load clears the demo metrics as well as their badge.
+  return previous?.kind === "demo" ? null : previous;
 }
 
 // Step 13: feed each dashboard refresh into the connection runtime (connectionRuntime.ts). Pure; unit-tested in
@@ -378,7 +384,8 @@ export function connectionOutcome(result: PromiseSettledResult<SourcedSnapshot>,
   if (source.kind === "demo") return null;
   if (source.kind === "live") {
     const age = snapshot.snapshot_age_s;
-    const asOf = typeof age === "number" && Number.isFinite(age) && age >= 0 ? nowMs - age * MS_PER_S : null;
+    const receivedAtMs = result.value.receivedAtMs ?? nowMs;
+    const asOf = typeof age === "number" && Number.isFinite(age) && age >= 0 ? receivedAtMs - age * MS_PER_S : null;
     return { ok: true, dataAsOfMs: asOf };
   }
   return { ok: false, kind: fallbackFailureKind(fallbackReasonOf(source)) };

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from runpy import run_path
 import tomllib
 import unittest
 
@@ -17,6 +18,8 @@ else:
     from test_tauri_commercial_invariants import rust_non_test_spans, strip_source
 
 ROOT = Path(__file__).resolve().parents[1]
+matches_pin = run_path(str(ROOT / "tools" / "ratchet_history.py"))["matches_pin"]
+
 RUST = ROOT / "rust"
 DAEMON = RUST / "crates/fw-daemon/src"
 POLICY = RUST / "store-policy"
@@ -111,7 +114,7 @@ def base_inventory():
     for commit in git("log", "--format=%H", "HEAD", "--", path).splitlines():
         if git("ls-tree", commit, "--", path):
             initial = json.loads(git("show", f"{commit}:{path}"))
-            if inventory_digest(initial) == INITIAL_SHA256:
+            if matches_pin(commit, path, inventory_digest(initial), INITIAL_SHA256):
                 return initial
     return None
 
@@ -148,6 +151,10 @@ class StoreRegistry(unittest.TestCase):
             ("restart_runs", "sessions/restart-runs/*", "CanonicalJson", "threads::store"),
             ("clear_events", "sessions/clear-events/*", "CanonicalJson", "threads::store"),
             ("context_policy", "sessions/context-policy.json", "CanonicalJson", "threads::store"),
+            ("t3_appointment_intent", "t3-appointment.pending.json", "LockOrLog", "http::thread_ownership"),
+            ("t3_thread_links", "t3-thread-links.json", "CanonicalJson", "http::thread_ownership"),
+            ("t3_thread_history", "t3-history-*.json", "CanonicalJson", "http::thread_ownership"),
+            ("t3_thread_images", "t3-images-*.bin", "StagedMedia", "http::thread_ownership"),
             ("projects", "projects.json", "CanonicalJson", "http::projects"),
             ("projects_lock", "projects.json.lock", "LockOrLog", "http::projects"),
             ("project_delete_intent", "projects.json.deleting", "LockOrLog", "http::projects"),
@@ -162,6 +169,8 @@ class StoreRegistry(unittest.TestCase):
             # Written on the first accepted steer only.
             ("steer_queue", "steer_queue.json", "CanonicalJson", "web_host_routes::steer_journal"),
             ("steer_queue_lock", "steer_queue.lock", "LockOrLog", "web_host_routes::steer_journal"),
+            # Only created when a provider reserves pending user input.
+            ("steer_reservation", "steer-reservation-<hash>.lock", "LockOrLog", "web_host_routes::steer_journal"),
         ):
             self.assertIn(entry, stores())
             paths.remove(entry[1])

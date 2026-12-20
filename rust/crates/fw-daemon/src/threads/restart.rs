@@ -209,7 +209,7 @@ impl ThreadStore {
         };
         let source = record.runs.last_mut().expect("validated restart history");
         if source.status != RunStatus::Running {
-            return Ok(());
+            return self.repair_halted_restart_note(&lineage, thread_id, &thread_path, &record, now);
         }
         let source_id = source.id.clone();
         let preferences = self.read_preferences(thread_id)?;
@@ -251,7 +251,18 @@ impl ThreadStore {
             .rev()
             .find(|msg| matches!(msg.role.as_str(), "user" | "assistant"));
         if latest_turn_message.is_none_or(|msg| msg.id != source_id) {
-            return Ok(());
+            let mut runs = input.runs;
+            if latest_turn_message.is_some_and(|msg| msg.role == "assistant")
+                && thread.messages.iter().any(|msg| msg.id == source_id)
+            {
+                runs.last_mut().expect("validated restart history").status = RunStatus::Completed;
+            }
+            record = LineageRecord {
+                runs,
+                continuation: None,
+                halt_reason: None,
+            };
+            return Self::write_recorded_run(&lineage, thread_id, &record, None);
         }
         let gate = continuation_gate::evaluate(self.state_dir(), &thread.provider);
         let halted = LineageEvent::Halted {
@@ -312,6 +323,53 @@ impl ThreadStore {
         }
     }
 
+    fn repair_halted_restart_note(
+        &self,
+        lineage: &crate::web_host_routes::durable_turn::Lineage,
+        thread_id: &str,
+        thread_path: &Path,
+        record: &LineageRecord,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let Some(reason) = record.halt_reason.as_deref() else {
+            return Ok(());
+        };
+        let source = record.runs.last().expect("validated restart history");
+        let (key, content, is_failed) = match source.status {
+            RunStatus::Interrupted => (format!("held:{}", source.id), HELD_NOTE, false),
+            RunStatus::Failed => (source.id.clone(), FAILED_NOTE, true),
+            _ => return Ok(()),
+        };
+        let thread = match self.load_thread(thread_id, thread_path) {
+            Ok(thread) => thread,
+            Err(StoreError::NotFound(_)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let note_id = restart_id("restart_", &key);
+        if thread.messages.iter().any(|msg| msg.id == note_id) {
+            return Ok(());
+        }
+        let latest_turn_message = thread
+            .messages
+            .iter()
+            .rev()
+            .find(|msg| matches!(msg.role.as_str(), "user" | "assistant"));
+        if latest_turn_message.is_none_or(|msg| msg.id != source.id) {
+            return Ok(());
+        }
+        let metadata = if is_failed {
+            Some(serde_json::json!({"reason": reason}))
+        } else {
+            let quota_pct = lineage
+                .recorded_continuation_event(thread_id, &source.id)
+                .map_err(|error| StoreError::Io(io::Error::other(error)))?
+                .and_then(|(_, payload)| payload)
+                .and_then(|payload| payload.get("quota_pct").and_then(serde_json::Value::as_f64));
+            Some(serde_json::json!({"reason": reason, "quota_pct": quota_pct}))
+        };
+        self.append_restart_note(thread_id, &key, content, metadata, now)
+    }
+
     fn append_restart_note(
         &self,
         thread_id: &str,
@@ -339,6 +397,47 @@ impl ThreadStore {
         }
     }
 
+    fn ensure_delegate_recovery_child(
+        &self,
+        child_id: &str,
+        child_path: &Path,
+        child_exists: bool,
+        run: &DelegateRun,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let messages_path = self.messages_path(child_id);
+        let messages_exists = crate::storage::regular_exists_no_follow(&messages_path)?;
+        let messages_empty = messages_exists
+            && fs::metadata(&messages_path)
+                .map(|meta| meta.len() == 0)
+                .unwrap_or(false);
+        if !child_exists && messages_exists && !messages_empty {
+            return Err(StoreError::Corrupt(
+                "delegate recovery log exists without thread metadata".into(),
+            ));
+        }
+        let child_log_missing_or_empty = child_exists && (!messages_exists || messages_empty);
+        if child_log_missing_or_empty {
+            crate::storage::remove_if_present(child_path)?;
+            crate::storage::remove_if_present(&messages_path)?;
+        }
+        if !child_exists || child_log_missing_or_empty {
+            self.create_thread_locked(
+                NewThread {
+                    id: Some(child_id.to_owned()),
+                    title: "Interrupted delegate".into(),
+                    provider: run.provider.clone(),
+                    model: run.model.clone(),
+                    project_id: None,
+                },
+                Some(DELEGATE_RECOVERY_ROLE.into()),
+                Vec::new(),
+                now,
+            )?;
+        }
+        Ok(())
+    }
+
     fn reconcile_delegate(
         &self,
         run: &mut DelegateRun,
@@ -361,6 +460,87 @@ impl ThreadStore {
         let preferences = self.read_preferences(&parent.id)?;
         let child_id = restart_id("delegate_recovery_", &run.id);
         let child_path = self.thread_path(&child_id)?;
+        // If a previous recovery already committed its lifecycle event before the
+        // delegate envelope was written, finish writing the envelope from that
+        // decision of record instead of re-evaluating or duplicating the event.
+        if let Some((kind, payload)) = self
+            .lineage()?
+            .recorded_continuation_event(&child_id, &run.id)
+            .map_err(|error| StoreError::Io(io::Error::other(error)))?
+        {
+            if kind == "continuation_halted" {
+                let reason = payload
+                    .as_ref()
+                    .and_then(|value| value.get("reason"))
+                    .and_then(serde_json::Value::as_str);
+                let summary = match reason {
+                    Some("not_resumable") => {
+                        "The daemon stopped before the delegate completed. No restart checkpoint is available."
+                    }
+                    Some("provider_hold" | "quota_cap" | "hold_state_unreadable") => HELD_NOTE,
+                    _ => FAILED_NOTE,
+                };
+                run.restart_continuation = None;
+                run.summary = Some(summary.into());
+                run.state = DelegateState::Failed;
+                run.updated_at = now.to_rfc3339();
+                return self.write_delegate(run, true);
+            }
+            if kind == "continuation_scheduled" {
+                let plan_from_event: Option<crate::restart_continuation::ContinuationPlan> = payload
+                    .as_ref()
+                    .and_then(|value| value.get("plan"))
+                    .and_then(|value| serde_json::from_value(value.clone()).ok());
+                let plan_from_child = self
+                    .load_thread(&child_id, &child_path)
+                    .ok()
+                    .and_then(|child| {
+                        child.messages.into_iter().rev().find_map(|msg| {
+                            (msg.kind.as_deref() == Some("restart_continuation"))
+                                .then_some(msg.metadata)
+                                .flatten()
+                                .and_then(|meta| serde_json::from_value(meta).ok())
+                        })
+                    });
+                if let Some(plan) = plan_from_event.or(plan_from_child) {
+                    let child_exists = match self.read_thread_record(&child_id, &child_path) {
+                        Ok((child, _)) if child.role.as_deref() == Some(DELEGATE_RECOVERY_ROLE) => {
+                            true
+                        }
+                        Ok(_) => {
+                            return Err(StoreError::AlreadyExists(format!("thread {child_id}")));
+                        }
+                        Err(StoreError::NotFound(_)) => false,
+                        Err(error) => return Err(error),
+                    };
+                    self.ensure_delegate_recovery_child(
+                        &child_id,
+                        &child_path,
+                        child_exists,
+                        run,
+                        now,
+                    )?;
+                    self.append_restart_note(
+                        &child_id,
+                        &plan.message_id,
+                        RESUME_NOTE,
+                        Some(serde_json::to_value(&plan).map_err(io::Error::other)?),
+                        now,
+                    )?;
+                    run.restart_continuation = Some(plan);
+                    run.summary = Some(RESUME_NOTE.into());
+                    run.state = DelegateState::Failed;
+                    run.updated_at = now.to_rfc3339();
+                    return self.write_delegate(run, true);
+                }
+                // Event exists with no recoverable plan: settle without duplicating the event.
+                run.restart_continuation = None;
+                run.summary = Some(FAILED_NOTE.into());
+                run.state = DelegateState::Failed;
+                run.updated_at = now.to_rfc3339();
+                return self.write_delegate(run, true);
+            }
+        }
         let (child_archived, child_exists) = match self.read_thread_record(&child_id, &child_path) {
             Ok((child, _)) if child.role.as_deref() == Some(DELEGATE_RECOVERY_ROLE) => {
                 (child.archived, true)
@@ -429,20 +609,7 @@ impl ThreadStore {
                 HELD_NOTE.into()
             }
             Decision::Resume(plan) => {
-                if !child_exists {
-                    self.create_thread_locked(
-                        NewThread {
-                            id: Some(child_id.clone()),
-                            title: "Interrupted delegate".into(),
-                            provider: run.provider.clone(),
-                            model: run.model.clone(),
-                            project_id: None,
-                        },
-                        Some(DELEGATE_RECOVERY_ROLE.into()),
-                        Vec::new(),
-                        now,
-                    )?;
-                }
+                self.ensure_delegate_recovery_child(&child_id, &child_path, child_exists, run, now)?;
                 self.append_restart_note(
                     &child_id,
                     &plan.message_id,
@@ -451,7 +618,12 @@ impl ThreadStore {
                     now,
                 )?;
                 self.lineage()?
-                    .record_event(&child_id, &run.id, None, LineageEvent::Scheduled)
+                    .record_event(
+                        &child_id,
+                        &run.id,
+                        None,
+                        LineageEvent::ScheduledWithPlan(&plan),
+                    )
                     .map_err(|error| StoreError::Io(io::Error::other(error)))?;
                 run.restart_continuation = Some(plan);
                 RESUME_NOTE.into()

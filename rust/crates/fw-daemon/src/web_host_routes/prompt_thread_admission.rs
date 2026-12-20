@@ -2,6 +2,10 @@
 
 use super::*;
 
+#[cfg(test)]
+#[path = "native_lead_admission_tests.rs"]
+mod native_lead_admission_tests;
+
 pub(super) struct ThreadAdmission<'a> {
     pub recording: Option<(&'a Mutex<ThreadStore>, &'a str)>,
     pub assignment: Option<Vec<String>>,
@@ -25,7 +29,7 @@ pub(super) fn admit_thread<'a>(
         && req.provider.as_deref().is_some_and(|p| p != "auto");
     let pinned = scheduled_target && config.is_some_and(|cfg| cfg.scheduled_compute.is_none());
     let log_in_thread = req.log_in_thread && !req.record_in_thread && recovery.is_none();
-    let mut feed_assignment = None;
+    let mut thread_assignment = None;
     let recording = if req.record_in_thread {
         let Some(id) = thread_id else {
             return Err(error(400, "missing_thread_id"));
@@ -36,8 +40,8 @@ pub(super) fn admit_thread<'a>(
         let Ok(threads) = store.lock() else {
             return Err(error(503, "threads_unavailable"));
         };
-        let thread = match threads.get_thread(id) {
-            Ok(thread) => thread,
+        let (thread, appointment) = match threads.get_thread_with_lead(id) {
+            Ok(pair) => pair,
             Err(StoreError::NotFound(_)) => return Err(error(404, "thread_not_found")),
             Err(StoreError::InvalidInput(_)) => return Err(error(400, "invalid_thread_id")),
             Err(_) => return Err(error(500, "thread_read_failed")),
@@ -51,33 +55,58 @@ pub(super) fn admit_thread<'a>(
             return Err(error(409, "recovery_superseded"));
         }
         req.history = Some(recent_thread_history(&thread));
-        // Project feeds carry a role and a placeholder model. Use the selected
-        // project target, subject to the normal prompt validation below.
+        // Ordinary chats keep their saved route unless the project has
+        // explicitly selected a target for this lead. Feeds have no real pin.
         let reads_thread_route = thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE);
+        let project = match appointment {
+            Some(row) => Some(row),
+            None => threads.project_row(thread.project_id.as_deref()).map_err(|code| error(503, code))?,
+        };
+        if let Some(row) = &project {
+            thread_assignment = Some(crate::threads::project_assignment::assignment(row)
+                .map_err(|code| error(503, code))?);
+        }
+        let interactive = recovery.is_none() && !config.is_some_and(|cfg| cfg.scheduled_turn);
+        let lead = project.as_ref().is_some_and(|row| {
+            crate::threads::project_assignment::lead_id(row) == Some(id)
+        });
         let scheduled_auto_fallback = config.is_some_and(|cfg| cfg.scheduled_turn && cfg.schedule_auto)
             && req.provider.as_deref() == Some("auto");
         if reads_thread_route && !scheduled_target && !scheduled_auto_fallback {
-            req.provider = Some(thread.provider);
+            req.provider = Some(if interactive && lead {
+                let provider = crate::threads::project_assignment::canonical(&thread.provider)
+                    .map_err(|code| error(503, code))?;
+                if req.provider.as_deref().is_some_and(|p| !p.eq_ignore_ascii_case(&provider)) {
+                    req.model = None;
+                    req.effort = None;
+                }
+                provider
+            } else {
+                thread.provider
+            });
             if !thread.model.eq_ignore_ascii_case("auto") {
                 req.model = Some(thread.model);
             }
         }
         // Use the latest project configuration even for clients sending just a thread ID.
         // Scheduler pins and recovery have their own route and admission rules.
-        if !reads_thread_route && recovery.is_none() && !config.is_some_and(|cfg| cfg.scheduled_turn)
-            && let Some(row) = threads.project_row(thread.project_id.as_deref()).map_err(|code| error(503, code))?
+        if interactive && (!reads_thread_route || lead)
+            && let Some(row) = project
         {
-            feed_assignment = Some(crate::threads::project_assignment::assignment(&row)
-                .map_err(|code| error(503, code))?);
             let target = &row["target"];
             if let Some(provider) = target["provider"].as_str() {
                 req.provider = Some(crate::threads::project_assignment::canonical(provider)
                     .map_err(|code| error(503, code))?);
                 req.model = target["model"].as_str().filter(|m| !m.eq_ignore_ascii_case("auto")).map(str::to_owned);
                 req.effort = target["effort"].as_str().filter(|e| !e.eq_ignore_ascii_case("auto")).map(str::to_owned);
-            } else if let Some(provider @ ("claude" | "codex" | "gemini" | "local")) = row["orchestrator"].as_str() {
+            } else if let Some(provider @ ("claude" | "codex" | "gemini" | "local")) = row["orchestrator"].as_str()
+                && (!reads_thread_route || req.provider.as_deref() != Some(provider))
+            {
                 req.provider = Some(crate::threads::project_assignment::canonical(provider).map_err(|code| error(503, code))?);
                 req.model = None;
+                if reads_thread_route {
+                    req.effort = None;
+                }
             }
         }
         if pinned {
@@ -143,8 +172,8 @@ pub(super) fn admit_thread<'a>(
     } else {
         None
     };
-    let assignment = if feed_assignment.is_some() {
-        feed_assignment
+    let assignment = if recording.is_some() {
+        thread_assignment
     } else if let Some(store) = config.and_then(|cfg| cfg.prompt_threads.as_deref()) {
         let Ok(threads) = store.lock() else {
             return Err(error(503, "threads_unavailable"));

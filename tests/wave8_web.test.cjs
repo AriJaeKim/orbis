@@ -262,7 +262,7 @@ test("chat rows render sent and generated images again on history reload", t => 
       window.fwRenderRichText(row, message);
       assert.equal(row.querySelectorAll("button.fw-media-thumb img").length, 1);
       const src = row.querySelector("img").getAttribute("src");
-      if (message === sent) assert.equal(src, "/v1/uploads/att-item.jpg");
+      if (message === sent) assert.equal(src, "/v1/media/local?path=%2Fv1%2Fuploads%2Fatt-item.jpg");
       else assert.match(src, /^\/v1\/media\/local\?path=/);
       assert.equal(row.querySelector("a"), null);
     }

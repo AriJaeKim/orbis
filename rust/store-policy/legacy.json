@@ -1114,8 +1114,7 @@
     "25f20af27022dd63d013",
     "70371b24bc1a2f0ba831",
     "19e81d01d3cbb0e859dd",
-    "a3b880e6165ee5a74c67",
-    "60b00b2597e4479d4138"
+    "a3b880e6165ee5a74c67"
   ],
   "crates/fw-daemon/src/t3_chat/http_tests.rs": [
     "21d6cc1e5425c32c5140"

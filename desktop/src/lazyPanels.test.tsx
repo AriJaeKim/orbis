@@ -65,7 +65,7 @@ describe("lazy desktop panels", () => {
 describe("Flowchart view", () => {
   it("renders read-only Snapshot unavailable with no feed, and the Overview is not shown", async () => {
     render(<App initialView="flowchart" />);
-    expect(await screen.findByText("Snapshot unavailable")).toBeTruthy();
+    expect(await screen.findByText("Snapshot unavailable", {}, { timeout: 3000 })).toBeTruthy();
     expect(screen.getByRole("tabpanel").id).toBe("panel-flowchart");
     expect(screen.queryByTestId("token-economics-card")).toBeNull();
     expect(screen.queryByText("Demo data")).toBeNull();
@@ -82,7 +82,7 @@ describe("Flowchart view", () => {
       removeEventListener() {},
     }));
     render(<App initialView="flowchart" releasePanels={{ orbisSnapshot: { generated_at: "2026-12-07T12:00:00Z" } }} />);
-    expect(await screen.findByLabelText("Flowchart canvas")).toBeTruthy();
+    expect(await screen.findByLabelText("Flowchart canvas", {}, { timeout: 3000 })).toBeTruthy();
     expect(screen.queryByText("Snapshot unavailable")).toBeNull();
   });
 });

@@ -899,7 +899,7 @@ fn next_lexicographic_prefix(prefix: &str) -> Option<String> {
     None
 }
 
-fn sanitize_fts_clause(term: &str) -> Option<String> {
+pub(crate) fn sanitize_fts_clause(term: &str) -> Option<String> {
     // Reject terms containing SQL LIKE wildcard `%` or FTS `*` so literal metacharacter
     // queries like `%other%` never silently turn into broad matches.
     if term.contains('%') || term.contains('*') {

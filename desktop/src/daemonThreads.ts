@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isLiveTauri } from "./api";
 import {
+  appendRequest,
   browserAppendThreadMessage,
   browserCancelDelegate,
   browserChangeThread,
@@ -10,21 +11,34 @@ import {
   browserGetThread,
   browserGetThreadPage,
   browserListDelegates,
+  browserListThreadSummaries,
   browserListThreads,
+  browserReadImage,
   browserSendHarnessPrompt,
   browserSendWebPrompt,
   browserTranscribeAudio,
   browserUploadAttachment,
+  checkedAppendResponse,
+  isValidResourceId,
   shouldUseBrowserDaemonTransport,
   type WebPromptRequest,
 } from "./browserDaemonTransport";
+import {
+  checkedImageSource, imageDataUrl, uploadReceipt,
+  type DaemonImageSource, type UploadedAttachment,
+} from "./daemonMedia";
 import { isObj } from "./daemonValues";
+import { isChildLinkId, parseChildLink, type ThreadChildLink } from "./threadChildLinks";
+import { checkSummaryCursor, parseSummaryPage, type DaemonThreadSummaryPage } from "./daemonThreadSummaries";
+export type { DaemonThreadSummary, DaemonThreadSummaryPage } from "./daemonThreadSummaries";
+export type { DaemonImageSource, UploadedAttachment } from "./daemonMedia";
 export * from "./daemonEvents";
 
 // ------------------------------------------------------------------------------------------------------------
 // Migration PR 1: fw-daemon HTTP v1 routes (threads, delegates, harness prompt, and typed SSE stream).
 
 export type ThreadMessageRole = "user" | "assistant" | "system" | "delegate";
+type ThreadMessageMetadata = Record<string, unknown> & { upload_ids?: string[] };
 
 export interface DaemonThreadMessage {
   id: string;
@@ -33,7 +47,7 @@ export interface DaemonThreadMessage {
   created_at: string;
   finish_reason?: string | null;
   partial?: boolean;
-  metadata?: Record<string, unknown> | null;
+  metadata?: ThreadMessageMetadata | null;
   rag_trace?: unknown;
   rag?: unknown;
   rag_context_preview?: string | null;
@@ -57,6 +71,7 @@ export interface DaemonThreadRecord {
   created_at: string;
   updated_at: string;
   messages: DaemonThreadMessage[];
+  message_count?: number | null;
   clear_events?: DaemonThreadClearEvent[];
   /** `"main"` marks the permanent Main Console thread. */
   role?: string;
@@ -88,7 +103,7 @@ export interface AppendThreadMessageRequest {
   content: string;
   finish_reason?: string;
   partial?: boolean;
-  metadata?: Record<string, unknown>;
+  metadata?: ThreadMessageMetadata;
 }
 
 export interface AppendThreadMessageResponse {
@@ -159,11 +174,28 @@ export interface HarnessPromptResponse {
   rag_context_preview?: string | null;
 }
 
-export function listDaemonThreads(): Promise<DaemonThreadRecord[]> {
+export async function listDaemonThreads(): Promise<(DaemonThreadRecord | ThreadChildLink)[]> {
+  const rows = shouldUseBrowserDaemonTransport(isLiveTauri())
+    ? await browserListThreads()
+    : await invoke<DaemonThreadRecord[]>("daemon_list_threads");
+  return rows.map(row => {
+    if (typeof row?.id === "string") {
+      if (isValidResourceId(row.id)) return row;
+      const link = parseChildLink(row, isValidResourceId);
+      if (link) return link;
+    }
+    throw { code: "malformed_response", next_action: "check_status", message: "Malformed thread list entry." };
+  });
+}
+
+/** Fetch one metadata page. A failed summary request must never trigger a full transcript list. */
+export async function listDaemonThreadSummaries(cursor?: string): Promise<DaemonThreadSummaryPage> {
   if (shouldUseBrowserDaemonTransport(isLiveTauri())) {
-    return browserListThreads();
+    return browserListThreadSummaries(cursor);
   }
-  return invoke<DaemonThreadRecord[]>("daemon_list_threads");
+  checkSummaryCursor(cursor);
+  const raw = await invoke<unknown>("daemon_list_thread_summaries", { cursor: cursor ?? null });
+  return parseSummaryPage(raw, cursor, isValidResourceId);
 }
 
 export function createDaemonThread(payload: CreateThreadRequest): Promise<DaemonThreadRecord> {
@@ -174,6 +206,7 @@ export function createDaemonThread(payload: CreateThreadRequest): Promise<Daemon
 }
 
 export async function changeDaemonThread(id: string, change: ThreadChange): Promise<ThreadPresentation | null> {
+  if (isChildLinkId(id)) return readOnlyChild();
   const result: unknown = shouldUseBrowserDaemonTransport(isLiveTauri())
     ? await browserChangeThread(id, change)
     : await invoke("daemon_change_thread", { id, change });
@@ -185,7 +218,12 @@ export async function changeDaemonThread(id: string, change: ThreadChange): Prom
   throw new Error("The daemon returned an invalid thread update.");
 }
 
+function readOnlyChild(): Promise<never> {
+  return Promise.reject({ code: "invalid_input", next_action: "check_status", message: "Child links are read-only." });
+}
+
 export function getDaemonThread(id: string): Promise<DaemonThreadRecord> {
+  if (isChildLinkId(id)) return readOnlyChild();
   if (shouldUseBrowserDaemonTransport(isLiveTauri())) {
     return browserGetThread(id);
   }
@@ -193,20 +231,27 @@ export function getDaemonThread(id: string): Promise<DaemonThreadRecord> {
 }
 
 export function getDaemonThreadPage(id: string, cursor: string | null = null): Promise<DaemonThreadPage> {
+  if (isChildLinkId(id)) return readOnlyChild();
   if (shouldUseBrowserDaemonTransport(isLiveTauri())) {
     return browserGetThreadPage(id, cursor);
   }
   return invoke<DaemonThreadPage>("daemon_get_thread_page", { id, cursor });
 }
 
-export function appendDaemonThreadMessage(
+/** With a local transcript, request only the durable acknowledgement. Never send local history. */
+export async function appendDaemonThreadMessage(
   id: string,
   payload: AppendThreadMessageRequest,
+  current?: DaemonThreadRecord,
 ): Promise<AppendThreadMessageResponse> {
+  if (isChildLinkId(id)) return readOnlyChild();
   if (shouldUseBrowserDaemonTransport(isLiveTauri())) {
-    return browserAppendThreadMessage(id, payload);
+    return browserAppendThreadMessage(id, payload, current);
   }
-  return invoke<AppendThreadMessageResponse>("daemon_append_thread_message", { id, payload });
+  const args = { id, payload: appendRequest(id, payload, current) };
+  if (!current) return invoke<AppendThreadMessageResponse>("daemon_append_thread_message", args);
+  const raw = await invoke<unknown>("daemon_append_thread_message", args);
+  return checkedAppendResponse(raw, id, payload, current);
 }
 
 export function listDaemonDelegates(): Promise<DaemonDelegateRun[]> {
@@ -217,6 +262,7 @@ export function listDaemonDelegates(): Promise<DaemonDelegateRun[]> {
 }
 
 export function createDaemonDelegate(payload: CreateDelegateRequest): Promise<CreateDelegateResponse> {
+  if (isChildLinkId(payload.parent_thread_id)) return readOnlyChild();
   if (shouldUseBrowserDaemonTransport(isLiveTauri())) {
     return browserCreateDelegate(payload);
   }
@@ -231,6 +277,7 @@ export function getDaemonDelegate(id: string): Promise<DaemonDelegateRun> {
 }
 
 export function cancelDaemonDelegate(id: string, reason?: string): Promise<DaemonDelegateRun> {
+  if (isChildLinkId(id)) return readOnlyChild();
   if (shouldUseBrowserDaemonTransport(isLiveTauri())) {
     return browserCancelDelegate(id, reason);
   }
@@ -249,8 +296,15 @@ export function sendDaemonWebPrompt(payload: WebPromptRequest): Promise<Record<s
   return invoke<Record<string, unknown>>("daemon_web_prompt", { payload });
 }
 
-export function uploadDaemonAttachment(dataUrl: string, name?: string) {
-  return browserUploadAttachment(dataUrl, name);
+export async function uploadDaemonAttachment(dataUrl: string, name?: string): Promise<UploadedAttachment> {
+  if (shouldUseBrowserDaemonTransport(isLiveTauri())) return browserUploadAttachment(dataUrl, name);
+  return uploadReceipt(await invoke("daemon_upload_attachment", { dataUrl, name: name ?? null }));
+}
+
+export async function readDaemonImage(source: DaemonImageSource): Promise<string> {
+  if (shouldUseBrowserDaemonTransport(isLiveTauri())) return browserReadImage(source);
+  const { kind, value } = checkedImageSource(source);
+  return imageDataUrl(await invoke("daemon_read_image", { kind, value }));
 }
 
 export function transcribeDaemonAudio(dataUrl: string): Promise<string> {

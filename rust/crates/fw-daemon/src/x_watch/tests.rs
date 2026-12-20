@@ -1,3 +1,5 @@
+mod outbox;
+
 use super::fetch::{is_public_ip, split_status_for_test};
 use super::*;
 use crate::storage::tests::TempDir;
@@ -67,6 +69,7 @@ fn head<'a>(method: &'a str, body: &'a [u8]) -> Head<'a> {
         method,
         path: PATH,
         query: None,
+        if_match: None,
         if_none_match: None,
         if_modified_since: None,
         authorization: None,
@@ -131,8 +134,8 @@ fn saved(fw: &Path) -> Value {
 
 fn tick(fw: &Path, fetch: &FakeFetch, at: DateTime<Utc>) -> (TickReport, Vec<(String, Value)>) {
     let mut out = Vec::new();
-    let mut deliver = |thread: &str, payload: Value| {
-        out.push((thread.to_owned(), payload));
+    let mut deliver = |batch: &PendingWakes| {
+        out.extend(batch.items.iter().map(|d| (batch.thread_id.clone(), d.payload())));
         true
     };
     let report = run_tick(fw, fetch, &no_env, &mut deliver, at);
@@ -351,7 +354,7 @@ fn tick_records_errors_and_retries_failed_deliveries() {
     assert_eq!(s["accounts"][0]["last_result"]["github_atom"]["new_count"], Value::Null);
 
     fetch.set("https://api.github.com/users/dextune/starred", Ok(STARRED));
-    let mut deliver = |_: &str, _: Value| false;
+    let mut deliver = |_: &PendingWakes| false;
     let at = now() + chrono::Duration::hours(1);
     let report = run_tick(&fw, &fetch, &no_env, &mut deliver, at);
     assert_eq!(report.failed, 1);
@@ -373,7 +376,7 @@ fn x_api_uses_env_bearer_and_never_persists_it() {
         "https://api.x.com/2/users/42/tweets?max_results=20",
         Ok(r#"{"data":[{"id":"1001","text":"old"}]}"#),
     );
-    let mut deliver = |_: &str, _: Value| true;
+    let mut deliver = |_: &PendingWakes| true;
     run_tick(&fw, &fetch, &token_env, &mut deliver, now());
     let calls = fetch.calls.lock().unwrap();
     assert_eq!(calls[0].1.as_deref(), Some("secret-token-value"));

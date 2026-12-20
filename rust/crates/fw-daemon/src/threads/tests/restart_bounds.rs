@@ -128,3 +128,6 @@ fn legacy_file_wins_is_imported_and_then_removed() {
     assert!(!dir.exists());
     assert_eq!(fixture.record().runs.len(), 2);
 }
+
+#[path = "restart_cut_points.rs"]
+mod restart_cut_points;

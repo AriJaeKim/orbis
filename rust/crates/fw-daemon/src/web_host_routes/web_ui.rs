@@ -10,6 +10,55 @@ pub(super) fn clear_web_ui_index_cache(cfg: &WebHostConfig) {
     guard.entry = None;
 }
 
+fn cached_index(
+    cfg: &WebHostConfig,
+    path: &Path,
+    mtime: SystemTime,
+    len: u64,
+) -> Option<Arc<CachedWebUiIndex>> {
+    let mut guard = cfg
+        .index_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = guard.entry.as_ref()
+        && entry.demo_mode == cfg.demo_mode
+        && entry.path == path
+        && entry.raw_bytes.len() <= cfg.max_web_ui_bytes
+        && entry.mtime == mtime
+        && entry.len == len
+    {
+        let hit = Arc::clone(entry);
+        guard.hits = guard.hits.saturating_add(1);
+        return Some(hit);
+    }
+    None
+}
+
+fn load_web_ui_index(cfg: &WebHostConfig) -> Result<Arc<CachedWebUiIndex>, Response> {
+    // An explicit overlay must pass the disk checks, even when it disappears.
+    if cfg.ui_dir.is_some() || cfg.web_ui_index_path.is_some() {
+        return load_or_cache_web_ui_index(cfg, &resolve_web_ui_index_path(cfg)?);
+    }
+    if !cfg.has_web_ui() {
+        return Err(error(404, "not_found"));
+    }
+    load_embedded_index(cfg)
+}
+
+fn load_embedded_index(cfg: &WebHostConfig) -> Result<Arc<CachedWebUiIndex>, Response> {
+    let bytes = embedded_assets::EMBEDDED_WEB_UI_INDEX;
+    if bytes.len() > cfg.max_web_ui_bytes {
+        return Err(error(503, "web_ui_too_large"));
+    }
+    // An empty cache key cannot match a validated regular file. Never open it.
+    let key = Path::new("");
+    let mtime = SystemTime::UNIX_EPOCH;
+    if let Some(hit) = cached_index(cfg, key, mtime, bytes.len() as u64) {
+        return Ok(hit);
+    }
+    prepare_web_ui_index(cfg, key, bytes.to_vec(), Some(mtime))
+}
+
 pub(super) fn load_or_cache_web_ui_index(
     cfg: &WebHostConfig,
     path: &Path,
@@ -44,21 +93,8 @@ pub(super) fn load_or_cache_web_ui_index(
         return Err(error(503, "web_ui_too_large"));
     }
     let disk_mtime = meta.modified().ok();
-    if let Some(mtime) = disk_mtime {
-        let mut guard = cfg
-            .index_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = guard.entry.as_ref()
-            && entry.demo_mode == cfg.demo_mode
-            && entry.path == path
-            && entry.mtime == mtime
-            && entry.len == disk_len
-        {
-            let hit = Arc::clone(entry);
-            guard.hits = guard.hits.saturating_add(1);
-            return Ok(hit);
-        }
+    if let Some(hit) = disk_mtime.and_then(|mtime| cached_index(cfg, path, mtime, disk_len)) {
+        return Ok(hit);
     }
 
     let mut open_opts = OpenOptions::new();
@@ -87,6 +123,18 @@ pub(super) fn load_or_cache_web_ui_index(
         return Err(error(503, "web_ui_too_large"));
     }
 
+    let cache_mtime = file_meta.modified().ok().or(disk_mtime)
+        .filter(|_| raw.len() as u64 == file_meta.len());
+    prepare_web_ui_index(cfg, path, raw, cache_mtime)
+}
+
+fn prepare_web_ui_index(
+    cfg: &WebHostConfig,
+    path: &Path,
+    mut raw: Vec<u8>,
+    cache_mtime: Option<SystemTime>,
+) -> Result<Arc<CachedWebUiIndex>, Response> {
+    let max_bytes = cfg.max_web_ui_bytes;
     let actual_len = raw.len() as u64;
     // Mark the document before hashing/compression and before any startup script runs.
     if cfg.demo_mode {
@@ -117,7 +165,6 @@ pub(super) fn load_or_cache_web_ui_index(
 
     let tag = etag(&raw);
     let raw_bytes: Arc<[u8]> = Arc::from(raw);
-    let cache_mtime = file_meta.modified().ok().or(disk_mtime);
     let entry = Arc::new(CachedWebUiIndex {
         demo_mode: cfg.demo_mode,
         path: path.to_path_buf(),
@@ -133,7 +180,7 @@ pub(super) fn load_or_cache_web_ui_index(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.misses = guard.misses.saturating_add(1);
-    if cache_mtime.is_some() && actual_len == file_meta.len() {
+    if cache_mtime.is_some() {
         guard.entry = Some(Arc::clone(&entry));
     } else {
         guard.entry = None;
@@ -190,11 +237,7 @@ pub(super) fn serve_web_ui_index_response(
     if_none_match: Option<&str>,
     secure_cookie: bool,
 ) -> Response {
-    let path = match resolve_web_ui_index_path(cfg) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let cached = match load_or_cache_web_ui_index(cfg, &path) {
+    let cached = match load_web_ui_index(cfg) {
         Ok(entry) => entry,
         Err(resp) => return resp,
     };
@@ -281,7 +324,8 @@ pub(super) fn serve_web_ui_index_response(
 /// Serves the configured Vite/Tauri `<ui_dir>/index.html` or falls back to the legacy
 /// single-file `web_ui_index_path` with `Content-Type: text/html; charset=utf-8`,
 /// `ETag`, and `Cache-Control: no-cache`, enforcing strict regular-file, no-reparse,
-/// zero-traversal, and bounded-size checks. Returns `404` when unconfigured.
+/// zero-traversal, and bounded-size checks. Only an enabled dashboard or demo
+/// without disk paths can use the embedded page. Disabled hosts return 404.
 pub fn respond_web_ui_index(query: Option<&str>, config: Option<&WebHostConfig>) -> Response {
     respond_web_ui_index_with_token(query, config, None, None, None, false)
 }
@@ -638,6 +682,68 @@ mod embedded_tests {
     use std::collections::HashSet;
 
     #[test]
+    fn embedded_index_keeps_normal_and_demo_bytes_separate() {
+        let mut cfg = WebHostConfig::new();
+        let normal = load_embedded_index(&cfg).unwrap();
+        assert_eq!(normal.raw_bytes.as_ref(), embedded_assets::EMBEDDED_WEB_UI_INDEX);
+        cfg.demo_mode = true;
+        let demo = load_embedded_index(&cfg).unwrap();
+        assert_ne!(normal.etag, demo.etag);
+        assert_eq!(cfg.index_cache_stats(), (0, 2));
+    }
+
+    #[test]
+    fn demo_without_disk_serves_marked_index_and_only_known_assets() {
+        let mut cfg = WebHostConfig::new();
+        assert_eq!(respond_web_ui_index(Some("demo=1"), Some(&cfg)).status, 404);
+        cfg.demo_mode = true;
+        let page = respond_web_ui_index(None, Some(&cfg));
+        assert_eq!(page.status, 200);
+        assert_eq!(page.header("Content-Type"), Some(WEB_UI_CONTENT_TYPE_HTML));
+        let html = std::str::from_utf8(&page.body).unwrap();
+        assert!(html.contains(r#"<html data-fw-demo-mode="true" data-fw-demo-daemon="true""#));
+        assert!(html.contains("assets/peer_nodes.js"));
+        let cached = respond_web_ui_index_with_token(
+            None, Some(&cfg), None, None, page.header("ETag"), false,
+        );
+        assert_eq!(cached.status, 304);
+        assert!(cached.body.is_empty());
+        assert_eq!(cfg.index_cache_stats(), (1, 1));
+
+        for name in ["peer_nodes.js", "generated/v1-routes.js", "styles/projects-overhaul.css"] {
+            let asset = respond_web_ui_asset(name, None, Some(&cfg), None, None);
+            assert_eq!(asset.status, 200, "{name}");
+            assert!(!asset.body.is_empty());
+        }
+        for name in ["unknown.js", "index.html", "../index.html"] {
+            assert_eq!(respond_web_ui_asset(name, None, Some(&cfg), None, None).status, 404);
+        }
+        let spa = respond_web_ui_spa_fallback_with_token(Some(&cfg), None, None, None, false);
+        assert_eq!(spa.status, 404);
+        // A clone sharing the warm cache must still enforce its own limit after marking.
+        let small = cfg.clone().with_max_web_ui_bytes(embedded_assets::EMBEDDED_WEB_UI_INDEX.len());
+        assert_eq!(respond_web_ui_index(None, Some(&small)).status, 503);
+    }
+
+    #[test]
+    fn demo_explicit_index_and_directory_never_mask_disk_errors_with_embedded_html() {
+        let dir = crate::storage::tests::temp_root("fw-demo-overlay");
+        fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("index.html");
+        let mut cfg = WebHostConfig::new();
+        cfg.demo_mode = true;
+        for host in [cfg.clone().with_ui_dir(&dir), cfg.with_web_ui_index_path(&index)] {
+            fs::write(&index, "<html>overlay</html>").unwrap();
+            let page = respond_web_ui_index(None, Some(&host));
+            assert_eq!(page.status, 200);
+            assert!(page.body.ends_with(b">overlay</html>"));
+            fs::remove_file(&index).unwrap();
+            assert_eq!(respond_web_ui_index(None, Some(&host)).status, 404);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn embedded_web_ui_assets_are_unique_safe_and_served_with_etag_and_fallback() {
         let mut seen = HashSet::new();
         let single_file = WebHostConfig::new().with_web_ui_index_path("index.html");
@@ -654,7 +760,8 @@ mod embedded_tests {
             assert_eq!(not_mod.status, 304, "304 ETag check failed for {rel_path}");
             assert!(not_mod.body.is_empty());
         }
-        for asset in ["oss_onboarding.js", "schedule-compute.js", "thread_media.js", "styles/thread_media.css",
+        for asset in ["oss_onboarding.js", "schedule-compute.js", "thread_documents.js",
+            "thread_media.js", "styles/thread_media.css",
                       "safety_guardrails_panel.js", "rich_text_markdown.js", "mcp_servers_panel.js",
                       "connect_onboarding.js", "pairing_approval.js", "onboarding_cards.js"] {
             assert!(seen.contains(asset), "missing embedded asset {asset}");

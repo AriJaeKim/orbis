@@ -114,7 +114,7 @@ impl<'a> PassiveThreadLog<'a> {
             }
             Value::Object(fields)
         });
-        self.append(role, &stored_text(&content), metadata, Utc::now())
+        self.append(role, &redact_text(&content), metadata, Utc::now())
     }
 
     fn append(&self, role: &str, content: &str, metadata: Option<Value>, now: DateTime<Utc>) -> Option<String> {

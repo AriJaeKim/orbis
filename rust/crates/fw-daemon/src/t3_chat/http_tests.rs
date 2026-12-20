@@ -53,7 +53,7 @@ mod t3_chat_pagination {
                 CREATE TABLE orchestration_v2_projection_messages(
                     message_id TEXT PRIMARY KEY,thread_id,role,created_at TEXT,payload_json);
                 CREATE INDEX thread_created ON orchestration_v2_projection_messages(thread_id,created_at,message_id);
-                CREATE TABLE orchestration_v2_projection_runs(thread_id,ordinal,status);
+                CREATE TABLE orchestration_v2_projection_runs(thread_id,ordinal,status,completed_at);
                 CREATE TABLE orchestration_v2_projection_subagents(
                     subagent_id,thread_id,status,updated_at,payload_json,child_thread_id,completed_at);
                 CREATE TABLE orchestration_v2_projection_turn_items(
@@ -69,10 +69,13 @@ mod t3_chat_pagination {
             self.db.execute("INSERT INTO orchestration_v2_projection_messages VALUES(?1,?2,'assistant',?3,json_object('text',?4))",params![id,thread,at,text]).unwrap();
         }
         fn request(&self, path: &str) -> Response {
+            self.request_with_headers(path, "")
+        }
+        fn request_with_headers(&self, path: &str, extra: &str) -> Response {
             let st = t3_quota_status(NOW);
             let p = providers();
             route_with_live_services(
-                &get(path, &auth(&format!("Bearer {TOKEN}"))),
+                &get(path, &(auth(&format!("Bearer {TOKEN}")) + extra)),
                 &Snapshot {
                     status: &st,
                     providers: &p,
@@ -92,6 +95,44 @@ mod t3_chat_pagination {
             );
             body(&response)
         }
+    }
+
+    #[test]
+    fn thread_detail_revalidates_until_history_changes() {
+        let f = Fixture::new();
+        let first = f.request(THREAD);
+        assert_eq!(first.status, 200);
+        let tag = first.header("ETag").unwrap();
+        assert_eq!(tag, etag(&first.body));
+        let headers = format!("If-None-Match: {tag}\r\n");
+        let hit = f.request_with_headers(THREAD, &headers);
+        assert_eq!(hit.status, 304);
+        assert_eq!(hit.header("ETag"), Some(tag));
+        assert!(hit.body.is_empty());
+
+        f.insert("t:1", "m1", STAMP, "New reply");
+        let changed = f.request_with_headers(THREAD, &headers);
+        assert_eq!(changed.status, 200);
+        assert_ne!(changed.header("ETag").unwrap(), tag);
+        assert_eq!(body(&changed)["messages"][0]["content"], "New reply");
+    }
+
+    #[test]
+    fn completed_child_round_trips_through_encoded_chat_route() {
+        let f = Fixture::new();
+        let id = "thread:delegated-task:command%3A1";
+        f.db.execute("INSERT INTO orchestration_v2_projection_threads VALUES(
+            ?1,'Review','p',2,json_object('lineage',json_object('parentThreadId','t:1',
+            'relationshipToParent','subagent')),NULL,NULL)", [id]).unwrap();
+        f.db.execute("INSERT INTO orchestration_v2_projection_subagents VALUES(
+            'agent','t:1','completed',2,'{}',?1,2)", [id]).unwrap();
+        f.insert(id, "message", STAMP, "Review finished");
+        let list = f.json("/v1/integrations/t3/threads");
+        assert_eq!(list["threads"][0]["parent_thread_id"], "t:1");
+        assert_eq!(f.json(THREAD)["subagents"][0]["child_thread_id"], id);
+        let child = f.json("/v1/integrations/t3/threads/thread%3Adelegated-task%3Acommand%253A1");
+        assert_eq!(child["parent_thread_id"], "t:1");
+        assert_eq!(child["messages"][0]["content"], "Review finished");
     }
 
     #[test]
@@ -189,7 +230,10 @@ mod t3_chat_pagination {
     fn messages_keep_home_paths_and_scrub_secrets() {
         let f = Fixture::new();
         let user = ["sam", "ple"].concat();
-        let win = format!("C:{}Users{}{user}{}Documents{}shot.png", '\\', '\\', '\\', '\\');
+        let win = format!(
+            "C:{}Users{}{user}{}Documents{}shot.png",
+            '\\', '\\', '\\', '\\'
+        );
         let win_fwd = format!("C:/Users/{user}/Documents/Yura/a.png");
         let mac = format!("/Users/{user}/repo/x.rs");
         let linux = format!("/home/{user}/repo/y.rs");
@@ -206,7 +250,10 @@ mod t3_chat_pagination {
         for path in [&win, &win_fwd, &mac, &linux, &file_url] {
             assert!(clean.contains(path.as_str()), "{path} missing from {clean}");
         }
-        assert!(!clean.contains("%USERPROFILE%") && !clean.contains("~/repo"), "{clean}");
+        assert!(
+            !clean.contains("%USERPROFILE%") && !clean.contains("~/repo"),
+            "{clean}"
+        );
         for secret in [ghp.as_str(), sk.as_str(), "opaquevalue123"] {
             assert!(!clean.contains(secret), "{secret} leaked in {clean}");
         }
@@ -244,6 +291,91 @@ mod t3_chat_pagination {
             assert!(list[1]["mime_type"].is_null());
         }
         assert_eq!(detail["messages"][1]["attachments"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn outputs_page_image_only_and_captioned_replies_with_canonical_attachments() {
+        let f = Fixture::new();
+        let image = json!({"type":"image","id":"pic_1","mimeType":"image/png",
+            "name":"shot KEY=hiddenvalue.png","url":"file:///private.png"});
+        let invalid = json!({"type":"image","id":"../bad"});
+        let file = json!({"type":"file","id":"doc"});
+        for (id, role, payload) in [
+            ("z", "user", json!({"attachments":[image]})),
+            ("y", "assistant", json!({"attachments":[invalid, file]})),
+            (
+                "x",
+                "assistant",
+                json!({"attachments":[file, image, invalid]}),
+            ),
+            (
+                "w",
+                "assistant",
+                json!({"text":"  ", "attachments":[image]}),
+            ),
+            (
+                "v",
+                "assistant",
+                json!({"text":"caption", "attachments":[image]}),
+            ),
+        ] {
+            f.db.execute(
+                "INSERT INTO orchestration_v2_projection_messages VALUES(?1,'t:1',?2,?3,?4)",
+                params![id, role, STAMP, payload.to_string()],
+            )
+            .unwrap();
+        }
+        let first = f.json(&format!("{OUTPUTS}?limit=1"));
+        let latest = &first["outputs"][0];
+        assert_eq!(latest["message_id"], "x");
+        assert_eq!(latest["preview"], "");
+        assert_eq!(latest["total_chars"], 0);
+        assert_eq!(latest["truncated"], false);
+        let images = &latest["attachments"];
+        assert_eq!(images.as_array().unwrap().len(), 1);
+        assert_eq!(images[0]["url"], "/v1/integrations/t3/attachments/pic_1");
+        assert!(!images.to_string().contains("hiddenvalue"));
+        assert_eq!(
+            f.json(&format!("{THREAD}/messages/x"))["attachments"],
+            *images
+        );
+        let cursor = first["next_cursor"].as_str().unwrap();
+        let rest = f.json(&format!("{OUTPUTS}?cursor={cursor}"));
+        assert_eq!(rest["outputs"].as_array().unwrap().len(), 2);
+        assert_eq!(rest["outputs"][0]["message_id"], "w");
+        assert_eq!(rest["outputs"][0]["attachments"], *images);
+        assert_eq!(rest["outputs"][1]["preview"], "caption");
+        assert_eq!(rest["outputs"][1]["attachments"], *images);
+        assert!(rest["next_cursor"].is_null());
+    }
+
+    #[test]
+    fn image_only_history_fits_after_text_budget_and_expansion_keeps_the_image_cap() {
+        let f = Fixture::new();
+        f.insert("t:1", "a", STAMP, "older text");
+        let images: Vec<_> = (0..17)
+            .map(|i| json!({"type":"image","id":format!("pic_{i}")}))
+            .collect();
+        for (id, text) in [("b", ""), ("c", "caption")] {
+            f.db.execute(
+                "INSERT INTO orchestration_v2_projection_messages VALUES(?1,'t:1','assistant',?2,?3)",
+                params![id, STAMP, json!({"text":text,"attachments":images}).to_string()],
+            )
+            .unwrap();
+        }
+        let page = f.json(&format!("{THREAD}?max_bytes=3"));
+        assert_eq!(page["next_before_id"], "b");
+        assert_eq!(page["messages"][0]["content"], "");
+        assert_eq!(page["messages"][1]["content"], "cap");
+        assert_eq!(page["messages"][1]["truncated"], true);
+        let full = f.json(&format!("{THREAD}/messages/c"));
+        assert_eq!(full["content"], "caption");
+        let images = &full["attachments"];
+        assert_eq!(images.as_array().unwrap().len(), 16);
+        assert_eq!(images[15]["id"], "pic_15");
+        assert_eq!(page["messages"][0]["attachments"], *images);
+        assert_eq!(page["messages"][1]["attachments"], *images);
+        assert_eq!(f.json(OUTPUTS)["outputs"][0]["attachments"], *images);
     }
 
     #[test]
@@ -333,7 +465,11 @@ mod t3_chat_pagination {
             f.request(&format!("{THREAD}/messages/elsewhere")).status,
             404
         );
-        assert_eq!(f.request("/v1/integrations/t3/threads/arch/messages/a").status, 404);
+        assert_eq!(
+            f.request("/v1/integrations/t3/threads/arch/messages/a")
+                .status,
+            404
+        );
     }
 
     #[test]
@@ -358,7 +494,10 @@ mod t3_chat_pagination {
         assert_eq!(preview_page["messages"][2]["content"], long);
         assert_eq!(preview_page["messages"][2]["truncated"], false);
         assert_eq!(preview_page["messages"][3]["truncated"], true);
-        assert_eq!(preview_page["messages"][3]["content"], "a".repeat(DEFAULT_CHARS));
+        assert_eq!(
+            preview_page["messages"][3]["content"],
+            "a".repeat(DEFAULT_CHARS)
+        );
         let small = f.json(&format!("{THREAD}?before_id=d&max_bytes=7"));
         assert_eq!(small["messages"][0]["content"], "\u{1f333}");
         assert_eq!(small["next_before_id"], "c:1");
@@ -369,10 +508,26 @@ mod t3_chat_pagination {
         let expanded = f.json("/v1/integrations/t3/threads/t%3A1/messages/c%3A1");
         assert_eq!(expanded["content"], long);
         assert_eq!(expanded["truncated"], false);
+        assert_eq!(
+            small["messages"][0]["content_revision"],
+            expanded["content_revision"]
+        );
+        assert_eq!(
+            detail["messages"][2]["content_revision"],
+            expanded["content_revision"]
+        );
         let capped = f.json(&format!("{THREAD}/messages/d"));
         assert_eq!(capped["truncated"], true);
         assert_eq!(capped["total_chars"], FULL_BYTES);
         assert_eq!(capped["content"].as_str().unwrap().len(), FULL_BYTES - 1);
+        assert_eq!(
+            capped["content_revision"],
+            blake3::hash(beyond.as_bytes()).to_hex().to_string()
+        );
+        assert_eq!(
+            preview_page["messages"][3]["content_revision"],
+            capped["content_revision"]
+        );
         f.insert(
             "t:1",
             "secret",
@@ -387,7 +542,43 @@ mod t3_chat_pagination {
                 .contains(fw_core::secrets::REDACTED)
         );
         assert!(!full["content"].as_str().unwrap().contains("example-secret"));
+        assert_eq!(
+            full["content_revision"],
+            blake3::hash(full["content"].as_str().unwrap().as_bytes())
+                .to_hex()
+                .to_string()
+        );
         assert_eq!(f.json(OUTPUTS)["outputs"][0]["preview"], full["content"]);
+    }
+
+    #[test]
+    fn message_revision_changes_on_equal_length_edit_beyond_both_caps() {
+        let f = Fixture::new();
+        let prefix = "a".repeat(FULL_BYTES);
+        f.insert("t:1", "m", STAMP, &format!("{prefix}x"));
+        let before = f.json(&format!("{THREAD}?max_chars=4"));
+        let first = f.json(&format!("{THREAD}/messages/m"));
+        f.db.execute(
+            "UPDATE orchestration_v2_projection_messages SET payload_json=json_object('text',?1) WHERE message_id='m'",
+            [format!("{prefix}y")],
+        ).unwrap();
+        let after = f.json(&format!("{THREAD}?max_chars=4"));
+        let second = f.json(&format!("{THREAD}/messages/m"));
+        assert_eq!(first["content"], second["content"]);
+        assert_eq!(first["total_chars"], second["total_chars"]);
+        assert_eq!(
+            before["messages"][0]["content"],
+            after["messages"][0]["content"]
+        );
+        assert_eq!(
+            before["messages"][0]["content_revision"],
+            first["content_revision"]
+        );
+        assert_eq!(
+            after["messages"][0]["content_revision"],
+            second["content_revision"]
+        );
+        assert_ne!(first["content_revision"], second["content_revision"]);
     }
 
     #[test]
@@ -410,7 +601,9 @@ mod t3_chat_pagination {
         )
         .unwrap();
         let page = f.json(THREAD);
-        let [live, whole] = &page["messages"].as_array().unwrap()[..] else { panic!("{page}") };
+        let [live, whole] = &page["messages"].as_array().unwrap()[..] else {
+            panic!("{page}")
+        };
         assert_eq!(live["message_id"], "live");
         assert_eq!(live["streaming"], true);
         assert_eq!(whole["content"], long);
@@ -419,7 +612,9 @@ mod t3_chat_pagination {
         let single = f.json(&format!("{THREAD}/messages/live"));
         assert_eq!(single["streaming"], true);
         // Active children sort first. Finished ones remain with their timing fields.
-        let [active, finished] = &page["subagents"].as_array().unwrap()[..] else { panic!("{page}") };
+        let [active, finished] = &page["subagents"].as_array().unwrap()[..] else {
+            panic!("{page}")
+        };
         assert_eq!(active["id"], "run");
         assert_eq!(active["completed_at"], Value::Null);
         assert_eq!(active["started_at"], Value::Null);

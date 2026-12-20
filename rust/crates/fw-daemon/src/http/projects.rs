@@ -64,12 +64,14 @@ pub(crate) fn valid(p: &Value) -> bool {
 }
 
 pub(super) fn lock_writer(dir: &Path) -> Result<fw_core::storage::SidecarLock, Response> {
-    fw_core::storage::lock_sidecar(
+    let writer = fw_core::storage::lock_sidecar(
         &dir.join("projects.json.lock"),
         Duration::from_secs(2),
         Duration::from_millis(10),
     )
-    .map_err(|_| error(503, "project_lock"))
+    .map_err(|_| error(503, "project_lock"))?;
+    thread_ownership::recover_appointment(dir)?;
+    Ok(writer)
 }
 
 pub(crate) fn read_projects(path: &Path) -> Result<Vec<Value>, Response> {
@@ -103,6 +105,7 @@ fn reconcile_delete(dir: &Path, rows: &[Value]) -> Result<Option<String>, Respon
     }
     let removed = !rows.iter().any(|row| row["id"] == id);
     if removed {
+        thread_ownership::forget_project(dir, &id)?;
         crate::project_memory::delete_project_memories(dir, &id)
             .map_err(|_| error(503, "project_memory_unavailable"))?;
     }
@@ -133,11 +136,19 @@ fn backfill(dir: &Path, sessions: &SessionService, now: DateTime<Utc>) -> Result
     let store = sessions.thread_store();
     let store = store.lock().map_err(|_| error(500, "thread_lock"))?;
     for row in &mut rows {
-        let id = row["id"].as_str().unwrap();
-        let tid = crate::threads::canonical_project_thread_id(id).map_err(|e| map_service_error(e.into()))?;
-        if row["orchestrator_thread_id"] == tid && row["mainThreadId"] == tid {
+        if row.get("orchestrator_thread_id").is_some() {
             continue;
         }
+        // Older registries have only the UI alias. Preserve the appointment
+        // (including a deliberate clear) before considering a new feed.
+        if let Some(legacy) = row.get("mainThreadId")
+            && (legacy.is_null() || legacy.as_str().is_some_and(|id| !id.trim().is_empty()))
+        {
+            row["orchestrator_thread_id"] = legacy.clone();
+            continue;
+        }
+        let id = row["id"].as_str().unwrap();
+        let tid = crate::threads::canonical_project_thread_id(id).map_err(|e| map_service_error(e.into()))?;
         store.ensure_project_thread_at(id, row["name"].as_str(), now)
             .map_err(|e| map_service_error(e.into()))?;
         row["orchestrator_thread_id"] = json!(tid);
@@ -152,6 +163,7 @@ fn backfill(dir: &Path, sessions: &SessionService, now: DateTime<Utc>) -> Result
     Ok(rows)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn respond(
     res: Resource<'_>,
     head: &Head<'_>,
@@ -160,6 +172,7 @@ pub(super) fn respond(
     roots: Option<&WorkspaceRoots>,
     policy_dir: Option<&std::path::Path>,
     now: DateTime<Utc>,
+    live: Option<&crate::live_routes::LiveServices>,
 ) -> Response {
     let Some(docs) = docs else {
         return error(503, "projects_unavailable");
@@ -194,8 +207,7 @@ pub(super) fn respond(
     };
     if head.method == "GET" && !matches!(res, Resource::ProjectRules(_))
         && let Some(svc) = sessions
-        && rows.iter().any(|row| row["orchestrator_thread_id"].is_null()
-            || row["orchestrator_thread_id"] != row["mainThreadId"])
+        && rows.iter().any(|row| row.get("orchestrator_thread_id").is_none())
     {
         rows = match backfill(dir, svc, now) {
             Ok(updated) => updated,
@@ -250,17 +262,19 @@ pub(super) fn respond(
         }
         return commit_delete(dir, &rows, id, || storage::atomic(&path, &bytes, None));
     }
+    let mut change = None;
     let result = {
         let Ok(Value::Object(mut fields)) = parse_json_body_with_limit(head.body, LIMIT) else {
             return error(400, "invalid_project");
         };
         if fields.contains_key("mainThreadId")
-            || fields.contains_key("orchestrator_thread_id")
+            || (index.is_none() && fields.contains_key("orchestrator_thread_id"))
             || fields.contains_key("revision")
             || fields.contains_key("ragProjectId")
         {
             return error(400, "reserved_project_field");
         }
+        let appointment = fields.get("orchestrator_thread_id").cloned();
         let mut p = if let Some(i) = index {
             let mut old = rows[i].clone();
             if fields.contains_key("id") {
@@ -271,6 +285,9 @@ pub(super) fn respond(
                 .is_some_and(|v| v != old["revision"])
             {
                 return error(409, "project_changed");
+            }
+            if let Some(value) = fields.get("orchestrator_thread_id") {
+                old["mainThreadId"] = value.clone();
             }
             let old_fields = old.as_object_mut().unwrap();
             let keys = ["target", "providers", "assigned_providers", "default_provider"];
@@ -354,6 +371,14 @@ pub(super) fn respond(
         p["revision"] = json!(p["revision"].as_u64().unwrap_or_default().saturating_add(1));
         p["ragProjectId"] = json!(id);
         if let Some(i) = index {
+            if let Some(value) = appointment {
+                let Some(svc) = sessions else { return error(503, "threads_unavailable") };
+                if p.to_string().len() > LIMIT { return error(413, "project_too_large") }
+                change = match thread_ownership::appoint(dir, live, svc, &rows, i, &value) {
+                    Ok(plan) => plan,
+                    Err(response) => return response,
+                };
+            }
             rows[i] = p.clone();
         } else {
             let Some(svc) = sessions else {
@@ -413,8 +438,10 @@ pub(super) fn respond(
     if bytes.len() > STORE_LIMIT || result["project"].to_string().len() > LIMIT {
         return error(413, "project_too_large");
     }
-    if storage::atomic(&path, &bytes, None).is_err() {
-        return error(500, "project_write_failed");
+    if let Err(response) = thread_ownership::commit_project(dir, &bytes, change, || {
+        storage::atomic(&path, &bytes, None)
+    }) {
+        return response;
     }
     json_response(if head.method == "POST" { 201 } else { 200 }, &result)
 }

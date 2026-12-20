@@ -120,7 +120,7 @@
             if i == 2 {
                 server
                     .active_web_prompts
-                    .store(MAX_CONCURRENT_WEB_PROMPTS, Ordering::Release);
+                    .store(DEFAULT_WEB_PROMPTS, Ordering::Release);
             }
             let report = service.tick(now + i);
             assert_eq!((report.deferred_busy, report.failed), (1, 0), "{report:?}");
@@ -443,13 +443,13 @@
         assert!(prod_svc.get_thread("main-console").unwrap().messages.is_empty());
 
         // Shared cross-process console slot cap: holding all slots blocks DEV even on a free thread.
-        let held_slots: Vec<_> = (0..MAX_CONCURRENT_WEB_PROMPTS)
+        let held_slots: Vec<_> = (0..DEFAULT_WEB_PROMPTS)
             .map(|_| {
                 prod_svc
                     .thread_store()
                     .lock()
                     .unwrap()
-                    .try_lock_console_slot(MAX_CONCURRENT_WEB_PROMPTS)
+                    .try_lock_console_slot(DEFAULT_WEB_PROMPTS)
                     .unwrap()
                     .expect("acquire shared console slot")
             })

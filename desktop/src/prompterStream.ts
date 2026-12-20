@@ -1,4 +1,4 @@
-import { projectThread } from "./threadTranscript";
+import { indexedImages, projectThread, type TranscriptMedia } from "./threadTranscript";
 import type { StreamEntry, StreamEntryKind } from "./components/orchestrator-page/orchestratorPageModel";
 import { normalizeRagTrace } from "./components/rag-trace";
 import { type DaemonDelegateRun, type DaemonThreadRecord, type ThreadMessageRole } from "./daemonApi";
@@ -22,11 +22,13 @@ export function isTokenLimitFinishReason(finishReason: string | null | undefined
   return normalized === "length" || normalized === "max_tokens";
 }
 
+type TranscriptEntry = StreamEntry & TranscriptMedia;
+
 interface StreamSnapshot {
   thread: DaemonThreadRecord;
   messages: ReturnType<typeof projectThread>;
   deltas?: Record<string, string>;
-  entries: StreamEntry[];
+  entries: TranscriptEntry[];
 }
 
 /** Keep only this Prompter's last projection. SSE updates replace deltas, not persisted messages. */
@@ -47,9 +49,9 @@ export function threadMessagesToStreamEntries(
   streamingDeltas?: Record<string, string>,
   previous?: StreamSnapshot,
   messages = thread ? projectThread(thread) : [],
-): StreamEntry[] {
+): TranscriptEntry[] {
   if (!thread) return [];
-  const entries: StreamEntry[] = [];
+  const entries: TranscriptEntry[] = [];
   const last = previous?.thread.id === thread.id ? previous : undefined;
   const seenMsgIds = new Set<string>();
 
@@ -64,6 +66,7 @@ export function threadMessagesToStreamEntries(
     const text = delta && delta.length > msg.content.length ? delta : msg.content;
     const isPartial = msg.role === "assistant" && (Boolean(msg.partial) || isTokenLimitFinishReason(msg.finish_reason));
     const metaObj = msg.metadata && typeof msg.metadata === "object" ? msg.metadata : null;
+    const images = indexedImages(msg);
     const ragTrace = msg.role === "assistant"
       ? normalizeRagTrace(
           msg.rag_trace ?? metaObj?.rag_trace ?? msg.rag ?? metaObj?.rag,
@@ -73,12 +76,16 @@ export function threadMessagesToStreamEntries(
     entries.push({
       seq,
       kind: mapRoleToStreamKind(msg.role),
-      ...(msg.role === "assistant" ? {
+      // Keep user previews mounted when older history shifts the sequence number.
+      ...(msg.role === "assistant" || msg.role === "user" ? {
         replyId: JSON.stringify([thread.id, msg.id]),
+      } : {}),
+      ...(msg.role === "assistant" ? {
         streaming: Boolean((msg.streaming || msg.status === "streaming" || msg.status === "running" ||
           (delta && delta.length > msg.content.length)) && !msg.finish_reason && !isPartial),
       } : {}),
       text,
+      ...(images.length ? { images } : {}),
       createdAt: msg.created_at,
       ...(msg.activity?.length ? { activity: msg.activity } : {}),
       ...(isPartial ? { partial: true } : {}),

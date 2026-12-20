@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { type Connection, validateConnection, validateServerUrl } from '../src/api/connection';
 import { createDaemonClient, DaemonError, type DaemonFetch } from '../src/api/daemonClient';
+import { imageGroups, threadImages } from '../src/api/threadImages';
+import { latestReply, PREVIEW_HEIGHT, ThreadPreviews } from '../src/screens/threadPreviews';
 import { formatMemory, formatPercent, formatReset } from '../src/api/formatters';
 import { approvalDraft, editDraft } from '../src/screens/consoleDrafts';
 import { createConnectionStore } from '../src/storage/connectionStore';
@@ -16,6 +18,369 @@ const status = { schema_version: 1, status: { meters: {
 } } };
 const response = (data: unknown, status = 200) =>
   ({ status, ok: status >= 200 && status < 300, json: async () => data });
+
+test('thread history and prompt replies preserve the text and identify local raster references', async () => {
+  const content = [
+    'Check these images.',
+    '![Attached image](/v1/uploads/att-one.png)',
+    '- uploads/att-one.png',
+    'Attached file: C:\\work\\my photo.JPG',
+    'See [plot](workspace://demo/output/plot.webp) and `artifacts/chart.gif`.',
+    '1. /v1/media/local?path=output%2Fview%201.png',
+    '![second view](./output/view%201.png)',
+    '```', 'output/example.png', '```',
+    'output/readme.txt', 'https://example.org/file.jpg',
+  ].join('\n');
+  const message = { id: 'm1', role: 'assistant', content };
+  const api = createDaemonClient(connection, async (_, init) => response(init.method === 'GET'
+    ? { schema_version: 1, thread: { messages: [message] } }
+    : { ok: true, reply: content }));
+  const history = await api.fetchThread('main-console');
+  const reply = await api.sendPrompt('main-console', 'Show me');
+  assert.deepEqual(history, [message]);
+  assert.equal(reply, content);
+  for (const text of [history[0].content, reply]) {
+    assert.deepEqual(threadImages(text), [
+      '/v1/uploads/att-one.png', 'C:\\work\\my photo.JPG', 'workspace://demo/output/plot.webp',
+      'artifacts/chart.gif', '/v1/media/local?path=output%2Fview%201.png',
+    ]);
+  }
+});
+
+test('the newest previews load first and folder context stays inside its message', () => {
+  const first = ['**Output folder:**', '`C:/work/views/`', '- `front.png` (front)', '- back.png',
+    '- ../other.png', '# Next section', 'ignored.png'].join('\n');
+  const latest = Array.from({ length: 7 }, (_, i) => 'output/' + i + '.png').join('\n');
+  const groups = imageGroups([{ content: first }, { content: 'back.png' }], latest);
+  assert.deepEqual(groups[0], { images: ['C:/work/views/front.png', 'C:/work/views/back.png'], eager: 1 });
+  assert.deepEqual(groups[1], { images: [], eager: 0 });
+  assert.equal(groups[2].eager, 7);
+  assert.deepEqual(threadImages('Output folder: https://example.org\nsecret.png'), []);
+});
+
+test('output directories qualify relative links, quotes, code spans and nested standalone paths', () => {
+  const text = [
+    'Output directory: `C:/work/views/`',
+    'See ![front](front.png) and [back](<poses/back view.jpg>).',
+    '- "detail/left.png"', "- 'detail/right.png'", 'Also `poses/side.gif` and "more/side.webp".',
+    '- nested/deeper/file.png', './nested/latest.png', 'Attached file: next/one.png',
+    '[absolute](/tmp/front.png)', '![saved](workspace://project/back.png)',
+    '![upload](uploads/att-foo.png)', 'file:///C:/work/views/front.png',
+    '# Other', 'ignored/file.png',
+  ].join('\n');
+  assert.deepEqual(threadImages(text), [
+    'C:/work/views/front.png', 'C:/work/views/poses/back view.jpg', 'C:/work/views/detail/left.png',
+    'C:/work/views/detail/right.png', 'C:/work/views/poses/side.gif', 'C:/work/views/more/side.webp',
+    'C:/work/views/nested/deeper/file.png', 'C:/work/views/nested/latest.png', 'C:/work/views/next/one.png',
+    '/tmp/front.png', 'workspace://project/back.png', 'uploads/att-foo.png',
+  ]);
+  assert.deepEqual(threadImages('Output folder: output/\nsubdir/image.png'), ['output/subdir/image.png']);
+  assert.deepEqual(threadImages("Output folder: output\\run\n'one.png' and 'two.png'\noutput\\run\\one.png"),
+    ['output\\run/one.png', 'output\\run/two.png']);
+  assert.deepEqual(threadImages('[front](front.png)\nsubdir/image.png'), ['front.png']);
+});
+
+test('folder qualification cannot turn invalid destinations into local previews', () => {
+  for (const value of [
+    'https://example.org/remote.png', 'file://host/file.png', '//server/share/test.png',
+    '\\\\host\\share\\test.png', '%2F%2Fhost/file.png', 'sub/%2e%2e/test.png', '../other.png',
+    '/v1/grants/a.png', 'uploads/bad.png', 'bad%zz.png', 'bad%252e.png', 'a.png?next=b.png',
+  ]) {
+    const text = ['Output folder: output/run', value, '`' + value + '`', '"' + value + '"',
+      '![view](' + value + ')'].join('\n');
+    assert.deepEqual(threadImages(text), [], value);
+  }
+});
+
+test('a generated filename containing an encoded percent reaches the daemon as a literal percent', async () => {
+  const references = threadImages('Output folder: output/run\n![view](poses/100%25%20done.png)\nposes/100%25%20done.png');
+  assert.deepEqual(references, ['output/run/poses/100%25%20done.png']);
+  const api = createDaemonClient(connection, async url => {
+    assert.equal(url, tailnetOrigin + '/v1/media/local?path=output%2Frun%2Fposes%2F100%25%20done.png');
+    return { ...response(null), headers: new Headers({ 'Content-Type': 'image/png' }),
+      arrayBuffer: async () => new Uint8Array([1]).buffer };
+  });
+  await api.fetchThreadImage(references[0]);
+  await api.fetchThreadImage('/v1/media/local?path=output%2Frun%2Fposes%2F100%25%20done.png');
+});
+
+const flushImages = () => new Promise<void>(resolve => setImmediate(resolve));
+const gallery = (id: string, count: number) => ({
+  id, images: Array.from({ length: count }, (_, index) => id + '/' + index + '.png'), eager: Math.min(8, count),
+});
+
+test('a long gallery warms newest first, then loads every older window automatically and evicts distant bytes', async () => {
+  const calls: string[] = [];
+  const previews = new ThreadPreviews(async ref => { calls.push(ref); return ref; });
+  const older = gallery('older', 50);
+  const newest = gallery('newest', 12);
+  previews.show([older, newest]);
+  await flushImages();
+  assert.deepEqual(calls, newest.images.slice(0, 8));
+  previews.conversation(100);
+  previews.layout(older.id, 'card', 70);
+  previews.layout(older.id, 'images', 90);
+  previews.layout(newest.id, 'card', 70 + 50 * PREVIEW_HEIGHT);
+  previews.layout(newest.id, 'images', 90);
+  for (let index = 0; index < 62; index += 2) {
+    previews.viewport(260 + index * PREVIEW_HEIGHT, 2 * PREVIEW_HEIGHT);
+    await flushImages();
+    const group = index < 50 ? older : newest;
+    const rows = previews.snapshot(group.id)!;
+    assert.ok(rows.length <= 4);
+    for (const row of rows) assert.deepEqual(row.result, { uri: row.reference });
+    assert.ok(rows.some(row => row.index === (index < 50 ? index : index - 50)));
+  }
+  assert.equal(new Set(calls).size, 62);
+  assert.equal(previews.snapshot(older.id), undefined);
+  previews.viewport(260, PREVIEW_HEIGHT);
+  await flushImages();
+  assert.equal(calls.filter(ref => ref === older.images[0]).length, 2);
+});
+
+test('visible downloads preempt slow warmups and rapid scrolling cannot exceed three requests', async () => {
+  const calls: { ref: string; signal: AbortSignal; finish: () => void }[] = [];
+  const previews = new ThreadPreviews((ref, signal) => new Promise(resolve => {
+    calls.push({ ref, signal: signal!, finish: () => resolve(ref) });
+  }));
+  const group = gallery('gallery', 100);
+  previews.show([group]);
+  previews.layout(group.id, 'card', 0);
+  previews.layout(group.id, 'images', 0);
+  for (let i = 20; i < 80; i++) previews.viewport(i * PREVIEW_HEIGHT, 2 * PREVIEW_HEIGHT);
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(call => call.signal.aborted));
+  calls.forEach(call => call.finish());
+  await flushImages();
+  assert.deepEqual(calls.slice(3).map(call => call.ref), [group.images[79], group.images[80], group.images[78]]);
+  previews.pause();
+  assert.ok(calls.every(call => call.signal.aborted));
+  calls.slice(3).forEach(call => call.finish());
+  await flushImages();
+  assert.equal(calls.length, 6);
+  assert.equal(previews.snapshot(group.id), undefined);
+});
+
+test('one stalled image does not block siblings, fetch and decode failures retry independently', async () => {
+  const group = gallery('retry', 8);
+  const calls: string[] = [];
+  let finish!: (value: string) => void;
+  const previews = new ThreadPreviews(async ref => {
+    calls.push(ref);
+    if (ref === group.images[0]) return new Promise<string>(resolve => { finish = resolve; });
+    if (ref === group.images[1] && calls.length === 2) throw new Error('failed');
+    return ref;
+  });
+  previews.layout(group.id, 'card', 0);
+  previews.layout(group.id, 'images', 0);
+  previews.viewport(0, 3 * PREVIEW_HEIGHT);
+  previews.show([group]);
+  await flushImages();
+  assert.deepEqual(calls, group.images);
+  const result = (index: number) => previews.snapshot(group.id)![index].result;
+  assert.equal(result(0), undefined);
+  assert.deepEqual(result(1), { failed: true });
+  const decoded = result(2)!;
+  previews.decodeFailed(group.images[2], decoded);
+  assert.deepEqual(result(2), { failed: true });
+  previews.retry(group.images[1]);
+  previews.retry(group.images[2]);
+  finish('slow');
+  await flushImages();
+  previews.decodeFailed(group.images[2], decoded);
+  assert.deepEqual(result(0), { uri: 'slow' });
+  assert.deepEqual(result(1), { uri: group.images[1] });
+  assert.deepEqual(result(2), { uri: group.images[2] });
+  assert.equal(calls.length, 10);
+});
+
+test('reply promotion reuses its request, switching hosts or threads discards late results for the same path', async () => {
+  const group = gallery('same', 1);
+  let calls = 0;
+  let finish!: (value: string) => void;
+  const previous = new ThreadPreviews(() => new Promise(resolve => { calls++; finish = resolve; }));
+  previous.show([{ ...group, id: 'latest' }]);
+  previous.show([group]);
+  assert.equal(calls, 1);
+  previous.pause();
+  const current = new ThreadPreviews(async () => 'new');
+  current.layout(group.id, 'card', 0);
+  current.layout(group.id, 'images', 0);
+  current.viewport(0, PREVIEW_HEIGHT);
+  current.show([group]);
+  await flushImages();
+  finish('stale');
+  await flushImages();
+  assert.equal(previous.snapshot(group.id), undefined);
+  assert.deepEqual(current.snapshot(group.id)![0].result, { uri: 'new' });
+});
+
+test('a new reply refreshes a reused output path but the same reply and managed upload stay cached', async () => {
+  const path = 'output/demo.png';
+  const first = { id: 'message:1', images: [path, '/v1/uploads/att-1.png'], eager: 2 };
+  const second = { ...first, id: 'message:2' };
+  const calls: string[] = [];
+  const previews = new ThreadPreviews(async ref => { calls.push(ref); return 'bytes-' + calls.length; });
+  previews.show([first]);
+  await flushImages();
+  previews.show([{ ...first }]);
+  previews.layout(second.id, 'card', 0);
+  previews.layout(second.id, 'images', 0);
+  previews.viewport(0, PREVIEW_HEIGHT);
+  previews.show([first, second]);
+  assert.equal(previews.snapshot(second.id)![0].result, undefined);
+  await flushImages();
+  assert.deepEqual(previews.snapshot(second.id)![0].result, { uri: 'bytes-3' });
+  previews.show([first, second, { ...second, id: 'latest' }]);
+  await flushImages();
+  const third = { ...second, id: 'message:3' };
+  previews.show([first, second, third]);
+  await flushImages();
+  assert.deepEqual(calls, [path, '/v1/uploads/att-1.png', path, path]);
+});
+
+test('identical prompt replies stay distinct until a new assistant message arrives', () => {
+  const old = { id: '1', role: 'assistant', content: 'output/demo.png' };
+  const pending = { previousId: old.id, content: old.content };
+  assert.equal(latestReply(pending, old), pending.content);
+  assert.equal(latestReply(pending, { ...old, id: '2', role: 'user' }), pending.content);
+  assert.equal(latestReply(pending, { ...old, id: '3' }), undefined);
+});
+
+test('a saved reply with different text and the same image is not a promotion', async () => {
+  const latest = { id: 'latest', images: ['output/demo.png'], eager: 1, content: 'First: `output/demo.png`' };
+  const saved = { ...latest, id: 'message:2', content: 'Second: `output/demo.png`' };
+  let calls = 0;
+  const previews = new ThreadPreviews(async () => String(++calls));
+  previews.show([latest]);
+  await flushImages();
+  previews.show([saved]);
+  await flushImages();
+  assert.equal(calls, 2);
+});
+
+test('superseded downloads retain their slots and cannot overwrite promoted reply bytes', async () => {
+  const calls: { signal?: AbortSignal; finish: (uri: string) => void }[] = [];
+  const previews = new ThreadPreviews((_, signal) => new Promise(finish => calls.push({ signal, finish })));
+  const old = gallery('output', 3);
+  const latest = { ...old, id: 'latest' };
+  const saved = { ...old, id: 'message:2' };
+  previews.show([old]);
+  previews.show([old, latest]);
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(call => call.signal?.aborted));
+  calls[0].finish('obsolete');
+  await flushImages();
+  assert.equal(calls.length, 4);
+  previews.show([old, saved]);
+  previews.layout(saved.id, 'card', 0);
+  previews.layout(saved.id, 'images', 0);
+  previews.viewport(0, 3 * PREVIEW_HEIGHT);
+  assert.equal(previews.snapshot(saved.id)![0].result, undefined);
+  calls.slice(1, 3).forEach(call => call.finish('obsolete'));
+  await flushImages();
+  assert.equal(calls.length, 6);
+  assert.ok(calls.slice(3).every(call => !call.signal?.aborted));
+  calls.slice(3).forEach(call => call.finish('fresh'));
+  await flushImages();
+  assert.deepEqual(previews.snapshot(saved.id)!.map(row => row.result), Array(3).fill({ uri: 'fresh' }));
+});
+
+test('returning to the same console during cancellation reloads visible rows without stale bytes', async () => {
+  const group = gallery('return', 1);
+  const pending: Array<(uri: string) => void> = [];
+  const previews = new ThreadPreviews(() => new Promise(resolve => pending.push(resolve)));
+  previews.layout(group.id, 'card', 0);
+  previews.layout(group.id, 'images', 0);
+  previews.viewport(0, PREVIEW_HEIGHT);
+  previews.show([group]);
+  previews.pause();
+  previews.show([group]);
+  pending[0]('old');
+  await flushImages();
+  assert.equal(previews.snapshot(group.id)![0].result, undefined);
+  assert.equal(pending.length, 2);
+  pending[1]('fresh');
+  await flushImages();
+  assert.deepEqual(previews.snapshot(group.id)![0].result, { uri: 'fresh' });
+});
+
+test('a cancelled image cannot start transport or return data from a late response body', async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const api = createDaemonClient(connection, async () => {
+    calls++;
+    return { ...response(null), headers: new Headers({ 'Content-Type': 'image/png' }),
+      arrayBuffer: async () => { controller.abort(); return new ArrayBuffer(4); } };
+  });
+  await assert.rejects(api.fetchThreadImage('output/file.png', controller.signal), /cancelled/);
+  await assert.rejects(api.fetchThreadImage('output/file.png', controller.signal), /cancelled/);
+  assert.equal(calls, 1);
+});
+
+test('image requests are scoped to the daemon and expose only raster bytes to the renderer', async () => {
+  const bytes = Uint8Array.from({ length: 13001 }, (_, i) => i % 256);
+  const routes = [
+    ['/v1/uploads/att-42.png', '/v1/uploads/att-42.png'],
+    ['file:///C:/demo/img%201.jpg', 'C:/demo/img 1.jpg'],
+    ['%USERPROFILE%\\demo\\a.png', '%USERPROFILE%/demo/a.png'],
+    ['workspace://demo/image.webp', 'workspace://demo/image.webp'],
+    ['/v1/media/local?path=output%2Ftest+1.png', 'output/test 1.png'],
+  ];
+  for (const [reference, resolved] of routes) {
+    const api = createDaemonClient(connection, async (url, init) => {
+      assert.equal(url, tailnetOrigin + '/v1/media/local?path=' + encodeURIComponent(resolved));
+      assert.equal(init.headers.Authorization, 'Bearer ' + connection.token);
+      assert.equal(init.method, 'GET');
+      assert.equal(init.credentials, 'omit');
+      assert.equal(init.redirect, 'error');
+      return { ...response(null), headers: new Headers({ 'Content-Type': 'image/png; charset=binary' }),
+        arrayBuffer: async () => bytes.buffer };
+    });
+    assert.equal(await api.fetchThreadImage(reference), 'data:image/png;base64,' + Buffer.from(bytes).toString('base64'));
+  }
+});
+
+test('unsupported URLs, non-images, traversal and malformed paths never reach transport', async () => {
+  let calls = 0;
+  const api = createDaemonClient(connection, async () => { calls++; return response(null); });
+  for (const value of [
+    'https://example.org/file.jpg', 'data:image/png;base64,abc', 'file://host/a.png',
+    '//host/abc.png', '\\\\host\\share\\x.png', '/v1/uploads/bad.png', 'uploads/att-../test.jpg',
+    '/v1/grants/a.png', 'scratch/a.svg', 'output/../foo.jpeg', 'workspace://repo/%2e%2e/foo.png',
+    '/v1/media/local?path=output%2Fx.png&token=fake.png', 'output/test%00.jpg', 'output/\ud800.png',
+    'output/file.jpg?url=other.png', 'file:///bad%zz.png', 'output/image%252e.png',
+  ]) {
+    assert.deepEqual(threadImages('![test](' + value + ')'), [], value);
+    await assert.rejects(api.fetchThreadImage(value), /Invalid image reference/);
+  }
+  assert.equal(calls, 0);
+});
+
+test('invalid image responses and interrupted requests stay isolated from text', async () => {
+  for (const [type, length] of [['text/html', '50'], ['image/svg+xml', '200'], ['image/jpeg', '16000000']]) {
+    const api = createDaemonClient(connection, async () => ({
+      ...response(null), headers: new Headers({ 'Content-Type': type, 'Content-Length': length }),
+      arrayBuffer: async () => new ArrayBuffer(1),
+    }));
+    await assert.rejects(api.fetchThreadImage('output/file.png'), /unexpected response/);
+  }
+  const denied = createDaemonClient(connection, async () => response(null, 403));
+  await assert.rejects(denied.fetchThreadImage('output/file.png'), /HTTP 403/);
+  const controller = new AbortController();
+  let cancelled = false;
+  const pending = createDaemonClient(connection, async (_, init) => ({
+    ...response(null), headers: new Headers({ 'Content-Type': 'image/png' }),
+    arrayBuffer: () => new Promise<ArrayBuffer>((_, reject) => {
+      init.signal.addEventListener('abort', () => { cancelled = true; reject(new Error('aborted')); });
+    }),
+  }), 100);
+  const request = pending.fetchThreadImage('output/file.png', controller.signal);
+  await Promise.resolve();
+  controller.abort();
+  await assert.rejects(request, DaemonError);
+  assert.equal(cancelled, true);
+});
 
 test('server URL accepts HTTPS, loopback, and opted-in private addresses', () => {
   assert.equal(validateServerUrl(connection.serverUrl), tailnetOrigin);
@@ -91,7 +456,7 @@ test('typed route parsers and write payloads match the daemon', async () => {
         if (init.method === 'GET') return response({ schema_version: 1, status: 'tampered', content: null, sha256: null });
         assert.equal(init.method, 'PUT');
         assert.equal(init.headers['Content-Type'], 'application/json');
-        assert.deepEqual(JSON.parse(init.body!), { content: '# Grants' });
+        assert.deepEqual(JSON.parse(init.body!), { content: '# Grants', expected_sha256: verified.sha256 });
         return response(verified);
       case '/v1/prompt':
         assert.equal(init.method, 'POST');
@@ -111,7 +476,7 @@ test('typed route parsers and write payloads match the daemon', async () => {
     { id: 'peer', reachable: false, cpu: null, ram: null, jobs: null, capabilities: null },
   ]);
   assert.deepEqual(await api.fetchGrants(), { status: 'tampered', content: null, sha256: null });
-  assert.equal((await api.saveGrants('# Grants')).sha256, verified.sha256);
+  assert.equal((await api.saveGrants('# Grants', verified.sha256)).sha256, verified.sha256);
   assert.equal(await api.sendPrompt('main-console', 'Hello'), 'Hello back');
 });
 
@@ -158,7 +523,7 @@ test('secure connection record saves, loads, rejects invalid data, and clears at
   assert.equal(await store.load(), null);
 });
 
-test('sendPrompt uses log_in_thread for ordinary chats, record_in_thread for role threads, and surfaces executor errors', async () => {
+test('sendPrompt uses stored routing for ordinary and role threads and surfaces executor errors', async () => {
   const seen: Record<string, unknown>[] = [];
   const api = createDaemonClient(connection, async (url, init) => {
     assert.equal(new URL(url).pathname, '/v1/prompt');
@@ -170,7 +535,7 @@ test('sendPrompt uses log_in_thread for ordinary chats, record_in_thread for rol
     return response({ ok: true, reply: 'Logged reply' });
   });
   assert.equal(await api.sendPrompt('thr_chat_1', 'Hi', { role: null }), 'Logged reply');
-  assert.deepEqual(seen[0], { prompt: 'Hi', thread_id: 'thr_chat_1', log_in_thread: true, clarify: false });
+  assert.deepEqual(seen[0], { prompt: 'Hi', thread_id: 'thr_chat_1', record_in_thread: true, clarify: false });
   assert.equal(await api.sendPrompt('proj_feed_1', 'Update', { role: 'project_feed' }), 'Logged reply');
   assert.deepEqual(seen[1], { prompt: 'Update', thread_id: 'proj_feed_1', record_in_thread: true, clarify: false });
   await assert.rejects(

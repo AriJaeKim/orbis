@@ -30,8 +30,10 @@ use std::{
 #[derive(Debug, Clone)]
 pub struct ThreadStore {
     pub(crate) registry: crate::model_registry::ModelRegistry,
+    pub(super) listing: std::sync::Arc<std::sync::Mutex<super::listing::ListingCache>>,
     pub(super) logs: super::verified_log::LogCache,
     pub(super) threads_dir: PathBuf,
+    pub(super) delegate_cache: super::delegates::DelegateCache,
     pub(super) delegates_dir: PathBuf,
     pub(super) permission_ceilings_dir: PathBuf,
     pub(super) max_thread_log_bytes: u64,
@@ -67,8 +69,10 @@ impl ThreadStore {
         ensure_dir_no_reparse(&clear_events_dir)?;
         let store = Self {
             registry: crate::model_registry::ModelRegistry::new(state_dir),
+            listing: Default::default(),
             logs: Default::default(),
             threads_dir,
+            delegate_cache: Default::default(),
             delegates_dir,
             permission_ceilings_dir,
             max_thread_log_bytes: MAX_THREAD_LOG_BYTES,
@@ -208,11 +212,23 @@ impl ThreadStore {
     }
 
     pub(super) fn read_preferences(&self, id: &str) -> Result<ThreadPreferences, StoreError> {
-        const MAX_PREFERENCES_BYTES: usize = 4096;
-        match read(&self.preferences_path(id), MAX_PREFERENCES_BYTES) {
-            Ok(raw) => parse_strict_record(&raw, MAX_PREFERENCES_BYTES),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ThreadPreferences::default()),
+        Self::parse_preferences(self.preference_bytes(id)?.as_deref())
+    }
+
+    pub(super) fn preference_bytes(&self, id: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        match read(&self.preferences_path(id), Self::MAX_PREFERENCES_BYTES) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
+        }
+    }
+
+    const MAX_PREFERENCES_BYTES: usize = 4096;
+
+    pub(super) fn parse_preferences(raw: Option<&[u8]>) -> Result<ThreadPreferences, StoreError> {
+        match raw {
+            Some(bytes) => parse_strict_record(bytes, Self::MAX_PREFERENCES_BYTES),
+            None => Ok(ThreadPreferences::default()),
         }
     }
 
@@ -374,6 +390,7 @@ impl ThreadStore {
         messages: Vec<ThreadMessage>,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, StoreError> {
+        let explicit_id = input.id.is_some();
         let id = match input.id {
             Some(id) => {
                 validate_id(&id)?;
@@ -385,12 +402,15 @@ impl ThreadStore {
         if crate::storage::regular_exists_no_follow(&path)? {
             return Err(StoreError::AlreadyExists(format!("thread {id}")));
         }
-        self.finish_pending_delete(&id)?;
+        self.check_not_deleting(&id)?;
         let title = validate_title(&input.title)?;
         let provider = validate_thread_provider_name(&input.provider)?;
         validate_model(&input.model)?;
         if let Some(project_id) = input.project_id.as_deref() {
             validate_project_id(project_id)?;
+        }
+        if explicit_id {
+            self.ensure_no_delegate_history(&id)?;
         }
         verify_dir_no_reparse(&self.clear_events_dir)?;
         // Drop orphaned clear state left by an earlier thread with this ID.
@@ -445,11 +465,12 @@ impl ThreadStore {
             }
             return Ok(existing);
         }
-        self.finish_pending_delete(&id)?;
+        self.check_not_deleting(&id)?;
         let resolved_title = match title {
             Some(raw) => validate_title(raw)?,
             None => format!("Project: {project_id}"),
         };
+        self.ensure_no_delegate_history(&id)?;
         verify_dir_no_reparse(&self.clear_events_dir)?;
         for orphan in [
             self.clear_events_path(&id)?,
@@ -645,12 +666,31 @@ impl ThreadStore {
     /// Remove one thread and its transcript under the same lock used by append and clear.
     /// Rename metadata first so a failed or interrupted cleanup cannot expose a partial record.
     pub fn delete_thread(&self, id: &str) -> Result<(), StoreError> {
+        self.delete_with_unlink(id, false, || Ok(()))
+    }
+
+    fn check_not_deleting(&self, id: &str) -> Result<(), StoreError> {
+        if crate::storage::regular_exists_no_follow(&self.deleting_thread_path(id))? {
+            return Err(StoreError::AlreadyExists(format!("pending thread deletion {id}")));
+        }
+        Ok(())
+    }
+
+    /// The caller holds the project writer lock before entering this method.
+    /// Never reuse a pending ID until its references and logs are both gone.
+    pub(crate) fn delete_with_unlink(
+        &self,
+        id: &str,
+        has_reference: bool,
+        unlink: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(), StoreError> {
         Self::ensure_removable(id)?;
         let path = self.thread_path(id)?;
         let _guard = self.thread_lock()?;
         let deleting = self.deleting_thread_path(id);
         if !crate::storage::regular_exists_no_follow(&deleting)? {
-            if !crate::storage::regular_exists_no_follow(&path)? {
+            let present = crate::storage::regular_exists_no_follow(&path)?;
+            if !present && !has_reference {
                 return Err(StoreError::NotFound(format!("thread {id}")));
             }
             if self.list_delegates()?.iter().any(|run| {
@@ -658,8 +698,13 @@ impl ThreadStore {
             }) {
                 return Err(StoreError::AlreadyExists("thread has active delegates".into()));
             }
+            if !present {
+                // Repair only the stale references left by an earlier daemon.
+                return unlink().map_err(StoreError::Io);
+            }
             fs::rename(path, &deleting)?;
         }
+        unlink()?;
         self.finish_pending_delete(id)
     }
 

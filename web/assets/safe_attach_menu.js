@@ -2,7 +2,23 @@
   "use strict";
   let activeTarget = "overview";
 
-  async function handlePickedFiles(files) {
+  function captureDraft() {
+    return { thread: window.__fwActiveChatThreadId, draft: window.__fwAttachmentDraft?.() };
+  }
+
+  function isCurrent(origin) {
+    return origin && origin.thread === window.__fwActiveChatThreadId
+      && origin.draft === window.__fwAttachmentDraft?.();
+  }
+
+  function checkDraft(origin) {
+    if (isCurrent(origin)) return true;
+    window.showToast?.("Draft changed. Nothing added. Return to the original thread and try again.");
+    return false;
+  }
+
+  async function handlePickedFiles(files, origin) {
+    if (!files.length || !checkDraft(origin)) return;
     try {
       await window.fwAttachFiles(files);
     } catch (_) {
@@ -21,7 +37,7 @@
         const files = (ev.dataTransfer || ev.clipboardData)?.files;
         if (!files?.length) return;
         ev.preventDefault();
-        handlePickedFiles(files);
+        handlePickedFiles(files, captureDraft());
       });
     }
   }
@@ -44,21 +60,36 @@
   fileInput.style.cssText = "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;";
   document.body.appendChild(fileInput);
 
-  [imgInput, fileInput].forEach((inp) => {
+  [imgInput, fileInput].forEach(bindPicker);
+  function bindPicker(inp) {
+    inp.addEventListener("cancel", () => { inp.pendingDraft = null; });
     inp.addEventListener("change", (ev) => {
       closePopover();
+      const origin = inp.pendingDraft;
+      inp.pendingDraft = null;
       const files = Array.from(ev.target.files || []);
       try { ev.target.value = ""; } catch (_) {}
-      handlePickedFiles(files);
+      handlePickedFiles(files, origin);
     });
-  });
+  }
 
-  function safeTriggerPicker(inp) {
+  function safeTriggerPicker(id) {
     closePopover();
+    let inp = document.getElementById(id);
+    // A WebView may still deliver the previous chooser's change event.
+    if (inp.pendingDraft && !isCurrent(inp.pendingDraft)) {
+      inp.pendingDraft = null;
+      const next = inp.cloneNode(false);
+      bindPicker(next);
+      inp.replaceWith(next);
+      inp = next;
+    }
+    inp.pendingDraft = captureDraft();
     try {
       inp.value = "";
       inp.click();
     } catch (_) {
+      inp.pendingDraft = null;
       if (typeof window.showToast === "function") {
         window.showToast("File picker blocked in this WebView — use Paste from Clipboard or install the updated APK");
       }
@@ -102,12 +133,12 @@
   pop.querySelector("#fwAttachPhotosBtn").addEventListener("click", (ev) => {
     ev.preventDefault();
     ev.stopPropagation();
-    safeTriggerPicker(imgInput);
+    safeTriggerPicker(imgInput.id);
   });
   pop.querySelector("#fwAttachFilesBtn").addEventListener("click", (ev) => {
     ev.preventDefault();
     ev.stopPropagation();
-    safeTriggerPicker(fileInput);
+    safeTriggerPicker(fileInput.id);
   });
 
   function openPopoverNear(btn) {
@@ -139,20 +170,24 @@
     closePopover();
     const ta = document.getElementById(activeTarget === "orch" ? "orchDraft" : "composerTextarea");
     if (!ta) return;
+    const origin = captureDraft();
     try {
       if (navigator.clipboard?.read) {
         const items = await navigator.clipboard.read().catch(() => []);
+        if (!checkDraft(origin)) return;
         const images = [];
         for (const item of items) {
           const type = item.types.find((mime) => mime.startsWith("image/"));
           if (!type) continue;
           const blob = await item.getType(type);
+          if (!checkDraft(origin)) return;
           images.push(new File([blob], "clipboard-" + (images.length + 1) + "." + type.split("/")[1], { type }));
         }
-        if (images.length) return handlePickedFiles(images);
+        if (images.length) return handlePickedFiles(images, origin);
       }
       if (navigator.clipboard && navigator.clipboard.readText) {
         const txt = await navigator.clipboard.readText();
+        if (!checkDraft(origin)) return;
         if (txt) {
           const cur = ta.value || "";
           ta.value = cur ? (cur + (cur.endsWith("\n") ? "" : "\n") + txt) : txt;
@@ -164,6 +199,7 @@
       }
       if (typeof window.showToast === "function") window.showToast("Clipboard is empty or blocked by browser");
     } catch (_) {
+      if (!checkDraft(origin)) return;
       if (typeof window.showToast === "function") window.showToast("Tap and hold in the text box to paste");
     }
   });

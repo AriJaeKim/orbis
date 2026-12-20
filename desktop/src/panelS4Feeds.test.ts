@@ -1,11 +1,15 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { McpServerEntry } from "./components/agent-brain/agentBrainState";
-import type { DaemonDelegateRun, DaemonThreadRecord, FleetPeer } from "./daemonApi";
+import type { DaemonDelegateRun, DaemonThreadSummary, FleetPeer } from "./daemonApi";
+import { loadProjectVisualizer } from "./panelS4Actions";
 import {
-  FLEET_HUB_ID, loadSafetyHostFeed, mapFilePolicy, mapGrants, mapHookTimers, mapMcpInventory,
+  FLEET_HUB_ID, loadProjectThreadSummaries, loadSafetyHostFeed, mapFilePolicy, mapGrants, mapHookTimers, mapMcpInventory,
   mapPruneSummary, MAX_PROJECT_THREADS, mcpAddBody, mcpStatusesFor, orbitGraph, projectVisualizerFeed,
   S4_ROUTES, sweeperTelemetry, visualizerSeed, visualizerTelemetry, type FleetGraphFeed,
 } from "./panelS4Feeds";
+
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/api/core", () => ({ invoke, isTauri: () => true }));
 
 const mcp = (overrides: Partial<McpServerEntry>): McpServerEntry => ({
   id: "fs", name: "Files", category: "filesystem" as McpServerEntry["category"], transport: "stdio",
@@ -136,10 +140,75 @@ describe("fleet graph mappers", () => {
 });
 
 describe("projectVisualizerFeed", () => {
-  const thread = (id: string, archived = false): DaemonThreadRecord => ({
-    id, project_id: "p1", title: `Thread ${id}`, provider: "claude", model: "opus", created_at: "", updated_at: "", messages: [], archived,
+  const thread = (id: string, archived = false): DaemonThreadSummary => ({
+    id, project_id: "p1", title: `Thread ${id}`, provider: "claude", model: "opus", created_at: "", updated_at: "",
+    message_count: null, pinned: false, starred: false, archived,
   });
   const project = { id: "p1", name: "Launch", goal: "", priority: "p2", orchestrator: "claude" } as const;
+  const read = vi.fn();
+  beforeEach(() => {
+    read.mockReset();
+    invoke.mockReset().mockImplementation(async (command, args) => {
+      if (command === "daemon_list_projects") return { projects: [project] };
+      if (command === "daemon_list_delegates") return [delegate({})];
+      if (command === "daemon_list_thread_summaries") return read(args.cursor);
+      throw new Error(`Unexpected daemon command: ${command}`);
+    });
+  });
+
+  it("reads all summary pages before applying the project filter and display cap", async () => {
+    const unrelated = Array.from({ length: MAX_PROJECT_THREADS }, (_, i) => ({ ...thread(`other-${i}`), project_id: "p2" }));
+    const archived = thread("old", true);
+    const active = { ...thread("t1"), pinned: true, starred: true, role: "main" };
+    const empty = { ...thread("t2"), message_count: 0 };
+    read.mockResolvedValueOnce({ schema_version: 1, threads: unrelated, next_cursor: "page_2", has_more: true })
+      .mockResolvedValueOnce({ schema_version: 1, threads: [archived, active], next_cursor: "last", has_more: true })
+      .mockResolvedValueOnce({ schema_version: 1, threads: [empty], next_cursor: null, has_more: false });
+
+    const feed = await loadProjectVisualizer();
+    expect(read.mock.calls).toEqual([[null], ["page_2"], ["last"]]);
+    expect(invoke.mock.calls.map(([command]) => command)).not.toContain("daemon_list_threads");
+    expect(feed?.threads).toEqual([
+      { id: "t1", title: "Thread t1", status: "working" },
+      { id: "t2", title: "Thread t2", status: "waiting" },
+    ]);
+  });
+
+  it("retains metadata and distinguishes an unknown message count from zero", async () => {
+    const first = { ...thread("first"), pinned: true, starred: true, role: "main" };
+    const second = { ...thread("second"), message_count: 0, project_id: null };
+    read.mockResolvedValueOnce({ schema_version: 1, threads: [
+      first, { id: "t3:child", source: "t3", parent_thread_id: "t3:root", title: "Child", updated_at: 1, model: null, provider: null },
+    ], next_cursor: "more", has_more: true })
+      .mockResolvedValueOnce({ schema_version: 1, threads: [second], next_cursor: null, has_more: false });
+    await expect(loadProjectThreadSummaries()).resolves.toStrictEqual([first, second]);
+  });
+
+  it.each([null, "", "  ", "bad/cursor", 42, undefined])("rejects a malformed continuation cursor %j", async (cursor) => {
+    read.mockResolvedValueOnce({ schema_version: 1, threads: [thread("t1")], next_cursor: cursor, has_more: true });
+    await expect(loadProjectThreadSummaries()).rejects.toThrow();
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects a cursor cycle before requesting the same page again", async () => {
+    for (const [i, next_cursor] of ["a", "b", "a"].entries()) {
+      read.mockResolvedValueOnce({ schema_version: 1, threads: [thread(`t${i}`)], next_cursor, has_more: true });
+    }
+    await expect(loadProjectThreadSummaries()).rejects.toThrow();
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+
+  it("rejects an inconsistent terminal page", async () => {
+    read.mockResolvedValueOnce({ schema_version: 1, threads: [], next_cursor: "unexpected", has_more: false });
+    await expect(loadProjectThreadSummaries()).rejects.toThrow();
+  });
+
+  it("surfaces a later page error without returning partial data or requesting full threads", async () => {
+    read.mockResolvedValueOnce({ schema_version: 1, threads: [thread("first")], next_cursor: "next", has_more: true })
+      .mockRejectedValueOnce(new Error("summary page unavailable"));
+    await expect(loadProjectVisualizer()).rejects.toThrow("summary page unavailable");
+    expect(invoke.mock.calls.map(([command]) => command)).not.toContain("daemon_list_threads");
+  });
 
   it("draws open threads around the newest project and marks busy ones as working", () => {
     const feed = projectVisualizerFeed([{ ...project, id: "older", name: "Old" }, project], [thread("t1"), thread("t2"), thread("t3", true)], [delegate({ parent_thread_id: "t2" })]);

@@ -295,7 +295,7 @@ impl Ledger {
             Ok(if uncertain { "launch_uncertain" } else { status })
         });
         if !uncertain && (!persisted || outcome.is_ok()) && let Some(pid) = parent_id {
-            let _ = svc.delete_thread(&pid);
+            let _ = crate::http::delete_native(svc, &pid);
         }
         if released && outcome.is_ok()
             && let (Some(plan), Some(info)) = (plan, created)

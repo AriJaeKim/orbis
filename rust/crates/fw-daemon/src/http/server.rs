@@ -23,6 +23,22 @@ pub(super) fn try_acquire_slot(counter: &Arc<AtomicUsize>, limit: usize) -> Opti
     }
 }
 
+/// Read one limit per admission so the in-process and shared locks always agree.
+/// Existing executions keep their slots when the operator lowers the limit.
+pub(super) fn web_prompt_limit(toggles: Option<&ToggleStore>) -> Result<usize, &'static str> {
+    let streams = toggles
+        .map(ToggleStore::load)
+        .transpose()
+        .map_err(|_| "pacing_settings_unavailable")?
+        .and_then(|state| state.engine_settings)
+        .and_then(|engine| engine.parallel_streams);
+    Ok(streams.map_or(DEFAULT_WEB_PROMPTS, |n| n.get() as usize).min(MAX_CONCURRENT_WEB_PROMPTS))
+}
+
+#[cfg(test)]
+#[path = "web_prompt_limit_tests.rs"]
+mod web_prompt_limit_tests;
+
 impl LoopbackServer {
     /// Bind `127.0.0.1:port`; port 0 selects an ephemeral port. `token: None` serves
     /// read routes unauthenticated and is meant for tests and embedding callers that
@@ -409,14 +425,17 @@ impl LoopbackServer {
     pub(crate) fn tick_usage_limit_recovery(
         &self, snap: &Snapshot<'_>, sessions: &SessionService, now: DateTime<Utc>,
     ) {
-        let Some(slot) = try_acquire_slot(&self.active_web_prompts, MAX_CONCURRENT_WEB_PROMPTS) else {
+        let Ok(limit) = web_prompt_limit(self.toggles.as_ref()) else {
+            return;
+        };
+        let Some(slot) = try_acquire_slot(&self.active_web_prompts, limit) else {
             return;
         };
         let store = sessions.thread_store();
         let Ok(shared_slot) = store
             .lock()
             .map_err(|_| ())
-            .and_then(|guard| guard.try_lock_console_slot(MAX_CONCURRENT_WEB_PROMPTS).map_err(|_| ()))
+            .and_then(|guard| guard.try_lock_console_slot(limit).map_err(|_| ()))
             .and_then(|opt| opt.ok_or(()))
         else {
             return;

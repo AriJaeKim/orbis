@@ -101,7 +101,45 @@ describe("sendLiveChatTurn", () => {
     expect(events.map((event) => event.type)).toEqual(["accepted", "chunk", "complete"]);
   });
 
-  it("rejects auto routing, attachments and confirmed refusals before accepting", async () => {
+  it("records text-only turns without uploading and accepts confirmed replays with no generated text", async () => {
+    const { base, events } = request({ clientRequestId: "stable" });
+    const web = vi.fn(async () => ({ replayed: true, phase: "confirmed" }));
+    const upload = vi.fn();
+    await sendLiveChatTurn(base, vi.fn(), web, upload);
+    expect(web).toHaveBeenCalledExactlyOnceWith({
+      thread_id: "t", record_in_thread: true, prompt: "hi", client_request_id: "stable",
+    });
+    expect(upload).not.toHaveBeenCalled();
+    expect(events.map(event => event.type)).toEqual(["accepted", "complete"]);
+    expect(events[1]).toMatchObject({ notice: expect.stringMatching(/check the thread/i) });
+  });
+
+  it("publishes upload IDs before waiting on generation without marking the prompt accepted", async () => {
+    const { base, events } = request({
+      clientRequestId: "photo", files: [{} as File],
+      attachments: [{ id: "a", filename: "preview.png", sizeBytes: 5 }],
+    });
+    const web = vi.fn(async () => {
+      expect(events).toEqual([{ type: "uploaded", threadId: "t", runId: "r", messageId: "m",
+        uploadIds: ["att-preview.png"] }]);
+      return { ok: true, reply: "Done" };
+    });
+    await sendLiveChatTurn(base, vi.fn(), web, async () => [{ upload_id: "att-preview.png" }]);
+    expect(web).toHaveBeenCalledOnce();
+    expect(events.map(event => event.type)).toEqual(["uploaded", "accepted", "chunk", "complete"]);
+  });
+
+  it("does not accept pending receipts or dispatch to a missing thread", async () => {
+    const { base, events } = request({ clientRequestId: "stable" });
+    const web = vi.fn(async () => ({ replayed: true, phase: "submitted" }));
+    await expect(sendLiveChatTurn(base, vi.fn(), web)).rejects.toThrow(/check the thread/i);
+    await expect(sendLiveChatTurn({ ...base, threadId: "" }, vi.fn(), web))
+      .rejects.toBeInstanceOf(ChatSubmissionRejectedError);
+    expect(events).toEqual([]);
+    expect(web).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects standalone auto routing, missing files and confirmed refusals before accepting", async () => {
     const send = vi.fn(async () => reply("x"));
     const auto = request({ config: { ...request().base.config, family: "auto" } as ChatSendRequest["config"] });
     await expect(sendLiveChatTurn(auto.base, send)).rejects.toBeInstanceOf(ChatSubmissionRejectedError);

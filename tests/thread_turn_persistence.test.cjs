@@ -43,6 +43,11 @@ test("reopening a thread prefers the server's turns over the browser copy", () =
   assert.deepEqual(pick([hi], [old, hi, hello], {}), [hi]);
   const note = { role: "system", content: "Prompt failed: offline (HTTP 503)" };
   assert.deepEqual(pick([hi, note], [hi, hello, hi], {}), [hi, note]);
+  // Identical captions alone cannot prove that two image-only turns match.
+  const photo = { role: "user", content: "", metadata: { upload_ids: ["att-current.png"] } };
+  const stale = { role: "user", content: "", metadata: { upload_ids: ["att-old.png"] } };
+  assert.deepEqual(pick([photo], [stale, hello], {}), [photo]);
+  assert.deepEqual(pick([photo], [photo, hello], {}), [photo, hello]);
   // A manually cleared thread is never refilled from the browser cache.
   assert.deepEqual(pick([], [old, hello], { clear_events: [{ at: "2026-12-14T00:00:00Z" }] }), []);
   // A never-cleared thread with nothing on the server still shows the local turns.
@@ -84,7 +89,7 @@ test("daemon notes render as system rows, not replies", () => {
   assert.equal(kind("user"), "user");
   assert.equal(kind("assistant"), "assistant");
   assert.equal(kind(undefined), "assistant");
-  assert.match(html, /renderConversation\(tid, localThr \|\| \{\}, localMsgs, \[\]\)/);
+  assert.match(html, /renderConversation\(tid, localThr \|\| \{\}, localMsgs, \[\], false, localThr\?\.traces, null,\s*\{ keepDelegates: prevTid === tid, unavailable: true \}\)/);
   assert.match(html, /const kind = fwThreadMessageKind\(m.role\)/);
 });
 

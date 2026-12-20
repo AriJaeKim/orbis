@@ -27,6 +27,9 @@ pub(super) fn thread_prompt_interrupted() -> bool {
 }
 
 pub(super) struct ThreadPromptState {
+    // Published only after validation and recording have succeeded.
+    pub(super) client_request_id: Option<String>,
+    pub(super) prompt_id: Option<String>,
     pub(super) signal: Arc<AtomicU8>,
     pub(super) recorded: bool,
 }
@@ -42,6 +45,16 @@ pub(super) struct ActiveThreadPrompt<'a> {
 }
 
 impl ActiveThreadPrompt<'_> {
+    pub(super) fn bind_request(&self, key: Option<String>, prompt_id: Option<String>) {
+        let mut active = self.config.active_thread_prompts.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The guard owns its entry until drop. A pending request may not
+        // receive corrections intended for an already-running remote turn.
+        let state = active.get_mut(&self.id).expect("active prompt owns its entry");
+        state.client_request_id = key;
+        state.prompt_id = prompt_id;
+    }
+
     pub(super) fn finish(&self) -> bool {
         let _active = self.config.active_thread_prompts.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -55,6 +68,7 @@ impl ActiveThreadPrompt<'_> {
     pub(super) fn record_run(
         &self,
         raw_prompt: &str,
+        image_ids: &[String],
         now: DateTime<Utc>,
         mutated: &mut bool,
         prepare: impl FnOnce(&ThreadStore) -> Result<(), Response>,
@@ -86,8 +100,9 @@ impl ActiveThreadPrompt<'_> {
         state.recorded = true;
         let mut message = prompt_inputs::prompt_message("user", raw_prompt);
         message.id = Some(message_id);
+        let metadata = (!image_ids.is_empty()).then(|| json!({ "upload_ids": image_ids }));
         store
-            .append_message(&self.id, message, now)
+            .append_message_with_metadata(&self.id, message, metadata, now)
             .map(|(message, _)| message)
             .map_err(|_| error(500, "thread_user_message_save_failed"))
     }

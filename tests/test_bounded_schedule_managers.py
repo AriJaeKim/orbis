@@ -35,10 +35,24 @@ class WindowsProcessFilter(unittest.TestCase):
         run = bridge.subprocess.check_output
 
         def synthetic(args, **kwargs):
-            return run([*args[:-1], fixture + args[-1]], **kwargs)
+            # A cold hosted runner can spend the probe deadline starting PowerShell.
+            # Check the live deadline separately from this fixture's classification.
+            self.assertEqual(kwargs["timeout"], 10)
+            self.assertEqual(kwargs["creationflags"], bridge.subprocess.CREATE_NO_WINDOW)
+            return run([*args[:-1], fixture + args[-1]], **{**kwargs, "timeout": 30})
 
         with patch.object(bridge.subprocess, "check_output", side_effect=synthetic):
             self.assertEqual(bridge.active_heavy_jobs(), 2)
+
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows CIM adapter")
+    def test_process_timeout_cannot_report_an_idle_host(self):
+        timeout = bridge.subprocess.TimeoutExpired("powershell.exe", 10)
+        with patch.object(bridge.subprocess, "check_output", side_effect=timeout) as run:
+            with self.assertRaises(bridge.subprocess.TimeoutExpired):
+                bridge.active_heavy_jobs()
+        self.assertEqual(run.call_args.kwargs["timeout"], 10)
+        run.assert_called_once()
 
 
 class Bounded(unittest.TestCase):

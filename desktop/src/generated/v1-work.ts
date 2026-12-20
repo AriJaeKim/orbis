@@ -1,6 +1,6 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
-import type { TaskPacket } from "./v1-delegation";
+import type { Delegate, TaskPacket } from "./v1-delegation";
 export type ActionsMode = "off" | "backlog" | "review";
 export type AdHocStatus = "running" | "completed" | "failed";
 export type AdHocThreadRecord = {
@@ -372,8 +372,12 @@ export type ThreadRecord = {
   updated_at: string;
 };
 export type ThreadResponse = {
+  content_truncated?: boolean | null;
+  delegates?: Array<Delegate> | null;
+  delegates_unavailable?: true;
   has_more?: boolean | null;
   older_cursor?: string | null;
+  preview?: boolean | null;
   schema_version: number;
   thread: ThreadRecord;
 };

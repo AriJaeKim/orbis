@@ -1,4 +1,7 @@
-import { useEffect, useId, useReducer, useRef, useState } from "react";
+import { useChatLayoutEffect } from "./useChatLayoutEffect";
+import { useId, useMemo, useReducer, useRef, useState } from "react";
+import { useFollowUps } from "./useFollowUps";
+import { reconcileWorkbenchMessages } from "./reconcileWorkbenchMessages";
 import { isOrchestratorLockedAutomatic, type UiComplexityMode } from "../../releaseUx";
 import type { LiveChatComposerViewProps } from "./LiveChatComposerPanel";
 import {
@@ -18,6 +21,9 @@ import {
 
 export interface LiveChatComposerPanelProps {
   threadId: string;
+  /** The selected daemon thread owns routing and records idempotent turns. */
+  recordedThread?: boolean;
+  recordedMessages?: LiveChatState["messages"];
   initialState?: Partial<Omit<LiveChatState, "threadId">>;
   apiOptions?: ThreadApiOptions;
   /** Deliver scoped events until the run ends. Resolve at EOF and release the subscription on abort. */
@@ -33,17 +39,22 @@ export interface LiveChatComposerPanelProps {
 
 interface ActiveRun {
   scope: ChatRunScope;
+  clientRequestId?: string;
+  userMessageId: string;
   controller: AbortController;
   decisions: Map<string, "pending" | "acknowledged">;
   completed: boolean;
   cancelling: boolean;
+  uploading: boolean;
   settled: Promise<void>;
   resolveSettled: () => void;
 }
 
 export function useLiveChatComposer({
   threadId,
+  recordedThread,
   initialState,
+  recordedMessages,
   apiOptions,
   onSend,
   onCancelRun,
@@ -52,7 +63,7 @@ export function useLiveChatComposer({
   onClearWithHandoff,
   onCompactNow,
   experienceMode,
-}: LiveChatComposerPanelProps): LiveChatComposerViewProps {
+}: LiveChatComposerPanelProps, background = false, writable = !!onSend): LiveChatComposerViewProps {
   const lockedAuto = experienceMode !== undefined && isOrchestratorLockedAutomatic(experienceMode);
   const [state, dispatch] = useReducer(
     liveChatReducer,
@@ -68,7 +79,19 @@ export function useLiveChatComposer({
   const cancelling = useRef(false);
   const mounted = useRef(true);
 
-  useEffect(() => {
+  // Invalidate uploads before a detached panel can dispatch a recorded turn.
+  useChatLayoutEffect(() => {
+    const run = activeRun.current;
+    if (recordedThread && run?.uploading && (!writable || background)) run.controller.abort();
+  }, [recordedThread, writable, background]);
+
+  const lastRecorded = recordedMessages?.[recordedMessages.length - 1];
+  const followUps = useFollowUps(state, dispatch, writable && !cancellingRun, lastRecorded?.id,
+    recordedThread && lastRecorded?.role === "assistant" && lastRecorded.streaming ? lastRecorded.id : undefined);
+  // Consume a render's draft at most once, even before React flushes the send.
+  const submitted = useRef<LiveChatState | null>(null);
+
+  useChatLayoutEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
@@ -79,131 +102,165 @@ export function useLiveChatComposer({
   }, []);
 
   function closeRun(run: ActiveRun) {
+    // Only a completed parent may release its dependent messages automatically.
+    if (!run.completed) followUps.hold(run.userMessageId);
     activeRun.current = null;
     run.controller.abort();
     setPendingToolIds(new Set());
   }
 
-  async function handleSend() {
+  function handleSend(files?: readonly File[]) {
     const prompt = state.draft.trim();
-    if (!onSend || activeRun.current || state.streamingRunId !== null || clearing.current || cancelling.current) return;
+    if (!onSend || submitted.current === state || clearing.current || cancelling.current) return;
     if (!prompt && state.attachments.length === 0) return;
 
+    const previous = state.retryOf ? state.messages.find(msg => msg.id === state.retryOf) : undefined;
+    // A changed prompt or even a same-name replacement file is a new submission.
+    const unchanged = previous?.text === prompt && (previous.attachments?.length ?? 0) === state.attachments.length
+      && state.attachments.every((att, i) => previous.attachments?.[i] === att);
+    const retry = recordedThread && unchanged && previous?.clientRequestId ? previous : undefined;
+    const clientRequestId = recordedThread ? retry?.clientRequestId ?? crypto.randomUUID() : undefined;
     const runId = `run-${id}-${seq.current++}`;
     const scope = { threadId, runId, messageId: `msg-asst-${runId}` };
-    let resolveSettled!: () => void;
-    const settled = new Promise<void>((resolve) => {
-      resolveSettled = resolve;
-    });
-    const run: ActiveRun = {
-      scope,
-      controller: new AbortController(),
-      decisions: new Map(),
-      completed: false,
-      cancelling: false,
-      settled,
-      resolveSettled,
-    };
-    activeRun.current = run;
-    const userMessageId = `msg-user-${runId}`;
-    let accepted = false;
-    function markAccepted() {
-      if (accepted) return;
-      accepted = true;
-      dispatch({ type: "SUBMISSION_ACCEPTED", userMessageId });
-    }
+    const userMessageId = retry?.id ?? `msg-user-${runId}`;
+    const waiting = !!activeRun.current || followUps.busy;
+    const createdAt = retry?.createdAt ?? new Date().toISOString();
+    const afterRecordedId = retry ? retry.afterRecordedId : lastRecorded?.id;
+    const send = onSend;
+    if (waiting && !followUps.enqueue({
+      userMessageId, requestId: clientRequestId, prompt, hasAttachments: !!state.attachments.length,
+      start(lastId) {
+        dispatch({ type: "START_WAITING", runId, userMessageId, assistantMessageId: scope.messageId,
+          createdAt: retry ? createdAt : new Date().toISOString(), afterRecordedId: retry ? afterRecordedId : lastId ?? afterRecordedId });
+        void start();
+      },
+    }, !previous && !activeRun.current?.uploading ? activeRun.current?.clientRequestId : undefined)) return;
+    submitted.current = state;
     dispatch({
-      type: "SEND_PROMPT",
-      runId,
-      userMessageId,
-      assistantMessageId: scope.messageId,
-      createdAt: new Date().toISOString(),
+      type: "SEND_PROMPT", waiting, restoringParent: followUps.restoringParent, clientRequestId, runId, userMessageId,
+      assistantMessageId: scope.messageId, createdAt, afterRecordedId,
     });
+    if (!waiting) void start();
 
-    function finish(error?: string) {
-      if (activeRun.current !== run) return;
-      if (run.cancelling) {
-        closeRun(run);
-        dispatch({ type: "CANCEL_RUN" });
-        return;
+    async function start() {
+      let resolveSettled!: () => void;
+      const settled = new Promise<void>((resolve) => {
+        resolveSettled = resolve;
+      });
+      const run: ActiveRun = {
+        scope,
+        clientRequestId,
+        userMessageId,
+        controller: new AbortController(),
+        decisions: new Map(),
+        completed: false,
+        cancelling: false,
+        uploading: !!files?.length,
+        settled,
+        resolveSettled,
+      };
+      activeRun.current = run;
+      let accepted = false;
+      function markAccepted(uploadIds?: string[]) {
+        if (accepted) return;
+        accepted = true;
+        dispatch({ type: "SUBMISSION_ACCEPTED", userMessageId, uploadIds, endedAtMs: Date.now() });
       }
-      if (error === undefined) {
-        if (!accepted) {
-          // Stream ended with no acknowledgement either way: delivery unknown, never retransmit.
-          failSubmission("unknown", "Delivery unconfirmed: the host never acknowledged this message.");
+
+      function finish(error?: string, notice?: string) {
+        if (activeRun.current !== run) return;
+        if (run.cancelling && recordedThread && !accepted) {
+          failSubmission("unknown", "Stopped waiting. Check the thread before retrying.");
           return;
         }
-        run.completed = true;
-        closeRun(run);
-        dispatch({ type: "COMPLETE_STREAM", messageId: scope.messageId });
-      } else if (accepted) {
-        closeRun(run);
-        dispatch({ type: "STREAM_INTERRUPTED", assistantMessageId: scope.messageId, reason: error });
-      } else {
-        failSubmission("unknown", error);
-      }
-    }
-
-    function failSubmission(outcome: "rejected" | "unknown", reason: string) {
-      if (activeRun.current === run) closeRun(run);
-      dispatch({ type: "SUBMISSION_FAILED", userMessageId, assistantMessageId: scope.messageId, outcome, reason });
-    }
-
-    function reject(reason: string) {
-      if (activeRun.current !== run) return;
-      if (run.cancelling) {
-        closeRun(run);
-        dispatch({ type: "CANCEL_RUN" });
-        return;
-      }
-      failSubmission("rejected", reason);
-    }
-
-    try {
-      await onSend({
-        ...scope,
-        prompt,
-        attachments: [...state.attachments],
-        config: lockedAuto
-          ? { ...state.config, family: "auto", model: "auto", autoDelegate: "auto" }
-          : { ...state.config },
-        signal: run.controller.signal,
-        onStreamEvent(event) {
-          if (activeRun.current !== run || event.threadId !== threadId ||
-              event.runId !== runId || event.messageId !== scope.messageId) return;
-          switch (event.type) {
-            case "accepted":
-              markAccepted();
-              break;
-            case "rejected":
-              if (!accepted) reject(event.reason || "The host rejected this message.");
-              break;
-            case "chunk":
-              markAccepted();
-              dispatch({ type: "APPEND_STREAM_CHUNK", messageId: scope.messageId, chunk: event.chunk });
-              break;
-            case "tool_call":
-              markAccepted();
-              if (event.card.status === "approved" || event.card.status === "rejected") return;
-              if (event.card.status === "pending_approval" && run.decisions.get(event.card.id) === "acknowledged") return;
-              dispatch({ type: "UPSERT_TOOL_CALL", messageId: scope.messageId, card: event.card });
-              break;
-            case "complete":
-              markAccepted();
-              finish();
-              break;
-            case "error":
-              finish(event.error || "Live stream failed.");
-              break;
+        if (run.cancelling) {
+          closeRun(run);
+          dispatch({ type: "CANCEL_RUN" });
+          return;
+        }
+        if (error === undefined) {
+          if (!accepted) {
+            // Stream ended with no acknowledgement either way: delivery unknown, never retransmit.
+            failSubmission("unknown", "Delivery unconfirmed: the host never acknowledged this message.");
+            return;
           }
-        },
-      });
-      finish();
-    } catch (err) {
-      if (!accepted && err instanceof ChatSubmissionRejectedError) reject(err.message);
-      else finish(err instanceof Error ? err.message : "Live stream failed.");
-    } finally {
-      run.resolveSettled();
+          run.completed = true;
+          closeRun(run);
+          dispatch({ type: "COMPLETE_STREAM", messageId: scope.messageId, notice });
+        } else if (accepted) {
+          closeRun(run);
+          dispatch({ type: "STREAM_INTERRUPTED", assistantMessageId: scope.messageId, reason: error });
+        } else {
+          failSubmission("unknown", error);
+        }
+      }
+
+      function failSubmission(outcome: "rejected" | "unknown", reason: string) {
+        if (activeRun.current === run) closeRun(run);
+        dispatch({ type: "SUBMISSION_FAILED", userMessageId, assistantMessageId: scope.messageId, outcome, reason, endedAtMs: Date.now() });
+      }
+
+      function reject(reason: string) {
+        if (activeRun.current !== run) return;
+        if (run.cancelling && !recordedThread) {
+          closeRun(run);
+          dispatch({ type: "CANCEL_RUN" });
+          return;
+        }
+        failSubmission("rejected", reason);
+      }
+
+      try {
+        await send({
+          ...scope,
+          prompt,
+          ...(recordedThread ? { clientRequestId, files } : {}),
+          attachments: [...state.attachments],
+          config: lockedAuto
+            ? { ...state.config, family: "auto", model: "auto", autoDelegate: "auto" }
+            : { ...state.config },
+          signal: run.controller.signal,
+          onStreamEvent(event) {
+            if (activeRun.current !== run || event.threadId !== threadId ||
+                event.runId !== runId || event.messageId !== scope.messageId) return;
+            switch (event.type) {
+              case "uploaded":
+                run.uploading = false;
+                dispatch({ type: "SUBMISSION_UPLOADED", userMessageId, uploadIds: event.uploadIds });
+                break;
+              case "accepted":
+                markAccepted(event.uploadIds);
+                break;
+              case "rejected":
+                if (!accepted) reject(event.reason || "The host rejected this message.");
+                break;
+              case "chunk":
+                markAccepted();
+                dispatch({ type: "APPEND_STREAM_CHUNK", messageId: scope.messageId, chunk: event.chunk });
+                break;
+              case "tool_call":
+                markAccepted();
+                if (event.card.status === "approved" || event.card.status === "rejected") return;
+                if (event.card.status === "pending_approval" && run.decisions.get(event.card.id) === "acknowledged") return;
+                dispatch({ type: "UPSERT_TOOL_CALL", messageId: scope.messageId, card: event.card });
+                break;
+              case "complete":
+                markAccepted();
+                finish(undefined, event.notice);
+                break;
+              case "error":
+                finish(event.error || "Live stream failed.");
+                break;
+            }
+          },
+        });
+        finish();
+      } catch (err) {
+        if (!accepted && err instanceof ChatSubmissionRejectedError) reject(err.message);
+        else finish(err instanceof Error ? err.message : "Live stream failed.");
+      } finally {
+        run.resolveSettled();
+      }
     }
   }
 
@@ -291,7 +348,7 @@ export function useLiveChatComposer({
     : undefined);
 
   async function handleClearWithHandoff() {
-    if (!clearThread || activeRun.current || state.streamingRunId !== null ||
+    if (!clearThread || activeRun.current || followUps.busy ||
         cancelling.current || state.context.compacting || state.context.clearing || clearing.current) return;
     clearing.current = true;
     dispatch({ type: "CLEAR_HANDOFF_START" });
@@ -325,8 +382,15 @@ export function useLiveChatComposer({
     }
   }
 
+  // The reducer owns only local turns. A page can arrive before, during or after a send.
+  const [links, setLinks] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const transcript = useMemo(() => recordedMessages
+    ? reconcileWorkbenchMessages(recordedMessages, state.messages, links)
+    : undefined, [recordedMessages, state.messages, links]);
+  if (transcript && transcript.links !== links) setLinks(transcript.links);
   return {
-    state,
+    state: transcript ? { ...state, messages: transcript.messages } : state,
+    recordedThread,
     dispatch,
     experienceMode,
     pendingToolIds,
@@ -340,8 +404,9 @@ export function useLiveChatComposer({
       ? (messageId, cardId) => handleToolDecision(messageId, cardId, "rejected", onRejectTool)
       : undefined,
     onClearWithHandoff: clearThread && handleClearWithHandoff,
-    onCompactNow: handleCompact,
+    onCompactNow: recordedThread && !onCompactNow ? undefined : handleCompact,
     onRestoreSubmission: (messageId) => dispatch({ type: "RESTORE_SUBMISSION", messageId }),
+    onResumeFollowUps: followUps.resume,
     onToggleVoice: () => {
       if (state.voice.status === "unavailable") return;
       dispatch({

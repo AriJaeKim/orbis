@@ -32,7 +32,7 @@ test("chat message footer prevents 1-char vertical wrap and bounds usage pill on
   assert.match(livePart, /badge\.className = "tag mono fw-md-usage"/);
 
   assert.match(html, /const row = createChatEntry\(stream, kind, label, message, meta\)/);
-  assert.match(html, /const row = window\.__fwCreateChatEntry\(targetStream, kind, label, m.content/);
+  assert.match(html, /const row = live \|\| window\.__fwCreateChatEntry\(targetStream, kind, label, m\.content/);
 });
 
 test("mobile corner tools reserve top clearance on <= 768px tabs so + New Custom Schedule never overlaps", () => {
@@ -149,7 +149,8 @@ test("PromptTraceStore settles running events on finishPrompt and prompt_end whi
   // Unrelated promptId must NOT settle p-1
   win.fwOrbitEmitRealTrace({ kind: "prompt_end", promptId: "p-other", ok: true });
   assert.equal(store.getSnapshot().done, false);
-  assert.equal(store.getSnapshot().events[0].status, "running");
+  assert.equal(store.getSnapshot().events[0].status, "done");
+  assert.equal(store.getSnapshot().events.find(row => row.id === "c-run").status, "running");
 
   // Matching prompt_end settles open running rows to done, preserving actual error status
   win.fwOrbitEmitRealTrace({ kind: "prompt_end", promptId: "p-1", ok: true });

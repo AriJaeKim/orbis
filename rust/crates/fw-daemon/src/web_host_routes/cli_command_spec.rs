@@ -67,6 +67,13 @@ pub(super) fn format_cli_history_turn(msg: &ChatMessage) -> Option<String> {
 /// (`claude -p`, `codex exec`, `gemini -p`, `agy --print=...`). Returns `prompt` unchanged
 /// when `history` has no valid non-empty turns or when no turn fits within the argv budget.
 pub(crate) fn format_cli_prompt_with_history(prompt: &str, history: &[ChatMessage]) -> String {
+    let limit = MAX_CLI_ARGV_PROMPT_BYTES.saturating_sub(prompt.len());
+    format_history_with_budget(prompt, history, limit)
+}
+
+/// Cap supplemental bytes separately. Delegates run on stdin with their own
+/// budget for project rules and context, independent of the CLI argv ceiling.
+pub(crate) fn format_history_with_budget(prompt: &str, history: &[ChatMessage], limit: usize) -> String {
     let (prefix, history) = crate::frozen_context::split_cli(history);
     let plain = || format!("{prefix}{prompt}");
     if history.is_empty() {
@@ -75,7 +82,7 @@ pub(crate) fn format_cli_prompt_with_history(prompt: &str, history: &[ChatMessag
     const HEADER: &str = "Conversation history (oldest to newest):\n";
     const CURRENT: &str = "\n\nCurrent user message:\n";
     let budget_bytes = MAX_CLI_HISTORY_BYTES.min(
-        MAX_CLI_ARGV_PROMPT_BYTES.saturating_sub(prefix.len() + prompt.len() + HEADER.len() + CURRENT.len()),
+        limit.saturating_sub(prefix.len() + HEADER.len() + CURRENT.len()),
     );
     if budget_bytes == 0 {
         return plain();

@@ -26,6 +26,18 @@ impl SessionService {
         prompt: &mut String,
         text_envelope_bytes: Option<usize>,
     ) -> Result<bool, ServiceError> {
+        self.packet_with_history(parent, isolation, worktree, prompt, text_envelope_bytes, &[])
+    }
+
+    pub(crate) fn packet_with_history(
+        &self,
+        parent: &str,
+        isolation: Option<&WorktreeIsolation>,
+        worktree: Option<&str>,
+        prompt: &mut String,
+        text_envelope_bytes: Option<usize>,
+        history: &[crate::native_harness::ChatMessage],
+    ) -> Result<bool, ServiceError> {
         let id = self.get_thread(parent)?.project_id;
         let project = id.as_deref();
         let source = self.project_rules.as_ref();
@@ -58,6 +70,9 @@ impl SessionService {
             }
         }
         if source.is_none() && project.is_none() && routine.is_empty() {
+            if text_envelope_bytes.is_none() && !history.is_empty() {
+                *prompt = recorded_task(prompt, history, Audience::Delegate.bytes()).map_err(invalid)?;
+            }
             return Ok(false);
         }
         let audience = if text_envelope_bytes.is_some() {
@@ -66,10 +81,23 @@ impl SessionService {
             Audience::Delegate
         };
         let packet = Packet::new(audience, project, source, repo.as_deref());
+        // Reserve mandatory rules and the revision header before selecting
+        // recent turns. Older turns and optional memories yield to the latest
+        // requested result. A task must never silently lose a receipt lookup.
+        let history_bytes = if text_envelope_bytes.is_none() && !history.is_empty() {
+            let reserved = packet.build(&rules, 2, &[]).map_err(invalid)?.len() + rules.len() + 2;
+            let room = Audience::Delegate.bytes().saturating_sub(reserved);
+            let grounded = recorded_task(prompt, history, room).map_err(invalid)?;
+            let added = grounded.len() - prompt.len();
+            *prompt = grounded;
+            added
+        } else {
+            0
+        };
         let extra = packet
             .build(
                 &rules,
-                text_envelope_bytes.unwrap_or(2),
+                text_envelope_bytes.unwrap_or(2 + history_bytes),
                 &[("routine", &routine), ("project_memory", &data)],
             )
             .map_err(invalid)?;
@@ -81,6 +109,20 @@ impl SessionService {
         *prompt = assemble_delegate_prompt(&rules, prompt, &extra);
         Ok(!rules.is_empty())
     }
+}
+
+fn recorded_task(
+    task: &str,
+    history: &[crate::native_harness::ChatMessage],
+    room: usize,
+) -> Result<String, &'static str> {
+    let result = crate::web_host_routes::format_history_with_budget(task, history, room);
+    if result.len().saturating_sub(task.len()) > room
+        || (result == task && history.iter().any(|m| !m.content.trim().is_empty()))
+    {
+        return Err("protected_context_too_large");
+    }
+    Ok(result)
 }
 
 /// Order a delegate's input for provider prompt-cache reuse. The project rules are
@@ -103,6 +145,31 @@ mod tests {
 
     fn shared_prefix(a: &str, b: &str) -> usize {
         a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
+    }
+
+    #[test]
+    fn tight_delegate_packet_keeps_recent_receipt_before_optional_memory() {
+        use crate::native_harness::ChatMessage;
+        let task = "Read the requested line";
+        let rules = "mandatory".repeat(1500);
+        let history = [
+            ChatMessage::user("x".repeat(4000)),
+            ChatMessage::assistant("selected receipt line"),
+        ];
+        let packet = Packet::new(Audience::Delegate, Some("demo"), None, None);
+        let base = packet.build(&rules, 2, &[]).unwrap();
+        let room = Audience::Delegate.bytes() - rules.len() - 2 - base.len();
+        let grounded = recorded_task(task, &history, room).unwrap();
+        let extra = packet.build(
+            &rules, 2 + grounded.len() - task.len(), &[("routine", &"m".repeat(room))],
+        ).unwrap();
+        let sent = assemble_delegate_prompt(&rules, &grounded, &extra);
+        assert!(sent.starts_with(&rules));
+        assert!(sent.contains("selected receipt line"));
+        assert!(sent.contains(task));
+        assert!(!sent.contains("xxxx"));
+        assert!(sent.len() <= task.len() + Audience::Delegate.bytes());
+        assert_eq!(recorded_task(task, &history, 4), Err("protected_context_too_large"));
     }
 
     #[test]

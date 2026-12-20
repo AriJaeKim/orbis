@@ -92,6 +92,7 @@ test("Subs refresh renders real Ad-Hoc cards, dispatches and clears stale failed
 test("Ad-Hoc details never claim running without status and surface errors without falling through to saved threads", async () => {
   const open = new Function("fetch", "tsDirect", "document", "window", `return async tid => {
     const activeThreadId = tid, titleEl = null, orchTitleEl = null, srcTagEl = null;
+    const ctrl = new AbortController();
     ${between("const adhocViewKey", "async function loadThread")}
     ${between("const adhocErrText", "function mergeAdhocThreads")}
     ${between('if (String(tid).startsWith("adhoc_"))', 'if (String(tid).startsWith("t3del_")')}

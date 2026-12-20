@@ -54,6 +54,7 @@ def requests(source):
     if "/v1/" not in source and "/api/" not in source:
         return set()
     paths = set(re.findall(CALL + LITERAL, source))
+    paths.update(feature_reality_callers.deadline_callers(source))
     arguments = set(re.findall(CALL + r"&?([\w.]+)", source))
     arguments.update(re.findall(r"\b(?:path|route):\s*(\w+)", source))
     declarations = re.findall(r"\b(?:const|let(?: mut)?)\s+(\w+)(?::\s*&str)?\s*=\s*"
@@ -247,7 +248,12 @@ def settings_status(settings, page, script, endpoints, bindings):
     for i, label in enumerate(sorted(settings, key=settings.get)):
         start = starts[i] - 1
         end = starts[i + 1] - 1 if i + 1 < len(starts) else len(lines)
-        block = re.split(r"</?script\b", "\n".join(lines[start:end]), maxsplit=1)[0]
+        previous = lines[start - 1] if start else ""
+        generated = dict(atlas.asset_settings(lines[start])).get(label)
+        if generated:
+            previous, block = generated
+        else:
+            block = re.split(r"</?script\b", "\n".join(lines[start:end]), maxsplit=1)[0]
         block = re.sub(r"<!--.*?-->", "", block, flags=re.S)
         if label in bindings:
             control, event, route = bindings[label]
@@ -258,7 +264,7 @@ def settings_status(settings, page, script, endpoints, bindings):
                         r"""(?:setting-group|sheet-backdrop)(?:\s|["'])""")
             block = re.split(boundary, block, maxsplit=1)[0]
             actions = re.findall(r"""on(?:click|change|input)=(["'])(.*?)\1""", block)
-            wired = has_binding(block, bound, lines[start - 1] if start else "") or any(
+            wired = has_binding(block, bound, previous) or any(
                 requests(action) & endpoints for _, action in actions)
         result[label] = LIVE if wired else BUILT
     return result

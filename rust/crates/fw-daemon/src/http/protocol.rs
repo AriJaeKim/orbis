@@ -48,10 +48,13 @@ pub const MAX_BODY_BYTES: usize = 256 * 1024;
 pub(super) const MAX_HANDOFF_EXPORT_BODY_BYTES: usize = 4 * 1024;
 /// Body cap for `POST /v1/prs/watch` and `POST /v1/prs/{id}/ci-rerun`.
 pub(super) const MAX_PR_WATCH_BODY_BYTES: usize = 4 * 1024;
-pub(super) const MAX_CONCURRENT_WEB_PROMPTS: usize = 8;
-pub(super) const MAX_CONCURRENT_TRACE_SSE: usize = 16;
+/// Keep the historical default until the operator sets Parallel Streams.
+pub(super) const DEFAULT_WEB_PROMPTS: usize = 8;
+pub(super) const MAX_CONCURRENT_WEB_PROMPTS: usize = 30;
+// Allow a live trace for every accepted prompt.
+pub(super) const MAX_CONCURRENT_TRACE_SSE: usize = MAX_CONCURRENT_WEB_PROMPTS;
 /// Hard ceiling on concurrently active HTTP connections (including SSE and async workers).
-/// Sized well above the sum of per-feature caps (SSE 64 + trace SSE 16 + prompts 8 + device 4 + preview 2 = 94)
+/// Sized well above the sum of per-feature caps (SSE 64 + trace SSE 30 + prompts 30 + device 4 + preview 2 = 130)
 /// so long-lived streams can never starve request/response traffic, and `/v1/health` / `/healthz` still
 /// bypass this cap with a tight bounded read timeout.
 pub const MAX_ACTIVE_CONNECTIONS: usize = 160;

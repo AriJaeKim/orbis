@@ -2,6 +2,32 @@
 
 use super::*;
 
+#[path = "child_links.rs"]
+mod child_links;
+use child_links::{ThreadEntry, ThreadPage, child_links};
+
+#[cfg(test)]
+mod delegate_tests;
+
+mod thread_summary;
+
+#[cfg(test)]
+mod receipt_tests;
+
+// A failed lookup must neither hide the transcript nor claim the parent has no workers.
+fn attach_parent_delegates(
+    body: &mut Value,
+    svc: &SessionService,
+    id: &str,
+    field: &str,
+    limit: usize,
+) {
+    match svc.list_delegates_for_parent(id, limit) {
+        Ok(runs) => body[field] = json!(runs),
+        Err(_) => body[format!("{field}_unavailable")] = json!(true),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn respond_session(
     live: Option<&crate::live_routes::LiveServices>,
@@ -17,6 +43,12 @@ pub(super) fn respond_session(
     let Some(svc) = sessions else {
         return error(503, "sessions_unavailable");
     };
+    if let Resource::Thread(raw) = res
+        && let Some(id) = raw.strip_prefix("t3%3A").or_else(|| raw.strip_prefix("t3:"))
+    {
+        let Ok(id) = decode_query_component(id) else { return error(400, "invalid_id") };
+        return thread_ownership::external(svc, live, head, &id);
+    }
     match (res, head.method) {
         (Resource::ContextPolicy, "GET" | "HEAD" | "PUT") => {
             let result = if head.method == "PUT" {
@@ -104,26 +136,30 @@ pub(super) fn respond_session(
             }
         }
         (Resource::Threads, "GET" | "HEAD") => {
-            let ThreadsListQuery { project, limit, archived } = match threads_list_query(head.query) {
+            let query = match threads_list_query(head.query) {
                 Ok(parsed) => parsed,
                 Err(code) => return error(400, code),
             };
-            #[derive(serde::Serialize)]
-            struct Page<'a> {
-                schema_version: u8,
-                threads: &'a [crate::threads::ThreadRecord],
+            if query.summary {
+                return thread_summary::respond(head, svc, &query, || child_links(live, svc));
             }
-            let listed = svc.list_thread_page(project.as_deref(), archived, limit);
+            let listed = svc.list_thread_page(query.project.as_deref(), query.archived, query.limit);
             match listed {
-                Ok(threads) => tagged_json(
-                    head,
-                    serde_json::to_vec(&Page {
-                        schema_version: SCHEMA_VERSION,
-                        threads: &threads,
-                    })
-                    .expect("serializable thread list"),
-                    "private, no-cache",
-                ),
+                Ok(threads) => {
+                    let mut page: Vec<_> = threads.iter().map(ThreadEntry::Native).collect();
+                    if query.project.is_none() && query.archived != Some(true) && query.limit.is_none() {
+                        page.extend(child_links(live, svc).into_iter().map(ThreadEntry::Child));
+                    }
+                    tagged_json(
+                        head,
+                        serde_json::to_vec(&ThreadPage {
+                            schema_version: SCHEMA_VERSION,
+                            threads: page,
+                        })
+                        .expect("serializable thread list"),
+                        "private, no-cache",
+                    )
+                }
                 Err(e) => map_service_error(e),
             }
         }
@@ -168,21 +204,13 @@ pub(super) fn respond_session(
             }
             match svc.get_thread(&id) {
                 Ok(thread) => {
-                    let subagents: Vec<_> = svc
-                        .list_delegates(40)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|d| d.parent_thread_id == id)
-                        .collect();
-                    json_response(
-                        200,
-                        &json!({
-                            "schema_version": SCHEMA_VERSION,
-                            "ok": true,
-                            "thread": thread,
-                            "subagents": subagents,
-                        }),
-                    )
+                    let mut body = json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "ok": true,
+                        "thread": thread,
+                    });
+                    attach_parent_delegates(&mut body, svc, &id, "subagents", 40);
+                    json_response(200, &body)
                 }
                 Err(e) => map_service_error(e),
             }
@@ -219,7 +247,9 @@ pub(super) fn respond_session(
                 Err(code) => return error(400, code),
             };
             match paging {
-                Some(ThreadPageQuery { max_bytes, max_rows, cursor: encoded_cursor, preview }) => {
+                Some(ThreadPageQuery {
+                    max_bytes, max_rows, cursor: encoded_cursor, preview, include_delegates,
+                }) => {
                     let decoded_cursor = match encoded_cursor {
                         Some(encoded) => match decode_thread_page_cursor(id, &encoded) {
                             Ok(cursor) => Some(cursor),
@@ -240,6 +270,10 @@ pub(super) fn respond_session(
                                     body["preview"] = json!(true);
                                     body["content_truncated"] = json!(truncated);
                                 }
+                                // Older clients still replace the tray on each cursor page.
+                                if !preview && include_delegates {
+                                    attach_parent_delegates(&mut body, svc, id, "delegates", 100);
+                                }
                                 json_etag_response(&body, head)
                             }
                             Err(response) => response,
@@ -258,10 +292,11 @@ pub(super) fn respond_session(
                     }
                 }
                 None => match svc.get_thread(id) {
-                    Ok(thread) => json_etag_response(
-                        &json!({"schema_version": SCHEMA_VERSION, "thread": thread}),
-                        head,
-                    ),
+                    Ok(thread) => {
+                        let mut body = json!({"schema_version": SCHEMA_VERSION, "thread": thread});
+                        attach_parent_delegates(&mut body, svc, id, "delegates", 100);
+                        json_etag_response(&body, head)
+                    }
                     Err(e) => map_service_error(e),
                 },
             }
@@ -281,6 +316,16 @@ pub(super) fn respond_session(
             if patch.archived == Some(true) && crate::threads::ThreadStore::ensure_removable(id).is_err() {
                 return error(409, "main_console_protected");
             }
+            // Keep appointment validation and an archive transition ordered,
+            // including requests from a second daemon on the same state directory.
+            let _project_writer = if patch.archived.is_some() {
+                match thread_ownership::archive_lock(svc) {
+                    Ok(lock) => Some(lock),
+                    Err(response) => return response,
+                }
+            } else {
+                None
+            };
             let archiving = patch.archived == Some(true);
             match svc.patch_thread(id, patch) {
                 Ok(thread) => {
@@ -309,14 +354,14 @@ pub(super) fn respond_session(
             if crate::threads::ThreadStore::ensure_removable(id).is_err() {
                 return error(409, "main_console_protected");
             }
-            match svc.delete_thread(id) {
+            match thread_ownership::delete_native(svc, id) {
                 Ok(()) => {
                     if let Some(policy) = auto_policy {
                         policy.release_session_denials(id);
                     }
                     json_response(200, &json!({"schema_version": SCHEMA_VERSION, "ok": true}))
                 }
-                Err(err) => map_service_error(err),
+                Err(response) => response,
             }
         }
         (Resource::ThreadMessages(id), "POST") => {
@@ -327,17 +372,67 @@ pub(super) fn respond_session(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            match svc.append_message(
-                id,
-                NewMessage {
-                    id: input.id,
-                    role: input.role,
-                    content: input.content,
-                    finish_reason: input.finish_reason,
-                    partial: input.partial,
-                },
-                now,
-            ) {
+            let compact = input.response_view == MessageResponseView::Receipt;
+            let message = NewMessage {
+                id: input.id,
+                role: input.role,
+                content: input.content,
+                finish_reason: input.finish_reason,
+                partial: input.partial,
+            };
+            let result = if let Some(output) = input.tool_result {
+                if input.metadata.is_some()
+                    || message.role != "assistant"
+                    || message.partial
+                    || message.finish_reason.is_some()
+                    || message.id.is_some()
+                    || output.tool.trim().is_empty()
+                    || message.content.contains('\0')
+                {
+                    return error(400, "invalid_tool_output");
+                }
+                let redact = crate::harness_api::redact_text;
+                let store = svc.thread_store();
+                let Ok(store) = store.lock() else {
+                    return error(500, "internal_error");
+                };
+                store
+                    .append_tool_output(
+                        id,
+                        &output.project_id,
+                        &redact(&message.content),
+                        json!({"tool":redact(&output.tool), "exit_status":output.exit_status,
+                        "verdict":output.verdict.as_deref().map(redact),
+                        "stderr":output.stderr.as_deref().map(redact)}),
+                        now,
+                    )
+                    .map_err(ServiceError::from)
+            } else if let Some(trace) = input.metadata {
+                if !compact || message.role != "assistant" {
+                    return error(400, "invalid_request");
+                }
+                let store = svc.thread_store();
+                let Ok(store) = store.lock() else {
+                    return crate::http_guards::internal_error_response();
+                };
+                store.append_message_with_metadata(id, message, Some(json!(trace)), now)
+                    .map_err(ServiceError::from)
+            } else {
+                svc.append_message(id, message, now)
+            };
+            match result {
+                Ok((message, thread)) if compact => json_response(
+                    201,
+                    &json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "message": message,
+                        "receipt": {
+                            "thread_id": thread.id,
+                            "updated_at": thread.updated_at,
+                            "message_count": thread.messages.len(),
+                        },
+                    }),
+                ),
                 Ok((message, thread)) => json_response(
                     201,
                     &json!({
@@ -444,237 +539,4 @@ pub(super) fn respond_session(
 }
 
 #[cfg(test)]
-mod tail_and_promoted_v1_tests {
-    use super::*;
-    use crate::threads::ThreadStore;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    const TOK: &str = "0123456789abcdef0123456789abcdef";
-
-    fn temp_root(prefix: &str) -> PathBuf {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn authed_get(path: &str) -> Vec<u8> {
-        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOK}\r\n\r\n")
-            .into_bytes()
-    }
-
-    #[test]
-    fn v1_thread_output_and_tail_read_from_thread_store_tail_page() {
-        let root = temp_root("fw-tail-http");
-        let store = ThreadStore::open(&root).unwrap();
-        let now = Utc::now();
-        store
-            .create_thread(
-                NewThread {
-                    id: Some("thr_tail_http".into()),
-                    title: "Tail HTTP".into(),
-                    provider: "codex".into(),
-                    model: "gpt-5".into(),
-                    project_id: None,
-                },
-                now,
-            )
-            .unwrap();
-        let (m1, _) = store
-            .append_message(
-                "thr_tail_http",
-                NewMessage {
-                    id: Some("msg_1".into()),
-                    role: "user".into(),
-                    content: "first message".into(),
-                    finish_reason: None,
-                    partial: false,
-                },
-                now,
-            )
-            .unwrap();
-        let (m2, _) = store
-            .append_message(
-                "thr_tail_http",
-                NewMessage {
-                    id: Some("msg_2".into()),
-                    role: "assistant".into(),
-                    content: "second message".into(),
-                    finish_reason: None,
-                    partial: false,
-                },
-                now,
-            )
-            .unwrap();
-
-        let svc = SessionService::with_optional_runner(store, None);
-        let tok = BearerToken::new(TOK).unwrap();
-        let empty = json!({});
-        let snap = Snapshot { status: &empty, providers: &empty };
-
-        let out_res = route_with_sessions(
-            &authed_get("/v1/thread-output?id=thr_tail_http"),
-            &snap,
-            Some(&svc),
-            Some(&tok),
-            now,
-        );
-        assert_eq!(out_res.status, 200);
-        assert_eq!(out_res.header("Sunset"), None);
-        let out_json: Value = serde_json::from_slice(&out_res.body).unwrap();
-        assert_eq!(out_json["ok"], true);
-        assert_eq!(out_json["thread_id"], "thr_tail_http");
-        assert_eq!(out_json["messages"].as_array().unwrap().len(), 2);
-
-        let tail_res = route_with_sessions(
-            &authed_get(&format!("/v1/threads/thr_tail_http/tail?before_id={}", m2.id)),
-            &snap,
-            Some(&svc),
-            Some(&tok),
-            now,
-        );
-        assert_eq!(tail_res.status, 200);
-        let tail_json: Value = serde_json::from_slice(&tail_res.body).unwrap();
-        let msgs = tail_json["thread"]["messages"].as_array().unwrap();
-        assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0]["id"], m1.id);
-        assert_eq!(tail_json["has_more"], false);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn promoted_v1_routes_resolve_to_expected_resources() {
-        assert!(resource("/v1/hook-modules/toggle") == Some(Resource::HooksToggle));
-        assert!(resource("/v1/local-llm/status") == Some(Resource::LocalLlmStatus));
-        assert!(resource("/v1/local-llm/start") == Some(Resource::LocalLlmStart));
-        assert!(resource("/v1/local-llm/stop") == Some(Resource::LocalLlmStop));
-        assert!(resource("/v1/local-llm/config") == Some(Resource::LocalLlmConfig));
-        assert!(resource("/v1/thread-output") == Some(Resource::ThreadOutput));
-        assert!(resource("/v1/threads/thr_1/tail") == Some(Resource::ThreadTail("thr_1")));
-    }
-
-    #[test]
-    fn get_thread_bounds_default_and_paged_tail() {
-        let now = Utc::now();
-        let root = std::env::temp_dir().join(format!(
-            "fw-bl0219-default-tail-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let store = ThreadStore::open(&root.join("threads")).unwrap();
-        store
-            .create_thread(
-                NewThread {
-                    id: Some("thr_large_legacy".into()),
-                    title: "Large legacy thread".into(),
-                    provider: "claude".into(),
-                    model: "claude-opus-5-5".into(),
-                    project_id: Some("orbis".into()),
-                },
-                now,
-            )
-            .unwrap();
-        let big_payload = "x".repeat(100 * 1024);
-        for i in 1..=10 {
-            store
-                .append_message(
-                    "thr_large_legacy",
-                    NewMessage {
-                        id: Some(format!("msg_{i}")),
-                        role: if i % 2 == 1 { "user".into() } else { "assistant".into() },
-                        content: format!("turn-{i}:{big_payload}"),
-                        finish_reason: None,
-                        partial: false,
-                    },
-                    now + chrono::Duration::seconds(i as i64),
-                )
-                .unwrap();
-        }
-
-        let svc = SessionService::with_optional_runner(store, None);
-        let tok = BearerToken::new(TOK).unwrap();
-        let empty = json!({});
-        let snap = Snapshot { status: &empty, providers: &empty };
-
-        // Paged GET /v1/threads/{id}?max_bytes=... uses bounded tail seek without full load.
-        let paged_res = route_with_sessions(
-            &authed_get(&format!(
-                "/v1/threads/thr_large_legacy?max_bytes={THREAD_PAGE_MAX_BYTES}"
-            )),
-            &snap,
-            Some(&svc),
-            Some(&tok),
-            now,
-        );
-        assert_eq!(paged_res.status, 200);
-        let paged_json: Value = serde_json::from_slice(&paged_res.body).unwrap();
-        let msgs = paged_json["thread"]["messages"].as_array().unwrap();
-        assert_eq!(msgs.len(), 7, "10x100KiB messages should cap to 7 newest under 768KiB limit");
-        assert_eq!(msgs[0]["id"], "msg_4");
-        assert_eq!(msgs[6]["id"], "msg_10");
-        assert_eq!(paged_json["has_more"], true);
-        let older_cursor = paged_json["older_cursor"].as_str().expect("older_cursor present");
-
-        // Follow older_cursor to fetch the remaining older page.
-        let older_res = route_with_sessions(
-            &authed_get(&format!(
-                "/v1/threads/thr_large_legacy?max_bytes={THREAD_PAGE_MAX_BYTES}&cursor={older_cursor}"
-            )),
-            &snap,
-            Some(&svc),
-            Some(&tok),
-            now,
-        );
-        assert_eq!(older_res.status, 200);
-        let older_json: Value = serde_json::from_slice(&older_res.body).unwrap();
-        let older_msgs = older_json["thread"]["messages"].as_array().unwrap();
-        assert_eq!(older_msgs.len(), 3);
-        assert_eq!(older_msgs[0]["id"], "msg_1");
-        assert_eq!(older_msgs[2]["id"], "msg_3");
-        assert_eq!(older_json["has_more"], false);
-        assert!(older_json["older_cursor"].is_null());
-
-        // Single message exceeding max_bytes returns 413.
-        let too_small_res = route_with_sessions(
-            &authed_get("/v1/threads/thr_large_legacy?max_bytes=1"),
-            &snap,
-            Some(&svc),
-            Some(&tok),
-            now,
-        );
-        assert_eq!(too_small_res.status, 413);
-
-        let read = |suffix: &str| -> Value {
-            let response = route_with_sessions(
-                &authed_get(&format!("/v1/threads/thr_large_legacy{suffix}")),
-                &snap, Some(&svc), Some(&tok), now,
-            );
-            assert_eq!(response.status, 200);
-            serde_json::from_slice(&response.body).unwrap()
-        };
-        let preview = read("?preview=1");
-        assert_eq!(preview["content_truncated"], true);
-        assert_eq!(preview["thread"]["messages"][0]["content"].as_str().unwrap().len(), 768);
-        assert_eq!(read("")["thread"]["messages"].as_array().unwrap().len(), 7);
-        for i in 11..=32 {
-            svc.thread_store().lock().unwrap().append_message(
-                "thr_large_legacy",
-                NewMessage { id: Some(format!("msg_{i}")), role: "user".into(),
-                    content: "small".into(), finish_reason: None, partial: false },
-                now + chrono::Duration::seconds(i),
-            ).unwrap();
-        }
-        let default = read("");
-        assert_eq!(default["thread"]["messages"].as_array().unwrap().len(), 20);
-        assert_eq!(default["thread"]["messages"][0]["id"], "msg_13");
-        let prior = read(&format!("?cursor={}", default["older_cursor"].as_str().unwrap()));
-        assert_eq!(prior["thread"]["messages"].as_array().unwrap().last().unwrap()["id"], "msg_12");
-        assert_eq!(read("?full=1")["thread"]["messages"].as_array().unwrap().len(), 32);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
+mod tail_and_promoted_v1_tests;

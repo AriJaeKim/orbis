@@ -374,14 +374,15 @@ impl ScheduleRoutes {
         let id = crate::execution_journal::schedule_root(&run.occurrence_id);
         match run.execution_mode {
             ExecutionMode::Console => {
-                let _slot = try_acquire_slot(&self.slots, MAX_CONCURRENT_WEB_PROMPTS)
+                let limit = server::web_prompt_limit(self.toggles.as_ref())?;
+                let _slot = try_acquire_slot(&self.slots, limit)
                     .ok_or(crate::schedules::CONSOLE_BUSY)?;
                 let _shared_slot = self
                     .sessions
                     .thread_store()
                     .lock()
                     .map_err(|_| "threads_unavailable")?
-                    .try_lock_console_slot(MAX_CONCURRENT_WEB_PROMPTS)
+                    .try_lock_console_slot(limit)
                     .map_err(|_| "threads_unavailable")?
                     .ok_or(crate::schedules::CONSOLE_BUSY)?;
                 // Record the user's text only. The executor receives the classified rule snapshot.

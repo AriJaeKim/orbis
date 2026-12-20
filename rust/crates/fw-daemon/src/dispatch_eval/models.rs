@@ -90,6 +90,8 @@ pub(super) fn worker_model(
         .filter(|(kind, _)| *kind == provider)
     {
         pinned
+    } else if provider == ProviderKind::Codex && req.task_kind == TaskKind::Research {
+        ASTRA_MODEL
     } else if provider == ProviderKind::Codex
         && tier == ModelTier::MidWeight
         && req.task_kind == TaskKind::Fix
@@ -111,4 +113,16 @@ pub(super) fn worker_model(
         model
     };
     Some((model, rule.map_or(effort, |r| r.effort)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inferred_research_uses_astra_without_raising_effort() {
+        let req = DispatchEvalRequest::inferred(crate::auto_policy::CATEGORY_RESEARCH_ANALYSIS, &[]);
+        let choice = worker_model(ProviderKind::Codex, ModelTier::MidWeight, &req, None, false);
+        assert_eq!(choice, Some((ASTRA_MODEL, EffortLevel::Medium)));
+    }
 }

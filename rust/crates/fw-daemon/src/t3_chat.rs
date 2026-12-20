@@ -1,4 +1,4 @@
-//! Read T3's v2 projections. Only the installed T3 client writes to its server.
+//! Read T3's v2 projections. Writes go through the installed T3 client or its local MCP API.
 use crate::harness_api::redact_secrets_only;
 use crate::{
     http::{Head, Response, error, json_response, parse_json_body_with_limit},
@@ -16,7 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod history;
+pub(crate) mod history;
+mod journal;
+mod mcp;
 pub(crate) use history::{Target, attachment_id};
 
 pub(crate) const MAX_BODY: usize = 64 * 1024;
@@ -33,7 +35,7 @@ const RUNTIME_BYTES: usize = 8192;
 pub(crate) const ACTIVE: &str = " FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
  WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL AND p.archived_at IS NULL";
 
-fn valid(id: &str) -> bool {
+pub(crate) fn valid(id: &str) -> bool {
     id.len() <= MAX_ID_BYTES
         && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && !id.contains("..")
@@ -98,10 +100,34 @@ fn redact_field(field: &mut Value, limit: i64) {
     }
 }
 
+mod children;
+pub(crate) use children::recent_children;
+
 fn list(db: &Connection, offset: u32) -> rusqlite::Result<Value> {
+    // Match history::attachment_id before LIMIT so invalid images cannot crowd out
+    // older replies. Bound the intermediate JSON to history's 16 images per message.
+    let valid_images = "SELECT value AS item, json_extract(value,'$.id') AS image_id
+        FROM json_each(payload_json,'$.attachments')
+        WHERE type='object' AND json_extract(value,'$.type')='image'
+          AND json_type(value,'$.id')='text' AND length(image_id) BETWEEN 1 AND 256
+          AND image_id GLOB '[A-Za-z0-9]*' AND image_id NOT GLOB '*[^A-Za-z0-9_-]*'
+          AND instr(image_id,char(0))=0";
+    let images = format!(
+        "CASE WHEN json_type(payload_json,'$.attachments')='array' THEN (
+        SELECT json_group_array(json_object(
+          'type','image','id',image_id,
+          'name',CASE WHEN json_type(item,'$.name')='text'
+            AND json_extract(item,'$.name') NOT GLOB '*[/:\\]*'
+            THEN substr(json_extract(item,'$.name'),1,?4) END,
+          'mimeType',substr(json_extract(item,'$.mimeType'),1,32),
+          'sizeBytes',CASE WHEN json_type(item,'$.sizeBytes')='integer'
+            THEN json_extract(item,'$.sizeBytes') END))
+        FROM ({valid_images} LIMIT 16)) END"
+    );
     let sql = format!(
         "SELECT json_object(\
          'source','t3','id',t.thread_id,'title',substr(t.title,1,?4),\
+         'parent_thread_id',json_extract(t.payload_json,'$.lineage.parentThreadId'),\
          'project',substr(p.title,1,?4),'project_id',p.project_id,\
          'status',coalesce((SELECT status FROM orchestration_v2_projection_runs \
            WHERE thread_id=t.thread_id ORDER BY ordinal DESC LIMIT 1),'idle'),\
@@ -114,12 +140,16 @@ fn list(db: &Connection, offset: u32) -> rusqlite::Result<Value> {
            WHERE thread_id=t.thread_id ORDER BY created_at DESC,message_id DESC LIMIT 1),\
          'recent_outputs',json(coalesce((\
            SELECT json_group_array(json_object(\
-             'id',message_id,'text',text,'created_at',created_at,'streaming',streaming)) \
-           FROM (SELECT message_id,substr(json_extract(payload_json,'$.text'),1,?5) AS text,\
-             created_at,coalesce(json_extract(payload_json,'$.streaming'),0) AS streaming \
+             'id',message_id,'text',text,'created_at',created_at,'streaming',streaming,\
+             'images',images || '','link_row',link_row)) \
+           FROM (SELECT message_id,coalesce(substr(json_extract(payload_json,'$.text'),1,?5),'') AS text,\
+             CASE WHEN instr(json_extract(payload_json,'$.text'),'](')>0 THEN rowid END AS link_row,\
+             created_at,coalesce(json_extract(payload_json,'$.streaming'),0) AS streaming,\
+             {images} AS images \
              FROM orchestration_v2_projection_messages \
              WHERE thread_id=t.thread_id AND role='assistant' \
-               AND trim(coalesce(json_extract(payload_json,'$.text'),''),char(9,10,13,32))<>'' \
+               AND (trim(coalesce(json_extract(payload_json,'$.text'),''),char(9,10,13,32))<>'' \
+                 OR (json_type(payload_json,'$.attachments')='array' AND EXISTS ({valid_images}))) \
              ORDER BY created_at DESC,message_id DESC LIMIT ?6)),'[]'))) \
          {ACTIVE} ORDER BY t.updated_at DESC,t.thread_id LIMIT ?2 OFFSET ?3"
     );
@@ -137,13 +167,43 @@ fn list(db: &Connection, offset: u32) -> rusqlite::Result<Value> {
     )?;
     let next = (threads.len() > PAGE).then_some(u64::from(offset) + PAGE as u64);
     threads.truncate(PAGE);
+    // The read transaction pins rowids. Keep full replies out of the page aggregate:
+    // only fetch one at a time for selected Markdown rows beyond the SQL lookahead.
+    let mut linked_text = db.prepare(
+        "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages
+         WHERE rowid=?1",
+    )?;
     for thread in &mut threads {
         redact_field(&mut thread["title"], MAX_TITLE_CHARS);
         redact_field(&mut thread["project"], MAX_TITLE_CHARS);
         redact_field(&mut thread["preview"], PREVIEW_CHARS);
         if let Some(outputs) = thread["recent_outputs"].as_array_mut() {
             for output in outputs {
-                redact_field(&mut output["text"], OUTPUT_PREVIEW_CHARS);
+                let link_row = output
+                    .as_object_mut()
+                    .and_then(|obj| obj.remove("link_row"));
+                let raw = output.as_object_mut().and_then(|obj| obj.remove("images"));
+                let images = history::image_attachments(raw.as_ref().and_then(Value::as_str));
+                if !images.is_empty() {
+                    output["attachments"] = Value::Array(images);
+                }
+                let Some(text) = output["text"].as_str() else {
+                    continue;
+                };
+                let clean = redact_secrets_only(text);
+                let preview: String = clean.chars().take(OUTPUT_PREVIEW_CHARS as usize).collect();
+                if let Some(rowid) = link_row.and_then(|v| v.as_i64()) {
+                    let sql_limit = (OUTPUT_PREVIEW_CHARS + REDACTION_LOOKAHEAD) as usize;
+                    let clean = if text.chars().nth(sql_limit - 1).is_some() {
+                        linked_text.query_row([rowid], |row| {
+                            Ok(redact_secrets_only(&row.get::<_, String>(0)?))
+                        })?
+                    } else {
+                        clean
+                    };
+                    history::add_image_refs(output, &clean, &preview);
+                }
+                output["text"] = Value::String(preview);
             }
         }
     }
@@ -157,10 +217,47 @@ struct Push {
     upload_ids: Vec<String>,
     project_id: Option<String>,
     thread_id: Option<String>,
+    mode: Option<DeliveryMode>,
+    client_request_id: Option<String>,
+    #[serde(default)]
+    retry_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DeliveryMode {
+    #[default]
+    Auto,
+    Queue,
+    Steer,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Delivery<'a> {
+    port: u16,
+    mode: DeliveryMode,
+    request_id: Option<&'a str>,
+    retry_only: bool,
+    waiting: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DeliveryError {
+    Unavailable,
+    RuntimeChanged,
+    Unconfirmed,
+    Runtime,
+    NotSendable,
+}
+
+impl From<std::io::Error> for DeliveryError {
+    fn from(_: std::io::Error) -> Self {
+        Self::Unconfirmed
+    }
 }
 
 pub(crate) fn respond(
-    deliver: impl FnOnce(&Path, &str, &str, Vec<u8>) -> std::io::Result<()>,
+    deliver: impl FnOnce(&Path, &str, &str, Vec<u8>, Delivery<'_>) -> Result<Value, DeliveryError>,
     head: &Head<'_>,
     target: Target<'_>,
     live: Option<&LiveServices>,
@@ -197,6 +294,30 @@ pub(crate) fn respond(
     let push: Push = match parse_json_body_with_limit(head.body, MAX_BODY) {
         Ok(p) => p,
         Err(r) => return r,
+    };
+    if id.is_none() && (push.mode.is_some() || push.client_request_id.is_some()) {
+        return error(400, "invalid_request");
+    }
+    let request_id = push.client_request_id.as_deref();
+    if (push.retry_only && request_id.is_none())
+        || request_id.is_some_and(|value| crate::threads::validate_id(value).is_err())
+    {
+        return error(400, "invalid_request_id");
+    }
+    // Preserve the installed CLI's question-answer behavior. A plain
+    // t3_thread_send must not be mistaken for an answer to a pending question.
+    // A newer queued turn does not supersede an active question. Never guess
+    // whether the user's reply should answer a question after a failed read.
+    let waiting = match id {
+        Some(thread) => match active_question(&db, thread) {
+            Ok(waiting) => waiting,
+            Err(_) => return error(503, "t3_state_unavailable"),
+        },
+        None => false,
+    };
+    let options = Delivery {
+        port: service.port, mode: push.mode.unwrap_or_default(),
+        request_id, retry_only: push.retry_only, waiting,
     };
     let (verb, target, input) = match (id, push.project_id, push.message, push.thread_id) {
         (Some(id), None, Some(mut m), None)
@@ -250,10 +371,19 @@ pub(crate) fn respond(
     if !local_runtime(dir, service.port) {
         return error(503, "t3_local_runtime_unavailable");
     }
-    match deliver(dir, verb, &target, input) {
-        Ok(()) => json_response(200, &json!({"accepted":true,"source":"t3"})),
-        Err(_) => error(503, "t3_delivery_unconfirmed"),
-    }
+    let state = live.and_then(|service| service.daemon_dir.as_deref());
+    journal::once(state, &target, input, options, |bytes| {
+        deliver(dir, verb, &target, bytes, options)
+    })
+}
+
+fn active_question(db: &Connection, id: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
+         WHERE thread_id=?1 AND completed_at IS NULL AND status='waiting')",
+        [id],
+        |row| row.get(0),
+    )
 }
 
 fn local_runtime(dir: &Path, port: u16) -> bool {
@@ -264,7 +394,30 @@ fn local_runtime(dir: &Path, port: u16) -> bool {
     runtime.is_some_and(|r| r["port"] == port && r["origin"] == format!("http://127.0.0.1:{port}"))
 }
 
-pub(crate) fn deliver(dir: &Path, verb: &str, target: &str, input: Vec<u8>) -> std::io::Result<()> {
+pub(crate) fn deliver(
+    dir: &Path, verb: &str, target: &str, input: Vec<u8>, options: Delivery<'_>,
+) -> Result<Value, DeliveryError> {
+    if options.waiting && options.mode == DeliveryMode::Steer {
+        return Err(DeliveryError::NotSendable);
+    }
+    if verb == "send" && !(options.waiting && options.mode == DeliveryMode::Auto) {
+        let message = std::str::from_utf8(&input).map_err(std::io::Error::other)?;
+        match mcp::send(dir, target, message, options) {
+            Ok(receipt) => return Ok(receipt),
+            // A legacy sender has no retry identity. Use the previous queue-only
+            // path only if no tool call could have been sent. Never retry a send.
+            Err(DeliveryError::Unavailable)
+                if options.mode == DeliveryMode::Auto && options.request_id.is_none() => {}
+            Err(failure) => return Err(failure),
+        }
+    }
+    let mut cmd = client(dir).map_err(|_| DeliveryError::Unavailable)?;
+    cmd.args(["thread", verb, target, "-", "--json"]);
+    run(&mut cmd, input)?;
+    Ok(json!({"accepted":true, "source":"t3", "delivery":"accepted"}))
+}
+
+fn client(dir: &Path) -> std::io::Result<Command> {
     let home = dir
         .parent()
         .ok_or_else(|| std::io::Error::other("missing home"))?;
@@ -297,10 +450,8 @@ pub(crate) fn deliver(dir: &Path, verb: &str, target: &str, input: Vec<u8>) -> s
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.current_dir(home)
-        .env("T3CODE_HOME", home)
-        .args(["thread", verb, target, "-", "--json"]);
-    run(&mut cmd, input)
+    cmd.current_dir(home).env("T3CODE_HOME", home);
+    Ok(cmd)
 }
 fn run(cmd: &mut Command, input: Vec<u8>) -> std::io::Result<()> {
     let mut child = cmd
@@ -332,6 +483,21 @@ fn run(cmd: &mut Command, input: Vec<u8>) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn active_question_is_not_masked_by_queued_or_resolved_work() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        assert!(super::active_question(&db, "one").is_err());
+        db.execute_batch("
+            CREATE TABLE orchestration_v2_projection_runs(thread_id,ordinal,status,completed_at);
+            INSERT INTO orchestration_v2_projection_runs VALUES
+                ('one',1,'waiting',NULL), ('one',2,'queued',NULL),
+                ('two',1,'waiting',123), ('three',1,'running',NULL);
+        ").unwrap();
+        assert!(super::active_question(&db, "one").unwrap());
+        assert!(!super::active_question(&db, "two").unwrap());
+        assert!(!super::active_question(&db, "three").unwrap());
+    }
+
     use super::*;
     use crate::{
         http::parse_head,
@@ -360,11 +526,13 @@ mod tests {
     #[test]
     fn projects_threads_messages_and_push_over_local_bridge() {
         let fix = TempGitFixture::new("t3-chat");
+        let state = crate::storage::tests::TempDir::new("t3-chat-state");
         let dir = &fix.outside;
         let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = server.local_addr().unwrap();
         let mut live = LiveServices::new().with_service_prober(Arc::new(Probe(addr.port())));
         live.bridge_userdata = Some(dir.clone());
+        live.daemon_dir = Some(state.path().to_owned());
         std::fs::write(
             dir.join("server-runtime.json"),
             json!({"port":addr.port(),"origin":format!("http://{addr}")}).to_string(),
@@ -392,7 +560,7 @@ mod tests {
         let read = |id| {
             let head = parse_head(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
             respond(
-                |_, _, _, _| panic!(),
+                |_, _, _, _, _| panic!(),
                 &head,
                 id,
                 Some(&live),
@@ -449,6 +617,42 @@ mod tests {
         });
         let image = dir.join("att-photo.png");
         std::fs::write(&image, b"photo").unwrap();
+        for (target, body, expected) in [
+            (id, json!({"message":"follow up","mode":"steer","client_request_id":"ui-1","upload_ids":["att-photo.png"]}), 200),
+            (id, json!({"message":"keep","mode":"queue","client_request_id":"ui-2"}), 503),
+            (id, json!({"message":"wrong","mode":"restart"}), 400),
+            (id, json!({"message":"wrong","client_request_id":"../bad"}), 400),
+            (Target::Threads, json!({"project_id":"p","message":"new","mode":"steer"}), 400),
+        ] {
+            let body = body.to_string();
+            let raw = format!("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+            let head = parse_head(raw.as_bytes()).unwrap();
+            let response = respond(
+                |_, verb, thread, input, options| {
+                    assert_eq!(verb, "send");
+                    assert_eq!(thread, "mcp:launch:1");
+                    if expected == 503 {
+                        assert_eq!(options.mode, DeliveryMode::Queue);
+                        assert_eq!(options.request_id, Some("ui-2"));
+                        return Err(DeliveryError::Unconfirmed);
+                    }
+                    assert_eq!(expected, 200);
+                    assert_eq!(options.port, addr.port());
+                    assert_eq!(options.mode, DeliveryMode::Steer);
+                    assert_eq!(options.request_id, Some("ui-1"));
+                    assert_eq!(input, format!("follow up\nAttached file: {}", image.display()).as_bytes());
+                    Ok(json!({"accepted":true,"source":"t3","delivery":"steered"}))
+                }, &head, target, Some(&live), Some(dir), |_| panic!(),
+            );
+            assert_eq!(response.status, expected);
+            let receipt = serde_json::from_slice::<Value>(&response.body).unwrap();
+            if expected == 200 {
+                assert_eq!(receipt["delivery"], "steered");
+            } else {
+                assert_ne!(receipt["accepted"], true);
+                assert!(!receipt.to_string().contains("fixture"));
+            }
+        }
         for (message, upload, status) in [
             ("", "att-photo.png", 200),
             ("Look", "att-photo.png", 200),
@@ -462,7 +666,7 @@ mod tests {
             );
             let head = parse_head(raw.as_bytes()).unwrap();
             let response = respond(
-                |_, verb, _, input| {
+                |_, verb, _, input, _| {
                     assert_eq!(status, 200);
                     assert_eq!(verb, "send");
                     let prefix = if message.is_empty() { "" } else { "Look\n" };
@@ -470,7 +674,7 @@ mod tests {
                         input,
                         format!("{prefix}Attached file: {}", image.display()).as_bytes()
                     );
-                    Ok(())
+                    Ok(json!({"accepted":true,"source":"t3"}))
                 },
                 &head,
                 id,
@@ -490,7 +694,9 @@ mod tests {
             );
             let head = parse_head(raw.as_bytes()).unwrap();
             let response = respond(
-                |_, verb, target, input| {
+                |_, verb, target, input, options| {
+                    assert_eq!(options.port, addr.port());
+                    assert_eq!(options.mode, DeliveryMode::Auto);
                     let mut s = TcpStream::connect(addr)?;
                     s.set_read_timeout(Some(Duration::from_secs(2)))?;
                     write!(
@@ -503,7 +709,7 @@ mod tests {
                     let mut reply = String::new();
                     s.read_to_string(&mut reply)?;
                     assert!(reply.starts_with("HTTP/1.1 200"));
-                    Ok(())
+                    Ok(json!({"accepted":true,"source":"t3"}))
                 },
                 &head,
                 target,
@@ -521,7 +727,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             respond(
-                |_, _, _, _| panic!(),
+                |_, _, _, _, _| panic!(),
                 &send,
                 id,
                 Some(&live),
@@ -534,92 +740,7 @@ mod tests {
         assert_eq!(read(Target::Threads).status, 503);
         assert_eq!(read(id).status, 503);
     }
-
-    #[test]
-    fn list_projects_intermediate_assistant_outputs_and_detail_includes_traces() {
-        let fix = TempGitFixture::new("t3-outputs-traces");
-        let dir = &fix.outside;
-        let db = Connection::open(dir.join("statev2.sqlite")).unwrap();
-        db.execute_batch(
-            "CREATE TABLE projection_projects(project_id,title,workspace_root,deleted_at,archived_at);
-             INSERT INTO projection_projects VALUES('p','Demo','root',NULL,NULL);
-             CREATE TABLE orchestration_v2_projection_threads(
-               thread_id,title,project_id,updated_at,payload_json,archived_at,deleted_at);
-             INSERT INTO orchestration_v2_projection_threads VALUES(
-               'mcp:launch:2','Main','p','2026-12-14T21:56:37Z',
-               '{\"modelSelection\":{\"model\":\"neon\"}}',NULL,NULL);
-             CREATE TABLE orchestration_v2_projection_runs(
-               run_id,thread_id,status,ordinal,completed_at);
-             INSERT INTO orchestration_v2_projection_runs VALUES('r1','mcp:launch:2','running',1,NULL);
-             CREATE TABLE orchestration_v2_projection_messages(
-               message_id,thread_id,role,created_at,payload_json);
-             INSERT INTO orchestration_v2_projection_messages VALUES(
-               'm1','mcp:launch:2','user','2026-12-14T21:54:00Z','{\"text\":\"Status\"}');
-             INSERT INTO orchestration_v2_projection_messages VALUES(
-               'm2','mcp:launch:2','assistant','2026-12-14T21:54:40Z','{\"text\":\"Step 1 passed\"}');
-             INSERT INTO orchestration_v2_projection_messages VALUES(
-               'm_ws','mcp:launch:2','assistant','2026-12-14T21:55:00Z','{\"text\":\"\\t\\n  \"}');
-             INSERT INTO orchestration_v2_projection_messages VALUES(
-               'm_null','mcp:launch:2','assistant','2026-12-14T21:55:10Z',NULL);
-             INSERT INTO orchestration_v2_projection_messages VALUES(
-               'm3','mcp:launch:2','assistant','2026-12-14T21:55:47Z','{\"text\":\"Saved checkpoint\"}');
-             INSERT INTO orchestration_v2_projection_messages VALUES(
-               'm4','mcp:launch:2','assistant','2026-12-14T21:56:37Z','{\"text\":\"Restored\"}');
-             INSERT INTO orchestration_v2_projection_messages VALUES(
-               'm5','mcp:launch:2','user','2026-12-14T21:57:00Z','{\"text\":\"Follow up\"}');
-             CREATE TABLE orchestration_v2_projection_subagents(
-               subagent_id,thread_id,status,updated_at,payload_json,child_thread_id,completed_at);",
-        )
-        .unwrap();
-        // Fail-open when orchestration_v2_projection_turn_items does not exist.
-        let det_no_table = history::detail(&db, "mcp:launch:2", &Default::default()).unwrap();
-        assert_eq!(det_no_table["traces"].as_array().unwrap().len(), 0);
-
-        db.execute_batch(
-            "CREATE TABLE orchestration_v2_projection_turn_items(
-               turn_item_id,thread_id,ordinal,type,status,updated_at,payload_json);
-             INSERT INTO orchestration_v2_projection_turn_items VALUES(
-               'ti1','mcp:launch:2',1,'reasoning','completed','2026-12-14T21:54:30Z',
-               '{\"text\":\"Checking CI\"}');
-             INSERT INTO orchestration_v2_projection_turn_items VALUES(
-               'ti2','mcp:launch:2',2,'command_execution','completed','2026-12-14T21:54:35Z',
-               '{\"input\":\"gh pr checks 328\",\"title\":\"Ran command\"}');
-             INSERT INTO orchestration_v2_projection_turn_items VALUES(
-               'ti3','mcp:launch:2',3,'dynamic_tool','completed','2026-12-14T21:54:38Z',
-               '{\"input\":{\"path\":\"a\"},\"title\":\"Read index.html\",\"toolName\":\"Read\"}');
-             INSERT INTO orchestration_v2_projection_turn_items VALUES(
-               'ti4','mcp:launch:2',4,'file_change','completed','2026-12-14T21:54:39Z',
-               '{\"fileName\":\"web/index.html\",\"title\":\"Changed files\"}');
-             INSERT INTO orchestration_v2_projection_turn_items VALUES(
-               'ti5','mcp:launch:2',5,'assistant_message','completed','2026-12-14T21:54:40Z',
-               '{\"text\":\"Step 1 passed\"}');",
-        )
-        .unwrap();
-        let listed = list(&db, 0).unwrap();
-        let outputs = listed["threads"][0]["recent_outputs"].as_array().unwrap();
-        let texts: Vec<&str> = outputs.iter().map(|v| v["text"].as_str().unwrap()).collect();
-        assert_eq!(texts, vec!["Restored", "Saved checkpoint", "Step 1 passed"]);
-        // Each output carries its own message time, not the thread's update time.
-        let stamps: Vec<&str> = outputs.iter().map(|v| v["created_at"].as_str().unwrap()).collect();
-        assert_eq!(
-            stamps,
-            vec!["2026-12-14T21:56:37Z", "2026-12-14T21:55:47Z", "2026-12-14T21:54:40Z"]
-        );
-        let paged = history::outputs(&db, &Default::default(), None).unwrap();
-        let ms: Vec<i64> = paged["outputs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v["created_at_ms"].as_i64().unwrap())
-            .collect();
-        assert_eq!(ms, vec![1_797_285_397_000, 1_797_285_347_000, 1_797_285_280_000]);
-        let det = history::detail(&db, "mcp:launch:2", &Default::default()).unwrap();
-        assert_eq!(det["messages"].as_array().unwrap().len(), 7);
-        let traces = det["traces"].as_array().unwrap();
-        assert_eq!(traces.len(), 4);
-        assert_eq!(traces[0]["summary"], "Checking CI");
-        assert_eq!(traces[1]["summary"], "gh pr checks 328");
-        assert_eq!(traces[2]["summary"], "Read index.html");
-        assert_eq!(traces[3]["summary"], "web/index.html");
-    }
 }
+
+#[cfg(test)]
+mod list_tests;

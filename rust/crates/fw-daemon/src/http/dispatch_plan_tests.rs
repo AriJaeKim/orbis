@@ -1,3 +1,6 @@
+#[path = "recorded_auto_tests.rs"]
+mod recorded_auto_tests;
+
 #[test]
 fn dispatch_eval_worker_plan_matches_complexity_and_filters_held_or_author_fallbacks() {
     let hdr = auth(&format!("Bearer {TOKEN}"));
@@ -39,6 +42,8 @@ fn dispatch_eval_worker_plan_matches_complexity_and_filters_held_or_author_fallb
         ),
     ] {
         let plan = preview(&status, task.clone());
+        assert_eq!(plan.get("oss_reuse_check").is_some(),
+            matches!(task["task_kind"].as_str(), Some("implementation" | "fix")));
         assert_eq!(
             plan["action"],
             if task["risk_level"] == "high" {
@@ -97,6 +102,65 @@ fn dispatch_eval_worker_plan_matches_complexity_and_filters_held_or_author_fallb
     assert_eq!(preview(&status, text.clone())["action"], "hold");
     status["meters"]["qwen4"]["stale"] = json!(true);
     assert_eq!(preview(&status, text)["action"], "hold");
+}
+
+#[test]
+fn dispatch_eval_and_auto_delegate_check_every_risk_text_source() {
+    let (root, svc, stub) = session_harness();
+    let store = AutoPolicyStore::new(&root);
+    let hdr = auth(&format!("Bearer {TOKEN}"));
+    let request = |path, task: &Value| {
+        route_full(
+            &post(path, &hdr, task.to_string().as_bytes()),
+            &Snapshot {
+                status: &dispatch_status(70.0, 40.0, 10.0),
+                providers: &json!({}),
+            },
+            RouteServices {
+                sessions: Some(&svc),
+                auto_policy: Some(&store),
+                live_services: Some(&delegate_guards::healthy()),
+                ..Default::default()
+            },
+            Some(&bearer()),
+            &T3QuotaConfig::default(),
+            at(NOW),
+        )
+    };
+    let check = |prompt, objective, context, active| {
+        let mut task = json!({
+            "task_kind":"research", "risk_level":"low", "prompt":prompt, "prompt_context":context,
+            "task_packet":{"version":1, "task_id":"p", "objective":objective,
+                           "constraints":{"isolation":"none"}}
+        });
+        let plan = body(&request("/v1/dispatch/evaluate", &task));
+        assert_eq!(plan["action"], "approval_required", "{plan}");
+        assert_eq!(plan["allowed"], false);
+        let reasons = plan["reason_codes"].as_array().unwrap();
+        assert_eq!(reasons.contains(&json!("coder_auth")), active, "{plan}");
+        assert!(reasons.contains(&json!("auto_delegate_requires_confirmation")));
+        task["parent_thread_id"] = json!("main-console");
+        task["provider"] = json!("auto");
+        assert_eq!(
+            code(&request("/v1/delegates", &task)),
+            "auto_delegate_requires_confirmation"
+        );
+    };
+    let risky = "Review authentication";
+    check(risky, "Inspect", "Notes", true);
+    check("Inspect", risky, "Notes", true);
+    check("Inspect", "Notes", risky, true);
+
+    store.release_session_denials("main-console");
+    // The launch snapshot still requires confirmation after the live rule is removed.
+    let mut policy = store.load().unwrap();
+    policy
+        .high_risk_rules
+        .retain(|rule| rule.id != "coder_auth");
+    std::fs::write(store.policy_path(), serde_json::to_vec(&policy).unwrap()).unwrap();
+    check("Inspect", risky, "Notes", false);
+    check("Inspect", "Notes", risky, false);
+    assert!(stub.recorded_runs().is_empty());
 }
 
 #[test]
@@ -350,6 +414,7 @@ fn delegate_placement_always_toggle_changes_real_prompt_dispatch_and_honors_off(
     let store = ToggleStore::new(&root);
     web.task_routing_toggles = Some(store.clone());
     let policy = AutoPolicyStore::new(&root);
+    let prs = std::cell::Cell::new(0);
     let request = |raw: &[u8]| {
         route_full(
             raw,
@@ -362,7 +427,7 @@ fn delegate_placement_always_toggle_changes_real_prompt_dispatch_and_honors_off(
                 web_host: Some(&web),
                 toggles: Some(&store),
                 auto_policy: Some(&policy),
-                live_services: Some(&delegate_guards::healthy()),
+                live_services: Some(&delegate_guards::sample(Some(20.), Some(200.), Some(prs.get()))),
                 ..Default::default()
             },
             Some(&bearer()),
@@ -412,6 +477,23 @@ fn delegate_placement_always_toggle_changes_real_prompt_dispatch_and_honors_off(
             assert_eq!(code(&denied), "auto_delegate_requires_confirmation");
             assert_eq!(body(&send_chat(sensitive, "off"))["reply"], "inline");
             assert_eq!(stub.recorded_runs().len(), expected);
+            prs.set(30);
+            let capped = request(&post("/v1/prompt", &hdr, br#"{"thread_id":"main-console","project":"orbis","prompt":"Explain the tests","provider":"auto"}"#));
+            assert_eq!(capped.status, 200, "{}", body(&capped));
+            assert_eq!(body(&capped)["reply"], "inline");
+            assert_eq!(stub.recorded_runs().len(), expected);
+            let engine_limit = serde_json::from_value(json!({"engine_settings":{
+                "disk_free_gb":50,"tailscale_enabled":false,"tailscale_hosts":"","phone_https_bridge":false,
+                "parallel_streams":null,"slot_refill":{"enabled":false,"min_active_streams":1},
+                "limits":{"max_open_prs":10}
+            }})).unwrap();
+            store.apply_patch(&engine_limit, at(NOW).timestamp_millis()).unwrap();
+            prs.set(10);
+            let capped = request(&post("/v1/prompt", &hdr, br#"{"thread_id":"main-console","project":"orbis","prompt":"List the tasks","provider":"auto"}"#));
+            assert_eq!(capped.status, 200, "{}", body(&capped));
+            assert_eq!(body(&capped)["reply"], "inline");
+            assert_eq!(stub.recorded_runs().len(), expected);
+            prs.set(0);
             let protected =
                 br#"{"id":"protected","title":"Protected","provider":"claude","model":"claude-sonnet-4-5"}"#;
             assert_eq!(request(&post("/v1/threads", &hdr, protected)).status, 201);

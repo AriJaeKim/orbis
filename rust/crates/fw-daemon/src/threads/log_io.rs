@@ -78,13 +78,20 @@ impl ThreadStore {
         self.write_thread_metadata(thread)
     }
 
-    pub(super) fn read_thread_file(&self, expected_id: &str, path: &Path) -> Result<StoredThread, StoreError> {
-        let bytes = read(path, MAX_THREAD_FILE_BYTES).map_err(|e| match e.kind() {
+    pub(super) fn read_thread_file(&self, id: &str, path: &Path) -> Result<StoredThread, StoreError> {
+        Self::parse_thread_file(id, &Self::thread_bytes(id, path)?)
+    }
+
+    pub(super) fn thread_bytes(expected_id: &str, path: &Path) -> Result<Vec<u8>, StoreError> {
+        read(path, MAX_THREAD_FILE_BYTES).map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => StoreError::NotFound(format!("thread {expected_id}")),
             io::ErrorKind::InvalidData => StoreError::Corrupt(e.to_string()),
             _ => StoreError::Io(e),
-        })?;
-        let stored: StoredThread = parse_strict_record(&bytes, MAX_THREAD_FILE_BYTES)?;
+        })
+    }
+
+    pub(super) fn parse_thread_file(expected_id: &str, bytes: &[u8]) -> Result<StoredThread, StoreError> {
+        let stored: StoredThread = parse_strict_record(bytes, MAX_THREAD_FILE_BYTES)?;
         if stored.schema_version != STORE_SCHEMA_VERSION {
             return Err(StoreError::Corrupt(format!(
                 "unsupported thread schema_version {}",
@@ -283,12 +290,21 @@ impl ThreadStore {
         id: &str,
         path: &Path,
     ) -> Result<(ThreadRecord, Option<usize>), StoreError> {
+        Ok(Self::thread_record(
+            self.read_thread_file(id, path)?,
+            self.read_preferences(id)?,
+        ))
+    }
+
+    pub(super) fn thread_record(
+        stored: StoredThread,
+        preferences: super::model::ThreadPreferences,
+    ) -> (ThreadRecord, Option<usize>) {
         let StoredThread {
             thread: body,
             message_count,
             ..
-        } = self.read_thread_file(id, path)?;
-        let preferences = self.read_preferences(id)?;
+        } = stored;
         let thread = ThreadRecord {
             id: body.id,
             title: preferences.title.unwrap_or(body.title),
@@ -305,7 +321,7 @@ impl ThreadStore {
             starred: preferences.starred,
             archived: preferences.archived,
         };
-        Ok((thread, message_count))
+        (thread, message_count)
     }
 
     pub(super) fn load_thread_state(
@@ -323,7 +339,9 @@ impl ThreadStore {
     }
 
     pub(super) fn load_thread(&self, id: &str, path: &Path) -> Result<ThreadRecord, StoreError> {
-        self.load_thread_state(id, path).map(|(thread, _)| thread)
+        let (mut thread, _) = self.load_thread_state(id, path)?;
+        super::project_assignment::NativeLeads::default().apply(self, &mut thread)?;
+        Ok(thread)
     }
 
     /// Append a message to an existing thread. Syncing the log commits the message.
@@ -335,6 +353,39 @@ impl ThreadStore {
         now: DateTime<Utc>,
     ) -> Result<(ThreadMessage, ThreadRecord), StoreError> {
         self.append_message_with_metadata(thread_id, input, None, now)
+    }
+
+    /// Only typed assistant output, never a role inferred from transcript text.
+    pub(crate) fn append_tool_output(
+        &self,
+        id: &str,
+        project: &str,
+        content: &str,
+        mut metadata: serde_json::Value,
+        now: DateTime<Utc>,
+    ) -> Result<(ThreadMessage, ThreadRecord), StoreError> {
+        validate_project_id(project)?;
+        metadata["project_id"] = serde_json::json!(project);
+        validate_message_metadata(&metadata)?;
+        if content.is_empty() || content.len() > MAX_MESSAGE_CONTENT_BYTES {
+            return Err(StoreError::InvalidInput("invalid tool output size".into()));
+        }
+        let _guard = self.thread_lock()?;
+        let thread = self.load_thread(id, &self.thread_path(id)?)?;
+        if thread.archived || thread.project_id.as_deref() != Some(project) {
+            return Err(StoreError::InvalidInput("invalid tool output scope".into()));
+        }
+        self.append_message_locked(
+            id,
+            generate_id("msg")?,
+            "assistant".into(),
+            content.into(),
+            None,
+            false,
+            Some("tool_output".into()),
+            Some(metadata),
+            now,
+        )
     }
 
     pub(crate) fn append_message_with_metadata(

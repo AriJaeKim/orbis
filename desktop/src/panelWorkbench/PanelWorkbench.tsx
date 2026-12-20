@@ -1,6 +1,11 @@
-import { Component, Suspense, useState, type ErrorInfo, type ReactNode } from "react";
+import { Component, Suspense, useCallback, useContext, useMemo, useState, type ErrorInfo, type ReactNode, type SyntheticEvent } from "react";
+import { createPortal } from "react-dom";
+import { WorkbenchChatContext } from "../components/live-chat/WorkbenchChatContext";
 import type { DataSourceKind } from "../daemonApi";
-import { findWorkbenchPanel, WorkbenchPanelHost, WORKBENCH_CONSOLIDATED, WORKBENCH_GROUPS, WORKBENCH_PANELS } from "./panelRegistry";
+import {
+  findWorkbenchPanel, WorkbenchPanelHost, WORKBENCH_CONSOLIDATED, WORKBENCH_GROUPS, WORKBENCH_PANELS,
+  type WorkbenchPanelDef,
+} from "./panelRegistry";
 import "./panelWorkbench.css";
 
 export interface PanelWorkbenchProps {
@@ -9,6 +14,8 @@ export interface PanelWorkbenchProps {
   /// Whether the connection is currently live and fresh (`connStatus.live`). A retained live source after a failed
   /// refresh has `sourceKind === "live"` but `live === false`, and must never read as connected.
   live?: boolean;
+  /// Keep pending chat work attached to the shell while other tabs are active.
+  visible?: boolean;
   initialPanelId?: string;
 }
 
@@ -24,10 +31,14 @@ export function workbenchConnectionText(sourceKind: DataSourceKind | null, live 
 interface BoundaryState { failed: boolean }
 
 /// A panel that throws while rendering must not take down the shell. Remounted per panel via `key`.
-class PanelBoundary extends Component<{ label: string; children: ReactNode }, BoundaryState> {
+class PanelBoundary extends Component<{ label: string; active?: boolean; children: ReactNode }, BoundaryState> {
   state: BoundaryState = { failed: false };
   static getDerivedStateFromError(): BoundaryState { return { failed: true }; }
   componentDidCatch(_error: Error, _info: ErrorInfo) { /* Raw errors are never shown to the user. */ }
+  componentDidUpdate(previous: Readonly<{ active?: boolean }>) {
+    // A retained panel doesn't remount on reselect. Retry only a failed view.
+    if (this.state.failed && previous.active === false && this.props.active) this.setState({ failed: false });
+  }
   render() {
     if (this.state.failed) {
       return <p className="banner" role="alert" data-testid="workbench-panel-error">{this.props.label} could not be displayed. Pick another panel or reopen this view.</p>;
@@ -36,12 +47,50 @@ class PanelBoundary extends Component<{ label: string; children: ReactNode }, Bo
   }
 }
 
-export function PanelWorkbench({ sourceKind, live = true, initialPanelId }: PanelWorkbenchProps) {
+function PanelContent({ panel }: { panel: WorkbenchPanelDef }) {
+  return (
+    <Suspense fallback={<p className="muted" role="status">Loading {panel.label}…</p>}>
+      <WorkbenchPanelHost panel={panel} />
+    </Suspense>
+  );
+}
+
+const chatPanel = findWorkbenchPanel("live-chat");
+
+function ignoreDetachedEvent(event: SyntheticEvent) {
+  if (event.currentTarget.isConnected) return;
+  event.preventDefault();
+  event.stopPropagation();
+}
+
+function RetainedChat({ connected, panel }: { connected: boolean; panel: WorkbenchPanelDef }) {
+  const { thread, live } = useContext(WorkbenchChatContext);
+  const writable = connected && live;
+  // Navigation alone should not rerender the chat. Connection changes still
+  // reach its queue immediately, even if a receipt arrives while detached.
+  return useMemo(() => (
+    <WorkbenchChatContext.Provider value={{ thread, live: writable }}>
+      <div onKeyDownCapture={ignoreDetachedEvent} onClickCapture={ignoreDetachedEvent}>
+        <PanelContent panel={panel} />
+      </div>
+    </WorkbenchChatContext.Provider>
+  ), [panel, thread, writable]);
+}
+
+export function PanelWorkbench({ sourceKind, live = true, visible = true, initialPanelId }: PanelWorkbenchProps) {
   const [selectedId, setSelectedId] = useState<string>(
     () => (initialPanelId && findWorkbenchPanel(initialPanelId) ? initialPanelId : WORKBENCH_PANELS[0].id),
   );
   const selected = findWorkbenchPanel(selectedId) ?? WORKBENCH_PANELS[0];
-  return (
+  // Create the portal target only when the chat slot first enters the document.
+  // Reattach the same target on return, preserving React state and pending receipts.
+  const [chatTarget, setChatTarget] = useState<HTMLDivElement | null>(null);
+  const mountChat = useCallback((slot: HTMLDivElement | null) => {
+    if (!slot) chatTarget?.remove();
+    else if (chatTarget) slot.appendChild(chatTarget);
+    else setChatTarget(slot.appendChild(document.createElement("div")));
+  }, [chatTarget]);
+  const workbench = visible && (
     <div className="workbench" data-testid="panel-workbench">
       <header className="workbench-head">
         <h1>Panels</h1>
@@ -80,13 +129,22 @@ export function PanelWorkbench({ sourceKind, live = true, initialPanelId }: Pane
         <section className="workbench-stage" aria-label={selected.label} data-testid="workbench-stage" data-panel-id={selected.id}>
           <p className="muted small">{selected.summary}</p>
           {selected.notice && <p className="banner" role="note" data-testid="workbench-notice">{selected.notice}</p>}
-          <PanelBoundary key={selected.id} label={selected.label}>
-            <Suspense fallback={<p className="muted" role="status">Loading {selected.label}…</p>}>
-              <WorkbenchPanelHost panel={selected} />
-            </Suspense>
-          </PanelBoundary>
+          {selected === chatPanel ? <div ref={mountChat} /> : (
+            <PanelBoundary key={selected.id} label={selected.label}>
+              <PanelContent panel={selected} />
+            </PanelBoundary>
+          )}
         </section>
       </div>
     </div>
   );
+  return <>
+    {workbench}
+    {chatTarget && chatPanel && createPortal(
+      <PanelBoundary label={chatPanel.label} active={visible && selected === chatPanel}>
+        <RetainedChat panel={chatPanel} connected={sourceKind === "live" && live} />
+      </PanelBoundary>,
+      chatTarget,
+    )}
+  </>;
 }

@@ -2,6 +2,9 @@
 
 use super::{WEB_UI_CONTENT_TYPE_CSS, WEB_UI_CONTENT_TYPE_JS};
 
+/// Served only at the dashboard entry point, never through the asset allowlist.
+pub(super) const EMBEDDED_WEB_UI_INDEX: &[u8] = include_bytes!("../../../../../../web/index.html");
+
 /// Bundled dashboard assets embedded for single-file installs without a separate `ui_dir/assets/`.
 /// Every entry must remain strictly allowlisted and pass [`super::parse_safe_asset_segments`].
 pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
@@ -39,6 +42,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "pace_goal.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/pace_goal.js"),
+    ),
+    (
+        "ai_routing.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/ai_routing.js"),
     ),
     (
         "pinned_blocks.js",
@@ -109,6 +117,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "pairing_approval.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/pairing_approval.js"),
+    ),
+    (
+        "runtime_approvals.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/runtime_approvals.js"),
     ),
     (
         "onboarding_cards.js",
@@ -254,6 +267,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "schedule-compute.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/schedule-compute.js"),
+    ),
+    (
+        "thread_documents.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/thread_documents.js"),
     ),
     (
         "thread_media.js",

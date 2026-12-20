@@ -1,0 +1,158 @@
+import { V1_ROUTES } from '../generated/v1-client';
+import type { T3Message } from '../generated/v1-threads';
+import { isT3ImageId, t3ImageIds, type ThreadMessage } from './contracts';
+
+// The authenticated daemon resolves both managed uploads and workspace files.
+// Never pass a message URL or a host filesystem path to React Native Image.
+const API_VERSION = '/v1';
+const MANAGED_UPLOAD_PREFIX = API_VERSION + '/uploads/';
+const UPLOAD_ID = /^att-[a-z0-9_-]{1,85}\.(?:png|jpe?g|gif|webp)$/i;
+const LOCAL_MEDIA = V1_ROUTES.getMediaLocal + '?path=';
+const T3_PREFIX = V1_ROUTES.getIntegrationsT3AttachmentsId.replace('{id}', '');
+const ABSOLUTE_FILE = /^(?:(?:[a-z]:|%userprofile%)[\\/]|\/(?!(?:v1|api)\/))/i;
+const RASTER = /\.(?:png|jpe?g|gif|webp)$/i;
+const STANDALONE = /^(?:file:\/\/\/|workspace:\/\/|\/|(?:%userprofile%|[a-z]:|uploads|output|media|artifacts|reports|scratch|\.)[\\/])/i;
+const MAX_PATH_LENGTH = 4096;
+export const IMAGE_BATCH_SIZE = 8;
+
+function localImagePath(reference: string, markdown = false): string | null {
+  if (!reference || reference.length > MAX_PATH_LENGTH) return null;
+  let path = reference.trim();
+  // Absolute paths in text are filenames. Only URL destinations have escapes
+  // and query separators. Check separators before decoding a literal %26.
+  if (markdown || !ABSOLUTE_FILE.test(path)) {
+    if (path.includes('&')) return null;
+    if (path.startsWith(LOCAL_MEDIA)) path = path.slice(LOCAL_MEDIA.length).replace(/\+/g, ' ');
+    path = path.replace(/^file:\/\/\//i, '/').replace(/^%userprofile%[\\/]/i, '%25USERPROFILE%25/');
+    try { path = decodeURIComponent(path); } catch { return null; }
+  } else {
+    path = path.replace(/^%userprofile%[\\/]/i, '%USERPROFILE%/');
+  }
+  path = path.replace(/\\/g, '/').replace(/^\/(?=[a-z]:\/)/i, '').replace(/^\.\//, '');
+  if (!RASTER.test(path) || /[\x00-\x1f\x7f?#]/.test(path) || path.split('/').includes('..')) return null;
+  const upload = /^(?:\/(?:v1|api)\/)?uploads\/(.+)$/.exec(path);
+  if (upload && UPLOAD_ID.test(upload[1])) path = MANAGED_UPLOAD_PREFIX + upload[1];
+  else {
+    if (/^(?:\/(?:api|v1)\/|uploads\/)/i.test(path)) return null;
+    const rest = path.replace(/^(?:[a-zA-Z]:\/|workspace:\/\/[^/:]+\/|%USERPROFILE%\/|\/)/, '');
+    // A decoded literal percent is valid. A remaining escape would need a second decode.
+    if (!rest || rest.startsWith('/') || /:|%[a-f0-9]{2}/i.test(rest)) return null;
+  }
+  return path;
+}
+
+export function managedUpload(reference: string) {
+  const path = localImagePath(reference);
+  return path?.startsWith(MANAGED_UPLOAD_PREFIX) ? path : undefined;
+}
+
+export function threadImageRoute(reference: string): string | null {
+  if (reference.startsWith(T3_PREFIX)) {
+    return isT3ImageId(reference.slice(T3_PREFIX.length)) ? reference : null;
+  }
+  const path = localImagePath(reference);
+  if (!path) return null;
+  try { return LOCAL_MEDIA + encodeURIComponent(path); } catch { return null; }
+}
+
+export function threadImages(content: string, uploadIds: readonly string[] = [], t3Ids: readonly string[] = [],
+  imageRefs: readonly string[] = []): string[] {
+  if (!content.includes(T3_PREFIX) && !/\.(?:png|jpe?g|gif|webp)\b/i.test(content)) content = '';
+  const images = new Map<string, string>();
+  let folder = '';
+  let waitingForFolder = false;
+  function addPath(raw: string, source: 'text' | 'attached' | 'image' | 'link' = 'text') {
+    let reference = raw.trim();
+    if (reference.startsWith(T3_PREFIX)) {
+      if (source === 'image' && threadImageRoute(reference)) images.set(reference, reference);
+      return;
+    }
+    if (source === 'text' && !STANDALONE.test(reference) && !folder) return;
+    if ((source === 'image' || source === 'link') && ABSOLUTE_FILE.test(reference) && /[%&]/.test(reference)) {
+      const path = localImagePath(reference, true);
+      if (!path) return;
+      reference = path;
+    }
+    if (folder && !reference.startsWith(LOCAL_MEDIA)) {
+      // Validate before joining so a folder can't disguise a rejected URL or upload.
+      const path = localImagePath(reference);
+      if (!path) return;
+      if (!/^(?:\/|[a-z]:\/|workspace:\/\/|%USERPROFILE%\/)/i.test(path)) {
+        if (/[`"]/.test(reference)) return;
+        const relative = reference.replace(/^\.[\\/]/, '');
+        if (!relative.startsWith(folder + '/') && !relative.startsWith(folder + '\\')) {
+          reference = folder + '/' + (ABSOLUTE_FILE.test(folder) ? path : relative);
+        }
+      }
+    }
+    const route = threadImageRoute(reference);
+    if (route && !images.has(route)) images.set(route, reference);
+  }
+  let fence = '';
+  for (const line of content.split('\n')) {
+    const text = line.trim().replace(/^(?:[-*+]|\d+\.)\s+/, '');
+    const marker = /^(~{3,}|`{3,})/.exec(text)?.[1];
+    if (marker) {
+      folder = '';
+      waitingForFolder = false;
+      if (!fence) fence = marker;
+      else if (marker.startsWith(fence)) fence = '';
+      continue;
+    }
+    if (fence) continue;
+    if (text.startsWith('#')) {
+      folder = '';
+      waitingForFolder = false;
+    }
+    const label = /^(?:\*\*)?output (?:directory|folder)(?:\*\*)?:\s*(?:\*\*)?\s*(.*)$/i.exec(text);
+    if (label || waitingForFolder) {
+      const dir = (label ? label[1] : text).replace(/^(["'`])(.+)\1$/, '$2').replace(/[\\/]+$/, '');
+      waitingForFolder = !dir;
+      folder = STANDALONE.test(dir + '/') && !dir.startsWith(LOCAL_MEDIA) && dir.length < MAX_PATH_LENGTH ? dir : '';
+      continue;
+    }
+    const attached = /^attached file:\s*/i.test(text);
+    const bare = text.replace(/^attached file:\s*/i, '').replace(/^(["'`])((?:(?!\1).)+)\1$/, '$2');
+    addPath(bare, attached ? 'attached' : 'text');
+    for (const match of text.matchAll(/!?\[[^\[\]]*\]\(([^()]+)\)|`([^`]+)`|(?:^|\s)"([^"`\[]+)"|(?:^|\s)'([^'`\[]+)'/g)) {
+      if (match[1]) addPath(match[1].replace(/^<(.+)>$/, '$1'), match[0].startsWith('!') ? 'image' : 'link');
+      else if (match[2]) addPath(match[2]);
+      else if (folder) addPath(match[3] ?? match[4]);
+    }
+  }
+  for (const id of uploadIds) {
+    if (UPLOAD_ID.test(id)) addPath(MANAGED_UPLOAD_PREFIX + id, 'attached');
+  }
+  for (const id of t3Ids) {
+    if (isT3ImageId(id)) addPath(T3_PREFIX + id, 'image');
+  }
+  // A clipped preview can reference managed images only. Do not open a
+  // filesystem path, workspace file or external destination from hidden text.
+  if (Array.isArray(imageRefs)) for (const ref of imageRefs.slice(0, 16)) {
+    if (typeof ref !== 'string' || ref.length > MAX_PATH_LENGTH) continue;
+    if (ref.startsWith(T3_PREFIX)) addPath(ref, 'image');
+    else if (ref.startsWith(LOCAL_MEDIA)) {
+      const path = localImagePath(ref);
+      if (path && (/^media\/[a-z0-9_-][a-z0-9_.-]*$/i.test(path) || path.startsWith(MANAGED_UPLOAD_PREFIX))) {
+        addPath(ref, 'image');
+      }
+    }
+  }
+  return [...images.values()];
+}
+
+type ImageMessage = Pick<ThreadMessage, 'content' | 'metadata'> & Partial<Pick<T3Message, 'attachments' | 'image_refs'>>;
+
+// The console uses a non-virtualized ScrollView. Start with the newest batch.
+export function imageGroups(messages: readonly ImageMessage[], latest?: string) {
+  const groups = messages.map(message => threadImages(message.content, message.metadata?.upload_ids,
+    message.metadata?.t3_image_ids ?? t3ImageIds(message.attachments),
+    message.metadata?.image_refs ?? message.image_refs));
+  groups.push(latest === undefined ? [] : threadImages(latest));
+  let remaining = IMAGE_BATCH_SIZE;
+  return groups.reverse().map(images => {
+    const eager = Math.min(remaining, images.length);
+    remaining -= eager;
+    return { images, eager };
+  }).reverse();
+}

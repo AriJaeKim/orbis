@@ -340,7 +340,25 @@ fn loopback_http_threads_and_delegates_persist_across_daemon_restart() {
     // Thread, message, and delegates survived restart cleanly.
     let (status, list) = http_exchange(port2, "GET", "/v1/threads", &bearer2, b"");
     assert_eq!(status, 200);
-    assert_eq!(list["threads"].as_array().unwrap().len(), 2);
+    let rows = list["threads"].as_array().unwrap();
+    // The unfiltered list includes both delegate links. The isolated test
+    // runner must not append real T3 chats from the machine running CI.
+    assert_eq!(rows.len(), 4);
+    for query in ["limit=100", "view=summary"] {
+        let (status, native) = http_exchange(port2, "GET", &format!("/v1/threads?{query}"), &bearer2, b"");
+        assert_eq!(status, 200);
+        assert_eq!(native["threads"].as_array().unwrap().len(), 2);
+        assert_eq!(native["threads"][0]["id"], "main-console");
+        assert_eq!(native["threads"][1]["id"], thread_id);
+    }
+    assert_eq!(rows.iter().filter(|row| row.get("parent_thread_id").is_none()).count(), 2);
+    let delegates: Vec<_> = rows.iter().filter(|row| row["source"] == "delegate").collect();
+    assert_eq!(delegates.len(), 2);
+    for id in [&del1_id, &del2_id] {
+        assert!(delegates.iter().any(|row| {
+            row["id"] == format!("delegate:{id}") && row["parent_thread_id"] == thread_id
+        }));
+    }
     assert_eq!(list["threads"][0]["id"], "main-console");
     assert_eq!(list["threads"][1]["id"], thread_id);
 

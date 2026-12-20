@@ -247,10 +247,19 @@ pub struct PromptRequest {
 
 #[derive(JsonSchema)]
 pub struct ThreadResponse {
+    /// Present on full and paged reads unless preview or a delegate opt-out is requested.
+    pub delegates: Option<Vec<crate::work::Delegate>>,
+    /// True when the transcript was read but the delegate lookup failed.
+    #[serde(default)]
+    #[schemars(with = "bool", extend("const" = true))]
+    pub delegates_unavailable: Option<bool>,
     pub schema_version: u8,
     pub thread: ThreadRecord,
+    #[schemars(extend("pattern" = "^([0-9a-f]{2})+$"))]
     pub older_cursor: Option<String>,
     pub has_more: Option<bool>,
+    pub preview: Option<bool>,
+    pub content_truncated: Option<bool>,
 }
 
 #[derive(JsonSchema)]

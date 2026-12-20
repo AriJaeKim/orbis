@@ -132,6 +132,8 @@ struct InboxState {
     events: VecDeque<RetainedEvent>,
     batches: BTreeMap<(String, String), BatchGroup>,
     completed_batch_runs: HashSet<String>,
+    last_account_batch: Option<String>,
+    disk_stamps: Option<(Instant, [Option<crate::storage::FileStamp>; 4])>,
 }
 
 impl InboxState {
@@ -143,6 +145,19 @@ impl InboxState {
         emitted_at: String,
         completed_batch_runs: Vec<String>,
     ) -> u64 {
+        self.append(thread_id, kind, payload, emitted_at, completed_batch_runs);
+        self.trim_history();
+        self.sequence
+    }
+
+    fn append(
+        &mut self,
+        thread_id: &str,
+        kind: &str,
+        payload: Value,
+        emitted_at: String,
+        completed_batch_runs: Vec<String>,
+    ) {
         self.sequence = self.sequence.saturating_add(1);
         self.events.push_back(RetainedEvent {
             event: InboxEvent {
@@ -155,8 +170,6 @@ impl InboxState {
             applied_to_prompt: false,
             completed_batch_runs,
         });
-        self.trim_history();
-        self.sequence
     }
 
     fn trim_history(&mut self) {
@@ -244,6 +257,7 @@ pub struct WakeInbox {
     state: Mutex<InboxState>,
 }
 
+mod account;
 mod durable;
 
 impl WakeInbox {
@@ -259,6 +273,9 @@ impl WakeInbox {
 
     fn ready_state(&self) -> MutexGuard<'_, InboxState> {
         let mut state = self.lock_state();
+        if let Err(e) = self.refresh_if_changed(&mut state) {
+            eprintln!("wake inbox refresh failed: {e}");
+        }
         let now = Instant::now();
         if state.batches.values().any(|group| group.deadline.is_some_and(|at| at <= now))
             && let Err(e) = self.update(&mut state, |_| ()) {
@@ -267,7 +284,7 @@ impl WakeInbox {
         state
     }
 
-    /// Append a wake event and return its sequence, or zero if storage failed.
+    /// Account items require a durable batch ID. Other producers get zero if storage failed.
     pub fn push(
         &self,
         thread_id: &str,
@@ -275,6 +292,9 @@ impl WakeInbox {
         payload: Value,
         emitted_at: impl Into<String>,
     ) -> u64 {
+        if kind == KIND_ACCOUNT_WATCH_ITEM {
+            return 0;
+        }
         self.update(&mut self.lock_state(), |state| {
             state.push(thread_id, kind, payload, emitted_at.into(), Vec::new())
         }).unwrap_or_else(|e| {

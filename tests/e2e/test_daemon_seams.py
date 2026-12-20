@@ -14,7 +14,7 @@ else:
 # Exact paths, including the built-in console and SQLite's transient sidecars.
 STORES = {
     "prompt-turns.lock", "approval_inbox.lock", "pr_watches.lock", "pr_watches.json", "pr-wake-outbox.json",
-    "pr-wake-events.json", "execution-journal.json", "execution-journal.lock", "completion-outbox.json", "completion-outbox.lock",
+    "pr-wake-events.json", "account-wake-events.json", "execution-journal.json", "execution-journal.lock", "completion-outbox.json", "completion-outbox.lock",
     "index/docs.sqlite3", "index/docs.sqlite3-wal", "index/docs.sqlite3-shm", "index/docs.sqlite3-journal",
     "backlog.sqlite3", "backlog.sqlite3-wal", "backlog.sqlite3-shm", "backlog.sqlite3-journal",
     "prompt-turns.sqlite3", "prompt-turns.sqlite3-wal", "prompt-turns.sqlite3-shm", "prompt-turns.sqlite3-journal",

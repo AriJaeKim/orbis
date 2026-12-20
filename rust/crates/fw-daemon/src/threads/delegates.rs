@@ -14,7 +14,38 @@ use super::{
 };
 use crate::storage::{read, verify_dir_no_reparse};
 use chrono::{DateTime, Utc};
-use std::{fs, io, path::Path};
+use std::{
+    collections::HashMap,
+    fs, io,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+// Bound both the number of retained runs and their serialized payload.
+const MAX_CACHED_RUNS: usize = 16_384;
+const MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
+
+pub(super) type DelegateCache = Arc<Mutex<Arc<Listing>>>;
+#[derive(Default)]
+pub(super) struct Listing {
+    entries: HashMap<String, (blake3::Hash, Arc<DelegateRun>)>,
+    #[cfg(test)]
+    pub(super) hits: usize,
+}
+
+impl std::fmt::Debug for Listing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Listing").field("entries", &self.entries.len()).finish()
+    }
+}
+
+fn delegate_error(expected_id: &str, e: io::Error) -> StoreError {
+    match e.kind() {
+        io::ErrorKind::NotFound => StoreError::NotFound(format!("delegate {expected_id}")),
+        io::ErrorKind::InvalidData => StoreError::Corrupt(e.to_string()),
+        _ => StoreError::Io(e),
+    }
+}
 
 impl ThreadStore {
     /// Mark a terminal run's completion as still owed, as a crash before
@@ -50,12 +81,16 @@ impl ThreadStore {
         expected_id: &str,
         path: &Path,
     ) -> Result<StoredDelegate, StoreError> {
-        let bytes = read(path, MAX_DELEGATE_FILE_BYTES).map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => StoreError::NotFound(format!("delegate {expected_id}")),
-            io::ErrorKind::InvalidData => StoreError::Corrupt(e.to_string()),
-            _ => StoreError::Io(e),
-        })?;
-        let stored: StoredDelegate = parse_strict_record(&bytes, MAX_DELEGATE_FILE_BYTES)?;
+        let bytes = Self::delegate_bytes(expected_id, path)?;
+        Self::parse_delegate(expected_id, &bytes)
+    }
+
+    fn delegate_bytes(id: &str, path: &Path) -> Result<Vec<u8>, StoreError> {
+        read(path, MAX_DELEGATE_FILE_BYTES).map_err(|e| delegate_error(id, e))
+    }
+
+    fn parse_delegate(expected_id: &str, bytes: &[u8]) -> Result<StoredDelegate, StoreError> {
+        let stored: StoredDelegate = parse_strict_record(bytes, MAX_DELEGATE_FILE_BYTES)?;
         if stored.schema_version != STORE_SCHEMA_VERSION {
             return Err(StoreError::Corrupt(format!(
                 "unsupported delegate schema_version {}",
@@ -236,11 +271,37 @@ impl ThreadStore {
         matches: impl Fn(&DelegateRun) -> bool,
     ) -> Result<Vec<DelegateRun>, StoreError> {
         let mut runs = std::collections::BTreeMap::new();
-        self.all_delegates(
+        // Keep full recovery scans independent of the polling cache. Always open
+        // safely, including on hits, so permission and redirect errors propagate.
+        // Snapshot before I/O so concurrent polls never queue behind a cold scan.
+        let cache = self.delegate_cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut next = Listing::default();
+        let mut bytes = 0;
+        self.visit_delegate_files(
             || true,
-            |run| {
+            |id, path| {
+                let raw = Self::delegate_bytes(id, path)?;
+                // A peer can replace a file without changing its length or timestamp.
+                let digest = (limit != usize::MAX).then(|| blake3::hash(&raw));
+                let cached = cache.entries.get(id).filter(|(hash, _)| Some(*hash) == digest);
+                let run = if let Some((_, run)) = cached {
+                    #[cfg(test)]
+                    {
+                        next.hits += 1;
+                    }
+                    Arc::clone(run)
+                } else {
+                    Arc::new(Self::parse_delegate(id, &raw)?.delegate)
+                };
+                if let Some(hash) = digest
+                    && next.entries.len() < MAX_CACHED_RUNS
+                    && bytes + raw.len() <= MAX_CACHED_BYTES
+                {
+                    bytes += raw.len();
+                    next.entries.insert(id.to_owned(), (hash, Arc::clone(&run)));
+                }
                 if !matches(&run) {
-                    return true;
+                    return Ok(true);
                 }
                 runs.insert(
                     (std::cmp::Reverse(run.updated_at.clone()), run.id.clone()),
@@ -248,6 +309,44 @@ impl ThreadStore {
                 );
                 if runs.len() > limit {
                     runs.pop_last();
+                }
+                Ok(true)
+            },
+        )?;
+        if limit != usize::MAX {
+            *self.delegate_cache.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+        }
+        Ok(runs.into_values().map(Arc::unwrap_or_clone).collect())
+    }
+
+    /// Delegate history identifies its parent by ID alone, even after deletion.
+    /// Call under the thread lock before assigning a deterministic or supplied ID.
+    pub(super) fn ensure_no_delegate_history(&self, id: &str) -> Result<(), StoreError> {
+        if !self.all_delegates(|| true, |run| run.parent_thread_id != id)? {
+            return Err(StoreError::AlreadyExists(format!(
+                "retained delegate history for thread {id} prevents ID reuse"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn latest_delegates_for_parent(
+        &self,
+        parent_thread_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DelegateRun>, StoreError> {
+        let mut runs = std::collections::BTreeMap::new();
+        self.all_delegates(
+            || true,
+            |run| {
+                if run.parent_thread_id == parent_thread_id {
+                    runs.insert(
+                        (std::cmp::Reverse(run.updated_at.clone()), run.id.clone()),
+                        run,
+                    );
+                    if runs.len() > limit {
+                        runs.pop_last();
+                    }
                 }
                 true
             },
@@ -282,8 +381,18 @@ impl ThreadStore {
 
     fn scan_delegates(
         &self,
-        mut within_budget: impl FnMut() -> bool,
+        within_budget: impl FnMut() -> bool,
         mut accept: impl FnMut(StoredDelegate) -> bool,
+    ) -> Result<bool, StoreError> {
+        self.visit_delegate_files(within_budget, |id, path| {
+            Ok(accept(self.read_delegate_file(id, path)?))
+        })
+    }
+
+    fn visit_delegate_files(
+        &self,
+        mut within_budget: impl FnMut() -> bool,
+        mut accept: impl FnMut(&str, &Path) -> Result<bool, StoreError>,
     ) -> Result<bool, StoreError> {
         verify_dir_no_reparse(&self.delegates_dir)?;
         for entry in fs::read_dir(&self.delegates_dir)? {
@@ -302,7 +411,7 @@ impl ThreadStore {
                 continue;
             };
             validate_id(stem).map_err(|e| StoreError::Corrupt(e.to_string()))?;
-            if !accept(self.read_delegate_file(stem, &path)?) {
+            if !accept(stem, &path)? {
                 return Ok(false);
             }
         }

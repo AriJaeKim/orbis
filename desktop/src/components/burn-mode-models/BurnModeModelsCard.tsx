@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { CollapsibleCard } from "../../CollapsibleCard";
 import {
   fetchBurnModeModels,
@@ -55,13 +55,16 @@ export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
     [onToggleMinimize],
   );
 
-  const [models, setModels] = useState<BurnModeModelsMap>(() =>
+  const [confirmed, setModels] = useState<BurnModeModelsMap>(() =>
     initialModels ? normalizeBurnModeModels(initialModels) : {},
   );
   const [draftModel, setDraftModel] = useState("");
   const [draftChoice, setDraftChoice] = useState<DraftBurnChoice>("on");
   const [loading, setLoading] = useState<boolean>(() => !initialModels);
-  const [saving, setSaving] = useState(false);
+  const [pending, setPending] = useState<BurnModeModelsMap | null>(null);
+  const models = pending ?? confirmed;
+  const saving = pending !== null;
+  const saveRevision = useRef(0);
   const [error, setError] = useState<string | null>(null);
 
   const inputId = useId();
@@ -70,14 +73,15 @@ export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
   useEffect(() => {
     if (initialModels) return;
     let active = true;
+    const revision = saveRevision.current;
     setLoading(true);
     void loadModels()
       .then((res) => {
-        if (!active) return;
+        if (!active || revision !== saveRevision.current) return;
         setModels(normalizeBurnModeModels(res.burn_mode_models));
       })
       .catch(() => {
-        if (!active) return;
+        if (!active || revision !== saveRevision.current) return;
         setModels({});
       })
       .finally(() => {
@@ -90,23 +94,22 @@ export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
 
   const commitChange = useCallback(
     async (next: BurnModeModelsMap, patch: BurnModeModelsPatch) => {
-      const previous = models;
-      setModels(next);
-      setSaving(true);
+      setPending(next);
       setError(null);
       try {
         const persisted = await saveModels(patch);
         const normalized = normalizeBurnModeModels(persisted);
+        saveRevision.current += 1;
+        setLoading(false);
         // If daemon returns an authoritative map, prefer it; otherwise keep optimistic next.
         setModels(Object.keys(normalized).length > 0 || Object.keys(next).length === 0 ? normalized : next);
       } catch (err) {
-        setModels(previous);
         setError(err instanceof Error ? err.message : "Failed to save burn_mode_models.");
       } finally {
-        setSaving(false);
+        setPending(null);
       }
     },
-    [models, saveModels],
+    [saveModels],
   );
 
   const handleToggle = (model: string, nextEnabled: boolean) => {

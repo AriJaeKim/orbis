@@ -79,7 +79,7 @@ fn eval_fixture() -> EvalFixture {
     let root = dir.path();
     let chunks = eval_corpus();
     let symbols_db = root.join("symbols.sqlite3");
-    build_symbols(&symbols_db);
+    build_symbols(&symbols_db, &chunks);
     build_docs(&root.join("docs.sqlite3"), &chunks);
     let vectors = root.join("index").join("vectors");
     std::fs::create_dir_all(&vectors).unwrap();
