@@ -34568,7 +34568,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     let fwResolvedRoute = null;
     // --- end Resolved route label ---
 
-    function getLiveRoutingTelemetry() {
+    function getLiveRoutingTelemetry(turn = window.__fwWorkingTurn) {
       const targetLbl = (document.getElementById("orchTargetLabel")?.textContent || "Auto").trim();
       const targetEff = (document.getElementById("orchTargetEffort")?.textContent || "").trim();
       const envSel = document.getElementById("orchTargetEnv");
@@ -34582,10 +34582,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
       const direct = document.getElementById("orchDecision")?.value;
       const autoTarget = !targetLbl || /^auto(?:\s|$)/i.test(targetLbl);
-      const isAuto = !direct && autoTarget;
+      const target = turn?.sentTarget || window.FW_PROJECTS_API?.forThread?.(turn?.threadId || window.__fwActiveChatThreadId)?.target;
+      const isAuto = target?.provider ? /^auto$/i.test(target.provider) : !direct && autoTarget;
+      const pinned = !isAuto && target?.provider ? fwResolvedRouteLabel(target.provider, target.model, false, target.effort) : "";
       const resolvedLabel = fwResolvedRoute ? fwResolvedRouteLabel(fwResolvedRoute.provider, fwResolvedRoute.model, isAuto, fwResolvedRoute.effort) : "";
-      const routedModel = resolvedLabel || (isAuto ? "Auto · awaiting decision" : autoTarget ? direct : targetLbl);
-      const modelChip = !resolvedLabel && targetEff && !/^auto$/i.test(targetEff)
+      const routedModel = resolvedLabel || pinned || (isAuto ? "Auto · awaiting decision" : autoTarget ? direct : targetLbl);
+      const modelChip = !resolvedLabel && !pinned && targetEff && !/^auto$/i.test(targetEff)
         ? (routedModel + " · " + targetEff)
         : routedModel;
 
@@ -35097,7 +35099,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         fwResolvedRoute = null;
         if (typeof showRouteDecision === "function") showRouteDecision("");
       }
-      const info = getLiveRoutingTelemetry();
+      const info = getLiveRoutingTelemetry(turn);
       if (typeof window.fwOrbitEmitRealTrace === "function") {
         try {
           window.fwOrbitEmitRealTrace({
@@ -35835,7 +35837,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
           if (!current()) return;
 
-          const liveInfo = getLiveRoutingTelemetry();
+          const liveInfo = getLiveRoutingTelemetry(turn);
           const stModel = statusData && (statusData.model || statusData.active_model || "");
           const stProv = statusData && (statusData.provider || statusData.active_provider || "");
           const executedLabel = turn.route && fwResolvedRouteLabel(turn.route.provider, turn.route.model, liveInfo.isAuto, turn.route.effort);
@@ -38470,6 +38472,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           ...(submitOpts?.sideChat || submitOpts?.followUp ? { ad_hoc: false, save_to_backlog: false } : {}),
           attachments: attachmentsPayload,
         };
+      if (liveTurn) {
+        const { provider, model, effort } = promptPayload;
+        liveTurn.sentTarget = { provider, model, effort: effort === "Auto" ? "" : effort };
+        if (liveTurn.snapshot) liveTurn.snapshot.routedFromAuto = provider === "auto";
+      }
       // Auto previews are informational. Only a saved custom route pins the preview.
       if (sel.provider === "Auto" && sel.model === "Auto" && sel.routed?.source !== "custom") {
         delete promptPayload.model;

@@ -229,3 +229,17 @@ test("permission_mode is Claude-only: ad-hoc, backlog and non-Claude sends omit 
   // The send site derives these flags from the final payload.
   assert.match(html, /adHoc: promptPayload\.ad_hoc === true/);
 });
+
+test("a pinned project and its sent target override the Auto picker per turn", () => {
+  const ctx = routeContext();
+  const target = { provider: "codex", model: "gpt-6.3-astra" };
+  ctx.window.FW_PROJECTS_API = { forThread: () => ({ target }) };
+  const turn = { threadId: "pinned" };
+  assert.equal(ctx.getLiveRoutingTelemetry(turn).modelChip, "Codex · gpt-6.3-astra");
+  vm.runInContext('fwResolvedRoute = { provider:"codex", model:"gpt-6.3-astra" }', ctx);
+  turn.sentTarget = { ...target };
+  target.provider = "Auto";
+  assert.equal(ctx.getLiveRoutingTelemetry(turn).modelChip, "Codex · gpt-6.3-astra");
+  assert.equal(ctx.getLiveRoutingTelemetry(turn).isAuto, false);
+  assert.equal(ctx.getLiveRoutingTelemetry({ sentTarget: { provider:"auto" } }).isAuto, true);
+});

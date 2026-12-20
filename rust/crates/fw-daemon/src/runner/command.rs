@@ -107,6 +107,19 @@ pub enum AgyMode {
 }
 
 impl AgyMode {
+    pub(crate) fn resolve(mode: Option<&str>, read_only: bool, ceiling: Option<RuntimeMode>) -> Self {
+        let mode = mode.unwrap_or_default().trim();
+        if read_only || ["plan", "read_only", "read-only"].iter().any(|m| mode.eq_ignore_ascii_case(m))
+            || RuntimeMode::AutoAcceptEdits.is_above(ceiling)
+        {
+            Self::Plan
+        } else if mode.eq_ignore_ascii_case("auto") && !RuntimeMode::Auto.is_above(ceiling) {
+            Self::Auto
+        } else {
+            Self::AcceptEdits
+        }
+    }
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Plan => "plan",

@@ -460,9 +460,11 @@ pub(super) fn dispatch(
             Ok(success) => (Ok(success.output), success.attempts),
             Err(failure) => {
                 if failure.no_eligible_provider && !thread_prompt_interrupted() {
-                    return Err(error(503, "no_eligible_provider"));
+                    return Err(prompt_execution_response::with_attempts(
+                        error(503, "no_eligible_provider"), &failure.attempts,
+                    ));
                 }
-                (Err(failure.error), Vec::new())
+                (Err(failure.error), failure.attempts)
             }
         }
     } else if thread_prompt_interrupted() {
@@ -561,7 +563,7 @@ pub(super) fn dispatch(
                         if failure.no_eligible_provider && !thread_prompt_interrupted() {
                             (first, Vec::new())
                         } else {
-                            (Err(failure.error), Vec::new())
+                            (Err(failure.error), failure.attempts)
                         }
                     }
                 }

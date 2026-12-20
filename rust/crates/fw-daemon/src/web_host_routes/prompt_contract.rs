@@ -152,6 +152,9 @@ pub(super) fn retry_trace_detail(err: &PromptError) -> String {
             {
                 return format!("cli_failed: {msg}");
             }
+            if cli_runner_io::known_agy_status(raw) {
+                return raw.clone();
+            }
             let f = BackendFailure::classify(raw);
             format!("{}: {}", f.reason(), f.message())
         }
@@ -296,6 +299,9 @@ pub(super) fn prompt_backend_error_response(raw: &str) -> Response {
     let mut error = json!({
         "code": "prompt_backend_error", "reason": failure.reason(), "message": failure.message(),
     });
+    if cli_runner_io::known_agy_status(raw) {
+        error["detail"] = json!(raw);
+    }
     if matches!(failure, BackendFailure::CliFailed)
         && let Some((_, detail)) = raw.strip_suffix(')').and_then(|s| s.rsplit_once(", "))
         && is_cli_failure_detail(detail)

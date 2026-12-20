@@ -319,17 +319,7 @@ pub(super) fn select_provider(
     // choice even if a different provider is tried first.
     use crate::runner::AgyMode;
     let ceiling = managed.and_then(|p| p.limits.max_runtime_mode);
-    let mode = req.mode.as_deref().unwrap_or_default().trim();
-    let agy_mode = if req.read_only == Some(true)
-        || ["plan", "read_only", "read-only"].iter().any(|m| mode.eq_ignore_ascii_case(m))
-        || RuntimeMode::AutoAcceptEdits.is_above(ceiling)
-    {
-        AgyMode::Plan
-    } else if mode.eq_ignore_ascii_case("auto") && !RuntimeMode::Auto.is_above(ceiling) {
-        AgyMode::Auto
-    } else {
-        AgyMode::AcceptEdits
-    };
+    let agy_mode = AgyMode::resolve(req.mode.as_deref(), req.read_only == Some(true), ceiling);
     let permission_mode = if provider == "claude" {
         match enforce_claude_mode_ceiling(permission_mode, explicit_permission_mode, ceiling) {
             ClaudeModeCeiling::Allowed(mode) => mode,

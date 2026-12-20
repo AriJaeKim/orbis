@@ -215,7 +215,7 @@ pub(super) fn validate_prompt(
             touched_paths: req.touched_paths,
             prompt_id: req.prompt_id,
             rag_auto_inject: req.rag_auto_inject,
-            mode: req.mode,
+            mode: if req.read_only == Some(true) { Some("read_only".into()) } else { req.mode },
             device_tier: req.device_tier,
         };
         return Break(crate::ad_hoc::spawn_adhoc_tracked(

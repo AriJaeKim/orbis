@@ -87,6 +87,7 @@ const MARKERS: &[(&str, &[&str])] = &[
             "process exited unsuccessfully",
         ],
     ),
+    ("agy_error", &["agy_error", "empty reply with stderr"]),
     ("terminated", &["process terminated"]),
 ];
 
@@ -197,6 +198,72 @@ pub(crate) fn stderr_indicates_auth_prompt(stderr: &[u8]) -> bool {
     AUTH_PROMPT_MARKERS.iter().any(|m| lower.contains(*m))
 }
 
+const AGY_STATUSES: &[(&str, &str)] = &[
+    ("CANCELLED", "agy_status_cancelled"),
+    ("CANCELED", "agy_status_cancelled"),
+    ("NEEDS_PERMISSION", "agy_status_needs_permission"),
+    ("PRINT_TIMEOUT", "agy_status_print_timeout"),
+    ("FAILED", "agy_status_failed"),
+    ("ERROR", "agy_status_error"),
+];
+
+pub(in crate::web_host_routes) fn known_agy_status(code: &str) -> bool {
+    code == "agy_status_unknown" || AGY_STATUSES.iter().any(|(_, value)| code == *value)
+}
+
+// Never reflect arbitrary status strings or provider messages into traces.
+pub(in crate::web_host_routes) fn agy_result_error(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Option<PromptError> {
+    let status = obj
+        .get("result")
+        .and_then(|v| v.get("status"))
+        .or_else(|| obj.get("status"))?;
+    let status = status.as_str().unwrap_or_default().trim();
+    if status.eq_ignore_ascii_case("SUCCESS") || status.eq_ignore_ascii_case("OK") {
+        return None;
+    }
+    let code = AGY_STATUSES
+        .iter()
+        .find(|(name, _)| status.eq_ignore_ascii_case(name))
+        .map_or("agy_status_unknown", |(_, code)| *code);
+    if let Some(error) = obj.get("result").and_then(|v| v.get("error")) {
+        let message = error
+            .get("message")
+            .unwrap_or(error)
+            .as_str()
+            .unwrap_or_default();
+        if let err @ PromptError::QuotaExhausted(_) =
+            cli_exit_failure("agy", None, message.as_bytes(), b"")
+        {
+            return Some(err);
+        }
+    }
+    Some(PromptError::Backend(code.into()))
+}
+
+pub(in crate::web_host_routes) fn agy_exit_error(
+    code: Option<i32>,
+    stderr: &[u8],
+    stdout: &[u8],
+) -> Option<PromptError> {
+    if stdout.iter().all(u8::is_ascii_whitespace) && stderr.iter().any(|b| !b.is_ascii_whitespace())
+    {
+        return Some(cli_exit_failure("agy", code, stderr, stdout));
+    }
+    if code != Some(0) {
+        for line in stdout.split(|b| *b == b'\n').rev() {
+            if let Ok(serde_json::Value::Object(obj)) = serde_json::from_slice(line)
+                && obj.get("event").and_then(serde_json::Value::as_str) == Some("result")
+                && let Some(error) = agy_result_error(&obj)
+            {
+                return Some(error);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn cli_exit_failure(
     program: &'static str,
     code: Option<i32>,
@@ -219,7 +286,9 @@ pub(crate) fn cli_exit_failure(
             }
             Some((*category, *marker))
         })
-        .unwrap_or(if code.is_some() {
+        .unwrap_or(if program == "agy" && code == Some(0) {
+            ("agy_error", "empty reply with stderr")
+        } else if code.is_some() {
             ("process_error", "process exited unsuccessfully")
         } else {
             ("terminated", "process terminated")
