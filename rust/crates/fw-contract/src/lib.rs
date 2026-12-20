@@ -10,6 +10,7 @@ pub mod payload;
 pub mod project_memory;
 pub mod settings;
 pub mod thread_api;
+pub mod thread_profile;
 pub mod tool_profile;
 pub mod turn_events;
 pub mod turn_settlement;
@@ -242,6 +243,9 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/rag/engine", Ui, "Read the active search engine and choices", true),
     route("POST", "/v1/rag/engine", Operator, "Select the search engine", true),
     route("POST", "/v1/prompt", Ui, "Send a prompt", true),
+    route("GET", thread_profile::PROFILE, Ui, "Read thread settings, effective policy and runtime", true),
+    route("PATCH", thread_profile::PROFILE, Ui, "Merge thread settings. Null restores inheritance", true),
+    route("GET", thread_profile::HEALTH, Ui, "Read thread lifecycle health", true),
     route("GET", "/v1/threads/{id}", Ui, "Read a thread page, preview one message or export the full thread", true),
     route(POST, thread_api::INTERRUPT, Ui, "Request interruption of the current or specified active prompt", true),
     route(POST, thread_api::MESSAGES, Ui, "Append a message and return the thread or a receipt", true),

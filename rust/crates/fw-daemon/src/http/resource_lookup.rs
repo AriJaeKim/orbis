@@ -237,6 +237,14 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
                     return (!id.is_empty() && !id.contains('/'))
                         .then_some(Resource::ThreadHandoff(id));
                 }
+                if let Some(id) = rest.strip_suffix("/profile") {
+                    return (!id.is_empty() && !id.contains('/'))
+                        .then_some(Resource::ThreadProfile(id));
+                }
+                if let Some(id) = rest.strip_suffix("/health") {
+                    return (!id.is_empty() && !id.contains('/'))
+                        .then_some(Resource::ThreadHealth(id));
+                }
                 if let Some(id) = rest.strip_suffix("/clear") {
                     return (!id.is_empty() && !id.contains('/'))
                         .then_some(Resource::ThreadClear(id));

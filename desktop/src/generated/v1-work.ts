@@ -21,6 +21,9 @@ export type AdHocThreadRecord = {
   status: AdHocStatus;
   updated_at_ms: number;
 };
+export type AutoClearTrigger = "after_task_handoff" | "at_95_full" | "manual_only" | {
+  after_idle_minutes: number;
+};
 export type BacklogClosed = {
   id: string;
   ok: boolean;
@@ -74,6 +77,18 @@ export type BacklogResponse = {
   counts: BacklogCounts;
   items: Array<BacklogItem>;
 };
+export type BindingPatch = {
+  branch?: string | null;
+  failover_opt_in?: boolean | null;
+  mcp_profile?: string | null;
+  ml_claude_excluded?: boolean | null;
+  project_id?: string | null;
+  review_panel?: string | null;
+  role?: string | null;
+  skills_profile?: string | null;
+  workspace_root?: string | null;
+  worktree_path?: string | null;
+};
 export type CloseBacklogRequest = {
   receipt: TerminalReceipt;
   status: CloseStatus;
@@ -105,6 +120,19 @@ export type CreateScheduleRequest = {
 };
 export type ExecutionMode = "console" | "delegate" | "direct";
 export type InitialScheduleStatus = "active" | "paused";
+export type OverridePatch = {
+  auto_bookmark_enabled?: boolean | null;
+  auto_clear_enabled?: boolean | null;
+  auto_clear_threshold_pct?: number | null;
+  auto_clear_threshold_tokens?: number | null;
+  auto_clear_trigger?: AutoClearTrigger | null;
+  auto_compact_enabled?: boolean | null;
+  auto_compact_threshold_pct?: number | null;
+  auto_compact_threshold_tokens?: number | null;
+  auto_restore_enabled?: boolean | null;
+  compact_rearm_pct?: number | null;
+  custom_bookmark_md_path?: string | null;
+};
 export type PromptRequest = {
   ad_hoc?: boolean | null;
   async?: boolean;
@@ -284,6 +312,18 @@ export type TerminalReceipt = {
   note: string;
   reference: string;
 };
+export type ThreadBindings = {
+  branch?: string | null;
+  failover_opt_in?: boolean | null;
+  mcp_profile?: string | null;
+  ml_claude_excluded?: boolean | null;
+  project_id?: string | null;
+  review_panel?: string | null;
+  role?: string | null;
+  skills_profile?: string | null;
+  workspace_root?: string | null;
+  worktree_path?: string | null;
+};
 export type ThreadClearEvent = {
   cleared_at: string;
   cleared_count: number;
@@ -292,6 +332,14 @@ export type ThreadClearEvent = {
 export type ThreadDeleted = {
   ok: boolean;
   schema_version: number;
+};
+export type ThreadHealthResponse = {
+  effective_policy: Record<string, unknown>;
+  revision: number;
+  runtime: ThreadRuntime;
+  schema_version: number;
+  thread_key: string;
+  warnings: Array<string>;
 };
 export type ThreadMessage = {
   content: string;
@@ -311,6 +359,19 @@ export type ThreadMetadata = {
   starred: boolean;
   title: string;
 };
+export type ThreadOverrides = {
+  auto_bookmark_enabled?: boolean | null;
+  auto_clear_enabled?: boolean | null;
+  auto_clear_threshold_pct?: number | null;
+  auto_clear_threshold_tokens?: number | null;
+  auto_clear_trigger?: AutoClearTrigger | null;
+  auto_compact_enabled?: boolean | null;
+  auto_compact_threshold_pct?: number | null;
+  auto_compact_threshold_tokens?: number | null;
+  auto_restore_enabled?: boolean | null;
+  compact_rearm_pct?: number | null;
+  custom_bookmark_md_path?: string | null;
+};
 export type ThreadPatch = {
   archived?: boolean | null;
   pinned?: boolean | null;
@@ -321,6 +382,24 @@ export type ThreadPatch = {
 export type ThreadPatched = {
   schema_version: number;
   thread: ThreadMetadata;
+};
+export type ThreadProfilePatch = {
+  bindings?: BindingPatch | null;
+  overrides?: OverridePatch | null;
+} & (
+  { "bindings": BindingPatch | null }
+  | { "overrides": OverridePatch | null }
+);
+export type ThreadProfileResponse = {
+  bindings: ThreadBindings;
+  effective_policy: Record<string, unknown>;
+  overridden_fields: Array<string>;
+  overrides: ThreadOverrides;
+  revision: number;
+  runtime: ThreadRuntime;
+  schema_version: number;
+  thread_key: string;
+  updated_at?: string | null;
 };
 export type ThreadRagHit = {
   archived?: boolean;
@@ -384,3 +463,16 @@ export type ThreadResponse = {
   schema_version: number;
   thread: ThreadRecord;
 };
+export type ThreadRuntime = {
+  hysteresis_armed: boolean;
+  last_bookmark?: string | null;
+  last_clear?: string | null;
+  last_clear_blocked_reason?: string | null;
+  last_compact?: string | null;
+  last_restore?: string | null;
+  observed_context_pct?: number | null;
+  observed_tokens?: number | null;
+  restored_bookmark_sha?: string | null;
+  token_source: TokenSource;
+};
+export type TokenSource = "reported" | "estimated" | "unknown";

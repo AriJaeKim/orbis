@@ -315,6 +315,12 @@ function t3Id(id: string, message = false) {
   return encodeURIComponent(id);
 }
 
+function threadKey(id: string) {
+  if (id?.startsWith("t3:") && !id.includes("%")) return "t3%3A" + t3Id(id.slice(3));
+  if (!id || !/^(?:orbis:)?[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid thread key");
+  return encodeURIComponent(id);
+}
+
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, bind: (path: string, id: string) => string) {
   return {
@@ -345,9 +351,15 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
       return args[0]("GET", withQuery(V1_ROUTES.getThreads, args[1])); },
     async getThreadsId<T>(request: Request<"GET", string, T>, id: string, query?: V1Queries["getThreadsId"]) {
       return request("GET", withQuery(bind(V1_ROUTES.getThreadsId, id), query)); },
+    async getThreadsIdHealth<T>(request: Request<"GET", string, T>, id: string) {
+      return request("GET", V1_ROUTES.getThreadsIdHealth.replace("{id}", threadKey(id))); },
     async postThreadsIdInterrupt<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", bind(V1_ROUTES.postThreadsIdInterrupt, id)); },
     async postThreadsIdMessages<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", bind(V1_ROUTES.postThreadsIdMessages, id)); },
+    async getThreadsIdProfile<T>(request: Request<"GET", string, T>, id: string) {
+      return request("GET", V1_ROUTES.getThreadsIdProfile.replace("{id}", threadKey(id))); },
+    async patchThreadsIdProfile<T>(request: Request<"PATCH", string, T>, id: string) {
+      return request("PATCH", V1_ROUTES.patchThreadsIdProfile.replace("{id}", threadKey(id))); },
   };
 }

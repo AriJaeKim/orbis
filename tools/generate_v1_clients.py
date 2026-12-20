@@ -123,7 +123,7 @@ def contract_types(spec, routes):
             module = "v1-threads"
         elif name.startswith(("AdHoc", "Backlog", "Prompt", "RagEngine", "Thread")) or "Schedule" in name or name in {
             "ActionsMode", "CloseBacklogRequest", "CloseStatus", "ExecutionMode", "ReceiptKind",
-            "RunRoute", "TerminalReceipt",
+            "RunRoute", "TerminalReceipt", "AutoClearTrigger", "TokenSource", "BindingPatch", "OverridePatch",
         }:
             work += definition
             module = "v1-work"
@@ -197,6 +197,10 @@ def route_helpers(typescript):
         "function threadOutputPath(path: string, id: string)" if typescript else
         "/** @param {string} path @param {string | undefined} id */\nfunction threadOutputPath(path, id)"
     )
+    thread_key = (
+        "function threadKey(id: string)" if typescript else
+        "/** @param {string | undefined} id */\nfunction threadKey(id)"
+    )
     return "\n" + signature + """ {
   const pairs = Object.entries(query ?? {}).filter(([, value]) => value !== undefined);
   if (!pairs.length) return path;
@@ -212,6 +216,12 @@ def route_helpers(typescript):
 """ + identifier + """ {
   const valid = message ? /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%[0-9a-fA-F]{2})*$/ : /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%3A)*$/;
   if (!id || id.length > (message ? 1024 : 256) || id.includes("..") || !valid.test(id)) throw new Error("Invalid T3 identifier");
+  return encodeURIComponent(id);
+}
+
+""" + thread_key + """ {
+  if (id?.startsWith("t3:") && !id.includes("%")) return "t3%3A" + t3Id(id.slice(3));
+  if (!id || !/^(?:orbis:)?[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid thread key");
   return encodeURIComponent(id);
 }
 """
@@ -239,6 +249,8 @@ export function v1Route(operation, id, itemId, query) {
     if (!id) throw new Error("Missing media path");
     return withQuery(path, { path: id });
   }
+  if (path === V1_ROUTES.getThreadsIdProfile || path === V1_ROUTES.getThreadsIdHealth)
+    return path.replace("{id}", threadKey(id));
   if (path.startsWith("/v1/integrations/t3/threads/")) {
     path = path.replace("{id}", t3Id(id));
     if (path.includes("{message_id}")) path = path.replace("{message_id}", t3Id(itemId, true));
@@ -285,8 +297,11 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
         if "{project_id}" in path:
             target = f"bind({target}, projectId, true)"
             parameters += ", projectId: string"
+        profile = path in {"/v1/threads/{id}/profile", "/v1/threads/{id}/health"}
         if "{id}" in path:
-            if path.startswith("/v1/integrations/t3/threads/"):
+            if profile:
+                target += '.replace("{id}", threadKey(id))'
+            elif path.startswith("/v1/integrations/t3/threads/"):
                 target += '.replace("{id}", t3Id(id))'
             else:
                 target = f"bind({target}, id)"
@@ -318,7 +333,8 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
                 f'    if (args.length === 1) return args[0]("{verb}", V1_ROUTES.{name});\n'
                 f'    return args[0]("{verb}", withQuery(V1_ROUTES.{name}, args[1])); }},\n'
             )
-        if name in queries or name in {"getMediaLocal", "getThreadOutput", "postThreadsIdMessages", "postThreadsIdInterrupt"} or path.startswith("/v1/integrations/t3/threads"):
+        if (profile or name in queries or path.startswith("/v1/integrations/t3/threads")
+                or name in {"getMediaLocal", "getThreadOutput", "postThreadsIdMessages", "postThreadsIdInterrupt"}):
             threads += "".join("  " + line for line in method.splitlines(keepends=True))
         else:
             client += method

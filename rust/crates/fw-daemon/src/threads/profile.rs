@@ -1,0 +1,269 @@
+//! Profile reads never create state. All edits share the existing sessions writer lock.
+#![forbid(unsafe_code)]
+
+use super::{StoreError, ThreadKey, ThreadStore, model::SESSIONS_DIR, parse_strict_record};
+use crate::{context_policy::ContextPolicy, storage};
+use chrono::{DateTime, Utc};
+pub use fw_contract::thread_profile::{
+    ThreadBindings, ThreadOverrides, ThreadProfilePatch, TokenSource,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    io,
+    path::{Component, Path, PathBuf},
+};
+
+const SCHEMA_VERSION: u32 = 1;
+const MAX_PROFILE_BYTES: usize = 64 * 1024;
+pub type ThreadRuntime = fw_contract::thread_profile::ThreadRuntime<DateTime<Utc>>;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadProfile {
+    pub schema_version: u32,
+    pub revision: u64,
+    pub thread_key: String,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub overrides: ThreadOverrides,
+    pub bindings: ThreadBindings,
+    pub runtime: ThreadRuntime,
+}
+
+impl ThreadProfile {
+    fn inherited(key: &ThreadKey) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            revision: 0,
+            thread_key: key.as_str().into(),
+            updated_at: None,
+            overrides: ThreadOverrides::default(),
+            bindings: ThreadBindings::default(),
+            runtime: ThreadRuntime::default(),
+        }
+    }
+
+    pub fn reset_overrides(&mut self) {
+        self.overrides = ThreadOverrides::default();
+    }
+
+    fn validate(&self) -> Result<(), StoreError> {
+        if let Some(id) = &self.bindings.project_id {
+            super::validate_project_id(id)?;
+        }
+        for path in [&self.bindings.workspace_root, &self.bindings.worktree_path]
+            .into_iter()
+            .flatten()
+        {
+            validate_local_path(path).map_err(invalid)?;
+        }
+        if self
+            .runtime
+            .observed_context_pct
+            .is_some_and(|pct| pct > 100)
+        {
+            return Err(invalid("invalid context percentage"));
+        }
+        Ok(())
+    }
+
+    pub fn worktree_missing(&self) -> bool {
+        self.bindings.worktree_path.as_deref().is_some_and(|raw| {
+            validate_local_path(raw).is_err()
+                || storage::verify_dir_no_reparse(Path::new(raw)).is_err()
+                || !Path::new(raw).is_dir()
+        })
+    }
+}
+
+fn invalid(message: &str) -> StoreError {
+    StoreError::InvalidInput(message.into())
+}
+
+#[derive(Debug, Serialize)]
+pub struct EffectivePolicy {
+    pub effective_policy: ContextPolicy,
+    pub overridden_fields: Vec<&'static str>,
+}
+
+pub fn effective_policy(
+    global: &ContextPolicy,
+    profile: Option<&ThreadProfile>,
+) -> EffectivePolicy {
+    let mut effective_policy = global.clone();
+    let mut overridden_fields = Vec::new();
+    if let Some(profile) = profile {
+        macro_rules! apply {
+            ($($field:ident),+) => {
+                $(if let Some(value) = &profile.overrides.$field {
+                    effective_policy.$field = value.clone().into();
+                    overridden_fields.push(stringify!($field));
+                })+
+            };
+        }
+        apply!(
+            auto_compact_enabled,
+            auto_compact_threshold_pct,
+            auto_compact_threshold_tokens,
+            compact_rearm_pct,
+            auto_clear_enabled,
+            auto_clear_trigger,
+            auto_clear_threshold_pct,
+            auto_clear_threshold_tokens,
+            auto_bookmark_enabled,
+            auto_restore_enabled,
+            custom_bookmark_md_path
+        );
+    }
+    EffectivePolicy {
+        effective_policy,
+        overridden_fields,
+    }
+}
+
+// Check the full spelling before any filesystem probe. Reject device namespaces,
+// alternate streams, DOS short-name aliases and ambiguous trailing separators.
+fn validate_local_path(raw: &str) -> Result<(), &'static str> {
+    let path = Path::new(raw);
+    let error = "unsafe local path";
+    if !path.is_absolute()
+        || raw.chars().any(char::is_control)
+        || raw.starts_with("//")
+        || raw.contains('\\') && !cfg!(windows)
+    {
+        return Err(error);
+    }
+    for component in path.components() {
+        match component {
+            Component::RootDir => (),
+            Component::Prefix(p) if matches!(p.kind(), std::path::Prefix::Disk(_)) => (),
+            Component::Normal(part) => {
+                let name = part.to_str().ok_or(error)?;
+                let base = name.split('.').next().unwrap_or_default().trim_end();
+                if name.ends_with([' ', '.'])
+                    || name.contains([':', '~'])
+                    || ["ariex", "heavyplaytoys", "asdf", "other"]
+                        .iter()
+                        .any(|blocked| name.eq_ignore_ascii_case(blocked))
+                    || super::model::WINDOWS_RESERVED_NAMES
+                        .iter()
+                        .any(|reserved| base.eq_ignore_ascii_case(reserved))
+                {
+                    return Err(error);
+                }
+            }
+            _ => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_bookmark_path(raw: &str) -> Result<(), &'static str> {
+    validate_local_path(raw)?;
+    let path = Path::new(raw);
+    let error = "expected a safe absolute .md file";
+    if !raw.ends_with(".md") || path.extension().is_none() {
+        return Err(error);
+    }
+    storage::verify_parent_no_reparse(path).map_err(|_| error)?;
+    storage::regular_exists_no_follow(path).map_err(|_| error)?;
+    Ok(())
+}
+
+impl ThreadStore {
+    fn profile_path(&self, key: &ThreadKey) -> PathBuf {
+        self.state_dir()
+            .join(SESSIONS_DIR)
+            .join("profiles")
+            .join(format!("{}.json", key.storage_key()))
+    }
+
+    /// Revision zero is a virtual profile. Never treat a corrupt record as absent.
+    pub fn thread_profile(&self, key: &ThreadKey) -> Result<ThreadProfile, StoreError> {
+        let path = self.profile_path(key);
+        storage::verify_parent_no_reparse(&path)?;
+        if !storage::regular_exists_no_follow(&path)? {
+            return Ok(ThreadProfile::inherited(key));
+        }
+        let bytes = storage::read(&path, MAX_PROFILE_BYTES)?;
+        let profile: ThreadProfile = parse_strict_record(&bytes, MAX_PROFILE_BYTES)?;
+        if profile.thread_key != key.as_str()
+            || profile.schema_version != SCHEMA_VERSION
+            || profile.revision == 0
+            || profile.updated_at.is_none()
+        {
+            return Err(StoreError::Corrupt(
+                "invalid thread profile envelope".into(),
+            ));
+        }
+        profile
+            .validate()
+            .map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        Ok(profile)
+    }
+
+    fn edit_profile(
+        &self,
+        key: &ThreadKey,
+        now: DateTime<Utc>,
+        edit: impl FnOnce(&mut ThreadProfile),
+    ) -> Result<ThreadProfile, StoreError> {
+        let _guard = self.thread_lock()?;
+        let mut profile = self.thread_profile(key)?;
+        edit(&mut profile);
+        profile.validate()?;
+        effective_policy(&self.context_policy()?, Some(&profile))
+            .effective_policy
+            .validate()
+            .map_err(invalid)?;
+        profile.revision = profile
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Corrupt("profile revision exhausted".into()))?;
+        profile.updated_at = Some(now);
+        let bytes = serde_json::to_vec(&profile).map_err(io::Error::other)?;
+        if bytes.len() > MAX_PROFILE_BYTES {
+            return Err(invalid("profile too large"));
+        }
+        let path = self.profile_path(key);
+        storage::ensure_dir_no_reparse(path.parent().expect("profile directory"))?;
+        storage::atomic_private(&path, &bytes)?;
+        Ok(profile)
+    }
+
+    pub fn patch_thread_profile(
+        &self,
+        key: &ThreadKey,
+        patch: ThreadProfilePatch,
+        now: DateTime<Utc>,
+    ) -> Result<ThreadProfile, StoreError> {
+        if patch.overrides.is_none() && patch.bindings.is_none() {
+            return Err(invalid("empty profile patch"));
+        }
+        self.edit_profile(key, now, |profile| {
+            match patch.overrides {
+                Some(Some(fields)) => profile.overrides.apply(fields),
+                Some(None) => profile.reset_overrides(),
+                None => (),
+            }
+            match patch.bindings {
+                Some(Some(fields)) => profile.bindings.apply(fields),
+                Some(None) => profile.bindings = ThreadBindings::default(),
+                None => (),
+            }
+        })
+    }
+
+    /// Only the daemon can edit lifecycle receipts. Read-modify-write under the
+    /// same lock as PATCH so a concurrent settings change cannot be lost.
+    pub fn update_thread_runtime(
+        &self,
+        key: &ThreadKey,
+        now: DateTime<Utc>,
+        edit: impl FnOnce(&mut ThreadRuntime),
+    ) -> Result<ThreadProfile, StoreError> {
+        self.edit_profile(key, now, |profile| edit(&mut profile.runtime))
+    }
+}
+
+#[cfg(test)]
+mod tests;

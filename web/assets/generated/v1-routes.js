@@ -147,8 +147,11 @@ export const V1_ROUTES = Object.freeze({
   deleteThreadsId: "/v1/threads/{id}",
   getThreadsId: "/v1/threads/{id}",
   patchThreadsId: "/v1/threads/{id}",
+  getThreadsIdHealth: "/v1/threads/{id}/health",
   postThreadsIdInterrupt: "/v1/threads/{id}/interrupt",
   postThreadsIdMessages: "/v1/threads/{id}/messages",
+  getThreadsIdProfile: "/v1/threads/{id}/profile",
+  patchThreadsIdProfile: "/v1/threads/{id}/profile",
   getToggles: "/v1/toggles",
   patchToggles: "/v1/toggles",
   postToggles: "/v1/toggles",
@@ -189,6 +192,13 @@ function t3Id(id, message = false) {
   return encodeURIComponent(id);
 }
 
+/** @param {string | undefined} id */
+function threadKey(id) {
+  if (id?.startsWith("t3:") && !id.includes("%")) return "t3%3A" + t3Id(id.slice(3));
+  if (!id || !/^(?:orbis:)?[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid thread key");
+  return encodeURIComponent(id);
+}
+
 /**
  * @param {keyof typeof V1_ROUTES} operation
  * @param {string} [id] First path parameter, required thread output ID or local media path
@@ -203,6 +213,8 @@ export function v1Route(operation, id, itemId, query) {
     if (!id) throw new Error("Missing media path");
     return withQuery(path, { path: id });
   }
+  if (path === V1_ROUTES.getThreadsIdProfile || path === V1_ROUTES.getThreadsIdHealth)
+    return path.replace("{id}", threadKey(id));
   if (path.startsWith("/v1/integrations/t3/threads/")) {
     path = path.replace("{id}", t3Id(id));
     if (path.includes("{message_id}")) path = path.replace("{message_id}", t3Id(itemId, true));

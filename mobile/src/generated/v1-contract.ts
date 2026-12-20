@@ -59,26 +59,28 @@ export type {
   TurnEventKind, TurnEventPayload, TurnEventsResponse, TurnSettlementResponse
 };
 import type {
-  ActionsMode, AdHocStatus, AdHocThreadRecord, BacklogClosed, BacklogCounts, BacklogEntry,
-  BacklogItem, BacklogMutationResponse, BacklogRequest, BacklogResponse, CloseBacklogRequest,
-  CloseStatus, CreateScheduleRequest, ExecutionMode, InitialScheduleStatus, PromptRequest,
-  PromptResponse, RagEngineConfig, RagEngineOption, RagEngineResponse, RagEngineType,
-  RagEngineUpdate, RagEngineUpdated, ReceiptKind, RunRoute, RunScheduleRequest, Schedule,
-  ScheduleCadence, ScheduleCategory, ScheduleCounts, ScheduleQueued, ScheduleResponse,
-  ScheduleStatus, Scheduler, SchedulesResponse, TerminalReceipt, ThreadClearEvent, ThreadDeleted,
-  ThreadMessage, ThreadMetadata, ThreadPatch, ThreadPatched, ThreadRagHit, ThreadRagQuery,
-  ThreadRagSearchResult, ThreadRecord, ThreadResponse
+  ActionsMode, AdHocStatus, AdHocThreadRecord, AutoClearTrigger, BacklogClosed, BacklogCounts,
+  BacklogEntry, BacklogItem, BacklogMutationResponse, BacklogRequest, BacklogResponse, BindingPatch,
+  CloseBacklogRequest, CloseStatus, CreateScheduleRequest, ExecutionMode, InitialScheduleStatus,
+  OverridePatch, PromptRequest, PromptResponse, RagEngineConfig, RagEngineOption, RagEngineResponse,
+  RagEngineType, RagEngineUpdate, RagEngineUpdated, ReceiptKind, RunRoute, RunScheduleRequest,
+  Schedule, ScheduleCadence, ScheduleCategory, ScheduleCounts, ScheduleQueued, ScheduleResponse,
+  ScheduleStatus, Scheduler, SchedulesResponse, TerminalReceipt, ThreadBindings, ThreadClearEvent,
+  ThreadDeleted, ThreadHealthResponse, ThreadMessage, ThreadMetadata, ThreadOverrides, ThreadPatch,
+  ThreadPatched, ThreadProfilePatch, ThreadProfileResponse, ThreadRagHit, ThreadRagQuery,
+  ThreadRagSearchResult, ThreadRecord, ThreadResponse, ThreadRuntime, TokenSource
 } from "./v1-work";
 export type {
-  ActionsMode, AdHocStatus, AdHocThreadRecord, BacklogClosed, BacklogCounts, BacklogEntry,
-  BacklogItem, BacklogMutationResponse, BacklogRequest, BacklogResponse, CloseBacklogRequest,
-  CloseStatus, CreateScheduleRequest, ExecutionMode, InitialScheduleStatus, PromptRequest,
-  PromptResponse, RagEngineConfig, RagEngineOption, RagEngineResponse, RagEngineType,
-  RagEngineUpdate, RagEngineUpdated, ReceiptKind, RunRoute, RunScheduleRequest, Schedule,
-  ScheduleCadence, ScheduleCategory, ScheduleCounts, ScheduleQueued, ScheduleResponse,
-  ScheduleStatus, Scheduler, SchedulesResponse, TerminalReceipt, ThreadClearEvent, ThreadDeleted,
-  ThreadMessage, ThreadMetadata, ThreadPatch, ThreadPatched, ThreadRagHit, ThreadRagQuery,
-  ThreadRagSearchResult, ThreadRecord, ThreadResponse
+  ActionsMode, AdHocStatus, AdHocThreadRecord, AutoClearTrigger, BacklogClosed, BacklogCounts,
+  BacklogEntry, BacklogItem, BacklogMutationResponse, BacklogRequest, BacklogResponse, BindingPatch,
+  CloseBacklogRequest, CloseStatus, CreateScheduleRequest, ExecutionMode, InitialScheduleStatus,
+  OverridePatch, PromptRequest, PromptResponse, RagEngineConfig, RagEngineOption, RagEngineResponse,
+  RagEngineType, RagEngineUpdate, RagEngineUpdated, ReceiptKind, RunRoute, RunScheduleRequest,
+  Schedule, ScheduleCadence, ScheduleCategory, ScheduleCounts, ScheduleQueued, ScheduleResponse,
+  ScheduleStatus, Scheduler, SchedulesResponse, TerminalReceipt, ThreadBindings, ThreadClearEvent,
+  ThreadDeleted, ThreadHealthResponse, ThreadMessage, ThreadMetadata, ThreadOverrides, ThreadPatch,
+  ThreadPatched, ThreadProfilePatch, ThreadProfileResponse, ThreadRagHit, ThreadRagQuery,
+  ThreadRagSearchResult, ThreadRecord, ThreadResponse, ThreadRuntime, TokenSource
 };
 export type AuthInitRequest = {
   password: string;
@@ -377,6 +379,7 @@ export type V1Requests = {
   patchThreadsId: ThreadPatch;
   postThreadsIdInterrupt: ThreadInterruptRequest;
   postThreadsIdMessages: ThreadAppendRequest;
+  patchThreadsIdProfile: ThreadProfilePatch;
   patchToggles: TogglePatch;
   postToggles: TogglePatch;
 };
@@ -435,8 +438,11 @@ export type V1Responses = {
   deleteThreadsId: ThreadDeleted;
   getThreadsId: ThreadResponse;
   patchThreadsId: ThreadPatched;
+  getThreadsIdHealth: ThreadHealthResponse;
   postThreadsIdInterrupt: ThreadInterruptResponse;
   postThreadsIdMessages: ThreadAppendResponse;
+  getThreadsIdProfile: ThreadProfileResponse;
+  patchThreadsIdProfile: ThreadProfileResponse;
   getToggles: TogglesResponse;
   patchToggles: TogglesResponse;
   postToggles: TogglesResponse;

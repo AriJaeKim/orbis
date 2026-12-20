@@ -90,6 +90,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("restart_runs", "sessions/restart-runs/*", CanonicalJson, "threads::store", None),
     store!("clear_events", "sessions/clear-events/*", CanonicalJson, "threads::store", None),
     store!("context_policy", "sessions/context-policy.json", CanonicalJson, "threads::store", None),
+    store!("thread_profiles", "sessions/profiles/*", CanonicalJson, "threads::profile", None),
     store!("threads", "sessions/threads/*", CanonicalJson, "threads::store", None),
     store!("ceilings", "sessions/permission-ceilings/*", CanonicalJson, "threads::store", None),
     store!("team_collab", "team_collab.json", CanonicalJson, "team_collab", None),
