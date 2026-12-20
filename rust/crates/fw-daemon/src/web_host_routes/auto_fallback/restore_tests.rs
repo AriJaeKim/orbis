@@ -519,3 +519,43 @@ fn initial_promotion_respects_policy_and_registered_windows() {
         assert_eq!(req.history[2].content, "latest");
     }
 }
+
+#[test]
+fn auto_loopback_checks_selected_window_before_handoff() {
+    use crate::threads::ThreadKey;
+    let dir = crate::storage::tests::TempDir::new("auto-loopback-window");
+    let (mut source, save) = source(&dir, 4096);
+    source.provider = "auto".into();
+    let model = "small-local";
+    let text = "x".repeat(3000);
+    save(&text);
+    let key = ThreadKey::parse(&source.id).unwrap();
+    source.store.lock().unwrap().registry.ingest_discovered_models("bonsai", [
+        (model, crate::model_registry::Capabilities {
+            context_window_tokens: Some(4096), ..Default::default()
+        })
+    ], fixed_now()).unwrap();
+    let mut req = request();
+    req.provider = "auto".into();
+    req.model = None;
+    req.history.push(ChatMessage {
+        verified_handoff: true, ..ChatMessage::assistant(text.clone())
+    });
+    let transport = MockHarnessTransport::ok("unexpected", model);
+    let runner = NativeHarnessRunner::new(transport.clone(), Arc::new(MapSecretProvider::new()));
+    let exec = HarnessPromptExecutor::loopback_only(
+        vec![LoopbackPromptEndpoint::new("bonsai", "http://127.0.0.1:8089", model)],
+        Arc::new(runner),
+    );
+    let mut ctx = context(false);
+    ctx.restore = Some(source.clone());
+    ctx.policy.allowed_providers = vec!["bonsai".into()];
+    let mut dispatched = false;
+    let failure = dispatch_auto(&exec, &req, None, ctx, &mut || dispatched = true).err().unwrap();
+    assert_eq!(failure.error, PromptError::InvalidInput("protected_context_too_large".into()));
+    assert!(!dispatched);
+    assert!(transport.captured_bodies.lock().unwrap().is_empty());
+    let (profile, saved) = source.store.lock().unwrap().load_bookmark_with_profile(&key).unwrap();
+    assert!(profile.runtime.restored_bookmark_sha.is_none());
+    assert_eq!(saved.unwrap().bookmark.summary, text);
+}

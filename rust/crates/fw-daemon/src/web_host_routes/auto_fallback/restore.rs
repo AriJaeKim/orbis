@@ -10,6 +10,14 @@ pub(crate) struct RestoreSource {
     pub(crate) provider: String,
 }
 
+impl ResolvedPromptRequest {
+    pub(in crate::web_host_routes) fn trim_for_restore(&mut self, window: u64) -> Result<(), &'static str> {
+        let (prefix, _) = crate::frozen_context::split_cli(&self.history);
+        let budget = restore_budget(window, &self.prompt, prefix.len() as u64, self.attachments.len());
+        cli_command_spec::trim_restore_history(&mut self.history, budget)
+    }
+}
+
 impl RestoreSource {
     pub(in crate::web_host_routes) fn prepare(
         &self,
@@ -44,6 +52,18 @@ impl RestoreSource {
         let global = store.context_policy().map_err(|_| unavailable())?;
         let effective = effective_policy(&global, Some(&profile)).effective_policy;
         let models = store.registry.list().map_err(|_| unavailable())?;
+        if req.provider == "auto" {
+            // The executor can try several concrete endpoints for one Auto attempt.
+            policy.restore_windows = models.into_iter().filter_map(|m| {
+                if !is_local_provider(&m.provider_id) && m.provider_id != COLAB_PROVIDER {
+                    return None;
+                }
+                let window = m.capabilities.context_window_tokens?;
+                let limit = effective.effective_window_tokens(window).unwrap_or(window);
+                Some(((m.provider_id, m.model_id), limit))
+            }).collect();
+            return Ok(());
+        }
         let provider = crate::model_registry::catalog_provider(&req.provider);
         let (prefix, history) = crate::frozen_context::split_cli(&req.history);
         let budget_for = |model: Option<&str>| {

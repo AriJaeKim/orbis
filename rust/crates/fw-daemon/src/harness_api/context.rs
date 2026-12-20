@@ -260,7 +260,7 @@ pub(super) fn assemble_thread_messages(
         latest.is_some_and(|m| !m.partial && !m.content.trim().is_empty()),
     )?;
     // Do not overwrite an unconsumed bookmark with a second clear.
-    let action = if restore.is_some() && decision.action == ContextAction::ClearWithHandoff {
+    let action = if restore_sha.is_some() && decision.action == ContextAction::ClearWithHandoff {
         ContextAction::None
     } else { decision.action };
     let lookup = receipts::lookup(
@@ -474,12 +474,10 @@ pub(super) fn assemble_thread_messages(
     // Auto is an intermediate placement request. Its worker or inline
     // dispatch enforces the concrete target after selection.
     let deferred_placement = input.recorded_web && input.target == "auto";
+    let generated = clear.is_some() || bookmark.first().is_some_and(|m| m.is_handoff_snapshot());
+    let local_snapshot = generated && !injected && crate::auto_router::is_local_provider(&input.target);
     if !deferred_placement && (profile.bindings.ml_claude_excluded == Some(true)
-        || messages.iter().any(|m| m.verified_handoff && crate::dispatch_eval::ml_isolation::marker(&m.content)))
-        // Local runners replay their own audited snapshots (which contain
-        // provider names like "bonsai"). A new bundle requires an ML binding.
-        && (injected || profile.bindings.ml_claude_excluded == Some(true)
-            || !crate::auto_router::is_local_provider(&input.target))
+        || messages.iter().any(|m| m.verified_handoff && handoff_has_ml(&m.content, local_snapshot)))
         && !crate::wake_inbox::mailbox::verified_binding(&input.target, &input.model) {
         return Err(error(409, "ml_provider_excluded"));
     }
@@ -507,6 +505,19 @@ fn pinned(m: &crate::threads::ThreadMessage) -> bool {
     m.metadata.as_ref().is_some_and(|meta| meta["pinned"] == true || meta["protected"] == true)
 }
 
+// Only an audited automatic snapshot can omit its generated header (which
+// names the local provider and says "zero-LLM"). Inspect all quoted work,
+// and fail closed on unfamiliar formats, manual handoffs and new bundles.
+fn handoff_has_ml(text: &str, local_snapshot: bool) -> bool {
+    let payload = if local_snapshot {
+        text.split_once("\n## Last assistant message (excerpt)\n")
+            .map_or(text, |(_, excerpt)| excerpt)
+    } else {
+        text
+    };
+    crate::dispatch_eval::ml_isolation::marker(payload)
+}
+
 fn snapshot_covers(
     v: &crate::threads::bookmark::VerifiedBookmark,
     snapshot: Option<&crate::threads::ThreadMessage>,
@@ -530,9 +541,10 @@ pub(crate) fn recorded_ml_context(
         return Ok(true);
     }
     let (history, active) = thread.verified_history().map_err(|_| error(409, "invalid_handoff"))?;
-    if active && !crate::auto_router::is_local_provider(effective_provider)
-        && history.first().is_some_and(|m| crate::dispatch_eval::ml_isolation::marker(&m.content))
-    {
+    if active && history.first().is_some_and(|m| {
+        let local_snapshot = m.is_handoff_snapshot() && crate::auto_router::is_local_provider(effective_provider);
+        handoff_has_ml(&m.content, local_snapshot)
+    }) {
         return Ok(true);
     }
     let Some(v) = verified.as_ref().filter(|_| effective.auto_restore_enabled

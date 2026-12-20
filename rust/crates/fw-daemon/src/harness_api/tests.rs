@@ -1351,7 +1351,9 @@ fn thread_context_excludes_other_threads_metadata_and_pre_clear_while_honoring_h
             now,
         )
         .unwrap();
-    // The most recent handoff is the only restore bookmark sent across an automatic clear.
+    // Consume the manual bookmark before testing its replacement by an automatic clear.
+    let key = crate::threads::ThreadKey::parse("thr_a").unwrap();
+    store.restore_bookmark(&key, None, now).unwrap();
     let mut snapshot = store.get_thread("thr_a").unwrap();
     let mut pinned = snapshot.messages.last().unwrap().clone();
     pinned.metadata = Some(json!({"pinned":true}));

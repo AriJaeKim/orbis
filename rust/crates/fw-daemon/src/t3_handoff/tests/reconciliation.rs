@@ -339,6 +339,18 @@ fn interrupted_restricted_launch_fences_until_same_key_recovery() {
 
 #[test]
 fn restricted_refusal_releases_only_a_fresh_launch_fence() {
+    use crate::t3_chat::{DeliveryError::*, transfer};
+    let launch_error = |err| transfer::transfer_error("t3_thread_launch", err);
+    assert_eq!(launch_error(Unconfirmed), "t3_launch_unconfirmed");
+    let offline = transfer::launch(&crate::live_routes::LiveServices::new(), "p", &release().checkpoint, "test").unwrap_err();
+    assert_eq!(offline, "t3_unavailable");
+    check_launch_refusal(offline);
+    for err in [Unavailable, RuntimeChanged, NotSendable, Runtime, Interaction] {
+        check_launch_refusal(launch_error(err));
+    }
+}
+
+fn check_launch_refusal(code: &'static str) {
     for ambiguous in [false, true] {
         let dir = TempDir::new("takeover-refusal");
         let root = dir.path();
@@ -352,9 +364,9 @@ fn restricted_refusal_releases_only_a_fresh_launch_fence() {
         }
         let result = resume(root, &grant, "p", false, |_, _| {
             assert!(!send_allowed(root, "other").unwrap());
-            Err("t3_runtime_restricted")
+            Err(code)
         });
-        assert_eq!(result, Err("t3_runtime_restricted"));
+        assert_eq!(result, Err(code));
         let saved = load(root).unwrap().remove(0);
         assert_eq!(saved.pending_project.is_some(), ambiguous);
         assert_eq!(send_allowed(root, "other").unwrap(), !ambiguous);

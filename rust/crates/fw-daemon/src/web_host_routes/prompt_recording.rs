@@ -29,18 +29,18 @@ pub(super) fn record_prompt<'a>(
         core.attach(resolved, thread_id, generation, has_harness);
         // Routing may add a frozen packet or image inputs after history selection.
         // Refuse before the journal or either log can consume the restore.
-        if let Some(crate::harness_api::Pending::Projection {
-            restore_receipt: Some((_, window)), ..
-        }) = pending {
-            let (prefix, history) = crate::frozen_context::split_cli(&resolved.history);
-            let budget = crate::handoff_budget::restore_budget(
-                *window, &resolved.prompt, prefix.len() as u64, resolved.attachments.len(),
-            );
+        use crate::harness_api::Pending;
+        let window = match pending {
+            Some(Pending::Clear(plan)) => Some(plan.window_tokens),
+            Some(Pending::Projection { restore_receipt: Some((_, window)), .. }) => Some(*window),
+            _ => None,
+        };
+        if let Some(window) = window {
+            let (_, history) = crate::frozen_context::split_cli(&resolved.history);
             if !history.iter().any(|m| m.verified_handoff) {
                 return Err(error(409, "restore_unavailable"));
             }
-            cli_command_spec::trim_restore_history(&mut resolved.history, budget)
-                .map_err(|code| error(413, code))?;
+            resolved.trim_for_restore(window).map_err(|code| error(413, code))?;
         }
         if cli_arguments {
             super::cli_command_spec::check_handoff_budget(resolved)

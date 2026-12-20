@@ -147,11 +147,17 @@ fn call(live: &LiveServices, name: &str, args: Value) -> Transfer<Value> {
     let dir = live.bridge_userdata.as_deref().ok_or("t3_unavailable")?;
     let port = bridge(Some(live)).filter(|b| b.up).ok_or("t3_unavailable")?.port;
     // No CLI equivalent preserves the takeover key or confirms an archive.
-    mcp::handoff(dir, port, name, args).map_err(|err| match err {
-        super::DeliveryError::Runtime | super::DeliveryError::Interaction => "t3_runtime_restricted",
-        _ if name == "t3_thread_launch" => LAUNCH,
+    mcp::handoff(dir, port, name, args).map_err(|err| transfer_error(name, err))
+}
+
+pub(crate) fn transfer_error(name: &str, err: super::DeliveryError) -> &'static str {
+    use super::DeliveryError::*;
+    match err {
+        Runtime | Interaction => "t3_runtime_restricted",
+        Unavailable | RuntimeChanged | NotSendable if name == "t3_thread_launch" => "t3_unavailable",
+        Unconfirmed if name == "t3_thread_launch" => LAUNCH,
         _ => STOP,
-    })
+    }
 }
 
 fn state(dir: &Path, id: &str) -> Option<(bool, bool)> {

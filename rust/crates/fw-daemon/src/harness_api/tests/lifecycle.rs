@@ -673,3 +673,51 @@ fn native_restore_trims_nonempty_history_and_clamps_inflated_window() {
     assert!(!messages.iter().any(|m| m["content"].as_str().unwrap().contains("xxxx")));
     assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_some());
 }
+
+#[test]
+fn matching_clear_snapshot_checks_assistant_excerpt_without_a_binding() {
+    let dir = crate::storage::tests::TempDir::new("snapshot-excerpt");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let work = "Continue training embeddings";
+    append(&store, "assistant", work);
+    let plan = store.get_thread(ID).unwrap().plan_clear(work, Utc::now()).unwrap();
+    store.commit_auto_clear(plan).unwrap();
+    let key = ThreadKey::parse(ID).unwrap();
+    assert_ne!(store.thread_profile(&key).unwrap().bindings.ml_claude_excluded, Some(true));
+    for (target, model) in [("bonsai", DEFAULT_BONSAI_MODEL), ("claude", "claude-opus-5-5")] {
+        let input = PromptBody {
+            target: target.into(), model: model.into(), used_tokens: Some(100), ..observation()
+        };
+        let err = assemble(&store, &input).err().unwrap();
+        assert_eq!(err.status, 409);
+        assert!(String::from_utf8_lossy(&err.body).contains("ml_provider_excluded"));
+    }
+    let input = PromptBody { used_tokens: Some(100), ..observation() };
+    let turn = assemble(&store, &input).unwrap();
+    assert_eq!(turn.messages[0].content.matches(work).count(), 1);
+    assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
+}
+
+#[test]
+fn deferred_clear_cannot_be_replaced_at_the_next_threshold() {
+    let dir = crate::storage::tests::TempDir::new("deferred-clear");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    store.set_context_policy(policy()).unwrap();
+    append(&store, "assistant", "original handoff");
+    let input = PromptBody { used_tokens: Some(9500), ..observation() };
+    let mut plan = assemble(&store, &input).unwrap().clear.unwrap();
+    plan.defer_restore = true;
+    let first = store.commit_auto_clear(plan).unwrap();
+    append(&store, "assistant", "later work");
+    let next = assemble(&store, &input).unwrap();
+    assert!(next.clear.is_none());
+    assert!(next.messages[0].content.contains("original handoff"));
+    let key = ThreadKey::parse(ID).unwrap();
+    let (profile, saved) = store.load_bookmark_with_profile(&key).unwrap();
+    assert_eq!(saved.unwrap().bookmark.content_sha256, first.content_sha256);
+    assert!(profile.runtime.restored_bookmark_sha.is_none());
+    assert!(profile.runtime.last_restore_sha.is_none());
+    assert_eq!(store.get_thread(ID).unwrap().clear_events.len(), 1);
+    next.projection.unwrap().commit(&store).unwrap();
+    assert_eq!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha, Some(first.content_sha256));
+}

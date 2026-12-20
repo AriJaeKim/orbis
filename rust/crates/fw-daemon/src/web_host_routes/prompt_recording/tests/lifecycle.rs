@@ -264,6 +264,12 @@ fn recorded_30kib_handoff_reaches_loopback_but_cli_rejects_before_append() {
 
 #[test]
 fn initial_restore_checks_attachments_before_user_append_and_receipt() {
+    for fresh_clear in [false, true] {
+        check_attachment_preflight(fresh_clear);
+    }
+}
+
+fn check_attachment_preflight(fresh_clear: bool) {
     use crate::model_registry::Capabilities;
     use crate::threads::{NewThread, bookmark::ThreadBookmarkSaveRequest};
     let (root, cfg, executor) = fixture();
@@ -279,9 +285,21 @@ fn initial_restore_checks_attachments_before_user_append_and_receipt() {
     store.registry.ingest_discovered_models("codex", [(model, Capabilities {
         context_window_tokens: Some(4096), ..Default::default()
     })], now).unwrap();
-    let save: ThreadBookmarkSaveRequest =
-        serde_json::from_value(json!({"summary":"Continue testing"})).unwrap();
-    store.save_bookmark(&key, save.into(), now).unwrap();
+    if fresh_clear {
+        store.set_context_policy(ContextPolicy {
+            auto_clear_threshold_tokens: Some(4000), ..Default::default()
+        }).unwrap();
+        for content in ["history ".repeat(2100), "Continue testing".into()] {
+            store.append_message(id, NewMessage {
+                id: None, role: "assistant".into(), content, finish_reason: None, partial: false,
+            }, now).unwrap();
+        }
+    } else {
+        let save: ThreadBookmarkSaveRequest =
+            serde_json::from_value(json!({"summary":"Continue testing"})).unwrap();
+        store.save_bookmark(&key, save.into(), now).unwrap();
+    }
+    let original = store.get_thread(id).unwrap();
     let snap = Snapshot {
         status: &json!({}),
         providers: &json!({"codex":{"enabled":true,"models":[model]}}),
@@ -293,10 +311,16 @@ fn initial_restore_checks_attachments_before_user_append_and_receipt() {
     assert_eq!(response.status, 413, "{}", String::from_utf8_lossy(&response.body));
     assert!(String::from_utf8_lossy(&response.body).contains("protected_context_too_large"));
     assert!(executor.0.lock().unwrap().is_empty());
-    assert!(store.get_thread(id).unwrap().messages.is_empty());
-    assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
+    let refused = store.get_thread(id).unwrap();
+    assert_eq!(refused.messages, original.messages);
+    assert!(refused.clear_events.is_empty());
+    let (profile, bookmark) = store.load_bookmark_with_profile(&key).unwrap();
+    assert_eq!(bookmark.is_none(), fresh_clear);
+    assert!(profile.runtime.restored_bookmark_sha.is_none());
+    assert!(profile.runtime.last_restore_sha.is_none());
     body["attachments"] = json!([]);
     let retry = send(&body);
     assert_eq!(retry.status, 200, "{}", String::from_utf8_lossy(&retry.body));
+    assert_eq!(store.get_thread(id).unwrap().clear_events.len(), usize::from(fresh_clear));
     assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_some());
 }

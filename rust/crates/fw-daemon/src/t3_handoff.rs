@@ -392,7 +392,8 @@ fn resume(
         save_rows(root, rows)?;
         let r = find(rows, &c.source_node, &c.source_thread_id, c.epoch)?;
         let id = match launch(c, &key) {
-            Err(code @ "t3_runtime_restricted") if expected.pending_project.is_none() => {
+            Err(code @ ("t3_runtime_restricted" | "t3_unavailable"))
+                if expected.pending_project.is_none() => {
                 r.pending_project = None;
                 return Ok(Err(code));
             }
