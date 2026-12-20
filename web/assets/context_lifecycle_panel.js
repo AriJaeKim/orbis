@@ -66,9 +66,7 @@
     if (name) select.name = name;
     for (const item of items) {
       const [val, text] = Array.isArray(item) ? item : [item, item];
-      const opt = el("option", text);
-      opt.value = val;
-      select.append(opt);
+      const opt = el("option", text); opt.value = val; select.append(opt);
     }
     return select;
   }
@@ -84,13 +82,10 @@
     form.append(...tail);
     return form;
   }
-  const makeSection = (title, ...nodes) => {
-    const s = el("section");
-    s.append(el("strong", title), ...nodes);
-    return s;
-  };
+  const makeSection = (title, ...nodes) => { const s = el("section"); s.append(el("strong", title), ...nodes); return s; };
   const fmtPct = v => v == null ? "—" : v + "%";
   const fmtCount = v => v == null ? "—" : String(v);
+  const isObj = v => Boolean(v && typeof v === "object" && !Array.isArray(v));
   const splitList = raw => String(raw || "").split(/\r?\n|,/).map(s => s.trim()).filter(Boolean);
   const readTri = sel => sel.value === "true" ? true : sel.value === "false" ? false : null;
   const setTri = (sel, v) => { sel.value = v === true ? "true" : v === false ? "false" : ""; };
@@ -252,6 +247,9 @@
       const targetKey = current.key; profileError.hidden = true;
       try {
         const saved = await request(v1Route("patchThreadsIdProfile", targetKey), "PATCH", {overrides});
+        if (!saved || saved.thread_key !== targetKey || !isObj(saved.overrides) || !isObj(saved.effective_policy)) {
+          throw new Error("Invalid daemon profile response");
+        }
         dirtyProfile.clear();
         if (recovering) { await loadAll({reset: true, fromForm: true}); return prefix + targetKey; }
         renderProfile(saved); await refreshHealth(saved);
@@ -448,7 +446,7 @@
         next_step: bookmarkNext.value.trim() || null,
       });
       const bm = saved?.bookmark, rawSha = saved?.content_sha256 || bm?.content_sha256;
-      if (!bm || typeof bm !== "object" || Array.isArray(bm) || saved.thread_key !== current.key || typeof rawSha !== "string" || !rawSha.trim()) {
+      if (!isObj(bm) || saved.thread_key !== current.key || typeof rawSha !== "string" || !rawSha.trim()) {
         throw new Error("Invalid daemon bookmark response");
       }
       clearRestorePrompt();
@@ -464,11 +462,12 @@
       const expectedLast = clearLastMsg.value.trim(), handoff = clearHandoff.value.trim(), targetKey = current.key;
       if (!expectedLast || !handoff) throw new Error("Expected last message ID and handoff summary are required");
       if (!host.confirm("Clear native thread " + targetKey + " and keep only the handoff summary?")) return "Clear canceled";
-      await request(v1Route("postThreadsIdClear", current.nativeId), "POST", {
+      const cleared = await request(v1Route("postThreadsIdClear", current.nativeId), "POST", {
         expected_last_message_id: expectedLast, handoff_summary: handoff,
       });
-      dirty.clear = false;
-      await loadAll({reset: true, fromForm: true});
+      if (!isObj(cleared?.thread) || cleared.thread.id !== current.nativeId) throw new Error("Invalid daemon clear response");
+      clearLastMsg.value = clearHandoff.value = ""; dirty.clear = false;
+      await loadAll({reset: false, fromForm: true});
       return "Cleared " + targetKey;
     });
     onSubmit(restoreForm, async () => {
@@ -477,16 +476,16 @@
       let bundle;
       try { bundle = await request(v1Route("postThreadsIdRestore", current.key), "POST", sha ? {expected_sha256: sha} : {}); }
       catch (err) { clearRestorePrompt(); throw err; }
-      dirty.restore = false;
-      if (bundle.bookmark || latestBookmark?.bookmark) {
-        const nextSha = bundle.content_sha256 || bundle.bookmark?.content_sha256 || "";
-        const base = nextSha && nextSha === (latestBookmark?.content_sha256 || latestBookmark?.bookmark?.content_sha256)
-          ? latestBookmark : {};
-        renderBookmark({...base, ...bundle, bookmark: bundle.bookmark || latestBookmark?.bookmark,
-          restore_state: {needs_restore: false}});
+      const bm = bundle?.bookmark, nextSha = bundle?.content_sha256 || bm?.content_sha256;
+      if (!isObj(bm) || bundle.thread_key !== current.key || typeof nextSha !== "string" || !nextSha.trim()
+          || typeof bundle.restore_prompt !== "string" || !bundle.restore_prompt.trim()) {
+        clearRestorePrompt(); throw new Error("Invalid daemon restore response");
       }
-      restorePromptBox.textContent = bundle.restore_prompt || "";
-      copyPromptBtn.disabled = !restorePromptBox.textContent;
+      dirty.restore = false;
+      const base = nextSha === (latestBookmark?.content_sha256 || latestBookmark?.bookmark?.content_sha256) ? latestBookmark : {};
+      renderBookmark({...base, ...bundle, bookmark: bm, restore_state: {needs_restore: false}});
+      restorePromptBox.textContent = bundle.restore_prompt;
+      copyPromptBtn.disabled = false;
       await refreshHealth();
       return "Restored bookmark for " + current.key;
     });

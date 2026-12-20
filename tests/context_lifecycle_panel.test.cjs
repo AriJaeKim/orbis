@@ -220,7 +220,10 @@ test("surfaces 409 invalid_effective_policy on profile save and confirms native 
     }
     if (path.endsWith("/restore") && method === "POST") {
       assert.deepEqual({...body}, {expected_sha256: "sha999"});
-      return {restore_prompt: "RESUME FROM BOOKMARK sha999"};
+      return {
+        ...baseBookmark("orbis:thr-1", "sha999"),
+        restore_prompt: "RESUME FROM BOOKMARK sha999",
+      };
     }
     throw new Error("Unexpected: " + method + " " + path);
   }, {activeThreadId: "orbis:thr-1", confirmResult: true});
@@ -307,7 +310,9 @@ test("clears restore prompt and disables mutation controls on thread switch and 
     if (path.endsWith("/profile")) return baseProfile(path.includes("thr-2") ? "orbis:thr-2" : "orbis:thr-1");
     if (path.endsWith("/health")) return baseHealth(path.includes("thr-2") ? "orbis:thr-2" : "orbis:thr-1", {pct: 35});
     if (path.endsWith("/bookmark")) return baseBookmark(path.includes("thr-2") ? "orbis:thr-2" : "orbis:thr-1", "sha-ok");
-    if (path.endsWith("/restore") && method === "POST") return {restore_prompt: "SECRET THREAD 1 RESTORE PROMPT"};
+    if (path.endsWith("/restore") && method === "POST") {
+      return {...baseBookmark("orbis:thr-1", "sha-ok"), restore_prompt: "SECRET THREAD 1 RESTORE PROMPT"};
+    }
     throw new Error("Unexpected: " + method + " " + path);
   }, {activeThreadId: "orbis:thr-1"});
   await panel.refresh();
@@ -401,7 +406,7 @@ test("invalidates previous thread state and disables controls before throwing on
     if (path.endsWith("/profile")) return baseProfile("orbis:thr-1");
     if (path.endsWith("/health")) return baseHealth("orbis:thr-1", {pct: 30});
     if (path.endsWith("/bookmark")) return baseBookmark("orbis:thr-1", "sha-1");
-    if (path.endsWith("/restore") && method === "POST") return {restore_prompt: "PREVIOUS PROMPT"};
+    if (path.endsWith("/restore") && method === "POST") return {...baseBookmark("orbis:thr-1", "sha-1"), restore_prompt: "PREVIOUS PROMPT"};
     throw new Error("Unexpected: " + method + " " + path);
   }, {activeThreadId: "orbis:thr-1"});
   await panel.refresh();
@@ -440,7 +445,9 @@ test("saving bookmark without restore_state clears old restore prompt and displa
     if (path.endsWith("/profile")) return baseProfile("orbis:thr-bm");
     if (path.endsWith("/health")) return baseHealth("orbis:thr-bm", {pct: 55});
     if (path.endsWith("/bookmark") && method === "GET") return baseBookmark("orbis:thr-bm", "oldsha000001");
-    if (path.endsWith("/restore") && method === "POST") return {restore_prompt: "STALE RESTORE PROMPT"};
+    if (path.endsWith("/restore") && method === "POST") {
+      return {...baseBookmark("orbis:thr-bm", "oldsha000001"), restore_prompt: "STALE RESTORE PROMPT"};
+    }
     if (path.endsWith("/bookmark") && method === "POST") {
       // Exact ThreadBookmarkSaveResponse shape (omits restore_state)
       return {
@@ -825,34 +832,59 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   assert.equal(raced.findAll(n => n.name === "thread_key")[0].value, unsupported);
   assert.equal(raced.findAll(n => n.textContent === "Reset overrides")[0].disabled, true);
 
-  // Malformed bookmark POST response ({}) must fail and keep draft intact
+  // Malformed POST/PATCH envelopes must fail closed without mutating drafts or reporting success
+  let clearRes = {schema_version: 1, thread: {id: "thr-wrong"}}, restoreRes = {}, patchRes = {};
   const bmPanel = await openPanel((path, method) => {
+    if (path.endsWith("/profile") && method === "PATCH") return patchRes;
     if (path.endsWith("/profile")) return baseProfile("orbis:thr-a");
     if (path.endsWith("/health")) return baseHealth("orbis:thr-a", {pct: 30});
     if (path.endsWith("/bookmark") && method === "GET") return baseBookmark("orbis:thr-a", "sha-a");
     if (path.endsWith("/bookmark") && method === "POST") return {};
-    if (path.endsWith("/clear") && method === "POST") return {cleared: true};
+    if (path.endsWith("/clear") && method === "POST") return clearRes;
+    if (path.endsWith("/restore") && method === "POST") return restoreRes;
     if (path.includes("thr-b/profile")) return baseProfile("orbis:thr-b");
     if (path.includes("thr-b/health")) return baseHealth("orbis:thr-b", {pct: 10});
     if (path.includes("thr-b/bookmark")) return baseBookmark("orbis:thr-b", "sha-b");
     throw new Error("Unexpected: " + method + " " + path);
   }, {activeThreadId: "orbis:thr-a"});
   await bmPanel.refresh();
+  const compactInp = bmPanel.findAll(n => n.name === "auto_compact_threshold_pct")[0];
+  compactInp.value = "81"; compactInp.listeners.input();
+  bmPanel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.match(bmPanel.status(), /Invalid daemon profile response/);
+  assert.equal(compactInp.value, "81");
   const bmSummary = findAll(bmPanel.forms[3], n => n.tag === "textarea")[0];
-  bmSummary.value = "Keep this bookmark draft";
+  bmSummary.value = "Keep this bookmark draft"; bmSummary.listeners.input();
   bmPanel.forms[3].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r));
   assert.equal(bmSummary.value, "Keep this bookmark draft");
   assert.match(bmPanel.status(), /Invalid daemon bookmark response/);
+  bmPanel.forms[5].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.match(bmPanel.status(), /Invalid daemon restore response/);
+  assert.equal(bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
+  restoreRes = {...baseBookmark("orbis:thr-wrong", "sha-a"), restore_prompt: "WRONG THREAD PROMPT"};
+  bmPanel.forms[5].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.match(bmPanel.status(), /Invalid daemon restore response/);
+  assert.equal(bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
 
-  // Post-clear reload stays on cleared thread even if active chat switched to unsupported %3A child mid-flight
-  bmPanel.window.__fwActiveChatThreadId = unsupported;
+  // Wrong-thread clear response fails; valid clear preserves unrelated profile & bookmark drafts
   const [lastMsgInp, handoffInp] = findAll(bmPanel.forms[4], n => n.tag === "input" || n.tag === "textarea");
   lastMsgInp.value = "m-7"; handoffInp.value = "Done";
   bmPanel.forms[4].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r));
+  assert.match(bmPanel.status(), /Invalid daemon clear response/);
+  clearRes = {schema_version: 1, thread: {id: "thr-a"}};
+  bmPanel.window.__fwActiveChatThreadId = unsupported;
+  bmPanel.forms[4].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
   assert.equal(bmPanel.status(), "Cleared orbis:thr-a");
   assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-a");
+  assert.equal(compactInp.value, "81", "unrelated dirty profile edit must survive native clear");
+  assert.equal(bmSummary.value, "Keep this bookmark draft", "unrelated bookmark draft must survive native clear");
+  assert.equal(lastMsgInp.value, ""); assert.equal(handoffInp.value, "");
 
   // Explicit Load thread syncs lastActiveId so next Refresh does not clobber the manually loaded thread
   bmPanel.window.__fwActiveChatThreadId = "orbis:thr-c";
