@@ -108,9 +108,10 @@
         try { from = origin(decodeURIComponent(win.location.hash.slice(FROM.length))); } catch (_) {}
         win.history.replaceState(win.history.state, "", win.location.pathname + win.location.search);
         // Login reloads the page. Keep the return action in this tab only.
-        if (from && from !== current) {
-          try { win.sessionStorage.setItem(RETURN_ORIGIN, from); } catch (_) {}
-        }
+        let saved;
+        try { saved = origin(win.localStorage.getItem(serverKey)); } catch (_) {}
+        if (!from || from === current || (!linked.includes(from) && from !== saved)) return;
+        try { win.sessionStorage.setItem(RETURN_ORIGIN, from); } catch (_) {}
       } else {
         try { from = origin(win.sessionStorage.getItem(RETURN_ORIGIN)); } catch (_) {}
       }

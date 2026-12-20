@@ -91,6 +91,7 @@ test("daemon_draining skips invalid destinations, suppresses duplicate hops and 
 test("switch back requires a fresh 200, clears the fragment and uses a clean URL", async () => {
   let status = 503;
   const c = client(other + "/#orbis-from=" + encodeURIComponent(primary), async () => ({ status }));
+  c.storage.set(connect.SERVER_URL_KEY, primary);
   c.flow.start();
   assert.equal(c.win.location.hash, "");
   const bar = c.doc.getElementById("fwPeerSwitch");
@@ -106,8 +107,18 @@ test("switch back requires a fresh 200, clears the fragment and uses a clean URL
   assert.equal(bar.hidden, true);
 });
 
+test("an unknown HTTPS origin cannot create or persist a switch-back action", () => {
+  const c = client(other + "/#orbis-from=" + encodeURIComponent("https://unknown.example.com"));
+  c.storage.set(connect.SERVER_URL_KEY, primary);
+  c.flow.start();
+  assert.equal(c.win.location.hash, "");
+  assert.equal(c.doc.getElementById("fwPeerSwitch"), undefined);
+  assert.equal(c.storage.has("fw_return_origin_v1"), false);
+});
+
 test("return action survives the login reload until dismissed", () => {
   const c = client(other + "/#orbis-from=" + encodeURIComponent(primary));
+  c.flow.remember([{ node_id: "desk.example.ts.net", port: 8444 }]);
   c.flow.start();
   const afterLogin = client(other);
   afterLogin.win.sessionStorage = c.win.sessionStorage;

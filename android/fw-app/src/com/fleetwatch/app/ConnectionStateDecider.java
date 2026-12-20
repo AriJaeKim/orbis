@@ -82,6 +82,18 @@ final class ConnectionStateDecider {
         return generation == probeGeneration;
     }
 
+    // UI thread only. A health response does not prove the page can load.
+    private final java.util.List<String> failedOrigins = new java.util.ArrayList<>();
+
+    boolean canFailOverTo(String candidate) {
+        return failedOrigins.size() < ServerHistory.MAX_RECENT_URLS
+                && failedOrigins.stream().noneMatch(url -> ApkUpdateVerifier.isSameOrigin(url, candidate));
+    }
+
+    void recordFailover(String departed) {
+        if (canFailOverTo(departed)) failedOrigins.add(departed);
+    }
+
     private boolean probing;
 
     long beginProbe() {
@@ -140,6 +152,7 @@ final class ConnectionStateDecider {
         boolean clearOverlay = navigationId == currentNavigationId && navigationId > failedNavigationId
                 && transportAllowed && ApkUpdateVerifier.isSameOrigin(server, startedUrl)
                 && ApkUpdateVerifier.isSameOrigin(server, url) && url.equals(currentUrl);
+        if (clearOverlay) failedOrigins.clear();
         return new PageFinish(PhoneSettingsBridge.isAllowed(server, url, currentUrl, transportAllowed),
                 BubblePage.isDocument(server, url), clearOverlay);
     }

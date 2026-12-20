@@ -142,7 +142,8 @@ public final class MainActivity extends Activity {
     private boolean pendingBubbleSettings;
     private View errorOverlay;
     private TextView errorTitle;
-    private TextView failoverBanner;
+    private LinearLayout failoverBanner;
+    private TextView failoverLabel;
     private final java.util.concurrent.ExecutorService healthWorker =
             Executors.newSingleThreadExecutor(task -> new Thread(task, "orbis-health"));
     private final Handler healthHandler = new Handler(Looper.getMainLooper());
@@ -197,9 +198,33 @@ public final class MainActivity extends Activity {
         webView = new WebView(this);
         webView.setBackgroundColor(CANVAS_BG_COLOR);
         configureWebView(webView);
-        root.addView(webView, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT));
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        failoverBanner = new LinearLayout(this);
+        failoverBanner.setBackgroundColor(CARD_BG_COLOR);
+        failoverBanner.setGravity(Gravity.CENTER_VERTICAL);
+        failoverLabel = cardText("", BODY_TEXT_SP, ACCENT);
+        failoverLabel.setMinHeight(dp(ACTION_MIN_HEIGHT_DP));
+        failoverLabel.setGravity(Gravity.CENTER);
+        failoverLabel.setOnClickListener(v -> probeServers(true, false));
+        failoverBanner.addView(failoverLabel, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        android.widget.Button dismiss = new android.widget.Button(this);
+        dismiss.setText("× Dismiss");
+        dismiss.setContentDescription("Dismiss and stay on this server");
+        dismiss.setMinHeight(dp(ACTION_MIN_HEIGHT_DP));
+        dismiss.setOnClickListener(v -> {
+            connectionState.cancelProbe();
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove(KEY_PRIMARY).apply();
+            showFailoverBanner();
+        });
+        failoverBanner.addView(dismiss);
+        content.addView(failoverBanner, LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        content.addView(webView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+        root.addView(content);
+        showFailoverBanner();
 
         errorOverlay = buildErrorOverlay();
         errorOverlay.setVisibility(View.GONE);
@@ -213,14 +238,6 @@ public final class MainActivity extends Activity {
         progress.setVisibility(View.GONE);
         root.addView(progress, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, dp(PROGRESS_HEIGHT_DP), Gravity.TOP));
-        failoverBanner = cardText("", BODY_TEXT_SP, ACCENT);
-        failoverBanner.setBackgroundColor(CARD_BG_COLOR);
-        failoverBanner.setMinHeight(dp(ACTION_MIN_HEIGHT_DP));
-        failoverBanner.setGravity(Gravity.CENTER);
-        failoverBanner.setOnClickListener(v -> probeServers(true, false));
-        root.addView(failoverBanner, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP));
-        showFailoverBanner();
         setContentView(root);
         updatePictureInPictureParams();
         loadSavedUrl();
@@ -479,7 +496,7 @@ public final class MainActivity extends Activity {
                     if (error != null && ConnectionStateDecider.transportFailure(error.getErrorCode())
                             && ApkUpdateVerifier.isSameOrigin(
                                     savedUrl(MainActivity.this), request.getUrl().toString())) {
-                        probeServers(false, true);
+                        probeServers(false, false);
                     }
                     showOfflineError(error != null ? error.getErrorCode() : 0, false,
                             request.getUrl(), error != null ? error.getDescription() : "Connection failed");
@@ -1326,7 +1343,7 @@ public final class MainActivity extends Activity {
         String primary = primaryServer();
         failoverBanner.setVisibility(primary.isEmpty() ? View.GONE : View.VISIBLE);
         if (primary.isEmpty()) return;
-        failoverBanner.setText("Switched to " + Uri.parse(savedUrl(this)).getAuthority()
+        failoverLabel.setText("Switched to " + Uri.parse(savedUrl(this)).getAuthority()
                 + "   Switch back to " + Uri.parse(primary).getAuthority());
     }
 
@@ -1366,6 +1383,10 @@ public final class MainActivity extends Activity {
         String primary = primaryServer();
         if (history.current.isEmpty() || isDestroyed() || isFinishing()
                 || (switchBack ? primary.isEmpty() : certificateFailure || history.recent.isEmpty())) return;
+        if (!switchBack) {
+            history.recent.removeIf(url -> !connectionState.canFailOverTo(url));
+            if (history.recent.isEmpty()) return;
+        }
         if (switchBack || disconnected) connectionState.cancelProbe();
         long generation = connectionState.beginProbe();
         if (generation < 0) return;
@@ -1386,6 +1407,7 @@ public final class MainActivity extends Activity {
                     if (switchBack) Toast.makeText(this, "Primary still offline", Toast.LENGTH_SHORT).show();
                     return;
                 }
+                if (!switchBack) connectionState.recordFailover(history.current);
                 String original = primary.isEmpty() ? history.current : primary;
                 persistServer(selected, ApkUpdateVerifier.isSameOrigin(original, selected) ? "" : original);
                 loadSavedUrl();

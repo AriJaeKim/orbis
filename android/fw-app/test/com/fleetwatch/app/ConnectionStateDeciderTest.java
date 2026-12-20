@@ -17,7 +17,34 @@ public final class ConnectionStateDeciderTest {
         redirectedPageStillGetsTrustedFeatures();
         doubleBackExitWindow();
         staleProbesCannotChangeServers();
-        System.out.println("PASS: 11 tests, " + assertions + " assertions");
+        failedOriginsStayExcludedUntilSuccess();
+        automaticHopsAreBounded();
+        System.out.println("PASS: 13 tests, " + assertions + " assertions");
+    }
+
+    private static void failedOriginsStayExcludedUntilSuccess() {
+        ConnectionStateDecider state = new ConnectionStateDecider();
+        state.recordFailover(SERVER);
+        String peer = "https://peer.example.com";
+        long failed = state.onNavigationStarted();
+        state.onMainFrameFailure(failed, ConnectionStateDecider.Action.RETRY_CONNECTION);
+        equal(false, state.onPageFinished(failed, peer, peer, peer, peer, true).clearOverlay);
+        equal(false, state.canFailOverTo(SERVER + "/"));
+        equal(true, state.canFailOverTo("https://third.example.com"));
+        long retry = state.onNavigationStarted();
+        equal(false, state.onPageFinished(failed, peer, peer, peer, peer, true).clearOverlay);
+        equal(false, state.canFailOverTo(SERVER));
+        equal(true, state.onPageFinished(retry, peer, peer, peer, peer, true).clearOverlay);
+        equal(true, state.canFailOverTo(SERVER));
+    }
+
+    private static void automaticHopsAreBounded() {
+        ConnectionStateDecider state = new ConnectionStateDecider();
+        for (int i = 0; i < ServerHistory.MAX_RECENT_URLS; i++) {
+            state.recordFailover("https://peer" + i + ".example.com");
+            state.onNavigationStarted();
+        }
+        equal(false, state.canFailOverTo(SERVER));
     }
 
     private static void staleProbesCannotChangeServers() {
