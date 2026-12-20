@@ -77502,10 +77502,20 @@ function openServerOrigin(raw) {
     });
   }
 
+  async function hookRoutes() {
+    try {
+      return (await import("./assets/generated/v1-routes.js")).V1_ROUTES;
+    } catch {
+      if (hookHealthStatus) hookHealthStatus.textContent = "Could not load hook routes. Reload and try again.";
+      renderHookHealthLines([]);
+      return null;
+    }
+  }
+
   function hookHealthLines(report) {
     const lines = [];
     (Array.isArray(report?.clients) ? report.clients : []).forEach((c) => {
-      lines.push(c.client + " (" + c.scope + "): " + c.status + ", " + c.findings + " finding(s) in " + c.file);
+      lines.push(c.client + " (" + c.scope + "): " + c.status + ", " + c.findings + " finding(s) in " + c.file + (c.error ? " - " + c.error : ""));
     });
     (Array.isArray(report?.findings) ? report.findings : []).forEach((f) => {
       lines.push(f.issue + ": " + f.path + (f.repair_target ? " -> " + f.repair_target : " (no canonical copy)"));
@@ -77515,7 +77525,8 @@ function openServerOrigin(raw) {
 
   async function checkHookHealth() {
     if (hookHealthStatus) hookHealthStatus.textContent = "Checking...";
-    const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
+    const V1_ROUTES = await hookRoutes();
+    if (!V1_ROUTES) return;
     const res = await apiJson(V1_ROUTES.getHooksHealth);
     if (!res.ok || !res.data || typeof res.data !== "object") {
       if (hookHealthStatus) hookHealthStatus.textContent = "Health check failed (HTTP " + res.status + ")";
@@ -77532,7 +77543,8 @@ function openServerOrigin(raw) {
   async function repairHooks(apply) {
     if (apply && !window.confirm("Rewrite broken hook targets? Each changed file gets a timestamped .bak backup.")) return;
     if (hookHealthStatus) hookHealthStatus.textContent = apply ? "Repairing..." : "Previewing repair...";
-    const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
+    const V1_ROUTES = await hookRoutes();
+    if (!V1_ROUTES) return;
     const res = await apiJson(V1_ROUTES.postHooksRepair, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -77547,10 +77559,11 @@ function openServerOrigin(raw) {
     const lines = [];
     (d.changes || []).forEach((c) => lines.push((d.applied ? "rewrote " : "would rewrite ") + c.from + " -> " + c.to));
     (d.unrepairable || []).forEach((u) => lines.push("cannot repair " + u.path + ": " + u.reason));
+    (d.errors || []).forEach((e) => lines.push("failed " + e.file + ": " + e.error));
     (d.backups || []).forEach((b) => lines.push("backup " + b));
     if (hookHealthStatus) {
       hookHealthStatus.textContent = (d.applied ? "Applied: " : "Dry run: ") + (d.changes || []).length
-        + " change(s), " + (d.unrepairable || []).length + " unrepairable; health now " + (d.health?.status || "unknown");
+        + " change(s), " + (d.unrepairable || []).length + " unrepairable, " + (d.errors || []).length + " errors, health now " + (d.health?.status || "unknown");
     }
     renderHookHealthLines(lines.concat(hookHealthLines(d.health)));
   }

@@ -98,6 +98,20 @@ class ContractTests(unittest.TestCase):
             [*COMMAND, "--features", "serde_json/preserve_order", "--", "--stdout"], cwd=ROOT)
         self.assertEqual(self.generated, generated)
 
+    def test_hook_health_and_optional_repair_body(self):
+        health = self.paths["/v1/hooks/health"]["get"]
+        repair = self.paths["/v1/hooks/repair"]["post"]
+        self.assertFalse(repair["requestBody"]["required"])
+        for part, name in [(health["responses"]["2XX"], "HealthReport"),
+                           (repair["requestBody"], "HookRepairRequest"),
+                           (repair["responses"]["2XX"], "RepairReport")]:
+            self.assertEqual(part["content"]["application/json"]["schema"]["$ref"],
+                             "#/components/schemas/" + name)
+        request = self.schemas["HookRepairRequest"]
+        self.assertFalse(request["additionalProperties"])
+        self.assertFalse(request["properties"]["apply"]["default"])
+        self.assertIn("errors", self.schemas["RepairReport"]["required"])
+
     def test_operation_metadata(self):
         for path, operations in self.paths.items():
             for verb, operation in operations.items():

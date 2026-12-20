@@ -14,10 +14,10 @@ const HELP: &str = concat!(
     "       fleet-watch hooks repair [--dry-run | --apply] [--skill-dir DIR] [--host-home DIR] [--t3-providers-dir DIR]\n",
     "Defaults to usage_hook. Registers every event the module and client support.\n",
     "Guards read <skill-dir>/hooks-config.json; legacy hooks.json registrations are migrated.\n",
-    "Skill dirs inside ephemeral worktrees are refused; adapters belong in <skill-dir>/hooks/.\n",
+    "Skill dirs inside ephemeral worktrees are refused; adapters belong in <skill-dir>/hooks-pack/adapters/.\n",
     "doctor exits 1 when a registered hook (Claude, Codex, Antigravity, T3 Antigravity homes) points at a missing file\n",
-    "or into an ephemeral worktree; adapters outside <skill-dir>/hooks/ are listed as advisories.\n",
-    "repair rewrites those targets to <skill-dir>/hooks/<name> or <skill-dir>/bin/fw-hook-shim[.exe]; dry run by default,\n",
+    "or into an ephemeral worktree; adapters outside <skill-dir>/hooks-pack/adapters/ are listed as advisories.\n",
+    "repair rewrites those targets to the installed adapter or feature tool or <skill-dir>/bin/fw-hook-shim[.exe]; dry run by default,\n",
     "--apply writes <file>.bak-<UTC stamp> first and keeps every other hook.\n",
     "Install fw-hook-shim on PATH before enabling."
 );

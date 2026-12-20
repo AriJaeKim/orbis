@@ -67,16 +67,20 @@ fn antigravity_groups(interp: &Path, adapter: &Path, config: &Path) -> Value {
 impl HookFixture {
     /// Build the fixture under a fresh `<temp>/<tag>-<pid>` directory.
     pub fn new(tag: &str) -> Self {
-        let home = std::env::temp_dir().join(format!("{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let home = std::env::temp_dir().join(format!("{tag}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
         let skill = home.join(".fleet-watch");
         let interp = home.join("python").join("python.exe");
         let config = skill.join("hooks-config.json");
         for path in [&interp, &config] {
             touch(path);
         }
-        for name in ["antigravity.py", "codex.py", "feature_lane.py"] {
-            touch(&skill.join("hooks").join(name));
+        for name in ["antigravity.py", "claude_code.py", "codex.py", "codex_t3.py"] {
+            touch(&skill.join("hooks-pack/adapters").join(name));
+        }
+        for name in ["feature_lane.py", "feature_native_receipt.py"] {
+            touch(&skill.join("feature-lane-runtime/tools").join(name));
         }
         touch(&skill.join("bin").join("fw-hook-shim.exe"));
         let adapters = home.join("cuw-wt").join("install-main").join("hooks-pack").join("adapters");

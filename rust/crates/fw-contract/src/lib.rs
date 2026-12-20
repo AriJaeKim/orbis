@@ -4,6 +4,7 @@
 
 pub mod delegation_contract;
 pub mod dispatch;
+pub mod hook_health;
 pub mod operations;
 pub mod pairing;
 pub mod payload;

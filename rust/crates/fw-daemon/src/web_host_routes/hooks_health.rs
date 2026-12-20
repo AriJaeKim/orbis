@@ -12,12 +12,7 @@ use std::sync::Mutex;
 /// Serialises applies so two requests never interleave backup and write.
 static REPAIR_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RepairRequest {
-    #[serde(default)]
-    apply: bool,
-}
+use fw_contract::hook_health::HookRepairRequest as RepairRequest;
 
 /// Where hook files live. `var` resolves `CLAUDE_CONFIG_DIR` / `CODEX_HOME`.
 pub(crate) struct HookHosts<'a> {

@@ -5,7 +5,7 @@
 //! registered command targets a `missing` path or an `ephemeral_worktree`, naming the
 //! client, file, event and path. `repair` defaults to a dry run; `--apply` backs up
 //! each changed file to `<file>.bak-<UTC stamp>` and replaces it atomically, rewriting
-//! only dead or ephemeral targets to their copies under `<skill-dir>/hooks/` or
+//! only dead or ephemeral targets to their copies under `<skill-dir>/hooks-pack/adapters/ or feature-lane-runtime/tools/` or
 //! `<skill-dir>/bin/fw-hook-shim[.exe]`.
 
 use crate::hooks::{option_value, BoxResult};
@@ -98,14 +98,15 @@ fn repair_report(o: &Options) -> BoxResult<Value> {
     let report = repair_hooks(&files, &o.skill, home.as_deref(), o.apply, &stamp)?;
     let mut value = serde_json::to_value(&report)?;
     // Dry run: ok when everything found can be fixed. Apply: ok when health is clean.
-    let ok = if o.apply { report.health.ok } else { report.unrepairable.is_empty() };
+    let ok = report.errors.is_empty() && report.health.clients.iter().all(|c| c.error.is_none())
+        && if o.apply { report.health.ok } else { report.unrepairable.is_empty() };
     value["ok"] = json!(ok);
     value["mode"] = json!(if o.apply { "apply" } else { "dry_run" });
     Ok(value)
 }
 
 #[cfg(test)]
-#[path = "../../fw-hooks/src/doctor_fixture.rs"]
+#[path = "../../fw-hooks/src/tests/doctor_fixture.rs"]
 #[allow(dead_code)]
 mod doctor_fixture;
 
@@ -166,6 +167,16 @@ mod tests {
         assert_eq!(clean.exit_code, EXIT_OK, "{}", clean.stdout);
         let codex = std::fs::read_to_string(&fx.codex_file).unwrap();
         assert!(codex.contains(&serde_json::to_string(&fx.user_command).unwrap()), "user hook preserved");
+        fx.cleanup();
+    }
+
+    #[test]
+    fn malformed_config_fails_repair_preview() {
+        let fx = HookFixture::new("fw-cli-doctor-invalid");
+        std::fs::write(&fx.codex_file, b"{").unwrap();
+        let out = run_repair(&args(&fx, &["--dry-run"]), "help");
+        assert_eq!(out.exit_code, EXIT_ERROR);
+        assert!(out.stdout.contains("invalid JSON"));
         fx.cleanup();
     }
 

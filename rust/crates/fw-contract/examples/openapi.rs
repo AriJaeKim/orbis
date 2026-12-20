@@ -4,7 +4,7 @@
 
 use fw_contract::{
     AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
-    operations::*, pairing::*, payload::*, project_memory::*, settings::*, turn_events::*, turn_settlement::*,
+    hook_health::*, operations::*, pairing::*, payload::*, project_memory::*, settings::*, turn_events::*, turn_settlement::*,
     work::*,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
@@ -38,6 +38,11 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
     let read = |response| (None, Some(response));
     let write = |request, response| (Some(request), Some(response));
     match (route.method, route.path) {
+        ("GET", "/v1/hooks/health") => read(content::<HealthReport>(schemas)),
+        ("POST", "/v1/hooks/repair") => write(
+            content::<HookRepairRequest>(schemas),
+            content::<RepairReport>(schemas),
+        ),
         ("GET", "/v1/rag/threads/search") => read(content::<ThreadRagSearchResult>(schemas)),
         ("POST", "/v1/rag/threads/search") => write(
             content::<ThreadRagQuery>(schemas),
@@ -250,7 +255,7 @@ fn main() {
             _ => {}
         }
         if let Some(request) = request {
-            let required = route.path != "/v1/schedules/{id}/run";
+            let required = !matches!(route.path, "/v1/schedules/{id}/run" | "/v1/hooks/repair");
             operation.insert(
                 "requestBody",
                 json!({"required": required, "content": request}),

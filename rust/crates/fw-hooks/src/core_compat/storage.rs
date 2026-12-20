@@ -500,7 +500,7 @@ pub(crate) fn is_windows_device_path(path: &Path) -> bool {
     false
 }
 
-fn path_eq_for_root(a: &Path, b: &Path) -> bool {
+pub(crate) fn path_eq_for_root(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
         a.to_string_lossy()
@@ -513,7 +513,7 @@ fn path_eq_for_root(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn safe_under_root(path: &Path, root: &Path) -> bool {
+pub(crate) fn safe_under_root(path: &Path, root: &Path) -> bool {
     let mut cur: Option<&Path> = Some(path);
     while let Some(part) = cur {
         let is_root = path_eq_for_root(part, root);
@@ -900,6 +900,9 @@ fn validate_component(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+#[path = "verified_replace.rs"]
+mod verified_replace;
+
 /// Handle-pinned verified directory matching `gate_storage.py` + `gate_storage_windows.py`.
 /// Refuses reparse points/symlinks on the directory itself and hardlinked/redirected leaves.
 #[derive(Debug)]
@@ -1210,7 +1213,7 @@ mod win_gate {
         Ok(((info.dwVolumeSerialNumber, index), size))
     }
 
-    fn open_at(
+    pub(super) fn open_at(
         parent: HANDLE,
         name: &str,
         access: u32,
@@ -1410,7 +1413,7 @@ mod win_gate {
         Ok((buf, total))
     }
 
-    fn replace(dir: HANDLE, handle: HANDLE, destination: &str) -> io::Result<()> {
+    pub(super) fn replace(dir: HANDLE, handle: HANDLE, destination: &str) -> io::Result<()> {
         let (buf, total) = build_rename_buffer(dir, destination)?;
         let mut iosb = IoStatusBlock {
             status: 0,

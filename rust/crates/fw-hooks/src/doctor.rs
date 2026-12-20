@@ -9,15 +9,17 @@
 //! * `missing` — the path does not exist (finding; the client is `broken`);
 //! * `ephemeral_worktree` — the path sits in a `*-wt` folder or linked git worktree
 //!   (finding; the client is at least `degraded`);
-//! * `outside_canonical` — a script adapter outside `<skill-dir>/hooks/` (advisory only:
+//! * `outside_canonical` — a script adapter outside `the deployed adapter and tool directories` (advisory only:
 //!   user hooks may live anywhere, so it never fails the doctor).
 //!
-//! Inspection is read-only. [`repair_hooks`] lives in [`crate::doctor_repair`].
+//! Inspection is read-only. [`crate::doctor_repair::repair_hooks`] lives in [`crate::doctor_repair`].
 #![forbid(unsafe_code)]
 
-use crate::registry::{self, Client, SHIM_BINARY, STATUS_LINE};
-use serde::Serialize;
+use crate::registry::{self, Client, STATUS_LINE};
+use crate::core_compat::{json::{parse_strict, JsonLimits}, storage::{self, ReadState}};
 use serde_json::Value;
+#[path = "doctor_paths.rs"]
+pub(crate) mod paths;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -40,15 +42,7 @@ const T3_HOOK_FILES: [&str; 3] = [
     "antigravity-acp/hooks.json",
 ];
 
-/// Where a client hook file was found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Scope {
-    /// The user's own client home (`~/.claude`, `~/.codex`, `~/.gemini/config`).
-    Host,
-    /// An isolated T3 Antigravity provider home.
-    T3Provider,
-}
+pub use fw_contract::hook_health::{ClientHealth, CommandLoc, Finding, Health, HealthReport, Issue, Scope};
 
 /// One client hook file to inspect.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,78 +50,7 @@ pub struct HookFile {
     pub client: Client,
     pub scope: Scope,
     pub path: PathBuf,
-}
-
-/// Why a registered command path is unhealthy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Issue {
-    EphemeralWorktree,
-    OutsideCanonical,
-    Missing,
-}
-
-/// Health of one client file, or of the whole report (worst file wins).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Health {
-    Healthy,
-    Degraded,
-    Broken,
-}
-
-/// Location of one command string inside a hook document.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CommandLoc {
-    /// Antigravity group key (`fleet-watch:auto_clear`); `None` for flat hook maps.
-    pub group: Option<String>,
-    pub event: String,
-    /// `command` or `commandWindows`.
-    pub field: &'static str,
-}
-
-/// One unhealthy path in one registered command.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Finding {
-    pub client: &'static str,
-    pub scope: Scope,
-    pub file: String,
-    #[serde(flatten)]
-    pub loc: CommandLoc,
-    pub path: String,
-    pub issue: Issue,
-    /// Durable replacement `repair` would write; `None` when no canonical copy exists.
-    pub repair_target: Option<String>,
-}
-
-/// Per-file health summary.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ClientHealth {
-    pub client: &'static str,
-    pub scope: Scope,
-    pub file: String,
-    pub exists: bool,
-    pub status: Health,
-    pub checked: usize,
-    pub findings: usize,
-    pub error: Option<String>,
-}
-
-/// Full health report.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct HealthReport {
-    pub schema_version: u32,
-    pub ok: bool,
-    pub status: Health,
-    pub skill_dir: String,
-    pub canonical_hooks_dir: String,
-    pub canonical_hooks_dir_exists: bool,
-    pub commands_checked: usize,
-    pub clients: Vec<ClientHealth>,
-    /// `missing` and `ephemeral_worktree` paths; non-empty means `ok == false`.
-    pub findings: Vec<Finding>,
-    /// `outside_canonical` adapters; informational only.
-    pub advisories: Vec<Finding>,
+    pub discovery_error: Option<String>,
 }
 
 /// Default parent of isolated T3 Antigravity provider homes under a user home.
@@ -148,22 +71,39 @@ pub fn discover_files(
         .into_iter()
         .filter_map(|client| {
             let path = client.host_file_path(home, var)?;
-            Some(HookFile { client, scope: Scope::Host, path })
+            Some(HookFile { client, scope: Scope::Host, discovery_error: None, path })
         })
         .collect();
-    for root in t3_roots.iter().filter(|r| r.is_absolute()) {
-        let Ok(entries) = std::fs::read_dir(root) else { continue };
-        let mut homes: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .map(|e| e.path())
-            .collect();
+    for root in t3_roots {
+        let provider = |path, discovery_error| HookFile { client: Client::Antigravity, scope: Scope::T3Provider, path, discovery_error };
+        let mut homes = Vec::new();
+        let mut scan = || -> std::io::Result<()> {
+            if !safe_path(root) { return Err(std::io::Error::other("unsafe provider root")); }
+            let entries = match std::fs::read_dir(root) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                other => other?,
+            };
+            for entry in entries {
+                let entry = entry?;
+                if !safe_path(&entry.path()) {
+                    return Err(std::io::Error::other("unsafe provider home"));
+                }
+                if entry.file_type()?.is_dir() {
+                    if homes.len() == MAX_T3_PROVIDER_HOMES {
+                        return Err(std::io::Error::other("provider home limit exceeded"));
+                    }
+                    homes.push(entry.path());
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = scan() { files.push(provider(root.clone(), Some(e.to_string()))); }
         homes.sort();
-        for provider_home in homes.into_iter().take(MAX_T3_PROVIDER_HOMES) {
+        for home in homes {
             for rel in T3_HOOK_FILES {
-                let path = provider_home.join(rel);
-                if path.is_file() {
-                    files.push(HookFile { client: Client::Antigravity, scope: Scope::T3Provider, path });
+                let path = home.join(rel);
+                if !safe_path(&path) || !matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                    files.push(provider(path, None));
                 }
             }
         }
@@ -225,33 +165,12 @@ fn visit_entry(entry: &mut Value, group: Option<&str>, event: &str, f: &mut dyn 
 /// Double or single quotes group; `~/` expands against `home`.
 #[must_use]
 pub fn command_paths(command: &str, home: Option<&Path>) -> Vec<(String, PathBuf)> {
-    let mut tokens = Vec::new();
-    let (mut current, mut quote) = (String::new(), None::<char>);
-    for c in command.chars() {
-        match (c, quote) {
-            ('"' | '\'', None) => quote = Some(c),
-            (c, Some(q)) if c == q => quote = None,
-            (c, None) if c.is_whitespace() => tokens.push(std::mem::take(&mut current)),
-            (c, _) => current.push(c),
-        }
-    }
-    tokens.push(current);
-    tokens
-        .into_iter()
-        .filter(|t| !t.is_empty())
-        .filter_map(|t| {
-            let path = match t.strip_prefix("~/") {
-                Some(rest) => home?.join(rest),
-                None => PathBuf::from(&t),
-            };
-            path.is_absolute().then_some((t, path))
-        })
-        .collect()
+    paths::tokens(command, home).into_iter().map(|t| (command[t.span].to_owned(), t.path)).collect()
 }
 
 /// Issues for one command path, in [`Issue`] order.
 #[must_use]
-pub fn classify(path: &Path, hooks_dir: &Path) -> Vec<Issue> {
+pub fn classify(path: &Path, skill_dir: &Path) -> Vec<Issue> {
     let mut issues = Vec::new();
     if registry::ephemeral_worktree_root(path).is_some() {
         issues.push(Issue::EphemeralWorktree);
@@ -260,7 +179,7 @@ pub fn classify(path: &Path, hooks_dir: &Path) -> Vec<Issue> {
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| ADAPTER_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
-    if adapter && !path.starts_with(hooks_dir) {
+    if adapter && !paths::canonical_script(path, skill_dir) {
         issues.push(Issue::OutsideCanonical);
     }
     if !path.exists() {
@@ -269,34 +188,28 @@ pub fn classify(path: &Path, hooks_dir: &Path) -> Vec<Issue> {
     issues
 }
 
-/// Durable replacement for a dead or ephemeral path: `<skill>/bin/fw-hook-shim[.exe]`
-/// for the shim, `<skill>/hooks/<file name>` for anything else. `None` unless that
-/// canonical file exists and is itself outside any worktree.
-#[must_use]
-pub fn canonical_target(path: &Path, skill_dir: &Path) -> Option<PathBuf> {
-    let name = path.file_name()?;
-    let is_shim = Path::new(name).file_stem().and_then(|s| s.to_str()) == Some(SHIM_BINARY);
-    let dir = if is_shim { skill_dir.join(BIN_DIR_NAME) } else { registry::canonical_hooks_dir(skill_dir) };
-    let target = dir.join(name);
-    (target.is_file() && registry::ephemeral_worktree_root(&target).is_none() && target != path).then_some(target)
+pub(crate) fn safe_path(path: &Path) -> bool {
+    path.is_absolute() && !storage::is_windows_device_path(path)
+        && !path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        && path.ancestors().last().is_some_and(|root| storage::safe_under_root(path, root))
 }
 
-/// Read and parse one hook file: `Ok(None)` when absent, `Err` when unreadable or invalid.
-pub fn read_hook_file(path: &Path) -> Result<Option<Value>, String> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("unreadable: {}", e.kind())),
-    };
-    if !meta.file_type().is_file() {
-        return Err("not a regular file".into());
+pub(crate) fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    if !safe_path(path) { return Err("unsafe or inaccessible path".into()); }
+    storage::check_leaf_regular(path).map_err(|e| e.to_string())?;
+    match storage::read_bytes_bounded(path, path.ancestors().last(), MAX_HOOK_FILE_BYTES as usize) {
+        (None, ReadState::Missing) => Ok(None),
+        (Some(bytes), ReadState::Ok) => Ok(Some(bytes)),
+        (_, state) => Err(state.as_str().into()),
     }
-    if meta.len() > MAX_HOOK_FILE_BYTES {
-        return Err("file too large".into());
-    }
-    let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {}", e.kind()))?;
-    let doc: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid JSON".to_owned())?;
-    if doc.is_object() { Ok(Some(doc)) } else { Err("expected a JSON object".into()) }
+}
+
+pub(crate) fn snapshot(file: &HookFile) -> Result<Option<(Value, Vec<u8>)>, String> {
+    if let Some(error) = &file.discovery_error { return Err(error.clone()); }
+    let Some(bytes) = read_bytes(&file.path)? else { return Ok(None) };
+    let doc = parse_strict(&bytes, JsonLimits::strict(MAX_HOOK_FILE_BYTES as usize, 96))
+        .map_err(|e| format!("invalid JSON: {e:?}"))?;
+    if doc.is_object() { Ok(Some((doc, bytes))) } else { Err("expected a JSON object".into()) }
 }
 
 /// Classify every registered command in `files` against the canonical skill dir.
@@ -317,19 +230,20 @@ pub fn inspect(files: &[HookFile], skill_dir: &Path, home: Option<&Path>) -> Hea
             findings: 0,
             error: None,
         };
-        match read_hook_file(&file.path) {
+        match snapshot(file) {
             Ok(None) => {}
             Err(error) => {
-                summary.exists = file.path.exists();
+                summary.exists = file.path.symlink_metadata().is_ok();
                 summary.status = Health::Broken;
                 summary.error = Some(error);
             }
-            Ok(Some(mut doc)) => {
+            Ok(Some((mut doc, _))) => {
                 summary.exists = true;
                 for_each_command(&mut doc, file.client, &mut |loc, command| {
                     summary.checked += 1;
-                    for (_, path) in command_paths(command, home) {
-                        for issue in classify(&path, &hooks_dir) {
+                    for token in paths::tokens(command, home) {
+                        let path = &token.path;
+                        for issue in classify(path, skill_dir) {
                             let finding = Finding {
                                 client: file.client.name(),
                                 scope: file.scope,
@@ -338,9 +252,8 @@ pub fn inspect(files: &[HookFile], skill_dir: &Path, home: Option<&Path>) -> Hea
                                 path: path.display().to_string(),
                                 issue,
                                 repair_target: (issue != Issue::OutsideCanonical)
-                                    .then(|| canonical_target(&path, skill_dir))
-                                    .flatten()
-                                    .map(|p| p.display().to_string()),
+                                    .then(|| token.replacement(command, skill_dir).ok())
+                                    .flatten(),
                             };
                             if issue == Issue::OutsideCanonical {
                                 advisories.push(finding);

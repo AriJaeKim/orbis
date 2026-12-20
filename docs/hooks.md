@@ -9,11 +9,19 @@ fleet-watch hooks doctor
 fleet-watch hooks repair --dry-run
 ```
 
-Keep the skill directory at its canonical location (`~/.fleet-watch`) and any provider hook adapters in `~/.fleet-watch/hooks/`. Agent worktrees are deleted after each task, so a hook registered there breaks silently. `fleet-watch hooks install` refuses a `--skill-dir` inside a `*-wt` folder or linked git worktree.
+Keep the skill directory at `~/.fleet-watch`. The deployed files are
 
-`fleet-watch hooks doctor` reads Claude `settings.json` (hooks and status line), Codex `hooks.json` (`command` and `commandWindows`), Antigravity `hooks.json` (event maps, nested `hooks` arrays and top-level groups) and each T3 Antigravity provider home under `~/.t3/userdata/providers/antigravity/`. It exits 1 when a registered command points at a missing file (`missing`, client `broken`) or into a worktree (`ephemeral_worktree`, client `degraded`). An adapter that exists outside `~/.fleet-watch/hooks/` is listed under `advisories` (`outside_canonical`) and does not fail the check. It changes nothing.
+- `hooks-pack/adapters/` for `antigravity.py`, `claude_code.py`, `codex.py` and `codex_t3.py`
+- `feature-lane-runtime/tools/` for `feature_lane.py` and `feature_native_receipt.py`
+- `bin/` for `fw-hook-shim` or `fw-hook-shim.exe`
 
-`fleet-watch hooks repair --dry-run` lists the rewrites; `--apply` performs them. Repair only rewrites a `missing` or `ephemeral_worktree` path whose file of the same name exists in `~/.fleet-watch/hooks/` (or `~/.fleet-watch/bin/` for `fw-hook-shim`). Other paths are reported as `unrepairable`. Each changed file is first copied to `<file>.bak-<UTC stamp>`, then replaced atomically. Unrelated hooks and settings keep their values. The daemon serves the same checks at `GET /v1/hooks/health` and `POST /v1/hooks/repair` (body `{"apply": true}` to write; empty or `{}` is a dry run). Peer sessions get 403.
+Agent worktrees disappear after cleanup. The installer refuses skill directories inside a `*-wt` folder or linked worktree.
+
+`fleet-watch hooks doctor` reads Claude settings and status line, both Codex command fields, Antigravity groups and nested hooks, and up to 64 T3 homes under `~/.t3/userdata/providers/antigravity/`. It exits 1 for missing targets, ephemeral worktrees, inaccessible or invalid configs and incomplete provider scans. Scripts outside the deployed directories are advisory. Inspection writes nothing.
+
+`fleet-watch hooks repair --dry-run` previews changes. It exits 1 for unreadable files or unresolved problems. Use `--apply` to redirect missing or ephemeral managed script and shim invocations to installed copies. A matching filename alone is insufficient. Repair refuses linked config paths, duplicate JSON keys, files over 2 MB and concurrent edits detected before replacement. It preserves a UTF-8 BOM and unrelated settings. Each replacement is atomic per file. Restore the adjacent `<file>.bak-<UTC stamp>` backup to undo a change. Check `errors` and `backups` for partial results.
+
+The daemon serves `GET /v1/hooks/health` and `POST /v1/hooks/repair`. Only `{"apply": true}` requests writes. An empty body or `{}` previews them. Peer authorization is rejected with 403.
 
 ## Configure a guard
 

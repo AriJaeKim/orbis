@@ -1,6 +1,6 @@
 use super::*;
 
-#[path = "../../../fw-hooks/src/doctor_fixture.rs"]
+#[path = "../../../fw-hooks/src/tests/doctor_fixture.rs"]
 #[allow(dead_code)]
 mod doctor_fixture;
 use doctor_fixture::HookFixture;

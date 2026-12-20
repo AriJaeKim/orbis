@@ -2,7 +2,7 @@ use super::*;
 use crate::doctor_repair::repair_hooks;
 use serde_json::json;
 
-#[path = "doctor_fixture.rs"]
+#[path = "tests/doctor_fixture.rs"]
 mod doctor_fixture;
 use doctor_fixture::HookFixture;
 
@@ -128,7 +128,7 @@ fn repair_dry_run_writes_nothing_and_apply_clears_every_finding() {
     assert_eq!(pre[0]["hooks"][0]["command"], fx.user_command.as_str(), "unrelated hook kept verbatim");
     assert_eq!(pre[0]["matcher"], "Bash");
     let guard = pre[1]["hooks"][0]["command"].as_str().unwrap();
-    assert!(guard.contains(&norm(&fx.skill.join("hooks").join("codex.py").display().to_string())), "{guard}");
+    assert!(guard.contains(&norm(&registry::canonical_hooks_dir(&fx.skill).join("codex.py").display().to_string())), "{guard}");
     assert!(!guard.contains('\\'), "forward-slash style is preserved: {guard}");
     assert_eq!(pre[1]["hooks"][0]["timeout"], 5);
     let claude: Value = serde_json::from_slice(&std::fs::read(&fx.claude_file).unwrap()).unwrap();
@@ -147,7 +147,7 @@ fn repair_dry_run_writes_nothing_and_apply_clears_every_finding() {
 #[test]
 fn repair_refuses_without_a_canonical_copy_and_rejects_bad_stamps() {
     let fx = HookFixture::new("fw-hooks-repair-missing-copy");
-    std::fs::remove_file(fx.skill.join("hooks").join("codex.py")).unwrap();
+    std::fs::remove_file(registry::canonical_hooks_dir(&fx.skill).join("codex.py")).unwrap();
     let files = files(&fx);
     let before = std::fs::read(&fx.codex_file).unwrap();
     let report = repair_hooks(&files, &fx.skill, Some(&fx.home), true, "s1").unwrap();
@@ -172,5 +172,105 @@ fn invalid_files_are_broken_not_fatal() {
     assert_eq!((codex.status, codex.error.as_deref()), (Health::Broken, Some("expected a JSON object")));
     let empty = inspect(&[], &fx.skill, None);
     assert!(empty.ok && empty.status == Health::Healthy && empty.commands_checked == 0);
+    fx.cleanup();
+}
+
+#[test]
+fn deployed_scripts_are_canonical_and_repair_only_replaces_the_managed_span() {
+    let fx = HookFixture::new("fw-doctor-spans");
+    for name in registry::ADAPTERS {
+        assert!(classify(&registry::canonical_hooks_dir(&fx.skill).join(name), &fx.skill).is_empty());
+    }
+    for name in registry::LANE_TOOLS {
+        assert!(classify(&fx.skill.join(registry::TOOLS_DIR_NAME).join(name), &fx.skill).is_empty());
+    }
+    let old = fx.dead_codex.display();
+    let command = format!(r#"python -I "{old}" --module=guard_commands --log="{old}.log" --other="{old}""#);
+    let user = format!(r#"python "{}/user/codex.py" --module=guard_commands"#, fx.home.display());
+    let doc = json!({"hooks":{"Stop":[{"command":command,"commandWindows":user}]}});
+    let mut bytes = b"\xef\xbb\xbf".to_vec();
+    bytes.extend(serde_json::to_vec(&doc).unwrap());
+    std::fs::write(&fx.codex_file, &bytes).unwrap();
+    let files = files(&fx);
+    let file = &files[1..2];
+    let report = repair_hooks(file, &fx.skill, Some(&fx.home), true, "span").unwrap();
+    assert_eq!(report.changes.len(),1,"{report:?}");
+    assert_eq!(report.unrepairable.len(),3);
+    let (saved, raw) = snapshot(&file[0]).unwrap().unwrap();
+    assert!(raw.starts_with(b"\xef\xbb\xbf"));
+    assert_eq!(saved["hooks"]["Stop"][0]["commandWindows"],user);
+    assert_eq!(saved["hooks"]["Stop"][0]["command"],command.replacen(&old.to_string(), &report.changes[0].to,1));
+    assert_eq!(std::fs::read(&report.backups[0]).unwrap(), bytes);
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&report.backups[0]).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    fx.cleanup();
+}
+
+#[test]
+fn bounded_strict_reads_and_partial_results() {
+    let fx = HookFixture::new("fw-doctor-limits");
+    let duplicate = br#"{"hooks":{"Stop":[],"St\u006fp":[]}}"#;
+    std::fs::write(&fx.codex_file, duplicate).unwrap();
+    std::fs::write(&fx.claude_file, vec![b' '; MAX_HOOK_FILE_BYTES as usize+1]).unwrap();
+    let report = repair_hooks(&files(&fx), &fx.skill, None, true, "part").unwrap();
+    assert_eq!((report.files_changed,report.backups.len(),report.errors.len()), (2,2,2));
+    assert!(report.errors.iter().any(|e| e.error.contains("DuplicateKey")));
+    assert!(report.errors.iter().any(|e| e.error.contains("too_large")));
+    assert_eq!(std::fs::read(&fx.codex_file).unwrap(), duplicate);
+    fx.cleanup();
+}
+
+#[test]
+fn stale_snapshot_is_never_installed() {
+    let fx = HookFixture::new("fw-doctor-stale");
+    let path = &fx.codex_file;
+    std::fs::write(path,b"{\"a\":1}").unwrap();
+    let original = read_bytes(path).unwrap().unwrap();
+    let dir = storage::open_verified_dir(path.parent().unwrap()).unwrap();
+    let result = dir.replace_unchanged(path, &original, b"{}", || {
+        std::fs::write(path,b"{\"a\":2}")?;
+        Ok(read_bytes(path).unwrap().unwrap())
+    });
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(path).unwrap(),b"{\"a\":2}");
+    fx.cleanup();
+}
+
+#[test]
+fn provider_scan_surfaces_overflow_and_invalid_roots() {
+    let fx = HookFixture::new("fw-doctor-overflow");
+    for i in 0..MAX_T3_PROVIDER_HOMES {
+        std::fs::create_dir(fx.t3_root.join(i.to_string())).unwrap();
+    }
+    let report = inspect(&files(&fx), &fx.skill, None);
+    assert!(report.clients.iter().any(|c| c.error.as_deref()==Some("provider home limit exceeded")));
+    let files = discover_files(None, &|_| None, std::slice::from_ref(&fx.codex_file));
+    assert!(inspect(&files,&fx.skill,None).clients[0].error.is_some());
+    fx.cleanup();
+}
+
+#[test]
+fn windows_style_home_and_quoted_flags() {
+    let home = std::path::absolute("my home").unwrap();
+    let cmd = r#"call py --config="~\folder one\file" "--other=~/folder two/file""#;
+    let found = command_paths(cmd, Some(&home));
+    assert_eq!(found[0].1, home.join("folder one/file"));
+    assert_eq!(found[1].1, home.join("folder two/file"));
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_ancestors_and_dangling_leaves_are_broken() {
+    use std::os::unix::fs::symlink;
+    let fx = HookFixture::new("fw-doctor-links");
+    let linked = fx.home.join("link");
+    symlink(fx.codex_file.parent().unwrap(), &linked).unwrap();
+    assert!(read_bytes(&linked.join("hooks.json")).is_err());
+    std::fs::remove_file(&fx.codex_file).unwrap();
+    symlink(fx.home.join("missing"), &fx.codex_file).unwrap();
+    let report = inspect(&files(&fx), &fx.skill, None);
+    assert!(report.clients[1].exists && report.clients[1].error.is_some());
     fx.cleanup();
 }

@@ -95,6 +95,16 @@ export type AuthStatus = {
   enabled: boolean;
   lockout_remaining_s: number;
 };
+export type ClientHealth = {
+  checked: number;
+  client: string;
+  error?: string | null;
+  exists: boolean;
+  file: string;
+  findings: number;
+  scope: Scope;
+  status: Health;
+};
 export type CoreMode = "bundled" | "custom";
 export type CustomCorePatch = {
   endpoint?: string;
@@ -124,6 +134,30 @@ export type ErrorEnvelope = {
   schema_version: number;
 };
 export type ExperienceLevel = "default" | "vibe" | "engineer" | "complex";
+export type Finding = {
+  client: string;
+  event: string;
+  field: string;
+  file: string;
+  group?: string | null;
+  issue: Issue;
+  path: string;
+  repair_target?: string | null;
+  scope: Scope;
+};
+export type Health = "healthy" | "degraded" | "broken";
+export type HealthReport = {
+  advisories: Array<Finding>;
+  canonical_hooks_dir: string;
+  canonical_hooks_dir_exists: boolean;
+  clients: Array<ClientHealth>;
+  commands_checked: number;
+  findings: Array<Finding>;
+  ok: boolean;
+  schema_version: number;
+  skill_dir: string;
+  status: Health;
+};
 export type HealthResponse = {
   environment: string;
   ok: boolean;
@@ -131,6 +165,10 @@ export type HealthResponse = {
   service: string;
   version: string;
 };
+export type HookRepairRequest = {
+  apply?: boolean;
+};
+export type Issue = "ephemeral_worktree" | "outside_canonical" | "missing";
 export type LoginRequest = {
   password: string;
   stay_logged_in?: boolean;
@@ -263,6 +301,28 @@ export type ReadyResponse = {
   schema_version: number;
   snapshot_age_s?: number | null;
 };
+export type RepairChange = {
+  client: string;
+  event: string;
+  field: string;
+  file: string;
+  from: string;
+  group?: string | null;
+  to: string;
+};
+export type RepairError = {
+  error: string;
+  file: string;
+};
+export type RepairReport = {
+  applied: boolean;
+  backups: Array<string>;
+  changes: Array<RepairChange>;
+  errors: Array<RepairError>;
+  files_changed: number;
+  health: HealthReport;
+  unrepairable: Array<Unrepairable>;
+};
 export type SafetyGuardrailsPatch = {
   claude_ml_context_isolation?: boolean;
   commit_reveal_blind_review_receipts?: boolean;
@@ -270,6 +330,7 @@ export type SafetyGuardrailsPatch = {
   protected_path_overlay_and_diff_gate?: boolean;
   signed_junit_merge_receipts?: boolean;
 };
+export type Scope = "host" | "t3_provider";
 export type SessionResponse = {
   authenticated: boolean;
 };
@@ -351,6 +412,16 @@ export type TogglesResponse = {
   tls_group?: string | null;
   toggles: ToggleSettings;
 };
+export type Unrepairable = {
+  client: string;
+  event: string;
+  field: string;
+  file: string;
+  group?: string | null;
+  issues: Array<Issue>;
+  path: string;
+  reason: string;
+};
 
 export type V1Requests = {
   postApprovalsIdDecide: DecisionInput;
@@ -359,6 +430,7 @@ export type V1Requests = {
   postBacklog: BacklogRequest;
   postBacklogIdClose: CloseBacklogRequest;
   postDelegates: DelegateRequest;
+  postHooksRepair: HookRepairRequest;
   postIntegrationsT3Threads: T3CreateRequest;
   postIntegrationsT3ThreadsIdSend: T3SendRequest;
   postLoopsToggle: LoopRequest;
@@ -398,6 +470,8 @@ export type V1Responses = {
   postDelegates: DelegateResponse;
   getDoctor: DoctorResponse;
   getHealth: HealthResponse;
+  getHooksHealth: HealthReport;
+  postHooksRepair: RepairReport;
   getIntegrationsT3AttachmentsId: Uint8Array;
   getIntegrationsT3Outputs: T3OutputsResponse;
   getIntegrationsT3Threads: T3ThreadsResponse;

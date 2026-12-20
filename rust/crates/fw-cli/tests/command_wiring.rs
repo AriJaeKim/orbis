@@ -158,7 +158,7 @@ mod hook_modes {
         (
             "antigravity",
             ".gemini/config/hooks.json",
-            &["UserPromptSubmit", "PreToolUse", "Stop"],
+            &["SessionStart", "PreInvocation", "UserPromptSubmit", "PreToolUse", "Stop"],
         ),
     ];
 
