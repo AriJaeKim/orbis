@@ -5,7 +5,7 @@
 use fw_contract::{
     AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
     hook_health::*, operations::*, pairing::*, payload::*, project_memory::*, settings::*, turn_events::*, turn_settlement::*,
-    work::*,
+    token_efficiency::*, work::*,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::json;
@@ -38,6 +38,13 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
     let read = |response| (None, Some(response));
     let write = |request, response| (Some(request), Some(response));
     match (route.method, route.path) {
+        ("GET", "/v1/token-efficiency/status") => read(content::<EfficiencyStatus>(schemas)),
+        ("POST", "/v1/token-efficiency/apply") => write(
+            content::<EfficiencyApply>(schemas), content::<EfficiencyReport>(schemas),
+        ),
+        ("POST", "/v1/token-efficiency/rollback") => write(
+            content::<EfficiencyRollback>(schemas), content::<EfficiencyRestored>(schemas),
+        ),
         ("GET", "/v1/hooks/health") => read(content::<HealthReport>(schemas)),
         ("POST", "/v1/hooks/repair") => write(
             content::<HookRepairRequest>(schemas),

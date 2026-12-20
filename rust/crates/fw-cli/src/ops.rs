@@ -45,7 +45,7 @@ Options:
   --endpoint URL       Loopback daemon URL override
   --json               Emit pretty-printed JSON";
 
-fn daemon_request(
+pub(crate) fn daemon_request(
     method: &str,
     route: impl AsRef<str>,
     port: u16,

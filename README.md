@@ -103,6 +103,8 @@ Want to try Orbis with **zero API keys** or preview what it touches before chang
 - **Zero-key Demo mode:** run `fleet-watch demo` or `fw-daemon --run --demo` (or open the Web UI with `?demo=1` / **Try Demo Mode**). Demo mode serves deterministic synthetic telemetry unmistakably badged `DEMO MODE — Synthetic Data` and never writes to your real user stores.
 - **Non-destructive dry-run preview:** run `fleet-watch doctor --dry-run` (optionally with `--select watcher,advisory_hooks,mcp`) to preview key paths, HTTP settings and optional hooks without writing to disk. The HTTP API is disabled by default. When enabled, it binds to 127.0.0.1 and records the chosen ephemeral port in `local-api.json` unless you set `daemon_http.port`.
 
+Claude Code runs launched by Orbis default to `MAX_MCP_OUTPUT_TOKENS=12000`. An explicit environment value takes precedence. Preview provider file changes with `fleet-watch token-efficiency apply --dry-run`.
+
 ## What leaves your computer
 
 Orbis is local-first with **zero hidden telemetry**: no analytics, no crash-report phone-home, and no tracking SDKs.
@@ -119,9 +121,9 @@ Orbis reads provider usage and reset times from configured sources. A missing re
 
 ## Full feature list
 
-The [feature catalog](docs/FEATURE_CATALOG.md) tracks implementation and wiring separately. The [daemon map](docs/ARCHITECTURE_MAP.md) lists **67 API families / 256 paths / 331 operations** across the /v1 and /api namespaces, excluding HEAD.
+The [feature catalog](docs/FEATURE_CATALOG.md) tracks implementation and wiring separately. The [daemon map](docs/ARCHITECTURE_MAP.md) lists **68 API families / 259 paths / 334 operations** across the /v1 and /api namespaces, excluding HEAD.
 
-The repository contains **7 Rust crates**, **65 MCP tools**, **15 CLI commands**, **12 hook modes**, and **16 curated loops**. See the [generated test suite file counts](docs/FEATURE_CATALOG.md#test-suites).
+The repository contains **7 Rust crates**, **65 MCP tools**, **16 CLI commands**, **12 hook modes**, and **16 curated loops**. See the [generated test suite file counts](docs/FEATURE_CATALOG.md#test-suites).
 
 | Area | What Orbis includes |
 | --- | --- |
@@ -138,7 +140,7 @@ The repository contains **7 Rust crates**, **65 MCP tools**, **15 CLI commands**
 <details>
 <summary>Complete itemized inventory (CLI commands, 65 MCP tools, 16 curated loops, 31 desktop panels)</summary>
 
-- **CLI commands (15):** `auth`, `compact-output`, `demo`, `diagnostics`, `doctor`, `harness`, `hooks`, `license`, `ops`, `pace`, `providers`, `status`, `update`, `version`, `watch`
+- **CLI commands (16):** `auth`, `compact-output`, `demo`, `diagnostics`, `doctor`, `harness`, `hooks`, `license`, `ops`, `pace`, `providers`, `status`, `token-efficiency`, `update`, `version`, `watch`
 - **MCP tools (65):** `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `create_threads`, `delegate_task`, `device_action`, `device_list`, `device_screenshot`, `dispatch_evaluate`, `dispatch_t3`, `environment_link`, `html_preview`, `html_render`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `link_pull_request`, `mcp_server_update`, `orchestrator_capabilities`, `pace_status`, `pr_list`, `pr_unwatch`, `pr_watch`, `preview_open`, `preview_screenshot`, `preview_status`, `project_memory_delete`, `project_memory_list`, `project_memory_upsert`, `project_rules`, `queue_status`, `rag_document`, `rag_search`, `request_secret`, `roster_status`, `schedule_delete`, `schedule_list`, `schedule_task`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `theme_set`, `thread_interrupt`, `thread_launch`, `thread_list`, `thread_organize`, `thread_read`, `thread_send`, `unlink_pull_request`, `unwatch_pull_request`, `usage_history`, `usage_status`, `watch_pull_request`, `worktree_create`, `worktree_list`, `worktree_remove`
 - **Curated 24/7 loops (16):** `competitor_parity`, `daemon_meter_health`, `design_cohesiveness_auditor`, `disk_grants_guard`, `dispatch_queue_tick`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_competitor_harvest`, `oss_privacy_security`, `polymath_investigation`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup`
 - **Desktop panels (31):** `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `ContextWindowPanel`, `FleetGraphPanel`, `HardwareResourceGatesPanel`, `LicenseDiagnosticsPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProPowerPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `ProviderPacingAndInstallPanel`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RagDirectoryPanel`, `RagVisualizerPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `ScheduledTasksPanel`, `TeamCloudCollaborationPanel`, `ThemeStudioPanel`, `TimelinePanel`, `UpdatesPanel`, `VisualizerPanel`, `XrealGlassesHudPanel`

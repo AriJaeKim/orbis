@@ -35,6 +35,60 @@ export type DoctorResponse = {
   provider_clis: Array<DoctorCli>;
   schema_version: number;
 };
+export type EfficiencyApply = {
+  claude?: EfficiencyClaude;
+  codex?: EfficiencyCodex;
+  dry_run: boolean;
+  providers: Array<EfficiencyProvider>;
+};
+export type EfficiencyChange = {
+  backup_id?: string | null;
+  diff: Array<EfficiencyDiff>;
+  provider: EfficiencyProvider;
+};
+export type EfficiencyClaude = {
+  auto_compact_window?: number;
+  enable_tool_search?: boolean;
+  max_mcp_output_tokens?: number;
+};
+export type EfficiencyCodex = {
+  model_auto_compact_token_limit?: number;
+  model_reasoning_effort?: EfficiencyEffort;
+  tool_output_token_limit?: number;
+};
+export type EfficiencyDiff = {
+  after: unknown;
+  before: unknown;
+  field: string;
+};
+export type EfficiencyDrift = "aligned" | "drifted" | "missing_file";
+export type EfficiencyEffort = "low" | "medium" | "high" | "xhigh";
+export type EfficiencyInspection = {
+  backups: Array<string>;
+  current: Record<string, unknown>;
+  drift: EfficiencyDrift;
+  error?: string | null;
+  provider: EfficiencyProvider;
+  recommended: Record<string, unknown>;
+};
+export type EfficiencyProvider = "claude" | "codex" | "gemini";
+export type EfficiencyReport = {
+  changes: Array<EfficiencyChange>;
+  dry_run: boolean;
+};
+export type EfficiencyRestored = {
+  backup_id: string;
+  pre_rollback_backup_id: string;
+  provider: EfficiencyProvider;
+};
+export type EfficiencyRollback = {
+  backup_id?: string | null;
+  provider: EfficiencyProvider;
+};
+export type EfficiencyStatus = {
+  providers: Array<EfficiencyInspection>;
+  rtk_available: boolean;
+};
 export type Finding = {
   client: string;
   event: string;
@@ -134,3 +188,29 @@ export type Unrepairable = {
   path: string;
   reason: string;
 };
+
+type Request<M, P, T> = (method: M, path: P) => Promise<T>;
+export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES) {
+  return {
+    async getDoctor<T>(request: Request<"GET", typeof V1_ROUTES.getDoctor, T>) {
+      return request("GET", V1_ROUTES.getDoctor); },
+    async getHooksHealth<T>(request: Request<"GET", typeof V1_ROUTES.getHooksHealth, T>) {
+      return request("GET", V1_ROUTES.getHooksHealth); },
+    async postHooksRepair<T>(request: Request<"POST", typeof V1_ROUTES.postHooksRepair, T>) {
+      return request("POST", V1_ROUTES.postHooksRepair); },
+    async postPairingApprove<T>(request: Request<"POST", typeof V1_ROUTES.postPairingApprove, T>) {
+      return request("POST", V1_ROUTES.postPairingApprove); },
+    async postPairingBegin<T>(request: Request<"POST", typeof V1_ROUTES.postPairingBegin, T>) {
+      return request("POST", V1_ROUTES.postPairingBegin); },
+    async postPairingDisconnect<T>(request: Request<"POST", typeof V1_ROUTES.postPairingDisconnect, T>) {
+      return request("POST", V1_ROUTES.postPairingDisconnect); },
+    async getPairingSessions<T>(request: Request<"GET", typeof V1_ROUTES.getPairingSessions, T>) {
+      return request("GET", V1_ROUTES.getPairingSessions); },
+    async postTokenEfficiencyApply<T>(request: Request<"POST", typeof V1_ROUTES.postTokenEfficiencyApply, T>) {
+      return request("POST", V1_ROUTES.postTokenEfficiencyApply); },
+    async postTokenEfficiencyRollback<T>(request: Request<"POST", typeof V1_ROUTES.postTokenEfficiencyRollback, T>) {
+      return request("POST", V1_ROUTES.postTokenEfficiencyRollback); },
+    async getTokenEfficiencyStatus<T>(request: Request<"GET", typeof V1_ROUTES.getTokenEfficiencyStatus, T>) {
+      return request("GET", V1_ROUTES.getTokenEfficiencyStatus); },
+  };
+}

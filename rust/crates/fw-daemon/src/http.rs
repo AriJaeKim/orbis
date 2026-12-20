@@ -22,6 +22,7 @@
 #![forbid(unsafe_code)]
 
 mod api_sunset;
+mod token_efficiency;
 mod auth;
 mod peers;
 mod peer_source;

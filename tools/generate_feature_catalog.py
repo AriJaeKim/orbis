@@ -4,7 +4,7 @@ from pathlib import Path
 import re, sys
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools import feature_reality, generate_architecture_map as atlas
+from tools import catalog_wiring, feature_reality, generate_architecture_map as atlas
 ROOT, OUTPUT = atlas.ROOT, atlas.ROOT / "docs/FEATURE_CATALOG.md"
 DAEMON, DESKTOP = atlas.CRATES / "fw-daemon/src", atlas.ROOT / "desktop/src"
 codes, table = atlas.codes, atlas.table
@@ -50,6 +50,7 @@ DOMAINS = {  # Specific prefixes win regardless of order.
         "MCP servers": "mcp", "Experiments": "experiments",
     },
     ECONOMICS: {
+        "Provider token efficiency": "token-efficiency",
         "Usage meters & token economics": "token-economics",
         "Pacing modes": "pacing providers/pacing-mode",
         "Delegation balance policy": "delegation/balance",
@@ -123,6 +124,7 @@ def evidence(settings, tools):
     def wiring_status(checks):
         wired = all(token in atlas.read(ROOT / path) for path, token in checks)
         return "Live & Wired" if wired else "Partially Wired / Drifted"
+    details[ECONOMICS].append(catalog_wiring.token_efficiency(wiring_status))
     peer_status = wiring_status((
         ("web/index.html", "/assets/peer_nodes.js"),
         ("web/assets/peer_failover.js", "await healthy(target)"),

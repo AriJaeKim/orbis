@@ -450,3 +450,25 @@ def hooks(hook, cli, daemon, page, scripts, cli_connected):
         }
         result[name] = [reason for reason, ok in checks.items() if not ok]
     return result, set()
+
+
+def token_efficiency(wiring_status):
+    efficiency_status = wiring_status((
+        ("web/index.html", 'import("./assets/token_efficiency.js")'),
+        ("web/assets/token_efficiency.js", "V1_ROUTES.getTokenEfficiencyStatus"),
+        ("web/assets/token_efficiency.js", "V1_ROUTES.postTokenEfficiencyApply"),
+        ("web/assets/token_efficiency.js", "V1_ROUTES.postTokenEfficiencyRollback"),
+        ("rust/crates/fw-cli/src/lib.rs", "token_efficiency::run"),
+        ("rust/crates/fw-daemon/src/http/preflighted_dispatch.rs", "token_efficiency::respond"),
+    ))
+    return (
+        f"**Token Efficiency ({efficiency_status}).** In Settings under Safety & Hooks, "
+        "[Token Efficiency](../web/assets/token_efficiency.js) previews and applies editable Claude "
+        "and Codex limits. Gemini and rtk are inspection only. "
+        "[fleet-watch token-efficiency](../rust/crates/fw-cli/src/token_efficiency.rs) uses the same "
+        "daemon routes. Run `apply --dry-run --provider codex` to preview defaults. "
+        "Rollback requires one provider and restores the entire selected file from "
+        "`~/.fleet-watch/backups/token-efficiency/`, or undoes creation of an unchanged file. "
+        "Each restore saves the previous state. Orbis keeps the latest 20 backups per provider "
+        "and destination. Claude launches default to `MAX_MCP_OUTPUT_TOKENS=12000` unless overridden."
+    )

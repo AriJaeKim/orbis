@@ -18,6 +18,7 @@ pub mod dry_run;
 mod harness;
 mod hooks;
 mod hooks_doctor;
+mod token_efficiency;
 mod ops;
 pub mod json_strict;
 pub mod license;
@@ -160,6 +161,7 @@ fn global_help() -> String {
            auth         Manage local browser login and recovery codes\n\
            demo         Zero-key synthetic Demo mode preview (no disk writes)\n\
            doctor       Plain-English preflight check (`orbis doctor`); --dry-run / --plan preview setup\n\
+           token-efficiency  Inspect, apply or restore provider token settings\n\
            hooks        Install or preview client hook registrations\n\
            update       Inspect update state or verify an update\n\
            harness      Check native harness status or submit a prompt\n\
@@ -789,6 +791,7 @@ pub fn run_args(args: &[String]) -> CliOutput {
         "auth" => auth::run(&args[1..]),
         "demo" => demo::run(&args[1..]),
         "doctor" => run_doctor_cmd(&args[1..]),
+        "token-efficiency" => token_efficiency::run(&args[1..]),
         "hooks" => hooks::run(&args[1..]),
         "harness" => harness::run(&args[1..]),
         "ops" => ops::run(&args[1..]),

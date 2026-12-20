@@ -53,6 +53,11 @@ fn repair_dry_run_writes_nothing_and_apply_heals_with_backups() {
         assert!(report["backups"].as_array().unwrap().is_empty());
         assert_eq!(snapshot(&fx), before, "dry run must not write");
     }
+    {
+        let _lock = crate::storage::lock_provider_files(&fx.home).unwrap();
+        assert_eq!(call(&fx, "POST", r#"{"apply":true}"#).0, 409);
+        assert_eq!(snapshot(&fx), before);
+    }
     let (status, report) = call(&fx, "POST", r#"{"apply":true}"#);
     assert_eq!(status, 200);
     assert_eq!(report["applied"], true);

@@ -110,6 +110,11 @@ class ContractTests(unittest.TestCase):
             [*COMMAND, "--features", "serde_json/preserve_order", "--", "--stdout"], cwd=ROOT)
         self.assertEqual(self.generated, generated)
 
+    def test_token_efficiency_requires_unique_providers_and_returns_restore_point(self):
+        providers = self.schemas["EfficiencyApply"]["properties"]["providers"]
+        self.assertIs(providers["uniqueItems"], True)
+        self.assertIn("pre_rollback_backup_id", self.schemas["EfficiencyRestored"]["required"])
+
     def test_hook_health_and_optional_repair_body(self):
         health = self.paths["/v1/hooks/health"]["get"]
         repair = self.paths["/v1/hooks/repair"]["post"]

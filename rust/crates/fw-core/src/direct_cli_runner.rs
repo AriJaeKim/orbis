@@ -38,6 +38,12 @@ pub const CLAUDE_ENABLE_TOOL_SEARCH_ENV: &str = "ENABLE_TOOL_SEARCH";
 /// Default value for `ENABLE_TOOL_SEARCH` on Claude invocations so 1M-context
 /// sessions avoid `auto` cache-write spikes when late MCP servers connect.
 pub const CLAUDE_ENABLE_TOOL_SEARCH_DEFAULT: &str = "true";
+pub const CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV: &str = "MAX_MCP_OUTPUT_TOKENS";
+pub const CLAUDE_MAX_MCP_OUTPUT_TOKENS_DEFAULT: &str = "12000";
+pub const CLAUDE_DEFAULTS: [(&str, &str); 2] = [
+    (CLAUDE_ENABLE_TOOL_SEARCH_ENV, CLAUDE_ENABLE_TOOL_SEARCH_DEFAULT),
+    (CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV, CLAUDE_MAX_MCP_OUTPUT_TOKENS_DEFAULT),
+];
 /// Non-empty fallback prompt supplied when resuming/continuing a Claude session
 /// with a blank or missing prompt so prefill errors do not silently disable tool search.
 pub const DEFAULT_CLAUDE_RESUME_PROMPT: &str = "Continue from where you left off.";
@@ -46,9 +52,13 @@ pub const DEFAULT_CLAUDE_RESUME_PROMPT: &str = "Continue from where you left off
 /// Preserves a caller's explicit non-blank override; otherwise defaults to
 /// [`CLAUDE_ENABLE_TOOL_SEARCH_DEFAULT`] (`"true"`).
 pub fn resolve_claude_tool_search_env(explicit_override: Option<&OsStr>) -> OsString {
+    claude_env_value(explicit_override, CLAUDE_ENABLE_TOOL_SEARCH_DEFAULT)
+}
+
+pub fn claude_env_value(explicit_override: Option<&OsStr>, default: &str) -> OsString {
     match explicit_override {
         Some(value) if !value.to_string_lossy().trim().is_empty() => value.to_os_string(),
-        _ => OsString::from(CLAUDE_ENABLE_TOOL_SEARCH_DEFAULT),
+        _ => OsString::from(default),
     }
 }
 
@@ -206,7 +216,8 @@ const EFFORTS: [&str; 8] = [
     "ultrathink",
 ];
 
-const CLAUDE_AUTH_ENV: &[&str] = &[
+const CLAUDE_ENV_KEYS: &[&str] = &[
+    CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV,
     "CLAUDE_CONFIG_DIR",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_API_KEY",
@@ -270,15 +281,22 @@ fn validate_model_and_effort(model: &str, effort: Option<&str>) -> io::Result<()
 
 fn prepare_cli_command(
     program: &str,
-    auth_env: &[&str],
+    provider_env: &[&str],
     env_lookup: &impl Fn(&str) -> Option<OsString>,
 ) -> io::Result<Command> {
     #[cfg(windows)]
     let program = format!("{program}.exe");
     let mut command = Command::new(program);
     command.env_clear();
-    for &key in BASELINE_ENV_KEYS.iter().chain(auth_env) {
-        if let Some(value) = env_lookup(key) {
+    for &key in BASELINE_ENV_KEYS.iter().chain(provider_env) {
+        let explicit = env_lookup(key);
+        let value = match key {
+            CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV => Some(claude_env_value(
+                explicit.as_deref(), CLAUDE_MAX_MCP_OUTPUT_TOKENS_DEFAULT,
+            )),
+            _ => explicit,
+        };
+        if let Some(value) = value {
             command.env(key, value);
         }
     }
@@ -357,8 +375,8 @@ fn build_request_with_env(
         return Err(invalid("invalid prompt"));
     }
 
-    let (program, auth_env): (&str, &[&str]) = match provider {
-        Provider::Claude => ("claude", CLAUDE_AUTH_ENV),
+    let (program, provider_env): (&str, &[&str]) = match provider {
+        Provider::Claude => ("claude", CLAUDE_ENV_KEYS),
         Provider::Codex => ("codex", &["CODEX_HOME", "OPENAI_API_KEY"]),
         Provider::Agy => (
             "agy",
@@ -390,7 +408,7 @@ fn build_request_with_env(
         effort
     };
     let prompt = worker_prompt(provider, prompt, effort);
-    let mut command = prepare_cli_command(program, auth_env, &env_lookup)?;
+    let mut command = prepare_cli_command(program, provider_env, &env_lookup)?;
     let stdin_prompt = match provider {
         Provider::Claude => {
             command.env(
@@ -493,7 +511,7 @@ fn build_claude_resume_request_with_env(
     }
 
     let effective_prompt = ensure_claude_resume_prompt(prompt);
-    let mut command = prepare_cli_command("claude", CLAUDE_AUTH_ENV, &env_lookup)?;
+    let mut command = prepare_cli_command("claude", CLAUDE_ENV_KEYS, &env_lookup)?;
     command.env(
         CLAUDE_ENABLE_TOOL_SEARCH_ENV,
         resolve_claude_tool_search_env(env_lookup(CLAUDE_ENABLE_TOOL_SEARCH_ENV).as_deref()),
@@ -937,6 +955,17 @@ mod tests {
     }
 
     #[test]
+    fn claude_mcp_output_limit_defaults_and_overrides() {
+        let key = CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV;
+        for (value, expected) in [("", "12000"), ("   ", "12000"), ("4000", "4000")] {
+            let request = build_request_with_env(Provider::Claude, "claude-opus-4-6", None,
+                "hello", |k| (k == key).then(|| OsString::from(value))).unwrap();
+            let DirectRequest::Cli { command, .. } = request else { panic!("expected CLI") };
+            assert_eq!(command_env(&command, key), Some(OsString::from(expected)));
+        }
+    }
+
+    #[test]
     fn claude_sets_enable_tool_search_true_by_default_and_honors_override() {
         let DirectRequest::Cli { command, .. } =
             build_request_with_env(Provider::Claude, "claude-opus-4-6", None, "hello", |_| None)
@@ -990,6 +1019,7 @@ mod tests {
                 panic!("expected CLI")
             };
             assert_eq!(command_env(&command, CLAUDE_ENABLE_TOOL_SEARCH_ENV), None);
+            assert_eq!(command_env(&command, CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV), None);
         }
     }
 
@@ -1015,6 +1045,8 @@ mod tests {
             assert!(args.windows(2).any(|w| w == ["--resume", "sess_123"]));
             assert!(!args.contains(&OsStr::new("--no-session-persistence")));
             assert_worker_packet(stdin_prompt.as_deref().unwrap(), DEFAULT_CLAUDE_RESUME_PROMPT);
+            assert_eq!(command_env(&command, CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV),
+                Some(OsString::from("12000")));
             assert_eq!(
                 command_env(&command, CLAUDE_ENABLE_TOOL_SEARCH_ENV),
                 Some(OsString::from(CLAUDE_ENABLE_TOOL_SEARCH_DEFAULT))

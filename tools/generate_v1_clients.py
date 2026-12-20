@@ -116,7 +116,7 @@ def contract_types(spec, routes):
         elif name.startswith(("Approval", "Decision", "PendingApproval", "RuntimeRequest")):
             approvals += definition
             module = "v1-approvals"
-        elif name in HOOK_DOCTOR_TYPES or name.startswith(("Doctor", "Pairing")):
+        elif name in HOOK_DOCTOR_TYPES or name.startswith(("Doctor", "Pairing", "Efficiency")):
             onboarding += definition
             module = "v1-onboarding"
         elif name in DELEGATION_TYPES:
@@ -274,7 +274,8 @@ export function v1Route(operation, id, itemId, query) {
   return withQuery(path.replace("{id}", id), query);
 }
 """
-    client = HEADER + 'import { threadClient } from "./v1-threads";\n'
+    client = HEADER + 'import { onboardingClient } from "./v1-onboarding";\n'
+    client += 'import { threadClient } from "./v1-threads";\n'
     client += 'export type { V1Queries } from "./v1-threads";\n'
     client += shared.removeprefix(HEADER) + """} as const);
 
@@ -296,8 +297,14 @@ type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, bind: (path: string, id: string) => string) {
   return {
 """
+    onboarding += """
+type Request<M, P, T> = (method: M, path: P) => Promise<T>;
+export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES) {
+  return {
+"""
     client += """export const V1_CLIENT = Object.freeze({
   ...threadClient(V1_ROUTES, bind),
+  ...onboardingClient(V1_ROUTES),
 """
     for name, (verb, path) in routes.items():
         target = f"V1_ROUTES.{name}"
@@ -349,8 +356,11 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
         if (name in queries or path.startswith(("/v1/threads", "/v1/integrations/t3/threads"))
                 or name in {"getMediaLocal", "getThreadOutput"}):
             threads += "".join("  " + line for line in method.splitlines(keepends=True))
+        elif path.startswith(("/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/")) or path == "/v1/doctor":
+            onboarding += "".join("  " + line for line in method.splitlines(keepends=True))
         else:
             client += method
+    onboarding += "  };\n}\n"
     threads += "  };\n}\n"
     client += "});\n"
     for target, content in (
