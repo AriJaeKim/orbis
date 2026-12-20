@@ -1417,8 +1417,7 @@
     "20ba223bddbd243d3415"
   ],
   "crates/fw-daemon/src/workload_balancer.rs": [
-    "da732d92767349fe98dd",
-    "0fdb6002343d21369c0d"
+    "da732d92767349fe98dd"
   ],
   "crates/fw-daemon/src/workspace_routes.rs": [
     "44246e44d7fbc096c861",
