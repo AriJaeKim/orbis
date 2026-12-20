@@ -200,6 +200,7 @@ fn full_legacy_mailbox_delivers_sixteen_and_preserves_all_rows_on_ack() {
         let path = tmp.path().join("thread-messages.json");
         let count = MAX_MAILBOX_MESSAGES;
         assert_eq!(count, 512);
+        assert_eq!(MAX_MAILBOX_FILE_BYTES, 4_194_304);
         let outbox = json!({"version":1,"sequence":count,"discarded_through":0,
                         "events":[],"batches":[]});
         std::fs::write(
@@ -223,9 +224,10 @@ fn full_legacy_mailbox_delivers_sixteen_and_preserves_all_rows_on_ack() {
             row["body"] = json!("\n".repeat(room / 2) + &"x".repeat(room % 2));
             rows.push(row);
         }
+        // Original v1 omitted both discarded_through and ml_tainted.
         // Fill remaining space with valid, retained bot pairs. Padding whitespace
         // would disappear on the first write and mask an erroneous reserve.
-        let mut snapshot = json!({"version":1,"messages":rows,"discarded_through":0,
+        let mut snapshot = json!({"version":1,"messages":rows,
                               "bot_loops":{"pairs":[]}});
         let mut free = MAX_MAILBOX_FILE_BYTES - snapshot.to_string().len();
         let pairs = snapshot["bot_loops"]["pairs"].as_array_mut().unwrap();
@@ -244,10 +246,11 @@ fn full_legacy_mailbox_delivers_sixteen_and_preserves_all_rows_on_ack() {
             let svc =
                 SessionService::with_optional_runner(ThreadStore::open(tmp.path()).unwrap(), None);
             svc.wake_inbox().mark_applied_to_prompt(&(2..=17).collect());
-            assert_eq!(
-                std::fs::metadata(&path).unwrap().len(),
-                MAX_MAILBOX_FILE_BYTES as u64
-            );
+            let saved = std::fs::read(&path).unwrap();
+            assert_eq!(saved.len(), MAX_MAILBOX_FILE_BYTES);
+            let snapshot: Value = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(snapshot["messages"].as_array().unwrap().len(), count);
+            assert!(snapshot.get("discarded_through").is_none());
         }
         for repeated in [false, true] {
             let svc =
@@ -269,7 +272,7 @@ fn full_legacy_mailbox_delivers_sixteen_and_preserves_all_rows_on_ack() {
             assert_eq!(saved.len(), MAX_MAILBOX_FILE_BYTES - 1);
             let snapshot: Value = serde_json::from_slice(&saved).unwrap();
             assert_eq!(snapshot["messages"].as_array().unwrap().len(), count);
-            assert_eq!(snapshot["discarded_through"], 0);
+            assert!(snapshot.get("discarded_through").is_none());
             assert_eq!(snapshot["messages"][0]["state"], "acked");
         }
     }

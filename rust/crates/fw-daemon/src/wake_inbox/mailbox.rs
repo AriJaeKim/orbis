@@ -188,9 +188,15 @@ impl Serialize for DiskEnvelope<'_> {
 
 /// Only new appends may evict completed history to fit the sidecar.
 pub(super) fn encode(state: &mut InboxState, previous_tail: u64) -> std::io::Result<Vec<u8>> {
+    fn is_zero(value: &u64) -> bool {
+        *value == 0
+    }
+
     #[derive(Serialize)]
     struct Snapshot<'a> {
         version: u8,
+        // Original v1 snapshots may fill the entire sidecar without this field.
+        #[serde(skip_serializing_if = "is_zero")]
         discarded_through: u64,
         messages: Vec<DiskEnvelope<'a>>,
         bot_loops: &'a BotLoopGuard,
@@ -215,9 +221,14 @@ pub(super) fn encode(state: &mut InboxState, previous_tail: u64) -> std::io::Res
     {
         return Err(std::io::ErrorKind::FileTooLarge.into());
     }
-    // Eviction can increase the number of digits in the persisted cursor.
+    // First eviction adds the cursor key and comma. Later ones may add digits.
     // Determine the entire eviction set before mutating the staged snapshot.
-    size += state.sequence.to_string().len() - state.mailbox_discarded_through.to_string().len();
+    size += state.sequence.to_string().len();
+    if state.mailbox_discarded_through == 0 {
+        size += br#","discarded_through":"#.len();
+    } else {
+        size -= state.mailbox_discarded_through.to_string().len();
+    }
     let mut remaining = state.messages.len();
     for msg in state.messages.iter().filter(|msg| completed(msg)) {
         size -= serde_json::to_vec(&DiskEnvelope(msg))?.len() + usize::from(remaining > 1);
