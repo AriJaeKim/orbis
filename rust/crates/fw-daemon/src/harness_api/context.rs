@@ -391,6 +391,8 @@ pub(super) fn assemble_thread_messages(
         handoff_id: thread.clear_events.last().map(|e| e.handoff_message_id.clone()),
         summarized: summarized.is_some(),
     });
+    // The native system prefix alone must not turn ordinary history into a restore.
+    let has_protected_history = eligible.iter().any(|(_, protected, _)| *protected);
     let has_handoff = handoff_active || clear.is_some();
     if has_handoff && let Some((message, _, _)) = eligible.first_mut() {
         message.verified_handoff = true;
@@ -413,7 +415,7 @@ pub(super) fn assemble_thread_messages(
     );
     messages.extend(lookup);
     let restore_receipt = restore_sha.map(|sha| (sha, window));
-    if clear.is_some() || restore_receipt.is_some() || messages.iter().any(ChatMessage::protected) {
+    if has_protected_history || restore_receipt.is_some() {
         let limit = clear.as_ref().map_or(window, |plan| plan.window_tokens);
         let (prefix, _) = crate::frozen_context::split_cli(&messages);
         let frozen = (prefix.len() as u64).max(input.frozen_tokens * crate::handoff_budget::BYTES_PER_TOKEN);

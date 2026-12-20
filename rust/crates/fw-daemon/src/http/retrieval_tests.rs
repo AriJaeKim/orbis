@@ -313,6 +313,8 @@ fn rag_query_requires_auth_and_returns_scoped_read_only_results() {
     let restricted = route(&get(get_url, &conditional), Some(&token), Some(&policy));
     assert_eq!(restricted.status, 200);
     assert_eq!(body(&restricted)["hits"], json!([]));
+    // Windows requires the pooled reader to close before removing the database.
+    crate::rag_sqlite::reader::release_fixture(&path);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

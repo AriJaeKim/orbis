@@ -224,7 +224,7 @@ fn auto_local_hint_retries_http_413_but_rejects_http_400() {
         let mut endpoints = vec![LoopbackPromptEndpoint::new("bonsai", &url, "small")];
         let larger = (status == 413).then(|| {
             let (port, captured, handle) = spawn_mock_openai_loopback_server("ready", "large", 1);
-            endpoints.push(LoopbackPromptEndpoint::new("qwen4", &format!("http://127.0.0.1:{port}"), "large"));
+            endpoints.push(LoopbackPromptEndpoint::new("qwen4", format!("http://127.0.0.1:{port}"), "large"));
             (captured, handle)
         });
         let exec = HarnessPromptExecutor::loopback_only(endpoints,
