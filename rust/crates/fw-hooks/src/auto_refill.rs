@@ -1,7 +1,7 @@
 //! Read-only PreToolUse advisory for the scheduler's latest refill observation.
 
 use crate::core_compat::json::{parse_strict, JsonLimits};
-use crate::core_compat::storage::{read_bytes_bounded, MCP_MAX_BYTES};
+use crate::core_compat::storage::{read_bytes_bounded, ReadState, MCP_MAX_BYTES};
 use crate::dispatch_gate_hook::EVENT;
 use crate::team_gate::{CONFIG_FILE, DAEMON_DIR};
 use fw_core::secrets::looks_like_raw_secret;
@@ -26,8 +26,11 @@ struct Observation {
     candidates: Vec<RefillCandidate>,
 }
 
-fn read_json(root: &Path, path: &Path) -> Option<Value> {
-    let (raw, _) = read_bytes_bounded(path, Some(root), MCP_MAX_BYTES);
+fn read_json(root: &Path, path: &Path, missing: Option<Value>) -> Option<Value> {
+    let (raw, state) = read_bytes_bounded(path, Some(root), MCP_MAX_BYTES);
+    if matches!(state, ReadState::Missing) {
+        return missing;
+    }
     parse_strict(&raw?, JsonLimits::strict(MCP_MAX_BYTES, 128)).ok()
 }
 
@@ -38,11 +41,16 @@ pub fn policy(config: &Value) -> Option<SlotRefillPolicy> {
     let Some(section) = config.as_object()?.get("slot_refill") else {
         return Some(SlotRefillPolicy::default());
     };
-    let fields = section.as_object()?;
-    let policy: SlotRefillPolicy = serde_json::from_value(section.clone()).ok()?;
-    let known = serde_json::to_value(&policy).ok()?;
-    (RAM_RANGE.contains(&policy.max_ram_pct) && fields.keys().all(|k| known.get(k).is_some()))
-        .then_some(policy)
+    // Preserve the prior rejection of explicit null for this omit-if-None field.
+    if section
+        .as_object()?
+        .get("max_open_prs")
+        .is_some_and(Value::is_null)
+    {
+        return None;
+    }
+    let policy = SlotRefillPolicy::deserialize(section).ok()?;
+    RAM_RANGE.contains(&policy.max_ram_pct).then_some(policy)
 }
 
 // The standalone hook reads the persisted file before ToggleStore's managed
@@ -118,23 +126,18 @@ pub fn advisory(skill_dir: &Path) -> Option<Value> {
 
 fn advisory_at(skill_dir: &Path, now: u64) -> Option<Value> {
     let path = skill_dir.join(DAEMON_DIR).join("toggles.json");
-    let toggles = if path.try_exists().ok()? {
-        read_json(skill_dir, &path)?
-    } else {
-        Value::Null
-    };
-    let path = skill_dir.join(CONFIG_FILE);
-    let config = if path.try_exists().ok()? {
-        read_json(skill_dir, &path)?
-    } else {
-        json!({})
-    };
+    let toggles = read_json(skill_dir, &path, Some(Value::Null))?;
+    let config = read_json(skill_dir, &skill_dir.join(CONFIG_FILE), Some(json!({})))?;
     let managed = fw_core::managed_policy::read_system_managed_policy().ok()?;
     let policy = effective_policy(&config, &toggles, managed.as_ref())?;
     if !policy.enabled {
         return None;
     }
-    let observation = read_json(skill_dir, &skill_dir.join(DAEMON_DIR).join(STATE_FILE))?;
+    let observation = read_json(
+        skill_dir,
+        &skill_dir.join(DAEMON_DIR).join(STATE_FILE),
+        None,
+    )?;
     let observation = serde_json::from_value::<Observation>(observation).ok()?;
     if now.checked_sub(observation.observed_at)? > MAX_AGE_SECS {
         return None;
@@ -197,6 +200,24 @@ fn render(policy: &SlotRefillPolicy, observation: Observation) -> Option<Value> 
 mod tests {
     use super::*;
     use fw_core::slot_refill::ProviderGateDecision;
+
+    #[test]
+    fn strict_policy_preserves_optional_field_rules() {
+        for section in [
+            json!({"extra": true}),
+            json!({"max_open_prs": null}),
+            json!([]),
+        ] {
+            assert!(super::policy(&json!({"slot_refill": section})).is_none());
+        }
+        let section = json!({"max_open_prs": 2, "max_active_streams": null});
+        assert_eq!(
+            super::policy(&json!({"slot_refill": section}))
+                .unwrap()
+                .max_open_prs,
+            Some(2)
+        );
+    }
 
     fn policy() -> SlotRefillPolicy {
         SlotRefillPolicy {

@@ -1,6 +1,7 @@
 //! Fleet Watch MCP tools, compact JSON schemas, and projection helpers.
 
 pub mod collab_tools;
+mod byte_budget;
 mod daemon_client;
 mod delegate_batch;
 mod delegate_lineage;
@@ -11,6 +12,7 @@ mod dispatch_t3;
 pub mod device_tools;
 pub mod html_render_tools;
 pub mod lesson_tools;
+mod local_endpoint;
 pub mod mcp_manager_tools;
 mod orchestrator_tools;
 pub mod pace_status;

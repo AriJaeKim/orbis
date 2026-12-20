@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::time::Instant;
-use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, MINIMUM_CPU_UPDATE_INTERVAL};
 
 const MS_PER_SECOND: u64 = 1_000;
 pub const HISTORY_RETENTION_MS: u64 = 60 * 60 * MS_PER_SECOND;
@@ -36,20 +36,25 @@ pub struct ProcessSample {
     pub resident_bytes: u64,
 }
 
-fn refresh(system: &mut System, pid: Pid, kind: ProcessRefreshKind) {
-    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind.without_tasks());
+fn refresh(system: &mut System, pid: Pid) -> bool {
+    // Keep the original Windows process handle pinned even across a missed refresh.
+    // Only expose the cached row when this refresh actually observed the PID.
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        false,
+        ProcessRefreshKind::nothing()
+            .with_cpu()
+            .with_memory()
+            .without_tasks(),
+    ) == 1
 }
 
-/// Tracks the process observed at attachment. Retain the sampler for its lifetime.
-/// On Windows sysinfo keeps the original kernel process handle in the unrefreshed
-/// identity table. On Linux the proc directory refers to the original process
-/// even after its numeric PID has been reassigned.
+/// Tracks the process observed at attachment. On Linux the pinned proc directory
+/// still refers to the original process after numeric PID reuse.
 pub struct ProcessSampler {
     identity: ProcessIdentity,
     cpu: System,
     last_refresh: Instant,
-    #[cfg(windows)]
-    _identity_table: System,
     #[cfg(target_os = "linux")]
     proc_dir: std::fs::File,
 }
@@ -59,20 +64,15 @@ impl ProcessSampler {
         let pid = Pid::from_u32(pid);
         #[cfg(target_os = "linux")]
         let proc_dir = std::fs::File::open(format!("/proc/{pid}")).ok()?;
-        let mut details = System::new();
-        refresh(&mut details, pid, ProcessRefreshKind::nothing());
-        let identity = ProcessIdentity::read(&details, pid)?;
         let mut cpu = System::new();
-        refresh(&mut cpu, pid, ProcessRefreshKind::nothing().with_cpu());
-        if ProcessIdentity::read(&cpu, pid)? != identity {
+        if !refresh(&mut cpu, pid) {
             return None;
         }
+        let identity = ProcessIdentity::read(&cpu, pid)?;
         Some(Self {
             identity,
             cpu,
             last_refresh: Instant::now(),
-            #[cfg(windows)]
-            _identity_table: details,
             #[cfg(target_os = "linux")]
             proc_dir,
         })
@@ -82,35 +82,28 @@ impl ProcessSampler {
         self.identity
     }
 
-    /// Blocks until the CPU baseline is old enough. Returns None if either
+    /// Blocks until the CPU baseline is old enough. Returns None if the
     /// refresh lost the process or its identity changed.
     pub fn sample(&mut self) -> Option<ProcessSample> {
         std::thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL.saturating_sub(self.last_refresh.elapsed()));
         let pid = Pid::from_u32(self.identity.pid);
-        refresh(&mut self.cpu, pid, ProcessRefreshKind::nothing().with_cpu());
+        let observed = refresh(&mut self.cpu, pid);
         self.last_refresh = Instant::now();
-        let mut details = System::new();
-        refresh(
-            &mut details,
-            pid,
-            ProcessRefreshKind::nothing().with_memory(),
-        );
-        if ProcessIdentity::read(&self.cpu, pid)? != self.identity
-            || ProcessIdentity::read(&details, pid)? != self.identity
-        {
+        if !observed || ProcessIdentity::read(&self.cpu, pid)? != self.identity {
             return None;
         }
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
-            // Lookup relative to the pinned directory after both reads. This
+            // Lookup relative to the pinned directory after refresh. This
             // fails if the original process died, including same-second reuse.
             std::fs::metadata(format!("/proc/self/fd/{}/stat", self.proc_dir.as_raw_fd())).ok()?;
         }
+        let process = self.cpu.process(pid)?;
         Some(ProcessSample {
             identity: self.identity,
-            cpu_percent: self.cpu.process(pid)?.cpu_usage(),
-            resident_bytes: details.process(pid)?.memory(),
+            cpu_percent: process.cpu_usage(),
+            resident_bytes: process.memory(),
         })
     }
 }
@@ -160,10 +153,10 @@ impl History {
 
     /// Inclusive window ending at now, oldest first.
     pub fn window(&self, now: u64, window_ms: u64) -> impl Iterator<Item = &Snapshot> {
-        let range = now.saturating_sub(window_ms.min(HISTORY_RETENTION_MS))..=now;
-        self.snapshots
-            .iter()
-            .filter(move |s| range.contains(&s.sampled_at_ms))
+        let oldest = now.saturating_sub(window_ms.min(HISTORY_RETENTION_MS));
+        let start = self.snapshots.partition_point(|s| s.sampled_at_ms < oldest);
+        let end = self.snapshots.partition_point(|s| s.sampled_at_ms <= now);
+        self.snapshots.range(start..end)
     }
 }
 
@@ -221,6 +214,45 @@ mod tests {
         assert_eq!(times(&history, now - 1, u64::MAX), [2]);
         history.record(snapshot(3, 0));
         assert_eq!(times(&history, now, u64::MAX), [2, 3]);
+    }
+
+    #[test]
+    fn wrapped_window_includes_duplicate_boundaries() {
+        let mut h = History::default();
+        for n in 0..10_000 {
+            h.record(snapshot(n / 2, 0));
+        }
+        assert_eq!(times(&h, 4998, 1), [4997, 4997, 4998, 4998]);
+        assert_eq!(times(&h, 4999, 0), [4999, 4999]);
+        assert!(times(&h, 0, 0).is_empty());
+    }
+
+    #[test]
+    #[ignore = "manual timing comparison"]
+    fn timing_history_window() {
+        use std::hint::black_box;
+        let mut h = History::default();
+        for n in 1..=MAX_HISTORY_SNAPSHOTS as u64 {
+            h.record(snapshot(n, 0));
+        }
+        let run = |query: &dyn Fn(u64) -> usize| {
+            let start = Instant::now();
+            for _ in 0..10_000 {
+                assert_eq!(
+                    black_box(query(black_box(MAX_HISTORY_SNAPSHOTS as u64))),
+                    10
+                );
+            }
+            start.elapsed()
+        };
+        let linear = run(&|now| {
+            h.snapshots
+                .iter()
+                .filter(|s| (now - 9..=now).contains(&s.sampled_at_ms))
+                .count()
+        });
+        let indexed = run(&|now| h.window(now, 9).count());
+        eprintln!("10k windows: linear {linear:?}, indexed {indexed:?}");
     }
 
     #[test]
