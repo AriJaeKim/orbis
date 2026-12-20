@@ -738,7 +738,7 @@ impl HarnessService {
                 context_action = assembly.action;
                 if let Some(plan) = assembly.clear {
                     window = Some(format!("{thread_id}:{}:{}", thread.created_at, plan.at.to_rfc3339()));
-                    pending_lifecycle = Some((store, context::Pending::Clear(plan)));
+                    pending_lifecycle = Some((store, context::Pending::Clear(Box::new(plan))));
                 } else if let Some(pending) = assembly.projection {
                     pending_lifecycle = Some((store, pending));
                 }

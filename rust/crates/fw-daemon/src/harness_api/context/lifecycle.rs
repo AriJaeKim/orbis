@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use fw_contract::thread_lifecycle::{ThreadLifecycleDecision, ThreadLifecycleObservation};
 
 pub(crate) enum Pending {
-    Clear(PendingClear),
+    Clear(Box<PendingClear>),
     Projection {
         id: String,
         revision: u64,
@@ -32,7 +32,7 @@ impl Pending {
             Self::Clear(mut plan) => {
                 plan.user_turn = user;
                 store
-                    .commit_auto_clear(plan)
+                    .commit_auto_clear(*plan)
                     .map(|_| ())
                     .map_err(|_| error(409, "handoff_commit_failed"))
             }

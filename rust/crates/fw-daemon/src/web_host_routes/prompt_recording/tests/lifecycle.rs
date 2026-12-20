@@ -85,6 +85,19 @@ fn context_policy_native_web_compacts_once_across_restart_then_clears() {
     fs::create_dir(&mirror).unwrap();
     append("expanded ".repeat(3500));
     append("ready for the next stage".into());
+    // The handoff fits in history, but not alongside this user prompt in argv.
+    let snap = Snapshot {
+        status: &json!({}),
+        providers: &json!({"codex":{"enabled":true,"models":["gpt-6.3-astra"]}}),
+    };
+    let body = json!({"prompt":"x".repeat(MAX_CLI_ARGV_PROMPT_BYTES), "provider":"codex",
+        "model":"gpt-6.3-astra", "thread_id":id, "record_in_thread":true}).to_string();
+    let before = store.get_thread(id).unwrap();
+    let response = respond_api_prompt(None, body.as_bytes(), &snap, Some(&cfg), Utc::now());
+    assert_eq!(response.status, 413, "{}", String::from_utf8_lossy(&response.body));
+    assert!(String::from_utf8_lossy(&response.body).contains("protected_context_too_large"));
+    assert_eq!(store.get_thread(id).unwrap(), before);
+    assert_eq!(store.thread_profile(&key).unwrap().runtime.generation, 0);
     let cleared = send("next");
     assert!(cleared.hysteresis_armed && cleared.last_clear.is_some());
     assert_eq!(cleared.prior_compactions, 0);

@@ -207,6 +207,7 @@ impl ThreadStore {
                 // A conversation without a checkout has no working copy to inspect.
                 return Some(false);
             };
+            profile::validate_local_path(raw).ok()?;
             let root = Path::new(raw);
             crate::storage::verify_dir_no_reparse(root).ok()?;
             let status = crate::worktrees::handoff_git(

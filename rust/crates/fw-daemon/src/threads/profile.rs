@@ -139,7 +139,7 @@ pub fn effective_policy(
 
 // Check the full spelling before any filesystem probe. Reject device namespaces,
 // alternate streams, DOS short-name aliases and ambiguous trailing separators.
-fn validate_local_path(raw: &str) -> Result<(), &'static str> {
+pub(super) fn validate_local_path(raw: &str) -> Result<(), &'static str> {
     let path = Path::new(raw);
     let error = "unsafe local path";
     if !path.is_absolute()

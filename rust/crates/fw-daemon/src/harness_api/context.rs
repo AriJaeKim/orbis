@@ -477,7 +477,7 @@ pub(crate) fn recorded_history(
     assembly.messages.pop();
     if let Some(plan) = assembly.clear {
         *generation = plan.at.to_rfc3339();
-        *pending = Some(Pending::Clear(plan));
+        *pending = Some(Pending::Clear(Box::new(plan)));
     } else {
         *pending = assembly.projection;
     }
