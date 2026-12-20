@@ -64,6 +64,8 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         V1_HOOK_MODULES_TOGGLE_PATH | API_HOOKS_TOGGLE_PATH => Some(Resource::HooksToggle),
         API_HOOKS_CONFIG_PATH => Some(Resource::HooksConfig),
         API_HOOKS_CUSTOM_PATH => Some(Resource::HooksCustom),
+        API_HOOKS_HEALTH_PATH => Some(Resource::HooksHealth),
+        API_HOOKS_REPAIR_PATH => Some(Resource::HooksRepair),
         crate::attachments_routes::V1_ATTACHMENTS_PATH => Some(Resource::Attachments),
         crate::attachments_routes::V1_TRANSCRIBE_PATH => Some(Resource::Transcribe),
         crate::clarify::CLARIFY_PATH => Some(Resource::Clarify),

@@ -202,6 +202,8 @@ pub(super) fn representation_for(
         | Resource::HooksToggle
         | Resource::HooksConfig
         | Resource::HooksCustom
+        | Resource::HooksHealth
+        | Resource::HooksRepair
         | Resource::Clarify
         | Resource::Attachments
         | Resource::Transcribe

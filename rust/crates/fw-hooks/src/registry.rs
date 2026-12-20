@@ -31,6 +31,8 @@ pub const USER_PROMPT_SUBMIT: &str = "UserPromptSubmit";
 pub const PRE_TOOL_USE: &str = "PreToolUse";
 pub const POST_TOOL_USE: &str = "PostToolUse";
 pub const STOP: &str = "Stop";
+/// Antigravity's per-invocation event, dispatched before each model call.
+pub const PRE_INVOCATION: &str = "PreInvocation";
 /// Claude Code's single-command status line slot (not a hook event list).
 pub const STATUS_LINE: &str = "statusLine";
 
@@ -164,7 +166,13 @@ impl Client {
                 POST_TOOL_USE,
                 STOP,
             ],
-            Client::Antigravity => &[USER_PROMPT_SUBMIT, PRE_TOOL_USE, STOP],
+            Client::Antigravity => &[
+                SESSION_START,
+                PRE_INVOCATION,
+                USER_PROMPT_SUBMIT,
+                PRE_TOOL_USE,
+                STOP,
+            ],
         }
     }
 }
@@ -444,8 +452,10 @@ mod tests {
             find("usage_hook")
                 .unwrap()
                 .supported_events(Client::Antigravity),
-            [USER_PROMPT_SUBMIT]
+            [USER_PROMPT_SUBMIT, SESSION_START]
         );
+        assert!(Client::Antigravity.events().contains(&PRE_INVOCATION));
+        assert!(Client::Antigravity.events().contains(&SESSION_START));
     }
 
     #[test]

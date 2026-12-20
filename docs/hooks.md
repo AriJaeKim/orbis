@@ -6,9 +6,14 @@ The native hook executable is `fw-hook-shim`. Install the binary for your platfo
 fw-hook-shim --version
 fleet-watch doctor --json
 fleet-watch hooks doctor
+fleet-watch hooks repair --dry-run
 ```
 
-Keep the skill directory at its canonical location (`~/.fleet-watch`) and any provider hook adapters in `~/.fleet-watch/hooks/`. Agent worktrees are deleted after each task, so a hook registered there breaks silently. `fleet-watch hooks install` refuses a `--skill-dir` inside a `*-wt` folder or linked git worktree. `fleet-watch hooks doctor` reads the Claude, Codex and Antigravity hook files and exits 1 when a registered command points into a worktree (`ephemeral_worktree`), at an adapter script outside `~/.fleet-watch/hooks/` (`outside_canonical`) or at a missing file (`missing`). It changes nothing.
+Keep the skill directory at its canonical location (`~/.fleet-watch`) and any provider hook adapters in `~/.fleet-watch/hooks/`. Agent worktrees are deleted after each task, so a hook registered there breaks silently. `fleet-watch hooks install` refuses a `--skill-dir` inside a `*-wt` folder or linked git worktree.
+
+`fleet-watch hooks doctor` reads Claude `settings.json` (hooks and status line), Codex `hooks.json` (`command` and `commandWindows`), Antigravity `hooks.json` (event maps, nested `hooks` arrays and top-level groups) and each T3 Antigravity provider home under `~/.t3/userdata/providers/antigravity/`. It exits 1 when a registered command points at a missing file (`missing`, client `broken`) or into a worktree (`ephemeral_worktree`, client `degraded`). An adapter that exists outside `~/.fleet-watch/hooks/` is listed under `advisories` (`outside_canonical`) and does not fail the check. It changes nothing.
+
+`fleet-watch hooks repair --dry-run` lists the rewrites; `--apply` performs them. Repair only rewrites a `missing` or `ephemeral_worktree` path whose file of the same name exists in `~/.fleet-watch/hooks/` (or `~/.fleet-watch/bin/` for `fw-hook-shim`). Other paths are reported as `unrepairable`. Each changed file is first copied to `<file>.bak-<UTC stamp>`, then replaced atomically. Unrelated hooks and settings keep their values. The daemon serves the same checks at `GET /v1/hooks/health` and `POST /v1/hooks/repair` (body `{"apply": true}` to write; empty or `{}` is a dry run). Peer sessions get 403.
 
 ## Configure a guard
 

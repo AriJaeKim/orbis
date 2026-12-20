@@ -8343,6 +8343,38 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/hooks/health": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Report per-client hook target health",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/hooks/repair": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Preview or apply hook target repair from a local session",
+        "x-audience": "Operator"
+      }
+    },
     "/v1/integrations/t3": {
       "get": {
         "responses": {

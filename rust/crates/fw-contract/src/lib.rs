@@ -234,6 +234,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", "/v1/providers/test", Operator, "Run a provider readiness probe", true),
     route("POST", "/v1/diagnostics/export", Operator, "Export a redacted diagnostics archive", true),
     route("POST", "/v1/hook-modules/toggle", Operator, "Toggle a hook guard module", true),
+    route("GET", "/v1/hooks/health", Operator, "Report per-client hook target health", true),
+    route("POST", "/v1/hooks/repair", Operator, "Preview or apply hook target repair from a local session", true),
     route("GET", "/v1/local-llm/status", Ui, "Read local LLM runtime status", true),
     route("POST", "/v1/local-llm/start", Operator, "Start the local LLM runtime", true),
     route("POST", "/v1/local-llm/stop", Operator, "Stop the local LLM runtime", true),
