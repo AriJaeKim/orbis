@@ -31,6 +31,18 @@ MEDIA = {"/v1/media/local", T3 + "/attachments/{id}"}
 THREAD_READ = {
     "/v1/thread-output": {"get": ("Ui", None, "ThreadOutputResponse")},
     "/v1/threads": {"get": ("Ui", None, "ThreadListResponse")},
+    "/v1/threads/{id}/profile": {
+        "get": ("Ui", None, "ThreadProfileResponse"),
+        "patch": ("Ui", "ThreadProfilePatch", "ThreadProfileResponse"),
+    },
+    "/v1/threads/{id}/health": {"get": ("Ui", None, "ThreadHealthResponse")},
+    "/v1/threads/{id}/bookmark": {
+        "get": ("Ui", None, "ThreadBookmarkResponse"),
+        "post": ("Ui", "ThreadBookmarkSaveRequest", "ThreadBookmarkSaveResponse"),
+    },
+    "/v1/threads/{id}/restore": {
+        "post": ("Ui", "ThreadBookmarkRestoreRequest", "BookmarkRestoreBundle"),
+    },
     "/v1/threads/{id}/interrupt": {"post": ("Ui", "ThreadInterruptRequest", "ThreadInterruptResponse")},
     "/v1/threads/{id}/messages": {"post": ("Ui", "ThreadAppendRequest", "ThreadAppendResponse")},
     T3 + "/threads": {
@@ -149,7 +161,7 @@ class ContractTests(unittest.TestCase):
                     parts = [(op["responses"]["2XX"], response, "V1Responses")]
                     if request:
                         self.assertEqual(op["requestBody"]["required"],
-                                         request not in ("RunScheduleRequest", "ThreadInterruptRequest"))
+                                         request not in ("RunScheduleRequest", "ThreadInterruptRequest", "ThreadBookmarkRestoreRequest"))
                         parts.append((op["requestBody"], request, "V1Requests"))
                     for part, schema, table in parts:
                         ref = part["content"]["application/json"]["schema"]["$ref"]

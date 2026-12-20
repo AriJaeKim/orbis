@@ -208,6 +208,15 @@ impl ThreadStore {
         edit: impl FnOnce(&mut ThreadProfile) -> Result<(), StoreError>,
     ) -> Result<ThreadProfile, StoreError> {
         let _guard = self.thread_lock()?;
+        self.edit_profile_locked(key, now, edit)
+    }
+
+    pub(super) fn edit_profile_locked(
+        &self,
+        key: &ThreadKey,
+        now: DateTime<Utc>,
+        edit: impl FnOnce(&mut ThreadProfile) -> Result<(), StoreError>,
+    ) -> Result<ThreadProfile, StoreError> {
         let mut profile = self.thread_profile(key)?;
         edit(&mut profile)?;
         profile.validate()?;

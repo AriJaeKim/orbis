@@ -57,6 +57,9 @@ pub(super) fn respond(
         if profile.worktree_missing() {
             warnings.push("worktree_missing");
         }
+        if profile.runtime.last_clear_blocked_reason.is_some() {
+            warnings.push("clear_blocked");
+        }
         body["warnings"] = json!(warnings);
     } else {
         body["updated_at"] = json!(profile.updated_at);

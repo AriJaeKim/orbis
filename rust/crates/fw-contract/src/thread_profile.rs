@@ -193,10 +193,16 @@ pub enum TokenSource {
 #[serde(deny_unknown_fields)]
 pub struct ThreadRuntime<T = String> {
     pub hysteresis_armed: bool,
+    #[serde(default)]
+    pub generation: u64,
     pub last_compact: Option<T>,
     pub last_bookmark: Option<T>,
+    #[serde(default)]
+    pub last_bookmark_sha: Option<String>,
     pub last_clear: Option<T>,
     pub last_restore: Option<T>,
+    #[serde(default)]
+    pub last_restore_sha: Option<String>,
     pub last_clear_blocked_reason: Option<String>,
     pub restored_bookmark_sha: Option<String>,
     pub observed_tokens: Option<u64>,
@@ -208,10 +214,13 @@ impl<T> Default for ThreadRuntime<T> {
     fn default() -> Self {
         Self {
             hysteresis_armed: true,
+            generation: 0,
             last_compact: None,
             last_bookmark: None,
+            last_bookmark_sha: None,
             last_clear: None,
             last_restore: None,
+            last_restore_sha: None,
             last_clear_blocked_reason: None,
             restored_bookmark_sha: None,
             observed_tokens: None,

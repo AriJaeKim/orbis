@@ -1,5 +1,21 @@
 //! Automatic clears move the model boundary without deleting the user's transcript.
-use super::{handoff::sanitize_handoff, *};
+//!
+//! Commits follow a fail-closed 6-step transaction:
+//! 1. Snapshot & redact state (`plan_clear`).
+//! 2. Atomically persist dual `.json` + `.md` bookmarks (and optional custom `.md` mirror).
+//! 3. Read back and verify schema + SHA-256 digests (`VerifiedBookmark`); abort on any error.
+//! 4. Commit the handoff message + clear audit and increment generation.
+//! 5. Record bookmark SHA, generation, and clear timestamp in `ThreadProfile` runtime state.
+//! 6. Return `BookmarkRestoreBundle` for clean next-turn or API restore.
+use super::{
+    bookmark::{
+        BookmarkInput, BookmarkRestoreBundle, BookmarkSource, BookmarkWriteTarget,
+        default_bookmark_writer,
+    },
+    handoff::sanitize_handoff,
+    profile::effective_policy,
+    *,
+};
 use fw_hooks::handoff_snapshot::{self as snapshot, HandoffSnapshotOptions};
 use serde_json::json;
 
@@ -155,9 +171,14 @@ impl ThreadStore {
         Ok(true)
     }
 
-    /// The clear audit is the commit point. Never publish it or dispatch the reduced
-    /// prompt until the synced JSONL snapshot has been read back under the thread lock.
-    pub(crate) fn commit_auto_clear(&self, plan: PendingClear) -> Result<(), StoreError> {
+    /// Execute the 6-step fail-closed clear transaction.
+    ///
+    /// Never commits a context clear before dual `.json` + `.md` (and optional custom `.md`)
+    /// bookmark persistence and read-back digest verification succeed.
+    pub(crate) fn commit_auto_clear(
+        &self,
+        plan: PendingClear,
+    ) -> Result<BookmarkRestoreBundle, StoreError> {
         self.commit_auto_clear_with_writer(plan, |path, bytes| atomic(path, bytes, None))
     }
 
@@ -165,21 +186,72 @@ impl ThreadStore {
         &self,
         plan: PendingClear,
         publish: impl FnOnce(&Path, &[u8]) -> io::Result<()>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<BookmarkRestoreBundle, StoreError> {
+        self.commit_auto_clear_with_writers(plan, default_bookmark_writer, publish)
+    }
+
+    pub(super) fn commit_auto_clear_with_writers(
+        &self,
+        plan: PendingClear,
+        bookmark_writer: impl FnMut(BookmarkWriteTarget, &Path, &[u8]) -> io::Result<()>,
+        publish: impl FnOnce(&Path, &[u8]) -> io::Result<()>,
+    ) -> Result<BookmarkRestoreBundle, StoreError> {
         let id = &plan.thread_id;
+        let key = ThreadKey::parse(id)?;
         let _lock = self.thread_lock()?;
         let path = self.thread_path(id)?;
         let thread = self.load_thread(id, &path)?;
         thread.verified_history()?;
+        let profile = self.thread_profile(&key)?;
+        let effective = effective_policy(&self.context_policy()?, Some(&profile));
         if thread.created_at != plan.created_at
             || thread.archived
             || thread.messages.last().is_none_or(|m| m.id != plan.tail)
-            || !self.context_policy()?.auto_clear_enabled
+            || !effective.effective_policy.auto_clear_enabled
         {
             return Err(StoreError::HistoryChanged);
         }
         let count = thread.messages.len();
         let msg_id = snapshot_id(&thread, count, &plan.summary);
+        let next_generation = profile
+            .runtime
+            .generation
+            .max(thread.clear_events.len() as u64)
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Corrupt("thread generation exhausted".into()))?;
+
+        // Steps 1-3: Persist dual `.json` + `.md` (+ optional custom `.md`) and read back
+        // to verify schema & SHA-256 digest BEFORE touching transcript or clear_events.
+        let bookmark_input = BookmarkInput {
+            source: BookmarkSource::AutoClear,
+            summary: plan.summary.clone(),
+            message_id: Some(msg_id.clone()),
+            active_goals: Vec::new(),
+            pending_tasks: Vec::new(),
+            open_files: Vec::new(),
+            key_decisions: Vec::new(),
+            next_step: None,
+            generation: Some(next_generation),
+        };
+        let verified = match self.save_bookmark_locked_with_writer(
+            &key,
+            bookmark_input,
+            plan.at,
+            false,
+            bookmark_writer,
+        ) {
+            Ok(verified) => verified,
+            Err(err) => {
+                let reason = format!("bookmark_verification_failed: {err}");
+                let _ = self.edit_profile_locked(&key, plan.at, |p| {
+                    p.runtime.last_clear_blocked_reason = Some(reason);
+                    Ok(())
+                });
+                return Err(err);
+            }
+        };
+
+        // Step 4: Commit context clear boundary + audit log and increment generation.
         let mut audit = thread.clear_events;
         audit.push(ThreadClearEvent {
             cleared_at: plan.at.to_rfc3339(),
@@ -191,7 +263,7 @@ impl ThreadStore {
         }
         let bytes = self.serialize_clear_events(id, &audit)?;
         let audit_path = self.clear_events_path(id)?;
-        let (_, mut verified) = self.append_message_locked(
+        let (_, mut verified_thread) = self.append_message_locked(
             id,
             msg_id,
             "assistant".into(),
@@ -204,8 +276,8 @@ impl ThreadStore {
         )?;
         let result = (|| {
             // append_message_locked already checked the exact persisted JSONL bytes.
-            verified.clear_events = audit;
-            verified.verified_history()?;
+            verified_thread.clear_events = audit;
+            verified_thread.verified_history()?;
             publish(&audit_path, &bytes)?;
             if read(&audit_path, MAX_CLEAR_EVENTS_FILE_BYTES)? != bytes {
                 return Err(StoreError::Corrupt(
@@ -216,12 +288,34 @@ impl ThreadStore {
         })();
         // An atomic rename can land even on error. Reconcile against the actual
         // audit now, or on the next access if storage is temporarily unavailable.
-        if result.is_err()
-            && let Err(err) = self.load_thread(id, &path)
-        {
-            eprintln!("warning: deferred automatic clear recovery for thread {id}: {err}");
+        if let Err(err) = result {
+            if let Err(recover_err) = self.load_thread(id, &path) {
+                eprintln!(
+                    "warning: deferred automatic clear recovery for thread {id}: {recover_err}"
+                );
+            }
+            return Err(err);
         }
-        result
+
+        // Step 5: Record bookmark SHA, generation, and clear timestamp in ThreadProfile runtime.
+        let bookmark_sha = verified.bookmark.content_sha256.clone();
+        let updated_profile = self.edit_profile_locked(&key, plan.at, |p| {
+            p.runtime.generation = next_generation;
+            p.runtime.last_clear = Some(plan.at);
+            p.runtime.last_bookmark = Some(plan.at);
+            p.runtime.last_bookmark_sha = Some(bookmark_sha);
+            p.runtime.last_clear_blocked_reason = None;
+            Ok(())
+        })?;
+
+        // Step 6: Return verified BookmarkRestoreBundle for next-turn or API restore.
+        Ok(verified.restore_bundle(
+            updated_profile.runtime.last_restore_sha.clone(),
+            updated_profile
+                .runtime
+                .last_restore
+                .map(|t| t.to_rfc3339()),
+        ))
     }
 }
 

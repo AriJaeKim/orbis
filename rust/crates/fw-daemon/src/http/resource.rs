@@ -77,6 +77,8 @@ pub(super) enum Resource<'a> {
     ThreadClear(&'a str),
     ThreadProfile(&'a str),
     ThreadHealth(&'a str),
+    ThreadBookmark(&'a str),
+    ThreadRestore(&'a str),
     ThreadHandoff(&'a str),
     ImportHandoff,
     ThreadArchive(&'a str),

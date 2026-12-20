@@ -1,6 +1,35 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 import type { ThreadMessage, ThreadRecord } from "./v1-work";
+export type BookmarkPaths = {
+  custom_markdown_path?: string | null;
+  json_path: string;
+  markdown_path: string;
+};
+export type BookmarkRestoreBundle = {
+  bookmark: ThreadBookmark;
+  content_sha256: string;
+  generation: number;
+  last_restore_sha?: string | null;
+  markdown_sha256: string;
+  paths: BookmarkPaths;
+  restore_prompt: string;
+  restored_at?: string | null;
+  schema_version: number;
+  thread_key: string;
+};
+export type BookmarkRestoreState = {
+  generation: number;
+  last_bookmark?: string | null;
+  last_bookmark_sha?: string | null;
+  last_clear?: string | null;
+  last_clear_blocked_reason?: string | null;
+  last_restore?: string | null;
+  last_restore_sha?: string | null;
+  needs_restore: boolean;
+  restored_bookmark_sha?: string | null;
+};
+export type BookmarkSource = "manual" | "auto_compact" | "auto_clear" | "pre_failover" | "external_hook";
 export type DependencyKind = "child_delegate" | "runtime_request" | "pr_watch";
 export type DependencyStatus = "pending" | "delivered" | "consumed" | "cancelled" | "lost";
 export type SettlementState = "settled" | "waiting_for_dependencies" | "waiting_for_input";
@@ -181,6 +210,56 @@ export type ThreadAssistantTrace = {
   rag_context_preview?: string | null;
   rag_trace: unknown;
 };
+export type ThreadBookmark = {
+  active_goals?: Array<string>;
+  content_sha256: string;
+  generation: number;
+  key_decisions?: Array<string>;
+  message_id?: string | null;
+  next_step?: string | null;
+  open_files?: Array<string>;
+  pending_tasks?: Array<string>;
+  revision: number;
+  saved_at: string;
+  schema_version: number;
+  source: BookmarkSource;
+  summary: string;
+  thread_key: string;
+};
+export type ThreadBookmarkResponse = {
+  bookmark?: ThreadBookmark | null;
+  content_sha256?: string | null;
+  markdown_path?: string | null;
+  markdown_preview?: string | null;
+  markdown_sha256?: string | null;
+  paths?: BookmarkPaths | null;
+  restore_state: BookmarkRestoreState;
+  schema_version: number;
+  thread_key: string;
+};
+export type ThreadBookmarkRestoreRequest = {
+  expected_sha256?: string | null;
+};
+export type ThreadBookmarkSaveRequest = {
+  active_goals?: Array<string>;
+  generation?: number | null;
+  key_decisions?: Array<string>;
+  message_id?: string | null;
+  next_step?: string | null;
+  open_files?: Array<string>;
+  pending_tasks?: Array<string>;
+  source?: BookmarkSource | null;
+  summary: string;
+};
+export type ThreadBookmarkSaveResponse = {
+  bookmark: ThreadBookmark;
+  content_sha256: string;
+  markdown_preview: string;
+  markdown_sha256: string;
+  paths: BookmarkPaths;
+  schema_version: number;
+  thread_key: string;
+};
 export type ThreadInterruptRequest = {
   expected_prompt_id?: string;
 };
@@ -351,6 +430,10 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
       return args[0]("GET", withQuery(V1_ROUTES.getThreads, args[1])); },
     async getThreadsId<T>(request: Request<"GET", string, T>, id: string, query?: V1Queries["getThreadsId"]) {
       return request("GET", withQuery(bind(V1_ROUTES.getThreadsId, id), query)); },
+    async getThreadsIdBookmark<T>(request: Request<"GET", string, T>, id: string) {
+      return request("GET", V1_ROUTES.getThreadsIdBookmark.replace("{id}", threadKey(id))); },
+    async postThreadsIdBookmark<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", V1_ROUTES.postThreadsIdBookmark.replace("{id}", threadKey(id))); },
     async getThreadsIdHealth<T>(request: Request<"GET", string, T>, id: string) {
       return request("GET", V1_ROUTES.getThreadsIdHealth.replace("{id}", threadKey(id))); },
     async postThreadsIdInterrupt<T>(request: Request<"POST", string, T>, id: string) {
@@ -361,5 +444,7 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
       return request("GET", V1_ROUTES.getThreadsIdProfile.replace("{id}", threadKey(id))); },
     async patchThreadsIdProfile<T>(request: Request<"PATCH", string, T>, id: string) {
       return request("PATCH", V1_ROUTES.patchThreadsIdProfile.replace("{id}", threadKey(id))); },
+    async postThreadsIdRestore<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", V1_ROUTES.postThreadsIdRestore.replace("{id}", threadKey(id))); },
   };
 }

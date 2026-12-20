@@ -19,6 +19,14 @@ pub const MAX_DELEGATE_FILE_BYTES: usize = 256 * 1024;
 pub const MAX_CLEAR_EVENTS: usize = 64;
 /// Upper bound on a single persisted clear-events sidecar file (64 KiB).
 pub const MAX_CLEAR_EVENTS_FILE_BYTES: usize = 64 * 1024;
+/// Upper bound on a single persisted thread bookmark file (`.json`, `.md`, or custom `.md`) (64 KiB).
+pub const MAX_BOOKMARK_FILE_BYTES: usize = 64 * 1024;
+/// Upper bound on an optional bookmark next-step note (4 KiB).
+pub const MAX_BOOKMARK_NEXT_STEP_BYTES: usize = 4 * 1024;
+/// Maximum items in any bookmark list field (`active_goals`, `pending_tasks`, `open_files`, `key_decisions`).
+pub const MAX_BOOKMARK_LIST_ITEMS: usize = 32;
+/// Maximum byte length of a single bookmark list item (1 KiB).
+pub const MAX_BOOKMARK_ITEM_BYTES: usize = 1024;
 /// Maximum length of a path-safe record identifier.
 pub const MAX_ID_LEN: usize = 64;
 /// Maximum length of a project identifier.
@@ -71,6 +79,7 @@ pub(super) const SESSIONS_DIR: &str = "sessions";
 pub(super) const THREADS_DIR: &str = "threads";
 pub(super) const DELEGATES_DIR: &str = "delegates";
 pub(super) const CLEAR_EVENTS_DIR: &str = "clear-events";
+pub(super) const BOOKMARKS_DIR: &str = "bookmarks";
 
 /// Allowed message roles within a thread.
 pub const VALID_MESSAGE_ROLES: [&str; 4] = ["user", "assistant", "system", "delegate"];

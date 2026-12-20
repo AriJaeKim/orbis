@@ -85,6 +85,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::Backlog | Resource::FeatureRequests => "GET, HEAD, POST",
         Resource::AdHocThreads => "GET, HEAD, POST",
         Resource::ThreadProfile(_) => "GET, HEAD, PATCH",
+        Resource::ThreadBookmark(_) => "GET, HEAD, POST",
         Resource::Thread(_) => "GET, HEAD, PATCH, DELETE",
         Resource::AdHocThread(_) => "GET, HEAD, DELETE",
         Resource::CustomScripts => "GET, HEAD, POST",
@@ -127,6 +128,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::ThreadHandoff(_)
         | Resource::ImportHandoff
         | Resource::ThreadClear(_)
+        | Resource::ThreadRestore(_)
         | Resource::ThreadArchive(_)
         | Resource::ThreadInterrupt(_)
         | Resource::DelegateCancel(_)
@@ -227,7 +229,10 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::ModelRefresh => crate::model_catalog_routes::MAX_MODEL_REFRESH_BODY_BYTES,
         Resource::DispatchEvaluate | Resource::DispatchT3 => MAX_DISPATCH_EVAL_BODY_BYTES,
         Resource::DispatchLedger => MAX_DISPATCH_LEDGER_BODY_BYTES,
-        Resource::Thread(_) | Resource::ThreadProfile(_) => MAX_THREAD_PATCH_BODY_BYTES,
+        Resource::Thread(_) | Resource::ThreadProfile(_) | Resource::ThreadRestore(_) => {
+            MAX_THREAD_PATCH_BODY_BYTES
+        }
+        Resource::ThreadBookmark(_) => crate::threads::MAX_BOOKMARK_FILE_BYTES,
         Resource::SafeConsoleCheck | Resource::WakePoll => 0,
         Resource::WakeDelivery => crate::wake_router::MAX_WAKE_DELIVERY_BODY_BYTES,
         Resource::SchedulePreview => MAX_SCHEDULE_PREVIEW_BODY_BYTES,

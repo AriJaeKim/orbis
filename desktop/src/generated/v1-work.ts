@@ -464,12 +464,15 @@ export type ThreadResponse = {
   thread: ThreadRecord;
 };
 export type ThreadRuntime = {
+  generation?: number;
   hysteresis_armed: boolean;
   last_bookmark?: string | null;
+  last_bookmark_sha?: string | null;
   last_clear?: string | null;
   last_clear_blocked_reason?: string | null;
   last_compact?: string | null;
   last_restore?: string | null;
+  last_restore_sha?: string | null;
   observed_context_pct?: number | null;
   observed_tokens?: number | null;
   restored_bookmark_sha?: string | null;

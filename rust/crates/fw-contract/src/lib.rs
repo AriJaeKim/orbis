@@ -11,6 +11,7 @@ pub mod payload;
 pub mod project_memory;
 pub mod settings;
 pub mod thread_api;
+pub mod thread_bookmark;
 pub mod thread_profile;
 pub mod tool_profile;
 pub mod turn_events;
@@ -249,6 +250,9 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", thread_profile::PROFILE, Ui, "Read thread settings, effective policy and runtime", true),
     route("PATCH", thread_profile::PROFILE, Ui, "Merge thread settings. Null restores inheritance", true),
     route("GET", thread_profile::HEALTH, Ui, "Read thread lifecycle health", true),
+    route("GET", thread_bookmark::BOOKMARK, Ui, "Read the latest verified thread bookmark, markdown mirror and restore state", true),
+    route("POST", thread_bookmark::BOOKMARK, Ui, "Save and verify a dual JSON and Markdown thread bookmark", true),
+    route("POST", thread_bookmark::RESTORE, Ui, "Return a verified bookmark restore bundle and record restore state", true),
     route("GET", "/v1/threads/{id}", Ui, "Read a thread page, preview one message or export the full thread", true),
     route(POST, thread_api::INTERRUPT, Ui, "Request interruption of the current or specified active prompt", true),
     route(POST, thread_api::MESSAGES, Ui, "Append a message and return the thread or a receipt", true),

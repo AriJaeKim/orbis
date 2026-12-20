@@ -149,11 +149,14 @@ export const V1_ROUTES = Object.freeze({
   deleteThreadsId: "/v1/threads/{id}",
   getThreadsId: "/v1/threads/{id}",
   patchThreadsId: "/v1/threads/{id}",
+  getThreadsIdBookmark: "/v1/threads/{id}/bookmark",
+  postThreadsIdBookmark: "/v1/threads/{id}/bookmark",
   getThreadsIdHealth: "/v1/threads/{id}/health",
   postThreadsIdInterrupt: "/v1/threads/{id}/interrupt",
   postThreadsIdMessages: "/v1/threads/{id}/messages",
   getThreadsIdProfile: "/v1/threads/{id}/profile",
   patchThreadsIdProfile: "/v1/threads/{id}/profile",
+  postThreadsIdRestore: "/v1/threads/{id}/restore",
   getToggles: "/v1/toggles",
   patchToggles: "/v1/toggles",
   postToggles: "/v1/toggles",
@@ -215,7 +218,8 @@ export function v1Route(operation, id, itemId, query) {
     if (!id) throw new Error("Missing media path");
     return withQuery(path, { path: id });
   }
-  if (path === V1_ROUTES.getThreadsIdProfile || path === V1_ROUTES.getThreadsIdHealth)
+  if (path === V1_ROUTES.getThreadsIdProfile || path === V1_ROUTES.getThreadsIdHealth
+      || path === V1_ROUTES.getThreadsIdBookmark || path === V1_ROUTES.postThreadsIdRestore)
     return path.replace("{id}", threadKey(id));
   if (path.startsWith("/v1/integrations/t3/threads/")) {
     path = path.replace("{id}", t3Id(id));

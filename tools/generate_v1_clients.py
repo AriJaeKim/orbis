@@ -122,7 +122,8 @@ def contract_types(spec, routes):
         elif name in DELEGATION_TYPES:
             delegation += definition
             module = "v1-delegation"
-        elif name.startswith(("T3", "Turn", "Dependency", "Settlement", "ThreadAppend", "ThreadAssistant",
+        elif name.startswith(("T3", "Turn", "Dependency", "Settlement", "Bookmark", "ThreadBookmark",
+                              "ThreadAppend", "ThreadAssistant",
                               "ThreadReceipt", "ThreadSummary", "ThreadList", "ThreadOutput",
                               "ThreadInterrupt", "ThreadTool")):
             threads += definition
@@ -255,7 +256,8 @@ export function v1Route(operation, id, itemId, query) {
     if (!id) throw new Error("Missing media path");
     return withQuery(path, { path: id });
   }
-  if (path === V1_ROUTES.getThreadsIdProfile || path === V1_ROUTES.getThreadsIdHealth)
+  if (path === V1_ROUTES.getThreadsIdProfile || path === V1_ROUTES.getThreadsIdHealth
+      || path === V1_ROUTES.getThreadsIdBookmark || path === V1_ROUTES.postThreadsIdRestore)
     return path.replace("{id}", threadKey(id));
   if (path.startsWith("/v1/integrations/t3/threads/")) {
     path = path.replace("{id}", t3Id(id));
@@ -303,7 +305,12 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
         if "{project_id}" in path:
             target = f"bind({target}, projectId, true)"
             parameters += ", projectId: string"
-        profile = path in {"/v1/threads/{id}/profile", "/v1/threads/{id}/health"}
+        profile = path in {
+            "/v1/threads/{id}/profile",
+            "/v1/threads/{id}/health",
+            "/v1/threads/{id}/bookmark",
+            "/v1/threads/{id}/restore",
+        }
         if "{id}" in path:
             if profile:
                 target += '.replace("{id}", threadKey(id))'
