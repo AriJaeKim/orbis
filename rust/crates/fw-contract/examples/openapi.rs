@@ -235,6 +235,12 @@ fn main() {
                 responses["503"] =
                     json!({"description": "Snapshot unavailable or stale", "content": body});
             }
+            if route.method == "POST" && route.path == MESSAGES {
+                responses["409"] = json!({
+                    "description": "ML delivery refused. Includes the scrubbed receipt.",
+                    "content": content::<RefusedMessageResponse>(&mut schemas)
+                });
+            }
             responses["2XX"]["content"] = body;
             responses["default"] = json!({"description": "Daemon error", "content": error});
         }

@@ -122,10 +122,8 @@ def contract_types(spec, routes):
         elif name in DELEGATION_TYPES:
             delegation += definition
             module = "v1-delegation"
-        elif name.startswith("ThreadLifecycle"):
-            lifecycle += definition
-            module = "v1-lifecycle"
-        elif name.startswith(("T3", "Turn", "Dependency", "Settlement", "Bookmark", "ThreadBookmark",
+        elif name.startswith(("Message", "AckMessage", "PollMessages", "SendMessage",
+                              "T3", "Turn", "Dependency", "Settlement", "Bookmark", "ThreadBookmark",
                               "ThreadAppend", "ThreadAssistant",
                               "ThreadReceipt", "ThreadSummary", "ThreadList", "ThreadOutput",
                               "ThreadInterrupt", "ThreadTool")):
@@ -357,7 +355,7 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
                 f'    if (args.length === 1) return args[0]("{verb}", V1_ROUTES.{name});\n'
                 f'    return args[0]("{verb}", withQuery(V1_ROUTES.{name}, args[1])); }},\n'
             )
-        if (name in queries or path.startswith(("/v1/threads", "/v1/integrations/t3/threads"))
+        if (profile or name in queries or path.startswith(("/v1/messages", "/v1/threads", "/v1/integrations/t3/threads"))
                 or name in {"getMediaLocal", "getThreadOutput"}):
             threads += "".join("  " + line for line in method.splitlines(keepends=True))
         elif path.startswith(("/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/")) or path == "/v1/doctor":

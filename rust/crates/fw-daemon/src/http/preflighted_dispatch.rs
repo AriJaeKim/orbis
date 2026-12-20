@@ -372,7 +372,9 @@ pub(super) fn respond_preflighted(
         return error(503, "endpoint_unavailable");
     }
     if matches!(res, Resource::Messages | Resource::MessageAck(_)) {
-        return misc_routes::respond_messages(res, head, sessions, token, now);
+        return misc_routes::respond_messages(
+            res, head, sessions, token, live_services.and_then(|s| s.bridge_userdata.as_deref()), now,
+        );
     }
     if matches!(
         res,

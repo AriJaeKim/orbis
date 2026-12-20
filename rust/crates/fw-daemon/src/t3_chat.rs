@@ -52,6 +52,25 @@ pub(crate) fn open(dir: &Path) -> rusqlite::Result<Connection> {
     db.execute_batch("BEGIN")?;
     Ok(db)
 }
+/// Read only the active recipient's selected provider and model from one snapshot.
+pub(crate) fn thread_binding(dir: &Path, id: &str) -> Option<(String, String)> {
+    #[derive(Deserialize)]
+    struct Selection {
+        #[serde(rename = "instanceId", alias = "providerInstanceId")]
+        provider: String,
+        model: String,
+    }
+    let db = open(dir).ok()?;
+    let sql = format!(
+        "SELECT json_extract(t.payload_json,'$.modelSelection')
+         {ACTIVE} AND t.thread_id=?1 AND json_type(t.payload_json,'$.modelSelection')='object'"
+    );
+    let raw: String = db.query_row(&sql, [id], |row| row.get(0)).ok()?;
+    // Missing, malformed, or duplicate instance bindings cannot establish identity.
+    let selection: Selection = serde_json::from_str(&raw).ok()?;
+    Some((selection.provider, selection.model))
+}
+
 fn rows(db: &Connection, sql: &str, args: impl rusqlite::Params) -> rusqlite::Result<Vec<Value>> {
     db.prepare(sql)?
         .query_map(args, |r| {

@@ -328,12 +328,6 @@ export const V1_CLIENT = Object.freeze({
     return request("PATCH", bind(V1_ROUTES.patchMcpServersId, id)); },
   async getMemoryFiles<T>(request: Request<"GET", typeof V1_ROUTES.getMemoryFiles, T>) {
     return request("GET", V1_ROUTES.getMemoryFiles); },
-  async getMessages<T>(request: Request<"GET", typeof V1_ROUTES.getMessages, T>) {
-    return request("GET", V1_ROUTES.getMessages); },
-  async postMessages<T>(request: Request<"POST", typeof V1_ROUTES.postMessages, T>) {
-    return request("POST", V1_ROUTES.postMessages); },
-  async postMessagesIdAck<T>(request: Request<"POST", string, T>, id: string) {
-    return request("POST", bind(V1_ROUTES.postMessagesIdAck, id)); },
   async getModelsCatalog<T>(request: Request<"GET", typeof V1_ROUTES.getModelsCatalog, T>) {
     return request("GET", V1_ROUTES.getModelsCatalog); },
   async getModelsDrift<T>(request: Request<"GET", typeof V1_ROUTES.getModelsDrift, T>) {

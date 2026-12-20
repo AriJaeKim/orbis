@@ -3,10 +3,7 @@
 use super::*;
 use crate::{
     storage::tests::TempDir,
-    threads::{
-        NewDelegate, NewThread, ThreadKey, ThreadStore,
-        profile::ThreadProfilePatch,
-    },
+    threads::{NewDelegate, NewThread, ThreadKey, ThreadStore, profile::ThreadProfilePatch},
     wake_inbox::MessageState,
 };
 use chrono::{Duration as ChronoDuration, TimeZone};
@@ -117,9 +114,24 @@ fn http_send_poll_ack_redacts_secrets_and_preserves_dedupe() {
     assert_eq!(created["message"]["from"], "orbis:main-console");
     assert_eq!(created["message"]["to"], "orbis:worker-1");
     assert_eq!(created["message"]["state"], "queued");
-    assert!(!created["message"]["subject"].as_str().unwrap().contains(&synthetic_token));
-    assert!(!created["message"]["body"].as_str().unwrap().contains(&synthetic_token));
-    assert!(created["message"]["body"].as_str().unwrap().contains("<redacted>"));
+    assert!(
+        !created["message"]["subject"]
+            .as_str()
+            .unwrap()
+            .contains(&synthetic_token)
+    );
+    assert!(
+        !created["message"]["body"]
+            .as_str()
+            .unwrap()
+            .contains(&synthetic_token)
+    );
+    assert!(
+        created["message"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("<redacted>")
+    );
     let msg_id = created["message"]["id"].as_str().unwrap().to_owned();
 
     // Idempotent retry with same dedupe_key returns 200 and same envelope.
@@ -144,21 +156,42 @@ fn http_send_poll_ack_redacts_secrets_and_preserves_dedupe() {
     assert_eq!(polled["messages"][0]["id"], msg_id);
 
     // Backward-compatible /v1/wake/inbox sees the same message.
-    let wake = send_http(&svc, "GET", "/v1/wake/inbox?thread_id=worker-1&since=0", "", &[], now);
+    let wake = send_http(
+        &svc,
+        "GET",
+        "/v1/wake/inbox?thread_id=worker-1&since=0",
+        "",
+        &[],
+        now,
+    );
     assert_eq!(wake.status, 200);
     let wake_body: Value = serde_json::from_slice(&wake.body).unwrap();
     assert_eq!(wake_body["inbox"]["events"].as_array().unwrap().len(), 1);
     assert_eq!(wake_body["inbox"]["events"][0]["payload"]["id"], msg_id);
 
     // Ack via POST /v1/messages/{id}/ack.
-    let ack = send_http(&svc, "POST", &format!("/v1/messages/{msg_id}/ack"), "", &[], now);
+    let ack = send_http(
+        &svc,
+        "POST",
+        &format!("/v1/messages/{msg_id}/ack"),
+        "",
+        &[],
+        now,
+    );
     assert_eq!(ack.status, 200);
     let acked: Value = serde_json::from_slice(&ack.body).unwrap();
     assert_eq!(acked["already_acked"], false);
     assert_eq!(acked["message"]["state"], "acked");
 
     // Repeated ack is idempotent.
-    let ack2 = send_http(&svc, "POST", &format!("/v1/messages/{msg_id}/ack"), "{}", &[], now);
+    let ack2 = send_http(
+        &svc,
+        "POST",
+        &format!("/v1/messages/{msg_id}/ack"),
+        "{}",
+        &[],
+        now,
+    );
     assert_eq!(ack2.status, 200);
     let acked2: Value = serde_json::from_slice(&ack2.body).unwrap();
     assert_eq!(acked2["already_acked"], true);
@@ -246,31 +279,7 @@ fn http_ml_tainted_message_to_claude_recipient_returns_409_and_persists_refused_
     create_thread(&svc, "reviewer-opus", "claude", "claude-opus-5-5");
     // Case 2: T3 thread marked ml_claude_excluded via Wave 1A thread profile.
     let t3_key = ThreadKey::parse("t3:external-claude-1").unwrap();
-    {
-        let store = svc.thread_store();
-        let store = store.lock().unwrap();
-        store
-            .patch_thread_profile(
-                &t3_key,
-                ThreadProfilePatch {
-                    overrides: None,
-                    bindings: Some(Some(BindingPatch {
-                        project_id: None,
-                        workspace_root: None,
-                        worktree_path: None,
-                        branch: None,
-                        role: None,
-                        review_panel: None,
-                        mcp_profile: None,
-                        skills_profile: None,
-                        ml_claude_excluded: Some(Some(true)),
-                        failover_opt_in: None,
-                    })),
-                },
-                now,
-            )
-            .unwrap();
-    }
+    mark_excluded(&svc, &t3_key, now);
 
     // Heuristic ML detection (Qwen / embeddings / Colab) even if ml_tainted=false!
     let ml_body = json!({
@@ -287,12 +296,16 @@ fn http_ml_tainted_message_to_claude_recipient_returns_409_and_persists_refused_
     let parsed: Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(parsed["error"]["code"], "claude_ml_context_excluded");
     assert_eq!(parsed["receipt"]["state"], "refused");
-    assert_eq!(parsed["receipt"]["refusal_reason"], "claude_ml_context_excluded");
+    assert_eq!(
+        parsed["receipt"]["refusal_reason"],
+        "claude_ml_context_excluded"
+    );
     assert_eq!(parsed["receipt"]["body"], "");
     let receipt_id = parsed["receipt"]["id"].as_str().unwrap();
 
     // Verify receipt is persisted on disk and never leaks ML body to Claude poll or wake inbox.
-    let reopened = SessionService::with_optional_runner(ThreadStore::open(tmp.path()).unwrap(), None);
+    let reopened =
+        SessionService::with_optional_runner(ThreadStore::open(tmp.path()).unwrap(), None);
     let stored = reopened.wake_inbox().message_by_id(receipt_id).unwrap();
     assert_eq!(stored.state, MessageState::Refused);
     assert!(stored.body.is_empty());
@@ -353,10 +366,17 @@ fn http_bot_loop_breaker_and_wake_poll_backward_compatibility() {
     create_delegate(&svc, "bot-a", "main-console", "codex", "gpt-6.3-astra");
     create_delegate(&svc, "bot-b", "main-console", "agy", "gemini-4-neon");
 
-    let kinds = ["note", "handoff", "bookmark_ref", "status", "completion", "pr_update"];
+    let kinds = [
+        "note",
+        "handoff",
+        "bookmark_ref",
+        "status",
+        "completion",
+        "pr_update",
+    ];
     for (idx, kind) in kinds.iter().take(5).enumerate() {
         let (sender, target) = if idx % 2 == 0 {
-            ("bot-a", "delegate:bot-b")
+            ("bot-a", "bot-b")
         } else {
             ("bot-b", "delegate:bot-a")
         };
@@ -375,7 +395,21 @@ fn http_bot_loop_breaker_and_wake_poll_backward_compatibility() {
             &[("X-FW-Run-Id", sender)],
             t0 + ChronoDuration::seconds(idx as i64 * 5),
         );
-        assert_eq!(resp.status, 201, "turn {idx} failed: {}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(
+            resp.status,
+            201,
+            "turn {idx} failed: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(
+            body["message"]["to"],
+            if idx % 2 == 0 {
+                "delegate:bot-b"
+            } else {
+                "delegate:bot-a"
+            }
+        );
     }
     let trip_payload = json!({
         "to": "delegate:bot-a",
@@ -402,4 +436,182 @@ fn http_bot_loop_breaker_and_wake_poll_backward_compatibility() {
     assert_eq!(wake_poll_resp.status, 503);
     let wake_poll_err: Value = serde_json::from_slice(&wake_poll_resp.body).unwrap();
     assert_eq!(wake_poll_err["error"]["code"], "wake_router_unavailable");
+}
+
+fn mark_excluded(svc: &SessionService, key: &ThreadKey, now: DateTime<Utc>) {
+    let store = svc.thread_store();
+    let store = store.lock().unwrap();
+    store
+        .patch_thread_profile(
+            key,
+            ThreadProfilePatch {
+                overrides: None,
+                bindings: Some(Some(BindingPatch {
+                    project_id: None,
+                    workspace_root: None,
+                    worktree_path: None,
+                    branch: None,
+                    role: None,
+                    review_panel: None,
+                    mcp_profile: None,
+                    skills_profile: None,
+                    ml_claude_excluded: Some(Some(true)),
+                    failover_opt_in: None,
+                })),
+            },
+            now,
+        )
+        .unwrap();
+}
+
+#[test]
+fn ml_requires_positive_recipient_metadata_and_checks_worker_not_parent() {
+    let tmp = TempDir::new("fw-msg-positive-binding");
+    let svc = SessionService::with_optional_runner(ThreadStore::open(tmp.path()).unwrap(), None);
+    let now = Utc::now();
+    create_thread(&svc, "automatic", "auto", "gpt-6.3-astra");
+    create_thread(&svc, "unselected", "codex", "auto");
+    create_thread(&svc, "native", "agy", "gemini-4-neon");
+    create_delegate(&svc, "worker", "parent", "codex", "gpt-6.3-astra");
+    mark_excluded(&svc, &ThreadKey::parse("parent").unwrap(), now);
+    let send = |to: &str| {
+        let body = json!({"kind":"note","subject":"ML","body":"update","to":to});
+        send_http(&svc, "POST", "/v1/messages", &body.to_string(), &[], now)
+    };
+    for to in [
+        "automatic",
+        "unselected",
+        "orbis:unknown",
+        "t3:opaque",
+        "delegate:unknown",
+        "unknown",
+    ] {
+        let resp = send(to);
+        assert_eq!(resp.status, 409, "{to}");
+        let refused: fw_contract::mailbox::RefusedMessageResponse =
+            serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(refused.error.code, CLAUDE_ML_EXCLUDED_CODE);
+    }
+    assert_eq!(send("delegate:worker").status, 201);
+    assert_eq!(send("worker").status, 201);
+    let native = send("native");
+    assert_eq!(native.status, 201);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&native.body).unwrap()["message"]["to"],
+        "orbis:native"
+    );
+    mark_excluded(&svc, &ThreadKey::parse("native").unwrap(), now);
+    assert_eq!(send("native").status, 409);
+    std::fs::write(tmp.path().join("sessions/delegates/worker.json"), "{").unwrap();
+    assert_eq!(send("delegate:worker").status, 409);
+    assert_eq!(send("worker").status, 409);
+    assert!(sender_is_ml_tainted(
+        &svc,
+        &CallerIdentity::Delegate("worker".into())
+    ));
+    assert_eq!(
+        CallerIdentity::Peer("node".into())
+            .ack_restriction()
+            .as_deref(),
+        Some("peer:node")
+    );
+    for name in [
+        "claudeCode",
+        "myOpus",
+        "opus5",
+        "sonnet5",
+        "haiku5",
+        "fable5",
+        "AnthropicAgent",
+    ] {
+        assert!(is_claude_token(name), "{name}");
+        assert!(!verified_binding("codex", &format!("gpt-6-{name}")));
+    }
+}
+
+#[test]
+fn t3_requires_active_non_claude_selection_even_for_opaque_ids() {
+    let tmp = TempDir::new("fw-msg-t3-binding");
+    let svc = SessionService::with_optional_runner(ThreadStore::open(tmp.path()).unwrap(), None);
+    let db = rusqlite::Connection::open(tmp.path().join("statev2.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE projection_projects(project_id, archived_at, deleted_at);
+        INSERT INTO projection_projects VALUES ('p',NULL,NULL);
+        CREATE TABLE orchestration_v2_projection_threads(thread_id, project_id, archived_at, deleted_at, payload_json);
+        INSERT INTO orchestration_v2_projection_threads VALUES ('opaque','p',NULL,NULL,'{}');").unwrap();
+    let verified = || recipient_verified_non_claude(&svc, "t3:opaque", Some(tmp.path()));
+    assert!(!verified());
+    for (provider, model, expected) in [
+        ("claudeAgent", "opus5", false),
+        ("codex", "auto", false),
+        ("codex", "gpt-unknown", false),
+        ("codex_2", "gpt-6.3-astra", true),
+        ("unknown", "gpt-6.3-astra", false),
+        ("codex", "gpt-6.3-astra", true),
+    ] {
+        let payload = json!({"modelSelection":{"instanceId": provider, "model":model}});
+        db.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json=?1",
+            [payload.to_string()],
+        )
+        .unwrap();
+        assert_eq!(verified(), expected);
+    }
+    for (binding, expected) in [
+        (
+            json!({"providerInstanceId":"codex", "model":"gpt-6.3-astra"}),
+            true,
+        ),
+        (
+            json!({"instanceId":"claudeAgent","providerInstanceId":"codex","model":"gpt-6.3-astra"}),
+            false,
+        ),
+        (
+            json!({"instanceId":"antigravity","model":"gemini-4-neon"}),
+            true,
+        ),
+    ] {
+        db.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json=?1",
+            [json!({"modelSelection":binding}).to_string()],
+        )
+        .unwrap();
+        assert_eq!(verified(), expected);
+    }
+    db.execute(
+        "UPDATE orchestration_v2_projection_threads SET archived_at=1",
+        [],
+    )
+    .unwrap();
+    assert!(!verified());
+}
+
+#[test]
+fn metadata_taint_includes_refusal_replies_and_never_echoes_secrets() {
+    let tmp = TempDir::new("fw-msg-metadata");
+    let svc = SessionService::with_optional_runner(ThreadStore::open(tmp.path()).unwrap(), None);
+    create_thread(&svc, "target", "claude", "claude-opus-5-5");
+    let post = |field: &str, value: &str| {
+        let mut req = json!({"to":"target","kind":"note","subject":"hi","body":"ok"});
+        req[field] = json!(value);
+        send_http(
+            &svc,
+            "POST",
+            "/v1/messages",
+            &req.to_string(),
+            &[],
+            Utc::now(),
+        )
+    };
+    let token = ["sk-", "ant-api03-", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"].concat();
+    for field in ["dedupe_key", "reply_to"] {
+        assert_eq!(post(field, &token).status, 400);
+        let refused = post(field, "rag_embeddings");
+        assert_eq!(refused.status, 409);
+        let receipt = &serde_json::from_slice::<Value>(&refused.body).unwrap()["receipt"];
+        assert!(receipt["reply_to"].is_null() && receipt["dedupe_key"].is_null());
+        assert_eq!(
+            post("reply_to", receipt["id"].as_str().unwrap()).status,
+            409
+        );
+    }
 }

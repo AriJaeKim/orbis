@@ -477,7 +477,7 @@ impl WakeInbox {
             .filter(|record| !record.applied_to_prompt && record.event.thread_id == thread_id)
             .map(|record| record.event.clone())
             .chain(state.messages.iter().filter_map(|m| {
-                if matches!(m.state, MessageState::Acked | MessageState::Refused) {
+                if m.state != MessageState::Queued {
                     return None;
                 }
                 let ev = mailbox::to_wake_event(m)?;
@@ -499,10 +499,10 @@ impl WakeInbox {
                 }
             }
             for msg in &mut state.messages {
-                if sequences.contains(&msg.seq)
-                    && matches!(msg.state, MessageState::Queued | MessageState::Delivered)
-                {
-                    msg.state = MessageState::Acked;
+                // A prompt may contain only a truncated notice. Only an explicit
+                // mailbox acknowledgement completes delivery.
+                if sequences.contains(&msg.seq) && msg.state == MessageState::Queued {
+                    msg.state = MessageState::Delivered;
                 }
             }
             state.trim_history();

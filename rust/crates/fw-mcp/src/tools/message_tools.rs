@@ -3,7 +3,7 @@
 
 use super::daemon_client::{boolean, descriptor, id, integer, output, string, tool_error, validate};
 use super::local_endpoint::Endpoint;
-use super::rag_search::{loopback_exchange, DaemonError};
+use super::rag_search::DaemonError;
 use super::{BadArguments, ToolOutput};
 use fw_contract::mailbox::{
     is_valid_address, is_valid_dedupe_key, MAX_ADDRESS_BYTES, MAX_BODY_BYTES, MAX_DEDUPE_KEY_BYTES,
@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 pub(super) const NAMES: &[&str] = &["message_send", "message_poll", "message_ack"];
 
+// Every durable page is a subset of the 4 MiB mailbox plus JSON framing.
+const MAX_MAILBOX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) fn tool(name: &str) -> Value {
@@ -136,7 +138,7 @@ fn request(
 ) -> Result<Value, ToolOutput> {
     let encoded = body.map(Value::to_string).unwrap_or_default();
     let deadline = Instant::now() + REQUEST_TIMEOUT;
-    let (status, parsed) = loopback_exchange(&endpoint.current, method, route, &encoded, deadline)
+    let (status, parsed) = endpoint.exchange(method, route, &encoded, deadline, MAX_MAILBOX_RESPONSE_BYTES)
         .map_err(|err| {
             let mut out = tool_error(match err {
                 DaemonError::Unavailable => "daemon_endpoint_unavailable",
@@ -383,6 +385,21 @@ mod tests {
         assert_eq!(requests[3].0, "POST /v1/messages HTTP/1.1");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn message_poll_retries_401_and_reads_large_pages() {
+        let rows = vec![json!({"body": "a".repeat(MAX_BODY_BYTES)}); 100];
+        let (dir, server) = mock_daemon(vec![
+            (401, json!({})),
+            (200, json!({"messages": rows, "has_more": true, "next_since": 100})),
+        ]);
+        let out = call_tool("message_poll", &Map::new(), &dir, None, 0.0).unwrap();
+        assert!(!out.is_error, "{:?}", out.payload);
+        assert_eq!(out.payload["messages"].as_array().unwrap().len(), 100);
+        assert_eq!(out.payload["next_since"], 100);
+        assert_eq!(server.join().unwrap().len(), 2);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

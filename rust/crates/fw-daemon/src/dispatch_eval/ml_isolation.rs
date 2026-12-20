@@ -39,6 +39,12 @@ impl DispatchEvalRequest {
 }
 
 pub(crate) fn marker(text: &str) -> bool {
+    let normalized = normalize_identifier(text);
+    matches_marker(&normalized)
+        || (normalized.len() != text.len() && matches_marker(&text.to_ascii_lowercase()))
+}
+
+pub(crate) fn normalize_identifier(text: &str) -> String {
     // Split punctuation and identifier boundaries. Substrings like "storage" and
     // "html" must not be treated as RAG or ML.
     let mut normalized = String::with_capacity(text.len());
@@ -58,8 +64,7 @@ pub(crate) fn marker(text: &str) -> bool {
         normalized.push(ch.to_ascii_lowercase());
         previous = ch;
     }
-    matches_marker(&normalized)
-        || (normalized.len() != text.len() && matches_marker(&text.to_ascii_lowercase()))
+    normalized
 }
 
 fn matches_marker(normalized: &str) -> bool {

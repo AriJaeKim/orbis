@@ -27,7 +27,12 @@ fn send_poll_ack_roundtrip_persists_across_reopen_and_projects_to_wake_inbox() {
 
     let sent = inbox
         .send_message(
-            sample_msg("orbis:main-console", "orbis:worker-1", MessageKind::Handoff, "ready to review"),
+            sample_msg(
+                "orbis:main-console",
+                "orbis:worker-1",
+                MessageKind::Handoff,
+                "ready to review",
+            ),
             now,
         )
         .unwrap();
@@ -54,7 +59,9 @@ fn send_poll_ack_roundtrip_persists_across_reopen_and_projects_to_wake_inbox() {
 
     // Pending for prompt includes queued message; ack clears pending state.
     assert_eq!(reopened.pending_for_prompt("worker-1").len(), 1);
-    let acked = reopened.ack_message(&sent.message.id, Some("worker-1")).unwrap();
+    let acked = reopened
+        .ack_message(&sent.message.id, Some("worker-1"))
+        .unwrap();
     assert!(!acked.already_acked);
     assert_eq!(acked.message.state, MessageState::Acked);
     assert!(reopened.pending_for_prompt("worker-1").is_empty());
@@ -79,11 +86,19 @@ fn dedupe_key_is_idempotent_without_advancing_sequence_or_bot_loop() {
     assert!(!first.deduplicated);
     assert_eq!(first.message.seq, 1);
 
-    let second = inbox.send_message(msg, now + ChronoDuration::seconds(1)).unwrap();
+    let second = inbox
+        .send_message(msg, now + ChronoDuration::seconds(1))
+        .unwrap();
     assert!(second.deduplicated);
     assert_eq!(second.message, first.message);
     assert_eq!(inbox.latest_sequence(), 1);
-    assert_eq!(inbox.poll_messages(Some("orbis:b"), 0, 10, false).messages.len(), 1);
+    assert_eq!(
+        inbox
+            .poll_messages(Some("orbis:b"), 0, 10, false)
+            .messages
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -103,18 +118,26 @@ fn bot_loop_breaker_trips_across_all_message_kinds_and_persists_hold() {
     // Alternating A -> B, B -> A across distinct kinds: 1 initial + 4 reversals admitted, 5th trips.
     for (idx, kind) in kinds.iter().take(5).enumerate() {
         let (from, to) = if idx % 2 == 0 {
-            ("delegate:bot-a", "delegate:bot-b")
+            ("bot-a", "delegate:bot-b")
         } else {
-            ("delegate:bot-b", "delegate:bot-a")
+            ("bot-b", "delegate:bot-a")
         };
         let res = inbox.send_message(
             sample_msg(from, to, *kind, &format!("turn {idx}")),
             t0 + ChronoDuration::seconds(idx as i64 * 5),
         );
-        assert!(res.is_ok(), "turn {idx} ({kind:?}) should be admitted: {res:?}");
+        assert!(
+            res.is_ok(),
+            "turn {idx} ({kind:?}) should be admitted: {res:?}"
+        );
     }
     let tripped = inbox.send_message(
-        sample_msg("delegate:bot-b", "delegate:bot-a", MessageKind::PrUpdate, "turn 5"),
+        sample_msg(
+            "delegate:bot-b",
+            "delegate:bot-a",
+            MessageKind::PrUpdate,
+            "turn 5",
+        ),
         t0 + ChronoDuration::seconds(25),
     );
     assert_eq!(tripped, Err(MailboxError::BotLoopBlocked));
@@ -122,14 +145,24 @@ fn bot_loop_breaker_trips_across_all_message_kinds_and_persists_hold() {
     // Reopen from disk: active hold survives restart until the window expires.
     let reopened = WakeInbox::open(tmp.path()).unwrap();
     let still_held = reopened.send_message(
-        sample_msg("delegate:bot-a", "delegate:bot-b", MessageKind::Note, "during hold"),
+        sample_msg(
+            "delegate:bot-a",
+            "delegate:bot-b",
+            MessageKind::Note,
+            "during hold",
+        ),
         t0 + ChronoDuration::seconds(30),
     );
     assert_eq!(still_held, Err(MailboxError::BotLoopBlocked));
 
     // After the 120s window expires, traffic resumes.
     let resumed = reopened.send_message(
-        sample_msg("delegate:bot-a", "delegate:bot-b", MessageKind::Note, "after cooldown"),
+        sample_msg(
+            "delegate:bot-a",
+            "delegate:bot-b",
+            MessageKind::Note,
+            "after cooldown",
+        ),
         t0 + ChronoDuration::seconds(130),
     );
     assert!(resumed.is_ok());
@@ -143,7 +176,12 @@ fn per_recipient_cap_and_acked_eviction_bound_storage() {
     for i in 0..MAX_MESSAGES_PER_RECIPIENT {
         let out = inbox
             .send_message(
-                sample_msg("orbis:main-console", "orbis:target", MessageKind::Status, &format!("m{i}")),
+                sample_msg(
+                    "orbis:main-console",
+                    "orbis:target",
+                    MessageKind::Status,
+                    &format!("m{i}"),
+                ),
                 t0 + ChronoDuration::seconds(i as i64),
             )
             .unwrap();
@@ -151,7 +189,12 @@ fn per_recipient_cap_and_acked_eviction_bound_storage() {
     }
     // Queue full when all 64 messages are unacknowledged.
     let full = inbox.send_message(
-        sample_msg("orbis:main-console", "orbis:target", MessageKind::Status, "overflow"),
+        sample_msg(
+            "orbis:main-console",
+            "orbis:target",
+            MessageKind::Status,
+            "overflow",
+        ),
         t0 + ChronoDuration::seconds(100),
     );
     assert_eq!(full, Err(MailboxError::RecipientQueueFull));
@@ -160,12 +203,20 @@ fn per_recipient_cap_and_acked_eviction_bound_storage() {
     inbox.ack_message(&ids[0], Some("orbis:target")).unwrap();
     let admitted = inbox
         .send_message(
-            sample_msg("orbis:main-console", "orbis:target", MessageKind::Status, "admitted"),
+            sample_msg(
+                "orbis:main-console",
+                "orbis:target",
+                MessageKind::Status,
+                "admitted",
+            ),
             t0 + ChronoDuration::seconds(101),
         )
         .unwrap();
     assert_eq!(admitted.message.body, "admitted");
-    assert_eq!(inbox.messages_for("orbis:target", true).len(), MAX_MESSAGES_PER_RECIPIENT);
+    assert_eq!(
+        inbox.messages_for("orbis:target", true).len(),
+        MAX_MESSAGES_PER_RECIPIENT
+    );
 }
 
 #[test]
@@ -186,12 +237,20 @@ fn refused_receipt_persists_without_waking_recipient_and_cannot_be_acked() {
         )
         .unwrap();
     assert_eq!(receipt.state, MessageState::Refused);
-    assert_eq!(receipt.refusal_reason.as_deref(), Some("claude_ml_context_excluded"));
+    assert_eq!(
+        receipt.refusal_reason.as_deref(),
+        Some("claude_ml_context_excluded")
+    );
     assert!(receipt.body.is_empty());
     assert!(receipt.refs.is_empty());
 
     // Default poll and wake inbox never deliver refused receipts.
-    assert!(inbox.poll_messages(Some("orbis:claude-thread"), 0, 10, false).messages.is_empty());
+    assert!(
+        inbox
+            .poll_messages(Some("orbis:claude-thread"), 0, 10, false)
+            .messages
+            .is_empty()
+    );
     assert!(inbox.poll(Some("claude-thread"), 0, 10).events.is_empty());
 
     // Audit lookup / include_refused sees the persisted receipt after reopen.
@@ -199,7 +258,10 @@ fn refused_receipt_persists_without_waking_recipient_and_cannot_be_acked() {
     let found = reopened.message_by_id(&receipt.id).unwrap();
     assert_eq!(found.state, MessageState::Refused);
     assert_eq!(
-        reopened.poll_messages(Some("orbis:claude-thread"), 0, 10, true).messages.len(),
+        reopened
+            .poll_messages(Some("orbis:claude-thread"), 0, 10, true)
+            .messages
+            .len(),
         1
     );
     assert_eq!(
@@ -213,14 +275,24 @@ fn wake_events_and_mailbox_messages_share_monotonic_sequence_order() {
     let inbox = WakeInbox::new();
     let now = Utc.with_ymd_and_hms(2026, 12, 20, 10, 0, 0).unwrap();
 
-    let s1 = inbox.push("worker-1", KIND_PR_UPDATE, json!({"pr": 1}), "2026-12-20T10:00:00Z");
+    let s1 = inbox.push(
+        "worker-1",
+        KIND_PR_UPDATE,
+        json!({"pr": 1}),
+        "2026-12-20T10:00:00Z",
+    );
     let m2 = inbox
         .send_message(
             sample_msg("orbis:main-console", "worker-1", MessageKind::Note, "hello"),
             now,
         )
         .unwrap();
-    let s3 = inbox.push("worker-1", KIND_DELEGATE_COMPLETION, json!({"ok": true}), "2026-12-20T10:00:02Z");
+    let s3 = inbox.push(
+        "worker-1",
+        KIND_DELEGATE_COMPLETION,
+        json!({"ok": true}),
+        "2026-12-20T10:00:02Z",
+    );
 
     assert_eq!((s1, m2.message.seq, s3), (1, 2, 3));
     let page = inbox.poll(Some("worker-1"), 0, 10);
@@ -228,4 +300,144 @@ fn wake_events_and_mailbox_messages_share_monotonic_sequence_order() {
         page.events.iter().map(|e| e.sequence).collect::<Vec<_>>(),
         vec![1, 2, 3]
     );
+}
+
+#[test]
+fn refusal_flood_preserves_full_queue_and_delivered_notice_until_explicit_ack() {
+    let inbox = WakeInbox::new();
+    let now = Utc::now();
+    let body = "x".repeat(MAX_MAILBOX_BODY_BYTES);
+    for _ in 0..MAX_MESSAGES_PER_RECIPIENT {
+        inbox
+            .send_message(sample_msg("a", "orbis:b", MessageKind::Note, &body), now)
+            .unwrap();
+    }
+    inbox.mark_applied_to_prompt(&HashSet::from([1]));
+    let refuse = |reply| {
+        inbox.record_refused_message(
+            "a",
+            "orbis:b",
+            MessageKind::Note,
+            MessageUrgency::Queue,
+            reply,
+            "claude_ml_context_excluded",
+            now,
+        )
+    };
+    assert_eq!(
+        refuse(Some("bad/id".into())),
+        Err(MailboxError::InvalidInput("invalid_reply_to"))
+    );
+    for _ in 0..=MAX_MESSAGES_PER_RECIPIENT {
+        assert!(refuse(Some("untrusted".into())).unwrap().reply_to.is_none());
+    }
+    let active = inbox.messages_for("b", false);
+    assert_eq!(active.len(), MAX_MESSAGES_PER_RECIPIENT);
+    assert_eq!(active[0].state, MessageState::Delivered);
+    assert_eq!(active[0].body, body);
+    assert!(active[1..].iter().all(|m| m.state == MessageState::Queued));
+    assert_eq!(
+        inbox.pending_for_prompt("b").len(),
+        MAX_MESSAGES_PER_RECIPIENT - 1
+    );
+    assert_eq!(
+        inbox.messages_for("b", true).len(),
+        2 * MAX_MESSAGES_PER_RECIPIENT
+    );
+    assert!(
+        !inbox
+            .ack_message(&active[0].id, Some("orbis:b"))
+            .unwrap()
+            .already_acked
+    );
+}
+
+#[test]
+fn mailbox_byte_pressure_commits_same_rows_and_cursor_or_rejects_without_loss() {
+    let tmp = TempDir::new("fw-mailbox-byte-pressure");
+    let inbox = WakeInbox::open(tmp.path()).unwrap();
+    let now = Utc::now();
+    let mut msg = sample_msg(
+        "a",
+        "orbis:b",
+        MessageKind::Note,
+        &"x".repeat(MAX_MAILBOX_BODY_BYTES),
+    );
+    msg.refs = vec!["r".repeat(mailbox::MAX_REF_BYTES); mailbox::MAX_REFS];
+    let template = inbox.send_message(msg.clone(), now).unwrap().message;
+    // One transaction crosses 4 MiB. Only the oldest completed rows may disappear.
+    inbox
+        .update(&mut inbox.lock_state(), |state| {
+            for seq in 2..=350 {
+                let mut row = template.clone();
+                row.seq = seq;
+                row.id = format!("msg_{seq}");
+                row.to = format!("orbis:worker{}", seq % 8);
+                if seq <= 40 {
+                    row.state = MessageState::Acked;
+                }
+                state.messages.push_back(row);
+                state.sequence = seq;
+            }
+        })
+        .unwrap();
+    let snapshot = |inbox: &WakeInbox| {
+        let state = inbox.lock_state();
+        (
+            state.discarded_through,
+            state.sequence,
+            state.messages.clone(),
+        )
+    };
+    let saved = snapshot(&inbox);
+    assert!((2..=40).contains(&saved.0));
+    assert_eq!(saved.2.front().unwrap(), &template);
+    assert_eq!(saved.2[1].seq, saved.0 + 1);
+    assert!(
+        std::fs::metadata(tmp.path().join(mailbox::FILE))
+            .unwrap()
+            .len()
+            <= MAX_MAILBOX_FILE_BYTES as u64
+    );
+    assert_eq!(saved, snapshot(&WakeInbox::open(tmp.path()).unwrap()));
+    // Once all retained envelopes are pending there is nothing left to evict.
+    inbox
+        .update(&mut inbox.lock_state(), |state| {
+            for row in &mut state.messages {
+                row.state = MessageState::Queued;
+            }
+        })
+        .unwrap();
+    let before = snapshot(&inbox);
+    assert_eq!(
+        inbox.send_message(msg, now),
+        Err(MailboxError::RecipientQueueFull)
+    );
+    assert_eq!(snapshot(&inbox), before);
+    assert_eq!(snapshot(&WakeInbox::open(tmp.path()).unwrap()), before);
+}
+
+#[test]
+fn mailbox_load_trims_pairs_and_preserves_unknown_versions() {
+    let tmp = TempDir::new("fw-mailbox-version");
+    let path = tmp.path().join(mailbox::FILE);
+    let pairs: Vec<_> = (0..=mailbox::MAX_BOT_LOOP_PAIRS)
+        .map(|i| json!([["a", format!("b{i}")], {"exchanges_ms": []}]))
+        .collect();
+    let mut saved = json!({"version":mailbox::MAILBOX_VERSION, "bot_loops":{"pairs":pairs}});
+    std::fs::write(&path, saved.to_string()).unwrap();
+    let inbox = WakeInbox::open(tmp.path()).unwrap();
+    let guard = serde_json::to_value(&inbox.lock_state().bot_loops).unwrap();
+    assert_eq!(
+        guard["pairs"].as_array().unwrap().len(),
+        mailbox::MAX_BOT_LOOP_PAIRS
+    );
+    saved["version"] = json!(99);
+    std::fs::write(&path, saved.to_string()).unwrap();
+    let msg = sample_msg("a", "b", MessageKind::Note, "hello");
+    assert_eq!(
+        inbox.send_message(msg, Utc::now()),
+        Err(MailboxError::StoreUnavailable)
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), saved.to_string());
 }

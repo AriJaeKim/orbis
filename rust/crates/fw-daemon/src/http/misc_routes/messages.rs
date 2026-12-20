@@ -13,7 +13,7 @@ use crate::{
         MAX_MAILBOX_BODY_BYTES, MailboxError, MessageEnvelope, NewMessage,
         mailbox::{
             MAILBOX_DEFAULT_POLL_LIMIT, MAILBOX_MAX_POLL_LIMIT, MAX_REF_BYTES, MAX_REFS,
-            MAX_SUBJECT_BYTES, address_matches, is_valid_address, is_valid_dedupe_key,
+            MAX_SUBJECT_BYTES, address_matches, is_valid_address, validate_metadata,
         },
     },
 };
@@ -54,11 +54,12 @@ impl CallerIdentity {
         }
     }
 
-    /// Delegate workers may only acknowledge messages addressed to themselves.
+    /// Delegates and peers may only acknowledge messages addressed to themselves.
     fn ack_restriction(&self) -> Option<String> {
         match self {
             Self::Delegate(id) => Some(format!("delegate:{id}")),
-            Self::Console | Self::Peer(_) => None,
+            Self::Peer(name) => Some(format!("peer:{name}")),
+            Self::Console => None,
         }
     }
 }
@@ -104,7 +105,11 @@ fn parse_messages_query(query: Option<&str>) -> Result<MessagesQuery, &'static s
         include_refused: false,
     };
     let mut seen = [false; 4];
-    for pair in query.unwrap_or_default().split('&').filter(|p| !p.is_empty()) {
+    for pair in query
+        .unwrap_or_default()
+        .split('&')
+        .filter(|p| !p.is_empty())
+    {
         let (key, raw) = pair.split_once('=').ok_or("invalid_query")?;
         let value = decode_query_component(raw)?;
         let slot = match key {
@@ -145,27 +150,51 @@ fn parse_messages_query(query: Option<&str>) -> Result<MessagesQuery, &'static s
 }
 
 fn is_claude_token(text: &str) -> bool {
-    text.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|tok| !tok.is_empty())
-        .any(|tok| {
+    ml_isolation::normalize_identifier(text)
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .any(|word| {
             matches!(
-                tok.to_ascii_lowercase().as_str(),
-                "claude" | "claudeagent" | "anthropic" | "opus" | "sonnet" | "haiku" | "fable"
+                word,
+                "claude"
+                    | "claudeagent"
+                    | "claudecode"
+                    | "anthropic"
+                    | "opus"
+                    | "sonnet"
+                    | "haiku"
+                    | "fable"
             )
         })
 }
 
-fn is_claude_provider_or_model(provider: &str, model: &str) -> bool {
-    let prov = provider.trim().to_ascii_lowercase();
-    prov.starts_with("claude")
-        || prov.starts_with("anthropic")
-        || is_claude_token(provider)
-        || is_claude_token(model)
+fn verified_binding(provider: &str, model: &str) -> bool {
+    // Match dispatch's exact ML targets, including T3's secondary Codex instance.
+    let provider = if provider.eq_ignore_ascii_case("codex_2") {
+        "codex"
+    } else {
+        provider
+    };
+    !is_claude_token(provider)
+        && !is_claude_token(model)
+        && crate::runner::targets::ml_target(provider, model)
+}
+
+fn canonical_recipient(svc: &SessionService, to: String) -> String {
+    if validate_id(&to).is_ok() {
+        match svc.get_delegate(&to) {
+            Ok(_) => return format!("delegate:{to}"),
+            Err(ServiceError::NotFound(_)) if svc.get_thread(&to).is_ok() => {
+                return format!("orbis:{to}");
+            }
+            _ => {}
+        }
+    }
+    to
 }
 
 fn thread_profile_ml_excluded(svc: &SessionService, address: &str) -> bool {
     let Ok(key) = ThreadKey::parse(address) else {
-        return false;
+        return true;
     };
     let store = svc.thread_store();
     let Ok(store) = store.lock() else {
@@ -185,7 +214,7 @@ fn sender_is_ml_tainted(svc: &SessionService, caller: &CallerIdentity) -> bool {
         CallerIdentity::Delegate(run_id) => svc
             .get_delegate(run_id)
             .ok()
-            .is_some_and(|run| thread_profile_ml_excluded(svc, &run.parent_thread_id)),
+            .is_none_or(|run| thread_profile_ml_excluded(svc, &run.parent_thread_id)),
         CallerIdentity::Peer(_) => false,
     }
 }
@@ -195,38 +224,43 @@ fn is_ml_tainted(svc: &SessionService, caller: &CallerIdentity, req: &SendMessag
         || ml_isolation::marker(&req.subject)
         || ml_isolation::marker(&req.body)
         || req.refs.iter().any(|r| ml_isolation::marker(r))
+        || req.dedupe_key.as_deref().is_some_and(ml_isolation::marker)
+        || req.reply_to.as_deref().is_some_and(|id| {
+            ml_isolation::marker(id)
+                || svc.wake_inbox().message_by_id(id).is_some_and(|m| {
+                    m.state == fw_contract::mailbox::MessageState::Refused
+                        && m.refusal_reason.as_deref() == Some(CLAUDE_ML_EXCLUDED_CODE)
+                })
+        })
         || sender_is_ml_tainted(svc, caller)
 }
 
-fn recipient_is_claude(svc: &SessionService, to: &str) -> bool {
+fn recipient_verified_non_claude(
+    svc: &SessionService,
+    to: &str,
+    t3_dir: Option<&std::path::Path>,
+) -> bool {
     if is_claude_token(to) {
-        return true;
-    }
-    if let Some(run_id) = to.strip_prefix("delegate:") {
-        if let Ok(run) = svc.get_delegate(run_id) {
-            if is_claude_provider_or_model(&run.provider, &run.model) {
-                return true;
-            }
-            if thread_profile_ml_excluded(svc, &run.parent_thread_id) {
-                return true;
-            }
-        }
         return false;
     }
-    if let Ok(run) = svc.get_delegate(to)
-        && is_claude_provider_or_model(&run.provider, &run.model)
-    {
-        return true;
+    if let Some(id) = to.strip_prefix("delegate:") {
+        // A parent's exclusion is a sender taint signal, not the worker's identity.
+        return svc
+            .get_delegate(id)
+            .is_ok_and(|run| verified_binding(&run.provider, &run.model));
     }
-    let raw_native = to.strip_prefix("orbis:").unwrap_or(to);
-    if !to.starts_with("t3:")
-        && validate_id(raw_native).is_ok()
-        && let Ok(thread) = svc.get_thread(raw_native)
-        && is_claude_provider_or_model(&thread.provider, &thread.model)
-    {
-        return true;
+    if thread_profile_ml_excluded(svc, to) {
+        return false;
     }
-    thread_profile_ml_excluded(svc, to)
+    if let Some(id) = to.strip_prefix("t3:") {
+        return t3_dir
+            .and_then(|dir| crate::t3_chat::thread_binding(dir, id))
+            .is_some_and(|(provider, model)| verified_binding(&provider, &model));
+    }
+    to.strip_prefix("orbis:").is_some_and(|id| {
+        svc.get_thread(id)
+            .is_ok_and(|thread| verified_binding(&thread.provider, &thread.model))
+    })
 }
 
 fn truncate_utf8(text: &str, max_bytes: usize) -> String {
@@ -253,21 +287,23 @@ fn map_mailbox_error(err: MailboxError) -> Response {
     }
 }
 
-fn ml_refused_response(receipt: &MessageEnvelope) -> Response {
-    json_response(
-        409,
-        &json!({
-            "schema_version": SCHEMA_VERSION,
-            "error": { "code": CLAUDE_ML_EXCLUDED_CODE },
-            "receipt": receipt,
-        }),
-    )
+fn ml_refused_response(receipt: MessageEnvelope) -> Response {
+    let body = fw_contract::mailbox::RefusedMessageResponse {
+        schema_version: SCHEMA_VERSION,
+        error: fw_contract::payload::ErrorDetail {
+            code: CLAUDE_ML_EXCLUDED_CODE.to_owned(),
+            message: None,
+        },
+        receipt,
+    };
+    json_response(409, &json!(body))
 }
 
 fn handle_send(
     head: &Head<'_>,
     svc: &SessionService,
     token: Option<&BearerToken>,
+    t3_dir: Option<&std::path::Path>,
     now: DateTime<Utc>,
 ) -> Response {
     if head.query.is_some_and(|q| !q.is_empty()) {
@@ -277,7 +313,7 @@ fn handle_send(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let req: SendMessageRequest =
+    let mut req: SendMessageRequest =
         match parse_json_body_with_limit(head.body, MAX_MESSAGE_HTTP_BODY_BYTES) {
             Ok(v) => v,
             Err(resp) => return resp,
@@ -297,26 +333,19 @@ fn handle_send(
         return error(400, "invalid_subject");
     }
     if req.refs.len() > MAX_REFS
-        || req
-            .refs
-            .iter()
-            .any(|r| r.trim().is_empty() || r.len() > MAX_REF_BYTES || r.chars().any(char::is_control))
+        || req.refs.iter().any(|r| {
+            r.trim().is_empty() || r.len() > MAX_REF_BYTES || r.chars().any(char::is_control)
+        })
     {
         return error(400, "invalid_refs");
     }
-    if let Some(reply_to) = &req.reply_to
-        && validate_id(reply_to).is_err()
-    {
-        return error(400, "invalid_reply_to");
-    }
-    if let Some(dedupe_key) = &req.dedupe_key
-        && !is_valid_dedupe_key(dedupe_key)
-    {
-        return error(400, "invalid_dedupe_key");
+    if let Err(err) = validate_metadata(req.reply_to.as_deref(), req.dedupe_key.as_deref()) {
+        return map_mailbox_error(err);
     }
 
     let from = caller.canonical();
-    if is_ml_tainted(svc, &caller, &req) && recipient_is_claude(svc, &req.to) {
+    req.to = canonical_recipient(svc, req.to);
+    if is_ml_tainted(svc, &caller, &req) && !recipient_verified_non_claude(svc, &req.to, t3_dir) {
         return match svc.wake_inbox().record_refused_message(
             &from,
             &req.to,
@@ -326,7 +355,7 @@ fn handle_send(
             CLAUDE_ML_EXCLUDED_CODE,
             now,
         ) {
-            Ok(receipt) => ml_refused_response(&receipt),
+            Ok(receipt) => ml_refused_response(receipt),
             Err(err) => map_mailbox_error(err),
         };
     }
@@ -445,13 +474,14 @@ pub(in crate::http) fn respond_messages(
     head: &Head<'_>,
     sessions: Option<&SessionService>,
     token: Option<&BearerToken>,
+    t3_dir: Option<&std::path::Path>,
     now: DateTime<Utc>,
 ) -> Response {
     let Some(svc) = sessions else {
         return error(503, "sessions_unavailable");
     };
     match (res, head.method) {
-        (Resource::Messages, "POST") => handle_send(head, svc, token, now),
+        (Resource::Messages, "POST") => handle_send(head, svc, token, t3_dir, now),
         (Resource::Messages, "GET" | "HEAD") => handle_poll(head, svc, token),
         (Resource::MessageAck(id), "POST") => handle_ack(id, head, svc, token),
         _ => error_with_allow(405, "method_not_allowed", Some(allowed_methods(res))),

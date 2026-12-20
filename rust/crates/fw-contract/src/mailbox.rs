@@ -181,6 +181,14 @@ pub struct SendMessageResponse {
     pub deduplicated: bool,
 }
 
+/// HTTP 409 from a refused send. The receipt contains no message content.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct RefusedMessageResponse {
+    pub schema_version: u8,
+    pub error: crate::payload::ErrorDetail,
+    pub receipt: MessageEnvelope,
+}
+
 /// Response body for `GET /v1/messages`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PollMessagesResponse {

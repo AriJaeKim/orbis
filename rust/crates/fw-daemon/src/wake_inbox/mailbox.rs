@@ -29,7 +29,7 @@ pub const MAX_MAILBOX_FILE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum tracked sender/recipient pairs in the mailbox bot-loop breaker.
 pub const MAX_BOT_LOOP_PAIRS: usize = 256;
 
-const MAILBOX_VERSION: u8 = 1;
+pub(super) const MAILBOX_VERSION: u8 = 1;
 
 /// Tolerant on-disk snapshot for `thread-messages.json`.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -137,28 +137,62 @@ pub(super) fn to_wake_event(msg: &MessageEnvelope) -> Option<InboxEvent> {
     })
 }
 
-pub(super) fn encode(state: &InboxState) -> std::io::Result<Vec<u8>> {
-    let mut snapshot = SavedMailbox {
-        version: MAILBOX_VERSION,
-        messages: state.messages.iter().cloned().collect(),
-        bot_loops: state.bot_loops.clone(),
+fn completed(msg: &MessageEnvelope) -> bool {
+    matches!(msg.state, MessageState::Acked | MessageState::Refused)
+}
+
+/// Charge each row once. Reserve the three extra bytes for queued -> delivered
+/// so recording a prompt notice never needs to displace pending work.
+pub(super) fn encode(state: &mut InboxState) -> std::io::Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Snapshot<'a> {
+        version: u8,
+        messages: &'a VecDeque<MessageEnvelope>,
+        bot_loops: &'a BotLoopGuard,
+    }
+    let serialize = |s: &InboxState| {
+        serde_json::to_vec(&Snapshot {
+            version: MAILBOX_VERSION,
+            messages: &s.messages,
+            bot_loops: &s.bot_loops,
+        })
     };
-    snapshot.bot_loops.trim_to(MAX_BOT_LOOP_PAIRS);
-    let mut bytes = serde_json::to_vec(&snapshot)?;
-    // Enforce bounded disk storage by dropping oldest acked/refused entries first if ever near cap.
-    while bytes.len() > MAX_MAILBOX_FILE_BYTES {
-        let drop_idx = snapshot
+    let bytes = serialize(state)?;
+    let mut size = bytes.len()
+        + 3 * state
             .messages
             .iter()
-            .position(|m| matches!(m.state, MessageState::Acked | MessageState::Refused))
-            .or_else(|| (!snapshot.messages.is_empty()).then_some(0));
-        let Some(idx) = drop_idx else {
-            return Err(crate::storage::invalid("mailbox sidecar size exceeded"));
-        };
-        snapshot.messages.remove(idx);
-        bytes = serde_json::to_vec(&snapshot)?;
+            .filter(|msg| msg.state == MessageState::Queued)
+            .count();
+    if size <= MAX_MAILBOX_FILE_BYTES {
+        return Ok(bytes);
     }
-    Ok(bytes)
+    // Determine the entire eviction set before mutating the staged snapshot.
+    let mut remaining = state.messages.len();
+    for msg in state.messages.iter().filter(|msg| completed(msg)) {
+        size -= serde_json::to_vec(msg)?.len() + usize::from(remaining > 1);
+        remaining -= 1;
+        if size <= MAX_MAILBOX_FILE_BYTES {
+            discard_history(state, state.messages.len() - remaining, |_| true);
+            return Ok(serialize(state)?);
+        }
+    }
+    Err(std::io::ErrorKind::FileTooLarge.into())
+}
+
+pub(crate) fn validate_metadata(
+    reply: Option<&str>,
+    key: Option<&str>,
+) -> Result<(), MailboxError> {
+    if reply.is_some_and(|s| {
+        crate::threads::validate_id(s).is_err() || fw_core::redact::secret(s, false)
+    }) {
+        return Err(MailboxError::InvalidInput("invalid_reply_to"));
+    }
+    if key.is_some_and(|s| !is_valid_dedupe_key(s) || fw_core::redact::secret(s, false)) {
+        return Err(MailboxError::InvalidInput("invalid_dedupe_key"));
+    }
+    Ok(())
 }
 
 pub(super) fn valid_envelope(msg: &MessageEnvelope, max_seq: u64) -> bool {
@@ -171,11 +205,7 @@ pub(super) fn valid_envelope(msg: &MessageEnvelope, max_seq: u64) -> bool {
         && msg.body.len() <= MAX_MAILBOX_BODY_BYTES
         && msg.refs.len() <= MAX_REFS
         && msg.refs.iter().all(|r| r.len() <= MAX_REF_BYTES)
-        && msg
-            .reply_to
-            .as_deref()
-            .is_none_or(|id| crate::threads::validate_id(id).is_ok())
-        && msg.dedupe_key.as_deref().is_none_or(is_valid_dedupe_key)
+        && validate_metadata(msg.reply_to.as_deref(), msg.dedupe_key.as_deref()).is_ok()
 }
 
 fn validate_new_message(msg: &NewMessage) -> Result<(), MailboxError> {
@@ -192,24 +222,13 @@ fn validate_new_message(msg: &NewMessage) -> Result<(), MailboxError> {
         return Err(MailboxError::PayloadTooLarge);
     }
     if msg.refs.len() > MAX_REFS
-        || msg
-            .refs
-            .iter()
-            .any(|r| r.trim().is_empty() || r.len() > MAX_REF_BYTES || r.chars().any(char::is_control))
+        || msg.refs.iter().any(|r| {
+            r.trim().is_empty() || r.len() > MAX_REF_BYTES || r.chars().any(char::is_control)
+        })
     {
         return Err(MailboxError::InvalidInput("invalid_refs"));
     }
-    if let Some(reply_to) = &msg.reply_to
-        && crate::threads::validate_id(reply_to).is_err()
-    {
-        return Err(MailboxError::InvalidInput("invalid_reply_to"));
-    }
-    if let Some(dedupe_key) = &msg.dedupe_key
-        && !is_valid_dedupe_key(dedupe_key)
-    {
-        return Err(MailboxError::InvalidInput("invalid_dedupe_key"));
-    }
-    Ok(())
+    validate_metadata(msg.reply_to.as_deref(), msg.dedupe_key.as_deref())
 }
 
 fn next_message_id(seq: u64) -> String {
@@ -219,73 +238,81 @@ fn next_message_id(seq: u64) -> String {
     }
 }
 
-fn trim_recipient(state: &mut InboxState, to: &str, allow_evict_active: bool) -> bool {
-    let is_target = |m: &MessageEnvelope| address_matches(&m.to, to);
-    let total = state.messages.iter().filter(|m| is_target(m)).count();
-    if total < MAX_MESSAGES_PER_RECIPIENT {
-        return true;
-    }
-    let excess = total + 1 - MAX_MESSAGES_PER_RECIPIENT;
-    let mut removed = 0usize;
-    let mut kept = VecDeque::with_capacity(state.messages.len());
-    while let Some(msg) = state.messages.pop_front() {
-        if removed < excess
-            && is_target(&msg)
-            && matches!(msg.state, MessageState::Acked | MessageState::Refused)
-        {
+fn discard_history(
+    state: &mut InboxState,
+    mut count: usize,
+    target: impl Fn(&MessageEnvelope) -> bool,
+) {
+    state.messages.retain(|msg| {
+        if count > 0 && completed(msg) && target(msg) {
             state.discarded_through = state.discarded_through.max(msg.seq);
-            removed += 1;
-        } else {
-            kept.push_back(msg);
+            count -= 1;
+            return false;
         }
-    }
-    state.messages = kept;
-    let remaining = state.messages.iter().filter(|m| is_target(m)).count();
-    if remaining < MAX_MESSAGES_PER_RECIPIENT {
-        return true;
-    }
-    if !allow_evict_active {
-        return false;
-    }
-    let active_excess = remaining + 1 - MAX_MESSAGES_PER_RECIPIENT;
-    let mut dropped = 0usize;
-    let mut kept = VecDeque::with_capacity(state.messages.len());
-    while let Some(msg) = state.messages.pop_front() {
-        if dropped < active_excess && is_target(&msg) {
-            state.discarded_through = state.discarded_through.max(msg.seq);
-            dropped += 1;
-        } else {
-            kept.push_back(msg);
-        }
-    }
-    state.messages = kept;
-    true
+        true
+    });
 }
 
-pub(super) fn trim_global(state: &mut InboxState) {
-    if state.messages.len() <= MAX_MAILBOX_MESSAGES {
-        return;
-    }
-    let mut excess = state.messages.len() - MAX_MAILBOX_MESSAGES;
-    // Drop oldest acknowledged/refused messages first so pending work survives pressure.
-    let mut kept = VecDeque::with_capacity(state.messages.len());
-    while let Some(msg) = state.messages.pop_front() {
-        if excess > 0 && matches!(msg.state, MessageState::Acked | MessageState::Refused) {
-            state.discarded_through = state.discarded_through.max(msg.seq);
-            excess -= 1;
-        } else {
-            kept.push_back(msg);
+// Refusals have their own bounded history even when all delivery slots are busy.
+fn make_room(state: &mut InboxState, to: &str, refused: bool) -> bool {
+    let target = |m: &MessageEnvelope| {
+        address_matches(&m.to, to) && (m.state == MessageState::Refused) == refused
+    };
+    let count = state.messages.iter().filter(|m| target(m)).count();
+    if count >= MAX_MESSAGES_PER_RECIPIENT {
+        discard_history(state, count + 1 - MAX_MESSAGES_PER_RECIPIENT, target);
+        if state.messages.iter().filter(|m| target(m)).count() >= MAX_MESSAGES_PER_RECIPIENT {
+            return false;
         }
     }
-    state.messages = kept;
-    while state.messages.len() > MAX_MAILBOX_MESSAGES {
-        if let Some(evicted) = state.messages.pop_front() {
-            state.discarded_through = state.discarded_through.max(evicted.seq);
-        }
+    if state.messages.len() >= MAX_MAILBOX_MESSAGES {
+        discard_history(state, 1, |_| true);
+    }
+    state.messages.len() < MAX_MAILBOX_MESSAGES
+}
+
+// The breaker uses one key for every bare/prefixed alias. Keep the envelopes
+// namespaced for delivery and acknowledgement authorization.
+fn loop_endpoint(address: &str) -> &str {
+    address
+        .strip_prefix("delegate:")
+        .or_else(|| address.strip_prefix("orbis:"))
+        .unwrap_or(address)
+}
+
+fn admission_error(err: std::io::Error) -> MailboxError {
+    if err.kind() == std::io::ErrorKind::FileTooLarge {
+        MailboxError::RecipientQueueFull
+    } else {
+        MailboxError::StoreUnavailable
     }
 }
 
 impl WakeInbox {
+    // Durable updates stage the mailbox in Disk::save. Apply the same budget and
+    // rollback semantics when the inbox has no disk, without copying wake events.
+    fn admit_mailbox<T>(&self, change: impl FnOnce(&mut InboxState) -> T) -> std::io::Result<T> {
+        let mut state = self.lock_state();
+        if self.disk.is_some() || self.unavailable {
+            return self.update(&mut state, change);
+        }
+        state.flush_expired(Instant::now());
+        let mut staged = InboxState {
+            sequence: state.sequence,
+            discarded_through: state.discarded_through,
+            messages: state.messages.clone(),
+            bot_loops: state.bot_loops.clone(),
+            ..Default::default()
+        };
+        let result = change(&mut staged);
+        encode(&mut staged)?;
+        state.sequence = staged.sequence;
+        state.discarded_through = staged.discarded_through;
+        state.messages = staged.messages;
+        state.bot_loops = staged.bot_loops;
+        Ok(result)
+    }
+
     /// Admit a canonical message envelope into the mailbox store.
     pub fn send_message(
         &self,
@@ -294,7 +321,7 @@ impl WakeInbox {
     ) -> Result<SendOutcome, MailboxError> {
         validate_new_message(&msg)?;
         let now_ms = now.timestamp_millis();
-        self.update(&mut self.lock_state(), |state| {
+        self.admit_mailbox(|state| {
             state.bot_loops.prune(now_ms);
             if let Some(key) = msg.dedupe_key.as_deref()
                 && let Some(existing) = state.messages.iter().find(|m| {
@@ -309,12 +336,14 @@ impl WakeInbox {
                     deduplicated: true,
                 });
             }
-            if !address_matches(&msg.from, &msg.to) && !state.bot_loops.admit(&msg.from, &msg.to, now_ms) {
+            let from = loop_endpoint(&msg.from);
+            let to = loop_endpoint(&msg.to);
+            if from != to && !state.bot_loops.admit(from, to, now_ms) {
                 state.bot_loops.trim_to(MAX_BOT_LOOP_PAIRS);
                 return Err(MailboxError::BotLoopBlocked);
             }
             state.bot_loops.trim_to(MAX_BOT_LOOP_PAIRS);
-            if !trim_recipient(state, &msg.to, false) {
+            if !make_room(state, &msg.to, false) {
                 return Err(MailboxError::RecipientQueueFull);
             }
             state.sequence = state.sequence.saturating_add(1);
@@ -336,13 +365,12 @@ impl WakeInbox {
                 refusal_reason: None,
             };
             state.messages.push_back(envelope.clone());
-            trim_global(state);
             Ok(SendOutcome {
                 message: envelope,
                 deduplicated: false,
             })
         })
-        .map_err(|_| MailboxError::StoreUnavailable)?
+        .map_err(admission_error)?
     }
 
     /// Persist a scrubbed `refused` receipt (never carries ML content and never wakes recipient).
@@ -360,14 +388,15 @@ impl WakeInbox {
         if !is_valid_address(from) || !is_valid_address(to) {
             return Err(MailboxError::InvalidInput("invalid_address"));
         }
+        validate_metadata(reply_to.as_deref(), None)?;
         let subject = format!("[refused: {reason}]");
         let subject = if subject.len() > MAX_SUBJECT_BYTES {
             "[refused]".to_owned()
         } else {
             subject
         };
-        self.update(&mut self.lock_state(), |state| {
-            trim_recipient(state, to, true);
+        self.admit_mailbox(|state| {
+            let retain = make_room(state, to, true);
             state.sequence = state.sequence.saturating_add(1);
             let seq = state.sequence;
             let envelope = MessageEnvelope {
@@ -381,13 +410,19 @@ impl WakeInbox {
                 subject,
                 body: String::new(),
                 refs: Vec::new(),
-                reply_to,
+                // No untrusted cross-message metadata is echoed on refusal.
+                reply_to: None,
                 dedupe_key: None,
                 state: MessageState::Refused,
                 refusal_reason: Some(reason.to_owned()),
             };
-            state.messages.push_back(envelope.clone());
-            trim_global(state);
+            if retain {
+                state.messages.push_back(envelope.clone());
+            } else {
+                // Every global slot holds pending work. Return the refusal without
+                // retaining it and account for the gap in the audit cursor.
+                state.discarded_through = seq;
+            }
             envelope
         })
         .map_err(|_| MailboxError::StoreUnavailable)

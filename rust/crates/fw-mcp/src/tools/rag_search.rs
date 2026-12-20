@@ -177,6 +177,7 @@ impl fmt::Debug for LocalApiEndpoint {
 /// Failure category for loopback `fw-daemon` communication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DaemonError {
+    InvalidRunId,
     Unreachable,
     Timeout,
     Unauthorized,
@@ -189,6 +190,7 @@ pub(crate) enum DaemonError {
 impl DaemonError {
     pub(crate) fn reason(self) -> &'static str {
         match self {
+            Self::InvalidRunId => "invalid_fw_run_id",
             Self::Unreachable => "daemon_unreachable",
             Self::Timeout => "daemon_timeout",
             Self::Unauthorized | Self::AuthRejected => "daemon_auth_rejected",
@@ -1075,8 +1077,7 @@ pub(super) fn request_json(
     deadline: Instant,
     max_response_bytes: usize,
 ) -> Result<Value, DaemonError> {
-    let mut stream = send_loopback_request(endpoint, method, route, body, deadline)?;
-    read_http_json_response(&mut stream, deadline, max_response_bytes)
+    checked_response(exchange_json(endpoint, method, route, body, deadline, max_response_bytes)?)
 }
 
 /// One loopback exchange that keeps the HTTP status and, when it parses, the JSON body of
@@ -1089,8 +1090,50 @@ pub(crate) fn loopback_exchange(
     body: &str,
     deadline: Instant,
 ) -> Result<(u16, Result<Value, DaemonError>), DaemonError> {
+    exchange_json(endpoint, method, route, body, deadline, MAX_HTTP_RESPONSE_BYTES)
+}
+
+pub(super) type Exchange = (u16, Result<Value, DaemonError>);
+
+pub(super) fn exchange_json(
+    endpoint: &LocalApiEndpoint,
+    method: &str,
+    route: &str,
+    body: &str,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Result<Exchange, DaemonError> {
     let mut stream = send_loopback_request(endpoint, method, route, body, deadline)?;
-    read_http_response(&mut stream, deadline, MAX_HTTP_RESPONSE_BYTES)
+    read_http_response(&mut stream, deadline, max_bytes)
+}
+
+fn validated_run_id(value: Option<&std::ffi::OsStr>) -> Result<Option<&str>, DaemonError> {
+    let Some(value) = value.filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .filter(|id| super::daemon_client::valid_id(id)
+            && !crate::sources::is_windows_device_path(Path::new(id)))
+        .map(Some)
+        .ok_or(DaemonError::InvalidRunId)
+}
+
+#[test]
+fn message_run_id_cannot_silently_become_console() {
+    use std::ffi::OsStr;
+    assert_eq!(validated_run_id(None), Ok(None));
+    assert_eq!(validated_run_id(Some(OsStr::new(""))), Ok(None));
+    assert_eq!(validated_run_id(Some(OsStr::new("run-1"))), Ok(Some("run-1")));
+    for bad in [" ", "run\r\nx", "_bad", "NUL", &"x".repeat(65)] {
+        assert_eq!(validated_run_id(Some(OsStr::new(bad))), Err(DaemonError::InvalidRunId));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let bad = std::ffi::OsString::from_wide(&[0xd800]);
+        assert_eq!(validated_run_id(Some(&bad)), Err(DaemonError::InvalidRunId));
+    }
 }
 
 fn send_loopback_request(
@@ -1100,6 +1143,8 @@ fn send_loopback_request(
     body: &str,
     deadline: Instant,
 ) -> Result<TcpStream, DaemonError> {
+    let raw_run_id = std::env::var_os(super::delegate_lineage::RUN_ID_ENV);
+    let run_id = validated_run_id(raw_run_id.as_deref())?;
     if !endpoint.addr.ip().is_loopback() {
         return Err(DaemonError::Unreachable);
     }
@@ -1126,15 +1171,8 @@ fn send_loopback_request(
         "{method} {route} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n",
         endpoint.addr, endpoint.token
     );
-    if let Ok(run_id) = std::env::var(super::delegate_lineage::RUN_ID_ENV) {
-        if !run_id.is_empty()
-            && run_id.len() <= 64
-            && run_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        {
-            let _ = write!(request, "X-FW-Run-Id: {run_id}\r\n");
-        }
+    if let Some(run_id) = run_id {
+        let _ = write!(request, "X-FW-Run-Id: {run_id}\r\n");
     }
     if !body.is_empty() {
         let _ = write!(
@@ -1152,12 +1190,7 @@ fn send_loopback_request(
     Ok(stream)
 }
 
-fn read_http_json_response(
-    stream: &mut TcpStream,
-    deadline: Instant,
-    max_response_bytes: usize,
-) -> Result<Value, DaemonError> {
-    let (status, body) = read_http_response(stream, deadline, max_response_bytes)?;
+pub(super) fn checked_response((status, body): Exchange) -> Result<Value, DaemonError> {
     if !(HTTP_STATUS_OK_MIN..=HTTP_STATUS_OK_MAX).contains(&status) {
         return Err(match status {
             HTTP_STATUS_UNAUTHORIZED => DaemonError::Unauthorized,

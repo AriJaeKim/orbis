@@ -39,7 +39,7 @@ impl Disk {
         self.path.with_file_name(mailbox::FILE)
     }
 
-    fn save(&self, state: &InboxState, previous: Sidecars) -> io::Result<()> {
+    fn save(&self, state: &mut InboxState, previous: Sidecars) -> io::Result<()> {
         if state.sequence == u64::MAX {
             return Err(storage::invalid("outbox sequence exhausted"));
         }
@@ -326,6 +326,9 @@ impl Disk {
                 )
                 .map_err(|_| storage::invalid("invalid mailbox sidecar"))?;
                 let saved: mailbox::SavedMailbox = serde_json::from_value(value)?;
+                if saved.version != mailbox::MAILBOX_VERSION || saved.messages.len() > mailbox::MAX_MAILBOX_MESSAGES {
+                    return Err(storage::invalid("invalid mailbox sidecar header"));
+                }
                 let mut previous = 0;
                 for msg in &saved.messages {
                     if msg.seq <= previous || !mailbox::valid_envelope(msg, state.sequence) {
@@ -335,7 +338,7 @@ impl Disk {
                 }
                 state.messages = saved.messages.into();
                 state.bot_loops = saved.bot_loops;
-                mailbox::trim_global(state);
+                state.bot_loops.trim_to(mailbox::MAX_BOT_LOOP_PAIRS);
                 Ok(())
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -485,7 +488,7 @@ impl WakeInbox {
             for (key, group) in std::mem::take(&mut state.batches) {
                 state.publish_batch(key, group, true);
             }
-            disk.save(&state, previous)?;
+            disk.save(&mut state, previous)?;
         }
         state.disk_stamps = all_available.then(|| (Instant::now(), disk.stamps()));
         Ok(Self {
@@ -516,7 +519,7 @@ impl WakeInbox {
         let all_available =
             previous.account_available && previous.pr_available && previous.mailbox_available;
         let result = change(&mut staged);
-        disk.save(&staged, previous)?;
+        disk.save(&mut staged, previous)?;
         staged.disk_stamps = all_available.then(|| (Instant::now(), disk.stamps()));
         *state = staged;
         Ok(result)
