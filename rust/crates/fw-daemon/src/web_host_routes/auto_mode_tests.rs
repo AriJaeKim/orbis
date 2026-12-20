@@ -55,12 +55,26 @@ mod auto_mode_tests {
                     .map(|p| p[1].as_str())
                     .collect();
                 assert_eq!(modes, [expected]);
-                assert_eq!(
-                    args.iter().any(|arg| arg == "--dangerously-skip-permissions"),
-                    expected != "plan"
-                );
+                assert!(!args.iter().any(|arg| arg == "--dangerously-skip-permissions"));
             }
         }
+    }
+
+    #[test]
+    fn agy_unthreaded_without_managed_policy_keeps_provider_checks() {
+        let exec = Arc::new(StubPromptExecutor::new("ok"));
+        let cfg = WebHostConfig::new()
+            .with_managed_policy_path(unique_temp_policy_path("agy-no-policy"))
+            .with_prompt_executor(exec.clone());
+        let (status, providers) = cloud_snapshot_for_test()().unwrap();
+        let snap = Snapshot { status: &status, providers: &providers };
+        let body = json!({"prompt":"Summarize changes","provider":"antigravity"});
+        let raw = http_post("/v1/prompt", body.to_string().as_bytes(), "");
+        let response = route_with_web_host(&raw, &snap, &cfg, None, fixed_now());
+        assert_eq!(response.status, 200);
+        let req = exec.recorded.lock().unwrap().pop().unwrap();
+        assert_no_agy_skip(&req);
+        assert!(!req.agy_mode.clamp(Some(RuntimeMode::FullAccess)).skip_permissions);
     }
 
     #[test]
@@ -141,6 +155,7 @@ mod auto_mode_tests {
             let mut req = exec.recorded.lock().unwrap().pop().unwrap();
             assert_eq!(req.agy_mode.mode, expected, "{limit}");
             assert_eq!(req.agy_mode.skip_permissions, skip, "{limit}");
+            assert_eq!(req.agy_mode.clamp(None).skip_permissions, skip);
             if skip {
                 let mut read_only_req = req.clone();
                 read_only_req.agy_mode = AgyPromptMode::resolve(Some("auto"), true, None, true);

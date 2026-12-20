@@ -137,6 +137,9 @@ impl CliPromptRunner for StdCliPromptRunner {
                     .map_err(|_| PromptError::Unavailable(crate::managed::UNAVAILABLE.into()))?;
                 let mut agy = request.clone();
                 agy.agy_mode = request.agy_mode.clamp(policy.and_then(|p| p.limits.max_runtime_mode));
+                if self.scheduled {
+                    agy.agy_mode.skip_permissions = false;
+                }
                 let (agy_args, agy_model) =
                     build_agy_command_args_for_mode(&agy, self.agy_timeout, stream_json)?;
                 program = "agy";

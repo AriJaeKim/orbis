@@ -79,6 +79,7 @@ pub struct PromptRequest {
 pub struct AgyPromptMode {
     pub(crate) mode: crate::runner::AgyMode,
     pub(crate) skip_permissions: bool,
+    pub(super) thread_full_access: bool,
 }
 
 impl AgyPromptMode {
@@ -94,13 +95,19 @@ impl AgyPromptMode {
             mode,
             skip_permissions: allow_skip
                 && mode != AgyMode::Plan
-                && !RuntimeMode::FullAccess.is_above(ceiling),
+                && ceiling == Some(RuntimeMode::FullAccess),
+            thread_full_access: false,
         }
     }
 
     /// Re-reading managed policy at launch may narrow but never widen admission.
     pub(super) fn clamp(self, ceiling: Option<RuntimeMode>) -> Self {
-        Self::resolve(Some(self.mode.as_str()), false, ceiling, self.skip_permissions)
+        // A missing managed limit can only preserve an explicit thread grant.
+        let ceiling = ceiling.or(self.thread_full_access.then_some(RuntimeMode::FullAccess));
+        Self {
+            thread_full_access: self.thread_full_access,
+            ..Self::resolve(Some(self.mode.as_str()), false, ceiling, self.skip_permissions)
+        }
     }
 }
 

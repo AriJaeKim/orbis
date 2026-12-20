@@ -126,12 +126,14 @@ fn agy_prompt_mode(
             .dispatch_modes().runtime_mode
     });
     let ceiling = managed.into_iter().chain(thread).min();
-    AgyPromptMode::resolve(
+    let mut mode = AgyPromptMode::resolve(
         req.mode.as_deref(),
         req.read_only == Some(true),
         ceiling,
         config.is_some_and(|cfg| !cfg.scheduled_turn),
-    )
+    );
+    mode.thread_full_access = thread == Some(RuntimeMode::FullAccess);
+    mode
 }
 
 pub(super) fn select_provider(

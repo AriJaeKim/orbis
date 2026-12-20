@@ -216,25 +216,22 @@ pub(in crate::web_host_routes) fn agy_result_error(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<PromptError> {
     let result = obj.get("result");
+    let status = result
+        .and_then(|v| v.get("status"))
+        .or_else(|| obj.get("status"));
+    let status = status.map(|v| v.as_str().unwrap_or_default().trim());
     let denied = [result.and_then(|v| v.get("denied_actions")), obj.get("denied_actions")]
         .into_iter()
         .flatten()
-        .any(|value| value.as_array().is_some_and(|actions| !actions.is_empty()));
-    if denied && agy_reply_text(obj).is_none() {
-        return Some(PromptError::Backend(AGY_NEEDS_PERMISSION.into()));
+        .any(|value| value.as_array().is_some_and(|actions| !actions.is_empty()))
+        && agy_reply_text(obj).is_none();
+    if !denied {
+        let status = status?;
+        if status.eq_ignore_ascii_case("SUCCESS") || status.eq_ignore_ascii_case("OK") {
+            return None;
+        }
     }
-    let status = result
-        .and_then(|v| v.get("status"))
-        .or_else(|| obj.get("status"))?;
-    let status = status.as_str().unwrap_or_default().trim();
-    if status.eq_ignore_ascii_case("SUCCESS") || status.eq_ignore_ascii_case("OK") {
-        return None;
-    }
-    let code = AGY_STATUSES
-        .iter()
-        .find(|(name, _)| status.eq_ignore_ascii_case(name))
-        .map_or("agy_status_unknown", |(_, code)| *code);
-    if let Some(error) = obj.get("result").and_then(|v| v.get("error")) {
+    if let Some(error) = result.and_then(|v| v.get("error")).or_else(|| obj.get("error")) {
         let message = error
             .get("message")
             .unwrap_or(error)
@@ -245,6 +242,16 @@ pub(in crate::web_host_routes) fn agy_result_error(
         {
             return Some(err);
         }
+    }
+    let code = AGY_STATUSES
+        .iter()
+        .find(|(name, _)| status.is_some_and(|s| s.eq_ignore_ascii_case(name)))
+        .map_or("agy_status_unknown", |(_, code)| *code);
+    if matches!(code, "agy_status_cancelled" | "agy_status_print_timeout") {
+        return Some(PromptError::Backend(code.into()));
+    }
+    if denied {
+        return Some(PromptError::Backend(AGY_NEEDS_PERMISSION.into()));
     }
     Some(PromptError::Backend(code.into()))
 }
@@ -323,6 +330,32 @@ mod tests {
     use super::*;
     use crate::web_host_routes::prompt_backend_error_response;
     use serde_json::{Value, json};
+
+    #[test]
+    fn agy_terminal_status_precedes_denied_actions() {
+        for (status, code) in [
+            ("PRINT_TIMEOUT", "agy_status_print_timeout"),
+            ("CANCELLED", "agy_status_cancelled"),
+            ("CANCELED", "agy_status_cancelled"),
+        ] {
+            let frame = json!({"result":{"status":status},"denied_actions":[{}]});
+            assert_eq!(
+                agy_result_error(frame.as_object().unwrap()),
+                Some(PromptError::Backend(code.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn agy_quota_exhaustion_precedes_denied_actions() {
+        let frame = json!({"result":{
+            "status":"FAILED","error":{"message":"quota exceeded"},"denied_actions":[{}]
+        }});
+        assert!(matches!(
+            agy_result_error(frame.as_object().unwrap()),
+            Some(PromptError::QuotaExhausted(_))
+        ));
+    }
 
     #[test]
     fn agy_result_error_requires_an_actual_denial_and_no_reply() {

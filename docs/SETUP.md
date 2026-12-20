@@ -236,8 +236,9 @@ The Claude-only `permission_mode` field has no effect on Antigravity.
 - Other requests default to `accept-edits`. An explicit `mode: "auto"` selects
   `auto` if the ceiling permits it. Selecting the Auto provider does not select this mode.
 - For an interactive prompt in either editing mode, Orbis adds
-  `--dangerously-skip-permissions` only when all applicable limits allow full access.
-  Without a thread or a managed limit, both editing modes skip tool approval.
+  `--dangerously-skip-permissions` only with an explicit full-access thread or managed
+  ceiling and no stricter limit. Unthreaded requests without a managed ceiling
+  retain provider checks.
   Scheduled and ad hoc jobs retain provider checks.
 
 If Antigravity reports denied tools without a reply, Orbis returns
