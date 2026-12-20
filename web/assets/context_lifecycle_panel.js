@@ -123,11 +123,12 @@
     const onSubmit = (form, fn) => form.addEventListener("submit", ev => { ev.preventDefault(); run(fn); });
     const keyMatches = () => threadLoaded && current && keyInput.value.trim() === loadedKey;
     const resetMatches = () => canResetConflict && current && keyInput.value.trim() === loadedKey;
-    const requireLoaded = () => { if (!keyMatches()) throw new Error("Load a thread before modifying lifecycle state"); };
+    const requireLoaded = () => { if (!keyMatches() || activeThreadId() !== lastActiveId) throw new Error("Load a thread before modifying lifecycle state"); };
 
     // 1. Thread key bar
     const keyInput = makeInput({name: "thread_key", value: initSel.raw, placeholder: "orbis:main-console or t3:<id>"});
     keyInput.addEventListener("input", () => {
+      if (!keyMatches()) clearRestorePrompt();
       setControlsDisabled(!keyMatches());
       if (resetMatches()) resetBtn.disabled = false;
     });
@@ -210,7 +211,7 @@
     bindDirty("restore", restoreShaInput);
     const restorePromptBox = el("pre", "");
     const copyPromptBtn = button("Copy restore prompt", () => run(async () => {
-      if (!loadedKey || current?.key !== loadedKey || activeThreadId() !== lastActiveId) { clearRestorePrompt(); return "Active thread changed; restore prompt cleared"; }
+      if (!keyMatches() || activeThreadId() !== lastActiveId) { clearRestorePrompt(); return "Active thread changed; restore prompt cleared"; }
       const text = restorePromptBox.textContent || "";
       if (!text) return "No restore prompt to copy";
       if (!host.navigator?.clipboard?.writeText) return "Clipboard unavailable";
@@ -232,7 +233,7 @@
       try { await loadAll({reset: true}); return okMsg + " (switched active thread)"; }
       catch (err) { return okMsg + " (switched active thread; reload failed: " + err.message + ")"; }
     }
-    host.addEventListener?.("fw:active-thread-changed", () => { if (activeThreadId() !== lastActiveId) clearRestorePrompt(); });
+    host.addEventListener?.("fw:active-thread-changed", () => { if (activeThreadId() !== lastActiveId) { clearRestorePrompt(); setControlsDisabled(true); } });
     const isConflict = err => {
       const msg = String(err?.message || "");
       return err?.status === 409 || /\b409\b/.test(msg) || msg.includes("invalid_effective_policy");
@@ -248,7 +249,7 @@
       }
     }
     async function patchProfile(overrides, prefix) {
-      const recovering = overrides === null && resetMatches();
+      const recovering = overrides === null && resetMatches() && activeThreadId() === lastActiveId;
       if (!recovering) requireLoaded();
       const targetKey = current.key, activeBefore = activeThreadId(); profileError.hidden = true;
       try {
@@ -484,9 +485,9 @@
       }
       if (isSwitched(activeBefore, targetKey)) return handleSwitched("Restored bookmark for " + targetKey);
       dirty.restore = false;
-      const base = nextSha === (latestBookmark?.content_sha256 || latestBookmark?.bookmark?.content_sha256) ? latestBookmark : {};
+      const base = nextSha === (latestBookmark?.content_sha256 || latestBookmark?.bookmark?.content_sha256) ? latestBookmark : {}, seq = loadSeq;
       const msg = await refreshHealth("Restored bookmark for " + targetKey, latestProfile, activeBefore);
-      if (isSwitched(activeBefore, targetKey)) return msg;
+      if (seq !== loadSeq || isSwitched(activeBefore, targetKey)) return msg;
       renderBookmark({...base, ...bundle, bookmark: bm, restore_state: {needs_restore: false}});
       restorePromptBox.textContent = bundle.restore_prompt; copyPromptBtn.disabled = false;
       return msg;

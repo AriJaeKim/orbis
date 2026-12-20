@@ -978,23 +978,22 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b"); assert.equal(copyBtn.disabled, true);
   bmPanel.window.__fwActiveChatThreadId = "orbis:thr-a"; await bmPanel.refresh();
   bmPanel.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r)); assert.equal(copyBtn.disabled, false);
-  bmPanel.window.__fwActiveChatThreadId = "orbis:thr-b"; await copyBtn.click(); await new Promise(r => setImmediate(r));
-  assert.equal(copyBtn.disabled, true); assert.match(bmPanel.status(), /Active thread changed/);
+  // Editing keyInput to B without loading clears prompt and blocks Copy; switching active thread before Restore blocks Restore
+  keyInp.value = "orbis:thr-b"; keyInp.listeners.input(); assert.equal(copyBtn.disabled, true);
+  await copyBtn.click(); await new Promise(r => setImmediate(r)); assert.match(bmPanel.status(), /Active thread changed/);
+  keyInp.value = "orbis:thr-a"; keyInp.listeners.input(); bmPanel.window.__fwActiveChatThreadId = "orbis:thr-b";
+  bmPanel.forms[5].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.match(bmPanel.status(), /Load a thread before modifying/); assert.equal(copyBtn.disabled, true);
   bmPanel.window.__fwActiveChatThreadId = "orbis:thr-a"; await bmPanel.refresh();
   let releaseClear; clearGate = new Promise(r => { releaseClear = r; }); lastMsgInp.value = "m-9"; handoffInp.value = "Done 3";
   bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   bmPanel.window.__fwActiveChatThreadId = "orbis:thr-b"; releaseClear(); clearGate = null; await new Promise(r => setImmediate(r));
-  assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
-  await bmPanel.refresh(); assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
-  // Explicit Load thread syncs lastActiveId so next Refresh does not clobber the manually loaded thread
+  assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b"); await bmPanel.refresh(); assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
   bmPanel.window.__fwActiveChatThreadId = "orbis:thr-c"; bmPanel.findAll(n => n.name === "thread_key")[0].value = "orbis:thr-b";
   bmPanel.forms[0].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
-  assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
-  await bmPanel.refresh(); assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
-  // GET thread_key mismatch and JSON array responses must fail closed and keep mutations disabled
+  assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b"); await bmPanel.refresh(); assert.equal(bmPanel.findAll(n => n.name === "thread_key")[0].value, "orbis:thr-b");
   const mismatched = await openPanel(p => p.endsWith("/profile") ? baseProfile("orbis:thr-a")
     : p.endsWith("/health") ? baseHealth("orbis:thr-a", {pct: 15}) : baseBookmark("orbis:thr-a", "sha-a"), {activeThreadId: "orbis:thr-b"});
-  await assert.rejects(() => mismatched.refresh(), /Invalid daemon lifecycle response/);
-  assert.equal(mismatched.findAll(n => n.textContent === "Save profile")[0].disabled, true);
+  await assert.rejects(() => mismatched.refresh(), /Invalid daemon lifecycle response/); assert.equal(mismatched.findAll(n => n.textContent === "Save profile")[0].disabled, true);
   await assert.rejects(() => openPanel(() => [], {activeThreadId: "orbis:thr-b"}).then(p => p.refresh()), /Invalid daemon response/);
 });
