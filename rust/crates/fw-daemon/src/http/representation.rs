@@ -204,6 +204,9 @@ pub(super) fn representation_for(
         | Resource::HooksToggle
         | Resource::HooksConfig
         | Resource::HooksCustom
+        | Resource::EfficiencyStatus
+        | Resource::EfficiencyApply
+        | Resource::EfficiencyRollback
         | Resource::HooksHealth
         | Resource::HooksRepair
         | Resource::Clarify

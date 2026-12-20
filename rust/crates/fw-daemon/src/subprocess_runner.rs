@@ -14,6 +14,7 @@ use std::{
 mod capture;
 mod config;
 mod env;
+pub(crate) use env::resolve_bare_program_in_path;
 #[cfg(test)]
 pub(crate) use env::build_child_env;
 mod lifecycle;

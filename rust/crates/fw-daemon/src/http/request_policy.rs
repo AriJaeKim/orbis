@@ -9,8 +9,9 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::Bookmarks | Resource::Skills => "GET, HEAD, PUT",
         Resource::UiTheme => "GET, HEAD, PATCH",
         Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => ALLOW,
-        Resource::HooksHealth => ALLOW,
-        Resource::HooksRepair => "POST",
+        Resource::HooksHealth | Resource::EfficiencyStatus => ALLOW,
+        Resource::HooksRepair
+            | Resource::EfficiencyApply | Resource::EfficiencyRollback => "POST",
         Resource::Peers => "GET, POST",
         Resource::DelegationBalancePolicy => "PUT",
         Resource::Health
@@ -272,7 +273,8 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::PromptSteer => MAX_PROMPT_STEER_BODY_BYTES,
         Resource::Desktop(route) => route.body_limit(),
         Resource::HooksToggle => MAX_HOOKS_TOGGLE_BODY_BYTES,
-        Resource::HooksConfig | Resource::HooksCustom | Resource::HooksRepair => MAX_HOOKS_EDIT_BODY_BYTES,
+        Resource::HooksConfig | Resource::HooksCustom | Resource::HooksRepair
+            | Resource::EfficiencyApply | Resource::EfficiencyRollback => MAX_HOOKS_EDIT_BODY_BYTES,
         Resource::Clarify => crate::clarify::MAX_CLARIFY_BODY_BYTES,
         // A photo is base64 JSON far above the plain prompt cap. Without an uploads
         // directory the route answers 503 uploads_unavailable, never a false 413.

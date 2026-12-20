@@ -23,16 +23,22 @@ export type {
   TaskIsolation, TaskKind, TaskPacket, TaskScope
 };
 import type {
-  ClientHealth, DoctorCli, DoctorDaemon, DoctorResource, DoctorResponse, Finding, Health,
-  HealthReport, HookRepairRequest, Issue, PairingApproveRequest, PairingApproved,
-  PairingBeginRequest, PairingDisconnectRequest, PairingDisconnected, PairingGrant, PairingSession,
-  PairingSessions, RepairChange, RepairError, RepairReport, Scope, Unrepairable
+  ClientHealth, DoctorCli, DoctorDaemon, DoctorResource, DoctorResponse, EfficiencyApply,
+  EfficiencyChange, EfficiencyClaude, EfficiencyCodex, EfficiencyDiff, EfficiencyDrift,
+  EfficiencyEffort, EfficiencyInspection, EfficiencyProvider, EfficiencyReport, EfficiencyRestored,
+  EfficiencyRollback, EfficiencyStatus, Finding, Health, HealthReport, HookRepairRequest, Issue,
+  PairingApproveRequest, PairingApproved, PairingBeginRequest, PairingDisconnectRequest,
+  PairingDisconnected, PairingGrant, PairingSession, PairingSessions, RepairChange, RepairError,
+  RepairReport, Scope, Unrepairable
 } from "./v1-onboarding";
 export type {
-  ClientHealth, DoctorCli, DoctorDaemon, DoctorResource, DoctorResponse, Finding, Health,
-  HealthReport, HookRepairRequest, Issue, PairingApproveRequest, PairingApproved,
-  PairingBeginRequest, PairingDisconnectRequest, PairingDisconnected, PairingGrant, PairingSession,
-  PairingSessions, RepairChange, RepairError, RepairReport, Scope, Unrepairable
+  ClientHealth, DoctorCli, DoctorDaemon, DoctorResource, DoctorResponse, EfficiencyApply,
+  EfficiencyChange, EfficiencyClaude, EfficiencyCodex, EfficiencyDiff, EfficiencyDrift,
+  EfficiencyEffort, EfficiencyInspection, EfficiencyProvider, EfficiencyReport, EfficiencyRestored,
+  EfficiencyRollback, EfficiencyStatus, Finding, Health, HealthReport, HookRepairRequest, Issue,
+  PairingApproveRequest, PairingApproved, PairingBeginRequest, PairingDisconnectRequest,
+  PairingDisconnected, PairingGrant, PairingSession, PairingSessions, RepairChange, RepairError,
+  RepairReport, Scope, Unrepairable
 };
 import type {
   CreateProjectMemory, PatchProjectMemory, ProjectMemory, ProjectMemoryDeleted, ProjectMemoryList,
@@ -393,6 +399,8 @@ export type V1Requests = {
   postThreadsIdRestore: ThreadBookmarkRestoreRequest;
   patchToggles: TogglePatch;
   postToggles: TogglePatch;
+  postTokenEfficiencyApply: EfficiencyApply;
+  postTokenEfficiencyRollback: EfficiencyRollback;
 };
 
 export type V1Responses = {
@@ -462,6 +470,9 @@ export type V1Responses = {
   getToggles: TogglesResponse;
   patchToggles: TogglesResponse;
   postToggles: TogglesResponse;
+  postTokenEfficiencyApply: EfficiencyReport;
+  postTokenEfficiencyRollback: EfficiencyRestored;
+  getTokenEfficiencyStatus: EfficiencyStatus;
   getTurnsEvents: TurnEventsResponse;
   getTurnsSettlement: TurnSettlementResponse;
 };

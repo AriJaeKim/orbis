@@ -40,6 +40,9 @@ LITERAL = re.compile(
 
 # Independent of the generated spec so a dropped operation cannot pass by regenerating all clients.
 AUDITED_ROUTES = {
+    "/v1/token-efficiency/status": {"GET"},
+    "/v1/token-efficiency/apply": {"POST"},
+    "/v1/token-efficiency/rollback": {"POST"},
     "/v1/peers/pairing-code": {"POST"},
     "/v1/peers": {"GET", "POST"},
     "/v1/delegation/balance": {"GET"},
@@ -273,7 +276,8 @@ class GeneratedClients(unittest.TestCase):
             self.assertEqual(dict(re.findall(r'^  (\w+): "([^"]+)",', source, re.M)),
                              {name: route for name, (_, route) in expected.items()})
             thread_source = (ROOT / path).with_name("v1-threads.ts").read_text(encoding="utf-8")
-            methods = re.findall(r"^ +async (\w+)<", source + thread_source, re.M)
+            onboarding = (ROOT / path).with_name("v1-onboarding.ts").read_text(encoding="utf-8")
+            methods = re.findall(r"^ +async (\w+)<", source + thread_source + onboarding, re.M)
             self.assertCountEqual(methods, expected.keys())
 
     def test_typescript_dispatch(self):
@@ -295,6 +299,12 @@ class GeneratedClients(unittest.TestCase):
                 examples.write_text(f'import type * as API from "{module}";\n'
                                     f'import {{V1_CLIENT}} from "{client}";\n' + """
                     const request = async (_: string, path: string) => path;
+                    const preview: API.V1Requests["postTokenEfficiencyApply"] = {
+                        providers: ["claude", "codex"], dry_run: true, codex: {model_reasoning_effort: "high"}
+                    };
+                    // @ts-expect-error the installer only supports the bounded effort set
+                    preview.codex = {model_reasoning_effort: "max"};
+                    V1_CLIENT.getTokenEfficiencyStatus(request);
                     V1_CLIENT.getThreads(async (_: "GET", path: "/v1/threads") => path);
                     V1_CLIENT.getThreads(request, {view: "summary", archived: false});
                     V1_CLIENT.getThreadsId(request, "t", {preview: 1});
@@ -414,9 +424,12 @@ class GeneratedClients(unittest.TestCase):
                             "--outDir", tmp, *CLIENTS, WEB], cwd=ROOT, check=True)
             for path in CLIENTS:
                 compiled = (Path(tmp) / path).with_suffix(".js")
-                # Resolve the one generated runtime import without a package install.
-                module = b"data:text/javascript;base64," + base64.b64encode(compiled.with_name("v1-threads.js").read_bytes())
-                source = compiled.read_bytes().replace(b'"./v1-threads"', b'"' + module + b'"')
+                # Resolve generated runtime imports without a package install.
+                source = compiled.read_bytes()
+                for name in ("v1-threads", "v1-onboarding"):
+                    script = compiled.with_name(name + ".js").read_bytes()
+                    module = b"data:text/javascript;base64," + base64.b64encode(script)
+                    source = source.replace(f'"./{name}"'.encode(), b'"' + module + b'"')
                 result = node("""
                     import {readFileSync} from 'node:fs';
                     const mod = await import('data:text/javascript;base64,' + readFileSync(0).toString('base64'));

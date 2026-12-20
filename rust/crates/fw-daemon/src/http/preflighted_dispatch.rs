@@ -182,6 +182,12 @@ pub(super) fn respond_preflighted(
             live_services.and_then(|s| s.fw_dir.as_deref()),
         );
     }
+    if matches!(res, Resource::EfficiencyStatus | Resource::EfficiencyApply
+        | Resource::EfficiencyRollback)
+    {
+        let home = crate::live_routes::default_home_dir();
+        return token_efficiency::respond(res, head.query, head.body, home.as_deref());
+    }
     if matches!(res, Resource::HooksHealth | Resource::HooksRepair) {
         let skill = live_services.and_then(|s| s.fw_dir.as_deref()).or(rw.map(|r| r.skill_dir.as_path()));
         let hosts = crate::web_host_routes::HookHosts::from_env();

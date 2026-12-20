@@ -5,6 +5,7 @@
 pub mod delegation_contract;
 pub mod dispatch;
 pub mod hook_health;
+pub mod token_efficiency;
 pub mod operations;
 pub mod pairing;
 pub mod payload;
@@ -236,6 +237,9 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", "/v1/providers/test", Operator, "Run a provider readiness probe", true),
     route("POST", "/v1/diagnostics/export", Operator, "Export a redacted diagnostics archive", true),
     route("POST", "/v1/hook-modules/toggle", Operator, "Toggle a hook guard module", true),
+    route("GET", "/v1/token-efficiency/status", Operator, "Inspect provider token settings", true),
+    route("POST", "/v1/token-efficiency/apply", Operator, "Preview or apply token settings", true),
+    route("POST", "/v1/token-efficiency/rollback", Operator, "Restore provider settings", true),
     route("GET", "/v1/hooks/health", Operator, "Report per-client hook target health", true),
     route("POST", "/v1/hooks/repair", Operator, "Preview or apply hook target repair from a local session", true),
     route("GET", "/v1/local-llm/status", Ui, "Read local LLM runtime status", true),

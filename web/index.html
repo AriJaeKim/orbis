@@ -17802,6 +17802,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <span class="mono" id="fwHookEditFeedback" role="status" aria-live="polite" style="font-size:11px;"></span>
             </div>
           </form>
+          <section id="fwTokenEfficiency" style="display:grid;gap:10px;margin:12px 0"></section>
           <div id="fwHookHealth" style="display:grid;gap:6px;margin:8px 0;">
             <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
               <button class="mini-btn" type="button" id="fwHookHealthCheckBtn">Check Hook Health</button>
@@ -77489,6 +77490,12 @@ function openServerOrigin(raw) {
   }
   renderHookEditors();
 
+  import("./assets/token_efficiency.js")
+    .then(({ mount }) => mount(document.getElementById("fwTokenEfficiency"), apiJson))
+    .catch(() => {
+      const card = document.getElementById("fwTokenEfficiency");
+      if (card) card.textContent = "Token Efficiency could not load.";
+    });
   const hookHealthStatus = document.getElementById("fwHookHealthStatus");
   const hookHealthList = document.getElementById("fwHookHealthList");
 

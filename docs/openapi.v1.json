@@ -1765,6 +1765,262 @@
         ],
         "type": "object"
       },
+      "EfficiencyApply": {
+        "additionalProperties": false,
+        "properties": {
+          "claude": {
+            "$ref": "#/components/schemas/EfficiencyClaude",
+            "default": {
+              "auto_compact_window": 155000,
+              "enable_tool_search": true,
+              "max_mcp_output_tokens": 12000
+            }
+          },
+          "codex": {
+            "$ref": "#/components/schemas/EfficiencyCodex",
+            "default": {
+              "model_auto_compact_token_limit": 160000,
+              "model_reasoning_effort": "medium",
+              "tool_output_token_limit": 10000
+            }
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/EfficiencyProvider"
+            },
+            "maxItems": 3,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "providers",
+          "dry_run"
+        ],
+        "type": "object"
+      },
+      "EfficiencyChange": {
+        "properties": {
+          "backup_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "diff": {
+            "items": {
+              "$ref": "#/components/schemas/EfficiencyDiff"
+            },
+            "type": "array"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/EfficiencyProvider"
+          }
+        },
+        "required": [
+          "provider",
+          "diff"
+        ],
+        "type": "object"
+      },
+      "EfficiencyClaude": {
+        "additionalProperties": false,
+        "properties": {
+          "auto_compact_window": {
+            "default": 155000,
+            "format": "uint32",
+            "maximum": 500000,
+            "minimum": 50000,
+            "type": "integer"
+          },
+          "enable_tool_search": {
+            "default": true,
+            "type": "boolean"
+          },
+          "max_mcp_output_tokens": {
+            "default": 12000,
+            "format": "uint32",
+            "maximum": 100000,
+            "minimum": 1000,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "EfficiencyCodex": {
+        "additionalProperties": false,
+        "properties": {
+          "model_auto_compact_token_limit": {
+            "default": 160000,
+            "format": "uint32",
+            "maximum": 500000,
+            "minimum": 50000,
+            "type": "integer"
+          },
+          "model_reasoning_effort": {
+            "$ref": "#/components/schemas/EfficiencyEffort",
+            "default": "medium"
+          },
+          "tool_output_token_limit": {
+            "default": 10000,
+            "format": "uint32",
+            "maximum": 100000,
+            "minimum": 1000,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "EfficiencyDiff": {
+        "properties": {
+          "after": true,
+          "before": true,
+          "field": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "before",
+          "after"
+        ],
+        "type": "object"
+      },
+      "EfficiencyDrift": {
+        "enum": [
+          "aligned",
+          "drifted",
+          "missing_file"
+        ],
+        "type": "string"
+      },
+      "EfficiencyEffort": {
+        "enum": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "type": "string"
+      },
+      "EfficiencyInspection": {
+        "properties": {
+          "backups": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "current": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "drift": {
+            "$ref": "#/components/schemas/EfficiencyDrift"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "$ref": "#/components/schemas/EfficiencyProvider"
+          },
+          "recommended": {
+            "additionalProperties": true,
+            "type": "object"
+          }
+        },
+        "required": [
+          "provider",
+          "current",
+          "recommended",
+          "drift",
+          "backups"
+        ],
+        "type": "object"
+      },
+      "EfficiencyProvider": {
+        "enum": [
+          "claude",
+          "codex",
+          "gemini"
+        ],
+        "type": "string"
+      },
+      "EfficiencyReport": {
+        "properties": {
+          "changes": {
+            "items": {
+              "$ref": "#/components/schemas/EfficiencyChange"
+            },
+            "type": "array"
+          },
+          "dry_run": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "dry_run",
+          "changes"
+        ],
+        "type": "object"
+      },
+      "EfficiencyRestored": {
+        "properties": {
+          "backup_id": {
+            "type": "string"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/EfficiencyProvider"
+          }
+        },
+        "required": [
+          "provider",
+          "backup_id"
+        ],
+        "type": "object"
+      },
+      "EfficiencyRollback": {
+        "additionalProperties": false,
+        "properties": {
+          "backup_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "$ref": "#/components/schemas/EfficiencyProvider"
+          }
+        },
+        "required": [
+          "provider"
+        ],
+        "type": "object"
+      },
+      "EfficiencyStatus": {
+        "properties": {
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/EfficiencyInspection"
+            },
+            "type": "array"
+          },
+          "rtk_available": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "providers",
+          "rtk_available"
+        ],
+        "type": "object"
+      },
       "EngineLimits": {
         "additionalProperties": false,
         "properties": {
@@ -12931,6 +13187,125 @@
           }
         ],
         "summary": "Read token economics",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/token-efficiency/apply": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EfficiencyApply"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EfficiencyReport"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Preview or apply token settings",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/token-efficiency/rollback": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EfficiencyRollback"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EfficiencyRestored"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Restore provider settings",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/token-efficiency/status": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EfficiencyStatus"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Inspect provider token settings",
         "x-audience": "Operator"
       }
     },

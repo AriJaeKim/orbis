@@ -25,7 +25,11 @@ pub(super) fn preflight_head<'a>(
     pairing_routes::check_paired_route(token, res, head.method)?;
     // Hook repair rewrites this machine's client configs: a peer session gets an
     // explicit 403 before any other auth rule, never a generic 401.
-    if res == Resource::HooksRepair && auth::peer_id(head).is_some() {
+    if matches!(res, Resource::HooksRepair | Resource::EfficiencyStatus
+        | Resource::EfficiencyApply | Resource::EfficiencyRollback)
+        && (auth::peer_id(head).is_some()
+            || matches!(token.map(|t| &t.browser), Some(auth::Browser::Peer(..))))
+    {
         return Err(error(403, "local_session_required"));
     }
     // Configuration and control routes require the private local API bearer even when
@@ -112,6 +116,9 @@ pub(super) fn preflight_head<'a>(
                 | Resource::HooksToggle
                 | Resource::HooksConfig
                 | Resource::HooksCustom
+                | Resource::EfficiencyStatus
+                | Resource::EfficiencyApply
+                | Resource::EfficiencyRollback
                 | Resource::HooksHealth
                 | Resource::HooksRepair
                 | Resource::CodexApiSettings
@@ -418,6 +425,27 @@ mod tests {
             );
             let bearer_head = parse_head(bearer_raw.as_bytes()).unwrap();
             assert!(preflight_head(&bearer_head, Some(&token), false, false, true, false).is_ok_and(|r| r == Resource::CustomHarnesses), "{method}");
+        }
+    }
+
+    #[test]
+    fn token_efficiency_is_authenticated_local_only() {
+        let token = BearerToken::new(TOK).unwrap();
+        for (action, method, wrong) in [
+            ("status", "GET", "POST"), ("apply", "POST", "GET"), ("rollback", "POST", "GET"),
+        ] {
+            let check = |verb: &str, auth: &str| {
+                let raw = format!(
+                    "{verb} /v1/token-efficiency/{action} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAuthorization: {auth} {TOK}\r\n\r\n"
+                );
+                let head = parse_head(raw.as_bytes()).unwrap();
+                preflight_head(&head, Some(&token), false, false, false, false)
+                    .err().map(|err| err.status)
+            };
+            assert_eq!(check(method, "Bearer"), None);
+            assert_eq!(check(wrong, "Bearer"), Some(405));
+            assert_eq!(check(method, "Peer"), Some(403));
+            assert_eq!(check(method, "Invalid"), Some(401));
         }
     }
 

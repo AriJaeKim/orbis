@@ -7,6 +7,7 @@ fn windows_child_env_applies_case_insensitive_overrides() {
         ("FW_PROVIDER".into(), "old".into()),
         ("FW_Provider".into(), "claude".into()),
         ("Enable_Tool_Search".into(), "auto:0".into()),
+        ("Max_Mcp_Output_Tokens".into(), "6500".into()),
     ]);
     assert!(
         plan_env
@@ -18,7 +19,8 @@ fn windows_child_env_applies_case_insensitive_overrides() {
         (key == CLAUDE_ENABLE_TOOL_SEARCH_ENV).then(|| OsString::from("false"))
     });
 
-    assert_eq!(built.len(), 2);
+    assert_eq!(built.len(), 3);
+    assert_eq!(built[OsStr::new("MAX_MCP_OUTPUT_TOKENS")], "6500");
     assert_eq!(built[OsStr::new("FW_PROVIDER")], "claude");
     assert_eq!(built[OsStr::new(CLAUDE_ENABLE_TOOL_SEARCH_ENV)], "auto:0");
 }
@@ -335,6 +337,24 @@ fn subprocess_runner_validates_permission_mode_before_spawn() {
         );
     }
     assert!(sink.events().is_empty());
+}
+
+#[test]
+fn claude_child_env_mcp_output_limit() {
+    use fw_core::direct_cli_runner::CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV as KEY;
+    let key = OsStr::new(KEY);
+    let parent = |k: &str| (k == KEY).then(|| OsString::from("4000"));
+    let empty = BTreeMap::new();
+    let claude = AgentProvider::Claude;
+    assert_eq!(build_child_env(claude, &empty, |_| None)[key], "12000");
+    assert_eq!(build_child_env(claude, &empty, parent)[key], "4000");
+    let plan = BTreeMap::from([(KEY.into(), "8000".into())]);
+    assert_eq!(build_child_env(claude, &plan, parent)[key], "8000");
+    assert!(super::super::env::is_allowed_plan_env_key(claude, KEY));
+    for provider in [AgentProvider::Agy, AgentProvider::Codex, AgentProvider::Bonsai] {
+        assert!(!build_child_env(provider, &empty, parent).contains_key(key));
+        assert!(!super::super::env::is_allowed_plan_env_key(provider, KEY));
+    }
 }
 
 #[test]

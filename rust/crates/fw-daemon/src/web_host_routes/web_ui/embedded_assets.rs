@@ -569,6 +569,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/safety_guardrails_panel.js"),
     ),
     (
+        "token_efficiency.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/token_efficiency.js"),
+    ),
+    (
         "t3_text_threads.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/t3_text_threads.js"),

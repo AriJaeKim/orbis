@@ -9,8 +9,9 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::Bookmarks | Resource::Skills => matches!(method, "GET" | "HEAD" | "PUT"),
         Resource::UiTheme => matches!(method, "GET" | "HEAD" | "PATCH"),
         Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => matches!(method, "GET" | "HEAD"),
-        Resource::HooksHealth => matches!(method, "GET" | "HEAD"),
-        Resource::HooksRepair => method == "POST",
+        Resource::HooksHealth | Resource::EfficiencyStatus => matches!(method, "GET" | "HEAD"),
+        Resource::HooksRepair
+            | Resource::EfficiencyApply | Resource::EfficiencyRollback => method == "POST",
         Resource::Peers => matches!(method, "GET" | "POST"),
         Resource::DelegationBalancePolicy => method == "PUT",
         Resource::Health
