@@ -992,8 +992,8 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
   pr.findAll(n => n.name === "to")[0].value = ""; await sub(); await pr.refresh(); await nxt().click(); assert.equal(li(), 0);
   await pr.refresh(); await pr.findAll(n => n.textContent === "Reply")[0].click(); await nxt().click(); assert.match(pr.status(), /Invalid mailbox page/); assert.equal(li(), 0);
   pr.findAll(n => n.name === "reply_to")[0].value = ""; pr.findAll(n => n.name === "ml_tainted")[0].checked = false;
-  await pr.refresh(); holdMsg = true; const p2 = nxt().click(); await new Promise(r => setImmediate(r)); emitSame(); holdMsg(); holdMsg = null; await p2; assert.equal(li(), 100);
-  holdDir = true; const stale = pr.refresh(); await new Promise(r => setImmediate(r)); emitSame(); holdDir(); holdDir = null; await stale; assert.equal(li(), 100);
-  await nxt().click(); assert.equal(li(), 120); await pr.findAll(n => n.textContent === "Reply")[0].click(); assert.equal(pr.findAll(n => n.name === "ml_tainted")[0].checked, false);
+  await pr.refresh(); msgs.push(cleanMsg(121)); holdMsg = true; const p2 = nxt().click(); await new Promise(r => setImmediate(r)); emitSame(); const relM = holdMsg; holdMsg = null; relM(); await p2;
+  assert.equal(li(), 100); holdDir = true; const stale = pr.refresh(); await new Promise(r => setImmediate(r)); emitSame(); holdDir(); holdDir = null; await stale; assert.equal(li(), 100);
+  await nxt().click(); assert.equal(li(), 121); await pr.findAll(n => n.textContent === "Reply")[0].click(); assert.equal(pr.findAll(n => n.name === "ml_tainted")[0].checked, false);
   pr.findAll(n => n.name === "reply_to")[0].value = ""; await sub(); assert.equal(li(), 50); mode = "reset"; await nxt().click(); assert.equal(reset, true); assert.equal(li(), 0);
 });

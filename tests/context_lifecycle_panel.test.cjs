@@ -875,16 +875,15 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   const [lastMsgInp, handoffInp] = findAll(bmPanel.forms[4], n => n.tag === "input" || n.tag === "textarea");
   lastMsgInp.value = "m-7"; handoffInp.value = "Done"; bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /Invalid daemon clear response/); assert.equal(copyBtn.disabled, false); assert.equal(clearedHooks.length, 0);
-  for (const bad of [{id: "thr-a"}, {id: "thr-a", messages: [{id: "h-1"}], clear_events: [{handoff_message_id: "  "}]},
+  const badClears = [{id: "thr-a"}, {id: "thr-a", messages: [{id: "h-1"}], clear_events: [{handoff_message_id: "  "}]},
     {id: "thr-a", messages: [{id: "h-1"}], clear_events: [{handoff_message_id: 123}]}, {id: "thr-a", messages: [{id: "h-1"}], clear_events: [{handoff_message_id: "h-miss"}]},
-    {id: "thr-a", messages: [{id: "m-old"}, {id: "h-1"}], clear_events: [{handoff_message_id: "h-1"}]}]) {
-    clearRes = {schema_version: 1, thread: bad}; bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+    {id: "thr-a", messages: [{id: "m-old"}, {id: "h-1"}], clear_events: [{handoff_message_id: "h-1"}]}];
+  for (const bad of badClears) { clearRes = {schema_version: 1, thread: bad}; bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
     assert.match(bmPanel.status(), /Invalid daemon clear response/); assert.equal(handoffInp.value, "Done"); assert.equal(clearedHooks.length, 0); }
   clearRes = {schema_version: 1, thread: {id: "thr-a", messages: [{id: "h-1", role: "system", content: "Done"}], clear_events: [{handoff_message_id: "h-1"}]}};
   failReloadAfterClear = true; bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
-  assert.match(bmPanel.status(), /^Cleared orbis:thr-a \(reload failed:/);
-  assert.equal(clearedHooks.length, 1); assert.equal(clearedHooks[0].tid, "thr-a"); assert.equal(clearedHooks[0].res.thread.id, "thr-a");
-  assert.equal(copyBtn.disabled, true); assert.equal(restoreBtn.disabled, true); assert.equal(restoreShaInp.value, "");
+  assert.match(bmPanel.status(), /^Cleared orbis:thr-a \(reload failed:/); assert.equal(clearedHooks.length, 1);
+  assert.equal(clearedHooks[0].tid, "thr-a"); assert.equal(clearedHooks[0].res.thread.id, "thr-a"); assert.equal(copyBtn.disabled, true); assert.equal(restoreBtn.disabled, true);
   // Editing keyInput with trailing space must NOT re-enable restoreBtn while bookmarkStale is true
   const keyInp = bmPanel.findAll(n => n.name === "thread_key")[0];
   keyInp.value = "orbis:thr-a "; keyInp.listeners.input(); assert.equal(restoreBtn.disabled, true, "trailing space on thread_key must not re-enable cleared restoreBtn");

@@ -263,7 +263,7 @@
         directoryVerified = false; return false;
       }
       const delItems = delRes?.delegates || delRes?.items;
-      directoryVerified = false; senderMlExcluded = true;
+      directoryVerified = false;
       let verified = isCompletePage(threadsRes, threadsRes?.threads, THREAD_SUMMARY_CAP)
         && isCompletePage(t3Res, t3Res?.threads, T3_THREADS_CAP)
         && isCompletePage(delRes, delItems, DELEGATES_CAP);
@@ -375,9 +375,9 @@
       invalidateInbox("Active thread changed; reload mailbox messages.", true);
       return true;
     }
-    async function loadPage(reconcileTo = null) {
+    async function loadPage(reconcileTo = null, dSeq = dirSeq) {
       if (currentActiveThreadId() !== lastActiveThreadId) invalidateInbox(null, true);
-      const gen = viewGen, pageDirSeq = dirSeq, active = lastActiveThreadId, reconcile = reconcileTo !== null;
+      const gen = viewGen, active = lastActiveThreadId, reconcile = reconcileTo !== null;
       let nextSince = reconcile ? 0 : cursor, data = null, seenDisc = null, seenLatest = 0, retries = 0, pages = 0;
       const collected = [];
       const hasDrift = (d, l) => (seenDisc !== null && d > seenDisc) || (seenLatest > 0 && l !== seenLatest);
@@ -392,7 +392,7 @@
           if (!validPage(data, nextSince)) throw new Error("Invalid mailbox page");
           const disc = Number(data.discarded_through) || 0, latest = Number(data.latest_sequence) || 0;
           if (!reconcile && cursor > 0 && (disc > lastDiscarded || (lastLatest > 0 && latest !== lastLatest) || replyToInput.value.trim())) {
-            return await loadPage(data.next_since);
+            return await loadPage(data.next_since, dSeq);
           }
           if (reconcile && pages > 0 && hasDrift(disc, latest)) {
             seenDisc = disc; seenLatest = latest;
@@ -422,7 +422,8 @@
       } catch (err) { invalidateInbox("Mailbox load failed; reload mailbox messages.", false); syncReplyTaint(); throw err; }
       if (reconcile) { inboxList.replaceChildren(); messageById.clear(); }
       for (const msg of collected) if (!messageById.has(msg.id)) inboxList.append(renderMessageRow(msg));
-      cursor = data.next_since; if (dirSeq === pageDirSeq) renderedClaudeView = isClaudeBoundView(); lastDiscarded = Number(data.discarded_through) || 0; lastLatest = Number(data.latest_sequence) || 0;
+      cursor = data.next_since; if (dirSeq === dSeq) renderedClaudeView = isClaudeBoundView();
+      lastDiscarded = Number(data.discarded_through) || 0; lastLatest = Number(data.latest_sequence) || 0;
       nextBtn.disabled = data.has_more !== true; syncReplyTaint();
       discardedNotice.hidden = !(lastDiscarded > 0);
       if (lastDiscarded > 0) discardedNotice.textContent = "Older messages discarded through sequence " + lastDiscarded + ".";
