@@ -87,6 +87,12 @@ def ts_type(schema):
     raise ValueError(f"Unsupported contract schema: {schema}")
 
 
+HOOK_DOCTOR_TYPES = {
+    "ClientHealth", "Finding", "Health", "HealthReport", "HookRepairRequest", "Issue",
+    "RepairChange", "RepairError", "RepairReport", "Scope", "Unrepairable",
+}
+
+
 DELEGATION_TYPES = {
     "AuthorProvider", "DispatchTaskKind", "RiskLevel", "ScopeSize",
     "CapabilityGrant", "CheckStatus", "Delegate", "DelegateRequest", "DelegateResponse", "DelegateRouting",
@@ -110,7 +116,7 @@ def contract_types(spec, routes):
         elif name.startswith(("Approval", "Decision", "PendingApproval", "RuntimeRequest")):
             approvals += definition
             module = "v1-approvals"
-        elif name.startswith(("Doctor", "Pairing")):
+        elif name in HOOK_DOCTOR_TYPES or name.startswith(("Doctor", "Pairing")):
             onboarding += definition
             module = "v1-onboarding"
         elif name in DELEGATION_TYPES:
