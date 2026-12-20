@@ -141,6 +141,21 @@ test("the page origin is checked before saved overrides or the hosted fallback",
   assert.equal(connect.daemonBase(win(PAGE, "javascript:alert(1)"), true), connect.DEFAULT_DAEMON_BASE);
 });
 
+test("Dismiss hides Connect through login updates until explicit reconnect", async () => {
+  const env = makeEnv({ origin: REMOTE, respond: () => json(200, { enabled: false }) });
+  const controller = connect.createController(env);
+  controller.requireLogin(false);
+  const panel = env.document.getElementById("fwConnectPanel");
+  assert.equal(panel.hidden, false);
+  env.document.getElementById("fwConnectDismiss").onclick();
+  assert.equal(panel.hidden, true);
+  controller.requireLogin(true);
+  assert.equal(panel.hidden, true);
+  assert.equal(controller.needsLogin(), true);
+  await controller.connect();
+  assert.equal(panel.hidden, false);
+});
+
 test("a remote host with Login off never probes the viewer or suggests a local install", async () => {
   const env = makeEnv({
     origin: REMOTE,

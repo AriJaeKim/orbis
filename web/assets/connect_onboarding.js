@@ -108,7 +108,7 @@
     const nav = env.navigator || win.navigator;
     const os = detectOs(nav);
     const browser = detectBrowser(nav);
-    const state = { status: "checking", grant: null, error: "", remember: false };
+    const state = { status: "checking", grant: null, error: "", remember: false, dismissed: false };
     let popup = null;
     let hosted = false;
     let identified = false;
@@ -266,6 +266,7 @@
     }
 
     function connect() {
+      state.dismissed = false;
       return check(true);
     }
 
@@ -342,7 +343,7 @@
     function render() {
       let panel = doc.getElementById(PANEL_ID);
       const signedOut = state.status === "sign-in";
-      if (state.status === "connected" || (signedOut && doc.getElementById("fwAuthLoginOverlay"))
+      if (state.dismissed || state.status === "connected" || (signedOut && doc.getElementById("fwAuthLoginOverlay"))
         || (state.status === "checking" && !panel)) {
         if (panel) {
           panel.hidden = true;
@@ -359,7 +360,9 @@
       }
       panel.hidden = false;
       panel.dataset.status = state.status;
-      const parts = [];
+      const dismiss = button("fwConnectDismiss", "\u00d7", () => set({ dismissed: true }));
+      dismiss.setAttribute("aria-label", "Dismiss Connect");
+      const parts = [dismiss];
       if (signedOut) parts.push(el("h2", "Sign in to Orbis"));
       if (HEADLINES[state.status]) parts.push(el("div", HEADLINES[state.status], "setting-group-label"));
       else parts.push(guide.content(env, {

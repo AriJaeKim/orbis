@@ -197,6 +197,12 @@ body:has(#fwConnectPanel:not([hidden])) #fwTailscaleReconnectPill,
 body:has(#fwAuthLoginOverlay) #fwTailscaleReconnectPill {
   display: none !important;
 }
+#fwConnectDismiss {
+  justify-self: end;
+  min-width: 44px;
+  min-height: 44px;
+  font-size: 22px;
+}
 #fwConnectPanel {
   position: fixed;
   z-index: 9000;
