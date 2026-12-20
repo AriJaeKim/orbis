@@ -372,6 +372,7 @@ export type V1Queries = {
   getIntegrationsT3Outputs: { limit?: number; cursor?: string; };
   getIntegrationsT3Threads: { offset?: number; };
   getIntegrationsT3ThreadsId: { limit?: number; max_chars?: number; max_bytes?: number; before_id?: string; before_seq?: number; before_trace_id?: string; };
+  getMessages: { to?: string; since?: number; limit?: number; include_refused?: boolean; };
   getThreads: { view?: "full" | "summary"; include_children?: "1"; project?: string; archived?: boolean; limit?: number; cursor?: string; };
   getThreadsId: { max_bytes?: number; cursor?: string; full?: 1; preview?: 1; include_delegates?: 0; };
 };
@@ -422,6 +423,14 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
     async getMediaLocal<T>(request: Request<"GET", string, T>, path: string) {
       if (!path) throw new Error("Missing media path");
       return request("GET", withQuery(V1_ROUTES.getMediaLocal, { path })); },
+    async getMessages<T>(...args: [request: Request<"GET", typeof V1_ROUTES.getMessages, T>] |
+      [request: Request<"GET", string, T>, query: V1Queries["getMessages"] | undefined]) {
+      if (args.length === 1) return args[0]("GET", V1_ROUTES.getMessages);
+      return args[0]("GET", withQuery(V1_ROUTES.getMessages, args[1])); },
+    async postMessages<T>(request: Request<"POST", typeof V1_ROUTES.postMessages, T>) {
+      return request("POST", V1_ROUTES.postMessages); },
+    async postMessagesIdAck<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postMessagesIdAck, id)); },
     async getThreadOutput<T>(request: Request<"GET", string, T>, id: string) {
       return request("GET", threadOutputPath(V1_ROUTES.getThreadOutput, id)); },
     async getThreads<T>(...args: [request: Request<"GET", typeof V1_ROUTES.getThreads, T>] |

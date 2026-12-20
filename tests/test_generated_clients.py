@@ -27,6 +27,7 @@ LIFECYCLE_TYPES = tuple(path.replace("v1-client", "v1-lifecycle") for path in CL
 WORK_TYPES = tuple(path.replace("v1-client", "v1-work") for path in CLIENTS)
 MEMORY_TYPES = tuple(path.replace("v1-client", "v1-project-memory") for path in CLIENTS)
 ONBOARDING_TYPES = tuple(path.replace("v1-client", "v1-onboarding") for path in CLIENTS)
+MAILBOX_TYPES = tuple(path.replace("v1-client", "v1-mailbox") for path in CLIENTS)
 APPROVAL_TYPES = tuple(path.replace("v1-client", "v1-approvals") for path in CLIENTS)
 WEB = "web/assets/generated/v1-routes.js"
 BASELINE = ROOT / "docs/raw_route_literal_baseline.json"
@@ -229,7 +230,7 @@ class GeneratedClients(unittest.TestCase):
             subprocess.run([sys.executable, "-I", "tools/generate_v1_clients.py", "--output-root", tmp],
                            check=True, cwd=ROOT)
             for path in (*CLIENTS, *THREAD_CLIENTS, *CONTRACTS, *WORK_TYPES, *MEMORY_TYPES, *DELEGATION_TYPES,
-                         *ONBOARDING_TYPES, *APPROVAL_TYPES, *LIFECYCLE_TYPES, WEB):
+                         *ONBOARDING_TYPES, *APPROVAL_TYPES, *MAILBOX_TYPES, *LIFECYCLE_TYPES, WEB):
                 with self.subTest(path=path):
                     self.assertEqual((ROOT / path).read_bytes(), (Path(tmp) / path).read_bytes())
 

@@ -1,6 +1,34 @@
 {
   "components": {
     "schemas": {
+      "AckMessageRequest": {
+        "additionalProperties": false,
+        "description": "Optional empty request body for `POST /v1/messages/{id}/ack`.",
+        "type": "object"
+      },
+      "AckMessageResponse": {
+        "description": "Response body for `POST /v1/messages/{id}/ack`.",
+        "properties": {
+          "already_acked": {
+            "type": "boolean"
+          },
+          "message": {
+            "$ref": "#/components/schemas/MessageEnvelope"
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "message",
+          "already_acked"
+        ],
+        "type": "object"
+      },
       "ActionsMode": {
         "enum": [
           "off",
@@ -2641,6 +2669,116 @@
           }
         ]
       },
+      "MessageEnvelope": {
+        "description": "Canonical persisted mailbox envelope (tolerant on disk for forward compatibility).",
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "dedupe_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MessageKind"
+          },
+          "ml_tainted": {
+            "default": true,
+            "description": "Effective ML context, including inherited reply and sender signals.",
+            "type": "boolean"
+          },
+          "refs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "refusal_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reply_to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/MessageState"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "ts": {
+            "type": "string"
+          },
+          "urgency": {
+            "$ref": "#/components/schemas/MessageUrgency",
+            "default": "queue"
+          }
+        },
+        "required": [
+          "id",
+          "seq",
+          "ts",
+          "from",
+          "to",
+          "kind",
+          "subject",
+          "body",
+          "state"
+        ],
+        "type": "object"
+      },
+      "MessageKind": {
+        "description": "Canonical message kind across all providers and surfaces.",
+        "enum": [
+          "note",
+          "handoff",
+          "bookmark_ref",
+          "status",
+          "completion",
+          "pr_update"
+        ],
+        "type": "string"
+      },
+      "MessageState": {
+        "description": "Lifecycle state of a persisted mailbox message envelope.",
+        "enum": [
+          "queued",
+          "delivered",
+          "acked",
+          "refused"
+        ],
+        "type": "string"
+      },
+      "MessageUrgency": {
+        "description": "Delivery urgency for a mailbox message.",
+        "enum": [
+          "queue",
+          "steer"
+        ],
+        "type": "string"
+      },
       "OverridePatch": {
         "additionalProperties": false,
         "properties": {
@@ -3104,6 +3242,50 @@
           "full_access"
         ],
         "type": "string"
+      },
+      "PollMessagesResponse": {
+        "description": "Response body for `GET /v1/messages`.",
+        "properties": {
+          "discarded_through": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "latest_sequence": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/MessageEnvelope"
+            },
+            "type": "array"
+          },
+          "next_since": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "messages",
+          "latest_sequence",
+          "discarded_through",
+          "next_since",
+          "has_more"
+        ],
+        "type": "object"
       },
       "ProjectMemory": {
         "properties": {
@@ -4126,6 +4308,29 @@
         ],
         "type": "string"
       },
+      "RefusedMessageResponse": {
+        "description": "HTTP 409 from a refused send. The receipt contains no message content.",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ErrorDetail"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/MessageEnvelope"
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "error",
+          "receipt"
+        ],
+        "type": "object"
+      },
       "RepairChange": {
         "description": "One planned or applied path rewrite.",
         "properties": {
@@ -4880,6 +5085,95 @@
           "large"
         ],
         "type": "string"
+      },
+      "SendMessageRequest": {
+        "additionalProperties": false,
+        "description": "Inbound request DTO for `POST /v1/messages`.",
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "dedupe_key": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "default": null,
+            "description": "Optional claimed sender identity. Verified against authenticated caller context;\nmismatches are rejected with 403 Forbidden. When omitted, the server stamps it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MessageKind"
+          },
+          "ml_tainted": {
+            "default": null,
+            "description": "Explicit ML taint flag. An explicit `false` never masks other ML signals.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "refs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reply_to": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "urgency": {
+            "$ref": "#/components/schemas/MessageUrgency",
+            "default": "queue"
+          }
+        },
+        "required": [
+          "to",
+          "kind",
+          "subject",
+          "body"
+        ],
+        "type": "object"
+      },
+      "SendMessageResponse": {
+        "description": "Response body for `POST /v1/messages`.",
+        "properties": {
+          "deduplicated": {
+            "type": "boolean"
+          },
+          "message": {
+            "$ref": "#/components/schemas/MessageEnvelope"
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "message",
+          "deduplicated"
+        ],
+        "type": "object"
       },
       "SessionResponse": {
         "properties": {
@@ -10573,6 +10867,207 @@
         ],
         "summary": "List memory files",
         "x-audience": "Ui"
+      }
+    },
+    "/v1/messages": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_refused",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PollMessagesResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Mailbox unavailable"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Poll mailbox message envelopes for a recipient",
+        "x-audience": "Internal"
+      },
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendMessageResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusedMessageResponse"
+                }
+              }
+            },
+            "description": "ML delivery refused. Includes the scrubbed receipt."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Mailbox unavailable"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Send a mailbox message envelope",
+        "x-audience": "Internal"
+      }
+    },
+    "/v1/messages/{id}/ack": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AckMessageRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AckMessageResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Mailbox unavailable"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Acknowledge a mailbox message envelope",
+        "x-audience": "Internal"
       }
     },
     "/v1/models/catalog": {

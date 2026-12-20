@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::rag_search::{
-    read_local_api, request_json, DaemonError, LocalApiEndpoint, DAEMON_DIR, LOCAL_API_FILE,
+    checked_response, exchange_json, read_local_api, DaemonError, Exchange, LocalApiEndpoint, DAEMON_DIR, LOCAL_API_FILE,
 };
 use crate::sources::{cache_stamp, resolve_skill_root};
 use serde_json::Value;
@@ -70,21 +70,32 @@ impl Endpoint {
         deadline: Instant,
         max_bytes: usize,
     ) -> Result<Value, DaemonError> {
+        checked_response(self.exchange(method, route, body, deadline, max_bytes)?)
+    }
+
+    pub(super) fn exchange(
+        &self,
+        method: &str,
+        route: &str,
+        body: &str,
+        deadline: Instant,
+        max_bytes: usize,
+    ) -> Result<Exchange, DaemonError> {
         let send =
-            |ep: &LocalApiEndpoint| request_json(ep, method, route, body, deadline, max_bytes);
+            |ep: &LocalApiEndpoint| exchange_json(ep, method, route, body, deadline, max_bytes);
         let result = send(&self.current);
         // Only connection failures before writing and explicit 401s can be replayed.
         // In particular a timeout on a POST may have committed a side effect.
         if matches!(
             result,
-            Err(DaemonError::Unauthorized | DaemonError::Unreachable)
+            Ok((401, _)) | Err(DaemonError::Unreachable)
         ) && Instant::now() < deadline
         {
             if let Some(root) = &self.root {
                 if let Ok(fresh) = lookup(root, true) {
                     let retry = send(&fresh);
                     // A failed reconnect must not erase an explicit rejection.
-                    if result == Err(DaemonError::Unauthorized)
+                    if matches!(result, Ok((401, _)))
                         && retry == Err(DaemonError::Unreachable)
                     {
                         return result;

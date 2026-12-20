@@ -35,14 +35,24 @@ impl Disk {
         self.path.with_file_name(PR_EVENTS_FILE)
     }
 
-    fn save(&self, state: &InboxState, previous: Sidecars) -> io::Result<()> {
+    fn mailbox_path(&self) -> PathBuf {
+        self.path.with_file_name(mailbox::FILE)
+    }
+
+    fn save(&self, state: &mut InboxState, previous: Sidecars) -> io::Result<()> {
         if state.sequence == u64::MAX {
             return Err(storage::invalid("outbox sequence exhausted"));
         }
-        let current = Sidecars::from_state(state, true, true);
+        let current = Sidecars::from_state(state, true, true, true);
         let changed = previous.pr != current.pr;
         if changed && !previous.pr_available {
             return Err(storage::invalid("PR outbox unavailable"));
+        }
+        let mailbox_changed =
+            previous.mailbox != current.mailbox || previous.bot_loops != current.bot_loops
+                || previous.mailbox_discarded_through != current.mailbox_discarded_through;
+        if mailbox_changed && !previous.mailbox_available {
+            return Err(storage::invalid("mailbox outbox unavailable"));
         }
         let encode_rows = |keep: fn(&RetainedEvent) -> bool| -> io::Result<Vec<u8>> {
             let rows: Vec<_> = state.events.iter().filter(|r| keep(r)).collect();
@@ -57,12 +67,21 @@ impl Disk {
         } else {
             None
         };
+        let mailbox_bytes = if mailbox_changed {
+            let previous_tail = previous.mailbox.last().map_or(0, |&(seq, _)| seq);
+            Some(mailbox::encode(state, previous_tail)?)
+        } else {
+            None
+        };
         // Persist the cursor before any sidecar. A failed write leaves a gap,
         // but rollback binaries will never reuse the reserved sequence.
         storage::atomic(&self.path, &encode(state)?, None)?;
         if let Some((terminal, events)) = wakes {
             storage::atomic(&self.pr_path(), &terminal, None)?;
             storage::atomic(&self.pr_events_path(), &events, None)?;
+        }
+        if let Some(bytes) = mailbox_bytes {
+            storage::atomic_private(&self.mailbox_path(), &bytes)?;
         }
         if previous.account != current.account || previous.last_batch != current.last_batch {
             // Never gate a completion on compacting already-acknowledged account
@@ -91,12 +110,13 @@ impl Disk {
         Ok(())
     }
 
-    pub(super) fn stamps(&self) -> [Option<storage::FileStamp>; 4] {
+    pub(super) fn stamps(&self) -> [Option<storage::FileStamp>; 5] {
         [
             storage::file_stamp(&self.path),
             storage::file_stamp(&self.path.with_file_name(account::FILE)),
             storage::file_stamp(&self.pr_path()),
             storage::file_stamp(&self.pr_events_path()),
+            storage::file_stamp(&self.mailbox_path()),
         ]
     }
 }
@@ -107,12 +127,21 @@ struct Sidecars {
     pr: Vec<(u64, bool)>,
     account: Vec<(u64, bool)>,
     last_batch: Option<String>,
+    mailbox_discarded_through: u64,
+    mailbox: Vec<(u64, mailbox::MessageState)>,
+    bot_loops: Vec<u8>,
     pr_available: bool,
     account_available: bool,
+    mailbox_available: bool,
 }
 
 impl Sidecars {
-    fn from_state(state: &InboxState, pr_available: bool, account_available: bool) -> Self {
+    fn from_state(
+        state: &InboxState,
+        pr_available: bool,
+        account_available: bool,
+        mailbox_available: bool,
+    ) -> Self {
         let keys = |keep: fn(&RetainedEvent) -> bool| {
             state.events.iter().filter(|r| keep(r))
                 .map(|r| (r.event.sequence, r.applied_to_prompt)).collect()
@@ -121,8 +150,12 @@ impl Sidecars {
             pr: keys(durable_pr),
             account: keys(account::is_account),
             last_batch: state.last_account_batch.clone(),
+            mailbox_discarded_through: state.mailbox_discarded_through,
+            mailbox: state.messages.iter().map(|m| (m.seq, m.state)).collect(),
+            bot_loops: serde_json::to_vec(&state.bot_loops).unwrap_or_default(),
             pr_available,
             account_available,
+            mailbox_available,
         }
     }
 }
@@ -218,7 +251,7 @@ impl Disk {
     }
 
     // Only readers use stamp hints. Every mutation reloads under the writer lock.
-    fn read_changed(&self, cache: Option<(&InboxState, [bool; 4])>) -> io::Result<(InboxState, Sidecars)> {
+    fn read_changed(&self, cache: Option<(&InboxState, [bool; 5])>) -> io::Result<(InboxState, Sidecars)> {
         let mut state = if let Some((old, [true, ..])) = cache {
             InboxState {
                 sequence: old.sequence,
@@ -266,8 +299,61 @@ impl Disk {
                 false
             }
         };
-        let before = Sidecars::from_state(&state, pr_available, accounts);
+        let mailbox_available = if let Some((old, same)) = cache.filter(|(_, same)| same[4]) {
+            let _ = same;
+            state.mailbox_discarded_through = old.mailbox_discarded_through;
+            state.messages = old.messages.clone();
+            state.bot_loops = old.bot_loops.clone();
+            true
+        } else {
+            match self.read_mailbox(&mut state) {
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("warning: mailbox outbox unavailable: {err}");
+                    false
+                }
+            }
+        };
+        state.mailbox_unavailable = !mailbox_available;
+        let before = Sidecars::from_state(&state, pr_available, accounts, mailbox_available);
         Ok((state, before))
+    }
+
+    fn read_mailbox(&self, state: &mut InboxState) -> io::Result<()> {
+        let path = self.mailbox_path();
+        match storage::read(&path, mailbox::MAX_MAILBOX_FILE_BYTES) {
+            Ok(bytes) => {
+                let value = fw_core::json::parse_strict(
+                    &bytes,
+                    fw_core::json::Limits {
+                        max_bytes: mailbox::MAX_MAILBOX_FILE_BYTES,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|_| storage::invalid("invalid mailbox sidecar"))?;
+                let saved: mailbox::SavedMailbox = serde_json::from_value(value)?;
+                if saved.version != mailbox::MAILBOX_VERSION
+                    || saved.discarded_through > state.sequence
+                    || saved.messages.len() > mailbox::MAX_MAILBOX_MESSAGES
+                {
+                    return Err(storage::invalid("invalid mailbox sidecar header"));
+                }
+                let mut previous = 0;
+                for msg in &saved.messages {
+                    if msg.seq <= previous || !mailbox::valid_envelope(msg, state.sequence) {
+                        return Err(storage::invalid("invalid mailbox sidecar entry"));
+                    }
+                    previous = msg.seq;
+                }
+                state.mailbox_discarded_through = saved.discarded_through;
+                state.messages = saved.messages.into();
+                state.bot_loops = saved.bot_loops;
+                state.bot_loops.trim_to(mailbox::MAX_BOT_LOOP_PAIRS);
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn read_sidecar<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
@@ -406,12 +492,13 @@ impl WakeInbox {
         };
         let _lock = disk.lock()?;
         let (mut state, previous) = disk.read()?;
-        let all_available = previous.account_available && previous.pr_available;
+        let all_available =
+            previous.account_available && previous.pr_available && previous.mailbox_available;
         if !shared_state && !state.batches.is_empty() {
             for (key, group) in std::mem::take(&mut state.batches) {
                 state.publish_batch(key, group, true);
             }
-            disk.save(&state, previous)?;
+            disk.save(&mut state, previous)?;
         }
         state.disk_stamps = all_available.then(|| (Instant::now(), disk.stamps()));
         Ok(Self {
@@ -439,9 +526,10 @@ impl WakeInbox {
         let (mut staged, previous) = disk.read()?;
         staged.merge_local(state)?;
         staged.flush_expired(Instant::now());
-        let all_available = previous.account_available && previous.pr_available;
+        let all_available =
+            previous.account_available && previous.pr_available && previous.mailbox_available;
         let result = change(&mut staged);
-        disk.save(&staged, previous)?;
+        disk.save(&mut staged, previous)?;
         staged.disk_stamps = all_available.then(|| (Instant::now(), disk.stamps()));
         *state = staged;
         Ok(result)
@@ -470,8 +558,9 @@ impl WakeInbox {
             .map(|(at, saved)| (*at, std::array::from_fn(|i| saved[i] == stamps[i])));
         let (mut staged, previous) = disk.read_changed(cache.map(|(_, same)| (&*state, same)))?;
         staged.merge_local(state)?;
-        staged.disk_stamps = (previous.account_available && previous.pr_available)
-            .then(|| (cache.map_or_else(Instant::now, |(at, _)| at), stamps));
+        staged.disk_stamps =
+            (previous.account_available && previous.pr_available && previous.mailbox_available)
+                .then(|| (cache.map_or_else(Instant::now, |(at, _)| at), stamps));
         *state = staged;
         Ok(())
     }

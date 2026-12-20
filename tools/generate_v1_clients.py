@@ -107,6 +107,7 @@ def contract_types(spec, routes):
     exports = {}
     work = HEADER + 'import type { Delegate, TaskPacket } from "./v1-delegation";\n'
     threads = HEADER + 'import type { ThreadMessage, ThreadRecord } from "./v1-work";\n'
+    mailbox = HEADER + 'import type { ErrorDetail } from "./v1-contract";\n'
     memory = delegation = onboarding = approvals = lifecycle = HEADER
     for name, schema in sorted(spec["components"]["schemas"].items()):
         definition = f"export type {name} = {ts_type(schema)};\n"
@@ -122,6 +123,9 @@ def contract_types(spec, routes):
         elif name in DELEGATION_TYPES:
             delegation += definition
             module = "v1-delegation"
+        elif name.startswith(("Message", "AckMessage", "PollMessages", "SendMessage", "RefusedMessage")):
+            mailbox += definition
+            module = "v1-mailbox"
         elif name.startswith("ThreadLifecycle"):
             lifecycle += definition
             module = "v1-lifecycle"
@@ -145,7 +149,7 @@ def contract_types(spec, routes):
     # each schema as a separate alias in the shared contract entry point.
     declarations = []
     for module, names in sorted(exports.items()):
-        members = textwrap.fill(", ".join(names), width=100, initial_indent="  ",
+        members = textwrap.fill(", ".join(names), width=110, initial_indent="  ",
                                 subsequent_indent="  ", break_long_words=False)
         declarations.append(f'import type {{\n{members}\n}} from "./{module}";\n')
         declarations.append(f"export type {{\n{members}\n}};\n")
@@ -170,10 +174,11 @@ def contract_types(spec, routes):
         output += f"\nexport type {name} = {{\n"
         output += "".join(f"  {op}: {value};\n" for op, value in table.items())
         output += "};\n"
-    return output, memory, delegation, work, onboarding, approvals, threads, lifecycle
+    return output, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle
 
 
 QUERY_PATHS = {
+    "/v1/messages",
     "/v1/threads", "/v1/threads/{id}", "/v1/integrations/t3/threads",
     "/v1/integrations/t3/threads/{id}", "/v1/integrations/t3/outputs",
 }
@@ -240,7 +245,7 @@ def route_helpers(typescript):
 def generate(root):
     spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
     routes = operations(spec)
-    payloads, memory, delegation, work, onboarding, approvals, threads, lifecycle = contract_types(spec, routes)
+    payloads, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle = contract_types(spec, routes)
     queries = query_types(spec, routes)
     entries = "".join(f'  {name}: "{path}",\n' for name, (_, path) in routes.items())
     shared = HEADER + "export const V1_ROUTES = Object.freeze({\n" + entries
@@ -357,7 +362,7 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
                 f'    if (args.length === 1) return args[0]("{verb}", V1_ROUTES.{name});\n'
                 f'    return args[0]("{verb}", withQuery(V1_ROUTES.{name}, args[1])); }},\n'
             )
-        if (name in queries or path.startswith(("/v1/threads", "/v1/integrations/t3/threads"))
+        if (profile or name in queries or path.startswith(("/v1/messages", "/v1/threads", "/v1/integrations/t3/threads"))
                 or name in {"getMediaLocal", "getThreadOutput"}):
             threads += "".join("  " + line for line in method.splitlines(keepends=True))
         elif path.startswith(("/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/")) or path == "/v1/doctor":
@@ -368,6 +373,8 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
     threads += "  };\n}\n"
     client += "});\n"
     for target, content in (
+        ("desktop/src/generated/v1-mailbox.ts", mailbox),
+        ("mobile/src/generated/v1-mailbox.ts", mailbox),
         ("desktop/src/generated/v1-threads.ts", threads),
         ("mobile/src/generated/v1-threads.ts", threads),
         ("desktop/src/generated/v1-approvals.ts", approvals),

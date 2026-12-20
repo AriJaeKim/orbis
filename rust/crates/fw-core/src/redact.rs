@@ -352,7 +352,8 @@ static SECRET_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
 static SHORT_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:(?:sk|rk)[-_][A-Za-z0-9_-]{3,}|(?:AIza|GOCSPX-|gh[pousr]_|github_pat_|xox[abprs]-|hf_|gsk_|r8_|whsec_|pplx-|xai-|csk-)[A-Za-z0-9_-]{4,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)").unwrap()
 });
-pub(crate) fn secret(s: &str, strict: bool) -> bool {
+/// Detect credential patterns, optionally including short keys and assignments.
+pub fn secret(s: &str, strict: bool) -> bool {
     let sig = scan_signals(s.as_bytes());
     (may_contain_token(s, sig) && TOKEN.is_match(s))
         || (may_match_secret_assign(s, sig) && SECRET_ASSIGN.is_match(s))

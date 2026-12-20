@@ -209,6 +209,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/wake/poll" => Some(Resource::WakePoll),
         "/v1/wake/delivery" => Some(Resource::WakeDelivery),
         "/v1/wake/inbox" => Some(Resource::WakeInbox),
+        "/v1/messages" => Some(Resource::Messages),
         "/v1/prs/settings" => Some(Resource::PrWatchSettings),
         "/v1/prs" => Some(Resource::PrWatches),
         "/v1/prs/watch" => Some(Resource::PrWatchCreate),
@@ -302,6 +303,12 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
                 }
                 if !rest.is_empty() && !rest.contains('/') {
                     return Some(Resource::Delegate(rest));
+                }
+                return None;
+            }
+            if let Some(rest) = path.strip_prefix("/v1/messages/") {
+                if let Some(id) = rest.strip_suffix("/ack") {
+                    return (!id.is_empty() && !id.contains('/')).then_some(Resource::MessageAck(id));
                 }
                 return None;
             }

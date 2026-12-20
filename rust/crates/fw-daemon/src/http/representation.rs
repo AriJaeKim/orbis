@@ -174,6 +174,8 @@ pub(super) fn representation_for(
         | Resource::WakePoll
         | Resource::WakeDelivery
         | Resource::WakeInbox
+        | Resource::Messages
+        | Resource::MessageAck(_)
         | Resource::PrWatches
         | Resource::PrWatchSettings
         | Resource::PrWatchCreate
