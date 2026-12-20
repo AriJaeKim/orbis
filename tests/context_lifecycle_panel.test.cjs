@@ -185,7 +185,7 @@ test("surfaces 409 invalid_effective_policy on profile save and confirms native 
     if (path.endsWith("/bookmark")) return baseBookmark("orbis:thr-1", "sha999");
     if (path === "/v1/threads/thr-1/clear" && method === "POST") {
       assert.deepEqual({...body}, {expected_last_message_id: "m-9", handoff_summary: "Handoff note"});
-      return {schema_version: 1, thread: {id: "thr-1"}};
+      return {schema_version: 1, thread: {id: "thr-1", messages: [{id: "h-1", role: "system", content: "Handoff note"}], clear_events: [{handoff_message_id: "h-1"}]}};
     }
     if (path.endsWith("/restore") && method === "POST") {
       assert.deepEqual({...body}, {expected_sha256: "sha999"});
@@ -832,10 +832,7 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
     throw new Error("Unexpected: " + method + " " + path);
   }, {activeThreadId: "orbis:thr-a"});
   const clearedHooks = []; bmPanel.window.__fwApplyClearedThread = (tid, res) => clearedHooks.push({tid, res});
-  await bmPanel.refresh();
-  // Invalid evaluate response must fail closed
-  bmPanel.forms[2].listeners.submit({preventDefault() {}});
-  await new Promise(r => setImmediate(r));
+  await bmPanel.refresh(); bmPanel.forms[2].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /Invalid daemon evaluate response/);
   const compactInp = bmPanel.findAll(n => n.name === "auto_compact_threshold_pct")[0];
   compactInp.value = "81"; compactInp.listeners.input();
@@ -878,6 +875,8 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   const [lastMsgInp, handoffInp] = findAll(bmPanel.forms[4], n => n.tag === "input" || n.tag === "textarea");
   lastMsgInp.value = "m-7"; handoffInp.value = "Done"; bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /Invalid daemon clear response/); assert.equal(copyBtn.disabled, false); assert.equal(clearedHooks.length, 0);
+  clearRes = {schema_version: 1, thread: {id: "thr-a"}}; bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
+  assert.match(bmPanel.status(), /Invalid daemon clear response/); assert.equal(handoffInp.value, "Done"); assert.equal(clearedHooks.length, 0);
   clearRes = {schema_version: 1, thread: {id: "thr-a", messages: [{id: "h-1", role: "system", content: "Done"}], clear_events: [{handoff_message_id: "h-1"}]}};
   failReloadAfterClear = true; bmPanel.forms[4].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
   assert.match(bmPanel.status(), /^Cleared orbis:thr-a \(reload failed:/);

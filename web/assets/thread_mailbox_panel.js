@@ -436,6 +436,7 @@
     });
     if (typeof host.addEventListener === "function") host.addEventListener("fw:active-thread-changed", () => {
       if (currentActiveThreadId() !== lastActiveThreadId) invalidateInbox("Active thread changed; reload mailbox messages.", true);
+      else { directoryVerified = false; syncRenderedPayloads(true); }
     });
     bodyInput.addEventListener("input", updateByteCounter);
     mlToggle.addEventListener("change", syncRecipientRestrictions);

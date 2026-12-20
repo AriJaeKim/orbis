@@ -959,8 +959,11 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
       : dirStub(path, {threads: [flipped ? {id: "codex-main", provider: "claude", model: "claude-opus-5-5"} : ok]})
         || (path.startsWith("/v1/messages?") ? {...mlMsgPage("m-f", "orbis:codex-main", "Rebind secret"), has_more: true} : null)),
     {activeThreadId: "orbis:codex-main"});
-    await pf.refresh(); assert.equal(pf.findAll(n => n.textContent?.includes("Rebind secret")).length, 1); flipped = true;
-    const pend = viaFilter ? (pf.forms[0].listeners.submit({preventDefault() {}}), new Promise(r => setImmediate(r)))
+    await pf.refresh(); assert.equal(pf.findAll(n => n.textContent?.includes("Rebind secret")).length, 1);
+    if (!viaFilter) { pf.emit("fw:active-thread-changed", {detail: {threadKey: "orbis:codex-main"}}); assert.equal(pf.findAll(n => n.tag === "li").length, 1);
+      assert.equal(pf.findAll(n => n.textContent?.includes("Rebind secret")).length, 0);
+      assert.equal(pf.findAll(n => n.textContent.startsWith("Load next"))[0].disabled, false); await pf.refresh(); }
+    flipped = true; const pend = viaFilter ? (pf.forms[0].listeners.submit({preventDefault() {}}), new Promise(r => setImmediate(r)))
       : pf.findAll(n => n.textContent.startsWith("Load next"))[0].click();
     await Promise.resolve(); assert.equal(pf.findAll(n => n.textContent?.includes("Rebind secret")).length, 0);
     rel?.(); await pend; assert.equal(pf.findAll(n => n.textContent?.includes("Rebind secret")).length, 0);
@@ -980,21 +983,18 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
     const sl = msgs.filter(m => m.seq > since).slice(0, lim), nxt = sl.length ? sl[sl.length - 1].seq : since;
     return {messages: sl, next_since: nxt, has_more: msgs.some(m => m.seq > nxt), discarded_through: 0, latest_sequence: msgs.length};
   })() : null), {activeThreadId: "orbis:codex-main"});
-  for (let i = 0; i < 3; i++) { await assert.rejects(() => pr.refresh(), /Invalid mailbox page/); assert.equal(pr.findAll(n => n.tag === "li").length, 0); }
-  pr.findAll(n => n.name === "to")[0].value = "orbis:codex-main"; pr.forms[0].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
-  assert.equal(pr.findAll(n => n.tag === "li").length, 1); await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click();
-  assert.match(pr.status(), /Invalid mailbox page/); assert.equal(pr.findAll(n => n.tag === "li").length, 0);
-  pr.forms[0].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
-  assert.match(pr.status(), /Invalid mailbox page/); assert.equal(pr.findAll(n => n.tag === "li").length, 0);
-  pr.findAll(n => n.name === "to")[0].value = ""; pr.forms[0].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r));
-  await pr.refresh(); await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click(); assert.equal(pr.findAll(n => n.tag === "li").length, 0);
+  const sub = () => (pr.forms[0].listeners.submit({preventDefault() {}}), new Promise(r => setImmediate(r))), li = () => pr.findAll(n => n.tag === "li").length;
+  for (let i = 0; i < 3; i++) { await assert.rejects(() => pr.refresh(), /Invalid mailbox page/); assert.equal(li(), 0); }
+  pr.findAll(n => n.name === "to")[0].value = "orbis:codex-main"; await sub();
+  assert.equal(li(), 1); await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click();
+  assert.match(pr.status(), /Invalid mailbox page/); assert.equal(li(), 0);
+  await sub(); assert.match(pr.status(), /Invalid mailbox page/); assert.equal(li(), 0);
+  pr.findAll(n => n.name === "to")[0].value = ""; await sub();
+  await pr.refresh(); await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click(); assert.equal(li(), 0);
   await pr.refresh(); await pr.findAll(n => n.textContent === "Reply")[0].click(); await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click();
-  assert.match(pr.status(), /Invalid mailbox page/); assert.equal(pr.findAll(n => n.tag === "li").length, 0);
+  assert.match(pr.status(), /Invalid mailbox page/); assert.equal(li(), 0);
   pr.findAll(n => n.name === "reply_to")[0].value = ""; pr.findAll(n => n.name === "ml_tainted")[0].checked = false;
   await pr.refresh(); await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click(); await pr.findAll(n => n.textContent === "Reply")[0].click();
-  assert.equal(pr.findAll(n => n.name === "ml_tainted")[0].checked, false); pr.findAll(n => n.name === "reply_to")[0].value = "";
-  pr.forms[0].listeners.submit({preventDefault() {}}); await new Promise(r => setImmediate(r)); assert.equal(pr.findAll(n => n.tag === "li").length, 50);
-  pr.emit("fw:active-thread-changed", {detail: {threadKey: "orbis:codex-main"}});
-  assert.equal(pr.findAll(n => n.tag === "li").length, 50); assert.equal(pr.findAll(n => n.textContent.startsWith("Load next"))[0].disabled, false);
-  mode = "reset"; await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click(); assert.equal(reset, true); assert.equal(pr.findAll(n => n.tag === "li").length, 0);
+  assert.equal(pr.findAll(n => n.name === "ml_tainted")[0].checked, false); pr.findAll(n => n.name === "reply_to")[0].value = ""; await sub(); assert.equal(li(), 50);
+  mode = "reset"; await pr.findAll(n => n.textContent.startsWith("Load next"))[0].click(); assert.equal(reset, true); assert.equal(li(), 0);
 });
