@@ -8,8 +8,8 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | --- | --- |
 | Workspace crates | 7 |
 | API route families | 68 |
-| API paths | 259 |
-| API operations (excluding HEAD) | 334 |
+| API paths | 260 |
+| API operations (excluding HEAD) | 335 |
 | MCP tools | 65 |
 | CLI commands | 16 |
 | Web tabs | 5 |
@@ -130,7 +130,7 @@ Source · [auth_store](../rust/crates/fw-daemon/src/auth_store.rs), [tailscale](
 | Prompt router, steering & queue | `/v1/adhoc`, `/v1/adhoc/{id}`, `/v1/clarify`, `/v1/prompt`, `/v1/prompt/history`, `/v1/prompt/steer`, `/v1/prompt/trace` |
 | Schedules | `/v1/schedules`, `/v1/schedules/preview`, `/v1/schedules/{id}`, `/v1/schedules/{id}/run`, `/v1/schedules/{id}/runs/{run}/artifact` |
 | T3 SQLite reads & CLI delivery | `/v1/integrations/t3`, `/v1/integrations/t3/attachments/{id}`, `/v1/integrations/t3/outputs`, `/v1/integrations/t3/quota-source`, `/v1/integrations/t3/threads`, `/v1/integrations/t3/threads/{id}`, `/v1/integrations/t3/threads/{id}/messages/{message_id}`, `/v1/integrations/t3/threads/{id}/send` |
-| Threads & output | `/api/thread`, `/api/thread-output`, `/v1/thread-output`, `/v1/threads`, `/v1/threads/import-handoff`, `/v1/threads/{id}`, `/v1/threads/{id}/archive`, `/v1/threads/{id}/bookmark`, `/v1/threads/{id}/clear`, `/v1/threads/{id}/handoff`, `/v1/threads/{id}/health`, `/v1/threads/{id}/interrupt`, `/v1/threads/{id}/messages`, `/v1/threads/{id}/profile`, `/v1/threads/{id}/restore`, `/v1/threads/{id}/tail` |
+| Threads & output | `/api/thread`, `/api/thread-output`, `/v1/thread-output`, `/v1/threads`, `/v1/threads/import-handoff`, `/v1/threads/{id}`, `/v1/threads/{id}/archive`, `/v1/threads/{id}/bookmark`, `/v1/threads/{id}/clear`, `/v1/threads/{id}/handoff`, `/v1/threads/{id}/health`, `/v1/threads/{id}/interrupt`, `/v1/threads/{id}/lifecycle/evaluate`, `/v1/threads/{id}/messages`, `/v1/threads/{id}/profile`, `/v1/threads/{id}/restore`, `/v1/threads/{id}/tail` |
 | Wake delivery | `/v1/wake/delivery`, `/v1/wake/inbox`, `/v1/wake/poll`, `/v1/wake/status` |
 
 **Peer computers** · Live & Wired. Open Parallel Work Lanes, then Peer computers. Choose providers and generate a single-use code under Settings > Peer Nodes. Enter the private HTTPS address and code or Orbis login on the sender or use environment_link with a code. Link in both directions for reciprocal work. Encrypted links survive restarts. Auto placement can retry confirmed pre-launch failures. Read-only prompts and delegate schedules support auto placement. GET /v1/peers reports capacity and worker metadata. POST /v1/delegates with target_node set to auto and permission_mode set to read_only can place portable tasks from project-free threads. Full Fleet with mesh preference also supports implicit auto placement. Reciprocal per-peer Schedules opt-in enables fenced schedule and backlog takeover after drain or lease expiry. Choose shared projects on the receiver. Send read-only tasks or view results on its peer card. Mirror a T3 thread to one standby. Cancel before stopping. After release, resume manually or opt in to auto-resume. Forget finished checkpoints or let them expire after 30 days. On disconnect, web and Android try saved peers. Use the banner to switch back. See [peer setup](PEER_NODES.md).

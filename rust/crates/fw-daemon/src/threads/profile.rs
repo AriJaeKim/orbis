@@ -179,6 +179,7 @@ pub fn validate_bookmark_path(raw: &str) -> Result<(), &'static str> {
 }
 
 impl ThreadStore {
+    #[cfg(test)]
     pub(crate) fn thread_context_policy(&self, id: &str) -> Result<ContextPolicy, StoreError> {
         let profile = self.thread_profile(&ThreadKey::parse(id)?)?;
         Ok(effective_policy(&self.context_policy()?, Some(&profile)).effective_policy)
@@ -279,6 +280,38 @@ impl ThreadStore {
                 .validate_persisted()
                 .map_err(invalid)
         })
+    }
+
+    /// Commit a projection only against the same policy, generation and transcript.
+    pub(crate) fn commit_projection(
+        &self,
+        id: &str,
+        revision: u64,
+        global: &ContextPolicy,
+        tail: Option<&str>,
+        compact: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let key = ThreadKey::parse(id)?;
+        let _guard = self.thread_lock()?;
+        let profile = self.thread_profile(&key)?;
+        let thread = self.load_thread(id, &self.thread_path(id)?)?;
+        if profile.revision != revision
+            || self.context_policy()? != *global
+            || thread.archived
+            || thread.messages.last().map(|m| m.id.as_str()) != tail
+        {
+            return Err(StoreError::HistoryChanged);
+        }
+        self.edit_profile_locked(&key, now, |p| {
+            p.runtime.hysteresis_armed = !compact;
+            if compact {
+                p.runtime.last_compact = Some(now);
+                p.runtime.prior_compactions = p.runtime.prior_compactions.saturating_add(1);
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// Only the daemon can edit lifecycle receipts. Read-modify-write under the

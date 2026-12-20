@@ -78,6 +78,7 @@ pub(super) enum Resource<'a> {
     ThreadProfile(&'a str),
     ThreadHealth(&'a str),
     ThreadBookmark(&'a str),
+    ThreadLifecycle(&'a str),
     ThreadRestore(&'a str),
     ThreadHandoff(&'a str),
     ImportHandoff,

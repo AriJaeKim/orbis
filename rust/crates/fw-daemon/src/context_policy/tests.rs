@@ -3,7 +3,7 @@ mod overrides;
 mod windows;
 
 #[test]
-fn default_policy_omits_disabled_bookmark_and_restore_flags() {
+fn default_policy_omits_enabled_bookmark_and_restore_flags() {
     let policy = super::ContextPolicy::default();
     let value = serde_json::to_value(&policy).unwrap();
     assert!(value.get("auto_bookmark_enabled").is_none());

@@ -69,7 +69,12 @@ fn bookmark_and_restore_http_roundtrip_for_native_and_t3_keys() {
         assert_eq!(saved["bookmark"]["revision"], 1);
         let sha = saved["content_sha256"].as_str().unwrap().to_owned();
         assert_eq!(sha.len(), 64);
-        assert!(!saved["bookmark"]["summary"].as_str().unwrap().contains(&secret));
+        assert!(
+            !saved["bookmark"]["summary"]
+                .as_str()
+                .unwrap()
+                .contains(&secret)
+        );
         assert!(saved["markdown_preview"].as_str().unwrap().contains(&sha));
         assert!(Path::new(saved["paths"]["json_path"].as_str().unwrap()).is_file());
         assert!(Path::new(saved["paths"]["markdown_path"].as_str().unwrap()).is_file());
@@ -124,4 +129,35 @@ fn bookmark_and_restore_http_reject_bad_keys_bodies_and_methods() {
     request(root, "DELETE", "main-console", "bookmark", "", 405);
     request(root, "PATCH", "main-console", "bookmark", "{}", 405);
     request(root, "GET", "main-console", "restore", "", 405);
+}
+
+#[test]
+fn lifecycle_evaluation_is_read_only_and_respects_native_and_t3_profiles() {
+    let dir = TempDir::new("lifecycle-http");
+    let root = dir.path();
+    let route = "lifecycle/evaluate";
+    let observation = json!({"provider":"claudeAgent","model":"claude-opus-5-5",
+        "current_tokens":160000,"context_window":200000,"cache_state":"warm","bookmark_unavailable":false});
+    for id in ["main-console", "t3%3Athread%3Aone"] {
+        let result = request(root, "POST", id, route, &observation.to_string(), 200);
+        assert_eq!(result["decision"], "compact");
+        assert_eq!(result["ideal_trigger_tokens"], 158000);
+        assert_eq!(result["next_armed"], false);
+        assert_eq!(request(root, "GET", id, "profile", "", 200)["revision"], 0);
+        request(
+            root,
+            "PATCH",
+            id,
+            "profile",
+            r#"{"overrides":{"auto_compact_enabled":false,"auto_clear_enabled":false}}"#,
+            200,
+        );
+        assert_eq!(
+            request(root, "POST", id, route, &observation.to_string(), 200)["decision"],
+            "defer"
+        );
+        let mut invalid = observation.clone();
+        invalid["prior_compactions"] = json!(3);
+        request(root, "POST", id, route, &invalid.to_string(), 400);
+    }
 }

@@ -444,6 +444,8 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
       return request("GET", V1_ROUTES.getThreadsIdHealth.replace("{id}", threadKey(id))); },
     async postThreadsIdInterrupt<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", bind(V1_ROUTES.postThreadsIdInterrupt, id)); },
+    async postThreadsIdLifecycleEvaluate<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", V1_ROUTES.postThreadsIdLifecycleEvaluate.replace("{id}", threadKey(id))); },
     async postThreadsIdMessages<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", bind(V1_ROUTES.postThreadsIdMessages, id)); },
     async getThreadsIdProfile<T>(request: Request<"GET", string, T>, id: string) {

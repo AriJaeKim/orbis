@@ -25,6 +25,10 @@ impl Default for CompactionHysteresis {
 }
 
 impl CompactionHysteresis {
+    pub(crate) fn from_runtime(armed: bool) -> Self {
+        Self { armed }
+    }
+
     /// Returns a freshly armed hysteresis latch.
     pub const fn armed() -> Self {
         Self { armed: true }

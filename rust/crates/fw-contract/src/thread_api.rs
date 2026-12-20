@@ -530,6 +530,7 @@ pub fn describe(
     schemas: &mut SchemaGenerator,
 ) {
     use crate::thread_bookmark::*;
+    use crate::thread_lifecycle::*;
     use crate::thread_profile::*;
     let (request, response) = match (route.method, route.path) {
         ("GET", PROFILE) => (None, content::<ThreadProfileResponse>(schemas)),
@@ -542,6 +543,10 @@ pub fn describe(
         ("POST", BOOKMARK) => (
             Some(content::<ThreadBookmarkSaveRequest>(schemas)),
             content::<ThreadBookmarkSaveResponse>(schemas),
+        ),
+        ("POST", EVALUATE) => (
+            Some(content::<ThreadLifecycleObservation>(schemas)),
+            content::<ThreadLifecycleEvaluation>(schemas),
         ),
         ("POST", RESTORE) => (
             Some(content::<ThreadBookmarkRestoreRequest>(schemas)),
@@ -582,7 +587,7 @@ pub fn describe(
         }
         _ => return,
     };
-    if matches!(route.path, PROFILE | HEALTH | BOOKMARK | RESTORE) {
+    if matches!(route.path, PROFILE | HEALTH | BOOKMARK | RESTORE | EVALUATE) {
         operation.insert("description", "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.".into());
     }
     if route.method == "GET" || route.path == T3_SEND {

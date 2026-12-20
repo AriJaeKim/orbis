@@ -369,13 +369,15 @@ struct PromptBody {
     effort: Option<crate::context_policy::ContextEffort>,
     model_max_tokens: Option<u64>,
     used_tokens: Option<u64>,
+    #[serde(skip)]
+    frozen_tokens: u64,
     #[serde(default)]
     task_handoff_complete: bool,
 }
 
 mod context;
 use context::assemble_thread_messages;
-pub(crate) use context::recorded_history;
+pub(crate) use context::{Pending, recorded_history};
 
 /// A validated prompt ready to execute. Its `Debug` output carries no prompt text.
 pub struct PreparedPrompt {
@@ -385,7 +387,7 @@ pub struct PreparedPrompt {
     event_model: String,
     request: NativeChatRequest,
     context_action: &'static str,
-    pending_clear: Option<(Arc<Mutex<crate::threads::ThreadStore>>, crate::threads::PendingClear)>,
+    pending_lifecycle: Option<(Arc<Mutex<crate::threads::ThreadStore>>, context::Pending)>,
 }
 
 impl fmt::Debug for PreparedPrompt {
@@ -690,7 +692,7 @@ impl HarnessService {
         let target_thread_id = input.thread_id.as_deref();
         let mut window = None;
         let mut context_action = "hold";
-        let mut pending_clear = None;
+        let mut pending_lifecycle = None;
         let messages = match target_thread_id {
             None => {
                 let mut messages = Vec::with_capacity(2);
@@ -729,14 +731,16 @@ impl HarnessService {
                 let system = context::thread_system(self, &thread, &input, budget)?;
                 let store = sessions.thread_store();
                 let source = store.lock().map_err(|_| error(500, "internal_error"))?.clone();
-                let policy = source.thread_context_policy(&thread.id).map_err(|_| error(500, "context_policy_unavailable"))?;
+                let policy = source.context_policy().map_err(|_| error(500, "context_policy_unavailable"))?;
                 let assembly = assemble_thread_messages(
                     &thread, system, input.prompt.clone(), budget, &input, &policy, &source,
                 )?;
                 context_action = assembly.action;
                 if let Some(plan) = assembly.clear {
                     window = Some(format!("{thread_id}:{}:{}", thread.created_at, plan.at.to_rfc3339()));
-                    pending_clear = Some((store, plan));
+                    pending_lifecycle = Some((store, context::Pending::Clear(plan)));
+                } else if let Some(pending) = assembly.projection {
+                    pending_lifecycle = Some((store, pending));
                 }
                 assembly.messages
             }
@@ -756,7 +760,7 @@ impl HarnessService {
             target: input.target,
             request,
             context_action,
-            pending_clear,
+            pending_lifecycle,
         })
     }
 
@@ -793,12 +797,11 @@ impl HarnessService {
             event_model: model,
             request,
             context_action,
-            pending_clear,
+            pending_lifecycle,
         } = prompt;
-        if let Some((store, plan)) = pending_clear
-            && !store.lock().is_ok_and(|s| s.commit_auto_clear(plan).is_ok())
-        {
-            return error(409, "handoff_commit_failed");
+        if let Some((store, plan)) = pending_lifecycle {
+            let Ok(store) = store.lock() else { return error(500, "threads_unavailable") };
+            if let Err(response) = plan.commit(&store) { return response }
         }
         self.publish(LiveEvent::HarnessPromptStarted {
             request_id: request_id.clone(),

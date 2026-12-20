@@ -3,6 +3,39 @@
 use super::*;
 use crate::threads::{ThreadKey, profile::effective_policy};
 
+pub(super) fn evaluate(svc: &SessionService, raw: &str, head: &Head<'_>) -> Response {
+    let Some(key) = decode_query_component(raw)
+        .ok()
+        .and_then(|id| ThreadKey::parse(&id).ok())
+    else {
+        return error(400, "invalid_id");
+    };
+    let observation = match parse_json_body_with_limit(head.body, MAX_THREAD_PATCH_BODY_BYTES) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let store = svc.thread_store();
+    let Ok(store) = store.lock() else {
+        return crate::http_guards::internal_error_response();
+    };
+    let global = match store.context_policy() {
+        Ok(p) => p,
+        Err(e) => return map_service_error(e.into()),
+    };
+    let profile = match store.thread_profile(&key) {
+        Ok(p) => p,
+        Err(e) => return map_service_error(e.into()),
+    };
+    let policy = effective_policy(&global, Some(&profile)).effective_policy;
+    if policy.validate_persisted().is_err() {
+        return error(409, "invalid_effective_policy");
+    }
+    match crate::context_policy::verifier::evaluate(&observation, &policy, &profile.runtime) {
+        Ok(result) => json_response(200, &json!(result)),
+        Err(code) => error(400, code),
+    }
+}
+
 pub(super) fn respond(
     svc: &SessionService,
     raw: &str,

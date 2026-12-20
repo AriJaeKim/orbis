@@ -67,6 +67,7 @@ pub(super) fn record_prompt<'a>(
                         return Err(error(409, "recovery_superseded"));
                     }
                     let mut generation = String::new();
+                    let mut pending = None;
                     match crate::harness_api::recorded_history(
                         store,
                         &thread,
@@ -74,12 +75,14 @@ pub(super) fn record_prompt<'a>(
                         raw_prompt,
                         frozen_bytes,
                         &mut generation,
+                        &mut pending,
                     ) {
                         Ok(Some(history)) => resolved.history = history,
                         Ok(None) => {}
                         Err(response) => return Err(response),
                     }
-                    prepare(resolved, generation)
+                    prepare(resolved, generation)?;
+                    Ok(pending)
                 })?,
             )
         }

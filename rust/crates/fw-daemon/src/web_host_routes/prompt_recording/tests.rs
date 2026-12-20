@@ -4,6 +4,7 @@ use crate::storage::tests::TempDir;
 use std::fs;
 
 mod images;
+mod lifecycle;
 
 const ID: &str = "admission";
 
@@ -275,7 +276,7 @@ fn interrupted_admission_and_rejected_append_leave_history_unchanged() {
     assert_eq!(cfg.interrupt_thread_prompt(ID, None).status, 202);
     assert_eq!(
         active
-            .record_run("never sent", &[], Utc::now(), &mut false, |_| Ok(()))
+            .record_run("never sent", &[], Utc::now(), &mut false, |_| Ok(None))
             .unwrap_err()
             .status,
         409
@@ -285,7 +286,7 @@ fn interrupted_admission_and_rejected_append_leave_history_unchanged() {
     let active = cfg.begin_thread_prompt(ID).unwrap();
     assert_eq!(
         active
-            .record_run("", &[], Utc::now(), &mut false, |_| Ok(()))
+            .record_run("", &[], Utc::now(), &mut false, |_| Ok(None))
             .unwrap_err()
             .status,
         500
@@ -303,7 +304,7 @@ fn saved_reply_retries_only_completed_and_never_drops_to_failed() {
         let (root, cfg, _) = fixture();
         let active = cfg.begin_thread_prompt(ID).unwrap();
         active
-            .record_run("turn", &[], Utc::now(), &mut false, |_| Ok(()))
+            .record_run("turn", &[], Utc::now(), &mut false, |_| Ok(None))
             .unwrap();
         assert!(active.finish());
         let store = cfg.prompt_threads.as_ref().unwrap();

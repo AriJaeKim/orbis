@@ -13,6 +13,7 @@ pub mod project_memory;
 pub mod settings;
 pub mod thread_api;
 pub mod thread_bookmark;
+pub mod thread_lifecycle;
 pub mod thread_profile;
 pub mod tool_profile;
 pub mod turn_events;
@@ -256,6 +257,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", thread_profile::HEALTH, Ui, "Read thread lifecycle health", true),
     route("GET", thread_bookmark::BOOKMARK, Ui, "Read the latest verified thread bookmark, markdown mirror and restore state", true),
     route("POST", thread_bookmark::BOOKMARK, Ui, "Save and verify a dual JSON and Markdown thread bookmark", true),
+    route("POST", thread_lifecycle::EVALUATE, Ui, "Evaluate a thread lifecycle observation without committing an action", true),
     route("POST", thread_bookmark::RESTORE, Ui, "Return a verified bookmark restore bundle and record restore state", true),
     route("GET", "/v1/threads/{id}", Ui, "Read a thread page, preview one message or export the full thread", true),
     route(POST, thread_api::INTERRUPT, Ui, "Request interruption of the current or specified active prompt", true),

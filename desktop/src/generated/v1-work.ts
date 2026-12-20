@@ -476,6 +476,7 @@ export type ThreadRuntime = {
   last_restore_sha?: string | null;
   observed_context_pct?: number | null;
   observed_tokens?: number | null;
+  prior_compactions?: number;
   restored_bookmark_sha?: string | null;
   token_source: TokenSource;
 };

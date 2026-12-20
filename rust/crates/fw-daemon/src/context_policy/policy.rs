@@ -2,6 +2,15 @@ use super::*;
 
 use serde::{Deserialize, Serialize};
 
+fn enabled() -> bool {
+    true
+}
+
+// Preserve explicit opt-outs. Old policy readers reject unknown fields.
+fn is_enabled(value: &bool) -> bool {
+    *value
+}
+
 const MAX_USAGE_PCT: u128 = 100;
 
 /// Settings shared by the daemon and its context controls.
@@ -12,9 +21,9 @@ pub struct ContextPolicy {
     pub auto_compact_threshold_pct: u8,
     pub auto_clear_enabled: bool,
     pub auto_clear_trigger: AutoClearTrigger,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default = "enabled", skip_serializing_if = "is_enabled")]
     pub auto_bookmark_enabled: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default = "enabled", skip_serializing_if = "is_enabled")]
     pub auto_restore_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_bookmark_md_path: Option<String>,
@@ -144,21 +153,21 @@ pub enum ContextAction {
 impl Default for ContextPolicy {
     fn default() -> Self {
         Self {
-            auto_compact_enabled: false,
+            auto_compact_enabled: true,
             auto_compact_threshold_pct: DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
-            auto_clear_enabled: false,
+            auto_clear_enabled: true,
             auto_clear_trigger: AutoClearTrigger::AfterTaskHandoff,
-            auto_bookmark_enabled: false,
-            auto_restore_enabled: false,
+            auto_bookmark_enabled: true,
+            auto_restore_enabled: true,
             custom_bookmark_md_path: None,
             context_window_k_tokens: None,
-            compact_rearm_pct: None,
+            compact_rearm_pct: Some(60),
             compaction_model: None,
             model_overrides: Vec::new(),
             compaction_max_output_tokens: None,
             auto_compact_threshold_tokens: None,
             auto_clear_threshold_tokens: None,
-            auto_clear_threshold_pct: None,
+            auto_clear_threshold_pct: Some(AUTO_CLEAR_AT_95_THRESHOLD_PCT),
             auto_select_window: None,
             warm_cache_compact_ttl_secs: None,
             warm_cache_min_tokens: None,

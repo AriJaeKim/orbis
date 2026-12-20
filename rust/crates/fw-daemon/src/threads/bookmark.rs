@@ -178,6 +178,9 @@ impl ThreadStore {
         let profile = self.thread_profile(&key)?;
         let mut runtime = profile.runtime.clone();
         runtime.generation = 0;
+        runtime.prior_compactions = 0;
+        runtime.hysteresis_armed = true;
+        runtime.last_compact = None;
         runtime.last_bookmark = None;
         runtime.last_bookmark_sha = None;
         runtime.last_bookmark_warning = None;

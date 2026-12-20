@@ -1,12 +1,15 @@
 use super::*;
+mod lifecycle;
 mod receipts;
 use crate::context_policy::*;
 use crate::threads::{PendingClear, ThreadStore};
+pub(crate) use lifecycle::Pending;
 
 pub(super) struct Assembly {
     pub messages: Vec<ChatMessage>,
     pub action: &'static str,
     pub clear: Option<PendingClear>,
+    pub projection: Option<Pending>,
 }
 
 pub(super) fn resolve_policy(
@@ -177,10 +180,12 @@ pub(super) fn assemble_thread_messages(
         .saturating_add(prompt.len());
     let mut remaining_history_bytes = budget_bytes.saturating_sub(fixed_bytes);
 
-    let (effective, capacity) = resolve_policy(policy, input, &store.registry);
+    let (profile, inherited) = lifecycle::load(store, thread, policy)?;
+    let (effective, capacity) = resolve_policy(&inherited, input, &store.registry);
     use crate::handoff_budget::estimate_text_tokens;
     let used = input.used_tokens.unwrap_or_else(|| {
         system.as_deref().map_or(0, estimate_text_tokens)
+            + input.frozen_tokens
             + eligible
                 .iter()
                 .map(|(m, _, _)| estimate_text_tokens(&m.content))
@@ -192,14 +197,35 @@ pub(super) fn assemble_thread_messages(
         .ok()
         .and_then(|t| u32::try_from(now.signed_duration_since(t).num_minutes()).ok())
         .unwrap_or(0);
-    let action = evaluate_context_action_for_tokens(
+    let latest = newer
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant" && !receipts::is_output(m));
+    let prefix_tokens = system.as_deref().map_or(0, estimate_text_tokens)
+        + input.frozen_tokens
+        + eligible
+            .iter()
+            .filter(|(_, protected, _)| *protected)
+            .map(|(msg, _, _)| estimate_text_tokens(&msg.content))
+            .sum::<u64>();
+    let mid_tool_chain = latest.is_some_and(|m| {
+        matches!(
+            m.finish_reason.as_deref(),
+            Some("tool_calls" | "tool_use" | "function_call")
+        )
+    });
+    let decision = lifecycle::decide(
+        input,
         &effective,
+        &profile,
         used,
         capacity,
         idle,
-        input.task_handoff_complete,
-        &mut CompactionHysteresis::armed(),
-    );
+        prefix_tokens,
+        mid_tool_chain,
+        latest.is_some_and(|m| !m.partial && !m.content.trim().is_empty()),
+    )?;
+    let action = decision.action;
     let lookup = receipts::lookup(
         thread,
         &input.prompt,
@@ -217,17 +243,19 @@ pub(super) fn assemble_thread_messages(
     match action {
         ContextAction::ClearWithHandoff => {
             // Never turn a missing or partial completion into a metadata-only handoff.
-            let latest = newer
-                .iter()
-                .rev()
-                .find(|m| m.role == "assistant" && !receipts::is_output(m));
             if let Some(last) = latest {
                 if last.partial || last.content.trim().is_empty() {
                     return Err(error(409, "handoff_unavailable"));
                 }
-                let plan = thread
+                let mut plan = thread
                     .plan_clear(&last.content, now)
                     .map_err(|_| error(409, "handoff_unavailable"))?;
+                if decision.hard > 0
+                    && prefix_tokens + estimate_text_tokens(&plan.summary) >= decision.hard
+                {
+                    return Err(error(409, "restore_too_large"));
+                }
+                plan.expected = Some((profile.revision, Box::new(policy.clone())));
                 if handoff_active {
                     eligible.remove(0);
                 }
@@ -264,30 +292,18 @@ pub(super) fn assemble_thread_messages(
                     }]
                 })
                 .collect();
-            if let Some(result) = compact_context(
-                &effective,
-                CompactionInput {
-                    turns: &turns,
-                    used_tokens: Some(used),
-                    model_max_tokens: Some(capacity),
-                    provider: &input.target,
-                    main_model: &input.model,
-                    explicit_model: None,
-                },
-                |_| None,
-            ) {
-                // Stage one may be sufficient, or the fallback may not fit the budget.
-                for ((msg, _, _), turn) in eligible.iter_mut().zip(&result.turns) {
-                    if let Some(entry) = turn.first()
-                        && entry.kind == CompactionEntryKind::PrunedToolResult
-                    {
-                        msg.content.clone_from(&entry.content);
-                        outcome = "compact";
-                    }
+            let result = compact_deterministically(&turns, used, decision.trigger);
+            // Stage one may be sufficient, or the fallback may not fit the budget.
+            for ((msg, _, _), turn) in eligible.iter_mut().zip(&result.turns) {
+                if let Some(entry) = turn.first()
+                    && entry.kind == CompactionEntryKind::PrunedToolResult
+                {
+                    msg.content.clone_from(&entry.content);
+                    outcome = "compact";
                 }
-                if let Some(CompactionSummary::Fallback(text)) = result.summary {
-                    summary = Some((ChatMessage::assistant(text), result.turns));
-                }
+            }
+            if let Some(CompactionSummary::Fallback(text)) = result.summary {
+                summary = Some((ChatMessage::assistant(text), result.turns));
             }
         }
         ContextAction::None => {}
@@ -365,7 +381,19 @@ pub(super) fn assemble_thread_messages(
     );
     messages.extend(lookup);
     messages.push(ChatMessage::user(prompt));
+    let compact = outcome == "compact";
+    let projection = (compact || (action == ContextAction::None && decision.rearm)).then(|| {
+        Pending::Projection {
+            id: thread.id.clone(),
+            revision: profile.revision,
+            global: Box::new(policy.clone()),
+            tail: thread.messages.last().map(|m| m.id.clone()),
+            compact,
+            at: now,
+        }
+    });
     Ok(Assembly {
+        projection,
         messages,
         action: outcome,
         clear,
@@ -380,18 +408,22 @@ pub(crate) fn recorded_history(
     raw_prompt: &str,
     frozen_bytes: usize,
     generation: &mut String,
+    pending: &mut Option<Pending>,
 ) -> Result<Option<Vec<ChatMessage>>, Response> {
     let policy = store
-        .thread_context_policy(&thread.id)
+        .context_policy()
         .map_err(|_| error(500, "context_policy_unavailable"))?;
     *generation = crate::frozen_context::generation(thread);
     let mut history_budget =
         crate::web_host_routes::MAX_CLI_HISTORY_BYTES.saturating_sub(frozen_bytes);
-    if !policy.auto_clear_enabled && !policy.auto_compact_enabled {
+    let (_, effective) = lifecycle::load(store, thread, &policy)?;
+    {
         let (history, active) = thread
             .verified_history()
             .map_err(|_| error(409, "invalid_handoff"))?;
         if !active
+            && ((!effective.auto_clear_enabled && !effective.auto_compact_enabled)
+                || history.is_empty())
             && !history.iter().any(receipts::is_output)
             && !raw_prompt.starts_with("/receipt ")
         {
@@ -411,6 +443,7 @@ pub(crate) fn recorded_history(
     let input = PromptBody {
         prompt: raw_prompt.into(),
         target: request.provider.clone(),
+        frozen_tokens: (frozen_bytes as u64).div_ceil(crate::handoff_budget::BYTES_PER_TOKEN),
         model: request
             .model
             .clone()
@@ -433,9 +466,9 @@ pub(crate) fn recorded_history(
     assembly.messages.pop();
     if let Some(plan) = assembly.clear {
         *generation = plan.at.to_rfc3339();
-        store
-            .commit_auto_clear(plan)
-            .map_err(|_| error(409, "handoff_commit_failed"))?;
+        *pending = Some(Pending::Clear(plan));
+    } else {
+        *pending = assembly.projection;
     }
     Ok(Some(assembly.messages))
 }

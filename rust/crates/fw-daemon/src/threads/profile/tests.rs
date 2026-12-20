@@ -187,3 +187,20 @@ fn runtime_receipts_survive_global_policy_drift() {
     assert_eq!(saved.overrides.compact_rearm_pct, Some(70));
     assert_eq!(saved.runtime.last_bookmark, Some(now));
 }
+
+#[test]
+fn saved_lifecycle_opt_out_survives_reopening() {
+    let dir = crate::storage::tests::TempDir::new("policy-optout");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    assert_eq!(store.context_policy().unwrap(), ContextPolicy::default());
+    let off = ContextPolicy {
+        auto_compact_enabled: false,
+        auto_clear_enabled: false,
+        auto_bookmark_enabled: false,
+        auto_restore_enabled: false,
+        ..Default::default()
+    };
+    store.set_context_policy(off.clone()).unwrap();
+    let reopened = ThreadStore::open(dir.path()).unwrap();
+    assert_eq!(reopened.context_policy().unwrap(), off);
+}

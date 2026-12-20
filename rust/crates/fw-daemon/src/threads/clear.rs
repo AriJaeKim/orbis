@@ -260,7 +260,7 @@ impl ThreadStore {
             // Preserve both logs for reconcile_clear. Compare against the exact
             // replacement before deciding whether to undo its bookmark.
             match read(&messages_path, messages_bytes.len()) {
-                Ok(bytes) if bytes == messages_bytes => { tx.finish(self, &key, now); }
+                Ok(bytes) if bytes == messages_bytes => { tx.finish(self, &key, now, false); }
                 Ok(_) => return Err(tx.abort(self, &key, now, err.into())),
                 Err(e) if e.kind() == io::ErrorKind::InvalidData =>
                     return Err(tx.abort(self, &key, now, err.into())),
@@ -268,7 +268,7 @@ impl ThreadStore {
             }
             return Err(err.into());
         }
-        tx.finish(self, &key, now);
+        tx.finish(self, &key, now, false);
         if let Err(err) = write_file(&audit_path, &audit_bytes) {
             eprintln!("warning: deferred clear audit publish for thread {thread_id}: {err}");
             return Ok(thread);

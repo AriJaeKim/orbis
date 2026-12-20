@@ -28,6 +28,7 @@ impl ThreadMessage {
 }
 
 pub(crate) struct PendingClear {
+    pub(crate) expected: Option<(u64, Box<crate::context_policy::ContextPolicy>)>,
     thread_id: String,
     created_at: String,
     tail: String,
@@ -114,6 +115,7 @@ impl ThreadRecord {
         let rendered = std::str::from_utf8(&data).map_err(io::Error::other)?;
         let summary = sanitize_handoff(&crate::harness_api::redact_text(rendered))?;
         Ok(PendingClear {
+            expected: None,
             thread_id: self.id.clone(),
             created_at: self.created_at.clone(),
             tail: self
@@ -203,11 +205,17 @@ impl ThreadStore {
         let thread = self.load_thread(id, &path)?;
         thread.verified_history()?;
         let profile = self.thread_profile(&key)?;
-        let effective = effective_policy(&self.context_policy()?, Some(&profile));
+        let global = self.context_policy()?;
+        if plan.expected.as_ref().is_some_and(|(revision, policy)| *revision != profile.revision || **policy != global) {
+            return Err(StoreError::HistoryChanged);
+        }
+        let effective = effective_policy(&global, Some(&profile));
         if thread.created_at != plan.created_at
             || thread.archived
             || thread.messages.last().is_none_or(|m| m.id != plan.tail)
             || !effective.effective_policy.auto_clear_enabled
+            || !effective.effective_policy.auto_bookmark_enabled
+            || !effective.effective_policy.auto_restore_enabled
         {
             return Err(StoreError::HistoryChanged);
         }
@@ -281,12 +289,20 @@ impl ThreadStore {
             }
         }
 
-        // Steps 5-6. The restore metadata is unchanged under the writer lock.
-        let verified = tx.finish(self, &key, plan.at);
-        Ok(verified.restore_bundle(
-            profile.runtime.last_restore_sha,
-            profile.runtime.last_restore.map(|t| t.to_rfc3339()),
-        ))
+        // Only prompt clears include the verified handoff in protected history.
+        let restored = plan.expected.is_some();
+        let verified = tx.finish(self, &key, plan.at, restored);
+        if restored {
+            Ok(verified.restore_bundle(
+                Some(verified.bookmark.content_sha256.clone()),
+                Some(plan.at.to_rfc3339()),
+            ))
+        } else {
+            Ok(verified.restore_bundle(
+                profile.runtime.last_restore_sha,
+                profile.runtime.last_restore.map(|t| t.to_rfc3339()),
+            ))
+        }
     }
 }
 

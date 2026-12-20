@@ -5,7 +5,10 @@ fn policy_defaults_and_range_boundaries() {
     let default = ContextPolicy::default();
     assert_eq!(default.auto_compact_threshold_pct, 85);
     assert_eq!(default.context_window_k_tokens, None);
-    assert_eq!(default.compact_rearm_pct, None);
+    assert_eq!(default.compact_rearm_pct, Some(60));
+    assert_eq!(default.auto_clear_threshold_pct, Some(95));
+    assert!(default.auto_compact_enabled && default.auto_clear_enabled);
+    assert!(default.auto_bookmark_enabled && default.auto_restore_enabled);
     assert_eq!(default.compaction_model, None);
     assert_eq!(default.compaction_max_output_tokens, None);
     assert_eq!(default.validate(), Ok(()));
@@ -57,7 +60,7 @@ fn evaluates_clear_triggers_and_compact_precedence() {
         ..ContextPolicy::default()
     };
     for (trigger, usage, idle, handoff, expected) in [
-        (AfterTaskHandoff, 100, 60, false, Compact),
+        (AfterTaskHandoff, 100, 60, false, ClearWithHandoff),
         (AfterTaskHandoff, 10, 0, true, ClearWithHandoff),
         (At95PctFull, 94, 60, true, Compact),
         (At95PctFull, 95, 0, false, ClearWithHandoff),
@@ -77,7 +80,7 @@ fn evaluates_clear_triggers_and_compact_precedence() {
     }
     assert_eq!(
         evaluate_context_action(&ContextPolicy::default(), Some(100), 60, true),
-        None
+        ClearWithHandoff
     );
     let disabled_clear = ContextPolicy {
         auto_clear_enabled: false,
