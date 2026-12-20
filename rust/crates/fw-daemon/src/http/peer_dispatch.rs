@@ -191,7 +191,7 @@ mod tests {
 
     #[test]
     fn spillover_only_before_execution_and_reconcile_on_original_peer() {
-        for scenario in ["refused", "saturated", "ambiguous", "proxy_503", "local"] {
+        for scenario in ["refused", "saturated", "ambiguous", "proxy_503", "unlisted_503", "local"] {
             let root = crate::storage::tests::temp_root(scenario);
             let balancer = WorkloadBalancer::new(root.clone());
             let reserve = || {
@@ -241,6 +241,8 @@ mod tests {
                             201,
                             json!({"schema_version": SCHEMA_VERSION,"delegate":{"id":"child"}}),
                         )
+                    } else if scenario == "unlisted_503" {
+                        (503, json!({"error":{"code":"service_unavailable"}}))
                     } else if scenario == "saturated" {
                         (503, json!({"error":{"code":"delegation_saturated"}}))
                     } else {
