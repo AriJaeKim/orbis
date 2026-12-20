@@ -42,7 +42,7 @@ pub(super) fn respond(
         Err(err) => return map_service_error(err.into()),
     };
     let resolved = effective_policy(&global, Some(&profile));
-    if resolved.effective_policy.validate().is_err() {
+    if resolved.effective_policy.validate_persisted().is_err() {
         return error(409, "invalid_effective_policy");
     }
     let mut body = json!({

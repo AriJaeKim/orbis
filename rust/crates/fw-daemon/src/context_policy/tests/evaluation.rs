@@ -345,6 +345,32 @@ fn token_and_clear_pct_thresholds_validate_and_clamp() {
 }
 
 #[test]
+fn auto_clear_and_compact_survive_offline_bookmark_mirror() {
+    let dir = crate::storage::tests::TempDir::new("policy-offline");
+    let path = dir.path().join("mirror.md");
+    let policy = ContextPolicy {
+        custom_bookmark_md_path: Some(path.to_string_lossy().into_owned()),
+        auto_compact_enabled: true,
+        auto_clear_enabled: true,
+        auto_compact_threshold_tokens: Some(60_000),
+        auto_clear_threshold_tokens: Some(100_000),
+        ..Default::default()
+    };
+    policy.validate().unwrap();
+    std::fs::create_dir(path).unwrap();
+    assert!(policy.validate().is_err());
+    let mut hyst = CompactionHysteresis::armed();
+    assert_eq!(
+        evaluate_context_action_for_tokens(&policy, 60_000, 200_000, 0, false, &mut hyst),
+        ContextAction::Compact
+    );
+    assert_eq!(
+        evaluate_context_action_for_tokens(&policy, 100_000, 200_000, 0, false, &mut hyst),
+        ContextAction::ClearWithHandoff
+    );
+}
+
+#[test]
 fn evaluate_context_action_for_tokens_enforces_clear_over_compact_precedence() {
     let policy = ContextPolicy {
         auto_compact_enabled: true,

@@ -483,6 +483,7 @@ impl ThreadStore {
                 crate::storage::remove_if_present(&orphan)?;
             }
         }
+        self.remove_native_bookmarks(&id)?;
         let stamp = now.to_rfc3339();
         let record = ThreadRecord {
             id,

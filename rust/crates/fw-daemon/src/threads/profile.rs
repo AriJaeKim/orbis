@@ -260,7 +260,12 @@ impl ThreadStore {
         }
         self.edit_profile(key, now, |profile| {
             match patch.overrides {
-                Some(Some(fields)) => profile.overrides.apply(fields),
+                Some(Some(fields)) => {
+                    if let Some(Some(path)) = &fields.custom_bookmark_md_path {
+                        validate_bookmark_path(path).map_err(invalid)?;
+                    }
+                    profile.overrides.apply(fields);
+                }
                 Some(None) => profile.reset_overrides(),
                 None => (),
             }
@@ -271,7 +276,7 @@ impl ThreadStore {
             }
             effective_policy(&self.context_policy()?, Some(profile))
                 .effective_policy
-                .validate()
+                .validate_persisted()
                 .map_err(invalid)
         })
     }
