@@ -127,15 +127,29 @@ pub(crate) fn atomic_private_local(path: &Path, bytes: &[u8]) -> io::Result<()> 
     {
         use std::io::Write;
         use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-        let _pins = pin_directories(parent)?;
-        // Prevent an empty directory from becoming a junction before staging.
-        // MoveFileExW needs write sharing on the parent for the final rename.
-        let guard = pin_directory(parent, FILE_SHARE_READ)?;
         let policy = super::private_file::OwnerOnly::new()?;
+        // Deny directory mutation only until create_new makes the directory
+        // nonempty. Keep the no-delete pins during the write and rename.
+        let mut retries = super::LOCKED_RENAME_RETRIES;
+        let (_pins, guard) = loop {
+            let result = pin_directories(parent).and_then(|pins| {
+                pin_directory(parent, FILE_SHARE_READ).map(|guard| (pins, guard))
+            });
+            match result {
+                Ok(pair) => break pair,
+                Err(e) if retries > 0 && e.raw_os_error() == Some(super::WIN_ERROR_SHARING_VIOLATION) => {
+                    retries -= 1;
+                    std::thread::sleep(std::time::Duration::from_millis(super::LOCKED_RENAME_RETRY_DELAY_MS));
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        if !fw_core::storage::file_path_matches(&guard, &parent.canonicalize()?) {
+            return Err(super::invalid("redirected media parent"));
+        }
         super::replace_with(path, policy.permissions(), Some(&policy), |file| {
-            file.write_all(bytes)?;
             drop(guard);
-            Ok(())
+            file.write_all(bytes)
         })
     }
     #[cfg(unix)]
@@ -160,6 +174,25 @@ fn media_pins_block_ancestor_and_destination_renames() {
     }
     drop(pins);
     fs::rename(&media, media.with_extension("moved")).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn concurrent_media_publications_keep_every_file() {
+    let temp = super::tests::TempDir::new("media-publish");
+    let gate = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for id in 0..4 {
+            let path = temp.path().join(format!("image-{id}.bin"));
+            let gate = &gate;
+            scope.spawn(move || {
+                gate.wait();
+                let bytes = vec![id; 128 * 1024];
+                atomic_private_local(&path, &bytes).unwrap();
+                assert_eq!(fs::read(path).unwrap(), bytes);
+            });
+        }
+    });
 }
 
 #[cfg(test)]

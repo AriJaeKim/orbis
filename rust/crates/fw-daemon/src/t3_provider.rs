@@ -11,7 +11,7 @@ use std::{
 
 const MAX_AUTH_BYTES: usize = 256 * 1024;
 const AGY_TOKEN: &str = "antigravity-oauth-token";
-const AGY_DIR: &str = ".gemini/antigravity-cli";
+pub(crate) const AGY_DIR: &str = ".gemini/antigravity-cli";
 
 pub(crate) enum Auth {
     ExplicitAgy,

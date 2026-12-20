@@ -109,7 +109,7 @@ impl Change {
                 && let Some(row) = self.records.get_mut(id)
             {
                 // An unavailable cache must not prevent text recovery.
-                *row = images::public_row(row);
+                images::reconcile(dir, id, row);
             }
         }
         save(&dir.join(LINKS), &self.records)?;
@@ -174,12 +174,17 @@ pub(super) fn recover_appointment(dir: &Path) -> Result<()> {
         return Ok(());
     }
     let raw = storage::read(&marker, INTENT_LIMIT).map_err(|_| failed())?;
-    let intent: Intent = serde_json::from_slice(&raw).map_err(|_| failed())?;
+    let mut intent: Intent = serde_json::from_slice(&raw).map_err(|_| failed())?;
     let actual = registry_digest(dir)?;
     if actual != intent.before && actual != intent.after {
         return Err(error(503, "project_appointment_pending"));
     }
     let committed = actual == intent.after;
+    if committed && let Some((id, _)) = &intent.change.history
+        && let Some(row) = intent.change.records.get_mut(id)
+    {
+        images::reconcile(dir, id, row);
+    }
     settle(dir, intent, committed)
 }
 
@@ -521,6 +526,8 @@ fn recent_page(head: &Head, target: t3_chat::Target) -> Option<t3_chat::history:
     }
     t3_chat::history::RecentPage::parse(head.query.unwrap_or_default())
 }
+
+pub(crate) use images::visit_saved_uploads;
 
 fn saved_history(dir: &Path, id: &str) -> Result<Value> {
     let bytes = storage::read(&snapshot(dir, id), MAX_BYTES).map_err(|_| failed())?;

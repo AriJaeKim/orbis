@@ -9,9 +9,8 @@
 //! reply or a short note, before the slot is released.
 
 use super::{Response, ThreadStore, WebHostConfig, append_thread_prompt_message};
-use crate::dynamic_rag::truncate_utf8_bytes;
 use crate::harness_api::redact_text;
-use crate::threads::{MAX_MESSAGE_CONTENT_BYTES, ThreadRecord};
+use crate::threads::ThreadRecord;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::sync::Mutex;
@@ -35,7 +34,7 @@ pub(super) struct PassiveThreadLog<'a> {
 
 /// Text as it is stored in the thread: credentials redacted, then bounded.
 pub(crate) fn stored_text(text: &str) -> String {
-    truncate_utf8_bytes(&redact_text(text), MAX_MESSAGE_CONTENT_BYTES).to_owned()
+    super::generated_media::bounded_content(redact_text(text))
 }
 
 /// Only ordinary chats are logged: not archived, not a role thread (Main
@@ -335,12 +334,21 @@ mod tests {
             {"saved_path":"att-forged.png"},
             {"data_url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}
         ]);
-        let result = send(&config.with_uploads_dir(uploads), body);
+        let result = send(&config.with_uploads_dir(&uploads), body);
         assert_eq!(result.status, 200, "{}", String::from_utf8_lossy(&result.body));
         let saved = thread(&store);
         let text = &saved.messages[0].content;
         assert!(text.starts_with("look\n\n![Attached image](/v1/uploads/att-one.png)"));
         assert_eq!(text.matches("![Attached image](/v1/uploads/att-").count(), 2);
+        let orphan = uploads.join("att-orphan.png");
+        std::fs::write(&orphan, b"stale").unwrap();
+        for path in [uploads.join(id), orphan.clone()] {
+            std::fs::File::options().write(true).open(path).unwrap()
+                .set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+        }
+        super::super::expire_uploads(&uploads, &store, &[]);
+        assert!(uploads.join(id).is_file());
+        assert!(!orphan.exists());
         assert!(!text.contains("base64") && !text.contains("forged") && !text.contains("escape"));
     }
 

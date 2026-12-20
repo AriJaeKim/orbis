@@ -86,7 +86,8 @@ pub(crate) fn resolve_upload_id(uploads_dir: &Path, id: &str) -> Result<PathBuf,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             Err(error(404, "attachment_not_found"))
         }
-        Err(_) => Err(error(403, "uploads_forbidden")),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(error(403, "uploads_forbidden")),
+        Err(_) => Err(error(503, "upload_unavailable")),
     }
 }
 

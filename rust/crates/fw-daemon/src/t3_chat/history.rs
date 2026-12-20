@@ -45,7 +45,7 @@ pub(crate) fn attachment_path(id: &str) -> String {
     fw_contract::T3_ATTACHMENT.replace("{id}", id)
 }
 
-fn image_target_id(target: &str) -> Option<&str> {
+pub(crate) fn image_target_id(target: &str) -> Option<&str> {
     let prefix = fw_contract::T3_ATTACHMENT.strip_suffix("{id}")?;
     target.strip_prefix(prefix).filter(|id| attachment_id(id))
 }

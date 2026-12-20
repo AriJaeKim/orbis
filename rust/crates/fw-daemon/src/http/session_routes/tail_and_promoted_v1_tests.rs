@@ -252,7 +252,7 @@ fn get_thread_bounds_default_and_paged_tail() {
     let big_payload = "x".repeat(100 * 1024);
     for i in 1..=10 {
         store
-            .append_message(
+            .append_message_with_metadata(
                 "thr_large_legacy",
                 NewMessage {
                     id: Some(format!("msg_{i}")),
@@ -261,6 +261,7 @@ fn get_thread_bounds_default_and_paged_tail() {
                     finish_reason: None,
                     partial: false,
                 },
+                (i == 10).then(|| json!({"upload_ids":["att-one.png"],"private":"omit"})),
                 now + chrono::Duration::seconds(i as i64),
             )
             .unwrap();
@@ -329,6 +330,7 @@ fn get_thread_bounds_default_and_paged_tail() {
     };
     let preview = read("?preview=1");
     assert_eq!(preview["content_truncated"], true);
+    assert_eq!(preview["thread"]["messages"][0]["metadata"], json!({"upload_ids":["att-one.png"]}));
     assert_eq!(preview["thread"]["messages"][0]["content"].as_str().unwrap().len(), 768);
     assert_eq!(read("")["thread"]["messages"].as_array().unwrap().len(), 7);
     for i in 11..=32 {

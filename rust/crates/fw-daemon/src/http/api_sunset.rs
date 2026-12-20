@@ -159,6 +159,13 @@ pub(super) fn wire_bytes(response: &Response, extra: &[(&'static str, String)]) 
     }
     let mut response = response.clone();
     extend(&mut response, extra);
+    // Only the connection's verified paired origin may relax raster isolation.
+    if extra.iter().any(|(name, _)| *name == "Access-Control-Allow-Origin")
+        && let Some((_, policy)) = response.headers.iter_mut()
+            .find(|(name, _)| *name == "Cross-Origin-Resource-Policy")
+    {
+        *policy = "cross-origin".into();
+    }
     response.to_bytes()
 }
 
