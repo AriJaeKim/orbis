@@ -399,14 +399,16 @@
       return loadAll({reset: true});
     });
     onSubmit(profileForm, () => {
-      const overrides = {}, pick = name => dirtyProfile.size === 0 || dirtyProfile.has(name);
-      for (const [name] of BOOL_FIELDS) if (pick(name)) overrides[name] = readTri(fieldRows[name].control);
-      for (const [name] of NUM_FIELDS) if (pick(name)) {
+      requireLoaded();
+      if (dirtyProfile.size === 0) return "No profile changes to save.";
+      const overrides = {};
+      for (const [name] of BOOL_FIELDS) if (dirtyProfile.has(name)) overrides[name] = readTri(fieldRows[name].control);
+      for (const [name] of NUM_FIELDS) if (dirtyProfile.has(name)) {
         const raw = fieldRows[name].control.value.trim();
         overrides[name] = raw === "" ? null : Number(raw);
       }
-      if (pick("auto_clear_trigger")) overrides.auto_clear_trigger = encodeTrigger(triggerSelect.value, idleInput.value.trim());
-      if (pick("custom_bookmark_md_path")) overrides.custom_bookmark_md_path = customPathInput.value.trim() || null;
+      if (dirtyProfile.has("auto_clear_trigger")) overrides.auto_clear_trigger = encodeTrigger(triggerSelect.value, idleInput.value.trim());
+      if (dirtyProfile.has("custom_bookmark_md_path")) overrides.custom_bookmark_md_path = customPathInput.value.trim() || null;
       return patchProfile(overrides, "Saved profile for ");
     });
     onSubmit(evalForm, async () => {

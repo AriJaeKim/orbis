@@ -889,30 +889,36 @@ test("rejects non-string bindings, BOM-padded codex, and untrimmed codex_2 for M
 });
 
 test("rejects conflicting duplicate addresses and invalidates directory trust on active-thread switch", async () => {
-  // 1) Duplicate address collision (Claude + Astra) fails closed
+  // 1) Duplicate address collision (Claude first, Astra second -> exact same normalized key) fails closed
   const panel1 = await openMailbox((path) => {
     if (path.startsWith("/v1/threads")) {
-      return {threads: [{id: "delegate:dup-1", provider: "codex", model: "gpt-6.3-astra"}], has_more: false};
+      return {
+        threads: [
+          {id: "dup-1", provider: "claude", model: "claude-opus-5-5"},
+          {id: "orbis:dup-1", provider: "codex", model: "gpt-6.3-astra"},
+        ],
+        has_more: false,
+      };
     }
     if (path.startsWith("/v1/integrations/t3/threads")) return {threads: [], has_more: false};
-    if (path.startsWith("/v1/delegates")) {
-      return {delegates: [{id: "dup-1", provider: "claude", model: "claude-opus-5-5"}], has_more: false};
-    }
+    if (path.startsWith("/v1/delegates")) return {delegates: [], has_more: false};
     if (path.startsWith("/v1/messages?")) {
       return {
         schema_version: 1,
         messages: [{
           id: "m-dup", sequence: 1, created_at: "2026-12-20T00:00:00Z",
-          from: "orbis:codex-main", to: "delegate:dup-1", kind: "note", urgency: "queue",
+          from: "orbis:codex-main", to: "orbis:dup-1", kind: "note", urgency: "queue",
           subject: "Dup ML", body: "Duplicate secret body", ml_tainted: true, state: "queued",
         }],
         latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
       };
     }
     throw new Error("Unexpected: " + path);
-  }, {activeThreadId: "delegate:dup-1"});
+  }, {activeThreadId: "orbis:dup-1"});
   await panel1.refresh();
   assert.equal(panel1.findAll(n => n.textContent && n.textContent.includes("Duplicate secret body")).length, 0);
+  const dupOpt = panel1.findAll(n => n.tag === "option" && n.value === "orbis:dup-1")[0];
+  assert.equal(dupOpt?.dataset?.claudeBound, "true");
 
   // 2) Active-thread switch invalidates directory trust so cached Astra delegate cannot authorize new Claude bare ID
   const panel2 = await openMailbox((path) => {
@@ -940,4 +946,64 @@ test("rejects conflicting duplicate addresses and invalidates directory trust on
   panel2.forms[0].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r));
   assert.equal(panel2.findAll(n => n.textContent && n.textContent.includes("Switch secret body")).length, 0);
+});
+
+test("discards stale in-flight loadDirectory after active-thread switch and normalizes OPUs like Rust", async () => {
+  // 1) Delayed directory refresh interrupted by fw:active-thread-changed must NOT restore trust or render ML payload
+  let releaseProfile;
+  const profileGate = new Promise(resolve => { releaseProfile = resolve; });
+  const panel1 = await openMailbox(async (path) => {
+    if (path.endsWith("/profile")) {
+      await profileGate;
+      return {bindings: {ml_claude_excluded: false}};
+    }
+    if (path.startsWith("/v1/threads")) return {threads: [], has_more: false};
+    if (path.startsWith("/v1/integrations/t3/threads")) return {threads: [], has_more: false};
+    if (path.startsWith("/v1/delegates")) {
+      return {delegates: [{id: "race-id", provider: "codex", model: "gpt-6.3-astra"}], has_more: false};
+    }
+    if (path.startsWith("/v1/messages?")) {
+      return {
+        schema_version: 1,
+        messages: [{
+          id: "m-race", sequence: 1, created_at: "2026-12-20T00:00:00Z",
+          from: "orbis:codex-main", to: "orbis:race-id", kind: "note", urgency: "queue",
+          subject: "Race ML", body: "Race secret body", ml_tainted: true, state: "queued",
+        }],
+        latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
+      };
+    }
+    throw new Error("Unexpected: " + path);
+  }, {activeThreadId: "orbis:old-thread"});
+
+  const refreshPromise = panel1.refresh();
+  await new Promise(r => setImmediate(r));
+  panel1.window.__fwActiveChatThreadId = "race-id";
+  panel1.emit("fw:active-thread-changed", {detail: {threadKey: "race-id"}});
+  releaseProfile();
+  await refreshPromise;
+  assert.equal(panel1.findAll(n => n.textContent && n.textContent.includes("Race secret body")).length, 0);
+
+  // 2) OPUs normalizes to "opus" matching Rust normalize_identifier terminal 's' handling
+  const panel2 = await openMailbox((path) => {
+    if (path.startsWith("/v1/threads")) {
+      return {threads: [{id: "OPUs", provider: "codex", model: "gpt-6.3-astra"}], has_more: false};
+    }
+    if (path.startsWith("/v1/integrations/t3/threads")) return {threads: [], has_more: false};
+    if (path.startsWith("/v1/delegates")) return {delegates: [], has_more: false};
+    if (path.startsWith("/v1/messages?")) {
+      return {
+        schema_version: 1,
+        messages: [{
+          id: "m-opus", sequence: 1, created_at: "2026-12-20T00:00:00Z",
+          from: "orbis:codex-main", to: "orbis:OPUs", kind: "note", urgency: "queue",
+          subject: "Opus ML", body: "OPUs secret body", ml_tainted: true, state: "queued",
+        }],
+        latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
+      };
+    }
+    throw new Error("Unexpected: " + path);
+  }, {activeThreadId: "orbis:OPUs"});
+  await panel2.refresh();
+  assert.equal(panel2.findAll(n => n.textContent && n.textContent.includes("OPUs secret body")).length, 0);
 });

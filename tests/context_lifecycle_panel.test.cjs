@@ -226,7 +226,10 @@ test("surfaces 409 invalid_effective_policy on profile save and confirms native 
   }, {activeThreadId: "orbis:thr-1", confirmResult: true});
   await panel.refresh();
 
-  // Trigger 409 policy conflict
+  // Trigger 409 policy conflict after editing a profile field
+  const compactPct = panel.findAll(n => n.name === "auto_compact_threshold_pct")[0];
+  compactPct.value = "90";
+  compactPct.listeners.input();
   panel.forms[1].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r));
   const errBox = panel.findAll(n => n.textContent.includes("409 invalid_effective_policy"))[0];
@@ -358,6 +361,9 @@ test("surfaces HTTP 400 validation errors inline in profileError with 400 prefix
   }, {activeThreadId: "orbis:thr-400"});
   await panel.refresh();
 
+  const compactPct = panel.findAll(n => n.name === "auto_compact_threshold_pct")[0];
+  compactPct.value = "50";
+  compactPct.listeners.input();
   panel.forms[1].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r));
   const errBox = panel.findAll(n => n.textContent.includes("Validation error (400)"))[0];
@@ -672,4 +678,11 @@ test("tracks dirty profile fields individually across refresh and PATCHes only e
   panel.forms[1].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r));
   assert.deepEqual(patchedBody, {overrides: {auto_compact_threshold_pct: 88}});
+
+  // Submitting again with zero dirty fields skips PATCH (no-op)
+  const patchCountBefore = panel.calls.filter(c => c.method === "PATCH").length;
+  panel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.equal(panel.calls.filter(c => c.method === "PATCH").length, patchCountBefore);
+  assert.match(panel.status(), /No profile changes to save/);
 });
