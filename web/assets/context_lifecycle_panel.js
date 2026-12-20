@@ -67,7 +67,7 @@
 
   function fieldWrap(labelText, control, fieldName) {
     const label = el("label", labelText);
-    if (fieldName) label.dataset = {field: fieldName};
+    if (fieldName) label.dataset.field = fieldName;
     const tag = el("span", "", "setting-desc");
     label.append(" ", tag, control);
     return {label, tag, control};
@@ -98,10 +98,11 @@
   }
 
   mount("contextLifecyclePanel", async (content, run) => {
-    const { V1_ROUTES } = await import("./generated/v1-routes.js");
     const { v1Route } = await import("./generated/v1-routes.js");
-    let current = parseThreadKey(initialThreadKey());
-    let latestProfile = null;
+    let current = parseThreadKey(initialThreadKey()), latestProfile = null, threadLoaded = false, loadSeq = 0;
+    const requireLoaded = () => {
+      if (!threadLoaded) throw new Error("Load a thread before modifying lifecycle state");
+    };
 
     // 1. Thread key bar
     const keyForm = el("form");
@@ -138,7 +139,9 @@
     fieldRows.custom_bookmark_md_path = fieldWrap("Custom bookmark .md path", customPathInput, "custom_bookmark_md_path");
     profileForm.append(fieldRows.auto_clear_trigger.label, idleInput, fieldRows.custom_bookmark_md_path.label);
 
+    const saveProfileBtn = el("button", "Save profile", "tool-btn");
     const resetBtn = button("Reset overrides", () => run(async () => {
+      requireLoaded();
       profileError.hidden = true;
       try {
         const updated = await request(v1Route("patchThreadsIdProfile", current.key), "PATCH", {overrides: null});
@@ -150,7 +153,7 @@
         throw err;
       }
     }));
-    profileForm.append(el("button", "Save profile", "tool-btn"), resetBtn);
+    profileForm.append(saveProfileBtn, resetBtn);
     profileSection.append(el("strong", "Per-Thread Policy Overrides"), profileError, profileForm);
 
     // 4. Lifecycle dry-run evaluator
@@ -184,11 +187,12 @@
     const bookmarkSummary = makeInput({tag: "textarea", placeholder: "Bookmark summary", required: true});
     const bookmarkGoals = makeInput({placeholder: "Active goals (comma-separated)"});
     const bookmarkNext = makeInput({placeholder: "Next step"});
+    const saveBookmarkBtn = el("button", "Save bookmark", "tool-btn");
     bookmarkForm.append(
       fieldWrap("Summary", bookmarkSummary).label,
       fieldWrap("Active goals", bookmarkGoals).label,
       fieldWrap("Next step", bookmarkNext).label,
-      el("button", "Save bookmark", "tool-btn"),
+      saveBookmarkBtn,
     );
 
     const clearNote = el("p", "", "setting-desc");
@@ -212,8 +216,9 @@
       await host.navigator.clipboard.writeText(text);
       return "Restore prompt copied";
     }));
+    const restoreBtn = el("button", "Restore bookmark", "tool-btn");
     copyPromptBtn.disabled = true;
-    restoreForm.append(fieldWrap("Expected SHA-256", restoreShaInput).label, el("button", "Restore bookmark", "tool-btn"), copyPromptBtn);
+    restoreForm.append(fieldWrap("Expected SHA-256", restoreShaInput).label, restoreBtn, copyPromptBtn);
     actionSection.append(
       el("strong", "Bookmark / Clear / Restore"),
       bookmarkInfo, bookmarkPreview, bookmarkForm,
@@ -225,10 +230,47 @@
 
     function surfacePolicyError(err) {
       const msg = String(err?.message || "");
-      if (msg.includes("409") || msg.includes("invalid_effective_policy")) {
+      const status = err?.status;
+      if (status === 409 || /\b409\b/.test(msg) || msg.includes("invalid_effective_policy")) {
         profileError.textContent = "Policy conflict (409 invalid_effective_policy): " + msg;
         profileError.hidden = false;
+      } else if (status === 400 || /\b400\b/.test(msg) || msg.includes("invalid_")) {
+        profileError.textContent = "Validation error (400): " + msg;
+        profileError.hidden = false;
       }
+    }
+
+    function setControlsDisabled(disabled) {
+      for (const row of Object.values(fieldRows)) row.control.disabled = disabled;
+      idleInput.disabled = disabled;
+      saveProfileBtn.disabled = resetBtn.disabled = disabled;
+      bookmarkSummary.disabled = bookmarkGoals.disabled = bookmarkNext.disabled = saveBookmarkBtn.disabled = disabled;
+      restoreShaInput.disabled = restoreBtn.disabled = disabled;
+      if (disabled) clearBtn.disabled = clearLastMsg.disabled = clearHandoff.disabled = true;
+      else updateClearAvailability();
+    }
+
+    function resetThreadState() {
+      threadLoaded = false;
+      latestProfile = null;
+      profileError.hidden = mlBadge.hidden = idleInput.hidden = copyPromptBtn.disabled = true;
+      healthSummary.textContent = "Observed context: —";
+      healthWarnings.textContent = "Warnings: none";
+      for (const [name] of BOOL_FIELDS) setTri(fieldRows[name].control, null);
+      for (const [name] of NUM_FIELDS) {
+        fieldRows[name].control.value = "";
+        fieldRows[name].control.placeholder = "inherit";
+      }
+      triggerSelect.value = idleInput.value = customPathInput.value = "";
+      for (const row of Object.values(fieldRows)) {
+        row.label.dataset.overridden = "false";
+        row.tag.textContent = "";
+      }
+      evalOutput.textContent = "No evaluation run yet.";
+      bookmarkInfo.textContent = "No bookmark loaded.";
+      bookmarkPreview.textContent = restorePromptBox.textContent = "";
+      bookmarkSummary.value = bookmarkGoals.value = bookmarkNext.value = clearLastMsg.value = clearHandoff.value = restoreShaInput.value = "";
+      setControlsDisabled(true);
     }
 
     function updateClearAvailability() {
@@ -273,7 +315,7 @@
       customPathInput.value = overrides.custom_bookmark_md_path || "";
       for (const [name, row] of Object.entries(fieldRows)) {
         const isOver = overridden.has(name);
-        row.label.dataset = {...(row.label.dataset || {}), overridden: isOver ? "true" : "false"};
+        row.label.dataset.overridden = isOver ? "true" : "false";
         row.tag.textContent = isOver ? "[overridden]" : "";
       }
     }
@@ -304,17 +346,28 @@
     }
 
     async function loadAll() {
-      profileError.hidden = true;
+      const seq = ++loadSeq;
+      const targetKey = current.key;
+      resetThreadState();
       updateClearAvailability();
-      const [profile, health, bookmark] = await Promise.all([
-        request(v1Route("getThreadsIdProfile", current.key)),
-        request(v1Route("getThreadsIdHealth", current.key)),
-        request(v1Route("getThreadsIdBookmark", current.key)),
-      ]);
-      renderProfile(profile);
-      renderHealth(health, profile);
-      renderBookmark(bookmark);
-      return "Loaded lifecycle state for " + current.key;
+      clearBtn.disabled = clearLastMsg.disabled = clearHandoff.disabled = true;
+      try {
+        const [profile, health, bookmark] = await Promise.all([
+          request(v1Route("getThreadsIdProfile", targetKey)),
+          request(v1Route("getThreadsIdHealth", targetKey)),
+          request(v1Route("getThreadsIdBookmark", targetKey)),
+        ]);
+        if (seq !== loadSeq) return "Superseded load for " + targetKey;
+        renderProfile(profile);
+        renderHealth(health, profile);
+        renderBookmark(bookmark);
+        threadLoaded = true;
+        setControlsDisabled(false);
+        return "Loaded lifecycle state for " + targetKey;
+      } catch (err) {
+        if (seq === loadSeq) resetThreadState();
+        throw err;
+      }
     }
 
     keyForm.addEventListener("submit", event => {
@@ -329,6 +382,7 @@
     profileForm.addEventListener("submit", event => {
       event.preventDefault();
       run(async () => {
+        requireLoaded();
         profileError.hidden = true;
         const overrides = {};
         for (const [name] of BOOL_FIELDS) overrides[name] = readTri(fieldRows[name].control);
@@ -384,6 +438,7 @@
     bookmarkForm.addEventListener("submit", event => {
       event.preventDefault();
       run(async () => {
+        requireLoaded();
         const summary = bookmarkSummary.value.trim();
         if (!summary) throw new Error("Bookmark summary is required");
         const saved = await request(v1Route("postThreadsIdBookmark", current.key), "POST", {
@@ -401,6 +456,7 @@
     clearForm.addEventListener("submit", event => {
       event.preventDefault();
       run(async () => {
+        requireLoaded();
         if (current.kind !== "orbis" || !current.nativeId) {
           throw new Error("Clear is only available for native orbis:* threads");
         }
@@ -421,6 +477,7 @@
     restoreForm.addEventListener("submit", event => {
       event.preventDefault();
       run(async () => {
+        requireLoaded();
         const expectedSha = restoreShaInput.value.trim();
         const bundle = await request(v1Route("postThreadsIdRestore", current.key), "POST",
           expectedSha ? {expected_sha256: expectedSha} : {});
@@ -431,7 +488,7 @@
       });
     });
 
-    void V1_ROUTES;
+    setControlsDisabled(true);
     return loadAll;
   });
 })(window);

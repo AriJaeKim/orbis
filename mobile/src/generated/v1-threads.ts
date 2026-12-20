@@ -31,6 +31,10 @@ export type BookmarkRestoreState = {
 };
 export type BookmarkSaveSource = "manual" | "external_hook";
 export type BookmarkSource = "manual" | "auto_compact" | "auto_clear" | "pre_failover" | "external_hook";
+export type ClearThreadBody = {
+  expected_last_message_id: string;
+  handoff_summary: string;
+};
 export type DependencyKind = "child_delegate" | "runtime_request" | "pr_watch";
 export type DependencyStatus = "pending" | "delivered" | "consumed" | "cancelled" | "lost";
 export type SettlementState = "settled" | "waiting_for_dependencies" | "waiting_for_input";
@@ -259,6 +263,10 @@ export type ThreadBookmarkSaveResponse = {
   paths: BookmarkPaths;
   schema_version: number;
   thread_key: string;
+};
+export type ThreadClearResponse = {
+  schema_version: number;
+  thread: ThreadRecord;
 };
 export type ThreadInterruptRequest = {
   expected_prompt_id?: string;

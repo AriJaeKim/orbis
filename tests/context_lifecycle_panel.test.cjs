@@ -9,9 +9,10 @@ const html = fs.readFileSync("web/index.html", "utf8");
 const generatedRoutes = fs.readFileSync("web/assets/generated/v1-routes.js", "utf8");
 
 function makeNode(tag, text) {
+  const _dataset = {};
   const self = {
     tag, textContent: text ?? "", value: "", checked: false, disabled: false, hidden: false,
-    name: "", placeholder: "", dataset: {}, children: [], listeners: {}, parent: null,
+    name: "", placeholder: "", children: [], listeners: {}, parent: null,
     append(...items) {
       for (const item of items) {
         if (typeof item === "string") continue;
@@ -25,6 +26,7 @@ function makeNode(tag, text) {
     },
     addEventListener(type, handler) { self.listeners[type] = handler; },
   };
+  Object.defineProperty(self, "dataset", { get() { return _dataset; }, enumerable: true });
   return self;
 }
 
@@ -262,4 +264,80 @@ test("supports resetting overrides, saving manual bookmark, and canceling native
   await new Promise(r => setImmediate(r));
   assert.equal(panel.status(), "Clear canceled");
   assert.equal(panel.calls.some(c => c.path.endsWith("/clear")), false);
+});
+
+test("makeNode enforces read-only dataset getter matching browser DOM", () => {
+  const node = makeNode("label", "Field");
+  assert.throws(() => { node.dataset = {field: "x"}; }, TypeError);
+  node.dataset.field = "x";
+  assert.equal(node.dataset.field, "x");
+});
+
+test("clears restore prompt and disables mutation controls on thread switch and failed load", async () => {
+  let failThread = false;
+  const panel = await openPanel((path, method) => {
+    if (failThread && path.includes("thr-broken")) throw new Error("HTTP 500 · daemon_error");
+    if (path.endsWith("/profile")) return baseProfile(path.includes("thr-2") ? "orbis:thr-2" : "orbis:thr-1");
+    if (path.endsWith("/health")) return baseHealth(path.includes("thr-2") ? "orbis:thr-2" : "orbis:thr-1", {pct: 35});
+    if (path.endsWith("/bookmark")) return baseBookmark(path.includes("thr-2") ? "orbis:thr-2" : "orbis:thr-1", "sha-ok");
+    if (path.endsWith("/restore") && method === "POST") return {restore_prompt: "SECRET THREAD 1 RESTORE PROMPT"};
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "orbis:thr-1"});
+  await panel.refresh();
+
+  // Populate restore prompt for thr-1
+  panel.forms[5].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  const copyBtn = panel.findAll(n => n.textContent === "Copy restore prompt")[0];
+  const restorePre = panel.findAll(n => n.tag === "pre" && n.textContent.includes("SECRET THREAD 1"))[0];
+  assert.ok(restorePre);
+  assert.equal(copyBtn.disabled, false);
+
+  // Switch to a thread whose load fails -> stale prompt cleared and mutation controls disabled
+  failThread = true;
+  const keyInput = panel.findAll(n => n.name === "thread_key")[0];
+  keyInput.value = "orbis:thr-broken";
+  panel.forms[0].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.equal(restorePre.textContent, "");
+  assert.equal(copyBtn.disabled, true);
+  for (const label of ["Save profile", "Reset overrides", "Save bookmark", "Clear native thread", "Restore bookmark"]) {
+    const btn = panel.findAll(n => n.textContent === label)[0];
+    assert.equal(btn.disabled, true, label + " should be disabled after failed load");
+  }
+  const patchCountBefore = panel.calls.filter(c => c.method === "PATCH").length;
+  panel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.equal(panel.calls.filter(c => c.method === "PATCH").length, patchCountBefore);
+
+  // Switch to thr-2 which loads -> mutation controls re-enabled, old restore prompt stays cleared
+  keyInput.value = "orbis:thr-2";
+  panel.forms[0].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.equal(restorePre.textContent, "");
+  assert.equal(copyBtn.disabled, true);
+  for (const label of ["Save profile", "Reset overrides", "Save bookmark", "Clear native thread", "Restore bookmark"]) {
+    const btn = panel.findAll(n => n.textContent === label)[0];
+    assert.equal(btn.disabled, false, label + " should re-enable after successful load");
+  }
+});
+
+test("surfaces HTTP 400 validation errors inline in profileError with 400 prefix", async () => {
+  const panel = await openPanel((path, method) => {
+    if (path.endsWith("/profile") && method === "GET") return baseProfile("orbis:thr-400");
+    if (path.endsWith("/profile") && method === "PATCH") {
+      throw new Error("HTTP 400 · compact_rearm_pct must be less than auto_compact_threshold_pct");
+    }
+    if (path.endsWith("/health")) return baseHealth("orbis:thr-400", {pct: 50});
+    if (path.endsWith("/bookmark")) return baseBookmark("orbis:thr-400");
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "orbis:thr-400"});
+  await panel.refresh();
+
+  panel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  const errBox = panel.findAll(n => n.textContent.includes("Validation error (400)"))[0];
+  assert.ok(errBox && errBox.hidden === false);
+  assert.match(errBox.textContent, /compact_rearm_pct/);
+  assert.doesNotMatch(errBox.textContent, /409/);
 });

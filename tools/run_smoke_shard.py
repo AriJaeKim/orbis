@@ -16,6 +16,7 @@ NATIVE = (
     "test_contract_openapi.py",        # cargo run --example openapi
     "e2e/test_daemon_seams.py",        # fw-daemon
     "test_release_license.py",         # fleet-watch
+    "e2e/test_lifecycle_mailbox_e2e.py",  # fw-daemon
 )
 
 # Explicit inventory so a new module cannot silently skip native assertions.

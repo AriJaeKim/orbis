@@ -329,10 +329,6 @@ export type ThreadClearEvent = {
   cleared_count: number;
   handoff_message_id: string;
 };
-export type ThreadClearResponse = {
-  schema_version: number;
-  thread: ThreadRecord;
-};
 export type ThreadDeleted = {
   ok: boolean;
   schema_version: number;
