@@ -267,7 +267,8 @@ pub(super) fn serve_web_ui_index_response(
     const WEB_UI_CSP: &str = concat!(
         "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; ",
         "img-src 'self' data: blob: https:; media-src 'self' blob:; font-src 'self' data:; ",
-        "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+        "connect-src 'self' https://*:*/v1/health http://localhost:*/v1/health ",
+        "http://127.0.0.1:*/v1/health; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
     );
     let csp = WEB_UI_CSP;
     let session_cookie = token.filter(|t| t.issues_browser_bearer()).map(|tok| {

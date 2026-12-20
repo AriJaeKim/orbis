@@ -1,29 +1,21 @@
 """Generate the Orbis feature catalog from public source declarations."""
 from collections import defaultdict
 from pathlib import Path
-import re
-import sys
-
-# Isolated script execution (-I) omits the repository from sys.path.
+import re, sys
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import feature_reality, generate_architecture_map as atlas
-
-ROOT = atlas.ROOT
-OUTPUT = ROOT / "docs/FEATURE_CATALOG.md"
-DAEMON = atlas.CRATES / "fw-daemon/src"
-DESKTOP = ROOT / "desktop/src"
+ROOT, OUTPUT = atlas.ROOT, atlas.ROOT / "docs/FEATURE_CATALOG.md"
+DAEMON, DESKTOP = atlas.CRATES / "fw-daemon/src", atlas.ROOT / "desktop/src"
 codes, table = atlas.codes, atlas.table
 
-# Editorial groupings only. Each row needs matching dispatch entries. More
-# specific prefixes win, including when the general group comes first.
 PLATFORM = "Core Platform & Control Plane"
 ROUTING = "Multi-Agent Orchestration & Routing"
 ECONOMICS = "Token Economics, Meters & Pacing"
 KNOWLEDGE = "RAG, Knowledge & Memory"
 GOVERNANCE = "Governance, Safety & Review"
 
-DOMAINS = {
+DOMAINS = {  # Specific prefixes win regardless of order.
     PLATFORM: {
         "Authentication & sessions": "auth devices",
         "Tailscale & Serve proxy": "tailscale",
@@ -136,6 +128,9 @@ def evidence(settings, tools):
         )
     peer_wiring = (
         ("web/index.html", "/assets/peer_nodes.js"),
+        ("web/assets/peer_failover.js", "await healthy(target)"),
+        ("rust/crates/fw-daemon/src/runtime/daemon_loop.rs", "server.announce_shutdown()"),
+        ("android/fw-app/src/com/fleetwatch/app/MainActivity.java", "history.firstHealthy("),
         ("web/assets/peer_nodes.js", "V1_ROUTES.postPeers"),
         ("web/assets/peer_nodes.js", "V1_ROUTES.postDelegates"),
         ("web/assets/peer_nodes.js", "V1_ROUTES.getDelegates"),
@@ -149,7 +144,7 @@ def evidence(settings, tools):
         ("rust/crates/fw-daemon/src/http/session_routes.rs", "extend_delegates("),
     )
     peer_status = "Live & Wired" if all(
-        token in atlas.read(ROOT / path) for path, token in peer_wiring
+        t in atlas.read(ROOT / p) for p, t in peer_wiring
     ) else "Partially Wired / Drifted"
     details[ROUTING].append(
         f"**Peer computers** \u00b7 {peer_status}. Open Parallel Work Lanes, then Peer computers. "
@@ -158,7 +153,8 @@ def evidence(settings, tools):
         "GET /v1/peers reports capacity and worker metadata. POST /v1/delegates with target_node "
         "set to auto and permission_mode set to read_only can place portable tasks from project-free threads. "
         "Full Fleet with mesh preference also supports implicit auto placement. "
-        "Choose shared projects on the receiver. Hand off a read-only task or view a worker result on its peer card. See [peer setup](PEER_NODES.md)."
+        "Choose shared projects on the receiver. Send read-only tasks or view results on its peer card. "
+        "On disconnect, web and Android try saved peers. Use the banner to switch back. See [peer setup](PEER_NODES.md)."
     )
     receipt_wiring = (
         ("http/session_routes.rs", "store.append_tool_output"),

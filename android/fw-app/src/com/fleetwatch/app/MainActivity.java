@@ -79,6 +79,9 @@ public final class MainActivity extends Activity {
     private static final String PREFS = "fw_app_prefs";
     private static final String KEY_URL = "server_url";
     private static final String KEY_PREVIOUS = "previous_server_url";
+    private static final String KEY_PRIMARY = "failover_primary";
+    private static final int HEALTH_TIMEOUT_MS = 3000;
+    private static final int HEALTH_INTERVAL_MS = 15000;
     private static final String KEY_RECENT = "recent_server_urls";
     private static final String PREF_PIP_ENABLED = "pip_enabled";
     private static final boolean DEFAULT_PIP_ENABLED = false;
@@ -139,6 +142,17 @@ public final class MainActivity extends Activity {
     private boolean pendingBubbleSettings;
     private View errorOverlay;
     private TextView errorTitle;
+    private LinearLayout failoverBanner;
+    private TextView failoverLabel;
+    private final java.util.concurrent.ExecutorService healthWorker =
+            Executors.newSingleThreadExecutor(task -> new Thread(task, "orbis-health"));
+    private final Handler healthHandler = new Handler(Looper.getMainLooper());
+    private final Runnable healthTick = new Runnable() {
+        @Override public void run() {
+            probeServers(false, false);
+            healthHandler.postDelayed(this, HEALTH_INTERVAL_MS);
+        }
+    };
     private View progress;
     private long lastBackMs = -1;
     private ConnectivityManager connectivity;
@@ -184,9 +198,33 @@ public final class MainActivity extends Activity {
         webView = new WebView(this);
         webView.setBackgroundColor(CANVAS_BG_COLOR);
         configureWebView(webView);
-        root.addView(webView, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT));
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        failoverBanner = new LinearLayout(this);
+        failoverBanner.setBackgroundColor(CARD_BG_COLOR);
+        failoverBanner.setGravity(Gravity.CENTER_VERTICAL);
+        failoverLabel = cardText("", BODY_TEXT_SP, ACCENT);
+        failoverLabel.setMinHeight(dp(ACTION_MIN_HEIGHT_DP));
+        failoverLabel.setGravity(Gravity.CENTER);
+        failoverLabel.setOnClickListener(v -> probeServers(true, false));
+        failoverBanner.addView(failoverLabel, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        android.widget.Button dismiss = new android.widget.Button(this);
+        dismiss.setText("× Dismiss");
+        dismiss.setContentDescription("Dismiss and stay on this server");
+        dismiss.setMinHeight(dp(ACTION_MIN_HEIGHT_DP));
+        dismiss.setOnClickListener(v -> {
+            connectionState.cancelProbe();
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove(KEY_PRIMARY).apply();
+            showFailoverBanner();
+        });
+        failoverBanner.addView(dismiss);
+        content.addView(failoverBanner, LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        content.addView(webView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+        root.addView(content);
+        showFailoverBanner();
 
         errorOverlay = buildErrorOverlay();
         errorOverlay.setVisibility(View.GONE);
@@ -263,6 +301,7 @@ public final class MainActivity extends Activity {
 
     private void configureWebView(WebView view) {
         WebSettings settings = view.getSettings();
+        settings.setUserAgentString(settings.getUserAgentString() + " OrbisNativeFailover");
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
@@ -289,6 +328,15 @@ public final class MainActivity extends Activity {
 
             @Override
             public boolean onJsPrompt(WebView web, String url, String message, String value, JsPromptResult result) {
+                if ("FleetWatchAndroid.failover".equals(message)) {
+                    String saved = savedUrl(MainActivity.this);
+                    boolean allowed = !isFinishing() && !isDestroyed() && web == webView
+                            && PhoneSettingsBridge.isAllowed(saved, url, web.getUrl(),
+                                    !isCleartextUrl(saved) || hasActiveVpnTransport(MainActivity.this));
+                    result.confirm(Boolean.toString(allowed));
+                    if (allowed) probeServers(false, "drain".equals(value));
+                    return true;
+                }
                 if (message != null && message.startsWith(PhoneSettingsBridge.PREFIX)) {
                     runOnUiThread(() -> {
                         String server = savedUrl(MainActivity.this);
@@ -445,6 +493,11 @@ public final class MainActivity extends Activity {
             public void onReceivedError(WebView v, WebResourceRequest request, WebResourceError error) {
                 if (request != null && request.isForMainFrame()) {
                     if (certificateFailure) return;
+                    if (error != null && ConnectionStateDecider.transportFailure(error.getErrorCode())
+                            && ApkUpdateVerifier.isSameOrigin(
+                                    savedUrl(MainActivity.this), request.getUrl().toString())) {
+                        probeServers(false, false);
+                    }
                     showOfflineError(error != null ? error.getErrorCode() : 0, false,
                             request.getUrl(), error != null ? error.getDescription() : "Connection failed");
                 }
@@ -454,6 +507,8 @@ public final class MainActivity extends Activity {
             public void onReceivedHttpError(WebView v, WebResourceRequest request, WebResourceResponse response) {
                 if (!request.isForMainFrame()) return;
                 int status = response.getStatusCode();
+                if (status >= 500 && ApkUpdateVerifier.isSameOrigin(
+                        savedUrl(MainActivity.this), request.getUrl().toString())) probeServers(false, false);
                 if (status >= HttpURLConnection.HTTP_BAD_REQUEST) {
                     showOfflineError(ConnectionStateDecider.ERROR_CONNECT, false,
                             request.getUrl(), "HTTP " + status);
@@ -468,6 +523,7 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 certificateFailure = true;
+                connectionState.cancelProbe();
                 showOfflineError(ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE, true);
             }
         });
@@ -1278,7 +1334,99 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private String primaryServer() {
+        String url = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_PRIMARY, "");
+        return isValidUrl(url) ? url : "";
+    }
+
+    private void showFailoverBanner() {
+        String primary = primaryServer();
+        failoverBanner.setVisibility(primary.isEmpty() ? View.GONE : View.VISIBLE);
+        if (primary.isEmpty()) return;
+        failoverLabel.setText("Switched to " + Uri.parse(savedUrl(this)).getAuthority()
+                + "   Switch back to " + Uri.parse(primary).getAuthority());
+    }
+
+    private boolean transportAllowed(String url) {
+        return !isCleartextUrl(url) || hasActiveVpnTransport(this);
+    }
+
+    private boolean healthy(String url) throws IOException {
+        if (!transportAllowed(url)) return false;
+        URL endpoint = URI.create(url).resolve("/v1/health").toURL();
+        HttpURLConnection request = (HttpURLConnection) endpoint.openConnection();
+        try {
+            request.setInstanceFollowRedirects(false);
+            request.setConnectTimeout(HEALTH_TIMEOUT_MS);
+            request.setReadTimeout(HEALTH_TIMEOUT_MS);
+            request.setUseCaches(false);
+            int code = request.getResponseCode();
+            if (code == HttpURLConnection.HTTP_UNAUTHORIZED || code == HttpURLConnection.HTTP_FORBIDDEN) {
+                throw new SecurityException("Health check requires authorization");
+            }
+            return code == HttpURLConnection.HTTP_OK;
+        } finally {
+            request.disconnect();
+        }
+    }
+
+    private boolean reachablePeer(String url) {
+        try {
+            return healthy(url);
+        } catch (IOException | RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    private void probeServers(boolean switchBack, boolean disconnected) {
+        ServerHistory history = serverHistory();
+        String primary = primaryServer();
+        if (history.current.isEmpty() || isDestroyed() || isFinishing()
+                || (switchBack ? primary.isEmpty() : certificateFailure || history.recent.isEmpty())) return;
+        if (!switchBack) {
+            history.recent.removeIf(url -> !connectionState.canFailOverTo(url));
+            if (history.recent.isEmpty()) return;
+        }
+        if (switchBack || disconnected) connectionState.cancelProbe();
+        long generation = connectionState.beginProbe();
+        if (generation < 0) return;
+        healthWorker.execute(() -> {
+            if (!connectionState.isCurrentProbe(generation)) return;
+            String target = "";
+            if (switchBack) {
+                if (reachablePeer(primary)) target = primary;
+            } else if (disconnected || primaryOffline(history.current)) {
+                target = history.firstHealthy(url ->
+                        connectionState.isCurrentProbe(generation) && reachablePeer(url));
+            }
+            String selected = target;
+            runOnUiThread(() -> {
+                if (!connectionState.finishProbe(generation) || isFinishing() || isDestroyed()
+                        || !history.current.equals(savedUrl(this))) return;
+                if (selected.isEmpty() || !transportAllowed(selected)) {
+                    if (switchBack) Toast.makeText(this, "Primary still offline", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (!switchBack) connectionState.recordFailover(history.current);
+                String original = primary.isEmpty() ? history.current : primary;
+                persistServer(selected, ApkUpdateVerifier.isSameOrigin(original, selected) ? "" : original);
+                loadSavedUrl();
+            });
+        });
+    }
+
+    private boolean primaryOffline(String server) {
+        try {
+            return !healthy(server);
+        } catch (javax.net.ssl.SSLException | RuntimeException unsafe) {
+            return false;
+        } catch (IOException offline) {
+            return true;
+        }
+    }
+
     private void loadSavedUrl() {
+        connectionState.cancelProbe();
         String saved = savedUrl(this);
         if (saved.isEmpty()) {
             showOfflineError(0, false);
@@ -1334,6 +1482,11 @@ public final class MainActivity extends Activity {
     }
 
     private void persistServer(String candidate) {
+        persistServer(candidate, "");
+    }
+
+    private void persistServer(String candidate, String primary) {
+        connectionState.cancelProbe();
         ServerHistory history = serverHistory().switchTo(candidate);
         if (messageBubblesEnabled(this) && !history.current.equals(savedUrl(this))) {
             MessageBubbles.clear(this);
@@ -1342,7 +1495,9 @@ public final class MainActivity extends Activity {
                 .putString(KEY_URL, history.current)
                 .putString(KEY_PREVIOUS, history.previous())
                 .putString(KEY_RECENT, history.encode())
+                .putString(KEY_PRIMARY, primary)
                 .apply();
+        showFailoverBanner();
     }
 
     private void showUrlDialog() {
@@ -1449,6 +1604,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        healthHandler.post(healthTick);
         updatePictureInPictureParams();
     }
 
@@ -1456,6 +1612,8 @@ public final class MainActivity extends Activity {
     protected void onPause() {
         lastBackMs = -1;
         COOKIE_WRITES.execute(CookieManager.getInstance()::flush);
+        healthHandler.removeCallbacks(healthTick);
+        connectionState.cancelProbe();
         super.onPause();
     }
 
@@ -1472,6 +1630,8 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        connectionState.cancelProbe();
+        healthWorker.shutdownNow();
         clearPendingAudioPermissionRequest();
         voiceRecognitionInFlight = false;
         if (pendingFileChooserCallback != null) {

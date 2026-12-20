@@ -53,8 +53,18 @@
       if (closed) return;
       source = new EventSource(options.url);
       source.addEventListener(EVENT_NAME, onEvent);
+      source.addEventListener("daemon_draining", message => {
+        if (closed) return;
+        try {
+          const event = JSON.parse(message.data);
+          if (event?.type === "daemon_draining" && Array.isArray(event.peers)) {
+            root.fwPairing?.failover?.drain(event.peers);
+          }
+        } catch (_) {}
+      });
       source.onopen = () => { retryMs = RETRY_MIN_MS; };
       source.onerror = () => {
+        if (!closed) root.fwPairing?.failover?.check();
         // The browser retries transient drops itself. A closed source (auth
         // failure, subscriber cap) needs a new connection, with backoff.
         if (closed || source.readyState !== EventSource.CLOSED) return;

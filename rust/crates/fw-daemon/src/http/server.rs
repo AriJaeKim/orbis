@@ -500,6 +500,24 @@ impl LoopbackServer {
 }
 
 impl LoopbackServer {
+    pub(crate) fn announce_shutdown(&self) {
+        if self.events.subscriber_count() == 0 {
+            return;
+        }
+        let peers = self.workload_balancer.as_ref()
+            .map(|balancer| balancer.failover_origins())
+            .unwrap_or_default();
+        self.events.publish(crate::sse::LiveEvent::DaemonDraining {
+            reason: "shutdown".into(),
+            peers,
+        });
+        // Dispatch drop raises the hard stop flag. Let writers flush and unsubscribe first.
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while self.events.subscriber_count() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     pub(super) fn signal_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.events.notify_all();

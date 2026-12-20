@@ -114,6 +114,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/connect_guide.js"),
     ),
     (
+        "peer_failover.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/peer_failover.js"),
+    ),
+    (
         "connect_onboarding.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/connect_onboarding.js"),

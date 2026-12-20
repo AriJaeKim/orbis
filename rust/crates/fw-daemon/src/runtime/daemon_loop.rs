@@ -752,6 +752,9 @@ where
             Duration::from_millis(20).min(next.saturating_duration_since(Instant::now())),
         );
     }
+    if let Some(server) = &http {
+        server.announce_shutdown();
+    }
     drop(coach_worker);
     drop(dispatch);
     if let Some(worker) = colab_keepwarm.as_mut() {

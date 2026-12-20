@@ -402,6 +402,18 @@ impl WorkloadBalancer {
         }
     }
 
+    /// Project only configured names and ports. No discovery, refresh or session serialization.
+    pub(crate) fn failover_origins(&self) -> Vec<String> {
+        let policy = self.policy().unwrap_or_default();
+        let cache = self.cache();
+        let links = cache.links.iter().map(|(name, link)| (name, &link.config));
+        links.chain(policy.peers.iter().filter(|(name, _)| !cache.links.contains_key(*name)))
+            .filter(|(name, config)| valid_host(name) && config.port != 0)
+            .take(8)
+            .map(|(name, config)| format!("https://{name}:{}", config.port))
+            .collect()
+    }
+
     pub(crate) fn linked(&self) -> bool {
         !self.cache().links.is_empty()
     }
