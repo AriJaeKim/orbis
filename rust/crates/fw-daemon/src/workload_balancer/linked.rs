@@ -434,6 +434,13 @@ impl WorkloadBalancer {
         !self.cache().links.is_empty()
     }
 
+    pub(crate) fn transfer_link(&self, name: &str, healthy: bool) -> Option<PeerEndpoint> {
+        let cache = self.cache();
+        if healthy { cache.fresh(name)?; }
+        cache.links.get(name).filter(|e| e.session.is_some()
+            && crate::live_routes::is_tailscale_cgnat_ipv4(&e.ip)).cloned()
+    }
+
     pub(crate) fn refresh_links(&self) {
         let endpoints = self
             .cache()

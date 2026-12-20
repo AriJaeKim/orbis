@@ -16125,6 +16125,38 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       <!-- LIVE WORK PANELS: INDEPENDENT OPEN PRs, CORE GATE QUEUE, AND BACKLOG -->
       <div class="stack overview-live-work-stack" id="overviewLiveWorkStack">
 
+        <template id="peerPairingTemplate"><div class="setting-group-label">Peer Nodes</div>
+      <p>Share only with a trusted sender. Each code works once for five minutes and replaces the previous code.</p>
+      <button class="mini-btn" type="button">Generate pairing code</button>
+      <output class="mono" style="overflow-wrap:anywhere"></output></template>
+        <template id="peerNodesTemplate">
+    <summary class="panel-title">Peer computers</summary>
+    <p>Use a code from the other computer’s Settings → Peer Nodes or its Orbis login. Link from both computers for two-way access.
+    Encrypted links survive restarts until sign-out, unlink or expiry. Only share work with trusted computers.</p>
+    <form class="stack" autocomplete="off">
+      <label>Peer HTTPS address <input name="url" type="url" placeholder="https://worker.example.net:8444" required></label>
+      <label>Pairing code <input name="pairing_code" type="password" autocomplete="off" maxlength="32"></label>
+      <label>Orbis username <input name="username" autocomplete="off"></label>
+      <label>Orbis password <input name="password" type="password" autocomplete="new-password"></label>
+      <div><button class="mini-btn is-accent" type="submit">Link computer</button></div>
+    </form>
+    <p role="status"></p>
+    <div class="stack" data-linked></div>
+    <details><summary>Allow incoming read-only work</summary>
+      <p>Choose the providers this computer offers. Full Fleet with mesh preference can send portable read-only tasks automatically.</p>
+      <form class="stack" data-share>
+        <label><input type="checkbox" value="codex"> Codex</label>
+        <label><input type="checkbox" value="claude"> Claude</label>
+        <label><input type="checkbox" value="agy"> Gemini</label>
+        <button class="mini-btn" type="submit" disabled>Save providers</button>
+      </form>
+      <form class="stack" data-projects>
+        <p>Share selected project names and repository tags with signed-in peers. They can send read-only tasks to these projects.</p>
+        <div data-options></div>
+        <button class="mini-btn" type="submit" disabled>Save shared projects</button>
+      </form>
+    </details>
+    <pre data-output hidden aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></template>
         <script defer src="/assets/peer_nodes.js"></script>
         <div class="panel" id="overviewParallelLanesPanel" data-overview-block="parallelLanes" data-min-id="overview-parallel-lanes">
           <div class="panel-head">

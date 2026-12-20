@@ -633,7 +633,7 @@ impl LoopbackServer {
                 }
                 return;
             }
-            if (res == Resource::Peers && head.method == "POST" && head.query.is_none())
+            if (res == Resource::Peers && head.method == "POST" && (head.query.is_none() || peers::local_transfer(&head)))
                 || matches!(res, Resource::Delegate(id) if id.contains(':') && self.token.is_some() && sessions.is_some()) {
                 self.serve_peer_change(&mut stream, conn_slot, raw);
                 return;

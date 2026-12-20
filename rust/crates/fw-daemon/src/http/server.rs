@@ -334,6 +334,9 @@ impl LoopbackServer {
     }
     /// Configure live/RAG/provider-test backends for `/v1/live`, `/v1/providers/test`, and `/v1/rag/*`.
     pub fn with_live_services(mut self, services: crate::live_routes::LiveServices) -> Self {
+        if self.token.is_some() && let Some(b) = &self.workload_balancer {
+            crate::t3_handoff::start(Arc::downgrade(b), services.clone());
+        }
         self.live_services = Some(services);
         self
     }
@@ -509,6 +512,9 @@ impl LoopbackServer {
 
 impl LoopbackServer {
     pub(crate) fn announce_shutdown(&self) {
+        if self.token.is_some() && let (Some(live), Some(b)) = (&self.live_services, &self.workload_balancer) {
+            crate::t3_handoff::shutdown(live,b);
+        }
         if self.events.subscriber_count() == 0 {
             return;
         }

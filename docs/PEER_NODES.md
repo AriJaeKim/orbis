@@ -99,3 +99,28 @@ Choose **View result** for a worker on its peer card or use
 session. Direct lookup also works for older workers. Each summary, receipt summary and
 optional delegate log is filtered and limited to 8 KiB. Logs require capture on the
 receiver. Numeric exit codes are unknown when the runner only records terminal state.
+
+## Transfer a T3 thread
+
+Link both computers on the tailnet and enable service sharing. In **Peer computers > T3 threads**,
+select a local thread and choose **Mirror to**. This shares its title, sanitized last completed
+assistant message, Git origin, branch and commit with the selected computer. It does not copy
+files, unsaved work or the full transcript. Ensure the destination checkout is ready.
+
+Choose **Stop and transfer** to interrupt and archive the source. For unattended work, enable
+transfer on shutdown on the source and automatic resume on the standby. Both default to off.
+The standby checks every 15 seconds. For manual work, choose **Resume in T3 here** after release.
+If multiple local projects match, enter the local T3 project ID before resuming.
+T3 starts a new approval-required thread with the checkpoint. The original stays archived.
+The transfer link opens the new thread in the destination dashboard.
+
+A dropped connection alone cannot prove that T3 stopped. An offline source without a confirmed
+release stays blocked. Reconnect it and finish the transfer. A lost launch response pins the
+local project and request ID for a manual retry. Never manually restart the archived source.
+
+The local GET peers response includes discovery and checkpoint state. The existing POST peers
+route accepts local scopes t3_mirror, t3_auto, t3_drain and t3_resume with source_node,
+source_thread_id and the displayed epoch (zero for a new mirror). Supply standby for a mirror,
+auto_failover for a toggle or project_id to select an explicit local project when the origin
+has no unique match. Only reciprocal peer sessions can push t3_checkpoints. A peer cannot
+enable auto-resume or initiate a launch.

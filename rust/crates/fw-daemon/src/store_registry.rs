@@ -57,6 +57,8 @@ pub const STORES: &[StoreSpec] = &[
     store!("completion_lock", "completion-outbox.lock", LockOrLog, "wake_inbox::durable", None),
     store!("completion_outbox", "completion-outbox.json", CanonicalJson, "wake_inbox::durable", None),
     store!("t3_appointment_intent", "t3-appointment.pending.json", LockOrLog, "http::thread_ownership", None),
+    store!("t3_handoff", "t3-handoff-checkpoints.json", CanonicalJson, "t3_handoff", None),
+    store!("t3_handoff_lock", "t3-handoff-checkpoints.lock", LockOrLog, "t3_handoff", None),
     store!("t3_thread_links", "t3-thread-links.json", CanonicalJson, "http::thread_ownership", None),
     store!("t3_thread_history", "t3-history-*.json", CanonicalJson, "http::thread_ownership", None),
     store!("t3_thread_images", "t3-images-*.bin", StagedMedia, "http::thread_ownership", None),

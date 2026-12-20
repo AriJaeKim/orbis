@@ -19,6 +19,7 @@ use std::{
 pub(crate) mod history;
 mod journal;
 mod mcp;
+pub(crate) mod transfer;
 pub(crate) use history::{Target, attachment_id};
 
 pub(crate) const MAX_BODY: usize = 64 * 1024;
@@ -290,6 +291,10 @@ pub(crate) fn respond(
     }
     if head.method != "POST" {
         return request.read(&db).unwrap_or_else(|_| error(503, "t3_state_unavailable"));
+    }
+    if let (Some(id), Some(root)) = (id, live.and_then(|s| s.daemon_dir.as_deref()))
+        && !crate::t3_handoff::send_allowed(root, id) {
+        return error(409, "t3_thread_transferred");
     }
     let push: Push = match parse_json_body_with_limit(head.body, MAX_BODY) {
         Ok(p) => p,

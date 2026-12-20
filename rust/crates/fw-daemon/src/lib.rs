@@ -50,6 +50,7 @@ pub mod harness_api;
 pub mod handoff_budget;
 mod portable_handoff;
 mod t3_chat;
+mod t3_handoff;
 pub mod hook_timers;
 pub mod idle_compaction;
 pub mod host;

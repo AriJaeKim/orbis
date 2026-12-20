@@ -570,6 +570,10 @@ mod tests {
         assert!(!allowed("GET","/v1/peers?scope=lease_handoff"));
         assert!(!allowed("POST","/v1/peers?scope=lease"));
         assert!(allowed("GET","/v1/peers?scope=projects"));
+        assert!(allowed("POST","/v1/peers?scope=t3_checkpoints"));
+        for scope in ["t3_resume","t3_auto","t3_mirror","t3_drain","t3_checkpoints&x=1"] {
+            assert!(!allowed("POST",&format!("/v1/peers?scope={scope}")));
+        }
         assert!(allowed("GET","/v1/peers?scope=result&id=one"));
         assert!(!allowed("GET","/v1/peers?scope=result&id=one&id=two"));
         assert!(!allowed("POST","/v1/peers?scope=projects"));
