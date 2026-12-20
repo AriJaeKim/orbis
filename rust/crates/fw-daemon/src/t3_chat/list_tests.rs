@@ -209,3 +209,15 @@ fn transfer_discovers_top_level_t3_threads_and_matches_the_local_origin() {
     assert_eq!(transfer::project(root,"https://git.example/team/other",Some("p")).as_deref(),Some("p"));
     assert!(transfer::project(root,&cp.repo_remote_url,Some("missing")).is_none());
 }
+
+#[test]
+fn t3_handoff_deleted_source_is_stopped_but_missing_is_unknown() {
+    let temp = crate::storage::tests::TempDir::new("t3-deleted");
+    let db = list_fixture();
+    db.execute("UPDATE orchestration_v2_projection_threads SET archived_at=1,deleted_at=2", []).unwrap();
+    db.execute("VACUUM INTO ?1", [temp.path().join("statev2.sqlite").to_str().unwrap()]).unwrap();
+    let mut live = LiveServices::new();
+    live.bridge_userdata = Some(temp.path().into());
+    assert_eq!(transfer::stop(&live, "mcp:launch:2"), Some(()));
+    assert_eq!(transfer::stop(&live, "absent"), None);
+}

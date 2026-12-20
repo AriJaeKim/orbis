@@ -70,7 +70,8 @@ pub(super) fn scoped(
     scoped.browser = Browser::Denied;
     if let Some(id) = peer_id(head)
         && head.path == "/v1/peers" && head.cookie.is_none() && head.origin.is_none()
-        && super::peers::peer_scope(head)
+        // Authenticate these sessions so preflight can explicitly deny local actions (403).
+        && (super::peers::peer_scope(head) || super::peers::local_transfer(head))
         && let Ok((true, _)) = auth_store::check_session(root, token.environment, source, now, Some(id), false, true)
     {
         scoped.browser = Browser::Peer(Sha256::digest(id).into(), match source {
@@ -562,21 +563,17 @@ mod tests {
             let scoped=scoped(&token,Some(&root),&head,raw.as_bytes(),"a",START).unwrap();
             super::super::preflight_head(&head,Some(&scoped),false,false,true,false).is_ok()
         };
-        assert!(allowed("GET","/v1/peers?scope=local"));
-        assert!(allowed("POST","/v1/peers?scope=delegate"));
-        assert!(allowed("POST","/v1/peers?scope=handoff"));
-        assert!(allowed("GET","/v1/peers?scope=lease"));
-        assert!(allowed("POST","/v1/peers?scope=lease_handoff"));
-        assert!(!allowed("GET","/v1/peers?scope=lease_handoff"));
-        assert!(!allowed("POST","/v1/peers?scope=lease"));
-        assert!(allowed("GET","/v1/peers?scope=projects"));
-        assert!(allowed("POST","/v1/peers?scope=t3_checkpoints"));
-        for scope in ["t3_resume","t3_auto","t3_mirror","t3_drain","t3_checkpoints&x=1"] {
-            assert!(!allowed("POST",&format!("/v1/peers?scope={scope}")));
+        for scope in ["local", "lease", "projects", "result&id=one"] {
+            assert!(allowed("GET", &format!("/v1/peers?scope={scope}")), "{scope}");
         }
-        assert!(allowed("GET","/v1/peers?scope=result&id=one"));
+        for scope in ["delegate", "handoff", "lease_handoff", "t3_checkpoints"] {
+            assert!(allowed("POST", &format!("/v1/peers?scope={scope}")), "{scope}");
+        }
+        assert!(!allowed("GET","/v1/peers?scope=lease_handoff"));
         assert!(!allowed("GET","/v1/peers?scope=result&id=one&id=two"));
-        assert!(!allowed("POST","/v1/peers?scope=projects"));
+        for scope in ["lease","projects","t3_resume","t3_auto","t3_mirror","t3_drain","t3_forget","t3_checkpoints&x=1"] {
+            assert!(!allowed("POST", &format!("/v1/peers?scope={scope}")), "{scope}");
+        }
         for path in ["/v1/peers","/v1/threads","/v1/delegates","/v1/toggles"] {
             assert!(!allowed("GET",path),"{path}");
         }

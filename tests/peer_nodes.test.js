@@ -293,3 +293,29 @@ test("T3 source drain and tombstone use only the selected linked computer", asyn
   assert.equal(action().href, "https://" + standby + ":8444/?thread=t3%3Anew%3Athread");
   assert.equal(action().onclick, undefined);
 });
+
+test("only unfinished local mirrors and completed transfers offer removal", async () => {
+  const {window, list, calls, set} = mount();
+  for (const [local_node, stopping, released, resumed, label] of [
+    [primary, false, false, false, "Cancel mirror"],
+    [standby, false, false, false, null],
+    [primary, true, false, false, null],
+    [primary, false, true, false, null],
+    [standby, false, true, false, null],
+    [primary, false, true, true, "Forget checkpoint"],
+    [standby, false, true, true, "Forget checkpoint"],
+  ]) {
+    const checkpoint = {...mirror, tombstone_target_node: released ? standby : null,
+      resumed_thread_id: resumed ? "new:thread" : null};
+    set([], {local_node, checkpoints: [{standby, stopping, checkpoint}]});
+    await window.poll();
+    const row = list.children.at(-1).children[1];
+    const button = row.children.find(n => ["Cancel mirror", "Forget checkpoint"].includes(n.textContent));
+    assert.equal(button?.textContent ?? null, label);
+    if (!button) continue;
+    await button.onclick();
+    const post = calls.filter(c => c.opts.method === "POST").at(-1);
+    assert.equal(post.url, "/v1/peers?scope=t3_forget");
+    assert.deepEqual(JSON.parse(post.opts.body), {source_node: primary, source_thread_id: mirror.source_thread_id, epoch: mirror.epoch});
+  }
+});

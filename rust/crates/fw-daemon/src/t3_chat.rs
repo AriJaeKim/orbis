@@ -292,9 +292,12 @@ pub(crate) fn respond(
     if head.method != "POST" {
         return request.read(&db).unwrap_or_else(|_| error(503, "t3_state_unavailable"));
     }
-    if let (Some(id), Some(root)) = (id, live.and_then(|s| s.daemon_dir.as_deref()))
-        && !crate::t3_handoff::send_allowed(root, id) {
-        return error(409, "t3_thread_transferred");
+    if let (Some(id), Some(root)) = (id, live.and_then(|s| s.daemon_dir.as_deref())) {
+        match crate::t3_handoff::send_allowed(root, id) {
+            Ok(true) => {}
+            Ok(false) => return error(409, "t3_thread_transferred"),
+            Err(_) => return error(503, "t3_store_unavailable"),
+        }
     }
     let push: Push = match parse_json_body_with_limit(head.body, MAX_BODY) {
         Ok(p) => p,
@@ -595,6 +598,14 @@ mod tests {
         assert_eq!(row["title"], title);
         assert_eq!(row["project"], title);
         assert_eq!(data(id)["subagents"][0]["title"], title);
+        let mut unavailable = live.clone();
+        unavailable.daemon_dir = Some(dir.join("statev2.sqlite"));
+        let send = parse_head(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        let blocked = respond(
+            |_, _, _, _, _| panic!(), &send, id, Some(&unavailable), None, |_| panic!(),
+        );
+        assert_eq!(blocked.status, 503);
+        assert_eq!(serde_json::from_slice::<Value>(&blocked.body).unwrap()["error"]["code"], "t3_store_unavailable");
         // Stand in for the CLI transport. The production client owns T3 authentication.
         let mock = std::thread::spawn(move || {
             for expected in ["send/mcp:launch:1", "start/p"] {

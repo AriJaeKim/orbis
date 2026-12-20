@@ -69,7 +69,8 @@ pub(crate) fn checkpoint(dir: &Path, node: &str, id: &str) -> Option<Checkpoint>
         branch: handoff_git(root, &["symbolic-ref", "--short", "HEAD"])?,
         head_sha: handoff_git(root, &["rev-parse", "--verify", "HEAD"])?,
         auto_failover: false,
-        epoch: 1,
+        // A later mirror of the same thread must outrank a delayed cancellation.
+        epoch: chrono::Utc::now().timestamp_millis().try_into().ok()?,
         active_node: node.into(),
         tombstone_target_node: None,
         resumed_thread_id: None,
@@ -116,11 +117,15 @@ fn call(live: &LiveServices, name: &str, args: Value) -> Option<Value> {
 
 fn state(dir: &Path, id: &str) -> Option<(bool, bool)> {
     open(dir).ok()?.query_row(
-        "SELECT archived_at IS NOT NULL,
-          EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND completed_at IS NULL)
-          OR EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents WHERE thread_id=?1 AND completed_at IS NULL)
-         FROM orchestration_v2_projection_threads WHERE thread_id=?1 AND deleted_at IS NULL",
+        "SELECT archived_at IS NOT NULL OR deleted_at IS NOT NULL,
+          deleted_at IS NULL AND (EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND completed_at IS NULL)
+          OR EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents WHERE thread_id=?1 AND completed_at IS NULL))
+         FROM orchestration_v2_projection_threads WHERE thread_id=?1",
         [id], |r| Ok((r.get(0)?,r.get(1)?))).ok()
+}
+
+pub(crate) fn stopped(dir: &Path, id: &str) -> bool {
+    state(dir, id) == Some((true, false))
 }
 
 pub(crate) fn stop(live: &LiveServices, id: &str) -> Option<()> {
@@ -150,7 +155,7 @@ pub(crate) fn stop(live: &LiveServices, id: &str) -> Option<()> {
         }
         _ => {}
     }
-    (state(dir, id)? == (true, false)).then_some(())
+    stopped(dir, id).then_some(())
 }
 
 pub(crate) fn launch(

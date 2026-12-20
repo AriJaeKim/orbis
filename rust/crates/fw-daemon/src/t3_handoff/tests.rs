@@ -24,6 +24,7 @@ fn record() -> Record {
         standby: B.into(),
         originated_here: false,
         stopping: false,
+        snapshot_pending: false,
         pending_project: None,
     }
 }
@@ -172,10 +173,10 @@ fn automatic_takeover_and_wake_receipt_fence_the_primary() {
     let mut original = grant.clone();
     original.originated_here = true;
     persist(source.path(), original);
-    assert!(!send_allowed(source.path(), &id));
+    assert_eq!(send_allowed(source.path(), &id), Ok(false));
     grant.checkpoint.auto_failover = true;
     persist(standby.path(), grant.clone());
-    assert!(send_allowed(standby.path(), &id));
+    assert_eq!(send_allowed(standby.path(), &id), Ok(true));
     resume(standby.path(), &grant, "local-project", true, |_, _| {
         Some("continued".into())
     })
@@ -194,8 +195,8 @@ fn automatic_takeover_and_wake_receipt_fence_the_primary() {
         primary.checkpoint.resumed_thread_id.as_deref(),
         Some("continued")
     );
-    assert!(!send_allowed(source.path(), &id));
-    assert!(send_allowed(source.path(), "unrelated"));
+    assert_eq!(send_allowed(source.path(), &id), Ok(false));
+    assert_eq!(send_allowed(source.path(), "unrelated"), Ok(true));
 }
 
 #[test]
@@ -205,8 +206,168 @@ fn stopping_and_corrupt_store_block_sends() {
     r.originated_here = true;
     r.stopping = true;
     persist(dir.path(), r);
-    assert!(!send_allowed(dir.path(), "mcp:launch:example"));
+    assert_eq!(send_allowed(dir.path(), "mcp:launch:example"), Ok(false));
     storage::atomic_private(&dir.path().join(FILE), b"{}").unwrap();
-    assert!(!send_allowed(dir.path(), "unrelated"));
+    assert_eq!(send_allowed(dir.path(), "unrelated"), Err(UNAVAILABLE));
     assert!(update(dir.path(), |_| Ok(())).is_err());
+}
+
+#[test]
+fn sixty_five_mirror_resume_forget_cycles_reclaim_both_stores() {
+    let source = TempDir::new("t3-cycles-source");
+    let standby = TempDir::new("t3-cycles-standby");
+    for i in 0..65 {
+        let mut mirror = record();
+        mirror.originated_here = true;
+        mirror.checkpoint.source_thread_id = format!("thread-{i}");
+        persist(source.path(), mirror.clone());
+        update(standby.path(), |rows| accept(rows, B, A, mirror)).unwrap();
+        let grant = update(source.path(), |rows| {
+            rows[0].checkpoint.tombstone_target_node = Some(B.into());
+            rows[0].checkpoint.epoch += 1;
+            Ok(rows[0].clone())
+        })
+        .unwrap();
+        update(standby.path(), |rows| accept(rows, B, A, grant)).unwrap();
+        let ready = load(standby.path()).unwrap().remove(0);
+        resume(standby.path(), &ready, "project", false, |_, _| {
+            Some(format!("new-{i}"))
+        })
+        .unwrap();
+        let receipt = load(standby.path()).unwrap().remove(0);
+        update(source.path(), |rows| accept(rows, A, B, receipt.clone())).unwrap();
+        forget(source.path(), A, &load(source.path()).unwrap()[0]).unwrap();
+        forget(standby.path(), B, &receipt).unwrap();
+    }
+    for dir in [source, standby] {
+        assert!(load(dir.path()).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn forget_and_cancel_are_direction_epoch_and_state_bound() {
+    let dir = TempDir::new("t3-cancel");
+    let root = dir.path();
+    let mut source = record();
+    source.originated_here = true;
+    persist(root, source.clone());
+    assert!(forget(root, B, &source).is_err());
+    forget(root, A, &source).unwrap();
+    persist(root, record());
+    assert!(forget(root, B, &record()).is_err());
+    let cancel = |sender, epoch| {
+        update(root, |rows| {
+            cancel_mirror(
+                rows,
+                B,
+                sender,
+                Cancel {
+                    source_thread_id: record().checkpoint.source_thread_id,
+                    epoch,
+                },
+            )
+        })
+    };
+    cancel(C, 7).unwrap();
+    assert_eq!(cancel(A, 6), Err(STALE));
+    assert_eq!(load(root).unwrap().len(), 1);
+    cancel(A, 7).unwrap();
+    assert!(load(root).unwrap().is_empty());
+    persist(root, release());
+    assert_eq!(cancel(A, 9), Err(STALE));
+    assert!(forget(root, B, &release()).is_err());
+    let mut released = release();
+    released.originated_here = true;
+    update(root, |rows| {
+        rows[0] = released.clone();
+        Ok(())
+    })
+    .unwrap();
+    assert!(forget(root, A, &released).is_err());
+}
+
+#[test]
+fn retention_reclaims_only_expired_finished_rows_before_capacity_check() {
+    let dir = TempDir::new("t3-expiry");
+    let mut rows = Vec::new();
+    for i in 0..MAX_ROWS {
+        let mut r = release();
+        r.checkpoint.source_thread_id = format!("id-{i}");
+        if i < 2 {
+            r.checkpoint.active_node = B.into();
+            r.checkpoint.resumed_thread_id = Some("resumed".into());
+            r.originated_here = i == 0;
+            if i == 1 {
+                r.checkpoint.updated_at_secs = chrono::Utc::now().timestamp();
+            }
+        }
+        rows.push(r);
+    }
+    storage::atomic_private(&dir.path().join(FILE), &serde_json::to_vec(&rows).unwrap()).unwrap();
+    persist(dir.path(), record());
+    let kept = load(dir.path()).unwrap();
+    assert_eq!(kept.len(), MAX_ROWS);
+    assert_eq!(kept[0].checkpoint.source_thread_id, "id-1");
+}
+
+#[test]
+fn shutdown_fences_auto_rows_before_a_single_blocking_call() {
+    use std::time::{Duration, Instant};
+    let dir = TempDir::new("t3-shutdown");
+    let mut r = record();
+    r.originated_here = true;
+    persist(dir.path(), r.clone());
+    r.checkpoint.auto_failover = true;
+    for id in ["one", "two"] {
+        r.checkpoint.source_thread_id = id.into();
+        persist(dir.path(), r.clone());
+    }
+    let queued = runtime::queue_shutdown(dir.path()).unwrap();
+    assert_eq!(queued.len(), 2);
+    assert!(queued.iter().all(|r| r.stopping && r.snapshot_pending));
+    assert!(forget(dir.path(), A, &queued[0]).is_err());
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let start = Instant::now();
+    runtime::bounded_drain(Duration::from_millis(30), move |_| {
+        let _ = rx.recv_timeout(Duration::from_secs(3));
+    });
+    assert!(start.elapsed() < Duration::from_secs(2));
+    drop(tx);
+    let saved = load(dir.path()).unwrap();
+    assert!(!saved[0].stopping);
+    assert!(saved[1..] == queued);
+}
+
+#[test]
+fn unlinked_source_can_still_view_and_cancel_a_local_mirror_without_t3() {
+    use crate::live_routes::{
+        FleetPeer, FleetPeersBackend, LiveServices, parse_tailscale_status_json,
+    };
+    struct Nodes;
+    impl FleetPeersBackend for Nodes {
+        fn list_peers(&self) -> Vec<FleetPeer> {
+            parse_tailscale_status_json(
+                br#"{"Self":{"HostName":"source",
+                "DNSName":"source.tailnet.example.","TailscaleIPs":["100.64.0.2"]}}"#,
+            )
+        }
+    }
+    let dir = TempDir::new("t3-unlinked");
+    let mut live = LiveServices::new().with_fleet_peers(std::sync::Arc::new(Nodes));
+    let root = dir.path();
+    live.daemon_dir = Some(root.into());
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(root.into());
+    let mut mirror = record();
+    mirror.originated_here = true;
+    persist(root, mirror);
+    let view = view(&live, false).unwrap();
+    let c = &view["checkpoints"][0]["checkpoint"];
+    let request = serde_json::from_value(serde_json::json!({
+        "source_thread_id":c["source_thread_id"],"epoch":c["epoch"],"source_node":c["source_node"]
+    }))
+    .unwrap();
+    let result = action(&live, &balancer, "scope=t3_forget", request).unwrap();
+    assert_eq!(result["forgotten"], true);
+    assert_eq!(result["peer_notified"], false);
+    assert!(load(root).unwrap().is_empty());
 }

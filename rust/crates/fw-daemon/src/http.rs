@@ -1302,6 +1302,7 @@ mod tests {
                 post("/v1/peers?scope=t3_resume", headers, b"{}"),
                 post("/v1/peers?scope=t3_auto", headers, b"{}"),
                 post("/v1/peers?scope=t3_drain", headers, b"{}"),
+                post("/v1/peers?scope=t3_forget", headers, b"{}"),
                 post(list, headers, script.as_bytes()),
             ] {
                 let denied = send(req);

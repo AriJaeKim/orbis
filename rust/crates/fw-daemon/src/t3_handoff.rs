@@ -14,6 +14,7 @@ const FILE: &str = "t3-handoff-checkpoints.json";
 const LOCK: &str = "t3-handoff-checkpoints.lock";
 const MAX_BYTES: usize = 512 * 1024;
 const MAX_ROWS: usize = 64;
+const FINISHED_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 pub(crate) const SUMMARY_BYTES: usize = 4096;
 pub(crate) const TITLE_BYTES: usize = 160;
 const INVALID: &str = "invalid_t3_checkpoint";
@@ -48,6 +49,8 @@ pub(crate) struct Record {
     originated_here: bool,
     #[serde(default)]
     stopping: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    snapshot_pending: bool,
     #[serde(default)]
     pending_project: Option<String>,
 }
@@ -140,6 +143,7 @@ impl Record {
                 .as_ref()
                 .is_none_or(|n| n == &self.standby)
             && (!self.stopping || !self.released())
+            && (!self.snapshot_pending || (self.originated_here && self.stopping))
             && (if c.resumed_thread_id.is_some() {
                 self.released() && c.active_node == self.standby && self.pending_project.is_none()
             } else {
@@ -187,6 +191,10 @@ fn update<T>(root: &Path, f: impl FnOnce(&mut Vec<Record>) -> Result<T>) -> Resu
         .ok_or("t3_busy")?;
     let mut rows = load(root)?;
     let result = f(&mut rows)?;
+    let cutoff = chrono::Utc::now().timestamp() - FINISHED_TTL_SECS;
+    rows.retain(|r| {
+        r.checkpoint.resumed_thread_id.is_none() || r.checkpoint.updated_at_secs >= cutoff
+    });
     validate(&rows)?;
     let bytes = serde_json::to_vec(&rows).map_err(|_| UNAVAILABLE)?;
     if bytes.len() > MAX_BYTES {
@@ -196,8 +204,8 @@ fn update<T>(root: &Path, f: impl FnOnce(&mut Vec<Record>) -> Result<T>) -> Resu
     Ok(result)
 }
 
-pub(crate) fn send_allowed(root: &Path, id: &str) -> bool {
-    load(root).is_ok_and(|rows| {
+pub(crate) fn send_allowed(root: &Path, id: &str) -> Result<bool> {
+    load(root).map(|rows| {
         !rows.iter().any(|r| {
             r.originated_here && r.checkpoint.source_thread_id == id && (r.stopping || r.released())
         })
@@ -208,6 +216,61 @@ fn find<'a>(rows: &'a mut [Record], source: &str, id: &str, epoch: u64) -> Resul
     rows.iter_mut()
         .find(|r| r.checkpoint.same(source, id) && r.checkpoint.epoch == epoch)
         .ok_or(STALE)
+}
+
+fn forget(root: &Path, local: &str, expected: &Record) -> Result<()> {
+    update(root, |rows| {
+        let i = rows.iter().position(|r| r == expected).ok_or(STALE)?;
+        let r = &rows[i];
+        let owner = if r.originated_here {
+            &r.checkpoint.source_node
+        } else {
+            &r.standby
+        };
+        if owner != local
+            || r.stopping
+            || (r.checkpoint.resumed_thread_id.is_none() && (!r.originated_here || r.released()))
+        {
+            return Err("t3_forget_fenced");
+        }
+        rows.remove(i);
+        Ok(())
+    })
+}
+
+// A cancel is a peer checkpoint message, never permission to invoke a local action.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Cancel {
+    source_thread_id: String,
+    epoch: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum Message {
+    Checkpoint(Box<Record>),
+    Cancel { cancel: Cancel },
+}
+
+fn cancel_mirror(rows: &mut Vec<Record>, local: &str, sender: &str, cancel: Cancel) -> Result<()> {
+    let Some(i) = rows
+        .iter()
+        .position(|r| r.checkpoint.same(sender, &cancel.source_thread_id))
+    else {
+        return Ok(());
+    };
+    let r = &rows[i];
+    if r.originated_here
+        || r.standby != local
+        || r.stopping
+        || r.released()
+        || r.checkpoint.epoch > cancel.epoch
+    {
+        return Err(STALE);
+    }
+    rows.remove(i);
+    Ok(())
 }
 
 /// Only the original sender may publish a mirror or release. Only the
@@ -240,7 +303,8 @@ fn accept(rows: &mut Vec<Record>, local: &str, sender: &str, mut incoming: Recor
             .resumed_thread_id
             .clone_from(&c.resumed_thread_id);
         r.checkpoint.epoch = c.epoch;
-        r.checkpoint.updated_at_secs = c.updated_at_secs;
+        // Retention starts on receipt, independent of the standby clock.
+        r.checkpoint.updated_at_secs = chrono::Utc::now().timestamp();
     } else if c.source_node == sender && incoming.standby == local && c.resumed_thread_id.is_none()
     {
         incoming.originated_here = false;

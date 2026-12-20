@@ -118,8 +118,14 @@ A dropped connection alone cannot prove that T3 stopped. An offline source witho
 release stays blocked. Reconnect it and finish the transfer. A lost launch response pins the
 local project and request ID for a manual retry. Never manually restart the archived source.
 
+Choose **Cancel mirror** on the source before stopping starts. Choose **Forget checkpoint**
+on either computer after a successful resume. This removes the local checkpoint and leaves
+both T3 threads intact. The source sends a cancellation to the standby when linked.
+Finished entries expire after 30 days on the next store update. Shutdown waits up to
+1.5 seconds for transfers. The next start retries pending stops.
+
 The local GET peers response includes discovery and checkpoint state. The existing POST peers
-route accepts local scopes t3_mirror, t3_auto, t3_drain and t3_resume with source_node,
+route accepts local scopes t3_mirror, t3_auto, t3_drain, t3_resume and t3_forget with source_node,
 source_thread_id and the displayed epoch (zero for a new mirror). Supply standby for a mirror,
 auto_failover for a toggle or project_id to select an explicit local project when the origin
 has no unique match. Only reciprocal peer sessions can push t3_checkpoints. A peer cannot

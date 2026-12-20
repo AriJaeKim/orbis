@@ -6,7 +6,12 @@ use crate::{
     workload_balancer::WorkloadBalancer,
 };
 use serde_json::{Value, json};
-use std::{sync::Weak, time::Duration};
+use std::{
+    sync::{Arc, Weak, mpsc},
+    time::{Duration, Instant},
+};
+
+const SHUTDOWN_DRAIN_BUDGET_MS: u64 = 1500;
 
 const NO_LINK: &str = "t3_link_unavailable";
 const NO_T3: &str = "t3_unavailable";
@@ -39,10 +44,17 @@ fn linked(b: &WorkloadBalancer, root: &Path, name: &str, healthy: bool) -> bool 
         })
 }
 
-pub(crate) fn view(live: &LiveServices) -> Result<Value> {
-    let node = local(live)?;
+pub(crate) fn view(live: &LiveServices, has_links: bool) -> Result<Value> {
     let rows = load(root(live)?)?;
-    let threads = live.bridge_userdata.as_deref().and_then(transfer::discover);
+    if !has_links && rows.is_empty() {
+        return Ok(Value::Null);
+    }
+    let node = local(live)?;
+    let threads = live
+        .bridge_userdata
+        .as_deref()
+        .filter(|_| has_links)
+        .and_then(transfer::discover);
     Ok(json!({"local_node":node,"checkpoints":rows,"threads":threads}))
 }
 
@@ -50,7 +62,7 @@ pub(crate) fn receive(
     live: &LiveServices,
     b: &WorkloadBalancer,
     sender: &str,
-    record: Record,
+    message: Message,
 ) -> Result<()> {
     let node = local(live)?;
     let root = root(live)?;
@@ -70,7 +82,10 @@ pub(crate) fn receive(
     {
         return Err(NO_LINK);
     }
-    update(root, |rows| accept(rows, &node, sender, record))
+    update(root, |rows| match message {
+        Message::Checkpoint(record) => accept(rows, &node, sender, *record),
+        Message::Cancel { cancel } => cancel_mirror(rows, &node, sender, cancel),
+    })
 }
 
 #[derive(Deserialize)]
@@ -92,9 +107,9 @@ pub(crate) fn action(
 ) -> Result<Value> {
     let node = local(live)?;
     let root = root(live)?;
-    let dir = live.bridge_userdata.as_deref().ok_or(NO_T3)?;
     let id = &a.source_thread_id;
     if scope == "scope=t3_mirror" {
+        let dir = live.bridge_userdata.as_deref().ok_or(NO_T3)?;
         let standby = a.standby.ok_or(INVALID)?;
         if node != a.source_node
             || a.epoch != 0
@@ -109,6 +124,7 @@ pub(crate) fn action(
             standby,
             originated_here: true,
             stopping: false,
+            snapshot_pending: false,
             pending_project: None,
         };
         update(root, |rows| {
@@ -123,6 +139,29 @@ pub(crate) fn action(
     }
     let mut rows = load(root)?;
     let r = find(&mut rows, &a.source_node, id, a.epoch)?;
+    if scope == "scope=t3_forget" {
+        forget(root, &node, r)?;
+        let notified = if !r.released() {
+            let cancel = Cancel {
+                source_thread_id: id.clone(),
+                epoch: a.epoch,
+            };
+            send(
+                b,
+                root,
+                &r.standby,
+                &json!({"cancel":cancel}),
+                false,
+                || true,
+            )
+        } else if !r.originated_here {
+            // The user can forget before the first periodic receipt push.
+            send(b, root, &r.checkpoint.source_node, r, false, || true)
+        } else {
+            true
+        };
+        return Ok(json!({"forgotten":true, "peer_notified":notified}));
+    }
     let source = &a.source_node;
     let peer = if node == *source { &r.standby } else { source };
     if r.originated_here != (node == *source)
@@ -148,7 +187,7 @@ pub(crate) fn action(
             Ok(json!({"auto_failover":enabled}))
         }
         "scope=t3_drain" if node == *source && !r.released() => {
-            drain(live, b, r, false)?;
+            drain(live, b, r, None)?;
             Ok(json!({"draining":true}))
         }
         "scope=t3_resume" if node == r.standby => {
@@ -187,19 +226,29 @@ fn takeover(
     })
 }
 
-fn drain(live: &LiveServices, b: &WorkloadBalancer, r: &Record, auto: bool) -> Result<()> {
+fn drain(
+    live: &LiveServices,
+    b: &WorkloadBalancer,
+    r: &Record,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    let check_budget = || {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            Err("t3_drain_deferred")
+        } else {
+            Ok(())
+        }
+    };
     let root = root(live)?;
     let c = &r.checkpoint;
-    if !linked(b, root, &r.standby, true)
-        || r.released()
-        || (auto && !c.auto_failover && !r.stopping)
-    {
+    if !linked(b, root, &r.standby, true) || r.released() || (deadline.is_some() && !r.stopping) {
         return Err(NO_LINK);
     }
-    if !r.stopping {
+    if !r.stopping || r.snapshot_pending {
         let dir = live.bridge_userdata.as_deref().ok_or(NO_T3)?;
-        let mut last =
-            transfer::checkpoint(dir, &c.source_node, &c.source_thread_id).ok_or(INVALID)?;
+        let mut last = transfer::checkpoint(dir, &c.source_node, &c.source_thread_id)
+            .or_else(|| transfer::stopped(dir, &c.source_thread_id).then(|| c.clone()))
+            .ok_or(INVALID)?;
         last.auto_failover = c.auto_failover;
         last.epoch = c.epoch;
         update(root, |rows| {
@@ -209,10 +258,13 @@ fn drain(live: &LiveServices, b: &WorkloadBalancer, r: &Record, auto: bool) -> R
             }
             current.checkpoint = last;
             current.stopping = true;
+            current.snapshot_pending = false;
             Ok(())
         })?;
     }
+    check_budget()?;
     transfer::stop(live, &c.source_thread_id).ok_or("t3_stop_unconfirmed")?;
+    check_budget()?;
     let release = update(root, |rows| {
         let current = find(rows, &c.source_node, &c.source_thread_id, c.epoch)?;
         if !current.stopping {
@@ -234,20 +286,37 @@ fn push(b: &WorkloadBalancer, root: &Path, r: &Record) {
     } else {
         &r.standby
     };
-    if !linked(b, root, name, true) {
-        return;
+    send(b, root, name, r, true, || {
+        load(root).is_ok_and(|rows| rows.contains(r))
+    });
+}
+
+fn send(
+    b: &WorkloadBalancer,
+    root: &Path,
+    name: &str,
+    message: &impl Serialize,
+    healthy: bool,
+    current: impl FnOnce() -> bool,
+) -> bool {
+    if !linked(b, root, name, healthy) {
+        return false;
     }
-    let Some(endpoint) = b.transfer_link(name, true) else {
-        return;
+    let Some(endpoint) = b.transfer_link(name, healthy) else {
+        return false;
     };
     let store = ToggleStore::new(root);
-    let _ = crate::tailnet_dispatch::request(
-        &store,
-        &endpoint,
-        "/v1/peers?scope=t3_checkpoints",
-        Some(r),
-        || (b.transfer_link(name, true).as_ref() == Some(&endpoint)).then_some(()),
-    );
+    matches!(
+        crate::tailnet_dispatch::request(
+            &store,
+            &endpoint,
+            "/v1/peers?scope=t3_checkpoints",
+            Some(message),
+            || (b.transfer_link(name, healthy).as_ref() == Some(&endpoint) && current())
+                .then_some(()),
+        ),
+        Some((200, _))
+    )
 }
 
 fn refresh(live: &LiveServices, r: &Record) -> Result<Record> {
@@ -272,7 +341,7 @@ fn refresh(live: &LiveServices, r: &Record) -> Result<Record> {
     })
 }
 
-fn tick(live: &LiveServices, b: &WorkloadBalancer, shutdown: bool) -> Result<()> {
+fn tick(live: &LiveServices, b: &WorkloadBalancer) -> Result<()> {
     let root = root(live)?;
     let rows = load(root)?;
     if rows.is_empty() {
@@ -290,15 +359,14 @@ fn tick(live: &LiveServices, b: &WorkloadBalancer, shutdown: bool) -> Result<()>
                 {
                     push(b, root, &r);
                 }
-            } else if r.stopping || (shutdown && c.auto_failover) {
-                let _ = drain(live, b, &r, true);
-            } else if !shutdown
-                && linked(b, root, &r.standby, true)
+            } else if r.stopping {
+                let _ = drain(live, b, &r, None);
+            } else if linked(b, root, &r.standby, true)
                 && let Ok(updated) = refresh(live, &r)
             {
                 push(b, root, &updated);
             }
-        } else if !shutdown && !r.originated_here && node == r.standby && r.released() {
+        } else if !r.originated_here && node == r.standby && r.released() {
             if c.resumed_thread_id.is_some() {
                 push(b, root, &r);
             } else if c.auto_failover && r.pending_project.is_none() {
@@ -309,8 +377,78 @@ fn tick(live: &LiveServices, b: &WorkloadBalancer, shutdown: bool) -> Result<()>
     Ok(())
 }
 
-pub(crate) fn shutdown(live: &LiveServices, b: &WorkloadBalancer) {
-    let _ = tick(live, b, true);
+// Fence the whole batch before the first slow Git, MCP or peer request.
+pub(super) fn queue_shutdown(root: &Path) -> Result<Vec<Record>> {
+    let eligible = |r: &Record| {
+        r.originated_here && !r.released() && (r.stopping || r.checkpoint.auto_failover)
+    };
+    if !load(root)?.iter().any(eligible) {
+        return Ok(Vec::new());
+    }
+    update(root, |rows| {
+        let mut queued = Vec::new();
+        for r in rows.iter_mut().filter(|r| eligible(r)) {
+            if !r.stopping {
+                r.stopping = true;
+                r.snapshot_pending = true;
+            }
+            queued.push(r.clone());
+        }
+        Ok(queued)
+    })
+}
+
+fn drain_queued(live: &LiveServices, b: &WorkloadBalancer, deadline: Instant) -> Result<()> {
+    let root = root(live)?;
+    let rows = loop {
+        match queue_shutdown(root) {
+            Err("t3_busy") if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            result => break result?,
+        }
+    };
+    if rows.is_empty() || Instant::now() >= deadline {
+        return Ok(());
+    }
+    let node = local(live)?;
+    b.refresh_links();
+    for r in rows {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if node == r.checkpoint.source_node {
+            let _ = drain(live, b, &r, Some(deadline));
+        }
+    }
+    Ok(())
+}
+
+// Even a single MCP call can exceed the entire shutdown allowance.
+pub(super) fn bounded_drain(budget: Duration, work: impl FnOnce(Instant) + Send + 'static) {
+    let deadline = Instant::now() + budget;
+    let (tx, rx) = mpsc::channel();
+    if std::thread::Builder::new()
+        .name("fw-t3-drain".into())
+        .spawn(move || {
+            work(deadline);
+            let _ = tx.send(());
+        })
+        .is_ok()
+    {
+        let _ = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    }
+}
+
+pub(crate) fn shutdown(live: &LiveServices, b: &Arc<WorkloadBalancer>) {
+    let live = live.clone();
+    let b = Arc::clone(b);
+    bounded_drain(
+        Duration::from_millis(SHUTDOWN_DRAIN_BUDGET_MS),
+        move |deadline| {
+            let _ = drain_queued(&live, &b, deadline);
+        },
+    );
 }
 
 pub(crate) fn start(weak: Weak<WorkloadBalancer>, live: LiveServices) {
@@ -321,7 +459,7 @@ pub(crate) fn start(weak: Weak<WorkloadBalancer>, live: LiveServices) {
         .name("fw-t3-checkpoints".into())
         .spawn(move || {
             while let Some(b) = weak.upgrade() {
-                let _ = tick(&live, &b, false);
+                let _ = tick(&live, &b);
                 drop(b);
                 std::thread::sleep(Duration::from_secs(15));
             }

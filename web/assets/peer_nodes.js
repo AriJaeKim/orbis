@@ -148,8 +148,13 @@
     status.textContent = "Updating T3 transfer...";
     try {
       const { V1_ROUTES } = await routes();
-      await request(V1_ROUTES.postPeers + "?scope=t3_" + scope, body);
-      status.textContent = scope === "resume" ? "Resumed in T3." : "Transfer settings updated.";
+      const {result} = await request(V1_ROUTES.postPeers + "?scope=t3_" + scope, body);
+      if (scope === "forget") {
+        status.textContent = result?.peer_notified === false ?
+          "Removed locally. Peer update unconfirmed." : "Checkpoint removed.";
+      } else {
+        status.textContent = scope === "resume" ? "Resumed in T3." : "Transfer settings updated.";
+      }
     } catch {
       status.textContent = "Transfer unconfirmed. Check the peer link, T3 and local project before retrying.";
     } finally {
@@ -178,7 +183,7 @@
           target && /^[a-z0-9.-]+$/.test(standby) && Number.isInteger(target.port) ?
             "https://" + standby + ":" + target.port : null;
         if (dest !== null) link.href = dest + "/?thread=" + encodeURIComponent("t3:" + c.resumed_thread_id);
-        row.append(link);
+        row.append(button("Forget checkpoint", () => transfer("forget", body)), link);
       } else if (stopping || (here && c.tombstone_target_node)) {
         row.append(element("span", stopping ? "Waiting for T3 to stop" : "Released to " + standby, "lane-sub"));
       } else {
@@ -192,7 +197,7 @@
         if (here) {
           const drain = button("Stop and transfer to " + standby, () => transfer("drain", body));
           drain.disabled = target?.status !== "online";
-          row.append(drain);
+          row.append(button("Cancel mirror", () => transfer("forget", body)), drain);
         } else if (standby === t3.local_node) {
           const released = c.tombstone_target_node === standby;
           const state = released ? "Source stopped" : source?.status === "offline" ?

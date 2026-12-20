@@ -497,10 +497,10 @@ fn peer_http_routes_accept_scoped_work_but_reject_relay_and_arbitrary_projects()
         result["peer_session"].as_str().unwrap()
     ));
     assert_eq!(send(&get("/v1/peers", &peer)).0, 401);
-    for scope in ["t3_resume", "t3_auto", "t3_mirror", "t3_drain"] {
+    for scope in ["t3_resume", "t3_auto", "t3_mirror", "t3_drain", "t3_forget"] {
         let path = format!("/v1/peers?scope={scope}");
         assert_eq!(send(&post(&path, "", b"{}")).0, 401);
-        assert_eq!(send(&post(&path, &peer, b"{}")).0, 401);
+        assert_eq!(send(&post(&path, &peer, b"{}")).0, 403);
         assert_eq!(send(&post(&path, &header, b"{}")).0, 503);
     }
     assert_eq!(send(&post("/v1/peers?scope=t3_checkpoints", &header, b"{}")).0, 403);

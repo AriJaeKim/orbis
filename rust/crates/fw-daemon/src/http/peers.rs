@@ -33,7 +33,7 @@ fn result_id(query: &str) -> Option<&str> {
 
 pub(super) fn local_transfer(head: &Head<'_>) -> bool {
     head.method == "POST" && matches!(head.query,
-        Some("scope=t3_mirror" | "scope=t3_resume" | "scope=t3_auto" | "scope=t3_drain"))
+        Some("scope=t3_mirror" | "scope=t3_resume" | "scope=t3_auto" | "scope=t3_drain" | "scope=t3_forget"))
 }
 
 pub(super) fn transfer(head: &Head<'_>, b: &WorkloadBalancer, live: Option<&LiveServices>) -> Response {
@@ -434,7 +434,7 @@ pub(super) fn respond(
             ("GET", None) => Ok(json_response(
                 200,
                 &json!({"schema_version":SCHEMA_VERSION,"peers":b.views(),
-                    "t3":live.filter(|_| b.linked()).and_then(|l|crate::t3_handoff::view(l).ok())}),
+                    "t3":live.and_then(|l|crate::t3_handoff::view(l,b.linked()).ok())}),
             )),
             // Direct in-process callers. Socket requests use the bounded worker.
             ("POST", None) => change(head.body, b),
