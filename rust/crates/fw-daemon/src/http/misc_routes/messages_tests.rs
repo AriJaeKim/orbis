@@ -751,3 +751,45 @@ fn message_poll_and_ack_return_unavailable_until_sidecar_recovers() {
     std::fs::write(&path, r#"{"version":1,"messages":[]}"#).unwrap();
     assert_eq!(poll().status, 200);
 }
+
+#[test]
+fn legacy_near_capacity_mailbox_ack_preserves_all_rows() {
+    use crate::wake_inbox::{MAX_MAILBOX_FILE_BYTES, MAX_MAILBOX_MESSAGES};
+
+    let tmp = TempDir::new("fw-msg-legacy-capacity");
+    let path = tmp.path().join("thread-messages.json");
+    let count = MAX_MAILBOX_MESSAGES;
+    assert_eq!(count, 512);
+    let outbox = json!({"version":1,"sequence":count,"discarded_through":0,
+                        "events":[],"batches":[]});
+    std::fs::write(tmp.path().join("completion-outbox.json"), outbox.to_string()).unwrap();
+    let mut rows = Vec::new();
+    for seq in 1..=count {
+        let mut row = json!({
+            "id":format!("msg-{seq}"), "seq":seq, "ts":"2026-12-20T00:00:00Z",
+            "from":"sender", "to":format!("target-{}", seq % 8), "kind":"note",
+            "subject":"hi", "urgency":"queue", "body":"", "refs":[], "state":"queued"
+        });
+        // Escaped newlines fill the wire budget within the decoded body limit.
+        let room = 8187 - row.to_string().len();
+        row["body"] = json!("\n".repeat(room / 2) + &"x".repeat(room % 2));
+        rows.push(row);
+    }
+    let bytes = serde_json::to_vec(&json!({"version":1,"messages":rows})).unwrap();
+    assert!((1..2048).contains(&(MAX_MAILBOX_FILE_BYTES - bytes.len())));
+    std::fs::write(&path, bytes).unwrap();
+
+    for repeated in [false, true] {
+        let svc = SessionService::with_optional_runner(ThreadStore::open(tmp.path()).unwrap(), None);
+        let ack = send_http(&svc, "POST", "/v1/messages/msg-1/ack", "", &[], Utc::now());
+        assert_eq!(ack.status, 200);
+        let body: Value = serde_json::from_slice(&ack.body).unwrap();
+        assert_eq!(body["already_acked"], repeated);
+        assert_eq!(body["message"]["ml_tainted"], true);
+        let saved = std::fs::read(&path).unwrap();
+        assert!(saved.len() <= 4_194_304);
+        let snapshot: Value = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(snapshot["messages"].as_array().unwrap().len(), count);
+        assert_eq!(snapshot["messages"][0]["state"], "acked");
+    }
+}

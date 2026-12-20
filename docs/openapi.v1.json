@@ -2691,6 +2691,7 @@
             "$ref": "#/components/schemas/MessageKind"
           },
           "ml_tainted": {
+            "default": true,
             "description": "Effective ML context, including inherited reply and sender signals.",
             "type": "boolean"
           },
@@ -4306,6 +4307,29 @@
           "failed"
         ],
         "type": "string"
+      },
+      "RefusedMessageResponse": {
+        "description": "HTTP 409 from a refused send. The receipt contains no message content.",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ErrorDetail"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/MessageEnvelope"
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "error",
+          "receipt"
+        ],
+        "type": "object"
       },
       "RepairChange": {
         "description": "One planned or applied path rewrite.",
@@ -10943,6 +10967,26 @@
             },
             "description": "Successful operation"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusedMessageResponse"
+                }
+              }
+            },
+            "description": "ML delivery refused. Includes the scrubbed receipt."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Mailbox unavailable"
+          },
           "default": {
             "content": {
               "application/json": {
@@ -10995,6 +11039,16 @@
               }
             },
             "description": "Successful operation"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Mailbox unavailable"
           },
           "default": {
             "content": {

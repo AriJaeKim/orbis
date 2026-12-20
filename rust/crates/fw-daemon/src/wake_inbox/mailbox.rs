@@ -163,6 +163,23 @@ fn completed(msg: &MessageEnvelope) -> bool {
     matches!(msg.state, MessageState::Acked | MessageState::Refused)
 }
 
+// Keep the HTTP envelope explicit. On disk, true is the fail-closed v1
+// default and materializing it on legacy rows can overflow a full sidecar.
+struct DiskEnvelope<'a>(&'a MessageEnvelope);
+
+impl Serialize for DiskEnvelope<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if !self.0.ml_tainted {
+            return self.0.serialize(serializer);
+        }
+        let mut row = serde_json::to_value(self.0).map_err(serde::ser::Error::custom)?;
+        if let Some(fields) = row.as_object_mut() {
+            fields.remove("ml_tainted");
+        }
+        row.serialize(serializer)
+    }
+}
+
 /// Charge each row once. Reserve the three extra bytes for queued -> delivered
 /// so recording a prompt notice never needs to displace pending work.
 pub(super) fn encode(state: &mut InboxState) -> std::io::Result<Vec<u8>> {
@@ -170,14 +187,14 @@ pub(super) fn encode(state: &mut InboxState) -> std::io::Result<Vec<u8>> {
     struct Snapshot<'a> {
         version: u8,
         discarded_through: u64,
-        messages: &'a VecDeque<MessageEnvelope>,
+        messages: Vec<DiskEnvelope<'a>>,
         bot_loops: &'a BotLoopGuard,
     }
     let serialize = |s: &InboxState| {
         serde_json::to_vec(&Snapshot {
             version: MAILBOX_VERSION,
             discarded_through: s.mailbox_discarded_through,
-            messages: &s.messages,
+            messages: s.messages.iter().map(DiskEnvelope).collect(),
             bot_loops: &s.bot_loops,
         })
     };
@@ -196,7 +213,7 @@ pub(super) fn encode(state: &mut InboxState) -> std::io::Result<Vec<u8>> {
     size += state.sequence.to_string().len() - state.mailbox_discarded_through.to_string().len();
     let mut remaining = state.messages.len();
     for msg in state.messages.iter().filter(|msg| completed(msg)) {
-        size -= serde_json::to_vec(msg)?.len() + usize::from(remaining > 1);
+        size -= serde_json::to_vec(&DiskEnvelope(msg))?.len() + usize::from(remaining > 1);
         remaining -= 1;
         if size <= MAX_MAILBOX_FILE_BYTES {
             discard_history(state, state.messages.len() - remaining, |_| true);
