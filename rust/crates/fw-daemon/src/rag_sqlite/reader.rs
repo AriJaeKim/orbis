@@ -204,45 +204,52 @@ pub(super) fn fill_file_tokens(conn: &Connection, fcols: &[String], hits: &mut [
         return;
     };
     while let Ok(Some(row)) = rows.next() {
-        if let Ok(i) = row.get::<_, u32>(0) {
-            if let Some(hit) = wanted.get_mut(i as usize) {
-                hit.file_tokens_est = row
-                    .get::<_, i64>(1)
-                    .ok()
-                    .and_then(|n| u64::try_from(n).ok())
-                    .filter(|&sz| sz > 0)
-                    .map(|sz| (sz / CHARS_PER_TOKEN_EST).max(1));
-            }
+        if let Ok(i) = row.get::<_, u32>(0)
+            && let Some(hit) = wanted.get_mut(i as usize)
+        {
+            hit.file_tokens_est = row
+                .get::<_, i64>(1)
+                .ok()
+                .and_then(|n| u64::try_from(n).ok())
+                .filter(|&sz| sz > 0)
+                .map(|sz| (sz / CHARS_PER_TOKEN_EST).max(1));
         }
     }
 }
 
-#[test]
-fn wal_commit_invalidates_cached_roots_and_schema() {
-    let dir = crate::storage::tests::temp_root("rag-reader-wal");
-    let path = dir.join("symbols.sqlite3");
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE repos(name TEXT, root TEXT)")
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wal_commit_invalidates_cached_roots_and_schema() {
+        let dir = crate::storage::tests::temp_root("rag-reader-wal");
+        let path = dir.join("symbols.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE repos(name TEXT, root TEXT)")
+            .unwrap();
+        db.execute(
+            "INSERT INTO repos VALUES('demo', ?)",
+            [dir.to_str().unwrap()],
+        )
         .unwrap();
-    db.execute(
-        "INSERT INTO repos VALUES('demo', ?)",
-        [dir.to_str().unwrap()],
-    )
-    .unwrap();
-    let read = || roots(&path, "repos", Instant::now() + Duration::from_secs(1)).unwrap();
-    assert_eq!(read()["demo"], dir);
-    assert_eq!(read()["demo"], dir);
-    let columns = || {
-        let mut lease = checkout(&path, Instant::now() + Duration::from_secs(1)).unwrap();
-        let reader = lease.reader();
-        reader.meta.columns(&reader.conn, "repos")
-    };
-    assert_eq!(columns().len(), 2);
-    db.execute_batch("ALTER TABLE repos ADD COLUMN changed INTEGER; UPDATE repos SET name='new'")
+        let read = || roots(&path, "repos", Instant::now() + Duration::from_secs(1)).unwrap();
+        assert_eq!(read()["demo"], dir);
+        assert_eq!(read()["demo"], dir);
+        let columns = || {
+            let mut lease = checkout(&path, Instant::now() + Duration::from_secs(1)).unwrap();
+            let reader = lease.reader();
+            reader.meta.columns(&reader.conn, "repos")
+        };
+        assert_eq!(columns().len(), 2);
+        db.execute_batch(
+            "ALTER TABLE repos ADD COLUMN changed INTEGER; UPDATE repos SET name='new'",
+        )
         .unwrap();
-    assert_eq!(columns().len(), 3);
-    assert!(!read().contains_key("demo"));
-    assert_eq!(read()["new"], dir);
-    drop(db);
-    let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(columns().len(), 3);
+        assert!(!read().contains_key("demo"));
+        assert_eq!(read()["new"], dir);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

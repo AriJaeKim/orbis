@@ -335,8 +335,7 @@ def evidence(settings, tools):
         details[KNOWLEDGE].append(
             "**Hybrid retrieval** — Live & Wired. Conversations and the code index run concurrently. "
             "Timed-out workers signal cancellation. Repeated searches reuse verified conversation snippets "
-            "and read-only SQLite queries until the underlying data changes. Each prompt applies the current visibility policy."
-        )
+            "and read-only SQLite queries until the underlying data changes. Each prompt applies the current visibility policy.")
     if "orchestrator_thread_id" in atlas.production(DAEMON / "http/projects.rs") and (
         "fwProjectOrchestrator" in atlas.read(ROOT / "web/index.html")
         and "orchestratorThreadId" in atlas.read(ROOT / "desktop/src/App.tsx")

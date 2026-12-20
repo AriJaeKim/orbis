@@ -768,4 +768,5 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "local/hotpath_tests.rs"]
 mod hotpath;
