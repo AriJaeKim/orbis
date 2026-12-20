@@ -84,9 +84,9 @@
   const isObj = v => Boolean(v && typeof v === "object" && !Array.isArray(v));
   const validProfile = (p, k) => isObj(p) && p.thread_key === k && isObj(p.overrides) && isObj(p.effective_policy);
   const validHealth = (h, k) => isObj(h) && h.thread_key === k;
-  const validBookmark = (b, k) => isObj(b) && b.thread_key === k && (b.bookmark == null || (isObj(b.bookmark)
-    && b.bookmark.thread_key === k && typeof b.bookmark.content_sha256 === "string" && b.bookmark.content_sha256.trim()
-    && (b.content_sha256 == null || b.bookmark.content_sha256 === b.content_sha256)));
+  const validBookmark = (b, k) => isObj(b) && b.thread_key === k && ((b.bookmark === null && b.content_sha256 == null)
+    || (isObj(b.bookmark) && b.bookmark.thread_key === k && typeof b.content_sha256 === "string"
+      && b.content_sha256.trim() && b.bookmark.content_sha256 === b.content_sha256));
   const splitList = raw => String(raw || "").split(/\r?\n|,/).map(s => s.trim()).filter(Boolean);
   const readTri = sel => sel.value === "true" ? true : sel.value === "false" ? false : null;
   const setTri = (sel, v) => { sel.value = v === true ? "true" : v === false ? "false" : ""; };
@@ -247,7 +247,7 @@
         const saved = await request(v1Route("patchThreadsIdProfile", targetKey), "PATCH", {overrides});
         if (!validProfile(saved, targetKey)) throw new Error("Invalid daemon profile response");
         dirtyProfile.clear();
-        if (recovering) { await loadAll({reset: true, fromForm: true}); return prefix + targetKey; }
+        if (recovering) { try { await loadAll({reset: true, fromForm: true}); return prefix + targetKey; } catch (e) { return prefix + targetKey + " (reload failed: " + e.message + ")"; } }
         renderProfile(saved); return refreshHealth(prefix + targetKey, saved);
       } catch (err) { surfacePolicyError(err); throw err; }
     }
@@ -321,7 +321,7 @@
       }
     }
     function renderBookmark(data, {defaultNeedsRestore = false, skipRestoreSha = false} = {}) {
-      bookmarkStale = false; latestBookmark = data?.bookmark ? data : null;
+      bookmarkStale = !data?.bookmark; latestBookmark = data?.bookmark ? data : null;
       const bm = data?.bookmark, sha = data?.content_sha256 || bm?.content_sha256 || "";
       if (loadedBookmarkSha && sha !== loadedBookmarkSha) clearRestorePrompt();
       loadedBookmarkSha = sha;
@@ -445,7 +445,7 @@
         source: "manual", summary, active_goals: splitList(bookmarkGoals.value),
         next_step: bookmarkNext.value.trim() || null,
       });
-      const bm = saved?.bookmark, rawSha = saved?.content_sha256 || bm?.content_sha256;
+      const bm = saved?.bookmark, rawSha = saved?.content_sha256;
       if (!validBookmark(saved, current.key) || !isObj(bm) || typeof rawSha !== "string" || !rawSha.trim()) {
         throw new Error("Invalid daemon bookmark response");
       }
@@ -480,7 +480,7 @@
       let bundle;
       try { bundle = await request(v1Route("postThreadsIdRestore", current.key), "POST", sha ? {expected_sha256: sha} : {}); }
       catch (err) { clearRestorePrompt(); throw err; }
-      const bm = bundle?.bookmark, nextSha = bundle?.content_sha256 || bm?.content_sha256;
+      const bm = bundle?.bookmark, nextSha = bundle?.content_sha256;
       if (!validBookmark(bundle, current.key) || !isObj(bm) || typeof nextSha !== "string" || !nextSha.trim()
           || (sha && nextSha !== sha) || typeof bundle.restore_prompt !== "string" || !bundle.restore_prompt.trim()) {
         clearRestorePrompt(); throw new Error("Invalid daemon restore response");

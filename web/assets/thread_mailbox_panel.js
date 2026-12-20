@@ -387,8 +387,9 @@
         do {
           data = await request(V1_ROUTES.getMessages + "?" + msgQuery(nextSince, PAGE_LIMIT));
           if (staleView(gen, active)) return "Mailbox view changed; discarded stale page";
-          if (!Array.isArray(data.messages) || !Number.isSafeInteger(data.next_since) || data.next_since < nextSince
-              || (data.has_more === true && data.next_since <= nextSince)) {
+          if (!Array.isArray(data.messages) || typeof data.has_more !== "boolean" || !Number.isSafeInteger(data.next_since) || data.next_since < nextSince
+              || (data.has_more && data.next_since <= nextSince)
+              || data.messages.some(m => !m || typeof m !== "object" || Array.isArray(m) || typeof m.id !== "string" || !m.id.trim() || !Number.isSafeInteger(m.seq))) {
             throw new Error("Invalid mailbox page");
           }
           const disc = Number(data.discarded_through) || 0, latest = Number(data.latest_sequence) || 0;

@@ -718,6 +718,18 @@ test("keeps Reset overrides enabled when GET /profile fails with 409 invalid_eff
   await resetBtn.click();
   await new Promise(r => setImmediate(r));
   assert.equal(resetDone, true);
+  // 409 recovery where PATCH commits but subsequent health GET returns 503 must report committed reset
+  let r503 = false;
+  const p503 = await openPanel((path, method) => {
+    if (path.endsWith("/profile") && method === "GET") { if (!r503) throw new Error("HTTP 409 · invalid_effective_policy"); return baseProfile("orbis:thr-drift"); }
+    if (path.endsWith("/profile") && method === "PATCH") { r503 = true; return baseProfile("orbis:thr-drift"); }
+    if (path.endsWith("/health")) return {__status: 503, data: {error: "health down"}};
+    return baseBookmark("orbis:thr-drift", "sha-ok");
+  }, {activeThreadId: "orbis:thr-drift"});
+  await assert.rejects(() => p503.refresh(), /409/);
+  await p503.findAll(n => n.textContent === "Reset overrides")[0].click();
+  await new Promise(r => setImmediate(r));
+  assert.match(p503.status(), /^Overrides reset for orbis:thr-drift \(reload failed:/);
   assert.equal(saveBtn.disabled, false, "Panel recovers and re-enables controls after reset");
 });
 
@@ -834,7 +846,7 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
 
   // Malformed POST/PATCH/GET envelopes must fail closed without mutating drafts or reporting success
   let clearRes = {schema_version: 1, thread: {id: "thr-wrong"}}, restoreRes = {}, patchRes = {};
-  let failReloadAfterClear = false, failHealth = false, evalRes = {}, saveBmRes = {};
+  let failReloadAfterClear = false, failHealth = false, evalRes = {}, saveBmRes = {}, getBmRes = null;
   const bmPanel = await openPanel((path, method) => {
     if (path.includes("thr-b/profile")) return baseProfile("orbis:thr-b");
     if (path.includes("thr-b/health")) return baseHealth("orbis:thr-b", {pct: 10});
@@ -842,7 +854,7 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
     if (path.endsWith("/profile") && method === "PATCH") return patchRes;
     if (path.endsWith("/profile")) return failReloadAfterClear ? {__status: 503, data: {error: "down"}} : baseProfile("orbis:thr-a");
     if (path.endsWith("/health")) return failHealth ? {__status: 503, data: {error: "health down"}} : baseHealth("orbis:thr-a", {pct: 30});
-    if (path.endsWith("/bookmark") && method === "GET") return baseBookmark("orbis:thr-a", "sha-a");
+    if (path.endsWith("/bookmark") && method === "GET") return getBmRes || baseBookmark("orbis:thr-a", "sha-a");
     if (path.endsWith("/bookmark") && method === "POST") return saveBmRes;
     if (path.endsWith("/lifecycle/evaluate") && method === "POST") return evalRes;
     if (path.endsWith("/clear") && method === "POST") return clearRes;
@@ -862,14 +874,14 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   assert.equal(compactInp.value, "81");
   const bmSummary = findAll(bmPanel.forms[3], n => n.tag === "textarea")[0];
   bmSummary.value = "Keep this bookmark draft"; bmSummary.listeners.input();
+  saveBmRes = {thread_key: "orbis:thr-a", bookmark: baseBookmark("orbis:thr-a", "sha-a").bookmark};
   bmPanel.forms[3].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r));
-  assert.equal(bmSummary.value, "Keep this bookmark draft");
-  assert.match(bmPanel.status(), /Invalid daemon bookmark response/);
+  assert.equal(bmSummary.value, "Keep this bookmark draft"); assert.match(bmPanel.status(), /Invalid daemon bookmark response/);
+  restoreRes = {thread_key: "orbis:thr-a", bookmark: baseBookmark("orbis:thr-a", "sha-a").bookmark, restore_prompt: "NO OUTER SHA"};
   bmPanel.forms[5].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r));
-  assert.match(bmPanel.status(), /Invalid daemon restore response/);
-  assert.equal(bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
+  assert.match(bmPanel.status(), /Invalid daemon restore response/); assert.equal(bmPanel.findAll(n => n.textContent === "Copy restore prompt")[0].disabled, true);
   restoreRes = {...baseBookmark("orbis:thr-wrong", "sha-a"), restore_prompt: "WRONG THREAD PROMPT"};
   bmPanel.forms[5].listeners.submit({preventDefault() {}});
   await new Promise(r => setImmediate(r));
@@ -931,6 +943,10 @@ test("preserves unsupported %3A T3 child key and disables mutations without fall
   assert.equal(restoreBtn.disabled, true, "trailing space on thread_key must not re-enable cleared restoreBtn");
   keyInp.value = "orbis:thr-a"; keyInp.listeners.input();
   assert.equal(restoreBtn.disabled, true);
+  // Truncated GET /bookmark ({thread_key}) after Clear must fail closed and keep Restore disabled
+  failReloadAfterClear = false; getBmRes = {thread_key: "orbis:thr-a"};
+  await assert.rejects(() => bmPanel.refresh(), /Invalid daemon lifecycle response/);
+  assert.equal(restoreBtn.disabled, true); getBmRes = null; failReloadAfterClear = true;
   // Health 503 after committed bookmark/profile/restore mutations reports committed success with warning
   failHealth = true; saveBmRes = baseBookmark("orbis:thr-a", "sha-a2");
   bmPanel.forms[3].listeners.submit({preventDefault() {}});
