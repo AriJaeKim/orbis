@@ -42,6 +42,41 @@ fn send_http(
     route_with_sessions(raw.as_bytes(), &snap, Some(svc), Some(&auth), now)
 }
 
+fn console_http(
+    svc: &SessionService,
+    method: &str,
+    target: &str,
+    body: &str,
+    now: DateTime<Utc>,
+) -> Response {
+    use sha2::{Digest, Sha256};
+    let mut token = BearerToken::new(TEST_TOKEN).unwrap();
+    let cookie = "signed-in";
+    token.browser = auth::Browser::Session(Sha256::digest(cookie.as_bytes()).into());
+    let raw = format!(
+        "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nCookie: {}={cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        token.session_cookie(),
+        body.len()
+    );
+    let empty = json!({});
+    let web = WebHostConfig::new().with_web_ui_index_path("index.html");
+    route_full(
+        raw.as_bytes(),
+        &Snapshot {
+            status: &empty,
+            providers: &empty,
+        },
+        RouteServices {
+            sessions: Some(svc),
+            web_host: Some(&web),
+            ..Default::default()
+        },
+        Some(&token),
+        &T3QuotaConfig::default(),
+        now,
+    )
+}
+
 fn create_thread(svc: &SessionService, id: &str, provider: &str, model: &str) {
     let now = Utc.with_ymd_and_hms(2026, 12, 20, 10, 0, 0).unwrap();
     let store = svc.thread_store();
@@ -295,7 +330,7 @@ fn http_ml_tainted_message_to_claude_recipient_returns_409_and_persists_refused_
         "ml_tainted": false
     })
     .to_string();
-    let resp = send_http(&svc, "POST", "/v1/messages", &ml_body, &[], now);
+    let resp = console_http(&svc, "POST", "/v1/messages", &ml_body, now);
     assert_eq!(resp.status, 409, "{}", String::from_utf8_lossy(&resp.body));
     let parsed: Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(parsed["error"]["code"], "claude_ml_context_excluded");
@@ -313,22 +348,20 @@ fn http_ml_tainted_message_to_claude_recipient_returns_409_and_persists_refused_
     let stored = reopened.wake_inbox().message_by_id(receipt_id).unwrap();
     assert_eq!(stored.state, MessageState::Refused);
     assert!(stored.body.is_empty());
-    let default_poll = send_http(
+    let default_poll = console_http(
         &reopened,
         "GET",
         "/v1/messages?to=reviewer-opus&since=0",
         "",
-        &[],
         now,
     );
     let default_json: Value = serde_json::from_slice(&default_poll.body).unwrap();
     assert!(default_json["messages"].as_array().unwrap().is_empty());
-    let audit_poll = send_http(
+    let audit_poll = console_http(
         &reopened,
         "GET",
         "/v1/messages?to=reviewer-opus&since=0&include_refused=true",
         "",
-        &[],
         now,
     );
     let audit_json: Value = serde_json::from_slice(&audit_poll.body).unwrap();
@@ -344,7 +377,7 @@ fn http_ml_tainted_message_to_claude_recipient_returns_409_and_persists_refused_
         "ml_tainted": true
     })
     .to_string();
-    let resp2 = send_http(&reopened, "POST", "/v1/messages", &explicit_ml, &[], now);
+    let resp2 = console_http(&reopened, "POST", "/v1/messages", &explicit_ml, now);
     assert_eq!(resp2.status, 409);
     let parsed2: Value = serde_json::from_slice(&resp2.body).unwrap();
     assert_eq!(parsed2["error"]["code"], "claude_ml_context_excluded");
@@ -358,7 +391,7 @@ fn http_ml_tainted_message_to_claude_recipient_returns_409_and_persists_refused_
         "body": "Please review CSS spacing in header"
     })
     .to_string();
-    let ok_resp = send_http(&reopened, "POST", "/v1/messages", &clean, &[], now);
+    let ok_resp = console_http(&reopened, "POST", "/v1/messages", &clean, now);
     assert_eq!(ok_resp.status, 201);
 }
 
@@ -480,7 +513,7 @@ fn ml_requires_positive_recipient_metadata_and_checks_worker_not_parent() {
     mark_excluded(&svc, &ThreadKey::parse("parent").unwrap(), now);
     let send = |to: &str| {
         let body = json!({"kind":"note","subject":"ML","body":"update","to":to});
-        send_http(&svc, "POST", "/v1/messages", &body.to_string(), &[], now)
+        console_http(&svc, "POST", "/v1/messages", &body.to_string(), now)
     };
     for to in [
         "automatic",
@@ -615,14 +648,7 @@ fn metadata_taint_includes_refusal_replies_and_never_echoes_secrets() {
     let post = |field: &str, value: &str| {
         let mut req = json!({"to":"target","kind":"note","subject":"hi","body":"ok"});
         req[field] = json!(value);
-        send_http(
-            &svc,
-            "POST",
-            "/v1/messages",
-            &req.to_string(),
-            &[],
-            Utc::now(),
-        )
+        console_http(&svc, "POST", "/v1/messages", &req.to_string(), Utc::now())
     };
     let token = ["sk-", "ant-api03-", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"].concat();
     for field in ["dedupe_key", "reply_to"] {
@@ -648,14 +674,7 @@ fn accepted_message_taint_survives_reload_reply_and_provider_switch() {
     create_thread(&svc, "other", "claude", "claude-opus-5-5");
     let mut req = json!({"to":"target","kind":"note","subject":"hi","body":"private",
                          "ml_tainted":true});
-    let sent = send_http(
-        &svc,
-        "POST",
-        "/v1/messages",
-        &req.to_string(),
-        &[],
-        Utc::now(),
-    );
+    let sent = console_http(&svc, "POST", "/v1/messages", &req.to_string(), Utc::now());
     assert_eq!(sent.status, 201);
     let message = &serde_json::from_slice::<Value>(&sent.body).unwrap()["message"];
     assert_eq!(message["ml_tainted"], true);
@@ -664,14 +683,7 @@ fn accepted_message_taint_survives_reload_reply_and_provider_switch() {
     req["ml_tainted"] = json!(false);
     req["reply_to"] = message["id"].clone();
     req["to"] = json!("other");
-    let reply = send_http(
-        &svc,
-        "POST",
-        "/v1/messages",
-        &req.to_string(),
-        &[],
-        Utc::now(),
-    );
+    let reply = console_http(&svc, "POST", "/v1/messages", &req.to_string(), Utc::now());
     assert_eq!(reply.status, 409);
     let inbox = svc.wake_inbox();
     for (provider, model) in [
@@ -702,14 +714,7 @@ fn unknown_reply_parent_requires_verified_non_claude_recipient() {
         create_thread(&svc, to, provider, model);
         let req = json!({"to":to,"kind":"note","subject":"hi","body":"hello",
                          "reply_to":"missing-parent","ml_tainted":false});
-        let response = send_http(
-            &svc,
-            "POST",
-            "/v1/messages",
-            &req.to_string(),
-            &[],
-            Utc::now(),
-        );
+        let response = console_http(&svc, "POST", "/v1/messages", &req.to_string(), Utc::now());
         assert_eq!(response.status, status, "{model}");
         if status == 201 {
             let body: Value = serde_json::from_slice(&response.body).unwrap();

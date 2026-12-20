@@ -1,6 +1,7 @@
 //! MCP tools for the unified cross-provider thread mailbox (`message_send`, `message_poll`, `message_ack`).
 #![forbid(unsafe_code)]
 
+use super::byte_budget::serialized_len;
 use super::daemon_client::{boolean, descriptor, id, integer, output, string, tool_error, validate};
 use super::local_endpoint::Endpoint;
 use super::rag_search::DaemonError;
@@ -94,6 +95,36 @@ fn validate_call(name: &str, args: &Map<String, Value>) -> Result<(), BadArgumen
         }
     }
     Ok(())
+}
+
+/// Keep a complete prefix under the compact JSON budget. The daemon
+/// orders by sequence, so shortening the cursor and setting has_more can only
+/// shrink the metadata. Measure after redaction and include array separators.
+pub(crate) fn fit_poll_page(page: &mut Value, since: u64, budget: usize) -> bool {
+    let Some(messages) = page.get_mut("messages").and_then(Value::as_array_mut) else {
+        return true;
+    };
+    let mut rows = std::mem::take(messages);
+    let mut bytes = serialized_len(page);
+    for (index, row) in rows.iter().enumerate() {
+        bytes = bytes
+            .saturating_add(serialized_len(row))
+            .saturating_add(usize::from(index > 0));
+        if bytes > budget {
+            let Some(cursor) = rows[..index].last().and_then(|r| r["seq"].as_u64()) else {
+                // A custom cap may be smaller than one envelope. Never skip it.
+                *page = json!({"ok":false, "reason":"message_page_too_large",
+                               "messages":[], "next_since":since, "has_more":true});
+                return false;
+            };
+            rows.truncate(index);
+            page["next_since"] = json!(cursor);
+            page["has_more"] = json!(true);
+            break;
+        }
+    }
+    page["messages"] = Value::Array(rows);
+    true
 }
 
 fn percent_encode_query(value: &str) -> String {
@@ -400,6 +431,69 @@ mod tests {
         assert_eq!(out.payload["next_since"], 100);
         assert_eq!(server.join().unwrap().len(), 2);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn message_poll_stdio_preserves_complete_envelopes_and_resumable_cursor() {
+        let rows: Vec<_> = (1..=100)
+            .map(|n| {
+                json!({
+                    "id": format!("msg-{n}"), "seq": n * 2, "ts":"2026-12-20T10:00:00Z",
+                    "from":"delegate:sender", "to":"orbis:worker", "kind":"note", "urgency":"queue",
+                    "subject":"hi", "body":"\u{6587}\n".repeat(MAX_BODY_BYTES / 4),
+                    "refs":[], "state":"queued", "ml_tainted":false
+                })
+            })
+            .collect();
+        let mut offset = 0;
+        let mut since = 0;
+        let mut pages = 0;
+        while offset < rows.len() {
+            let page = json!({"schema_version":1, "messages":&rows[offset..],
+                    "next_since":200, "has_more":false, "latest_sequence":212, "discarded_through":0});
+            let (dir, server) = mock_daemon(vec![(200, page)]);
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":"message_poll","arguments":{"since":since,"limit":100}}});
+            let input = format!("{request}\n");
+            let mut output = Vec::new();
+            crate::serve_stdio(
+                crate::ServerConfig::new(dir.clone()),
+                input.as_bytes(),
+                &mut output,
+            )
+            .unwrap();
+            let wire: Value = serde_json::from_slice(&output).unwrap();
+            let result = &wire["result"];
+            assert_eq!(result["isError"], false, "{wire}");
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(text.len() <= crate::compact::DEFAULT_MAX_TOOL_TEXT_BYTES);
+            let page = &result["structuredContent"];
+            assert_eq!(&serde_json::from_str::<Value>(text).unwrap(), page);
+            assert_eq!(page["latest_sequence"], 212);
+            let batch = page["messages"].as_array().unwrap();
+            assert!(!batch.is_empty());
+            assert_eq!(batch, &rows[offset..offset + batch.len()]);
+            offset += batch.len();
+            assert_eq!(page["has_more"], offset < rows.len());
+            assert_eq!(page["next_since"], rows[offset - 1]["seq"]);
+            assert!(server.join().unwrap()[0]
+                .0
+                .contains(&format!("since={since}&limit=100")));
+            since = page["next_since"].as_u64().unwrap();
+            pages += 1;
+            let _ = fs::remove_dir_all(dir);
+        }
+        assert!(pages > 1);
+    }
+
+    #[test]
+    fn tiny_page_budget_keeps_the_original_cursor() {
+        let mut page = json!({"messages":[{"seq":91,"body":"x".repeat(500)}],
+                                  "next_since":91,"has_more":false});
+        assert!(!fit_poll_page(&mut page, 80, 256));
+        assert_eq!(page["next_since"], 80);
+        assert_eq!(page["has_more"], true);
+        assert!(page.to_string().len() <= 256);
     }
 
     #[test]

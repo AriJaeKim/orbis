@@ -23,6 +23,12 @@ pub(super) fn preflight_head<'a>(
     };
     // A paired browser token is confined to its allowlist before any other auth rule.
     pairing_routes::check_paired_route(token, res, head.method)?;
+    let mailbox = matches!(res, Resource::Messages | Resource::MessageAck(_));
+    if mailbox && (auth::peer_id(head).is_some()
+        || matches!(token.map(|t| &t.browser), Some(auth::Browser::Peer(..))))
+    {
+        return Err(error(403, "bearer_required"));
+    }
     // Hook repair rewrites this machine's client configs: a peer session gets an
     // explicit 403 before any other auth rule, never a generic 401.
     if matches!(res, Resource::HooksRepair | Resource::EfficiencyStatus
@@ -43,14 +49,15 @@ pub(super) fn preflight_head<'a>(
             | Resource::ReviewProcess(_)
             | Resource::WakePoll
             | Resource::WakeDelivery
-            | Resource::Messages
-            | Resource::MessageAck(_)
             | Resource::McpConfigs
             | Resource::McpServers
             | Resource::McpServer(_)
     ) || (head.method != "GET"
         && matches!(res, Resource::CustomHarnesses | Resource::WakeStatus | Resource::Experiments(_)));
-    if bearer_only && !token.is_some_and(|token| token.authorizes(head.authorization)) {
+    // Only signed-in, non-worker console sessions can use cookie auth here.
+    // The general cookie and mutation Origin checks below still apply.
+    let mailbox_bearer = mailbox && !(web_host_cookie_auth && prompt_routes::user_input(head, token));
+    if (bearer_only || mailbox_bearer) && !token.is_some_and(|token| token.authorizes(head.authorization)) {
         return Err(error(401, "unauthorized"));
     }
     // Authentication precedes method and body handling so an unauthenticated
@@ -366,6 +373,26 @@ mod tests {
     use super::*;
 
     const TOK: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn mailbox_peer_denied_before_bearer_validation() {
+        let mut peer = BearerToken::new(TOK).unwrap();
+        peer.browser = auth::Browser::Peer([0; 32], None);
+        let local = BearerToken::new(TOK).unwrap();
+        for route in ["GET /v1/messages", "POST /v1/messages", "POST /v1/messages/msg-1/ack"] {
+            for (token, header, status) in [
+                (&peer, "Peer synthetic", 403),
+                (&peer, "Bearer invalid", 403),
+                (&local, "Peer synthetic", 403),
+                (&local, "Bearer invalid", 401),
+            ] {
+                let raw = format!("{route} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {header}\r\nContent-Length: 0\r\n\r\n");
+                let head = parse_head(raw.as_bytes()).unwrap();
+                let denied = preflight_head(&head, Some(token), false, false, true, false).err().unwrap();
+                assert_eq!(denied.status, status, "{route}");
+            }
+        }
+    }
 
     #[test]
     fn remote_login_disabled_explains_setup_only_on_browser_routes() {

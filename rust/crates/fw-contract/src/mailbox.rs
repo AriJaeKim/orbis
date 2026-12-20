@@ -102,6 +102,8 @@ impl MessageUrgency {
 #[serde(rename_all = "snake_case")]
 pub enum MessageState {
     Queued,
+    // Equal-width v1 sidecar spelling. The public wire value stays "delivered".
+    #[serde(alias = "served")]
     Delivered,
     Acked,
     Refused,

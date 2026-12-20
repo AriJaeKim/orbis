@@ -34,6 +34,20 @@ fn message_body_validation_matches_mcp() {
         );
         assert_eq!(resp.status, if body == " ok " { 201 } else { 400 });
     }
+    let bad = json!({"to":"a","kind":"note","subject":"bad\0subject","body":"ok"});
+    let resp = send_http(
+        &svc,
+        "POST",
+        "/v1/messages",
+        &bad.to_string(),
+        &[],
+        Utc::now(),
+    );
+    assert_eq!(resp.status, 400);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&resp.body).unwrap()["error"]["code"],
+        "invalid_subject"
+    );
     assert_eq!(svc.wake_inbox().latest_sequence(), 1);
 }
 
@@ -45,14 +59,7 @@ fn delegate_poll_and_ack_recheck_binding_for_legacy_and_explicit_taint() {
     let mut ids = Vec::new();
     for tainted in [true, false, true] {
         let req = json!({"to":"worker","kind":"note","subject":"hi","body":"update","ml_tainted":tainted});
-        let resp = send_http(
-            &svc,
-            "POST",
-            "/v1/messages",
-            &req.to_string(),
-            &[],
-            Utc::now(),
-        );
+        let resp = console_http(&svc, "POST", "/v1/messages", &req.to_string(), Utc::now());
         assert_eq!(resp.status, 201);
         let sent: SendMessageResponse = serde_json::from_slice(&resp.body).unwrap();
         ids.push(sent.message.id);
@@ -107,7 +114,85 @@ fn delegate_poll_and_ack_recheck_binding_for_legacy_and_explicit_taint() {
 }
 
 #[test]
-fn legacy_near_capacity_mailbox_ack_preserves_all_rows() {
+fn unbound_bearer_cannot_send_read_retry_or_ack_console_ml() {
+    let tmp = TempDir::new("fw-msg-unbound");
+    let svc = SessionService::with_optional_runner(ThreadStore::open(tmp.path()).unwrap(), None);
+    create_thread(&svc, "target", "codex", "gpt-6.3-astra");
+    let now = Utc::now();
+    let path = "/v1/messages";
+    let mut req = json!({"to":"target","kind":"note","subject":"hi","body":"private",
+                         "ml_tainted":true,"dedupe_key":"first"});
+    let unbound = |method, path: &str, body: &str| send_http(&svc, method, path, body, &[], now);
+    assert_eq!(unbound("POST", path, &req.to_string()).status, 403);
+    assert_eq!(svc.wake_inbox().latest_sequence(), 0);
+    let sent = console_http(&svc, "POST", path, &req.to_string(), now);
+    assert_eq!(sent.status, 201);
+    let sent: SendMessageResponse = serde_json::from_slice(&sent.body).unwrap();
+    let ack = format!("{path}/{}/ack", sent.message.id);
+    req["ml_tainted"] = json!(false);
+    req["body"] = json!("retry");
+    for denied in [
+        unbound("POST", path, &req.to_string()),
+        unbound("POST", &ack, ""),
+    ] {
+        assert_eq!(denied.status, 403);
+        assert!(!String::from_utf8_lossy(&denied.body).contains("private"));
+    }
+    let page: PollMessagesResponse =
+        serde_json::from_slice(&unbound("GET", path, "").body).unwrap();
+    assert!(page.messages.is_empty());
+    let page: PollMessagesResponse =
+        serde_json::from_slice(&console_http(&svc, "GET", path, "", now).body).unwrap();
+    assert_eq!(page.messages, [sent.message]);
+    let acked: AckMessageResponse =
+        serde_json::from_slice(&console_http(&svc, "POST", &ack, "", now).body).unwrap();
+    assert!(!acked.already_acked);
+}
+
+#[test]
+fn sender_binding_change_blocks_new_and_deduplicated_ml_envelopes() {
+    let tmp = TempDir::new("fw-msg-sender");
+    let svc = SessionService::with_optional_runner(ThreadStore::open(tmp.path()).unwrap(), None);
+    create_thread(&svc, "target", "codex", "gpt-6.3-astra");
+    create_delegate(&svc, "worker", "parent", "codex", "gpt-6.3-astra");
+    let post = |body, taint, key| {
+        let req = json!({"to":"target","kind":"note","subject":"hi","body":body,
+                         "ml_tainted":taint,"dedupe_key":key});
+        send_http(
+            &svc,
+            "POST",
+            "/v1/messages",
+            &req.to_string(),
+            &[("X-FW-Run-Id", "worker")],
+            Utc::now(),
+        )
+    };
+    assert_eq!(post("private", true, "first").status, 201);
+    let delegate = tmp.path().join("sessions/delegates/worker.json");
+    let mut file: Value = serde_json::from_slice(&std::fs::read(&delegate).unwrap()).unwrap();
+    for (provider, model, eligible) in [
+        ("claude", "claude-opus-5-5", false),
+        ("codex", "auto", false),
+        ("agy", "gemini-4-neon", true),
+    ] {
+        file["delegate"]["provider"] = json!(provider);
+        file["delegate"]["model"] = json!(model);
+        std::fs::write(&delegate, file.to_string()).unwrap();
+        let retry = post("retry", false, "first");
+        assert_eq!(retry.status, if eligible { 200 } else { 403 });
+        assert_eq!(
+            String::from_utf8_lossy(&retry.body).contains("private"),
+            eligible
+        );
+        if !eligible {
+            assert_eq!(post("private", true, "new").status, 403);
+        }
+        assert_eq!(svc.wake_inbox().latest_sequence(), 1);
+    }
+}
+
+#[test]
+fn full_legacy_mailbox_delivers_sixteen_and_preserves_all_rows_on_ack() {
     use crate::wake_inbox::{MAX_MAILBOX_FILE_BYTES, MAX_MAILBOX_MESSAGES};
 
     for small_first in [false, true] {
@@ -150,25 +235,41 @@ fn legacy_near_capacity_mailbox_ack_preserves_all_rows() {
             free -= pair.to_string().len() + usize::from(!pairs.is_empty());
             pairs.push(pair);
         }
+        snapshot["messages"][0]["subject"] = json!("hi".to_owned() + &"x".repeat(free));
         let bytes = serde_json::to_vec(&snapshot).unwrap();
-        assert!((3..100).contains(&(MAX_MAILBOX_FILE_BYTES - bytes.len())));
+        assert_eq!(bytes.len(), MAX_MAILBOX_FILE_BYTES);
         std::fs::write(&path, bytes).unwrap();
 
+        {
+            let svc =
+                SessionService::with_optional_runner(ThreadStore::open(tmp.path()).unwrap(), None);
+            svc.wake_inbox().mark_applied_to_prompt(&(2..=17).collect());
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().len(),
+                MAX_MAILBOX_FILE_BYTES as u64
+            );
+        }
         for repeated in [false, true] {
             let svc =
                 SessionService::with_optional_runner(ThreadStore::open(tmp.path()).unwrap(), None);
-            let ack = send_http(&svc, "POST", "/v1/messages/msg-1/ack", "", &[], Utc::now());
+            for seq in 2..=17 {
+                let row = svc
+                    .wake_inbox()
+                    .message_by_id(&format!("msg-{seq}"))
+                    .unwrap();
+                assert_eq!(row.state, MessageState::Delivered);
+                assert_eq!(json!(row)["state"], "delivered");
+            }
+            let ack = console_http(&svc, "POST", "/v1/messages/msg-1/ack", "", Utc::now());
             assert_eq!(ack.status, 200);
             let body: Value = serde_json::from_slice(&ack.body).unwrap();
             assert_eq!(body["already_acked"], repeated);
             assert_eq!(body["message"]["ml_tainted"], true);
-            svc.wake_inbox().mark_applied_to_prompt(&[2].into());
             let saved = std::fs::read(&path).unwrap();
-            assert!((MAX_MAILBOX_FILE_BYTES - 100..=MAX_MAILBOX_FILE_BYTES).contains(&saved.len()));
+            assert_eq!(saved.len(), MAX_MAILBOX_FILE_BYTES - 1);
             let snapshot: Value = serde_json::from_slice(&saved).unwrap();
             assert_eq!(snapshot["messages"].as_array().unwrap().len(), count);
             assert_eq!(snapshot["discarded_through"], 0);
-            assert_eq!(snapshot["messages"][1]["state"], "delivered");
             assert_eq!(snapshot["messages"][0]["state"], "acked");
         }
     }

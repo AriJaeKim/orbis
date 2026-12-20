@@ -169,19 +169,24 @@ struct DiskEnvelope<'a>(&'a MessageEnvelope);
 
 impl Serialize for DiskEnvelope<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if !self.0.ml_tainted {
+        if !self.0.ml_tainted && self.0.state != MessageState::Delivered {
             return self.0.serialize(serializer);
         }
         let mut row = serde_json::to_value(self.0).map_err(serde::ser::Error::custom)?;
         if let Some(fields) = row.as_object_mut() {
-            fields.remove("ml_tainted");
+            if self.0.ml_tainted {
+                fields.remove("ml_tainted");
+            }
+            // "served" and "queued" occupy six bytes even in a full legacy file.
+            if self.0.state == MessageState::Delivered {
+                fields.insert("state".into(), json!("served"));
+            }
         }
         row.serialize(serializer)
     }
 }
 
-/// Charge each row once. Reserve the three extra bytes for queued -> delivered
-/// so recording a prompt notice never needs to displace pending work.
+/// Only new appends may evict completed history to fit the sidecar.
 pub(super) fn encode(state: &mut InboxState, previous_tail: u64) -> std::io::Result<Vec<u8>> {
     #[derive(Serialize)]
     struct Snapshot<'a> {
@@ -199,29 +204,18 @@ pub(super) fn encode(state: &mut InboxState, previous_tail: u64) -> std::io::Res
         })
     };
     let bytes = serialize(state)?;
-    // Only an appended envelope must fund future deliveries. A legacy file
-    // may lack that reserve. Never evict history to acknowledge an existing row.
+    let mut size = bytes.len();
+    if size <= MAX_MAILBOX_FILE_BYTES {
+        return Ok(bytes);
+    }
     if state
         .messages
         .back()
         .is_none_or(|row| row.seq <= previous_tail)
     {
-        return if bytes.len() <= MAX_MAILBOX_FILE_BYTES {
-            Ok(bytes)
-        } else {
-            Err(std::io::ErrorKind::FileTooLarge.into())
-        };
+        return Err(std::io::ErrorKind::FileTooLarge.into());
     }
     // Eviction can increase the number of digits in the persisted cursor.
-    let mut size = bytes.len()
-        + 3 * state
-            .messages
-            .iter()
-            .filter(|msg| msg.state == MessageState::Queued)
-            .count();
-    if size <= MAX_MAILBOX_FILE_BYTES {
-        return Ok(bytes);
-    }
     // Determine the entire eviction set before mutating the staged snapshot.
     size += state.sequence.to_string().len() - state.mailbox_discarded_through.to_string().len();
     let mut remaining = state.messages.len();
@@ -275,6 +269,13 @@ pub(crate) fn validate_body(body: &str) -> Result<(), MailboxError> {
     Ok(())
 }
 
+pub(crate) fn validate_subject(subject: &str) -> Result<(), MailboxError> {
+    if subject.trim().is_empty() || subject.len() > MAX_SUBJECT_BYTES || subject.contains('\0') {
+        return Err(MailboxError::InvalidInput("invalid_subject"));
+    }
+    Ok(())
+}
+
 fn validate_new_message(msg: &NewMessage) -> Result<(), MailboxError> {
     if !is_valid_address(&msg.from) {
         return Err(MailboxError::InvalidInput("invalid_from"));
@@ -282,9 +283,7 @@ fn validate_new_message(msg: &NewMessage) -> Result<(), MailboxError> {
     if !is_valid_address(&msg.to) {
         return Err(MailboxError::InvalidInput("invalid_to"));
     }
-    if msg.subject.trim().is_empty() || msg.subject.len() > MAX_SUBJECT_BYTES {
-        return Err(MailboxError::InvalidInput("invalid_subject"));
-    }
+    validate_subject(&msg.subject)?;
     validate_body(&msg.body)?;
     if msg.refs.len() > MAX_REFS
         || msg.refs.iter().any(|r| {

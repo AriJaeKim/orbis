@@ -14,7 +14,7 @@ use crate::{
         mailbox::{
             MAILBOX_DEFAULT_POLL_LIMIT, MAILBOX_MAX_POLL_LIMIT, MAX_REF_BYTES, MAX_REFS,
             MAX_SUBJECT_BYTES, address_matches, is_valid_address, validate_body, validate_metadata,
-            verified_binding,
+            validate_subject, verified_binding,
         },
     },
 };
@@ -33,29 +33,28 @@ const CLAUDE_ML_EXCLUDED_CODE: &str = "claude_ml_context_excluded";
 
 #[derive(Debug, Clone)]
 enum CallerIdentity {
-    Console,
+    Console { allow_ml: bool },
     Delegate { id: String, allow_ml: bool },
 }
 
 impl CallerIdentity {
     fn canonical(&self) -> String {
         match self {
-            Self::Console => "orbis:main-console".to_owned(),
+            Self::Console { .. } => "orbis:main-console".to_owned(),
             Self::Delegate { id, .. } => format!("delegate:{id}"),
         }
     }
 
     fn matches_claim(&self, claimed: &str) -> bool {
         match self {
-            Self::Console => claimed == "orbis:main-console" || claimed == "main-console",
+            Self::Console { .. } => claimed == "orbis:main-console" || claimed == "main-console",
             Self::Delegate { id, .. } => claimed == id || claimed == format!("delegate:{id}"),
         }
     }
 
     fn allow_ml(&self) -> bool {
         match self {
-            Self::Console => true,
-            Self::Delegate { allow_ml, .. } => *allow_ml,
+            Self::Console { allow_ml } | Self::Delegate { allow_ml, .. } => *allow_ml,
         }
     }
 
@@ -63,7 +62,7 @@ impl CallerIdentity {
     fn ack_restriction(&self) -> Option<String> {
         match self {
             Self::Delegate { id, .. } => Some(format!("delegate:{id}")),
-            Self::Console => None,
+            Self::Console { .. } => None,
         }
     }
 }
@@ -89,7 +88,10 @@ fn derive_caller_identity(
             Err(err) => Err(map_service_error(err)),
         };
     }
-    Ok(CallerIdentity::Console)
+    // A local API bearer also authenticates MCP servers without a run binding.
+    Ok(CallerIdentity::Console {
+        allow_ml: prompt_routes::user_input(head, token),
+    })
 }
 
 struct MessagesQuery {
@@ -200,7 +202,7 @@ fn thread_profile_ml_excluded(svc: &SessionService, address: &str) -> bool {
 
 fn sender_is_ml_tainted(svc: &SessionService, caller: &CallerIdentity) -> bool {
     match caller {
-        CallerIdentity::Console => thread_profile_ml_excluded(svc, "orbis:main-console"),
+        CallerIdentity::Console { .. } => thread_profile_ml_excluded(svc, "orbis:main-console"),
         CallerIdentity::Delegate { id: run_id, .. } => svc
             .get_delegate(run_id)
             .ok()
@@ -320,8 +322,8 @@ fn handle_send(
     if !is_valid_address(&req.to) {
         return error(400, "invalid_to");
     }
-    if req.subject.trim().is_empty() || req.subject.len() > MAX_SUBJECT_BYTES {
-        return error(400, "invalid_subject");
+    if let Err(err) = validate_subject(&req.subject) {
+        return map_mailbox_error(err);
     }
     if req.refs.len() > MAX_REFS
         || req.refs.iter().any(|r| {
@@ -337,6 +339,9 @@ fn handle_send(
     let from = caller.canonical();
     req.to = canonical_recipient(svc, req.to);
     let ml_tainted = is_ml_tainted(svc, &caller, &req);
+    if ml_tainted && !caller.allow_ml() {
+        return error(403, "send_forbidden");
+    }
     if ml_tainted && !recipient_verified_non_claude(svc, &req.to, t3_dir) {
         return match svc.wake_inbox().record_refused_message(
             &from,
@@ -376,6 +381,10 @@ fn handle_send(
         dedupe_key: req.dedupe_key,
     };
     match svc.wake_inbox().send_message(new_msg, now) {
+        // A clean retry may resolve to a restricted envelope from an earlier binding.
+        Ok(outcome) if outcome.message.ml_tainted && !caller.allow_ml() => {
+            error(403, "send_forbidden")
+        }
         Ok(outcome) => {
             let status = if outcome.deduplicated { 200 } else { 201 };
             let body = SendMessageResponse {
