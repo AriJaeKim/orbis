@@ -205,16 +205,12 @@ impl ThreadStore {
         &self,
         key: &ThreadKey,
         now: DateTime<Utc>,
-        edit: impl FnOnce(&mut ThreadProfile),
+        edit: impl FnOnce(&mut ThreadProfile) -> Result<(), StoreError>,
     ) -> Result<ThreadProfile, StoreError> {
         let _guard = self.thread_lock()?;
         let mut profile = self.thread_profile(key)?;
-        edit(&mut profile);
+        edit(&mut profile)?;
         profile.validate()?;
-        effective_policy(&self.context_policy()?, Some(&profile))
-            .effective_policy
-            .validate()
-            .map_err(invalid)?;
         profile.revision = profile
             .revision
             .checked_add(1)
@@ -250,6 +246,10 @@ impl ThreadStore {
                 Some(None) => profile.bindings = ThreadBindings::default(),
                 None => (),
             }
+            effective_policy(&self.context_policy()?, Some(profile))
+                .effective_policy
+                .validate()
+                .map_err(invalid)
         })
     }
 
@@ -261,7 +261,11 @@ impl ThreadStore {
         now: DateTime<Utc>,
         edit: impl FnOnce(&mut ThreadRuntime),
     ) -> Result<ThreadProfile, StoreError> {
-        self.edit_profile(key, now, |profile| edit(&mut profile.runtime))
+        self.edit_profile(key, now, |profile| {
+            // Global defaults can drift after PATCH. Receipts never change settings.
+            edit(&mut profile.runtime);
+            Ok(())
+        })
     }
 }
 

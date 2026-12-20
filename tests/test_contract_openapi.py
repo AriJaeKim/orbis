@@ -43,6 +43,11 @@ THREAD_READ = {
     T3 + "/outputs": {"get": ("Ui", None, "T3OutputsResponse")},
 }
 SESSION_OR_BEARER = {
+    "/v1/threads/{id}/profile": {
+        "get": ("Ui", None, "ThreadProfileResponse"),
+        "patch": ("Ui", "ThreadProfilePatch", "ThreadProfileResponse"),
+    },
+    "/v1/threads/{id}/health": {"get": ("Ui", None, "ThreadHealthResponse")},
     "/v1/rag/threads/search": {
         "get": ("Ui", None, "ThreadRagSearchResult"),
         "post": ("Ui", "ThreadRagQuery", "ThreadRagSearchResult"),

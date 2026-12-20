@@ -163,3 +163,27 @@ fn redirects_and_unsafe_bookmarks_are_rejected_before_writing() {
     }
     assert_eq!(fs::read_dir(target.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn runtime_receipts_survive_global_policy_drift() {
+    let dir = TempDir::new("profile-drift");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let key = ThreadKey::parse("drift").unwrap();
+    let now = Utc::now();
+    let settings = || patch(json!({"overrides": {"compact_rearm_pct": 70}}));
+    store.patch_thread_profile(&key, settings(), now).unwrap();
+    store
+        .set_context_policy(ContextPolicy {
+            auto_compact_threshold_pct: 65,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(store.patch_thread_profile(&key, settings(), now).is_err());
+    store
+        .update_thread_runtime(&key, now, |r| r.last_bookmark = Some(now))
+        .unwrap();
+    let saved = store.thread_profile(&key).unwrap();
+    assert_eq!(saved.revision, 2);
+    assert_eq!(saved.overrides.compact_rearm_pct, Some(70));
+    assert_eq!(saved.runtime.last_bookmark, Some(now));
+}

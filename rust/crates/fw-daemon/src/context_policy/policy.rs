@@ -12,9 +12,9 @@ pub struct ContextPolicy {
     pub auto_compact_threshold_pct: u8,
     pub auto_clear_enabled: bool,
     pub auto_clear_trigger: AutoClearTrigger,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_bookmark_enabled: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_restore_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_bookmark_md_path: Option<String>,
