@@ -123,6 +123,10 @@ pub const V1_PROMPT_PATH: &str = "/v1/prompt";
 pub const API_HOOKS_CONFIG_PATH: &str = "/v1/hooks/config";
 /// Persistent, user-defined hook declarations.
 pub const API_HOOKS_CUSTOM_PATH: &str = "/v1/hooks/custom";
+/// Per-client hook health from the shared doctor.
+pub const API_HOOKS_HEALTH_PATH: &str = "/v1/hooks/health";
+/// Local-session dry-run or apply of the shared hook repair.
+pub const API_HOOKS_REPAIR_PATH: &str = "/v1/hooks/repair";
 /// Bound JSON edits, including the custom hook script field.
 pub(crate) const MAX_HOOKS_EDIT_BODY_BYTES: usize = 64 * 1024;
 /// Canonical v1 route path for Safety tab hook module toggles.
@@ -567,6 +571,8 @@ mod desktop_settings;
 pub(crate) use desktop_settings::DesktopRoute;
 mod hooks_config;
 mod hooks_custom;
+mod hooks_health;
+pub(crate) use hooks_health::{HookHosts, respond_hooks_health};
 mod hooks_toggle;
 pub use hooks_toggle::*;
 

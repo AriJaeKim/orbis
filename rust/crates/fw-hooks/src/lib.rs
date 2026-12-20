@@ -4,6 +4,8 @@ pub mod auto_refill;
 pub mod cli;
 pub mod core_compat;
 pub mod dispatch_gate_hook;
+pub mod doctor;
+pub mod doctor_repair;
 pub mod guards;
 pub mod handoff_snapshot;
 pub mod inject;

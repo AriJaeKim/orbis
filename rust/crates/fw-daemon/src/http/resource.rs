@@ -143,6 +143,8 @@ pub(super) enum Resource<'a> {
     HooksToggle,
     HooksConfig,
     HooksCustom,
+    HooksHealth,
+    HooksRepair,
     Clarify,
     PromptHistory,
     PromptTrace,

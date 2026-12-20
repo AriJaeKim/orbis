@@ -10,11 +10,16 @@ use std::{
 const HELP: &str = concat!(
     "Usage: fleet-watch hooks install --client claude|codex|antigravity ",
     "[--dry-run] [--module NAME] [--skill-dir DIR] [--host-home DIR]\n",
-    "       fleet-watch hooks doctor [--skill-dir DIR] [--host-home DIR]\n",
-    "Defaults to usage_hook. Registers every event the module and client support.\n",
-    "Guards read <skill-dir>/hooks-config.json; legacy hooks.json registrations are migrated.\n",
-    "Skill dirs inside ephemeral worktrees are refused; adapters belong in <skill-dir>/hooks/.\n",
-    "doctor exits 1 when a registered hook points into a worktree, outside that folder, or at a missing file.\n",
+    "       fleet-watch hooks doctor [OPTIONS]\n",
+    "       fleet-watch hooks repair [--dry-run | --apply] [OPTIONS]\n",
+    "Options: --skill-dir DIR, --host-home DIR, --t3-providers-dir DIR\n",
+    "Install defaults to usage_hook and registers supported events.\n",
+    "Guards use hooks-config.json and migrate legacy hooks.json entries.\n",
+    "Use a durable skill directory outside ephemeral worktrees.\n",
+    "Doctor checks Claude, Codex, Antigravity and T3. It exits 1 for\n",
+    "missing targets, ephemeral paths or unreadable settings.\n",
+    "Repair previews installed adapters, feature tools and shims.\n",
+    "Use --apply to back up each file before writing changes.\n",
     "Install fw-hook-shim on PATH before enabling."
 );
 const DEFAULT_MODULE: &str = "usage_hook";
@@ -29,6 +34,9 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
     }
     if args.first().map(String::as_str) == Some("doctor") {
         return crate::hooks_doctor::run(&args[1..], HELP);
+    }
+    if args.first().map(String::as_str) == Some("repair") {
+        return crate::hooks_doctor::run_repair(&args[1..], HELP);
     }
     match install(args) {
         Ok(s) => ok_out(s),

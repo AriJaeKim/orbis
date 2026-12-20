@@ -23,6 +23,11 @@ pub(super) fn preflight_head<'a>(
     };
     // A paired browser token is confined to its allowlist before any other auth rule.
     pairing_routes::check_paired_route(token, res, head.method)?;
+    // Hook repair rewrites this machine's client configs: a peer session gets an
+    // explicit 403 before any other auth rule, never a generic 401.
+    if res == Resource::HooksRepair && auth::peer_id(head).is_some() {
+        return Err(error(403, "local_session_required"));
+    }
     // Configuration and control routes require the private local API bearer even when
     // this listener also accepts browser cookies. Selected dashboard GETs are allowed
     // over authenticated browser sessions; writes remain strictly bearer-only.
@@ -107,6 +112,8 @@ pub(super) fn preflight_head<'a>(
                 | Resource::HooksToggle
                 | Resource::HooksConfig
                 | Resource::HooksCustom
+                | Resource::HooksHealth
+                | Resource::HooksRepair
                 | Resource::CodexApiSettings
                 | Resource::ProviderPacingMode
                 | Resource::WakeStatus | Resource::Experiments(_)
@@ -411,6 +418,31 @@ mod tests {
             );
             let bearer_head = parse_head(bearer_raw.as_bytes()).unwrap();
             assert!(preflight_head(&bearer_head, Some(&token), false, false, true, false).is_ok_and(|r| r == Resource::CustomHarnesses), "{method}");
+        }
+    }
+
+    #[test]
+    fn hooks_repair_is_local_session_only_and_health_is_read_only() {
+        let token = BearerToken::new(TOK).unwrap();
+        let raw = |method: &str, path: &str| {
+            let len = if method == "POST" { 2 } else { 0 };
+            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAuthorization: Bearer {TOK}\r\nContent-Length: {len}\r\n\r\n")
+        };
+        let repair = raw("POST", "/v1/hooks/repair");
+        let head = parse_head(repair.as_bytes()).unwrap();
+        assert!(preflight_head(&head, Some(&token), false, false, false, false).is_ok_and(|r| r == Resource::HooksRepair));
+        let peer = repair.replace("Authorization: Bearer ", "Authorization: Peer ");
+        let peer_head = parse_head(peer.as_bytes()).unwrap();
+        let err = preflight_head(&peer_head, Some(&token), false, false, false, false).err().unwrap();
+        assert_eq!(err.status, 403);
+        assert!(String::from_utf8_lossy(&err.body).contains("local_session_required"));
+        let health = raw("GET", "/v1/hooks/health");
+        let head = parse_head(health.as_bytes()).unwrap();
+        assert!(preflight_head(&head, Some(&token), false, false, false, false).is_ok_and(|r| r == Resource::HooksHealth));
+        for (method, path) in [("POST", "/v1/hooks/health"), ("GET", "/v1/hooks/repair")] {
+            let wrong = raw(method, path);
+            let head = parse_head(wrong.as_bytes()).unwrap();
+            assert_eq!(preflight_head(&head, Some(&token), false, false, false, false).err().unwrap().status, 405, "{method} {path}");
         }
     }
 }

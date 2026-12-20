@@ -17802,6 +17802,15 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               <span class="mono" id="fwHookEditFeedback" role="status" aria-live="polite" style="font-size:11px;"></span>
             </div>
           </form>
+          <div id="fwHookHealth" style="display:grid;gap:6px;margin:8px 0;">
+            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+              <button class="mini-btn" type="button" id="fwHookHealthCheckBtn">Check Hook Health</button>
+              <button class="mini-btn" type="button" id="fwHookRepairPreviewBtn">Preview Repair</button>
+              <button class="mini-btn" type="button" id="fwHookRepairApplyBtn">Apply Repair</button>
+              <span class="mono" id="fwHookHealthStatus" role="status" aria-live="polite" style="font-size:11px;"></span>
+            </div>
+            <ul class="mono" id="fwHookHealthList" style="font-size:11px;margin:0;padding-left:16px;"></ul>
+          </div>
           <p class="setting-desc">Configure guard and independent hook modes directly against the daemon. Enable auto-refill to start queued work as soon as a slot frees up.</p>
           <div class="fw-custom-cfg-section" data-custom-config-list="hooks"></div>
         </div>
@@ -77479,6 +77488,89 @@ function openServerOrigin(raw) {
     });
   }
   renderHookEditors();
+
+  const hookHealthStatus = document.getElementById("fwHookHealthStatus");
+  const hookHealthList = document.getElementById("fwHookHealthList");
+
+  function renderHookHealthLines(lines) {
+    if (!hookHealthList) return;
+    hookHealthList.textContent = "";
+    lines.forEach((line) => {
+      const li = document.createElement("li");
+      li.textContent = line;
+      hookHealthList.appendChild(li);
+    });
+  }
+
+  function hookHealthLines(report) {
+    const lines = [];
+    (Array.isArray(report?.clients) ? report.clients : []).forEach((c) => {
+      lines.push(c.client + " (" + c.scope + "): " + c.status + ", " + c.findings + " finding(s) in " + c.file + (c.error ? " - " + c.error : ""));
+    });
+    (Array.isArray(report?.findings) ? report.findings : []).forEach((f) => {
+      lines.push(f.issue + ": " + f.path + (f.repair_target ? " -> " + f.repair_target : " (no canonical copy)"));
+    });
+    return lines;
+  }
+
+  async function checkHookHealth() {
+    if (hookHealthStatus) hookHealthStatus.textContent = "Checking...";
+    try {
+      const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
+      const res = await apiJson(V1_ROUTES.getHooksHealth);
+      if (!res.ok || !res.data || typeof res.data !== "object") {
+        if (hookHealthStatus) hookHealthStatus.textContent = "Health check failed (HTTP " + res.status + ")";
+        renderHookHealthLines([]);
+        return;
+      }
+      if (hookHealthStatus) {
+        hookHealthStatus.textContent = "Status: " + res.data.status + ", "
+          + (res.data.findings || []).length + " finding(s), " + res.data.commands_checked + " command(s) checked";
+      }
+      renderHookHealthLines(hookHealthLines(res.data));
+    } catch {
+      if (hookHealthStatus) hookHealthStatus.textContent = "Unable to load hook routes or reach the daemon.";
+      renderHookHealthLines([]);
+    }
+  }
+
+  async function repairHooks(apply) {
+    if (apply && !window.confirm("Rewrite broken hook targets? Each changed file gets a timestamped .bak backup.")) return;
+    if (hookHealthStatus) hookHealthStatus.textContent = apply ? "Repairing..." : "Previewing repair...";
+    try {
+      const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
+      const res = await apiJson(V1_ROUTES.postHooksRepair, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ apply: !!apply })
+      });
+      if (!res.ok || !res.data || typeof res.data !== "object") {
+        const errCode = typeof res.data?.error === "string" ? res.data.error : res.data?.error?.code;
+        const code = typeof errCode === "string" && errCode ? " " + errCode : "";
+        if (hookHealthStatus) hookHealthStatus.textContent = "Repair failed (HTTP " + res.status + code + ")";
+        renderHookHealthLines([]);
+        return;
+      }
+      const d = res.data;
+      const lines = [];
+      (d.changes || []).forEach((c) => lines.push((d.applied ? "rewrote " : "would rewrite ") + c.from + " -> " + c.to));
+      (d.unrepairable || []).forEach((u) => lines.push("cannot repair " + u.path + ": " + u.reason));
+      (d.errors || []).forEach((e) => lines.push("failed " + e.file + ": " + e.error));
+      (d.backups || []).forEach((b) => lines.push("backup " + b));
+      if (hookHealthStatus) {
+        hookHealthStatus.textContent = (d.applied ? "Applied: " : "Dry run: ") + (d.changes || []).length
+          + " change(s), " + (d.unrepairable || []).length + " unrepairable, " + (d.errors || []).length + " errors, health now " + (d.health?.status || "unknown");
+      }
+      renderHookHealthLines(lines.concat(hookHealthLines(d.health)));
+    } catch {
+      if (hookHealthStatus) hookHealthStatus.textContent = "Unable to load hook routes or reach the daemon.";
+      renderHookHealthLines([]);
+    }
+  }
+
+  document.getElementById("fwHookHealthCheckBtn")?.addEventListener("click", () => checkHookHealth());
+  document.getElementById("fwHookRepairPreviewBtn")?.addEventListener("click", () => repairHooks(false));
+  document.getElementById("fwHookRepairApplyBtn")?.addEventListener("click", () => repairHooks(true));
 
   async function saveActiveModalEntry() {
     const schema = DOMAIN_SCHEMAS[activeDomain];

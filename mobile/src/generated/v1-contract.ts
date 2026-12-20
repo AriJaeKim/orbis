@@ -23,14 +23,16 @@ export type {
   TaskIsolation, TaskKind, TaskPacket, TaskScope
 };
 import type {
-  DoctorCli, DoctorDaemon, DoctorResource, DoctorResponse, PairingApproveRequest, PairingApproved,
+  ClientHealth, DoctorCli, DoctorDaemon, DoctorResource, DoctorResponse, Finding, Health,
+  HealthReport, HookRepairRequest, Issue, PairingApproveRequest, PairingApproved,
   PairingBeginRequest, PairingDisconnectRequest, PairingDisconnected, PairingGrant, PairingSession,
-  PairingSessions
+  PairingSessions, RepairChange, RepairError, RepairReport, Scope, Unrepairable
 } from "./v1-onboarding";
 export type {
-  DoctorCli, DoctorDaemon, DoctorResource, DoctorResponse, PairingApproveRequest, PairingApproved,
+  ClientHealth, DoctorCli, DoctorDaemon, DoctorResource, DoctorResponse, Finding, Health,
+  HealthReport, HookRepairRequest, Issue, PairingApproveRequest, PairingApproved,
   PairingBeginRequest, PairingDisconnectRequest, PairingDisconnected, PairingGrant, PairingSession,
-  PairingSessions
+  PairingSessions, RepairChange, RepairError, RepairReport, Scope, Unrepairable
 };
 import type {
   CreateProjectMemory, PatchProjectMemory, ProjectMemory, ProjectMemoryDeleted, ProjectMemoryList,
@@ -359,6 +361,7 @@ export type V1Requests = {
   postBacklog: BacklogRequest;
   postBacklogIdClose: CloseBacklogRequest;
   postDelegates: DelegateRequest;
+  postHooksRepair: HookRepairRequest;
   postIntegrationsT3Threads: T3CreateRequest;
   postIntegrationsT3ThreadsIdSend: T3SendRequest;
   postLoopsToggle: LoopRequest;
@@ -398,6 +401,8 @@ export type V1Responses = {
   postDelegates: DelegateResponse;
   getDoctor: DoctorResponse;
   getHealth: HealthResponse;
+  getHooksHealth: HealthReport;
+  postHooksRepair: RepairReport;
   getIntegrationsT3AttachmentsId: Uint8Array;
   getIntegrationsT3Outputs: T3OutputsResponse;
   getIntegrationsT3Threads: T3ThreadsResponse;

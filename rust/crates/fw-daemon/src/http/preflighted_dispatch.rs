@@ -182,6 +182,11 @@ pub(super) fn respond_preflighted(
             live_services.and_then(|s| s.fw_dir.as_deref()),
         );
     }
+    if matches!(res, Resource::HooksHealth | Resource::HooksRepair) {
+        let skill = live_services.and_then(|s| s.fw_dir.as_deref()).or(rw.map(|r| r.skill_dir.as_path()));
+        let hosts = crate::web_host_routes::HookHosts::from_env();
+        return crate::web_host_routes::respond_hooks_health(head.method, head.query, head.body, skill, &hosts);
+    }
     if res == Resource::HooksCustom {
         return respond_hooks_custom(head.method, head.query, head.body, effective_daemon_dir);
     }

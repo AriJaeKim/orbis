@@ -31,6 +31,8 @@ pub const USER_PROMPT_SUBMIT: &str = "UserPromptSubmit";
 pub const PRE_TOOL_USE: &str = "PreToolUse";
 pub const POST_TOOL_USE: &str = "PostToolUse";
 pub const STOP: &str = "Stop";
+/// Antigravity's per-invocation event, dispatched before each model call.
+pub const PRE_INVOCATION: &str = "PreInvocation";
 /// Claude Code's single-command status line slot (not a hook event list).
 pub const STATUS_LINE: &str = "statusLine";
 
@@ -46,8 +48,11 @@ pub fn legacy_config_path(skill_dir: &Path) -> PathBuf {
     skill_dir.join(LEGACY_CONFIG_FILE)
 }
 
-/// Skill sub-directory that holds provider hook adapters (`~/.fleet-watch/hooks/`).
-pub const HOOKS_DIR_NAME: &str = "hooks";
+/// Skill sub-directory that holds provider hook adapters (`~/.fleet-watch/hooks-pack/adapters/`).
+pub const HOOKS_DIR_NAME: &str = "hooks-pack/adapters";
+pub const TOOLS_DIR_NAME: &str = "feature-lane-runtime/tools";
+pub const ADAPTERS: [&str; 4] = ["antigravity.py", "claude_code.py", "codex.py", "codex_t3.py"];
+pub const LANE_TOOLS: [&str; 2] = ["feature_lane.py", "feature_native_receipt.py"];
 /// Folder-name suffix used for disposable agent worktree roots (`neon-wt`, `cuw-wt`).
 const WORKTREE_ROOT_SUFFIX: &str = "-wt";
 
@@ -67,7 +72,7 @@ pub fn ephemeral_worktree_root(path: &Path) -> Option<PathBuf> {
             let named = dir
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.len() > WORKTREE_ROOT_SUFFIX.len() && n.ends_with(WORKTREE_ROOT_SUFFIX));
+                .is_some_and(|n| n.len() > WORKTREE_ROOT_SUFFIX.len() && n.to_ascii_lowercase().ends_with(WORKTREE_ROOT_SUFFIX));
             named || dir.join(".git").is_file()
         })
         .map(Path::to_path_buf)
@@ -164,7 +169,13 @@ impl Client {
                 POST_TOOL_USE,
                 STOP,
             ],
-            Client::Antigravity => &[USER_PROMPT_SUBMIT, PRE_TOOL_USE, STOP],
+            Client::Antigravity => &[
+                SESSION_START,
+                PRE_INVOCATION,
+                USER_PROMPT_SUBMIT,
+                PRE_TOOL_USE,
+                STOP,
+            ],
         }
     }
 }
@@ -444,8 +455,10 @@ mod tests {
             find("usage_hook")
                 .unwrap()
                 .supported_events(Client::Antigravity),
-            [USER_PROMPT_SUBMIT]
+            [USER_PROMPT_SUBMIT, SESSION_START]
         );
+        assert!(Client::Antigravity.events().contains(&PRE_INVOCATION));
+        assert!(Client::Antigravity.events().contains(&SESSION_START));
     }
 
     #[test]
@@ -491,7 +504,7 @@ mod tests {
     fn hooks_dir_is_canonical_and_worktrees_are_detected() {
         let base = std::env::temp_dir().join(format!("fw-hooks-wt-{}", std::process::id()));
         let skill = base.join(".fleet-watch");
-        assert_eq!(canonical_hooks_dir(&skill), skill.join("hooks"));
+        assert_eq!(canonical_hooks_dir(&skill), skill.join("hooks-pack/adapters"));
         assert_eq!(ephemeral_worktree_root(&canonical_hooks_dir(&skill)), None);
         let named = base.join("cuw-wt").join("install-main").join("adapters").join("codex.py");
         assert_eq!(ephemeral_worktree_root(&named), Some(base.join("cuw-wt")));

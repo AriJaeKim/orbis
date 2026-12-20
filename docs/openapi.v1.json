@@ -627,6 +627,52 @@
         ],
         "type": "string"
       },
+      "ClientHealth": {
+        "description": "Per-file health summary.",
+        "properties": {
+          "checked": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "client": {
+            "type": "string"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exists": {
+            "type": "boolean"
+          },
+          "file": {
+            "type": "string"
+          },
+          "findings": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/Scope"
+          },
+          "status": {
+            "$ref": "#/components/schemas/Health"
+          }
+        },
+        "required": [
+          "client",
+          "scope",
+          "file",
+          "exists",
+          "status",
+          "checked",
+          "findings"
+        ],
+        "type": "object"
+      },
       "CloseBacklogRequest": {
         "additionalProperties": false,
         "properties": {
@@ -1708,6 +1754,129 @@
         ],
         "type": "string"
       },
+      "Finding": {
+        "description": "One unhealthy path in one registered command.",
+        "properties": {
+          "client": {
+            "type": "string"
+          },
+          "event": {
+            "type": "string"
+          },
+          "field": {
+            "description": "`command` or `commandWindows`.",
+            "type": "string"
+          },
+          "file": {
+            "type": "string"
+          },
+          "group": {
+            "description": "Antigravity group key (`fleet-watch:auto_clear`); `None` for flat hook maps.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issue": {
+            "$ref": "#/components/schemas/Issue"
+          },
+          "path": {
+            "type": "string"
+          },
+          "repair_target": {
+            "description": "Durable replacement `repair` would write; `None` when no canonical copy exists.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "$ref": "#/components/schemas/Scope"
+          }
+        },
+        "required": [
+          "client",
+          "scope",
+          "file",
+          "event",
+          "field",
+          "path",
+          "issue"
+        ],
+        "type": "object"
+      },
+      "Health": {
+        "description": "Health of one client file, or of the whole report (worst file wins).",
+        "enum": [
+          "healthy",
+          "degraded",
+          "broken"
+        ],
+        "type": "string"
+      },
+      "HealthReport": {
+        "description": "Full health report.",
+        "properties": {
+          "advisories": {
+            "description": "`outside_canonical` adapters; informational only.",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            },
+            "type": "array"
+          },
+          "canonical_hooks_dir": {
+            "type": "string"
+          },
+          "canonical_hooks_dir_exists": {
+            "type": "boolean"
+          },
+          "clients": {
+            "items": {
+              "$ref": "#/components/schemas/ClientHealth"
+            },
+            "type": "array"
+          },
+          "commands_checked": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "findings": {
+            "description": "`missing` and `ephemeral_worktree` paths; non-empty means `ok == false`.",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            },
+            "type": "array"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skill_dir": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/Health"
+          }
+        },
+        "required": [
+          "schema_version",
+          "ok",
+          "status",
+          "skill_dir",
+          "canonical_hooks_dir",
+          "canonical_hooks_dir_exists",
+          "commands_checked",
+          "clients",
+          "findings",
+          "advisories"
+        ],
+        "type": "object"
+      },
       "HealthResponse": {
         "properties": {
           "environment": {
@@ -1738,10 +1907,29 @@
         ],
         "type": "object"
       },
+      "HookRepairRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "apply": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "InitialScheduleStatus": {
         "enum": [
           "active",
           "paused"
+        ],
+        "type": "string"
+      },
+      "Issue": {
+        "description": "Why a registered command path is unhealthy.",
+        "enum": [
+          "ephemeral_worktree",
+          "outside_canonical",
+          "missing"
         ],
         "type": "string"
       },
@@ -3523,6 +3711,114 @@
         ],
         "type": "string"
       },
+      "RepairChange": {
+        "description": "One planned or applied path rewrite.",
+        "properties": {
+          "client": {
+            "type": "string"
+          },
+          "event": {
+            "type": "string"
+          },
+          "field": {
+            "description": "`command` or `commandWindows`.",
+            "type": "string"
+          },
+          "file": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "group": {
+            "description": "Antigravity group key (`fleet-watch:auto_clear`); `None` for flat hook maps.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "client",
+          "file",
+          "event",
+          "field",
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "RepairError": {
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "file": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "error"
+        ],
+        "type": "object"
+      },
+      "RepairReport": {
+        "description": "Result of a dry run or apply.",
+        "properties": {
+          "applied": {
+            "type": "boolean"
+          },
+          "backups": {
+            "description": "Backup copies written before each changed file was replaced.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "changes": {
+            "items": {
+              "$ref": "#/components/schemas/RepairChange"
+            },
+            "type": "array"
+          },
+          "errors": {
+            "description": "File-level failures, including any rejected concurrent changes.",
+            "items": {
+              "$ref": "#/components/schemas/RepairError"
+            },
+            "type": "array"
+          },
+          "files_changed": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "health": {
+            "$ref": "#/components/schemas/HealthReport",
+            "description": "Health after the repair (dry run: unchanged current health)."
+          },
+          "unrepairable": {
+            "items": {
+              "$ref": "#/components/schemas/Unrepairable"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "applied",
+          "changes",
+          "unrepairable",
+          "backups",
+          "errors",
+          "files_changed",
+          "health"
+        ],
+        "type": "object"
+      },
       "ResultReceipt": {
         "additionalProperties": false,
         "description": "A worker's answer to a [`TaskPacket`]. The host fills the last four fields.",
@@ -4145,6 +4441,21 @@
           "scheduler"
         ],
         "type": "object"
+      },
+      "Scope": {
+        "description": "Where a client hook file was found.",
+        "oneOf": [
+          {
+            "const": "host",
+            "description": "The user's own client home (`~/.claude`, `~/.codex`, `~/.gemini/config`).",
+            "type": "string"
+          },
+          {
+            "const": "t3_provider",
+            "description": "An isolated T3 Antigravity provider home.",
+            "type": "string"
+          }
+        ]
       },
       "ScopeSize": {
         "description": "Scope size of the requested task (defaults to `medium`).",
@@ -7221,6 +7532,53 @@
           "truncated"
         ],
         "type": "object"
+      },
+      "Unrepairable": {
+        "description": "A finding repair cannot fix, with the reason.",
+        "properties": {
+          "client": {
+            "type": "string"
+          },
+          "event": {
+            "type": "string"
+          },
+          "field": {
+            "description": "`command` or `commandWindows`.",
+            "type": "string"
+          },
+          "file": {
+            "type": "string"
+          },
+          "group": {
+            "description": "Antigravity group key (`fleet-watch:auto_clear`); `None` for flat hook maps.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issues": {
+            "items": {
+              "$ref": "#/components/schemas/Issue"
+            },
+            "type": "array"
+          },
+          "path": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "client",
+          "file",
+          "event",
+          "field",
+          "path",
+          "issues",
+          "reason"
+        ],
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -8341,6 +8699,82 @@
         ],
         "summary": "Create a hook timer",
         "x-audience": "Ui"
+      }
+    },
+    "/v1/hooks/health": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthReport"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Report per-client hook target health",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/hooks/repair": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HookRepairRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepairReport"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Preview or apply hook target repair from a local session",
+        "x-audience": "Operator"
       }
     },
     "/v1/integrations/t3": {

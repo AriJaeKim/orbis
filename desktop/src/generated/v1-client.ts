@@ -53,6 +53,8 @@ export const V1_ROUTES = Object.freeze({
   postHookModulesToggle: "/v1/hook-modules/toggle",
   getHookTimers: "/v1/hook-timers",
   postHookTimers: "/v1/hook-timers",
+  getHooksHealth: "/v1/hooks/health",
+  postHooksRepair: "/v1/hooks/repair",
   getIntegrationsT3: "/v1/integrations/t3",
   getIntegrationsT3AttachmentsId: "/v1/integrations/t3/attachments/{id}",
   getIntegrationsT3Outputs: "/v1/integrations/t3/outputs",
@@ -284,6 +286,10 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getHookTimers); },
   async postHookTimers<T>(request: Request<"POST", typeof V1_ROUTES.postHookTimers, T>) {
     return request("POST", V1_ROUTES.postHookTimers); },
+  async getHooksHealth<T>(request: Request<"GET", typeof V1_ROUTES.getHooksHealth, T>) {
+    return request("GET", V1_ROUTES.getHooksHealth); },
+  async postHooksRepair<T>(request: Request<"POST", typeof V1_ROUTES.postHooksRepair, T>) {
+    return request("POST", V1_ROUTES.postHooksRepair); },
   async getIntegrationsT3<T>(request: Request<"GET", typeof V1_ROUTES.getIntegrationsT3, T>) {
     return request("GET", V1_ROUTES.getIntegrationsT3); },
   async getIntegrationsT3AttachmentsId<T>(request: Request<"GET", string, T>, id: string) {
