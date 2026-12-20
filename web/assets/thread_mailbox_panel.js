@@ -9,7 +9,7 @@
   const CLAUDE_WORDS = new Set([
     "claude", "claudeagent", "claudecode", "anthropic", "opus", "sonnet", "haiku", "fable",
   ]);
-  const CODEX_ML_PROVIDERS = new Set(["codex", "codex_2", "openai", "openai codex"]);
+  const CODEX_ML_PROVIDERS = new Set(["codex", "openai", "openai codex"]);
   const AGY_ML_PROVIDERS = new Set(["agy", "antigravity", "gemini"]);
   const THREAD_SUMMARY_CAP = 250, T3_THREADS_CAP = 100, DELEGATES_CAP = 200;
   const encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
@@ -40,9 +40,11 @@
   }
 
   function verifiedBinding(provider, model) {
-    const p = String(provider || "").trim().toLowerCase(), m = String(model || "");
-    if (CODEX_ML_PROVIDERS.has(p)) return m === "gpt-6.3-astra";
-    if (AGY_ML_PROVIDERS.has(p)) return m === "gemini-4-neon";
+    if (typeof provider !== "string" || typeof model !== "string") return false;
+    if (provider.toLowerCase() === "codex_2") return model === "gpt-6.3-astra";
+    const p = provider.trim().toLowerCase();
+    if (CODEX_ML_PROVIDERS.has(p)) return model === "gpt-6.3-astra";
+    if (AGY_ML_PROVIDERS.has(p)) return model === "gemini-4-neon";
     return false;
   }
 

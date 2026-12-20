@@ -852,3 +852,37 @@ test("pre-blocks camelCase Claude identifiers client-side in composer and view c
   }
   assert.equal(panel.calls.some(c => c.path === "/v1/messages" && c.method === "POST"), false);
 });
+
+test("rejects non-string bindings and untrimmed codex_2 for ML-tainted view parity", async () => {
+  for (const [provider, model] of [
+    [["codex"], ["gpt-6.3-astra"]],
+    [" codex_2 ", "gpt-6.3-astra"],
+    ["codex", ["gpt-6.3-astra"]],
+  ]) {
+    const panel = await openMailbox((path) => {
+      if (path.startsWith("/v1/threads")) {
+        return {threads: [{id: "malformed", provider, model}], has_more: false};
+      }
+      if (path.startsWith("/v1/integrations/t3/threads")) return {threads: [], has_more: false};
+      if (path.startsWith("/v1/delegates")) return {delegates: [], has_more: false};
+      if (path.startsWith("/v1/messages?")) {
+        return {
+          schema_version: 1,
+          messages: [{
+            id: "m-malformed", sequence: 1, created_at: "2026-12-20T00:00:00Z",
+            from: "orbis:codex-main", to: "orbis:malformed", kind: "note", urgency: "queue",
+            subject: "ML Secret", body: "Secret ML body", ml_tainted: true, state: "queued",
+          }],
+          latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
+        };
+      }
+      throw new Error("Unexpected: " + path);
+    }, {activeThreadId: "malformed"});
+    await panel.refresh();
+    assert.equal(
+      panel.findAll(n => n.textContent && n.textContent.includes("Secret ML body")).length,
+      0,
+      "Must withhold ml_tainted payload for malformed binding: " + JSON.stringify([provider, model]),
+    );
+  }
+});

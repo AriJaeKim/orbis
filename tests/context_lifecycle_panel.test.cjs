@@ -589,3 +589,49 @@ test("POST /restore syncs bookmark status to Restored/current and clears stale p
   assert.equal(restorePre.textContent, "");
   assert.equal(copyBtn.disabled, true);
 });
+
+test("restore with changed SHA discards stale preview/path, and editing thread key blocks mutations", async () => {
+  const panel = await openPanel((path, method) => {
+    if (path.endsWith("/profile")) return baseProfile("orbis:thr-alpha");
+    if (path.endsWith("/health")) return baseHealth("orbis:thr-alpha", {pct: 50});
+    if (path.endsWith("/bookmark") && method === "GET") {
+      return {
+        ...baseBookmark("orbis:thr-alpha", "sha111111111111"),
+        markdown_path: "sessions/bookmarks/old-gen1.md",
+        markdown_preview: "OLD GEN 1 SUMMARY",
+      };
+    }
+    if (path.endsWith("/restore") && method === "POST") {
+      return {
+        schema_version: 2,
+        thread_key: "orbis:thr-alpha",
+        generation: 2,
+        content_sha256: "sha222222222222",
+        bookmark: {generation: 2, summary: "NEW GEN 2 SUMMARY", content_sha256: "sha222222222222"},
+        restore_prompt: "RESTORE PROMPT GEN 2",
+      };
+    }
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "orbis:thr-alpha"});
+  await panel.refresh();
+
+  const bmInfo = panel.findAll(n => n.tag === "p" && n.textContent.includes("sha111111111"))[0];
+  const bmPreview = panel.findAll(n => n.tag === "pre" && n.textContent.includes("OLD GEN 1 SUMMARY"))[0];
+  panel.findAll(n => n.placeholder && n.placeholder.includes("Expected SHA-256"))[0].value = "";
+  panel.forms[5].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.match(bmInfo.textContent, /Generation 2/);
+  assert.match(bmInfo.textContent, /SHA sha222222222/);
+  assert.doesNotMatch(bmInfo.textContent, /old-gen1\.md/);
+  assert.equal(bmPreview.textContent, "NEW GEN 2 SUMMARY");
+
+  const keyInput = panel.findAll(n => n.name === "thread_key")[0];
+  const saveProfileBtn = panel.findAll(n => n.textContent === "Save profile")[0];
+  keyInput.value = "orbis:thr-beta";
+  keyInput.listeners.input();
+  assert.equal(saveProfileBtn.disabled, true);
+  panel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.match(panel.status(), /Load a thread before modifying lifecycle state/);
+  assert.equal(panel.calls.some(c => c.method === "PATCH"), false);
+});

@@ -118,14 +118,14 @@
       for (const node of nodes) { node.addEventListener("input", mark); node.addEventListener("change", mark); }
     };
     const onSubmit = (form, fn) => form.addEventListener("submit", ev => { ev.preventDefault(); run(fn); });
-    const requireLoaded = () => {
-      if (!threadLoaded || !current) throw new Error("Load a thread before modifying lifecycle state");
-    };
+    const keyMatches = () => threadLoaded && current && keyInput.value.trim() === loadedKey;
+    const requireLoaded = () => { if (!keyMatches()) throw new Error("Load a thread before modifying lifecycle state"); };
 
     // 1. Thread key bar
     const keyInput = makeInput({
       name: "thread_key", value: current.key, placeholder: "orbis:main-console or t3:<id>",
     });
+    keyInput.addEventListener("input", () => setControlsDisabled(!keyMatches()));
     const keyForm = makeForm([["Thread key", keyInput]], el("button", "Load thread", "tool-btn"));
 
     // 2. Health & ML-Isolation header
@@ -385,7 +385,7 @@
         renderBookmark(bookmark, {skipRestoreSha: preserveDrafts && dirty.restore});
         threadLoaded = true;
         loadedKey = targetKey;
-        setControlsDisabled(false);
+        setControlsDisabled(keyInput.value.trim() !== targetKey);
         return "Loaded lifecycle state for " + targetKey;
       } catch (err) {
         if (seq === loadSeq && !preserveDrafts) resetThreadState();
@@ -480,8 +480,11 @@
       }
       dirty.restore = false;
       if (bundle.bookmark || latestBookmark?.bookmark) {
-        renderBookmark({...latestBookmark, ...bundle,
-          bookmark: bundle.bookmark || latestBookmark.bookmark, restore_state: {needs_restore: false}});
+        const nextSha = bundle.content_sha256 || bundle.bookmark?.content_sha256 || "";
+        const base = nextSha && nextSha === (latestBookmark?.content_sha256 || latestBookmark?.bookmark?.content_sha256)
+          ? latestBookmark : {};
+        renderBookmark({...base, ...bundle, bookmark: bundle.bookmark || latestBookmark?.bookmark,
+          restore_state: {needs_restore: false}});
       }
       restorePromptBox.textContent = bundle.restore_prompt || "";
       copyPromptBtn.disabled = !restorePromptBox.textContent;
