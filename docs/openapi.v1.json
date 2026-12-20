@@ -809,6 +809,22 @@
         ],
         "type": "string"
       },
+      "ClearThreadBody": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_last_message_id": {
+            "type": "string"
+          },
+          "handoff_summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_last_message_id",
+          "handoff_summary"
+        ],
+        "type": "object"
+      },
       "ClientHealth": {
         "description": "Per-file health summary.",
         "properties": {
@@ -6868,6 +6884,24 @@
           "cleared_at",
           "cleared_count",
           "handoff_message_id"
+        ],
+        "type": "object"
+      },
+      "ThreadClearResponse": {
+        "properties": {
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread": {
+            "$ref": "#/components/schemas/ThreadRecord"
+          }
+        },
+        "required": [
+          "schema_version",
+          "thread"
         ],
         "type": "object"
       },
@@ -13448,6 +13482,65 @@
           }
         ],
         "summary": "Save and verify a dual JSON and Markdown thread bookmark",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/threads/{id}/clear": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClearThreadBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadClearResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Clear a native thread with a handoff summary",
         "x-audience": "Ui"
       }
     },

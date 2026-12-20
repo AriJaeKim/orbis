@@ -86,6 +86,7 @@ AUDITED_ROUTES = {
     "/v1/threads/{id}/bookmark": {"GET", "POST"},
     "/v1/threads/{id}/restore": {"POST"},
     "/v1/threads/{id}/lifecycle/evaluate": {"POST"},
+    "/v1/threads/{id}/clear": {"POST"},
     "/v1/threads/{id}/messages": {"POST"},
     "/v1/threads/{id}/interrupt": {"POST"},
     "/v1/thread-output": {"GET"},
@@ -243,11 +244,18 @@ class GeneratedClients(unittest.TestCase):
             const route = mod.v1Route;
             const t3 = "/v1/integrations/t3/threads/";
             for (const op of ["getThreadsIdProfile", "patchThreadsIdProfile", "getThreadsIdHealth",
-                              "getThreadsIdBookmark", "postThreadsIdBookmark", "postThreadsIdRestore"]) {
+                              "getThreadsIdBookmark", "postThreadsIdBookmark", "postThreadsIdRestore",
+                              "postThreadsIdLifecycleEvaluate"]) {
                 const raw = "t3:mcp:launch:" + "a".repeat(64);
                 if (route(op, raw) !== routes[op].replace("{id}", encodeURIComponent(raw)))
                     throw new Error("thread key encoding");
             }
+            if (route("postThreadsIdLifecycleEvaluate", "t3:abc") !== "/v1/threads/t3%3Aabc/lifecycle/evaluate")
+                throw new Error("lifecycle evaluate t3 key encoding");
+            if (routes.postThreadsIdClear !== "/v1/threads/{id}/clear")
+                throw new Error("missing postThreadsIdClear route");
+            if (route("postThreadsIdClear", "thr-1") !== "/v1/threads/thr-1/clear")
+                throw new Error("clear native thread encoding");
             const expand = "getIntegrationsT3ThreadsIdMessagesMessageId";
             if (route(expand, "mcp:launch:1", "turn%3A2") !== t3 + "mcp%3Alaunch%3A1/messages/turn%253A2")
                 throw new Error("T3 IDs must be encoded exactly once");
@@ -259,7 +267,8 @@ class GeneratedClients(unittest.TestCase):
                 "/v1/threads?view=summary&archived=false") throw new Error("summary query");
             for (const args of [["getThreadOutput"], ["getThreadOutput", ""], ["getThreadOutput", "a%3Ab"],
                                 ["getMediaLocal"], [expand, "t"], [expand, "t", "../x"],
-                                [expand, "t", "a%zz"], [expand, "t%2F", "m"], ["getThreadsId", "mcp:x"]]) {
+                                [expand, "t", "a%zz"], [expand, "t%2F", "m"], ["getThreadsId", "mcp:x"],
+                                ["postThreadsIdClear", "t3:abc"]]) {
                 let rejected = false;
                 try { route(...args); } catch { rejected = true; }
                 if (!rejected) throw new Error("invalid route " + args);

@@ -39,6 +39,16 @@
       "turnEventsPanel",
       "mount(\"turnEventsPanel\", async (content, run)",
       "/v1/turns/events"
+    ],
+    "Context Lifecycle & Clear/Restore": [
+      "contextLifecyclePanel",
+      "mount(\"contextLifecyclePanel\", async (content, run)",
+      "/v1/threads"
+    ],
+    "Thread Mailbox": [
+      "threadMailboxPanel",
+      "mount(\"threadMailboxPanel\", async (content, run)",
+      "/v1/messages"
     ]
   },
   "gaps": [

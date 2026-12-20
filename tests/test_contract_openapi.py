@@ -46,6 +46,7 @@ THREAD_READ = {
     "/v1/threads/{id}/restore": {
         "post": ("Ui", "ThreadBookmarkRestoreRequest", "BookmarkRestoreBundle"),
     },
+    "/v1/threads/{id}/clear": {"post": ("Ui", "ClearThreadBody", "ThreadClearResponse")},
     "/v1/threads/{id}/interrupt": {"post": ("Ui", "ThreadInterruptRequest", "ThreadInterruptResponse")},
     "/v1/threads/{id}/messages": {"post": ("Ui", "ThreadAppendRequest", "ThreadAppendResponse")},
     T3 + "/threads": {

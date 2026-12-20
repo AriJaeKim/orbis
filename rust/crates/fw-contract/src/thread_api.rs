@@ -14,6 +14,7 @@ pub const T3_SEND: &str = "/v1/integrations/t3/threads/{id}/send";
 pub const T3_MESSAGE: &str = "/v1/integrations/t3/threads/{id}/messages/{message_id}";
 pub const T3_OUTPUTS: &str = "/v1/integrations/t3/outputs";
 pub const INTERRUPT: &str = "/v1/threads/{id}/interrupt";
+pub const CLEAR: &str = "/v1/threads/{id}/clear";
 pub const MESSAGES: &str = "/v1/threads/{id}/messages";
 pub const THREAD_OUTPUT: &str = "/v1/thread-output";
 pub const MAX_THREAD_ID_LEN: usize = 128;
@@ -46,6 +47,19 @@ pub struct ThreadInterruptResponse {
     pub thread_id: String,
     #[schemars(extend("const" = true))]
     pub interrupt_requested: bool,
+}
+
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClearThreadBody {
+    pub expected_last_message_id: String,
+    pub handoff_summary: String,
+}
+
+#[derive(JsonSchema)]
+pub struct ThreadClearResponse {
+    pub schema_version: u8,
+    pub thread: ThreadRecord,
 }
 
 #[derive(JsonSchema)]
@@ -561,6 +575,10 @@ pub fn describe(
         ("POST", INTERRUPT) => (
             Some(content::<ThreadInterruptRequest>(schemas)),
             content::<ThreadInterruptResponse>(schemas),
+        ),
+        ("POST", CLEAR) => (
+            Some(content::<ClearThreadBody>(schemas)),
+            content::<ThreadClearResponse>(schemas),
         ),
         ("POST", MESSAGES) => (
             Some(content::<ThreadAppendRequest>(schemas)),

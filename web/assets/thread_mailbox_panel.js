@@ -1,0 +1,440 @@
+/* Unified cross-provider thread mailbox inbox and composer with fail-closed ML isolation. */
+(function (host) {
+  "use strict";
+  const {mount, el, button, request} = host.FWOperatorPanel;
+  const MAX_BODY_BYTES = 4096;
+  const PAGE_LIMIT = 50;
+  const KINDS = ["note", "handoff", "bookmark_ref", "status", "completion", "pr_update"];
+  const URGENCIES = ["queue", "steer"];
+  const CLAUDE_WORDS = new Set([
+    "claude", "claudeagent", "claudecode", "anthropic", "opus", "sonnet", "haiku", "fable",
+  ]);
+  const encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+
+  function utf8Bytes(text) {
+    const str = String(text || "");
+    if (encoder) return encoder.encode(str).length;
+    let bytes = 0;
+    for (let i = 0; i < str.length; i++) {
+      const cp = str.codePointAt(i);
+      if (cp > 0xffff) i++;
+      bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    }
+    return bytes;
+  }
+
+  function isClaudeText(text) {
+    const raw = String(text || "").toLowerCase();
+    if (!raw) return false;
+    return raw.split(/[^a-z]+/).some(word => CLAUDE_WORDS.has(word));
+  }
+
+  function isClaudeRecipient(entry) {
+    if (!entry) return false;
+    if (entry.ml_claude_excluded === true) return true;
+    return isClaudeText(entry.address) || isClaudeText(entry.provider)
+      || isClaudeText(entry.model) || isClaudeText(entry.label);
+  }
+
+  function badge(text) {
+    const span = el("span", "[" + text + "]", "setting-desc");
+    return span;
+  }
+
+  function fieldWrap(labelText, control) {
+    const label = el("label", labelText);
+    label.append(" ", control);
+    return label;
+  }
+
+  function splitRefs(raw) {
+    return String(raw || "").split(/\r?\n|,/).map(s => s.trim()).filter(Boolean);
+  }
+
+  async function sendPost(path, payload) {
+    const fetchFn = host.fwPrivateFetch || host.fetch;
+    if (typeof fetchFn === "function") {
+      const response = await fetchFn.call(host, path, {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        redirect: "error",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(payload),
+      });
+      const data = await response.json().catch(() => null);
+      if (response.status === 409 && data && data.error?.code === "claude_ml_context_excluded") {
+        return {refused: true, status: 409, data};
+      }
+      if (!response.ok || !data || typeof data !== "object" || data.error) {
+        throw new Error("HTTP " + response.status + " · "
+          + (data?.error?.message || data?.error?.code || data?.error || "Invalid daemon response"));
+      }
+      return {refused: false, status: response.status, data};
+    }
+    try {
+      const data = await request(path, "POST", payload);
+      return {refused: false, status: 201, data};
+    } catch (err) {
+      if (err?.status === 409 && err?.data?.error?.code === "claude_ml_context_excluded") {
+        return {refused: true, status: 409, data: err.data};
+      }
+      throw err;
+    }
+  }
+
+  mount("threadMailboxPanel", async (content, run) => {
+    const { V1_ROUTES } = await import("./generated/v1-routes.js");
+    const { v1Route } = await import("./generated/v1-routes.js");
+
+    let cursor = 0;
+    let toFilter = "";
+    let includeRefused = false;
+    let senderMlExcluded = false;
+    let replyMlTainted = false;
+    let recipients = [];
+    const recipientMap = new Map();
+    const messageById = new Map();
+
+    // 1. Inbox filters & list
+    const filterForm = el("form");
+    const toFilterInput = el("input", null, "tool-select");
+    toFilterInput.name = "to";
+    toFilterInput.placeholder = "Recipient filter (blank for all)";
+    const refusedToggle = el("input");
+    refusedToggle.type = "checkbox";
+    refusedToggle.name = "include_refused";
+    filterForm.append(
+      fieldWrap("Filter to", toFilterInput),
+      fieldWrap("Include refused", refusedToggle),
+      el("button", "Apply filter", "tool-btn"),
+    );
+
+    const inboxSummary = el("p", "No mailbox messages loaded.");
+    const discardedNotice = el("p", "", "setting-desc");
+    discardedNotice.hidden = true;
+    const inboxList = el("ol");
+    const nextBtn = button("Load next " + PAGE_LIMIT, () => run(loadPage));
+    nextBtn.disabled = true;
+
+    // 2. Composer
+    const composerSection = el("section");
+    const senderBadge = el("strong", "Sender ML-Isolated (Claude Excluded)");
+    senderBadge.hidden = true;
+    const refusalNotice = el("p", "", "setting-desc");
+    refusalNotice.hidden = true;
+    const composeForm = el("form");
+
+    const recipientSelect = el("select", null, "tool-select");
+    recipientSelect.name = "recipient_select";
+    const customToInput = el("input", null, "tool-select");
+    customToInput.name = "custom_to";
+    customToInput.placeholder = "Custom address (orbis:<id>, t3:<id>, delegate:<id>)";
+
+    const kindSelect = el("select", null, "tool-select");
+    kindSelect.name = "kind";
+    for (const k of KINDS) {
+      const opt = el("option", k);
+      opt.value = k;
+      kindSelect.append(opt);
+    }
+
+    const urgencySelect = el("select", null, "tool-select");
+    urgencySelect.name = "urgency";
+    for (const u of URGENCIES) {
+      const opt = el("option", u);
+      opt.value = u;
+      urgencySelect.append(opt);
+    }
+
+    const subjectInput = el("input", null, "tool-select");
+    subjectInput.name = "subject";
+    subjectInput.maxLength = 256;
+    subjectInput.required = true;
+
+    const bodyInput = el("textarea", null, "tool-select");
+    bodyInput.name = "body";
+    bodyInput.required = true;
+    const byteCounter = el("span", "0 / " + MAX_BODY_BYTES + " B", "setting-desc");
+
+    const replyToInput = el("input", null, "tool-select");
+    replyToInput.name = "reply_to";
+    replyToInput.placeholder = "Optional reply_to message ID";
+
+    const refsInput = el("input", null, "tool-select");
+    refsInput.name = "refs";
+    refsInput.placeholder = "Optional refs (comma-separated)";
+
+    const mlToggle = el("input");
+    mlToggle.type = "checkbox";
+    mlToggle.name = "ml_tainted";
+
+    const sendBtn = el("button", "Send message", "tool-btn");
+    composeForm.append(
+      fieldWrap("Recipient", recipientSelect),
+      fieldWrap("Custom recipient", customToInput),
+      fieldWrap("Kind", kindSelect),
+      fieldWrap("Urgency", urgencySelect),
+      fieldWrap("Subject", subjectInput),
+      fieldWrap("Body", bodyInput),
+      byteCounter,
+      fieldWrap("Reply to", replyToInput),
+      fieldWrap("Refs", refsInput),
+      fieldWrap("ML-tainted context", mlToggle),
+      sendBtn,
+    );
+    composerSection.append(el("strong", "Compose Message"), " ", senderBadge, refusalNotice, composeForm);
+    content.append(filterForm, inboxSummary, discardedNotice, inboxList, nextBtn, composerSection);
+
+    function effectiveMlTainted() {
+      return mlToggle.checked || replyMlTainted || senderMlExcluded;
+    }
+
+    function isClaudeBoundView() {
+      const activeTo = toFilter.trim();
+      if (activeTo) {
+        const known = recipientMap.get(activeTo);
+        if (known && isClaudeRecipient(known)) return true;
+        if (isClaudeText(activeTo)) return true;
+      }
+      const activeId = typeof host.__fwActiveChatThreadId === "string" ? host.__fwActiveChatThreadId.trim() : "";
+      if (activeId) {
+        if (isClaudeText(activeId)) return true;
+        const byOrbis = recipientMap.get("orbis:" + activeId) || recipientMap.get(activeId);
+        if (byOrbis && isClaudeRecipient(byOrbis)) return true;
+      }
+      return false;
+    }
+
+    function updateByteCounter() {
+      const bytes = utf8Bytes(bodyInput.value);
+      const over = bytes > MAX_BODY_BYTES;
+      byteCounter.textContent = bytes + " / " + MAX_BODY_BYTES + " B" + (over ? " (exceeds cap)" : "");
+      sendBtn.disabled = over;
+    }
+
+    function syncRecipientRestrictions() {
+      const tainted = effectiveMlTainted();
+      senderBadge.hidden = !senderMlExcluded;
+      for (const opt of recipientSelect.children) {
+        const entry = recipientMap.get(opt.value);
+        const claude = entry ? isClaudeRecipient(entry) : false;
+        opt.disabled = Boolean(tainted && claude);
+      }
+      if (tainted && recipientSelect.value) {
+        const selected = recipientMap.get(recipientSelect.value);
+        if (selected && isClaudeRecipient(selected)) recipientSelect.value = "";
+      }
+    }
+
+    function syncReplyTaint() {
+      const replyId = replyToInput.value.trim();
+      const parent = replyId ? messageById.get(replyId) : null;
+      replyMlTainted = Boolean(parent && (parent.ml_tainted !== false
+        || parent.refusal_reason === "claude_ml_context_excluded"));
+      if (replyMlTainted) mlToggle.checked = true;
+      syncRecipientRestrictions();
+    }
+
+    function renderRecipients() {
+      recipientMap.clear();
+      const prev = recipientSelect.value;
+      recipientSelect.replaceChildren();
+      const blank = el("option", "-- Select recipient --");
+      blank.value = "";
+      recipientSelect.append(blank);
+      for (const entry of recipients) {
+        recipientMap.set(entry.address, entry);
+        const claude = isClaudeRecipient(entry);
+        const label = entry.label + (claude ? " [Claude-bound]" : "");
+        const opt = el("option", label);
+        opt.value = entry.address;
+        opt.dataset = {claudeBound: claude ? "true" : "false"};
+        recipientSelect.append(opt);
+      }
+      if (prev && recipientMap.has(prev)) recipientSelect.value = prev;
+      syncRecipientRestrictions();
+    }
+
+    async function loadDirectory() {
+      const list = [];
+      const [threadsRes, t3Res, delRes, profileRes] = await Promise.all([
+        request(V1_ROUTES.getThreads + "?view=summary").catch(() => null),
+        request(V1_ROUTES.getIntegrationsT3Threads).catch(() => null),
+        request(V1_ROUTES.getDelegates).catch(() => null),
+        request(v1Route("getThreadsIdProfile", "orbis:main-console")).catch(() => null),
+      ]);
+      senderMlExcluded = profileRes?.bindings?.ml_claude_excluded === true;
+      for (const t of threadsRes?.threads || []) {
+        if (!t?.id || t.source === "t3" || t.source === "delegate") continue;
+        const addr = t.id.startsWith("orbis:") ? t.id : "orbis:" + t.id;
+        list.push({
+          address: addr,
+          label: (t.title || t.id) + " (" + addr + ")",
+          provider: t.provider || "",
+          model: t.model || "",
+          ml_claude_excluded: t.ml_claude_excluded === true,
+        });
+      }
+      for (const t of t3Res?.threads || []) {
+        if (!t?.id) continue;
+        const addr = t.id.startsWith("t3:") ? t.id : "t3:" + t.id;
+        list.push({
+          address: addr,
+          label: (t.title || t.id) + " (" + addr + ")",
+          provider: "t3",
+          model: t.model || "",
+          ml_claude_excluded: t.ml_claude_excluded === true,
+        });
+      }
+      const delegates = delRes?.delegates || delRes?.items || [];
+      for (const d of delegates) {
+        if (!d?.id) continue;
+        const addr = d.id.startsWith("delegate:") ? d.id : "delegate:" + d.id;
+        list.push({
+          address: addr,
+          label: (d.id) + " (" + addr + ")",
+          provider: d.provider || "",
+          model: d.model || "",
+          ml_claude_excluded: d.ml_claude_excluded === true,
+        });
+      }
+      recipients = list;
+      renderRecipients();
+    }
+
+    function renderMessageRow(msg) {
+      messageById.set(msg.id, msg);
+      const li = el("li");
+      const tainted = msg.ml_tainted !== false;
+      const claudeView = isClaudeBoundView();
+      const withheld = tainted && claudeView;
+      const header = el("div");
+      header.append(
+        el("strong", "#" + msg.seq + " " + msg.id), " ",
+        badge(msg.kind), " ",
+        badge(msg.urgency || "queue"), " ",
+        badge(msg.state),
+      );
+      if (tainted) header.append(" ", badge("ML-Tainted"));
+      const meta = el("p", [
+        "From " + msg.from + " -> " + msg.to,
+        msg.ts,
+        msg.reply_to ? "reply_to " + msg.reply_to : "",
+        msg.refusal_reason ? "refusal: " + msg.refusal_reason : "",
+      ].filter(Boolean).join(" · "));
+      const payload = el("p", withheld
+        ? "[ML-tainted payload withheld in Claude-bound view]"
+        : (msg.subject || "(no subject)") + " — " + (msg.body || ""));
+      const actions = el("div");
+      const replyBtn = button("Reply", () => {
+        replyToInput.value = msg.id;
+        if (!customToInput.value && msg.from) customToInput.value = msg.from;
+        syncReplyTaint();
+      });
+      const ackBtn = button("Acknowledge", () => run(async () => {
+        const acked = await request(v1Route("postMessagesIdAck", msg.id), "POST", {});
+        const state = acked?.message?.state || "acked";
+        ackBtn.disabled = true;
+        return "Acknowledged " + msg.id + " (" + state + ")";
+      }));
+      ackBtn.disabled = msg.state === "acked" || msg.state === "refused";
+      actions.append(replyBtn, ackBtn);
+      li.append(header, meta, payload, actions);
+      return li;
+    }
+
+    async function loadPage() {
+      const params = new URLSearchParams();
+      params.set("since", String(cursor));
+      params.set("limit", String(PAGE_LIMIT));
+      if (toFilter) params.set("to", toFilter);
+      if (includeRefused) params.set("include_refused", "true");
+      const data = await request(V1_ROUTES.getMessages + "?" + params.toString());
+      if (!Array.isArray(data.messages) || !Number.isSafeInteger(data.next_since) || data.next_since < cursor) {
+        throw new Error("Invalid mailbox page");
+      }
+      for (const msg of data.messages) inboxList.append(renderMessageRow(msg));
+      cursor = data.next_since;
+      nextBtn.disabled = data.has_more !== true;
+      if (data.discarded_through > 0) {
+        discardedNotice.textContent = "Older messages discarded through sequence " + data.discarded_through + ".";
+        discardedNotice.hidden = false;
+      } else {
+        discardedNotice.hidden = true;
+      }
+      inboxSummary.textContent = cursor === 0 && !data.messages.length
+        ? "No mailbox messages."
+        : "Read through seq " + cursor + (nextBtn.disabled ? " (end of inbox)." : " (more messages available).");
+      return data.messages.length + " messages loaded";
+    }
+
+    filterForm.addEventListener("submit", event => {
+      event.preventDefault();
+      run(() => {
+        toFilter = toFilterInput.value.trim();
+        includeRefused = refusedToggle.checked;
+        cursor = 0;
+        inboxList.replaceChildren();
+        messageById.clear();
+        return loadPage();
+      });
+    });
+
+    bodyInput.addEventListener("input", updateByteCounter);
+    mlToggle.addEventListener("change", syncRecipientRestrictions);
+    replyToInput.addEventListener("input", syncReplyTaint);
+
+    composeForm.addEventListener("submit", event => {
+      event.preventDefault();
+      run(async () => {
+        refusalNotice.hidden = true;
+        const target = customToInput.value.trim() || recipientSelect.value.trim();
+        if (!target) throw new Error("Recipient is required");
+        const bytes = utf8Bytes(bodyInput.value);
+        if (bytes > MAX_BODY_BYTES) throw new Error("Body exceeds 4096 UTF-8 byte cap");
+        const tainted = effectiveMlTainted();
+        const known = recipientMap.get(target);
+        if (tainted && ((known && isClaudeRecipient(known)) || isClaudeText(target))) {
+          throw new Error("Claude-bound recipient is disabled for ML-tainted messages");
+        }
+        const payload = {
+          to: target,
+          kind: kindSelect.value || "note",
+          urgency: urgencySelect.value || "queue",
+          subject: subjectInput.value.trim(),
+          body: bodyInput.value,
+          refs: splitRefs(refsInput.value),
+          ml_tainted: tainted,
+        };
+        if (replyToInput.value.trim()) payload.reply_to = replyToInput.value.trim();
+        const outcome = await sendPost(V1_ROUTES.postMessages, payload);
+        if (outcome.refused) {
+          const code = outcome.data?.error?.code || "claude_ml_context_excluded";
+          const receiptId = outcome.data?.receipt?.id || "unknown";
+          refusalNotice.textContent = "Delivery refused (" + code + ") · scrubbed receipt " + receiptId;
+          refusalNotice.hidden = false;
+          return "Refused: " + code + " (" + receiptId + ")";
+        }
+        subjectInput.value = "";
+        bodyInput.value = "";
+        replyToInput.value = "";
+        refsInput.value = "";
+        replyMlTainted = false;
+        updateByteCounter();
+        syncRecipientRestrictions();
+        const sentId = outcome.data?.message?.id || "message";
+        return "Sent " + sentId;
+      });
+    });
+
+    updateByteCounter();
+    return async () => {
+      await loadDirectory();
+      cursor = 0;
+      inboxList.replaceChildren();
+      messageById.clear();
+      return loadPage();
+    };
+  });
+})(window);

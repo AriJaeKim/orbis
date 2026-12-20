@@ -1,0 +1,265 @@
+"use strict";
+const {test} = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const SCRIPT = "context_lifecycle_panel.js";
+const html = fs.readFileSync("web/index.html", "utf8");
+const generatedRoutes = fs.readFileSync("web/assets/generated/v1-routes.js", "utf8");
+
+function makeNode(tag, text) {
+  const self = {
+    tag, textContent: text ?? "", value: "", checked: false, disabled: false, hidden: false,
+    name: "", placeholder: "", dataset: {}, children: [], listeners: {}, parent: null,
+    append(...items) {
+      for (const item of items) {
+        if (typeof item === "string") continue;
+        item.parent = self;
+        self.children.push(item);
+      }
+    },
+    replaceChildren(...items) {
+      self.children.length = 0;
+      self.append(...items);
+    },
+    addEventListener(type, handler) { self.listeners[type] = handler; },
+  };
+  return self;
+}
+
+function findAll(root, pred, out = []) {
+  if (pred(root)) out.push(root);
+  for (const child of root.children || []) findAll(child, pred, out);
+  return out;
+}
+
+async function loadRoutesModule() {
+  const b64 = Buffer.from(generatedRoutes, "utf8").toString("base64");
+  return import("data:text/javascript;base64," + b64);
+}
+
+async function openPanel(respond, opts = {}) {
+  const routesMod = await loadRoutesModule();
+  const calls = [], content = makeNode("div");
+  let setup, status = "", confirmCalls = [], copied = null;
+  const run = async action => {
+    try { status = await action(); } catch (err) { status = "failed: " + err.message; }
+  };
+  const button = (label, action) => {
+    const btn = makeNode("button", label);
+    btn.click = action;
+    return btn;
+  };
+  const request = async (path, method = "GET", body) => {
+    calls.push({path, method, body});
+    return respond(path, method, body);
+  };
+  const window = {
+    __fwActiveChatThreadId: opts.activeThreadId ?? "thr-alpha",
+    confirm: msg => { confirmCalls.push(msg); return opts.confirmResult ?? true; },
+    navigator: {clipboard: {writeText: async txt => { copied = txt; }}},
+    FWOperatorPanel: {
+      el: makeNode, button, request,
+      mount(id, fn) {
+        assert.equal(id, "contextLifecyclePanel");
+        setup = fn;
+      },
+    },
+  };
+  const source = fs.readFileSync("web/assets/" + SCRIPT, "utf8")
+    .replaceAll('import("./generated/v1-routes.js")', "Promise.resolve(routesMod)");
+  vm.runInNewContext(source, {
+    window, routesMod, Promise, Number, Array, Object, Set, Error, String, Boolean,
+  });
+  const refresh = await setup(content, run);
+  const forms = findAll(content, n => n.tag === "form");
+  return {
+    content, calls, refresh, confirmCalls,
+    copied: () => copied,
+    status: () => status,
+    forms,
+    findAll: pred => findAll(content, pred),
+  };
+}
+
+function baseProfile(key, extra = {}) {
+  return {
+    schema_version: 1, revision: 2, thread_key: key,
+    overrides: {auto_compact_threshold_pct: 72, compact_rearm_pct: 55, ...extra.overrides},
+    bindings: {ml_claude_excluded: extra.mlExcluded ?? false},
+    effective_policy: {auto_compact_threshold_pct: 72, compact_rearm_pct: 55, auto_clear_threshold_pct: 92},
+    overridden_fields: extra.overridden ?? ["auto_compact_threshold_pct", "compact_rearm_pct"],
+    runtime: {
+      observed_context_pct: extra.pct === undefined ? null : extra.pct,
+      prior_compactions: 3, generation: 1,
+      last_clear_blocked_reason: extra.blocked ?? null,
+    },
+  };
+}
+
+function baseHealth(key, extra = {}) {
+  return {
+    schema_version: 1, revision: 2, thread_key: key,
+    effective_policy: {},
+    runtime: {
+      observed_context_pct: extra.pct === undefined ? null : extra.pct,
+      prior_compactions: 3, generation: 1,
+      last_clear_blocked_reason: extra.blocked ?? null,
+    },
+    warnings: extra.warnings ?? [],
+  };
+}
+
+function baseBookmark(key, sha = "abc123def456") {
+  return {
+    schema_version: 2, thread_key: key,
+    bookmark: {generation: 1, summary: "Current state", content_sha256: sha},
+    content_sha256: sha,
+    markdown_path: "sessions/bookmarks/" + key + ".md",
+    markdown_preview: "# Bookmark\nCurrent state",
+    restore_state: {needs_restore: true},
+  };
+}
+
+test("index.html mounts contextLifecyclePanel and loads the script", () => {
+  assert.ok(html.includes('id="contextLifecyclePanel"'));
+  assert.ok(html.includes('src="/assets/' + SCRIPT + '"'));
+  assert.ok(generatedRoutes.includes('postThreadsIdClear: "/v1/threads/{id}/clear"'));
+});
+
+test("renders unknown observed_context_pct as em-dash, ML badge, overridden markers, and warnings", async () => {
+  const panel = await openPanel(path => {
+    if (path.endsWith("/profile")) return baseProfile("orbis:thr-alpha", {mlExcluded: true, pct: null, blocked: "bookmark_stale"});
+    if (path.endsWith("/health")) return baseHealth("orbis:thr-alpha", {pct: null, blocked: "bookmark_stale", warnings: ["clear_blocked"]});
+    if (path.endsWith("/bookmark")) return baseBookmark("orbis:thr-alpha");
+    throw new Error("Unexpected path: " + path);
+  });
+  await panel.refresh();
+  const mlBadge = panel.findAll(n => n.textContent === "ML-Isolated (Claude Excluded)")[0];
+  assert.equal(mlBadge.hidden, false);
+  const summary = panel.findAll(n => n.textContent.includes("Observed context:"))[0];
+  assert.match(summary.textContent, /Observed context: —/);
+  assert.match(summary.textContent, /Compactions: 3/);
+  assert.match(summary.textContent, /Clears: 1/);
+  assert.match(summary.textContent, /Last clear blocked: bookmark_stale/);
+  const warn = panel.findAll(n => n.textContent.startsWith("Warnings:"))[0];
+  assert.equal(warn.textContent, "Warnings: clear_blocked");
+  const overLabels = panel.findAll(n => n.dataset?.overridden === "true").map(n => n.dataset.field);
+  assert.deepEqual(overLabels, ["auto_compact_threshold_pct", "compact_rearm_pct"]);
+});
+
+test("t3 thread key encodes lifecycle evaluate via threadKey and disables native clear", async () => {
+  const panel = await openPanel((path, method) => {
+    if (path.endsWith("/profile")) return baseProfile("t3:mcp:1");
+    if (path.endsWith("/health")) return baseHealth("t3:mcp:1", {pct: 84});
+    if (path.endsWith("/bookmark")) return baseBookmark("t3:mcp:1");
+    if (path.endsWith("/lifecycle/evaluate") && method === "POST") {
+      return {
+        decision: "compact", trigger_hit: true, next_armed: false,
+        rearm_tokens: 110000, hard_clear_tokens: 184000,
+        reason_codes: ["threshold_crossed"],
+        cost_comparison: {compact_effective_tokens: 20000, clear_restore_effective_tokens: 14000, estimated_savings_tokens: 6000, estimated_savings_pct: 30},
+      };
+    }
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "t3:mcp:1"});
+  await panel.refresh();
+  const clearBtn = panel.findAll(n => n.textContent === "Clear native thread")[0];
+  assert.equal(clearBtn.disabled, true);
+
+  const evalForm = panel.forms[2];
+  evalForm.listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  const evalCall = panel.calls.find(c => c.path.includes("/lifecycle/evaluate"));
+  assert.equal(evalCall.path, "/v1/threads/t3%3Amcp%3A1/lifecycle/evaluate");
+  const pre = panel.findAll(n => n.tag === "pre" && n.textContent.includes("decision: compact"))[0];
+  assert.ok(pre);
+  assert.match(pre.textContent, /rearm_tokens: 110000/);
+  assert.match(pre.textContent, /hard_clear_tokens: 184000/);
+  assert.match(pre.textContent, /reason_codes: threshold_crossed/);
+});
+
+test("surfaces 409 invalid_effective_policy on profile save and confirms native clear + restore copy", async () => {
+  const panel = await openPanel((path, method, body) => {
+    if (path.endsWith("/profile") && method === "GET") return baseProfile("orbis:thr-1");
+    if (path.endsWith("/profile") && method === "PATCH") {
+      throw new Error("HTTP 409 · invalid_effective_policy");
+    }
+    if (path.endsWith("/health")) return baseHealth("orbis:thr-1", {pct: 40});
+    if (path.endsWith("/bookmark")) return baseBookmark("orbis:thr-1", "sha999");
+    if (path === "/v1/threads/thr-1/clear" && method === "POST") {
+      assert.deepEqual({...body}, {expected_last_message_id: "m-9", handoff_summary: "Handoff note"});
+      return {schema_version: 1, thread: {id: "thr-1"}};
+    }
+    if (path.endsWith("/restore") && method === "POST") {
+      assert.deepEqual({...body}, {expected_sha256: "sha999"});
+      return {restore_prompt: "RESUME FROM BOOKMARK sha999"};
+    }
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "orbis:thr-1", confirmResult: true});
+  await panel.refresh();
+
+  // Trigger 409 policy conflict
+  panel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  const errBox = panel.findAll(n => n.textContent.includes("409 invalid_effective_policy"))[0];
+  assert.ok(errBox && errBox.hidden === false);
+
+  // Trigger native clear with confirm
+  const clearForm = panel.forms[4];
+  const [lastMsg, handoff] = findAll(clearForm, n => n.tag === "input" || n.tag === "textarea");
+  lastMsg.value = "m-9";
+  handoff.value = "Handoff note";
+  clearForm.listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.equal(panel.confirmCalls.length, 1);
+  assert.ok(panel.calls.some(c => c.path === "/v1/threads/thr-1/clear" && c.method === "POST"));
+
+  // Trigger restore and copy
+  panel.forms[5].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  const copyBtn = panel.findAll(n => n.textContent === "Copy restore prompt")[0];
+  assert.equal(copyBtn.disabled, false);
+  await copyBtn.click();
+  assert.equal(panel.copied(), "RESUME FROM BOOKMARK sha999");
+});
+
+test("supports resetting overrides, saving manual bookmark, and canceling native clear", async () => {
+  const panel = await openPanel((path, method, body) => {
+    if (path.endsWith("/profile") && method === "GET") return baseProfile("orbis:thr-2");
+    if (path.endsWith("/profile") && method === "PATCH") {
+      assert.deepEqual({...body}, {overrides: null});
+      return baseProfile("orbis:thr-2", {overrides: {}, overridden: []});
+    }
+    if (path.endsWith("/health")) return baseHealth("orbis:thr-2", {pct: 25});
+    if (path.endsWith("/bookmark") && method === "GET") return baseBookmark("orbis:thr-2", "sha1");
+    if (path.endsWith("/bookmark") && method === "POST") {
+      assert.equal(body.source, "manual");
+      assert.equal(body.summary, "Saved progress");
+      return baseBookmark("orbis:thr-2", "sha2");
+    }
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "orbis:thr-2", confirmResult: false});
+  await panel.refresh();
+
+  const resetBtn = panel.findAll(n => n.textContent === "Reset overrides")[0];
+  await resetBtn.click();
+  assert.ok(panel.calls.some(c => c.method === "PATCH" && c.path === "/v1/threads/orbis%3Athr-2/profile"));
+
+  const bmForm = panel.forms[3];
+  const [summaryInput] = findAll(bmForm, n => n.tag === "textarea");
+  summaryInput.value = "Saved progress";
+  bmForm.listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.ok(panel.calls.some(c => c.method === "POST" && c.path === "/v1/threads/orbis%3Athr-2/bookmark"));
+
+  const clearForm = panel.forms[4];
+  const [lastMsg, handoff] = findAll(clearForm, n => n.tag === "input" || n.tag === "textarea");
+  lastMsg.value = "m-1";
+  handoff.value = "Should cancel";
+  clearForm.listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.equal(panel.status(), "Clear canceled");
+  assert.equal(panel.calls.some(c => c.path.endsWith("/clear")), false);
+});

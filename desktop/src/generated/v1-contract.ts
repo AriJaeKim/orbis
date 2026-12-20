@@ -91,10 +91,10 @@ import type {
   PromptResponse, RagEngineConfig, RagEngineOption, RagEngineResponse, RagEngineType, RagEngineUpdate,
   RagEngineUpdated, ReceiptKind, RunRoute, RunScheduleRequest, Schedule, ScheduleCadence, ScheduleCategory,
   ScheduleCounts, ScheduleQueued, ScheduleResponse, ScheduleStatus, Scheduler, SchedulesResponse,
-  TerminalReceipt, ThreadBindings, ThreadClearEvent, ThreadDeleted, ThreadHealthResponse, ThreadMessage,
-  ThreadMetadata, ThreadOverrides, ThreadPatch, ThreadPatched, ThreadProfilePatch, ThreadProfileResponse,
-  ThreadRagHit, ThreadRagQuery, ThreadRagSearchResult, ThreadRecord, ThreadResponse, ThreadRuntime,
-  TokenSource
+  TerminalReceipt, ThreadBindings, ThreadClearEvent, ThreadClearResponse, ThreadDeleted, ThreadHealthResponse,
+  ThreadMessage, ThreadMetadata, ThreadOverrides, ThreadPatch, ThreadPatched, ThreadProfilePatch,
+  ThreadProfileResponse, ThreadRagHit, ThreadRagQuery, ThreadRagSearchResult, ThreadRecord, ThreadResponse,
+  ThreadRuntime, TokenSource
 } from "./v1-work";
 export type {
   ActionsMode, AdHocStatus, AdHocThreadRecord, AutoClearTrigger, BacklogClosed, BacklogCounts, BacklogEntry,
@@ -103,10 +103,10 @@ export type {
   PromptResponse, RagEngineConfig, RagEngineOption, RagEngineResponse, RagEngineType, RagEngineUpdate,
   RagEngineUpdated, ReceiptKind, RunRoute, RunScheduleRequest, Schedule, ScheduleCadence, ScheduleCategory,
   ScheduleCounts, ScheduleQueued, ScheduleResponse, ScheduleStatus, Scheduler, SchedulesResponse,
-  TerminalReceipt, ThreadBindings, ThreadClearEvent, ThreadDeleted, ThreadHealthResponse, ThreadMessage,
-  ThreadMetadata, ThreadOverrides, ThreadPatch, ThreadPatched, ThreadProfilePatch, ThreadProfileResponse,
-  ThreadRagHit, ThreadRagQuery, ThreadRagSearchResult, ThreadRecord, ThreadResponse, ThreadRuntime,
-  TokenSource
+  TerminalReceipt, ThreadBindings, ThreadClearEvent, ThreadClearResponse, ThreadDeleted, ThreadHealthResponse,
+  ThreadMessage, ThreadMetadata, ThreadOverrides, ThreadPatch, ThreadPatched, ThreadProfilePatch,
+  ThreadProfileResponse, ThreadRagHit, ThreadRagQuery, ThreadRagSearchResult, ThreadRecord, ThreadResponse,
+  ThreadRuntime, TokenSource
 };
 export type AuthInitRequest = {
   password: string;
@@ -120,6 +120,10 @@ export type AuthStatus = {
   authenticated: boolean;
   enabled: boolean;
   lockout_remaining_s: number;
+};
+export type ClearThreadBody = {
+  expected_last_message_id: string;
+  handoff_summary: string;
 };
 export type CoreMode = "bundled" | "custom";
 export type CustomCorePatch = {
@@ -407,6 +411,7 @@ export type V1Requests = {
   postSchedulesIdRun: RunScheduleRequest;
   patchThreadsId: ThreadPatch;
   postThreadsIdBookmark: ThreadBookmarkSaveRequest;
+  postThreadsIdClear: ClearThreadBody;
   postThreadsIdInterrupt: ThreadInterruptRequest;
   postThreadsIdLifecycleEvaluate: ThreadLifecycleObservation;
   postThreadsIdMessages: ThreadAppendRequest;
@@ -479,6 +484,7 @@ export type V1Responses = {
   patchThreadsId: ThreadPatched;
   getThreadsIdBookmark: ThreadBookmarkResponse;
   postThreadsIdBookmark: ThreadBookmarkSaveResponse;
+  postThreadsIdClear: ThreadClearResponse;
   getThreadsIdHealth: ThreadHealthResponse;
   postThreadsIdInterrupt: ThreadInterruptResponse;
   postThreadsIdLifecycleEvaluate: ThreadLifecycleEvaluation;
