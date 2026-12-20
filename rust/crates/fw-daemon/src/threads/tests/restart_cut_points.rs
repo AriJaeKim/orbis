@@ -257,6 +257,36 @@ fn delegate_scheduled_event_recovers_when_only_child_message_log_is_missing_or_t
 }
 
 #[test]
+fn delegate_recovery_preserves_intact_orphaned_log_on_both_fresh_and_replay_paths() {
+    // 1. Fresh Decision::Resume path: intact log exists without thread metadata.
+    let mut fresh = Fixture::new();
+    fresh.delegate(CHILD, Some("synthetic-workspace".into()));
+    let target = restart_id("delegate_recovery_", CHILD);
+    let log_path = fresh.store.messages_path(&target);
+    fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+    let sentinel = b"{\"preserved\":\"fresh\"}\n";
+    fs::write(&log_path, sentinel).unwrap();
+    fresh.boot();
+    assert_eq!(fs::read(&log_path).unwrap(), sentinel);
+    assert_eq!(fresh.store.get_delegate(CHILD).unwrap().state, DelegateState::Working);
+
+    // 2. Replay path (recorded continuation_scheduled event): metadata removed, intact log kept.
+    let mut replay = Fixture::new();
+    replay.delegate(CHILD, Some("synthetic-workspace".into()));
+    let del_path = replay.store.delegate_path(CHILD).unwrap();
+    let working = fs::read(&del_path).unwrap();
+    replay.boot();
+    let replay_log_path = replay.store.messages_path(&target);
+    let before_log = fs::read(&replay_log_path).unwrap();
+    assert!(!before_log.is_empty());
+    fs::remove_file(replay.store.thread_path(&target).unwrap()).unwrap();
+    fs::write(&del_path, &working).unwrap();
+    replay.boot();
+    assert_eq!(fs::read(&replay_log_path).unwrap(), before_log);
+    assert_eq!(replay.store.get_delegate(CHILD).unwrap().state, DelegateState::Working);
+}
+
+#[test]
 fn delegate_envelope_retry_preserves_a_recorded_hold_after_settings_change() {
     let mut f = Fixture::new();
     f.delegate(CHILD, Some("synthetic-workspace".into()));

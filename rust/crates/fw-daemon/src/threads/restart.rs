@@ -397,6 +397,47 @@ impl ThreadStore {
         }
     }
 
+    fn ensure_delegate_recovery_child(
+        &self,
+        child_id: &str,
+        child_path: &Path,
+        child_exists: bool,
+        run: &DelegateRun,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let messages_path = self.messages_path(child_id);
+        let messages_exists = crate::storage::regular_exists_no_follow(&messages_path)?;
+        let messages_empty = messages_exists
+            && fs::metadata(&messages_path)
+                .map(|meta| meta.len() == 0)
+                .unwrap_or(false);
+        if !child_exists && messages_exists && !messages_empty {
+            return Err(StoreError::Corrupt(
+                "delegate recovery log exists without thread metadata".into(),
+            ));
+        }
+        let child_log_missing_or_empty = child_exists && (!messages_exists || messages_empty);
+        if child_log_missing_or_empty {
+            crate::storage::remove_if_present(child_path)?;
+            crate::storage::remove_if_present(&messages_path)?;
+        }
+        if !child_exists || child_log_missing_or_empty {
+            self.create_thread_locked(
+                NewThread {
+                    id: Some(child_id.to_owned()),
+                    title: "Interrupted delegate".into(),
+                    provider: run.provider.clone(),
+                    model: run.model.clone(),
+                    project_id: None,
+                },
+                Some(DELEGATE_RECOVERY_ROLE.into()),
+                Vec::new(),
+                now,
+            )?;
+        }
+        Ok(())
+    }
+
     fn reconcile_delegate(
         &self,
         run: &mut DelegateRun,
@@ -472,37 +513,13 @@ impl ThreadStore {
                         Err(StoreError::NotFound(_)) => false,
                         Err(error) => return Err(error),
                     };
-                    let messages_path = self.messages_path(&child_id);
-                    let messages_exists = crate::storage::regular_exists_no_follow(&messages_path)?;
-                    let messages_empty = messages_exists
-                        && fs::metadata(&messages_path)
-                            .map(|meta| meta.len() == 0)
-                            .unwrap_or(false);
-                    if !child_exists && messages_exists && !messages_empty {
-                        return Err(StoreError::Corrupt(
-                            "delegate recovery log exists without thread metadata".into(),
-                        ));
-                    }
-                    let child_log_missing_or_empty =
-                        child_exists && (!messages_exists || messages_empty);
-                    if child_log_missing_or_empty {
-                        let _ = crate::storage::remove_if_present(&child_path);
-                        let _ = crate::storage::remove_if_present(&messages_path);
-                    }
-                    if !child_exists || child_log_missing_or_empty {
-                        self.create_thread_locked(
-                            NewThread {
-                                id: Some(child_id.clone()),
-                                title: "Interrupted delegate".into(),
-                                provider: run.provider.clone(),
-                                model: run.model.clone(),
-                                project_id: None,
-                            },
-                            Some(DELEGATE_RECOVERY_ROLE.into()),
-                            Vec::new(),
-                            now,
-                        )?;
-                    }
+                    self.ensure_delegate_recovery_child(
+                        &child_id,
+                        &child_path,
+                        child_exists,
+                        run,
+                        now,
+                    )?;
                     self.append_restart_note(
                         &child_id,
                         &plan.message_id,
@@ -592,20 +609,7 @@ impl ThreadStore {
                 HELD_NOTE.into()
             }
             Decision::Resume(plan) => {
-                if !child_exists {
-                    self.create_thread_locked(
-                        NewThread {
-                            id: Some(child_id.clone()),
-                            title: "Interrupted delegate".into(),
-                            provider: run.provider.clone(),
-                            model: run.model.clone(),
-                            project_id: None,
-                        },
-                        Some(DELEGATE_RECOVERY_ROLE.into()),
-                        Vec::new(),
-                        now,
-                    )?;
-                }
+                self.ensure_delegate_recovery_child(&child_id, &child_path, child_exists, run, now)?;
                 self.append_restart_note(
                     &child_id,
                     &plan.message_id,

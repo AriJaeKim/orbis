@@ -475,18 +475,21 @@ impl PromptSteerQueue {
             return 0;
         }
         self.transact(true, |inner| {
-            let Some(source) = inner.buckets.get(from) else {
+            let Some(source) = inner.buckets.get_mut(from) else {
                 return Ok(0);
             };
             if self.blocked(from, source) {
                 return Ok(0);
             }
+            self.prune_committed(source)?;
+            let source_items_len = source.items.len();
+            let source_total_len = source.len();
             let occupied = inner.buckets.get(to).map_or(0, SteerBucket::len);
-            let count = source.items.len().min(MAX_QUEUED_STEERS.saturating_sub(occupied));
+            let count = source_items_len.min(MAX_QUEUED_STEERS.saturating_sub(occupied));
             if count == 0 {
                 return Ok(0);
             }
-            let mut moved = if count == source.len() {
+            let mut moved = if count == source_total_len {
                 inner.buckets.remove(from).unwrap().items
             } else {
                 // Overflow, a client claim or an in-flight reservation pins the source bucket.
