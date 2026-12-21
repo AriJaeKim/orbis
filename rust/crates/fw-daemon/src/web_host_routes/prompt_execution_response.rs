@@ -305,6 +305,7 @@ pub(super) fn execution_response(
                         effort: resolved.effort,
                         delegate_mode: options.delegate_mode,
                         max_agents: options.max_agents.clone(),
+                        in_flight: false,
                     });
                 }
             }

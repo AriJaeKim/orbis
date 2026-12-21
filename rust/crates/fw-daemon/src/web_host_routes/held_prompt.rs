@@ -13,6 +13,18 @@ pub(crate) struct HeldPrompt {
     pub(super) effort: Option<String>,
     pub(super) delegate_mode: Option<&'static str>,
     pub(super) max_agents: Option<String>,
+    pub(super) in_flight: bool,
+}
+
+struct InFlightHeldGuard<'a> {
+    config: &'a WebHostConfig,
+    id: String,
+}
+
+impl Drop for InFlightHeldGuard<'_> {
+    fn drop(&mut self) {
+        self.config.release_in_flight_held_prompt(&self.id);
+    }
 }
 
 impl HeldPrompt {
@@ -31,6 +43,10 @@ impl HeldPrompt {
         now: DateTime<Utc>,
         prompt_lock: Option<crate::storage::FileLock>,
     ) {
+        let _in_flight = InFlightHeldGuard {
+            config,
+            id: self.candidate.id.clone(),
+        };
         let body = json!({
             "prompt": crate::usage_limit_recovery::RESUME_TEXT,
             "thread_id": self.candidate.id,
@@ -108,6 +124,7 @@ mod tests {
             effort: None,
             delegate_mode: None,
             max_agents: None,
+            in_flight: false,
         }
     }
 
@@ -361,6 +378,99 @@ mod tests {
                 .contains_key(&thread.id)
         );
         drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_held_queue_reserves_in_flight_slot_across_restore_contention() {
+        use crate::context_policy::ContextPolicy;
+        use crate::threads::{ThreadKey, bookmark::ThreadBookmarkSaveRequest};
+
+        let dir = crate::storage::tests::temp_root("fw-held-prompt-capacity-reserve");
+        let now = Utc::now();
+        let prod_store = Arc::new(Mutex::new(ThreadStore::open(&dir).unwrap()));
+        let peer_store = ThreadStore::open(&dir).unwrap();
+        let policy = ContextPolicy {
+            auto_clear_enabled: false,
+            auto_compact_enabled: false,
+            auto_restore_enabled: true,
+            ..Default::default()
+        };
+        prod_store.lock().unwrap().set_context_policy(policy).unwrap();
+        let thread = prod_store
+            .lock()
+            .unwrap()
+            .create_thread(
+                crate::threads::NewThread {
+                    id: Some("thr-cap-reserve".into()),
+                    title: "Capacity test".into(),
+                    provider: "codex".into(),
+                    model: "gpt-5.4".into(),
+                    project_id: None,
+                },
+                now,
+            )
+            .unwrap();
+        let (msg, _) = prod_store
+            .lock()
+            .unwrap()
+            .append_message(
+                &thread.id,
+                crate::threads::NewMessage {
+                    id: None,
+                    role: "user".into(),
+                    content: "original prompt".into(),
+                    finish_reason: None,
+                    partial: false,
+                },
+                now,
+            )
+            .unwrap();
+        let key = ThreadKey::parse(&thread.id).unwrap();
+        let save: ThreadBookmarkSaveRequest =
+            serde_json::from_value(json!({"summary":"Pending bookmark"})).unwrap();
+        prod_store.lock().unwrap().save_bookmark(&key, save.into(), now).unwrap();
+
+        let cfg = WebHostConfig::default()
+            .with_usage_limit_recovery()
+            .with_prompt_executor(Arc::new(OkExec))
+            .with_prompt_threads(Arc::clone(&prod_store));
+        let due_ms = (now - chrono::Duration::seconds(60)).timestamp_millis();
+        let future_ms = (now + chrono::Duration::hours(1)).timestamp_millis();
+        cfg.restore_held_prompt(make_held(&thread, &msg.id, due_ms));
+        for i in 1..MAX_HELD_PROMPTS {
+            let mut filler = make_held(&thread, &msg.id, future_ms);
+            filler.candidate.id = format!("filler-{i}");
+            cfg.restore_held_prompt(filler);
+        }
+        assert_eq!(cfg.held_prompts.as_ref().unwrap().lock().unwrap().len(), MAX_HELD_PROMPTS);
+
+        let (status, providers) = (json!({}), json!({}));
+        let snap = Snapshot { status: &status, providers: &providers };
+
+        // Dequeue reserves the slot while in flight so a 257th prompt cannot steal it.
+        let (dequeued, prompt_lock) =
+            cfg.take_due_prompt(&prod_store, &status, now).expect("due prompt dequeued");
+        let mut overflow = make_held(&thread, &msg.id, future_ms);
+        overflow.candidate.id = "overflow-257".into();
+        cfg.restore_held_prompt(overflow);
+        assert!(!cfg.held_prompts.as_ref().unwrap().lock().unwrap().contains_key("overflow-257"));
+
+        // Peer acquires restore lock; resume hits 409 and requeues into its reserved slot.
+        let restore_lock = peer_store.try_lock_thread_restore(&thread.id).unwrap().unwrap();
+        dequeued.resume_with_lock(&snap, &cfg, now, Some(prompt_lock));
+        {
+            let map = cfg.held_prompts.as_ref().unwrap().lock().unwrap();
+            assert_eq!(map.len(), MAX_HELD_PROMPTS);
+            assert!(!map.get(&thread.id).expect("original prompt preserved").in_flight);
+        }
+        drop(restore_lock);
+
+        // Once restore lock is released, prompt resumes and frees its slot.
+        let (retry, prompt_lock) =
+            cfg.take_due_prompt(&prod_store, &status, now).expect("requeued prompt picked up");
+        retry.resume_with_lock(&snap, &cfg, now, Some(prompt_lock));
+        assert_eq!(cfg.held_prompts.as_ref().unwrap().lock().unwrap().len(), MAX_HELD_PROMPTS - 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

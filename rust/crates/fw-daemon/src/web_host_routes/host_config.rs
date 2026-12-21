@@ -105,7 +105,8 @@ impl WebHostConfig {
         let mut held = self.held_prompts.as_ref()?.lock().ok()?;
         let mut picked = None;
         for (id, prompt) in held.iter() {
-            if self.is_thread_prompt_active(id)
+            if prompt.in_flight
+                || self.is_thread_prompt_active(id)
                 || !matches!(
                     limit_recovery_command(&prompt.candidate, true, now.timestamp_millis(), false),
                     Some(LimitRecoveryCommand::Resume { .. })
@@ -128,16 +129,39 @@ impl WebHostConfig {
             }
         }
         let (id, lock) = picked?;
-        let prompt = held.remove(&id)?;
-        Some((prompt, lock))
+        let prompt = held.get_mut(&id)?;
+        prompt.in_flight = true;
+        let mut taken = prompt.clone();
+        taken.in_flight = false;
+        Some((taken, lock))
     }
 
-    pub(crate) fn restore_held_prompt(&self, prompt: HeldPrompt) {
+    pub(crate) fn restore_held_prompt(&self, mut prompt: HeldPrompt) {
+        prompt.in_flight = false;
         if let Some(held) = &self.held_prompts
             && let Ok(mut held) = held.lock()
-            && held.len() < MAX_HELD_PROMPTS
         {
-            held.entry(prompt.candidate.id.clone()).or_insert(prompt);
+            let len = held.len();
+            match held.entry(prompt.candidate.id.clone()) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    if entry.get().in_flight {
+                        entry.insert(prompt);
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(entry) if len < MAX_HELD_PROMPTS => {
+                    entry.insert(prompt);
+                }
+                std::collections::btree_map::Entry::Vacant(_) => {}
+            }
+        }
+    }
+
+    pub(crate) fn release_in_flight_held_prompt(&self, id: &str) {
+        if let Some(held) = &self.held_prompts
+            && let Ok(mut held) = held.lock()
+            && held.get(id).is_some_and(|prompt| prompt.in_flight)
+        {
+            held.remove(id);
         }
     }
 
