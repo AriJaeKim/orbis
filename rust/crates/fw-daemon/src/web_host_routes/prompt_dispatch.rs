@@ -28,6 +28,7 @@ pub(super) struct Outcome {
     pub started: Instant,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn explicit_policy(
     auto: Option<&AutoRoutePolicy>,
     config: Option<&WebHostConfig>,
@@ -35,6 +36,7 @@ pub(super) fn explicit_policy(
     mut task: DispatchEvalRequest,
     raw_prompt: &str,
     resolved: &ResolvedPromptRequest,
+    interactive_pin: bool,
 ) -> Result<Option<AutoRoutePolicy>, Response> {
     if auto.is_some() || config.is_some_and(|cfg| cfg.schedule_auto) {
         return Ok(None);
@@ -43,7 +45,7 @@ pub(super) fn explicit_policy(
     policy.sync_ml_isolation(toggles);
     task.inspect_prompt(raw_prompt);
     policy.task = Some(task);
-    check_explicit(&mut policy, resolved)?;
+    check_explicit(&mut policy, resolved, interactive_pin)?;
     Ok(Some(policy))
 }
 
@@ -51,12 +53,14 @@ pub(super) fn explicit_policy(
 pub(super) fn check_explicit(
     policy: &mut AutoRoutePolicy,
     resolved: &ResolvedPromptRequest,
+    interactive_pin: bool,
 ) -> Result<(), Response> {
     resolved.inspect_outbound(policy);
-    if policy.excludes_ml_endpoint(&resolved.provider) {
+    if policy.task.as_ref().is_some_and(|task| task.excludes_claude_endpoint(&resolved.provider)) {
         return Err(error(409, "claude_ml_context_excluded"));
     }
     if policy.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
+        && !(interactive_pin && crate::runner::targets::ml_model(&resolved.provider).is_some())
         && !crate::runner::targets::ml_target(&resolved.provider, resolved.model.as_deref().unwrap_or_default())
     {
         return Err(error(409, "ml_provider_excluded"));

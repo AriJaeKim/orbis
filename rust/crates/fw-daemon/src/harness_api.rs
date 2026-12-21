@@ -112,6 +112,8 @@ struct PromptBody {
     frozen_tokens: u64,
     #[serde(skip)]
     recorded_web: bool,
+    #[serde(skip)]
+    interactive_pin: bool,
     #[serde(default)]
     task_handoff_complete: bool,
 }

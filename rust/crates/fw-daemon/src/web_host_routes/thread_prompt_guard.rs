@@ -67,6 +67,7 @@ impl ActiveThreadPrompt<'_> {
     /// history, so a rejected interrupt or failed run write cannot leave an unsent turn.
     pub(super) fn record_run(
         &self,
+        account_watch: bool,
         raw_prompt: &str,
         image_ids: &[String],
         now: DateTime<Utc>,
@@ -90,17 +91,38 @@ impl ActiveThreadPrompt<'_> {
             .lock()
             .map_err(|_| error(503, "threads_unavailable"))?;
         let pending = prepare(&store)?;
-        let message_id = crate::threads::generate_id("msg")
-            .map_err(|_| error(500, "thread_user_message_save_failed"))?;
+        // The drainer owns the prompt lock. Reuse its durable user message
+        // across failed runs, even after restart or intervening chat.
+        let retry = if account_watch {
+            store.get_thread(&self.id).map_err(|_| error(500, "thread_read_failed"))?
+                .messages.into_iter().rev().find(|m| m.role == "user" && m.content == raw_prompt
+                    && m.metadata.as_ref().is_some_and(|v| v["account_watch"] == true))
+        } else {
+            None
+        };
+        let message_id = match &retry {
+            Some(message) => message.id.clone(),
+            None => crate::threads::generate_id("msg")
+                .map_err(|_| error(500, "thread_user_message_save_failed"))?,
+        };
         store
             .begin_recorded_run(&self.id, message_id.clone(), now)
             .map_err(|_| error(500, "thread_run_save_failed"))?;
         *mutated = true;
         // An append failure leaves the guard responsible for settling this ID as failed.
         state.recorded = true;
+        if let Some(user) = retry {
+            let deferred = pending.map(|action| action.commit_with_user(&store, None))
+                .transpose()?.flatten();
+            return Ok((user, deferred));
+        }
         let mut message = prompt_inputs::prompt_message("user", raw_prompt);
         message.id = Some(message_id);
-        let metadata = (!image_ids.is_empty()).then(|| json!({ "upload_ids": image_ids }));
+        let metadata = if account_watch {
+            Some(json!({"account_watch": true}))
+        } else {
+            (!image_ids.is_empty()).then(|| json!({ "upload_ids": image_ids }))
+        };
         if let Some(action) = pending {
             let user = store.prepare_recorded_user(message, metadata, now)
                 .map_err(|_| error(500, "thread_user_message_save_failed"))?;

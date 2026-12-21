@@ -305,6 +305,7 @@ fn drain_failure_preserves_pending_events_backs_off_and_retries_cleanly() {
 
     let exec = RecordingExecutor::scripted(vec![
         Err(PromptError::Backend("upstream_502".into())),
+        Err(PromptError::Backend("upstream_502".into())),
         Ok("triaged after retry".into()),
     ]);
     let ctx = healthy_context(&store, &inbox, exec.clone());
@@ -330,7 +331,14 @@ fn drain_failure_preserves_pending_events_backs_off_and_retries_cleanly() {
     );
     // Backoff suppresses immediate retry.
     assert!(drainer.try_claim_at(&reopened, t0 + Duration::from_secs(10), false).is_none());
-    // After backoff expires, retry claims and delivers cleanly.
+    // A fresh drainer must find the recorded wake after restart, even on
+    // another failed attempt, then retry delivery without another append.
+    let drainer = AccountWatchDrainer::new();
+    let t0 = t0 + Duration::from_secs(301);
+    let failed = drainer.drain_thread_sync(DEFAULT_TARGET_THREAD, &store, &reopened, &ctx, t0);
+    assert!(matches!(failed, DrainOutcome::Failed { status: 502, .. }));
+    let thread = store.lock().unwrap().get_thread(DEFAULT_TARGET_THREAD).unwrap();
+    assert_eq!(thread.messages.iter().filter(|m| m.role == "user").count(), 1);
     let (retry_claimed, _guard) = drainer
         .try_claim_at(&reopened, t0 + Duration::from_secs(31), false)
         .expect("eligible after backoff");
@@ -342,12 +350,36 @@ fn drain_failure_preserves_pending_events_backs_off_and_retries_cleanly() {
         t0 + Duration::from_secs(31),
     );
     assert_eq!(ok, DrainOutcome::Delivered { remaining: 0 });
+    let thread = store.lock().unwrap().get_thread(DEFAULT_TARGET_THREAD).unwrap();
+    assert_eq!(thread.messages.iter().filter(|m| m.role == "user"
+        && m.content.starts_with("[Account watch wake]")).count(), 1);
     assert!(
         WakeInbox::open(tmp.path())
             .unwrap()
             .pending_account_watch_threads()
             .is_empty()
     );
+}
+
+#[test]
+fn drain_ml_isolation_does_not_inherit_interactive_pin_exception() {
+    let tmp = TempDir::new("fw-xwatch-ml-pin");
+    let store = Arc::new(Mutex::new(ThreadStore::open(tmp.path()).unwrap()));
+    let inbox = Arc::new(WakeInbox::open(tmp.path()).unwrap());
+    let exec = RecordingExecutor::always_ok();
+    let ctx = healthy_context(&store, &inbox, exec.clone());
+    let drainer = AccountWatchDrainer::new();
+    for (provider, model) in [("agy", "gemini-helium"), ("codex", "gpt-6.2-sol")] {
+        create_thread(&store, provider, provider, model);
+        push_items(&inbox, provider, vec![(
+            "dextune", format!("item-{provider}"), "Qwen embeddings",
+            "https://x.com/dextune/status/3".into(),
+        )]);
+        let result = drainer.drain_thread_sync(provider, &store, &inbox, &ctx, Instant::now());
+        assert_eq!(result, DrainOutcome::Blocked("ml_provider_excluded".into()));
+        assert!(store.lock().unwrap().get_thread(provider).unwrap().messages.is_empty());
+    }
+    assert!(exec.calls().is_empty());
 }
 
 #[test]

@@ -199,6 +199,54 @@ fn ml_isolation_explicit_adhoc_checks_before_spawn_and_after_retrieval() {
 }
 
 #[test]
+fn ml_isolation_interactive_pins_preserve_model_on_prompt_and_restore() {
+    use crate::threads::{NewThread, ThreadKey, bookmark::ThreadBookmarkSaveRequest};
+    for (provider, model) in [
+        ("agy", "gemini-helium"), ("codex", "gpt-6.2-sol"), ("claude", "claude-opus-5-5"),
+    ] {
+        for restore in [false, true] {
+            let root = crate::storage::tests::TempDir::new("interactive-ml");
+            let store = ThreadStore::open(root.path()).unwrap();
+            let id = "interactive";
+            store.create_thread(NewThread {
+                id: Some(id.into()), title: "Test".into(), provider: provider.into(),
+                model: model.into(), project_id: None,
+            }, fixed_now()).unwrap();
+            if restore {
+                let input: ThreadBookmarkSaveRequest =
+                    serde_json::from_value(json!({"summary":"review Qwen embeddings"})).unwrap();
+                store.save_bookmark(&ThreadKey::parse(id).unwrap(), input.into(), fixed_now()).unwrap();
+            }
+            let exec = Arc::new(StubPromptExecutor::new("ok"));
+            let cfg = WebHostConfig::new().with_prompt_threads(Arc::new(Mutex::new(store)))
+                .with_prompt_executor(exec.clone());
+            let snap = Snapshot {
+                status: &json!({}),
+                providers: &json!({(provider):{"enabled":true,"models":[model]},
+                    "antigravity":{"enabled":true,"models":["gemini-helium"]}}),
+            };
+            let body = json!({"thread_id":id, "record_in_thread":true,
+                "prompt":if restore { "Continue" } else { "Review Qwen embeddings" }});
+            let req = http_post("/v1/prompt", &serde_json::to_vec(&body).unwrap(), "");
+            let resp = route_with_web_host(&req, &snap, &cfg, None, fixed_now());
+            let calls = exec.recorded.lock().unwrap();
+            if provider == "claude" {
+                assert_eq!(resp.status, 409, "{}", parse_json_body(&resp));
+                assert_eq!(parse_json_body(&resp)["error"]["code"], "claude_ml_context_excluded");
+                assert!(calls.is_empty());
+            } else {
+                assert_eq!(resp.status, 200, "{provider} {restore} {}", parse_json_body(&resp));
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].model.as_deref(), Some(model));
+                if restore {
+                    assert!(calls[0].history.iter().any(|m| m.content.contains("Qwen embeddings")));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn ml_isolation_rejected_claude_turn_does_not_poison_next_send() {
     let root = crate::storage::tests::TempDir::new("ml-isolation-thread");
     let store = ThreadStore::open(root.path()).unwrap();

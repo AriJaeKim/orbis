@@ -8,6 +8,8 @@ use super::*;
 /// and, for `log_in_thread` sends, the turn being saved in that thread.
 #[derive(Default)]
 pub(super) struct PromptTurn<'a> {
+    pub(super) account_watch: bool,
+    pub(super) interactive_pin: bool,
     pub(super) durable: Option<durable_turn::Running>,
     pub(super) payload_sha256: Option<String>,
     pub(super) asynchronous: bool,
@@ -152,6 +154,8 @@ pub(super) fn respond_api_prompt_inner<'a>(
     }
     context_task.touches_ml = req.touches_ml;
     let is_auto = req.provider.as_deref().is_none_or(|p| p.trim().eq_ignore_ascii_case("auto"));
+    turn.interactive_pin = !is_auto && !turn.account_watch && recovery.is_none()
+        && !config.is_some_and(|cfg| cfg.scheduled_turn || cfg.schedule_auto);
     let auto_ml = is_auto && req.touches_ml == Some(true);
     let select_project_provider = |ids: &[String], requested: Option<&str>| {
         crate::threads::project_assignment::select(ids, requested, |id| {
@@ -343,7 +347,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
     }
     let touches_ml = context_task.has_ml_context();
     let mut explicit = match prompt_dispatch::explicit_policy(
-        auto_route_policy.as_ref(), config, toggle_state.as_ref(), context_task, &raw_prompt, &resolved,
+        auto_route_policy.as_ref(), config, toggle_state.as_ref(), context_task, &raw_prompt, &resolved, turn.interactive_pin,
     ) {
         Ok(policy) => policy,
         Err(response) => return response,

@@ -444,7 +444,9 @@ fn assemble_for_provider(
     messages.push(ChatMessage::user(prompt));
     // Auto is an intermediate placement request. Its worker or inline
     // dispatch enforces the concrete target after selection.
-    let deferred_placement = input.recorded_web && input.target == "auto";
+    let deferred_placement = input.recorded_web && (input.target == "auto"
+        // An explicit chat pin is rechecked after attaching the frozen context.
+        || (input.interactive_pin && crate::runner::targets::ml_model(&input.target).is_some()));
     if !deferred_placement && (profile.bindings.ml_claude_excluded == Some(true)
         // Recorded web prompts inspect the full packet again after late Auto
         // promotion. Native prompts have no later admission step.

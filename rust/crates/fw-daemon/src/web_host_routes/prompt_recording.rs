@@ -55,7 +55,7 @@ pub(super) fn record_prompt<'a>(
                 .map_err(|(status, code)| error(status, code))?;
         }
         if let Some(policy) = explicit {
-            prompt_dispatch::check_explicit(policy, resolved)?;
+            prompt_dispatch::check_explicit(policy, resolved, turn.interactive_pin)?;
         }
         if let Some(journal) = config.and_then(|cfg| cfg.journal.as_ref()) {
             let generated = resolved.prompt_id.is_none().then(crate::storage::nonce).and_then(Result::ok);
@@ -88,7 +88,7 @@ pub(super) fn record_prompt<'a>(
                 .expect("recording requires an active thread prompt");
             let mut restore_reservation = None;
             let (message, cleared) =
-                active.record_run(raw_prompt, &image_ids, now, &mut turn.mutated, |store| {
+                active.record_run(turn.account_watch, raw_prompt, &image_ids, now, &mut turn.mutated, |store| {
                     let Ok(thread) = store.get_thread(id) else {
                         return Err(error(500, "thread_read_failed"));
                     };
@@ -106,6 +106,7 @@ pub(super) fn record_prompt<'a>(
                         raw_prompt,
                         frozen_bytes,
                         hinted,
+                        turn.interactive_pin && single_target,
                         &mut pending,
                         now,
                     ) {
