@@ -916,8 +916,11 @@ enum Delivery {
     Lagged,
 }
 
+use crate::live_stream_coalescer::{DEFAULT_MAX_BYTES, EntityFamily, LiveStreamCoalescer};
+
 struct SubscriberQueue {
-    queue: VecDeque<Arc<Broadcast>>,
+    queue: LiveStreamCoalescer<(), Arc<Broadcast>>,
+    last_reading: Option<DateTime<FixedOffset>>,
     closed: bool,
     lagged: bool,
 }
@@ -931,7 +934,8 @@ impl SubscriberInner {
     fn new(capacity: usize) -> Self {
         Self {
             state: Mutex::new(SubscriberQueue {
-                queue: VecDeque::with_capacity(capacity.min(64)),
+                queue: LiveStreamCoalescer::new(capacity, DEFAULT_MAX_BYTES),
+                last_reading: None,
                 closed: false,
                 lagged: false,
             }),
@@ -1110,15 +1114,23 @@ impl EventBus {
             id: state.next_id.saturating_add(1),
             event,
         };
-        let payload = sequenced.payload(&sequenced.event, &sequenced.wire_id());
-        if exceeds_payload_limit(&payload, MAX_EVENT_PAYLOAD_BYTES) {
+        let cursor = sequenced.wire_id();
+        let payload = sequenced.payload(&sequenced.event, &cursor);
+        let mut counter = BoundedByteCounter { written: 0, limit: MAX_EVENT_PAYLOAD_BYTES };
+        if serde_json::to_writer(&mut counter, &payload).is_err() {
             if !truncate {
                 return Err(PublishError::PayloadTooLarge {
                     max_bytes: MAX_EVENT_PAYLOAD_BYTES,
                 });
             }
             sequenced.event = truncate_oversized_event(sequenced.event, MAX_EVENT_PAYLOAD_BYTES);
+            counter.written = 0;
+            serde_json::to_writer(&mut counter, &sequenced.payload(&sequenced.event, &cursor))
+                .map_err(|_| PublishError::PayloadTooLarge { max_bytes: MAX_EVENT_PAYLOAD_BYTES })?;
         }
+        // JSON is a single line. Keep frame encoding lazy outside the bus lock.
+        let wire_bytes = counter.written
+            + "id: \nevent: \ndata: \n\n".len() + cursor.len() + sequenced.event.event_name().len();
         let broadcast = Arc::new(Broadcast {
             event: sequenced.clone(),
             frame: Default::default(),
@@ -1134,7 +1146,12 @@ impl EventBus {
         if let Some(key) = sequenced.event.delta_key() {
             record_delta_key(&mut state, key, sequenced.id, SSE_DELTA_KEY_RING_CAPACITY);
         }
-        let max_queue = self.inner.config.subscriber_queue_capacity;
+        let reading = match &sequenced.event {
+            LiveEvent::LocalReadingUpdated { snapshot, updated_at }
+                if snapshot.is_object() && !is_truncated_status(snapshot) =>
+                SseStatusRecovery::parse_timestamp(snapshot, updated_at.as_deref()),
+            _ => None,
+        };
         let mut evict = Vec::new();
         for (&sub_id, sub) in &state.subscribers {
             let mut q = sub.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1142,15 +1159,18 @@ impl EventBus {
                 evict.push(sub_id);
                 continue;
             }
-            if q.queue.len() >= max_queue {
+            // A stale reading must never replace a fresher pending snapshot.
+            let key = reading.filter(|at| q.last_reading.is_none_or(|last| *at >= last))
+                .map(|_| (EntityFamily::LocalReading, ()));
+            q.last_reading = reading;
+            if q.queue.offer(sequenced.id, key, wire_bytes, Arc::clone(&broadcast)).is_err() {
                 // Slow consumer: free queued events immediately and trigger clean disconnect.
-                q.queue.clear();
+                q.queue.clear_pending();
                 q.lagged = true;
                 q.closed = true;
                 sub.condvar.notify_all();
                 evict.push(sub_id);
             } else {
-                q.queue.push_back(Arc::clone(&broadcast));
                 sub.condvar.notify_one();
             }
         }
@@ -1462,7 +1482,7 @@ impl Drop for EventSubscription {
         {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             state.closed = true;
-            state.queue.clear();
+            state.queue.clear_pending();
             self.inner.condvar.notify_all();
         }
         let mut bus_state = self
@@ -1770,6 +1790,34 @@ mod tests {
     }
 
     #[test]
+    fn live_coalescing_preserves_barriers_and_fresher_readings() {
+        let bus = EventBus::with_config(BusConfig {
+            subscriber_queue_capacity: 4, ..BusConfig::default()
+        }).unwrap();
+        let mut sub = bus.subscribe(None).unwrap();
+        let reading = |second| LiveEvent::LocalReadingUpdated {
+            snapshot: json!({"updated_at": format!("2026-12-01T00:00:0{second}Z")}),
+            updated_at: None,
+        };
+        bus.publish(reading(1));
+        let latest = bus.publish(reading(2));
+        let barrier = bus.publish(LiveEvent::ThreadMessageDelta {
+            thread_id: "thread".into(), message_id: "message".into(),
+            delta: "chunk".into(), done: false,
+        });
+        let fresh = bus.publish(reading(4));
+        let stale = bus.publish(reading(3));
+        let bytes: usize = [&latest, &barrier, &fresh, &stale]
+            .iter().map(|event| event.to_sse_frame().len()).sum();
+        assert_eq!(sub.inner.state.lock().unwrap().queue.usage().bytes, bytes);
+        for event in [latest, barrier, fresh, stale] {
+            assert_eq!(sub.try_recv(), Some(RecvOutcome::Event(Box::new(event))));
+        }
+        assert_eq!(sub.try_recv(), None);
+        assert_eq!(bus.replay_since(0).len(), 5);
+    }
+
+    #[test]
     fn fanout_and_replay_share_a_single_encoded_frame() {
         let bus = EventBus::default();
         let mut a = bus.subscribe(None).unwrap();
@@ -1799,9 +1847,9 @@ mod tests {
         for _ in 0..DEFAULT_SUBSCRIBER_QUEUE_CAPACITY {
             bus.publish(LiveEvent::heartbeat_now());
         }
-        assert_eq!(slots[0].inner.state.lock().unwrap().queue.len(), DEFAULT_SUBSCRIBER_QUEUE_CAPACITY);
+        assert_eq!(slots[0].inner.state.lock().unwrap().queue.usage().items, DEFAULT_SUBSCRIBER_QUEUE_CAPACITY);
         bus.publish(LiveEvent::heartbeat_now());
-        assert!(slots[0].inner.state.lock().unwrap().queue.is_empty());
+        assert_eq!(slots[0].inner.state.lock().unwrap().queue.usage().items, 0);
         assert_eq!(bus.subscriber_count(), 0);
         let replacement = bus.subscribe(None).unwrap();
         drop(slots);

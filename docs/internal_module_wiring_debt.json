@@ -2,10 +2,7 @@
   "Rust internal modules (fw-daemon)": {
     "Built / Unwired": [
       "idle_compaction",
-      "live_stream_coalescer",
       "pairing_auth",
-      "shared_checkout_guard",
-      "text_generation_prompts",
       "webhook_triggers"
     ],
     "Partially Wired / Drifted": [],

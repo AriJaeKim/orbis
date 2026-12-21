@@ -629,6 +629,27 @@ mod tests {
     }
 
     #[test]
+    fn placeholder_titles_follow_the_first_user_message_only() {
+        let root = crate::storage::tests::temp_root("fw-service-placeholder");
+        let svc = SessionService::without_runner(ThreadStore::open(&root).unwrap());
+        let now = Utc::now();
+        let empty = |id| NewThread { title: "Orbis thread 1".into(), ..thread(id) };
+        let seeded = svc.create_thread_with_initial_message(
+            empty("seed"), Some(&"\u{754c}".repeat(100)), now,
+        ).unwrap();
+        assert_eq!(seeded.title, "\u{754c}".repeat(85));
+        svc.create_thread(empty("later"), now).unwrap();
+        for content in ["First line\nmore", "Second"] {
+            svc.append_message("later", NewMessage {
+                id: None, role: "user".into(), content: content.into(),
+                finish_reason: None, partial: false,
+            }, now).unwrap();
+            assert_eq!(svc.get_thread("later").unwrap().title, "First line");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn secrets_in_a_new_thread_title_are_redacted() {
         let root = crate::storage::tests::temp_root("fw-service-title-redaction");
         let svc = SessionService::without_runner(ThreadStore::open(&root).unwrap());

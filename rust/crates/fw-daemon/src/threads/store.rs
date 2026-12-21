@@ -436,7 +436,10 @@ impl ThreadStore {
             return Err(StoreError::AlreadyExists(format!("thread {id}")));
         }
         self.check_not_deleting(&id)?;
-        let title = validate_title(&input.title)?;
+        let mut title = validate_title(&input.title)?;
+        if role.is_none() && messages.len() == 1 {
+            Self::resolve_placeholder(&mut title, &messages[0]);
+        }
         let provider = validate_thread_provider_name(&input.provider)?;
         validate_model(&input.model)?;
         if let Some(project_id) = input.project_id.as_deref() {

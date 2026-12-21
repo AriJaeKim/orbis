@@ -561,6 +561,18 @@ impl ThreadStore {
         )
     }
 
+    pub(super) fn resolve_placeholder(title: &mut String, message: &ThreadMessage) {
+        if message.role != "user" || !crate::text_generation_prompts::is_placeholder_thread_title(title) {
+            return;
+        }
+        let safe = crate::harness_api::redact_text(&message.content);
+        let line = safe.trim().lines().next().unwrap_or_default();
+        let bounded = crate::dynamic_rag::truncate_utf8_bytes(line, super::MAX_TITLE_LEN);
+        if let Ok(candidate) = super::validate_title(bounded) {
+            *title = candidate;
+        }
+    }
+
     pub(super) fn append_with_profile_locked(
         &self,
         thread_id: &str,
@@ -594,6 +606,7 @@ impl ThreadStore {
             OpenOptions::new().read(true).write(true),
         )?;
         let mut prefix = self.read_reconciled_log(&log, &mut thread, count)?;
+        let first_message = prefix.ids.is_empty();
         let complete_bytes = prefix.end;
         if !prefix.ids.insert(msg_id.clone()) {
             return Err(StoreError::AlreadyExists(format!("message {msg_id}")));
@@ -657,6 +670,9 @@ impl ThreadStore {
         }
         if paired && let Err(err) = crate::storage::remove_if_present(&pending) {
             eprintln!("warning: committed projection marker cleanup failed: {err}");
+        }
+        if first_message && thread.role.is_none() {
+            Self::resolve_placeholder(&mut thread.title, &message);
         }
         thread.messages.push(message.clone());
         thread.messages.extend(following);

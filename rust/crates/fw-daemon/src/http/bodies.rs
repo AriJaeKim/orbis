@@ -2,6 +2,10 @@
 
 use super::*;
 
+fn default_thread_title() -> String {
+    crate::text_generation_prompts::placeholder_thread_title("Orbis", 0)
+}
+
 fn default_thread_provider() -> String {
     crate::threads::MAIN_CONSOLE_PROVIDER.into()
 }
@@ -12,6 +16,8 @@ fn default_thread_model() -> String {
 
 #[test]
 fn new_threads_default_to_auto_and_preserve_explicit_bonsai() {
+    let empty: CreateThreadBody = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(empty.title, "Orbis thread 1");
     let default: CreateThreadBody = serde_json::from_value(json!({"title": "New"})).unwrap();
     assert_eq!(default.provider, "auto");
     assert_eq!(default.model, "auto");
@@ -28,6 +34,7 @@ fn new_threads_default_to_auto_and_preserve_explicit_bonsai() {
 pub(super) struct CreateThreadBody {
     #[serde(default)]
     pub(super) id: Option<String>,
+    #[serde(default = "default_thread_title")]
     pub(super) title: String,
     #[serde(default = "default_thread_provider")]
     pub(super) provider: String,

@@ -44,7 +44,9 @@ pub(crate) fn check_idle(
     target: &Path,
     requesting_thread_id: &str,
     operation: &[&str],
-) -> Result<(), &'static str> {
+) -> Result<(), std::borrow::Cow<'static, str>> {
+    use crate::shared_checkout_guard::{CheckoutIdleInput, CheckoutThread, assert_checkout_idle};
+
     let conn =
         Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_| UNKNOWN)?;
     conn.busy_timeout(Duration::from_millis(100))
@@ -69,7 +71,7 @@ pub(crate) fn check_idle(
             if id.is_empty() || !Path::new(path).is_absolute() || active.len() >= 1024 {
                 return Err(UNKNOWN);
             }
-            active.push((id.clone(), PathBuf::from(path)));
+            active.push((id.clone(), path.to_owned()));
             Ok(())
         };
         if let Some(path) = row.get::<_, Option<String>>(1).map_err(|_| UNKNOWN)? {
@@ -83,7 +85,7 @@ pub(crate) fn check_idle(
             let raw: Option<String> = row.get(3).map_err(|_| UNKNOWN)?;
             if let Some(raw) = raw {
                 if raw.len() > 256 * 1024 {
-                    return Err(UNKNOWN);
+                    return Err(UNKNOWN.into());
                 }
                 let folders: Vec<Value> = serde_json::from_str(&raw).map_err(|_| UNKNOWN)?;
                 for folder in folders {
@@ -92,15 +94,40 @@ pub(crate) fn check_idle(
             }
         }
     }
+    // The bridge has already expanded project roots and tracked folders into
+    // individual paths. Check their recorded spelling before resolving aliases.
+    if operation == ["worktree"] && let Some(cwd) = target.to_str() {
+        let threads: Vec<_> = active.iter()
+            .filter(|(id, _)| id != requesting_thread_id)
+            .enumerate()
+            .map(|(index, (id, path))| CheckoutThread {
+                id: id.clone(),
+                // Keep private bridge titles and IDs out of HTTP refusals.
+                title: format!("Active thread {}", index + 1),
+                project_id: String::new(),
+                worktree_path: Some(path.clone()),
+                activity_run_status: Some("active".into()),
+            })
+            .collect();
+        assert_checkout_idle(&CheckoutIdleInput {
+            operation: "worktree",
+            cwd,
+            repository_root: None,
+            task_project_paths: &[],
+            projects: &[],
+            threads: &threads,
+        }, &|_| None).map_err(|denial| std::borrow::Cow::Owned(denial.detail))?;
+    }
+    // Core remains mandatory for nested checkouts, aliases and resolution errors.
     let checkouts: Vec<_> = active
         .iter()
         .map(|(id, path)| ActiveCheckout {
             thread_id: id,
-            checkout_root: path,
+            checkout_root: Path::new(path),
         })
         .collect();
     check_shared_checkout_operation(target, requesting_thread_id, operation, &checkouts)
-        .map_err(|_| "checkout busy or unresolved")
+        .map_err(|_| "checkout busy or unresolved".into())
 }
 
 fn config_summary(root: &Path, store: &ProjectTrustStore) -> Option<Value> {
@@ -347,6 +374,12 @@ pub(crate) mod tests {
         };
         set_path(&fix.repo);
         create().unwrap();
+        set_path(&target);
+        let refusal = check_idle(&db, &target, "", &["worktree"]).unwrap_err();
+        assert!(refusal.contains("still working in this checkout"));
+        assert!(!refusal.contains("thr-parent"));
+        assert!(check_idle(&db, &target, "thr-parent", &["worktree"]).is_ok());
+        assert!(matches!(service.remove("example", true), Err(WorktreeError::Conflict(_))));
         set_path(&target.join("nested"));
         assert!(matches!(
             service.remove("example", true),
