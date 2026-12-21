@@ -227,6 +227,11 @@ fn ml_isolation_interactive_pins_preserve_model_on_prompt_and_restore() {
             };
             let body = json!({"thread_id":id, "record_in_thread":true,
                 "prompt":if restore { "Continue" } else { "Review Qwen embeddings" }});
+            let mut body = body;
+            if !restore {
+                body["provider"] = json!(provider);
+                body["model"] = json!(model);
+            }
             let req = http_post("/v1/prompt", &serde_json::to_vec(&body).unwrap(), "");
             let resp = route_with_web_host(&req, &snap, &cfg, None, fixed_now());
             let calls = exec.recorded.lock().unwrap();
@@ -465,4 +470,39 @@ fn recorded_restore_frozen_packet_preserves_pins_and_handoff_before_optional_his
     assert_eq!(history.len(), 3);
     assert!(history[0].verified_handoff && history[1].pinned);
     assert_eq!(history[2].content, "latest");
+}
+
+#[test]
+fn ml_isolation_project_auto_and_override_promote_but_headless_pins_fail() {
+    let root = crate::storage::tests::TempDir::new("ml-project");
+    fs::write(root.path().join("projects.json"), r#"[{"id":"demo","name":"Demo","providers":["codex"]}]"#).unwrap();
+    let store = ThreadStore::open(root.path()).unwrap();
+    store.create_thread(crate::threads::NewThread {
+        id: Some("override".into()), title: "Test".into(), provider: "agy".into(),
+        model: "gemini-helium".into(), project_id: Some("demo".into()),
+    }, fixed_now()).unwrap();
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let cfg = WebHostConfig::new().with_prompt_threads(Arc::new(Mutex::new(store)))
+        .with_prompt_executor(exec.clone());
+    let snap = Snapshot {
+        status: &quota_status_with_meters(5., 5., 20., 20., 40., 40., json!({})),
+        providers: &json!({"codex":{"enabled":true},"antigravity":{"enabled":true}}),
+    };
+    for provider in ["", "   ", "agy", "codex"] {
+        let mut body = json!({"project":"demo","provider":provider,"model":"gpt-6.2-sol","prompt":"Review Qwen embeddings"});
+        if provider == "agy" {
+            body["thread_id"] = json!("override");
+            body["record_in_thread"] = json!(true);
+        }
+        let req = http_post("/v1/prompt", &serde_json::to_vec(&body).unwrap(), "");
+        let resp = route_with_web_host(&req, &snap, &cfg, None, fixed_now());
+        if provider == "codex" {
+            assert_eq!(parse_json_body(&resp)["error"]["code"], "ml_provider_excluded");
+        } else {
+            assert_eq!(resp.status, 200, "{provider}: {}", parse_json_body(&resp));
+        }
+    }
+    let calls = exec.recorded.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls.iter().all(|r| r.provider == "codex" && r.model.as_deref() == Some("gpt-6.3-astra")));
 }

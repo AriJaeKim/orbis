@@ -331,6 +331,10 @@ fn drain_failure_preserves_pending_events_backs_off_and_retries_cleanly() {
     );
     // Backoff suppresses immediate retry.
     assert!(drainer.try_claim_at(&reopened, t0 + Duration::from_secs(10), false).is_none());
+    push_items(&reopened, DEFAULT_TARGET_THREAD, vec![(
+        "dextune", "second".into(), "new item", "https://x.com/dextune/status/2".into(),
+    )]);
+    let ctx = healthy_context(&store, &reopened, exec.clone());
     // A fresh drainer must find the recorded wake after restart, even on
     // another failed attempt, then retry delivery without another append.
     let drainer = AccountWatchDrainer::new();
@@ -339,6 +343,10 @@ fn drain_failure_preserves_pending_events_backs_off_and_retries_cleanly() {
     assert!(matches!(failed, DrainOutcome::Failed { status: 502, .. }));
     let thread = store.lock().unwrap().get_thread(DEFAULT_TARGET_THREAD).unwrap();
     assert_eq!(thread.messages.iter().filter(|m| m.role == "user").count(), 1);
+    let calls = exec.calls();
+    assert!(calls[0].prompt.contains("1..=1"));
+    assert!(calls[1].prompt.contains("1..=2"));
+    assert!(!calls[1].history.iter().any(|m| m.content.contains("[Account watch wake]")));
     let (retry_claimed, _guard) = drainer
         .try_claim_at(&reopened, t0 + Duration::from_secs(31), false)
         .expect("eligible after backoff");
@@ -545,3 +553,44 @@ mod regressions;
 
 #[path = "drain_regressions_r2.rs"]
 mod regressions_r2;
+
+#[test]
+fn restart_retry_after_chat_or_clear_records_a_fresh_wake() {
+    for clear in [false, true] {
+        let tmp = TempDir::new("fw-wake-boundary");
+        let store = Arc::new(Mutex::new(ThreadStore::open(tmp.path()).unwrap()));
+        let id = DEFAULT_TARGET_THREAD;
+        create_thread(&store, id, "agy", "gemini-4-neon");
+        let inbox = Arc::new(WakeInbox::open(tmp.path()).unwrap());
+        push_items(&inbox, id, vec![("news", "one".into(), "item", "https://x.com/news/status/1".into())]);
+        let exec = RecordingExecutor::scripted((0..2).map(|_| Err(PromptError::Backend("upstream_502".into()))).collect());
+        let ctx = healthy_context(&store, &inbox, exec);
+        let attempt = || {
+            let result = AccountWatchDrainer::new().drain_thread_sync(id, &store, &inbox, &ctx, Instant::now());
+            assert!(matches!(result, DrainOutcome::Failed { status: 502, .. }));
+            store.lock().unwrap().recorded_run(id).unwrap().unwrap().runs.last().unwrap().id.clone()
+        };
+        let first = attempt();
+        {
+            let threads = store.lock().unwrap();
+            if clear {
+                threads.clear_with_handoff(id, &first, "Prior context", now()).unwrap();
+            } else {
+                for role in ["user", "assistant"] {
+                    threads.append_message(id, NewMessage {
+                        id: None, role: role.into(), content: "chat".into(), partial: false, finish_reason: None,
+                    }, now()).unwrap();
+                }
+            }
+        }
+        let retry = attempt();
+        assert_ne!(first, retry);
+        let threads = store.lock().unwrap();
+        assert_eq!(threads.get_thread(id).unwrap().messages.last().unwrap().id, retry);
+        // Replay a crash at the recorded retry, before the executor returned.
+        threads.begin_recorded_run(id, retry, now()).unwrap();
+        threads.reconcile_interrupted_runs(now()).unwrap();
+        let record = threads.recorded_run(id).unwrap().unwrap();
+        assert_eq!(record.runs.last().unwrap().status, crate::restart_continuation::RunStatus::Interrupted);
+    }
+}

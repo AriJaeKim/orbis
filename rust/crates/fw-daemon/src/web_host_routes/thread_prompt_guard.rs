@@ -72,7 +72,7 @@ impl ActiveThreadPrompt<'_> {
         image_ids: &[String],
         now: DateTime<Utc>,
         mutated: &mut bool,
-        prepare: impl FnOnce(&ThreadStore) -> Result<Option<crate::harness_api::Pending>, Response>,
+        prepare: impl FnOnce(&ThreadStore) -> Result<(Option<crate::harness_api::Pending>, Option<ThreadMessage>), Response>,
     ) -> Result<(ThreadMessage, Option<(String, u64)>), Response> {
         let mut active = self.config.active_thread_prompts.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -90,16 +90,7 @@ impl ActiveThreadPrompt<'_> {
         let store = store
             .lock()
             .map_err(|_| error(503, "threads_unavailable"))?;
-        let pending = prepare(&store)?;
-        // The drainer owns the prompt lock. Reuse its durable user message
-        // across failed runs, even after restart or intervening chat.
-        let retry = if account_watch {
-            store.get_thread(&self.id).map_err(|_| error(500, "thread_read_failed"))?
-                .messages.into_iter().rev().find(|m| m.role == "user" && m.content == raw_prompt
-                    && m.metadata.as_ref().is_some_and(|v| v["account_watch"] == true))
-        } else {
-            None
-        };
+        let (pending, retry) = prepare(&store)?;
         let message_id = match &retry {
             Some(message) => message.id.clone(),
             None => crate::threads::generate_id("msg")

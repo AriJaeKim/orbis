@@ -153,13 +153,13 @@ pub(super) fn respond_api_prompt_inner<'a>(
         }
     }
     context_task.touches_ml = req.touches_ml;
-    let is_auto = req.provider.as_deref().is_none_or(|p| p.trim().eq_ignore_ascii_case("auto"));
-    turn.interactive_pin = !is_auto && !turn.account_watch && recovery.is_none()
+    let is_auto = req.provider.as_deref().map(str::trim).is_none_or(|p| p.is_empty() || p.eq_ignore_ascii_case("auto"));
+    turn.interactive_pin = recording.is_some() && !is_auto && !turn.account_watch && recovery.is_none()
         && !config.is_some_and(|cfg| cfg.scheduled_turn || cfg.schedule_auto);
-    let auto_ml = is_auto && req.touches_ml == Some(true);
-    let select_project_provider = |ids: &[String], requested: Option<&str>| {
+    let target = req.provider.as_deref().and_then(|p| crate::threads::project_assignment::canonical(p).ok());
+    let select_project_provider = |ids: &[String], requested: Option<&str>, ml: bool| {
         crate::threads::project_assignment::select(ids, requested, |id| {
-            (!auto_ml || crate::runner::targets::ml_model(id).is_some()) && !toggle_unavailable
+            (!ml || target.as_deref() == Some(id) || crate::runner::targets::ml_model(id).is_some()) && !toggle_unavailable
                 && (orchestrator || !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), id))
                 && (!config.is_some_and(|cfg| cfg.schedule_auto)
                     || schedule_runner::admission::scheduled_allowed(id, managed.as_ref()))
@@ -175,9 +175,11 @@ pub(super) fn respond_api_prompt_inner<'a>(
         // project. Keep the worker request Auto so placement still applies its
         // own quotas, assignment checks and permitted fallbacks at launch.
         if let Some(ids) = assignment {
-            req.provider = match select_project_provider(ids, req.provider.as_deref()) {
+            context_task.inspect_prompt(&req.prompt);
+            let ml = context_task.has_ml_context();
+            req.provider = match select_project_provider(ids, req.provider.as_deref(), ml) {
                 Ok(provider) => {
-                    if auto_ml { req.model = crate::runner::targets::ml_model(&provider).map(str::to_owned); }
+                    if ml { req.model = crate::runner::targets::ml_model(&provider).map(str::to_owned); }
                     Some(provider)
                 },
                 Err(code) => return error(503, code),
@@ -200,21 +202,22 @@ pub(super) fn respond_api_prompt_inner<'a>(
     }
 
     if let Some(ids) = assignment {
-        let provider = match select_project_provider(ids, req.provider.as_deref()) {
+        context_task.inspect_recorded_prompt(&req.prompt, &history_messages);
+        let ml = context_task.has_ml_context();
+        let provider = match select_project_provider(ids, req.provider.as_deref(), ml) {
             Ok(id) => id,
             Err(code) => return error(503, code),
         };
         if scheduled_target {
-            let target = req.provider.as_deref()
-                .and_then(|p| crate::threads::project_assignment::canonical(p).ok());
             if target.as_ref() != Some(&provider) {
                 return error(503, "project_provider_unavailable");
             }
-        } else if provider == "auto" || !req.provider.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&provider)) {
+        } else if provider == "auto" || target.as_ref() != Some(&provider) {
+            turn.interactive_pin = false;
             req.model = None;
             req.resolved_model = None;
         }
-        if auto_ml {
+        if ml && (is_auto || target.as_ref() != Some(&provider)) {
             req.model = crate::runner::targets::ml_model(&provider).map(str::to_owned);
         }
         req.provider = Some(provider);

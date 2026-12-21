@@ -117,6 +117,22 @@ pub(super) fn record_prompt<'a>(
                         Ok(None) => None,
                         Err(response) => return Err(response),
                     };
+                    // Only the unanswered tail can own a retry. The batch may grow in backoff.
+                    let retry = if turn.account_watch && !matches!(pending, Some(crate::harness_api::Pending::Clear(_))) {
+                        thread.post_clear_messages().0.iter().rev()
+                            .find(|m| matches!(m.role.as_str(), "user" | "assistant"))
+                            .filter(|m| m.role == "user" && m.metadata.as_ref().is_some_and(|v| v["account_watch"] == true))
+                            .cloned()
+                    } else {
+                        None
+                    };
+                    if let Some(user) = &retry
+                        && let Some(i) = resolved.history.iter().rposition(|m| matches!(m.role, ChatRole::User | ChatRole::Assistant))
+                        && matches!(resolved.history[i].role, ChatRole::User)
+                        && resolved.history[i].content == user.content
+                    {
+                        resolved.history.remove(i);
+                    }
                     let generation = match &pending {
                         Some(crate::harness_api::Pending::Clear(plan)) => plan.at.to_rfc3339(),
                         _ => crate::frozen_context::generation(&thread),
@@ -171,7 +187,7 @@ pub(super) fn record_prompt<'a>(
                             *slot = deferred_receipt;
                         }
                     }
-                    Ok(pending)
+                    Ok((pending, retry))
                 })?;
             // A clear creates a new digest inside the audited write.
             if let Some(slot) = deferred {
