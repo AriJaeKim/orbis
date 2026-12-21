@@ -3,7 +3,7 @@ use super::{
     project_assignment,
     validation::{validate_model, validate_thread_provider_name, validate_title},
 };
-use crate::{dispatch_eval::ml_isolation::marker, storage::atomic};
+use crate::dispatch_eval::ml_isolation::marker;
 use std::{io, path::Path};
 
 impl ThreadStore {
@@ -138,8 +138,7 @@ impl ThreadStore {
                 .archive_task(id)
                 .map_err(|_| io::Error::other("task archive unavailable"))?;
         }
-        let bytes = serde_json::to_vec(&preferences).map_err(io::Error::other)?;
-        atomic(&self.preferences_path(id), &bytes, None)?;
+        self.write_preferences(id, &preferences)?;
         thread.pinned = preferences.pinned;
         thread.settled = preferences.settled_override;
         thread.starred = preferences.starred;

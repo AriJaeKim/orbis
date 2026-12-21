@@ -124,3 +124,25 @@ test("late PATCH success and error cannot overwrite a newer selection", async ()
   await failed;
   assert.match(ui.status.textContent, /HTTP 502/);
 });
+
+test("same-thread history refresh preserves a pending save and applies its result", async () => {
+  let finish;
+  const ui = await editor(pair => new Promise(resolve => {
+    finish = () => resolve({ ok: true, json: async () => ({ thread: { id: "links", ...pair } }) });
+  }));
+  const save = ui.pick("gpt-6.3-astra");
+  await Promise.resolve();
+  const options = ui.select.options;
+  ui.window.fwThreadMainModel.show({ ...ui.thread });
+  assert.equal(ui.select.disabled, true);
+  assert.equal(ui.select.options, options);
+  assert.equal(ui.select.value, "gpt-6.3-astra");
+  assert.equal(ui.status.textContent, "Saving...");
+  finish();
+  await save;
+  assert.deepEqual(ui.window.__fwAllThreads, [{ id: "links", provider: "codex", model: "gpt-6.3-astra" }]);
+  assert.deepEqual(ui.targets.map(args => args.slice(0, 2)), [["Codex", "gpt-6.3-astra"]]);
+  assert.equal(ui.select.disabled, false);
+  assert.match(ui.select.options[0].text, /gpt-6.3-astra/);
+  assert.equal(ui.status.textContent, "Saved");
+});

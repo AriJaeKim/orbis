@@ -17,25 +17,24 @@
     claude: /^claude/i, bonsai: /^bonsai/i };
   let generation = 0;
   let current;
-  function show(thread) {
-    const id = thread?.id || thread?.thread_id;
+  function hide() {
     ++generation;
-    if (id && id !== window.__fwActiveChatThreadId) {
-      if (select.disabled) {
-        select.disabled = false;
-        select.selectedIndex = 0;
-        status.textContent = "";
-      }
-      return;
-    }
     current = null;
     field.hidden = true;
+    select.disabled = false;
     status.textContent = "";
-    if (!id || id.includes(":") || thread.persisted === false || thread.role === "project_feed") return;
+  }
+  function show(thread) {
+    const id = thread?.id || thread?.thread_id;
+    if (id && id !== window.__fwActiveChatThreadId) return;
+    if (!id || id.includes(":") || thread.persisted === false || thread.role === "project_feed") return hide();
     const project = window.FW_PROJECTS_API?.forThread?.(id);
     if ((project?.orchestrator_thread_id || project?.mainThreadId) === id
         && (typeof project.target?.provider === "string"
-          || ["claude", "codex", "gemini", "local"].includes(project.orchestrator))) return;
+          || ["claude", "codex", "gemini", "local"].includes(project.orchestrator))) return hide();
+    if (select.disabled && id === (current?.id || current?.thread_id)) return;
+    ++generation;
+    status.textContent = "";
     current = thread;
     select.disabled = false;
     select.replaceChildren(new Option("Main model: " + thread.model + " (" + thread.provider + ")", ""));
@@ -52,11 +51,11 @@
     field.hidden = false;
   }
   select.addEventListener("change", async () => {
-    const request = ++generation;
     const thread = current;
     const id = thread?.id || thread?.thread_id;
     const family = select.selectedOptions[0]?.dataset.family;
     if (!id || id !== window.__fwActiveChatThreadId || id.includes(":") || !providers[family]) return;
+    const request = ++generation;
     const model = select.value;
     select.disabled = true;
     status.textContent = "Saving...";
@@ -74,6 +73,7 @@
         throw new Error("Unexpected thread response");
       const row = window.__fwAllThreads?.find(t => (t.thread_id || t.id) === id);
       if (row) Object.assign(row, { provider: saved.provider, model });
+      select.disabled = false;
       show(saved);
       window.__fwSetComposerTarget(family, model, "Auto", { skipSave: true });
       status.textContent = "Saved";

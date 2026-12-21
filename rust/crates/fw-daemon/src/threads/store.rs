@@ -221,6 +221,16 @@ impl ThreadStore {
         Self::parse_preferences(self.preference_bytes(id)?.as_deref())
     }
 
+    pub(super) fn write_preferences(
+        &self,
+        id: &str,
+        preferences: &ThreadPreferences,
+    ) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec(preferences).map_err(io::Error::other)?;
+        atomic(&self.preferences_path(id), &bytes, None)?;
+        Ok(())
+    }
+
     pub(super) fn preference_bytes(&self, id: &str) -> Result<Option<Vec<u8>>, StoreError> {
         match read(&self.preferences_path(id), Self::MAX_PREFERENCES_BYTES) {
             Ok(bytes) => Ok(Some(bytes)),
