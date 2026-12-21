@@ -11,8 +11,8 @@ use serde_json::{Number, Value};
 const MAX_EXACT_INT_EXP: u64 = 1_000;
 /// Maximum decimal digits in `u64::MAX` (`18_446_744_073_709_551_615`).
 const MAX_U64_DECIMAL_DIGITS: usize = 20;
-/// Significant decimal digits needed to round-trip any `f64`.
-const F64_SIGNIFICANT_DECIMAL_DIGITS: usize = 17;
+/// Decimal digits an `f64` holds exactly; exponent literals with more are left as strings.
+const F64_EXACT_DECIMAL_DIGITS: usize = 15;
 
 /// What exact integer parsing learned about a literal.
 enum Exact {
@@ -39,7 +39,7 @@ pub(super) fn coerce_number(value: &str, integer_only: bool) -> Option<Value> {
         Exact::OutOfRange {
             has_exponent,
             significant_digits,
-        } if !has_exponent || significant_digits > F64_SIGNIFICANT_DECIMAL_DIGITS => return None,
+        } if !has_exponent || significant_digits > F64_EXACT_DECIMAL_DIGITS => return None,
         _ => {}
     }
     if integer_only {

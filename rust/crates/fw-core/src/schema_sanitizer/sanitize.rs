@@ -17,7 +17,7 @@ const BARE_TYPE_NAMES: [&str; 7] = [
 
 /// Normalize JSON Schema `type: [...]` arrays into singular `type` or `anyOf` + `nullable`.
 /// An `anyOf` already present in `out` is kept and the type union is added under `allOf`.
-pub fn normalize_type_array(values: &[Value], out: &mut Map<String, Value>) {
+pub(super) fn normalize_type_array(values: &[Value], out: &mut Map<String, Value>) {
     let has_null = values.iter().any(|v| v.as_str() == Some("null"));
     let non_null: Vec<&str> = values
         .iter()
@@ -144,11 +144,10 @@ fn sanitize_object_node(obj: &Map<String, Value>, plan: &KeyPlan, depth: usize) 
     if let Some(types) = type_array {
         normalize_type_array(types, &mut out);
     }
-    if out.get("type").and_then(Value::as_str) == Some("object") {
-        if !out.get("properties").is_some_and(Value::is_object) {
-            out.insert("properties".to_owned(), Value::Object(Map::new()));
-        }
-        retain_satisfiable_required(&mut out);
+    if out.get("type").and_then(Value::as_str) == Some("object")
+        && !out.get("properties").is_some_and(Value::is_object)
+    {
+        out.insert("properties".to_owned(), Value::Object(Map::new()));
     }
     Value::Object(out)
 }
@@ -185,24 +184,32 @@ fn lift_boolean_required(
 
 /// True when some keyword of `node` can supply the property `name`.
 fn may_supply(node: &Map<String, Value>, name: &str, depth: usize) -> bool {
-    node.get("properties")
+    let direct = node
+        .get("properties")
         .and_then(Value::as_object)
         .is_some_and(|props| props.contains_key(name))
         || node.contains_key("$ref")
         || node.contains_key("patternProperties")
         || node
             .get("additionalProperties")
-            .is_some_and(|extra| *extra != Value::Bool(false))
-        || (depth < MAX_SCHEMA_DEPTH
-            && node
-                .get("allOf")
-                .and_then(Value::as_array)
-                .is_some_and(|clauses| {
-                    clauses
-                        .iter()
-                        .filter_map(Value::as_object)
-                        .any(|clause| may_supply(clause, name, depth + 1))
-                }))
+            .is_some_and(|extra| *extra != Value::Bool(false));
+    if direct || depth >= MAX_SCHEMA_DEPTH {
+        return direct;
+    }
+    let branches = ["allOf", "anyOf", "oneOf"]
+        .iter()
+        .filter_map(|key| node.get(*key).and_then(Value::as_array))
+        .flatten();
+    let conditionals = ["then", "else"].iter().filter_map(|key| node.get(*key));
+    let dependents = ["dependentSchemas", "dependencies"]
+        .iter()
+        .filter_map(|key| node.get(*key).and_then(Value::as_object))
+        .flat_map(Map::values);
+    branches
+        .chain(conditionals)
+        .chain(dependents)
+        .filter_map(Value::as_object)
+        .any(|sub| may_supply(sub, name, depth + 1))
 }
 
 /// Drop only `required` entries that nothing on the node can supply.

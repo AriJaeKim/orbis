@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -15,15 +16,23 @@ struct TempSkillDir(PathBuf);
 
 impl TempSkillDir {
     fn new(label: &str) -> Self {
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "fw_mcp_schema_coercion_{}_{}_{}",
-            std::process::id(),
-            label,
-            id
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("daemon")).expect("create temp skill dir");
+        // `create_dir` fails on an existing path, so nothing planted there is reused or deleted.
+        let dir = loop {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            let candidate = std::env::temp_dir().join(format!(
+                "fw_mcp_schema_coercion_{}_{label}_{nanos}_{id}",
+                std::process::id()
+            ));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => panic!("create temp skill dir: {err}"),
+            }
+        };
+        fs::create_dir(dir.join("daemon")).expect("create daemon dir");
         Self(dir)
     }
 }
@@ -255,4 +264,34 @@ fn raw_tool_descriptor_lookup_matches_full_catalog_after_sanitization() {
         );
     }
     assert!(raw_tool_descriptor_with_context("nonexistent_tool", &tmp.0, None, None).is_none());
+}
+
+#[test]
+fn disabled_tools_have_no_raw_descriptor() {
+    let names_with = |enabled: bool| {
+        let tmp = TempSkillDir::new("gating");
+        let config = json!({
+            "mcp_manager": {"mcp_tool": enabled},
+            "dispatch_gate": {"mcp_tool": enabled},
+            "pr_watch": {"enabled": enabled}
+        });
+        fs::write(tmp.0.join("config.json"), config.to_string()).expect("write config");
+        let names: Vec<String> = list_tools_with_context(&tmp.0, None, None)
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .collect();
+        (tmp, names)
+    };
+    let (on_dir, on) = names_with(true);
+    let (off_dir, off) = names_with(false);
+    let gated: Vec<&String> = on.iter().filter(|name| !off.contains(name)).collect();
+    assert!(gated.iter().any(|name| *name == "mcp_server_update"), "{gated:?}");
+    assert!(gated.iter().any(|name| *name == "team_gate"), "{gated:?}");
+    assert!(gated.len() > 2, "no PR tool was gated: {gated:?}");
+    for name in gated {
+        assert!(raw_tool_descriptor_with_context(name, &on_dir.0, None, None).is_some());
+        assert!(raw_tool_descriptor_with_context(name, &off_dir.0, None, None).is_none());
+    }
+    // Collab tools need a collab file.
+    assert!(raw_tool_descriptor_with_context("collab_post", &on_dir.0, None, None).is_none());
 }

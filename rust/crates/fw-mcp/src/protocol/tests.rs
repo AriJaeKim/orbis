@@ -4,19 +4,27 @@
 use super::*;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static PROTO_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn temp_skill_dir(label: &str) -> PathBuf {
-    let id = PROTO_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "fw_mcp_protocol_unit_{}_{}_{}",
-        std::process::id(),
-        label,
-        id
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp skill dir");
+    // `create_dir` fails on an existing path, so nothing planted there is reused or deleted.
+    let dir = loop {
+        let id = PROTO_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let candidate = std::env::temp_dir().join(format!(
+            "fw_mcp_protocol_unit_{}_{label}_{nanos}_{id}",
+            std::process::id()
+        ));
+        match fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => panic!("create temp skill dir: {err}"),
+        }
+    };
     dir
 }
 

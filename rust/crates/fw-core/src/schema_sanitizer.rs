@@ -9,24 +9,26 @@
 mod json_pointer;
 mod key_rename;
 mod nullable;
+mod reshape;
 mod sanitize;
 mod scope;
 mod walk;
 
-pub(crate) use json_pointer::local_ref_target;
+pub(crate) use json_pointer::{local_ref_chain, local_ref_target};
 pub use json_pointer::{
     MAX_REF_DEPTH, SchemaRefError, resolve_local_schema_ref, resolve_local_schema_ref_checked,
 };
+#[cfg(test)]
+pub(crate) use key_rename::rename_property_keys;
 pub use key_rename::{
-    KeyRenameMap, MAX_PROPERTY_KEY_LEN, is_valid_property_key, rename_property_keys,
-    reverse_property_key_map, sanitize_property_key,
+    KeyRenameMap, MAX_PROPERTY_KEY_LEN, is_valid_property_key, sanitize_property_key,
 };
-pub use nullable::strip_nullable_unions;
-pub use sanitize::normalize_type_array;
 pub(crate) use scope::{ScopeCache, schema_id};
-pub use scope::{unrename_tool_args, unrename_tool_args_map, unrename_tool_args_with_root};
+pub use scope::{unrename_tool_args, unrename_tool_args_map};
 
 use key_rename::KeyPlan;
+use nullable::strip_nullable_unions;
+use reshape::{hoist_fragile_refs, merge_root_all_of};
 use sanitize::{retain_satisfiable_required, sanitize_node};
 use scope::build_key_rename_map;
 use serde_json::{Map, Value, json};
@@ -67,17 +69,20 @@ pub fn sanitize_parameter_schema(params: &Value) -> Value {
         _ => Map::new(),
     };
     enforce_object_root(&mut top);
-    let mut top = match strip_nullable_unions(&Value::Object(top), true) {
+    // Collapse and the root strip below remove paths that local `$ref`s may point into.
+    hoist_fragile_refs(&mut top);
+    let mut collapsed = Value::Object(top);
+    strip_nullable_unions(&mut collapsed);
+    let mut top = match collapsed {
         Value::Object(map) => map,
         _ => Map::new(),
     };
     enforce_object_root(&mut top);
-    // Filter while root combinators are still visible, then remove them.
-    retain_satisfiable_required(&mut top);
+    merge_root_all_of(&mut top);
     for key in TOP_LEVEL_FORBIDDEN_KEYS {
         top.remove(key);
     }
-    strip_ref_siblings(Value::Object(top))
+    finish_nodes(Value::Object(top))
 }
 
 fn enforce_object_root(top: &mut Map<String, Value>) {
@@ -90,28 +95,8 @@ fn enforce_object_root(top: &mut Map<String, Value>) {
     }
 }
 
-/// Sanitize one OpenAI-format tool declaration (`{"type":"function","function":{"parameters":...}}`)
-/// and return the sanitized tool together with its reversible [`KeyRenameMap`].
-/// Non-function objects without a `"function"` object are returned unchanged with an empty map.
-pub fn sanitize_openai_tool_with_map(tool: &Value) -> (Value, KeyRenameMap) {
-    let mut out = tool.clone();
-    let Some(fn_obj) = out.get_mut("function").and_then(Value::as_object_mut) else {
-        return (out, KeyRenameMap::default());
-    };
-    match fn_obj.get("parameters") {
-        Some(params) if params.is_object() => {
-            let sanitized = sanitize_parameter_schema_with_map(params);
-            fn_obj.insert("parameters".to_owned(), sanitized.schema);
-            (out, sanitized.key_map)
-        }
-        _ => {
-            fn_obj.insert("parameters".to_owned(), empty_object_schema());
-            (out, KeyRenameMap::default())
-        }
-    }
-}
-
-/// Sanitize one OpenAI-format tool declaration without building a [`KeyRenameMap`].
+/// Sanitize one OpenAI-format tool declaration (`{"function":{"parameters":...}}`);
+/// values without a `function` object are returned unchanged.
 fn sanitize_openai_tool(tool: &Value) -> Value {
     let mut out = tool.clone();
     let Some(fn_obj) = out.get_mut("function").and_then(Value::as_object_mut) else {
@@ -164,12 +149,17 @@ fn empty_object_schema() -> Value {
     })
 }
 
-fn strip_ref_siblings(mut schema: Value) -> Value {
+/// Last pass over the final shape: drop keywords a `$ref` forbids beside it, then filter
+/// `required` against what each object can still supply.
+fn finish_nodes(mut schema: Value) -> Value {
     walk_schemas_mut(&mut schema, 0, &mut |node, _| {
         if node.contains_key("$ref") {
             for key in REF_FORBIDDEN_SIBLINGS {
                 node.remove(key);
             }
+        }
+        if node.get("type").and_then(Value::as_str) == Some("object") {
+            retain_satisfiable_required(node);
         }
     });
     schema
@@ -241,3 +231,5 @@ fn reactive_strip(
 mod tests;
 #[cfg(test)]
 mod traversal_tests;
+#[cfg(test)]
+mod review_tests;

@@ -7,6 +7,7 @@
 
 use super::MAX_SCHEMA_DEPTH;
 use super::json_pointer::{percent_decode, unescape_pointer_token};
+use super::scope::{unrename_tool_args, unrename_tool_args_map};
 use super::walk::{SCHEMA_CHILD_KEYS, SCHEMA_MAP_KEYS};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -19,117 +20,59 @@ const FALLBACK_KEY: &str = "param";
 /// back to the original schema wire keys across nested objects and array items.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyRenameMap {
-    /// `sanitized_key -> original_key` at this object scope (identity entries omitted).
-    pub(super) sanitized_to_original: BTreeMap<String, String>,
-    /// Original names declared under `properties`; dynamic-key maps never apply to them.
-    pub(super) declared: BTreeSet<String>,
-    /// Nested object key maps, keyed by original property name.
-    pub(super) children: BTreeMap<String, KeyRenameMap>,
-    /// Array item key map, when this schema describes an array of objects/arrays.
-    pub(super) items: Option<Box<KeyRenameMap>>,
-    /// Positional maps for `prefixItems` / tuple `items`.
-    pub(super) prefix_items: Vec<KeyRenameMap>,
-    /// Map for dynamic keys (`additionalProperties` / `patternProperties`).
-    pub(super) additional_properties: Option<Box<KeyRenameMap>>,
+    /// `sanitized_key -> original_key` at the root object (identity entries omitted).
+    sanitized_to_original: BTreeMap<String, String>,
+    total_renames: usize,
+    /// Unsanitized schema: nested restoration depends on the instance's keys.
+    source: Value,
 }
 
 impl KeyRenameMap {
-    /// True when neither this scope nor any nested child/item scope renamed a key.
-    pub fn is_empty(&self) -> bool {
-        self.total_renames() == 0
+    pub(super) fn new(
+        sanitized_to_original: BTreeMap<String, String>,
+        total_renames: usize,
+        source: Value,
+    ) -> Self {
+        Self {
+            sanitized_to_original,
+            total_renames,
+            source,
+        }
     }
 
-    /// Number of renamed keys directly at this object scope.
+    /// True when no property name anywhere in the schema was renamed.
+    pub fn is_empty(&self) -> bool {
+        self.total_renames == 0
+    }
+
+    /// Number of renamed keys directly at the root object.
     pub fn len(&self) -> usize {
         self.sanitized_to_original.len()
     }
 
-    /// Total renamed keys across this scope and all nested scopes.
+    /// Distinct renamed property names across the whole schema.
     pub fn total_renames(&self) -> usize {
-        self.sanitized_to_original.len()
-            + self.children.values().map(Self::total_renames).sum::<usize>()
-            + self.items.as_deref().map_or(0, Self::total_renames)
-            + self
-                .prefix_items
-                .iter()
-                .map(Self::total_renames)
-                .sum::<usize>()
-            + self
-                .additional_properties
-                .as_deref()
-                .map_or(0, Self::total_renames)
+        self.total_renames
     }
 
-    /// Look up the original key name for a sanitized key at this scope.
+    /// Look up the original key name for a sanitized key at the root object.
     pub fn original_for(&self, sanitized_key: &str) -> Option<&str> {
         self.sanitized_to_original.get(sanitized_key).map(String::as_str)
     }
 
-    /// Return the direct `sanitized -> original` mapping at this scope.
+    /// Return the root `sanitized -> original` mapping.
     pub fn entries(&self) -> &BTreeMap<String, String> {
         &self.sanitized_to_original
     }
 
-    /// Map sanitized keys in `args` back to their original wire keys using this map.
+    /// Map sanitized keys in `args` back to their original wire keys.
     pub fn unrename_value(&self, args: &Value) -> Value {
-        self.unrename_value_depth(args, 0)
+        unrename_tool_args(&self.source, args)
     }
 
     /// Map sanitized keys in an argument object back to their original wire keys.
     pub fn unrename_object(&self, args: &Map<String, Value>) -> Map<String, Value> {
-        self.unrename_object_depth(args, 0)
-    }
-
-    fn unrename_value_depth(&self, value: &Value, depth: usize) -> Value {
-        if depth >= MAX_SCHEMA_DEPTH {
-            return value.clone();
-        }
-        match value {
-            Value::Object(map) => Value::Object(self.unrename_object_depth(map, depth)),
-            Value::Array(items) => Value::Array(
-                items
-                    .iter()
-                    .enumerate()
-                    .map(|(index, item)| {
-                        match self.prefix_items.get(index).or(self.items.as_deref()) {
-                            Some(map) => map.unrename_value_depth(item, depth + 1),
-                            None => item.clone(),
-                        }
-                    })
-                    .collect(),
-            ),
-            _ => value.clone(),
-        }
-    }
-
-    fn unrename_object_depth(&self, args: &Map<String, Value>, depth: usize) -> Map<String, Value> {
-        if depth >= MAX_SCHEMA_DEPTH {
-            return args.clone();
-        }
-        let mut out = Map::with_capacity(args.len());
-        for (key, value) in args {
-            let orig = match self.sanitized_to_original.get(key) {
-                Some(orig) if orig != key && args.contains_key(orig) => {
-                    // Never let a sanitized alias clobber an explicit literal original key.
-                    continue;
-                }
-                Some(orig) => orig.as_str(),
-                None => key.as_str(),
-            };
-            let nested = self.children.get(orig).or_else(|| {
-                if self.declared.contains(orig) {
-                    None
-                } else {
-                    self.additional_properties.as_deref()
-                }
-            });
-            let mapped = match nested {
-                Some(map) => map.unrename_value_depth(value, depth + 1),
-                None => value.clone(),
-            };
-            out.insert(orig.to_owned(), mapped);
-        }
-        out
+        unrename_tool_args_map(&self.source, args)
     }
 }
 
@@ -186,16 +129,9 @@ fn rename_names(names: &BTreeSet<&str>) -> BTreeMap<String, String> {
 
 /// Compute deterministic, collision-free `{original_key -> sanitized_key}` renames for
 /// one `properties` object (valid identity keys are omitted from the returned map).
+#[cfg(test)]
 pub fn rename_property_keys(props: &Map<String, Value>) -> BTreeMap<String, String> {
     rename_names(&props.keys().map(String::as_str).collect())
-}
-
-/// Compute the deterministic `{sanitized_key -> original_key}` reverse map for `props`.
-pub fn reverse_property_key_map(props: &Map<String, Value>) -> BTreeMap<String, String> {
-    rename_property_keys(props)
-        .into_iter()
-        .map(|(orig, sanitized)| (sanitized, orig))
-        .collect()
 }
 
 /// Every property name the document mentions in a schema position.
@@ -272,6 +208,10 @@ impl KeyPlan {
             .map(|(orig, alias)| (alias.clone(), orig.clone()))
             .collect();
         Self { forward, reverse }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.forward.len()
     }
 
     pub(super) fn is_empty(&self) -> bool {

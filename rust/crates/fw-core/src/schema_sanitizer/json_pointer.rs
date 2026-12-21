@@ -5,7 +5,8 @@
 
 #![forbid(unsafe_code)]
 
-use serde_json::Value;
+use super::nullable::{extend_unique, push_all_of};
+use serde_json::{Map, Value};
 use std::collections::HashSet;
 
 /// Maximum number of local `$ref` hops followed before failing closed.
@@ -46,9 +47,12 @@ pub fn resolve_local_schema_ref(schema: &Value, root_schema: &Value) -> Value {
 /// Return the canonical percent-decoded local JSON Pointer (`""` or `"/..."`) if `schema`
 /// carries a local `#...` `$ref` string, or `None` otherwise.
 pub(crate) fn canonical_local_ref_pointer(schema: &Value) -> Option<String> {
-    let ref_str = schema.as_object()?.get("$ref")?.as_str()?;
-    let fragment = ref_str.strip_prefix('#')?;
-    let pointer = percent_decode(fragment)?;
+    decode_local_ref(schema.as_object()?.get("$ref")?.as_str()?)
+}
+
+/// Percent-decode the JSON Pointer of a local `#...` reference string.
+pub(super) fn decode_local_ref(ref_str: &str) -> Option<String> {
+    let pointer = percent_decode(ref_str.strip_prefix('#')?)?;
     if !pointer.is_empty() && !pointer.starts_with('/') {
         return None;
     }
@@ -63,13 +67,41 @@ pub(crate) fn local_ref_target<'a>(schema: &Value, root_schema: &'a Value) -> Op
         .filter(|target| target.is_object())
 }
 
-fn resolve_ref_inner(
+/// Borrow `schema` followed by each object its local `$ref` chain passes through, without
+/// cloning. `charge` pays for every hop; an unpaid, cyclic, dangling or over-deep chain
+/// yields only `schema`, matching the fail-closed resolver.
+pub(crate) fn local_ref_chain<'a>(
+    schema: &'a Value,
+    root_schema: &'a Value,
+    mut charge: impl FnMut() -> bool,
+) -> Vec<&'a Value> {
+    let mut chain = vec![schema];
+    let mut seen = HashSet::new();
+    let mut current = schema;
+    while current.get("$ref").is_some() {
+        let hop = chain.len() - 1;
+        if !charge() {
+            return vec![schema];
+        }
+        match ref_hop(current, root_schema, MAX_REF_DEPTH, hop, &mut seen) {
+            Ok(next) => {
+                chain.push(next);
+                current = next;
+            }
+            Err(_) => return vec![schema],
+        }
+    }
+    chain
+}
+
+/// Validate and follow the single `$ref` on `schema`.
+fn ref_hop<'a>(
     schema: &Value,
-    root_schema: &Value,
+    root_schema: &'a Value,
     max_depth: usize,
     depth: usize,
     seen: &mut HashSet<String>,
-) -> Result<Value, SchemaRefError> {
+) -> Result<&'a Value, SchemaRefError> {
     let Some(obj) = schema.as_object() else {
         return Err(SchemaRefError::NotAnObject);
     };
@@ -100,40 +132,92 @@ fn resolve_ref_inner(
     if !target.is_object() {
         return Err(SchemaRefError::NonObjectTarget);
     }
+    Ok(target)
+}
 
-    let resolved = if target
-        .as_object()
-        .is_some_and(|m| m.contains_key("$ref"))
-    {
+fn resolve_ref_inner(
+    schema: &Value,
+    root_schema: &Value,
+    max_depth: usize,
+    depth: usize,
+    seen: &mut HashSet<String>,
+) -> Result<Value, SchemaRefError> {
+    let target = ref_hop(schema, root_schema, max_depth, depth, seen)?;
+    let resolved = if target.get("$ref").is_some() {
         resolve_ref_inner(target, root_schema, max_depth, depth + 1, seen)?
     } else {
         target.clone()
     };
 
-    let Some(resolved_obj) = resolved.as_object() else {
+    let Some(siblings) = schema.as_object().filter(|obj| obj.len() > 1) else {
+        return Ok(resolved);
+    };
+    let Value::Object(mut combined) = resolved else {
         return Err(SchemaRefError::NonObjectTarget);
     };
-    if obj.len() == 1 {
-        return Ok(resolved);
-    }
-    let mut combined = resolved_obj.clone();
-    for (k, v) in obj {
-        if k == "$ref" {
-            continue;
-        }
-        // Sibling `properties` add to the target's; the target wins on a shared name.
-        if k == "properties"
-            && let Some(siblings) = v.as_object()
-            && let Some(Value::Object(merged)) = combined.get_mut(k)
-        {
-            for (name, sub) in siblings {
-                merged.entry(name.clone()).or_insert_with(|| sub.clone());
-            }
-            continue;
-        }
-        combined.entry(k.clone()).or_insert_with(|| v.clone());
-    }
+    merge_siblings(&mut combined, siblings, 0);
     Ok(Value::Object(combined))
+}
+
+const CONDITIONAL_KEYS: [&str; 3] = ["if", "then", "else"];
+
+/// Apply the keywords written next to a `$ref` to its resolved target. Both constrain the
+/// value, so declarations from either side are kept.
+fn merge_siblings(target: &mut Map<String, Value>, siblings: &Map<String, Value>, depth: usize) {
+    // `if`/`then`/`else` only mean something together: keep a second triple intact.
+    let separate_conditional = siblings.contains_key("if")
+        && CONDITIONAL_KEYS.iter().any(|key| target.contains_key(*key));
+    if separate_conditional {
+        let clause: Map<String, Value> = CONDITIONAL_KEYS
+            .iter()
+            .filter_map(|key| Some(((*key).to_owned(), siblings.get(*key)?.clone())))
+            .collect();
+        push_all_of(target, Value::Object(clause));
+    }
+    for (key, value) in siblings {
+        let name = key.as_str();
+        if name == "$ref" || (separate_conditional && CONDITIONAL_KEYS.contains(&name)) {
+            continue;
+        }
+        let Some(existing) = target.get_mut(key) else {
+            target.insert(key.clone(), value.clone());
+            continue;
+        };
+        match name {
+            // The target wins on a shared entry name.
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
+                if let (Value::Object(into), Value::Object(from)) = (existing, value) {
+                    for (entry, sub) in from {
+                        into.entry(entry.clone()).or_insert_with(|| sub.clone());
+                    }
+                }
+            }
+            "required" | "allOf" => {
+                if let (Value::Array(into), Value::Array(from)) = (existing, value) {
+                    extend_unique(into, from.clone());
+                }
+            }
+            "additionalProperties" | "unevaluatedProperties" | "additionalItems" | "items"
+            | "propertyNames" | "contains" => merge_subschema(existing, value, depth),
+            "anyOf" | "oneOf" | "not" if existing != value => {
+                let mut clause = Map::new();
+                clause.insert(key.clone(), value.clone());
+                push_all_of(target, Value::Object(clause));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn merge_subschema(target: &mut Value, sibling: &Value, depth: usize) {
+    match (target, sibling) {
+        (Value::Object(into), Value::Object(from)) if depth < MAX_REF_DEPTH => {
+            merge_siblings(into, from, depth + 1);
+        }
+        (target @ Value::Bool(true), _) => *target = sibling.clone(),
+        (target, Value::Bool(false)) => *target = Value::Bool(false),
+        _ => {}
+    }
 }
 
 pub(super) fn percent_decode(input: &str) -> Option<String> {

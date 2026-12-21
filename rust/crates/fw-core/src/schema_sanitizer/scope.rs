@@ -1,6 +1,10 @@
 //! Schema-guided unrenaming: what the schema says about each instance node, merged across
 //! `$ref` (with its siblings), combinators, conditionals and dependent schemas.
 //!
+//! `patternProperties` apply to undeclared keys that match; `dependentSchemas` apply when
+//! their trigger key is present. `if`/`then`/`else` are not evaluated: all three count,
+//! so a key named only in an untaken arm is still restored or coerced.
+//!
 //! Portions derived from `NousResearch/hermes-agent` (MIT), `tools/schema_sanitizer.py`.
 //! Copyright (c) 2025 Nous Research. See NOTICE.
 
@@ -9,9 +13,13 @@
 use super::json_pointer::local_ref_target;
 use super::key_rename::{KeyPlan, KeyRenameMap};
 use super::{MAX_SCHEMA_DEPTH, MAX_SCHEMA_VISITS};
+use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+
+/// Compiled size cap for one `patternProperties` regex; a larger pattern matches nothing.
+const MAX_PATTERN_REGEX_BYTES: usize = 256 * 1024;
 
 /// Identity of a schema node for memoization and cycle detection.
 pub(crate) fn schema_id(schema: &Value) -> usize {
@@ -24,6 +32,9 @@ pub(crate) struct SchemaScope<'a> {
     names: BTreeSet<&'a str>,
     properties: BTreeMap<&'a str, Vec<&'a Value>>,
     dynamic: Vec<&'a Value>,
+    patterns: Vec<(&'a str, &'a Value)>,
+    /// `(trigger key, schema)` pairs that apply only to instances carrying the trigger.
+    dependents: Vec<(&'a str, &'a Value)>,
     items: Vec<&'a Value>,
     prefix: Vec<Vec<&'a Value>>,
     ref_targets: Vec<usize>,
@@ -57,6 +68,7 @@ pub(crate) struct ScopeCache<'a> {
     plan: KeyPlan,
     visits: usize,
     scopes: HashMap<Vec<usize>, Rc<SchemaScope<'a>>>,
+    regexes: HashMap<&'a str, Option<Regex>>,
 }
 
 impl<'a> ScopeCache<'a> {
@@ -66,6 +78,7 @@ impl<'a> ScopeCache<'a> {
             plan: KeyPlan::from_document(root),
             visits: 0,
             scopes: HashMap::new(),
+            regexes: HashMap::new(),
         }
     }
 
@@ -100,6 +113,50 @@ impl<'a> ScopeCache<'a> {
         let scope = Rc::new(scope);
         self.scopes.insert(key, Rc::clone(&scope));
         scope
+    }
+
+    /// [`Self::scope`] plus the dependent schemas that `instance` triggers.
+    pub(crate) fn scope_for(
+        &mut self,
+        schemas: &[&'a Value],
+        instance: &Map<String, Value>,
+    ) -> Rc<SchemaScope<'a>> {
+        let mut active = schemas.to_vec();
+        let mut scope = self.scope(&active);
+        // A triggered schema can declare further triggers.
+        for _ in 0..MAX_SCHEMA_DEPTH {
+            let before = active.len();
+            for &(trigger, schema) in &scope.dependents {
+                let present = instance.contains_key(trigger)
+                    || instance.contains_key(self.plan.alias(trigger));
+                if present && !active.iter().any(|known| std::ptr::eq(*known, schema)) {
+                    active.push(schema);
+                }
+            }
+            if active.len() == before {
+                break;
+            }
+            scope = self.scope(&active);
+        }
+        scope
+    }
+
+    fn pattern_matches(&mut self, pattern: &'a str, key: &str) -> bool {
+        if !self.regexes.contains_key(pattern) {
+            let compiled = if self.charge() {
+                RegexBuilder::new(pattern)
+                    .size_limit(MAX_PATTERN_REGEX_BYTES)
+                    .build()
+                    .ok()
+            } else {
+                None
+            };
+            self.regexes.insert(pattern, compiled);
+        }
+        self.regexes
+            .get(pattern)
+            .and_then(Option::as_ref)
+            .is_some_and(|regex| regex.is_match(key))
     }
 
     fn collect(
@@ -141,12 +198,13 @@ impl<'a> ScopeCache<'a> {
                         if let Value::Array(list) = entry {
                             out.names.extend(list.iter().filter_map(Value::as_str));
                         } else {
-                            self.collect(entry, depth + 1, seen_refs, out);
+                            out.dependents.push((name, entry));
                         }
                     }
                 }
                 ("patternProperties", Value::Object(entries)) => {
-                    out.dynamic.extend(entries.values());
+                    out.patterns
+                        .extend(entries.iter().map(|(pattern, sub)| (pattern.as_str(), sub)));
                 }
                 ("additionalProperties" | "unevaluatedProperties", Value::Object(_)) => {
                     out.dynamic.push(value);
@@ -202,7 +260,7 @@ impl<'a> ScopeCache<'a> {
         if depth >= MAX_SCHEMA_DEPTH || self.plan.is_empty() {
             return args.clone();
         }
-        let scope = self.scope(schemas);
+        let scope = self.scope_for(schemas, args);
         let mut out = Map::with_capacity(args.len());
         for (key, value) in args {
             let original = self
@@ -215,83 +273,45 @@ impl<'a> ScopeCache<'a> {
                 Some(original) => original.to_owned(),
                 None => key.clone(),
             };
-            let nested = match scope.properties.get(name.as_str()) {
-                Some(declared) => declared.as_slice(),
-                None => scope.dynamic.as_slice(),
+            let mapped = match scope.properties.get(name.as_str()) {
+                Some(declared) => self.unrename(declared, value, depth + 1),
+                None => {
+                    let mut nested: Vec<&'a Value> = scope
+                        .patterns
+                        .iter()
+                        .filter(|(pattern, _)| self.pattern_matches(pattern, &name))
+                        .map(|(_, sub)| *sub)
+                        .collect();
+                    nested.extend_from_slice(&scope.dynamic);
+                    self.unrename(&nested, value, depth + 1)
+                }
             };
-            let mapped = self.unrename(nested, value, depth + 1);
             out.insert(name, mapped);
         }
         out
     }
 
-    fn rename_map(
-        &mut self,
-        schemas: &[&'a Value],
-        depth: usize,
-        active_refs: &mut HashSet<usize>,
-    ) -> KeyRenameMap {
-        let mut map = KeyRenameMap::default();
-        if depth >= MAX_SCHEMA_DEPTH || schemas.is_empty() || !self.charge() {
-            return map;
-        }
-        let scope = self.scope(schemas);
-        // A recursive `$ref` is mapped once; stateless unrenaming follows it further.
-        if scope.ref_targets.iter().any(|id| active_refs.contains(id)) {
-            return map;
-        }
-        active_refs.extend(scope.ref_targets.iter().copied());
-        for name in &scope.names {
-            let alias = self.plan.alias(name);
-            if alias != *name {
-                map.sanitized_to_original
-                    .insert(alias.to_owned(), (*name).to_owned());
-            }
-        }
-        for (name, declared) in &scope.properties {
-            map.declared.insert((*name).to_owned());
-            let child = self.rename_map(declared, depth + 1, active_refs);
-            if !child.is_empty() {
-                map.children.insert((*name).to_owned(), child);
-            }
-        }
-        let dynamic = self.rename_map(&scope.dynamic, depth + 1, active_refs);
-        if !dynamic.is_empty() {
-            map.additional_properties = Some(Box::new(dynamic));
-        }
-        let items = self.rename_map(&scope.items, depth + 1, active_refs);
-        if !items.is_empty() {
-            map.items = Some(Box::new(items));
-        }
-        for schemas in &scope.prefix {
-            let positional = self.rename_map(schemas, depth + 1, active_refs);
-            map.prefix_items.push(positional);
-        }
-        for id in &scope.ref_targets {
-            active_refs.remove(id);
-        }
-        map
-    }
 }
 
+/// The root-scope renames of `schema` together with everything needed to restore nested ones.
 pub(super) fn build_key_rename_map(schema: &Value) -> KeyRenameMap {
-    ScopeCache::new(schema).rename_map(&[schema], 0, &mut HashSet::new())
+    let mut cache = ScopeCache::new(schema);
+    let scope = cache.scope(&[schema]);
+    let root_renames = scope
+        .names
+        .iter()
+        .filter_map(|name| {
+            let alias = cache.plan.alias(name);
+            (alias != *name).then(|| (alias.to_owned(), (*name).to_owned()))
+        })
+        .collect();
+    KeyRenameMap::new(root_renames, cache.plan.len(), schema.clone())
 }
 
 /// Map sanitized keys in model-emitted tool arguments back to original schema wire names.
 /// `original_params_schema` is the unsanitized schema; local `$ref`s are followed safely.
 pub fn unrename_tool_args(original_params_schema: &Value, args: &Value) -> Value {
     ScopeCache::new(original_params_schema).unrename(&[original_params_schema], args, 0)
-}
-
-/// Same as [`unrename_tool_args`] when `sub_schema` is nested inside `root_schema`
-/// (so local `#/...` `$ref`s resolve against `root_schema`).
-pub fn unrename_tool_args_with_root(
-    sub_schema: &Value,
-    root_schema: &Value,
-    args: &Value,
-) -> Value {
-    ScopeCache::new(root_schema).unrename(&[sub_schema], args, 0)
 }
 
 /// Map-typed wrapper around [`unrename_tool_args`] for MCP/JSON-RPC object arguments.

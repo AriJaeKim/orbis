@@ -33,8 +33,8 @@ def redaction_and_spill(wiring_status):
 
 def tool_schema_sanitization(wiring_status):
     status = wiring_status((
-        ("rust/crates/fw-core/src/schema_sanitizer.rs", "pub fn sanitize_parameter_schema_with_map("),
-        ("rust/crates/fw-core/src/schema_sanitizer/json_pointer.rs", "pub fn resolve_local_schema_ref_checked("),
+        ("rust/crates/fw-core/src/schema_sanitizer.rs", "pub fn sanitize_parameter_schema("),
+        ("rust/crates/fw-core/src/schema_sanitizer/json_pointer.rs", "pub fn resolve_local_schema_ref("),
         ("rust/crates/fw-core/src/arg_coercion.rs", "pub fn coerce_tool_args_map("),
         ("rust/crates/fw-daemon/src/native_harness/payload.rs", "sanitize_openai_tool_schemas(&request.tools)"),
         ("rust/crates/fw-mcp/src/tools/mod.rs", "sanitize_mcp_tool_descriptors("),
@@ -52,7 +52,7 @@ def tool_schema_sanitization(wiring_status):
         "Incoming MCP tool calls in [protocol.rs](../rust/crates/fw-mcp/src/protocol.rs) resolve against each "
         "tool's raw unsanitized schema via [arg_coercion.rs](../rust/crates/fw-core/src/arg_coercion.rs), which "
         "follows local `#/...` JSON Pointers with cycle, depth and visit limits, restores original keys, coerces "
-        "stringified JSON scalars, objects and arrays without integer overflow, and rejects NULs revealed by "
-        "that parsing. Keys declared only under `contains`, `not`, `propertyNames` or `contentSchema` are not "
+        "top-level stringified JSON scalars, and stringified objects and arrays, keeps numbers it cannot hold "
+        "exactly as strings, and rejects NULs revealed by that parsing. Keys declared only under `contains`, `not`, `propertyNames` or `contentSchema` are not "
         "unrenamed."
     )

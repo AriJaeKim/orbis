@@ -217,8 +217,8 @@ fn every_supported_applicator_is_unrenamed() {
         ),
         (
             json!({"properties": {"k": {}}, "dependentSchemas": {"k": leaf}}),
-            sent.clone(),
-            real.clone(),
+            json!({"k": 1, "a_b": "v"}),
+            json!({"k": 1, "a.b": "v"}),
         ),
         (
             json!({"oneOf": [leaf, {"type": "object"}]}),

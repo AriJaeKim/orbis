@@ -191,7 +191,7 @@ fn supports_union_branches_refs_and_unrenaming_end_to_end() {
 }
 
 #[test]
-fn bare_array_scalar_wrapping_is_opt_in() {
+fn bare_array_scalar_is_left_for_the_validator() {
     let schema = json!({
         "type": "object",
         "properties": {
@@ -199,21 +199,9 @@ fn bare_array_scalar_wrapping_is_opt_in() {
             "nullable_ids": { "type": ["array", "null"], "items": { "type": "string" } }
         }
     });
-    let args = json!({ "ids": "single", "nullable_ids": "null" });
-
-    let strict = coerce_tool_args(&schema, &args);
-    assert_eq!(strict["ids"], json!("single"));
-    assert_eq!(strict["nullable_ids"], Value::Null);
-
-    let lenient = coerce_tool_args_with_options(
-        &schema,
-        &args,
-        CoerceOptions {
-            wrap_bare_array_scalar: true,
-        },
-    );
-    assert_eq!(lenient["ids"], json!(["single"]));
-    assert_eq!(lenient["nullable_ids"], Value::Null);
+    let out = coerce_tool_args(&schema, &json!({ "ids": "single", "nullable_ids": "null" }));
+    assert_eq!(out["ids"], json!("single"));
+    assert_eq!(out["nullable_ids"], Value::Null);
 }
 
 #[test]
