@@ -139,7 +139,7 @@ html body #composerToolsMenu.fw-ov-tools-menu {
 :root[data-fw-surface="transparent"] body .fw-panel,
 :root[data-fw-surface="transparent"] body .fw-declutter-details,
 :root[data-fw-surface="transparent"] body .timeline-quota-details,
-:root[data-fw-surface="transparent"] body details,
+:root[data-fw-surface="transparent"] body details:not(#fwModelSheet details),
 :root[data-fw-surface="transparent"] body .fw-gem-activity-card,
 :root[data-fw-surface="transparent"] body .orch-pipeline-card,
 :root[data-fw-surface="transparent"] body .fw-subs-card,
