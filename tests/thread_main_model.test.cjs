@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 
-async function editor() {
+async function editor(respond) {
   const routesMod = await import("data:text/javascript;base64," +
     fs.readFileSync("web/assets/generated/v1-routes.js").toString("base64"));
   const source = fs.readFileSync("web/assets/thread_main_model.js", "utf8")
@@ -29,7 +29,7 @@ async function editor() {
   }
   const thread = { id: "links", provider: "agy", model: "gemini-helium" };
   const window = {
-    FW_MODEL_CATALOG: { Antigravity: ["gemini-4-neon"], Codex: ["Auto", "gpt-6.3-astra"], Claude: ["claude-opus-5-5"] },
+    FW_MODEL_CATALOG: { Antigravity: ["gemini-4-neon", "claude-opus-5-5"], Codex: ["Auto", "gpt-6.3-astra"], Claude: ["claude-opus-5-5"] },
     __fwActiveChatThreadId: thread.id, __fwAllThreads: [thread],
     __fwSetComposerTarget(...args) { targets.push(args); },
     addEventListener(type, fn) { this[type] = fn; },
@@ -37,6 +37,7 @@ async function editor() {
   async function fetch(url, init) {
     const pair = JSON.parse(init.body);
     requests.push([url, init.method, pair]);
+    if (respond) return respond(pair);
     const ok = pair.provider !== "claude";
     return { ok, json: async () => ok ? { thread: { id: "links", ...pair } }
       : { error: { code: "claude_ml_context_excluded" } } };
@@ -77,4 +78,49 @@ test("ML conflict leaves the original model selected and T3 cannot patch", async
   assert.equal(ui.field.hidden, true);
   await ui.pick("gemini-4-neon");
   assert.equal(ui.requests.length, 1);
+});
+
+test("filter cross-family entries, feeds and enforced project leads", async () => {
+  const ui = await editor();
+  assert.deepEqual(ui.select.options.filter(o => o.value === "claude-opus-5-5")
+    .map(o => o.dataset.family), ["Claude"]);
+  const { show } = ui.window.fwThreadMainModel;
+  show({ ...ui.thread, role: "project_feed" });
+  assert.equal(ui.field.hidden, true);
+  const project = { orchestrator_thread_id: "links", target: { provider: "codex" } };
+  ui.window.FW_PROJECTS_API = { forThread: () => project };
+  show(ui.thread);
+  assert.equal(ui.field.hidden, true);
+  project.orchestrator_thread_id = "another";
+  show(ui.thread);
+  assert.equal(ui.field.hidden, false);
+});
+
+test("late PATCH success and error cannot overwrite a newer selection", async () => {
+  const pending = [];
+  const ui = await editor(pair => new Promise(resolve => pending.push(ok =>
+    resolve({ ok, status: 502, json: async () => {
+      if (!ok) throw new SyntaxError("HTML");
+      return { thread: { id: "links", ...pair } };
+    } }))));
+  const first = ui.pick("gpt-6.3-astra");
+  await Promise.resolve();
+  ui.window.fwThreadMainModel.show(ui.thread);
+  const second = ui.pick("claude-opus-5-5");
+  const last = ui.pick("gemini-4-neon");
+  await Promise.resolve();
+  pending[2](true);
+  await last;
+  pending[1](false);
+  pending[0](true);
+  await Promise.all([first, second]);
+  assert.equal(ui.targets.length, 1);
+  assert.equal(ui.thread.model, "gemini-4-neon");
+  assert.match(ui.select.options[0].text, /gemini-4-neon/);
+  assert.equal(ui.status.textContent, "Saved");
+  const failed = ui.pick("gpt-6.3-astra");
+  await Promise.resolve();
+  pending[3](false);
+  await failed;
+  assert.match(ui.status.textContent, /HTTP 502/);
 });

@@ -69321,6 +69321,7 @@ function fwRecentWork(host, work) {
       return { threadId: newId, title: autoTitle, created: true, stayedInConsole: true };
     }
     setActiveChatThread(newId);
+    if (createdThread.persisted) window.fwThreadMainModel?.show(createdThread);
     window.__fwSyncComposerButtons?.();
     window.chatContext?.select();
     window.__fwSavedMainConsoleHtml = "";

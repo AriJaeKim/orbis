@@ -13,14 +13,29 @@
   const field = document.createElement("div");
   field.append(select, status);
   title.after(field);
+  const modelFamilies = { agy: /^gemini/i, codex: /^(gpt|codex|o[134])/i,
+    claude: /^claude/i, bonsai: /^bonsai/i };
+  let generation = 0;
   let current;
   function show(thread) {
     const id = thread?.id || thread?.thread_id;
-    if (id && id !== window.__fwActiveChatThreadId) return;
+    ++generation;
+    if (id && id !== window.__fwActiveChatThreadId) {
+      if (select.disabled) {
+        select.disabled = false;
+        select.selectedIndex = 0;
+        status.textContent = "";
+      }
+      return;
+    }
     current = null;
     field.hidden = true;
     status.textContent = "";
-    if (!id || id.includes(":")) return;
+    if (!id || id.includes(":") || thread.persisted === false || thread.role === "project_feed") return;
+    const project = window.FW_PROJECTS_API?.forThread?.(id);
+    if ((project?.orchestrator_thread_id || project?.mainThreadId) === id
+        && (typeof project.target?.provider === "string"
+          || ["claude", "codex", "gemini", "local"].includes(project.orchestrator))) return;
     current = thread;
     select.disabled = false;
     select.replaceChildren(new Option("Main model: " + thread.model + " (" + thread.provider + ")", ""));
@@ -28,7 +43,7 @@
     for (const [family, provider] of Object.entries(providers)) {
       if (active?.length && !Array.from(active).some(o => o.value === family)) continue;
       for (const model of window.FW_MODEL_CATALOG?.[family] || []) {
-        if (!model || model === "Auto" || (model === thread.model && provider === thread.provider)) continue;
+        if (typeof model !== "string" || !modelFamilies[provider].test(model) || (model === thread.model && provider === thread.provider)) continue;
         const option = new Option(family + " / " + model, model);
         option.dataset.family = family;
         select.add(option);
@@ -37,6 +52,7 @@
     field.hidden = false;
   }
   select.addEventListener("change", async () => {
+    const request = ++generation;
     const thread = current;
     const id = thread?.id || thread?.thread_id;
     const family = select.selectedOptions[0]?.dataset.family;
@@ -50,19 +66,19 @@
         method: "PATCH", credentials: "same-origin", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ provider: providers[family], model })
       });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error?.code || "HTTP " + response.status);
-      const saved = data.thread;
+      const data = await response.json().catch(() => ({}));
+      if (request !== generation || window.__fwActiveChatThreadId !== id) return;
+      if (!response.ok) throw new Error(data?.error?.code || "HTTP " + response.status);
+      const saved = data?.thread;
       if (saved?.id !== id || saved.provider !== providers[family] || saved.model !== model)
         throw new Error("Unexpected thread response");
       const row = window.__fwAllThreads?.find(t => (t.thread_id || t.id) === id);
       if (row) Object.assign(row, { provider: saved.provider, model });
-      if (window.__fwActiveChatThreadId !== id) return;
       show(saved);
       window.__fwSetComposerTarget(family, model, "Auto", { skipSave: true });
       status.textContent = "Saved";
     } catch (error) {
-      if (current !== thread) return;
+      if (request !== generation || window.__fwActiveChatThreadId !== id) return;
       select.disabled = false;
       select.selectedIndex = 0;
       status.textContent = error.message === "claude_ml_context_excluded"

@@ -350,6 +350,12 @@ impl ThreadStore {
         key: &ThreadKey,
     ) -> Result<(ThreadProfile, Option<VerifiedBookmark>), StoreError> {
         let _lock = self.thread_lock()?;
+        self.load_bookmark_with_profile_locked(key)
+    }
+
+    pub(super) fn load_bookmark_with_profile_locked(
+        &self, key: &ThreadKey,
+    ) -> Result<(ThreadProfile, Option<VerifiedBookmark>), StoreError> {
         Ok((self.thread_profile(key)?, self.load_bookmark_locked(key)?))
     }
 

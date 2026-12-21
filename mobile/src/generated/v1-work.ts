@@ -354,7 +354,9 @@ export type ThreadMessage = {
 export type ThreadMetadata = {
   archived: boolean;
   id: string;
+  model: string;
   pinned: boolean;
+  provider: string;
   settled: boolean;
   starred: boolean;
   title: string;
@@ -374,7 +376,9 @@ export type ThreadOverrides = {
 };
 export type ThreadPatch = {
   archived?: boolean | null;
+  model?: string | null;
   pinned?: boolean | null;
+  provider?: string | null;
   settled?: boolean | null;
   starred?: boolean | null;
   title?: string | null;

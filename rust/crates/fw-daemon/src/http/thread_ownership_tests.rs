@@ -665,3 +665,14 @@ fn recovery_backfills_missing_media_without_journaling_binary_content() {
     refresh_history(dir, "t", &poll, &page, &links(dir).unwrap()["t"], Some(&live)).unwrap();
     assert_eq!(offline_asset(&svc, "photo", None).body, RASTER);
 }
+
+#[test]
+fn external_route_fields_are_rejected_before_ownership_changes() {
+    let dir = TempDir::new("external-route");
+    for data in [json!({"provider":"codex","pinned":true}), json!({"model":"gpt-6.3-astra"})] {
+        let response = prepare(dir.path(), None, "chat", serde_json::from_value(data).unwrap(), None)
+            .err().unwrap();
+        assert_eq!(response.status, 400);
+        assert_eq!(serde_json::from_slice::<Value>(&response.body).unwrap()["error"]["code"], "invalid_request");
+    }
+}

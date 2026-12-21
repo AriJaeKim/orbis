@@ -533,3 +533,20 @@ fn mailbox_metadata_rejects_sensitive_assignments_and_short_prefixes() {
         );
     }
 }
+
+#[test]
+fn queued_mailbox_text_blocks_claude_even_without_explicit_taint() {
+    for field in ["subject", "body", "refs"] {
+        let tmp = TempDir::new("mailbox-ml-field");
+        let inbox = WakeInbox::open(tmp.path()).unwrap();
+        let mut msg = sample_msg("orbis:main-console", "orbis:worker-1", MessageKind::Handoff, "ready");
+        match field {
+            "subject" => msg.subject = "Qwen".into(),
+            "body" => msg.body = "Qwen".into(),
+            _ => msg.refs = vec!["Qwen".into()],
+        }
+        inbox.send_message(msg, Utc::now()).unwrap();
+        assert!(WakeInbox::pending_ml_for_thread(tmp.path(), "worker-1").unwrap(), "{field}");
+        assert!(!WakeInbox::pending_ml_for_thread(tmp.path(), "other").unwrap());
+    }
+}

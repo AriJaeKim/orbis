@@ -159,6 +159,7 @@ fn main_model_patch_roundtrip_and_ml_exclusion() {
     let dir = TempDir::new("main-model");
     let root = dir.path();
     let store = ThreadStore::open(root).unwrap();
+    seed_routes(&store);
     let id = "investigation";
     store.create_thread(NewThread {
         id: Some(id.into()), title: "Links".into(), provider: "agy".into(),
@@ -176,7 +177,7 @@ fn main_model_patch_roundtrip_and_ml_exclusion() {
         assert_eq!((t.provider.as_str(), t.model.as_str()), ("codex", "gpt-6.3-astra"));
     }
     for invalid in [json!({"model":""}), json!({"provider":"agy"}), json!({"provider":"bad"}),
-                    json!({"model":"gemini-4-neon"}), json!({"model":"gpt invalid"})] {
+                    json!({"model":"gemini-4-neon"}), json!({"model":"gpt invalid"}), json!({"model":"gpt-nonexistent-999"})] {
         patch(invalid, 400);
     }
     let path = store.threads_dir().join("investigation.preferences");
@@ -208,4 +209,66 @@ fn main_model_patch_roundtrip_and_ml_exclusion() {
     }, Utc::now()).unwrap();
     assert_eq!(patch(claude, 409)["error"]["code"], "claude_ml_context_excluded");
     assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+fn seed_routes(store: &ThreadStore) {
+    store.registry.ingest_catalog([
+        ("claudeAgent", "claude-opus-5-5", Default::default()),
+        ("codex", "gpt-6.3-astra", Default::default()),
+        ("antigravity", "gemini-helium", Default::default()),
+    ], Utc::now()).unwrap();
+}
+
+#[test]
+fn main_model_guards_leave_preferences_untouched() {
+    use crate::threads::{NewThread, NewMessage};
+    use crate::wake_inbox::{DelegateBatch, WakeInbox};
+    for case in ["bookmark", "metadata", "batch", "rename", "project", "lead"] {
+        let dir = TempDir::new(case);
+        let root = dir.path();
+        let store = ThreadStore::open(root).unwrap();
+        seed_routes(&store);
+        let id = "links";
+        store.create_thread(NewThread {
+            id: Some(id.into()), title: "Links".into(), provider: "agy".into(),
+            model: "gemini-helium".into(), project_id: (case == "project").then(|| "qwen".into()),
+        }, Utc::now()).unwrap();
+        let patch = |data: Value, status| request(root, "PATCH", id, "", &data.to_string(), status);
+        let mut change = json!({"provider":"claude","model":"claude-opus-5-5"});
+        patch(json!({"pinned":true}), 200);
+        match case {
+            "rename" => {
+                patch(change, 200);
+                change = json!({"title":"Qwen benchmark"});
+            }
+            "bookmark" | "metadata" => {
+                let (msg, _) = store.append_message_with_metadata(id, NewMessage {
+                    id: None, role: "user".into(), content: "Read notes".into(),
+                    finish_reason: None, partial: false,
+                }, (case == "metadata").then(|| json!({"tool_output":"Qwen embeddings"})), Utc::now()).unwrap();
+                if case == "bookmark" {
+                    store.clear_with_handoff(id, &msg.id, "Routine notes", Utc::now()).unwrap();
+                    request(root, "POST", id, "bookmark", r#"{"summary":"Qwen embeddings"}"#, 200);
+                }
+            }
+            "batch" => {
+                let inbox = WakeInbox::open(root).unwrap();
+                let group = DelegateBatch::from_fields(Some("group".into()), Some(2)).unwrap().unwrap();
+                inbox.register_batch_member(id, &group, "run", || Ok::<_, ()>(())).unwrap();
+                inbox.complete_delegate(id, "run", json!({"result":"Qwen embeddings"}), "now".into()).unwrap();
+                assert!(inbox.pending_for_prompt(id).is_empty());
+            }
+            "lead" => std::fs::write(root.join("projects.json"),
+                json!([{"id":"demo","orchestrator_thread_id":id,"target":{"provider":"codex"}}]).to_string()).unwrap(),
+            _ => {}
+        }
+        let path = store.threads_dir().join("links.preferences");
+        let before = std::fs::read(&path).unwrap();
+        if case == "lead" {
+            assert_eq!(patch(change, 400)["error"]["code"], "invalid_request");
+        } else {
+            assert_eq!(patch(change, 409)["error"]["code"], "claude_ml_context_excluded", "{case}");
+        }
+        assert_eq!(std::fs::read(path).unwrap(), before, "{case}");
+    }
 }
