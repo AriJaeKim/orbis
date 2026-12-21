@@ -11,6 +11,8 @@ mod drain;
 mod feed;
 mod fetch;
 mod outbox;
+#[cfg(test)]
+pub(crate) use drain::DrainOutcome;
 pub(crate) use drain::{AccountWatchDrainer, DrainContext};
 use outbox::{Delivery, PendingWakes};
 #[cfg(test)]

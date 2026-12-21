@@ -10,8 +10,16 @@ const ID: &str = "admission";
 
 #[test]
 fn identical_wake_crashes_halt_on_fourth_restart() {
-    let (_root, cfg, _) = fixture();
-    let prompt = "[Account watch wake] 1367..=1382";
+    use crate::x_watch::{AccountWatchDrainer, DrainContext, DrainOutcome};
+    let (root, cfg, executor) = fixture();
+    let inbox = Arc::new(crate::wake_inbox::WakeInbox::open(root.path()).unwrap());
+    assert!(inbox.push_account_batch(&crate::storage::nonce().unwrap(), ID, &Utc::now().to_rfc3339(), vec![json!({
+        "source": "x_watch", "account": "news", "source_kind": "x_post",
+        "id": "one", "title": "item", "url": "https://x.com/news/status/1",
+    })]));
+    let cfg = cfg.with_prompt_wake_inbox(inbox.clone());
+    let seq = inbox.pending_account_watch_for_thread_fresh(ID).unwrap()[0].sequence;
+    let prompt = &format!("[Account watch wake] Triage 1 queued update(s) from watched accounts (sequences {seq}..={seq}).");
     let mut ids = std::collections::HashSet::new();
     for crash in 1..=4 {
         let guard = cfg.begin_thread_prompt(ID).unwrap();
@@ -32,6 +40,35 @@ fn identical_wake_crashes_halt_on_fourth_restart() {
             assert_eq!(record.halt_reason.as_deref(), Some("crash_loop_halted"));
         }
     }
+    let threads = cfg.prompt_threads.as_ref().unwrap();
+    let before = threads.lock().unwrap().get_thread(ID).unwrap().messages.len();
+    let ctx = DrainContext {
+        web: cfg.clone().for_schedule(),
+        auto_policy: None,
+        provider_eval: None,
+        status: json!({"meters":{"claude":{"enabled":true,"available":true,"auth_ok":true}}}),
+        providers: json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
+        now: Utc::now(),
+    };
+    let outcome = AccountWatchDrainer::new().drain_thread_sync(
+        ID, threads, &inbox, &ctx, std::time::Instant::now(),
+    );
+    assert_eq!(outcome, DrainOutcome::Blocked("crash_loop_halted".into()));
+    assert!(executor.0.lock().unwrap().is_empty());
+    assert_eq!(inbox.pending_account_watch_for_thread_fresh(ID).unwrap()[0].sequence, seq);
+    {
+        let store = threads.lock().unwrap();
+        assert_eq!(store.get_thread(ID).unwrap().messages.len(), before);
+        let record = store.recorded_run(ID).unwrap().unwrap();
+        assert_eq!(record.runs.len(), 4);
+        assert_eq!(record.halt_reason.as_deref(), Some("crash_loop_halted"));
+    }
+    let snap = Snapshot { status: &ctx.status, providers: &ctx.providers };
+    let body = json!({"prompt":"resume","thread_id":ID,"record_in_thread":true});
+    let response = respond_api_prompt(None, body.to_string().as_bytes(), &snap, Some(&cfg), Utc::now());
+    assert_eq!(response.status, 200);
+    assert_eq!(executor.0.lock().unwrap().len(), 1);
+    assert!(threads.lock().unwrap().recorded_run(ID).unwrap().unwrap().halt_reason.is_none());
 }
 
 #[test]

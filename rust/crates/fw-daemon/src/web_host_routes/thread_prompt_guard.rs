@@ -90,6 +90,14 @@ impl ActiveThreadPrompt<'_> {
         let store = store
             .lock()
             .map_err(|_| error(503, "threads_unavailable"))?;
+        // Keep the prompt lock across the lineage check and run creation. A pending
+        // wake survives a crash halt and must not start a fresh restart budget.
+        if account_watch && store.recorded_run(&self.id)
+            .map_err(|_| error(500, "thread_run_read_failed"))?
+            .is_some_and(|record| record.halt_reason.as_deref() == Some("crash_loop_halted"))
+        {
+            return Err(error(409, "crash_loop_halted"));
+        }
         let (pending, retry) = prepare(&store)?;
         let message_id = match &retry {
             Some(message) => message.id.clone(),

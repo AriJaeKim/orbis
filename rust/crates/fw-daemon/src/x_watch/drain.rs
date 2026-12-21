@@ -411,7 +411,7 @@ impl AccountWatchDrainer {
             (404, "thread_not_found")
                 | (
                     409,
-                    "thread_archived" | "claude_ml_context_excluded" | "ml_provider_excluded"
+                    "thread_archived" | "crash_loop_halted" | "claude_ml_context_excluded" | "ml_provider_excluded"
                 )
         ) {
             self.record_backoff(thread_id, completed_at, BLOCKED_BASE_BACKOFF_SECS, true);
