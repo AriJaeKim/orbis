@@ -170,6 +170,8 @@ pub struct ThreadMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadRecord {
+    #[serde(skip)]
+    pub(crate) pending_title: bool,
     pub id: String,
     pub title: String,
     pub provider: String,
@@ -406,6 +408,8 @@ impl From<io::Error> for StoreError {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StoredThreadBody {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) pending_title: bool,
     pub(super) id: String,
     pub(super) title: String,
     pub(super) provider: String,
@@ -422,6 +426,7 @@ pub(super) struct StoredThreadBody {
 impl From<&ThreadRecord> for StoredThreadBody {
     fn from(thread: &ThreadRecord) -> Self {
         Self {
+            pending_title: thread.pending_title,
             id: thread.id.clone(),
             title: thread.title.clone(),
             provider: thread.provider.clone(),

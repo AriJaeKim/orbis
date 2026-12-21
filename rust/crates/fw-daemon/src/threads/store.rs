@@ -110,6 +110,7 @@ impl ThreadStore {
         let stamp = now.to_rfc3339();
         let record = ThreadRecord {
             id: MAIN_CONSOLE_THREAD_ID.to_owned(),
+            pending_title: false,
             title: MAIN_CONSOLE_THREAD_TITLE.to_owned(),
             provider: MAIN_CONSOLE_PROVIDER.to_owned(),
             model: MAIN_CONSOLE_MODEL.to_owned(),
@@ -376,23 +377,7 @@ impl ThreadStore {
         partial: bool,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, StoreError> {
-        if content.is_empty() || content.len() > MAX_MESSAGE_CONTENT_BYTES {
-            return Err(StoreError::InvalidInput(
-                "message content must be 1..=131072 bytes".into(),
-            ));
-        }
-        let message = ThreadMessage {
-            id: generate_id("msg")?,
-            role: "user".to_owned(),
-            content: content.to_owned(),
-            created_at: now.to_rfc3339(),
-            finish_reason: None,
-            partial,
-            kind: None,
-            metadata: None,
-        };
-        let _guard = self.thread_lock()?;
-        self.create_thread_locked(input, None, vec![message], now)
+        self.create_chat(input, Some((content, partial)), false, now)
     }
 
     pub(crate) fn import_handoff(
@@ -423,6 +408,17 @@ impl ThreadStore {
         messages: Vec<ThreadMessage>,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, StoreError> {
+        self.create_chat_locked(input, role, messages, false, now)
+    }
+
+    pub(super) fn create_chat_locked(
+        &self,
+        input: NewThread,
+        role: Option<String>,
+        messages: Vec<ThreadMessage>,
+        mut pending_title: bool,
+        now: DateTime<Utc>,
+    ) -> Result<ThreadRecord, StoreError> {
         let explicit_id = input.id.is_some();
         let id = match input.id {
             Some(id) => {
@@ -437,7 +433,8 @@ impl ThreadStore {
         }
         self.check_not_deleting(&id)?;
         let mut title = validate_title(&input.title)?;
-        if role.is_none() && messages.len() == 1 {
+        if pending_title && messages.len() == 1 {
+            pending_title = false;
             Self::resolve_placeholder(&mut title, &messages[0]);
         }
         let provider = validate_thread_provider_name(&input.provider)?;
@@ -464,6 +461,7 @@ impl ThreadStore {
         let stamp = now.to_rfc3339();
         let record = ThreadRecord {
             id,
+            pending_title,
             title,
             provider,
             model: input.model,
@@ -523,6 +521,7 @@ impl ThreadStore {
         let stamp = now.to_rfc3339();
         let record = ThreadRecord {
             id,
+            pending_title: false,
             title: resolved_title,
             provider: MAIN_ORCHESTRATOR_PROVIDER.to_owned(),
             model: PROJECT_FEED_MODEL.to_owned(),
@@ -681,6 +680,7 @@ impl ThreadStore {
         }
         if let Some(title) = patch.title {
             thread.title = validate_title(&title)?;
+            thread.pending_title = false;
             preferences.title = Some(thread.title.clone());
         }
         preferences.pinned = patch.pinned.unwrap_or(preferences.pinned);

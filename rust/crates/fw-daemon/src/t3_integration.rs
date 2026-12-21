@@ -97,13 +97,16 @@ pub(crate) fn check_idle(
     // The bridge has already expanded project roots and tracked folders into
     // individual paths. Check their recorded spelling before resolving aliases.
     if operation == ["worktree"] && let Some(cwd) = target.to_str() {
+        let mut numbers = std::collections::HashMap::new();
         let threads: Vec<_> = active.iter()
             .filter(|(id, _)| id != requesting_thread_id)
-            .enumerate()
-            .map(|(index, (id, path))| CheckoutThread {
+            .map(|(id, path)| CheckoutThread {
                 id: id.clone(),
                 // Keep private bridge titles and IDs out of HTTP refusals.
-                title: format!("Active thread {}", index + 1),
+                title: {
+                    let next = numbers.len() + 1;
+                    format!("Active thread {}", numbers.entry(id).or_insert(next))
+                },
                 project_id: String::new(),
                 worktree_path: Some(path.clone()),
                 activity_run_status: Some("active".into()),
@@ -364,6 +367,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(matches!(create(), Err(WorktreeError::Conflict(_))));
+        let refusal = check_idle(&db, &target, "", &["worktree"]).unwrap_err();
+        assert!(refusal.contains("Active thread 1"), "{refusal}");
         assert!(!target.exists());
         let set_path = |path: &Path| {
             conn.execute(

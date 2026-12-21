@@ -54,6 +54,7 @@ fn read(
             .filter_map(Result::ok)
             .collect();
         records.push(ThreadRecord {
+            pending_title: false,
             id,
             project_id: row.get(1)?,
             title: row.get(2)?,
