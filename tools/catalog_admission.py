@@ -6,6 +6,12 @@ def notes(wiring_status):
         ("rust/crates/fw-daemon/src/http/connection.rs", "res.estop_response("),
         ("rust/crates/fw-daemon/src/http/route_pipeline.rs", "res.estop_response("),
         ("rust/crates/fw-daemon/src/http/resource.rs", "estop::engage("),
+        ("rust/crates/fw-daemon/src/http/resource.rs", "estop_changed"),
+        ("rust/crates/fw-daemon/src/http/peers.rs", "svc.check_estop()"),
+        ("rust/crates/fw-daemon/src/http/server.rs", "sessions.check_estop()"),
+        ("rust/crates/fw-daemon/src/x_watch/drain.rs", "Self::estopped("),
+        ("rust/crates/fw-daemon/src/colab_keepwarm.rs", "crate::estop::active"),
+        ("rust/crates/fw-daemon/src/runtime/coach.rs", "crate::estop::active"),
         ("rust/crates/fw-daemon/src/schedule_output.rs", "self.estopped()"),
         ("rust/crates/fw-daemon/src/runner/service/dispatch.rs", "self.check_estop()?"),
         ("rust/crates/fw-daemon/src/wake_inbox/delivery_adapter.rs", "crate::estop::active"),
@@ -16,8 +22,10 @@ def notes(wiring_status):
     yield (
         f"**Global emergency stop** \u00b7 {estop_status}. Use the local API bearer to POST an optional JSON "
         "`reason` to the ESTOP endpoint. GET reports the pause and DELETE resumes admission. "
-        "The daemon checks `<state_dir>/ESTOP` before new scheduled runs, prompts, dispatch, delegates "
-        "and wake polls. Feature requests stay queued and T3 handoff resumes pause. "
+        "The daemon checks `<state_dir>/ESTOP` before scheduled runs, prompts, dispatch, peer work, "
+        "delegates, wake polls, verification, CI reruns, provider tests and scripts, local model starts, "
+        "Colab starts and Coach ticks. Feature requests, account-watch prompts and mailbox deliveries "
+        "stay queued. T3 handoff resumes pause. API changes notify SSE subscribers to refresh status. "
         "Due hook timers record a refused attempt without starting a process. "
         "Broken or unreadable state keeps admission paused. Running work, delivery "
         "feedback and status reads continue."

@@ -260,12 +260,6 @@
     "6159af0ecce7956d7ad3",
     "15fc8b2c77798480171a"
   ],
-  "crates/fw-daemon/src/colab_keepwarm.rs": [
-    "172c296cf1063ee74089",
-    "809cf384f51761c7330d",
-    "0d0bc9fc6a884247863b",
-    "0d0bc9fc6a884247863b"
-  ],
   "crates/fw-daemon/src/colab_pacing.rs": [
     "3f50f9cd2fbb22948daa",
     "7a6ba3ab9010e291b474",

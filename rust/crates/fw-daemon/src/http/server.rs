@@ -505,7 +505,7 @@ impl LoopbackServer {
         sessions: &SessionService,
         now: DateTime<Utc>,
     ) -> bool {
-        if self.web_host.prompt_executor.is_none() {
+        if self.web_host.prompt_executor.is_none() || sessions.check_estop().is_err() {
             return false;
         }
         let inbox = sessions.wake_inbox();

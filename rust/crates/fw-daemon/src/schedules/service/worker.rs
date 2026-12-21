@@ -490,8 +490,15 @@ impl SchedulerWorker {
                     run_guarded(&|| worker_service.tick(Utc::now().timestamp_millis()));
                     worker_service.wait_for_work(interval, &worker_stop);
                 }
-                while !worker_service.lock_pending().is_empty() {
+                loop {
+                    let pending = worker_service.lock_pending().len();
+                    if pending == 0 || worker_service.estopped() {
+                        break;
+                    }
                     run_guarded(&|| worker_service.drain_pending(Utc::now().timestamp_millis()));
+                    if worker_service.lock_pending().len() >= pending {
+                        break;
+                    }
                 }
                 run_guarded(&|| {
                     let mut r = ScheduleTickReport::default();

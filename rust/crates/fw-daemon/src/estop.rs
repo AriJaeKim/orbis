@@ -18,6 +18,7 @@ const MAX_SENTINEL_BYTES: usize = 8192;
 const NAME: &str = "ESTOP";
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Sentinel {
     reason: Option<String>,
     activated_at: DateTime<Utc>,
@@ -33,6 +34,12 @@ pub(crate) fn active(dir: &Path) -> bool {
         .unwrap_or(true)
 }
 
+fn clean_reason(mut reason: String) -> Option<String> {
+    reason.retain(|c| !matches!(c, '\0'..='\x1f' | '\x7f' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'));
+    let reason = reason.trim();
+    (!reason.is_empty()).then(|| reason.to_owned())
+}
+
 pub(crate) fn status(dir: &Path) -> EstopStatus {
     let mut status = EstopStatus {
         active: active(dir),
@@ -43,12 +50,20 @@ pub(crate) fn status(dir: &Path) -> EstopStatus {
         scope: "global".into(),
     };
     if status.active {
-        match storage::read(&dir.join(NAME), MAX_SENTINEL_BYTES)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Sentinel>(&bytes).ok())
-        {
+        let sentinel = match storage::read(&dir.join(NAME), MAX_SENTINEL_BYTES) {
+            Ok(bytes) => {
+                let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+                serde_json::from_slice::<Sentinel>(json).ok()
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound && !active(dir) => {
+                status.active = false;
+                return status;
+            }
+            Err(_) => None,
+        };
+        match sentinel {
             Some(s) if s.scope == "global" && !s.activated_by.trim().is_empty() => {
-                status.reason = s.reason;
+                status.reason = s.reason.and_then(clean_reason);
                 status.activated_at = Some(s.activated_at.to_rfc3339());
                 status.activated_by = Some(s.activated_by);
             }
@@ -63,23 +78,38 @@ pub(crate) fn status(dir: &Path) -> EstopStatus {
 
 pub(crate) fn engage(dir: &Path, reason: Option<String>, now: DateTime<Utc>) -> io::Result<()> {
     let bytes = serde_json::to_vec(&Sentinel {
-        reason,
+        reason: reason.and_then(clean_reason),
         activated_at: now,
         activated_by: "local_api".into(),
         scope: "global".into(),
     })?;
-    if bytes.len() > MAX_SENTINEL_BYTES {
-        return Err(storage::invalid("ESTOP too large"));
-    }
     storage::ensure_dir_no_reparse(dir)?;
-    storage::atomic_private(&dir.join(NAME), &bytes)
+    let path = dir.join(NAME);
+    storage::regular_exists_no_follow(&path)?;
+    let result = if bytes.len() > MAX_SENTINEL_BYTES {
+        Err(storage::invalid("ESTOP too large"))
+    } else {
+        storage::atomic_private(&path, &bytes)
+    };
+    if result.is_err() {
+        // Never truncate a previous pause or follow a redirect on the fallback path.
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let _ = storage::regular(&path, &mut options).and_then(|(file, _)| file.sync_all());
+    }
+    result
 }
 
 pub(crate) fn clear(dir: &Path) -> io::Result<()> {
+    storage::verify_dir_no_reparse(dir)?;
+    storage::regular_exists_no_follow(&dir.join(NAME))?;
     storage::remove_if_present(&dir.join(NAME))?;
     #[cfg(unix)]
     match storage::sync_dir(dir) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound
+            || storage::is_ignorable_dir_sync_error(&err) => Ok(()),
         result => result,
     }
     #[cfg(not(unix))]
@@ -151,7 +181,8 @@ mod tests {
         );
         let service = access.service().unwrap();
         let input = serde_json::from_value(serde_json::json!({
-            "name": "paused", "command": "unused-executable",
+            "name": "paused", "command": std::env::current_exe().unwrap(),
+            "args": ["--help"],
             "cadence": {"kind":"interval", "interval_secs": 3600}
         })).unwrap();
         let timer = service.store().create(input, 0).unwrap();
@@ -159,6 +190,75 @@ mod tests {
         assert_eq!(service.tick(3_600_000).errors, 1);
         let timer = service.store().get(&timer.id).unwrap().unwrap();
         assert_eq!(timer.last_error.as_deref(), Some(BLOCKED));
+        clear(tmp.path()).unwrap();
+        let log = service.run_timer_now(&timer.id, 3_600_001).unwrap();
+        assert_eq!(log.status, HookRunStatus::Succeeded, "{log:?}");
+    }
+
+    #[test]
+    fn estop_metadata_is_strict_and_accepts_bom() {
+        let tmp = storage::tests::TempDir::new("estop-metadata");
+        let dir = tmp.path();
+        let path = dir.join(NAME);
+        engage(dir, Some(" \u{202a}\0go\n\u{2069}od\x7f ".into()), Utc::now()).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, [b"\xef\xbb\xbf".as_slice(), &bytes].concat()).unwrap();
+        assert_eq!(status(dir).reason.as_deref(), Some("good"));
+        for (key, value) in [("scope", "local"), ("activated_by", "  "), ("extra", "value")] {
+            let mut data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            data[key] = value.into();
+            fs::write(&path, data.to_string()).unwrap();
+            let state = status(dir);
+            assert!(state.active && state.corrupt);
+        }
+        engage(dir, Some(" \t ".into()), Utc::now()).unwrap();
+        assert_eq!(status(dir).reason, None);
+    }
+
+    #[test]
+    fn estop_failed_write_pauses_without_overwriting_existing_reason() {
+        let tmp = storage::tests::TempDir::new("estop-size");
+        let dir = tmp.path();
+        let oversized = || Some("x".repeat(MAX_SENTINEL_BYTES));
+        assert!(engage(dir, oversized(), Utc::now()).is_err());
+        assert!(active(dir) && status(dir).corrupt);
+        engage(dir, Some("keep".into()), Utc::now()).unwrap();
+        assert!(engage(dir, oversized(), Utc::now()).is_err());
+        assert_eq!(status(dir).reason.as_deref(), Some("keep"));
+    }
+
+    #[test]
+    fn estop_rejects_redirects() {
+        let tmp = storage::tests::TempDir::new("estop-link");
+        let dir = tmp.path();
+        let target = dir.join("other");
+        engage(&target, None, Utc::now()).unwrap();
+        let _guard = storage::tests::RedirectGuard::new(dir.join(NAME), &target);
+        assert!(active(dir) && status(dir).corrupt);
+        assert!(engage(dir, None, Utc::now()).is_err());
+        assert!(clear(dir).is_err());
+        assert!(active(&target) && !status(&target).corrupt);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn estop_unreadable_file_keeps_pause() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = storage::tests::TempDir::new("estop-mode");
+        let dir = tmp.path();
+        engage(dir, None, Utc::now()).unwrap();
+        let path = dir.join(NAME);
+        let mode = fs::metadata(&path).unwrap().permissions();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        // Privileged CI processes can bypass mode bits.
+        let unreadable = fs::File::open(&path).is_err();
+        let state = status(dir);
+        fs::set_permissions(&path, mode).unwrap();
+        assert!(state.active);
+        if unreadable {
+            assert!(state.corrupt);
+        }
+        assert!(!status(dir).corrupt);
     }
 
     #[cfg(windows)]

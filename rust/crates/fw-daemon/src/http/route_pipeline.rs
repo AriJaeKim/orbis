@@ -71,6 +71,7 @@ pub(super) fn route_full(
         web_host_spa_fallback,
     ) {
         Ok(res) => {
+            let estop_store = services.estop_store(None);
             if method_carries_body(head.method)
                 && let Some(n) = head.content_length
                 && head.body.len() as u64 != n
@@ -78,12 +79,8 @@ pub(super) fn route_full(
                 error(400, "malformed_request")
             } else if let Some(response) = res.estop_response(
                 &head,
-                root.or_else(|| services.live_services?.daemon_dir.as_deref())
-                    .or_else(|| services.modular_choices.map(|s| s.state_dir()))
-                    .or_else(|| services.toggles.map(ToggleStore::state_dir))
-                    .or_else(|| services.auto_policy.map(|s| s.state_dir()))
-                    .or_else(|| services.schedules?.state_dir()),
-                services.sessions,
+                estop_store,
+                None,
                 now,
             ) {
                 response
@@ -101,6 +98,7 @@ pub(super) fn route_full(
             } else {
                 respond_preflighted(
                     res,
+                    estop_store,
                     &head,
                     None,
                     snap,

@@ -99,19 +99,41 @@ fn wait_until(mut done: impl FnMut() -> bool) -> bool {
 #[test]
 fn estop_pauses_tick_and_manual_drain_without_consuming_runs() {
     let root = crate::storage::tests::TempDir::new("estop-schedules");
-    let access = ScheduleAccess::open(root.path());
-    let service = access.service().unwrap();
+    let store = ScheduleStore::open(root.path().join(SCHEDULES_FILE_NAME)).unwrap();
+    let service = ScheduleService::new(store, Box::new(RecordOnlyDispatcher));
     let manual = service.store().create(interval_req("manual", 600), 0).unwrap();
     service.store().create(interval_req("cadence", 60), 0).unwrap();
     service.request_run(&manual.id, 1_000).unwrap();
     crate::estop::engage(root.path(), None, Utc::now()).unwrap();
     assert_eq!(service.tick(60_000).succeeded, 0);
     assert_eq!(service.last_deferred_reason().as_deref(), Some("estop_active"));
-    assert!(service.request_run(&manual.id, 60_000).is_err());
+    assert!(matches!(service.request_run(&manual.id, 60_000),
+        Err(ScheduleError::Io(reason)) if reason == "estop_active"));
+    assert_eq!(service.pending_runs(), 1);
     assert_eq!(service.drain_manual(60_000).succeeded, 0);
     assert_eq!(service.drain_pending(60_000).succeeded, 0);
     crate::estop::clear(root.path()).unwrap();
     assert_eq!(service.tick(60_001).succeeded, 2);
     assert_eq!(service.last_deferred_reason(), None);
     assert_eq!(service.tick(60_002).succeeded, 0);
+}
+
+#[test]
+fn estop_shutdown_leaves_pending_run_queued() {
+    let root = crate::storage::tests::TempDir::new("estop-shutdown");
+    let access = ScheduleAccess::open(root.path());
+    let service = access.service().unwrap();
+    let now = Utc::now().timestamp_millis();
+    let manual = service.store().create(interval_req("manual", 600), now).unwrap();
+    service.request_run(&manual.id, now).unwrap();
+    crate::estop::engage(root.path(), None, Utc::now()).unwrap();
+    let mut worker = SchedulerWorker::spawn(Arc::clone(service), Duration::from_secs(60)).unwrap();
+    let shutdown = thread::spawn(move || worker.shutdown());
+    let finished = wait_until(|| shutdown.is_finished());
+    if !finished {
+        crate::estop::clear(root.path()).unwrap();
+    }
+    assert!(finished, "shutdown stalled while paused");
+    shutdown.join().unwrap();
+    assert_eq!(service.pending_runs(), 1);
 }

@@ -296,6 +296,12 @@ fn drain_delivers_batches_preserving_pin_full_url_and_restart_idempotency() {
     let drainer = AccountWatchDrainer::new();
     let t0 = Instant::now();
 
+    crate::estop::engage(tmp.path(), None, chrono::Utc::now()).unwrap();
+    let paused = drainer.drain_thread_sync(DEFAULT_TARGET_THREAD, &store, &inbox, &ctx, t0);
+    assert_eq!(paused, DrainOutcome::Blocked("estop_active".into()));
+    assert!(exec.calls().is_empty());
+    crate::estop::clear(tmp.path()).unwrap();
+
     // First turn consumes the oldest 16 events and leaves 4 pending.
     let first = drainer.drain_thread_sync(DEFAULT_TARGET_THREAD, &store, &inbox, &ctx, t0);
     assert_eq!(first, DrainOutcome::Delivered { remaining: 4 });

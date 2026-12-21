@@ -212,6 +212,9 @@ impl AccountWatchDrainer {
         inbox: Arc<WakeInbox>,
         ctx: DrainContext,
     ) -> bool {
+        if Self::estopped(&store) {
+            return false;
+        }
         let drainer = Arc::clone(self);
         thread::Builder::new()
             .name("fw-x-watch-drain".into())
@@ -238,6 +241,10 @@ impl AccountWatchDrainer {
                 }));
             })
             .is_ok()
+    }
+
+    fn estopped(store: &Mutex<ThreadStore>) -> bool {
+        store.lock().map_or(true, |guard| crate::estop::active(guard.state_dir()))
     }
 
     /// Acquire the thread's `.prompt.lock`, re-read pending `account_watch_item` wakes
@@ -357,6 +364,9 @@ impl AccountWatchDrainer {
             status: &ctx.status,
             providers: &ctx.providers,
         };
+        if Self::estopped(store) {
+            return DrainOutcome::Blocked(crate::estop::BLOCKED.into());
+        }
         let response = respond_api_prompt_with_lock(
             None,
             body.to_string().as_bytes(),

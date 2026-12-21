@@ -269,13 +269,18 @@ impl LoopbackServer {
         {
             head.tls_group = stream.group;
             head.secure_cookie |= secure;
-            let estop_dir = root.or_else(|| self.live_services.as_ref()?.daemon_dir.as_deref())
-                .or_else(|| self.rag_policy.as_ref().map(RagPolicyStore::state_dir))
-                .or_else(|| self.modular_choices.as_ref().map(|s| s.state_dir()))
-                .or_else(|| self.toggles.as_ref().map(ToggleStore::state_dir))
-                .or_else(|| self.auto_policy.as_ref().map(|s| s.state_dir()))
-                .or_else(|| self.schedules.state_dir());
-            if let Some(mut response) = res.estop_response(&head, estop_dir, sessions, Utc::now()) {
+            let estop_store = RouteServices {
+                web_host: Some(&self.web_host),
+                live_services: self.live_services.as_ref(),
+                rag_policy: self.rag_policy.as_ref(),
+                modular_choices: self.modular_choices.as_ref(),
+                toggles: self.toggles.as_ref(),
+                auto_policy: self.auto_policy.as_ref(),
+                schedules: Some(&self.schedules),
+                sessions,
+                ..Default::default()
+            }.estop_store(self.rw_options.as_ref());
+            if let Some(mut response) = res.estop_response(&head, estop_store, Some(&self.events), Utc::now()) {
                 encode_api_json(&head, &mut response);
                 if is_head {
                     response.body.clear();
@@ -737,6 +742,7 @@ impl LoopbackServer {
                     .flatten();
                 respond_preflighted(
                     res,
+                    estop_store,
                     &head,
                     self.rw_options.as_ref(),
                     snap,

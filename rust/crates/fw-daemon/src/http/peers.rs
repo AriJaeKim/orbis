@@ -301,6 +301,7 @@ fn receive(
     let original = input.parent_thread_id;
     input.parent_thread_id = remote_parent(owner, &id, &original);
     input.capability_grant = Some(fw_contract::delegation_contract::CapabilityGrant::NONE);
+    svc.check_estop().map_err(map_service_error)?;
     let title = "Peer workers";
     match svc.get_thread(&input.parent_thread_id) {
         Err(ServiceError::NotFound(_)) => {
