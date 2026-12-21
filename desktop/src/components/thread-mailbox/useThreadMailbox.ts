@@ -54,6 +54,7 @@ export function useThreadMailbox(opts: {
   const [statusText, setStatusText] = useState("Ready.");
   const [busy, setBusy] = useState(false);
   const inFlightRef = useRef(0);
+  const draftRevRef = useRef(0);
   const pendingDedupeRef = useRef<{ fingerprint: string; key: string } | null>(null);
 
   const [recipients, setRecipients] = useState<RecipientEntry[]>([]);
@@ -372,11 +373,19 @@ export function useThreadMailbox(opts: {
     });
   };
 
+  const markDraftEdited = () => { draftRevRef.current += 1; pendingDedupeRef.current = null; };
+
   const handleAck = (msg: MessageEnvelope) => {
     void runAction(async () => {
       const gen = viewGenRef.current;
-      const acked = await client.ackMessage(msg.id);
-      if (!mountedRef.current || gen !== viewGenRef.current) return "";
+      const activeAtStart = activeRef.current;
+      const bindingAtStart = bindingRef.current;
+      const stale = () => !mountedRef.current || gen !== viewGenRef.current
+        || activeRef.current !== activeAtStart || bindingRef.current !== bindingAtStart;
+      let acked;
+      try { acked = await client.ackMessage(msg.id); }
+      catch (err) { if (stale()) return ""; throw err; }
+      if (stale()) return "";
       const updated = acked?.message;
       if (!isObj(updated) || updated.id !== msg.id || updated.state !== "acked") {
         throw new Error("Invalid daemon acknowledgement response");
@@ -387,7 +396,7 @@ export function useThreadMailbox(opts: {
   };
 
   const handleReplyClick = (msg: MessageEnvelope) => {
-    pendingDedupeRef.current = null;
+    markDraftEdited();
     setReplyTo(msg.id);
     if (replyParentIsTainted(msg.id, messageByIdRef.current)) setMlToggle(true);
     const sender = String(msg.from || "").trim();
@@ -407,6 +416,7 @@ export function useThreadMailbox(opts: {
     ev.preventDefault();
     void runAction(async () => {
       setRefusalNotice("");
+      const submittedDraftRev = draftRevRef.current;
       const target = customTo.trim() || effectiveRecipientSelect.trim();
       const tainted = displayMlToggle || replyParentIsTainted(replyTo, messageByIdRef.current) || senderMlExcluded;
       const { fingerprint, payload } = prepareMailboxSend({
@@ -426,8 +436,9 @@ export function useThreadMailbox(opts: {
         : makeMailboxDedupeKey();
       pendingDedupeRef.current = { fingerprint, key: dedupeKey };
       const outcome = await client.sendMessage({ ...payload, dedupe_key: dedupeKey });
+      if (!mountedRef.current) return "";
       if (outcome.refused) {
-        pendingDedupeRef.current = null;
+        if (pendingDedupeRef.current?.key === dedupeKey) pendingDedupeRef.current = null;
         const code = outcome.error?.code || "claude_ml_context_excluded";
         const rid = outcome.receipt?.id || "unknown";
         setRefusalNotice(`Delivery refused (${code}) · scrubbed receipt ${rid}`);
@@ -437,12 +448,10 @@ export function useThreadMailbox(opts: {
       const sentId = typeof sent?.id === "string" ? sent.id.trim() : "";
       const sentTo = typeof sent?.to === "string" ? sent.to.trim() : "";
       if (!sentId || !sentTargetMatches(target, sentTo)) throw new Error("Invalid daemon send response");
-      pendingDedupeRef.current = null;
-      setSubject("");
-      setBody("");
-      setReplyTo("");
-      setRefsText("");
-      setCustomTo("");
+      if (pendingDedupeRef.current?.key === dedupeKey) pendingDedupeRef.current = null;
+      if (draftRevRef.current === submittedDraftRev) {
+        setSubject(""); setBody(""); setReplyTo(""); setRefsText(""); setCustomTo("");
+      }
       return `Sent ${sentId}`;
     });
   };
@@ -451,7 +460,6 @@ export function useThreadMailbox(opts: {
     () => [...recipientMap.values()].filter((entry) => isDeliverableAddress(entry.address)),
     [recipientMap],
   );
-  const clearDedupe = () => { pendingDedupeRef.current = null; };
 
   return {
     toFilterInput, includeRefusedInput, messages, inboxSummary, discardedNotice, hasMore,
@@ -459,26 +467,26 @@ export function useThreadMailbox(opts: {
     recipientSelect: effectiveRecipientSelect, customTo, kind, urgency, subject, body, bodyBytes, bodyOverCap,
     replyTo, refsText, mlToggle: displayMlToggle, effectiveMlTainted, claudeView,
     setToFilterInput, setIncludeRefusedInput,
-    setKind: (v: MessageKind) => { clearDedupe(); setKind(v); },
-    setUrgency: (v: MessageUrgency) => { clearDedupe(); setUrgency(v); },
-    setSubject: (v: string) => { clearDedupe(); setSubject(v); },
-    setBody: (v: string) => { clearDedupe(); setBody(v); },
+    setKind: (v: MessageKind) => { markDraftEdited(); setKind(v); },
+    setUrgency: (v: MessageUrgency) => { markDraftEdited(); setUrgency(v); },
+    setSubject: (v: string) => { markDraftEdited(); setSubject(v); },
+    setBody: (v: string) => { markDraftEdited(); setBody(v); },
     setReplyTo: (v: string) => {
-      clearDedupe();
+      markDraftEdited();
       setReplyTo(v);
       if (replyParentIsTainted(v, messageByIdRef.current)) setMlToggle(true);
     },
-    setRefsText: (v: string) => { clearDedupe(); setRefsText(v); },
+    setRefsText: (v: string) => { markDraftEdited(); setRefsText(v); },
     setMlToggle: (checked: boolean) => {
-      clearDedupe();
+      markDraftEdited();
       setMlToggle(checked);
       if (checked && recipientSelect) {
         const sel = recipientMapRef.current.get(recipientSelect);
         if (sel && isClaudeRecipient(sel)) setRecipientSelect("");
       }
     },
-    onRecipientSelectChange: (v: string) => { clearDedupe(); setRecipientSelect(v); if (v) setCustomTo(""); },
-    onCustomToChange: (v: string) => { clearDedupe(); setCustomTo(v); if (v.trim()) setRecipientSelect(""); },
+    onRecipientSelectChange: (v: string) => { markDraftEdited(); setRecipientSelect(v); if (v) setCustomTo(""); },
+    onCustomToChange: (v: string) => { markDraftEdited(); setCustomTo(v); if (v.trim()) setRecipientSelect(""); },
     onRefresh: () => void runAction(() => verifyAndLoad("refresh")),
     onLoadNext: () => void runAction(() => verifyAndLoad("next")),
     handleApplyFilter, handleAck, handleReplyClick, handleSend,

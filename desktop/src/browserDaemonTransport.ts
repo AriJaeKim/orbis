@@ -176,21 +176,53 @@ export function isBrowserDaemonActive(): boolean {
   return isBrowserHostedOrigin() && probeCache !== null && probeCache.reachable;
 }
 
+interface TimedFetch {
+  response: Response;
+  isTimedOut: () => boolean;
+  onTimeout: (cb: () => void) => void;
+  remainingMs: () => number;
+  cleanup: () => void;
+}
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
   timeoutMs: number,
-): Promise<Response> {
+  keepTimeoutForBody = false,
+): Promise<TimedFetch> {
   const controller = typeof AbortController === "function" ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  const deadlineMs = Date.now() + timeoutMs;
+  let timedOut = false;
+  let timeoutListener: (() => void) | null = null;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller?.abort();
+    timeoutListener?.();
+  }, timeoutMs);
+  const cleanup = () => {
+    timeoutListener = null;
+    clearTimeout(timer);
+  };
   try {
-    return await fetch(url, {
+    const response = await fetch(url, {
       ...init,
       credentials: "same-origin",
       ...(controller ? { signal: controller.signal } : {}),
     });
-  } finally {
-    if (timer !== null) clearTimeout(timer);
+    if (!keepTimeoutForBody) cleanup();
+    return {
+      response,
+      isTimedOut: () => timedOut,
+      onTimeout: (cb: () => void) => {
+        timeoutListener = cb;
+        if (timedOut) cb();
+      },
+      remainingMs: () => Math.max(1, deadlineMs - Date.now()),
+      cleanup,
+    };
+  } catch (error) {
+    cleanup();
+    throw error;
   }
 }
 
@@ -201,6 +233,7 @@ interface BrowserJsonRequestOptions {
   timeoutMs?: number;
   requireSchemaVersion?: boolean;
   allowAuthRefresh?: boolean;
+  onResponse?: (response: Response, parsed: unknown) => JsonObject | undefined;
 }
 
 /**
@@ -208,7 +241,7 @@ interface BrowserJsonRequestOptions {
  * On HTTP 401, refreshes the session cookie via `GET /` (`credentials: "same-origin"`)
  * and retries at most `BROWSER_AUTH_REFRESH_MAX_RETRIES` (1) time.
  */
-async function authenticatedRequest(options: BrowserJsonRequestOptions, media = false): Promise<Response> {
+async function authenticatedRequest(options: BrowserJsonRequestOptions, media = false): Promise<TimedFetch> {
   const {
     method,
     path,
@@ -235,11 +268,11 @@ async function authenticatedRequest(options: BrowserJsonRequestOptions, media = 
   }
 
   const maxAttempts = allowAuthRefresh ? BROWSER_AUTH_REFRESH_MAX_RETRIES + 1 : 1;
-  let response: Response | null = null;
+  let active: TimedFetch | null = null;
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
-      response = await fetchWithTimeout(
+      active = await fetchWithTimeout(
         path,
         {
           method,
@@ -248,13 +281,16 @@ async function authenticatedRequest(options: BrowserJsonRequestOptions, media = 
           ...(serializedBody !== undefined ? { body: serializedBody } : {}),
         },
         timeoutMs,
+        true,
       );
     } catch {
       const nextAction: DaemonNextAction = method === "POST" ? "verify_outcome" : "check_status";
       throw makeClientError("unreachable", nextAction, "The Fleet Watch daemon did not answer in time.");
     }
 
-    if (response.status === HTTP_STATUS_UNAUTHORIZED && attempt < maxAttempts - 1) {
+    if (active.response.status === HTTP_STATUS_UNAUTHORIZED && attempt < maxAttempts - 1) {
+      active.cleanup();
+      void active.response.body?.cancel().catch(() => {});
       try {
         await fetchWithTimeout(
           ROUTE_COOKIE_REFRESH,
@@ -270,34 +306,58 @@ async function authenticatedRequest(options: BrowserJsonRequestOptions, media = 
     break;
   }
 
-  if (response === null) {
+  if (active === null) {
     throw makeClientError("unreachable", "check_status", "The Fleet Watch daemon did not answer.");
   }
 
-  if (response.status === HTTP_STATUS_UNAUTHORIZED) {
+  if (active.response.status === HTTP_STATUS_UNAUTHORIZED) {
+    active.cleanup();
+    void active.response.body?.cancel().catch(() => {});
     throw makeClientError("unauthorized", "configure", "The Fleet Watch daemon refused this session.", undefined, HTTP_STATUS_UNAUTHORIZED);
   }
-  return response;
+  return active;
 }
 
 export async function browserDaemonFetchJson(options: BrowserJsonRequestOptions): Promise<JsonObject> {
-  const { requireSchemaVersion = true } = options;
-  const response = await authenticatedRequest(options);
-  return validateDaemonJson(response, await readDaemonJson(response), requireSchemaVersion);
+  const { requireSchemaVersion = true, onResponse } = options;
+  const active = await authenticatedRequest(options);
+  const nextAction: DaemonNextAction = options.method === "POST" ? "verify_outcome" : "check_status";
+  const parsed = await readDaemonJson(active, nextAction);
+  const custom = onResponse?.(active.response, parsed);
+  if (custom !== undefined) return custom;
+  return validateDaemonJson(active.response, parsed, requireSchemaVersion);
 }
 
 async function readDaemonJson(
-  response: Response,
+  active: TimedFetch,
+  nextAction: DaemonNextAction = "check_status",
   readJson?: (response: Response, timeoutMs: number) => Promise<unknown>,
 ): Promise<unknown> {
+  const { response } = active;
   try {
-    return readJson ? await readJson(response, BROWSER_FETCH_TIMEOUT_MS) : await response.json();
+    if (readJson) {
+      return await readJson(response, active.remainingMs());
+    }
+    const bodyPromise = response.json();
+    void bodyPromise.catch(() => {});
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      active.onTimeout(() => {
+        void response.body?.cancel().catch(() => {});
+        reject(makeClientError("unreachable", nextAction, "The Fleet Watch daemon did not answer in time."));
+      });
+    });
+    return await Promise.race([bodyPromise, timeoutPromise]);
   } catch (error) {
+    if (active.isTimedOut()) {
+      throw makeClientError("unreachable", nextAction, "The Fleet Watch daemon did not answer in time.");
+    }
     if (readJson && isObj(error) && (error.code === "response_too_large" || error.code === "unreachable")) throw error;
     if (!response.ok) {
       throw makeClientError("http_error", "check_status", `The Fleet Watch daemon reported HTTP ${response.status}.`, undefined, response.status);
     }
     throw makeClientError("malformed_response", "check_status", "The Fleet Watch daemon returned unreadable data.");
+  } finally {
+    active.cleanup();
   }
 }
 
@@ -507,8 +567,8 @@ export async function browserListThreadSummaries(cursor?: string): Promise<Daemo
   const base = V1_ROUTES.getThreads + "?view=summary";
   const suffix = cursor === undefined ? "" : "&cursor=" + cursor;
   const request = async (path: string) => {
-    const response = await authenticatedRequest({ method: "GET", path });
-    return { response, body: await readDaemonJson(response, readSummaryJson) };
+    const active = await authenticatedRequest({ method: "GET", path });
+    return { response: active.response, body: await readDaemonJson(active, "check_status", readSummaryJson) };
   };
   let { response, body } = await request(base + "&include_children=1" + suffix);
   // Older daemons reject the option. Retry only this page, keeping its snapshot cursor.
@@ -766,11 +826,15 @@ export async function browserSendWebPrompt(payload: WebPromptRequest): Promise<J
 }
 
 export async function browserReadImage(source: DaemonImageSource): Promise<string> {
-  const response = await authenticatedRequest({ method: "GET", path: imageRequestPath(source) }, true);
-  if (!response.ok) {
-    throw makeClientError("http_error", "check_status", `The Fleet Watch daemon reported HTTP ${response.status}.`);
+  const active = await authenticatedRequest({ method: "GET", path: imageRequestPath(source) }, true);
+  try {
+    if (!active.response.ok) {
+      throw makeClientError("http_error", "check_status", `The Fleet Watch daemon reported HTTP ${active.response.status}.`);
+    }
+    return await readRasterResponse(active.response, active.remainingMs());
+  } finally {
+    active.cleanup();
   }
-  return readRasterResponse(response, BROWSER_FETCH_TIMEOUT_MS);
 }
 
 /** Save a base64 `data_url` and return an `upload_id` for the prompt. */
@@ -894,38 +958,45 @@ export type BrowserSendMailboxOutcome =
       data: SendMessageResponse;
     };
 
-/** `POST /v1/messages` -> sends a mailbox message, returning a scrubbed receipt on 409 claude_ml_context_excluded. */
+/** Sends a mailbox message, returning a scrubbed receipt on 409 claude_ml_context_excluded. */
 export async function browserSendMailboxMessage(
   payload: SendMessageRequest,
 ): Promise<BrowserSendMailboxOutcome> {
-  const response = await authenticatedRequest({
+  let status = 200;
+  let refused: BrowserSendMailboxOutcome | null = null;
+  const obj = await browserDaemonFetchJson({
     method: "POST",
     path: V1_ROUTES.postMessages,
     body: payload,
+    requireSchemaVersion: true,
+    onResponse: (response, parsed) => {
+      status = response.status;
+      if (
+        response.status === 409
+        && isObj(parsed)
+        && parsed.schema_version === DAEMON_API_SCHEMA_VERSION
+        && isObj(parsed.error)
+        && parsed.error.code === "claude_ml_context_excluded"
+        && isObj(parsed.receipt)
+      ) {
+        refused = {
+          refused: true,
+          status: 409,
+          error: { code: "claude_ml_context_excluded" },
+          receipt: parsed.receipt as unknown as MessageEnvelope,
+        };
+        return {};
+      }
+      return undefined;
+    },
   });
-  const parsed = await readDaemonJson(response);
-  if (
-    response.status === 409
-    && isObj(parsed)
-    && parsed.schema_version === DAEMON_API_SCHEMA_VERSION
-    && isObj(parsed.error)
-    && parsed.error.code === "claude_ml_context_excluded"
-    && isObj(parsed.receipt)
-  ) {
-    return {
-      refused: true,
-      status: 409,
-      error: { code: "claude_ml_context_excluded" },
-      receipt: parsed.receipt as unknown as MessageEnvelope,
-    };
-  }
-  const obj = validateDaemonJson(response, parsed, true);
+  if (refused) return refused;
   if (!isObj(obj.message)) {
     throw makeClientError("malformed_response", "verify_outcome", "Malformed mailbox send payload.");
   }
   return {
     refused: false,
-    status: response.status,
+    status,
     data: obj as unknown as SendMessageResponse,
   };
 }

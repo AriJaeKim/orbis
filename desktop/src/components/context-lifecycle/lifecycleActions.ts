@@ -1,7 +1,7 @@
 import type { ThreadLifecycleEvaluation } from "../../generated/v1-lifecycle";
-import type { ThreadBookmarkResponse, ThreadBookmarkSaveResponse } from "../../generated/v1-threads";
+import type { BookmarkRestoreBundle, ThreadBookmarkResponse, ThreadBookmarkSaveResponse } from "../../generated/v1-threads";
 import type { OverridePatch, ThreadHealthResponse, ThreadProfileResponse } from "../../generated/v1-work";
-import { decodeTrigger, encodeTrigger, splitList } from "./lifecycleClient";
+import { decodeTrigger, encodeTrigger, runtimeBookmarkSha, splitList, validBookmarkResponse } from "./lifecycleClient";
 import { BOOL_FIELDS, NUM_FIELDS, type EvalDraft, type ProfileDraft } from "./ContextLifecycleSections";
 
 export const fmtPct = (v: number | null | undefined) => (v == null ? "—" : `${v}%`);
@@ -133,4 +133,33 @@ export function buildBookmarkPayload(summary: string, goals: string, nextStep: s
     active_goals: splitList(goals),
     next_step: nextStep.trim() || null,
   };
+}
+
+export function hasRuntimeBookmarkGone(sawRuntimeSha: boolean, obj: unknown): boolean {
+  return Boolean(sawRuntimeSha && obj && typeof obj === "object" && "runtime" in obj && !runtimeBookmarkSha(obj));
+}
+
+export function validSavedBookmark(
+  saved: ThreadBookmarkSaveResponse | null | undefined,
+  targetKey: string,
+): saved is ThreadBookmarkSaveResponse {
+  return Boolean(saved && validBookmarkResponse(saved, targetKey) && saved.bookmark && saved.content_sha256?.trim());
+}
+
+export function validRestoreBundle(
+  bundle: BookmarkRestoreBundle | null | undefined,
+  targetKey: string,
+  expectedSha: string,
+): bundle is BookmarkRestoreBundle {
+  const nextSha = bundle?.content_sha256;
+  return Boolean(
+    bundle
+    && validBookmarkResponse(bundle, targetKey)
+    && bundle.bookmark
+    && typeof nextSha === "string"
+    && nextSha.trim()
+    && (!expectedSha || nextSha === expectedSha)
+    && typeof bundle.restore_prompt === "string"
+    && bundle.restore_prompt.trim(),
+  );
 }

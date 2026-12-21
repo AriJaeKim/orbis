@@ -493,4 +493,104 @@ describe("ThreadMailboxPanel", () => {
     await waitFor(() => expect(sentDedupeKeys).toHaveLength(5));
     expect(sentDedupeKeys[4]).not.toBe(sentDedupeKeys[3]);
   });
+
+  it("preserves composer edits made while a send is in flight and rotates dedupe_key", async () => {
+    type SendResult = Awaited<ReturnType<MailboxClient["sendMessage"]>>;
+    let resolveFirst!: (val: SendResult) => void;
+    const sentKeys: Array<string | null | undefined> = [];
+    let sendCalls = 0;
+    const client = makeClient({
+      sendMessage: vi.fn((req) => {
+        sendCalls++;
+        sentKeys.push(req.dedupe_key);
+        if (sendCalls === 1) {
+          return new Promise<SendResult>((res) => { resolveFirst = res; });
+        }
+        return Promise.resolve({
+          refused: false as const,
+          status: 201,
+          data: {
+            schema_version: 1,
+            deduplicated: false,
+            message: makeMsg({ id: "msg_sent_2", seq: 3, to: req.to, subject: req.subject, body: req.body }),
+          },
+        });
+      }),
+    });
+
+    render(<ThreadMailboxPanel client={client} activeThreadId="main-console" />);
+    await waitFor(() => expect(screen.getByTestId("msg-payload-msg_1")).toBeTruthy());
+
+    const select = document.querySelector('select[name="recipient_select"]') as HTMLSelectElement;
+    const subjectInput = document.querySelector('input[name="subject"]') as HTMLInputElement;
+    const bodyInput = document.querySelector('textarea[name="body"]') as HTMLTextAreaElement;
+    const refsInput = document.querySelector('input[name="refs"]') as HTMLInputElement;
+    const sendBtn = screen.getByRole("button", { name: "Send message" });
+
+    fireEvent.change(select, { target: { value: "t3:t3-neon" } });
+    fireEvent.change(subjectInput, { target: { value: "First subject" } });
+    fireEvent.change(bodyInput, { target: { value: "First body" } });
+    fireEvent.change(refsInput, { target: { value: "ref-1" } });
+    fireEvent.click(sendBtn);
+    await waitFor(() => expect(sendCalls).toBe(1));
+
+    // Edit draft while first send is still in flight.
+    fireEvent.change(subjectInput, { target: { value: "Next subject" } });
+    fireEvent.change(bodyInput, { target: { value: "Next body" } });
+    fireEvent.change(refsInput, { target: { value: "ref-2" } });
+
+    resolveFirst({
+      refused: false,
+      status: 201,
+      data: {
+        schema_version: 1,
+        deduplicated: false,
+        message: makeMsg({ id: "msg_sent_1", seq: 2, to: "t3:t3-neon", subject: "First subject", body: "First body" }),
+      },
+    });
+    await waitFor(() => expect(screen.getByTestId("mailbox-status").textContent).toBe("Sent msg_sent_1"));
+
+    // In-flight edits must survive first send completion.
+    expect(subjectInput.value).toBe("Next subject");
+    expect(bodyInput.value).toBe("Next body");
+    expect(refsInput.value).toBe("ref-2");
+
+    // Sending the edited draft uses a rotated dedupe_key and clears once confirmed without further edits.
+    fireEvent.click(sendBtn);
+    await waitFor(() => expect(screen.getByTestId("mailbox-status").textContent).toBe("Sent msg_sent_2"));
+    expect(sentKeys).toHaveLength(2);
+    expect(sentKeys[1]).not.toBe(sentKeys[0]);
+    expect(subjectInput.value).toBe("");
+    expect(bodyInput.value).toBe("");
+    expect(refsInput.value).toBe("");
+  });
+
+  it("suppresses stale handleAck rejection status after switching threads", async () => {
+    let rejectAck!: (err: unknown) => void;
+    const dirWithTwoSafe = makeDir({
+      threadsRes: {
+        has_more: false,
+        next_cursor: null,
+        threads: [
+          { id: "main-console", title: "Main", provider: "codex", model: "gpt-6.3-astra" },
+          { id: "astra-b", title: "Astra B", provider: "codex", model: "gpt-6.3-astra" },
+        ],
+      },
+    });
+    const client = makeClient({
+      loadDirectorySources: vi.fn(async () => dirWithTwoSafe),
+      ackMessage: vi.fn(() => new Promise<AckMessageResponse>((_, rej) => { rejectAck = rej; })),
+    });
+
+    const { rerender } = render(<ThreadMailboxPanel client={client} activeThreadId="main-console" />);
+    await waitFor(() => expect(screen.getByTestId("msg-payload-msg_1")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "Acknowledge" }));
+    rerender(<ThreadMailboxPanel client={client} activeThreadId="astra-b" />);
+    await waitFor(() => expect(screen.getByTestId("mailbox-status").textContent).toBe("1 messages loaded"));
+
+    rejectAck(new Error("stale ack 503"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByTestId("mailbox-status").textContent).toBe("1 messages loaded");
+  });
 });

@@ -15,7 +15,9 @@ import { autoTaskRoutingClient } from "./components/auto-task-routing/autoTaskRo
 import { api, OFFLINE } from "./api";
 import {
   BROWSER_AUTH_REFRESH_MAX_RETRIES,
+  BROWSER_FETCH_TIMEOUT_MS,
   browserCreateSchedule,
+  browserDaemonFetchJson,
   browserDeleteSchedule,
   browserGetDashboardSnapshot,
   browserGetHealth,
@@ -528,5 +530,56 @@ describe("browserDaemonTransport", () => {
       http_status: 403,
       message: "The Fleet Watch daemon reported HTTP 403.",
     });
+  });
+
+  it("enforces bounded timeout and aborts when a response body stalls after headers resolve", async () => {
+    vi.useFakeTimers();
+    try {
+      const signals: Array<AbortSignal | null | undefined> = [];
+      const stalledResponse = () =>
+        new Response(new ReadableStream({ start() {} }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+
+      fetchMock.mockImplementationOnce(async (_url, init) => {
+        signals.push(init?.signal);
+        return stalledResponse();
+      });
+
+      const sendPromise = browserSendMailboxMessage({
+        to: "orbis:main-console",
+        kind: "note",
+        urgency: "queue",
+        subject: "Stalled",
+        body: "Body",
+        dedupe_key: "mb-stalled-1",
+      });
+      const sendCheck = expect(sendPromise).rejects.toMatchObject({
+        code: "unreachable",
+        next_action: "verify_outcome",
+      });
+      await vi.advanceTimersByTimeAsync(BROWSER_FETCH_TIMEOUT_MS);
+      await sendCheck;
+      expect(signals[0]?.aborted).toBe(true);
+
+      fetchMock.mockImplementationOnce(async (_url, init) => {
+        signals.push(init?.signal);
+        return stalledResponse();
+      });
+      const getPromise = browserDaemonFetchJson({
+        method: "GET",
+        path: ROUTE_THREADS,
+      });
+      const getCheck = expect(getPromise).rejects.toMatchObject({
+        code: "unreachable",
+        next_action: "check_status",
+      });
+      await vi.advanceTimersByTimeAsync(BROWSER_FETCH_TIMEOUT_MS);
+      await getCheck;
+      expect(signals[1]?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -495,4 +495,134 @@ describe("ContextLifecyclePanel", () => {
     await waitFor(() => expect(screen.getByTestId("lifecycle-status").textContent).toContain("Loaded lifecycle state for orbis:thread-b"));
     expect(refreshBtn.disabled).toBe(false);
   });
+
+  it("suppresses superseded status from nested reloads in reset, clear, restore, and save bookmark", async () => {
+    // 1. Superseded Reset overrides nested reload.
+    let resetReloadResolve!: (v: ThreadProfileResponse) => void;
+    let aCalls = 0;
+    const resetClient = makeClient({
+      getProfile: vi.fn((k) => {
+        if (k === "orbis:thread-a") {
+          aCalls++;
+          if (aCalls === 1) {
+            return Promise.reject({ code: "http_error", daemon_code: "invalid_effective_policy", http_status: 409, message: "bad" });
+          }
+          return new Promise<ThreadProfileResponse>((res) => { resetReloadResolve = res; });
+        }
+        return Promise.resolve(makeProfile(k));
+      }),
+    });
+    const view1 = render(<ContextLifecyclePanel client={resetClient} activeThreadId="thread-a" />);
+    await waitFor(() => expect(screen.getByTestId("lifecycle-profile-error").textContent).toContain("409"));
+    fireEvent.click(screen.getByRole("button", { name: "Reset overrides" }));
+    await waitFor(() => expect(aCalls).toBe(2));
+
+    view1.rerender(<ContextLifecyclePanel client={resetClient} activeThreadId="thread-b" />);
+    await waitFor(() => expect(screen.getByTestId("lifecycle-status").textContent).toBe("Loaded lifecycle state for orbis:thread-b"));
+    resetReloadResolve(makeProfile("orbis:thread-a"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByTestId("lifecycle-status").textContent).toBe("Loaded lifecycle state for orbis:thread-b");
+    cleanup();
+
+    // 2. Superseded Clear nested reload.
+    let clearReloadResolve!: (v: ThreadProfileResponse) => void;
+    let clearACalls = 0;
+    const clearClient = makeClient({
+      getProfile: vi.fn((k) => {
+        if (k === "orbis:thread-a") {
+          clearACalls++;
+          if (clearACalls === 2) {
+            return new Promise<ThreadProfileResponse>((res) => { clearReloadResolve = res; });
+          }
+        }
+        return Promise.resolve(makeProfile(k));
+      }),
+    });
+    const view2 = render(<ContextLifecyclePanel client={clearClient} activeThreadId="thread-a" confirmAction={() => true} />);
+    await waitFor(() => expect(screen.getByTestId("lifecycle-status").textContent).toContain("orbis:thread-a"));
+    fireEvent.change(document.querySelector('textarea[name="clear_handoff"]')!, { target: { value: "Handoff" } });
+    fireEvent.click(screen.getByRole("button", { name: "Clear native thread" }));
+    await waitFor(() => expect(clearACalls).toBe(2));
+
+    view2.rerender(<ContextLifecyclePanel client={clearClient} activeThreadId="thread-b" confirmAction={() => true} />);
+    await waitFor(() => expect(screen.getByTestId("lifecycle-status").textContent).toBe("Loaded lifecycle state for orbis:thread-b"));
+    clearReloadResolve(makeProfile("orbis:thread-a"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByTestId("lifecycle-status").textContent).toBe("Loaded lifecycle state for orbis:thread-b");
+    cleanup();
+
+    // 3. Superseded Restore nested reload (bookmark changed mid-restore).
+    const shaA = "sha-bm-1234567890";
+    let restoreReloadResolve!: (v: ThreadProfileResponse) => void;
+    let restoreACalls = 0;
+    let restoreHealthCalls = 0;
+    const restoreClient = makeClient({
+      getProfile: vi.fn((k) => {
+        if (k === "orbis:thread-a") {
+          restoreACalls++;
+          if (restoreACalls === 2) {
+            return new Promise<ThreadProfileResponse>((res) => { restoreReloadResolve = res; });
+          }
+        }
+        return Promise.resolve(makeProfile(k));
+      }),
+      getBookmark: vi.fn(async (k) => makeBookmark(k, k === "orbis:thread-a" ? shaA : null)),
+      getHealth: vi.fn(async (k) => {
+        if (k === "orbis:thread-a") {
+          restoreHealthCalls++;
+          if (restoreHealthCalls === 2) {
+            return makeHealth(k, {
+              runtime: {
+                hysteresis_armed: true,
+                token_source: "reported",
+                observed_context_pct: 50,
+                prior_compactions: 1,
+                generation: 3,
+                last_clear_blocked_reason: null,
+                last_bookmark_sha: "sha-drifted-9999",
+              },
+            });
+          }
+        }
+        return makeHealth(k);
+      }),
+    });
+    const view3 = render(<ContextLifecyclePanel client={restoreClient} activeThreadId="thread-a" />);
+    await waitFor(() => expect(screen.getByTestId("lifecycle-bookmark-info").textContent).toContain("Needs restore"));
+    fireEvent.click(screen.getByRole("button", { name: "Restore bookmark" }));
+    await waitFor(() => expect(restoreACalls).toBe(2));
+
+    view3.rerender(<ContextLifecyclePanel client={restoreClient} activeThreadId="thread-b" />);
+    await waitFor(() => expect(screen.getByTestId("lifecycle-status").textContent).toBe("Loaded lifecycle state for orbis:thread-b"));
+    restoreReloadResolve(makeProfile("orbis:thread-a"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByTestId("lifecycle-status").textContent).toBe("Loaded lifecycle state for orbis:thread-b");
+    cleanup();
+
+    // 4. Superseded Save bookmark health refresh.
+    let saveHealthResolve!: (v: ThreadHealthResponse) => void;
+    let saveHealthCalls = 0;
+    const saveClient = makeClient({
+      getHealth: vi.fn((k) => {
+        if (k === "orbis:thread-a") {
+          saveHealthCalls++;
+          if (saveHealthCalls === 2) {
+            return new Promise<ThreadHealthResponse>((res) => { saveHealthResolve = res; });
+          }
+        }
+        return Promise.resolve(makeHealth(k));
+      }),
+    });
+    const view4 = render(<ContextLifecyclePanel client={saveClient} activeThreadId="thread-a" />);
+    await waitFor(() => expect(screen.getByTestId("lifecycle-status").textContent).toContain("orbis:thread-a"));
+    fireEvent.change(document.querySelector('textarea[name="bookmark_summary"]')!, { target: { value: "Checkpoint" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save bookmark" }));
+    await waitFor(() => expect(saveHealthCalls).toBe(2));
+
+    view4.rerender(<ContextLifecyclePanel client={saveClient} activeThreadId="thread-b" />);
+    await waitFor(() => expect(screen.getByTestId("lifecycle-status").textContent).toBe("Loaded lifecycle state for orbis:thread-b"));
+    saveHealthResolve(makeHealth("orbis:thread-a"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByTestId("lifecycle-status").textContent).toBe("Loaded lifecycle state for orbis:thread-b");
+  });
 });
