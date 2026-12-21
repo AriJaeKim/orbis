@@ -51,6 +51,8 @@ struct DrainState {
     last_check: Option<Instant>,
     in_flight: HashSet<String>,
     backoff: HashMap<String, BackoffState>,
+    last_claimed_seq: u64,
+    last_claimed: HashMap<String, u64>,
 }
 
 /// RAII token that clears `thread_id` from `in_flight` even if a worker panics or exits early.
@@ -121,6 +123,11 @@ impl AccountWatchDrainer {
         self.try_claim_at_matching(inbox, now, respect_interval, |_| true)
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_state_unlocked(&self) -> bool {
+        self.state.try_lock().is_ok()
+    }
+
     pub(crate) fn try_claim_at_matching(
         self: &Arc<Self>,
         inbox: &WakeInbox,
@@ -142,9 +149,16 @@ impl AccountWatchDrainer {
             }
             state.last_check = Some(now);
         }
-        // Query WakeInbox without holding the drainer mutex so locks never nest.
+        // Query WakeInbox and evaluate caller eligibility (which may lock `held_prompts`)
+        // BEFORE acquiring `self.state`, keeping `drainer.state` a strict leaf lock so no
+        // lock-order cycle can form with `held_prompts` or `ThreadStore`.
         let pending = inbox.pending_account_watch_threads();
-        let active_threads: HashSet<&str> = pending.iter().map(|t| t.thread_id.as_str()).collect();
+        let active_threads: HashSet<String> =
+            pending.iter().map(|t| t.thread_id.clone()).collect();
+        let candidates: Vec<PendingAccountThread> = pending
+            .into_iter()
+            .filter(|entry| eligible(&entry.thread_id))
+            .collect();
         let mut state = self
             .state
             .lock()
@@ -152,14 +166,32 @@ impl AccountWatchDrainer {
         state
             .backoff
             .retain(|tid, _| active_threads.contains(tid.as_str()));
-        let chosen = pending.into_iter().find(|entry| {
-            !state.in_flight.contains(&entry.thread_id)
-                && state
-                    .backoff
-                    .get(&entry.thread_id)
-                    .is_none_or(|b| b.next_attempt <= now)
-                && eligible(&entry.thread_id)
-        })?;
+        state
+            .last_claimed
+            .retain(|tid, _| active_threads.contains(tid.as_str()));
+        // Select least-recently-claimed eligible thread (breaking ties by oldest pending
+        // sequence, then thread ID) so multiple continuously busy older threads cannot
+        // oscillate and starve an idle thread behind them.
+        let chosen = candidates
+            .into_iter()
+            .filter(|entry| {
+                !state.in_flight.contains(&entry.thread_id)
+                    && state
+                        .backoff
+                        .get(&entry.thread_id)
+                        .is_none_or(|b| b.next_attempt <= now)
+            })
+            .min_by(|a, b| {
+                let rank_a = state.last_claimed.get(&a.thread_id).copied().unwrap_or(0);
+                let rank_b = state.last_claimed.get(&b.thread_id).copied().unwrap_or(0);
+                rank_a
+                    .cmp(&rank_b)
+                    .then_with(|| a.first_sequence.cmp(&b.first_sequence))
+                    .then_with(|| a.thread_id.cmp(&b.thread_id))
+            })?;
+        state.last_claimed_seq = state.last_claimed_seq.saturating_add(1);
+        let claim_seq = state.last_claimed_seq;
+        state.last_claimed.insert(chosen.thread_id.clone(), claim_seq);
         state.in_flight.insert(chosen.thread_id.clone());
         let guard = InFlightGuard {
             drainer: Arc::clone(self),
@@ -250,24 +282,24 @@ impl AccountWatchDrainer {
         }
         // Reconcile the crash window between durable assistant reply persistence and
         // `account-wake-events.json` acknowledgement before dispatching any turn.
-        let recorded_wakes = {
-            let Ok(guard) = store.lock() else {
+        // Release the `ThreadStore` guard strictly BEFORE acquiring `self.state` for
+        // backoff recording (acyclic lock order: `drainer.state` is always a leaf lock).
+        let thread_read = store
+            .lock()
+            .map_err(|_| (503_u16, "threads_unavailable"))
+            .and_then(|guard| match guard.get_thread(thread_id) {
+                Ok(thread) => Ok(Some(persisted_applied_wake_sequences(&thread))),
+                Err(StoreError::NotFound(_)) => Ok(None),
+                Err(_) => Err((500_u16, "thread_read_failed")),
+            });
+        let recorded_wakes = match thread_read {
+            Ok(recorded) => recorded,
+            Err((status, code)) => {
                 self.record_backoff(thread_id, now_instant, TRANSIENT_BASE_BACKOFF_SECS, true);
                 return DrainOutcome::Failed {
-                    status: 503,
-                    code: "threads_unavailable".into(),
+                    status,
+                    code: code.into(),
                 };
-            };
-            match guard.get_thread(thread_id) {
-                Ok(thread) => Some(persisted_applied_wake_sequences(&thread)),
-                Err(StoreError::NotFound(_)) => None,
-                Err(_) => {
-                    self.record_backoff(thread_id, now_instant, TRANSIENT_BASE_BACKOFF_SECS, true);
-                    return DrainOutcome::Failed {
-                        status: 500,
-                        code: "thread_read_failed".into(),
-                    };
-                }
             }
         };
         if let Some(recorded) = recorded_wakes {

@@ -133,6 +133,7 @@ struct InboxState {
     mailbox_discarded_through: u64,
     mailbox_unavailable: bool,
     account_unavailable: bool,
+    pr_unavailable: bool,
     messages: VecDeque<mailbox::MessageEnvelope>,
     bot_loops: crate::wake_router::BotLoopGuard,
     batches: BTreeMap<(String, String), BatchGroup>,
@@ -263,7 +264,7 @@ pub struct WakeInbox {
 }
 
 mod account;
-pub(crate) use account::PendingAccountThread;
+pub(crate) use account::{PendingAccountThread, wake_queued_run};
 mod durable;
 pub mod mailbox;
 pub(crate) mod delivery_adapter;
@@ -508,19 +509,7 @@ impl WakeInbox {
             return;
         }
         if let Err(e) = self.update(&mut self.lock_state(), |state| {
-            for record in &mut state.events {
-                if sequences.contains(&record.event.sequence) {
-                    record.applied_to_prompt = true;
-                }
-            }
-            for msg in &mut state.messages {
-                // A prompt may contain only a truncated notice. Only an explicit
-                // mailbox acknowledgement completes delivery.
-                if sequences.contains(&msg.seq) && msg.state == MessageState::Queued {
-                    msg.state = MessageState::Delivered;
-                }
-            }
-            state.trim_history();
+            account::apply_prompt_ack(state, sequences);
         }) {
             eprintln!("completion acknowledgement persistence failed: {e}");
         }

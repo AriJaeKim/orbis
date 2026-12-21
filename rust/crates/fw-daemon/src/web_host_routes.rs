@@ -68,7 +68,7 @@ use crate::{
         validate_model,
     },
     toggles::{ToggleState, ToggleStore},
-    wake_inbox::{KIND_DELEGATE_COMPLETION, KIND_DELEGATE_COMPLETION_BATCH, WakeInbox},
+    wake_inbox::WakeInbox,
 };
 use chrono::{DateTime, Utc};
 use fw_core::{
@@ -172,7 +172,7 @@ pub const MAX_TRACE_ITEM_SNIPPET_CHARS: usize = 512;
 /// Maximum Unicode scalar values retained for item metadata fields (`source`, `kind`, `path_or_id`).
 pub const MAX_TRACE_ITEM_META_CHARS: usize = 160;
 /// Bound the amount of automatic event context added to any one prompt.
-const MAX_QUEUED_WAKE_NOTICES_PER_PROMPT: usize = 16;
+pub(crate) const MAX_QUEUED_WAKE_NOTICES_PER_PROMPT: usize = 16;
 const MAX_QUEUED_WAKE_NOTICE_BYTES: usize = 256;
 
 pub(crate) mod batch_wake_notice;
@@ -6519,13 +6519,13 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         );
         inbox.push(
             thread,
-            KIND_DELEGATE_COMPLETION,
+            crate::wake_inbox::KIND_DELEGATE_COMPLETION,
             json!({"marker": "child finished"}),
             later.to_rfc3339(),
         );
         inbox.push(
             "other-thread",
-            KIND_DELEGATE_COMPLETION,
+            crate::wake_inbox::KIND_DELEGATE_COMPLETION,
             json!({"marker": "other child"}),
             now.to_rfc3339(),
         );
@@ -6551,7 +6551,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         assert_eq!(first_page.events[0].kind, crate::wake_inbox::KIND_PR_UPDATE);
         assert!(first_page.has_more);
         let second_page = inbox.poll(Some(thread), first_page.next_since, 1);
-        assert_eq!(second_page.events[0].kind, KIND_DELEGATE_COMPLETION);
+        assert_eq!(second_page.events[0].kind, crate::wake_inbox::KIND_DELEGATE_COMPLETION);
         assert_eq!(inbox.pending_for_prompt("other-thread").len(), 1);
     }
 

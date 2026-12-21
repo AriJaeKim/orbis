@@ -510,3 +510,6 @@ fn loopback_server_tick_spawns_background_drain_and_marks_applied() {
 
 #[path = "drain_regressions.rs"]
 mod regressions;
+
+#[path = "drain_regressions_r2.rs"]
+mod regressions_r2;

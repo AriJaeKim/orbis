@@ -41,10 +41,10 @@ fn clip(mut text: String, limit: usize) -> String {
 }
 
 fn http_link(raw: &str) -> Option<String> {
-    let link = raw.trim();
-    if link.chars().any(char::is_control) {
+    if raw.chars().any(char::is_control) {
         return None;
     }
+    let link = raw.trim_matches(' ');
     let lower = link.to_ascii_lowercase();
     (lower.starts_with("https://") || lower.starts_with("http://"))
         .then(|| clip(link.to_owned(), MAX_LINK_BYTES))

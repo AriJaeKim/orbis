@@ -409,20 +409,12 @@ impl PromptSteerQueue {
                 requested_at_ms: requested_at_ms(&steer.created_at),
                 lane: Lane::UserFollowUp,
             })
-            .chain(wakes.iter().enumerate().map(|(position, wake)| QueuedRun {
-                id: wake.sequence.to_string(),
-                ordinal: position as u64,
-                queue_position: None,
-                requested_at_ms: requested_at_ms(&wake.emitted_at),
-                lane: if matches!(
-                    wake.kind.as_str(),
-                    KIND_DELEGATE_COMPLETION | KIND_DELEGATE_COMPLETION_BATCH
-                ) {
-                    Lane::DelegatedCompletion
-                } else {
-                    Lane::Wake
-                },
-            }))
+            .chain(
+                wakes
+                    .iter()
+                    .enumerate()
+                    .map(|(position, wake)| crate::wake_inbox::wake_queued_run(position, wake)),
+            )
             .collect();
         if runs.is_empty() {
             return Ok((reservation, std::collections::HashSet::new()));

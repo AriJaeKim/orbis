@@ -135,17 +135,11 @@ pub(super) fn respond_api_prompt_inner<'a>(
         {
             let recorded = persisted_applied_wake_sequences(&thread);
             drop(guard);
-            if !recorded.is_empty() {
-                let pending: std::collections::HashSet<u64> = cfg
-                    .prompt_wake_inbox
-                    .pending_for_target(tid, "", None)
-                    .into_iter()
-                    .map(|ev| ev.sequence)
-                    .filter(|seq| recorded.contains(seq))
-                    .collect();
-                if !pending.is_empty() {
-                    cfg.prompt_wake_inbox.mark_applied_to_prompt(&pending);
-                }
+            if let Err((status, code)) = cfg
+                .prompt_wake_inbox
+                .reconcile_applied_wakes(tid, &recorded)
+            {
+                return error(status, code);
             }
         }
         if req.touches_ml != Some(true)
