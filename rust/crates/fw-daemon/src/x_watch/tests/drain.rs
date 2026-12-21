@@ -335,18 +335,22 @@ fn drain_failure_preserves_pending_events_backs_off_and_retries_cleanly() {
         "dextune", "second".into(), "new item", "https://x.com/dextune/status/2".into(),
     )]);
     let ctx = healthy_context(&store, &reopened, exec.clone());
-    // A fresh drainer must find the recorded wake after restart, even on
-    // another failed attempt, then retry delivery without another append.
+    // The expanded batch gets its own message. Its identical retry reuses it.
     let drainer = AccountWatchDrainer::new();
     let t0 = t0 + Duration::from_secs(301);
     let failed = drainer.drain_thread_sync(DEFAULT_TARGET_THREAD, &store, &reopened, &ctx, t0);
     assert!(matches!(failed, DrainOutcome::Failed { status: 502, .. }));
     let thread = store.lock().unwrap().get_thread(DEFAULT_TARGET_THREAD).unwrap();
-    assert_eq!(thread.messages.iter().filter(|m| m.role == "user").count(), 1);
     let calls = exec.calls();
+    let users: Vec<_> = thread.messages.iter().filter(|m| m.role == "user").collect();
+    assert_eq!(users.len(), 2);
+    // Queued updates and workspace context are appended only for the executor.
+    for (user, call) in users.iter().zip(&calls) {
+        assert_eq!(user.content, call.prompt.split_once("\n\n[Queued thread updates]").unwrap().0);
+    }
     assert!(calls[0].prompt.contains("1..=1"));
     assert!(calls[1].prompt.contains("1..=2"));
-    assert!(!calls[1].history.iter().any(|m| m.content.contains("[Account watch wake]")));
+    assert!(calls[1].history.iter().any(|m| m.content == users[0].content));
     let (retry_claimed, _guard) = drainer
         .try_claim_at(&reopened, t0 + Duration::from_secs(31), false)
         .expect("eligible after backoff");
@@ -360,7 +364,10 @@ fn drain_failure_preserves_pending_events_backs_off_and_retries_cleanly() {
     assert_eq!(ok, DrainOutcome::Delivered { remaining: 0 });
     let thread = store.lock().unwrap().get_thread(DEFAULT_TARGET_THREAD).unwrap();
     assert_eq!(thread.messages.iter().filter(|m| m.role == "user"
-        && m.content.starts_with("[Account watch wake]")).count(), 1);
+        && m.content.starts_with("[Account watch wake]")).count(), 2);
+    let calls = exec.calls();
+    assert_eq!(calls[2].prompt, calls[1].prompt);
+    assert!(!calls[2].history.iter().any(|m| m.content == users[1].content));
     assert!(
         WakeInbox::open(tmp.path())
             .unwrap()

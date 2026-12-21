@@ -154,7 +154,8 @@ pub(super) fn respond_api_prompt_inner<'a>(
     }
     context_task.touches_ml = req.touches_ml;
     let is_auto = req.provider.as_deref().map(str::trim).is_none_or(|p| p.is_empty() || p.eq_ignore_ascii_case("auto"));
-    turn.interactive_pin = recording.is_some() && !is_auto && !turn.account_watch && recovery.is_none()
+    turn.interactive_pin = config.is_some_and(|cfg| cfg.interactive_browser) && !admission.route_overridden
+        && recording.is_some() && !is_auto && !turn.account_watch && recovery.is_none()
         && !config.is_some_and(|cfg| cfg.scheduled_turn || cfg.schedule_auto);
     let target = req.provider.as_deref().and_then(|p| crate::threads::project_assignment::canonical(p).ok());
     let select_project_provider = |ids: &[String], requested: Option<&str>, ml: bool| {
@@ -217,7 +218,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
             req.model = None;
             req.resolved_model = None;
         }
-        if ml && (is_auto || target.as_ref() != Some(&provider)) {
+        if ml && (is_auto || admission.route_overridden || target.as_ref() != Some(&provider)) {
             req.model = crate::runner::targets::ml_model(&provider).map(str::to_owned);
         }
         req.provider = Some(provider);

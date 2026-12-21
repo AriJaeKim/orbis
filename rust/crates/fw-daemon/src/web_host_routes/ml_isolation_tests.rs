@@ -218,8 +218,9 @@ fn ml_isolation_interactive_pins_preserve_model_on_prompt_and_restore() {
                 store.save_bookmark(&ThreadKey::parse(id).unwrap(), input.into(), fixed_now()).unwrap();
             }
             let exec = Arc::new(StubPromptExecutor::new("ok"));
-            let cfg = WebHostConfig::new().with_prompt_threads(Arc::new(Mutex::new(store)))
+            let mut cfg = WebHostConfig::new().with_prompt_threads(Arc::new(Mutex::new(store)))
                 .with_prompt_executor(exec.clone());
+            cfg.interactive_browser = true;
             let snap = Snapshot {
                 status: &json!({}),
                 providers: &json!({(provider):{"enabled":true,"models":[model]},
@@ -488,6 +489,8 @@ fn ml_isolation_project_auto_and_override_promote_but_headless_pins_fail() {
         status: &quota_status_with_meters(5., 5., 20., 20., 40., 40., json!({})),
         providers: &json!({"codex":{"enabled":true},"antigravity":{"enabled":true}}),
     };
+    let mut cfg = cfg;
+    cfg.interactive_browser = true;
     for provider in ["", "   ", "agy", "codex"] {
         let mut body = json!({"project":"demo","provider":provider,"model":"gpt-6.2-sol","prompt":"Review Qwen embeddings"});
         if provider == "agy" {
@@ -502,7 +505,16 @@ fn ml_isolation_project_auto_and_override_promote_but_headless_pins_fail() {
             assert_eq!(resp.status, 200, "{provider}: {}", parse_json_body(&resp));
         }
     }
+    fs::write(root.path().join("projects.json"), json!([{
+        "id":"demo", "orchestrator_thread_id":"override",
+        "target":{"provider":"codex","model":"gpt-6.2-sol"}
+    }]).to_string()).unwrap();
+    let body = json!({"thread_id":"override","record_in_thread":true,"provider":"agy",
+        "model":"gemini-helium","prompt":"Review Qwen embeddings"});
+    let req = http_post("/v1/prompt", &serde_json::to_vec(&body).unwrap(), "");
+    let resp = route_with_web_host(&req, &snap, &cfg, None, fixed_now());
+    assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
     let calls = exec.recorded.lock().unwrap();
-    assert_eq!(calls.len(), 3);
+    assert_eq!(calls.len(), 4);
     assert!(calls.iter().all(|r| r.provider == "codex" && r.model.as_deref() == Some("gpt-6.3-astra")));
 }

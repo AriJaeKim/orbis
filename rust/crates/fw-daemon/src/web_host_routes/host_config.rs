@@ -324,6 +324,7 @@ impl WebHostConfig {
             active_thread_prompts: Arc::default(),
             active_prompt_count: Arc::default(),
             authenticated_user: false,
+            interactive_browser: false,
             scheduled_turn: false,
             schedule_orchestrator: false,
             schedule_auto: false,

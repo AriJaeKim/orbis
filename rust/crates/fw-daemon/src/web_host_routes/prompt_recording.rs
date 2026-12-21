@@ -2,6 +2,15 @@
 
 use super::*;
 
+fn wake_retry(thread: &ThreadRecord, raw_prompt: &str) -> Option<ThreadMessage> {
+    thread.post_clear_messages().0.iter().rev()
+        .find(|m| matches!(m.role.as_str(), "user" | "assistant")
+            || (m.role == "system" && m.kind.as_deref() == Some("restart_continuation")))
+        .filter(|m| m.role == "user" && m.content == raw_prompt
+            && m.metadata.as_ref().is_some_and(|v| v["account_watch"] == true))
+        .cloned()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_prompt<'a>(
     admission: &prompt_thread_admission::ThreadAdmission<'_>,
@@ -117,12 +126,9 @@ pub(super) fn record_prompt<'a>(
                         Ok(None) => None,
                         Err(response) => return Err(response),
                     };
-                    // Only the unanswered tail can own a retry. The batch may grow in backoff.
+                    // A changed batch or restart continuation needs its own message and run ID.
                     let retry = if turn.account_watch && !matches!(pending, Some(crate::harness_api::Pending::Clear(_))) {
-                        thread.post_clear_messages().0.iter().rev()
-                            .find(|m| matches!(m.role.as_str(), "user" | "assistant"))
-                            .filter(|m| m.role == "user" && m.metadata.as_ref().is_some_and(|v| v["account_watch"] == true))
-                            .cloned()
+                        wake_retry(&thread, raw_prompt)
                     } else {
                         None
                     };

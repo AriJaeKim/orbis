@@ -9,6 +9,32 @@ mod lifecycle;
 const ID: &str = "admission";
 
 #[test]
+fn identical_wake_crashes_halt_on_fourth_restart() {
+    let (_root, cfg, _) = fixture();
+    let prompt = "[Account watch wake] 1367..=1382";
+    let mut ids = std::collections::HashSet::new();
+    for crash in 1..=4 {
+        let guard = cfg.begin_thread_prompt(ID).unwrap();
+        let (user, _) = guard.record_run(true, prompt, &[], Utc::now(), &mut false, |store| {
+            Ok((None, wake_retry(&store.get_thread(ID).unwrap(), prompt)))
+        }).unwrap();
+        assert!(ids.insert(user.id.clone()));
+        // Simulate process loss before the guard can settle the running lineage.
+        guard.clear_recorded();
+        drop(guard);
+        let store = cfg.prompt_threads.as_ref().unwrap().lock().unwrap();
+        store.reconcile_interrupted_runs(Utc::now()).unwrap();
+        let record = store.recorded_run(ID).unwrap().unwrap();
+        assert_eq!(record.runs.len(), crash);
+        assert_eq!(record.runs.last().unwrap().id, user.id);
+        assert_eq!(record.continuation.is_some(), crash < 4);
+        if crash == 4 {
+            assert_eq!(record.halt_reason.as_deref(), Some("crash_loop_halted"));
+        }
+    }
+}
+
+#[test]
 fn urgent_mailbox_signal_only_steers_the_bound_active_turn() {
     let cfg = WebHostConfig::new();
     let now = Utc::now();

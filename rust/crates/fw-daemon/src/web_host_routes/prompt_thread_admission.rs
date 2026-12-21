@@ -12,6 +12,7 @@ pub(super) struct ThreadAdmission<'a> {
     pub orchestrator: bool,
     pub scheduled_target: bool,
     pub log_in_thread: bool,
+    pub route_overridden: bool,
     pub generated_snapshot: bool,
 }
 
@@ -31,6 +32,7 @@ pub(super) fn admit_thread<'a>(
     let pinned = scheduled_target && config.is_some_and(|cfg| cfg.scheduled_compute.is_none());
     let log_in_thread = req.log_in_thread && !req.record_in_thread && recovery.is_none();
     let mut thread_assignment = None;
+    let mut route_overridden = false;
     let mut generated_snapshot = false;
     let recording = if req.record_in_thread {
         let Some(id) = thread_id else {
@@ -104,6 +106,7 @@ pub(super) fn admit_thread<'a>(
         {
             let target = &row["target"];
             if let Some(provider) = target["provider"].as_str() {
+                route_overridden = true;
                 req.provider = Some(crate::threads::project_assignment::canonical(provider)
                     .map_err(|code| error(503, code))?);
                 req.model = target["model"].as_str().filter(|m| !m.eq_ignore_ascii_case("auto")).map(str::to_owned);
@@ -111,6 +114,7 @@ pub(super) fn admit_thread<'a>(
             } else if let Some(provider @ ("claude" | "codex" | "gemini" | "local")) = row["orchestrator"].as_str()
                 && (!reads_thread_route || req.provider.as_deref() != Some(provider))
             {
+                route_overridden = true;
                 req.provider = Some(crate::threads::project_assignment::canonical(provider).map_err(|code| error(503, code))?);
                 req.model = None;
                 if reads_thread_route {
@@ -203,6 +207,7 @@ pub(super) fn admit_thread<'a>(
         orchestrator,
         scheduled_target,
         log_in_thread,
+        route_overridden,
         generated_snapshot,
     })
 }
