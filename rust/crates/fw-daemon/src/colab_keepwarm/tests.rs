@@ -281,6 +281,7 @@ fn read_colab_balance_for_dir_is_fail_closed() {
 }
 
 struct LiveMockColabController {
+    dir: Option<PathBuf>,
     state: Mutex<ColabStatus>,
     start_calls: Mutex<Vec<ColabStartRequest>>,
     fail_start_remaining: Mutex<usize>,
@@ -290,6 +291,7 @@ struct LiveMockColabController {
 impl LiveMockColabController {
     fn new(initial: ColabStatus) -> Arc<Self> {
         Arc::new(Self {
+            dir: None,
             state: Mutex::new(initial),
             start_calls: Mutex::new(Vec::new()),
             fail_start_remaining: Mutex::new(0),
@@ -299,6 +301,10 @@ impl LiveMockColabController {
 }
 
 impl ColabController for LiveMockColabController {
+    fn state_dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
     fn status(&self) -> Result<ColabStatus, ColabError> {
         Ok(self.state.lock().unwrap().clone())
     }
@@ -351,6 +357,23 @@ fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
         thread::sleep(Duration::from_millis(5));
     }
     cond()
+}
+
+#[test]
+fn estop_custom_balance_reader_uses_controller_directory() {
+    let tmp = crate::storage::tests::TempDir::new("estop-keepwarm");
+    crate::estop::engage(tmp.path(), None, chrono::Utc::now()).unwrap();
+    let mut mock = LiveMockColabController::new(status_ready_to_start());
+    Arc::get_mut(&mut mock).unwrap().dir = Some(tmp.path().to_owned());
+    let mut worker = ColabKeepWarmWorker::spawn_with_balance_reader(
+        mock.clone(),
+        ColabKeepWarmConfig::default(),
+        Arc::new(|| Some(100.0)),
+    ).unwrap();
+    assert!(wait_until(Duration::from_secs(2), || worker.snapshot().ticks > 0));
+    worker.shutdown();
+    assert_eq!(worker.snapshot().last_decision, Some(KeepWarmDecision::Hold(crate::estop::BLOCKED)));
+    assert!(mock.start_calls.lock().unwrap().is_empty());
 }
 
 #[test]

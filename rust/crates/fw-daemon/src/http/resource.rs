@@ -384,14 +384,7 @@ impl Resource<'_> {
             live.invalidate_live_cache();
         }
         if mutation && let Some(bus) = events {
-            // Use the existing status-refetch marker. Never replace the full reading
-            // with a partial snapshot or broadcast the operator's reason.
-            bus.publish(crate::sse::LiveEvent::LocalReadingUpdated {
-                snapshot: json!({"truncated": true, "reason": "estop_changed",
-                    "estop": {"active": status.active}}),
-                // ESTOP changes independently of the telemetry timestamp in /v1/status.
-                updated_at: None,
-            });
+            estop::notify(bus, status.active);
         }
         Some(match result {
             Ok(()) => json_response(200, &json!(status)),
@@ -433,6 +426,17 @@ mod estop_tests {
             assert_error(reject("Authorization: Peer remote"), 403, "local_session_required");
             assert_eq!(reject(&format!("Cookie: {cookie}")).status, 401);
         }
+    }
+
+    #[test]
+    fn estop_delete_missing_directory_returns_store_error() {
+        let tmp = crate::storage::tests::TempDir::new("estop-delete-missing");
+        let mut live = crate::live_routes::LiveServices::new();
+        live.daemon_dir = Some(tmp.path().join("missing"));
+        let store = RouteServices { live_services: Some(&live), ..Default::default() }.estop_store(None);
+        let head = parse_head(b"DELETE /v1/estop HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let response = Resource::Estop.estop_response(&head, store, None, Utc::now()).unwrap();
+        assert_error(response, 503, "estop_store_error");
     }
 
     #[test]

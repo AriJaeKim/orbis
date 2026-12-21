@@ -3,14 +3,17 @@
 //! gastownhall/gastown (estop.go, MIT). See NOTICE.
 #![forbid(unsafe_code)]
 
-use crate::hook_timers::{
-    HookExecutionResult, HookRunStatus, HookTimerExecutor, HookTimerRecord, SubprocessHookTimerExecutor,
-};
 use crate::storage;
 use chrono::{DateTime, Utc};
 use fw_contract::operations::EstopStatus;
 use serde::{Deserialize, Serialize};
-use std::{io, path::Path};
+use same_file::Handle;
+use std::{
+    collections::HashMap,
+    io,
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+};
 
 pub(crate) const BLOCKED: &str = "estop_active";
 pub(crate) const MAX_REQUEST_BYTES: usize = 4096;
@@ -26,14 +29,34 @@ struct Sentinel {
     scope: String,
 }
 
-// Never trust an "active" field or cache a negative result. Only confirmed
-// absence releases admission, including when an operator creates an empty file.
+// A store writer can recreate a vanished directory between two admission
+// checks. Keep the original directory open while paused so file IDs cannot
+// be recycled. Only absence in that same directory or an explicit DELETE
+// may release the pause. Never cache a negative sentinel lookup.
+static PAUSED: LazyLock<Mutex<HashMap<PathBuf, Handle>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 pub(crate) fn active(dir: &Path) -> bool {
-    storage::verify_dir_no_reparse(dir)
-        .and_then(|()| storage::regular_exists_no_follow(&dir.join(NAME)))
-        // NotFound on the leaf can also mean that the entire state directory vanished.
-        .map(|present| present || !dir.is_dir())
-        .unwrap_or(true)
+    check(dir).unwrap_or(true)
+}
+
+fn check(dir: &Path) -> io::Result<bool> {
+    storage::verify_dir_no_reparse(dir)?;
+    let mut paused = PAUSED.lock().map_err(|_| storage::invalid("ESTOP lock poisoned"))?;
+    let current = Handle::from_path(dir)?;
+    if paused.get(dir).is_some_and(|original| *original != current) {
+        return Ok(true);
+    }
+    match storage::regular_exists_no_follow(&dir.join(NAME)) {
+        Ok(false) if dir.is_dir() && Handle::from_path(dir)? == current => {
+            paused.remove(dir);
+            Ok(false)
+        }
+        _ => {
+            paused.insert(dir.to_owned(), current);
+            Ok(true)
+        }
+    }
 }
 
 fn clean_reason(mut reason: String) -> Option<String> {
@@ -88,6 +111,8 @@ pub(crate) fn engage(dir: &Path, reason: Option<String>, now: DateTime<Utc>) -> 
     storage::ensure_dir_no_reparse(dir)?;
     let path = dir.join(NAME);
     storage::regular_exists_no_follow(&path)?;
+    let mut paused = PAUSED.lock().map_err(|_| storage::invalid("ESTOP lock poisoned"))?;
+    paused.insert(dir.to_owned(), Handle::from_path(dir)?);
     let result = if bytes.len() > MAX_SENTINEL_BYTES {
         Err(storage::invalid("ESTOP too large"))
     } else {
@@ -106,47 +131,84 @@ pub(crate) fn engage(dir: &Path, reason: Option<String>, now: DateTime<Utc>) -> 
 
 pub(crate) fn clear(dir: &Path) -> io::Result<()> {
     storage::verify_dir_no_reparse(dir)?;
+    let mut paused = PAUSED.lock().map_err(|_| storage::invalid("ESTOP lock poisoned"))?;
+    if !dir.is_dir() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let current = Handle::from_path(dir)?;
     storage::regular_exists_no_follow(&dir.join(NAME))?;
     storage::remove_if_present(&dir.join(NAME))?;
     #[cfg(unix)]
-    match storage::sync_dir(dir) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound
-            || storage::is_ignorable_dir_sync_error(&err) => Ok(()),
-        result => result,
+    if let Err(err) = storage::sync_dir(dir)
+        && !storage::is_ignorable_dir_sync_error(&err)
+    {
+        return Err(err);
     }
-    #[cfg(not(unix))]
+    if Handle::from_path(dir)? != current {
+        return Err(storage::invalid("ESTOP state directory changed"));
+    }
+    paused.remove(dir);
     Ok(())
 }
 
-// Hook timers have a separate worker that can launch a subprocess without
-// going through the scheduler. Report a refused attempt in its existing log.
-pub(crate) struct HookExecutor(pub(crate) std::path::PathBuf);
+/// A marker forces a fresh status read without exposing the operator's reason.
+pub(crate) fn notify(bus: &crate::sse::EventBus, active: bool) {
+    bus.publish(crate::sse::LiveEvent::LocalReadingUpdated {
+        snapshot: serde_json::json!({"truncated": true, "reason": "estop_changed",
+            "estop": {"active": active}}),
+        updated_at: None,
+    });
+}
 
-impl HookTimerExecutor for HookExecutor {
-    fn execute(&self, timer: &HookTimerRecord, started_at_ms: i64) -> HookExecutionResult {
-        if !active(&self.0) {
-            return SubprocessHookTimerExecutor.execute(timer, started_at_ms);
-        }
-        HookExecutionResult {
-            started_at_ms,
-            finished_at_ms: started_at_ms,
-            duration_ms: 0,
-            status: HookRunStatus::SpawnError,
-            exit_code: None,
-            timed_out: false,
-            error: Some(BLOCKED.into()),
-            stdout: String::new(),
-            stderr: String::new(),
-            stdout_truncated: false,
-            stderr_truncated: false,
-        }
+pub(crate) fn poll(dir: &Path, previous: &mut bool, bus: &crate::sse::EventBus) {
+    let current = active(dir);
+    if current != *previous {
+        *previous = current;
+        notify(bus, current);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hook_timers::{HookRunStatus, HookTimerAccess};
     use std::fs;
+
+    #[test]
+    fn estop_survives_hook_tick_and_another_writer_recreating_the_directory() {
+        let tmp = storage::tests::TempDir::new("estop-hook-rename");
+        let dir = tmp.path().join("daemon");
+        engage(&dir, None, Utc::now()).unwrap();
+        let access = HookTimerAccess::open(&dir);
+        fs::rename(&dir, tmp.path().join("paused")).unwrap();
+        assert_eq!(access.service().unwrap().tick(0).executed, 0);
+        assert!(!dir.exists());
+        storage::ensure_dir_no_reparse(&dir).unwrap();
+        assert!(active(&dir) && status(&dir).corrupt);
+        clear(&dir).unwrap();
+        assert!(!active(&dir));
+    }
+
+    #[test]
+    fn estop_replacement_between_checks_does_not_release_manual_pause() {
+        let tmp = storage::tests::TempDir::new("estop-manual-rename");
+        let dir = tmp.path().join("daemon");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(NAME), b"").unwrap();
+        assert!(active(&dir));
+        fs::rename(&dir, tmp.path().join("paused")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        assert!(active(&dir));
+        clear(&dir).unwrap();
+    }
+
+    #[test]
+    fn estop_clear_requires_an_existing_directory() {
+        let tmp = storage::tests::TempDir::new("estop-missing");
+        let dir = tmp.path().join("missing");
+        assert_eq!(clear(&dir).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn missing_or_renamed_directory_never_releases_estop() {
@@ -188,12 +250,8 @@ mod tests {
 
     #[test]
     fn estop_blocks_background_hook_processes() {
-        use crate::hook_timers::HookTimerAccess;
         let tmp = storage::tests::TempDir::new("estop-hook");
-        let access = HookTimerAccess::open_with_executor(
-            tmp.path(),
-            Box::new(HookExecutor(tmp.path().to_owned())),
-        );
+        let access = HookTimerAccess::open(tmp.path());
         let service = access.service().unwrap();
         let input = serde_json::from_value(serde_json::json!({
             "name": "paused", "command": std::env::current_exe().unwrap(),
@@ -201,9 +259,14 @@ mod tests {
             "cadence": {"kind":"interval", "interval_secs": 3600}
         })).unwrap();
         let timer = service.store().create(input, 0).unwrap();
+        service.request_run(&timer.id, 1).unwrap();
         engage(tmp.path(), None, Utc::now()).unwrap();
-        assert_eq!(service.tick(3_600_000).errors, 1);
+        assert_eq!(service.tick(3_600_000).executed, 0);
+        assert_eq!(service.pending_runs(), 1);
+        assert!(service.run_timer_now(&timer.id, 3_600_000).is_err());
+        assert_eq!(service.drain_pending(3_600_000).errors, 1);
         let timer = service.store().get(&timer.id).unwrap().unwrap();
+        assert_eq!(timer.run_count, 1);
         assert_eq!(timer.last_error.as_deref(), Some(BLOCKED));
         clear(tmp.path()).unwrap();
         let log = service.run_timer_now(&timer.id, 3_600_001).unwrap();

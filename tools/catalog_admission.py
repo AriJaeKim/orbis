@@ -35,7 +35,8 @@ def notes(wiring_status):
         "device and preview screenshots, RAG syncs and rebuilds, provider ingestion and evaluation, "
         "and refill advice. Feature requests, account-watch prompts and mailbox deliveries "
         "stay queued. T3 handoff resumes pause. API changes notify SSE subscribers to refresh status. "
-        "Due hook timers record a refused attempt without starting a process. "
+        "Shared daemons check for changes on each stop check. Due hook timers wait for resume. "
+        "If a paused directory is replaced, restore it or explicitly resume on each affected daemon. "
         "A missing state directory or unreadable state keeps admission paused. Running work, delivery "
         "feedback and status reads continue."
     )

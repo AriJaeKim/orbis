@@ -5,7 +5,8 @@ use super::*;
 pub struct RecoveredStatus {
     pub snapshot: Value,
     pub stale: bool,
-    updated_at: DateTime<FixedOffset>,
+    // Cold-start GETs can confirm ESTOP before the first telemetry sample.
+    updated_at: Option<DateTime<FixedOffset>>,
 }
 
 /// Consumer-side state for a decoded SSE stream and its status fallback.
@@ -84,11 +85,16 @@ impl SseStatusRecovery {
             .and_then(|response| serde_json::from_slice::<Value>(&response.body).ok())
             .filter(|body| body["schema_version"].as_u64() == Some(u64::from(http::SCHEMA_VERSION)))
             .and_then(|mut body| {
-                let mut reading = Self::validate(body["status"].take(), None)?;
-                if let Some(estop) = body.get_mut("estop") {
-                    reading.snapshot["estop"] = estop.take();
+                let mut snapshot = body["status"].take();
+                let fields = snapshot.as_object_mut()?;
+                fields.remove("estop");
+                if let Some(active) = body["estop"]["active"].as_bool() {
+                    fields.insert("estop".into(), serde_json::json!({"active": active}));
+                    if !fields.contains_key("updated_at") && !is_truncated_status(&snapshot) {
+                        return Some(RecoveredStatus { snapshot, stale: false, updated_at: None });
+                    }
                 }
-                Some(reading)
+                Self::validate(snapshot, None)
             });
 
         let failed = fetched.is_none();
@@ -103,7 +109,7 @@ impl SseStatusRecovery {
         let refetch = std::mem::take(&mut self.refetch_untimestamped);
         if !failed || refetch {
             self.pending_marker_at = pending_marker_at
-                .filter(|marker| self.reading.as_ref().is_none_or(|r| r.updated_at < *marker));
+                .filter(|marker| self.reading.as_ref().is_none_or(|r| r.updated_at < Some(*marker)));
         }
         self.fetch_pending = refetch || self.pending_marker_at.is_some();
         if let Some(reading) = &mut self.reading {
@@ -128,7 +134,7 @@ impl SseStatusRecovery {
         Some(RecoveredStatus {
             snapshot,
             stale: false,
-            updated_at,
+            updated_at: Some(updated_at),
         })
     }
 
@@ -201,6 +207,62 @@ mod status_recovery_tests {
         body["estop"] = json!({"active": active});
         response.body = serde_json::to_vec(&body).unwrap();
         response
+    }
+
+    #[test]
+    fn estop_cold_start_confirms_only_boolean_status_and_survives_first_poll() {
+        for active in [true, false] {
+            let mut recovery = SseStatusRecovery::default();
+            let mut cold = response(&json!({"weekly_pct": null}));
+            let mut body: Value = serde_json::from_slice(&cold.body).unwrap();
+            for invalid in [Value::Null, json!("false"), json!(1)] {
+                body["estop"] = json!({"active": invalid});
+                cold.body = serde_json::to_vec(&body).unwrap();
+                recovery.on_event(estop_marker());
+                recovery.finish_fetch(Some(&cold));
+                assert!(recovery.reading().is_none());
+            }
+            body["estop"] = json!({"active": active});
+            cold.body = serde_json::to_vec(&body).unwrap();
+            recovery.on_event(estop_marker());
+            assert_eq!(recovery.finish_fetch(Some(&cold)), None);
+            let reading = recovery.reading().unwrap();
+            assert!(!reading.stale);
+            assert_eq!(reading.snapshot["estop"]["active"], active);
+            assert!(reading.updated_at.is_none());
+            recovery.on_event(inline(status(FIRST, 11)));
+            let reading = recovery.reading().unwrap();
+            assert!(!reading.stale);
+            assert_eq!(reading.snapshot["estop"]["active"], active);
+            assert_eq!(reading.snapshot["weekly_pct"], 11);
+        }
+    }
+
+    #[test]
+    fn estop_shared_directory_changes_reach_sibling_event_bus() {
+        let tmp = crate::storage::tests::TempDir::new("estop-sibling");
+        let dir = tmp.path();
+        let bus = EventBus::new();
+        let mut stream = bus.subscribe(None).unwrap();
+        let mut recovery = SseStatusRecovery::default();
+        let mut previous = crate::estop::active(dir);
+        for active in [true, false] {
+            // A sibling changes the file without publishing to this bus.
+            if active {
+                crate::estop::engage(dir, Some("private".into()), chrono::Utc::now()).unwrap();
+            } else {
+                crate::estop::clear(dir).unwrap();
+            }
+            crate::estop::poll(dir, &mut previous, &bus);
+            let Some(RecvOutcome::Event(event)) = stream.try_recv() else { panic!("missing marker") };
+            assert_eq!(recovery.on_event(event.event), Some("/v1/status"));
+            recovery.finish_fetch(Some(&estop_response(crate::estop::active(dir))));
+            let reading = recovery.reading().unwrap();
+            assert!(!reading.stale);
+            assert_eq!(reading.snapshot["estop"]["active"], active);
+            crate::estop::poll(dir, &mut previous, &bus);
+            assert!(stream.try_recv().is_none());
+        }
     }
 
     #[test]

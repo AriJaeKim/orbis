@@ -194,9 +194,16 @@ impl HookTimerStore {
         })
     }
 
+    pub(super) fn paused(&self) -> bool {
+        self.state_dir().is_some_and(crate::estop::active)
+    }
+
     /// Collect all active hook timers whose `next_run_at_ms <= now_ms` and advance their
     /// schedule state atomically before execution begins.
     pub fn claim_due(&self, now_ms: i64) -> Result<Vec<(HookTimerRecord, u64)>, HookTimerError> {
+        if self.paused() {
+            return Ok(Vec::new());
+        }
         self.mutate_and_persist(|staged| {
             let mut due = Vec::new();
             let mut changed = false;
@@ -237,6 +244,9 @@ impl HookTimerStore {
         now_ms: i64,
     ) -> Result<(HookTimerRecord, u64), HookTimerError> {
         validate_hook_timer_id(id)?;
+        if self.paused() {
+            return Err(HookTimerError::Io(crate::estop::BLOCKED.into()));
+        }
         self.mutate_and_persist(|staged| {
             let record = staged
                 .get_mut(id)

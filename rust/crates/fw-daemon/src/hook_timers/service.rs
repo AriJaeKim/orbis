@@ -75,6 +75,9 @@ impl HookTimerService {
     }
 
     fn tick_with_stop(&self, now_ms: i64, stop: Option<&AtomicBool>) -> HookTimerTickReport {
+        if self.store.paused() {
+            return HookTimerTickReport::default();
+        }
         let mut report = self.drain_pending_with_stop(now_ms, stop);
         if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return report;
@@ -148,6 +151,9 @@ impl HookTimerService {
     }
 
     fn execute_guarded(&self, record: &HookTimerRecord, now_ms: i64) -> HookExecutionResult {
+        if self.store.paused() {
+            return executor::spawn_error_result(now_ms, crate::estop::BLOCKED.into());
+        }
         match catch_unwind(AssertUnwindSafe(|| self.executor.execute(record, now_ms))) {
             Ok(res) => res,
             Err(_) => executor::spawn_error_result(now_ms, EXECUTOR_PANIC_SUMMARY.to_owned()),
@@ -155,11 +161,11 @@ impl HookTimerService {
     }
 
     fn wait_for_work(&self, timeout: Duration, stop: &AtomicBool) {
-        if stop.load(Ordering::Relaxed) || self.pending_runs() > 0 {
+        if stop.load(Ordering::Relaxed) || (self.pending_runs() > 0 && !self.store.paused()) {
             return;
         }
         if let Ok(guard) = self.wakeup_lock.lock() {
-            if stop.load(Ordering::Relaxed) || self.pending_runs() > 0 {
+            if stop.load(Ordering::Relaxed) || (self.pending_runs() > 0 && !self.store.paused()) {
                 return;
             }
             let _ = self.wakeup.wait_timeout(guard, timeout);

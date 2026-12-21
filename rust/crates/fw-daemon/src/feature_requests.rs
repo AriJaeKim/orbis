@@ -956,6 +956,11 @@ impl FeatureRequestDispatcher {
             }
         }
 
+        if crate::estop::active(&self.store.state_dir) {
+            self.record_error(crate::estop::BLOCKED, now_ms);
+            return None;
+        }
+
         let skip_ids: HashSet<String> = {
             let mut st = self
                 .state
@@ -977,12 +982,7 @@ impl FeatureRequestDispatcher {
                 return None;
             }
             Err(err) => {
-                let mut st = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                st.last_tick_at = Some(now_ms);
-                st.last_error = Some(err.to_string());
+                self.record_error(err.to_string(), now_ms);
                 return None;
             }
         };
@@ -1549,6 +1549,22 @@ mod tests {
                 target_thread_id: Some(format!("{}_{}", self.thread_prefix, record.id)),
             })
         }
+    }
+
+    #[test]
+    fn estop_keeps_feature_requests_queued_without_toggles() {
+        let dir = crate::storage::tests::TempDir::new("estop-feature");
+        let store = Arc::new(FeatureRequestStore::new(dir.path()));
+        let sink = Arc::new(MockDispatchSink::new("thr"));
+        let dispatcher = FeatureRequestDispatcher::new(store.clone(), None, sink.clone());
+        let request = store.create(make_req("proj-1", "Queued"), 100).unwrap();
+        crate::estop::engage(dir.path(), None, chrono::Utc::now()).unwrap();
+        assert!(dispatcher.tick(101).is_none());
+        assert!(sink.calls().is_empty());
+        assert_eq!(store.list(None, None).unwrap().items[0].status, FeatureRequestStatus::Queued);
+        crate::estop::clear(dir.path()).unwrap();
+        assert_eq!(dispatcher.tick(102).unwrap().id, request.id);
+        assert_eq!(sink.calls(), [request.id]);
     }
 
     #[test]

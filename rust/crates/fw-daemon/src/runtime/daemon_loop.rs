@@ -78,6 +78,7 @@ where
     }
     crate::auth_store::repair_acl_if_present(dir);
     ensure_dir_no_reparse(dir)?;
+    let mut paused = crate::estop::active(dir);
     let stopped = dir.join("stopped.json");
     if regular_exists_no_follow(&stopped)? {
         return Ok(RunOutcome::Finished);
@@ -204,7 +205,7 @@ where
     };
     let schedules_execute = harness_service.is_some();
     let hook_timer_access = if options.hook_timers.enabled && http.is_some() {
-        HookTimerAccess::open_with_executor(dir, Box::new(crate::estop::HookExecutor(dir.to_owned())))
+        HookTimerAccess::open(dir)
     } else {
         HookTimerAccess::Disabled
     };
@@ -622,8 +623,11 @@ where
     let mut status_observed_at = None;
     let mut stop_check = Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        if stop_check_due(&mut stop_check, Instant::now()) && regular_exists_no_follow(&stopped)? {
-            break;
+        if stop_check_due(&mut stop_check, Instant::now()) {
+            if regular_exists_no_follow(&stopped)? { break; }
+            if let Some(server) = &http {
+                crate::estop::poll(dir, &mut paused, server.event_bus());
+            }
         }
         if !options.shared_state && Instant::now() >= next_lease_poll {
             if let Some(b) = &failover { b.poll_lease(); }

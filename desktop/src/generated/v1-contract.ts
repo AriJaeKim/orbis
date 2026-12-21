@@ -171,6 +171,9 @@ export type EstopStatus = {
   reason?: string | null;
   scope: string;
 };
+export type EstopSummary = {
+  active: boolean;
+};
 export type ExperienceLevel = "default" | "vibe" | "engineer" | "complex";
 export type HealthResponse = {
   environment: string;
@@ -269,6 +272,7 @@ export type SlotRefill = {
 };
 export type StatusResponse = {
   environment: string;
+  estop?: EstopSummary | null;
   schema_version: number;
   status?: StatusSnapshot | null;
 };
