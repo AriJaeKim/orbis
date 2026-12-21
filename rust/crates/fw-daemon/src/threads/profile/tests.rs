@@ -270,6 +270,9 @@ fn check_projection_recovery(with_snapshot: bool) {
                 handoff_id: with_snapshot.then(|| tail.clone()),
                 summarized: false,
             }),
+            prior.runtime.last_bookmark_sha.clone(),
+            false,
+            false,
             Some(user.clone()),
             now,
         )
@@ -279,6 +282,7 @@ fn check_projection_recovery(with_snapshot: bool) {
     drop(store);
     let reopened = ThreadStore::open(root.path()).unwrap();
     assert_eq!(reopened.get_thread(ID).unwrap(), before);
+    assert!(reopened.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
     assert_eq!(
         reopened.thread_profile(&key).unwrap().revision,
         prior.revision
@@ -311,6 +315,7 @@ fn check_projection_recovery(with_snapshot: bool) {
     assert_eq!(saved.get_thread(ID).unwrap().messages, expected);
     let profile = saved.thread_profile(&key).unwrap();
     assert_eq!(profile.revision, prior.revision + 1);
+    assert_eq!(profile.runtime.restored_bookmark_sha, prior.runtime.last_bookmark_sha);
     assert_eq!(profile.runtime.prior_compactions, 1);
     assert!(!profile.runtime.hysteresis_armed);
 }

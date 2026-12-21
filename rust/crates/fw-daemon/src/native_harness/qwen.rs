@@ -55,7 +55,9 @@ pub(crate) fn prepare(request: &mut NativeChatRequest) -> Result<(), NativeHarne
     }));
     for msg in history {
         messages.push(ChatMessage {
+            pinned: false,
             verified_handoff: false,
+            generated_snapshot: false,
             role: if msg.role == ChatRole::System {
                 ChatRole::User
             } else {

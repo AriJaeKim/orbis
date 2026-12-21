@@ -85,6 +85,7 @@ pub enum MessageUrgency {
     #[default]
     Queue,
     Steer,
+    Urgent,
 }
 
 impl MessageUrgency {
@@ -93,6 +94,7 @@ impl MessageUrgency {
         match self {
             Self::Queue => "queue",
             Self::Steer => "steer",
+            Self::Urgent => "urgent",
         }
     }
 }

@@ -125,7 +125,9 @@ pub(super) fn validate_and_extract_prompt_history(
             _ => continue,
         };
         messages.push(ChatMessage {
+            pinned: false,
             verified_handoff: false,
+            generated_snapshot: false,
             role,
             content: content.to_owned(),
         });
@@ -285,12 +287,21 @@ pub fn respond_api_prompt_with_stores(
     )
 }
 
+#[cfg(test)]
 pub(super) fn recent_thread_history(thread: &ThreadRecord) -> Vec<Value> {
+    recent_thread_context(thread).0
+}
+
+/// Preserve provenance separately from JSON. Never accept a snapshot flag from the wire.
+/// The worker confirmation guard still needs the complete recent history.
+pub(super) fn recent_thread_context(thread: &ThreadRecord) -> (Vec<Value>, bool) {
     const MAX_HISTORY_BYTES: usize = 12 * 1024;
     const ITEM_ENVELOPE_RESERVE: usize = 128;
     let mut history = Vec::new();
     let mut bytes = 0;
-    for message in thread.post_clear_messages().0.iter().rev() {
+    let (messages, active) = thread.post_clear_messages();
+    let mut generated = false;
+    for (index, message) in messages.iter().enumerate().rev() {
         if !matches!(message.role.as_str(), "user" | "assistant" | "system") {
             continue;
         }
@@ -309,11 +320,12 @@ pub(super) fn recent_thread_history(thread: &ThreadRecord) -> Vec<Value> {
             }
             break;
         }
+        generated = active && index == 0 && message.is_handoff_snapshot();
         bytes += item_len;
         history.push(item);
     }
     history.reverse();
-    history
+    (history, generated)
 }
 
 pub(super) fn append_thread_prompt_message(

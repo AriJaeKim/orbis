@@ -35,13 +35,15 @@ impl PromptDelegation<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn launch(
         &self, input: Value, history: &[crate::native_harness::ChatMessage],
+        prompt_restore: Option<&(String, u64)>,
         prompt_fingerprint: Option<&str>, snap: &Snapshot<'_>, toggles: Option<&ToggleStore>,
         policy: Option<&AutoPolicyStore>, now: DateTime<Utc>,
     ) -> Result<(crate::threads::DelegateRun, Option<crate::runner::CompletionEvent>), Response> {
         // Use the same parent, policy, resource, permission and capacity gates as POST.
         let auto = input["target_node"] == "auto";
         let balance = BalanceContext {
-            live: self.live, prompt_history: history, prompt_fingerprint,
+            live: self.live, prompt_fingerprint,
+            recorded: RecordedPrompt { history, restore: prompt_restore },
             authenticated: auto && self.balancer.is_some(), balancer: self.balancer.filter(|_| auto),
             telemetry: self.telemetry, portable: auto.then_some(crate::toggles::FleetCapability::Services),
             ..Default::default()
@@ -153,4 +155,62 @@ pub(super) fn respond(
         Resource::ThreadOutput => respond_thread_output(head.query, web_host, sessions),
         _ => return None,
     })
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct RecordedPrompt<'a> {
+    pub(super) history: &'a [crate::native_harness::ChatMessage],
+    pub(super) restore: Option<&'a (String, u64)>,
+}
+
+/// Called only by the local worker transport that includes recorded history.
+/// Remote, replay and isolated text packets never reach this point.
+pub(super) fn prepare_worker_restore<'a>(
+    svc: &SessionService, recorded: RecordedPrompt<'a>, input: &mut CreateDelegateBody,
+    isolation: Option<&crate::runner::WorktreeIsolation>, provider: &str, model: &str, task: &str,
+) -> Result<(Option<&'a str>, usize), Response> {
+    let limit = crate::context_packet::Audience::Delegate.bytes();
+    if recorded.restore.is_none() && !recorded.history.iter().any(|m| m.protected()) {
+        return Ok((None, limit));
+    }
+    let handle = svc.thread_store();
+    let store = handle.lock().map_err(|_| error(503, "threads_unavailable"))?;
+    let catalog = store.registry.list().map_err(|_| error(503, "registry_unavailable"))?;
+    let window = match recorded.restore {
+        Some((_, window)) => *window,
+        None => store.thread_context_policy(&input.parent_thread_id)
+            .map_err(|_| error(503, "context_policy_unavailable"))?
+            .effective_window_tokens(crate::handoff_budget::DEFAULT_CONTEXT_WINDOW)
+            .unwrap_or(crate::handoff_budget::DEFAULT_CONTEXT_WINDOW),
+    };
+    let capacity = catalog.iter()
+        .find(|m| m.provider_id == crate::model_registry::catalog_provider(provider) && m.model_id == model)
+        .and_then(|m| m.capabilities.context_window_tokens)
+        .map_or(window, |maximum| maximum.min(window));
+    drop(store);
+    let limit = limit.min(crate::handoff_budget::restore_budget(capacity, task, 0, 0));
+    if input.prompt.len() > task.len() + limit {
+        let required: Vec<_> = recorded.history.iter().filter(|m| m.protected()).cloned().collect();
+        input.prompt = task.to_owned();
+        svc.packet_with_history(
+            &input.parent_thread_id, isolation, input.worktree.as_deref(),
+            &mut input.prompt, None, &required, limit,
+        ).map_err(map_service_error)?;
+    }
+    Ok((recorded.restore.map(|(sha, _)| sha.as_str()), limit))
+}
+
+pub(crate) fn confirm_restore(
+    handle: &std::sync::Mutex<crate::threads::ThreadStore>, parent: &str, sha: &str, now: DateTime<Utc>,
+) {
+    // Admission succeeded. A stale digest or failed write must leave the
+    // bookmark pending, never turn a successful launch into a retry.
+    let committed = handle.lock().is_ok_and(|store| {
+        crate::threads::ThreadKey::parse(parent).is_ok_and(|key| {
+            store.restore_bookmark(&key, Some(sha), now).is_ok()
+        })
+    });
+    if !committed {
+        eprintln!("restore receipt unavailable");
+    }
 }

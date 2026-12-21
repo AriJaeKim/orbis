@@ -38,7 +38,7 @@ pub(super) fn tool(name: &str) -> Value {
                 },
                 "urgency": {
                     "type": "string",
-                    "enum": ["queue", "steer"]
+                    "enum": ["queue", "steer", "urgent"]
                 },
                 "subject": string(MAX_SUBJECT_BYTES),
                 "body": string(MAX_BODY_BYTES),

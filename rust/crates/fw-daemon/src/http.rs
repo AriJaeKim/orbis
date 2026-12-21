@@ -31,7 +31,7 @@ mod dispatch_pool;
 pub(crate) mod project_counts;
 pub(crate) mod projects;
 mod thread_ownership;
-pub(crate) use thread_ownership::{delete_native, visit_saved_uploads};
+pub(crate) use thread_ownership::{delete_native, t3_thread_available, visit_saved_uploads};
 mod status;
 mod worktree_activity;
 
@@ -49,7 +49,7 @@ mod live_rag_routes;
 mod pairing_routes;
 mod doctor_route;
 mod prompt_routes;
-pub(crate) use prompt_routes::PromptDelegation;
+pub(crate) use prompt_routes::{PromptDelegation, confirm_restore};
 mod web_delivery;
 mod local_media;
 mod t3_attachments;
@@ -306,7 +306,7 @@ struct BalanceContext<'a> {
     scheduled_request_bytes: Option<usize>,
     // Supplied only by an admitted interactive prompt. Never serialize thread history to a text target.
     prompt_fingerprint: Option<&'a str>,
-    prompt_history: &'a [crate::native_harness::ChatMessage],
+    recorded: prompt_routes::RecordedPrompt<'a>,
     schedule_loopback: Option<crate::web_host_routes::HarnessPromptExecutor>,
     schedule_effort: Option<crate::dispatch_eval::EffortLevel>,
     balancer: Option<&'a crate::workload_balancer::WorkloadBalancer>,

@@ -88,6 +88,7 @@ impl ThreadStore {
             context_policy_path: sessions.join("context-policy.json"),
         };
         store.ensure_main_console()?;
+        crate::t3_handoff::reconcile_profiles(state_dir, &store);
         Ok(store)
     }
 
@@ -293,6 +294,34 @@ impl ThreadStore {
             self.threads_dir
                 .join(format!("ext-{}.prompt.lock", &digest[..32]))
         }
+    }
+
+    fn thread_restore_lock_path(&self, id: &str) -> PathBuf {
+        if validate_id(id).is_ok() {
+            self.threads_dir.join(format!("{id}.restore.lock"))
+        } else {
+            let digest = blake3::hash(id.as_bytes()).to_hex();
+            self.threads_dir
+                .join(format!("ext-{}.restore.lock", &digest[..32]))
+        }
+    }
+
+    /// Acquire a non-blocking per-thread reservation for an in-flight bookmark restore.
+    /// Returns `Ok(None)` when another native or recorded web request is already
+    /// delivering a restore for `id`.
+    pub(crate) fn try_lock_thread_restore(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::storage::FileLock>, StoreError> {
+        let path = self.thread_restore_lock_path(id);
+        Ok(crate::storage::lock(&path)?)
+    }
+
+    /// Probe whether any process currently holds the restore lock for `id`,
+    /// without creating the lock file if absent.
+    pub(crate) fn has_active_thread_restore_lock(&self, id: &str) -> Result<bool, StoreError> {
+        let path = self.thread_restore_lock_path(id);
+        Ok(crate::storage::is_locked(&path)?)
     }
 
     /// Acquire a non-blocking cross-process lock for executing a prompt on `id`.
@@ -727,6 +756,7 @@ impl ThreadStore {
                 self.pre_clear_log_path(id),
                 self.permission_ceiling_path(id)?,
                 self.preferences_path(id),
+                self.thread_restore_lock_path(id),
                 deleting,
             ] {
                 crate::storage::remove_if_present(&path)?;

@@ -908,6 +908,7 @@ impl AdHocStore {
         let is_high_risk = auto_route_policy.as_ref().is_some_and(|policy| policy.is_high_risk);
         let route = if let Some(policy) = auto_route_policy {
             DetachedRoute::Auto(Box::new(AutoFallbackContext {
+                restore: None,
                 scheduled_auto: false,
                 status: snap.status.clone(),
                 providers: snap.providers.clone(),

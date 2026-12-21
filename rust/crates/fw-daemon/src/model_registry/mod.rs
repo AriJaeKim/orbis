@@ -1,6 +1,6 @@
 //! Provider-scoped model evidence. Worker feedback is applied only after eligibility checks.
 mod worker;
-pub(crate) use worker::{Feedback, WorkerOutcome};
+pub(crate) use worker::{Feedback, WorkerOutcome, catalog_provider};
 mod probe;
 mod profile;
 mod routes;

@@ -345,10 +345,15 @@ impl Ticket {
         let loop_key = loop_id.map(|id| digest(&id)).transpose()?;
         let mut owner = Owner::new()?;
         mutate(dir, |rows, now| {
+            // T3 uses its request digest as the execution root. Check the
+            // mailbox once, lazily, before expiring any such confirmation.
+            let mut pending = None;
             rows.retain(|r| {
                 r.phase == Phase::OutcomeUnknown // Age cannot prove an effect did not happen.
                     || r.worker.as_ref().is_some_and(|w| !w.projected)
                     || r.finished_ms.is_none_or(|time| now.saturating_sub(time) < TTL_MS)
+                    || (r.root == r.key && pending.get_or_insert_with(|| crate::t3_chat::pending_mailbox_keys(dir))
+                        .as_ref().map_or(true, |keys| keys.contains(&r.key)))
             });
             if let Some(prior) = previous(dir, rows, &key, &fingerprint)? {
                 return Ok((prior, false));

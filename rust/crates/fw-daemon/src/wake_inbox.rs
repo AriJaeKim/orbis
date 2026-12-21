@@ -258,11 +258,13 @@ pub struct WakeInbox {
     disk: Option<durable::Disk>,
     unavailable: bool,
     state: Mutex<InboxState>,
+    adapter: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
 }
 
 mod account;
 mod durable;
 pub mod mailbox;
+pub(crate) mod delivery_adapter;
 
 pub use mailbox::{
     AckOutcome, KIND_MAILBOX_MESSAGE, MAX_MAILBOX_BODY_BYTES, MAX_MAILBOX_FILE_BYTES,
@@ -487,7 +489,7 @@ impl WakeInbox {
             .filter(|record| !record.applied_to_prompt && record.event.thread_id == thread_id)
             .map(|record| record.event.clone())
             .chain(state.messages.iter().filter_map(|m| {
-                if m.state != MessageState::Queued || (m.ml_tainted && !allow_ml)
+                if m.to.starts_with("t3:") || m.state != MessageState::Queued || (m.ml_tainted && !allow_ml)
                     || mailbox::wake_thread_id(&m.to) != thread_id
                 {
                     return None;

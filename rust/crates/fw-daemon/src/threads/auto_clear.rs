@@ -28,6 +28,8 @@ impl ThreadMessage {
 }
 
 pub(crate) struct PendingClear {
+    pub(crate) defer_restore: bool,
+    pub(crate) window_tokens: u64,
     pub(crate) user_turn: Option<ThreadMessage>,
     pub(crate) expected: Option<(u64, Box<crate::context_policy::ContextPolicy>)>,
     thread_id: String,
@@ -54,6 +56,17 @@ fn snapshot_id(thread: &ThreadRecord, index: usize, text: &str) -> String {
 }
 
 impl ThreadRecord {
+    /// Check historical snapshots too, including clears before the active one.
+    pub(crate) fn audited_snapshot(&self, index: usize) -> bool {
+        let m = &self.messages[index];
+        index > 0 && m.is_handoff_snapshot() && m.role == "assistant" && !m.partial
+            && self.clear_events.iter().any(|event| {
+                event.cleared_count == index && event.cleared_at == m.created_at
+                    && event.handoff_message_id == m.id
+            })
+            && m.id == snapshot_id(self, index, &m.content)
+    }
+
     pub(crate) fn verified_history(&self) -> Result<(&[ThreadMessage], bool), StoreError> {
         let (history, active) = self.post_clear_messages();
         let corrupt = || StoreError::Corrupt("missing or invalid context handoff".into());
@@ -116,6 +129,8 @@ impl ThreadRecord {
         let rendered = std::str::from_utf8(&data).map_err(io::Error::other)?;
         let summary = sanitize_handoff(&crate::harness_api::redact_text(rendered))?;
         Ok(PendingClear {
+            defer_restore: false,
+            window_tokens: crate::handoff_budget::DEFAULT_CONTEXT_WINDOW,
             user_turn: None,
             expected: None,
             thread_id: self.id.clone(),
@@ -358,7 +373,7 @@ impl ThreadStore {
         }
 
         // Only prompt clears include the verified handoff in protected history.
-        let restored = plan.expected.is_some();
+        let restored = plan.expected.is_some() && !plan.defer_restore;
         let verified = tx.finish(self, &key, plan.at, restored);
         if restored {
             Ok(verified.restore_bundle(
@@ -598,7 +613,7 @@ fn thread_prompt_guard_failed_user_append_preserves_clear_and_compact_state() {
                 Some(super::profile::Projection {
                     entries: 1, handoff_id: None, summarized: false,
                 }),
-                Some(user),
+                None, false, false, Some(user),
                 now
             )
             .is_err()

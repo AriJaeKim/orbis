@@ -8,6 +8,22 @@ mod lifecycle;
 
 const ID: &str = "admission";
 
+#[test]
+fn urgent_mailbox_signal_only_steers_the_bound_active_turn() {
+    let cfg = WebHostConfig::new();
+    let now = Utc::now();
+    let guard = cfg.begin_thread_prompt(ID).unwrap();
+    cfg.signal_mailbox(ID, now);
+    assert!(cfg.prompt_steer_queue.list(ID).is_empty());
+    guard.bind_request(None, Some("active".into()));
+    cfg.signal_mailbox("unrelated", now);
+    assert!(cfg.prompt_steer_queue.list("unrelated").is_empty());
+    cfg.signal_mailbox(ID, now);
+    drop(guard);
+    cfg.signal_mailbox(ID, now);
+    assert_eq!(cfg.prompt_steer_queue.list(ID).len(), 1);
+}
+
 #[derive(Default)]
 struct Recorder(Mutex<Vec<String>>);
 

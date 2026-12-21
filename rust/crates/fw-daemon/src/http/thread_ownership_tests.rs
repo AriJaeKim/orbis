@@ -61,6 +61,7 @@ fn owned_poll(svc: &SessionService, live: &LiveServices, suffix: &str, headers: 
             target,
             Some(live),
             None,
+            Some(&svc.thread_store()),
             |_| panic!("unexpected export"),
         )
     })
@@ -277,6 +278,7 @@ fn offline_reads_only_owned_history_and_never_accepts_sends() {
                     target,
                     Some(live),
                     None,
+                    Some(&svc.thread_store()),
                     |_| panic!("offline export"),
                 )
             })

@@ -12,6 +12,7 @@ pub(super) struct ThreadAdmission<'a> {
     pub orchestrator: bool,
     pub scheduled_target: bool,
     pub log_in_thread: bool,
+    pub generated_snapshot: bool,
 }
 
 pub(super) fn admit_thread<'a>(
@@ -30,6 +31,7 @@ pub(super) fn admit_thread<'a>(
     let pinned = scheduled_target && config.is_some_and(|cfg| cfg.scheduled_compute.is_none());
     let log_in_thread = req.log_in_thread && !req.record_in_thread && recovery.is_none();
     let mut thread_assignment = None;
+    let mut generated_snapshot = false;
     let recording = if req.record_in_thread {
         let Some(id) = thread_id else {
             return Err(error(400, "missing_thread_id"));
@@ -54,7 +56,9 @@ pub(super) fn admit_thread<'a>(
         {
             return Err(error(409, "recovery_superseded"));
         }
-        req.history = Some(recent_thread_history(&thread));
+        let (history, generated) = recent_thread_context(&thread);
+        generated_snapshot = generated;
+        req.history = Some(history);
         // Ordinary chats keep their saved route unless the project has
         // explicitly selected a target for this lead. Feeds have no real pin.
         let reads_thread_route = thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE);
@@ -87,10 +91,10 @@ pub(super) fn admit_thread<'a>(
                 }
                 provider
             } else {
-                thread.provider
+                thread.provider.clone()
             });
             if !thread.model.eq_ignore_ascii_case("auto") {
-                req.model = Some(thread.model);
+                req.model = Some(thread.model.clone());
             }
         }
         // Use the latest project configuration even for clients sending just a thread ID.
@@ -170,6 +174,9 @@ pub(super) fn admit_thread<'a>(
             req.provider = Some("auto".into());
             req.model = None;
         }
+        if crate::harness_api::recorded_ml_context(&threads, &thread)? {
+            req.touches_ml = Some(true);
+        }
         req.resolved_model = None;
         req.project = thread.project_id;
         normalize_request_project(&mut req.project);
@@ -196,5 +203,6 @@ pub(super) fn admit_thread<'a>(
         orchestrator,
         scheduled_target,
         log_in_thread,
+        generated_snapshot,
     })
 }

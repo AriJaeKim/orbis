@@ -94,7 +94,7 @@ impl Feedback {
     }
 }
 
-fn catalog_provider(provider: &str) -> &str {
+pub(crate) fn catalog_provider(provider: &str) -> &str {
     match provider {
         "claude" => "claudeAgent",
         "agy" | "gemini" => "antigravity",

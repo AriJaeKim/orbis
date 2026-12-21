@@ -72,7 +72,7 @@ impl ActiveThreadPrompt<'_> {
         now: DateTime<Utc>,
         mutated: &mut bool,
         prepare: impl FnOnce(&ThreadStore) -> Result<Option<crate::harness_api::Pending>, Response>,
-    ) -> Result<ThreadMessage, Response> {
+    ) -> Result<(ThreadMessage, Option<(String, u64)>), Response> {
         let mut active = self.config.active_thread_prompts.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.signal.load(Ordering::Acquire) == PROMPT_INTERRUPTED {
@@ -104,12 +104,12 @@ impl ActiveThreadPrompt<'_> {
         if let Some(action) = pending {
             let user = store.prepare_recorded_user(message, metadata, now)
                 .map_err(|_| error(500, "thread_user_message_save_failed"))?;
-            action.commit_with_user(&store, Some(user.clone()))?;
-            return Ok(user);
+            let deferred = action.commit_with_user(&store, Some(user.clone()))?;
+            return Ok((user, deferred));
         }
         store
             .append_message_with_metadata(&self.id, message, metadata, now)
-            .map(|(message, _)| message)
+            .map(|(message, _)| (message, None))
             .map_err(|_| error(500, "thread_user_message_save_failed"))
     }
 

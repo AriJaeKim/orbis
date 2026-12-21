@@ -78,6 +78,14 @@ pub struct VerifiedBookmark {
 }
 
 impl VerifiedBookmark {
+    pub(crate) fn is_summary_only(&self) -> bool {
+        self.bookmark.active_goals.is_empty()
+            && self.bookmark.pending_tasks.is_empty()
+            && self.bookmark.open_files.is_empty()
+            && self.bookmark.key_decisions.is_empty()
+            && self.bookmark.next_step.is_none()
+    }
+
     pub fn paths(&self) -> BookmarkPaths {
         BookmarkPaths {
             json_path: self.json_path.to_string_lossy().into_owned(),
@@ -93,13 +101,19 @@ impl VerifiedBookmark {
         render::markdown_preview(&self.markdown_content, BOOKMARK_PREVIEW_MAX_BYTES)
     }
 
+    // Automatic prompts travel to workers. Keep local storage paths in
+    // the explicit restore API, outside the worker's task and risk text.
+    pub(crate) fn prompt_context(&self) -> String {
+        render::render_restore_prompt(&self.bookmark, None)
+    }
+
     pub fn restore_bundle(
         &self,
         last_restore_sha: Option<String>,
         restored_at: Option<String>,
     ) -> BookmarkRestoreBundle {
         let paths = self.paths();
-        let restore_prompt = render::render_restore_prompt(&self.bookmark, &paths);
+        let restore_prompt = render::render_restore_prompt(&self.bookmark, Some(&paths));
         BookmarkRestoreBundle {
             schema_version: BOOKMARK_SCHEMA_VERSION,
             thread_key: self.bookmark.thread_key.clone(),

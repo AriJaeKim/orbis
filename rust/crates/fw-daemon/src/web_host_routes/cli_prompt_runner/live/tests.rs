@@ -121,6 +121,7 @@ fn failed_steered_turn_does_not_replay_the_original_prompt() {
     let cfg = WebHostConfig::new();
     let scope = Scope::enter(Some(&cfg), None, req.prompt_id.clone());
     let context = AutoFallbackContext {
+        restore: None,
         status: json!({}),
         providers: json!({}),
         policy: AutoRoutePolicy::from_stores(None, None, "summarize this", &[], now),

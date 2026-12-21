@@ -44,8 +44,20 @@ pub(super) fn transfer(head: &Head<'_>, b: &WorkloadBalancer, live: Option<&Live
     };
     match crate::t3_handoff::action(live, b, head.query.unwrap_or_default(), body) {
         Ok(result) => json_response(200, &json!({"schema_version":SCHEMA_VERSION,"result":result})),
-        Err(code) => error(409,code),
+        Err(code) => transfer_error(code),
     }
+}
+
+fn transfer_error(code: &'static str) -> Response {
+    error(if code == "t3_runtime_restricted" { 403 } else { 409 }, code)
+}
+
+#[test]
+fn transfer_runtime_ceiling_is_forbidden() {
+    let response = transfer_error("t3_runtime_restricted");
+    assert_eq!(response.status, 403);
+    assert!(String::from_utf8_lossy(&response.body).contains("t3_runtime_restricted"));
+    assert_eq!(transfer_error("t3_resume_fenced").status, 409);
 }
 
 pub(super) fn peer_scope(head: &Head<'_>) -> bool {

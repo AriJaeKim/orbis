@@ -216,7 +216,6 @@ pub fn validate_bookmark_path(raw: &str) -> Result<(), &'static str> {
 }
 
 impl ThreadStore {
-    #[cfg(test)]
     pub(crate) fn thread_context_policy(&self, id: &str) -> Result<ContextPolicy, StoreError> {
         let profile = self.thread_profile(&ThreadKey::parse(id)?)?;
         Ok(effective_policy(&self.context_policy()?, Some(&profile)).effective_policy)
@@ -335,6 +334,9 @@ impl ThreadStore {
         global: &ContextPolicy,
         tail: Option<&str>,
         compact: Option<Projection>,
+        restore_sha: Option<String>,
+        defer_restore: bool,
+        rearm: bool,
         user_turn: Option<super::ThreadMessage>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
@@ -349,13 +351,36 @@ impl ThreadStore {
         {
             return Err(StoreError::HistoryChanged);
         }
+        if let Some(sha) = &restore_sha {
+            let current = self
+                .load_bookmark_locked(&key)?
+                .map(|v| v.bookmark.content_sha256);
+            if current.as_deref() != Some(sha.as_str())
+                || profile.runtime.last_restore_sha.as_deref() == Some(sha.as_str())
+            {
+                return Err(StoreError::HistoryChanged);
+            }
+        }
+        let commit_sha = restore_sha.filter(|_| !defer_restore);
+        // A native restore-only preflight validates the snapshot and pending
+        // digest without advancing the profile revision before transport succeeds.
+        if user_turn.is_none() && compact.is_none() && !rearm && commit_sha.is_none() {
+            return Ok(());
+        }
         let user_id = user_turn.as_ref().map(|user| user.id.clone());
         let publish = || {
             self.edit_profile_locked(&key, now, |p| {
                 if let Some(user_id) = user_id {
                     p.projection_user = Some(user_id);
                 }
-                p.runtime.hysteresis_armed = compact.is_none();
+                if let Some(sha) = commit_sha {
+                    p.runtime.last_restore_sha = Some(sha.clone());
+                    p.runtime.restored_bookmark_sha = Some(sha);
+                    p.runtime.last_restore = Some(now);
+                }
+                if compact.is_some() || rearm {
+                    p.runtime.hysteresis_armed = compact.is_none();
+                }
                 if let Some(projection) = compact {
                     p.projection = Some(projection);
                     p.runtime.last_compact = Some(now);
@@ -413,6 +438,40 @@ impl ThreadStore {
 
     pub(super) fn projection_pending_path(&self, id: &str) -> PathBuf {
         self.threads_dir.join(format!("{id}.projection-pending"))
+    }
+
+    /// A crash can leave an already applied receipt in the takeover outbox.
+    /// Avoid advancing the revision or restore time on replay.
+    pub(crate) fn reconcile_takeover(
+        &self,
+        id: &str,
+        receipt: Option<(&str, u64)>,
+        excluded: bool,
+    ) -> Result<(), StoreError> {
+        let key = ThreadKey::parse(&format!("t3:{id}"))?;
+        let _guard = self.thread_lock()?;
+        let current = self.thread_profile(&key)?;
+        let missing = receipt.filter(|(sha, _)| {
+            current.runtime.restored_bookmark_sha.as_deref() != Some(*sha)
+        });
+        if missing.is_none() && (!excluded || current.bindings.ml_claude_excluded == Some(true)) {
+            return Ok(());
+        }
+        let now = Utc::now();
+        self.edit_profile_locked(&key, now, |profile| {
+            if excluded {
+                profile.bindings.ml_claude_excluded = Some(true);
+            }
+            if let Some((sha, generation)) = missing {
+                let runtime = &mut profile.runtime;
+                runtime.generation = generation;
+                runtime.last_restore = Some(now);
+                runtime.last_restore_sha = Some(sha.to_owned());
+                runtime.restored_bookmark_sha = Some(sha.to_owned());
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// Only the daemon can edit lifecycle receipts. Read-modify-write under the

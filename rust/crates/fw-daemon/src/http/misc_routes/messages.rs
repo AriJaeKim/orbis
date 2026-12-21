@@ -8,7 +8,6 @@
 use super::*;
 use crate::{
     dispatch_eval::ml_isolation,
-    threads::ThreadKey,
     wake_inbox::{
         MAX_MAILBOX_BODY_BYTES, MailboxError, MessageEnvelope, NewMessage,
         mailbox::{
@@ -153,24 +152,6 @@ fn parse_messages_query(query: Option<&str>) -> Result<MessagesQuery, &'static s
     Ok(out)
 }
 
-fn is_claude_token(text: &str) -> bool {
-    ml_isolation::normalize_identifier(text)
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .any(|word| {
-            matches!(
-                word,
-                "claude"
-                    | "claudeagent"
-                    | "claudecode"
-                    | "anthropic"
-                    | "opus"
-                    | "sonnet"
-                    | "haiku"
-                    | "fable"
-            )
-        })
-}
-
 fn canonical_recipient(svc: &SessionService, to: String) -> String {
     if validate_id(&to).is_ok() {
         match svc.get_delegate(&to) {
@@ -185,19 +166,7 @@ fn canonical_recipient(svc: &SessionService, to: String) -> String {
 }
 
 fn thread_profile_ml_excluded(svc: &SessionService, address: &str) -> bool {
-    let Ok(key) = ThreadKey::parse(address) else {
-        return true;
-    };
-    let store = svc.thread_store();
-    let Ok(store) = store.lock() else {
-        // Fail closed when the thread profile store cannot be inspected.
-        return true;
-    };
-    match store.thread_profile(&key) {
-        Ok(profile) => profile.bindings.ml_claude_excluded == Some(true),
-        // Fail closed on corrupt/unreadable profile metadata.
-        Err(_) => true,
-    }
+    crate::wake_inbox::delivery_adapter::profile_excluded(&svc.thread_store(), address)
 }
 
 fn sender_is_ml_tainted(svc: &SessionService, caller: &CallerIdentity) -> bool {
@@ -232,23 +201,19 @@ fn recipient_verified_non_claude(
     svc: &SessionService,
     to: &str,
     t3_dir: Option<&std::path::Path>,
+    urgency: crate::wake_inbox::MessageUrgency,
 ) -> bool {
-    if is_claude_token(to) {
-        return false;
-    }
+    // The address can outlive a provider change. Only live bindings
+    // identify recipients, including threads resumed under a new provider.
     if let Some(id) = to.strip_prefix("delegate:") {
         // A parent's exclusion is a sender taint signal, not the worker's identity.
         return svc
             .get_delegate(id)
             .is_ok_and(|run| verified_binding(&run.provider, &run.model));
     }
-    if thread_profile_ml_excluded(svc, to) {
-        return false;
-    }
     if let Some(id) = to.strip_prefix("t3:") {
-        return t3_dir
-            .and_then(|dir| crate::t3_chat::thread_binding(dir, id))
-            .is_some_and(|(provider, model)| verified_binding(&provider, &model));
+        let mode = crate::wake_inbox::delivery_adapter::mailbox_mode(urgency);
+        return t3_dir.is_some_and(|dir| crate::t3_chat::thread_binding(dir, id, mode).is_some());
     }
     to.strip_prefix("orbis:").is_some_and(|id| {
         svc.get_thread(id)
@@ -296,7 +261,8 @@ fn handle_send(
     head: &Head<'_>,
     svc: &SessionService,
     token: Option<&BearerToken>,
-    t3_dir: Option<&std::path::Path>,
+    live: Option<&crate::live_routes::LiveServices>,
+    web: Option<&WebHostConfig>,
     now: DateTime<Utc>,
 ) -> Response {
     if head.query.is_some_and(|q| !q.is_empty()) {
@@ -342,7 +308,10 @@ fn handle_send(
     if ml_tainted && !caller.allow_ml() {
         return error(403, "send_forbidden");
     }
-    if ml_tainted && !recipient_verified_non_claude(svc, &req.to, t3_dir) {
+    let t3_dir = live.and_then(|l| l.bridge_userdata.as_deref());
+    let restricted = ml_tainted
+        || (!req.to.starts_with("delegate:") && thread_profile_ml_excluded(svc, &req.to));
+    if restricted && !recipient_verified_non_claude(svc, &req.to, t3_dir, req.urgency) {
         return match svc.wake_inbox().record_refused_message(
             &from,
             &req.to,
@@ -386,6 +355,15 @@ fn handle_send(
             error(403, "send_forbidden")
         }
         Ok(outcome) => {
+            if !outcome.deduplicated {
+                let msg = &outcome.message;
+                if msg.to.starts_with("t3:") {
+                    crate::wake_inbox::delivery_adapter::dispatch(svc, live);
+                } else if msg.urgency == crate::wake_inbox::MessageUrgency::Urgent
+                    && (!restricted || recipient_verified_non_claude(svc, &msg.to, None, msg.urgency)) {
+                    crate::wake_inbox::delivery_adapter::signal(&svc.wake_inbox(), web, msg, now);
+                }
+            }
             let status = if outcome.deduplicated { 200 } else { 201 };
             let body = SendMessageResponse {
                 schema_version: SCHEMA_VERSION,
@@ -483,14 +461,15 @@ pub(in crate::http) fn respond_messages(
     head: &Head<'_>,
     sessions: Option<&SessionService>,
     token: Option<&BearerToken>,
-    t3_dir: Option<&std::path::Path>,
+    live: Option<&crate::live_routes::LiveServices>,
+    web: Option<&WebHostConfig>,
     now: DateTime<Utc>,
 ) -> Response {
     let Some(svc) = sessions else {
         return error(503, "sessions_unavailable");
     };
     match (res, head.method) {
-        (Resource::Messages, "POST") => handle_send(head, svc, token, t3_dir, now),
+        (Resource::Messages, "POST") => handle_send(head, svc, token, live, web, now),
         (Resource::Messages, "GET" | "HEAD") => handle_poll(head, svc, token),
         (Resource::MessageAck(id), "POST") => handle_ack(id, head, svc, token),
         _ => error_with_allow(405, "method_not_allowed", Some(allowed_methods(res))),

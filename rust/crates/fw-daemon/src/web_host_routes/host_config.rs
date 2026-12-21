@@ -105,7 +105,8 @@ impl WebHostConfig {
         let mut held = self.held_prompts.as_ref()?.lock().ok()?;
         let mut picked = None;
         for (id, prompt) in held.iter() {
-            if self.is_thread_prompt_active(id)
+            if prompt.in_flight_gen.is_some()
+                || self.is_thread_prompt_active(id)
                 || !matches!(
                     limit_recovery_command(&prompt.candidate, true, now.timestamp_millis(), false),
                     Some(LimitRecoveryCommand::Resume { .. })
@@ -117,7 +118,9 @@ impl WebHostConfig {
             let Ok(store) = store.lock() else {
                 continue;
             };
-            if !store.allows_limit_recovery(id, now.timestamp_millis()) {
+            if !store.allows_limit_recovery(id, now.timestamp_millis())
+                || store.has_active_thread_restore_lock(id).unwrap_or(true)
+            {
                 continue;
             }
             if let Ok(Some(lock)) = store.try_lock_thread_prompt(id) {
@@ -126,16 +129,41 @@ impl WebHostConfig {
             }
         }
         let (id, lock) = picked?;
-        let prompt = held.remove(&id)?;
-        Some((prompt, lock))
+        let prompt = held.get_mut(&id)?;
+        let generation = held_prompt::next_held_gen();
+        prompt.in_flight_gen = Some(generation);
+        Some((prompt.clone(), lock))
     }
 
-    pub(crate) fn restore_held_prompt(&self, prompt: HeldPrompt) {
+    pub(crate) fn restore_held_prompt(&self, mut prompt: HeldPrompt) {
+        let generation = prompt.in_flight_gen.take();
         if let Some(held) = &self.held_prompts
             && let Ok(mut held) = held.lock()
-            && held.len() < MAX_HELD_PROMPTS
         {
-            held.entry(prompt.candidate.id.clone()).or_insert(prompt);
+            let len = held.len();
+            match held.entry(prompt.candidate.id.clone()) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let current = entry.get().in_flight_gen;
+                    if current.is_some() && (generation.is_none() || current == generation) {
+                        entry.insert(prompt);
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(entry) if len < MAX_HELD_PROMPTS => {
+                    entry.insert(prompt);
+                }
+                std::collections::btree_map::Entry::Vacant(_) => {}
+            }
+        }
+    }
+
+    pub(crate) fn release_in_flight_held_prompt(&self, id: &str, generation: u64) {
+        if let Some(held) = &self.held_prompts
+            && let Ok(mut held) = held.lock()
+            && held
+                .get(id)
+                .is_some_and(|prompt| prompt.in_flight_gen == Some(generation))
+        {
+            held.remove(id);
         }
     }
 
@@ -154,6 +182,13 @@ impl WebHostConfig {
         // Called with ThreadStore held. Never take the prompt map lock here.
         let count = self.active_prompt_count.load(Ordering::Acquire);
         (!self.active_thread_prompts.is_poisoned()).then_some(count)
+    }
+
+    pub(crate) fn signal_mailbox(&self, id: &str, now: DateTime<Utc>) {
+        let Ok(active) = self.active_thread_prompts.lock() else { return };
+        if active.get(id).is_some_and(|turn| turn.prompt_id.is_some()) {
+            let _ = self.prompt_steer_queue.enqueue(id, "An urgent mailbox message is waiting. Check your inbox.", now);
+        }
     }
 
     pub(super) fn is_thread_prompt_active(&self, id: &str) -> bool {

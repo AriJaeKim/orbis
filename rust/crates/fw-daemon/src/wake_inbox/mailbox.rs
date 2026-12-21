@@ -403,6 +403,25 @@ impl WakeInbox {
         Ok(result)
     }
 
+    pub(crate) fn pending_t3_deliveries(&self, after: u64) -> Vec<MessageEnvelope> {
+        const BATCH: usize = 8;
+        let state = self.ready_state();
+        let pending = state.messages.iter().filter(|m| {
+            m.state == MessageState::Queued && m.to.starts_with("t3:")
+        });
+        pending.clone().filter(|m| m.seq > after)
+            .chain(pending.filter(|m| m.seq <= after)).take(BATCH).cloned().collect()
+    }
+
+    pub(crate) fn mark_delivered(&self, id: &str) -> std::io::Result<()> {
+        self.admit_mailbox(|state| {
+            if let Some(msg) = state.messages.iter_mut().find(|m| m.id == id)
+                && msg.state == MessageState::Queued {
+                msg.state = MessageState::Delivered;
+            }
+        })
+    }
+
     /// Admit a canonical message envelope into the mailbox store.
     pub fn send_message(
         &self,

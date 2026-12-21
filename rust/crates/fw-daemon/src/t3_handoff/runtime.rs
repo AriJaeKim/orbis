@@ -118,7 +118,7 @@ pub(crate) fn action(
         {
             return Err(NO_LINK);
         }
-        let checkpoint = transfer::checkpoint(dir, &node, id).ok_or(INVALID)?;
+        let checkpoint = transfer::checkpoint(root, dir, &node, id).ok_or(INVALID)?;
         let record = Record {
             checkpoint,
             standby,
@@ -126,6 +126,7 @@ pub(crate) fn action(
             stopping: false,
             snapshot_pending: false,
             pending_project: None,
+            profile_pending: false,
         };
         update(root, |rows| {
             if rows.iter().any(|r| r.checkpoint.source_thread_id == *id) {
@@ -232,6 +233,21 @@ fn drain(
     r: &Record,
     deadline: Option<Instant>,
 ) -> Result<()> {
+    let root = root(live)?;
+    if !linked(b, root, &r.standby, true) || r.released() || (deadline.is_some() && !r.stopping) {
+        return Err(NO_LINK);
+    }
+    let release = drain_local(live, root, r, deadline)?;
+    push(b, root, &release);
+    Ok(())
+}
+
+pub(super) fn drain_local(
+    live: &LiveServices,
+    root: &Path,
+    r: &Record,
+    deadline: Option<Instant>,
+) -> Result<Record> {
     let check_budget = || {
         if deadline.is_some_and(|end| Instant::now() >= end) {
             Err("t3_drain_deferred")
@@ -239,17 +255,14 @@ fn drain(
             Ok(())
         }
     };
-    let root = root(live)?;
     let c = &r.checkpoint;
-    if !linked(b, root, &r.standby, true) || r.released() || (deadline.is_some() && !r.stopping) {
-        return Err(NO_LINK);
-    }
-    if !r.stopping || r.snapshot_pending {
+    let staged = if !r.stopping || r.snapshot_pending {
         let dir = live.bridge_userdata.as_deref().ok_or(NO_T3)?;
-        let mut last = transfer::checkpoint(dir, &c.source_node, &c.source_thread_id)
+        let mut last = transfer::checkpoint(root, dir, &c.source_node, &c.source_thread_id)
             .or_else(|| transfer::stopped(dir, &c.source_thread_id).then(|| c.clone()))
             .ok_or(INVALID)?;
         last.auto_failover = c.auto_failover;
+        last.ml_tainted |= transfer::excluded(c);
         last.epoch = c.epoch;
         update(root, |rows| {
             let current = find(rows, &c.source_node, &c.source_thread_id, c.epoch)?;
@@ -259,25 +272,32 @@ fn drain(
             current.checkpoint = last;
             current.stopping = true;
             current.snapshot_pending = false;
-            Ok(())
-        })?;
-    }
+            Ok(current.clone())
+        })?
+    } else {
+        r.clone()
+    };
     check_budget()?;
-    transfer::stop(live, &c.source_thread_id).ok_or("t3_stop_unconfirmed")?;
+    transfer::stop(live, &c.source_thread_id)?;
     check_budget()?;
-    let release = update(root, |rows| {
+    // An archived projection only has the cached snapshot. Refresh after stop
+    // on every release attempt, including retries of an already staged drain.
+    let mut last = staged.checkpoint.clone();
+    transfer::prefer_bookmark(root, &mut last).ok_or(UNAVAILABLE)?;
+    last.sanitize()?;
+    check_budget()?;
+    update(root, |rows| {
         let current = find(rows, &c.source_node, &c.source_thread_id, c.epoch)?;
-        if !current.stopping {
+        if current != &staged {
             return Err(STALE);
         }
+        current.checkpoint = last;
         current.stopping = false;
         current.checkpoint.tombstone_target_node = Some(current.standby.clone());
         current.checkpoint.epoch = c.next()?;
         current.checkpoint.updated_at_secs = chrono::Utc::now().timestamp();
         Ok(current.clone())
-    })?;
-    push(b, root, &release);
-    Ok(())
+    })
 }
 
 fn push(b: &WorkloadBalancer, root: &Path, r: &Record) {
@@ -319,11 +339,12 @@ fn send(
     )
 }
 
-fn refresh(live: &LiveServices, r: &Record) -> Result<Record> {
+pub(super) fn refresh(live: &LiveServices, r: &Record) -> Result<Record> {
     let c = &r.checkpoint;
     let dir = live.bridge_userdata.as_deref().ok_or(NO_T3)?;
-    let mut next = transfer::checkpoint(dir, &c.source_node, &c.source_thread_id).ok_or(INVALID)?;
+    let mut next = transfer::checkpoint(root(live)?, dir, &c.source_node, &c.source_thread_id).ok_or(INVALID)?;
     next.auto_failover = c.auto_failover;
+    next.ml_tainted |= transfer::excluded(c);
     next.epoch = c.epoch;
     next.updated_at_secs = c.updated_at_secs;
     if next == *c {
@@ -347,6 +368,9 @@ fn tick(live: &LiveServices, b: &WorkloadBalancer) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
+    if rows.iter().any(|r| r.profile_pending) {
+        let _ = crate::threads::ThreadStore::open(root);
+    }
     let node = local(live)?;
     b.refresh_links();
     for r in rows {
@@ -354,7 +378,7 @@ fn tick(live: &LiveServices, b: &WorkloadBalancer) -> Result<()> {
         if r.originated_here && node == c.source_node {
             if r.released() {
                 // Recheck the actual projection on wake, including after unlink.
-                if transfer::stop(live, &c.source_thread_id).is_some()
+                if transfer::stop(live, &c.source_thread_id).is_ok()
                     && c.resumed_thread_id.is_none()
                 {
                     push(b, root, &r);
@@ -368,8 +392,14 @@ fn tick(live: &LiveServices, b: &WorkloadBalancer) -> Result<()> {
             }
         } else if !r.originated_here && node == r.standby && r.released() {
             if c.resumed_thread_id.is_some() {
-                push(b, root, &r);
-            } else if c.auto_failover && r.pending_project.is_none() {
+                if !r.profile_pending {
+                    push(b, root, &r);
+                }
+            } else if r.pending_project.is_some() {
+                // Manual and automatic launches both pinned a project and request ID
+                // before transport. Recover that exact launch, even after a crash.
+                let _ = takeover(live, b, &r, None, false);
+            } else if c.auto_failover {
                 let _ = takeover(live, b, &r, None, true);
             }
         }

@@ -26,7 +26,7 @@ export type MessageEnvelope = {
 };
 export type MessageKind = "note" | "handoff" | "bookmark_ref" | "status" | "completion" | "pr_update";
 export type MessageState = "queued" | "delivered" | "acked" | "refused";
-export type MessageUrgency = "queue" | "steer";
+export type MessageUrgency = "queue" | "steer" | "urgent";
 export type PollMessagesResponse = {
   discarded_through: number;
   has_more: boolean;

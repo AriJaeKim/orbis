@@ -373,7 +373,7 @@ pub(super) fn respond_preflighted(
     }
     if matches!(res, Resource::Messages | Resource::MessageAck(_)) {
         return misc_routes::respond_messages(
-            res, head, sessions, token, live_services.and_then(|s| s.bridge_userdata.as_deref()), now,
+            res, head, sessions, token, live_services, web_host, now,
         );
     }
     if matches!(
@@ -448,14 +448,22 @@ pub(super) fn respond_preflighted(
             _ => Target::Threads,
         };
         let uploads = web_host.and_then(|cfg| cfg.uploads_dir.as_deref());
-        return thread_ownership::bridge(sessions, head, target, live_services, || crate::t3_chat::respond(crate::t3_chat::deliver, head, target, live_services, uploads, |source| {
+        let export = |source: &str| {
             validate_id(source).map_err(|_| error(400, "invalid_id"))?;
             let svc = sessions.ok_or_else(|| error(503, "sessions_unavailable"))?;
-            svc.get_thread(source).and_then(|thread| {
+            let thread = svc.get_thread(source).map_err(map_service_error)?;
+            crate::t3_chat::project_export(&thread, || {
                 crate::portable_handoff::Export::default()
-                    .build(&thread, &svc.context_policy()?).map_err(Into::into)
-            }).map_err(map_service_error)
-        }));
+                    .build(&thread, &svc.context_policy().map_err(map_service_error)?)
+                    .map_err(|err| map_service_error(err.into()))
+            })
+        };
+        return thread_ownership::bridge(sessions, head, target, live_services, || {
+            let profiles = sessions.map(|svc| svc.thread_store());
+            crate::t3_chat::respond(
+                crate::t3_chat::deliver, head, target, live_services, uploads, profiles.as_deref(), export,
+            )
+        });
     }
     if res == Resource::IntegrationStatus {
         if head.query.is_some_and(|q| !q.is_empty()) {

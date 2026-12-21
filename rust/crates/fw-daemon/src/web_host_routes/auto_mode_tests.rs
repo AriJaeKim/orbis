@@ -415,6 +415,7 @@ mod auto_replay {
     fn context(codex: bool) -> AutoFallbackContext {
         let now = fixed_now();
         AutoFallbackContext {
+            restore: None,
             status: quota_status_with_meters(10., 10., 20., 20., 30., 30., json!({})),
             providers: json!({"claude":{"enabled":false}, "codex":{"enabled":codex},
                 "antigravity":{"enabled":false}, "bonsai":{"enabled":false}}),
@@ -443,6 +444,10 @@ mod auto_replay {
             permission_mode: Some(ClaudePermissionMode::AcceptEdits),
             agy_mode: Default::default(),
         }
+    }
+
+    mod restore {
+        include!("auto_fallback/restore_tests.rs");
     }
 
     #[test]

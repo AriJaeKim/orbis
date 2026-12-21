@@ -2,7 +2,11 @@
 
 use super::*;
 
+mod restore;
+pub(crate) use restore::RestoreSource;
+
 pub(crate) struct AutoFallbackContext {
+    pub(crate) restore: Option<RestoreSource>,
     pub(crate) status: Value,
     pub(crate) providers: Value,
     pub(crate) policy: AutoRoutePolicy,
@@ -27,43 +31,8 @@ pub(crate) struct AutoFallbackFailure {
     pub(crate) attempts: Vec<PromptAttemptRecord>,
 }
 
-pub(super) fn format_candidate_label(provider: &str, model: Option<&str>) -> String {
-    match model.map(str::trim).filter(|m| !m.is_empty()) {
-        Some(m) => format!("{provider}/{m}"),
-        None => provider.to_owned(),
-    }
-}
-
-pub(super) fn loopback_model_override(requested_model: &Option<String>) -> Option<String> {
-    requested_model.clone().filter(|m| {
-        infer_provider_from_model(m).is_none_or(|p| is_local_provider(p) || p == "colab")
-    })
-}
-
-pub(super) fn model_for_fallback_provider(
-    selected_provider: &str,
-    selected_model: Option<String>,
-    requested_model: Option<&str>,
-) -> Option<String> {
-    match requested_model.and_then(infer_provider_from_model) {
-        Some(inferred) if inferred != selected_provider => selected_model,
-        Some(_) => requested_model.map(str::to_owned).or(selected_model),
-        None => selected_model.or_else(|| requested_model.map(str::to_owned)),
-    }
-}
-
-impl ResolvedPromptRequest {
-    // Preserve the original path and prompt signals when adding late steers, retrieval and history.
-    pub(crate) fn inspect_outbound(&self, policy: &mut AutoRoutePolicy) {
-        let task = policy.task.get_or_insert_with(|| {
-            DispatchEvalRequest::inferred(&policy.category, &[])
-        });
-        task.inspect_prompt(&self.prompt);
-        for message in &self.history {
-            task.inspect_prompt(&message.content);
-        }
-    }
-}
+mod candidates;
+pub(super) use candidates::{format_candidate_label, loopback_model_override, model_for_fallback_provider};
 
 pub(crate) fn dispatch_auto(
     executor: &dyn PromptExecutor,
@@ -95,6 +64,8 @@ pub(crate) fn dispatch_auto(
         disable_provider_in_map(&mut remaining_providers, "bonsai");
     }
 
+    let mut capacity_refused = false;
+    let mut cloud_capacity = false;
     let mut tried_loopback = initial_request.provider == "auto";
     let mut task_fallback_exhausted = ctx.task_rule.is_none();
     let mut current_req = initial_request.clone();
@@ -113,8 +84,13 @@ pub(crate) fn dispatch_auto(
         if ctx.policy.ml_isolation() && is_cloud_candidate {
             current_req.model = crate::runner::targets::ml_model(&current_req.provider).map(str::to_owned);
         }
+        let restore = ctx.restore.as_ref().map_or(Ok(()), |source| {
+            source.prepare(&mut current_req, &mut ctx.policy)
+        });
         let raw_res = if thread_prompt_interrupted() {
             Err(PromptError::InvalidInput("prompt_interrupted".into()))
+        } else if let Err(err) = restore {
+            Err(err)
         } else if ctx.policy.excludes_ml_endpoint(&current_req.provider) {
             Err(PromptError::Unavailable("claude_ml_context_excluded".into()))
         } else if ctx.policy.ml_isolation() && !crate::runner::targets::ml_target(
@@ -225,7 +201,9 @@ pub(crate) fn dispatch_auto(
                 });
             }
             // A tool denial must not be retried through a different provider.
-            Err(err) if matches!(&err, PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_))
+            Err(err) if matches!(&err, PromptError::ForbiddenModel(_))
+                || matches!(&err, PromptError::InvalidInput(code)
+                    if code != "protected_context_too_large")
                 || matches!(&err, PromptError::Backend(code) if code == AGY_NEEDS_PERMISSION)
                 || steered =>
             {
@@ -278,9 +256,13 @@ pub(crate) fn dispatch_auto(
                     store.record_attempt(pid, rec.clone());
                 }
                 attempts.push(rec);
+                let oversized = matches!(&err, PromptError::InvalidInput(code) if code == "protected_context_too_large");
+                capacity_refused |= oversized;
                 last_err = Some(err.clone());
                 only_unavailable &= matches!(err, PromptError::Unavailable(_));
-                if !store.replay_safe(pid) || (ctx.scheduled_auto && !schedule_can_fail_over(&err)) {
+                if !store.replay_safe(pid)
+                    || (ctx.scheduled_auto && !oversized && !schedule_can_fail_over(&err))
+                {
                     break;
                 }
 
@@ -297,23 +279,28 @@ pub(crate) fn dispatch_auto(
 
                 let current_is_cloud =
                     AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
-                let retry_model = loopback_model_override(&ctx.requested_model);
-                let cloud_first = current_is_cloud && match &err {
+                let retry_model = if oversized { None } else { loopback_model_override(&ctx.requested_model) };
+                // Once cloud refuses on capacity, retries stay strictly within cloud.
+                cloud_capacity |= current_is_cloud && oversized;
+                let cloud_first = cloud_capacity || (current_is_cloud && match &err {
                     PromptError::QuotaExhausted(_) => true,
                     PromptError::Backend(raw) => BackendFailure::classify(raw).permits_cloud_to_loopback_retry(),
                     _ => false,
-                };
+                });
                 if cloud_first {
                     disable_provider_in_map(&mut remaining_providers, "bonsai");
                 }
-                let should_try_loopback_now = !cloud_first && !tried_loopback
+                if cloud_capacity {
+                    disable_provider_in_map(&mut remaining_providers, "colab");
+                }
+                let should_try_loopback_now = !cloud_capacity && !cloud_first && !tried_loopback
                     && !ctx.has_image
                     && ctx.local_auto_fallback
                     && !ctx.policy.is_high_risk
                     && ctx.task_rule.is_none()
                     && (ctx.policy.allows_tier(AutoRouteTier::Local)
                         || ctx.policy.allows_tier(AutoRouteTier::Colab))
-                    && err.permits_loopback_retry(current_is_cloud, true)
+                    && (oversized || err.permits_loopback_retry(current_is_cloud, true))
                     && executor.loopback_retry_available(&ctx.policy, retry_model.as_deref());
 
                 let next_candidate: Option<(String, Option<String>, Option<String>, bool)> =
@@ -384,7 +371,7 @@ pub(crate) fn dispatch_auto(
                                 ctx.cloud_risk,
                                 Some(&ctx.policy),
                                 ctx.toggles.as_ref(),
-                                tried_loopback,
+                                tried_loopback || cloud_capacity,
                                 ctx.now,
                             ) {
                                 Ok((p, m)) => {
@@ -403,7 +390,7 @@ pub(crate) fn dispatch_auto(
                                 Err(_) => {}
                             }
                         }
-                        if picked.is_none()
+                        if picked.is_none() && !cloud_capacity
                             && !matches!(last_err, Some(PromptError::ForbiddenModel(_)))
                             && !tried_loopback
                             && ctx.local_auto_fallback
@@ -482,6 +469,8 @@ pub(crate) fn dispatch_auto(
 
     let final_err = if matches!(last_err, Some(PromptError::ForbiddenModel(_))) {
         last_err.expect("forbidden model checked")
+    } else if capacity_refused && matches!(last_err, Some(PromptError::Unavailable(_) | PromptError::InvalidInput(_))) {
+        PromptError::InvalidInput("protected_context_too_large".into())
     } else if ctx.has_image {
         vision_unavailable()
     } else {

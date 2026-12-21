@@ -233,3 +233,188 @@ fn ml_isolation_rejected_claude_turn_does_not_poison_next_send() {
     assert_eq!(clean.status, 200, "{}", parse_json_body(&clean));
     assert_eq!(exec.recorded.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn ml_isolation_recorded_auto_routes_before_history_and_ignores_passive_threads() {
+    use crate::threads::{ThreadKey, bookmark::ThreadBookmarkSaveRequest};
+    for bookmark in [true, false] {
+        let root = crate::storage::tests::TempDir::new("recorded-auto-ml");
+        let store = ThreadStore::open(root.path()).unwrap();
+        let thread = store.create_thread(crate::threads::NewThread {
+            id: Some("restricted".into()), title: "Test".into(), provider: "auto".into(),
+            model: "auto".into(), project_id: None,
+        }, fixed_now()).unwrap();
+        let key = ThreadKey::parse(&thread.id).unwrap();
+        if bookmark {
+            let input: ThreadBookmarkSaveRequest =
+                serde_json::from_value(json!({"summary":"review embeddings"})).unwrap();
+            store.save_bookmark(&key, input.into(), fixed_now()).unwrap();
+        } else {
+            store.patch_thread_profile(&key, serde_json::from_value(
+                json!({"bindings":{"ml_claude_excluded":true}})).unwrap(), fixed_now()).unwrap();
+        }
+        let exec = Arc::new(StubPromptExecutor::new("done"));
+        let cfg = WebHostConfig::new().with_prompt_threads(Arc::new(Mutex::new(store)))
+            .with_prompt_executor(exec.clone());
+        let snap = Snapshot {
+            status: &quota_status_with_meters(5., 5., 20., 20., 40., 40., json!({})),
+            providers: &json!({"claude":{"enabled":true},"codex":{"enabled":true},
+                "antigravity":{"enabled":false},"bonsai":{"enabled":false}}),
+        };
+        for (record, log) in [(false,false), (false,true), (true,false)] {
+            let body = json!({"prompt":"Continue", "thread_id":thread.id, "provider":"auto",
+                "record_in_thread":record, "log_in_thread":log, "model":"claude-opus-5-5"});
+            let req = http_post("/v1/prompt", &serde_json::to_vec(&body).unwrap(), "");
+            let resp = route_with_web_host(&req, &snap, &cfg, None, fixed_now());
+            assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+            let calls = exec.recorded.lock().unwrap();
+            let call = calls.last().unwrap();
+            assert_eq!(call.provider, if record { "codex" } else { "claude" });
+            if record { assert_eq!(call.model.as_deref(), Some("gpt-6.3-astra")); }
+            assert_eq!(call.history.iter().any(|m| m.content.contains("review embeddings")), record && bookmark);
+        }
+    }
+}
+
+#[test]
+fn ml_isolation_inline_auto_rechecks_active_clear_on_second_turn() {
+    let root = crate::storage::tests::TempDir::new("inline-ml-clear");
+    let store = ThreadStore::open(root.path()).unwrap();
+    let thread = store.create_thread(crate::threads::NewThread {
+        id: Some("inline".into()), title: "Test".into(), provider: "auto".into(),
+        model: "auto".into(), project_id: None,
+    }, fixed_now()).unwrap();
+    let (_, thread) = store.append_message(&thread.id, crate::threads::NewMessage {
+        id: None, role: "assistant".into(), content: "ready".into(), partial: false, finish_reason: None,
+    }, fixed_now()).unwrap();
+    let bundle = store.commit_auto_clear(thread.plan_clear("review embeddings", fixed_now()).unwrap()).unwrap();
+    let exec = Arc::new(StubPromptExecutor::new("done"));
+    let store = Arc::new(Mutex::new(store));
+    let cfg = WebHostConfig::new().with_prompt_threads(store.clone()).with_prompt_executor(exec.clone());
+    let snap = Snapshot {
+        status: &quota_status_with_meters(5., 5., 20., 20., 40., 40., json!({})),
+        providers: &json!({"claude":{"enabled":true},"codex":{"enabled":true},
+            "antigravity":{"enabled":false},"bonsai":{"enabled":false}}),
+    };
+    for prompt in ["Continue", "Check again"] {
+        let body = json!({"prompt":prompt, "thread_id":thread.id, "provider":"auto",
+            "record_in_thread":true, "model":"claude-opus-5-5"});
+        let req = http_post("/v1/prompt", &serde_json::to_vec(&body).unwrap(), "");
+        let resp = route_with_web_host(&req, &snap, &cfg, None, fixed_now());
+        assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+        let calls = exec.recorded.lock().unwrap();
+        let call = calls.last().unwrap();
+        assert_eq!(call.provider, "codex");
+        assert_eq!(call.model.as_deref(), Some("gpt-6.3-astra"));
+        assert!(call.history.iter().any(|m| m.verified_handoff && m.content.contains("review embeddings")));
+        let key = crate::threads::ThreadKey::parse(&thread.id).unwrap();
+        let profile = store.lock().unwrap().thread_profile(&key).unwrap();
+        assert_eq!(profile.runtime.restored_bookmark_sha.as_ref(), Some(&bundle.content_sha256));
+    }
+}
+
+#[test]
+fn recorded_restore_trims_optional_turns_after_image_reservation() {
+    use crate::threads::{NewMessage, ThreadKey, bookmark::ThreadBookmarkSaveRequest};
+    let root = crate::storage::tests::TempDir::new("recorded-image-restore");
+    let store = ThreadStore::open(root.path()).unwrap();
+    let id = crate::threads::MAIN_CONSOLE_THREAD_ID;
+    let key = ThreadKey::parse(id).unwrap();
+    store.set_context_policy(crate::context_policy::ContextPolicy {
+        auto_clear_enabled: false, auto_compact_enabled: false, auto_restore_enabled: true,
+        context_window_k_tokens: Some(20), auto_select_window: Some(false), ..Default::default()
+    }).unwrap();
+    for content in ["x".repeat(3000), "latest".into()] {
+        store.append_message(id, NewMessage {
+            id: None, role: "assistant".into(), content, finish_reason: None, partial: false,
+        }, fixed_now()).unwrap();
+    }
+    let input: ThreadBookmarkSaveRequest = serde_json::from_value(json!({"summary":"saved progress"})).unwrap();
+    store.save_bookmark(&key, input.into(), fixed_now()).unwrap();
+    let exec = Arc::new(StubPromptExecutor::new("done"));
+    let cfg = WebHostConfig::new().with_prompt_threads(Arc::new(Mutex::new(store.clone())))
+        .with_prompt_executor(exec.clone()).with_uploads_dir(root.path());
+    let snap = Snapshot {
+        status: &quota_status_with_meters(5., 5., 20., 20., 40., 40., json!({})),
+        providers: &json!({"codex":{"enabled":true}}),
+    };
+    let body = json!({"prompt":"Continue","thread_id":id,"record_in_thread":true,
+        "provider":"codex","model":"gpt-6.3-astra",
+        "attachments":[{"name":"screen.png","data_url":"data:image/png;base64,iVBORw0KGgpzaG90"}]});
+    let raw = http_post("/v1/prompt", &serde_json::to_vec(&body).unwrap(), "");
+    let result = route_with_web_host(&raw, &snap, &cfg, None, fixed_now());
+    assert_eq!(result.status, 200, "{}", parse_json_body(&result));
+    let calls = exec.recorded.lock().unwrap();
+    let req = &calls[0];
+    assert_eq!(req.attachments.len(), 1);
+    assert!(req.history.iter().any(|m| m.verified_handoff && m.content.contains("saved progress")));
+    assert!(req.history.iter().any(|m| m.content == "latest"));
+    assert!(!req.history.iter().any(|m| m.content.contains("xxxx")), "{:?} {:?}", req.model, req.history);
+    assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_some());
+}
+
+#[test]
+fn ml_isolation_inline_auto_promotes_retained_pin_before_recording() {
+    use crate::threads::{NewMessage, ThreadKey, bookmark::ThreadBookmarkSaveRequest};
+    let root = crate::storage::tests::TempDir::new("late-model-restore");
+    let store = ThreadStore::open(root.path()).unwrap();
+    let id = "late";
+    store.create_thread(crate::threads::NewThread {
+        id: Some(id.into()), title: "Test".into(), provider: "auto".into(),
+        model: "auto".into(), project_id: None,
+    }, fixed_now()).unwrap();
+    let key = ThreadKey::parse(id).unwrap();
+    let input: ThreadBookmarkSaveRequest =
+        serde_json::from_value(json!({"summary":"saved progress ".repeat(180)})).unwrap();
+    store.save_bookmark(&key, input.into(), fixed_now()).unwrap();
+    // The pin is outside recent history. Placement must still see it before recording.
+    for (content, pinned) in [("review embeddings".into(), true), ("notes ".repeat(2200), false)] {
+        store.append_message_with_metadata(id, NewMessage {
+            id: None, role: "assistant".into(), content, partial: false, finish_reason: None,
+        }, Some(json!({"pinned":pinned})), fixed_now()).unwrap();
+    }
+    store.registry.ingest_discovered_models("codex", [("gpt-6.3-astra", crate::model_registry::Capabilities {
+        context_window_tokens: Some(4096), ..Default::default()
+    })], fixed_now()).unwrap();
+    let exec = Arc::new(StubPromptExecutor::new("done"));
+    let cfg = WebHostConfig::new().with_prompt_threads(Arc::new(Mutex::new(store.clone())))
+        .with_prompt_executor(exec.clone());
+    let snap = Snapshot {
+        status: &quota_status_with_meters(60., 60., 5., 5., 40., 40., json!({})),
+        providers: &json!({"codex":{"enabled":true},"antigravity":{"enabled":false},"bonsai":{"enabled":false}}),
+    };
+    let body = json!({"prompt":"Continue","thread_id":id,"provider":"auto",
+        "record_in_thread":true,"model":"gpt-6.2-sol"});
+    let req = http_post("/v1/prompt", &serde_json::to_vec(&body).unwrap(), "");
+    let resp = route_with_web_host(&req, &snap, &cfg, None, fixed_now());
+    assert_eq!(resp.status, 413, "{}", parse_json_body(&resp));
+    assert!(exec.recorded.lock().unwrap().is_empty());
+    // Early placement now rejects the small target before appending the prompt.
+    assert_eq!(store.get_thread(id).unwrap().messages.len(), 2);
+    assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
+}
+
+#[test]
+fn recorded_restore_frozen_packet_preserves_pins_and_handoff_before_optional_history() {
+    let root = crate::storage::tests::TempDir::new("frozen-protected");
+    let mut config = WebHostConfig::new();
+    config.frozen_context = Some(crate::frozen_context::Store::new(
+        crate::project_rules::Source(root.path().into(), Default::default()),
+    ));
+    let mut request = ResolvedPromptRequest {
+        provider: "codex".into(), model: None, prompt: "next".into(), project: None,
+        attachments: vec![], prompt_id: None, effort: None, permission_mode: None, agy_mode: Default::default(),
+        history: vec![
+            ChatMessage { verified_handoff: true, ..ChatMessage::assistant("handoff") },
+            ChatMessage { pinned: true, ..ChatMessage::user("pin") },
+            ChatMessage::assistant("x".repeat(22 * 1024)),
+            ChatMessage::assistant("latest"),
+        ],
+    };
+    routine::assemble(config.frozen_context.as_ref().unwrap(), &mut Default::default(),
+        &mut request, "next", Some("test")).unwrap();
+    let history = &request.history;
+    assert_eq!(history.len(), 3);
+    assert!(history[0].verified_handoff && history[1].pinned);
+    assert_eq!(history[2].content, "latest");
+}

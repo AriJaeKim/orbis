@@ -13,6 +13,9 @@ fn record() -> Record {
             repo_remote_url: "https://git.example/team/repo".into(),
             branch: "feature/work".into(),
             head_sha: "a".repeat(40),
+            bookmark_sha256: None,
+            generation: None,
+            ml_tainted: false,
             handoff_summary: "Check test coverage".into(),
             auto_failover: false,
             epoch: 7,
@@ -26,6 +29,7 @@ fn record() -> Record {
         stopping: false,
         snapshot_pending: false,
         pending_project: None,
+        profile_pending: false,
     }
 }
 fn release() -> Record {
@@ -131,7 +135,7 @@ fn manual_default_requires_stop_even_when_offline_and_is_single_use() {
     assert_eq!(
         resume(root, &release(), "p", false, |_, key| {
             assert_eq!(key, "failover:mcp:launch:example:9");
-            Some("new-thread".into())
+            Ok("new-thread".into())
         })
         .unwrap(),
         "new-thread"
@@ -151,7 +155,7 @@ fn ambiguous_launch_pins_project_and_reuses_request_id() {
     assert_eq!(
         resume(root, &release(), "p", false, |_, key| {
             request = key.to_owned();
-            None
+            Err("t3_launch_unconfirmed")
         }),
         Err("t3_launch_unconfirmed")
     );
@@ -159,7 +163,7 @@ fn ambiguous_launch_pins_project_and_reuses_request_id() {
     assert!(resume(root, &pending, "other", false, |_, _| panic!()).is_err());
     resume(root, &pending, "p", false, |_, key| {
         assert_eq!(key, request);
-        Some("new-thread".into())
+        Ok("new-thread".into())
     })
     .unwrap();
 }
@@ -178,7 +182,7 @@ fn automatic_takeover_and_wake_receipt_fence_the_primary() {
     persist(standby.path(), grant.clone());
     assert_eq!(send_allowed(standby.path(), &id), Ok(true));
     resume(standby.path(), &grant, "local-project", true, |_, _| {
-        Some("continued".into())
+        Ok("continued".into())
     })
     .unwrap();
     let receipt = load(standby.path()).unwrap().remove(0);
@@ -199,13 +203,18 @@ fn automatic_takeover_and_wake_receipt_fence_the_primary() {
     assert_eq!(send_allowed(source.path(), "unrelated"), Ok(true));
 }
 
+pub(crate) fn start_drain(dir: &Path, thread: &str) {
+    let mut r = record();
+    r.checkpoint.source_thread_id = thread.to_owned();
+    r.originated_here = true;
+    r.stopping = true;
+    persist(dir, r);
+}
+
 #[test]
 fn stopping_and_corrupt_store_block_sends() {
     let dir = TempDir::new("t3-fence");
-    let mut r = record();
-    r.originated_here = true;
-    r.stopping = true;
-    persist(dir.path(), r);
+    start_drain(dir.path(), "mcp:launch:example");
     assert_eq!(send_allowed(dir.path(), "mcp:launch:example"), Ok(false));
     storage::atomic_private(&dir.path().join(FILE), b"{}").unwrap();
     assert_eq!(send_allowed(dir.path(), "unrelated"), Err(UNAVAILABLE));
@@ -231,7 +240,7 @@ fn sixty_five_mirror_resume_forget_cycles_reclaim_both_stores() {
         update(standby.path(), |rows| accept(rows, B, A, grant)).unwrap();
         let ready = load(standby.path()).unwrap().remove(0);
         resume(standby.path(), &ready, "project", false, |_, _| {
-            Some(format!("new-{i}"))
+            Ok(format!("new-{i}"))
         })
         .unwrap();
         let receipt = load(standby.path()).unwrap().remove(0);
@@ -371,3 +380,36 @@ fn unlinked_source_can_still_view_and_cancel_a_local_mirror_without_t3() {
     assert_eq!(result["peer_notified"], false);
     assert!(load(root).unwrap().is_empty());
 }
+
+#[test]
+fn bookmark_checkpoint_survives_fenced_launch_retry() {
+    use crate::threads::{ThreadKey, ThreadStore, bookmark::ThreadBookmarkSaveRequest};
+    let dir = TempDir::new("bookmark-takeover");
+    let root = dir.path();
+    let mut grant = release();
+    let store = ThreadStore::open(root).unwrap();
+    let source = ThreadKey::parse("t3:mcp:launch:example").unwrap();
+    let target = ThreadKey::parse("t3:continued").unwrap();
+    let input: ThreadBookmarkSaveRequest = serde_json::from_value(serde_json::json!({"summary":"Review embeddings"})).unwrap();
+    let v = store.save_bookmark(&source, input.into(), chrono::Utc::now()).unwrap();
+    crate::t3_chat::transfer::prefer_bookmark(root, &mut grant.checkpoint).unwrap();
+    let sha = v.bookmark.content_sha256;
+    assert_eq!(grant.checkpoint.handoff_summary, "Review embeddings");
+    persist(root, grant.clone());
+    let result = resume(root, &grant, "project", false, |c, key| {
+        let args = crate::t3_chat::transfer::launch_args("project", c, key);
+        assert!(args["message"].as_str().unwrap().contains(&sha));
+        assert!(args["message"].as_str().unwrap().contains("generation"));
+        assert_eq!(args["modelSelection"]["instanceId"], "codex");
+        Err("t3_runtime_restricted")
+    });
+    assert_eq!(result, Err("t3_runtime_restricted"));
+    assert!(store.thread_profile(&target).unwrap().runtime.restored_bookmark_sha.is_none());
+    let pending = load(root).unwrap().remove(0);
+    resume(root, &pending, "project", false, |_, _| Ok("continued".into())).unwrap();
+    let runtime = store.thread_profile(&target).unwrap().runtime;
+    assert_eq!(runtime.restored_bookmark_sha, Some(sha));
+    assert_eq!(runtime.generation, v.bookmark.generation);
+}
+
+mod reconciliation;

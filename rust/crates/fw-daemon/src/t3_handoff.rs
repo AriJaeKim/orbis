@@ -8,7 +8,7 @@ use std::path::Path;
 mod runtime;
 pub(crate) use runtime::{action, receive, shutdown, start, view};
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 const FILE: &str = "t3-handoff-checkpoints.json";
 const LOCK: &str = "t3-handoff-checkpoints.lock";
@@ -32,6 +32,12 @@ pub(crate) struct Checkpoint {
     pub branch: String,
     pub head_sha: String,
     pub handoff_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bookmark_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ml_tainted: bool,
     pub auto_failover: bool,
     pub epoch: u64,
     pub active_node: String,
@@ -53,6 +59,9 @@ pub(crate) struct Record {
     snapshot_pending: bool,
     #[serde(default)]
     pending_project: Option<String>,
+    // Local outbox, committed atomically with the confirmed launch ID.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    profile_pending: bool,
 }
 
 pub(crate) fn host(name: &str) -> bool {
@@ -94,7 +103,9 @@ impl Checkpoint {
     pub(crate) fn sanitize(&mut self) -> Result<()> {
         self.title = peer_text(&self.title, TITLE_BYTES).ok_or(INVALID)?;
         self.handoff_summary = peer_text(&self.handoff_summary, SUMMARY_BYTES).ok_or(INVALID)?;
-        if !host(&self.source_node)
+        if self.bookmark_sha256.is_some() != self.generation.is_some()
+            || self.bookmark_sha256.as_ref().is_some_and(|sha| sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()))
+            || !host(&self.source_node)
             || !host(&self.active_node)
             || !identifier(&self.source_thread_id)
             || self
@@ -142,6 +153,7 @@ impl Record {
             && c.tombstone_target_node
                 .as_ref()
                 .is_none_or(|n| n == &self.standby)
+            && (!self.profile_pending || (!self.originated_here && c.resumed_thread_id.is_some()))
             && (!self.stopping || !self.released())
             && (!self.snapshot_pending || (self.originated_here && self.stopping))
             && (if c.resumed_thread_id.is_some() {
@@ -191,23 +203,39 @@ fn update<T>(root: &Path, f: impl FnOnce(&mut Vec<Record>) -> Result<T>) -> Resu
         .ok_or("t3_busy")?;
     let mut rows = load(root)?;
     let result = f(&mut rows)?;
+    save_rows(root, &mut rows)?;
+    Ok(result)
+}
+
+fn save_rows(root: &Path, rows: &mut Vec<Record>) -> Result<()> {
     let cutoff = chrono::Utc::now().timestamp() - FINISHED_TTL_SECS;
     rows.retain(|r| {
-        r.checkpoint.resumed_thread_id.is_none() || r.checkpoint.updated_at_secs >= cutoff
+        r.profile_pending || r.checkpoint.resumed_thread_id.is_none() || r.checkpoint.updated_at_secs >= cutoff
     });
-    validate(&rows)?;
-    let bytes = serde_json::to_vec(&rows).map_err(|_| UNAVAILABLE)?;
+    validate(rows)?;
+    let bytes = serde_json::to_vec(rows).map_err(|_| UNAVAILABLE)?;
     if bytes.len() > MAX_BYTES {
         return Err("t3_checkpoint_capacity");
     }
-    storage::atomic_private(&root.join(FILE), &bytes).map_err(|_| UNAVAILABLE)?;
-    Ok(result)
+    storage::atomic_private(&root.join(FILE), &bytes).map_err(|_| UNAVAILABLE)
+}
+
+// Before the launch result is durably recorded its thread ID is unknown.
+// Fence restricted transfers until replay of the same request identifies it.
+fn awaiting_profile(r: &Record, id: &str) -> bool {
+    (r.pending_project.is_some() && t3_chat::transfer::excluded(&r.checkpoint))
+        || (r.profile_pending && r.checkpoint.resumed_thread_id.as_deref() == Some(id))
+}
+
+pub(crate) fn profile_ready(root: &Path, id: &str) -> Result<bool> {
+    load(root).map(|rows| !rows.iter().any(|r| awaiting_profile(r, id)))
 }
 
 pub(crate) fn send_allowed(root: &Path, id: &str) -> Result<bool> {
     load(root).map(|rows| {
         !rows.iter().any(|r| {
-            r.originated_here && r.checkpoint.source_thread_id == id && (r.stopping || r.released())
+            (r.originated_here && r.checkpoint.source_thread_id == id && (r.stopping || r.released()))
+                || awaiting_profile(r, id)
         })
     })
 }
@@ -228,6 +256,7 @@ fn forget(root: &Path, local: &str, expected: &Record) -> Result<()> {
             &r.standby
         };
         if owner != local
+            || r.profile_pending
             || r.stopping
             || (r.checkpoint.resumed_thread_id.is_none() && (!r.originated_here || r.released()))
         {
@@ -276,8 +305,10 @@ fn cancel_mirror(rows: &mut Vec<Record>, local: &str, sender: &str, cancel: Canc
 /// Only the original sender may publish a mirror or release. Only the
 /// designated recipient may return the matching next-epoch receipt.
 fn accept(rows: &mut Vec<Record>, local: &str, sender: &str, mut incoming: Record) -> Result<()> {
+    // Older peers carry the restriction only in the checkpoint text.
+    incoming.checkpoint.ml_tainted |= t3_chat::transfer::excluded(&incoming.checkpoint);
     incoming.checkpoint.sanitize()?;
-    if !incoming.valid() || incoming.stopping || incoming.pending_project.is_some() {
+    if !incoming.valid() || incoming.profile_pending || incoming.stopping || incoming.pending_project.is_some() {
         return Err(INVALID);
     }
     let c = &incoming.checkpoint;
@@ -320,6 +351,7 @@ fn accept(rows: &mut Vec<Record>, local: &str, sender: &str, mut incoming: Recor
             if r.checkpoint.repo_remote_url == incoming.checkpoint.repo_remote_url {
                 incoming.checkpoint.auto_failover = r.checkpoint.auto_failover;
             }
+            incoming.checkpoint.ml_tainted |= t3_chat::transfer::excluded(&r.checkpoint);
             *r = incoming;
         } else {
             rows.push(incoming);
@@ -337,10 +369,11 @@ fn resume(
     expected: &Record,
     project: &str,
     automatic: bool,
-    launch: impl FnOnce(&Checkpoint, &str) -> Option<String>,
+    launch: impl FnOnce(&Checkpoint, &str) -> Result<String>,
 ) -> Result<String> {
     let c = &expected.checkpoint;
     let epoch = c.next()?;
+    let needs_profile = c.bookmark_sha256.is_some() || t3_chat::transfer::excluded(c);
     let key = format!("failover:{}:{epoch}", c.source_thread_id);
     update(root, |rows| {
         let r = find(rows, &c.source_node, &c.source_thread_id, c.epoch)?;
@@ -354,21 +387,54 @@ fn resume(
             return Err("t3_resume_fenced");
         }
         r.pending_project = Some(project.to_owned());
-        Ok(())
-    })?;
-    update(root, |rows| {
+        // Persist under the same lock as launch. A refusal on a recovery
+        // attempt cannot disprove submission of an earlier ambiguous call.
+        save_rows(root, rows)?;
         let r = find(rows, &c.source_node, &c.source_thread_id, c.epoch)?;
-        if r.pending_project.as_deref() != Some(project) || &r.checkpoint != c {
-            return Err(STALE);
-        }
-        let id = launch(c, &key)
-            .filter(|s| identifier(s))
-            .ok_or("t3_launch_unconfirmed")?;
+        let id = match launch(c, &key) {
+            Err(code @ ("t3_runtime_restricted" | "t3_unavailable"))
+                if expected.pending_project.is_none() => {
+                r.pending_project = None;
+                return Ok(Err(code));
+            }
+            result => result?,
+        };
+        if !identifier(&id) { return Err("t3_launch_unconfirmed"); }
         r.checkpoint.epoch = epoch;
         r.checkpoint.active_node.clone_from(&r.standby);
         r.checkpoint.resumed_thread_id = Some(id.clone());
         r.checkpoint.updated_at_secs = chrono::Utc::now().timestamp();
         r.pending_project = None;
-        Ok(id)
+        r.profile_pending = needs_profile;
+        Ok(Ok(id))
+    })?.inspect(|_| {
+        if needs_profile {
+            // Opening the store also drains pending receipts after a restart.
+            let _ = crate::threads::ThreadStore::open(root);
+        }
     })
+}
+
+/// Retry locally even while the peer or T3 bridge is offline. Only clear a
+/// pending bit after its profile write succeeds. Never enter the launch path.
+pub(crate) fn reconcile_profiles(root: &Path, store: &crate::threads::ThreadStore) {
+    if !load(root).is_ok_and(|rows| rows.iter().any(|r| r.profile_pending)) {
+        return;
+    }
+    let _ = update(root, |rows| {
+        for r in rows.iter_mut().filter(|r| r.profile_pending) {
+            let c = &r.checkpoint;
+            let id = c.resumed_thread_id.as_deref().ok_or(INVALID)?;
+            let receipt = c.bookmark_sha256.as_deref().zip(c.generation);
+            match store.reconcile_takeover(id, receipt, t3_chat::transfer::excluded(c)) {
+                Ok(()) => {
+                    // Retain the receipt from when it first becomes deliverable.
+                    r.checkpoint.updated_at_secs = chrono::Utc::now().timestamp();
+                    r.profile_pending = false;
+                }
+                Err(e) => eprintln!("warning: takeover profile reconciliation deferred: {e}"),
+            }
+        }
+        Ok(())
+    });
 }

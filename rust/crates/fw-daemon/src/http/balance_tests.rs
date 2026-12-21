@@ -720,9 +720,14 @@ fn balance_tests_prompt_auto_uses_link_then_local_only_with_capacity() {
         crate::web_host_routes::tests::StubPromptExecutor::new("inline"),
     ));
     web.task_routing_toggles = Some(toggles.clone());
+    let key = crate::threads::ThreadKey::parse("main-console").unwrap();
+    let save: crate::threads::bookmark::ThreadBookmarkSaveRequest =
+        serde_json::from_value(json!({"summary":"Private bookmark"})).unwrap();
+    let handle = svc.thread_store();
+    handle.lock().unwrap().save_bookmark(&key, save.into(), at(NOW)).unwrap();
     let request = |telemetry, read_only: bool| {
         let body = json!({"provider":"auto","target_node":"auto","read_only":read_only,
-            "thread_id":"main-console","prompt":"Summarize the notes"});
+            "thread_id":"main-console","record_in_thread":true,"prompt":"Summarize the notes"});
         let mut status = live_delegate_status();
         status["meters"]["codex"]["five_hour"]["pct"] = json!(10.);
         status["meters"]["gemini"]["primary"]["pct"] = json!(65.);
@@ -740,7 +745,24 @@ fn balance_tests_prompt_auto_uses_link_then_local_only_with_capacity() {
     let denied = request(&full, true);
     assert_eq!(code(&denied), "peer_dispatch_unavailable", "{}", body(&denied));
     assert!(stub.recorded_runs().is_empty());
+    assert!(handle.lock().unwrap().thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
     let accepted = request(&healthy, true);
     assert_eq!(accepted.status, 200, "{}", body(&accepted));
     assert_eq!(stub.recorded_runs().len(), 1);
+}
+
+fn trigger_next_auto_clear(svc: &SessionService, id: &str) {
+    svc.set_context_policy(crate::context_policy::ContextPolicy {
+        auto_compact_enabled: false,
+        auto_clear_enabled: true,
+        auto_clear_threshold_tokens: Some(5000),
+        ..Default::default()
+    }).unwrap();
+    let handle = svc.thread_store();
+    let store = handle.lock().unwrap();
+    for content in ["prior ".repeat(4200), "Private checkpoint".to_owned()] {
+        store.append_message(id, crate::threads::NewMessage {
+            id: None, role: "assistant".into(), content, partial: false, finish_reason: None,
+        }, at(NOW)).unwrap();
+    }
 }

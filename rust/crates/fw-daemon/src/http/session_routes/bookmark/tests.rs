@@ -161,3 +161,50 @@ fn lifecycle_evaluation_is_read_only_and_respects_native_and_t3_profiles() {
         request(root, "POST", id, route, &invalid.to_string(), 400);
     }
 }
+
+#[test]
+fn manual_restore_returns_409_while_restore_lock_held_and_succeeds_after_release() {
+    let dir = TempDir::new("bookmark-http-restore-lock");
+    let root = dir.path();
+    let payload = json!({
+        "source": "external_hook",
+        "summary": "Lock-guarded manual restore"
+    });
+    let saved = request(
+        root,
+        "POST",
+        "main-console",
+        "bookmark",
+        &payload.to_string(),
+        200,
+    );
+    let sha = saved["content_sha256"].as_str().unwrap().to_owned();
+
+    let store = ThreadStore::open(root).unwrap();
+    let restore_lock = store
+        .try_lock_thread_restore("main-console")
+        .unwrap()
+        .expect("acquire restore lock");
+
+    for id in ["main-console", "orbis%3Amain-console"] {
+        let conflict = request(root, "POST", id, "restore", "", 409);
+        assert_eq!(conflict["error"]["code"], "restore_already_in_flight");
+    }
+    let profile_before = request(root, "GET", "main-console", "profile", "", 200);
+    assert!(profile_before["runtime"]["last_restore_sha"].is_null());
+
+    drop(restore_lock);
+
+    let restored = request(root, "POST", "main-console", "restore", "", 200);
+    assert_eq!(restored["content_sha256"], sha);
+    assert_eq!(restored["last_restore_sha"], sha);
+    let profile_after = request(root, "GET", "main-console", "profile", "", 200);
+    assert_eq!(profile_after["runtime"]["last_restore_sha"], sha);
+    assert!(
+        store
+            .try_lock_thread_restore("main-console")
+            .unwrap()
+            .is_some(),
+        "manual restore must release restore lock on completion"
+    );
+}

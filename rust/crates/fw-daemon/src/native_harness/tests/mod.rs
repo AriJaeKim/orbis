@@ -26,7 +26,7 @@ mod transport_and_framing;
 
 /// Spawn a one-shot loopback mock TCP server that reads the incoming HTTP request
 /// (headers + Content-Length body) and writes `raw_response` back.
-pub(super) fn spawn_one_shot_server(raw_response: Vec<u8>) -> (String, thread::JoinHandle<Vec<u8>>) {
+pub(crate) fn spawn_one_shot_server(raw_response: Vec<u8>) -> (String, thread::JoinHandle<Vec<u8>>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
     let addr = listener.local_addr().expect("local_addr");
     let handle = thread::spawn(move || {

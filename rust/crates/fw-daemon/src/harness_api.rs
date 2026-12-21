@@ -81,270 +81,9 @@ pub const MAX_THREAD_CONTEXT_BYTES: usize = MAX_REQUEST_MESSAGES_BYTES;
 pub const MODEL_OVERRIDE_LABEL: &str = "override";
 const REQUEST_ID_PREFIX: &str = "hp-";
 const REQUEST_ID_HEX_LEN: usize = 16;
-const LOOPBACK_SCHEME: &str = "http://";
-const CONFIG_FILE: &str = "config.json";
-
-/// Kind of loopback inference server a configured target points at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HarnessTargetKind {
-    /// Bonsai `llama-server` (defaults to [`DEFAULT_BONSAI_BASE_URL`]).
-    BonsaiLocal,
-    /// Ollama, LM Studio or any other loopback OpenAI-compatible server.
-    OpenAiCompatibleLocal,
-}
-
-/// One operator-configured loopback target.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HarnessTarget {
-    pub kind: HarnessTargetKind,
-    pub base_url: String,
-    /// Operator-configured canonical model name (`targets.<name>.model`), checked with
-    /// [`valid_harness_model`]. Bonsai targets fall back to [`DEFAULT_BONSAI_MODEL`].
-    pub model: Option<String>,
-}
-
-impl HarnessTarget {
-    /// The default Bonsai target.
-    pub fn bonsai_default() -> Self {
-        Self {
-            kind: HarnessTargetKind::BonsaiLocal,
-            base_url: DEFAULT_BONSAI_BASE_URL.to_owned(),
-            model: None,
-        }
-    }
-
-    /// The operator-side model name for this target, if one is known. Only this name
-    /// (never a caller-supplied string) is published on the SSE stream.
-    pub fn canonical_model(&self) -> Option<&str> {
-        match (&self.model, self.kind) {
-            (Some(model), _) => Some(model),
-            (None, HarnessTargetKind::BonsaiLocal) => Some(DEFAULT_BONSAI_MODEL),
-            (None, HarnessTargetKind::OpenAiCompatibleLocal) => None,
-        }
-    }
-
-    /// SSE label for a prompt that asked for `requested`: the canonical model when the
-    /// request matches it, otherwise the fixed [`MODEL_OVERRIDE_LABEL`].
-    pub fn event_model(&self, requested: &str) -> String {
-        match self.canonical_model() {
-            Some(canonical) if canonical == requested => canonical.to_owned(),
-            _ => MODEL_OVERRIDE_LABEL.to_owned(),
-        }
-    }
-
-    /// Build the [`NativeProviderTarget`] for one request model.
-    pub fn provider_target(&self, model: &str) -> NativeProviderTarget {
-        match self.kind {
-            HarnessTargetKind::BonsaiLocal => NativeProviderTarget::BonsaiLocal {
-                base_url: self.base_url.clone(),
-                model: model.to_owned(),
-            },
-            HarnessTargetKind::OpenAiCompatibleLocal => NativeProviderTarget::OllamaLocal {
-                base_url: self.base_url.clone(),
-                model: model.to_owned(),
-            },
-        }
-    }
-}
-
-/// Opt-in switch and settings for `POST /v1/harness/prompt` (`native_harness` in config.json).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HarnessConfig {
-    /// Off by default. Only JSON `true` enables the route.
-    pub enabled: bool,
-    pub targets: BTreeMap<String, HarnessTarget>,
-    /// End-to-end deadline for each prompt (connect, write and read).
-    pub request_timeout: Duration,
-    pub max_concurrent: usize,
-}
-
-impl Default for HarnessConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            targets: BTreeMap::from([(
-                DEFAULT_HARNESS_TARGET.to_owned(),
-                HarnessTarget::bonsai_default(),
-            )]),
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            max_concurrent: DEFAULT_MAX_CONCURRENT_PROMPTS,
-        }
-    }
-}
-
-fn valid_target_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_TARGET_NAME_LEN
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-}
-
-/// Strict model-name allowlist, equivalent to `^[A-Za-z0-9._:/-]{1,64}$`, for both
-/// caller overrides and configured canonical names.
-pub fn valid_harness_model(model: &str) -> bool {
-    (1..=MAX_HARNESS_MODEL_LEN).contains(&model.len())
-        && model
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
-}
-
-fn parse_target(name: &str, value: &Value) -> io::Result<HarnessTarget> {
-    let Value::Object(map) = value else {
-        return Err(invalid(format!(
-            "native_harness.targets.{name} must be an object"
-        )));
-    };
-    if map
-        .keys()
-        .any(|k| !matches!(k.as_str(), "kind" | "base_url" | "model"))
-    {
-        return Err(invalid(format!(
-            "native_harness.targets.{name} accepts only kind, base_url and model"
-        )));
-    }
-    let model = match map.get("model") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if valid_harness_model(s) && validate_model(s).is_ok() => {
-            Some(s.clone())
-        }
-        _ => {
-            return Err(invalid(format!(
-                "native_harness.targets.{name}.model must be 1..={MAX_HARNESS_MODEL_LEN} of \
-                 [A-Za-z0-9._:/-]"
-            )));
-        }
-    };
-    let kind = match map.get("kind").and_then(Value::as_str) {
-        Some("bonsai_local") => HarnessTargetKind::BonsaiLocal,
-        Some("ollama_local" | "openai_compatible_local") => {
-            HarnessTargetKind::OpenAiCompatibleLocal
-        }
-        Some("open_ai_api_key" | "gemini_vertex_byok") => {
-            return Err(invalid(format!(
-                "native_harness.targets.{name}: cloud BYOK targets need a TLS transport; \
-                 only loopback targets are served"
-            )));
-        }
-        _ => {
-            return Err(invalid(format!(
-                "native_harness.targets.{name}.kind must be bonsai_local, ollama_local or \
-                 openai_compatible_local"
-            )));
-        }
-    };
-    let base_url = match (map.get("base_url"), kind) {
-        (None | Some(Value::Null), HarnessTargetKind::BonsaiLocal) => {
-            DEFAULT_BONSAI_BASE_URL.to_owned()
-        }
-        (Some(Value::String(s)), _) => s.clone(),
-        _ => {
-            return Err(invalid(format!(
-                "native_harness.targets.{name}.base_url must be a string"
-            )));
-        }
-    };
-    let target = HarnessTarget {
-        kind,
-        base_url,
-        model,
-    };
-    // The URL is never echoed: it may carry pasted credentials. Only plain http:// is
-    // accepted because the zero-dependency transport has no TLS.
-    let plain_http = target
-        .base_url
-        .get(..LOOPBACK_SCHEME.len())
-        .is_some_and(|s| s.eq_ignore_ascii_case(LOOPBACK_SCHEME));
-    if !plain_http
-        || target
-            .provider_target(DEFAULT_BONSAI_MODEL)
-            .validate()
-            .is_err()
-    {
-        return Err(invalid(format!(
-            "native_harness.targets.{name}.base_url must be an http:// loopback URL"
-        )));
-    }
-    Ok(target)
-}
-
-impl HarnessConfig {
-    /// Read the switch from a parsed config.json. Disabled unless `enabled` is JSON `true`;
-    /// when enabled, every malformed field fails closed with an error.
-    pub fn from_config(config: &Value) -> io::Result<Self> {
-        let section = &config[HARNESS_CONFIG_KEY];
-        if section["enabled"] != Value::Bool(true) {
-            return Ok(Self::default());
-        }
-        let mut out = Self {
-            enabled: true,
-            ..Self::default()
-        };
-        match &section["request_timeout_s"] {
-            Value::Null => {}
-            v => {
-                let secs = v
-                    .as_u64()
-                    .filter(|s| (1..=MAX_HARNESS_TIMEOUT_S).contains(s))
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "native_harness.request_timeout_s must be an integer in 1..={MAX_HARNESS_TIMEOUT_S}"
-                        ))
-                    })?;
-                out.request_timeout = Duration::from_secs(secs);
-            }
-        }
-        match &section["max_concurrent"] {
-            Value::Null => {}
-            v => {
-                out.max_concurrent = v
-                    .as_u64()
-                    .and_then(|n| usize::try_from(n).ok())
-                    .filter(|n| (1..=MAX_CONCURRENT_PROMPTS_LIMIT).contains(n))
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "native_harness.max_concurrent must be an integer in 1..={MAX_CONCURRENT_PROMPTS_LIMIT}"
-                        ))
-                    })?;
-            }
-        }
-        match &section["targets"] {
-            Value::Null => {}
-            Value::Object(map) => {
-                if map.is_empty() || map.len() > MAX_HARNESS_TARGETS {
-                    return Err(invalid(format!(
-                        "native_harness.targets must list 1..={MAX_HARNESS_TARGETS} targets"
-                    )));
-                }
-                let mut targets = BTreeMap::new();
-                for (name, value) in map {
-                    if !valid_target_name(name) {
-                        return Err(invalid(
-                            "native_harness.targets names must be 1..=64 of [a-z0-9_-]",
-                        ));
-                    }
-                    targets.insert(name.clone(), parse_target(name, value)?);
-                }
-                out.targets = targets;
-            }
-            _ => return Err(invalid("native_harness.targets must be an object")),
-        }
-        Ok(out)
-    }
-
-    /// Load from `<skill_dir>/config.json`. A missing or unreadable file leaves it off.
-    pub fn load(skill_dir: &Path) -> io::Result<Self> {
-        let limits = Limits::default();
-        let parsed = verify_dir_no_reparse(skill_dir)
-            .and_then(|()| read(&skill_dir.join(CONFIG_FILE), limits.max_bytes))
-            .ok()
-            .and_then(|b| parse_strict(&b, limits).ok());
-        match parsed {
-            Some(config) => Self::from_config(&config),
-            None => Ok(Self::default()),
-        }
-    }
-}
+mod config;
+mod execution;
+pub use config::{HarnessConfig, HarnessTarget, HarnessTargetKind, valid_harness_model};
 
 /// Strict request schema for `POST /v1/harness/prompt`.
 #[derive(Default, Deserialize)]
@@ -371,13 +110,15 @@ struct PromptBody {
     used_tokens: Option<u64>,
     #[serde(skip)]
     frozen_tokens: u64,
+    #[serde(skip)]
+    recorded_web: bool,
     #[serde(default)]
     task_handoff_complete: bool,
 }
 
 mod context;
 use context::assemble_thread_messages;
-pub(crate) use context::{Pending, recorded_history};
+pub(crate) use context::{Pending, recorded_history, recorded_ml_context};
 
 /// A validated prompt ready to execute. Its `Debug` output carries no prompt text.
 pub struct PreparedPrompt {
@@ -387,7 +128,7 @@ pub struct PreparedPrompt {
     event_model: String,
     request: NativeChatRequest,
     context_action: &'static str,
-    pending_lifecycle: Option<(Arc<Mutex<crate::threads::ThreadStore>>, context::Pending)>,
+    pending_lifecycle: Option<context::NativePlan>,
 }
 
 impl fmt::Debug for PreparedPrompt {
@@ -490,15 +231,11 @@ fn classify(err: &NativeHarnessError, elapsed: Duration, timeout: Duration) -> F
         }
         NativeHarnessError::ResponseTooLarge { .. } => f(502, "upstream_response_too_large"),
         NativeHarnessError::HttpStatus { status, .. } => Failure {
-            status: 502,
-            code: "upstream_http_error",
+            status: if *status == 413 { 413 } else { 502 },
+            code: if *status == 413 { "protected_context_too_large" } else { "upstream_http_error" },
             upstream_status: Some(*status),
         },
     }
-}
-
-fn elapsed_ms(d: Duration) -> u64 {
-    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Redact credentials inside free text, so a completion keeps its readable parts.
@@ -546,14 +283,6 @@ fn redact_secret_words(scrubbed: &str) -> String {
         flush(&mut out, &scrubbed[start..]);
     }
     out
-}
-
-fn usage_json(usage: &NormalizedTokenUsage) -> Value {
-    json!({
-        "prompt_tokens": usage.prompt_tokens,
-        "completion_tokens": usage.completion_tokens,
-        "total_tokens": usage.total_tokens,
-    })
 }
 
 impl HarnessService {
@@ -738,9 +467,9 @@ impl HarnessService {
                 context_action = assembly.action;
                 if let Some(plan) = assembly.clear {
                     window = Some(format!("{thread_id}:{}:{}", thread.created_at, plan.at.to_rfc3339()));
-                    pending_lifecycle = Some((store, context::Pending::Clear(Box::new(plan))));
+                    pending_lifecycle = Some(context::NativePlan(store, thread.id, Pending::Clear(Box::new(plan))));
                 } else if let Some(pending) = assembly.projection {
-                    pending_lifecycle = Some((store, pending));
+                    pending_lifecycle = Some(context::NativePlan(store, thread.id, pending));
                 }
                 assembly.messages
             }
@@ -762,164 +491,6 @@ impl HarnessService {
             context_action,
             pending_lifecycle,
         })
-    }
-
-    fn publish(&self, event: LiveEvent) {
-        if let Some(bus) = &self.events {
-            bus.publish(event);
-        }
-    }
-
-    /// Run a prepared prompt and build the response. Emits one started and one finished
-    /// event; neither carries prompt or completion text.
-    pub fn execute(&self, prompt: PreparedPrompt) -> Response {
-        self.execute_cancellable(prompt, &|| false, &mut || {})
-    }
-
-    fn execute_cancellable(
-        &self,
-        mut prompt: PreparedPrompt,
-        cancelled: &dyn Fn() -> bool,
-        handoff: &mut dyn FnMut(),
-    ) -> Response {
-        let configured = self.config.targets.get(&prompt.target).and_then(HarnessTarget::canonical_model);
-        let local_qwen = qwen::applies(&prompt.target, &prompt.request.target, configured);
-        if local_qwen && let Err(err) = qwen::prepare(&mut prompt.request) {
-            let failure = classify(&err, Duration::ZERO, self.config.request_timeout);
-            return error(failure.status, failure.code);
-        }
-        if cancelled() {
-            return error(409, "prompt_interrupted");
-        }
-        let PreparedPrompt {
-            request_id,
-            target,
-            event_model: model,
-            request,
-            context_action,
-            pending_lifecycle,
-        } = prompt;
-        if let Some((store, plan)) = pending_lifecycle {
-            let Ok(store) = store.lock() else { return error(500, "threads_unavailable") };
-            if let Err(response) = plan.commit(&store) { return response }
-        }
-        self.publish(LiveEvent::HarnessPromptStarted {
-            request_id: request_id.clone(),
-            target: target.clone(),
-            model: model.clone(),
-        });
-        let started = Instant::now();
-        let result = self.runner.deadline().and_then(|deadline| {
-            self.runner.complete_until(&request, deadline, cancelled, handoff)
-        }).and_then(|response| {
-            if local_qwen {
-                qwen::check_reply(&response, local_qwen)?;
-            }
-            Ok(response)
-        });
-        drop(request);
-        let elapsed = started.elapsed();
-        let ms = elapsed_ms(elapsed);
-        match result {
-            Ok(NativeChatResponse {
-                model: served_model,
-                content,
-                finish_reason,
-                usage,
-                ..
-            }) => {
-                self.totals
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .record_ok(&usage);
-                self.publish(LiveEvent::HarnessPromptFinished {
-                    request_id: request_id.clone(),
-                    target: target.clone(),
-                    model: model.clone(),
-                    outcome: "ok".into(),
-                    elapsed_ms: ms,
-                    upstream_status: None,
-                    prompt_tokens: usage.prompt_tokens,
-                    completion_tokens: usage.completion_tokens,
-                    total_tokens: usage.total_tokens,
-                });
-                json_response(
-                    200,
-                    &json!({
-                        "schema_version": SCHEMA_VERSION,
-                        "request_id": request_id,
-                        "target": target,
-                        "model": redact_text(&served_model),
-                        "content": redact_text(&content),
-                        "finish_reason": finish_reason.as_deref().map(redact_text),
-                        "usage": usage_json(&usage),
-                        "context_action": context_action,
-                        "elapsed_ms": ms,
-                    }),
-                )
-            }
-            Err(err) => {
-                let failure = if cancelled() {
-                    Failure { status: 409, code: "prompt_interrupted", upstream_status: None }
-                } else {
-                    classify(&err, elapsed, self.config.request_timeout)
-                };
-                {
-                    let mut totals = self.totals.lock().unwrap_or_else(|e| e.into_inner());
-                    totals.prompts_failed = totals.prompts_failed.saturating_add(1);
-                }
-                self.publish(LiveEvent::HarnessPromptFinished {
-                    request_id: request_id.clone(),
-                    target,
-                    model,
-                    outcome: failure.code.into(),
-                    elapsed_ms: ms,
-                    upstream_status: failure.upstream_status,
-                    prompt_tokens: None,
-                    completion_tokens: None,
-                    total_tokens: None,
-                });
-                let mut err_obj = Map::new();
-                err_obj.insert("code".into(), json!(failure.code));
-                if let Some(status) = failure.upstream_status {
-                    err_obj.insert("upstream_status".into(), json!(status));
-                }
-                json_response(
-                    failure.status,
-                    &json!({
-                        "schema_version": SCHEMA_VERSION,
-                        "error": Value::Object(err_obj),
-                        "request_id": request_id,
-                        "elapsed_ms": ms,
-                    }),
-                )
-            }
-        }
-    }
-
-    /// Validate, reserve a slot, and run one request synchronously.
-    pub fn handle(self: &Arc<Self>, body: &[u8]) -> Response {
-        self.handle_with_history(body, &[], &|| false, &mut || {})
-    }
-
-    pub(crate) fn handle_with_history(
-        self: &Arc<Self>, body: &[u8], history: &[ChatMessage], cancelled: &dyn Fn() -> bool,
-        handoff: &mut dyn FnMut(),
-    ) -> Response {
-        let mut prepared = match self.prepare(body) {
-            Ok(p) => p,
-            Err(r) => return r,
-        };
-        if !history.is_empty() {
-            prepared.request.messages.splice(..0, history.iter().cloned());
-            if validate_chat_request(&prepared.request).is_err() {
-                return error(400, "invalid_request");
-            }
-        }
-        let Some(_slot) = self.try_acquire() else {
-            return error(429, "harness_busy");
-        };
-        self.execute_cancellable(prepared, cancelled, handoff)
     }
 }
 

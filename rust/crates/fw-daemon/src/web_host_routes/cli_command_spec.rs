@@ -48,11 +48,6 @@ pub(super) fn format_cli_history_turn(msg: &ChatMessage) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let role = match msg.role {
-        ChatRole::System => "System",
-        ChatRole::User => "User",
-        ChatRole::Assistant => "Assistant",
-    };
     let mut body = String::new();
     let mut chars = trimmed.chars();
     for ch in chars.by_ref().take(MAX_CLI_HISTORY_MESSAGE_CHARS) {
@@ -61,10 +56,57 @@ pub(super) fn format_cli_history_turn(msg: &ChatMessage) -> Option<String> {
     if chars.next().is_some() {
         body.push_str("...");
     }
-    Some(format!("[{role}]: {body}"))
+    Some(format!("{}{body}", history_label(msg)))
 }
 
-const HANDOFF_LABEL: &str = "[Assistant]: ";
+fn history_label(msg: &ChatMessage) -> &'static str {
+    match msg.role {
+        ChatRole::System => "[System]: ",
+        ChatRole::User => "[User]: ",
+        ChatRole::Assistant => "[Assistant]: ",
+    }
+}
+
+/// Required history including role labels and line separators, without the frozen prefix.
+pub(super) fn protected_bytes(history: &[ChatMessage]) -> usize {
+    history_bytes(history.iter().filter(|m| m.protected()))
+}
+
+pub(crate) fn history_bytes<'a>(messages: impl Iterator<Item = &'a ChatMessage>) -> usize {
+    let mut bytes = 0;
+    for msg in messages {
+        bytes += usize::from(bytes > 0) + history_label(msg).len() + msg.content.len();
+    }
+    if bytes == 0 { 0 } else { HEADER.len() + bytes + CURRENT.len() }
+}
+
+/// Preserve the frozen prefix and all protected turns, then keep the newest
+/// contiguous suffix of optional turns that fits, including CLI framing.
+pub(crate) fn trim_restore_history(messages: &mut Vec<ChatMessage>, budget: usize) -> Result<(), &'static str> {
+    let (_, history) = crate::frozen_context::split_cli(messages);
+    let required = protected_bytes(history);
+    if required > budget {
+        return Err("protected_context_too_large");
+    }
+    let mut remaining = budget.saturating_sub(required.max(HEADER.len() + CURRENT.len()));
+    let mut separator = usize::from(required != 0);
+    let mut keep_from = messages.len();
+    for (index, msg) in messages.iter().enumerate().rev().filter(|(_, m)| !m.protected()) {
+        let cost = separator + history_label(msg).len() + msg.content.len();
+        let Some(left) = remaining.checked_sub(cost) else { break };
+        remaining = left;
+        separator = 1;
+        keep_from = index;
+    }
+    let mut index = 0;
+    messages.retain(|msg| {
+        let keep = msg.protected() || index >= keep_from;
+        index += 1;
+        keep
+    });
+    Ok(())
+}
+
 const CURRENT: &str = "\n\nCurrent user message:\n";
 const HEADER: &str = "Conversation history (oldest to newest):\n";
 
@@ -84,39 +126,37 @@ pub(crate) fn format_history_with_budget(prompt: &str, history: &[ChatMessage], 
     if history.is_empty() {
         return plain();
     }
-    // Reserve the complete verified snapshot before allocating recent turns.
-    let handoff = history.iter().find(|m| m.verified_handoff)
-        .map(|m| format!("{HANDOFF_LABEL}{}", m.content));
-    let mut selected_rev = Vec::new();
-    let mut used_bytes = handoff.as_ref().map_or(0, String::len);
-    let budget_bytes = (MAX_CLI_HISTORY_BYTES + used_bytes)
-        .min(limit.saturating_sub(prefix.len() + HEADER.len() + CURRENT.len()));
-    if used_bytes > budget_bytes {
+    // Reserve every protected turn verbatim, then spend the remainder on recent history.
+    let available = limit.saturating_sub(prefix.len());
+    let required = protected_bytes(history);
+    if required > available {
         return plain();
     }
-    for turn in history
-        .iter()
-        .rev()
-        .filter(|m| !m.verified_handoff)
-        .filter_map(format_cli_history_turn)
-        .take(MAX_CLI_HISTORY_TURNS - usize::from(handoff.is_some()))
+    let mut selected: Vec<_> = history.iter().enumerate()
+        .filter(|(_, m)| m.protected())
+        .map(|(i, m)| (i, format!("{}{}", history_label(m), m.content)))
+        .collect();
+    let mut remaining = MAX_CLI_HISTORY_BYTES.min(
+        available.saturating_sub(required.max(HEADER.len() + CURRENT.len())),
+    );
+    for (index, turn) in history.iter().enumerate().rev()
+        .filter(|(_, m)| !m.protected())
+        .filter_map(|(i, m)| format_cli_history_turn(m).map(|turn| (i, turn)))
+        .take(MAX_CLI_HISTORY_TURNS.saturating_sub(selected.len()))
     {
-        let extra = usize::from(used_bytes > 0) + turn.len();
-        if used_bytes.saturating_add(extra) > budget_bytes {
+        let extra = usize::from(!selected.is_empty()) + turn.len();
+        if extra > remaining {
             break;
         }
-        used_bytes += extra;
-        selected_rev.push(turn);
+        remaining -= extra;
+        selected.push((index, turn));
     }
-
-    selected_rev.extend(handoff);
-    if selected_rev.is_empty() {
+    if selected.is_empty() {
         return plain();
     }
-    selected_rev.reverse();
-
+    selected.sort_unstable_by_key(|(index, _)| *index);
     let mut out = format!("{prefix}{HEADER}");
-    for (idx, turn) in selected_rev.iter().enumerate() {
+    for (idx, (_, turn)) in selected.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
         }
@@ -132,16 +172,14 @@ pub(super) fn check_attempt_budget(request: &ResolvedPromptRequest) -> Result<()
 }
 
 pub(super) fn check_handoff_budget(request: &ResolvedPromptRequest) -> Result<(), (u16, &'static str)> {
-    if let Some(snapshot) = request.history.iter().find(|m| m.verified_handoff) {
+    let (prefix, history) = crate::frozen_context::split_cli(&request.history);
+    let reserved = prefix.len() + protected_bytes(history);
+    if reserved > 0 {
         let prompt = if request.provider == "codex" {
             format_cli_prompt_with_history(&request.prompt, &request.history)
         } else {
             cli_prompt_with_image_names(request).map_err(|_| (400, "invalid_image"))?
         };
-        let (prefix, _) = crate::frozen_context::split_cli(&request.history);
-        // A plain prompt can itself begin with the expected history text.
-        let reserved = prefix.len() + HEADER.len() + HANDOFF_LABEL.len()
-            + snapshot.content.len() + CURRENT.len();
         if prompt.len() > MAX_CLI_ARGV_PROMPT_BYTES
             || reserved > MAX_CLI_ARGV_PROMPT_BYTES.saturating_sub(request.prompt.len())
         {

@@ -6,6 +6,57 @@ use crate::threads::{
 use chrono::{DateTime, Utc};
 use fw_contract::thread_lifecycle::{ThreadLifecycleDecision, ThreadLifecycleObservation};
 
+pub(crate) struct NativePlan(pub Arc<Mutex<ThreadStore>>, pub String, pub Pending);
+
+/// Holds the per-thread native restore reservation across transport until
+/// confirmation persists the receipt or drop releases it on failure/cancellation.
+pub(crate) struct NativeRestoreGuard {
+    store: Arc<Mutex<ThreadStore>>,
+    id: String,
+    sha: Option<String>,
+    _reservation: Option<crate::storage::FileLock>,
+}
+
+impl NativeRestoreGuard {
+    pub(crate) fn confirm(self) {
+        if let Some(sha) = &self.sha {
+            crate::http::confirm_restore(&self.store, &self.id, sha, Utc::now());
+        }
+        // `_reservation` drops after confirmation persists `last_restore_sha`.
+    }
+}
+
+impl NativePlan {
+    /// Validate and commit lifecycle changes before I/O, without holding the store
+    /// lock across transport. A pending restore reserves the thread until confirmation
+    /// or drop so concurrent requests cannot deliver the same digest twice.
+    pub(crate) fn begin(self) -> Result<NativeRestoreGuard, Response> {
+        let Self(store, id, mut plan) = self;
+        let needs_reservation = plan.needs_restore_reservation();
+        let receipt = plan.defer_receipt();
+        let (reservation, cleared) = {
+            let guard = store.lock().map_err(|_| error(500, "threads_unavailable"))?;
+            let reservation = if needs_reservation {
+                match guard.try_lock_thread_restore(&id) {
+                    Ok(Some(lock)) => Some(lock),
+                    Ok(None) => return Err(error(409, "restore_already_in_flight")),
+                    Err(_) => return Err(error(500, "threads_unavailable")),
+                }
+            } else {
+                None
+            };
+            let cleared = plan.commit_with_user(&guard, None)?;
+            (reservation, cleared)
+        };
+        Ok(NativeRestoreGuard {
+            store,
+            id,
+            sha: receipt.or(cleared).map(|(sha, _)| sha),
+            _reservation: reservation,
+        })
+    }
+}
+
 pub(crate) enum Pending {
     Clear(Box<PendingClear>),
     Projection {
@@ -13,27 +64,64 @@ pub(crate) enum Pending {
         revision: u64,
         global: Box<ContextPolicy>,
         tail: Option<String>,
+        // Bookmark digest and target window in tokens for the pre-write check.
+        restore_receipt: Option<(String, u64)>,
+        defer_restore: bool,
+        rearm: bool,
         compact: Option<crate::threads::profile::Projection>,
         at: DateTime<Utc>,
     },
 }
 
 impl Pending {
+    /// Whether this lifecycle plan delivers a bookmark restore that must reserve
+    /// the per-thread restore lock until confirmation or failure/drop.
+    pub(crate) fn needs_restore_reservation(&self) -> bool {
+        matches!(
+            self,
+            Self::Clear(_)
+                | Self::Projection {
+                    restore_receipt: Some(_),
+                    ..
+                }
+        )
+    }
+
+    /// A clear produces its digest during commit. A projection already has it.
+    pub(crate) fn defer_receipt(&mut self) -> Option<(String, u64)> {
+        match self {
+            Self::Clear(plan) => {
+                plan.defer_restore = true;
+                None
+            }
+            Self::Projection {
+                restore_receipt,
+                defer_restore,
+                ..
+            } => {
+                *defer_restore = true;
+                restore_receipt.clone()
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn commit(self, store: &ThreadStore) -> Result<(), Response> {
-        self.commit_with_user(store, None)
+        self.commit_with_user(store, None).map(|_| ())
     }
 
     pub(crate) fn commit_with_user(
         self,
         store: &ThreadStore,
         user: Option<crate::threads::ThreadMessage>,
-    ) -> Result<(), Response> {
+    ) -> Result<Option<(String, u64)>, Response> {
         match self {
             Self::Clear(mut plan) => {
                 plan.user_turn = user;
+                let window = plan.defer_restore.then_some(plan.window_tokens);
                 store
                     .commit_auto_clear(*plan)
-                    .map(|_| ())
+                    .map(|bundle| window.map(|limit| (bundle.content_sha256, limit)))
                     .map_err(|_| error(409, "handoff_commit_failed"))
             }
             Self::Projection {
@@ -41,10 +129,25 @@ impl Pending {
                 revision,
                 global,
                 tail,
+                restore_receipt,
+                defer_restore,
+                rearm,
                 compact,
                 at,
             } => store
-                .commit_projection(&id, revision, &global, tail.as_deref(), compact, user, at)
+                .commit_projection(
+                    &id,
+                    revision,
+                    &global,
+                    tail.as_deref(),
+                    compact,
+                    restore_receipt.map(|(sha, _)| sha),
+                    defer_restore,
+                    rearm,
+                    user,
+                    at,
+                )
+                .map(|_| None)
                 .map_err(|_| error(409, "lifecycle_commit_failed")),
         }
     }
@@ -54,16 +157,16 @@ pub(super) fn load(
     store: &ThreadStore,
     thread: &ThreadRecord,
     global: &ContextPolicy,
-) -> Result<(ThreadProfile, ContextPolicy), Response> {
+) -> Result<(ThreadProfile, ContextPolicy, Option<crate::threads::bookmark::VerifiedBookmark>), Response> {
     let key = ThreadKey::parse(&thread.id).map_err(|_| error(400, "invalid_id"))?;
-    let profile = store
-        .thread_profile(&key)
+    let (profile, verified) = store
+        .load_bookmark_with_profile(&key)
         .map_err(|_| error(409, "profile_unavailable"))?;
     let policy = effective_policy(global, Some(&profile)).effective_policy;
     policy
         .validate_persisted()
         .map_err(|_| error(409, "invalid_effective_policy"))?;
-    Ok((profile, policy))
+    Ok((profile, policy, verified))
 }
 
 pub(super) struct Decision {

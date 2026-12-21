@@ -230,15 +230,20 @@ fn read_only_console_never_retries_a_failed_loopback_on_cloud() {
 
 #[test]
 fn prompt_dispatch_serve_one_unconfigured_inline_isolates_text_and_keeps_cli_history() {
-    check_text_only_routing(0);
+    check_text_only_routing(0, false);
 }
 
 #[test]
 fn read_only_chat_at_pr_capacity_still_uses_the_text_only_worker() {
-    check_text_only_routing(30);
+    check_text_only_routing(30, false);
 }
 
-fn check_text_only_routing(open_prs: usize) {
+#[test]
+fn read_only_chat_at_pr_capacity_leaves_automatic_clear_pending() {
+    check_text_only_routing(30, true);
+}
+
+fn check_text_only_routing(open_prs: usize, clear: bool) {
     let (root, mut svc, stub) = session_harness();
     let toggles = ToggleStore::new(&root);
     toggles
@@ -291,11 +296,20 @@ fn check_text_only_routing(open_prs: usize) {
     for meter in status["meters"].as_object_mut().unwrap().values_mut() {
         meter["as_of"] = json!(now);
     }
+    let bookmark_key = crate::threads::ThreadKey::parse("automatic").unwrap();
+    if clear {
+        trigger_next_auto_clear(&svc, "automatic");
+    } else if open_prs != 0 {
+        let input: crate::threads::bookmark::ThreadBookmarkSaveRequest =
+            serde_json::from_value(json!({"summary":"Private bookmark"})).unwrap();
+        svc.thread_store().lock().unwrap().save_bookmark(&bookmark_key, input.into(), at(NOW)).unwrap();
+    }
     let send = |read_only: bool, key: &str, prompt: &str, status_code: u16| {
         let raw = post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), json!({
             "prompt":prompt,"thread_id":"automatic","provider":"auto",
             "project":"demo","effort":"Auto","read_only":read_only,"rag_auto_inject":true,"client_request_id":key,
-            "history":[{"role":"user","content":"Earlier private turn"}]
+            "record_in_thread":open_prs != 0,
+            "history":if open_prs == 0 {json!([{"role":"user","content":"Earlier private turn"}])} else {Value::Null}
         }).to_string().as_bytes());
         let mut socket = TcpStream::connect(server.local_addr().unwrap()).unwrap();
         socket
@@ -353,6 +367,10 @@ fn check_text_only_routing(open_prs: usize) {
     );
     drop(captured);
     if open_prs != 0 {
+        let runtime = svc.thread_store().lock().unwrap().thread_profile(&bookmark_key).unwrap().runtime;
+        assert!(runtime.last_bookmark_sha.is_some());
+        assert!(runtime.restored_bookmark_sha.is_none());
+        assert!(!sent.to_string().contains("Private checkpoint"));
         // This fixture intentionally has no inline executor.
         assert!(stub.recorded_runs().is_empty());
         return;

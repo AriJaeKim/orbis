@@ -97,16 +97,24 @@ impl Drop for Lease {
     }
 }
 
+fn take_idle(path: &Path) -> Option<Reader> {
+    let mut pool = IDLE.lock().ok()?;
+    let index = pool.iter().position(|entry| entry.path == path)?;
+    pool.remove(index)
+}
+
+#[cfg(test)]
+pub(crate) fn release_fixture(path: &Path) {
+    drop(take_idle(path));
+}
+
 pub(super) fn checkout(path: &Path, deadline: Instant) -> Option<Lease> {
     if Instant::now() >= deadline || crate::dynamic_rag::cancel::cancelled() {
         return None;
     }
     let before = stamp(path);
     let profile = memory_profile::active_profile();
-    let cached = IDLE.lock().ok().and_then(|mut pool| {
-        let index = pool.iter().position(|entry| entry.path == path)?;
-        pool.remove(index)
-    });
+    let cached = take_idle(path);
     let mut reader = match cached.filter(|r| r.stamp == before && r.profile == profile) {
         Some(mut r) => {
             super::reset_deadline(&mut r.conn, deadline)?;

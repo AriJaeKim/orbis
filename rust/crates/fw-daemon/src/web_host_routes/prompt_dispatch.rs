@@ -5,6 +5,7 @@ use super::*;
 use fw_core::managed_policy::ManagedPolicy;
 
 pub(super) struct Dispatch<'a> {
+    pub recording: bool,
     pub touched_paths: &'a [String],
     pub explicit: Option<AutoRoutePolicy>,
     pub executor: &'a dyn PromptExecutor,
@@ -209,13 +210,13 @@ fn read_only_console<'a>(
     )?;
     let user_message = prompt_recording::record_prompt(
         admission, None, &context.raw_prompt, &mut resolved, context.core, false, false, config,
-        services.now, None, turn, None,
+        services.now, None, turn, None, None,
     )?;
     if resolved.provider != "auto" || !resolved.attachments.is_empty() {
         return Err(denied());
     }
     let outcome = dispatch(Dispatch {
-        touched_paths: &touched_paths, explicit: None, executor, snap, managed: managed.as_ref(),
+        recording: false, touched_paths: &touched_paths, explicit: None, executor, snap, managed: managed.as_ref(),
         assignment: None, toggle_state: state.cloned(), toggle_unavailable: false,
         orchestrator: false, has_image: false, local_auto_fallback: true,
         requested_model: selection.requested_model, cloud_risk: selection.cloud_risk,
@@ -264,7 +265,7 @@ pub(super) fn delegate_turn<'a>(
     let mut resolved = ResolvedPromptRequest {
         prompt: req.prompt.clone(),
         provider: req.provider.unwrap_or_else(|| "auto".into()),
-        model: None,
+        model: req.model,
         project: req.project,
         history,
         attachments: vec![],
@@ -273,6 +274,7 @@ pub(super) fn delegate_turn<'a>(
         permission_mode: None,
         agy_mode: Default::default(),
     };
+    let mut worker_restore = None;
     let user_message = match prompt_recording::record_prompt(
         admission,
         options.thread_id.as_deref(),
@@ -286,6 +288,7 @@ pub(super) fn delegate_turn<'a>(
         None,
         turn,
         None,
+        Some(&mut worker_restore),
     ) {
         Ok(message) => message,
         Err(response) => return response,
@@ -314,6 +317,7 @@ pub(super) fn delegate_turn<'a>(
     let (worker, remote) = match host.launch(
         input,
         &resolved.history,
+        worker_restore.as_ref(),
         turn.prompt_fingerprint.as_deref(),
         snap,
         config.and_then(|c| c.task_routing_toggles.as_ref()),
@@ -390,7 +394,7 @@ pub(super) fn dispatch(
 ) -> Result<Outcome, Response> {
     let PromptServices { config, now, .. } = services;
     let Dispatch {
-        touched_paths,
+        recording, touched_paths,
         explicit,
         executor,
         snap,
@@ -422,7 +426,6 @@ pub(super) fn dispatch(
         policy
     });
     let explicit = explicit.unwrap_or_default();
-    // The attempt is durable as `accepted`. Mark it running before any provider can start.
     if let Some(running) = turn.durable.as_mut() {
         running.launch()?;
     }
@@ -433,6 +436,13 @@ pub(super) fn dispatch(
         turn.active.as_ref().map(|active| active.id.clone()),
         prompt_id.clone(),
     );
+    let restore = turn.active.as_ref().filter(|_| recording).and_then(|active| Some(auto_fallback::RestoreSource {
+        store: config?.prompt_threads.clone()?,
+        id: active.id.clone(),
+        provider: resolved.provider.clone(),
+    }));
+    // Socket writes and CLI startup signal dispatch, but can still be refused.
+    let pinned_fallback = config.is_some_and(|cfg| cfg.schedule_pinned_quota_fallback);
     let mut handoff = || {
         if !turn.dispatched {
             turn.dispatched = true;
@@ -445,6 +455,7 @@ pub(super) fn dispatch(
         Vec<PromptAttemptRecord>,
     ) = if let Some(policy) = auto_route_policy.or(inherited.as_ref()) {
         let fallback_ctx = AutoFallbackContext {
+            restore: restore.clone(),
             status: snap.status.clone(),
             providers: snap.providers.clone(),
             scheduled_auto,
@@ -483,11 +494,12 @@ pub(super) fn dispatch(
             Vec::new(),
         )
     } else if let Some(compute) = config.and_then(|cfg| cfg.scheduled_compute.as_ref()) {
-        return Ok(dispatch_classified(
+        let outcome = dispatch_classified(
             executor,
             resolved,
             trace_store,
             &compute.attempts,
+            restore.as_ref().map(|source| (source, &explicit)),
             &mut handoff,
             |name, model| {
                 (!explicit.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
@@ -505,10 +517,25 @@ pub(super) fn dispatch(
                     && assignment
                         .is_none_or(|ids| crate::threads::project_assignment::permits(ids, name))
             },
-        ));
+        );
+        (outcome.result, outcome.attempts)
     } else {
-        let first = executor.execute_with_handoff(resolved, trace_store, None, &mut handoff);
-        if config.is_some_and(|cfg| cfg.schedule_pinned_quota_fallback)
+        let mut policy = explicit;
+        let endpoint_policy = restore.as_ref().filter(|_| {
+            matches!(resolved.provider.as_str(), "local" | "colab")
+                || executor.loopback_default(&resolved.provider).is_some()
+        });
+        let first = endpoint_policy
+            .map_or(Ok(()), |source| source.prepare(resolved, &mut policy))
+            .and_then(|()| {
+                executor.execute_with_handoff(
+                    resolved,
+                    trace_store,
+                    endpoint_policy.map(|_| &policy),
+                    &mut handoff,
+                )
+            });
+        if pinned_fallback
             && let Err(PromptError::QuotaExhausted(ref raw)) = first
             && CliExit::parse(raw).is_none()
             && !thread_prompt_interrupted()
@@ -525,6 +552,7 @@ pub(super) fn dispatch(
                 managed,
             );
             disable_provider_in_map(&mut fallback_providers, &resolved.provider);
+            let inherited_ml = policy.ml_isolation();
             let mut policy = AutoRoutePolicy::from_stores(
                 services.auto_policy,
                 services.provider_eval,
@@ -532,6 +560,9 @@ pub(super) fn dispatch(
                 touched_paths,
                 now,
             );
+            if inherited_ml && let Some(task) = &mut policy.task {
+                task.touches_ml = Some(true);
+            }
             policy.sync_ml_isolation(toggle_state.as_ref());
             policy.managed = managed.cloned();
             let effective_risk = if policy.is_high_risk {
@@ -551,6 +582,7 @@ pub(super) fn dispatch(
                 resolved.provider = next_provider;
                 resolved.model = next_model;
                 let fallback_ctx = AutoFallbackContext {
+                    restore: restore.clone(),
                     status: snap.status.clone(),
                     providers: fallback_providers,
                     scheduled_auto: true,
@@ -600,6 +632,7 @@ fn dispatch_classified(
     resolved: &mut ResolvedPromptRequest,
     store: Option<&PromptTraceStore>,
     plan: &crate::http::schedule_dispatch::ComputeAttempts,
+    restore: Option<(&auto_fallback::RestoreSource, &AutoRoutePolicy)>,
     handoff: &mut dyn FnMut(),
     allowed: impl Fn(&str, &str) -> bool,
 ) -> Outcome {
@@ -613,17 +646,33 @@ fn dispatch_classified(
     let mut local = plan.local.as_ref();
     let result = loop {
         let start = Instant::now();
-        let result = match local.take() {
-            Some(exec) => exec.execute_loopback_with_handoff(
-                resolved,
-                None,
-                None,
-                store,
-                &thread_prompt_interrupted,
-                handoff,
-            ),
-            None => executor.execute_with_handoff(resolved, store, None, handoff),
-        }
+        let pinned = local.take();
+        let mut candidate = resolved.clone();
+        let mut context_rejected = false;
+        let result = (|| {
+            let mut policy = restore.map(|(_, p)| p.clone());
+            if let (Some((source, _)), Some(policy)) = (restore, policy.as_mut()) {
+                if let Err(err) = source.prepare_candidate(&mut candidate, policy, attempts.is_empty()) {
+                    // Only preparation proves missing fallback context preceded transport.
+                    context_rejected = matches!(&err, PromptError::Unavailable(code) if code == "fallback_context_unavailable");
+                    return Err(err);
+                }
+                // Scheduled alternatives must remain on the classified route.
+                if candidate.model != resolved.model {
+                    return Err(PromptError::Unavailable("ml_provider_excluded".into()));
+                }
+            }
+            if let Some(exec) = pinned {
+                exec.execute_loopback_with_handoff(
+                    &candidate, policy.as_ref(), None, store, &thread_prompt_interrupted, handoff,
+                )
+            } else {
+                if executor.uses_cli_arguments(&candidate, false) {
+                    cli_command_spec::check_attempt_budget(&candidate)?;
+                }
+                executor.execute_with_handoff(&candidate, store, policy.as_ref(), handoff)
+            }
+        })()
         .and_then(|out| {
             if out.reply.trim().is_empty() {
                 Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()))
@@ -653,7 +702,8 @@ fn dispatch_classified(
         if thread_prompt_interrupted() {
             break Err(PromptError::InvalidInput("prompt_interrupted".into()));
         }
-        if !result.as_ref().is_err_and(schedule_can_fail_over) {
+        let oversized = matches!(&result, Err(PromptError::InvalidInput(code)) if code == "protected_context_too_large");
+        if !context_rejected && !oversized && !result.as_ref().is_err_and(schedule_can_fail_over) {
             break result;
         }
         let Some(route) = alternatives.find(|r| allowed(r.provider.as_str(), &r.model)) else {
@@ -688,97 +738,4 @@ fn dispatch_classified(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::dispatch_eval::{EffortLevel, FallbackRoute};
-    use crate::http::schedule_dispatch::ComputeAttempts;
-
-    struct FailedFirst(bool);
-
-    impl PromptExecutor for FailedFirst {
-        fn execute(&self, _: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
-            unreachable!()
-        }
-
-        fn execute_with_trace(
-            &self,
-            req: &ResolvedPromptRequest,
-            store: Option<&PromptTraceStore>,
-        ) -> Result<PromptExecutionOutput, PromptError> {
-            let store = store.unwrap();
-            let id = req.prompt_id.as_deref().unwrap();
-            if req.provider == "codex" {
-                let snapshot = store.snapshot(id, None);
-                assert!(!snapshot.done);
-                assert_eq!(snapshot.attempts.len(), 1);
-                assert_eq!(snapshot.attempts[0].provider, "agy");
-                assert_eq!(snapshot.attempts[0].status, "failed");
-                if self.0 {
-                    store.push_event(id, PromptTraceEvent::new("done", "Done", "ok", "ok", 1));
-                    return Ok(PromptExecutionOutput {
-                        provider: req.provider.clone(),
-                        model: req.model.clone().unwrap(),
-                        reply: "ok".into(),
-                        latency_ms: None,
-                    });
-                }
-            }
-            store.push_event(id, PromptTraceEvent::new("error", "Failed", "", "error", 1));
-            Err(PromptError::Unavailable("cli_spawn_failed: private details".into()))
-        }
-    }
-
-    #[test]
-    fn classified_retry_records_each_attempt_and_emits_one_terminal_event() {
-        let plan = ComputeAttempts {
-            local: None,
-            alternatives: vec![FallbackRoute {
-                provider: ProviderKind::Codex,
-                model: "gpt-6.3-astra".into(),
-                effort: EffortLevel::Medium,
-            }],
-        };
-        for success in [true, false] {
-            let store = PromptTraceStore::new();
-            let mut req = ResolvedPromptRequest {
-                prompt_id: Some("classified".into()),
-                prompt: "test".into(),
-                provider: "agy".into(),
-                model: Some("gemini-4-neon".into()),
-                effort: None,
-                project: None,
-                attachments: vec![],
-                history: vec![],
-                permission_mode: None,
-                agy_mode: Default::default(),
-            };
-            let outcome = dispatch_classified(
-                &FailedFirst(success),
-                &mut req,
-                Some(&store),
-                &plan,
-                &mut || {},
-                |_, _| true,
-            );
-            assert_eq!(outcome.result.is_ok(), success);
-            let trace = store.snapshot("classified", None);
-            assert!(trace.done);
-            assert_eq!(trace.attempts, outcome.attempts);
-            assert_eq!(trace.attempts.len(), 2);
-            assert_eq!(trace.attempts[1].provider, "codex");
-            assert_eq!(trace.attempts[1].attempt, 2);
-            assert!(
-                !serde_json::to_string(&trace)
-                    .unwrap()
-                    .contains("private details")
-            );
-            let terminals: Vec<_> = trace
-                .events
-                .iter()
-                .map(|e| e.kind.as_str())
-                .filter(|k| matches!(*k, "done" | "error"))
-                .collect();
-            assert_eq!(terminals, [if success { "done" } else { "error" }]);
-        }
-    }
-}
+mod tests;

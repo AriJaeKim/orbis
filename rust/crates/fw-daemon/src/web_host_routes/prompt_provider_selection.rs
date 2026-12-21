@@ -280,7 +280,7 @@ pub(super) fn select_provider(
                 });
                 if let Some(inferred) = inferred_allowed {
                     (inferred.to_owned(), requested_model.clone())
-                } else if local_auto_fallback
+                } else if local_auto_fallback && !policy.ml_isolation()
                     && (policy.allows_tier(AutoRouteTier::Local)
                         || policy.allows_tier(AutoRouteTier::Colab))
                 {
@@ -327,6 +327,12 @@ pub(super) fn select_provider(
         }
     };
 
+    // History assembly verifies concrete targets before dispatch_auto runs.
+    let resolved_model = if auto_route_policy.as_ref().is_some_and(AutoRoutePolicy::ml_isolation) {
+        crate::runner::targets::ml_model(&provider).map(str::to_owned)
+    } else {
+        resolved_model
+    };
     if let Some(ref model) = resolved_model
         && is_forbidden_model(model)
     {
