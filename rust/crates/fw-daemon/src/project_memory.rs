@@ -397,3 +397,9 @@ fn relevance(m: &ProjectMemory, terms: &[String]) -> usize {
         })
         .sum()
 }
+
+pub(crate) fn maintain_store(dir: &Path) -> crate::db_maintenance::StoreOutcome {
+    crate::db_maintenance::maintain_with_opener(dir, "index/docs.sqlite3", |path, flags| {
+        Connection::open_with_flags(path, flags)
+    })
+}
