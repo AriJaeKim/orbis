@@ -25,6 +25,8 @@ _TYPE_QUERY_PREV = frozenset({"as", "satisfies", "extends", "implements", "typeo
 _VAR_DECL_KW = frozenset({"const", "let", "var", "readonly", "public", "private", "protected"})
 _PROMISE_METHODS = frozenset({"then", "catch", "finally"})
 _HTML_SCRIPT_SRC_RE = re.compile(r'<script\b[^>]*\bsrc\s*=\s*["\']([^"\']+)["\']', re.I)
+_JSX_OPEN_RE = re.compile(r"<([A-Za-z_$][\w$.-]*)(?=[\s/>]|<(?!<))")
+_JSX_CLOSE_RE = re.compile(r"</\s*([A-Za-z_$][\w$.-]*)?\s*>")
 
 
 def _scan_quoted(source, start, quote):
@@ -43,13 +45,11 @@ def _scan_quoted(source, start, quote):
             elif nxt == "\n":
                 i += 2
             else:
-                buf.append(nxt)
-                i += 2
+                buf.append(nxt); i += 2
             continue
         if ch == quote:
             return "".join(buf), i + 1
-        buf.append(ch)
-        i += 1
+        buf.append(ch); i += 1
     return None
 
 
@@ -62,8 +62,7 @@ def _scan_regex(source, start):
         if ch == "\\":
             if i + 1 >= n or source[i + 1] == "\n":
                 return None
-            i += 2
-            continue
+            i += 2; continue
         if ch == "[":
             in_class = True
         elif ch == "]":
@@ -77,7 +76,48 @@ def _scan_regex(source, start):
     return None
 
 
-def _scan_ts_tokens(source, pos=0, *, stop_on_rbrace=False):
+def _scan_jsx_tag(source, pos, is_jsx):
+    """Scan a JSX element or fragment at `<`. Returns (expr_tokens, next_pos) or None."""
+    n, expr_toks, self_closing = len(source), [], False
+    if source[pos:pos + 2] == "<>":
+        tag, cur = "", pos + 2
+    else:
+        if not (m := _JSX_OPEN_RE.match(source, pos)): return None
+        tag, cur, angle = m.group(1), m.end(), 0
+        while cur < n:
+            ch = source[cur]
+            if ch == "/" and angle == 0 and source[cur:cur + 2] == "/>":
+                self_closing, cur = True, cur + 2; break
+            if ch == ">":
+                if angle == 0: cur += 1; break
+                angle -= 1
+            elif ch == "<": angle += 1
+            elif ch in ("'", '"'):
+                if (scanned := _scan_quoted(source, cur, ch)) is None: return None
+                _, cur = scanned; continue
+            elif ch == "{":
+                inner, cur = _scan_ts_tokens(source, cur + 1, stop_on_rbrace=True, is_jsx=is_jsx)
+                expr_toks.extend([("PUNCT", "(", False), *inner, ("PUNCT", ")", False)]); continue
+            elif ch in ";(," and angle == 0: return None
+            cur += 1
+        else: return None
+    if self_closing: return expr_toks, cur
+    while cur < n:
+        ch = source[cur]
+        if ch == "{":
+            inner, cur = _scan_ts_tokens(source, cur + 1, stop_on_rbrace=True, is_jsx=is_jsx)
+            expr_toks.extend([("PUNCT", "(", False), *inner, ("PUNCT", ")", False)])
+        elif ch == "<":
+            if source[cur:cur + 2] == "</":
+                cm = _JSX_CLOSE_RE.match(source, cur)
+                return (expr_toks, cm.end()) if (cm and (cm.group(1) or "") == tag) else None
+            if (nested := _scan_jsx_tag(source, cur, is_jsx)) is None: return None
+            nested_toks, cur = nested; expr_toks.extend(nested_toks)
+        else: cur += 1
+    return None
+
+
+def _scan_ts_tokens(source, pos=0, *, stop_on_rbrace=False, is_jsx=True):
     toks, n, newline, brace_depth = [], len(source), False, 0
     prev_kind, prev_val = None, None
     while pos < n:
@@ -98,6 +138,13 @@ def _scan_ts_tokens(source, pos=0, *, stop_on_rbrace=False):
                 newline = newline or ("\n" in source[pos:end])
                 pos = end
             continue
+        if is_jsx and ch == "<" and (prev_val is None or prev_val in _REGEX_AFTER or prev_val == "=>"):
+            if (jsx := _scan_jsx_tag(source, pos, is_jsx)) is not None:
+                jsx_toks, pos = jsx
+                toks.extend(jsx_toks)
+                toks.append(("IDENT", "__jsx__", newline))
+                prev_kind, prev_val, newline = "IDENT", "__jsx__", False
+                continue
         if ch == "/" and (prev_val is None or prev_val in _REGEX_AFTER) and not (pos > 0 and source[pos - 1] == "<"):
             if (end := _scan_regex(source, pos)) is not None:
                 toks.append(("REGEX", "/.../", newline))
@@ -126,7 +173,7 @@ def _scan_ts_tokens(source, pos=0, *, stop_on_rbrace=False):
                     pos += 1
                     break
                 elif source[pos:pos + 2] == "${":
-                    inner, pos = _scan_ts_tokens(source, pos + 2, stop_on_rbrace=True)
+                    inner, pos = _scan_ts_tokens(source, pos + 2, stop_on_rbrace=True, is_jsx=is_jsx)
                     toks.extend([("PUNCT", "(", False), *inner, ("PUNCT", ")", False)])
                 else:
                     pos += 1
@@ -165,19 +212,16 @@ def _tok_balanced_end(toks, start, left, right):
 def _is_named_group_all_type(toks, open_idx, close_idx):
     """Return True iff `{ ... }` has >= 1 binding and every binding is `type ...`."""
     items, cur = [], []
-    for k in range(open_idx + 1, close_idx - 1):
-        kind, val, _ = toks[k]
-        if kind == "PUNCT" and val == ",":
+    for kind, val, _ in toks[open_idx + 1:close_idx - 1]:
+        if (kind, val) == ("PUNCT", ","):
             if cur:
-                items.append(cur)
-                cur = []
+                items.append(cur); cur = []
         else:
             cur.append((kind, val))
     if cur:
         items.append(cur)
     return bool(items) and all(
-        len(item) >= 2 and item[0] == ("IDENT", "type") and item[1] != ("IDENT", "as")
-        for item in items
+        len(item) >= 2 and item[0] == ("IDENT", "type") and item[1] != ("IDENT", "as") for item in items
     )
 
 
@@ -195,23 +239,38 @@ def _skip_type_alias(toks, eq_idx):
     while i < n:
         kind, val, nl = toks[i]
         if depth == 0 and angle == 0:
-            if kind == "PUNCT" and val == ";":
-                return i + 1
+            if (kind, val) == ("PUNCT", ";"): return i + 1
             if nl and i > eq_idx + 1 and toks[i - 1][1] not in _TYPE_CONT_PREV and val not in _TYPE_CONT_NEXT:
                 return i
         if kind == "PUNCT":
-            if val in "([{":
-                depth += 1
+            if val in "([{": depth += 1
             elif val in ")]}":
-                if depth == 0:
-                    return i
+                if depth == 0: return i
                 depth -= 1
-            elif val == "<" and depth == 0:
-                angle += 1
-            elif val == ">" and depth == 0 and angle > 0:
-                angle -= 1
+            elif val == "<" and depth == 0: angle += 1
+            elif val == ">" and depth == 0 and angle > 0: angle -= 1
         i += 1
     return n
+
+
+def _is_ternary_colon(toks, colon_idx):
+    """Return True if `:` at `colon_idx` pairs with an enclosing ternary `?` at depth 0."""
+    k, depth, colons = colon_idx - 1, 0, 0
+    while k >= 0:
+        kind, val, _ = toks[k]
+        if kind == "PUNCT":
+            if val in ")]}": depth += 1
+            elif val in "([{":
+                if depth == 0: return False
+                depth -= 1
+            elif depth == 0:
+                if val == ";": return False
+                if val == ":": colons += 1
+                elif val == "?" and (k + 1 >= len(toks) or toks[k + 1][:2] != ("PUNCT", ".")):
+                    if colons == 0: return True
+                    colons -= 1
+        k -= 1
+    return False
 
 
 def _is_dynamic_import_type_query(toks, i, close_idx):
@@ -235,7 +294,9 @@ def _is_dynamic_import_type_query(toks, i, close_idx):
         return True
     if p >= 0 and toks[p][:2] == ("PUNCT", ":"):
         if p >= 1 and toks[p - 1][:2] == ("PUNCT", ")"):
-            return True
+            return (close_idx < n and toks[close_idx][:2] in (("PUNCT", "=>"), ("PUNCT", "{"))) or not _is_ternary_colon(toks, p)
+        if _is_ternary_colon(toks, p):
+            return False
         name_idx = p - 2 if (p >= 1 and toks[p - 1][:2] == ("PUNCT", "?")) else p - 1
         if name_idx >= 1 and toks[name_idx][0] == "IDENT":
             before = toks[name_idx - 1]
@@ -246,11 +307,9 @@ def _is_dynamic_import_type_query(toks, i, close_idx):
                 while scan >= 0:
                     if toks[scan][0] == "PUNCT":
                         ch = toks[scan][1]
-                        if ch in ")]}":
-                            d += 1
+                        if ch in ")]}": d += 1
                         elif ch in "([{":
-                            if d == 0:
-                                return ch == "("
+                            if d == 0: return ch == "("
                             d -= 1
                     scan -= 1
     return False
@@ -322,9 +381,9 @@ def _parse_static_export(toks, i):
     return None, i + 1, False
 
 
-def analyze_ts_file(source):
+def analyze_ts_file(source, *, is_jsx=True):
     """Return (runtime_relative_specifiers, is_reexport_only_barrel) for a TS/TSX source file."""
-    toks, _ = _scan_ts_tokens(source)
+    toks, _ = _scan_ts_tokens(source, is_jsx=is_jsx)
     specifiers, depth, has_reexport, has_runtime_body = [], 0, False, False
     i, n = 0, len(toks)
     while i < n:
@@ -414,7 +473,10 @@ def desktop_top_level_components(root=ROOT):
                 or ({"test", "spec"} & set(path.stem.split(".")))):
             continue
         importer = path.resolve()
-        specs, reexport_only = analyze_ts_file(importer.read_text(encoding="utf-8"))
+        specs, reexport_only = analyze_ts_file(
+            importer.read_text(encoding="utf-8"),
+            is_jsx=importer.suffix in (".tsx", ".jsx"),
+        )
         edges[importer] = {
             t for rel in specs if (t := _resolve_ts_target(importer, rel)) is not None and t != importer
         }

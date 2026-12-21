@@ -264,6 +264,7 @@ class SyntheticRustCallerTests(unittest.TestCase):
                     "pub mod only_cfg_if_test;",
                     "pub mod only_cfg_match_arm;",
                     "pub mod after_cfg_if;",
+                    "pub mod after_cfg_if_lt_gt;",
                     "pub mod after_cfg_match_arm;",
                     "pub mod after_cfg_let;",
                     "mod inner_cfg_caller;",
@@ -287,6 +288,7 @@ class SyntheticRustCallerTests(unittest.TestCase):
                         "only_cfg_if_test",
                         "only_cfg_match_arm",
                         "after_cfg_if",
+                        "after_cfg_if_lt_gt",
                         "after_cfg_match_arm",
                         "after_cfg_let",
                     )
@@ -322,6 +324,14 @@ class SyntheticRustCallerTests(unittest.TestCase):
                         crate::after_cfg_if::f();
 
                         #[cfg(test)]
+                        if a < b {
+                            crate::only_cfg_if_test::f();
+                        }
+                        if a > b {
+                            crate::after_cfg_if_lt_gt::f();
+                        }
+
+                        #[cfg(test)]
                         let _cmp = a < b;
                         crate::after_cfg_let::f();
 
@@ -336,7 +346,7 @@ class SyntheticRustCallerTests(unittest.TestCase):
                 """,
             })
             core = imc.rust_internal_modules(root)["Rust internal modules (fw-core)"]
-            for wired in ("after_cfg_if", "after_cfg_match_arm", "after_cfg_let"):
+            for wired in ("after_cfg_if", "after_cfg_if_lt_gt", "after_cfg_match_arm", "after_cfg_let"):
                 self.assertEqual(core[wired], imc.LIVE, wired)
             for unwired in (
                 "only_standalone_test",
@@ -360,6 +370,7 @@ class SyntheticRustCallerTests(unittest.TestCase):
                     "pub mod via_path_mod;",
                     "pub mod via_bin_target;",
                     "pub mod via_include;",
+                    "pub mod via_non_target_lib;",
                     "#[path = \"custom/declared_caller.rs\"]",
                     "mod custom_caller;",
                 ]),
@@ -367,6 +378,8 @@ class SyntheticRustCallerTests(unittest.TestCase):
                 "rust/crates/fw-core/src/via_path_mod.rs": "pub fn f() {}",
                 "rust/crates/fw-core/src/via_bin_target.rs": "pub fn f() {}",
                 "rust/crates/fw-core/src/via_include.rs": "pub fn f() {}",
+                "rust/crates/fw-core/src/via_non_target_lib.rs": "pub fn f() {}",
+                "rust/crates/fw-cli/src/lib.rs": "pub fn entry() { fw_core::via_non_target_lib::f(); }",
                 "rust/crates/fw-core/src/stray_undeclared.rs": "pub fn fake() { crate::only_undeclared::f(); }",
                 "rust/crates/fw-core/src/custom/declared_caller.rs": "\n".join([
                     "pub fn run() { crate::via_path_mod::f(); }",
@@ -380,6 +393,7 @@ class SyntheticRustCallerTests(unittest.TestCase):
             self.assertEqual(core["via_path_mod"], imc.LIVE)
             self.assertEqual(core["via_bin_target"], imc.LIVE)
             self.assertEqual(core["via_include"], imc.LIVE)
+            self.assertEqual(core["via_non_target_lib"], imc.LIVE)
 
     def test_rust_escaped_newline_strings_inline_super_leading_colon_and_reexports(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -479,6 +493,8 @@ class SyntheticDesktopComponentTests(unittest.TestCase):
                 "desktop/src/components/TypeQueryOnly.tsx": "export type Q = string; export function TypeQueryOnly() { return null; }",
                 "desktop/src/components/LiveAfterApostrophe.tsx": "export function LiveAfterApostrophe() { return null; }",
                 "desktop/src/components/LiveSameLineApostrophe.tsx": "export function LiveSameLineApostrophe() { return null; }",
+                "desktop/src/components/LiveTernaryDynamic.tsx": "export function LiveTernaryDynamic() { return null; }",
+                "desktop/src/components/OnlyJsxText.tsx": "export function OnlyJsxText() { return null; }",
                 "desktop/src/components/OnlyInUnimportedIndex.tsx": "export function OnlyInUnimportedIndex() { return null; }",
                 "desktop/src/components/OnlyInUnimportedBarrel.tsx": "export function OnlyInUnimportedBarrel() { return null; }",
                 "desktop/src/components/ViaImportedBarrel.tsx": "export function ViaImportedBarrel() { return null; }",
@@ -500,14 +516,16 @@ class SyntheticDesktopComponentTests(unittest.TestCase):
                         return x as unknown as import("./components/TypeQueryOnly")
                     }
                     import { ViaImportedBarrel } from "./liveBarrel"
-                    export function App() {
+                    export function App(enabled: boolean, load: () => unknown) {
+                        const chosen = enabled ? load() : import("./components/LiveTernaryDynamic");
                         return (
                             <div>
                                 <p>Don't</p>
+                                <div>import("./components/OnlyJsxText")</div>
                                 {() => import("./components/LiveAfterApostrophe")}
                                 <p>It's</p>
                                 <p>Don't</p>{() => import("./components/LiveSameLineApostrophe")}<p>It's</p>
-                                <ViaImportedBarrel />
+                                <ViaImportedBarrel data-chosen={chosen} />
                             </div>
                         );
                     }
@@ -521,6 +539,8 @@ class SyntheticDesktopComponentTests(unittest.TestCase):
                 "TypeQueryOnly.tsx": imc.BUILT,
                 "LiveAfterApostrophe.tsx": imc.LIVE,
                 "LiveSameLineApostrophe.tsx": imc.LIVE,
+                "LiveTernaryDynamic.tsx": imc.LIVE,
+                "OnlyJsxText.tsx": imc.BUILT,
                 "OnlyInUnimportedIndex.tsx": imc.BUILT,
                 "OnlyInUnimportedBarrel.tsx": imc.BUILT,
                 "ViaImportedBarrel.tsx": imc.LIVE,

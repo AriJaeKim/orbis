@@ -202,7 +202,7 @@ def _has_matching_angle(text, start):
     return False
 
 
-def _consume_block_header_and_body(text, j):
+def _consume_block_header_and_body(text, j, *, allow_generics=True):
     """Scan a block item header (respecting parens/brackets/const-generic `{}`) and consume `{...}` or `;`."""
     n, pb_depth, angle = len(text), 0, 0
     while j < n:
@@ -212,7 +212,8 @@ def _consume_block_header_and_body(text, j):
         elif ch in ")]":
             pb_depth = max(0, pb_depth - 1)
         elif ch == "<" and pb_depth == 0 and (j + 1 >= n or text[j + 1] not in ("<", "=")):
-            if _has_matching_angle(text, j):
+            is_turbofish = j >= 2 and text[j - 2:j] == "::"
+            if (allow_generics or is_turbofish) and _has_matching_angle(text, j):
                 angle += 1
         elif ch == ">" and pb_depth == 0 and angle > 0 and (j == 0 or text[j - 1] not in ("-", "=")):
             angle -= 1
@@ -244,7 +245,7 @@ def _consume_control_expr(text, j, kw):
                     j = cur + 1
                     break
                 cur += 1
-    end = _consume_block_header_and_body(text, j)
+    end = _consume_block_header_and_body(text, j, allow_generics=False)
     if kw != "if":
         return end
     nxt = _IDENT_RE.match(text, _skip_ws(text, end))

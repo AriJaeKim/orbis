@@ -376,11 +376,15 @@ def rust_internal_modules(root=ROOT, targets=RUST_TARGETS):
     root_qual_re = re.compile(rf"(?<!\w)(?<!::)(?:::\s*)?({prefixes})\s*::\s*(\w+)")
     root_group_re = re.compile(rf"\buse\s+(?:::\s*)?({prefixes})\s*::\s*\{{([^;]+)\}}\s*;")
 
+    target_crates = {crate for crate, _ in targets}
     crate_dirs = sorted(p for p in crates_dir.iterdir() if p.is_dir()) if crates_dir.is_dir() else []
     file_refs, crate_libs = [], {}
     for crate_dir in crate_dirs:
         cident = crate_dir.name.replace("-", "_")
-        indexed, mods, pub_uses, mod_exports = _walk_crate_tree(crate_dir, cident, root_qual_re, root_group_re)
+        indexed, mods, pub_uses, mod_exports = _walk_crate_tree(
+            crate_dir, cident, root_qual_re, root_group_re,
+            include_lib_as_lib=(crate_dir.name in target_crates),
+        )
         file_refs.extend(indexed)
         crate_libs[crate_dir.name] = (mods, _compute_lib_reexports(pub_uses, mod_exports))
 
