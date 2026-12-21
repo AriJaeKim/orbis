@@ -98,6 +98,12 @@ pub(super) fn execution_response(
                 .map(|(store, id)| store.execution(id, &out.provider)).unwrap_or_default();
             execution.insert("provider".into(), json!(out.provider));
             execution.entry("model").or_insert_with(|| json!(out.model));
+            let mut persisted_metadata = execution.clone();
+            if !applied_wakes.is_empty() {
+                let mut wake_seqs: Vec<u64> = applied_wakes.iter().copied().collect();
+                wake_seqs.sort_unstable();
+                persisted_metadata.insert(APPLIED_WAKE_SEQUENCES_META_KEY.into(), json!(wake_seqs));
+            }
             let mut settlement_pending = false;
             let thread_reply_truncated = match recording {
                 Some((store_handle, id)) => {
@@ -109,7 +115,7 @@ pub(super) fn execution_response(
                         id,
                         "assistant",
                         &out.reply,
-                        Some(Value::Object(execution.clone())),
+                        Some(Value::Object(persisted_metadata)),
                         Utc::now(),
                     ) else {
                         return error(500, "thread_reply_save_failed");
@@ -262,7 +268,7 @@ pub(super) fn execution_response(
 
             let failed_at = now + chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
             if recovery.is_none()
-                && let Some(cfg) = config.filter(|cfg| cfg.held_prompts.is_some())
+                && let Some(cfg) = config.filter(|cfg| !cfg.scheduled_turn && cfg.held_prompts.is_some())
                 && let Some((_, id)) = recording
                 && let Some(message) = user_message
                 && let Some(model) = resolved.model

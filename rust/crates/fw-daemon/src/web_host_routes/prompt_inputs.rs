@@ -418,3 +418,36 @@ pub(crate) fn respond_with_delegation(
     turn.finish(&response);
     response
 }
+
+/// Run a prompt turn transferring a caller-held per-thread prompt lock.
+/// Used by background wake drains so pending-wake verification and turn
+/// execution remain atomic under the thread's `.prompt.lock`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn respond_api_prompt_with_lock(
+    query: Option<&str>,
+    body: &[u8],
+    snap: &Snapshot<'_>,
+    config: Option<&WebHostConfig>,
+    auto_policy: Option<&AutoPolicyStore>,
+    provider_eval: Option<&ProviderEvalStore>,
+    now: DateTime<Utc>,
+    prompt_lock: Option<crate::storage::FileLock>,
+) -> Response {
+    let mut turn = PromptTurn::default();
+    let response = respond_api_prompt_inner(
+        query,
+        body,
+        snap,
+        config,
+        auto_policy,
+        provider_eval,
+        None,
+        None,
+        now,
+        None,
+        prompt_lock,
+        &mut turn,
+    );
+    turn.finish(&response);
+    response
+}

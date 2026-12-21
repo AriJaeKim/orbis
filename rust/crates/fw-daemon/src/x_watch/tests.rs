@@ -1,3 +1,4 @@
+mod drain;
 mod outbox;
 
 use super::fetch::{is_public_ip, split_status_for_test};

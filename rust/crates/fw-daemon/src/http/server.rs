@@ -478,6 +478,63 @@ impl LoopbackServer {
         }
     }
 
+    /// Spawn at most one bounded background drain turn when a target thread has unapplied
+    /// `account_watch_item` wakes waiting in `WakeInbox`.
+    pub(crate) fn tick_account_watch_drain(
+        &self,
+        drainer: &Arc<crate::x_watch::AccountWatchDrainer>,
+        snap: &Snapshot<'_>,
+        sessions: &SessionService,
+        now: DateTime<Utc>,
+    ) -> bool {
+        if self.web_host.prompt_executor.is_none() {
+            return false;
+        }
+        let inbox = sessions.wake_inbox();
+        let Some((candidate, in_flight)) =
+            drainer.try_claim_due_matching(&inbox, |tid| !self.web_host.has_held_prompt(tid))
+        else {
+            return false;
+        };
+        let Ok(limit) = web_prompt_limit(self.toggles.as_ref()) else {
+            return false;
+        };
+        let Some(slot) = try_acquire_slot(&self.active_web_prompts, limit) else {
+            return false;
+        };
+        let store = sessions.thread_store();
+        let Ok(shared_slot) = store
+            .lock()
+            .map_err(|_| ())
+            .and_then(|guard| guard.try_lock_console_slot(limit).map_err(|_| ()))
+            .and_then(|opt| opt.ok_or(()))
+        else {
+            return false;
+        };
+        let config = self
+            .web_host
+            .clone()
+            .for_schedule()
+            .with_prompt_threads(Arc::clone(&store))
+            .with_prompt_wake_inbox(Arc::clone(&inbox));
+        let ctx = crate::x_watch::DrainContext {
+            web: config,
+            auto_policy: self.auto_policy.clone(),
+            provider_eval: self.provider_eval.clone(),
+            status: snap.status.clone(),
+            providers: snap.providers.clone(),
+            now,
+        };
+        drainer.spawn_claimed(
+            candidate.thread_id,
+            in_flight,
+            (slot, shared_slot),
+            store,
+            inbox,
+            ctx,
+        )
+    }
+
     pub fn serve_one(&self, snap: &Snapshot) -> io::Result<bool> {
         self.serve_one_with_sessions(snap, None)
     }

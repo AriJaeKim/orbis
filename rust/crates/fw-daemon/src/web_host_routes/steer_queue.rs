@@ -409,20 +409,12 @@ impl PromptSteerQueue {
                 requested_at_ms: requested_at_ms(&steer.created_at),
                 lane: Lane::UserFollowUp,
             })
-            .chain(wakes.iter().enumerate().map(|(position, wake)| QueuedRun {
-                id: wake.sequence.to_string(),
-                ordinal: position as u64,
-                queue_position: None,
-                requested_at_ms: requested_at_ms(&wake.emitted_at),
-                lane: if matches!(
-                    wake.kind.as_str(),
-                    KIND_DELEGATE_COMPLETION | KIND_DELEGATE_COMPLETION_BATCH
-                ) {
-                    Lane::DelegatedCompletion
-                } else {
-                    Lane::Wake
-                },
-            }))
+            .chain(
+                wakes
+                    .iter()
+                    .enumerate()
+                    .map(|(position, wake)| crate::wake_inbox::wake_queued_run(position, wake)),
+            )
             .collect();
         if runs.is_empty() {
             return Ok((reservation, std::collections::HashSet::new()));
@@ -445,22 +437,30 @@ impl PromptSteerQueue {
                     continue;
                 }
                 let wake = &wakes[run.ordinal as usize];
-                let (notice_body, notice_limit) =
-                    if wake.kind == crate::wake_inbox::KIND_DELEGATE_COMPLETION_BATCH {
+                let (notice_body, notice_limit) = match wake.kind.as_str() {
+                    crate::wake_inbox::KIND_DELEGATE_COMPLETION_BATCH => {
                         let summary = format_delegate_batch_wake_notice(&wake.payload)
                             .unwrap_or_else(|| wake.payload.to_string());
                         (secrets::redact_string(&summary), MAX_BATCH_WAKE_NOTICE_BYTES)
-                    } else {
+                    }
+                    crate::wake_inbox::KIND_ACCOUNT_WATCH_ITEM => {
+                        let summary =
+                            super::batch_wake_notice::format_account_watch_wake_notice(&wake.payload)
+                                .unwrap_or_else(|| wake.payload.to_string());
                         (
-                            secrets::redact_string(&wake.payload.to_string()),
-                            MAX_QUEUED_WAKE_NOTICE_BYTES,
+                            secrets::redact_string(&summary),
+                            super::batch_wake_notice::MAX_ACCOUNT_WATCH_WAKE_NOTICE_BYTES,
                         )
-                    };
+                    }
+                    _ => (
+                        secrets::redact_string(&wake.payload.to_string()),
+                        MAX_QUEUED_WAKE_NOTICE_BYTES,
+                    ),
+                };
                 // The outbound policy also inspects this prefix on every fallback.
-                // Put the signal before the truncated payload for opaque ML messages.
-                if wake.kind == crate::wake_inbox::KIND_MAILBOX_MESSAGE
-                    && wake.payload["ml_tainted"] == true
-                {
+                // Put the signal before the truncated payload for opaque ML messages
+                // and ML-tainted account watch items classified prior to truncation.
+                if super::batch_wake_notice::wake_is_ml_tainted(wake) {
                     prompt.push_str("- ML wake event (");
                 } else {
                     prompt.push_str("- Wake event (");
