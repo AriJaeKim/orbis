@@ -374,6 +374,7 @@ fn estop_custom_balance_reader_uses_controller_directory() {
     worker.shutdown();
     assert_eq!(worker.snapshot().last_decision, Some(KeepWarmDecision::Hold(crate::estop::BLOCKED)));
     assert!(mock.start_calls.lock().unwrap().is_empty());
+    crate::estop::clear(tmp.path()).unwrap();
 }
 
 #[test]

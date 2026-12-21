@@ -6,6 +6,15 @@ use std::{
     time::Duration,
 };
 
+/// Sibling of the state directory so a replacement cannot discard an API pause.
+/// Callers verify the directory and reject links before touching this path.
+pub fn estop_latch_path(dir: &Path) -> io::Result<std::path::PathBuf> {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(dir.file_name().ok_or_else(unsafe_path)?);
+    name.push(".estop-latch");
+    Ok(dir.with_file_name(name))
+}
+
 /// True only when the platform can positively establish process exit.
 pub fn process_dead(pid: u32) -> bool {
     pid != 0 && platform::dead(pid)

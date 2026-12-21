@@ -67,7 +67,7 @@ pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn to_absolute_no_collapse(dir: &Path) -> io::Result<PathBuf> {
+pub(crate) fn to_absolute_no_collapse(dir: &Path) -> io::Result<PathBuf> {
     if dir.is_absolute() {
         return Ok(dir.to_path_buf());
     }

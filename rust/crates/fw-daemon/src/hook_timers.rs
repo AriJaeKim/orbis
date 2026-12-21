@@ -583,7 +583,8 @@ pub struct HookTimerStore {
 
 impl HookTimerStore {
     pub(crate) fn state_dir(&self) -> Option<&Path> {
-        self.path.as_deref()?.parent().filter(|dir| !dir.as_os_str().is_empty())
+        let parent = self.path.as_deref()?.parent().unwrap_or(Path::new("."));
+        Some(if parent.as_os_str().is_empty() { Path::new(".") } else { parent })
     }
 
     /// Create an in-memory store (used in unit tests).
@@ -688,6 +689,14 @@ mod persistence_tests {
     use super::*;
     use super::tests::{TEST_NOW_MS, base_create_req};
     use crate::storage::tests::temp_root;
+
+    #[test]
+    fn estop_bare_persisted_filename_uses_working_directory() {
+        let mut store = HookTimerStore::in_memory();
+        assert_eq!(store.state_dir(), None);
+        store.path = Some(PathBuf::from("hook-timers.json"));
+        assert_eq!(store.state_dir(), Some(Path::new(".")));
+    }
 
     #[test]
     fn rejects_secrets_and_expanded_forbidden_keys_in_env_on_create_load_and_execute() {

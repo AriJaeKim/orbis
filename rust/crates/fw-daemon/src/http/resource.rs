@@ -481,6 +481,7 @@ mod estop_tests {
         assert!(matches!(result, Err(crate::ad_hoc::AdHocError::ManagedPolicy(503, crate::estop::BLOCKED))));
         assert_eq!(store.active_workers(), 0);
         assert!(!store.store_path().exists());
+        crate::estop::clear(dir.path()).unwrap();
     }
 
     #[test]
@@ -537,6 +538,7 @@ mod estop_tests {
         let start = request("/v1/colab/start");
         assert_error(route_with_colab(start.as_bytes(), &snap, Some(&colab), Some(&token), now),
             503, crate::estop::BLOCKED);
+        crate::estop::clear(tmp.path()).unwrap();
     }
 
     #[test]
@@ -558,6 +560,7 @@ mod estop_tests {
         let raw = format!("POST /v1/providers/eval HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\nContent-Length: {}\r\n\r\n{body}", body.len());
         assert_error(route_with_provider_eval(raw.as_bytes(), &snap, Some(&store), Some(&token), now),
             503, crate::estop::BLOCKED);
+        crate::estop::clear(dir.path()).unwrap();
     }
 
     #[test]

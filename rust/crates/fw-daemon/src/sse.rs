@@ -167,7 +167,6 @@ impl Write for BoundedByteCounter {
     }
 }
 
-#[cfg(debug_assertions)]
 /// Outcome of polling or waiting on an [`EventSubscription`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecvOutcome {
@@ -292,6 +291,7 @@ struct BusInner {
 #[derive(Clone)]
 pub struct EventBus {
     inner: Arc<BusInner>,
+    pub(crate) last_estop: Arc<Mutex<bool>>,
 }
 
 impl fmt::Debug for EventBus {
@@ -337,6 +337,7 @@ impl EventBus {
             ));
         }
         Ok(Self {
+            last_estop: Arc::new(Mutex::new(false)),
             inner: Arc::new(BusInner {
                 epoch: generate_bus_epoch(),
                 config,
@@ -775,6 +776,13 @@ impl Drop for EventSubscription {
 #[cfg(test)]
 #[path = "sse_live_tests.rs"]
 mod live_tests;
+
+#[test]
+fn subscription_timeout_returns_public_recv_outcome_in_all_profiles() {
+    let mut subscription = EventBus::new().subscribe(None).unwrap();
+    let result: RecvOutcome = subscription.recv_timeout(std::time::Duration::ZERO);
+    assert_eq!(result, RecvOutcome::Timeout);
+}
 
 #[cfg(test)]
 mod tests;

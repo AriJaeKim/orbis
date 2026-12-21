@@ -90,7 +90,9 @@ impl SseStatusRecovery {
                 fields.remove("estop");
                 if let Some(active) = body["estop"]["active"].as_bool() {
                     fields.insert("estop".into(), serde_json::json!({"active": active}));
-                    if !fields.contains_key("updated_at") && !is_truncated_status(&snapshot) {
+                    if fields.get("updated_at").is_none_or(Value::is_null)
+                        && !is_truncated_status(&snapshot)
+                    {
                         return Some(RecoveredStatus { snapshot, stale: false, updated_at: None });
                     }
                 }
@@ -239,13 +241,58 @@ mod status_recovery_tests {
     }
 
     #[test]
+    fn estop_cold_start_accepts_explicit_null_timestamp() {
+        let mut recovery = SseStatusRecovery::default();
+        let mut cold = estop_response(true);
+        let mut body: Value = serde_json::from_slice(&cold.body).unwrap();
+        body["status"]["updated_at"] = Value::Null;
+        cold.body = serde_json::to_vec(&body).unwrap();
+        recovery.on_event(estop_marker());
+        recovery.finish_fetch(Some(&cold));
+        let reading = recovery.reading().unwrap();
+        assert!(!reading.stale && reading.updated_at.is_none());
+        assert_eq!(reading.snapshot["estop"]["active"], true);
+    }
+
+    #[test]
+    fn estop_local_delete_then_external_reengage_between_polls() {
+        let tmp = crate::storage::tests::TempDir::new("estop-reversal");
+        let dir = tmp.path();
+        let bus = EventBus::new();
+        let mut stream = bus.subscribe(None).unwrap();
+        let mut recovery = SseStatusRecovery::default();
+        let mut confirm = |active| {
+            let Some(RecvOutcome::Event(event)) = stream.try_recv() else { panic!("missing marker") };
+            assert_eq!(recovery.on_event(event.event), Some("/v1/status"));
+            recovery.finish_fetch(Some(&estop_response(crate::estop::active(dir))));
+            assert_eq!(recovery.reading().unwrap().snapshot["estop"]["active"], active);
+        };
+        crate::estop::engage(dir, None, chrono::Utc::now()).unwrap();
+        crate::estop::poll(dir, &bus);
+        confirm(true);
+        crate::estop::clear(dir).unwrap();
+        crate::estop::notify(&bus.clone(), false);
+        confirm(false);
+        crate::estop::engage(dir, None, chrono::Utc::now()).unwrap();
+        crate::estop::poll(dir, &bus);
+        confirm(true);
+        crate::estop::clear(dir).unwrap();
+        crate::estop::publish_reading(dir, &bus, status(SECOND, 12));
+        confirm(false);
+        let Some(RecvOutcome::Event(event)) = stream.try_recv() else { panic!("missing reading") };
+        let LiveEvent::LocalReadingUpdated { snapshot, .. } = &event.event else { panic!("wrong event") };
+        assert_eq!(snapshot["estop"], json!({"active": false}));
+        recovery.on_event(event.event);
+        assert_eq!(recovery.reading().unwrap().snapshot["estop"]["active"], false);
+    }
+
+    #[test]
     fn estop_shared_directory_changes_reach_sibling_event_bus() {
         let tmp = crate::storage::tests::TempDir::new("estop-sibling");
         let dir = tmp.path();
         let bus = EventBus::new();
         let mut stream = bus.subscribe(None).unwrap();
         let mut recovery = SseStatusRecovery::default();
-        let mut previous = crate::estop::active(dir);
         for active in [true, false] {
             // A sibling changes the file without publishing to this bus.
             if active {
@@ -253,14 +300,14 @@ mod status_recovery_tests {
             } else {
                 crate::estop::clear(dir).unwrap();
             }
-            crate::estop::poll(dir, &mut previous, &bus);
+            crate::estop::poll(dir, &bus);
             let Some(RecvOutcome::Event(event)) = stream.try_recv() else { panic!("missing marker") };
             assert_eq!(recovery.on_event(event.event), Some("/v1/status"));
             recovery.finish_fetch(Some(&estop_response(crate::estop::active(dir))));
             let reading = recovery.reading().unwrap();
             assert!(!reading.stale);
             assert_eq!(reading.snapshot["estop"]["active"], active);
-            crate::estop::poll(dir, &mut previous, &bus);
+            crate::estop::poll(dir, &bus);
             assert!(stream.try_recv().is_none());
         }
     }

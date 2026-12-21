@@ -6,6 +6,7 @@
 use crate::storage;
 use chrono::{DateTime, Utc};
 use fw_contract::operations::EstopStatus;
+use fw_core::storage::estop_latch_path;
 use serde::{Deserialize, Serialize};
 use same_file::Handle;
 use std::{
@@ -19,6 +20,16 @@ pub(crate) const BLOCKED: &str = "estop_active";
 pub(crate) const MAX_REQUEST_BYTES: usize = 4096;
 const MAX_SENTINEL_BYTES: usize = 8192;
 const NAME: &str = "ESTOP";
+const LATCH: &[u8] = b"Orbis ESTOP\n";
+
+// The sibling lives outside the state directory. Never replace or delete an
+// unrelated file occupying the reserved path, even if it is a regular file.
+fn verify_latch(path: &Path) -> io::Result<()> {
+    if storage::regular_exists_no_follow(path)? && storage::read(path, LATCH.len())? != LATCH {
+        return Err(storage::invalid("unrecognized ESTOP latch"));
+    }
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,24 +47,39 @@ struct Sentinel {
 static PAUSED: LazyLock<Mutex<HashMap<PathBuf, Handle>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+// Keep the original spelling for filesystem access. Case folding is only for
+// the Windows map key, after checking every component for redirects.
+fn pause_key(dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(path) = dir.to_str() {
+        return PathBuf::from(path.to_lowercase());
+    }
+    dir.to_owned()
+}
+
 pub(crate) fn active(dir: &Path) -> bool {
     check(dir).unwrap_or(true)
 }
 
 fn check(dir: &Path) -> io::Result<bool> {
     storage::verify_dir_no_reparse(dir)?;
+    let absolute = storage::to_absolute_no_collapse(dir)?;
+    let dir = absolute.as_path();
+    let key = pause_key(dir);
+    let latch = estop_latch_path(dir)?;
     let mut paused = PAUSED.lock().map_err(|_| storage::invalid("ESTOP lock poisoned"))?;
     let current = Handle::from_path(dir)?;
-    if paused.get(dir).is_some_and(|original| *original != current) {
+    if paused.get(&key).is_some_and(|original| *original != current) {
         return Ok(true);
     }
     match storage::regular_exists_no_follow(&dir.join(NAME)) {
-        Ok(false) if dir.is_dir() && Handle::from_path(dir)? == current => {
-            paused.remove(dir);
+        Ok(false) if matches!(storage::regular_exists_no_follow(&latch), Ok(false))
+            && dir.is_dir() && Handle::from_path(dir)? == current => {
+            paused.remove(&key);
             Ok(false)
         }
         _ => {
-            paused.insert(dir.to_owned(), current);
+            paused.insert(key, current);
             Ok(true)
         }
     }
@@ -109,10 +135,17 @@ pub(crate) fn engage(dir: &Path, reason: Option<String>, now: DateTime<Utc>) -> 
         scope: "global".into(),
     })?;
     storage::ensure_dir_no_reparse(dir)?;
+    let absolute = storage::to_absolute_no_collapse(dir)?;
+    let dir = absolute.as_path();
+    let key = pause_key(dir);
+    let latch = estop_latch_path(dir)?;
     let path = dir.join(NAME);
     storage::regular_exists_no_follow(&path)?;
     let mut paused = PAUSED.lock().map_err(|_| storage::invalid("ESTOP lock poisoned"))?;
-    paused.insert(dir.to_owned(), Handle::from_path(dir)?);
+    paused.insert(key, Handle::from_path(dir)?);
+    // Write the durable pause first. Still block work in the state directory
+    // if its parent is read-only, and surface the failure to the API caller.
+    let latched = verify_latch(&latch).and_then(|()| storage::atomic_private(&latch, LATCH));
     let result = if bytes.len() > MAX_SENTINEL_BYTES {
         Err(storage::invalid("ESTOP too large"))
     } else {
@@ -126,17 +159,22 @@ pub(crate) fn engage(dir: &Path, reason: Option<String>, now: DateTime<Utc>) -> 
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let _ = storage::regular(&path, &mut options).and_then(|(file, _)| file.sync_all());
     }
-    result
+    result.and(latched)
 }
 
 pub(crate) fn clear(dir: &Path) -> io::Result<()> {
     storage::verify_dir_no_reparse(dir)?;
+    let absolute = storage::to_absolute_no_collapse(dir)?;
+    let dir = absolute.as_path();
+    let key = pause_key(dir);
+    let latch = estop_latch_path(dir)?;
     let mut paused = PAUSED.lock().map_err(|_| storage::invalid("ESTOP lock poisoned"))?;
     if !dir.is_dir() {
         return Err(io::ErrorKind::NotFound.into());
     }
     let current = Handle::from_path(dir)?;
     storage::regular_exists_no_follow(&dir.join(NAME))?;
+    verify_latch(&latch)?;
     storage::remove_if_present(&dir.join(NAME))?;
     #[cfg(unix)]
     if let Err(err) = storage::sync_dir(dir)
@@ -147,12 +185,27 @@ pub(crate) fn clear(dir: &Path) -> io::Result<()> {
     if Handle::from_path(dir)? != current {
         return Err(storage::invalid("ESTOP state directory changed"));
     }
-    paused.remove(dir);
+    // DELETE is the only operation allowed to remove the companion marker.
+    storage::remove_if_present(&latch)?;
+    #[cfg(unix)]
+    if let Err(err) = storage::sync_dir(latch.parent().expect("absolute sibling"))
+        && !storage::is_ignorable_dir_sync_error(&err)
+    {
+        return Err(err);
+    }
+    paused.remove(&key);
     Ok(())
 }
 
-/// A marker forces a fresh status read without exposing the operator's reason.
+/// Serialize observations and publication per bus, including local API changes.
 pub(crate) fn notify(bus: &crate::sse::EventBus, active: bool) {
+    let mut last = bus.last_estop.lock().unwrap_or_else(|err| err.into_inner());
+    *last = active;
+    publish_marker(bus, active);
+}
+
+/// A marker forces a fresh status read without exposing the operator's reason.
+fn publish_marker(bus: &crate::sse::EventBus, active: bool) {
     bus.publish(crate::sse::LiveEvent::LocalReadingUpdated {
         snapshot: serde_json::json!({"truncated": true, "reason": "estop_changed",
             "estop": {"active": active}}),
@@ -160,12 +213,28 @@ pub(crate) fn notify(bus: &crate::sse::EventBus, active: bool) {
     });
 }
 
-pub(crate) fn poll(dir: &Path, previous: &mut bool, bus: &crate::sse::EventBus) {
+pub(crate) fn poll(dir: &Path, bus: &crate::sse::EventBus) {
+    let mut last = bus.last_estop.lock().unwrap_or_else(|err| err.into_inner());
+    observe(dir, bus, &mut last);
+}
+
+fn observe(dir: &Path, bus: &crate::sse::EventBus, last: &mut bool) -> bool {
     let current = active(dir);
-    if current != *previous {
-        *previous = current;
-        notify(bus, current);
+    if *last != current {
+        *last = current;
+        publish_marker(bus, current);
     }
+    current
+}
+
+/// Sample independently of the telemetry timestamp, without changing persisted status.
+pub(crate) fn publish_reading(dir: &Path, bus: &crate::sse::EventBus, mut snapshot: serde_json::Value) {
+    let mut last = bus.last_estop.lock().unwrap_or_else(|err| err.into_inner());
+    snapshot["estop"] = serde_json::json!({"active": observe(dir, bus, &mut last)});
+    bus.publish(crate::sse::LiveEvent::LocalReadingUpdated {
+        updated_at: snapshot["updated_at"].as_str().map(str::to_owned),
+        snapshot,
+    });
 }
 
 #[cfg(test)]
@@ -173,6 +242,66 @@ mod tests {
     use super::*;
     use crate::hook_timers::{HookRunStatus, HookTimerAccess};
     use std::fs;
+
+    #[test]
+    fn estop_survives_restart_after_directory_replacement() {
+        let tmp = storage::tests::TempDir::new("estop-restart");
+        let dir = tmp.path().join("daemon");
+        let latch = estop_latch_path(&dir).unwrap();
+        engage(&dir, None, Utc::now()).unwrap();
+        assert!(latch.is_file());
+        fs::rename(&dir, tmp.path().join("old")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        // Forget only this test's handle to simulate a fresh process.
+        assert!(PAUSED.lock().unwrap().remove(&pause_key(&dir)).is_some());
+        assert!(active(&dir));
+        let state = status(&dir);
+        assert!(state.active && state.corrupt);
+        clear(&dir).unwrap();
+        assert!(!active(&dir) && !latch.exists() && !dir.join(NAME).exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn estop_manual_pause_survives_case_variant_after_replacement() {
+        let tmp = storage::tests::TempDir::new("estop-case");
+        let dir = tmp.path().join("Daemon");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(NAME), []).unwrap();
+        assert!(active(&dir));
+        fs::rename(&dir, tmp.path().join("old")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let alias = tmp.path().join("daemon");
+        assert!(active(&alias));
+        clear(&alias).unwrap();
+        assert!(!active(&dir));
+    }
+
+    #[test]
+    fn estop_preserves_unrelated_sibling_file() {
+        let tmp = storage::tests::TempDir::new("estop-collision");
+        let dir = tmp.path().join("daemon");
+        let latch = estop_latch_path(&dir).unwrap();
+        fs::write(&latch, b"unrelated").unwrap();
+        assert!(engage(&dir, None, Utc::now()).is_err());
+        assert!(active(&dir));
+        assert!(clear(&dir).is_err());
+        assert_eq!(fs::read(latch).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn estop_latch_rejects_redirects() {
+        let tmp = storage::tests::TempDir::new("estop-latch-link");
+        let dir = tmp.path().join("daemon");
+        fs::create_dir(&dir).unwrap();
+        let target = tmp.path().join("other");
+        fs::create_dir(&target).unwrap();
+        let _guard = storage::tests::RedirectGuard::new(estop_latch_path(&dir).unwrap(), &target);
+        assert!(active(&dir));
+        assert!(engage(&dir, None, Utc::now()).is_err());
+        assert!(clear(&dir).is_err());
+        assert!(target.is_dir());
+    }
 
     #[test]
     fn estop_survives_hook_tick_and_another_writer_recreating_the_directory() {
@@ -291,6 +420,7 @@ mod tests {
         }
         engage(dir, Some(" \t ".into()), Utc::now()).unwrap();
         assert_eq!(status(dir).reason, None);
+        clear(dir).unwrap();
     }
 
     #[test]
@@ -303,6 +433,7 @@ mod tests {
         engage(dir, Some("keep".into()), Utc::now()).unwrap();
         assert!(engage(dir, oversized(), Utc::now()).is_err());
         assert_eq!(status(dir).reason.as_deref(), Some("keep"));
+        clear(dir).unwrap();
     }
 
     #[test]
@@ -337,6 +468,7 @@ mod tests {
             assert!(state.corrupt);
         }
         assert!(!status(dir).corrupt);
+        clear(dir).unwrap();
     }
 
     #[cfg(windows)]
@@ -355,5 +487,6 @@ mod tests {
         assert!(clear(dir).is_err());
         drop(lock);
         assert!(!status(dir).corrupt);
+        clear(dir).unwrap();
     }
 }

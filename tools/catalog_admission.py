@@ -6,7 +6,8 @@ def notes(wiring_status):
         ("rust/crates/fw-daemon/src/http/connection.rs", "res.estop_response("),
         ("rust/crates/fw-daemon/src/http/route_pipeline.rs", "res.estop_response("),
         ("rust/crates/fw-daemon/src/http/resource.rs", "estop::engage("),
-        ("rust/crates/fw-daemon/src/http/resource.rs", "estop_changed"),
+        ("rust/crates/fw-daemon/src/http/resource.rs", "estop::notify("),
+        ("rust/crates/fw-daemon/src/estop.rs", "estop_changed"),
         ("rust/crates/fw-daemon/src/http/resource.rs", "Self::DeviceAction(_) | Self::DeviceScreenshot(_) | Self::PreviewScreenshot"),
         ("rust/crates/fw-daemon/src/http/resource.rs", "store.live_clarify"),
         ("rust/crates/fw-daemon/src/rag_indexer.rs", "crate::estop::active"),
@@ -22,7 +23,8 @@ def notes(wiring_status):
         ("rust/crates/fw-daemon/src/schedule_output.rs", "self.estopped()"),
         ("rust/crates/fw-daemon/src/runner/service/dispatch.rs", "self.check_estop()?"),
         ("rust/crates/fw-daemon/src/wake_inbox/delivery_adapter.rs", "crate::estop::active"),
-        ("rust/crates/fw-daemon/src/runtime/daemon_loop.rs", "crate::estop::HookExecutor"),
+        ("rust/crates/fw-daemon/src/runtime/daemon_loop.rs", "crate::estop::poll("),
+        ("rust/crates/fw-daemon/src/hook_timers/store.rs", "crate::estop::active"),
         ("rust/crates/fw-daemon/src/settings_handle.rs", "crate::estop::active"),
         ("rust/crates/fw-daemon/src/t3_handoff/runtime.rs", "crate::estop::active"),
     ))
@@ -36,7 +38,8 @@ def notes(wiring_status):
         "and refill advice. Feature requests, account-watch prompts and mailbox deliveries "
         "stay queued. T3 handoff resumes pause. API changes notify SSE subscribers to refresh status. "
         "Shared daemons check for changes on each stop check. Due hook timers wait for resume. "
-        "If a paused directory is replaced, restore it or explicitly resume on each affected daemon. "
+        "API pauses also set a sibling marker, `.<state_dir_name>.estop-latch`, so replacing the directory "
+        "and restarting cannot resume work. Use DELETE to clear both files. "
         "A missing state directory or unreadable state keeps admission paused. Running work, delivery "
         "feedback and status reads continue."
     )

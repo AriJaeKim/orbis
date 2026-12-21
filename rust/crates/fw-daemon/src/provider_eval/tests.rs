@@ -73,6 +73,7 @@ fn estop_blocks_direct_smoke_eval_before_probe_or_write() {
         assert!(matches!(store.run_smoke_eval(&req, 1), Err(ProviderEvalError::EstopActive)));
     }
     assert!(!root.path().join(PROVIDER_CAPABILITIES_FILE_NAME).exists());
+    crate::estop::clear(root.path()).unwrap();
 }
 
 #[test]
