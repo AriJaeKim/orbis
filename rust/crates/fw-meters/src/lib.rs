@@ -19,6 +19,7 @@ pub mod transcript_reader;
 pub use byok::ApiHeaders;
 pub use compact::{
     COMPACT_SNAPSHOT_VERSION, UNKNOWN, compact_snapshot_json, compact_snapshot_value,
+    compact_window,
 };
 pub use io::MAX_QUOTA_RESPONSE_BYTES;
 pub use ledger::{

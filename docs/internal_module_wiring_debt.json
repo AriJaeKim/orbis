@@ -30,8 +30,6 @@
   },
   "Rust internal modules (fw-meters)": {
     "Built / Unwired": [
-      "claude_usage_limits",
-      "compact",
       "credential_pool",
       "pty_query_responder",
       "transcript_reader"
