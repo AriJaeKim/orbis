@@ -290,7 +290,31 @@ pub(super) fn admit_thread<'a>(
             req.provider = Some("auto".into());
             req.model = None;
         }
-        if crate::harness_api::recorded_ml_context(&threads, &thread)? {
+        let (recorded_history, recorded_active) = if !thread.archived {
+            thread
+                .verified_history()
+                .map_err(|_| error(409, "invalid_handoff"))?
+        } else {
+            (&[][..], false)
+        };
+        let recorded_ml = crate::harness_api::recorded_ml_context(&threads, &thread)?
+            || crate::dispatch_eval::ml_isolation::marker(&thread.title)
+            || thread
+                .project_id
+                .as_deref()
+                .is_some_and(crate::dispatch_eval::ml_isolation::marker)
+            || recorded_history
+                .iter()
+                .skip(usize::from(recorded_active))
+                .any(|m| crate::dispatch_eval::ml_isolation::marker(&m.content))
+            || (recorded_active
+                && recorded_history.first().is_some_and(|snap_msg| {
+                    crate::dispatch_eval::ml_isolation::handoff_has_ml(
+                        &snap_msg.content,
+                        snap_msg.is_handoff_snapshot(),
+                    )
+                }));
+        if recorded_ml {
             req.touches_ml = Some(true);
         }
         req.resolved_model = None;

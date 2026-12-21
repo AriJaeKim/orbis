@@ -429,25 +429,78 @@ fn manual_clear_strips_stale_browser_turns_without_generated_provenance() {
 
 #[test]
 fn manual_clear_duplicate_summary_never_retains_intervening_pre_clear_turns() {
-    for client in [
-        // Stale transcript containing an earlier identical answer followed by pre-clear turns.
-        json!([
-            {"role":"assistant","content":"Manual clear summary"},
-            {"role":"user","content":"Secret pre-clear follow-up"}
-        ]),
-        // Transcript containing both an earlier identical answer and the manual clear summary.
-        json!([
-            {"role":"assistant","content":"Manual clear summary"},
-            {"role":"user","content":"Secret pre-clear follow-up"},
-            {"role":"assistant","content":"Manual clear summary"}
-        ]),
-    ] {
+    for (persisted_reply, include_latest_summary) in [(None, false), (None, true), (Some("Post-clear answer"), true)] {
         let (store, summary) = cleared_chat(true);
-        let history = browser_history(store, client);
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].content, summary);
+        if let Some(reply) = persisted_reply {
+            append_thread_prompt_message(&store, "chat", "assistant", reply, fixed_now()).unwrap();
+        }
+        let mut turns = vec![
+            json!({"role":"assistant","content":summary}),
+            json!({"role":"user","content":"Secret pre-clear follow-up"}),
+        ];
+        if include_latest_summary {
+            turns.push(json!({"role":"assistant","content":summary}));
+            if let Some(reply) = persisted_reply {
+                turns.push(json!({"role":"assistant","content":reply}));
+            }
+        }
+        let history = browser_history(store, Value::Array(turns));
+        let expected: Vec<&str> = std::iter::once(summary.as_str())
+            .chain(persisted_reply)
+            .collect();
+        assert_eq!(
+            history.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+            expected
+        );
         assert!(!history[0].generated_snapshot);
     }
+}
+
+#[test]
+fn recorded_auto_ml_title_excludes_claude_with_empty_history() {
+    let root = temp_dir("recorded-ml-title");
+    let store = ThreadStore::open(&root).unwrap();
+    store
+        .create_thread(
+            NewThread {
+                id: Some("ml-title-thread".into()),
+                title: "Colab Qwen ML fine-tuning notes".into(),
+                project_id: None,
+                provider: "claude".into(),
+                model: "claude-sonnet-5-5".into(),
+            },
+            fixed_now(),
+        )
+        .unwrap();
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let cfg = WebHostConfig::new()
+        .with_prompt_threads(Arc::new(Mutex::new(store)))
+        .with_prompt_executor(exec.clone());
+    let status = quota_status_with_meters(10., 10., 10., 10., 10., 10., json!({}));
+    let providers = json!({"claude":{"enabled":true}, "codex":{"enabled":true}});
+    let body = json!({
+        "prompt": "Summarize next steps",
+        "provider": "auto",
+        "thread_id": "ml-title-thread",
+        "record_in_thread": true,
+        "history": []
+    });
+    let res = route_with_web_host(
+        &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
+        &Snapshot {
+            status: &status,
+            providers: &providers,
+        },
+        &cfg,
+        None,
+        fixed_now(),
+    );
+    assert_eq!(res.status, 409, "unexpected body: {}", parse_json_body(&res));
+    assert_eq!(
+        parse_json_body(&res)["error"]["code"],
+        "claude_ml_context_excluded"
+    );
+    assert!(exec.recorded.lock().unwrap().is_empty());
 }
 
 #[test]

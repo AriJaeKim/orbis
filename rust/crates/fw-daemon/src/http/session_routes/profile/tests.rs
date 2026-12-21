@@ -607,4 +607,29 @@ fn mixed_metadata_and_failing_ceiling_patch_is_atomic() {
     assert_eq!(routines.len(), 1);
     assert_eq!(routines[0]["status"], "active");
     std::fs::remove_dir(&sidecar).unwrap();
+
+    // 4. A failed archive_task commit must roll back both permission_ceiling and archived preference.
+    store
+        .set_permission_ceiling(id, crate::runner::PermissionMode::Supervised)
+        .unwrap();
+    let wal_blocker = dir.path().join("index").join("docs.sqlite3-wal");
+    std::fs::create_dir(&wal_blocker).unwrap();
+    let task_archive_err = store
+        .patch_thread(
+            id,
+            ThreadPatch {
+                archived: Some(true),
+                permission_ceiling: Some("full_access".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        task_archive_err.contains("task archive unavailable"),
+        "expected task archive error, got: {task_archive_err}"
+    );
+    assert_eq!(store.permission_ceiling(id).unwrap(), "supervised");
+    assert!(!store.get_thread(id).unwrap().archived);
+    std::fs::remove_dir(&wal_blocker).unwrap();
 }

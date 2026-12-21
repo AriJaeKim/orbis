@@ -149,9 +149,9 @@ impl ThreadStore {
         preferences.archived = patch.archived.unwrap_or(preferences.archived);
         // Commit preferences, then permission ceiling, then task-memory archive.
         // A failed preferences write never touches the ceiling; a failed ceiling
-        // write rolls back preferences before task memory is archived.
-        let previous_ceiling = if preferences.archived && permission_ceiling.is_some() {
-            self.permission_ceiling_bytes(id)?
+        // write rolls back any partially-renamed ceiling before restoring preferences.
+        let previous_ceiling = if permission_ceiling.is_some() {
+            self.permission_ceiling_snapshot_bytes(id)?
         } else {
             None
         };
@@ -160,6 +160,13 @@ impl ThreadStore {
         }
         if let Some(mode) = permission_ceiling {
             if let Err(err) = self.write_permission_ceiling_locked(id, mode) {
+                if let Err(rollback_err) =
+                    self.rollback_permission_ceiling_locked(id, previous_ceiling.as_deref())
+                {
+                    return Err(StoreError::Io(io::Error::other(format!(
+                        "{err}; permission ceiling rollback failed: {rollback_err}"
+                    ))));
+                }
                 if has_pref_patch
                     && let Err(rollback_err) =
                         self.rollback_preferences_locked(id, previous_prefs.as_deref())
