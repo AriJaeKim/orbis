@@ -6,6 +6,21 @@ use super::*;
 #[path = "native_lead_admission_tests.rs"]
 mod native_lead_admission_tests;
 
+fn matches_browser_turn(item: &Value, msg: &crate::threads::ThreadMessage) -> bool {
+    item.get("role").and_then(Value::as_str) == Some(msg.role.as_str())
+        && item.get("content").and_then(Value::as_str).is_some_and(|c| {
+            c == msg.content || (c.encode_utf16().count() == 1400 && msg.content.starts_with(c))
+        })
+}
+
+pub(super) fn mark_verified_snapshot(history: &mut [ChatMessage], generated_snapshot: bool) {
+    // Admission verified the persisted boundary before exposing this flag.
+    if generated_snapshot && let Some(snapshot) = history.first_mut() {
+        snapshot.verified_handoff = true;
+        snapshot.generated_snapshot = true;
+    }
+}
+
 pub(super) struct ThreadAdmission<'a> {
     pub recording: Option<(&'a Mutex<ThreadStore>, &'a str)>,
     pub assignment: Option<Vec<String>>,
@@ -285,18 +300,24 @@ pub(super) fn admit_thread<'a>(
                         && active
                         && let Some(snap_msg) = history.first().filter(|m| m.is_handoff_snapshot())
                         && let Some(client_history) = req.history.as_mut()
-                        && let Some(idx) = client_history.iter().rposition(|item| {
-                            item.get("role").and_then(Value::as_str)
-                                == Some(snap_msg.role.as_str())
-                                && item.get("content").and_then(Value::as_str).is_some_and(|c| {
-                                    c == snap_msg.content
-                                        || (c.encode_utf16().count() == 1400
-                                            && snap_msg.content.starts_with(c))
-                                })
-                        })
                     {
-                        client_history.drain(..idx);
-                        generated_snapshot = true;
+                        let persisted_after: Vec<_> = history[1..]
+                            .iter()
+                            .filter(|m| {
+                                matches!(m.role.as_str(), "user" | "assistant")
+                                    && !m.content.trim().is_empty()
+                            })
+                            .collect();
+                        if let Some(idx) = (0..client_history.len()).find(|&idx| {
+                            matches_browser_turn(&client_history[idx], snap_msg)
+                                && client_history.len() - (idx + 1) >= persisted_after.len()
+                                && persisted_after.iter().enumerate().all(|(offset, msg)| {
+                                    matches_browser_turn(&client_history[idx + 1 + offset], msg)
+                                })
+                        }) {
+                            client_history.drain(..idx);
+                            generated_snapshot = true;
+                        }
                     }
                     if auto_request && !thread.archived {
                         let thread_ml =

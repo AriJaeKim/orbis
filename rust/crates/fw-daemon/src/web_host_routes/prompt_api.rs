@@ -196,11 +196,10 @@ pub(super) fn respond_api_prompt_inner<'a>(
         Err(response) => return response,
     };
 
-    // Admission verified the persisted boundary before exposing this flag.
-    if admission.generated_snapshot && let Some(snapshot) = history_messages.first_mut() {
-        snapshot.verified_handoff = true;
-        snapshot.generated_snapshot = true;
-    }
+    prompt_thread_admission::mark_verified_snapshot(
+        &mut history_messages,
+        admission.generated_snapshot,
+    );
 
     if let Some(ids) = assignment {
         context_task.inspect_recorded_prompt(&req.prompt, &history_messages);

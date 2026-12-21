@@ -547,3 +547,71 @@ fn recorded_worker_checks_retained_pin_after_bookmark_consumption() {
     assert_eq!(store.get_thread(THREAD).unwrap().messages.last().unwrap().content, FOLLOW_UP);
     assert_eq!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha, Some(before));
 }
+
+#[test]
+fn auto_delegate_browser_neutral_clear_preserves_verified_handoff_for_claude_only() {
+    let (root, svc, stub) = session_harness();
+    std::fs::write(root.join("projects.json"), r#"[{"id":"claude-only","providers":["claude"]}]"#).unwrap();
+    let policy = AutoPolicyStore::new(&root);
+    let toggles = ToggleStore::new(&root);
+    let patch = json!({"auto_delegation":{"enabled":true,"mode":"smart","always_delegate":true}});
+    toggles.apply_patch(&serde_json::from_value(patch).unwrap(), at(NOW).timestamp_millis()).unwrap();
+    let handle = svc.thread_store();
+    let id = "browser-auto-clear-delegate";
+    let snap_content = {
+        let st = handle.lock().unwrap();
+        st.create_thread(crate::threads::NewThread {
+            id: Some(id.into()), title: "Notes".into(),
+            provider: "auto".into(), model: "auto".into(), project_id: Some("claude-only".into()),
+        }, at(NOW)).unwrap();
+        st.append_message(id, crate::threads::NewMessage {
+            id: None, role: "user".into(),
+            content: "Draft the weekly team agenda for Tuesday".into(),
+            partial: false, finish_reason: None,
+        }, at(NOW)).unwrap();
+        let before = st.get_thread(id).unwrap();
+        let plan = before.plan_clear("continuing weekly agenda", at(NOW)).unwrap();
+        st.commit_auto_clear(plan).unwrap();
+        let cleared = st.get_thread(id).unwrap();
+        let (history, active) = cleared.verified_history().unwrap();
+        assert!(active && history[0].is_handoff_snapshot() && history[0].content.contains("zero-LLM"));
+        history[0].content.clone()
+    };
+    let mut web = WebHostConfig::new().with_prompt_threads(handle);
+    web.task_routing_toggles = Some(toggles.clone());
+    let providers = json!({
+        "claude": {"enabled": true},
+        "codex": {"enabled": false}, "codex_2": {"enabled": false},
+        "antigravity": {"enabled": false}, "gemini": {"enabled": false},
+        "qwen4": {"enabled": false}, "bonsai": {"enabled": false},
+        "ollama": {"enabled": false}, "colab": {"enabled": false}
+    });
+    let status = dispatch_status(10., 95., 95.);
+    let snap = Snapshot { status: &status, providers: &providers };
+    let send = |history: Value| route_full(
+        &post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), json!({
+            "provider": "auto", "thread_id": id, "log_in_thread": true,
+            "touched_paths": ["docs/notes.md"], "prompt": "Summarize the weekly agenda notes",
+            "history": history
+        }).to_string().as_bytes()),
+        &snap, RouteServices {
+            sessions: Some(&svc), web_host: Some(&web), toggles: Some(&toggles),
+            auto_policy: Some(&policy), live_services: Some(&delegate_guards::healthy()),
+            ..Default::default()
+        }, Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
+    );
+    // Verified neutral snapshot is NOT classified as ML (passes project ML gate into delegate_turn).
+    let resp = send(json!([
+        {"role": "user", "content": "Draft the weekly team agenda for Tuesday"},
+        {"role": "assistant", "content": snap_content}
+    ]));
+    assert_eq!(resp.status, 409, "{}", body(&resp));
+    assert_eq!(code(&resp), "auto_delegate_requires_confirmation", "{}", body(&resp));
+    // Unverified ML message after the snapshot IS classified as ML and fails closed with 503 on Claude-only.
+    let ml_resp = send(json!([
+        {"role": "assistant", "content": snap_content},
+        {"role": "user", "content": "Fine-tune Qwen LoRA weights in Colab"}
+    ]));
+    assert_eq!(ml_resp.status, 503, "{}", body(&ml_resp));
+    assert!(stub.recorded_runs().is_empty());
+}

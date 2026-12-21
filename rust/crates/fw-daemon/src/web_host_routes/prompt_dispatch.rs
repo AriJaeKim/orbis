@@ -193,7 +193,11 @@ fn read_only_console<'a>(
     let executor = cfg.prompt_executor.as_deref()
         .filter(|exec| exec.supports_local_auto_fallback()).ok_or_else(denied)?;
     let managed = crate::managed::load(config).map_err(|_| error(503, crate::managed::UNAVAILABLE))?;
-    let context = prompt_context::apply_context(&mut req, config)?;
+    let mut context = prompt_context::apply_context(&mut req, config)?;
+    prompt_thread_admission::mark_verified_snapshot(
+        &mut context.history_messages,
+        admission.generated_snapshot,
+    );
     let selection = select_provider(&req, model_preferences(&req)?, services, ProviderContext {
         snap, managed: managed.as_ref(), toggle_state: state, raw_provider: Some("auto"),
         executor: Some(executor), has_harness: false, has_image: false,
@@ -262,10 +266,11 @@ pub(super) fn delegate_turn<'a>(
         }
     };
     let now = services.now;
-    let history = match validate_and_extract_prompt_history(req.history) {
+    let mut history = match validate_and_extract_prompt_history(req.history) {
         Ok(messages) => messages,
         Err((status, code)) => return error(status, code),
     };
+    prompt_thread_admission::mark_verified_snapshot(&mut history, admission.generated_snapshot);
     let mut resolved = ResolvedPromptRequest {
         prompt: req.prompt.clone(),
         provider: req.provider.unwrap_or_else(|| "auto".into()),
