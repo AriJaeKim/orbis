@@ -17,6 +17,37 @@ fn matches_browser_turn(item: &Value, msg: &crate::threads::ThreadMessage) -> bo
         })
 }
 
+// Match validate_and_extract_prompt_history's serialized item accounting.
+// Reserve the handoff first, then keep a contiguous suffix in chronological order.
+fn rebuild_browser_history(
+    history: &mut Vec<Value>,
+    handoff: &ThreadMessage,
+    after: &[&ThreadMessage],
+) -> bool {
+    history.clear();
+    let mut remaining = MAX_PROMPT_BODY_BYTES;
+    let mut push = |message: &ThreadMessage| {
+        if history.len() == MAX_PROMPT_HISTORY_ITEMS {
+            return false;
+        }
+        let item = json!({"role": message.role, "content": message.content});
+        let Some(bytes) = remaining.checked_sub(item.to_string().len()) else {
+            return false;
+        };
+        remaining = bytes;
+        history.push(item);
+        true
+    };
+    let retained = push(handoff);
+    for message in after.iter().rev() {
+        if !push(message) {
+            break;
+        }
+    }
+    history[usize::from(retained)..].reverse();
+    retained
+}
+
 pub(super) fn mark_verified_snapshot(history: &mut [ChatMessage], generated_snapshot: bool) {
     // Admission verified the persisted boundary before exposing this flag.
     if generated_snapshot && let Some(snapshot) = history.first_mut() {
@@ -301,7 +332,7 @@ pub(super) fn admit_thread<'a>(
                     };
                     if !thread.archived
                         && active
-                        && let Some(snap_msg) = history.first().filter(|m| m.is_handoff_snapshot())
+                        && let Some(snap_msg) = history.first()
                         && let Some(client_history) = req.history.as_mut()
                     {
                         let mut persisted_after: Vec<_> = history[1..]
@@ -325,28 +356,33 @@ pub(super) fn admit_thread<'a>(
                                     })
                             })
                         };
-                        let boundary = find_boundary(&persisted_after).or_else(|| {
+                        let full_match = find_boundary(&persisted_after);
+                        let boundary = full_match.or_else(|| {
                             has_pending_prompt
                                 .then(|| find_boundary(&persisted_after[..persisted_after.len() - 1]))
                                 .flatten()
                         });
-                        if let Some(idx) = boundary {
+                        let retained = if let Some(idx) = boundary {
                             client_history.drain(..idx);
+                            if full_match.is_some() && has_pending_prompt
+                                && client_history.len() == persisted_after.len() + 1
+                            {
+                                client_history.pop();
+                            }
+                            true
                         } else {
                             // A stale or redacted transcript cannot establish the clear boundary.
                             // Keep only verified turns, excluding an already persisted submission.
                             if has_pending_prompt {
                                 persisted_after.pop();
                             }
-                            *client_history = std::iter::once(snap_msg)
-                                .chain(persisted_after)
-                                .map(|m| json!({"role": m.role, "content": m.content}))
-                                .collect();
-                        }
-                        if crate::dispatch_eval::ml_isolation::handoff_has_ml(&snap_msg.content, true) {
+                            rebuild_browser_history(client_history, snap_msg, &persisted_after)
+                        };
+                        let generated = snap_msg.is_handoff_snapshot();
+                        if crate::dispatch_eval::ml_isolation::handoff_has_ml(&snap_msg.content, generated) {
                             req.touches_ml = Some(true);
                         } else {
-                            generated_snapshot = true;
+                            generated_snapshot = generated && retained;
                         }
                     }
                     if auto_request && !thread.archived {

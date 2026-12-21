@@ -43,8 +43,6 @@ pub struct ThreadStore {
     pub(super) fail_profile_write: bool,
     #[cfg(test)]
     pub(crate) fail_preferences_write: bool,
-    #[cfg(test)]
-    pub(crate) fail_ceiling_rollback: bool,
     pub(super) clear_events_dir: PathBuf,
     /// Legacy location, read only to import files left by older binaries.
     pub(super) restart_runs_dir: PathBuf,
@@ -88,8 +86,6 @@ impl ThreadStore {
             fail_profile_write: false,
             #[cfg(test)]
             fail_preferences_write: false,
-            #[cfg(test)]
-            fail_ceiling_rollback: false,
             clear_events_dir,
             restart_runs_dir: sessions.join("restart-runs"),
             lineage: Default::default(),
@@ -280,19 +276,15 @@ impl ThreadStore {
         self.write_permission_ceiling_locked(id, crate::runner::PermissionMode::Supervised)
     }
 
-    pub(super) fn rollback_permission_ceiling_locked(
+    pub(super) fn rollback_preferences_locked(
         &self,
         id: &str,
-        previous_ceiling: Option<&[u8]>,
+        previous: Option<&[u8]>,
     ) -> Result<(), StoreError> {
-        #[cfg(test)]
-        if self.fail_ceiling_rollback {
-            return Err(io::Error::other("injected ceiling rollback failure").into());
-        }
-        let ceiling_path = self.permission_ceiling_path(id)?;
-        match previous_ceiling {
-            Some(bytes) => atomic(&ceiling_path, bytes, None)?,
-            None => crate::storage::remove_if_present(&ceiling_path)?,
+        let path = self.preferences_path(id);
+        match previous {
+            Some(bytes) => atomic(&path, bytes, None)?,
+            None => crate::storage::remove_if_present(&path)?,
         }
         Ok(())
     }

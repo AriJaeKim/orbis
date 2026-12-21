@@ -56,7 +56,8 @@ impl ThreadStore {
         let path = self.thread_path(id)?;
         let _guard = self.thread_lock()?;
         let (mut thread, _) = self.read_thread_record(id, &path)?;
-        let mut preferences = self.read_preferences(id)?;
+        let previous_prefs = self.preference_bytes(id)?;
+        let mut preferences = Self::parse_preferences(previous_prefs.as_deref())?;
         if patch.title.is_none()
             && patch.pinned.is_none()
             && patch.starred.is_none()
@@ -146,39 +147,29 @@ impl ThreadStore {
         preferences.settled_override = patch.settled.unwrap_or(preferences.settled_override);
         preferences.starred = patch.starred.unwrap_or(preferences.starred);
         preferences.archived = patch.archived.unwrap_or(preferences.archived);
-        let previous_ceiling = if permission_ceiling.is_some() {
-            self.permission_ceiling_snapshot_bytes(id)?
-        } else {
-            None
-        };
-        if let Some(mode) = permission_ceiling {
-            self.write_permission_ceiling_locked(id, mode)?;
-            thread.permission_ceiling = Some(mode.as_str().to_owned());
+        // Commit the ceiling last. A failed preferences write must never
+        // require a second successful write to undo a permission elevation.
+        if preferences.archived {
+            crate::project_memory::Store::new(self.state_dir())
+                .archive_task(id)
+                .map_err(|_| io::Error::other("task archive unavailable"))?;
         }
-        let commit_prefs = || -> Result<(), StoreError> {
-            if preferences.archived {
-                crate::project_memory::Store::new(self.state_dir())
-                    .archive_task(id)
-                    .map_err(|_| io::Error::other("task archive unavailable"))?;
+        if has_pref_patch {
+            self.write_preferences(id, &preferences)?;
+        }
+        if let Some(mode) = permission_ceiling {
+            if let Err(err) = self.write_permission_ceiling_locked(id, mode) {
+                if has_pref_patch
+                    && let Err(rollback_err) =
+                        self.rollback_preferences_locked(id, previous_prefs.as_deref())
+                {
+                    return Err(StoreError::Io(io::Error::other(format!(
+                        "{err}; preferences rollback failed: {rollback_err}"
+                    ))));
+                }
+                return Err(err);
             }
-            if has_pref_patch {
-                self.write_preferences(id, &preferences)?;
-            }
-            Ok(())
-        };
-        if let Err(err) = commit_prefs() {
-            if permission_ceiling.is_some()
-                && let Err(rollback_err) =
-                    self.rollback_permission_ceiling_locked(id, previous_ceiling.as_deref())
-            {
-                eprintln!(
-                    "warning: failed to roll back permission ceiling for thread {id} after patch failure ({err}): {rollback_err}"
-                );
-                return Err(StoreError::Io(io::Error::other(format!(
-                    "{err}; permission ceiling rollback failed: {rollback_err}"
-                ))));
-            }
-            return Err(err);
+            thread.permission_ceiling = Some(mode.as_str().to_owned());
         }
         thread.pinned = preferences.pinned;
         thread.settled = preferences.settled_override;

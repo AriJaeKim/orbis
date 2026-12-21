@@ -1,5 +1,5 @@
 use super::*;
-use crate::threads::{NewMessage, NewThread};
+use crate::threads::NewThread;
 
 #[test]
 fn recorded_project_auto_enforces_worker_cap_but_explicit_send_survives() {
@@ -201,60 +201,205 @@ fn saved_cloud_route_obeys_configured_task_pin() {
     assert_eq!(exec.recorded.lock().unwrap().len(), 1);
 }
 
-#[test]
-fn stale_browser_history_is_rebuilt_from_verified_clear_without_pending_prompt() {
-    let root = temp_dir("saved-stale-clear");
+fn saved_chat(provider: &str, model: &str) -> (PathBuf, ThreadStore) {
+    let root = temp_dir("saved-route-chat");
     let store = ThreadStore::open(&root).unwrap();
-    let id = "cleared";
+    let id = "chat";
     store
         .create_thread(
             NewThread {
                 id: Some(id.into()),
                 title: "Chat".into(),
                 project_id: None,
-                provider: "codex".into(),
-                model: "gpt-6.3-astra".into(),
+                provider: provider.into(),
+                model: model.into(),
             },
             fixed_now(),
         )
         .unwrap();
-    let append = |role: &str, content: &str| {
-        store
-            .append_message(
-                id,
-                NewMessage {
-                    id: None,
-                    role: role.into(),
-                    content: content.into(),
-                    partial: false,
-                    finish_reason: None,
+    (root, store)
+}
+
+#[test]
+fn default_task_rules_keep_saved_models_on_auto() {
+    for (provider, model) in [
+        ("agy", "gemini-helium"),
+        ("codex", "gpt-6.3-astra"),
+        ("claude", "claude-opus-5-5"),
+    ] {
+        let (root, store) = saved_chat(provider, model);
+        let exec = Arc::new(StubPromptExecutor::new("ok"));
+        let mut cfg = WebHostConfig::new()
+            .with_prompt_threads(Arc::new(Mutex::new(store)))
+            .with_prompt_executor(exec.clone());
+        cfg.task_routing_toggles = Some(ToggleStore::new(&root));
+        let (status, mut providers) = cloud_snapshot_for_test()().unwrap();
+        providers["antigravity"] = json!({"enabled":true});
+        for record in [true, false] {
+            let body = json!({"thread_id":"chat", "record_in_thread":record,
+                "log_in_thread":!record, "provider":"auto", "prompt":"Summarize notes"});
+            let response = route_with_web_host(
+                &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
+                &Snapshot {
+                    status: &status,
+                    providers: &providers,
                 },
+                &cfg,
+                None,
                 fixed_now(),
-            )
-            .unwrap();
-    };
-    append("user", "Original notes");
-    let plan = store
-        .get_thread(id)
-        .unwrap()
-        .plan_clear("Keep the summary", fixed_now())
+            );
+            assert_eq!(response.status, 200, "{}", parse_json_body(&response));
+            let call = exec.recorded.lock().unwrap().pop().unwrap();
+            assert_eq!(call.provider, provider);
+            assert_eq!(call.model.as_deref(), Some(model));
+        }
+    }
+}
+
+#[test]
+fn saved_route_applies_persisted_pacing_before_task_selection() {
+    let (root, store) = saved_chat("codex", "gpt-6.3-astra");
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let mut cfg = WebHostConfig::new()
+        .with_prompt_threads(Arc::new(Mutex::new(store)))
+        .with_prompt_executor(exec.clone());
+    let toggles = ToggleStore::new(&root);
+    let patch = serde_json::from_value(json!({
+        "provider_pacing":{"codex":{"mode":"never_hold"}}
+    }))
+    .unwrap();
+    toggles
+        .apply_patch(&patch, fixed_now().timestamp_millis())
         .unwrap();
-    store.commit_auto_clear(plan).unwrap();
-    append("user", "New question");
-    append("assistant", "Verified answer");
-    append("user", "Continue");
-    let snapshot = store.get_thread(id).unwrap().verified_history().unwrap().0[0]
-        .content
-        .clone();
+    cfg.task_routing_toggles = Some(toggles);
+    let (mut status, providers) = cloud_snapshot_for_test()().unwrap();
+    status["provider_pacing_modes"]["openai"] = json!("hold");
+    let body = json!({"thread_id":"chat", "provider":"auto", "prompt":"Summarize notes"});
+    let response = route_with_web_host(
+        &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
+        &Snapshot {
+            status: &status,
+            providers: &providers,
+        },
+        &cfg,
+        None,
+        fixed_now(),
+    );
+    assert_eq!(response.status, 200, "{}", parse_json_body(&response));
+    let call = exec.recorded.lock().unwrap().pop().unwrap();
+    assert_eq!(call.model.as_deref(), Some("gpt-6.3-astra"));
+}
+
+#[test]
+fn saved_cloud_aliases_obey_category_allowlists() {
+    let req = serde_json::from_value(json!({"prompt":"Continue"})).unwrap();
+    for (alias, allowed) in [
+        ("agy", "gemini"),
+        ("agy", "antigravity"),
+        ("anthropic", "claude"),
+        ("openai", "codex"),
+    ] {
+        let mut policy = AutoRoutePolicy {
+            allowed_providers: vec![allowed.into()],
+            ..Default::default()
+        };
+        assert!(prompt_provider_selection::allows_saved_route(
+            &req, alias, "auto", &policy, None, None
+        ));
+        policy.allowed_providers = vec!["local".into()];
+        assert!(!prompt_provider_selection::allows_saved_route(
+            &req, alias, "auto", &policy, None, None
+        ));
+    }
+}
+
+#[test]
+fn native_pin_survives_task_toggles_and_resumes_after_quota_reset() {
+    struct Exhausted;
+    impl PromptExecutor for Exhausted {
+        fn execute(
+            &self,
+            req: &ResolvedPromptRequest,
+        ) -> Result<PromptExecutionOutput, PromptError> {
+            assert_eq!(req.provider, "claude");
+            assert_eq!(req.model.as_deref(), Some("claude-opus-5-5"));
+            Err(PromptError::QuotaExhausted("quota".into()))
+        }
+    }
+    let (root, store) = saved_chat("claude", "claude-opus-5-5");
+    let store = Arc::new(Mutex::new(store));
+    let mut cfg = WebHostConfig::new()
+        .with_usage_limit_recovery()
+        .with_prompt_threads(store.clone())
+        .with_prompt_executor(Arc::new(Exhausted));
+    cfg.task_routing_toggles = Some(ToggleStore::new(&root));
+    let now = fixed_now();
+    let reset = now + chrono::Duration::minutes(2);
+    let status = json!({"meters":{"claude":{"ok":true, "as_of":now.timestamp(),
+        "five_hour":{"pct":100,"resets_at_epoch":reset.timestamp()}}}});
+    let providers = json!({"claude":{"enabled":true}});
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let body = json!({"thread_id":"chat","record_in_thread":true,"prompt":"Continue"});
+    let response = route_with_web_host(
+        &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
+        &snap,
+        &cfg,
+        None,
+        now,
+    );
+    assert_eq!(
+        parse_json_body(&response)["error"]["code"],
+        "quota_exhausted"
+    );
+    assert!(cfg.take_due_prompt(&store, &status, now).is_none());
+    let (held, lock) = cfg.take_due_prompt(&store, &status, reset).unwrap();
+    let exec = Arc::new(StubPromptExecutor::new("resumed"));
+    cfg = cfg.with_prompt_executor(exec.clone());
+    held.resume_with_lock(&snap, &cfg, reset, Some(lock));
+    let calls = exec.recorded.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].model.as_deref(), Some("claude-opus-5-5"));
+    assert!(
+        calls[0]
+            .prompt
+            .contains(crate::usage_limit_recovery::RESUME_TEXT)
+    );
+}
+
+fn cleared_chat(manual: bool) -> (ThreadStore, String) {
+    let (_, store) = saved_chat("codex", "gpt-6.3-astra");
+    let before =
+        append_thread_prompt_message(&store, "chat", "user", "Original notes", fixed_now())
+            .unwrap();
+    if manual {
+        store
+            .clear_with_handoff("chat", &before.id, "Keep the summary", fixed_now())
+            .unwrap();
+    } else {
+        let plan = store
+            .get_thread("chat")
+            .unwrap()
+            .plan_clear("Keep the summary", fixed_now())
+            .unwrap();
+        store.commit_auto_clear(plan).unwrap();
+    }
+    let thread = store.get_thread("chat").unwrap();
+    let handoff = &thread.verified_history().unwrap().0[0];
+    assert_eq!(handoff.kind.is_none(), manual);
+    (store, handoff.content.clone())
+}
+
+fn browser_history(store: ThreadStore, history: Value) -> Vec<ChatMessage> {
     let exec = Arc::new(StubPromptExecutor::new("ok"));
     let cfg = WebHostConfig::new()
         .with_prompt_threads(Arc::new(Mutex::new(store)))
         .with_prompt_executor(exec.clone());
     let (status, providers) = cloud_snapshot_for_test()().unwrap();
-    let body = json!({"thread_id":id, "provider":"auto", "log_in_thread":true, "prompt":"Continue",
-        "history":[{"role":"user","content":"stale pre-clear text"},
-            {"role":"assistant","content":snapshot}, {"role":"user","content":"New question"},
-            {"role":"assistant","content":"Stale unredacted answer"}]});
+    let body = json!({"thread_id":"chat", "provider":"auto", "log_in_thread":true,
+        "prompt":"Continue", "history":history});
     let response = route_with_web_host(
         &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
         &Snapshot {
@@ -268,7 +413,65 @@ fn stale_browser_history_is_rebuilt_from_verified_clear_without_pending_prompt()
     assert_eq!(response.status, 200, "{}", parse_json_body(&response));
     let calls = exec.recorded.lock().unwrap();
     assert_eq!(calls.len(), 1);
-    let history = &calls[0].history;
+    calls[0].history.clone()
+}
+
+#[test]
+fn manual_clear_strips_stale_browser_turns_without_generated_provenance() {
+    let (store, summary) = cleared_chat(true);
+    append_thread_prompt_message(&store, "chat", "assistant", "New answer", fixed_now()).unwrap();
+    let history = browser_history(store, json!([{"role":"user","content":"Original notes"}]));
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].content, summary);
+    assert!(!history[0].generated_snapshot);
+    assert_eq!(history[1].content, "New answer");
+}
+
+#[test]
+fn stale_browser_history_is_rebuilt_from_verified_clear_without_pending_prompt() {
+    check_pending_prompt(false);
+}
+
+#[test]
+fn matched_browser_history_omits_trailing_pending_prompt() {
+    check_pending_prompt(true);
+}
+
+#[test]
+fn matched_boundary_keeps_a_different_trailing_turn() {
+    let (store, snapshot) = cleared_chat(false);
+    append_thread_prompt_message(&store, "chat", "user", "Continue", fixed_now()).unwrap();
+    let history = browser_history(
+        store,
+        json!([
+            {"role":"assistant","content":snapshot},
+            {"role":"user","content":"Other browser turn"}
+        ]),
+    );
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1].content, "Other browser turn");
+}
+
+fn check_pending_prompt(matched: bool) {
+    let (store, snapshot) = cleared_chat(false);
+    for (role, content) in [
+        ("user", "New question"),
+        ("assistant", "Verified answer"),
+        ("user", "Continue"),
+    ] {
+        append_thread_prompt_message(&store, "chat", role, content, fixed_now()).unwrap();
+    }
+    let mut client = json!([{"role":"user","content":"stale pre-clear text"},
+        {"role":"assistant","content":snapshot}, {"role":"user","content":"New question"},
+        {"role":"assistant","content":"Stale unredacted answer"}]);
+    if matched {
+        client[3]["content"] = json!("Verified answer");
+        client
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"user","content":"Continue"}));
+    }
+    let history = browser_history(store, client);
     assert_eq!(
         history
             .iter()
@@ -277,4 +480,41 @@ fn stale_browser_history_is_rebuilt_from_verified_clear_without_pending_prompt()
         [snapshot.as_str(), "New question", "Verified answer"]
     );
     assert!(history[0].verified_handoff && history[0].generated_snapshot);
+}
+
+#[test]
+fn rebuilt_browser_history_reserves_snapshot_and_bounds_items_and_serialized_bytes() {
+    for padding in [String::new(), "\n".repeat(8_000)] {
+        let (store, snapshot) = cleared_chat(false);
+        let total = if padding.is_empty() {
+            MAX_PROMPT_HISTORY_ITEMS + 3
+        } else {
+            8
+        };
+        for index in 0..total {
+            append_thread_prompt_message(
+                &store,
+                "chat",
+                "assistant",
+                &format!("turn {index}{padding}end"),
+                fixed_now(),
+            )
+            .unwrap();
+        }
+        let history = browser_history(store, json!([{"role":"user","content":"stale"}]));
+        assert_eq!(history[0].content, snapshot);
+        assert!(history[0].generated_snapshot);
+        let expected = if padding.is_empty() {
+            MAX_PROMPT_HISTORY_ITEMS
+        } else {
+            5
+        };
+        assert_eq!(history.len(), expected);
+        for (offset, item) in history[1..].iter().rev().enumerate() {
+            assert_eq!(
+                item.content,
+                format!("turn {}{padding}end", total - 1 - offset)
+            );
+        }
+    }
 }

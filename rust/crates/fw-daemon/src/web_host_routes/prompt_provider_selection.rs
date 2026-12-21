@@ -169,9 +169,13 @@ pub(super) fn allows_saved_route(
     model: &str,
     policy: &AutoRoutePolicy,
     config: Option<&WebHostConfig>,
-    task: Option<&TaskRoute>,
+    task: Option<&(TaskRoute, AutoRoutingRule)>,
 ) -> bool {
-    let endpoint = crate::runner::targets::built_in_text(provider).unwrap_or(provider);
+    let endpoint = match schedule_runner::admission::cloud_kind(provider) {
+        Some(ProviderKind::Antigravity) => "gemini",
+        Some(kind) => kind.as_str(),
+        None => crate::runner::targets::built_in_text(provider).unwrap_or(provider),
+    };
     if !policy.allows_endpoint(endpoint)
         || ((is_local_provider(endpoint) || endpoint == COLAB_PROVIDER)
             && !policy.is_candidate_capable(endpoint, model))
@@ -187,7 +191,13 @@ pub(super) fn allows_saved_route(
                             || exec.vision_provider_available("gemini")))
             });
     }
-    task.is_none_or(|route| task_target(route, provider).is_some_and(|(id, _)| id == model))
+    task.is_none_or(|(route, rule)| {
+        // Auto supplies a default model per eligible provider. Explicit pins and
+        // the Complex tier still require the model admitted for that route.
+        task_target(route, provider).is_some_and(|(id, _)| {
+            id == model || (rule.tier != TaskTier::Complex && rule.model == "auto")
+        })
+    })
 }
 
 /// Only the primary and admitted alternatives can satisfy a configured task rule.

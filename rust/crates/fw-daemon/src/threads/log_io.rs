@@ -77,18 +77,6 @@ impl ThreadStore {
         }
     }
 
-    pub(super) fn permission_ceiling_snapshot_bytes(
-        &self,
-        id: &str,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
-        let path = self.permission_ceiling_path(id)?;
-        match read(&path, 64 * 1024) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    }
-
     pub(super) fn parse_permission_ceiling_safe(raw: Option<&[u8]>) -> String {
         raw.and_then(|bytes| parse_strict_record::<StoredPermissionCeiling>(bytes, 64 * 1024).ok())
             .filter(|stored| stored.schema_version == STORE_SCHEMA_VERSION)

@@ -537,42 +537,21 @@ fn mixed_metadata_and_failing_ceiling_patch_is_atomic() {
     assert!(!unchanged.starred);
     std::fs::remove_dir(&sidecar).unwrap();
 
-    // 2. Inject failure AFTER ceiling write (during preferences write) to verify rollback failure
-    //    propagation and genuine ceiling restoration.
+    // 2. A failed preference commit must leave the supervised sidecar untouched.
     store
         .set_permission_ceiling(id, crate::runner::PermissionMode::Supervised)
         .unwrap();
+    // A rewrite followed by rollback would restore the bytes but replace this timestamp.
+    std::fs::File::options()
+        .write(true)
+        .open(&sidecar)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let modified = || std::fs::metadata(&sidecar).unwrap().modified().unwrap();
+    let untouched = modified();
+    let ceiling_before = std::fs::read(&sidecar).unwrap();
     store.fail_preferences_write = true;
-    store.fail_ceiling_rollback = true;
-    let rollback_err = store
-        .patch_thread(
-            id,
-            ThreadPatch {
-                starred: Some(true),
-                permission_ceiling: Some("full_access".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap_err()
-        .to_string();
-    assert!(
-        rollback_err.contains("injected preferences write failure"),
-        "expected preferences write error, got: {rollback_err}"
-    );
-    assert!(
-        rollback_err.contains("injected ceiling rollback failure"),
-        "expected rollback error to be surfaced, got: {rollback_err}"
-    );
-    // Because rollback failed, "full_access" remains on disk, proving the ceiling write actually ran.
-    assert_eq!(store.permission_ceiling(id).unwrap(), "full_access");
-    assert_eq!(std::fs::read(&prefs_path).unwrap(), prefs_before);
-    assert!(!store.get_thread(id).unwrap().starred);
-
-    // 3. With rollback enabled, a failing preferences write after ceiling write restores "supervised".
-    store
-        .set_permission_ceiling(id, crate::runner::PermissionMode::Supervised)
-        .unwrap();
-    store.fail_ceiling_rollback = false;
     let prefs_err = store
         .patch_thread(
             id,
@@ -592,6 +571,8 @@ fn mixed_metadata_and_failing_ceiling_patch_is_atomic() {
         !prefs_err.contains("rollback failed"),
         "unexpected rollback failure: {prefs_err}"
     );
+    assert_eq!(modified(), untouched);
+    assert_eq!(std::fs::read(&sidecar).unwrap(), ceiling_before);
     assert_eq!(store.permission_ceiling(id).unwrap(), "supervised");
     assert_eq!(std::fs::read(&prefs_path).unwrap(), prefs_before);
     assert!(!store.get_thread(id).unwrap().starred);

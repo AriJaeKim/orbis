@@ -131,6 +131,22 @@ pub(super) fn respond_api_prompt_inner<'a>(
     let toggle_unavailable = toggles.is_err();
     let toggle_state = toggles.ok().flatten();
 
+    let mut pacing_status;
+    let pacing_snapshot;
+    let snap = if toggle_state.is_some() || toggle_unavailable {
+        pacing_status = snap.status.clone();
+        if let Some(state) = &toggle_state {
+            crate::dispatch_eval::overlay_pre_reset_burn_windows(&mut pacing_status, state);
+            crate::runtime::overlay_persisted_pacing_modes(&mut pacing_status, &Value::Null, Some(state));
+        } else if let Some(status) = pacing_status.as_object_mut() {
+            status.insert("pre_reset_burn_settings_unavailable".into(), Value::Bool(true));
+        }
+        pacing_snapshot = Snapshot { status: &pacing_status, providers: snap.providers };
+        &pacing_snapshot
+    } else {
+        snap
+    };
+
     turn.capture(config, submitted.as_deref(), req.project.as_deref(), &options);
     if let Some((tid, cfg)) = thread_id.as_deref().zip(config) {
         if let Some(store) = cfg.prompt_threads.as_deref()
@@ -226,24 +242,27 @@ pub(super) fn respond_api_prompt_inner<'a>(
         if !crate::managed::allows(managed.as_ref(), provider) {
             return error(403, crate::managed::DENIED);
         }
-        if !req.attachments.iter().any(is_image_attachment) {
-            saved_task = match configured_task_route_with_rule(
-                config, policy, &req.prompt, &req.touched_paths, snap, now,
-            ) {
-                Ok(configured) => configured.map(|(route, _)| route),
-                Err(code) => return error(503, code),
-            };
-        }
         // Legacy native turns without a provider reuse a non-project pin, including
         // quota recovery. Project Auto always checks the selected member below.
         let native_pin = recording.is_some() && assignment.is_none()
             && req.project.is_none() && req.provider.is_none();
         let interactive_pin = native_pin && config.is_some_and(|cfg| cfg.interactive_browser)
             && !turn.account_watch;
+        if toggle_unavailable {
+            return error(503, "auto_routing_unavailable");
+        }
+        if !native_pin && !req.attachments.iter().any(is_image_attachment) {
+            saved_task = match configured_task_route_with_rule(
+                config, policy, &req.prompt, &req.touched_paths, snap, now,
+            ) {
+                Ok(configured) => configured,
+                Err(code) => return error(503, code),
+            };
+        }
         let ml_ok = !policy.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
             || (interactive_pin && crate::runner::targets::ml_model(provider).is_some())
             || crate::runner::targets::ml_target(provider, model);
-        if ml_ok && !toggle_unavailable
+        if ml_ok
             && !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), provider)
             && (native_pin || !crate::dispatch_eval::worker_capped(snap.status, snap.providers, provider, now))
             && schedule_runner::admission::endpoint_flags_available(snap.status, snap.providers, provider)
@@ -258,12 +277,13 @@ pub(super) fn respond_api_prompt_inner<'a>(
         }
     }
 
+    let saved_task = saved_task.as_ref().map(|(route, _)| route);
     if let Some(ids) = assignment {
         let target = req.provider.as_deref().and_then(|p| crate::threads::project_assignment::canonical(p).ok());
         context_task.inspect_recorded_prompt(&req.prompt, &history_messages);
         let ml = context_task.has_ml_context();
         let provider = match select_project_provider(
-            ids, req.provider.as_deref(), ml, saved_policy.as_ref(), saved_task.as_ref(),
+            ids, req.provider.as_deref(), ml, saved_policy.as_ref(), saved_task,
         ) {
             Ok(id) => id,
             Err(code) => return error(503, code),
@@ -282,7 +302,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         }
         req.provider = Some(provider);
     }
-    if let Some((model, effort)) = saved_task.as_ref()
+    if let Some((model, effort)) = saved_task
         .zip(req.provider.as_deref())
         .and_then(|(task, provider)| task_target(task, provider))
     {
@@ -321,22 +341,6 @@ pub(super) fn respond_api_prompt_inner<'a>(
     let local_auto_fallback = executor_opt.is_some_and(PromptExecutor::supports_local_auto_fallback);
     let is_auto = matches!(raw_provider.as_deref(), None | Some("auto"));
     let has_image = req.attachments.iter().any(is_image_attachment);
-
-    let mut pacing_status;
-    let pacing_snapshot;
-    let snap = if toggle_state.is_some() || toggle_unavailable {
-        pacing_status = snap.status.clone();
-        if let Some(state) = &toggle_state {
-            crate::dispatch_eval::overlay_pre_reset_burn_windows(&mut pacing_status, state);
-            crate::runtime::overlay_persisted_pacing_modes(&mut pacing_status, &Value::Null, Some(state));
-        } else if let Some(status) = pacing_status.as_object_mut() {
-            status.insert("pre_reset_burn_settings_unavailable".into(), Value::Bool(true));
-        }
-        pacing_snapshot = Snapshot { status: &pacing_status, providers: snap.providers };
-        &pacing_snapshot
-    } else {
-        snap
-    };
 
     if (assignment.is_some() || scheduled_target) && !is_auto && (toggle_unavailable || !orchestrator &&
         endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), raw_provider.as_deref().unwrap_or_default())) {
