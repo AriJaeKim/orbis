@@ -92,6 +92,7 @@ pub(super) fn record_prompt<'a>(
                 .active
                 .as_ref()
                 .expect("recording requires an active thread prompt");
+            let mut restore_reservation = None;
             let (message, cleared) =
                 active.record_run(raw_prompt, &image_ids, now, &mut turn.mutated, |store| {
                     let Ok(thread) = store.get_thread(id) else {
@@ -125,6 +126,16 @@ pub(super) fn record_prompt<'a>(
                         Some(crate::harness_api::Pending::Clear(plan)) => plan.at.to_rfc3339(),
                         _ => crate::frozen_context::generation(&thread),
                     };
+                    if pending
+                        .as_ref()
+                        .is_some_and(crate::harness_api::Pending::needs_restore_reservation)
+                    {
+                        match store.try_lock_thread_restore(id) {
+                            Ok(Some(lock)) => restore_reservation = Some(lock),
+                            Ok(None) => return Err(error(409, "restore_already_in_flight")),
+                            Err(_) => return Err(error(500, "threads_unavailable")),
+                        }
+                    }
                     prepare(resolved, generation, history_window, pending.as_ref())?;
                     // Placement may send only the raw task, or late model validation may fail.
                     // Keep compaction and the user write atomic while deferring the
@@ -138,8 +149,11 @@ pub(super) fn record_prompt<'a>(
                     Ok(pending)
                 })?;
             // A clear creates a new digest inside the audited write.
-            if let Some(slot) = deferred && cleared.is_some() {
-                *slot = cleared;
+            if let Some(slot) = deferred {
+                if cleared.is_some() {
+                    *slot = cleared;
+                }
+                turn.restore_reservation = restore_reservation;
             }
             Some(message)
         }

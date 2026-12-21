@@ -13,6 +13,7 @@ pub(super) struct PromptTurn<'a> {
     pub(super) asynchronous: bool,
     pub(super) delegation: Option<crate::http::PromptDelegation<'a>>,
     pub(super) unthreaded: Option<UnthreadedPrompt<'a>>,
+    pub(super) restore_reservation: Option<crate::storage::FileLock>,
     pub(super) active: Option<ActiveThreadPrompt<'a>>,
     pub(super) log: Option<passive_thread_log::PassiveThreadLog<'a>>,
     pub(super) receipt: Option<crate::execution_journal::Ticket>,

@@ -468,3 +468,207 @@ fn omitted_model_enforces_configured_native_target_canonical_window() {
     assert_eq!(err, PromptError::InvalidInput("protected_context_too_large".into()));
     assert_eq!(*transport.0.lock().unwrap(), 0);
 }
+
+#[test]
+fn mixed_native_and_recorded_web_restores_share_thread_reservation() {
+    use crate::harness_api::{HarnessConfig, HarnessService, HarnessTarget, HarnessTargetKind};
+    use crate::native_harness::{
+        ChatTransport, ChatTransportRequest, ChatTransportResponse, EnvSecretProvider,
+        NativeHarnessError, NativeHarnessRunner,
+    };
+    use crate::runner::SessionService;
+    use crate::threads::{NewThread, bookmark::ThreadBookmarkSaveRequest};
+    use std::sync::mpsc;
+
+    struct GatedNativeTransport {
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<Result<ChatTransportResponse, NativeHarnessError>>>,
+        bodies: Mutex<Vec<String>>,
+    }
+    impl ChatTransport for GatedNativeTransport {
+        fn post_chat_completions(
+            &self,
+            req: &ChatTransportRequest,
+        ) -> Result<ChatTransportResponse, NativeHarnessError> {
+            self.bodies
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&req.body_json).into_owned());
+            let _ = self.entered.send(());
+            self.release.lock().unwrap().recv().unwrap()
+        }
+    }
+
+    struct GatedWebExecutor {
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<Result<PromptExecutionOutput, PromptError>>>,
+        calls: Mutex<Vec<ResolvedPromptRequest>>,
+    }
+    impl PromptExecutor for GatedWebExecutor {
+        fn execute(
+            &self,
+            req: &ResolvedPromptRequest,
+        ) -> Result<PromptExecutionOutput, PromptError> {
+            self.calls.lock().unwrap().push(req.clone());
+            let _ = self.entered.send(());
+            self.release.lock().unwrap().recv().unwrap()
+        }
+    }
+
+    let root = TempDir::new("mixed-native-web-restore");
+    let now = Utc::now();
+    let id = "mixed-restore";
+    let store = ThreadStore::open(root.path()).unwrap();
+    store
+        .set_context_policy(ContextPolicy {
+            auto_clear_enabled: false,
+            auto_compact_enabled: false,
+            auto_restore_enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .create_thread(
+            NewThread {
+                id: Some(id.into()),
+                title: "Mixed Restore".into(),
+                provider: "claude".into(),
+                model: "claude-sonnet-4-5".into(),
+                project_id: None,
+            },
+            now,
+        )
+        .unwrap();
+    let key = ThreadKey::parse(id).unwrap();
+    let save: ThreadBookmarkSaveRequest =
+        serde_json::from_value(json!({"summary":"saved progress"})).unwrap();
+    let saved = store.save_bookmark(&key, save.into(), now).unwrap();
+
+    let (native_entered_tx, native_entered_rx) = mpsc::channel();
+    let (native_release_tx, native_release_rx) = mpsc::channel();
+    let native_transport = Arc::new(GatedNativeTransport {
+        entered: native_entered_tx,
+        release: Mutex::new(native_release_rx),
+        bodies: Mutex::new(Vec::new()),
+    });
+    let mut harness_cfg = HarnessConfig {
+        enabled: true,
+        max_concurrent: 2,
+        ..Default::default()
+    };
+    harness_cfg.targets.insert(
+        "bonsai".into(),
+        HarnessTarget {
+            kind: HarnessTargetKind::OpenAiCompatibleLocal,
+            base_url: "http://127.0.0.1:8089".into(),
+            model: Some(DEFAULT_BONSAI_MODEL.into()),
+        },
+    );
+    let runner = NativeHarnessRunner::new(native_transport.clone(), Arc::new(EnvSecretProvider));
+    let native_service = Arc::new(HarnessService::new(harness_cfg, runner));
+    let sessions = Arc::new(SessionService::without_runner(store.clone()));
+
+    let (web_entered_tx, web_entered_rx) = mpsc::channel();
+    let (web_release_tx, web_release_rx) = mpsc::channel();
+    let web_exec = Arc::new(GatedWebExecutor {
+        entered: web_entered_tx,
+        release: Mutex::new(web_release_rx),
+        calls: Mutex::new(Vec::new()),
+    });
+    let web_cfg = Arc::new(
+        WebHostConfig::new()
+            .with_prompt_threads(sessions.thread_store())
+            .with_prompt_executor(web_exec.clone()),
+    );
+    let native_req = json!({
+        "target":"bonsai",
+        "model":DEFAULT_BONSAI_MODEL,
+        "thread_id":id,
+        "prompt":"native continue"
+    })
+    .to_string();
+    let web_req = json!({
+        "prompt":"web continue",
+        "thread_id":id,
+        "record_in_thread":true,
+        "provider":"claude",
+        "model":"claude-sonnet-4-5"
+    })
+    .to_string();
+    let post_native = |svc: &HarnessService, sess: &SessionService, body: &str| {
+        match svc.prepare_with_sessions(body.as_bytes(), Some(sess)) {
+            Ok(prepared) => svc.execute(prepared),
+            Err(response) => response,
+        }
+    };
+    let post_web = move |cfg: &WebHostConfig, body: &str| {
+        let status = json!({});
+        let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
+        let snap = Snapshot { status: &status, providers: &providers };
+        respond_api_prompt(None, body.as_bytes(), &snap, Some(cfg), now)
+    };
+
+    // Phase 1: Native restore in flight blocks concurrent recorded web prompt with 409
+    // without recording a user turn or invoking the web executor, then releases on failure.
+    let (svc1, sess1, nr1) = (Arc::clone(&native_service), Arc::clone(&sessions), native_req.clone());
+    let native_in_flight = std::thread::spawn(move || post_native(&svc1, &sess1, &nr1));
+    native_entered_rx.recv().unwrap();
+    let blocked_web = post_web(&web_cfg, &web_req);
+    assert_eq!(blocked_web.status, 409, "{}", String::from_utf8_lossy(&blocked_web.body));
+    assert!(String::from_utf8_lossy(&blocked_web.body).contains("restore_already_in_flight"));
+    assert!(web_exec.calls.lock().unwrap().is_empty());
+    assert!(store.get_thread(id).unwrap().messages.is_empty());
+    assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
+    native_release_tx
+        .send(Err(NativeHarnessError::TransportIo("offline".into())))
+        .unwrap();
+    assert_eq!(native_in_flight.join().unwrap().status, 502);
+    assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
+
+    // Phase 2: Recorded web restore claims the released reservation, blocks concurrent native
+    // restore with 409, releases cleanly on error, then confirms on retry.
+    let (cfg2, wr2) = (Arc::clone(&web_cfg), web_req.clone());
+    let web_fail = std::thread::spawn(move || post_web(&cfg2, &wr2));
+    web_entered_rx.recv().unwrap();
+    assert!(
+        web_exec.calls.lock().unwrap()[0]
+            .history
+            .iter()
+            .any(|m| m.verified_handoff && m.content.contains("saved progress"))
+    );
+    let blocked_native = post_native(&native_service, &sessions, &native_req);
+    assert_eq!(blocked_native.status, 409, "{}", String::from_utf8_lossy(&blocked_native.body));
+    assert!(String::from_utf8_lossy(&blocked_native.body).contains("restore_already_in_flight"));
+    assert_eq!(native_transport.bodies.lock().unwrap().len(), 1);
+    web_release_tx.send(Err(PromptError::Backend("offline".into()))).unwrap();
+    assert_eq!(web_fail.join().unwrap().status, 502);
+    assert!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
+
+    let (cfg3, wr3) = (Arc::clone(&web_cfg), web_req.clone());
+    let web_ok = std::thread::spawn(move || post_web(&cfg3, &wr3));
+    web_entered_rx.recv().unwrap();
+    let blocked_native2 = post_native(&native_service, &sessions, &native_req);
+    assert_eq!(blocked_native2.status, 409, "{}", String::from_utf8_lossy(&blocked_native2.body));
+    assert!(String::from_utf8_lossy(&blocked_native2.body).contains("restore_already_in_flight"));
+    assert_eq!(native_transport.bodies.lock().unwrap().len(), 1);
+    web_release_tx
+        .send(Ok(PromptExecutionOutput {
+            reply: "restored ok".into(),
+            provider: "claude".into(),
+            model: "claude-sonnet-4-5".into(),
+            latency_ms: Some(1),
+        }))
+        .unwrap();
+    let ok_resp = web_ok.join().unwrap();
+    assert_eq!(ok_resp.status, 200, "{}", String::from_utf8_lossy(&ok_resp.body));
+    let runtime = store.thread_profile(&key).unwrap().runtime;
+    assert_eq!(
+        runtime.restored_bookmark_sha.as_deref(),
+        Some(saved.bookmark.content_sha256.as_str())
+    );
+    assert_eq!(
+        runtime.last_restore_sha.as_deref(),
+        Some(saved.bookmark.content_sha256.as_str())
+    );
+    assert!(store.try_lock_thread_restore(id).unwrap().is_some());
+}

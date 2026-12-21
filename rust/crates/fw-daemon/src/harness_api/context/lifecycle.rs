@@ -29,12 +29,11 @@ impl NativeRestoreGuard {
 impl NativePlan {
     /// Validate and commit lifecycle changes before I/O, without holding the store
     /// lock across transport. A pending restore reserves the thread until confirmation
-    /// or drop so concurrent native requests cannot deliver the same digest twice.
+    /// or drop so concurrent requests cannot deliver the same digest twice.
     pub(crate) fn begin(self) -> Result<NativeRestoreGuard, Response> {
         let Self(store, id, mut plan) = self;
-        let is_clear = matches!(plan, Pending::Clear(_));
+        let needs_reservation = plan.needs_restore_reservation();
         let receipt = plan.defer_receipt();
-        let needs_reservation = is_clear || receipt.is_some();
         let (reservation, cleared) = {
             let guard = store.lock().map_err(|_| error(500, "threads_unavailable"))?;
             let reservation = if needs_reservation {
@@ -75,6 +74,19 @@ pub(crate) enum Pending {
 }
 
 impl Pending {
+    /// Whether this lifecycle plan delivers a bookmark restore that must reserve
+    /// the per-thread restore lock until confirmation or failure/drop.
+    pub(crate) fn needs_restore_reservation(&self) -> bool {
+        matches!(
+            self,
+            Self::Clear(_)
+                | Self::Projection {
+                    restore_receipt: Some(_),
+                    ..
+                }
+        )
+    }
+
     /// A clear produces its digest during commit. A projection already has it.
     pub(crate) fn defer_receipt(&mut self) -> Option<(String, u64)> {
         match self {

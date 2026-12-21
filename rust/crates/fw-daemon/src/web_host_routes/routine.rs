@@ -46,6 +46,7 @@ impl PromptTurn<'_> {
         }
         let Self {
             active,
+            restore_reservation,
             durable, log,
             receipt,
             dispatched,
@@ -81,6 +82,7 @@ impl PromptTurn<'_> {
         if let Some((queue, pid, tid)) = steer_carry_over {
             let _ = queue.carry_over(&pid, &tid);
         }
+        drop(restore_reservation);
         drop(active);
     }
 }

@@ -306,9 +306,9 @@ impl ThreadStore {
         }
     }
 
-    /// Acquire a non-blocking per-thread reservation for an in-flight native restore.
-    /// Returns `Ok(None)` when another native request is already delivering a restore
-    /// for `id`.
+    /// Acquire a non-blocking per-thread reservation for an in-flight bookmark restore.
+    /// Returns `Ok(None)` when another native or recorded web request is already
+    /// delivering a restore for `id`.
     pub(crate) fn try_lock_thread_restore(
         &self,
         id: &str,

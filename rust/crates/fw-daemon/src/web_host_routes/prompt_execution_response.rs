@@ -118,6 +118,7 @@ pub(super) fn execution_response(
                     if let Some(sha) = turn.deferred_restore.take() {
                         crate::http::confirm_restore(store_handle, id, &sha, now);
                     }
+                    turn.restore_reservation = None;
                     if let Some(active) = turn.active.as_ref() {
                         // finish() has already excluded interrupts. A durable reply must
                         // never fall through to the guard's Failed settlement.
