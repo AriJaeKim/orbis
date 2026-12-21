@@ -532,3 +532,42 @@ fn auto_routing_detects_older_ml_account_watch_behind_newer_delegate_completions
         "older ML account_watch_item must be delivered in the prompt batch"
     );
 }
+
+#[test]
+fn reconcile_applied_wakes_fails_closed_when_account_sidecar_is_unavailable_on_initial_refresh() {
+    let tmp = TempDir::new("fw-xwatch-reconcile-initial-sidecar-unavail");
+    let inbox = WakeInbox::open(tmp.path()).unwrap();
+    push_items(
+        &inbox,
+        DEFAULT_TARGET_THREAD,
+        vec![(
+            "dextune",
+            "id-unavail-1".into(),
+            "Recorded on assistant reply before crash",
+            "https://x.com/dextune/status/951".into(),
+        )],
+    );
+    let recorded: std::collections::HashSet<u64> = [1_u64].into_iter().collect();
+    let account_path = tmp.path().join("account-wake-events.json");
+    let backup = fs::read(&account_path).unwrap();
+    fs::write(&account_path, b"{corrupt-account-sidecar").unwrap();
+
+    assert_eq!(
+        inbox.reconcile_applied_wakes(DEFAULT_TARGET_THREAD, &recorded),
+        Err((503, "wake_refresh_failed")),
+        "unavailable account sidecar on initial refresh must fail closed instead of returning Ok(())"
+    );
+
+    fs::write(&account_path, &backup).unwrap();
+    assert_eq!(
+        inbox.reconcile_applied_wakes(DEFAULT_TARGET_THREAD, &recorded),
+        Ok(())
+    );
+    assert!(
+        inbox
+            .pending_account_watch_for_thread_fresh(DEFAULT_TARGET_THREAD)
+            .unwrap()
+            .is_empty(),
+        "once recovered, recorded seq 1 must be durably acknowledged"
+    );
+}

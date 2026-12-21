@@ -169,7 +169,12 @@ impl WakeInbox {
             return Ok(());
         }
         let mut state = self.lock_state();
-        if self.refresh_if_changed(&mut state).is_err() {
+        state.disk_stamps = None;
+        if self.refresh_if_changed(&mut state).is_err()
+            || state.account_unavailable
+            || state.pr_unavailable
+            || state.mailbox_unavailable
+        {
             return Err((503, "wake_refresh_failed"));
         }
         let mut pending_seqs = HashSet::new();
