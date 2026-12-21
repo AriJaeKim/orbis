@@ -175,8 +175,8 @@ pub const MAX_TRACE_ITEM_META_CHARS: usize = 160;
 const MAX_QUEUED_WAKE_NOTICES_PER_PROMPT: usize = 16;
 const MAX_QUEUED_WAKE_NOTICE_BYTES: usize = 256;
 
-mod batch_wake_notice;
-use batch_wake_notice::{MAX_BATCH_WAKE_NOTICE_BYTES, format_delegate_batch_wake_notice};
+pub(crate) mod batch_wake_notice;
+pub(crate) use batch_wake_notice::{APPLIED_WAKE_SEQUENCES_META_KEY, MAX_BATCH_WAKE_NOTICE_BYTES, account_watch_payload_has_ml, format_delegate_batch_wake_notice, persisted_applied_wake_sequences};
 
 /// Maximum queued mid-turn steer messages retained per thread/prompt target.
 pub const MAX_QUEUED_STEERS: usize = 16;

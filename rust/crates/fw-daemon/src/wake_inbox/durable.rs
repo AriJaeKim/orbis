@@ -315,6 +315,7 @@ impl Disk {
             }
         };
         state.mailbox_unavailable = !mailbox_available;
+        state.account_unavailable = !accounts;
         let before = Sidecars::from_state(&state, pr_available, accounts, mailbox_available);
         Ok((state, before))
     }

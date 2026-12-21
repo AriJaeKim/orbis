@@ -13,9 +13,11 @@ use crate::{
     auto_policy::AutoPolicyStore,
     http::Snapshot,
     provider_eval::ProviderEvalStore,
-    threads::ThreadStore,
+    threads::{StoreError, ThreadStore},
     wake_inbox::{PendingAccountThread, WakeInbox},
-    web_host_routes::{WebHostConfig, respond_api_prompt_with_lock},
+    web_host_routes::{
+        WebHostConfig, persisted_applied_wake_sequences, respond_api_prompt_with_lock,
+    },
 };
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -30,7 +32,9 @@ use std::{
 pub(crate) const DRAIN_TICK_INTERVAL: Duration = Duration::from_secs(15);
 /// Matches `web_host_routes::MAX_QUEUED_WAKE_NOTICES_PER_PROMPT` for accurate prompt headers.
 const DRAIN_BATCH_SIZE_HINT: usize = 16;
-const BUSY_BACKOFF_SECS: u64 = 15;
+/// Strictly greater than `DRAIN_TICK_INTERVAL` so a busy head-of-line thread is skipped on
+/// the next tick and idle threads behind it can drain without starvation.
+const BUSY_BACKOFF_SECS: u64 = 30;
 const TRANSIENT_BASE_BACKOFF_SECS: u64 = 30;
 const BLOCKED_BASE_BACKOFF_SECS: u64 = 60;
 const MAX_BACKOFF_SECS: u64 = 300;
@@ -98,19 +102,31 @@ impl AccountWatchDrainer {
     }
 
     /// Check whether `DRAIN_TICK_INTERVAL` has elapsed and claim the oldest eligible
-    /// thread with pending `account_watch_item` wakes.
-    pub(crate) fn try_claim_due(
+    /// thread with pending `account_watch_item` wakes that passes `eligible`.
+    pub(crate) fn try_claim_due_matching(
         self: &Arc<Self>,
         inbox: &WakeInbox,
+        eligible: impl Fn(&str) -> bool,
     ) -> Option<(PendingAccountThread, InFlightGuard)> {
-        self.try_claim_at(inbox, Instant::now(), true)
+        self.try_claim_at_matching(inbox, Instant::now(), true, eligible)
     }
 
+    #[cfg(test)]
     pub(crate) fn try_claim_at(
         self: &Arc<Self>,
         inbox: &WakeInbox,
         now: Instant,
         respect_interval: bool,
+    ) -> Option<(PendingAccountThread, InFlightGuard)> {
+        self.try_claim_at_matching(inbox, now, respect_interval, |_| true)
+    }
+
+    pub(crate) fn try_claim_at_matching(
+        self: &Arc<Self>,
+        inbox: &WakeInbox,
+        now: Instant,
+        respect_interval: bool,
+        eligible: impl Fn(&str) -> bool,
     ) -> Option<(PendingAccountThread, InFlightGuard)> {
         {
             let mut state = self
@@ -142,6 +158,7 @@ impl AccountWatchDrainer {
                     .backoff
                     .get(&entry.thread_id)
                     .is_none_or(|b| b.next_attempt <= now)
+                && eligible(&entry.thread_id)
         })?;
         state.in_flight.insert(chosen.thread_id.clone());
         let guard = InFlightGuard {
@@ -201,17 +218,13 @@ impl AccountWatchDrainer {
         ctx: &DrainContext,
         now_instant: Instant,
     ) -> DrainOutcome {
-        let prompt_lock = match store
-            .lock()
-            .ok()
-            .map(|guard| guard.try_lock_thread_prompt(thread_id))
-        {
-            Some(Ok(Some(lock))) => lock,
-            Some(Ok(None)) => {
+        let prompt_lock = match ctx.web.try_lock_thread_prompt_for_drain(store, thread_id) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
                 self.record_backoff(thread_id, now_instant, BUSY_BACKOFF_SECS, false);
                 return DrainOutcome::Busy;
             }
-            _ => {
+            Err(()) => {
                 self.record_backoff(thread_id, now_instant, TRANSIENT_BASE_BACKOFF_SECS, true);
                 return DrainOutcome::Failed {
                     status: 503,
@@ -221,10 +234,77 @@ impl AccountWatchDrainer {
         };
         // Re-check disk while holding the thread's prompt lock so an interactive turn
         // or peer daemon that already consumed these wakes never triggers a spurious turn.
-        let pending = inbox.pending_account_watch_for_thread_fresh(thread_id);
+        let mut pending = match inbox.pending_account_watch_for_thread_fresh(thread_id) {
+            Ok(events) => events,
+            Err(_) => {
+                self.record_backoff(thread_id, now_instant, TRANSIENT_BASE_BACKOFF_SECS, true);
+                return DrainOutcome::Failed {
+                    status: 503,
+                    code: "account_wake_refresh_failed".into(),
+                };
+            }
+        };
         if pending.is_empty() {
             self.clear_backoff(thread_id);
             return DrainOutcome::NothingPending;
+        }
+        // Reconcile the crash window between durable assistant reply persistence and
+        // `account-wake-events.json` acknowledgement before dispatching any turn.
+        let recorded_wakes = {
+            let Ok(guard) = store.lock() else {
+                self.record_backoff(thread_id, now_instant, TRANSIENT_BASE_BACKOFF_SECS, true);
+                return DrainOutcome::Failed {
+                    status: 503,
+                    code: "threads_unavailable".into(),
+                };
+            };
+            match guard.get_thread(thread_id) {
+                Ok(thread) => Some(persisted_applied_wake_sequences(&thread)),
+                Err(StoreError::NotFound(_)) => None,
+                Err(_) => {
+                    self.record_backoff(thread_id, now_instant, TRANSIENT_BASE_BACKOFF_SECS, true);
+                    return DrainOutcome::Failed {
+                        status: 500,
+                        code: "thread_read_failed".into(),
+                    };
+                }
+            }
+        };
+        if let Some(recorded) = recorded_wakes {
+            let already_consumed: HashSet<u64> = pending
+                .iter()
+                .map(|ev| ev.sequence)
+                .filter(|seq| recorded.contains(seq))
+                .collect();
+            if !already_consumed.is_empty() {
+                inbox.mark_applied_to_prompt(&already_consumed);
+                pending = match inbox.pending_account_watch_for_thread_fresh(thread_id) {
+                    Ok(events) => events,
+                    Err(_) => {
+                        self.record_backoff(
+                            thread_id,
+                            now_instant,
+                            TRANSIENT_BASE_BACKOFF_SECS,
+                            true,
+                        );
+                        return DrainOutcome::Failed {
+                            status: 503,
+                            code: "account_wake_refresh_failed".into(),
+                        };
+                    }
+                };
+                if pending.iter().any(|ev| already_consumed.contains(&ev.sequence)) {
+                    self.record_backoff(thread_id, now_instant, TRANSIENT_BASE_BACKOFF_SECS, true);
+                    return DrainOutcome::Failed {
+                        status: 500,
+                        code: "account_wake_reconcile_failed".into(),
+                    };
+                }
+                if pending.is_empty() {
+                    self.clear_backoff(thread_id);
+                    return DrainOutcome::NothingPending;
+                }
+            }
         }
         let batch_len = pending.len().min(DRAIN_BATCH_SIZE_HINT);
         let first_seq = pending[0].sequence;
@@ -255,8 +335,23 @@ impl AccountWatchDrainer {
             ctx.now,
             Some(prompt_lock),
         );
+        let completed_at = now_instant.max(Instant::now());
         if response.status == 200 {
-            let after = inbox.pending_account_watch_for_thread_fresh(thread_id);
+            let after = match inbox.pending_account_watch_for_thread_fresh(thread_id) {
+                Ok(events) => events,
+                Err(_) => {
+                    self.record_backoff(
+                        thread_id,
+                        completed_at,
+                        TRANSIENT_BASE_BACKOFF_SECS,
+                        true,
+                    );
+                    return DrainOutcome::Failed {
+                        status: 503,
+                        code: "account_wake_refresh_failed".into(),
+                    };
+                }
+            };
             if !after.iter().any(|ev| ev.sequence == first_seq) {
                 self.clear_backoff(thread_id);
                 return DrainOutcome::Delivered {
@@ -265,7 +360,7 @@ impl AccountWatchDrainer {
             }
             // Forward progress on `first_seq` did not persist (e.g. higher-priority wakes
             // filled all notice slots or the sidecar write failed); back off instead of spinning.
-            self.record_backoff(thread_id, now_instant, TRANSIENT_BASE_BACKOFF_SECS, true);
+            self.record_backoff(thread_id, completed_at, TRANSIENT_BASE_BACKOFF_SECS, true);
             return DrainOutcome::Failed {
                 status: 200,
                 code: "account_wake_not_consumed".into(),
@@ -276,7 +371,7 @@ impl AccountWatchDrainer {
             .and_then(|v| v["error"]["code"].as_str().map(str::to_owned))
             .unwrap_or_else(|| "drain_failed".to_owned());
         if response.status == 409 && code == "thread_prompt_already_running" {
-            self.record_backoff(thread_id, now_instant, BUSY_BACKOFF_SECS, false);
+            self.record_backoff(thread_id, completed_at, BUSY_BACKOFF_SECS, false);
             return DrainOutcome::Busy;
         }
         if matches!(
@@ -287,10 +382,10 @@ impl AccountWatchDrainer {
                     "thread_archived" | "claude_ml_context_excluded" | "ml_provider_excluded"
                 )
         ) {
-            self.record_backoff(thread_id, now_instant, BLOCKED_BASE_BACKOFF_SECS, true);
+            self.record_backoff(thread_id, completed_at, BLOCKED_BASE_BACKOFF_SECS, true);
             return DrainOutcome::Blocked(code);
         }
-        self.record_backoff(thread_id, now_instant, TRANSIENT_BASE_BACKOFF_SECS, true);
+        self.record_backoff(thread_id, completed_at, TRANSIENT_BASE_BACKOFF_SECS, true);
         DrainOutcome::Failed {
             status: response.status,
             code,

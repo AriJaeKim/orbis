@@ -466,10 +466,9 @@ impl PromptSteerQueue {
                     ),
                 };
                 // The outbound policy also inspects this prefix on every fallback.
-                // Put the signal before the truncated payload for opaque ML messages.
-                if wake.kind == crate::wake_inbox::KIND_MAILBOX_MESSAGE
-                    && wake.payload["ml_tainted"] == true
-                {
+                // Put the signal before the truncated payload for opaque ML messages
+                // and ML-tainted account watch items classified prior to truncation.
+                if super::batch_wake_notice::wake_is_ml_tainted(wake) {
                     prompt.push_str("- ML wake event (");
                 } else {
                     prompt.push_str("- Wake event (");

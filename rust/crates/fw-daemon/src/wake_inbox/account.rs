@@ -91,12 +91,18 @@ impl WakeInbox {
 
     /// Re-read durable state from disk (bypassing the stamp cache) and return all unapplied
     /// `account_watch_item` events for `thread_id` in ascending sequence order.
-    pub(crate) fn pending_account_watch_for_thread_fresh(&self, thread_id: &str) -> Vec<InboxEvent> {
+    pub(crate) fn pending_account_watch_for_thread_fresh(
+        &self,
+        thread_id: &str,
+    ) -> std::io::Result<Vec<InboxEvent>> {
+        if self.unavailable {
+            return Err(crate::storage::invalid("account wake outbox unavailable"));
+        }
         let mut state = self.lock_state();
         state.disk_stamps = None;
-        if let Err(err) = self.refresh_if_changed(&mut state) {
-            eprintln!("wake inbox account refresh failed: {err}");
-            return Vec::new();
+        self.refresh_if_changed(&mut state)?;
+        if state.account_unavailable {
+            return Err(crate::storage::invalid("account wake outbox unavailable"));
         }
         let mut events: Vec<InboxEvent> = state
             .events
@@ -107,7 +113,54 @@ impl WakeInbox {
             .map(|row| row.event.clone())
             .collect();
         events.sort_by_key(|event| event.sequence);
-        events
+        Ok(events)
+    }
+
+    /// Returns `true` when any unapplied `account_watch_item` eligible for the next prompt
+    /// batch on `thread_id` carries ML signals in its complete, un-truncated payload.
+    pub(crate) fn has_pending_ml_account_watch(
+        &self,
+        thread_id: &str,
+        max_notices: usize,
+    ) -> bool {
+        let state = self.ready_state();
+        let delegate_count = state
+            .events
+            .iter()
+            .filter(|row| {
+                !row.applied_to_prompt
+                    && row.event.thread_id == thread_id
+                    && matches!(
+                        row.event.kind.as_str(),
+                        KIND_DELEGATE_COMPLETION | KIND_DELEGATE_COMPLETION_BATCH
+                    )
+            })
+            .count();
+        let wake_slots = max_notices.saturating_sub(delegate_count);
+        if wake_slots == 0 {
+            return false;
+        }
+        let mut non_delegate: Vec<&InboxEvent> = state
+            .events
+            .iter()
+            .filter(|row| {
+                !row.applied_to_prompt
+                    && row.event.thread_id == thread_id
+                    && !matches!(
+                        row.event.kind.as_str(),
+                        KIND_DELEGATE_COMPLETION | KIND_DELEGATE_COMPLETION_BATCH
+                    )
+            })
+            .map(|row| &row.event)
+            .collect();
+        non_delegate.sort_by_key(|ev| ev.sequence);
+        non_delegate
+            .into_iter()
+            .take(wake_slots)
+            .any(|ev| {
+                ev.kind == KIND_ACCOUNT_WATCH_ITEM
+                    && crate::web_host_routes::account_watch_payload_has_ml(&ev.payload)
+            })
     }
 
     /// A partial batch cannot be visible. The cursor may advance on a failed
@@ -317,7 +370,9 @@ mod tests {
                 count: 36,
             }]
         );
-        let fresh = inbox.pending_account_watch_for_thread_fresh("link-investigation-triage");
+        let fresh = inbox
+            .pending_account_watch_for_thread_fresh("link-investigation-triage")
+            .unwrap();
         assert_eq!(fresh.len(), 36);
     }
 }

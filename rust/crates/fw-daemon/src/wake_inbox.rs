@@ -132,6 +132,7 @@ struct InboxState {
     events: VecDeque<RetainedEvent>,
     mailbox_discarded_through: u64,
     mailbox_unavailable: bool,
+    account_unavailable: bool,
     messages: VecDeque<mailbox::MessageEnvelope>,
     bot_loops: crate::wake_router::BotLoopGuard,
     batches: BTreeMap<(String, String), BatchGroup>,

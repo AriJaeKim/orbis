@@ -97,6 +97,13 @@ pub(super) fn respond_api_prompt_inner<'a>(
             None
         }
     };
+    if recovery.is_none()
+        && let Some((id, cfg)) = thread_id.as_deref().zip(config)
+        && cfg.scheduled_turn
+        && cfg.has_held_prompt(id)
+    {
+        return error(409, "thread_prompt_already_running");
+    }
     let managed = match crate::managed::load(config) {
         Ok(policy) => policy,
         Err(_) => return error(503, crate::managed::UNAVAILABLE),
@@ -121,6 +128,34 @@ pub(super) fn respond_api_prompt_inner<'a>(
     let toggle_state = toggles.ok().flatten();
 
     turn.capture(config, submitted.as_deref(), req.project.as_deref(), &options);
+    if let Some((tid, cfg)) = thread_id.as_deref().zip(config) {
+        if let Some(store) = cfg.prompt_threads.as_deref()
+            && let Ok(guard) = store.lock()
+            && let Ok(thread) = guard.get_thread(tid)
+        {
+            let recorded = persisted_applied_wake_sequences(&thread);
+            drop(guard);
+            if !recorded.is_empty() {
+                let pending: std::collections::HashSet<u64> = cfg
+                    .prompt_wake_inbox
+                    .pending_for_target(tid, "", None)
+                    .into_iter()
+                    .map(|ev| ev.sequence)
+                    .filter(|seq| recorded.contains(seq))
+                    .collect();
+                if !pending.is_empty() {
+                    cfg.prompt_wake_inbox.mark_applied_to_prompt(&pending);
+                }
+            }
+        }
+        if req.touches_ml != Some(true)
+            && cfg
+                .prompt_wake_inbox
+                .has_pending_ml_account_watch(tid, MAX_QUEUED_WAKE_NOTICES_PER_PROMPT)
+        {
+            req.touches_ml = Some(true);
+        }
+    }
     context_task.touches_ml = req.touches_ml;
     let is_auto = req.provider.as_deref().is_none_or(|p| p.trim().eq_ignore_ascii_case("auto"));
     let auto_ml = is_auto && req.touches_ml == Some(true);

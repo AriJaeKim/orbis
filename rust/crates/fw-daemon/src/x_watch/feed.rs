@@ -42,26 +42,43 @@ fn clip(mut text: String, limit: usize) -> String {
 
 fn http_link(raw: &str) -> Option<String> {
     let link = raw.trim();
+    if link.chars().any(char::is_control) {
+        return None;
+    }
     let lower = link.to_ascii_lowercase();
     (lower.starts_with("https://") || lower.starts_with("http://"))
         .then(|| clip(link.to_owned(), MAX_LINK_BYTES))
+}
+
+fn sanitize_inline(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 impl FeedItem {
     pub(super) fn valid(&self) -> bool {
         !self.id.is_empty()
             && self.id.len() <= MAX_ID_BYTES
+            && !self.id.chars().any(char::is_control)
             && self.title.len() <= MAX_TITLE_BYTES
+            && !self.title.chars().any(char::is_control)
             && self.link.as_deref().is_none_or(|s| http_link(s).as_deref() == Some(s))
     }
 }
 
 fn finish(id: String, title: String, link: Option<String>) -> Option<FeedItem> {
-    let id = id.trim();
-    let id = if id.is_empty() { link.as_deref()? } else { id };
-    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let id = sanitize_inline(&id);
+    let id = if id.is_empty() {
+        link.as_deref()?.to_owned()
+    } else {
+        id
+    };
+    let title = sanitize_inline(&title);
     Some(FeedItem {
-        id: clip(id.to_owned(), MAX_ID_BYTES),
+        id: clip(id, MAX_ID_BYTES),
         title: clip(title, MAX_TITLE_BYTES),
         link,
     })

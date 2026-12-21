@@ -94,6 +94,38 @@ impl WebHostConfig {
         self
     }
 
+    /// Returns `true` when `thread_id` currently has a queued or in-flight usage-limit
+    /// recovery prompt waiting to resume.
+    pub(crate) fn has_held_prompt(&self, thread_id: &str) -> bool {
+        self.held_prompts.as_ref().is_some_and(|held| {
+            held.lock()
+                .map(|map| map.contains_key(thread_id))
+                .unwrap_or(true)
+        })
+    }
+
+    /// Acquire a thread's `.prompt.lock` only when no interactive usage-limit recovery
+    /// prompt is queued or in-flight for `thread_id`, holding the same `held_prompts` ->
+    /// `ThreadStore` lock order as [`Self::take_due_prompt`].
+    pub(crate) fn try_lock_thread_prompt_for_drain(
+        &self,
+        store: &Mutex<ThreadStore>,
+        thread_id: &str,
+    ) -> Result<Option<crate::storage::FileLock>, ()> {
+        let held_guard = match &self.held_prompts {
+            Some(held) => Some(held.lock().map_err(|_| ())?),
+            None => None,
+        };
+        if held_guard
+            .as_ref()
+            .is_some_and(|map| map.contains_key(thread_id))
+        {
+            return Ok(None);
+        }
+        let store_guard = store.lock().map_err(|_| ())?;
+        store_guard.try_lock_thread_prompt(thread_id).map_err(|_| ())
+    }
+
     pub(crate) fn take_due_prompt(
         &self,
         store: &Mutex<ThreadStore>,
@@ -249,11 +281,11 @@ impl WebHostConfig {
         json_response(202, &json!({"thread_id":id,"interrupt_requested":true}))
     }
 
-    // A scheduled turn already has a durable occurrence claim. It must not be
-    // resubmitted independently by interactive quota recovery.
+    // A scheduled turn already has a durable occurrence claim. It must not arm
+    // or clear interactive quota recovery holds (enforced via `scheduled_turn`),
+    // while keeping `held_prompts` readable so background drains defer to holds.
     pub(crate) fn for_schedule(mut self) -> Self {
         self.scheduled_turn = true;
-        self.held_prompts = None;
         self
     }
 

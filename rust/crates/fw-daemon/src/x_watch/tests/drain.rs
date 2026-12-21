@@ -2,10 +2,15 @@ use super::*;
 use crate::{
     http::{LoopbackServer, Snapshot},
     runner::SessionService,
-    threads::{NewThread, ThreadStore},
+    threads::{NewMessage, NewThread, ThreadStore},
     wake_inbox::{KIND_ACCOUNT_WATCH_ITEM, WakeInbox},
-    web_host_routes::{PromptError, PromptExecutionOutput, PromptExecutor, ResolvedPromptRequest, WebHostConfig},
-    x_watch::drain::{AccountWatchDrainer, DrainContext, DrainOutcome},
+    web_host_routes::{
+        APPLIED_WAKE_SEQUENCES_META_KEY, PromptError, PromptExecutionOutput, PromptExecutor,
+        ResolvedPromptRequest, WebHostConfig,
+        batch_wake_notice::format_account_watch_wake_notice,
+        respond_api_prompt_with_all_stores,
+    },
+    x_watch::drain::{AccountWatchDrainer, DRAIN_TICK_INTERVAL, DrainContext, DrainOutcome},
 };
 use std::{
     collections::VecDeque,
@@ -250,9 +255,28 @@ fn drain_delivers_batches_preserving_pin_full_url_and_restart_idempotency() {
     assert!(calls[0].prompt.contains("url=https://x.com/dextune/status/2134623599973859016"));
     assert!(calls[1].prompt.contains("url=https://x.com/dextune/status/2134623599973859020"));
 
-    // Thread persisted both user and assistant messages for both drain turns.
+    // Thread persisted both user and assistant messages for both drain turns, including
+    // durable `applied_wake_sequences` metadata on each completed assistant reply.
     let thread = store.lock().unwrap().get_thread(DEFAULT_TARGET_THREAD).unwrap();
     assert_eq!(thread.messages.len(), 4);
+    assert_eq!(
+        thread.messages[1]
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get(APPLIED_WAKE_SEQUENCES_META_KEY))
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(16)
+    );
+    assert_eq!(
+        thread.messages[3]
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get(APPLIED_WAKE_SEQUENCES_META_KEY))
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(4)
+    );
 
     // Restart idempotency: reopened inbox has 0 pending items and never re-delivers.
     let reopened = Arc::new(WakeInbox::open(tmp.path()).unwrap());
@@ -298,7 +322,10 @@ fn drain_failure_preserves_pending_events_backs_off_and_retries_cleanly() {
     // Failed turn must NOT mark events applied; disk still retains the pending event.
     let reopened = Arc::new(WakeInbox::open(tmp.path()).unwrap());
     assert_eq!(
-        reopened.pending_account_watch_for_thread_fresh(DEFAULT_TARGET_THREAD).len(),
+        reopened
+            .pending_account_watch_for_thread_fresh(DEFAULT_TARGET_THREAD)
+            .unwrap()
+            .len(),
         1
     );
     // Backoff suppresses immediate retry.
@@ -366,6 +393,7 @@ fn drain_enforces_ml_isolation_fail_closed_on_claude_and_allows_clean_delivery()
         WakeInbox::open(tmp.path())
             .unwrap()
             .pending_account_watch_for_thread_fresh("claude-ml-blocked")
+            .unwrap()
             .len(),
         1
     );
@@ -380,6 +408,7 @@ fn drain_enforces_ml_isolation_fail_closed_on_claude_and_allows_clean_delivery()
         WakeInbox::open(tmp.path())
             .unwrap()
             .pending_account_watch_for_thread_fresh("claude-clean")
+            .unwrap()
             .is_empty()
     );
 }
@@ -409,6 +438,7 @@ fn drain_skips_when_already_consumed_or_missing_thread_without_dropping_events()
     // Simulate an interactive turn consuming the wake before the drain acquires `.prompt.lock`.
     let seqs: HashSet<u64> = inbox
         .pending_account_watch_for_thread_fresh(DEFAULT_TARGET_THREAD)
+        .unwrap()
         .into_iter()
         .map(|ev| ev.sequence)
         .collect();
@@ -425,7 +455,10 @@ fn drain_skips_when_already_consumed_or_missing_thread_without_dropping_events()
         DrainOutcome::Blocked("thread_not_found".into())
     );
     assert_eq!(
-        inbox.pending_account_watch_for_thread_fresh("missing-thread").len(),
+        inbox
+            .pending_account_watch_for_thread_fresh("missing-thread")
+            .unwrap()
+            .len(),
         1
     );
 }
@@ -474,3 +507,6 @@ fn loopback_server_tick_spawns_background_drain_and_marks_applied() {
     assert_eq!(exec.calls()[0].provider, "agy");
     assert_eq!(exec.calls()[0].model.as_deref(), Some("gemini-4-neon"));
 }
+
+#[path = "drain_regressions.rs"]
+mod regressions;

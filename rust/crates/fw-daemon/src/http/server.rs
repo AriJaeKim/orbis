@@ -491,7 +491,9 @@ impl LoopbackServer {
             return false;
         }
         let inbox = sessions.wake_inbox();
-        let Some((candidate, in_flight)) = drainer.try_claim_due(&inbox) else {
+        let Some((candidate, in_flight)) =
+            drainer.try_claim_due_matching(&inbox, |tid| !self.web_host.has_held_prompt(tid))
+        else {
             return false;
         };
         let Ok(limit) = web_prompt_limit(self.toggles.as_ref()) else {
