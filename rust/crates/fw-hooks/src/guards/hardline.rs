@@ -42,17 +42,29 @@ const SYSTEM_DIRS: &[&str] = &[
 ];
 
 const SHELL_CARRIERS: &[&str] = &[
-    "sh", "bash", "zsh", "ksh", "dash", "eval", "source", ".", "su", "runuser", "pwsh",
-    "powershell", "cmd",
+    "sh",
+    "bash",
+    "zsh",
+    "ksh",
+    "dash",
+    "eval",
+    "source",
+    ".",
+    "su",
+    "runuser",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "wsl",
 ];
 
 const WRAPPERS: &[&str] = &[
     "sudo", "doas", "env", "exec", "nohup", "setsid", "time", "command", "builtin", "nice",
     "ionice", "stdbuf", "timeout", "xargs", "prlimit", "flock", "unbuffer", "screen", "busybox",
-    "toybox", "start",
+    "toybox", "start", "wsl",
 ];
 
-fn is_env_assignment(word: &str) -> bool {
+pub(super) fn is_env_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(k, _)| {
         !k.is_empty()
             && (k.as_bytes()[0].is_ascii_alphabetic() || k.as_bytes()[0] == b'_')
@@ -83,12 +95,12 @@ fn is_system_dir(raw: &str) -> bool {
 }
 
 fn is_home_root(raw: &str) -> bool {
-    let lower = raw.trim_matches(['\'', '"']).to_ascii_lowercase();
+    let lower = raw.replace(['\'', '"'], "").to_ascii_lowercase();
     ["~", "$home", "${home}"].iter().any(|&prefix| {
         lower == prefix
-            || lower
-                .strip_prefix(prefix)
-                .is_some_and(|rest| matches!(rest, "/" | "/*" | "//"))
+            || lower.strip_prefix(prefix).is_some_and(|rest| {
+                rest.starts_with('/') && rest.trim_end_matches('*').trim_matches('/').is_empty()
+            })
     })
 }
 
@@ -114,22 +126,6 @@ fn peel_wrappers(mut parts: &[String]) -> Option<(&str, &[String])> {
         if !WRAPPERS.contains(&exe.as_str()) {
             return Some((program.as_str(), rest));
         }
-        if exe == "sudo"
-            && rest.iter().take_while(|a| a.starts_with('-')).any(|f| {
-                matches!(f.as_str(), "--list" | "--validate" | "--remove-timestamp")
-                    || (!f.starts_with("--") && f[1..].contains(['l', 'v', 'K']))
-            })
-        {
-            return None;
-        }
-        if exe == "command"
-            && rest
-                .iter()
-                .take_while(|a| a.starts_with('-'))
-                .any(|f| !f.starts_with("--") && f[1..].contains(['v', 'V']))
-        {
-            return None;
-        }
         if exe == "env"
             && rest
                 .iter()
@@ -146,7 +142,12 @@ fn peel_wrappers(mut parts: &[String]) -> Option<(&str, &[String])> {
             parts = &rest[idx..];
             continue;
         };
+        // A lookup option is meaningful only while parsing options, never
+        // as a prompt value or after the option terminator.
         parts = next;
+        if exe == "sudo" && parts.first().is_some_and(|a| a == "-l") {
+            parts = &parts[1..];
+        }
     }
     None
 }
@@ -157,11 +158,7 @@ fn is_raw_block_device_name(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-fn check_simple_command(
-    program: &str,
-    args: &[String],
-    whatif_ok: bool,
-) -> Option<HardlineKind> {
+fn check_simple_command(program: &str, args: &[String], whatif_ok: bool) -> Option<HardlineKind> {
     let exe = windows_hardline::normalize_exe(program);
     let lower_args: Vec<String> = args.iter().map(|a| a.to_ascii_lowercase()).collect();
 
@@ -199,7 +196,7 @@ fn check_simple_command(
                     return Some(HardlineKind::Destructive);
                 }
             }
-            if has_ps_force && !whatif_ok {
+            if has_ps_force && !whatif_ok && !windows_hardline::relative_targets(args) {
                 return Some(HardlineKind::WindowsDestructive);
             }
         }
@@ -215,7 +212,10 @@ fn check_simple_command(
         s if s == "mkfs" || s.starts_with("mkfs.") => Some(HardlineKind::Destructive),
         "dd" => lower_args
             .iter()
-            .any(|a| a.strip_prefix("of=/dev/").is_some_and(is_raw_block_device_name))
+            .any(|a| {
+                a.strip_prefix("of=/dev/")
+                    .is_some_and(is_raw_block_device_name)
+            })
             .then_some(HardlineKind::Destructive),
         "kill" => lower_args
             .iter()
@@ -243,11 +243,6 @@ fn positionless_hardline_re() -> &'static Regex {
         ))
         .unwrap()
     })
-}
-
-fn contains_shell_carrier(text: &str) -> bool {
-    text.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')'))
-        .any(|w| SHELL_CARRIERS.contains(&windows_hardline::normalize_exe(w).as_str()))
 }
 
 fn extract_env_split_payload(args: &[String]) -> Option<String> {
@@ -280,7 +275,7 @@ fn tokenize_for_hardline(text: &str) -> Result<Vec<Vec<String>>, Failure> {
 }
 
 /// Expand single-word command-position brace alternations (`{rm,-rf,/}` -> `["rm", "-rf", "/"]`).
-fn expand_brace_command(words: &[String]) -> Option<Vec<String>> {
+pub(super) fn expand_brace_command(words: &[String]) -> Option<Vec<String>> {
     if words.len() == 1 && words[0].contains(',') {
         let parts: Vec<String> = words[0]
             .split(',')
@@ -313,19 +308,20 @@ pub(super) fn inspect_hardline(
         if depth > 4 {
             return Err(Failure::ParserBudgetExceeded);
         }
+        let mixed_preview = !stmt_whatif_ok && current.to_ascii_lowercase().contains("-whatif");
         let heredoc_masked = heredoc::mask_inert_heredoc_bodies(&current)?;
         let expanded = ansi_c::expand_ansi_c_quotes(&heredoc_masked, &mut budget)?;
         let newline_masked = deobfuscate::mask_quoted_newlines(&expanded, &mut budget)?;
-        let prose_masked = deobfuscate::mask_quoted_prose(&newline_masked, &mut budget)?;
         let normalized = deobfuscate::normalize_for_detection(&newline_masked, &mut budget)?;
         let unquoted = deobfuscate::unquote_simple_words(&normalized, &mut budget)?;
-        let fetch_surface = if contains_shell_carrier(&unquoted) {
-            unquoted.clone()
-        } else {
-            let masked_norm = deobfuscate::normalize_for_detection(&prose_masked, &mut budget)?;
-            deobfuscate::unquote_simple_words(&masked_norm, &mut budget)?
-        };
-
+        let mut substitutions = Vec::new();
+        let fetch_surface =
+            deobfuscate::mask_quoted_prose(&unquoted, &mut budget, &mut substitutions)?;
+        for range in substitutions {
+            queue.push((unquoted[range].to_owned(), depth + 1, is_ps, false));
+        }
+        // Keep prose masked globally. Only actual command-position carriers
+        // below can reintroduce their arguments as executable text.
         if positionless_hardline_re().is_match(&fetch_surface) {
             return Ok(Some(HardlineKind::Destructive));
         }
@@ -334,7 +330,14 @@ pub(super) fn inspect_hardline(
         }
 
         let mut seen_variants = Vec::new();
-        for variant in [unquoted, normalized, newline_masked] {
+        let mut payloads = std::collections::HashSet::new();
+        let windows = unquoted.replace(['`', '^'], "");
+        if windows != unquoted
+            && fetch_exec::detect_fetch_exec(&fetch_surface.replace(['`', '^'], ""))
+        {
+            return Ok(Some(HardlineKind::FetchExec));
+        }
+        for variant in [unquoted, normalized, newline_masked, windows] {
             if !seen_variants.contains(&variant) {
                 seen_variants.push(variant);
             }
@@ -350,6 +353,13 @@ pub(super) fn inspect_hardline(
                     return Ok(Some(kind));
                 }
                 let exe = windows_hardline::normalize_exe(program);
+                if mixed_preview
+                    && matches!(exe.as_str(), "remove-item" | "ri" | "rd" | "rmdir")
+                    && args.iter().any(|a| windows_hardline::is_ps_recurse_flag(a))
+                    && args.iter().any(|a| windows_hardline::is_ps_force_flag(a))
+                {
+                    return Ok(Some(HardlineKind::WindowsDestructive));
+                }
                 if matches!(exe.as_str(), "pwsh" | "powershell") {
                     if let Some(decoded) = windows_hardline::extract_encoded_ps_payload(args) {
                         let inner_whatif = decoded.to_ascii_lowercase().contains("whatif")
@@ -362,22 +372,13 @@ pub(super) fn inspect_hardline(
                         queue.push((payload, depth + 1, false, false));
                     }
                 }
-                if matches!(
-                    exe.as_str(),
-                    "sh" | "bash"
-                        | "dash"
-                        | "zsh"
-                        | "ksh"
-                        | "eval"
-                        | "su"
-                        | "cmd"
-                        | "pwsh"
-                        | "powershell"
-                ) {
+                if fetch_exec::inline_fetch_exec(&exe, args) {
+                    return Ok(Some(HardlineKind::FetchExec));
+                }
+                if SHELL_CARRIERS.contains(&exe.as_str()) {
                     if let Some(inner) = extract_carrier_payload(&exe, args) {
-                        if inner != current {
-                            let inner_ps =
-                                matches!(exe.as_str(), "pwsh" | "powershell") || is_ps;
+                        if inner != current && payloads.insert(inner.clone()) {
+                            let inner_ps = matches!(exe.as_str(), "pwsh" | "powershell") || is_ps;
                             let inner_whatif = inner.to_ascii_lowercase().contains("whatif")
                                 && windows_hardline::whatif_preview_is_real(&inner);
                             queue.push((inner, depth + 1, inner_ps, inner_whatif));
@@ -391,23 +392,37 @@ pub(super) fn inspect_hardline(
 }
 
 /// Bounded linear fallback run ONLY when the primary lexer/deobfuscator hits `ParserBudgetExceeded`,
-/// ensuring oversized padding cannot downgrade a hardline command to a softer `ask`.
+/// checking full statements up to the fallback ceiling, then deferring to review.
 pub(super) fn fallback_inspect(raw_command: &str) -> Option<HardlineKind> {
-    const WINDOW: usize = 8192;
-    let windows: Vec<&str> = if raw_command.len() > WINDOW * 2 {
-        let mut head_end = WINDOW;
-        while !raw_command.is_char_boundary(head_end) {
-            head_end -= 1;
-        }
-        let mut tail_start = raw_command.len() - WINDOW;
-        while !raw_command.is_char_boundary(tail_start) {
-            tail_start += 1;
-        }
-        vec![&raw_command[..head_end], &raw_command[tail_start..]]
-    } else {
-        vec![raw_command]
-    };
+    // A partial window cannot establish quote or heredoc context. Beyond this
+    // second, fixed ceiling the caller requests review without guessing a deny.
+    const MAX_FALLBACK_BYTES: usize = 4 * deobfuscate::MAX_DEOBF_BYTES;
+    if raw_command.len() > MAX_FALLBACK_BYTES {
+        return None;
+    }
+    let masked = heredoc::mask_inert_heredoc_bodies(raw_command).ok()?;
+    let mut budget = deobfuscate::ScanBudget::default();
+    let visible = deobfuscate::mask_quoted_prose(&masked, &mut budget, &mut Vec::new()).ok()?;
+    let norm = deobfuscate::normalize_for_detection(&visible, &mut budget).ok()?;
 
+    // Reuse normal option and path handling for short statements surrounded
+    // by large amounts of whitespace. Keep the bounded patterns below for
+    // statements that still exceed lexer limits.
+    for statement in norm.split([';', '\n', '|', '&']) {
+        let trimmed = statement.trim();
+        if trimmed.is_empty() || trimmed.len() > deobfuscate::MAX_DEOBF_BYTES {
+            continue;
+        }
+        if let Ok(commands) = tokenize_for_hardline(trimmed) {
+            for words in commands {
+                if let Some((program, args)) = peel_wrappers(&words) {
+                    if let Some(kind) = check_simple_command(program, args, false) {
+                        return Some(kind);
+                    }
+                }
+            }
+        }
+    }
     static FALLBACK_POSIX_RE: OnceLock<Regex> = OnceLock::new();
     static FALLBACK_WIN_RE: OnceLock<Regex> = OnceLock::new();
     let posix_re = FALLBACK_POSIX_RE.get_or_init(|| {
@@ -418,6 +433,7 @@ pub(super) fn fallback_inspect(raw_command: &str) -> Option<HardlineKind> {
             r"|mkfs(?:\.[a-z0-9]+)?\b",
             r"|dd\b[^\n]*\bof=/dev/(?:sd|nvme|hd|mmcblk|vd|xvd)",
             r"|shutdown\b|reboot\b|halt\b|poweroff\b",
+            r"|kill\s+(?:-\S+\s+)*-1\b|(?:tel)?init\s+[06]\b|systemctl\s+(?:poweroff|halt|reboot|kexec)\b",
             r")"
         ))
         .unwrap()
@@ -425,7 +441,10 @@ pub(super) fn fallback_inspect(raw_command: &str) -> Option<HardlineKind> {
     let win_re = FALLBACK_WIN_RE.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)(?:^|[\s;&|(`])(?:",
-            r"format-volume\b|clear-disk\b|diskpart\b",
+            r"format-volume\b|clear-disk\b|diskpart\b|(?:stop|restart)-computer\b",
+            r"|format(?:\.com)?\s+[a-z]:|cipher\s+/w\b|wbadmin\s+delete\b",
+            r"|wmic\s+shadowcopy\s+delete\b|vssadmin\s+(?:delete|resize)\b",
+            r"|bcdedit\s+/(?:set|delete|deletevalue|import|bootsequence|default|displayorder)\b",
             r"|(?:remove-item|ri)\b[^\n;&|]*-r[a-z]*[^\n;&|]*-fo[a-z]*",
             r"|(?:rd|rmdir)\b[^\n;&|]*/s\b[^\n;&|]*/q\b",
             r"|(?:del|erase)\b[^\n;&|]*/s\b",
@@ -434,19 +453,14 @@ pub(super) fn fallback_inspect(raw_command: &str) -> Option<HardlineKind> {
         .unwrap()
     });
 
-    for win in windows {
-        let mut budget = deobfuscate::ScanBudget::default();
-        let norm =
-            deobfuscate::normalize_for_detection(win, &mut budget).unwrap_or_else(|_| win.to_owned());
-        if positionless_hardline_re().is_match(&norm) || posix_re.is_match(&norm) {
-            return Some(HardlineKind::Destructive);
-        }
-        if win_re.is_match(&norm) {
-            return Some(HardlineKind::WindowsDestructive);
-        }
-        if fetch_exec::detect_fetch_exec(&norm) {
-            return Some(HardlineKind::FetchExec);
-        }
+    if positionless_hardline_re().is_match(&norm) || posix_re.is_match(&norm) {
+        return Some(HardlineKind::Destructive);
+    }
+    if win_re.is_match(&norm) {
+        return Some(HardlineKind::WindowsDestructive);
+    }
+    if fetch_exec::detect_fetch_exec(&norm) {
+        return Some(HardlineKind::FetchExec);
     }
     None
 }

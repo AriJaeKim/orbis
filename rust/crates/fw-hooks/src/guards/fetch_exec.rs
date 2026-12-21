@@ -8,14 +8,26 @@
 #![forbid(unsafe_code)]
 
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 const SHELL_SINKS: &[&str] = &[
-    "sh", "bash", "zsh", "ksh", "dash", "ash", "fish", "csh", "tcsh", "pwsh", "powershell",
+    "sh",
+    "bash",
+    "zsh",
+    "ksh",
+    "dash",
+    "ash",
+    "fish",
+    "csh",
+    "tcsh",
+    "pwsh",
+    "powershell",
 ];
 
-const INTERPRETER_SINKS: &[&str] = &["python", "python2", "python3", "node", "perl", "ruby", "php"];
+const INTERPRETER_SINKS: &[&str] = &[
+    "python", "python2", "python3", "node", "perl", "ruby", "php",
+];
 
 const FETCH_COMMANDS: &[&str] = &[
     "curl",
@@ -28,14 +40,12 @@ const FETCH_COMMANDS: &[&str] = &[
 
 const LAUNCHER_WORDS: &[&str] = &[
     "sudo", "doas", "env", "exec", "command", "nohup", "nice", "time", "timeout", "stdbuf",
-    "busybox", "toybox", "setsid", "ionice",
+    "busybox", "toybox", "setsid", "ionice", "xargs", "flock", "prlimit", "wsl",
 ];
 
 fn exe_base(word: &str) -> String {
     let trimmed = word.trim_matches(|c| matches!(c, '\'' | '"' | '(' | '{' | ';' | ')'));
-    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-    let lower = base.to_ascii_lowercase();
-    lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+    super::windows_hardline::normalize_exe(trimmed)
 }
 
 fn is_shell_sink(base: &str) -> bool {
@@ -53,60 +63,6 @@ fn is_ps_iex_sink(base: &str) -> bool {
     matches!(base, "iex" | "invoke-expression")
 }
 
-fn is_env_assign(tok: &str) -> bool {
-    tok.split_once('=').is_some_and(|(k, _)| {
-        !k.is_empty()
-            && (k.as_bytes()[0].is_ascii_alphabetic() || k.as_bytes()[0] == b'_')
-            && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    })
-}
-
-fn launcher_takes_value(launcher: &str, opt: &str) -> bool {
-    match launcher {
-        "sudo" => matches!(
-            opt,
-            "-u" | "-g"
-                | "-U"
-                | "-C"
-                | "-D"
-                | "-h"
-                | "-p"
-                | "-R"
-                | "-r"
-                | "-t"
-                | "-T"
-                | "--user"
-                | "--group"
-                | "--other-user"
-                | "--close-from"
-                | "--chdir"
-                | "--host"
-                | "--prompt"
-                | "--role"
-                | "--type"
-                | "--command-timeout"
-                | "--chroot"
-        ),
-        "doas" => matches!(opt, "-u" | "-C"),
-        "env" => matches!(opt, "-u" | "-C" | "-a" | "--unset" | "--chdir" | "--argv0"),
-        "exec" => opt == "-a",
-        "nice" => matches!(opt, "-n" | "--adjustment"),
-        "time" => matches!(opt, "-f" | "-o" | "--format" | "--output"),
-        "timeout" => matches!(opt, "-s" | "-k" | "--signal" | "--kill-after"),
-        "stdbuf" => matches!(opt, "-i" | "-o" | "-e" | "--input" | "--output" | "--error"),
-        "ionice" => matches!(opt, "-c" | "-n" | "-p" | "-P" | "-u" | "--class" | "--classdata"),
-        _ => false,
-    }
-}
-
-fn is_lookup_only(launcher: &str, opt: &str) -> bool {
-    match launcher {
-        "command" => opt.starts_with('-') && !opt.starts_with("--") && opt[1..].contains(['v', 'V']),
-        "sudo" => opt == "--list" || (opt.starts_with('-') && !opt.starts_with("--") && opt[1..].contains('l')),
-        _ => false,
-    }
-}
-
 /// Strip leading subshell/group tokens, env assignments, and wrapper launchers on a pipe RHS.
 /// Returns `(sink_exe, remaining_args)` or `None` if it is a lookup-only invocation.
 fn peel_pipe_sink<'a>(tokens: &'a [&'a str]) -> Option<(String, &'a [&'a str])> {
@@ -117,7 +73,7 @@ fn peel_pipe_sink<'a>(tokens: &'a [&'a str]) -> Option<(String, &'a [&'a str])> 
             i += 1;
             continue;
         }
-        if is_env_assign(tok) {
+        if super::hardline::is_env_assignment(tok) {
             i += 1;
             continue;
         }
@@ -136,22 +92,24 @@ fn peel_pipe_sink<'a>(tokens: &'a [&'a str]) -> Option<(String, &'a [&'a str])> 
                     break;
                 }
                 if arg.starts_with('-') && arg != "-" {
-                    if is_lookup_only(&base, arg) {
+                    if super::protected_branches::is_lookup_only(&base, arg) {
                         return None;
                     }
                     i += 1;
-                    if !arg.contains('=') && launcher_takes_value(&base, arg) {
+                    if super::protected_branches::wrapper_options(&base)
+                        .1
+                        .contains(&arg)
+                    {
                         i += 1;
                     }
-                } else if base == "env" && is_env_assign(arg) {
+                } else if base == "env" && super::hardline::is_env_assignment(arg) {
                     i += 1;
-                } else if base == "timeout" {
-                    // Skip duration positional word.
-                    i += 1;
-                    break;
                 } else {
                     break;
                 }
+            }
+            if matches!(base.as_str(), "timeout" | "flock") {
+                i += 1; // duration or lock file, including after --
             }
             continue;
         }
@@ -169,7 +127,11 @@ fn interpreter_runs_stdin(args: &[&str]) -> bool {
             continue;
         }
         // Output redirects leave stdin intact.
-        if tok.starts_with('>') || tok.starts_with("2>") || tok.starts_with("1>") || tok.starts_with("&>") {
+        if tok.starts_with('>')
+            || tok.starts_with("2>")
+            || tok.starts_with("1>")
+            || tok.starts_with("&>")
+        {
             i += if matches!(tok, ">" | ">>" | "2>" | "1>" | "&>" | "&>>") {
                 2
             } else {
@@ -186,7 +148,10 @@ fn interpreter_runs_stdin(args: &[&str]) -> bool {
         }
         if tok.starts_with('-') {
             // `-m module` or `-c code` runs its own argument, not piped stdin.
-            if matches!(tok, "-m" | "-c" | "--check" | "-l") {
+            if matches!(
+                tok,
+                "-m" | "-c" | "--check" | "-l" | "--version" | "-V" | "--help"
+            ) {
                 return false;
             }
             i += 1;
@@ -240,6 +205,10 @@ fn split_pipe_stages(text: &str) -> Vec<&str> {
             i += 1;
             continue;
         }
+        if b == b'>' && bytes.get(i + 1) == Some(&b'|') {
+            i += 2;
+            continue;
+        }
         if b == b'|' {
             if bytes.get(i + 1) == Some(&b'|') {
                 // `||` is logical OR, not a pipe: start a fresh command group.
@@ -250,7 +219,11 @@ fn split_pipe_stages(text: &str) -> Vec<&str> {
                 continue;
             }
             stages.push(&text[start..i]);
-            i += if bytes.get(i + 1) == Some(&b'&') { 2 } else { 1 };
+            i += if bytes.get(i + 1) == Some(&b'&') {
+                2
+            } else {
+                1
+            };
             start = i;
             continue;
         }
@@ -275,39 +248,46 @@ fn split_pipe_stages(text: &str) -> Vec<&str> {
     stages
 }
 
-fn stage_has_fetch(stage: &str) -> bool {
-    stage
-        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '{' | '}' | ';'))
-        .any(|w| {
-            let base = exe_base(w);
-            FETCH_COMMANDS.contains(&base.as_str())
-        })
+fn runs_stdin(exe: &str, args: &[&str]) -> bool {
+    (is_shell_sink(exe) && shell_runs_piped_stdin(args))
+        || is_ps_iex_sink(exe)
+        || (is_interpreter_sink(exe) && interpreter_runs_stdin(args))
 }
 
-fn has_piped_fetch_exec(text: &str) -> bool {
-    let stages = split_pipe_stages(text);
-    let mut fetch_active = false;
-    for stage in stages {
-        if matches!(stage, "||" | ";") {
-            fetch_active = false;
-            continue;
-        }
-        if fetch_active {
-            let tokens: Vec<&str> = stage.split_whitespace().collect();
-            if let Some((sink, rest)) = peel_pipe_sink(&tokens) {
-                if (is_shell_sink(&sink) && shell_runs_piped_stdin(rest))
-                    || is_ps_iex_sink(&sink)
-                    || (is_interpreter_sink(&sink) && interpreter_runs_stdin(rest))
-                {
-                    return true;
-                }
-            }
-        }
-        if stage_has_fetch(stage) {
-            fetch_active = true;
-        }
+/// Inspect code arguments only at an interpreter invocation. A URL alone
+/// or a network import without an execution operation is insufficient.
+pub(super) fn inline_fetch_exec(exe: &str, args: &[String]) -> bool {
+    if !is_interpreter_sink(exe) {
+        return false;
     }
-    false
+    let Some((i, _)) = args
+        .iter()
+        .enumerate()
+        .take_while(|(_, a)| a.starts_with('-'))
+        .find(|(_, a)| matches!(a.as_str(), "-c" | "-e" | "-E" | "-r" | "--eval"))
+    else {
+        return false;
+    };
+    let Some(body) = args.get(i + 1) else {
+        return false;
+    };
+    static NETWORK: OnceLock<Regex> = OnceLock::new();
+    static EXEC: OnceLock<Regex> = OnceLock::new();
+    let network = NETWORK.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)https?://|\b(?:curl|wget|fetch|urlopen|requests\.get|https?\.get|",
+            r"file_get_contents|open_uri|uri\.open|lwp::simple)\b"
+        ))
+        .unwrap()
+    });
+    let execution = EXEC.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:eval|exec|system|execsync|execfile|popen|passthru|",
+            r"shell_exec|runinthiscontext|function)\b"
+        ))
+        .unwrap()
+    });
+    network.is_match(body) && execution.is_match(body)
 }
 
 fn process_and_ps_subst_re() -> &'static Regex {
@@ -316,12 +296,13 @@ fn process_and_ps_subst_re() -> &'static Regex {
         Regex::new(concat!(
             r"(?is)",
             // sh/bash/zsh/dash/ksh/source/. <(curl|wget ...)
-            r"(?:^|[\s;&|(])(?:(?:[\w./\\-]*[/\\])?(?:bash|sh|zsh|ksh|dash|ash)|source|\.)\s+<\s*<?\s*\(\s*(?:curl|wget)\b",
+            r#"(?:^|[\s;&|(])(?:(?:[\w./\\-]*[/\\])?(?:bash|sh|zsh|ksh|dash|ash)|source|\.)\s+(?:-[\w-]+\s+)*(?:<\s*\(|(?:<<<\s*)?["']?(?:\$\(|`))\s*(?:curl|wget)\b"#,
             // eval/source/. "$(curl|wget ...)" or backtick
             r"|(?:^|[\s;&|(])(?:eval|source|\.)\s+",
             r#"["']?(?:\$\(\s*|`\s*)(?:curl|wget)\b"#,
             // PowerShell: iex/Invoke-Expression (irm|iwr|Invoke-WebRequest|Invoke-RestMethod|New-Object ...WebClient)
-            r"|\b(?:iex|invoke-expression)\b(?:\s+-command\b)?\s*[\(\s]*(?:(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b|\(\s*new-object\b[^\n;]*webclient)",
+            r"|\b(?:iex|invoke-expression)\b(?:\s+-(?:c|command)\b)?\s*[$\(\s]*(?:(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b|(?:new-object\s+|\[)(?:system\.)?net\.webclient\b)",
+            r"|\bwebclient\b[^;\n|]*\.downloadstring\s*\([^;\n|]*\|\s*(?:iex|invoke-expression)\b",
             // PowerShell: [scriptblock]::Create((irm|iwr ...))
             r"|\[scriptblock\]::create\s*\([\s(]*(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b"
         ))
@@ -340,143 +321,105 @@ fn basename_clean(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn download_targets(text: &str) -> HashMap<String, usize> {
-    static FETCH_RE: OnceLock<Regex> = OnceLock::new();
+fn record_downloads(exe: &str, seg: &str, targets: &mut HashSet<String>) {
     static OUT_RE: OnceLock<Regex> = OnceLock::new();
     static URL_RE: OnceLock<Regex> = OnceLock::new();
-    let fetch_re = FETCH_RE.get_or_init(|| Regex::new(r"(?i)\b(?:curl|wget)\b").unwrap());
     let out_re = OUT_RE.get_or_init(|| {
-        Regex::new(r#"(?i)(?:\s-[a-z]*o\s*|\s--output(?:-document)?(?:=|\s+)|>>?\s*)['"]?([^\s;&|<>'"`()]+)"#).unwrap()
+        Regex::new(r#"(?i)(?:\s-outfile(?:\s+|:)|\s-[a-z]*o\s*|\s--output(?:-document)?(?:=|\s+)|>(?:>|\|)?\s*)['"]?([^\s;&|<>'"`()]+)"#).unwrap()
     });
-    let url_re = URL_RE.get_or_init(|| Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://[^\s;&|<>'"`()]+"#).unwrap());
+    let url_re =
+        URL_RE.get_or_init(|| Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://[^\s;&|<>'"`()]+"#).unwrap());
 
-    let mut targets = HashMap::new();
-    let mut pos = 0;
-    while let Some(m) = fetch_re.find_at(text, pos) {
-        let seg_end = text[m.end()..]
-            .find(['\n', ';', '&', '|'])
-            .map_or(text.len(), |rel| m.end() + rel);
-        let seg = &text[m.end()..seg_end];
-        for cap in out_re.captures_iter(seg) {
-            if let Some(t) = cap.get(1) {
-                let name = basename_clean(t.as_str());
-                if !name.is_empty() {
-                    targets.entry(name).or_insert(seg_end);
-                }
+    for cap in out_re.captures_iter(seg) {
+        if let Some(t) = cap.get(1) {
+            let name = basename_clean(t.as_str());
+            if !name.is_empty() {
+                targets.insert(name);
             }
         }
-        let is_remote_name = m.as_str().eq_ignore_ascii_case("curl")
-            && seg.split_whitespace().any(|w| {
-                w == "--remote-name"
-                    || w == "--remote-name-all"
-                    || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains('O'))
-            });
-        if is_remote_name {
-            for um in url_re.find_iter(seg) {
-                let path_part = um.as_str().split(['?', '#']).next().unwrap_or("");
-                let name = basename_clean(path_part);
-                if !name.is_empty() {
-                    targets.entry(name).or_insert(seg_end);
-                }
-            }
-        }
-        pos = seg_end;
     }
-    targets
+    let is_remote_name = exe == "curl"
+        && seg.split_whitespace().any(|w| {
+            w == "--remote-name"
+                || w == "--remote-name-all"
+                || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains('O'))
+        });
+    if is_remote_name {
+        for um in url_re.find_iter(seg) {
+            let path_part = um.as_str().split(['?', '#']).next().unwrap_or("");
+            let name = basename_clean(path_part);
+            if !name.is_empty() {
+                targets.insert(name);
+            }
+        }
+    }
 }
 
-fn has_download_then_run(text: &str) -> bool {
-    let targets = download_targets(text);
-    if targets.is_empty() {
-        return false;
-    }
-    let min_end = *targets.values().min().unwrap_or(&text.len());
-    if min_end >= text.len() {
-        return false;
-    }
-    let tail = &text[min_end..];
-    // Walk later command segments separated by `;`, `&&`, `||`, `\n`.
-    let mut offset = min_end;
-    for raw_seg in tail.split([';', '\n']) {
-        let seg_start = offset;
-        offset += raw_seg.len() + 1;
-        for part in raw_seg.split("&&").flat_map(|s| s.split("||")) {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let lower = trimmed.to_ascii_lowercase();
-            // PowerShell `Get-Content FILE | iex` or `iex (gc FILE)`.
-            if lower.contains("iex") || lower.contains("invoke-expression") {
-                for (name, &dl_end) in &targets {
-                    if seg_start >= dl_end
-                        && trimmed
-                            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '\'' | '"'))
-                            .any(|w| basename_clean(w) == *name)
-                    {
+/// Track only command-position fetches and only after their stage has
+/// been reached. The set persists across statements, pipe state does not.
+fn has_fetch_chain(text: &str) -> bool {
+    let mut targets = HashSet::new();
+    let mut data_pipe = false;
+    for stage in split_pipe_stages(text) {
+        if matches!(stage, "||" | ";") {
+            data_pipe = false;
+            continue;
+        }
+        let tokens: Vec<_> = stage.split_whitespace().collect();
+        let Some((exe, rest)) = peel_pipe_sink(&tokens) else {
+            continue;
+        };
+        if data_pipe && runs_stdin(&exe, rest) {
+            return true;
+        }
+        if FETCH_COMMANDS.contains(&exe.as_str()) {
+            data_pipe = true;
+            record_downloads(&exe, stage, &mut targets);
+            continue;
+        }
+        if targets.is_empty() {
+            continue;
+        }
+        let downloaded = |word: &str| targets.contains(&basename_clean(word));
+        if is_ps_iex_sink(&exe)
+            && stage
+                .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '\'' | '"'))
+                .any(downloaded)
+        {
+            return true;
+        }
+        let program = tokens[tokens.len() - rest.len() - 1];
+        if !program.contains("://") && program.contains(['/', '\\']) && downloaded(program) {
+            return true;
+        }
+        if matches!(exe.as_str(), "cat" | "get-content" | "gc") {
+            data_pipe |= rest.iter().any(|word| downloaded(word));
+        }
+        if is_shell_sink(&exe)
+            || is_interpreter_sink(&exe)
+            || matches!(exe.as_str(), "source" | "." | "call")
+        {
+            // Only the script operand is executable. Later flags and data paths
+            // belong to the script itself.
+            let mut it = rest.iter().copied();
+            while let Some(word) = it.next() {
+                if matches!(word, "--check" | "-wc" | "-cw" | "-m" | "-c" | "-e")
+                    || (exe == "php" && word == "-l")
+                    || (is_shell_sink(&exe)
+                        && word.starts_with('-')
+                        && !word.starts_with("--")
+                        && word[1..].contains('n')
+                        && word[1..].bytes().all(|b| matches!(b, b'n' | b'v' | b'x')))
+                {
+                    break;
+                }
+                if matches!(word, "-o" | "-O" | "-W" | "-X") {
+                    it.next();
+                } else if !word.starts_with('-') && word != "<" {
+                    if downloaded(word.trim_start_matches('<')) {
                         return true;
                     }
-                }
-            }
-            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-            if tokens.is_empty() {
-                continue;
-            }
-            // Skip `command -v`.
-            if tokens[0] == "command"
-                && tokens
-                    .get(1)
-                    .is_some_and(|f| f.starts_with('-') && f.contains(['v', 'V']))
-            {
-                continue;
-            }
-            let Some((exe, rest)) = peel_pipe_sink(&tokens) else {
-                continue;
-            };
-            // Direct execution (`./script.sh` or `/tmp/script.sh`), never a URL.
-            if !tokens[0].contains("://") && (tokens[0].contains('/') || tokens[0].contains('\\')) {
-                let base = basename_clean(tokens[0]);
-                if targets.get(&base).is_some_and(|&dl_end| seg_start >= dl_end) {
-                    return true;
-                }
-            }
-            // Shell, interpreter, `source`, `.`, `call`, or `cat FILE | sh`.
-            if is_shell_sink(&exe) || is_interpreter_sink(&exe) || matches!(exe.as_str(), "source" | "." | "call") {
-                // Skip syntax-check-only runs (`bash -n`, `node --check`, `php -l`, `ruby -wc`).
-                if rest.iter().any(|f| {
-                    matches!(*f, "-n" | "--check" | "-l" | "-wc" | "-cw")
-                        || (is_shell_sink(&exe)
-                            && f.starts_with('-')
-                            && !f.starts_with("--")
-                            && f[1..].contains('n')
-                            && f[1..].bytes().all(|b| matches!(b, b'n' | b'v' | b'x')))
-                }) {
-                    continue;
-                }
-                for tok in rest {
-                    let clean = tok.trim_start_matches('<');
-                    let base = basename_clean(clean);
-                    if targets.get(&base).is_some_and(|&dl_end| seg_start >= dl_end) {
-                        return true;
-                    }
-                }
-            } else if exe == "cat" && trimmed.contains('|') {
-                let stages = split_pipe_stages(trimmed);
-                if stages.len() >= 2 {
-                    let rhs: Vec<&str> = stages[1].split_whitespace().collect();
-                    let sink_runs = peel_pipe_sink(&rhs).is_some_and(|(s, r)| {
-                        (is_shell_sink(&s) && shell_runs_piped_stdin(r))
-                            || is_ps_iex_sink(&s)
-                            || (is_interpreter_sink(&s) && interpreter_runs_stdin(r))
-                    });
-                    if sink_runs
-                        && stages[0]
-                            .split_whitespace()
-                            .skip(1)
-                            .any(|w| targets.contains_key(&basename_clean(w)))
-                    {
-                        return true;
-                    }
+                    break;
                 }
             }
         }
@@ -486,7 +429,25 @@ fn has_download_then_run(text: &str) -> bool {
 
 /// Detect remote fetch-and-execute chains on a quote-masked (or raw carrier-unwrapped) variant.
 pub(super) fn detect_fetch_exec(quote_masked_variant: &str) -> bool {
-    has_piped_fetch_exec(quote_masked_variant)
+    has_fetch_chain(quote_masked_variant)
         || process_and_ps_subst_re().is_match(quote_masked_variant)
-        || has_download_then_run(quote_masked_variant)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_downloads_and_expression_words_are_indexed_in_order() {
+        let mut text = String::from("iex (gc last.ps1);");
+        for n in 0..800 {
+            text.push_str(&format!("curl -o data{n} url;"));
+        }
+        text.push_str("iex (");
+        text.push_str(&"other ".repeat(800));
+        text.push_str("); iwr url -OutFile last.ps1");
+        assert!(!has_fetch_chain(&text));
+        text.push_str("; iex (gc last.ps1)");
+        assert!(has_fetch_chain(&text));
+    }
 }

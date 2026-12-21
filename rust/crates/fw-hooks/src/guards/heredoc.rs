@@ -128,6 +128,10 @@ fn scan_heredoc_command_unit(command: &str, start: usize) -> CommandUnit {
     let mut operators = Vec::new();
     while cursor < bytes.len() {
         let b = bytes[cursor];
+        if !b.is_ascii() {
+            cursor += command[cursor..].chars().next().unwrap().len_utf8();
+            continue;
+        }
         if b == b'\n' && (comment || quote.is_none()) {
             break;
         }
@@ -354,10 +358,9 @@ fn is_strict_inert_consumer(segment: &str) -> bool {
                 i += 1;
                 if tokens.get(i).copied() == Some("-n") {
                     i += 2;
-                } else if tokens
-                    .get(i)
-                    .is_some_and(|t| t.starts_with('-') && t[1..].bytes().all(|b| b.is_ascii_digit()))
-                {
+                } else if tokens.get(i).is_some_and(|t| {
+                    t.starts_with('-') && t[1..].bytes().all(|b| b.is_ascii_digit())
+                }) {
                     i += 1;
                 }
             }
@@ -389,6 +392,11 @@ fn is_strict_inert_consumer(segment: &str) -> bool {
     };
     let base = cmd.rsplit('/').next().unwrap_or(cmd);
     base.eq_ignore_ascii_case("cat")
+        || matches!(
+            &tokens[i..],
+            ["gh", "pr", "create", "--body-file", "-", ..]
+                | ["git", "commit", "-F" | "--file", "-", ..]
+        )
 }
 
 fn is_inert_pipe_filter(segment: &str) -> bool {
@@ -433,14 +441,15 @@ fn heredoc_feeds_only_inert_owner(
     for (k, (idx, op)) in after.iter().enumerate() {
         let next_end = after.get(k + 1).map_or(end, |(ni, _)| *ni);
         let stage = mask_simple_quotes(&command[idx + op.len()..next_end]);
-        if !is_inert_pipe_filter(&stage) {
+        let inert_tee = !has_trailing_commands && stage.split_whitespace().next() == Some("tee");
+        if !inert_tee && !is_inert_pipe_filter(&stage) {
             return false;
         }
     }
     true
 }
 
-/// Remove provably inert quoted-delimiter `cat` heredoc bodies (keeping each terminator line so
+/// Remove provably inert quoted-delimiter data heredoc bodies (keeping each terminator line so
 /// later heredocs cannot pair with earlier openers and hide commands in between).
 pub(super) fn mask_inert_heredoc_bodies(command: &str) -> Result<String, Failure> {
     if !command.contains("<<") {
@@ -472,13 +481,20 @@ pub(super) fn mask_inert_heredoc_bodies(command: &str) -> Result<String, Failure
         let mut body_cursor = unit.end + 1;
         let mut body_ranges: Vec<Range<usize>> = Vec::new();
         for op in &unit.specs {
-            let Some(close_end) =
-                find_heredoc_close(command, body_cursor, &op.delimiter, op.strip_tabs, !op.quoted)
-            else {
+            let Some(close_end) = find_heredoc_close(
+                command,
+                body_cursor,
+                &op.delimiter,
+                op.strip_tabs,
+                !op.quoted,
+            ) else {
                 return Ok(command.to_owned());
             };
             // Keep the terminator line so later heredoc openers stay aligned.
-            let term_start = command[body_cursor..close_end.saturating_sub(1)]
+            let body_and_term = &command[body_cursor..close_end];
+            let term_start = body_and_term
+                .strip_suffix('\n')
+                .unwrap_or(body_and_term)
                 .rfind('\n')
                 .map_or(body_cursor, |rel| body_cursor + rel + 1);
             body_ranges.push(body_cursor..term_start);
