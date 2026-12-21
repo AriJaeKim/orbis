@@ -65,15 +65,11 @@ pub(crate) fn maintain_with_opener(
     }
     if let Some(parent) = path.parent()
         && parent != state_dir
+        && crate::storage::verify_dir_no_reparse(parent).is_err()
     {
-        if !parent.exists() {
-            return StoreOutcome::SkippedMissing;
-        }
-        if crate::storage::verify_dir_no_reparse(parent).is_err() {
-            return StoreOutcome::Failed {
-                hint: cannot_open_hint(),
-            };
-        }
+        return StoreOutcome::Failed {
+            hint: cannot_open_hint(),
+        };
     }
     match crate::storage::regular_exists_no_follow(&path) {
         Ok(false) => return StoreOutcome::SkippedMissing,
@@ -358,14 +354,25 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("backlog.sqlite3");
         let db = Connection::open(&db_path).unwrap();
-        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(42);")
-            .unwrap();
-        drop(db);
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE t(x); INSERT INTO t VALUES(42);",
+        )
+        .unwrap();
+        let wal = sidecar_path(&db_path, "-wal");
+        assert!(
+            std::fs::metadata(&wal).unwrap().len() > 0,
+            "WAL must be non-empty before background maintenance runs"
+        );
 
         let future = DbMaintenanceTicker::with_interval(dir.clone(), Duration::from_secs(3600));
         assert!(!future.spawn_tick_if_due());
 
         let due = DbMaintenanceTicker::with_interval(dir.clone(), Duration::ZERO);
+        due.in_flight.store(true, Ordering::Release);
+        assert!(!due.spawn_tick_if_due(), "must not overlap in-flight pass");
+        due.in_flight.store(false, Ordering::Release);
+
         assert!(due.spawn_tick_if_due());
         for _ in 0..100 {
             if !due.in_flight.load(Ordering::Acquire) {
@@ -374,9 +381,42 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!due.in_flight.load(Ordering::Acquire));
-        let wal = sidecar_path(&db_path, "-wal");
-        assert!(!wal.exists() || std::fs::metadata(&wal).unwrap().len() == 0);
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        drop(db);
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn canonical_store_pass_fails_closed_on_dangling_parent_and_sidecar_redirects() {
+        let dir = std::env::temp_dir()
+            .join(format!("orbis-dbm-redir-{:x}", getrandom::u64().unwrap()));
+        let target = dir.join("real-target");
+        std::fs::create_dir_all(&target).unwrap();
+
+        let _dangling_index =
+            crate::storage::tests::RedirectGuard::new(dir.join("index"), &dir.join("missing"));
+        let db_path = dir.join("backlog.sqlite3");
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch("CREATE TABLE t(x);").unwrap();
+        drop(db);
+        let _wal_redirect =
+            crate::storage::tests::RedirectGuard::new(sidecar_path(&db_path, "-wal"), &target);
+
+        let reports = maintain_canonical_stores(&dir);
+        let docs = reports.iter().find(|r| r.id == "project_memory").unwrap();
+        match docs.outcome {
+            StoreOutcome::Failed { hint } => assert!(hint.contains("SQLITE_CANTOPEN")),
+            other => panic!("dangling index redirect must fail closed, got {other:?}"),
+        }
+        let backlog = reports.iter().find(|r| r.id == "backlog").unwrap();
+        match backlog.outcome {
+            StoreOutcome::Failed { hint } => assert!(hint.contains("SQLITE_CANTOPEN")),
+            other => panic!("redirected -wal sidecar must fail closed, got {other:?}"),
+        }
+
+        drop(_wal_redirect);
+        drop(_dangling_index);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
