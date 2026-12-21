@@ -261,6 +261,8 @@ In **Project Memory**, search, create, edit, pin or delete entries and attach ev
 
 Source · [file_policy](../rust/crates/fw-daemon/src/file_policy.rs), [hook_timers](../rust/crates/fw-daemon/src/hook_timers.rs), [grants](../rust/crates/fw-daemon/src/grants.rs), [review_process](../rust/crates/fw-daemon/src/review_process.rs), [regression](../rust/crates/fw-daemon/src/regression.rs)
 
+**Deobfuscated command guards** · Live & Wired. `guard_commands`, `guard_protected_branches`, and `POST /v1/hooks/guard-preview` share the budgeted shell deobfuscation and hardline engine ([hardline](../rust/crates/fw-hooks/src/guards/hardline.rs), [windows_hardline](../rust/crates/fw-hooks/src/guards/windows_hardline.rs), [fetch_exec](../rust/crates/fw-hooks/src/guards/fetch_exec.rs), [guard_preview](../rust/crates/fw-daemon/src/web_host_routes/guard_preview.rs)). Checks cover fail-closed parser budget overflow, ANSI-C and quote/escape/`$IFS` deobfuscation, conservative inert heredoc masking, invisible/variation-selector/bidi Unicode controls, per-statement PowerShell `-WhatIf` validation and Windows destructive commands, and remote fetch-and-execute chains (`curl|sh`, `sh <(curl ...)`, `irm|iex`).
+
 OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 
 **Provider tool permissions** · Live & Wired. Interactive, ad hoc, scheduled and feature-request prompts start Antigravity, Claude, Codex and Gemini CLIs with full access. X watch turns start with auto-accept edits. Managed policy, a chosen thread permission, Plan and read-only lower it for every provider. Calibration runs are read-only. See [SETUP](SETUP.md), Provider tool permissions.

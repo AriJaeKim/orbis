@@ -1,5 +1,9 @@
 //! Literal shell inspection only. No expansion, filesystem access or subprocesses.
-use super::{envelope, protected_branches::shell_command, Checked, Failure, COMMANDS};
+#![forbid(unsafe_code)]
+use super::{
+    envelope, hardline, heredoc, protected_branches::shell_command, unicode, Checked, Failure,
+    COMMANDS,
+};
 
 pub(super) const PARAM_PREFIX: [char; 5] = ['-', '/', '\u{2013}', '\u{2014}', '\u{2015}'];
 const BYTES: usize = 64 * 1024;
@@ -14,39 +18,41 @@ pub(super) enum Finding {
     Escape,
     Windows,
     SelfRepo,
+    Hardline(hardline::HardlineKind),
     Syntax,
 }
 
 impl Finding {
+    pub(super) fn is_deny(self) -> bool {
+        matches!(self, Self::SelfRepo | Self::Hardline(_))
+    }
+
+    pub(super) fn code(self) -> &'static str {
+        match self {
+            Self::ParserBudgetExceeded => "ParserBudgetExceeded",
+            Self::Invisible => "invisible-control",
+            Self::Escape => "shell-escape",
+            Self::Windows => "windows-evasion",
+            Self::SelfRepo => "self_repo_guard",
+            Self::Hardline(kind) => kind.code(),
+            Self::Syntax => "shell-syntax",
+        }
+    }
+
     pub(super) fn response(self) -> String {
-        let (code, message) = match self {
-            Self::ParserBudgetExceeded => (
-                "ParserBudgetExceeded",
-                "Shell inspection exceeded its work limit.",
-            ),
-            Self::Invisible => (
-                "invisible-control",
-                "Hidden Unicode control in shell input.",
-            ),
-            Self::Escape => ("shell-escape", "Encoded shell escape requires review."),
-            Self::Windows => (
-                "windows-evasion",
-                "Shell indirection or escaped command requires review.",
-            ),
-            Self::SelfRepo => (
-                "self_repo_guard",
-                "Command may modify protected Orbis controls.",
-            ),
-            Self::Syntax => ("shell-syntax", "Incomplete shell quoting requires review."),
+        let message = match self {
+            Self::ParserBudgetExceeded => "Shell inspection exceeded its work limit.",
+            Self::Invisible => "Hidden Unicode control in shell input.",
+            Self::Escape => "Encoded shell escape requires review.",
+            Self::Windows => "Shell indirection or escaped command requires review.",
+            Self::SelfRepo => "Command may modify protected Orbis controls.",
+            Self::Hardline(kind) => kind.message(),
+            Self::Syntax => "Incomplete shell quoting requires review.",
         };
         envelope(
             COMMANDS,
-            if self == Self::SelfRepo {
-                "deny"
-            } else {
-                "ask"
-            },
-            code,
+            if self.is_deny() { "deny" } else { "ask" },
+            self.code(),
             message,
         )
     }
@@ -92,28 +98,6 @@ fn lex(
         let next = chars.peek().copied();
         let at_start = line_start;
         line_start = matches!(c, '\n' | '\r');
-        // Check controls even in comments, here-strings and escaped text.
-        if scan {
-            match c {
-                // A presentation selector after an emoji is ordinary display text.
-                '\u{fe0e}' | '\u{fe0f}'
-                    if matches!(
-                        word.chars().next_back(),
-                        Some('\u{2600}'..='\u{27bf}' | '\u{1f000}'..='\u{1faff}')
-                    ) => {}
-                '\u{ad}'
-                | '\u{61c}'
-                | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{fe00}'..='\u{fe0f}'
-                | '\u{feff}'
-                | '\u{e0000}'..='\u{e007f}'
-                | '\u{e0100}'..='\u{e01ef}' => *review = Some(Finding::Invisible),
-                _ => {}
-            }
-        }
         if comment && !line_start {
             continue;
         }
@@ -248,6 +232,13 @@ pub(super) fn split(text: &str) -> Checked<Vec<Vec<String>>> {
     })
 }
 
+pub(super) fn split_lenient(text: &str) -> Checked<Vec<Vec<String>>> {
+    lex(text, &mut Budget::default(), &mut None, true, false).map_err(|reason| match reason {
+        Finding::ParserBudgetExceeded => Failure::ParserBudgetExceeded,
+        _ => Failure::Invalid,
+    })
+}
+
 #[derive(Clone, Copy, Default)]
 enum Location {
     #[default]
@@ -355,6 +346,10 @@ fn self_repo_guard(exe: &str, args: &[String], local: Location) -> bool {
     write && args.iter().any(|p| protected(p, local))
 }
 
+fn budget_or_hardline(text: &str) -> Finding {
+    hardline::fallback_inspect(text).map_or(Finding::ParserBudgetExceeded, Finding::Hardline)
+}
+
 pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option<Finding> {
     let local = cwd
         .filter(|p| p.len() <= 16384)
@@ -368,16 +363,22 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
         .unwrap_or_default();
     let mut budget = Budget::default();
     if text.len() > BYTES {
-        return Some(Finding::ParserBudgetExceeded);
+        return Some(budget_or_hardline(text));
     }
-    let mut review = None;
-    let mut pending = vec![(text.to_owned(), 0, local, powershell)];
+    let mut review = unicode::has_invisible_or_bidi(text).then_some(Finding::Invisible);
+    let lex_root = match heredoc::mask_inert_heredoc_bodies(text) {
+        Ok(masked) => masked,
+        Err(Failure::ParserBudgetExceeded) => return Some(budget_or_hardline(text)),
+        Err(_) => text.to_owned(),
+    };
+    let mut pending = vec![(lex_root, 0, local, powershell)];
     while let Some((body, depth, mut local, powershell)) = pending.pop() {
         if depth > 4 {
-            return Some(Finding::ParserBudgetExceeded);
+            return Some(budget_or_hardline(text));
         }
         let commands = match lex(&body, &mut budget, &mut review, true, powershell) {
             Ok(commands) => commands,
+            Err(Finding::ParserBudgetExceeded) => return Some(budget_or_hardline(text)),
             Err(reason) => return Some(reason),
         };
         let creates_script = body.to_ascii_lowercase().contains("[scriptblock]::create");
@@ -453,6 +454,14 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                     }
                     "sudo" | "env" | "command" | "exec" | "xargs" | "wsl" | "nice" | "timeout"
                     | "nohup" | "time" | "busybox" | "start" => {
+                        if exe == "sudo"
+                            && args
+                                .iter()
+                                .take_while(|a| a.starts_with('-'))
+                                .any(|f| f == "-l" || f == "--list")
+                        {
+                            break;
+                        }
                         let args = match (exe, args.split_first()) {
                             ("time", Some((flag, rest))) if flag == "-p" => rest,
                             _ => args,
@@ -473,6 +482,12 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                 break;
             }
         }
+    }
+    match hardline::inspect_hardline(text, powershell) {
+        Ok(Some(kind)) => return Some(Finding::Hardline(kind)),
+        Ok(None) => {}
+        Err(Failure::ParserBudgetExceeded) => return Some(budget_or_hardline(text)),
+        Err(_) => {}
     }
     review
 }

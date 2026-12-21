@@ -1,5 +1,10 @@
 //! Command text rules are bounded and never start a shell.
-use super::{ask, envelope, guarded, Checked, Config, Failure::Invalid, ALLOW, COMMANDS};
+#![forbid(unsafe_code)]
+use super::{
+    ansi_c, ask, deobfuscate, envelope, guarded, Checked, Config,
+    Failure::{Invalid, ParserBudgetExceeded},
+    ALLOW, COMMANDS,
+};
 use regex::Regex;
 use serde_json::Value;
 
@@ -64,33 +69,7 @@ fn owner_verb(args: &[String]) -> bool {
 
 // PowerShell encodes the command as Base64 UTF-16LE. An opaque body must require an owner decision.
 fn encoded_body(arg: &str) -> Option<String> {
-    let mut bytes = Vec::new();
-    let mut bits = 0;
-    let mut buffer = 0u16;
-    for c in arg.trim_end_matches('=').bytes() {
-        let value = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        buffer = buffer << 6 | u16::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            bytes.push((buffer >> bits) as u8);
-        }
-    }
-    let (pairs, remainder) = bytes.as_chunks::<2>();
-    if bits == 6 || pairs.is_empty() || !remainder.is_empty() {
-        return None;
-    }
-    let units = pairs.iter().copied().map(u16::from_le_bytes);
-    char::decode_utf16(units)
-        .collect::<Result<String, _>>()
-        .ok()
+    ansi_c::decode_powershell_base64(arg)
 }
 
 fn coach_owner_request(command: &str, depth: usize) -> bool {
@@ -228,10 +207,24 @@ pub(super) fn evaluate(
         .filter(|s| s.contains('\0'))
         .flat_map(|s| [s.replace('\0', ""), s.replace('\0', " ")])
         .collect();
+    let mut deobf_budget_exceeded = false;
+    let deobf_variants = if finding == Some(super::shell::Finding::ParserBudgetExceeded) {
+        Vec::new()
+    } else {
+        match deobfuscate::deobfuscated_variants(cmd) {
+            Ok(v) => v,
+            Err(ParserBudgetExceeded) => {
+                deobf_budget_exceeded = true;
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        }
+    };
     let texts = inputs
         .iter()
         .copied()
-        .chain(variants.iter().map(String::as_str));
+        .chain(variants.iter().map(String::as_str))
+        .chain(deobf_variants.iter().map(String::as_str));
     let coach = shell
         && (coach_owner_request(cmd, 0) || texts.clone().any(|text| coach_owner_request(text, 0)));
     let owner = || {
@@ -252,6 +245,9 @@ pub(super) fn evaluate(
         if action == "ask" {
             if let Some(reason) = finding {
                 return Ok(reason.response());
+            }
+            if deobf_budget_exceeded {
+                return Err(ParserBudgetExceeded);
             }
             if rules.iter().any(applicable) && truncated {
                 return Ok(ask(COMMANDS));
@@ -280,6 +276,11 @@ pub(super) fn evaluate(
                         rule["message"].as_str().unwrap(),
                     ));
                 }
+            }
+        }
+        if action == "deny" {
+            if let Some(reason @ super::shell::Finding::Hardline(_)) = finding {
+                return Ok(reason.response());
             }
         }
     }

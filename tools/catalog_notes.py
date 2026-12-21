@@ -187,6 +187,35 @@ def tool_schema_sanitization(wiring_status):
     )
 
 
+COMMAND_GUARD_WIRING = (
+    ("rust/crates/fw-hooks/src/guards.rs", "pub fn preview_builtin_command("),
+    ("rust/crates/fw-hooks/src/guards/commands.rs", "deobfuscate::deobfuscated_variants("),
+    ("rust/crates/fw-hooks/src/guards/protected_branches.rs", "deobfuscate::deobfuscated_variants("),
+    ("rust/crates/fw-hooks/src/guards/shell.rs", "unicode::has_invisible_or_bidi("),
+    ("rust/crates/fw-hooks/src/guards/shell.rs", "heredoc::mask_inert_heredoc_bodies("),
+    ("rust/crates/fw-hooks/src/guards/shell.rs", "hardline::inspect_hardline("),
+    ("rust/crates/fw-hooks/src/guards/hardline.rs", "windows_hardline::whatif_preview_is_real("),
+    ("rust/crates/fw-hooks/src/guards/hardline.rs", "fetch_exec::detect_fetch_exec("),
+    ("rust/crates/fw-daemon/src/web_host_routes/guard_preview.rs", "guards::preview_builtin_command"),
+)
+
+
+def command_guards(wiring_status):
+    status = wiring_status(COMMAND_GUARD_WIRING)
+    return (
+        f"**Deobfuscated command guards** \u00b7 {status}. `guard_commands`, `guard_protected_branches`, "
+        "and `POST /v1/hooks/guard-preview` share the budgeted shell deobfuscation and hardline "
+        "engine ([hardline](../rust/crates/fw-hooks/src/guards/hardline.rs), "
+        "[windows_hardline](../rust/crates/fw-hooks/src/guards/windows_hardline.rs), "
+        "[fetch_exec](../rust/crates/fw-hooks/src/guards/fetch_exec.rs), "
+        "[guard_preview](../rust/crates/fw-daemon/src/web_host_routes/guard_preview.rs)). "
+        "Checks cover fail-closed parser budget overflow, ANSI-C and quote/escape/`$IFS` "
+        "deobfuscation, conservative inert heredoc masking, invisible/variation-selector/bidi "
+        "Unicode controls, per-statement PowerShell `-WhatIf` validation and Windows destructive "
+        "commands, and remote fetch-and-execute chains (`curl|sh`, `sh <(curl ...)`, `irm|iex`)."
+    )
+
+
 def preview_url_policy(wiring_status):
     status = wiring_status((
         ("rust/crates/fw-daemon/src/browser_url_policy.rs", "pub fn check_preview_url("),

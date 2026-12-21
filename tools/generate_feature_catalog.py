@@ -326,6 +326,7 @@ def evidence(settings, tools):
             "Edits check the last read revision and keep the draft on conflict."
         )
     details[KNOWLEDGE].extend(catalog_notes.knowledge_notes(ROOT, wiring_status))
+    details[GOVERNANCE].append(catalog_notes.command_guards(wiring_status))
     gates = sorted(p.stem for p in (ROOT / "tests").glob("test_oss_*.py"))
     if gates: details[GOVERNANCE].append("OSS and privacy gates · " + codes(gates))
     details[GOVERNANCE].extend(catalog_notes.governance(wiring_status))

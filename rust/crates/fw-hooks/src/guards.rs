@@ -26,12 +26,39 @@ pub enum Failure {
     ParserBudgetExceeded,
 }
 use Failure::Invalid;
+mod ansi_c;
 mod commands;
+mod deobfuscate;
 mod desktop;
+mod fetch_exec;
+mod hardline;
+mod heredoc;
 pub use desktop::valid_matcher;
 mod protected_branches;
 mod shell;
+mod unicode;
+mod windows_hardline;
 pub type Checked<T> = Result<T, Failure>;
+
+/// Built-in deobfuscated command-guard verdict for daemon guard preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuiltinPreviewVerdict {
+    pub decision: &'static str,
+    pub rule_id: &'static str,
+}
+
+/// Evaluate a shell command with the shared deobfuscated hardline / Windows / Unicode /
+/// budgeted-lexer engine used by `guard_commands`.
+pub fn preview_builtin_command(command: &str) -> Option<BuiltinPreviewVerdict> {
+    shell::inspect(command, None, false).map(|finding| BuiltinPreviewVerdict {
+        decision: if finding.is_deny() {
+            "block"
+        } else {
+            "require_approval"
+        },
+        rule_id: finding.code(),
+    })
+}
 
 pub struct GuardCli {
     pub config: PathBuf,
