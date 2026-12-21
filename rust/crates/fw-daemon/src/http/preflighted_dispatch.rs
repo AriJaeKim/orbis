@@ -624,6 +624,13 @@ pub(super) fn respond_preflighted(
         }
     }
     if !demo && res == Resource::Status {
+        if let Some(dir) = panel_dir().or_else(|| web_host?.core_dir.as_deref())
+            .or_else(|| toggles.map(ToggleStore::state_dir))
+            .or_else(|| auto_policy.map(|s| s.state_dir()))
+            .or_else(|| schedules?.state_dir())
+        {
+            value["estop"] = json!({"active": crate::estop::active(dir)});
+        }
         value["tls_group"] = json!(head.tls_group);
         if let Some(store) = toggles && let Ok(state) = store.load() {
             value["toggles"] = json!({

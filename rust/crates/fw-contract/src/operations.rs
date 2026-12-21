@@ -6,6 +6,22 @@ use crate::{
 use schemars::JsonSchema;
 use serde_json::Value;
 
+#[derive(Default, serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EstopRequest {
+    pub reason: Option<String>,
+}
+
+#[derive(serde::Serialize, JsonSchema)]
+pub struct EstopStatus {
+    pub active: bool,
+    pub corrupt: bool,
+    pub reason: Option<String>,
+    pub activated_at: Option<String>,
+    pub activated_by: Option<String>,
+    pub scope: String,
+}
+
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadRagQuery {

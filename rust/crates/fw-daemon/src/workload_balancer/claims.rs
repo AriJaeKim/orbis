@@ -8,6 +8,9 @@ impl WorkloadBalancer {
         claim_for: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<(), Response> {
+        if crate::estop::active(&self.state_dir) {
+            return Err(error(503, crate::estop::BLOCKED));
+        }
         self.update_claim(id, claim_for, None, now)
     }
 

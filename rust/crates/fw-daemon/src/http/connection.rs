@@ -269,6 +269,24 @@ impl LoopbackServer {
         {
             head.tls_group = stream.group;
             head.secure_cookie |= secure;
+            let estop_dir = root.or_else(|| self.live_services.as_ref()?.daemon_dir.as_deref())
+                .or_else(|| self.rag_policy.as_ref().map(RagPolicyStore::state_dir))
+                .or_else(|| self.modular_choices.as_ref().map(|s| s.state_dir()))
+                .or_else(|| self.toggles.as_ref().map(ToggleStore::state_dir))
+                .or_else(|| self.auto_policy.as_ref().map(|s| s.state_dir()))
+                .or_else(|| self.schedules.state_dir());
+            if let Some(mut response) = res.estop_response(&head, estop_dir, sessions, Utc::now()) {
+                encode_api_json(&head, &mut response);
+                if is_head {
+                    response.body.clear();
+                } else if matches!(head.method, "POST" | "DELETE") && response.status == 200
+                    && let Some(live) = self.live_services.as_ref()
+                {
+                    live.invalidate_live_cache();
+                }
+                write_response(&mut stream, response);
+                return;
+            }
             if let Some(action) = res.local_llm_action() {
                 let unavailable = |code| {
                     let mut response = error(503, code);

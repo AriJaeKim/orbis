@@ -204,7 +204,7 @@ where
     };
     let schedules_execute = harness_service.is_some();
     let hook_timer_access = if options.hook_timers.enabled && http.is_some() {
-        HookTimerAccess::open(dir)
+        HookTimerAccess::open_with_executor(dir, Box::new(crate::estop::HookExecutor(dir.to_owned())))
     } else {
         HookTimerAccess::Disabled
     };

@@ -4,7 +4,7 @@ from pathlib import Path
 import json, re, sys
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools import catalog_notes, catalog_wiring, feature_reality, generate_architecture_map as atlas
+from tools import catalog_admission, catalog_notes, catalog_wiring, feature_reality, generate_architecture_map as atlas
 ROOT, OUTPUT = atlas.ROOT, atlas.ROOT / "docs/FEATURE_CATALOG.md"
 DAEMON, DESKTOP = atlas.CRATES / "fw-daemon/src", atlas.ROOT / "desktop/src"
 codes, table = atlas.codes, atlas.table
@@ -39,6 +39,7 @@ DOMAINS = {  # Specific prefixes win regardless of order.
         "Auto-delegation & resource guards": "auto delegates",
         "Prompt router, steering & queue": "prompt orchestrator clarify adhoc",
         "Dispatch evaluation & ledger": "dispatch",
+        "Global emergency stop": "estop",
         "Model drift": "models/drift", "Custom cores": "cores",
         "Multi-provider adapters & models": "providers models local-llm",
         "Custom harnesses": "harness harnesses", "Polymath Packs": "packs",
@@ -125,46 +126,7 @@ def evidence(settings, tools):
         wired = all(token in atlas.read(ROOT / path) for path, token in checks)
         return "Live & Wired" if wired else "Partially Wired / Drifted"
     details[ECONOMICS].append(catalog_wiring.token_efficiency(wiring_status))
-    peer_status = wiring_status((
-        ("web/index.html", "/assets/peer_nodes.js"),
-        ("web/assets/peer_failover.js", "await healthy(target)"),
-        ("rust/crates/fw-daemon/src/runtime/daemon_loop.rs", "server.announce_shutdown()"),
-        ("rust/crates/fw-daemon/src/runtime/daemon_loop.rs", "b.drain_lease()"),
-        ("rust/crates/fw-daemon/src/schedule_output.rs", 'reserve_launch("schedules"'),
-        ("rust/crates/fw-daemon/src/backlog/slot_refill_dispatch.rs", 'reserve_launch("backlog"'),
-        ("android/fw-app/src/com/fleetwatch/app/MainActivity.java", "history.firstHealthy("),
-        *(("web/assets/peer_nodes.js", f"V1_ROUTES.{route}")
-          for route in ("postPeers", "postDelegates", "getDelegates", "postPeersPairingCode")),
-        ("rust/crates/fw-daemon/src/http/peers.rs", "shared_projects("),
-        ("rust/crates/fw-daemon/src/http/peers.rs", "t3_handoff::receive("),
-        ("rust/crates/fw-daemon/src/t3_handoff/runtime.rs", "transfer::launch("),
-        ("web/assets/peer_nodes.js", "Resume in T3 here"),
-        ("rust/crates/fw-daemon/src/workload_balancer/linked.rs", "tailnet_dispatch::result("),
-        ("rust/crates/fw-daemon/src/workload_balancer.rs", "PeerCache::restore("),
-        ("rust/crates/fw-daemon/src/workload_balancer/linked/persistence.rs", "peer_links::save("),
-        ("rust/crates/fw-daemon/src/http/stream_io.rs", "job.dispatch("),
-        ("rust/crates/fw-daemon/src/http/peer_dispatch.rs", "Attempt::RejectedUnavailable("),
-        ("rust/crates/fw-daemon/src/schedule_dispatch.rs", "portable::place("),
-        ("rust/crates/fw-daemon/src/http/prompt_routes.rs", "portable::place("),
-        ("rust/crates/fw-daemon/src/http/auth.rs", "auth_store::redeem_pairing("),
-        ("rust/crates/fw-mcp/src/tools/mod.rs", "environment_link::handle_call("),
-        ("rust/crates/fw-daemon/src/http/preflighted_dispatch.rs", "peers::respond("),
-        ("rust/crates/fw-daemon/src/delegate_placement.rs", "filtered_snapshot("),
-        ("rust/crates/fw-daemon/src/http/session_routes.rs", "extend_delegates("),
-    ))
-    details[ROUTING].append(
-        f"**Peer computers** \u00b7 {peer_status}. Open Parallel Work Lanes, then Peer computers. "
-        "Choose providers and generate a single-use code under Settings > Peer Nodes. Enter the private HTTPS address and code or Orbis login "
-        "on the sender or use environment_link with a code. Link in both directions for reciprocal work. Encrypted links survive restarts. "
-        "Auto placement can retry confirmed pre-launch failures. Read-only prompts and delegate schedules support auto placement. "
-        "GET /v1/peers reports capacity and worker metadata. POST /v1/delegates with target_node "
-        "set to auto and permission_mode set to read_only can place portable tasks from project-free threads. "
-        "Full Fleet with mesh preference also supports implicit auto placement. "
-        "Reciprocal per-peer Schedules opt-in enables fenced schedule and backlog takeover after drain or lease expiry. "
-        "Choose shared projects on the receiver. Send read-only tasks or view results on its peer card. "
-        "Mirror a T3 thread to one standby. Cancel before stopping. After release, resume manually or opt in to auto-resume. Forget finished checkpoints or let them expire after 30 days. "
-        "On disconnect, web and Android try saved peers. Use the banner to switch back. See [peer setup](PEER_NODES.md)."
-    )
+    details[ROUTING].extend(catalog_admission.notes(wiring_status))
     receipt_wiring = (
         ("http/session_routes.rs", "store.append_tool_output"),
         ("harness_api/context.rs", "receipts::lookup("),

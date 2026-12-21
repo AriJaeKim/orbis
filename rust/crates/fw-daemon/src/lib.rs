@@ -15,6 +15,7 @@ mod auto_task_routing;
 pub mod clarify;
 mod claude;
 mod clock;
+mod estop;
 mod codex_api;
 pub mod coach_lessons;
 pub mod colab_clear_lock;

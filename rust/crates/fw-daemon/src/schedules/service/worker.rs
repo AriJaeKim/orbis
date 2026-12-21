@@ -86,6 +86,13 @@ impl ScheduleAccess {
         Self::open(state_dir).into_edit_only()
     }
 
+    pub(crate) fn state_dir(&self) -> Option<&Path> {
+        match self {
+            Self::Ready(service) | Self::EditOnly(service) => service.state_dir(),
+            Self::Disabled | Self::StoreUnavailable => None,
+        }
+    }
+
     pub fn service(&self) -> Option<&Arc<ScheduleService>> {
         match self {
             Self::Ready(service) => Some(service),
@@ -104,6 +111,21 @@ impl ScheduleAccess {
 }
 
 impl ScheduleService {
+    pub(crate) fn state_dir(&self) -> Option<&Path> {
+        self.store.path.as_deref().and_then(Path::parent)
+    }
+
+    pub(crate) fn estopped(&self) -> bool {
+        let active = self.state_dir().is_some_and(crate::estop::active);
+        let mut reason = self.last_deferred_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active {
+            *reason = Some(crate::estop::BLOCKED.into());
+        } else if reason.as_deref() == Some(crate::estop::BLOCKED) {
+            *reason = None;
+        }
+        active
+    }
+
     /// Block until a manual run is queued, `stop` is set, or `timeout` passes.
     fn wait_for_work(&self, timeout: Duration, stop: &AtomicBool) {
         // A yield can race a manual enqueue. Keep the queue intact without spinning.
@@ -129,6 +151,12 @@ impl ScheduleService {
         const COMMIT_RETRY_MS: u64 = 1_000;
 
         let pending = self.lock_pending();
+        if !pending.is_empty() && self.estopped() {
+            drop(self.wake.wait_timeout_while(pending, Duration::from_secs(1), |_| {
+                !stop.load(Ordering::Relaxed)
+            }));
+            return;
+        }
         if !pending.is_empty() || stop.load(Ordering::Relaxed) {
             return;
         }
@@ -394,6 +422,9 @@ impl ScheduleService {
         let mut report = ScheduleTickReport::default();
         self.flush_pending_commits(&mut report);
         self.reconcile_manual(now_ms, &mut report);
+        if self.estopped() {
+            return report;
+        }
         let windows = OnceCell::new();
         let ram = OnceCell::new();
         let runs = self.take_queued(

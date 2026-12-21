@@ -207,6 +207,9 @@ fn takeover(
     auto: bool,
 ) -> Result<String> {
     let root = root(live)?;
+    if crate::estop::active(root) {
+        return Err(crate::estop::BLOCKED);
+    }
     let c = &r.checkpoint;
     if !r.released()
         || c.resumed_thread_id.is_some()

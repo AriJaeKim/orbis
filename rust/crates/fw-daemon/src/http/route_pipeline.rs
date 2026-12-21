@@ -76,6 +76,17 @@ pub(super) fn route_full(
                 && head.body.len() as u64 != n
             {
                 error(400, "malformed_request")
+            } else if let Some(response) = res.estop_response(
+                &head,
+                root.or_else(|| services.live_services?.daemon_dir.as_deref())
+                    .or_else(|| services.modular_choices.map(|s| s.state_dir()))
+                    .or_else(|| services.toggles.map(ToggleStore::state_dir))
+                    .or_else(|| services.auto_policy.map(|s| s.state_dir()))
+                    .or_else(|| services.schedules?.state_dir()),
+                services.sessions,
+                now,
+            ) {
+                response
             } else if matches!(
                 res,
                 Resource::WakeStatus | Resource::WakePoll | Resource::WakeDelivery

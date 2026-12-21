@@ -4,6 +4,8 @@ Orbis stands on the shoulders of a huge amount of open-source software, open-wei
 
 For formal copyright and third-party notices bundled in release archives, see [NOTICE](NOTICE) and [LICENSE](LICENSE).
 
+The global ESTOP follows [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) and [gastownhall/gastown](https://github.com/gastownhall/gastown) (MIT).
+
 ## Testers
 
 Huge thank-you to everyone who tested, gave feedback, and helped shape Orbis:

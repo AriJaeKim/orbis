@@ -150,6 +150,7 @@ class StoreRegistry(unittest.TestCase):
         # The account watch never creates its config; a PATCH from the operator does.
         self.assertIn(("x_watch_config", "<fw>/x-watch-config.json", "ExternalJson", "x_watch"), stores())
         for entry in (
+            ("estop", "ESTOP", "CanonicalJson", "estop"),
             ("execution_unknown", "execution-unknown-*.json", "CanonicalJson", "execution_journal"),
             ("delegates", "sessions/delegates/*", "CanonicalJson", "threads::store"),
             ("child_checkpoints", "child-checkpoints/*", "CanonicalJson", "runner::service::checkpoint"),

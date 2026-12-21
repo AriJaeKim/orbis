@@ -134,7 +134,7 @@ fn dispatch_eval_guards_match_auto_and_local_preference() {
 }
 
 #[test]
-fn dispatch_eval_t3_journal_replay_and_verified_profile() {
+fn dispatch_eval_t3_journal_replay_and_verified_profile_during_estop() {
     let (dir, svc, _) = session_harness();
     let hdr = auth(&format!("Bearer {TOKEN}"));
     let send = |request: &Value| {
@@ -177,6 +177,12 @@ fn dispatch_eval_t3_journal_replay_and_verified_profile() {
         json!({"operation":"complete","client_request_id":"stable",
         "binding":b,"outcome":outcome})
     };
+    crate::estop::engage(&dir, None, Utc::now()).unwrap();
+    let mut next = request.clone();
+    next["client_request_id"] = json!("next");
+    let blocked = send(&next);
+    assert_eq!(blocked.status, 503);
+    assert_eq!(code(&blocked), "estop_active");
     assert_eq!(send(&completion(&binding)).status, 409);
     let started = json!({"operation":"started","client_request_id":"stable","binding":binding});
     assert_eq!(send(&started).status, 200);
@@ -192,6 +198,7 @@ fn dispatch_eval_t3_journal_replay_and_verified_profile() {
         let row = body(&send(&completed));
         assert_eq!(row["phase"], "confirmed", "{row}");
     }
+    crate::estop::clear(&dir).unwrap();
     let mut conflicting = completed.clone();
     conflicting["outcome"]["accepted"] = json!(false);
     assert_eq!(send(&conflicting).status, 409);

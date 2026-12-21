@@ -385,6 +385,7 @@ impl ScheduleService {
                     return Err(admission_timeout(effective_mode).into());
                 }
                 // Fail closed on a route that the store should never have kept.
+                if self.estopped() { return Err(crate::estop::BLOCKED.into()); }
                 if run.routing_violation().is_some() {
                     return Err("invalid_routing".into());
                 }

@@ -93,6 +93,8 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         }
         ("GET", TURN_EVENTS) => read(content::<TurnEventsResponse>(schemas)),
         ("GET", TURN_SETTLEMENT) => read(content::<TurnSettlementResponse>(schemas)),
+        ("GET" | "DELETE", "/v1/estop") => read(content::<EstopStatus>(schemas)),
+        ("POST", "/v1/estop") => write(content::<EstopRequest>(schemas), content::<EstopStatus>(schemas)),
         ("GET", "/v1/health") => read(content::<HealthResponse>(schemas)),
         ("GET", "/v1/ready") => read(content::<ReadyResponse>(schemas)),
         ("GET", "/v1/status") => read(content::<StatusResponse>(schemas)),
@@ -180,6 +182,21 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         ),
         _ => (None, None),
     }
+}
+
+// Keep each path and schema on its own line for stable, local diffs.
+fn render(value: &Value, indent: &str) -> String {
+    let entries = value.as_object().expect("OpenAPI section");
+    let nested = format!("{indent}  ");
+    let lines = entries.iter().map(|(key, entry)| {
+        let name = serde_json::to_string(key).unwrap();
+        let body = match key.as_str() {
+            "components" | "schemas" | "paths" => render(entry, &nested),
+            _ => entry.to_string(),
+        };
+        format!("{nested}{name}: {body}")
+    }).collect::<Vec<_>>();
+    format!("{{\n{}\n{indent}}}", lines.join(",\n"))
 }
 
 fn main() {
@@ -302,7 +319,7 @@ fn main() {
             _ => {}
         }
         if let Some(request) = request {
-            let required = !matches!(route.path, "/v1/schedules/{id}/run" | "/v1/hooks/repair" | MESSAGE_ACK);
+            let required = !matches!(route.path, "/v1/estop" | "/v1/schedules/{id}/run" | "/v1/hooks/repair" | MESSAGE_ACK);
             operation.insert(
                 "requestBody",
                 json!({"required": required, "content": request}),
@@ -411,7 +428,7 @@ fn main() {
         ("paths", to_value(paths).unwrap()),
     ]);
     doc.sort_all_objects();
-    let output = serde_json::to_string_pretty(&doc).unwrap() + "\n";
+    let output = render(&doc, "") + "\n";
     if std::env::args().nth(1).as_deref() == Some("--stdout") {
         print!("{output}");
     } else {

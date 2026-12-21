@@ -39,6 +39,7 @@ macro_rules! store {
 // Also consumed by tests/test_store_registry.py against the daemon seam inventory.
 #[rustfmt::skip]
 pub const STORES: &[StoreSpec] = &[
+    store!("estop", "ESTOP", CanonicalJson, "estop", None),
     // Acquire the init lock before BEGIN IMMEDIATE. Never wait for a
     // sidecar while holding a SQLite write transaction.
     store!("prompt_turns_lock", "prompt-turns.lock", LockOrLog, "web_host_routes::durable_turn", None),

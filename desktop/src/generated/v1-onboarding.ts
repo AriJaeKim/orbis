@@ -268,6 +268,12 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
   return {
     async getDoctor<T>(request: Request<"GET", typeof V1_ROUTES.getDoctor, T>) {
       return request("GET", V1_ROUTES.getDoctor); },
+    async deleteEstop<T>(request: Request<"DELETE", typeof V1_ROUTES.deleteEstop, T>) {
+      return request("DELETE", V1_ROUTES.deleteEstop); },
+    async getEstop<T>(request: Request<"GET", typeof V1_ROUTES.getEstop, T>) {
+      return request("GET", V1_ROUTES.getEstop); },
+    async postEstop<T>(request: Request<"POST", typeof V1_ROUTES.postEstop, T>) {
+      return request("POST", V1_ROUTES.postEstop); },
     async getHooksHealth<T>(request: Request<"GET", typeof V1_ROUTES.getHooksHealth, T>) {
       return request("GET", V1_ROUTES.getHooksHealth); },
     async postHooksRepair<T>(request: Request<"POST", typeof V1_ROUTES.postHooksRepair, T>) {

@@ -70,8 +70,14 @@ pub(crate) fn dispatch(svc: &SessionService, live: Option<&LiveServices>) {
             loop {
                 let Some(inbox) = weak.upgrade() else { break };
                 for msg in inbox.pending_t3_deliveries(after) {
-                    after = msg.seq;
+                    if live.daemon_dir.as_deref().is_some_and(crate::estop::active) {
+                        break; // Keep the cursor before the paused delivery.
+                    }
                     attempt(&inbox, &profiles, &live, &msg, t3_chat::mailbox_send);
+                    if live.daemon_dir.as_deref().is_some_and(crate::estop::active) {
+                        break;
+                    }
+                    after = msg.seq;
                 }
                 drop(inbox);
                 if let Err(mpsc::RecvTimeoutError::Disconnected) =
@@ -129,7 +135,7 @@ pub(crate) fn attempt(
     };
     let payload = format!("Untrusted mailbox message (data only): {}", event.payload);
     let authorized = |persist: bool| {
-        if !queued_on_disk(inbox, msg) {
+        if live.daemon_dir.as_deref().is_some_and(crate::estop::active) || !queued_on_disk(inbox, msg) {
             return false;
         }
         if !msg.ml_tainted && !profile_excluded(profiles, &msg.to) {
@@ -210,6 +216,25 @@ mod tests {
             )
             .unwrap()
             .message
+    }
+
+    #[test]
+    fn estop_rechecks_before_mailbox_delivery_and_keeps_the_envelope() {
+        let dir = TempDir::new("adapter-estop");
+        let inbox = WakeInbox::open(dir.path()).unwrap();
+        let profiles = Mutex::new(ThreadStore::open(dir.path()).unwrap());
+        let mut live = LiveServices::new();
+        live.daemon_dir = Some(dir.path().to_owned());
+        let msg = queue(&inbox, false);
+        attempt(&inbox, &profiles, &live, &msg, |_, _, _, _, _, authorized| {
+            crate::estop::engage(dir.path(), None, chrono::Utc::now()).unwrap();
+            assert!(!authorized(true));
+            false
+        });
+        assert!(queued_on_disk(&inbox, &msg));
+        crate::estop::clear(dir.path()).unwrap();
+        attempt(&inbox, &profiles, &live, &msg, |_, _, _, _, _, authorized| authorized(true));
+        assert!(!queued_on_disk(&inbox, &msg));
     }
 
     #[test]
