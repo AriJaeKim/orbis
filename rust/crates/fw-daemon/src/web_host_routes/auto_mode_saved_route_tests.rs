@@ -769,4 +769,26 @@ fn auto_prompt_enforces_ml_isolation_on_auto_saved_thread() {
     assert_eq!(resp.status, 503, "{}", parse_json_body(&resp));
     assert_eq!(parse_json_body(&resp)["error"]["code"], "no_eligible_provider");
     assert!(exec.recorded.lock().unwrap().is_empty());
+
+    // 3. Unpinned persisted ML message (no profile flag, no client history) also blocks Claude on Auto.
+    let msg_id = "auto-ml-unpinned-msg";
+    {
+        let st = cfg.prompt_threads.as_ref().unwrap().lock().unwrap();
+        st.create_thread(NewThread {
+            id: Some(msg_id.into()), title: "General".into(),
+            provider: "auto".into(), model: "auto".into(), project_id: None,
+        }, fixed_now()).unwrap();
+        st.append_message(msg_id, crate::threads::NewMessage {
+            id: None, role: "user".into(), content: "Fine-tune the Qwen LoRA weights in Colab".into(),
+            partial: false, finish_reason: None,
+        }, fixed_now()).unwrap();
+    }
+    let neutral_msg = json!({"thread_id": msg_id, "log_in_thread": true, "provider": "auto", "prompt": "Continue"});
+    let resp = route_with_web_host(
+        &http_post("/v1/prompt", neutral_msg.to_string().as_bytes(), ""),
+        &Snapshot { status: &status, providers: &claude_only }, &cfg, None, fixed_now(),
+    );
+    assert_eq!(resp.status, 503, "{}", parse_json_body(&resp));
+    assert_eq!(parse_json_body(&resp)["error"]["code"], "no_eligible_provider");
+    assert!(exec.recorded.lock().unwrap().is_empty());
 }

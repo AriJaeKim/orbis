@@ -281,7 +281,10 @@ pub(super) fn admit_thread<'a>(
                                 || thread
                                     .project_id
                                     .as_deref()
-                                    .is_some_and(crate::dispatch_eval::ml_isolation::marker);
+                                    .is_some_and(crate::dispatch_eval::ml_isolation::marker)
+                                || thread.messages.iter().any(|m| {
+                                    crate::dispatch_eval::ml_isolation::marker(&m.content)
+                                });
                         if thread_ml {
                             req.touches_ml = Some(true);
                         }

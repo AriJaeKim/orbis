@@ -147,7 +147,7 @@ impl ThreadStore {
         preferences.starred = patch.starred.unwrap_or(preferences.starred);
         preferences.archived = patch.archived.unwrap_or(preferences.archived);
         let previous_ceiling = if permission_ceiling.is_some() {
-            self.permission_ceiling_bytes(id)?
+            self.permission_ceiling_snapshot_bytes(id)?
         } else {
             None
         };
