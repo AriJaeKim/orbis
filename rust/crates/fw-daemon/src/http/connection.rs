@@ -270,6 +270,7 @@ impl LoopbackServer {
             head.tls_group = stream.group;
             head.secure_cookie |= secure;
             let estop_store = RouteServices {
+                wake_router: self.wake_router.as_ref(),
                 web_host: Some(&self.web_host),
                 live_services: self.live_services.as_ref(),
                 rag_policy: self.rag_policy.as_ref(),

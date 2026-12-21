@@ -7,6 +7,13 @@ def notes(wiring_status):
         ("rust/crates/fw-daemon/src/http/route_pipeline.rs", "res.estop_response("),
         ("rust/crates/fw-daemon/src/http/resource.rs", "estop::engage("),
         ("rust/crates/fw-daemon/src/http/resource.rs", "estop_changed"),
+        ("rust/crates/fw-daemon/src/http/resource.rs", "Self::DeviceAction(_) | Self::DeviceScreenshot(_) | Self::PreviewScreenshot"),
+        ("rust/crates/fw-daemon/src/http/resource.rs", "store.live_clarify"),
+        ("rust/crates/fw-daemon/src/rag_indexer.rs", "crate::estop::active"),
+        ("rust/crates/fw-daemon/src/rag_rebuild.rs", "crate::estop::active"),
+        ("rust/crates/fw-daemon/src/provider_eval.rs", "crate::estop::active"),
+        ("rust/crates/fw-daemon/src/provider_ingest/ingest.rs", "crate::estop::active"),
+        ("rust/crates/fw-hooks/src/auto_refill.rs", 'join("ESTOP")'),
         ("rust/crates/fw-daemon/src/http/peers.rs", "svc.check_estop()"),
         ("rust/crates/fw-daemon/src/http/server.rs", "sessions.check_estop()"),
         ("rust/crates/fw-daemon/src/x_watch/drain.rs", "Self::estopped("),
@@ -24,10 +31,12 @@ def notes(wiring_status):
         "`reason` to the ESTOP endpoint. GET reports the pause and DELETE resumes admission. "
         "The daemon checks `<state_dir>/ESTOP` before scheduled runs, prompts, dispatch, peer work, "
         "delegates, wake polls, verification, CI reruns, provider tests and scripts, local model starts, "
-        "Colab starts and Coach ticks. Feature requests, account-watch prompts and mailbox deliveries "
+        "Colab starts and Coach ticks. The pause also blocks live Clarify prompts, device actions, "
+        "device and preview screenshots, RAG syncs and rebuilds, provider ingestion and evaluation, "
+        "and refill advice. Feature requests, account-watch prompts and mailbox deliveries "
         "stay queued. T3 handoff resumes pause. API changes notify SSE subscribers to refresh status. "
         "Due hook timers record a refused attempt without starting a process. "
-        "Broken or unreadable state keeps admission paused. Running work, delivery "
+        "A missing state directory or unreadable state keeps admission paused. Running work, delivery "
         "feedback and status reads continue."
     )
     peer_status = wiring_status((

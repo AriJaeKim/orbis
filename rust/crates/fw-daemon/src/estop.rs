@@ -31,6 +31,8 @@ struct Sentinel {
 pub(crate) fn active(dir: &Path) -> bool {
     storage::verify_dir_no_reparse(dir)
         .and_then(|()| storage::regular_exists_no_follow(&dir.join(NAME)))
+        // NotFound on the leaf can also mean that the entire state directory vanished.
+        .map(|present| present || !dir.is_dir())
         .unwrap_or(true)
 }
 
@@ -145,6 +147,19 @@ impl HookTimerExecutor for HookExecutor {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn missing_or_renamed_directory_never_releases_estop() {
+        let tmp = storage::tests::TempDir::new("estop-rename");
+        let dir = tmp.path().join("daemon");
+        assert!(active(&dir));
+        fs::create_dir(&dir).unwrap();
+        assert!(!active(&dir));
+        engage(&dir, None, Utc::now()).unwrap();
+        fs::rename(&dir, tmp.path().join("paused")).unwrap();
+        let state = status(&dir);
+        assert!(state.active && state.corrupt);
+    }
 
     #[test]
     fn estop_only_absence_releases_admission() {

@@ -261,6 +261,7 @@ pub(super) enum Resource<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct EstopStore<'a> {
     dir: Option<&'a std::path::Path>,
+    live_clarify: bool,
     sessions: Option<&'a SessionService>,
     live: Option<&'a crate::live_routes::LiveServices>,
     web_host: Option<&'a WebHostConfig>,
@@ -271,6 +272,8 @@ impl<'a> RouteServices<'a> {
         let dir = rw.map(|r| r.daemon_dir.as_path())
             .or_else(|| self.web_host?.core_dir.as_deref())
             .or_else(|| self.live_services?.daemon_dir.as_deref())
+            .or_else(|| self.wake_router.map(|router| router.state_dir()))
+            .or_else(|| self.clarify_backend.and_then(|backend| backend.state_dir()))
             .or_else(|| self.rag_policy.map(RagPolicyStore::state_dir))
             .or_else(|| self.modular_choices.map(|s| s.state_dir()))
             .or_else(|| self.toggles.map(ToggleStore::state_dir))
@@ -285,6 +288,7 @@ impl<'a> RouteServices<'a> {
             .or_else(|| self.web_host?.task_routing_toggles.as_ref().map(ToggleStore::state_dir));
         EstopStore {
             dir,
+            live_clarify: self.clarify_backend.is_some(),
             sessions: self.sessions,
             live: self.live_services,
             web_host: self.web_host,
@@ -328,7 +332,8 @@ impl Resource<'_> {
         now: DateTime<Utc>,
     ) -> Option<Response> {
         use crate::estop;
-        let admission = head.method == "POST" && matches!(
+        let live_clarify = self == Self::Clarify && store.live_clarify;
+        let admission = head.method == "POST" && (live_clarify || matches!(
             self,
             Self::DispatchEvaluate | Self::Delegates | Self::WakePoll
                 | Self::ScheduleRun(_) | Self::HookTimerRun(_) | Self::WebPrompt
@@ -336,9 +341,11 @@ impl Resource<'_> {
                 | Self::CoachTick | Self::CustomScriptRun(_) | Self::ColabStart
                 | Self::AdHocThreads | Self::Transcribe | Self::ModelRefresh | Self::RegistryProbe
                 | Self::LocalLlmStart | Self::Verify | Self::CoreVerify
+                | Self::DeviceAction(_) | Self::DeviceScreenshot(_) | Self::PreviewScreenshot
+                | Self::RagSync | Self::RagRebuild
                 | Self::ProviderIngest | Self::ProviderEval
                 | Self::ProvidersScript | Self::ProvidersTest | Self::PrCiRerun(_)
-        );
+        ));
         if self != Self::Estop && !admission {
             return None;
         }
@@ -467,6 +474,25 @@ mod estop_tests {
         assert!(matches!(result, Err(crate::ad_hoc::AdHocError::ManagedPolicy(503, crate::estop::BLOCKED))));
         assert_eq!(store.active_workers(), 0);
         assert!(!store.store_path().exists());
+    }
+
+    #[test]
+    fn estop_standalone_wake_router_uses_its_own_directory() {
+        let state = crate::storage::tests::TempDir::new("wake-estop");
+        let dir = state.path();
+        let config = crate::wake_router::WakeConfig::from_config(&json!({"daemon_wake_router": {
+            "enabled": true, "channels": {"team": "channel.md"}, "subscribers": {"review": {}}
+        }}), dir).unwrap();
+        let router = crate::wake_router::WakeRouter::open(config, dir).unwrap();
+        let services = RouteServices { wake_router: router.as_ref(), ..Default::default() };
+        let store = services.estop_store(None);
+        let head = parse_head(b"POST /v1/wake/poll HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let poll = || Resource::WakePoll.estop_response(&head, store, None, Utc::now());
+        assert!(poll().is_none());
+        crate::estop::engage(dir, None, Utc::now()).unwrap();
+        assert_error(poll().unwrap(), 503, crate::estop::BLOCKED);
+        crate::estop::clear(dir).unwrap();
+        assert!(poll().is_none());
     }
 
     #[test]
@@ -602,6 +628,8 @@ mod estop_tests {
             "/v1/models/refresh", "/v1/models/probe", "/v1/models/registry/probe",
             "/v1/local-llm/start", "/v1/verify", "/v1/cores/verify",
             "/v1/providers/script", "/v1/providers/test", "/v1/prs/one/ci-rerun",
+            "/v1/devices/demo/action", "/v1/devices/demo/screenshot", "/v1/preview/screenshot",
+            "/v1/rag/sync", "/v1/rag/rebuild",
             "/v1/wake/poll", "/v1/schedules/nightly/run", "/v1/prompt",
             "/v1/integrations/t3/threads", "/v1/integrations/t3/threads/one/send",
         ];

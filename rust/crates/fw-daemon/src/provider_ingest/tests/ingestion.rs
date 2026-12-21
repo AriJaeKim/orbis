@@ -133,6 +133,11 @@ fn mock_transport_capability_and_speed_ingestion_respects_estop() {
         fixed_now(),
     );
     crate::estop::engage(&dir, None, fixed_now()).unwrap();
+    let direct = ingest_provider_models(
+        &store, serde_json::from_slice(&ingest_body).unwrap(), transport.as_ref(),
+        secrets.as_ref(), fixed_now(),
+    );
+    assert!(matches!(direct, Err(ProviderIngestError::EstopActive)));
     let blocked = ingest();
     assert_eq!(blocked.status, 503);
     let body: Value = serde_json::from_slice(&blocked.body).unwrap();

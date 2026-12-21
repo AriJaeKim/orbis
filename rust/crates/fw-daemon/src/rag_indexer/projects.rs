@@ -11,16 +11,14 @@ pub(crate) fn projects_changed(live: Option<&LiveServices>, policy: Option<&RagP
     let mut job = lock(&live.sync.0);
     if job.running {
         job.projects_pending = true;
-    } else if launch(
+    } else if let Err(reason) = launch(
         &mut job,
         &live.sync,
         path.to_owned(),
         live.fw_dir.clone(),
         store.clone(),
-    )
-    .is_err()
-    {
-        job.error = Some("worker_unavailable");
+    ) {
+        job.error = Some(reason);
     }
 }
 

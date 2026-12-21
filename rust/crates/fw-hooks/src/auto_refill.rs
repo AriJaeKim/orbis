@@ -154,7 +154,11 @@ fn advisory_at(skill_dir: &Path, now: u64) -> Option<Value> {
     policy.dynamic_scaling_enabled &= observation.summary["dynamic_scaling_enabled"] == true
         && read_json(skill_dir, &auto_policy_path, None)
             .is_some_and(|auto| auto["auto_adjust_capabilities"] == true);
-    render(&policy, observation)
+    // A cached observation can predate a pause. Never follow or parse the sentinel.
+    match std::fs::symlink_metadata(skill_dir.join(DAEMON_DIR).join("ESTOP")) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => render(&policy, observation),
+        _ => None,
+    }
 }
 
 // Only public labels belong in context. Reject paths, URLs, control characters
@@ -554,6 +558,16 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("build-42 → writers (local)"));
+
+        // A pause takes effect without waiting for the next publication.
+        let sentinel = daemon.join("ESTOP");
+        std::fs::write(&sentinel, []).unwrap();
+        assert!(advisory_at(&base, now).is_none());
+        std::fs::remove_file(&sentinel).unwrap();
+        assert!(advisory_at(&base, now).is_some());
+        std::fs::create_dir(&sentinel).unwrap();
+        assert!(advisory_at(&base, now).is_none());
+        std::fs::remove_dir(&sentinel).unwrap();
 
         // Rewriting the same sample later does not extend its observed_at lifetime past 60s.
         std::fs::write(&state_path, make_doc(Some(json!(sample_ts))).to_string()).unwrap();

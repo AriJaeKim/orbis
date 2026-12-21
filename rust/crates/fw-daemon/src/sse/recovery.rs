@@ -17,6 +17,7 @@ pub struct SseStatusRecovery {
     reading: Option<RecoveredStatus>,
     fetch_pending: bool,
     refetch_untimestamped: bool,
+    estop_unconfirmed: bool,
     pending_marker_at: Option<DateTime<FixedOffset>>,
 }
 
@@ -36,6 +37,18 @@ impl SseStatusRecovery {
         };
 
         if is_truncated_status(&snapshot) {
+            if snapshot["reason"] == "estop_changed" {
+                self.estop_unconfirmed = true;
+                if let Some(current) = &mut self.reading {
+                    current.stale = true;
+                    // A pause can be shown immediately. Only a full refetch can confirm release.
+                    if snapshot["estop"]["active"] == true {
+                        current.snapshot["estop"] = snapshot["estop"].clone();
+                    } else if current.snapshot["estop"]["active"] == false {
+                        current.snapshot.as_object_mut().unwrap().remove("estop");
+                    }
+                }
+            }
             if let Some(marker_at) = Self::parse_timestamp(&snapshot, updated_at.as_deref()) {
                 self.pending_marker_at = Some(
                     self.pending_marker_at
@@ -80,6 +93,11 @@ impl SseStatusRecovery {
 
         let failed = fetched.is_none();
         if let Some(reading) = fetched {
+            if self.estop_unconfirmed && !self.refetch_untimestamped
+                && reading.snapshot["estop"]["active"].is_boolean()
+            {
+                self.estop_unconfirmed = false;
+            }
             self.apply(reading);
         }
         let refetch = std::mem::take(&mut self.refetch_untimestamped);
@@ -89,7 +107,7 @@ impl SseStatusRecovery {
         }
         self.fetch_pending = refetch || self.pending_marker_at.is_some();
         if let Some(reading) = &mut self.reading {
-            reading.stale = failed || self.fetch_pending;
+            reading.stale = failed || self.fetch_pending || self.estop_unconfirmed;
         }
         self.fetch_pending.then_some("/v1/status")
     }
@@ -115,6 +133,9 @@ impl SseStatusRecovery {
     }
 
     fn apply(&mut self, mut reading: RecoveredStatus) {
+        if self.estop_unconfirmed && reading.snapshot["estop"]["active"] == false {
+            reading.snapshot.as_object_mut().unwrap().remove("estop");
+        }
         if let Some(current) = &mut self.reading {
             // The sentinel changes independently of telemetry ordering.
             if reading.updated_at < current.updated_at {
@@ -129,6 +150,7 @@ impl SseStatusRecovery {
                 reading.snapshot["estop"] = estop.take();
             }
         }
+        reading.stale |= self.estop_unconfirmed;
         self.reading = Some(reading);
     }
 }
@@ -179,6 +201,29 @@ mod status_recovery_tests {
         body["estop"] = json!({"active": active});
         response.body = serde_json::to_vec(&body).unwrap();
         response
+    }
+
+    #[test]
+    fn estop_failed_fetch_never_revives_a_previous_release() {
+        for marker in [estop_marker(), inline(json!({
+            "truncated": true, "reason": "estop_changed", "estop": {"active": true}
+        }))] {
+            let mut recovery = SseStatusRecovery::default();
+            recovery.on_event(estop_marker());
+            recovery.finish_fetch(Some(&estop_response(false)));
+            assert_eq!(recovery.reading().unwrap().snapshot["estop"]["active"], false);
+            recovery.on_event(marker);
+            recovery.finish_fetch(None);
+            recovery.on_event(inline(status(SECOND, 22)));
+            let latest = recovery.reading().unwrap();
+            assert!(latest.stale);
+            assert_ne!(latest.snapshot["estop"]["active"], false);
+            assert_eq!(latest.snapshot["weekly_pct"], 22);
+            recovery.on_event(estop_marker());
+            recovery.finish_fetch(Some(&estop_response(true)));
+            assert!(!recovery.reading().unwrap().stale);
+            assert_eq!(recovery.reading().unwrap().snapshot["estop"]["active"], true);
+        }
     }
 
     #[test]

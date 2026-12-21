@@ -398,6 +398,7 @@ pub fn parse_last_event_id(raw: Option<&str>) -> Option<LastEventId> {
     Some(LastEventId { epoch: None, seq })
 }
 
+#[cfg(debug_assertions)]
 fn exceeds_payload_limit(event: &impl Serialize, limit: usize) -> bool {
     let mut counter = BoundedByteCounter { written: 0, limit };
     serde_json::to_writer(&mut counter, event).is_err()

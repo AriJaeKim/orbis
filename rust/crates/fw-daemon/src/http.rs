@@ -8640,8 +8640,7 @@ mod tests {
             "enabled": true, "channels": {"team": "channel.md"}, "subscribers": {"review": {}}
         }}), &dir).unwrap();
         let router = crate::wake_router::WakeRouter::open(config, &dir).unwrap();
-        let server = LoopbackServer::bind(0, Some(bearer())).unwrap().with_wake_router(router)
-            .with_toggle_store(ToggleStore::new(&dir));
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap().with_wake_router(router);
         let hdr = schedule_auth();
         let (status, _) = schedule_socket_exchange(&server, &post("/v1/wake/poll", &hdr, b""));
         assert_eq!(status, 202);
@@ -9650,7 +9649,10 @@ mod tests {
             &hdr,
             &json!({"action": "shell_exec", "text": "rm -rf /"}),
         );
-        let bad_action_resp = route_with_auth(&bad_action, &snap, Some(&tok));
+        let state = crate::storage::tests::TempDir::new("device-action");
+        let bad_action_resp = route_with_toggles(
+            &bad_action, &snap, Some(&ToggleStore::new(state.path())), Some(&tok), now,
+        );
         assert_eq!(bad_action_resp.status, 400);
     }
 

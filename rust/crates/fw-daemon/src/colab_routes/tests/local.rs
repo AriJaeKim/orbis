@@ -385,7 +385,9 @@ fn local_colab_controller_scans_profiles_and_persists_toggles_atomically() {
 fn local_colab_controller_start_stop_enforces_cu_cap_and_allowlisted_commands() {
     let root = crate::storage::tests::temp_root("fw-local-colab-exec");
     let fw_dir = root.join("fw");
-    let toggles_path = fw_dir.join("personal-live").join("toggles.json");
+    let state_dir = fw_dir.join("personal-live");
+    fs::create_dir_all(&state_dir).unwrap();
+    let toggles_path = state_dir.join("toggles.json");
     let h100_dir = fw_dir.join("qwen4-abliterated-colab-h100-warm");
     fs::create_dir_all(&h100_dir).unwrap();
     fs::write(fw_dir.join("colab_balance.json"), br#"{"balance_cu":2974}"#).unwrap();
