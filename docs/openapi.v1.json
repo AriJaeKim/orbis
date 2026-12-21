@@ -7440,8 +7440,14 @@
           "id": {
             "type": "string"
           },
+          "model": {
+            "type": "string"
+          },
           "pinned": {
             "type": "boolean"
+          },
+          "provider": {
+            "type": "string"
           },
           "settled": {
             "type": "boolean"
@@ -7454,6 +7460,8 @@
           }
         },
         "required": [
+          "provider",
+          "model",
           "id",
           "title",
           "pinned",
@@ -7604,9 +7612,21 @@
               "null"
             ]
           },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pinned": {
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": [
+              "string",
               "null"
             ]
           },

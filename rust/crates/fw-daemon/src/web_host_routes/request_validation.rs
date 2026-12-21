@@ -96,7 +96,7 @@ pub(super) fn valid_effort(effort: &str) -> bool {
     matches!(effort, "auto" | "low" | "medium" | "high" | "xhigh" | "max")
 }
 
-pub(super) fn infer_provider_from_model(model: &str) -> Option<&'static str> {
+pub(crate) fn infer_provider_from_model(model: &str) -> Option<&'static str> {
     let lower = model.trim().to_ascii_lowercase();
     if lower.starts_with("qwen") {
         if lower.contains("iq2") || lower.contains("colab") {

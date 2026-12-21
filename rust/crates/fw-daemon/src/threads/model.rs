@@ -213,10 +213,12 @@ impl ThreadRecord {
     }
 }
 
-/// Changes to a thread's display and organization metadata.
+/// Changes to a thread's routing, display and organization metadata.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadPatch {
+    pub provider: Option<String>,
+    pub model: Option<String>,
     pub title: Option<String>,
     pub pinned: Option<bool>,
     pub settled: Option<bool>,
@@ -227,6 +229,10 @@ pub struct ThreadPatch {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ThreadPreferences {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) model: Option<String>,
     pub(super) title: Option<String>,
     pub(super) pinned: bool,
     pub(super) starred: bool,

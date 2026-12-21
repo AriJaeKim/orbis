@@ -28,7 +28,7 @@ pub(crate) fn account_watch_payload_has_ml(payload: &serde_json::Value) -> bool 
         .any(crate::dispatch_eval::ml_isolation::marker)
 }
 
-pub(super) fn wake_is_ml_tainted(wake: &crate::wake_inbox::InboxEvent) -> bool {
+pub(crate) fn wake_is_ml_tainted(wake: &crate::wake_inbox::InboxEvent) -> bool {
     (wake.kind == crate::wake_inbox::KIND_MAILBOX_MESSAGE && wake.payload["ml_tainted"] == true)
         || (wake.kind == crate::wake_inbox::KIND_ACCOUNT_WATCH_ITEM
             && account_watch_payload_has_ml(&wake.payload))

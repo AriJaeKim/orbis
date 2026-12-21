@@ -594,6 +594,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/ui_theme_sync.js"),
     ),
     (
+        "thread_main_model.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/thread_main_model.js"),
+    ),
+    (
         "context_lifecycle_panel.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/context_lifecycle_panel.js"),

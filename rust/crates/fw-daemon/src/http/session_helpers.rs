@@ -9,6 +9,7 @@ pub(super) fn map_service_error(err: ServiceError) -> Response {
         }
         ServiceError::InvalidInput(_) => error(400, "invalid_request"),
         ServiceError::NotFound(_) => error(404, "not_found"),
+        ServiceError::Conflict(code) if code == "claude_ml_context_excluded" => error(409, &code),
         ServiceError::Conflict(_) => error(409, "conflict"),
         ServiceError::RunnerUnconfigured => error(501, "runner_unconfigured"),
         ServiceError::ManagedProviderDenied => error(403, crate::managed::DENIED),

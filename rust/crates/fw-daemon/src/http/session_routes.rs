@@ -337,6 +337,8 @@ pub(super) fn respond_session(
                             "thread": {
                                 "id": thread.id,
                                 "title": thread.title,
+                                "provider": thread.provider,
+                                "model": thread.model,
                                 "pinned": thread.pinned,
                                 "settled": thread.settled,
                                 "starred": thread.starred,

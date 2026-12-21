@@ -674,9 +674,41 @@ impl ThreadStore {
         let (mut thread, _) = self.read_thread_record(id, &path)?;
         let mut preferences = self.read_preferences(id)?;
         if patch.title.is_none() && patch.pinned.is_none() && patch.starred.is_none() && patch.archived.is_none()
-            && patch.settled.is_none()
+            && patch.settled.is_none() && patch.provider.is_none() && patch.model.is_none()
         {
             return Err(StoreError::InvalidInput("at least one thread field is required".into()));
+        }
+        if patch.provider.is_some() || patch.model.is_some() {
+            let raw = patch.provider.as_deref().unwrap_or(&thread.provider);
+            let provider = if raw.trim().eq_ignore_ascii_case("anthropic") {
+                "claude".to_owned()
+            } else {
+                validate_thread_provider_name(raw)?
+            };
+            let model = patch.model.as_ref().unwrap_or(&thread.model);
+            validate_model(model)?;
+            let family = crate::web_host_routes::infer_provider_from_model(model);
+            if family.map(|p| if p == "gemini" { "agy" } else { p }) != Some(provider.as_str()) {
+                return Err(StoreError::InvalidInput("provider/model mismatch".into()));
+            }
+            if provider == "claude" {
+                use crate::dispatch_eval::ml_isolation::marker;
+                let excluded = super::ThreadKey::parse(id)
+                    .ok().and_then(|key| self.thread_profile(&key).ok())
+                    .is_none_or(|p| p.bindings.ml_claude_excluded == Some(true))
+                    || marker(&thread.title) || patch.title.as_deref().is_some_and(marker)
+                    || self.load_thread_state(id, &path).map_or(true, |(full, _)|
+                        full.messages.iter().any(|m| marker(&m.content)))
+                    || crate::wake_inbox::WakeInbox::pending_ml_for_thread(self.state_dir(), id)
+                        .unwrap_or(true);
+                if excluded {
+                    return Err(StoreError::AlreadyExists("claude_ml_context_excluded".into()));
+                }
+            }
+            thread.model = model.clone();
+            thread.provider = provider;
+            preferences.provider = Some(thread.provider.clone());
+            preferences.model = Some(thread.model.clone());
         }
         if let Some(title) = patch.title {
             thread.title = validate_title(&title)?;

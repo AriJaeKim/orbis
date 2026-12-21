@@ -21683,6 +21683,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="/assets/x_watch_panel.js"></script>
 <script src="/assets/turn_events_panel.js"></script>
 <script src="/assets/context_lifecycle_panel.js"></script>
+<script src="/assets/thread_main_model.js"></script>
 <script src="/assets/thread_mailbox_panel.js"></script>
 <script id="fwReviewProcessScript" src="/assets/review_process_ui.js"></script>
 <script id="fwMcpServersScript" src="/assets/mcp_servers_panel.js"></script>
@@ -70230,6 +70231,7 @@ function fwRecentWork(host, work) {
       if (!current()) return;
       if (cursor && data === null) return loadMainHistory(stream);
       const thread = data.thread || data;
+      window.fwThreadMainModel?.show(thread);
       const page = data.messages ?? thread.messages;
       const id = thread.id ?? thread.thread_id;
       if (!Array.isArray(page) || (id != null && id !== MAIN_CONSOLE_ID)) throw new Error("Invalid history");
@@ -70930,6 +70932,7 @@ function fwRecentWork(host, work) {
       const thread = data.thread || data;
       const serverMsgs = Array.isArray(data.messages) ? data.messages : (Array.isArray(thread.messages) ? thread.messages : []);
       window.chatContext?.refresh(thread);
+      window.fwThreadMainModel?.show(thread);
       const cachedMsgs = localThreadsCache.get(String(tid)) || [];
       let msgs;
       if (cursor && Array.isArray(opts?.prependTo)) {
