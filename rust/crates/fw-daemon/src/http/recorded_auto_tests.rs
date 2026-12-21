@@ -641,15 +641,12 @@ fn auto_delegate_browser_neutral_clear_preserves_verified_handoff_for_claude_onl
 
 struct StaticOkReply(&'static str);
 impl crate::web_host_routes::PromptExecutor for StaticOkReply {
-    fn execute(
-        &self,
-        req: &crate::web_host_routes::ResolvedPromptRequest,
-    ) -> Result<crate::web_host_routes::PromptExecutionOutput, crate::web_host_routes::PromptError> {
+    fn execute(&self, req: &crate::web_host_routes::ResolvedPromptRequest)
+        -> Result<crate::web_host_routes::PromptExecutionOutput, crate::web_host_routes::PromptError>
+    {
         Ok(crate::web_host_routes::PromptExecutionOutput {
-            reply: self.0.into(),
-            provider: req.provider.clone(),
-            model: req.model.clone().unwrap_or_default(),
-            latency_ms: Some(1),
+            reply: self.0.into(), provider: req.provider.clone(),
+            model: req.model.clone().unwrap_or_default(), latency_ms: Some(1),
         })
     }
 }
@@ -708,10 +705,9 @@ fn explicit_claude_rejects_truncated_browser_snapshot_with_tail_ml_marker() {
 fn ml_tainted_cleared_snapshot_drains_pre_clear_turns_for_eligible_provider() {
     struct CaptureExec(std::sync::Mutex<Vec<crate::web_host_routes::ResolvedPromptRequest>>);
     impl crate::web_host_routes::PromptExecutor for CaptureExec {
-        fn execute(
-            &self,
-            req: &crate::web_host_routes::ResolvedPromptRequest,
-        ) -> Result<crate::web_host_routes::PromptExecutionOutput, crate::web_host_routes::PromptError> {
+        fn execute(&self, req: &crate::web_host_routes::ResolvedPromptRequest)
+            -> Result<crate::web_host_routes::PromptExecutionOutput, crate::web_host_routes::PromptError>
+        {
             self.0.lock().unwrap().push(req.clone());
             Ok(crate::web_host_routes::PromptExecutionOutput {
                 reply: "ok".into(), provider: req.provider.clone(),
@@ -732,8 +728,7 @@ fn ml_tainted_cleared_snapshot_drains_pre_clear_turns_for_eligible_provider() {
             id: None, role: "user".into(), content: "PRE-CLEAR SECRET TURN".into(),
             partial: false, finish_reason: None,
         }, at(NOW)).unwrap();
-        let before = st.get_thread(id).unwrap();
-        let plan = before.plan_clear("Fine-tune Qwen LoRA weights in Colab", at(NOW)).unwrap();
+        let plan = st.get_thread(id).unwrap().plan_clear("Fine-tune Qwen LoRA weights in Colab", at(NOW)).unwrap();
         st.commit_auto_clear(plan).unwrap();
         st.get_thread(id).unwrap().verified_history().unwrap().0[0].content.clone()
     };
@@ -764,35 +759,41 @@ fn ml_tainted_cleared_snapshot_drains_pre_clear_turns_for_eligible_provider() {
 #[test]
 fn auto_project_selection_respects_worker_cap_for_members_and_leads() {
     let (root, svc, _stub) = session_harness();
-    std::fs::write(
-        root.join("projects.json"),
-        r#"[{"id":"codex-only","providers":["codex"],"lead_thread_id":"lead-capped","target":{"provider":"codex"}}]"#,
-    ).unwrap();
+    std::fs::write(root.join("projects.json"), concat!(
+        r#"[{"id":"codex-only","providers":["codex"],"orchestrator_thread_id":"lead-capped","target":{"provider":"codex"}},"#,
+        r#"{"id":"claude-legacy","providers":["claude"]}]"#,
+    )).unwrap();
     let handle = svc.thread_store();
     {
         let st = handle.lock().unwrap();
-        for tid in ["member-capped", "lead-capped"] {
+        for (tid, prov, proj) in [
+            ("member-capped", "agy", "codex-only"),
+            ("lead-capped", "codex", "codex-only"),
+            ("legacy-claude", "auto", "claude-legacy"),
+        ] {
             st.create_thread(crate::threads::NewThread {
                 id: Some(tid.into()), title: "Capped".into(),
-                provider: "codex".into(), model: "gpt-6.3-astra".into(),
-                project_id: Some("codex-only".into()),
+                provider: prov.into(), model: "auto".into(), project_id: Some(proj.into()),
             }, at(NOW)).unwrap();
         }
     }
     let web = WebHostConfig::new()
         .with_prompt_threads(handle)
         .with_prompt_executor(Arc::new(StaticOkReply("ok")));
-    let providers = json!({"codex": {"enabled": true}});
-    let status = dispatch_status(10., 90., 10.);
-    let snap = Snapshot { status: &status, providers: &providers };
+    let providers = json!({"codex": {"enabled": true}, "gemini": {"enabled": true}, "claude": {"enabled": true}});
+    let send = |tid: &str, status: &Value| route_full(
+        &post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), json!({
+            "provider": "auto", "thread_id": tid, "log_in_thread": true, "prompt": "Continue"
+        }).to_string().as_bytes()),
+        &Snapshot { status, providers: &providers },
+        RouteServices { sessions: Some(&svc), web_host: Some(&web), ..Default::default() },
+        Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
+    );
+    let capped = dispatch_status(10., 90., 10.);
     for tid in ["member-capped", "lead-capped"] {
-        let resp = route_full(
-            &post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), json!({
-                "provider": "auto", "thread_id": tid, "log_in_thread": true, "prompt": "Continue"
-            }).to_string().as_bytes()),
-            &snap, RouteServices { sessions: Some(&svc), web_host: Some(&web), ..Default::default() },
-            Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
-        );
-        assert_eq!(resp.status, 503, "{tid}: {}", body(&resp));
+        assert_eq!(send(tid, &capped).status, 503, "{tid} at 90%");
+        assert_eq!(send(tid, &json!({})).status, 503, "{tid} missing meters");
+        assert_eq!(send(tid, &json!({"demo": true})).status, 503, "{tid} demo meters");
     }
+    assert_eq!(send("legacy-claude", &json!({"session_pct": 90, "weekly_pct": 30})).status, 503);
 }

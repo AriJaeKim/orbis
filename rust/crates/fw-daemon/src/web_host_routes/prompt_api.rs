@@ -113,6 +113,11 @@ pub(super) fn respond_api_prompt_inner<'a>(
     // Snapshot just the submitted field before thread history, attachments or retrieval.
     let submitted = config.filter(|c|c.authenticated_user && !c.scheduled_turn && !c.demo_mode && recovery.is_none())
         .map(|_|req.prompt.clone());
+    let requested_auto = req
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(|p| p.is_empty() || p.eq_ignore_ascii_case("auto"));
     let admission = match prompt_thread_admission::admit_thread(
         &mut req, thread_id.as_deref(), snap, services, recovery, managed.as_ref(),
     ) {
@@ -164,9 +169,8 @@ pub(super) fn respond_api_prompt_inner<'a>(
                 && (orchestrator || !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), id))
                 && (!config.is_some_and(|cfg| cfg.schedule_auto)
                     || schedule_runner::admission::scheduled_allowed(id, managed.as_ref()))
-                && (!(is_auto || admission.route_overridden)
+                && (!(requested_auto && recording.is_none())
                     || orchestrator
-                    || !snap.status["meters"].is_object()
                     || !crate::dispatch_eval::worker_capped(snap.status, snap.providers, id, now))
                 && schedule_runner::admission::project_available(snap, id, orchestrator, now)
         })
