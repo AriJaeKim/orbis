@@ -113,12 +113,13 @@ class ArchitectureMapTests(unittest.TestCase):
             ("GET", "/v1/review-process/receipts/{id}"),
             ("DELETE", "/v1/review-process/profiles/{id}"), ("POST", "/v1/cores/{id}/duplicate"),
             ("GET", "/v1/schedules/{id}/runs/{run}/artifact"), ("POST", "/v1/threads/import-handoff"),
-            ("POST", "/v1/integrations/t3/threads/{id}/send"), ("GET", "/api/thread"),
+            ("POST", "/v1/integrations/t3/threads/{id}/send"),
         }
         contract = json.loads(atlas.read(ROOT / "docs/openapi.v1.json"))["paths"]
         expected.update((verb.upper(), path) for path, verbs in contract.items() for verb in verbs)
         self.assertFalse(expected - ops, sorted(expected - ops))
         self.assertNotIn(("GET", "/v1/cores/{id}"), ops)
+        self.assertFalse(any(p.startswith("/api/") for _, p in ops))
         self.assertFalse(any(m == "HEAD" or p.endswith("/") for m, p in ops))
         groups = atlas.route_groups(ops)
         counts = f"{len(groups)} API families / {sum(map(len, groups.values()))} paths / {len(ops)} operations"

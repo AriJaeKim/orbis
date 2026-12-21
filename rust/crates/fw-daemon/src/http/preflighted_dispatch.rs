@@ -386,7 +386,6 @@ pub(super) fn respond_preflighted(
             | Resource::ThreadBookmark(_)
             | Resource::ThreadLifecycle(_)
             | Resource::ThreadRestore(_)
-            | Resource::LegacyThreadDetail
             | Resource::ThreadMessages(_)
             | Resource::ThreadHandoff(_)
             | Resource::ImportHandoff

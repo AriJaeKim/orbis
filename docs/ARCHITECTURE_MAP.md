@@ -39,7 +39,7 @@ Line counts include inline tests.
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 24 | `lib.rs (1141)`, `main.rs (15)`, `doctor.rs (2047)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
 | fw-contract | `lib fw_contract` | 19 | `lib.rs (296)`, `work.rs (635)`, `thread_api.rs (634)`, `delegation_contract.rs (545)` |
 | fw-core | `lib fw_core` | 63 | `lib.rs (58)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (1933)` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 862 | `lib.rs (173)`, `main.rs (450)`, `web_host_routes.rs (10358)`, `http.rs (9984)`, `sse.rs (3001)` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 862 | `lib.rs (173)`, `main.rs (450)`, `web_host_routes.rs (10354)`, `http.rs (9949)`, `sse.rs (3001)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 30 | `lib.rs (29)`, `main.rs (96)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2231)`, `core_compat/storage.rs (1599)` |
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 63 | `lib.rs (47)`, `main.rs (293)`, `tools/team_gate.rs (1798)`, `tools/delegate_tools.rs (1544)`, `tools/usage_history.rs (1434)` |
 | fw-meters | `lib fw_meters` | 19 | `lib.rs (36)`, `process.rs (821)`, `ledger.rs (767)`, `meter.rs (647)` |
@@ -51,23 +51,16 @@ The table follows `http/resource_lookup.rs`, `http/method_policy.rs`, browser au
 desktop, experiment, model drift, review profile and custom core handlers. It covers
 the /v1 and /api namespaces, including aliases. Braces mark dynamic segments.
 The typed OpenAPI contract covers a subset of these operations.
-Webhook URL redaction in `webhook_triggers.rs` recognizes /api/hooks/, /v1/hooks/.
+Webhook URL redaction in `webhook_triggers.rs` recognizes /v1/hooks/.
 These formats are listed separately from HTTP dispatch.
 Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` uses server-sent events (SSE). WebSocket references in the web host
 concern upstream connections.
 
-**69 API families / 262 paths / 338 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**66 API families / 255 paths / 331 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
-| /api/(root) | `/api/thread` | GET |
-| /api/(root) | `/api/thread-output` | GET |
-| /api/hooks | `/api/hooks/toggle` | POST |
-| /api/local-llm | `/api/local-llm/config` | PUT |
-| /api/local-llm | `/api/local-llm/start` | POST |
-| /api/local-llm | `/api/local-llm/status` | GET |
-| /api/local-llm | `/api/local-llm/stop` | POST |
 | /v1/(root) | `/v1/adhoc` | GET, POST |
 | /v1/(root) | `/v1/agent-rules` | GET, PUT |
 | /v1/(root) | `/v1/approvals` | GET |

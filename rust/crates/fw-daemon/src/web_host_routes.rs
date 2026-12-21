@@ -131,11 +131,9 @@ pub const API_HOOKS_REPAIR_PATH: &str = "/v1/hooks/repair";
 pub(crate) const MAX_HOOKS_EDIT_BODY_BYTES: usize = 64 * 1024;
 /// Canonical v1 route path for Safety tab hook module toggles.
 pub const V1_HOOK_MODULES_TOGGLE_PATH: &str = "/v1/hook-modules/toggle";
-/// Legacy Stage-1 route path for Safety tab hook module toggles.
-pub const API_HOOKS_TOGGLE_PATH: &str = "/api/hooks/toggle";
 /// File name inside `<daemon_dir>` where Safety tab hook toggles are persisted.
 pub const HOOKS_TOGGLES_FILE_NAME: &str = "hooks_toggles.json";
-/// Upper bound on `POST /api/hooks/toggle` request bodies (4 KiB).
+/// Upper bound on `POST /v1/hook-modules/toggle` request bodies (4 KiB).
 pub const MAX_HOOKS_TOGGLE_BODY_BYTES: usize = 4 * 1024;
 /// Upper bound on persisted `hooks_toggles.json` file size (64 KiB).
 pub const MAX_HOOKS_TOGGLES_FILE_BYTES: usize = 64 * 1024;
@@ -152,8 +150,6 @@ pub const V1_TURNS_SETTLEMENT_PATH: &str = "/v1/turns/settlement";
 pub const V1_PROMPT_STEER_PATH: &str = "/v1/prompt/steer";
 /// Canonical v1 route path for bounded redacted thread output reads.
 pub const V1_THREAD_OUTPUT_PATH: &str = "/v1/thread-output";
-/// Legacy route path for bounded redacted thread output reads.
-pub const API_THREAD_OUTPUT_PATH: &str = "/api/thread-output";
 
 /// Maximum trace events retained per `prompt_id` in the in-memory ring buffer.
 pub const MAX_PROMPT_TRACE_EVENTS_PER_PROMPT: usize = 128;
@@ -2295,7 +2291,7 @@ pub(crate) mod tests {
 
         // Valid thread ID with alphanumeric, `:`, `_`, `-`, `.` succeeds.
         let resp = route_with_web_host(
-            &http_get("/api/thread-output?id=mcp:launch:abc_123-v1.0", ""),
+            &http_get("/v1/thread-output?id=mcp:launch:abc_123-v1.0", ""),
             &snap,
             &cfg,
             None,
@@ -2311,16 +2307,16 @@ pub(crate) mod tests {
 
         // Invalid / traversal / control-char IDs are rejected with 400.
         for bad_target in [
-            "/api/thread-output",
-            "/api/thread-output?id=",
-            "/api/thread-output?id=..",
-            "/api/thread-output?id=../secret",
-            "/api/thread-output?id=foo..bar",
-            "/api/thread-output?id=foo/bar",
-            "/api/thread-output?id=foo\\bar",
-            "/api/thread-output?id=%2e%2e",
-            "/api/thread-output?id=abc%00def",
-            "/api/thread-output?other=abc",
+            "/v1/thread-output",
+            "/v1/thread-output?id=",
+            "/v1/thread-output?id=..",
+            "/v1/thread-output?id=../secret",
+            "/v1/thread-output?id=foo..bar",
+            "/v1/thread-output?id=foo/bar",
+            "/v1/thread-output?id=foo\\bar",
+            "/v1/thread-output?id=%2e%2e",
+            "/v1/thread-output?id=abc%00def",
+            "/v1/thread-output?other=abc",
         ] {
             let resp = route_with_web_host(
                 &http_get(bad_target, ""),
@@ -2344,7 +2340,7 @@ pub(crate) mod tests {
         let cfg_missing =
             WebHostConfig::new().with_thread_output_reader(Arc::new(StubThreadReader::empty_not_found()));
         let resp = route_with_web_host(
-            &http_get("/api/thread-output?id=valid_id-1", ""),
+            &http_get("/v1/thread-output?id=valid_id-1", ""),
             &snap,
             &cfg_missing,
             None,
@@ -2433,11 +2429,11 @@ pub(crate) mod tests {
         let raw_huge = send_loopback_request(&server, &snap, &huge_headers);
         assert!(raw_huge.starts_with("HTTP/1.1 413 Content Too Large\r\n"));
 
-        // 5. GET /api/thread-output valid & traversal over TCP
+        // 5. GET /v1/thread-output valid & traversal over TCP
         let raw_thread_ok = send_loopback_request(
             &server,
             &snap,
-            &http_get("/api/thread-output?id=thread:01_ok.txt", &auth_hdr),
+            &http_get("/v1/thread-output?id=thread:01_ok.txt", &auth_hdr),
         );
         assert!(raw_thread_ok.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(raw_thread_ok.contains("\"thread_id\":\"thread:01_ok.txt\""));
@@ -2445,7 +2441,7 @@ pub(crate) mod tests {
         let raw_thread_bad = send_loopback_request(
             &server,
             &snap,
-            &http_get("/api/thread-output?id=../escape", &auth_hdr),
+            &http_get("/v1/thread-output?id=../escape", &auth_hdr),
         );
         assert!(raw_thread_bad.starts_with("HTTP/1.1 400 Bad Request\r\n"));
 
@@ -3708,7 +3704,7 @@ pub(crate) mod tests {
             &server,
             &snap,
             &http_post(
-                API_HOOKS_TOGGLE_PATH,
+                V1_HOOK_MODULES_TOGGLE_PATH,
                 br#"{"hook":"guard_paths","enabled":false}"#,
                 "",
             ),
@@ -3719,7 +3715,7 @@ pub(crate) mod tests {
         let services = crate::live_routes::LiveServices::new().with_daemon_dir(&dir);
         let no_token_resp = crate::http::route_with_live_services(
             &http_post(
-                API_HOOKS_TOGGLE_PATH,
+                V1_HOOK_MODULES_TOGGLE_PATH,
                 br#"{"hook":"guard_paths","enabled":true}"#,
                 "",
             ),
@@ -3744,7 +3740,7 @@ pub(crate) mod tests {
             let resp = send_loopback_request(
                 &server,
                 &snap,
-                &http_post(API_HOOKS_TOGGLE_PATH, &bad_body, &auth_hdr),
+                &http_post(V1_HOOK_MODULES_TOGGLE_PATH, &bad_body, &auth_hdr),
             );
             assert!(
                 resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
@@ -3759,7 +3755,7 @@ pub(crate) mod tests {
             &server,
             &snap,
             &http_post(
-                API_HOOKS_TOGGLE_PATH,
+                V1_HOOK_MODULES_TOGGLE_PATH,
                 br#"{"hook":"guard_paths","enabled":true}"#,
                 &auth_hdr,
             ),
@@ -3773,7 +3769,7 @@ pub(crate) mod tests {
             &server,
             &snap,
             &http_post(
-                API_HOOKS_TOGGLE_PATH,
+                V1_HOOK_MODULES_TOGGLE_PATH,
                 br#"{"key":"guard_commands","enabled":false}"#,
                 &auth_hdr,
             ),
@@ -3800,7 +3796,7 @@ pub(crate) mod tests {
             &server,
             &snap,
             &http_post(
-                API_HOOKS_TOGGLE_PATH,
+                V1_HOOK_MODULES_TOGGLE_PATH,
                 br#"{"hook":"guard_commands","enabled":true}"#,
                 &auth_hdr,
             ),
@@ -4065,7 +4061,7 @@ pub(crate) mod tests {
         let raw_hooks_toggle = send_loopback_request(
             &server,
             &snap,
-            &http_post(API_HOOKS_TOGGLE_PATH, hooks_toggle_body, &cookie_hdr),
+            &http_post(V1_HOOK_MODULES_TOGGLE_PATH, hooks_toggle_body, &cookie_hdr),
         );
         assert!(
             raw_hooks_toggle.starts_with("HTTP/1.1 200 OK\r\n"),
@@ -4141,8 +4137,8 @@ pub(crate) mod tests {
                 "POST /v1/toggles",
             ),
             (
-                http_post(API_HOOKS_TOGGLE_PATH, hooks_toggle_body, &cookie_hdr),
-                "POST /api/hooks/toggle",
+                http_post(V1_HOOK_MODULES_TOGGLE_PATH, hooks_toggle_body, &cookie_hdr),
+                "POST /v1/hook-modules/toggle",
             ),
             (
                 http_post(V1_PROMPT_PATH, &orch_chat_body, &cookie_hdr),

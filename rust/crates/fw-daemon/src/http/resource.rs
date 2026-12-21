@@ -209,7 +209,6 @@ pub(super) enum Resource<'a> {
     ProviderEval,
     ProviderOutcome,
     ModelDrift(crate::model_drift::routes::DriftRoute),
-    LegacyThreadDetail,
     ExportConfigsMd,
     ExportInfo,
     ImportService,

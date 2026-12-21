@@ -345,7 +345,7 @@ impl LoopbackServer {
         self.harness = Some(harness);
         self
     }
-    /// Configure the Stage-1 web host routes (`/`, `/healthz`, `/v1/prompt`, `/api/thread-output`).
+    /// Configure the Stage-1 web host routes (`/`, `/healthz`, `/v1/prompt`, `/v1/thread-output`).
     pub fn with_web_host(mut self, mut web_host: WebHostConfig) -> Self {
         web_host.t3_quota = self.t3_quota.clone();
         self.web_host = web_host;
@@ -378,7 +378,7 @@ impl LoopbackServer {
         self.web_host.uploads_dir = Some(path);
         self
     }
-    /// Set the injectable [`ThreadOutputReader`] backing `GET /api/thread-output`.
+    /// Set the injectable [`ThreadOutputReader`] backing `GET /v1/thread-output`.
     pub fn with_thread_output_reader(mut self, reader: Arc<dyn ThreadOutputReader>) -> Self {
         self.web_host.thread_output_reader = Some(reader);
         self

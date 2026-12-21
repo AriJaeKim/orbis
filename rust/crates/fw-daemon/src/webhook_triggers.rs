@@ -25,7 +25,6 @@ const FRAME_ID_BYTES: usize = 8;
 /// Hex digits in the `/v1/hooks/<id>` segment of a webhook URL.
 const HOOK_ID_HEX_LEN: usize = 16;
 const V1_HOOKS_PREFIX: &str = "/v1/hooks/";
-const API_HOOKS_PREFIX: &str = "/api/hooks/";
 
 /// Default replay window: seven days, as upstream.
 pub const DEFAULT_DEDUPE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
@@ -823,8 +822,6 @@ fn webhook_url_head_len(text: &str) -> Option<usize> {
             return None;
         }
         id_end + 1
-    } else if text.starts_with(API_HOOKS_PREFIX) {
-        API_HOOKS_PREFIX.len()
     } else {
         return None;
     };
@@ -879,7 +876,7 @@ mod tests {
     fn request(headers: &[(&str, &str)], body: &str) -> WebhookRequest {
         WebhookRequest {
             method: "POST".into(),
-            path: "/api/hooks/task-1".into(),
+            path: "/v1/hooks/0123456789012345/task-1".into(),
             query: "source=github".into(),
             headers: headers
                 .iter()
@@ -1404,25 +1401,26 @@ mod tests {
     fn webhook_url_tokens_are_withheld() {
         let id = "0123456789abcdef";
         let text = format!(
-            "see https://h.example/v1/hooks/{id}/task-1/AbC_-9z and http://x/api/hooks/task-2/tok123 done; /api/hooks/t/ is bare"
+            "see https://h.example/v1/hooks/{id}/task-1/AbC_-9z and http://x/v1/hooks/{id}/task-2/tok123 done; /v1/hooks/{id}/t/ is bare"
         );
         assert_eq!(
             without_webhook_url_token(&text),
             format!(
-                "see https://h.example/v1/hooks/{id}/task-1/[withheld] and http://x/api/hooks/task-2/[withheld] done; /api/hooks/t/ is bare"
+                "see https://h.example/v1/hooks/{id}/task-1/[withheld] and http://x/v1/hooks/{id}/task-2/[withheld] done; /v1/hooks/{id}/t/ is bare"
             )
         );
         for untouched in [
             "/v1/hooks/short/t/tok",
-            "/api/hooks//tok",
+            "/v1/hooks/0123456789abcdef//tok",
+            "/api/hooks/task-2/tok123",
             "/other/hooks/t/tok",
-            "é/api/hooks",
+            "é/v1/hooks",
         ] {
             assert_eq!(without_webhook_url_token(untouched), untouched);
         }
         assert_eq!(
-            without_webhook_url_token("é /api/hooks/t/ü"),
-            "é /api/hooks/t/ü"
+            without_webhook_url_token(&format!("é /v1/hooks/{id}/t/ü")),
+            format!("é /v1/hooks/{id}/t/ü")
         );
     }
 }

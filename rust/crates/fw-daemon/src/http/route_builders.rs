@@ -143,7 +143,7 @@ pub fn route_with_services(
 }
 
 /// Route one complete HTTP/1.1 request with a [`WebHostConfig`] backing `/`, `/healthz`,
-/// `POST /v1/prompt`, and `GET /api/thread-output`.
+/// `POST /v1/prompt`, and `GET /v1/thread-output`.
 pub fn route_with_web_host(
     raw: &[u8],
     snap: &Snapshot,

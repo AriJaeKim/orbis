@@ -494,7 +494,7 @@ pub(super) fn redact_and_bound_messages(
     kept
 }
 
-/// Handle `GET /v1/thread-output?id=<thread_id>` and legacy `/api/thread-output` (or `HEAD`).
+/// Handle `GET /v1/thread-output?id=<thread_id>` (or `HEAD`).
 pub fn respond_thread_output(
     query: Option<&str>,
     config: Option<&WebHostConfig>,

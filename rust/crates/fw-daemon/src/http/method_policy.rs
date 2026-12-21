@@ -68,7 +68,6 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::RagProbe
         | Resource::LoopsCatalog
         | Resource::ProviderCapabilities
-        | Resource::LegacyThreadDetail
         | Resource::UpdaterStatus
         | Resource::SecretsPending
         | Resource::Devices

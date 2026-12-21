@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/v0.4.0-native%20Rust-orange?logo=rust" alt="v0.4.0 native Rust"><br>
+  <img src="https://img.shields.io/badge/v0.5.0-native%20Rust-orange?logo=rust" alt="v0.5.0 native Rust"><br>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
   <a href="https://github.com/sponsors/AriJaeKim"><img src="https://img.shields.io/badge/Sponsor-AriJaeKim-ea4aaa?logo=githubsponsors" alt="Support / Donate on GitHub Sponsors"></a>
 </p>
@@ -121,7 +121,7 @@ Orbis reads provider usage and reset times from configured sources. A missing re
 
 ## Full feature list
 
-The [feature catalog](docs/FEATURE_CATALOG.md) tracks implementation and wiring separately. The [daemon map](docs/ARCHITECTURE_MAP.md) lists **69 API families / 262 paths / 338 operations** across the /v1 and /api namespaces, excluding HEAD.
+The [feature catalog](docs/FEATURE_CATALOG.md) tracks implementation and wiring separately. The [daemon map](docs/ARCHITECTURE_MAP.md) lists **66 API families / 255 paths / 331 operations** across the /v1 namespace, excluding HEAD.
 
 The repository contains **7 Rust crates**, **68 MCP tools**, **16 CLI commands**, **12 hook modes**, and **16 curated loops**. See the [generated test suite file counts](docs/FEATURE_CATALOG.md#test-suites).
 

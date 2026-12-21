@@ -103,9 +103,14 @@ class ApiFreezeTests(TempDirTest):
         self.assertEqual(
             sorted(listed - served), [],
             "Remove routes the daemon no longer serves from docs/api_sunset.json.")
-        self.assertIn("/api/thread", served)
-        self.assertIn("/api/hooks/toggle", served)
-        self.assertTrue(served.isdisjoint({"/api/prompt", "/api/status", "/api/threads/", "/api/threads"}))
+        self.assertEqual(served, set())
+        self.assertTrue(served.isdisjoint({
+            "/api/hooks/", "/api/hooks/toggle",
+            "/api/local-llm/config", "/api/local-llm/start",
+            "/api/local-llm/status", "/api/local-llm/stop",
+            "/api/prompt", "/api/status", "/api/thread", "/api/thread-output",
+            "/api/threads/", "/api/threads",
+        }))
 
     def test_successor_live_matches_the_served_v1_routes(self):
         canonical = set(gates.route_literals(SOURCE, "v1"))
@@ -201,7 +206,7 @@ class SunsetGateTests(unittest.TestCase):
     def test_the_checked_in_registry_allows_the_current_version(self):
         count = gates.check_sunset(REGISTRY, VERSION, gates.legacy_routes(SOURCE))
         self.assertEqual(count, len(REGISTRY["routes"]))
-        self.assertGreater(count, 0)
+        self.assertEqual(count, 0)
 
 
 class DebtGateTests(unittest.TestCase):

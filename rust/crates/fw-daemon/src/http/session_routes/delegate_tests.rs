@@ -94,7 +94,6 @@ fn unavailable_delegates_preserve_text_and_revalidate_on_recovery() {
         "/v1/threads/thr_parent?max_bytes=4096",
         &older,
         "/v1/threads/thr_parent?full=1",
-        "/api/thread?id=thr_parent",
     ];
     let failed = paths.map(|path| get(&svc, path, None));
     std::fs::remove_file(dir).unwrap();
@@ -102,12 +101,7 @@ fn unavailable_delegates_preserve_text_and_revalidate_on_recovery() {
     assert_eq!(get(&svc, &messages_only, skipped.header("ETag")).status, 304);
 
     for (path, response) in paths.into_iter().zip(failed) {
-        let legacy = path.starts_with("/api/");
-        let (field, flag) = if legacy {
-            ("subagents", "subagents_unavailable")
-        } else {
-            ("delegates", "delegates_unavailable")
-        };
+        let (field, flag) = ("delegates", "delegates_unavailable");
         let unavailable = body(&response);
         assert_eq!(unavailable["thread"]["messages"][0]["content"], "older");
         assert!(unavailable.get(field).is_none(), "{path}");
@@ -117,12 +111,8 @@ fn unavailable_delegates_preserve_text_and_revalidate_on_recovery() {
         let mut expected = body(&recovered);
         assert_eq!(expected[field], json!([]), "{path}");
         assert!(expected.get(flag).is_none(), "{path}");
-        if legacy {
-            assert_eq!(expected["ok"], true);
-        } else {
-            assert_ne!(tag.unwrap(), recovered.header("ETag").unwrap());
-            assert_eq!(get(&svc, path, recovered.header("ETag")).status, 304);
-        }
+        assert_ne!(tag.unwrap(), recovered.header("ETag").unwrap());
+        assert_eq!(get(&svc, path, recovered.header("ETag")).status, 304);
         // No error detail or other changes to the conversation envelope.
         expected.as_object_mut().unwrap().remove(field);
         expected[flag] = json!(true);
