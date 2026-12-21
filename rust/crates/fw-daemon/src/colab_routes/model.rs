@@ -225,6 +225,10 @@ pub enum ColabError {
 
 /// Injectable controller backing the `/v1/colab/*` control routes.
 pub trait ColabController: Send + Sync {
+    /// Daemon state for ESTOP when the controller is the only configured service.
+    fn state_dir(&self) -> Option<&Path> {
+        None
+    }
     /// Fetch the live Colab runtime status.
     fn status(&self) -> Result<ColabStatus, ColabError>;
     /// Check the same budget sources at HTTP preflight and under the start lock.

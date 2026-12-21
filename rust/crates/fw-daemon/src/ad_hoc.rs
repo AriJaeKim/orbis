@@ -614,6 +614,9 @@ impl AdHocStore {
         now: DateTime<Utc>,
         mutated: &mut bool,
     ) -> Result<AdHocThreadRecord, AdHocError> {
+        if crate::estop::active(self.state_dir()) {
+            return Err(AdHocError::ManagedPolicy(503, crate::estop::BLOCKED));
+        }
         let mut prompt = req.prompt;
         if prompt.trim().is_empty() {
             return Err(AdHocError::InvalidInput("empty_prompt"));

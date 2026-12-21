@@ -454,6 +454,9 @@ impl LoopbackServer {
     pub(crate) fn tick_usage_limit_recovery(
         &self, snap: &Snapshot<'_>, sessions: &SessionService, now: DateTime<Utc>,
     ) {
+        if sessions.check_estop().is_err() {
+            return;
+        }
         let Ok(limit) = web_prompt_limit(self.toggles.as_ref()) else {
             return;
         };

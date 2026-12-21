@@ -262,6 +262,8 @@ pub(super) enum Resource<'a> {
 pub(super) struct EstopStore<'a> {
     dir: Option<&'a std::path::Path>,
     sessions: Option<&'a SessionService>,
+    live: Option<&'a crate::live_routes::LiveServices>,
+    has_colab: bool,
 }
 
 impl<'a> RouteServices<'a> {
@@ -273,8 +275,16 @@ impl<'a> RouteServices<'a> {
             .or_else(|| self.modular_choices.map(|s| s.state_dir()))
             .or_else(|| self.toggles.map(ToggleStore::state_dir))
             .or_else(|| self.auto_policy.map(|s| s.state_dir()))
-            .or_else(|| self.schedules?.state_dir());
-        EstopStore { dir, sessions: self.sessions }
+            .or_else(|| self.schedules?.state_dir())
+            .or_else(|| self.custom_scripts.map(CustomScriptsStore::state_dir))
+            .or_else(|| self.ad_hoc.map(AdHocStore::state_dir))
+            .or_else(|| self.colab?.state_dir());
+        EstopStore {
+            dir,
+            sessions: self.sessions,
+            live: self.live_services,
+            has_colab: self.colab.is_some(),
+        }
     }
 }
 
@@ -315,6 +325,7 @@ impl Resource<'_> {
                 | Self::ScheduleRun(_) | Self::HookTimerRun(_) | Self::WebPrompt
                 | Self::HarnessPrompt | Self::T3Threads | Self::T3Send(_)
                 | Self::CoachTick | Self::CustomScriptRun(_) | Self::ColabStart
+                | Self::AdHocThreads | Self::Transcribe | Self::ModelRefresh | Self::RegistryProbe
                 | Self::LocalLlmStart | Self::Verify | Self::CoreVerify
                 | Self::ProvidersScript | Self::ProvidersTest | Self::PrCiRerun(_)
         );
@@ -323,6 +334,9 @@ impl Resource<'_> {
         }
         let resolved = match store.dir() {
             Ok(Some(dir)) => dir,
+            Ok(None) if self == Self::ColabStart && store.has_colab => {
+                return Some(error(503, "estop_unavailable"));
+            }
             // Stateless route fixtures have no daemon store or executor.
             Ok(None) if admission => return None,
             Ok(None) => return Some(error(503, "estop_unavailable")),
@@ -351,13 +365,20 @@ impl Resource<'_> {
             _ => Ok(()),
         };
         let status = estop::status(dir);
-        if matches!(head.method, "POST" | "DELETE") && let Some(bus) = events {
+        // A failed write can still leave a fail-closed sentinel. Invalidate before
+        // publishing the refresh, including for in-process callers.
+        let mutation = matches!(head.method, "POST" | "DELETE");
+        if mutation && let Some(live) = store.live {
+            live.invalidate_live_cache();
+        }
+        if mutation && let Some(bus) = events {
             // Use the existing status-refetch marker. Never replace the full reading
             // with a partial snapshot or broadcast the operator's reason.
             bus.publish(crate::sse::LiveEvent::LocalReadingUpdated {
                 snapshot: json!({"truncated": true, "reason": "estop_changed",
                     "estop": {"active": status.active}}),
-                updated_at: Some(now.to_rfc3339()),
+                // ESTOP changes independently of the telemetry timestamp in /v1/status.
+                updated_at: None,
             });
         }
         Some(match result {
@@ -418,8 +439,74 @@ mod estop_tests {
             let Some(RecvOutcome::Event(event)) = stream.try_recv() else { panic!("missing update") };
             let LiveEvent::LocalReadingUpdated { snapshot, .. } = &event.event else { panic!("wrong event") };
             assert_eq!(snapshot["estop"]["active"], active);
-            assert_eq!(SseStatusRecovery::default().on_event(event.event), Some("/v1/status"));
+            let mut recovery = SseStatusRecovery::default();
+            assert_eq!(recovery.on_event(event.event), Some("/v1/status"));
+            let fetched = json_response(200, &json!({
+                "schema_version": SCHEMA_VERSION,
+                "status": {"updated_at": "2020-01-01T00:00:00Z"}
+            }));
+            assert_eq!(recovery.finish_fetch(Some(&fetched)), None);
+            assert!(!recovery.reading().unwrap().stale);
+            assert_eq!(recovery.finish_fetch(Some(&fetched)), None);
         }
+    }
+
+    #[test]
+    fn estop_refuses_ad_hoc_detached_before_any_record_or_execution() {
+        let dir = crate::storage::tests::TempDir::new("adhoc-estop");
+        let store = AdHocStore::new(dir.path());
+        let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+        let req = serde_json::from_value(json!({"prompt": "go"})).unwrap();
+        crate::estop::engage(dir.path(), None, Utc::now()).unwrap();
+        let result = store.spawn_detached(req, &snap, None, None, None, Utc::now());
+        assert!(matches!(result, Err(crate::ad_hoc::AdHocError::ManagedPolicy(503, crate::estop::BLOCKED))));
+        assert_eq!(store.active_workers(), 0);
+        assert!(!store.store_path().exists());
+    }
+
+    #[test]
+    fn estop_resolves_standalone_executable_services() {
+        let tmp = crate::storage::tests::TempDir::new("estop-services");
+        let scripts = CustomScriptsStore::new(tmp.path());
+        let colab: Arc<dyn ColabController> = Arc::new(crate::colab_routes::LocalColabController::new(
+            tmp.path(), tmp.path().join("toggles.json"), Arc::new(crate::colab_routes::StdColabProcessRunner),
+        ));
+        let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
+        let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+        let request = |path: &str| format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\nContent-Length: 0\r\n\r\n"
+        );
+        let now = Utc::now();
+        crate::estop::engage(tmp.path(), None, now).unwrap();
+        let run = request("/v1/custom-scripts/echo_one/run");
+        assert_error(route_with_custom_scripts(run.as_bytes(), &snap, Some(&scripts), Some(&token), now),
+            503, crate::estop::BLOCKED);
+        let start = request("/v1/colab/start");
+        assert_error(route_with_colab(start.as_bytes(), &snap, Some(&colab), Some(&token), now),
+            503, crate::estop::BLOCKED);
+    }
+
+    #[test]
+    fn estop_store_error_invalidates_live_cache() {
+        let tmp = crate::storage::tests::TempDir::new("estop-cache");
+        let live = crate::live_routes::LiveServices::new().with_daemon_dir(tmp.path())
+            .with_snapshot_cache_ttl(std::time::Duration::from_secs(60));
+        let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
+        let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+        let request = |method: &str, path: &str| {
+            let raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\nContent-Length: 0\r\n\r\n"
+            );
+            route_with_live_services(raw.as_bytes(), &snap, Some(&live), Some(&token), Utc::now())
+        };
+        assert_eq!(request("GET", "/v1/live").status, 200);
+        assert_eq!(request("GET", "/v1/live").status, 200);
+        assert_eq!(live.snapshot_cache_stats(), (1, 1));
+        std::fs::create_dir(tmp.path().join("ESTOP")).unwrap();
+        assert_error(request("POST", "/v1/estop"), 503, "estop_store_error");
+        assert!(crate::estop::active(tmp.path()));
+        assert_eq!(request("GET", "/v1/live").status, 200);
+        assert_eq!(live.snapshot_cache_stats(), (1, 2));
     }
 
     #[test]
@@ -470,7 +557,8 @@ mod estop_tests {
         assert_eq!(head.status, 200);
         assert!(head.body.is_empty());
         let paths = [
-            "/v1/delegates", "/v1/dispatch/evaluate",
+            "/v1/delegates", "/v1/dispatch/evaluate", "/v1/adhoc", "/v1/transcribe",
+            "/v1/models/refresh", "/v1/models/probe", "/v1/models/registry/probe",
             "/v1/local-llm/start", "/v1/verify", "/v1/cores/verify",
             "/v1/providers/script", "/v1/providers/test", "/v1/prs/one/ci-rerun",
             "/v1/wake/poll", "/v1/schedules/nightly/run", "/v1/prompt",

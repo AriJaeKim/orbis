@@ -437,6 +437,10 @@ impl LocalColabController {
 }
 
 impl ColabController for LocalColabController {
+    fn state_dir(&self) -> Option<&Path> {
+        self.toggles_path.parent()
+    }
+
     fn status(&self) -> Result<ColabStatus, ColabError> {
         let mut st = {
             let _guard = self

@@ -277,6 +277,9 @@ impl LoopbackServer {
                 toggles: self.toggles.as_ref(),
                 auto_policy: self.auto_policy.as_ref(),
                 schedules: Some(&self.schedules),
+                custom_scripts: self.custom_scripts.as_ref(),
+                ad_hoc: self.ad_hoc.as_ref(),
+                colab: self.colab.as_ref(),
                 sessions,
                 ..Default::default()
             }.estop_store(self.rw_options.as_ref());
@@ -284,10 +287,6 @@ impl LoopbackServer {
                 encode_api_json(&head, &mut response);
                 if is_head {
                     response.body.clear();
-                } else if matches!(head.method, "POST" | "DELETE") && response.status == 200
-                    && let Some(live) = self.live_services.as_ref()
-                {
-                    live.invalidate_live_cache();
                 }
                 write_response(&mut stream, response);
                 return;

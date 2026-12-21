@@ -49,11 +49,17 @@ pub(super) fn transfer(head: &Head<'_>, b: &WorkloadBalancer, live: Option<&Live
 }
 
 fn transfer_error(code: &'static str) -> Response {
-    error(if code == "t3_runtime_restricted" { 403 } else { 409 }, code)
+    let status = match code {
+        "t3_runtime_restricted" => 403,
+        crate::estop::BLOCKED => 503,
+        _ => 409,
+    };
+    error(status, code)
 }
 
 #[test]
 fn transfer_runtime_ceiling_is_forbidden() {
+    assert_eq!(transfer_error(crate::estop::BLOCKED).status, 503);
     let response = transfer_error("t3_runtime_restricted");
     assert_eq!(response.status, 403);
     assert!(String::from_utf8_lossy(&response.body).contains("t3_runtime_restricted"));
