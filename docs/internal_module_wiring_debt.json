@@ -31,7 +31,8 @@
   "Rust internal modules (fw-meters)": {
     "Built / Unwired": [
       "credential_pool",
-      "pty_query_responder"
+      "pty_query_responder",
+      "transcript_reader"
     ],
     "Partially Wired / Drifted": [],
     "Dead / Legacy": []
