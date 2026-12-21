@@ -105,6 +105,7 @@ pub(super) struct StreamBuffer {
     pub(super) bytes: Vec<u8>,
     pub(super) truncated: bool,
     pub(super) eof: bool,
+    aborted: bool,
 }
 
 pub(super) struct StreamCapture {
@@ -125,6 +126,7 @@ impl StreamCapture {
                 bytes: Vec::new(),
                 truncated: false,
                 eof: false,
+                aborted: false,
             }),
             cvar: Condvar::new(),
             exact_secrets,
@@ -132,13 +134,19 @@ impl StreamCapture {
     }
 
     pub(super) fn pump<R: Read>(&self, mut reader: R, max_bytes: usize, output: StreamOutput) {
-        struct EofGuard<'a>(&'a StreamCapture);
+        struct EofGuard<'a> {
+            capture: &'a StreamCapture,
+            aborted: bool,
+        }
         impl Drop for EofGuard<'_> {
             fn drop(&mut self) {
-                self.0.mark_eof();
+                self.capture.mark_finished(self.aborted);
             }
         }
-        let _eof_guard = EofGuard(self);
+        let mut guard = EofGuard {
+            capture: self,
+            aborted: true,
+        };
         let mut output = output;
         let mut chunk = [0u8; READ_CHUNK_BYTES];
         loop {
@@ -157,6 +165,7 @@ impl StreamCapture {
                         output.sanitizer.finish_pending(&mut tail);
                         output.send(&tail);
                     }
+                    guard.aborted = false;
                     break;
                 }
                 Ok(n) => {
@@ -177,7 +186,12 @@ impl StreamCapture {
     }
 
     pub(super) fn mark_eof(&self) {
+        self.mark_finished(false);
+    }
+
+    fn mark_finished(&self, aborted: bool) {
         if let Ok(mut state) = self.buf.lock() {
+            state.aborted = aborted;
             state.eof = true;
             self.cvar.notify_all();
         }
@@ -200,10 +214,10 @@ impl StreamCapture {
         }
         let (decoded, mut truncated) =
             decode_bounded_utf8(&state.bytes, max_bytes, state.truncated);
-        // Drop any incomplete trailing line when capture was truncated or the
+        // Drop any incomplete trailing line when capture aborted, was truncated or the
         // drain deadline expired before EOF so a cut-off token prefix is never
         // flushed unredacted.
-        let flush_partial_tail = state.eof && !truncated;
+        let flush_partial_tail = state.eof && !state.aborted && !truncated;
         let sanitized = sanitize_stream_text_with_eof_and_secrets(
             &decoded,
             flush_partial_tail,

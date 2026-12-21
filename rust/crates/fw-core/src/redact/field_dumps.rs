@@ -30,9 +30,9 @@ static LABELLED_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
         r"(:[ \t]{0,16})",
         r"(?:",
         r"([A-Za-z][A-Za-z0-9_\[\],.]{0,63}[ \t]{0,16}=[ \t]{0,16})",
-        r#"("(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:''|[^'\r\n])*'|['"][^\r\n]*|<[^<>\r\n]{1,128}>|\$\{[^}\r\n]{1,128}\}|[^\s&]+)"#,
+        r#"("(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:''|\\[^\r\n]|[^'\\\r\n])*'|['"][^\r\n]*|<[^<>\r\n]{1,128}>|\$\{[^}\r\n]{1,128}\}|[^\s&]+)"#,
         r"|",
-        r#"("(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:''|[^'\r\n])*'|['"][^\r\n]*)"#,
+        r#"("(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:''|\\[^\r\n]|[^'\\\r\n])*'|['"][^\r\n]*)"#,
         r")",
     ))
     .unwrap()
@@ -336,6 +336,14 @@ mod tests {
     #[test]
     fn redacts_typed_and_untyped_labelled_field_dumps() {
         let cases = [
+            (
+                r"field password: CONCEALED = 'foo\'secret99'",
+                "field password: CONCEALED = '<redacted>'",
+            ),
+            (
+                r"field password: 'foo\'secret99'",
+                "field password: '<redacted>'",
+            ),
             (
                 r#"field password: CONCEALED = "v""#,
                 r#"field password: CONCEALED = "<redacted>""#,

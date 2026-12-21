@@ -286,6 +286,32 @@ fn redacts_cli_secret_flags_with_whitespace_separator() {
 }
 
 #[test]
+fn only_clean_pump_eof_flushes_partial_tail() {
+    struct FailedRead(bool);
+    impl Read for FailedRead {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            assert!(!self.0, "synthetic reader panic");
+            Err(io::Error::other("synthetic read failure"))
+        }
+    }
+
+    let bytes = b"complete\npartial";
+    for panic in [false, true] {
+        let cap = StreamCapture::new();
+        let reader = bytes.as_slice().chain(FailedRead(panic));
+        let result = std::panic::catch_unwind(|| {
+            cap.pump(reader, 1024, streaming_and_lifecycle::test_stream_output());
+        });
+        assert_eq!(result.is_err(), panic);
+        assert!(cap.buf.lock().unwrap().eof);
+        assert_eq!(cap.wait_and_snapshot(Instant::now(), 1024).0, "complete\n");
+    }
+    let cap = StreamCapture::new();
+    cap.pump(bytes.as_slice(), 1024, streaming_and_lifecycle::test_stream_output());
+    assert_eq!(cap.wait_and_snapshot(Instant::now(), 1024).0, "complete\npartial");
+}
+
+#[test]
 fn wait_and_snapshot_drops_partial_tail_when_truncated_or_before_eof() {
     // Case 1: capture truncated mid-line before newline — drop partial tail so cut-off
     // token prefixes are never exposed.
@@ -342,7 +368,7 @@ fn line_sanitizer_exact_stream_scrubber_masks_opaque_secret_across_chunks() {
 
     // Feed line 1 completely (triggers `finish_line` -> `exact.feed("part1 opaque-line1-prefix\n")`).
     sanitizer.push_bytes(b"part1 opaque-line1-prefix\n", &mut out);
-    assert_eq!(out, "part1 ", "prefix of multi-line secret must be held back across lines");
+    assert!(out.is_empty(), "an incomplete field must wait for its whole line");
     assert!(!out.contains("opaque-line1-prefix"));
 
     // Feed line 2 in small chunks across byte boundaries.
@@ -358,10 +384,35 @@ fn line_sanitizer_exact_stream_scrubber_masks_opaque_secret_across_chunks() {
     let mut s2 = LineSanitizer::with_exact_secrets(vec![multiline_secret.to_owned()]);
     let mut out2 = String::new();
     s2.push_bytes(b"hdr opaque-line1-prefix\n", &mut out2);
-    assert_eq!(out2, "hdr ");
+    assert!(out2.is_empty());
     s2.push_bytes(b"ordinary-line\n", &mut out2);
     s2.finish_pending(&mut out2);
     assert_eq!(out2, "hdr opaque-line1-prefix\nordinary-line\n");
+}
+
+#[test]
+fn log_sanitizer_matches_across_lines_before_field_rewrites() {
+    let mut log = LineSanitizer::with_exact_secrets(vec![
+        "opaque-first\nopaque-second".into(),
+        "token=abc12345;tailsecret999".into(),
+    ]);
+    let mut out = String::new();
+    log.push_log_bytes(b"start opaque-first\n", &mut out);
+    assert!(out.is_empty());
+    log.push_log_bytes(b"opaque-second end\ntoken=abc12345;tailsecret999\n", &mut out);
+    log.finish_pending(&mut out);
+    assert_eq!(out, "start <redacted> end\n<redacted>\n");
+}
+
+#[test]
+fn held_exact_prefix_does_not_split_a_regex_field_at_eof() {
+    let mut log = LineSanitizer::with_exact_secrets(vec!["opaque-first\nopaque-second".into()]);
+    let mut out = String::new();
+    log.push_log_bytes(b"password=opaque-first\n", &mut out);
+    assert!(out.is_empty());
+    log.finish_pending(&mut out);
+    assert!(!out.contains("opaque-first"));
+    assert!(out.contains("<redacted>"));
 }
 
 #[test]

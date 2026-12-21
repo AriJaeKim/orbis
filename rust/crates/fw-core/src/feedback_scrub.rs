@@ -566,7 +566,7 @@ pub fn scrub_feedback_text(
 
 /// Convenience wrapper returning only the scrubbed text capped at [`FEEDBACK_TEXT_MAX_CHARS`].
 pub fn scrub_feedback(text: &str, sensitive: &[&str]) -> String {
-    scrub_feedback_text(text, sensitive, FEEDBACK_TEXT_MAX_CHARS).text
+    scrub_feedback_fail_closed(text, sensitive, FEEDBACK_TEXT_MAX_CHARS).text
 }
 
 /// Fail-closed wrapper around [`scrub_feedback_text`]; any panic returns `[REDACTED_UNAVAILABLE]`.

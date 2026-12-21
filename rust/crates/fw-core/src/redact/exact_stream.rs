@@ -3,14 +3,14 @@
 //! Portions derived from `NousResearch/hermes-agent` (MIT License, Copyright (c) 2025 Nous Research)
 //! — `agent/redaction/exact_stream.py`.
 //!
-//! Holds back at most `max_secret_len - 1` trailing bytes that are a proper prefix of any
-//! registered exact secret (plus up to 3 trailing bytes of an incomplete multi-byte UTF-8 sequence
+//! Holds back at most `max_secret_len` trailing bytes for partial or overlapping
+//! exact matches (plus up to 3 trailing bytes of an incomplete multi-byte UTF-8 sequence
 //! when fed raw bytes) so a secret split across arbitrary chunk or UTF-8 boundaries is never
 //! emitted raw.
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 /// Default replacement placeholder inserted for matched exact secret values.
 pub const DEFAULT_EXACT_PLACEHOLDER: &str = "<redacted>";
@@ -86,87 +86,29 @@ fn partial_prefix_len(text: &[u8], entry: &SecretEntry, at_least: usize) -> usiz
     if matched > at_least { matched } else { 0 }
 }
 
-/// Start of the leftmost disjoint longest-first masked span that straddles `cut`, else `cut`.
-///
-/// Mirrors Hermes `exact_stream._masked_span_start`: avoids splitting a matched secret across the
-/// release boundary without letting self-overlapping secrets walk `cut` back to 0.
-fn masked_span_start(text: &str, present: &[&SecretEntry], cut: usize) -> usize {
-    let mut claimed: BTreeMap<usize, usize> = BTreeMap::new();
-    for entry in present {
-        let size = entry.value.len();
-        let stop = cut.saturating_add(size).saturating_sub(1).min(text.len());
-        let mut search_from = 0usize;
-        while search_from < stop {
-            let Some(rel) = text[search_from..stop].find(entry.value.as_str()) else {
-                break;
-            };
-            let at = search_from + rel;
-            let end = at + size;
-            if claimed
-                .range(..end)
-                .next_back()
-                .is_some_and(|(_, &prev_end)| prev_end > at)
-            {
-                // Inside a longer secret's already-claimed span: advance past `at`.
-                search_from = at + 1;
-                while search_from < stop && !text.is_char_boundary(search_from) {
-                    search_from += 1;
-                }
-                continue;
-            }
-            if at < cut && cut < end {
-                return at;
-            }
-            claimed.insert(at, end);
-            search_from = end;
-        }
+/// Find and merge matches before choosing a release boundary. Searching whole strings
+/// avoids slicing at a candidate end offset inside a UTF-8 code point.
+fn merged_spans(text: &str, entries: &[&SecretEntry], masked_prefix: usize) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    if masked_prefix > 0 {
+        spans.push((0, masked_prefix));
     }
-    cut
-}
-
-fn mask_entries(text: &str, entries: &[&SecretEntry], placeholder: &str) -> String {
-    if entries.is_empty() || text.is_empty() {
-        return text.to_owned();
-    }
-    let mut spans: Vec<(usize, usize)> = Vec::new();
     for entry in entries {
-        let pat = entry.value.as_str();
-        let pat_len = pat.len();
-        if pat_len == 0 || pat_len > text.len() {
-            continue;
-        }
-        let mut search_from = 0usize;
-        while let Some(rel) = text[search_from..].find(pat) {
-            let start = search_from + rel;
-            let end = start + pat_len;
-            spans.push((start, end));
-            search_from = end;
-        }
+        spans.extend(
+            text.match_indices(&entry.value)
+                .map(|(at, pat)| (at, at + pat.len())),
+        );
     }
-    if spans.is_empty() {
-        return text.to_owned();
-    }
-    spans.sort_unstable_by_key(|&(start, end)| (start, end));
-
-    let mut out = String::with_capacity(text.len());
-    let mut copied = 0usize;
-    let mut iter = spans.into_iter();
-    let (mut cur_start, mut cur_end) = iter.next().expect("spans checked non-empty");
-    for (start, end) in iter {
-        if start < cur_end {
-            cur_end = cur_end.max(end);
+    spans.sort_unstable();
+    spans.dedup_by(|next, prev| {
+        if next.0 < prev.1 {
+            prev.1 = prev.1.max(next.1);
+            true
         } else {
-            out.push_str(&text[copied..cur_start]);
-            out.push_str(placeholder);
-            copied = cur_end;
-            cur_start = start;
-            cur_end = end;
+            false
         }
-    }
-    out.push_str(&text[copied..cur_start]);
-    out.push_str(placeholder);
-    out.push_str(&text[cur_end..]);
-    out
+    });
+    spans
 }
 
 /// Split `bytes` into `(complete_prefix, incomplete_trailing_utf8_prefix)` so a multi-byte UTF-8
@@ -208,6 +150,8 @@ pub struct ExactValueStreamScrubber {
     max_len: usize,
     placeholder: String,
     carry: String,
+    // Initial bytes already covered by an emitted placeholder, kept for further overlaps.
+    masked_prefix: usize,
     utf8_carry: Vec<u8>,
 }
 
@@ -239,6 +183,7 @@ impl ExactValueStreamScrubber {
             max_len,
             placeholder: DEFAULT_EXACT_PLACEHOLDER.to_owned(),
             carry: String::new(),
+            masked_prefix: 0,
             utf8_carry: Vec::new(),
         }
     }
@@ -303,25 +248,49 @@ impl ExactValueStreamScrubber {
             }
         }
 
-        let mut cut = masked_span_start(&raw, &present, raw.len() - held);
+        let spans = merged_spans(&raw, &present, self.masked_prefix);
+        self.release(raw, spans, held)
+    }
+
+    fn release(&mut self, raw: String, spans: Vec<(usize, usize)>, held: usize) -> String {
+        let mut cut = raw.len() - held;
         while cut > 0 && !raw.is_char_boundary(cut) {
             cut -= 1;
         }
-        if cut == raw.len() {
-            if present.is_empty() {
-                return raw;
-            }
-            return mask_entries(&raw, &present, &self.placeholder);
-        }
-        self.carry = raw[cut..].to_owned();
-        if cut == 0 {
-            return String::new();
-        }
-        if present.is_empty() {
-            raw.truncate(cut);
+        if spans.is_empty() && held == 0 {
             return raw;
         }
-        mask_entries(&raw[..cut], &present, &self.placeholder)
+
+        let already_masked = std::mem::take(&mut self.masked_prefix);
+        let mut out = String::with_capacity(cut);
+        let mut copied = 0;
+        for (start, end) in spans {
+            if start >= cut {
+                self.masked_prefix = already_masked.saturating_sub(cut);
+                break;
+            }
+            if end > cut {
+                // Keep a whole match when possible. For long overlap chains, emit one
+                // placeholder now and remember which bytes of the bounded carry it covers.
+                if raw.len() - start <= self.max_len {
+                    cut = start;
+                    self.masked_prefix = already_masked.saturating_sub(cut);
+                    break;
+                }
+                self.masked_prefix = end - cut;
+            }
+            out.push_str(&raw[copied..start]);
+            if start >= already_masked {
+                out.push_str(&self.placeholder);
+            }
+            copied = end.min(cut);
+            if end >= cut {
+                break;
+            }
+        }
+        out.push_str(&raw[copied..cut]);
+        self.carry = raw[cut..].to_owned();
+        out
     }
 
     /// Feed an arbitrary byte slice, holding any incomplete trailing multi-byte UTF-8 sequence
@@ -347,6 +316,13 @@ impl ExactValueStreamScrubber {
         self.feed(&decoded)
     }
 
+    /// Discard pending input when a bounded log omits a line. Preserve registered secrets.
+    pub fn discard_pending(&mut self) {
+        self.carry.clear();
+        self.utf8_carry.clear();
+        self.masked_prefix = 0;
+    }
+
     /// Flush all remaining held bytes/characters at end-of-stream, scrubbing any complete secret
     /// values and clearing internal buffers.
     pub fn finish(&mut self) -> String {
@@ -358,12 +334,9 @@ impl ExactValueStreamScrubber {
         }
         let carry = std::mem::take(&mut self.carry);
         if !carry.is_empty() {
-            if self.entries.is_empty() {
-                out.push_str(&carry);
-            } else {
-                let all: Vec<&SecretEntry> = self.entries.iter().collect();
-                out.push_str(&mask_entries(&carry, &all, &self.placeholder));
-            }
+            let all: Vec<&SecretEntry> = self.entries.iter().collect();
+            let spans = merged_spans(&carry, &all, self.masked_prefix);
+            out.push_str(&self.release(carry, spans, 0));
         }
         out
     }
@@ -392,7 +365,10 @@ mod tests {
         for split in 0..=full.len() {
             let mut s = ExactValueStreamScrubber::new([secret]);
             let a = s.feed(&full[..split]);
-            assert!(!a.contains(secret), "split={split} leaked in chunk 1: {a:?}");
+            assert!(
+                !a.contains(secret),
+                "split={split} leaked in chunk 1: {a:?}"
+            );
             let b = s.feed(&full[split..]);
             let c = s.finish();
             let combined = format!("{a}{b}{c}");
@@ -483,7 +459,8 @@ mod tests {
 
     #[test]
     fn clean_stream_releases_immediately_and_one_shot_matches() {
-        let mut s = ExactValueStreamScrubber::new(["secret-token-xyz"]).with_placeholder("[REDACTED]");
+        let mut s =
+            ExactValueStreamScrubber::new(["secret-token-xyz"]).with_placeholder("[REDACTED]");
         let out = s.feed("ordinary log output");
         assert_eq!(out, "ordinary log output");
         assert!(s.held_back().is_empty());
@@ -507,6 +484,43 @@ mod tests {
         let mut s = ExactValueStreamScrubber::new(["e", "<", "r", "d"]);
         let out = format!("{}{}", s.feed("ab<ef"), s.finish());
         assert_eq!(out, "ab<redacted><redacted>f");
+    }
+
+    #[test]
+    fn cut_before_multibyte_prefix_does_not_split_a_character() {
+        let mut s = ExactValueStreamScrubber::new(["\u{1f511}xyz", "aa"]);
+        assert_eq!(s.feed("aa\u{1f511}"), "<redacted>");
+        assert_eq!(s.feed("xyz"), "<redacted>");
+        assert_eq!(s.finish(), "");
+    }
+
+    #[test]
+    fn overlapping_spans_straddling_a_partial_prefix_are_masked_together() {
+        for (secrets, first, last) in [
+            (vec!["abcdef", "defabc"], "abcdefabc", " ok"),
+            (vec!["abcdef", "efgh", "ghZZ"], "abcdefgh", "xx"),
+        ] {
+            for split in 0..=first.len() {
+                let mut s = ExactValueStreamScrubber::new(secrets.iter().copied());
+                let mut out = s.feed(&first[..split]);
+                out.push_str(&s.feed(&first[split..]));
+                out.push_str(&s.feed(last));
+                out.push_str(&s.finish());
+                assert_eq!(out, format!("<redacted>{last}"), "split={split}");
+            }
+        }
+    }
+
+    #[test]
+    fn alternating_overlap_chains_keep_bounded_carry() {
+        let mut s = ExactValueStreamScrubber::new(["ab", "ba"]);
+        let mut out = String::new();
+        for _ in 0..100 {
+            out.push_str(&s.feed("ab"));
+            assert!(s.held_back().len() <= s.max_secret_len());
+        }
+        out.push_str(&s.finish());
+        assert_eq!(out, "<redacted>");
     }
 
     #[test]

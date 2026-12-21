@@ -12,6 +12,45 @@ fn temp_spill_root(tag: &str) -> PathBuf {
 }
 
 #[test]
+fn only_context_events_spill_usage_output() {
+    let skill = temp_spill_root("usage-event");
+    let daemon = skill.join("daemon");
+    fs::create_dir_all(&daemon).unwrap();
+    fs::write(
+        skill.join("config.json"),
+        br#"{"hooks":{"output_spill":{"max_chars":1}}}"#,
+    )
+    .unwrap();
+    let status = serde_json::json!({
+        "updated_at": chrono::Utc::now().to_rfc3339(),
+        "pace_line": "synthetic usage context"
+    });
+    fs::write(daemon.join("status.json"), status.to_string()).unwrap();
+    let mut out = Vec::new();
+    crate::usage_hook::run_io(
+        &skill,
+        &br#"{"hook_event_name":"Stop","session_id":"skip"}"#[..],
+        &mut out,
+    );
+    assert!(out.is_empty());
+    assert!(!skill.join(SPILL_SUBDIR).exists());
+
+    crate::usage_hook::run_io(
+        &skill,
+        &br#"{"hook_event_name":"SessionStart","session_id":"emit"}"#[..],
+        &mut out,
+    );
+    assert!(!out.is_empty());
+    assert_eq!(
+        fs::read_dir(skill.join(SPILL_SUBDIR).join("emit"))
+            .unwrap()
+            .count(),
+        1
+    );
+    let _ = fs::remove_dir_all(skill);
+}
+
+#[test]
 fn empty_under_cap_and_disabled_are_unchanged() {
     let dir = temp_spill_root("noop");
     let cfg = HookSpillConfig {

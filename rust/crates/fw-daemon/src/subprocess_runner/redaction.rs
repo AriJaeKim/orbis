@@ -521,6 +521,7 @@ pub(super) struct LineSanitizer {
     ansi: AnsiFrame,
     private_key: bool,
     overflow: bool,
+    pending: String,
     exact: fw_core::redact::ExactValueStreamScrubber,
 }
 
@@ -540,7 +541,7 @@ impl LineSanitizer {
         for &byte in bytes {
             self.line.push(byte);
             if self.ansi.ends_line(byte) {
-                self.finish_line(output);
+                self.finish_line(output, false);
             }
         }
     }
@@ -553,63 +554,77 @@ impl LineSanitizer {
                 self.overflow = true;
             }
             if self.ansi.ends_line(byte) {
-                self.finish_pending(output);
+                self.finish_line(output, true);
             }
         }
     }
 
     pub(super) fn finish_pending(&mut self, output: &mut String) {
+        if !self.line.is_empty() || self.overflow {
+            self.finish_line(output, false);
+        }
+        let tail = self.exact.finish();
+        self.redact_lines(&tail, true, output);
+    }
+
+    fn omit_line(&mut self, output: &mut String) {
+        self.line.clear();
+        self.pending.clear();
+        self.overflow = false;
+        self.exact.discard_pending();
+        // An omitted line could have started a multiline credential.
+        self.private_key = true;
+        output.push_str("<redacted>\n");
+    }
+
+    fn finish_line(&mut self, output: &mut String, bounded: bool) {
         if self.overflow {
-            self.line.clear();
-            self.overflow = false;
-            // An omitted line could have started a multiline credential.
-            self.private_key = true;
-            let _ = self.exact.finish();
-            output.push_str("<redacted>\n");
+            self.omit_line(output);
             return;
         }
-        if !self.line.is_empty() {
-            self.finish_line(output);
-        }
-        if !self.exact.is_empty() {
-            output.push_str(&self.exact.finish());
-        }
-    }
-
-    fn push_exact_scrubbed(&mut self, text: &str, output: &mut String) {
-        if self.exact.is_empty() {
-            output.push_str(text);
-        } else {
-            output.push_str(&self.exact.feed(text));
-        }
-    }
-
-    fn finish_line(&mut self, output: &mut String) {
         let decoded = String::from_utf8_lossy(&self.line);
         let mut clean = fw_core::output_compactor::strip_ansi(&decoded);
         self.line.clear();
         clean.retain(|ch| ch == '\n' || ch == '\t' || !ch.is_control());
 
-        // PEM bodies occupy separate lines from the marker recognized by redact_string.
-        // Single-line (e.g. JSON-escaped) PEMs include both BEGIN and END on the same line
-        // and must not latch `self.private_key` across subsequent lines.
+        // Detect PEM framing before an exact match could hide a marker.
         if let Some(after_begin) = last_pem_begin_end(&clean) {
             self.private_key = !has_pem_end_marker(&clean[after_begin..]);
-            self.push_exact_scrubbed(fw_core::secrets::REDACTED, output);
-            self.push_exact_scrubbed("\n", output);
+            clean.clear();
+            clean.push_str(fw_core::secrets::REDACTED);
+            clean.push('\n');
         } else if self.private_key {
             if has_pem_end_marker(&clean) {
                 self.private_key = false;
             }
+            return;
+        }
+        let scrubbed = self.exact.feed(&clean);
+        self.redact_lines(&scrubbed, false, output);
+        if bounded && self.pending.len() > crate::runner::DelegateLogTail::MAX_BYTES {
+            self.omit_line(output);
+        }
+    }
+
+    // Exact matching can hold a newline or release several lines together. Reassemble
+    // whole lines so field and CLI rules never operate on fragments of a credential.
+    fn redact_lines(&mut self, text: &str, eof: bool, output: &mut String) {
+        let prior_len = self.pending.len();
+        self.pending.push_str(text);
+        let end = if eof {
+            self.pending.len()
         } else {
-            let has_newline = clean.ends_with('\n');
-            let body = clean.strip_suffix('\n').unwrap_or(&clean);
+            text.rfind('\n').map_or(0, |at| prior_len + at + 1)
+        };
+        for line in self.pending[..end].split_inclusive('\n') {
+            let body = line.strip_suffix('\n').unwrap_or(line);
             let redacted = redact_stream_line(body);
-            self.push_exact_scrubbed(&redacted, output);
-            if has_newline && !redacted.ends_with('\n') {
-                self.push_exact_scrubbed("\n", output);
+            output.push_str(&redacted);
+            if line.ends_with('\n') && !redacted.ends_with('\n') {
+                output.push('\n');
             }
         }
+        self.pending.drain(..end);
     }
 }
 

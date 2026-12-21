@@ -2,6 +2,17 @@ use super::*;
 use fw_core::redact::{REDACTED_UNAVAILABLE, serialize_diagnostics_json_fail_closed};
 use serde::Serialize;
 
+#[test]
+fn diagnostics_pem_search_stops_at_invalid_labels_and_finds_later_markers() {
+    let invalid = "-----BEGIN ".repeat(20_000) + "\u{1f511}\nPRIVATE KEY-----";
+    assert_eq!(find_pem_begin_marker(&invalid, 0), None);
+    let valid = format!("{invalid}-----BEGIN PGP PRIVATE KEY BLOCK-----");
+    assert_eq!(
+        find_pem_begin_marker(&valid, 0),
+        Some((invalid.len(), valid.len()))
+    );
+}
+
 struct FailingDiagPayload;
 impl Serialize for FailingDiagPayload {
     fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {

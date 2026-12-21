@@ -552,6 +552,9 @@ pub fn run_io_cfg(skill: &Path, stdin: impl Read, mut stdout: impl Write, cfg: &
     // An anonymous event cannot establish continuity with a previous caller.
     let force_refresh = event == "SessionStart" || sid == "?" || sid.trim().is_empty();
     let raw_text = compute_cfg_refresh(skill, &sid, cfg, force_refresh);
+    if !EVENTS_WITH_CONTEXT.contains(&event.as_str()) {
+        return;
+    }
     let spill_cfg = crate::output_spill::HookSpillConfig::load(Some(skill));
     let spilled = crate::output_spill::spill_if_oversized(
         &raw_text,
@@ -561,7 +564,7 @@ pub fn run_io_cfg(skill: &Path, stdin: impl Read, mut stdout: impl Write, cfg: &
         Some(skill),
     );
     let text = inject::cap_utf8(&spilled, cfg.max_bytes);
-    if !text.is_empty() && EVENTS_WITH_CONTEXT.contains(&event.as_str()) {
+    if !text.is_empty() {
         let mut inner = Map::new();
         inner.insert("hookEventName".to_owned(), Value::String(event));
         inner.insert("additionalContext".to_owned(), Value::String(text));

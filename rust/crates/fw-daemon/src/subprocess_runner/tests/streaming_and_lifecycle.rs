@@ -253,9 +253,8 @@ fn delegate_log_tail_is_bounded_redacted_and_keeps_latest_output() {
     assert_eq!(tail, "final \u{1f980}");
 }
 
-#[test]
-fn delegate_log_cursor_counts_only_redacted_bytes() {
-    use crate::runner::{DelegateLogTail, LogCursor};
+pub(super) fn test_stream_output() -> StreamOutput {
+    use crate::runner::DelegateLogTail;
 
     let entry = Arc::new(ActiveRun {
         seq: 0,
@@ -273,7 +272,7 @@ fn delegate_log_cursor_counts_only_redacted_bytes() {
         cvar: Condvar::new(),
     });
     let (tx, _rx) = mpsc::sync_channel(1);
-    let mut output = StreamOutput {
+    StreamOutput {
         tx,
         run_id: "log-cursor".into(),
         parent_thread_id: "thr-parent".into(),
@@ -283,8 +282,16 @@ fn delegate_log_cursor_counts_only_redacted_bytes() {
         text_remaining: 0,
         sanitizer: LineSanitizer::default(),
         log_sanitizer: LineSanitizer::default(),
-        entry: Arc::clone(&entry),
-    };
+        entry,
+    }
+}
+
+#[test]
+fn delegate_log_cursor_counts_only_redacted_bytes() {
+    use crate::runner::{DelegateLogTail, LogCursor};
+
+    let mut output = test_stream_output();
+    let entry = Arc::clone(&output.entry);
     let first_chunk = "café\n".as_bytes();
     output.read(&first_chunk[..4]);
     output.read(&first_chunk[4..]);

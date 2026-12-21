@@ -215,7 +215,7 @@ fn scrub_jsonl_tail(raw: &[u8], truncated_head: bool, max_lines: usize) -> (Vec<
         // Unquoted paths redact through end of line because names may contain
         // spaces. The scrubber also masks high-entropy tokens of 32+ characters.
         let text = redact::scrub(line, None);
-        out_lines.push(fw_core::feedback_scrub::scrub_feedback_text(&text, &[], usize::MAX).text);
+        out_lines.push(fw_core::feedback_scrub::scrub_feedback_fail_closed(&text, &[], usize::MAX).text);
     }
     let count = out_lines.len();
     let text = if out_lines.is_empty() {

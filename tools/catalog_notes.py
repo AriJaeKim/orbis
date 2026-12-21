@@ -3,18 +3,19 @@
 
 def redaction_and_spill(wiring_status):
     status = wiring_status((
-        ("rust/crates/fw-core/src/redact/fail_closed.rs", "pub const REDACTED_UNAVAILABLE"),
-        ("rust/crates/fw-core/src/redact/field_dumps.rs", "pub fn redact_labelled_fields"),
-        ("rust/crates/fw-core/src/redact/exact_stream.rs", "pub struct ExactValueStreamScrubber"),
-        ("rust/crates/fw-core/src/redact/url_filter.rs", "pub fn url_carries_secret"),
-        ("rust/crates/fw-core/src/diagnostics.rs", "scrub_diagnostics_text_fail_closed"),
-        ("rust/crates/fw-daemon/src/export_import_routes.rs", "serialize_diagnostics_json_fail_closed"),
-        ("rust/crates/fw-daemon/src/subprocess_runner/redaction.rs", "ExactValueStreamScrubber"),
-        ("rust/crates/fw-hooks/src/output_spill.rs", "pub fn spill_hook_envelope_context"),
-        ("rust/crates/fw-hooks/src/usage_hook.rs", "output_spill::spill_if_oversized"),
-        ("rust/crates/fw-hooks/src/rag_inject.rs", "output_spill::spill_hook_envelope_context"),
-        ("rust/crates/fw-hooks/src/lesson_prompt_inject.rs", "output_spill::spill_hook_envelope_context"),
-        ("rust/crates/fw-hooks/src/main.rs", "output_spill::spill_hook_envelope_context"),
+        ("rust/crates/fw-core/src/redact.rs", "field_dumps::redact_labelled_fields_cow(out)"),
+        ("rust/crates/fw-core/src/redact.rs", "url_filter::redact_tokens_cow(out,"),
+        ("rust/crates/fw-core/src/diagnostics.rs", "message: scrub_diagnostics_text_fail_closed("),
+        ("rust/crates/fw-core/src/feedback_scrub.rs", "scrub_feedback_fail_closed(text, sensitive,"),
+        ("rust/crates/fw-cli/src/diagnostics.rs", "feedback_scrub::scrub_feedback_fail_closed("),
+        ("rust/crates/fw-daemon/src/export_import_routes.rs", "redact::serialize_diagnostics_json_fail_closed("),
+        ("rust/crates/fw-daemon/src/subprocess_runner/runner.rs", "log_sanitizer: LineSanitizer::with_exact_secrets("),
+        ("rust/crates/fw-daemon/src/subprocess_runner/redaction.rs", "self.exact.feed("),
+        ("rust/crates/fw-hooks/src/output_spill.rs", "write_spill_file_exclusive(&dir, &redacted)"),
+        ("rust/crates/fw-hooks/src/usage_hook.rs", "output_spill::spill_if_oversized("),
+        ("rust/crates/fw-hooks/src/rag_inject.rs", "output_spill::spill_hook_envelope_context("),
+        ("rust/crates/fw-hooks/src/lesson_prompt_inject.rs", "output_spill::spill_hook_envelope_context("),
+        ("rust/crates/fw-hooks/src/main.rs", "output_spill::spill_hook_envelope_context("),
     ))
     return (
         f"**Redaction hardening & hook output spill** \u00b7 {status}. "

@@ -1185,35 +1185,22 @@ where
     out
 }
 
-fn is_valid_pem_label(label: &str) -> bool {
-    label
-        .bytes()
-        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
-}
-
 fn find_pem_marker(text: &str, prefix: &str, mut from: usize) -> Option<(usize, usize)> {
-    const SUFFIX_PLAIN: &str = "PRIVATE KEY-----";
-    const SUFFIX_BLOCK: &str = "PRIVATE KEY BLOCK-----";
     while let Some(rel) = text[from..].find(prefix) {
         let start = from + rel;
-        let after_prefix = start + prefix.len();
-        let rest = &text[after_prefix..];
-        let mut best: Option<(usize, usize)> = None;
-        for suffix in [SUFFIX_PLAIN, SUFFIX_BLOCK] {
-            if let Some(s_rel) = rest.find(suffix) {
-                let label = &rest[..s_rel];
-                if is_valid_pem_label(label) {
-                    let end = after_prefix + s_rel + suffix.len();
-                    if best.is_none_or(|(b_rel, _)| s_rel < b_rel) {
-                        best = Some((s_rel, end));
-                    }
-                }
-            }
+        from = start + prefix.len();
+        // A label ends at the first invalid byte, including a newline or the next
+        // marker. Each attempt scans only its own label, even for long custom labels.
+        let tail = &text[from..];
+        let len = tail
+            .bytes()
+            .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b' ')
+            .count();
+        if tail[len..].starts_with("-----")
+            && (tail[..len].ends_with("PRIVATE KEY") || tail[..len].ends_with("PRIVATE KEY BLOCK"))
+        {
+            return Some((start, from + len + 5));
         }
-        if let Some((_, end)) = best {
-            return Some((start, end));
-        }
-        from = after_prefix;
     }
     None
 }
