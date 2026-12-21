@@ -68,6 +68,55 @@ fn owned_poll(svc: &SessionService, live: &LiveServices, suffix: &str, headers: 
 }
 
 #[test]
+fn oversized_history_allows_metadata_and_never_detaches_a_stale_prefix() {
+    let temp = TempDir::new("t3-oversized-patch");
+    let dir = temp.path();
+    let (svc, live, db) = owned_poll_setup(dir);
+    let path = snapshot(dir, "mcp:1");
+    assert!(path.exists());
+    storage::remove_if_present(&path).unwrap();
+    assert!(visit_saved_uploads(dir, |_| {}).is_err());
+    save(&path, &json!({"id":"mcp:1","messages":[]})).unwrap();
+    let text = "x".repeat(128 * 1024);
+    db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+         INSERT INTO orchestration_v2_projection_messages
+         SELECT printf('m%d',i),'mcp:1','user',i,json_object('text',?2) FROM n",
+        rusqlite::params![(MAX_BYTES / text.len() + 1) as i64, text],
+    ).unwrap();
+    let patch = json!({"pinned":true,"starred":true,"title":"Long thread","archived":true});
+    let raw = format!(
+        "PATCH /v1/threads/t3%3Amcp%3A1 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{patch}",
+        patch.to_string().len()
+    );
+    let reply = external(&svc, Some(&live), &parse_head(raw.as_bytes()).unwrap(), "mcp:1");
+    assert_eq!(reply.status, 200);
+    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert!(body["thread"].get(OVERSIZED).is_none());
+    visit_saved_uploads(dir, |_| panic!("unexpected saved upload")).unwrap();
+    let records = links(dir).unwrap();
+    for (key, value) in patch.as_object().unwrap() {
+        assert_eq!(&body["thread"][key], value);
+        assert_eq!(&records["mcp:1"][key], value);
+    }
+    assert!(!path.exists());
+    save(&path, &json!({"id":"mcp:1","messages":[]})).unwrap();
+    let poll = owned_poll(&svc, &live, "?limit=1", "");
+    assert_eq!(poll.status, 200);
+    let data: Value = serde_json::from_slice(&poll.body).unwrap();
+    assert_eq!(data["snapshot_status"], "degraded");
+    assert!(!path.exists());
+    db.execute("UPDATE orchestration_v2_projection_threads SET archived_at=1", []).unwrap();
+    assert_ne!(owned_poll(&svc, &live, "", "").status, 200);
+
+    db.execute("UPDATE orchestration_v2_projection_threads SET archived_at=NULL", []).unwrap();
+    db.execute("DELETE FROM orchestration_v2_projection_messages WHERE created_at>0", []).unwrap();
+    assert_eq!(owned_poll(&svc, &live, "", "").status, 200);
+    assert!(links(dir).unwrap()["mcp:1"].get(OVERSIZED).is_none());
+    assert_eq!(saved_history(dir, "mcp:1").unwrap()["messages"][0]["content"], "original");
+}
+
+#[test]
 fn owned_poll_encodes_and_revalidates_only_the_final_live_or_detached_history() {
     let temp = TempDir::new("t3-poll-revalidate");
     let dir = temp.path();

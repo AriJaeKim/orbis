@@ -23,7 +23,7 @@ fn open_archive(dir: &Path, thread: &str) -> std::io::Result<std::fs::File> {
 
 pub(crate) fn visit_saved_uploads(dir: &Path, mut visit: impl FnMut(&str)) -> Result<()> {
     for (id, row) in links(dir)? {
-        if owns_history(&id, &row) {
+        if owns_history(&id, &row) && row[OVERSIZED] != true {
             let detail = saved_history(dir, &id)?;
             for message in detail["messages"].as_array().ok_or_else(failed)? {
                 for key in ["content", "text"] {
@@ -68,6 +68,7 @@ pub(super) fn public_row(link: &Value) -> Value {
     let mut row = link.clone();
     if let Some(fields) = row.as_object_mut() {
         fields.remove(INDEX);
+        fields.remove(OVERSIZED);
     }
     row
 }
