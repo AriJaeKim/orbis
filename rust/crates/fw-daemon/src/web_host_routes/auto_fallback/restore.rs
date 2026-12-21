@@ -93,7 +93,13 @@ impl RestoreSource {
                 .touches_ml = Some(true);
         }
         let promote = |policy: &AutoRoutePolicy, model: &mut Option<String>| {
-            if policy.ml_isolation() {
+            if policy.claude_ml_context_isolation
+                && policy.ml_isolation()
+                && !crate::runner::targets::ml_target(
+                    &req.provider,
+                    model.as_deref().unwrap_or_default(),
+                )
+            {
                 let target = crate::runner::targets::ml_model(&req.provider)
                     .ok_or_else(|| PromptError::Unavailable("claude_ml_context_excluded".into()))?;
                 *model = Some(target.to_owned());

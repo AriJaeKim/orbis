@@ -114,6 +114,8 @@ struct PromptBody {
     recorded_web: bool,
     #[serde(skip)]
     interactive_pin: bool,
+    #[serde(skip)]
+    ml_isolation_override: Option<bool>,
     #[serde(default)]
     task_handoff_complete: bool,
 }

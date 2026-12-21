@@ -518,3 +518,98 @@ fn ml_isolation_project_auto_and_override_promote_but_headless_pins_fail() {
     assert_eq!(calls.len(), 4);
     assert!(calls.iter().all(|r| r.provider == "codex" && r.model.as_deref() == Some("gpt-6.3-astra")));
 }
+
+#[test]
+fn ml_flagged_thread_allows_gemini_helium_and_honors_disabled_isolation_toggle() {
+    use crate::threads::{NewThread, ThreadKey};
+
+    let root = crate::storage::tests::TempDir::new("helium-toggle-prompt");
+    let store = ThreadStore::open(root.path()).unwrap();
+    for (id, provider, model) in [
+        ("helium-thread", "agy", "gemini-helium"),
+        ("claude-thread", "claude", "claude-opus-5-5"),
+        ("codex-sol-thread", "codex", "gpt-6.2-sol"),
+    ] {
+        store
+            .create_thread(
+                NewThread {
+                    id: Some(id.into()),
+                    title: "Failed link sends".into(),
+                    provider: provider.into(),
+                    model: model.into(),
+                    project_id: None,
+                },
+                fixed_now(),
+            )
+            .unwrap();
+        let key = ThreadKey::parse(id).unwrap();
+        store
+            .patch_thread_profile(
+                &key,
+                serde_json::from_value(json!({"bindings":{"ml_claude_excluded":true}})).unwrap(),
+                fixed_now(),
+            )
+            .unwrap();
+    }
+
+    let toggles = ToggleStore::new(root.path());
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let mut cfg = WebHostConfig::new()
+        .with_prompt_threads(Arc::new(Mutex::new(store)))
+        .with_prompt_executor(exec.clone());
+    cfg.task_routing_toggles = Some(toggles.clone());
+    let snap = Snapshot {
+        status: &json!({}),
+        providers: &json!({
+            "antigravity": {"enabled": true, "models": ["gemini-helium"]},
+            "claude": {"enabled": true, "models": ["claude-opus-5-5"]},
+            "codex": {"enabled": true, "models": ["gpt-6.2-sol"]}
+        }),
+    };
+    let send = |cfg: &WebHostConfig, id: &str, provider: &str, model: &str| {
+        let body = json!({
+            "thread_id": id,
+            "record_in_thread": true,
+            "provider": provider,
+            "model": model,
+            "prompt": "Look into the failed link sends"
+        });
+        let req = http_post("/v1/prompt", &serde_json::to_vec(&body).unwrap(), "");
+        route_with_web_host(&req, &snap, cfg, None, fixed_now())
+    };
+
+    // Default (claude_ml_context_isolation = true): Gemini Helium succeeds even without
+    // interactive_browser; Claude and non-ML Codex are rejected.
+    let ok_helium = send(&cfg, "helium-thread", "agy", "gemini-helium");
+    assert_eq!(ok_helium.status, 200, "{}", parse_json_body(&ok_helium));
+
+    let blocked_claude = send(&cfg, "claude-thread", "claude", "claude-opus-5-5");
+    assert_eq!(blocked_claude.status, 409, "{}", parse_json_body(&blocked_claude));
+    assert_eq!(
+        parse_json_body(&blocked_claude)["error"]["code"],
+        "claude_ml_context_excluded"
+    );
+
+    let blocked_codex = send(&cfg, "codex-sol-thread", "codex", "gpt-6.2-sol");
+    assert_eq!(blocked_codex.status, 409, "{}", parse_json_body(&blocked_codex));
+    assert_eq!(parse_json_body(&blocked_codex)["error"]["code"], "ml_provider_excluded");
+
+    // When safety_guardrails.claude_ml_context_isolation = false, none of them reject.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "safety_guardrails": {"claude_ml_context_isolation": false}
+            }))
+            .unwrap(),
+            1,
+        )
+        .unwrap();
+    for (id, provider, model) in [
+        ("helium-thread", "agy", "gemini-helium"),
+        ("claude-thread", "claude", "claude-opus-5-5"),
+        ("codex-sol-thread", "codex", "gpt-6.2-sol"),
+    ] {
+        let resp = send(&cfg, id, provider, model);
+        assert_eq!(resp.status, 200, "{id}: {}", parse_json_body(&resp));
+    }
+}

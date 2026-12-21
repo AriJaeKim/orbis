@@ -57,10 +57,11 @@ pub(super) fn check_explicit(
     interactive_pin: bool,
 ) -> Result<(), Response> {
     resolved.inspect_outbound(policy);
-    if policy.task.as_ref().is_some_and(|task| task.excludes_claude_endpoint(&resolved.provider)) {
+    if policy.excludes_ml_endpoint(&resolved.provider) {
         return Err(error(409, "claude_ml_context_excluded"));
     }
-    if policy.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
+    if policy.claude_ml_context_isolation
+        && policy.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
         && !(interactive_pin && crate::runner::targets::ml_model(&resolved.provider).is_some())
         && !crate::runner::targets::ml_target(&resolved.provider, resolved.model.as_deref().unwrap_or_default())
     {
@@ -520,7 +521,8 @@ pub(super) fn dispatch(
             restore.as_ref().map(|source| (source, &explicit)),
             &mut handoff,
             |name, model| {
-                (!explicit.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
+                (!explicit.claude_ml_context_isolation
+                    || !explicit.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
                     || crate::runner::targets::ml_target(name, model))
                     && !explicit.excludes_ml_endpoint(name)
                     && schedule_runner::admission::scheduled_allowed(name, managed)

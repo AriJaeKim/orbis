@@ -107,6 +107,14 @@ pub(super) fn record_prompt<'a>(
                     {
                         return Err(error(409, "recovery_superseded"));
                     }
+                    let ml_isolation_override = config
+                        .and_then(|cfg| cfg.task_routing_toggles.as_ref())
+                        .map(|toggles| {
+                            toggles
+                                .load()
+                                .ok()
+                                .is_none_or(|state| state.safety_guardrails.claude_ml_context_isolation)
+                        });
                     let mut pending = None;
                     let history_window = match crate::harness_api::recorded_history(
                         store,
@@ -116,6 +124,7 @@ pub(super) fn record_prompt<'a>(
                         frozen_bytes,
                         hinted,
                         turn.interactive_pin && single_target,
+                        ml_isolation_override,
                         &mut pending,
                         now,
                     ) {

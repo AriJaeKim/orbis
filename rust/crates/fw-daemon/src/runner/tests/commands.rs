@@ -460,7 +460,7 @@ fn start_delegate_request_json_is_backward_compatible_and_permission_mode_serde_
 fn oversized_gemini_delegate_keeps_the_entire_worker_contract_on_stdin() {
     let mut req = sample_request(AgentProvider::Agy, "gemini-4-neon");
     req.prompt = "x".repeat(MAX_AGY_ARGV_PROMPT_BYTES + 1);
-    validate_delegate_fields("agy", &req.model, &req.prompt).unwrap();
+    validate_delegate_fields("agy", &req.model, &req.prompt, true).unwrap();
     let plan = build_command_plan(&req).unwrap();
     assert_eq!(plan.args.last().unwrap(), "--print");
     let prompt = plan.stdin_prompt.unwrap();

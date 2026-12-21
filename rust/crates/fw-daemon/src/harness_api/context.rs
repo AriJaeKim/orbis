@@ -450,12 +450,15 @@ fn assemble_for_provider(
             .map_err(|code| error(413, code))?;
     }
     messages.push(ChatMessage::user(prompt));
+    let ml_isolation_enabled = input
+        .ml_isolation_override
+        .unwrap_or_else(|| crate::toggles::ml_isolation_enabled(store.state_dir()));
     // Auto is an intermediate placement request. Its worker or inline
     // dispatch enforces the concrete target after selection.
     let deferred_placement = input.recorded_web && (input.target == "auto"
         // An explicit chat pin is rechecked after attaching the frozen context.
         || (input.interactive_pin && crate::runner::targets::ml_model(&input.target).is_some()));
-    if !deferred_placement && (profile.bindings.ml_claude_excluded == Some(true)
+    if ml_isolation_enabled && !deferred_placement && (profile.bindings.ml_claude_excluded == Some(true)
         // Recorded web prompts inspect the full packet again after late Auto
         // promotion. Native prompts have no later admission step.
         || messages.iter().any(|m| (!input.recorded_web || m.verified_handoff) && m.has_ml_context()))

@@ -550,3 +550,30 @@ fn queued_mailbox_text_blocks_claude_even_without_explicit_taint() {
         assert!(!WakeInbox::pending_ml_for_thread(tmp.path(), "other").unwrap());
     }
 }
+
+#[test]
+fn verified_binding_allows_gemini_helium_and_excludes_claude() {
+    for (provider, model) in [
+        ("agy", "gemini-helium"),
+        ("antigravity", "gemini-helium"),
+        ("gemini", "gemini-helium"),
+        ("agy", "gemini-4-neon"),
+        ("codex", "gpt-6.3-astra"),
+        ("codex_2", "gpt-6.3-astra"),
+    ] {
+        assert!(mailbox::verified_binding(provider, model), "{provider}/{model}");
+    }
+    for (provider, model) in [
+        ("claude", "claude-opus-5-5"),
+        ("claude", "claude-sonnet-5-5"),
+        ("agy", "claude-opus-5-5"),
+        ("agy", "claude-sonnet-5-5"),
+        ("antigravity_claude", "claude-opus-5-5"),
+        ("antigravity_claude", "gemini-helium"),
+        ("agy", "gemini-4-carbon"),
+        ("codex", "gpt-6.2-sol"),
+        ("codex", "gemini-helium"),
+    ] {
+        assert!(!mailbox::verified_binding(provider, model), "{provider}/{model}");
+    }
+}

@@ -219,9 +219,13 @@ pub(crate) fn validate_delegate_fields(
     provider: &str,
     model: &str,
     prompt: &str,
+    ml_isolation: bool,
 ) -> Result<AgentProvider, ServiceError> {
     let provider = delegate_provider(provider)?;
-    if super::targets::ml_work(prompt, &[]) && !super::targets::ml_target(provider.as_str(), model) {
+    if ml_isolation
+        && super::targets::ml_work(prompt, &[])
+        && !super::targets::ml_target(provider.as_str(), model)
+    {
         return Err(ServiceError::InvalidInput("ml_provider_excluded".into()));
     }
     validate_model(model)?;

@@ -259,7 +259,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         && prompt_thread_admission::auto_field(req.provider.as_deref())
         && prompt_thread_admission::auto_field(req.model.as_deref())
     {
-        if policy.task.as_ref().is_some_and(|task| task.excludes_claude_endpoint(provider)) {
+        if policy.excludes_ml_endpoint(provider) {
             return error(409, "claude_ml_context_excluded");
         }
         if !crate::managed::allows(managed.as_ref(), provider) {
@@ -282,7 +282,8 @@ pub(super) fn respond_api_prompt_inner<'a>(
                 Err(code) => return error(503, code),
             };
         }
-        let ml_ok = !policy.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
+        let ml_ok = !policy.claude_ml_context_isolation
+            || !policy.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
             || (interactive_pin && crate::runner::targets::ml_model(provider).is_some())
             || crate::runner::targets::ml_target(provider, model);
         if ml_ok

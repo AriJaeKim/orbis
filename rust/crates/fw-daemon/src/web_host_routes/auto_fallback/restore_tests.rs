@@ -341,7 +341,7 @@ fn history_with_pin(system: &str, pin: String) -> Result<Option<Vec<ChatMessage>
     }
     let req = request();
     crate::harness_api::recorded_history(&store, &store.get_thread("example").unwrap(),
-        &req, &req.prompt, 0, false, false, &mut None, fixed_now())
+        &req, &req.prompt, 0, false, false, None, &mut None, fixed_now())
         .map(|result| result.map(|(messages, _)| messages))
 }
 
@@ -371,7 +371,7 @@ fn initial_restore_checks_small_window_before_receipt() {
     save(&"x".repeat(8192));
     let mut pending = None;
     let err = crate::harness_api::recorded_history(&store, &store.get_thread(&source.id).unwrap(),
-        &req, &req.prompt, 0, false, false, &mut pending, fixed_now()).unwrap_err();
+        &req, &req.prompt, 0, false, false, None, &mut pending, fixed_now()).unwrap_err();
     assert!(String::from_utf8_lossy(&err.body).contains("protected_context_too_large"));
     assert!(pending.is_none());
     let profile = store.thread_profile(&ThreadKey::parse(&source.id).unwrap()).unwrap();
@@ -425,7 +425,7 @@ fn fallback_after_restore<const N: usize>(
         save("earlier progress");
         let history = |pending: &mut Option<_>| {
             crate::harness_api::recorded_history(&store, &store.get_thread(&source.id).unwrap(),
-                &req, &req.prompt, 0, false, false, pending, fixed_now()).unwrap()
+                &req, &req.prompt, 0, false, false, None, pending, fixed_now()).unwrap()
         };
         let mut pending = None;
         history(&mut pending);

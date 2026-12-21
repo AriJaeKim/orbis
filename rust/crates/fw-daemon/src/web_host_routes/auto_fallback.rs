@@ -93,9 +93,12 @@ pub(crate) fn dispatch_auto(
             Err(err)
         } else if ctx.policy.excludes_ml_endpoint(&current_req.provider) {
             Err(PromptError::Unavailable("claude_ml_context_excluded".into()))
-        } else if ctx.policy.ml_isolation() && !crate::runner::targets::ml_target(
-            &current_req.provider, current_req.model.as_deref().unwrap_or_default(),
-        ) {
+        } else if ctx.policy.claude_ml_context_isolation
+            && ctx.policy.ml_isolation()
+            && !crate::runner::targets::ml_target(
+                &current_req.provider, current_req.model.as_deref().unwrap_or_default(),
+            )
+        {
             Err(PromptError::Unavailable("ml_provider_excluded".into()))
         } else if current_req.provider != "auto" && !crate::managed::allows(ctx.policy.managed.as_ref(), &current_req.provider) {
             Err(PromptError::Unavailable(crate::managed::DENIED.into()))

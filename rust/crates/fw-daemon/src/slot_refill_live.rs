@@ -710,7 +710,8 @@ pub(crate) fn tick(
                             |prompt, settings| {
                                 approval_held = !routes.admission(settings, prompt).is_some_and(|policy| {
                                     policy.allows_endpoint(&candidate.provider)
-                                        && (!policy.ml_isolation()
+                                        && (!policy.claude_ml_context_isolation
+                                            || !policy.ml_isolation()
                                             || crate::runner::targets::ml_target(&candidate.provider, &route.model))
                                 });
                                 !approval_held

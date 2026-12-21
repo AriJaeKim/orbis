@@ -37,8 +37,13 @@ fn ml_isolation_dispatch_eval_and_delegates_exclude_claude_on_ml_prompt_or_path(
         task["parent_thread_id"] = json!("main-console");
         assert_eq!(code(&request("/v1/delegates", &task)), "ml_provider_excluded");
         task["provider"] = json!("agy");
-        task["model"] = json!("gemini-helium");
+        task["model"] = json!("gemini-4-carbon");
         assert_eq!(code(&request("/v1/delegates", &task)), "ml_provider_excluded");
+        task["model"] = json!("gemini-helium");
+        let helium = request("/v1/delegates", &task);
+        assert_eq!(helium.status, 201, "{}", body(&helium));
+        stub.finish_success(body(&helium)["delegate"]["id"].as_str().unwrap(), "ok")
+            .unwrap();
     }
     for packet in [
         json!({"version":1,"task_id":"p","objective":"Review model-routing","constraints":{"isolation":"none"}}),
