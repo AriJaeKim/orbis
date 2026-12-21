@@ -577,7 +577,9 @@ fn auto_delegate_browser_neutral_clear_preserves_verified_handoff_for_claude_onl
         assert!(active && history[0].is_handoff_snapshot() && history[0].content.contains("zero-LLM"));
         history[0].content.clone()
     };
-    let mut web = WebHostConfig::new().with_prompt_threads(handle);
+    let mut web = WebHostConfig::new()
+        .with_prompt_threads(handle.clone())
+        .with_prompt_executor(Arc::new(StaticOkReply("ok\n")));
     web.task_routing_toggles = Some(toggles.clone());
     let providers = json!({
         "claude": {"enabled": true},
@@ -588,30 +590,116 @@ fn auto_delegate_browser_neutral_clear_preserves_verified_handoff_for_claude_onl
     });
     let status = dispatch_status(10., 95., 95.);
     let snap = Snapshot { status: &status, providers: &providers };
-    let send = |history: Value| route_full(
-        &post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), json!({
+    let send = |prompt: &str, delegate_mode: Option<&str>, history: Value| {
+        let mut payload = json!({
             "provider": "auto", "thread_id": id, "log_in_thread": true,
-            "touched_paths": ["docs/notes.md"], "prompt": "Summarize the weekly agenda notes",
-            "history": history
-        }).to_string().as_bytes()),
-        &snap, RouteServices {
-            sessions: Some(&svc), web_host: Some(&web), toggles: Some(&toggles),
-            auto_policy: Some(&policy), live_services: Some(&delegate_guards::healthy()),
-            ..Default::default()
-        }, Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
-    );
-    // Verified neutral snapshot is NOT classified as ML (passes project ML gate into delegate_turn).
-    let resp = send(json!([
+            "touched_paths": ["docs/notes.md"], "prompt": prompt, "history": history
+        });
+        if let Some(mode) = delegate_mode {
+            payload["delegate_mode"] = json!(mode);
+        }
+        route_full(
+            &post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), payload.to_string().as_bytes()),
+            &snap, RouteServices {
+                sessions: Some(&svc), web_host: Some(&web), toggles: Some(&toggles),
+                auto_policy: Some(&policy), live_services: Some(&delegate_guards::healthy()),
+                ..Default::default()
+            }, Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
+        )
+    };
+    let initial_history = json!([
         {"role": "user", "content": "Draft the weekly team agenda for Tuesday"},
         {"role": "assistant", "content": snap_content}
-    ]));
+    ]);
+    // 1. Verified neutral snapshot passes ML gate into delegate_turn -> 409 confirmation.
+    let resp = send("Summarize the weekly agenda notes", None, initial_history.clone());
     assert_eq!(resp.status, 409, "{}", body(&resp));
     assert_eq!(code(&resp), "auto_delegate_requires_confirmation", "{}", body(&resp));
-    // Unverified ML message after the snapshot IS classified as ML and fails closed with 503 on Claude-only.
-    let ml_resp = send(json!([
+    // 2. Confirmed inline retry (delegate_mode: "off") with unchanged browser history succeeds (200)
+    //    even though the 409 left the pending user prompt persisted in the thread, and persists "ok\n".
+    let retry = send("Summarize the weekly agenda notes", Some("off"), initial_history);
+    assert_eq!(retry.status, 200, "{}", body(&retry));
+    // 3. Subsequent turn with trimmed browser reply ("ok" vs persisted "ok\n") still preserves provenance.
+    let ws_resp = send("Add Tuesday action items", Some("off"), json!([
         {"role": "assistant", "content": snap_content},
+        {"role": "user", "content": "Summarize the weekly agenda notes"},
+        {"role": "assistant", "content": "ok"}
+    ]));
+    assert_eq!(ws_resp.status, 200, "{}", body(&ws_resp));
+    // 4. Matching persisted history plus an extra unverified ML turn fails closed (503).
+    let ml_resp = send("Next note", Some("off"), json!([
+        {"role": "assistant", "content": snap_content},
+        {"role": "user", "content": "Summarize the weekly agenda notes"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "Add Tuesday action items"},
+        {"role": "assistant", "content": "ok"},
         {"role": "user", "content": "Fine-tune Qwen LoRA weights in Colab"}
     ]));
     assert_eq!(ml_resp.status, 503, "{}", body(&ml_resp));
+    assert!(stub.recorded_runs().is_empty());
+}
+
+struct StaticOkReply(&'static str);
+impl crate::web_host_routes::PromptExecutor for StaticOkReply {
+    fn execute(
+        &self,
+        req: &crate::web_host_routes::ResolvedPromptRequest,
+    ) -> Result<crate::web_host_routes::PromptExecutionOutput, crate::web_host_routes::PromptError> {
+        Ok(crate::web_host_routes::PromptExecutionOutput {
+            reply: self.0.into(),
+            provider: req.provider.clone(),
+            model: req.model.clone().unwrap_or_default(),
+            latency_ms: Some(1),
+        })
+    }
+}
+
+#[test]
+fn explicit_claude_rejects_truncated_browser_snapshot_with_tail_ml_marker() {
+    let (_root, svc, stub) = session_harness();
+    let handle = svc.thread_store();
+    let id = "explicit-claude-truncated-tail-snap";
+    let truncated_1400 = {
+        let st = handle.lock().unwrap();
+        st.create_thread(crate::threads::NewThread {
+            id: Some(id.into()), title: "Notes".into(),
+            provider: "auto".into(), model: "auto".into(), project_id: None,
+        }, at(NOW)).unwrap();
+        let padding = "neutral release note ".repeat(65); // ~1365 chars + header > 1400 UTF-16
+        let assistant_text = format!("{padding}Fine-tune Qwen LoRA weights in Colab");
+        st.append_message(id, crate::threads::NewMessage {
+            id: None, role: "assistant".into(), content: assistant_text.clone(),
+            partial: false, finish_reason: None,
+        }, at(NOW)).unwrap();
+        let before = st.get_thread(id).unwrap();
+        let plan = before.plan_clear(&assistant_text, at(NOW)).unwrap();
+        st.commit_auto_clear(plan).unwrap();
+        let cleared = st.get_thread(id).unwrap();
+        let (history, active) = cleared.verified_history().unwrap();
+        assert!(active && history[0].is_handoff_snapshot());
+        let full = history[0].content.trim();
+        let prefix: String = full.chars().take(1400).collect();
+        assert_eq!(prefix.encode_utf16().count(), 1400);
+        assert!(!crate::dispatch_eval::ml_isolation::handoff_has_ml(&prefix, true));
+        assert!(crate::dispatch_eval::ml_isolation::handoff_has_ml(full, true));
+        prefix
+    };
+    let web = WebHostConfig::new()
+        .with_prompt_threads(handle)
+        .with_prompt_executor(Arc::new(StaticOkReply("ok")));
+    let providers = json!({"claude": {"enabled": true}});
+    let status = dispatch_status(10., 10., 10.);
+    let snap = Snapshot { status: &status, providers: &providers };
+    let resp = route_full(
+        &post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), json!({
+            "provider": "claude", "thread_id": id, "log_in_thread": true,
+            "prompt": "Continue",
+            "history": [{"role": "assistant", "content": truncated_1400}]
+        }).to_string().as_bytes()),
+        &snap, RouteServices { sessions: Some(&svc), web_host: Some(&web), ..Default::default() },
+        Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
+    );
+    assert_eq!(resp.status, 409, "{}", body(&resp));
+    assert_eq!(code(&resp), "claude_ml_context_excluded", "{}", body(&resp));
     assert!(stub.recorded_runs().is_empty());
 }

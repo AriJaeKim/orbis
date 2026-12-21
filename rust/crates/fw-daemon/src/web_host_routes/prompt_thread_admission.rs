@@ -7,9 +7,13 @@ use super::*;
 mod native_lead_admission_tests;
 
 fn matches_browser_turn(item: &Value, msg: &crate::threads::ThreadMessage) -> bool {
+    let trimmed = msg.content.trim();
     item.get("role").and_then(Value::as_str) == Some(msg.role.as_str())
         && item.get("content").and_then(Value::as_str).is_some_and(|c| {
-            c == msg.content || (c.encode_utf16().count() == 1400 && msg.content.starts_with(c))
+            c == msg.content
+                || c == trimmed
+                || (c.encode_utf16().count() == 1400
+                    && (msg.content.starts_with(c) || trimmed.starts_with(c)))
         })
 }
 
@@ -308,15 +312,35 @@ pub(super) fn admit_thread<'a>(
                                     && !m.content.trim().is_empty()
                             })
                             .collect();
-                        if let Some(idx) = (0..client_history.len()).find(|&idx| {
-                            matches_browser_turn(&client_history[idx], snap_msg)
-                                && client_history.len() - (idx + 1) >= persisted_after.len()
-                                && persisted_after.iter().enumerate().all(|(offset, msg)| {
-                                    matches_browser_turn(&client_history[idx + 1 + offset], msg)
-                                })
-                        }) {
-                            client_history.drain(..idx);
-                            generated_snapshot = true;
+                        let pending_prompt = super::passive_thread_log::stored_text(&req.prompt);
+                        let has_pending_prompt = !pending_prompt.trim().is_empty()
+                            && persisted_after.last().is_some_and(|m| {
+                                m.role == "user" && m.content.trim() == pending_prompt.trim()
+                            });
+                        let find_boundary = |expected: &[&crate::threads::ThreadMessage]| {
+                            (0..client_history.len()).find(|&idx| {
+                                matches_browser_turn(&client_history[idx], snap_msg)
+                                    && client_history.len() - (idx + 1) >= expected.len()
+                                    && expected.iter().enumerate().all(|(offset, msg)| {
+                                        matches_browser_turn(&client_history[idx + 1 + offset], msg)
+                                    })
+                            })
+                        };
+                        let boundary = find_boundary(&persisted_after).or_else(|| {
+                            has_pending_prompt
+                                .then(|| find_boundary(&persisted_after[..persisted_after.len() - 1]))
+                                .flatten()
+                        });
+                        if let Some(idx) = boundary {
+                            if crate::dispatch_eval::ml_isolation::handoff_has_ml(
+                                &snap_msg.content,
+                                true,
+                            ) {
+                                req.touches_ml = Some(true);
+                            } else {
+                                client_history.drain(..idx);
+                                generated_snapshot = true;
+                            }
                         }
                     }
                     if auto_request && !thread.archived {
