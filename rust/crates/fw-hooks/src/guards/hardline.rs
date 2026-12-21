@@ -7,7 +7,8 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    ansi_c, deobfuscate, fetch_exec, heredoc, protected_branches, windows_hardline, Failure,
+    ansi_c, command_context as context, deobfuscate, fetch_exec, heredoc, protected_branches,
+    windows_hardline, Failure,
 };
 use regex::Regex;
 use std::sync::OnceLock;
@@ -37,11 +38,20 @@ impl HardlineKind {
     }
 }
 
-const SYSTEM_DIRS: &[&str] = &[
-    "/home", "/root", "/etc", "/usr", "/var", "/bin", "/sbin", "/boot", "/lib",
-];
-
 const SHELL_CARRIERS: &[&str] = &[
+    "iex",
+    "invoke-expression",
+    "trap",
+    "script",
+    "watch",
+    "tmux",
+    "fish",
+    "ash",
+    "csh",
+    "tcsh",
+    "start-process",
+    "saps",
+    "forfiles",
     "sh",
     "bash",
     "zsh",
@@ -59,53 +69,58 @@ const SHELL_CARRIERS: &[&str] = &[
 ];
 
 const WRAPPERS: &[&str] = &[
-    "sudo", "doas", "env", "exec", "nohup", "setsid", "time", "command", "builtin", "nice",
-    "ionice", "stdbuf", "timeout", "xargs", "prlimit", "flock", "unbuffer", "screen", "busybox",
-    "toybox", "start", "wsl",
+    "sudo",
+    "doas",
+    "env",
+    "exec",
+    "nohup",
+    "setsid",
+    "time",
+    "command",
+    "builtin",
+    "nice",
+    "ionice",
+    "stdbuf",
+    "timeout",
+    "xargs",
+    "prlimit",
+    "flock",
+    "unbuffer",
+    "screen",
+    "busybox",
+    "toybox",
+    "start",
+    "wsl",
+    "pkexec",
+    "winpty",
+    "chroot",
+    "nsenter",
+    "systemd-run",
+    "taskset",
+    "strace",
+    "chrt",
+    "unshare",
+    "runuser",
 ];
 
+pub(super) fn is_wrapper(exe: &str) -> bool {
+    WRAPPERS.contains(&exe)
+}
 pub(super) fn is_env_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(k, _)| {
+        let k = k.trim_end_matches('+').split('[').next().unwrap_or("");
         !k.is_empty()
             && (k.as_bytes()[0].is_ascii_alphabetic() || k.as_bytes()[0] == b'_')
             && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     })
 }
 
-fn is_root_path(raw: &str) -> bool {
-    let p = raw.trim_matches(['\'', '"']);
-    if !p.starts_with('/') {
-        return false;
-    }
-    let rest = p.trim_end_matches('*').trim_start_matches('/');
-    rest.is_empty() || rest.split('/').all(|seg| matches!(seg, "" | "." | ".."))
-}
-
-fn is_system_dir(raw: &str) -> bool {
-    let p = raw.trim_matches(['\'', '"']);
-    SYSTEM_DIRS.iter().any(|&dir| {
-        p == dir
-            || p.strip_prefix(dir).is_some_and(|rest| {
-                rest.starts_with('/') && {
-                    let tail = rest.trim_start_matches('/').trim_end_matches('*');
-                    tail.is_empty() || tail.split('/').all(|seg| matches!(seg, "" | "." | ".."))
-                }
-            })
-    })
-}
-
-fn is_home_root(raw: &str) -> bool {
-    let lower = raw.replace(['\'', '"'], "").to_ascii_lowercase();
-    ["~", "$home", "${home}"].iter().any(|&prefix| {
-        lower == prefix
-            || lower.strip_prefix(prefix).is_some_and(|rest| {
-                rest.starts_with('/') && rest.trim_end_matches('*').trim_matches('/').is_empty()
-            })
-    })
-}
-
-fn peel_wrappers(mut parts: &[String]) -> Option<(&str, &[String])> {
+pub(super) fn peel_wrappers(mut parts: &[String]) -> Option<(&str, &[String])> {
     while let Some((program, rest)) = parts.split_first() {
+        if program == ">" {
+            parts = rest.get(1..)?;
+            continue;
+        }
         let lower = program.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
@@ -123,14 +138,13 @@ fn peel_wrappers(mut parts: &[String]) -> Option<(&str, &[String])> {
             parts = rest;
             continue;
         }
-        if !WRAPPERS.contains(&exe.as_str()) {
+        if !is_wrapper(&exe) {
             return Some((program.as_str(), rest));
         }
         if exe == "env"
-            && rest
-                .iter()
-                .take_while(|a| a.starts_with('-'))
-                .any(|f| f == "-S" || f.starts_with("--split-string"))
+            && rest.iter().take_while(|a| a.starts_with('-')).any(|f| {
+                (!f.starts_with("--") && f.contains('S')) || f.starts_with("--split-string")
+            })
         {
             return Some((program.as_str(), rest));
         }
@@ -152,14 +166,11 @@ fn peel_wrappers(mut parts: &[String]) -> Option<(&str, &[String])> {
     None
 }
 
-fn is_raw_block_device_name(name: &str) -> bool {
-    ["sd", "nvme", "hd", "mmcblk", "vd", "xvd"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
-}
-
 fn check_simple_command(program: &str, args: &[String], whatif_ok: bool) -> Option<HardlineKind> {
     let exe = windows_hardline::normalize_exe(program);
+    if context::destructive(&exe, args) {
+        return Some(HardlineKind::Destructive);
+    }
     let lower_args: Vec<String> = args.iter().map(|a| a.to_ascii_lowercase()).collect();
 
     if exe == "rm" {
@@ -172,7 +183,7 @@ fn check_simple_command(program: &str, args: &[String], whatif_ok: bool) -> Opti
             }
             if !end_opts && a.starts_with('-') && a.len() > 1 {
                 let low = a.to_ascii_lowercase();
-                if low == "--recursive"
+                if (low.starts_with("--r") && "--recursive".starts_with(&low))
                     || (!low.starts_with("--") && low[1..].contains('r'))
                     || windows_hardline::is_ps_recurse_flag(&low)
                 {
@@ -188,10 +199,9 @@ fn check_simple_command(program: &str, args: &[String], whatif_ok: bool) -> Opti
         if has_rec {
             let narrowed = windows_hardline::has_narrowing_ps_include(args);
             for op in &operands {
-                if is_root_path(op)
-                    || is_system_dir(op)
-                    || is_home_root(op)
-                    || (windows_hardline::is_drive_root(op) && !narrowed)
+                if (context::protected_path(op)
+                    && !(windows_hardline::is_drive_root(op) && narrowed))
+                    || op.contains('$')
                 {
                     return Some(HardlineKind::Destructive);
                 }
@@ -210,25 +220,10 @@ fn check_simple_command(program: &str, args: &[String], whatif_ok: bool) -> Opti
 
     match exe.as_str() {
         s if s == "mkfs" || s.starts_with("mkfs.") => Some(HardlineKind::Destructive),
-        "dd" => lower_args
-            .iter()
-            .any(|a| {
-                a.strip_prefix("of=/dev/")
-                    .is_some_and(is_raw_block_device_name)
-            })
-            .then_some(HardlineKind::Destructive),
-        "kill" => lower_args
-            .iter()
-            .any(|a| a == "-1")
-            .then_some(HardlineKind::Destructive),
         "shutdown" | "reboot" | "halt" | "poweroff" => Some(HardlineKind::Destructive),
         "init" | "telinit" => lower_args
             .first()
             .is_some_and(|a| matches!(a.as_str(), "0" | "6"))
-            .then_some(HardlineKind::Destructive),
-        "systemctl" => lower_args
-            .iter()
-            .any(|a| matches!(a.as_str(), "poweroff" | "reboot" | "halt" | "kexec"))
             .then_some(HardlineKind::Destructive),
         _ => None,
     }
@@ -250,7 +245,16 @@ fn extract_env_split_payload(args: &[String]) -> Option<String> {
         if let Some(rest) = arg.strip_prefix("--split-string=") {
             return Some(rest.to_owned());
         }
-        if arg == "-S" || arg == "--split-string" {
+        if arg.starts_with('-') && !arg.starts_with("--") {
+            if let Some((_, body)) = arg.split_once('S') {
+                return if body.is_empty() {
+                    args.get(i + 1).cloned()
+                } else {
+                    Some(body.to_owned())
+                };
+            }
+        }
+        if arg == "--split-string" {
             return args.get(i + 1).cloned();
         }
     }
@@ -266,33 +270,19 @@ fn extract_carrier_payload(exe: &str, args: &[String]) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn tokenize_for_hardline(text: &str) -> Result<Vec<Vec<String>>, Failure> {
+fn tokenize_for_hardline(text: &str, ps: bool) -> Result<Vec<Vec<String>>, Failure> {
     static HOME_BRACE_RE: OnceLock<Regex> = OnceLock::new();
     let home_re = HOME_BRACE_RE.get_or_init(|| Regex::new(r"(?i)\$\{home\}").unwrap());
     let folded_home = home_re.replace_all(text, regex::NoExpand("$HOME"));
     let normalized_breaks = folded_home.replace(['\r', '\u{0085}', '\u{2028}', '\u{2029}'], "\n");
-    super::shell::split_lenient(&normalized_breaks)
-}
-
-/// Expand single-word command-position brace alternations (`{rm,-rf,/}` -> `["rm", "-rf", "/"]`).
-pub(super) fn expand_brace_command(words: &[String]) -> Option<Vec<String>> {
-    if words.len() == 1 && words[0].contains(',') {
-        let parts: Vec<String> = words[0]
-            .split(',')
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
-        if parts.len() >= 2 {
-            return Some(parts);
-        }
-    }
-    None
+    super::shell::split_lenient(&normalized_breaks, ps)
 }
 
 /// Full budgeted hardline, Windows/PowerShell destructive, and fetch-exec inspection.
 pub(super) fn inspect_hardline(
     raw_command: &str,
     powershell: bool,
+    cwd: Option<&str>,
 ) -> Result<Option<HardlineKind>, Failure> {
     if raw_command.len() > deobfuscate::MAX_DEOBF_BYTES {
         return Err(Failure::ParserBudgetExceeded);
@@ -310,11 +300,22 @@ pub(super) fn inspect_hardline(
         }
         let mixed_preview = !stmt_whatif_ok && current.to_ascii_lowercase().contains("-whatif");
         let heredoc_masked = heredoc::mask_inert_heredoc_bodies(&current)?;
+        let (bodies, _) = super::command_policy::stdin_commands(&heredoc_masked);
+        for literal in bodies {
+            queue.push((literal, depth + 1, is_ps, false));
+        }
         let expanded = ansi_c::expand_ansi_c_quotes(&heredoc_masked, &mut budget)?;
         let newline_masked = deobfuscate::mask_quoted_newlines(&expanded, &mut budget)?;
         let normalized = deobfuscate::normalize_for_detection(&newline_masked, &mut budget)?;
         let unquoted = deobfuscate::unquote_simple_words(&normalized, &mut budget)?;
         let mut substitutions = Vec::new();
+        let original = deobfuscate::mask_quoted_prose(&expanded, &mut budget, &mut Vec::new())?;
+        if positionless_hardline_re().is_match(&original) || context::fork_loop(&original) {
+            return Ok(Some(HardlineKind::Destructive));
+        }
+        if fetch_exec::detect_fetch_exec(&original) || fetch_exec::has_fetch_chain(&expanded) {
+            return Ok(Some(HardlineKind::FetchExec));
+        }
         let fetch_surface =
             deobfuscate::mask_quoted_prose(&unquoted, &mut budget, &mut substitutions)?;
         for range in substitutions {
@@ -330,29 +331,100 @@ pub(super) fn inspect_hardline(
         }
 
         let mut seen_variants = Vec::new();
+        // Inspect the outer invocation as well as each command substitution.
+        static SUBST: OnceLock<Regex> = OnceLock::new();
+        if expanded.contains("$(") {
+            seen_variants.push(
+                SUBST
+                    .get_or_init(|| Regex::new(r"\$\([^()]*\)").unwrap())
+                    .replace_all(&expanded, regex::NoExpand("$"))
+                    .into_owned(),
+            );
+        }
         let mut payloads = std::collections::HashSet::new();
-        let windows = unquoted.replace(['`', '^'], "");
+        let windows = context::windows_variant(&expanded);
+        let windows = windows
+            .replace("$env:ComSpec", "cmd")
+            .replace("$env:comspec", "cmd");
+        static GLUED: OnceLock<Regex> = OnceLock::new();
+        let windows = GLUED
+            .get_or_init(|| Regex::new(r"(?i)\b(rd|rmdir|del|erase)/([sqf])\b").unwrap())
+            .replace_all(&windows, "$1 /$2")
+            .into_owned();
         if windows != unquoted
             && fetch_exec::detect_fetch_exec(&fetch_surface.replace(['`', '^'], ""))
         {
             return Ok(Some(HardlineKind::FetchExec));
         }
-        for variant in [unquoted, normalized, newline_masked, windows] {
+        for variant in [expanded, unquoted, normalized, newline_masked, windows] {
             if !seen_variants.contains(&variant) {
                 seen_variants.push(variant);
             }
         }
         for variant in &seen_variants {
-            for raw_words in tokenize_for_hardline(variant)? {
-                let expanded_words = expand_brace_command(&raw_words);
-                let words = expanded_words.as_deref().unwrap_or(&raw_words);
+            let mut dir = cwd.map(str::to_owned);
+            let mut vars = std::collections::HashMap::new();
+            let mut scriptblock = false;
+            let mut directory_delete = false;
+            for raw_words in tokenize_for_hardline(variant, is_ps)? {
+                if directory_delete
+                    && raw_words
+                        .iter()
+                        .any(|w| w.to_ascii_lowercase().contains("$true"))
+                {
+                    return Ok(Some(HardlineKind::WindowsDestructive));
+                }
+                if scriptblock {
+                    queue.push((raw_words.join(" "), depth + 1, true, false));
+                    scriptblock = false;
+                }
+                let mut words = context::expand(&raw_words)?;
+                if words
+                    .windows(2)
+                    .any(|w| w[0] == ">" && context::device(&w[1]))
+                {
+                    return Ok(Some(HardlineKind::Destructive));
+                }
+                if words.len() == 1 && is_env_assignment(&words[0]) {
+                    if let Some((k, v)) = words[0].split_once('=') {
+                        vars.insert(format!("${k}"), v.to_owned());
+                    }
+                }
+                for w in &mut words {
+                    if let Some(v) = vars.get(w) {
+                        budget.spend_expansion(v.len())?;
+                        w.clone_from(v);
+                    }
+                }
+                let words = words.as_slice();
                 let Some((program, args)) = peel_wrappers(words) else {
                     continue;
                 };
-                if let Some(kind) = check_simple_command(program, args, stmt_whatif_ok) {
+                let exe = windows_hardline::normalize_exe(program);
+                if matches!(exe.as_str(), "cd" | "pushd" | "set-location") {
+                    dir = args.last().cloned();
+                }
+                let local = words
+                    .iter()
+                    .find_map(|w| w.strip_prefix("--chdir="))
+                    .or(dir.as_deref());
+                let scoped = context::scope_args(&exe, args, local);
+                let preview =
+                    stmt_whatif_ok && args.iter().any(|a| a.eq_ignore_ascii_case("-whatif"));
+                if let Some(kind) = check_simple_command(program, &scoped, preview) {
                     return Ok(Some(kind));
                 }
-                let exe = windows_hardline::normalize_exe(program);
+                let Ok(embedded) = context::embedded(&exe, args) else {
+                    return Ok(Some(HardlineKind::Destructive));
+                };
+                for inner in embedded {
+                    queue.push((inner, depth + 1, false, false));
+                }
+                if exe == "[scriptblock]::create" {
+                    scriptblock = true;
+                    continue;
+                }
+                directory_delete = exe == "[io.directory]::delete";
                 if mixed_preview
                     && matches!(exe.as_str(), "remove-item" | "ri" | "rd" | "rmdir")
                     && args.iter().any(|a| windows_hardline::is_ps_recurse_flag(a))
@@ -413,7 +485,7 @@ pub(super) fn fallback_inspect(raw_command: &str) -> Option<HardlineKind> {
         if trimmed.is_empty() || trimmed.len() > deobfuscate::MAX_DEOBF_BYTES {
             continue;
         }
-        if let Ok(commands) = tokenize_for_hardline(trimmed) {
+        if let Ok(commands) = tokenize_for_hardline(trimmed, false) {
             for words in commands {
                 if let Some((program, args)) = peel_wrappers(&words) {
                     if let Some(kind) = check_simple_command(program, args, false) {

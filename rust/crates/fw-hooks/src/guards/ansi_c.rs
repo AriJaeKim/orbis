@@ -19,9 +19,7 @@ pub(super) fn is_shell_comment_start(command: &str, index: usize) -> bool {
         return true;
     }
     let prev = bytes[index - 1];
-    if !(prev.is_ascii_whitespace()
-        || matches!(prev, b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'))
-    {
+    if !(prev.is_ascii_whitespace() || matches!(prev, b';' | b'&' | b'|' | b'(')) {
         return false;
     }
     let backslashes = bytes[..index - 1]
@@ -69,12 +67,21 @@ fn decode_ansi_c_body(body: &str, budget: &mut ScanBudget) -> Result<String, Fai
         match next {
             b'x' => {
                 i += 1;
+                let braced = bytes.get(i) == Some(&b'{');
+                i += usize::from(braced);
                 let start = i;
-                while i < bytes.len() && i - start < 2 && bytes[i].is_ascii_hexdigit() {
+                while i < bytes.len()
+                    && i - start < if braced { 6 } else { 2 }
+                    && bytes[i].is_ascii_hexdigit()
+                {
                     i += 1;
                 }
-                if i > start {
-                    if let Ok(code) = u32::from_str_radix(&body[start..i], 16) {
+                let end = i;
+                if braced && bytes.get(i) == Some(&b'}') {
+                    i += 1;
+                }
+                if end > start && (!braced || i > end) {
+                    if let Ok(code) = u32::from_str_radix(&body[start..end], 16) {
                         if code == 0 {
                             break;
                         }
