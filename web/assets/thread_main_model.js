@@ -38,13 +38,33 @@
     claude: /^claude/i, bonsai: /^bonsai/i };
   let modelGen = 0;
   let permGen = 0;
+  let modelError = "";
+  let permError = "";
   let current;
   function currentCeiling(thread) {
     return validPermissions.has(thread?.permission_ceiling) ? thread.permission_ceiling : "supervised";
   }
+  function activeError() {
+    if (modelError && permError) return modelError + " " + permError;
+    return modelError || permError;
+  }
+  function renderStatus(saved) {
+    const error = activeError();
+    if (select.disabled || permSelect.disabled) {
+      status.textContent = error ? "Saving... " + error : "Saving...";
+    } else if (error) {
+      status.textContent = error;
+    } else if (saved) {
+      status.textContent = "Saved";
+    } else {
+      status.textContent = "";
+    }
+  }
   function hide() {
     ++modelGen;
     ++permGen;
+    modelError = "";
+    permError = "";
     current = null;
     field.hidden = true;
     select.hidden = false;
@@ -61,9 +81,14 @@
       && (typeof project.target?.provider === "string"
         || ["claude", "codex", "gemini", "local"].includes(project.orchestrator));
     const sameThread = id === (current?.id || current?.thread_id);
+    if (!sameThread) {
+      modelError = "";
+      permError = "";
+    }
+    if (projectControlled) modelError = "";
     const busyModel = select.disabled && sameThread;
     const busyPerm = permSelect.disabled && sameThread;
-    if (!busyModel && !busyPerm) status.textContent = "";
+    if (!busyModel && !busyPerm) renderStatus(false);
     current = { ...(sameThread ? current : {}), ...thread };
     if (!busyModel) {
       ++modelGen;
@@ -95,8 +120,9 @@
     if (!id || id !== window.__fwActiveChatThreadId || id.includes(":") || !providers[family]) return;
     const request = ++modelGen;
     const model = select.value;
+    modelError = "";
     select.disabled = true;
-    status.textContent = "Saving...";
+    renderStatus(false);
     try {
       const { v1Route } = await import("./generated/v1-routes.js");
       const response = await fetch(v1Route("patchThreadsId", id), {
@@ -111,17 +137,19 @@
         throw new Error("Unexpected thread response");
       const row = window.__fwAllThreads?.find(t => (t.thread_id || t.id) === id);
       if (row) Object.assign(row, { provider: saved.provider, model: saved.model });
+      modelError = "";
       select.disabled = false;
       show({ ...current, id, provider: saved.provider, model: saved.model });
       window.__fwSetComposerTarget(family, model, "Auto", { skipSave: true });
-      status.textContent = (select.disabled || permSelect.disabled) ? "Saving..." : "Saved";
+      renderStatus(true);
     } catch (error) {
       if (request !== modelGen || window.__fwActiveChatThreadId !== id) return;
       select.disabled = false;
       select.selectedIndex = 0;
-      status.textContent = error.message === "claude_ml_context_excluded"
+      modelError = error.message === "claude_ml_context_excluded"
         ? "Claude is unavailable for ML context (claude_ml_context_excluded)."
         : "Could not save main model: " + error.message;
+      renderStatus(false);
     }
   });
   permSelect.addEventListener("change", async () => {
@@ -131,8 +159,9 @@
     if (!id || id !== window.__fwActiveChatThreadId || id.includes(":") || !validPermissions.has(nextCeiling)) return;
     const previousCeiling = currentCeiling(thread);
     const request = ++permGen;
+    permError = "";
     permSelect.disabled = true;
-    status.textContent = "Saving...";
+    renderStatus(false);
     try {
       const { v1Route } = await import("./generated/v1-routes.js");
       const response = await fetch(v1Route("patchThreadsId", id), {
@@ -147,16 +176,18 @@
         throw new Error("Unexpected thread response");
       const row = window.__fwAllThreads?.find(t => (t.thread_id || t.id) === id);
       if (row) Object.assign(row, { permission_ceiling: saved.permission_ceiling });
+      permError = "";
       permSelect.disabled = false;
       show({ ...current, id, permission_ceiling: saved.permission_ceiling });
-      status.textContent = (select.disabled || permSelect.disabled) ? "Saving..." : "Saved";
+      renderStatus(true);
     } catch (error) {
       if (request !== permGen || window.__fwActiveChatThreadId !== id) return;
       permSelect.disabled = false;
       permSelect.value = previousCeiling;
-      status.textContent = error.message === "runtime_mode_ceiling_exceeded"
+      permError = error.message === "runtime_mode_ceiling_exceeded"
         ? "Blocked by managed policy ceiling (runtime_mode_ceiling_exceeded)."
         : "Could not save permission: " + error.message;
+      renderStatus(false);
     }
   });
   window.fwThreadMainModel = { show };

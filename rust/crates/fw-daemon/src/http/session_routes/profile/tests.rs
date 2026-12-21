@@ -492,7 +492,7 @@ fn mixed_metadata_and_failing_ceiling_patch_is_atomic() {
     };
     let dir = TempDir::new("mixed-patch-atomic");
     let root = dir.path();
-    let store = ThreadStore::open(root).unwrap();
+    let mut store = ThreadStore::open(root).unwrap();
     let id = "atomic-chat";
     store
         .create_thread(
@@ -542,23 +542,63 @@ fn mixed_metadata_and_failing_ceiling_patch_is_atomic() {
         assert!(!unchanged.starred);
     }
 
-    // 2. Failing preferences write rolls back ceiling to its previous value.
+    // 2. Inject failure AFTER ceiling write (during preferences write) to verify rollback failure
+    //    propagation and genuine ceiling restoration.
     store
         .set_permission_ceiling(id, crate::runner::PermissionMode::Supervised)
         .unwrap();
-    std::fs::remove_file(&prefs_path).unwrap();
-    let pref_redir = TempDir::new("atomic-pref-redir");
-    {
-        let _guard = RedirectGuard::new(prefs_path.clone(), pref_redir.path());
-        let err = store.patch_thread(
+    store.fail_preferences_write = true;
+    store.fail_ceiling_rollback = true;
+    let rollback_err = store
+        .patch_thread(
             id,
             ThreadPatch {
                 starred: Some(true),
                 permission_ceiling: Some("full_access".into()),
                 ..Default::default()
             },
-        );
-        assert!(err.is_err());
-    }
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        rollback_err.contains("injected preferences write failure"),
+        "expected preferences write error, got: {rollback_err}"
+    );
+    assert!(
+        rollback_err.contains("injected ceiling rollback failure"),
+        "expected rollback error to be surfaced, got: {rollback_err}"
+    );
+    // Because rollback failed, "full_access" remains on disk, proving the ceiling write actually ran.
+    assert_eq!(store.permission_ceiling(id).unwrap(), "full_access");
+    assert_eq!(std::fs::read(&prefs_path).unwrap(), prefs_before);
+    assert!(!store.get_thread(id).unwrap().starred);
+
+    // 3. With rollback enabled, a failing preferences write after ceiling write restores "supervised".
+    store
+        .set_permission_ceiling(id, crate::runner::PermissionMode::Supervised)
+        .unwrap();
+    store.fail_ceiling_rollback = false;
+    let prefs_err = store
+        .patch_thread(
+            id,
+            ThreadPatch {
+                starred: Some(true),
+                permission_ceiling: Some("full_access".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        prefs_err.contains("injected preferences write failure"),
+        "expected preferences write error, got: {prefs_err}"
+    );
+    assert!(
+        !prefs_err.contains("rollback failed"),
+        "unexpected rollback failure: {prefs_err}"
+    );
     assert_eq!(store.permission_ceiling(id).unwrap(), "supervised");
+    assert_eq!(std::fs::read(&prefs_path).unwrap(), prefs_before);
+    assert!(!store.get_thread(id).unwrap().starred);
+    store.fail_preferences_write = false;
 }

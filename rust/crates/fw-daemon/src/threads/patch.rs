@@ -48,6 +48,23 @@ impl ThreadStore {
             || crate::wake_inbox::WakeInbox::pending_ml_for_thread(self.state_dir(), id)?)
     }
 
+    fn rollback_permission_ceiling_locked(
+        &self,
+        id: &str,
+        previous_ceiling: Option<&[u8]>,
+    ) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if self.fail_ceiling_rollback {
+            return Err(io::Error::other("injected ceiling rollback failure").into());
+        }
+        let ceiling_path = self.permission_ceiling_path(id)?;
+        match previous_ceiling {
+            Some(bytes) => crate::storage::atomic(&ceiling_path, bytes, None)?,
+            None => crate::storage::remove_if_present(&ceiling_path)?,
+        }
+        Ok(())
+    }
+
     /// Atomically update organization metadata without rewriting the transcript.
     pub fn patch_thread(&self, id: &str, patch: ThreadPatch) -> Result<ThreadRecord, StoreError> {
         if patch.archived == Some(true) {
@@ -168,12 +185,15 @@ impl ThreadStore {
         };
         if let Err(err) = commit_prefs() {
             if permission_ceiling.is_some()
-                && let Ok(ceiling_path) = self.permission_ceiling_path(id)
+                && let Err(rollback_err) =
+                    self.rollback_permission_ceiling_locked(id, previous_ceiling.as_deref())
             {
-                let _ = match previous_ceiling.as_deref() {
-                    Some(bytes) => crate::storage::atomic(&ceiling_path, bytes, None),
-                    None => crate::storage::remove_if_present(&ceiling_path),
-                };
+                eprintln!(
+                    "warning: failed to roll back permission ceiling for thread {id} after patch failure ({err}): {rollback_err}"
+                );
+                return Err(StoreError::Io(io::Error::other(format!(
+                    "{err}; permission ceiling rollback failed: {rollback_err}"
+                ))));
             }
             return Err(err);
         }

@@ -41,6 +41,10 @@ pub struct ThreadStore {
     pub(super) fail_metadata_write: bool,
     #[cfg(test)]
     pub(super) fail_profile_write: bool,
+    #[cfg(test)]
+    pub(crate) fail_preferences_write: bool,
+    #[cfg(test)]
+    pub(crate) fail_ceiling_rollback: bool,
     pub(super) clear_events_dir: PathBuf,
     /// Legacy location, read only to import files left by older binaries.
     pub(super) restart_runs_dir: PathBuf,
@@ -82,6 +86,10 @@ impl ThreadStore {
             fail_metadata_write: false,
             #[cfg(test)]
             fail_profile_write: false,
+            #[cfg(test)]
+            fail_preferences_write: false,
+            #[cfg(test)]
+            fail_ceiling_rollback: false,
             clear_events_dir,
             restart_runs_dir: sessions.join("restart-runs"),
             lineage: Default::default(),
@@ -227,6 +235,10 @@ impl ThreadStore {
         id: &str,
         preferences: &ThreadPreferences,
     ) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if self.fail_preferences_write {
+            return Err(io::Error::other("injected preferences write failure").into());
+        }
         let bytes = serde_json::to_vec(preferences).map_err(io::Error::other)?;
         atomic(&self.preferences_path(id), &bytes, None)?;
         Ok(())

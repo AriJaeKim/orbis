@@ -512,3 +512,163 @@ fn auto_prompt_respects_project_lead_control_and_thread_project_assignment() {
         assert_ne!(req.model.as_deref(), Some("gemini-helium"), "{id}");
     }
 }
+
+#[test]
+fn auto_prompt_persisted_thread_project_overrides_conflicting_request_project() {
+    let root = temp_dir("auto-project-precedence");
+    let store = ThreadStore::open(&root).unwrap();
+    store
+        .create_thread(
+            NewThread {
+                id: Some("member-chat".into()),
+                title: "Member".into(),
+                provider: "agy".into(),
+                model: "gemini-helium".into(),
+                project_id: Some("codex-only".into()),
+            },
+            fixed_now(),
+        )
+        .unwrap();
+    store
+        .create_thread(
+            NewThread {
+                id: Some("lead-chat".into()),
+                title: "Lead".into(),
+                provider: "agy".into(),
+                model: "gemini-helium".into(),
+                project_id: None,
+            },
+            fixed_now(),
+        )
+        .unwrap();
+    fs::write(
+        root.join("projects.json"),
+        json!([
+            { "id": "codex-only", "providers": ["codex"] },
+            { "id": "agy-only", "providers": ["agy"] },
+            { "id": "lead-proj", "orchestrator_thread_id": "lead-chat", "providers": ["codex"], "target": { "provider": "codex" } }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let cfg = WebHostConfig::new()
+        .with_prompt_threads(Arc::new(Mutex::new(store)))
+        .with_prompt_executor(exec.clone());
+    let (status, providers) = cloud_snapshot_for_test()().unwrap();
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+
+    for (id, expected_project) in [("member-chat", "codex-only"), ("lead-chat", "lead-proj")] {
+        let body = json!({
+            "thread_id": id,
+            "log_in_thread": true,
+            "project": "agy-only",
+            "provider": "auto",
+            "prompt": "Summarize status"
+        });
+        let resp = route_with_web_host(
+            &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
+            &snap,
+            &cfg,
+            None,
+            fixed_now(),
+        );
+        assert_eq!(resp.status, 200, "{id}: {}", parse_json_body(&resp));
+        let req = exec.recorded.lock().unwrap().pop().unwrap();
+        assert_eq!(req.provider, "codex", "{id}");
+        assert_ne!(req.model.as_deref(), Some("gemini-helium"), "{id}");
+        assert_eq!(req.project.as_deref(), Some(expected_project), "{id}");
+    }
+}
+
+#[test]
+fn auto_prompt_project_controlled_lead_applies_non_first_target_provider_model_and_effort() {
+    let root = temp_dir("auto-project-lead-target");
+    let store = ThreadStore::open(&root).unwrap();
+    for id in ["target-lead", "orch-lead"] {
+        store
+            .create_thread(
+                NewThread {
+                    id: Some(id.into()),
+                    title: "Lead".into(),
+                    provider: "agy".into(),
+                    model: "gemini-helium".into(),
+                    project_id: None,
+                },
+                fixed_now(),
+            )
+            .unwrap();
+    }
+    fs::write(
+        root.join("projects.json"),
+        json!([
+            {
+                "id": "multi-target",
+                "orchestrator_thread_id": "target-lead",
+                "providers": ["claude", "codex"],
+                "target": {
+                    "provider": "codex",
+                    "model": "gpt-6.3-astra",
+                    "effort": "high"
+                }
+            },
+            {
+                "id": "multi-orch",
+                "orchestrator_thread_id": "orch-lead",
+                "providers": ["claude", "codex"],
+                "orchestrator": "codex"
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let cfg = WebHostConfig::new()
+        .with_prompt_threads(Arc::new(Mutex::new(store)))
+        .with_prompt_executor(exec.clone());
+    let (status, providers) = cloud_snapshot_for_test()().unwrap();
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+
+    let body = json!({
+        "thread_id": "target-lead",
+        "log_in_thread": true,
+        "provider": "auto",
+        "prompt": "Summarize status"
+    });
+    let resp = route_with_web_host(
+        &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
+        &snap,
+        &cfg,
+        None,
+        fixed_now(),
+    );
+    assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+    let req = exec.recorded.lock().unwrap().pop().unwrap();
+    assert_eq!(req.provider, "codex");
+    assert_eq!(req.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(req.effort.as_deref(), Some("high"));
+
+    let orch_body = json!({
+        "thread_id": "orch-lead",
+        "log_in_thread": true,
+        "provider": "auto",
+        "prompt": "Summarize status"
+    });
+    let resp = route_with_web_host(
+        &http_post("/v1/prompt", orch_body.to_string().as_bytes(), ""),
+        &snap,
+        &cfg,
+        None,
+        fixed_now(),
+    );
+    assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+    let req = exec.recorded.lock().unwrap().pop().unwrap();
+    assert_eq!(req.provider, "codex");
+    assert_ne!(req.model.as_deref(), Some("gemini-helium"));
+}

@@ -40,6 +40,44 @@ fn is_project_controlled_lead(id: &str, project: Option<&Value>) -> bool {
     })
 }
 
+fn apply_project_target(
+    req: &mut PromptRequest,
+    row: &Value,
+    reads_thread_route: bool,
+) -> Result<bool, Response> {
+    let target = &row["target"];
+    if let Some(provider) = target["provider"].as_str() {
+        req.provider = Some(
+            crate::threads::project_assignment::canonical(provider)
+                .map_err(|code| error(503, code))?,
+        );
+        req.model = target["model"]
+            .as_str()
+            .filter(|m| !m.eq_ignore_ascii_case("auto"))
+            .map(str::to_owned);
+        req.effort = target["effort"]
+            .as_str()
+            .filter(|e| !e.eq_ignore_ascii_case("auto"))
+            .map(str::to_owned);
+        Ok(true)
+    } else if let Some(provider @ ("claude" | "codex" | "gemini" | "local")) =
+        row["orchestrator"].as_str()
+        && (!reads_thread_route || req.provider.as_deref() != Some(provider))
+    {
+        req.provider = Some(
+            crate::threads::project_assignment::canonical(provider)
+                .map_err(|code| error(503, code))?,
+        );
+        req.model = None;
+        if reads_thread_route {
+            req.effort = None;
+        }
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 pub(super) fn admit_thread<'a>(
     req: &mut PromptRequest,
     thread_id: Option<&'a str>,
@@ -122,26 +160,12 @@ pub(super) fn admit_thread<'a>(
         }
         // Use the latest project configuration even for clients sending just a thread ID.
         // Scheduler pins and recovery have their own route and admission rules.
-        if interactive && (!reads_thread_route || lead)
-            && let Some(row) = project
+        if interactive
+            && (!reads_thread_route || lead)
+            && let Some(row) = project.as_ref()
+            && apply_project_target(req, row, reads_thread_route)?
         {
-            let target = &row["target"];
-            if let Some(provider) = target["provider"].as_str() {
-                route_overridden = true;
-                req.provider = Some(crate::threads::project_assignment::canonical(provider)
-                    .map_err(|code| error(503, code))?);
-                req.model = target["model"].as_str().filter(|m| !m.eq_ignore_ascii_case("auto")).map(str::to_owned);
-                req.effort = target["effort"].as_str().filter(|e| !e.eq_ignore_ascii_case("auto")).map(str::to_owned);
-            } else if let Some(provider @ ("claude" | "codex" | "gemini" | "local")) = row["orchestrator"].as_str()
-                && (!reads_thread_route || req.provider.as_deref() != Some(provider))
-            {
-                route_overridden = true;
-                req.provider = Some(crate::threads::project_assignment::canonical(provider).map_err(|code| error(503, code))?);
-                req.model = None;
-                if reads_thread_route {
-                    req.effort = None;
-                }
-            }
+            route_overridden = true;
         }
         if pinned {
             let Ok(provider) = crate::threads::project_assignment::canonical(
@@ -216,13 +240,20 @@ pub(super) fn admit_thread<'a>(
             return Err(error(503, "threads_unavailable"));
         };
         let mut thread_project_id = None;
+        let mut resolved_project = None;
         if let Some(id) = thread_id {
             match threads.get_thread_with_lead(id) {
                 Ok((thread, appointment)) => {
                     let project = resolve_thread_project(&threads, &thread, appointment)?;
+                    let reads_thread_route =
+                        thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE);
                     let project_controlled = thread.project_id.is_some()
                         && is_project_controlled_lead(id, project.as_ref());
                     thread_project_id = thread.project_id.clone();
+                    if thread_project_id.is_some() {
+                        req.project = thread_project_id.clone();
+                        normalize_request_project(&mut req.project);
+                    }
                     let auto_request = recovery.is_none()
                         && !config.is_some_and(|cfg| cfg.scheduled_turn)
                         && req.read_only != Some(true)
@@ -241,10 +272,20 @@ pub(super) fn admit_thread<'a>(
                             .as_deref()
                             .map(str::trim)
                             .is_none_or(|m| m.is_empty() || m.eq_ignore_ascii_case("auto"));
-                    if auto_request
+                    if auto_request && !thread.archived && project_controlled {
+                        if crate::harness_api::recorded_ml_context(&threads, &thread)? {
+                            req.touches_ml = Some(true);
+                        }
+                        if let Some(row) = project.as_ref()
+                            && apply_project_target(req, row, reads_thread_route)?
+                        {
+                            route_overridden = true;
+                            req.resolved_model = None;
+                        }
+                    } else if auto_request
                         && !thread.archived
                         && !project_controlled
-                        && thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE)
+                        && reads_thread_route
                         && thread.role.as_deref() != Some(crate::threads::SCHEDULED_WORK_ROLE)
                     {
                         let saved_provider = thread.provider.trim().to_ascii_lowercase();
@@ -348,6 +389,7 @@ pub(super) fn admit_thread<'a>(
                             }
                         }
                     }
+                    resolved_project = project;
                 }
                 Err(StoreError::Corrupt(code)) if code == "unsafe_project_store" => {
                     return Err(error(503, "unsafe_project_store"));
@@ -358,9 +400,18 @@ pub(super) fn admit_thread<'a>(
                 Err(_) => {}
             }
         }
-        match threads.project_assignment(req.project.as_deref().or(thread_project_id.as_deref())) {
-            Ok(ids) => ids,
-            Err(code) => return Err(error(503, code)),
+        if let Some(row) = resolved_project.as_ref() {
+            Some(
+                crate::threads::project_assignment::assignment(row)
+                    .map_err(|code| error(503, code))?,
+            )
+        } else if thread_project_id.is_some() {
+            None
+        } else {
+            match threads.project_assignment(req.project.as_deref()) {
+                Ok(ids) => ids,
+                Err(code) => return Err(error(503, code)),
+            }
         }
     } else {
         None

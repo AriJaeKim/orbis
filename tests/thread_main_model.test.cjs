@@ -270,3 +270,95 @@ test("concurrent model and permission PATCHes: model finishes first, stale permi
   assert.equal(ui.permSelect.value, "full_access");
   assert.match(ui.select.options[0].text, /gpt-6\.3-astra/);
 });
+
+test("concurrent PATCHes retain model error when permission PATCH succeeds afterward", async () => {
+  const pending = {};
+  let nextModelOk = false;
+  const ui = await editor(pair => new Promise(resolve => {
+    const key = pair.permission_ceiling ? "perm" : "model";
+    if (key === "model" && nextModelOk) {
+      resolve({
+        ok: true,
+        json: async () => ({
+          thread: { id: "links", provider: pair.provider, model: pair.model, permission_ceiling: ui.thread.permission_ceiling },
+        }),
+      });
+      return;
+    }
+    pending[key] = () => resolve(
+      key === "model"
+        ? { ok: false, status: 409, json: async () => ({ error: { code: "claude_ml_context_excluded" } }) }
+        : { ok: true, json: async () => ({ thread: { id: "links", provider: "agy", model: "gemini-helium", permission_ceiling: "full_access" } }) }
+    );
+  }));
+  const modelSave = ui.pick("claude-opus-5-5");
+  const permSave = ui.pickPerm("full_access");
+  await Promise.resolve();
+  pending.model();
+  await modelSave;
+  assert.equal(ui.select.disabled, false);
+  assert.equal(ui.select.selectedIndex, 0);
+  assert.equal(ui.permSelect.disabled, true);
+  assert.match(ui.status.textContent, /Saving\.\.\./);
+  assert.match(ui.status.textContent, /claude_ml_context_excluded/);
+  pending.perm();
+  await permSave;
+  assert.equal(ui.permSelect.disabled, false);
+  assert.equal(ui.thread.permission_ceiling, "full_access");
+  assert.equal(ui.permSelect.value, "full_access");
+  assert.notEqual(ui.status.textContent, "Saved");
+  assert.match(ui.status.textContent, /claude_ml_context_excluded/);
+
+  // Retrying the failed model field clears the retained error once it succeeds.
+  nextModelOk = true;
+  await ui.pick("gpt-6.3-astra");
+  assert.equal(ui.thread.model, "gpt-6.3-astra");
+  assert.equal(ui.status.textContent, "Saved");
+});
+
+test("concurrent PATCHes retain permission error when model PATCH succeeds afterward", async () => {
+  const pending = {};
+  let nextPermOk = false;
+  const ui = await editor(pair => new Promise(resolve => {
+    const key = pair.permission_ceiling ? "perm" : "model";
+    if (key === "perm" && nextPermOk) {
+      resolve({
+        ok: true,
+        json: async () => ({
+          thread: { id: "links", provider: ui.thread.provider, model: ui.thread.model, permission_ceiling: pair.permission_ceiling },
+        }),
+      });
+      return;
+    }
+    pending[key] = () => resolve(
+      key === "perm"
+        ? { ok: false, status: 403, json: async () => ({ error: { code: "runtime_mode_ceiling_exceeded" } }) }
+        : { ok: true, json: async () => ({ thread: { id: "links", provider: "codex", model: "gpt-6.3-astra", permission_ceiling: "supervised" } }) }
+    );
+  }));
+  const modelSave = ui.pick("gpt-6.3-astra");
+  const permSave = ui.pickPerm("full_access");
+  await Promise.resolve();
+  pending.perm();
+  await permSave;
+  assert.equal(ui.permSelect.disabled, false);
+  assert.equal(ui.permSelect.value, "supervised");
+  assert.equal(ui.select.disabled, true);
+  assert.match(ui.status.textContent, /Saving\.\.\./);
+  assert.match(ui.status.textContent, /runtime_mode_ceiling_exceeded/);
+  pending.model();
+  await modelSave;
+  assert.equal(ui.select.disabled, false);
+  assert.equal(ui.thread.provider, "codex");
+  assert.equal(ui.thread.model, "gpt-6.3-astra");
+  assert.match(ui.select.options[0].text, /gpt-6\.3-astra/);
+  assert.notEqual(ui.status.textContent, "Saved");
+  assert.match(ui.status.textContent, /runtime_mode_ceiling_exceeded/);
+
+  // Retrying the failed permission field clears the retained error once it succeeds.
+  nextPermOk = true;
+  await ui.pickPerm("auto_accept_edits");
+  assert.equal(ui.thread.permission_ceiling, "auto_accept_edits");
+  assert.equal(ui.permSelect.value, "auto_accept_edits");
+  assert.equal(ui.status.textContent, "Saved");
+});

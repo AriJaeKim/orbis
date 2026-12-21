@@ -217,7 +217,7 @@ pub enum ThreadAppendResponse {
     Full {
         schema_version: u8,
         message: ThreadMessage,
-        thread: ThreadRecord,
+        thread: Box<ThreadRecord>,
     },
     Compact {
         schema_version: u8,
