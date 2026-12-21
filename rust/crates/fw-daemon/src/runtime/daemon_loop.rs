@@ -609,6 +609,7 @@ where
     let mut next_lease_poll = next;
     let mut next_refill = next;
     let mut next_cancel_poll = Instant::now();
+    let db_maintenance = crate::db_maintenance::DbMaintenanceTicker::new(dir.to_path_buf());
     let mut status_observed_at = None;
     let mut stop_check = Instant::now();
     while !stop.load(Ordering::Relaxed) {
@@ -717,26 +718,21 @@ where
             next_cancel_poll = Instant::now() + CANCEL_INTENT_POLL_INTERVAL;
         }
         api.serve_one(&status)?;
-        if !options.shared_state
-            && let Some(watcher) = sessions.as_ref().and_then(|svc| svc.pr_watcher())
-        {
-            // Bounded and non-blocking: runs `gh` on a worker thread at most once per
-            // interval, and only while at least one PR is watched.
-            watcher.spawn_tick_if_due(crate::pr_watch::DEFAULT_TICK_INTERVAL);
-        }
-        if !options.shared_state
-            && let Some(svc) = sessions.as_ref()
-        {
-            // Checks once a minute on a worker thread; per-account intervals (hourly by
-            // default) decide what is fetched. Nothing runs without x-watch-config.json.
-            x_watcher.spawn_tick_if_due(&svc.wake_inbox());
-            if let Some(server) = &http {
-                server.tick_account_watch_drain(
-                    &account_watch_drainer,
-                    &Snapshot { status: &status, providers: &options.providers },
-                    svc,
-                    Utc::now(),
-                );
+        if !options.shared_state {
+            db_maintenance.spawn_tick_if_due();
+            if let Some(watcher) = sessions.as_ref().and_then(|svc| svc.pr_watcher()) {
+                watcher.spawn_tick_if_due(crate::pr_watch::DEFAULT_TICK_INTERVAL);
+            }
+            if let Some(svc) = sessions.as_ref() {
+                x_watcher.spawn_tick_if_due(&svc.wake_inbox());
+                if let Some(server) = &http {
+                    server.tick_account_watch_drain(
+                        &account_watch_drainer,
+                        &Snapshot { status: &status, providers: &options.providers },
+                        svc,
+                        Utc::now(),
+                    );
+                }
             }
         }
         if let Some(dispatch) = &mut dispatch {

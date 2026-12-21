@@ -404,3 +404,9 @@ impl Drop for Running {
         }
     }
 }
+
+pub(crate) fn maintain_store(dir: &std::path::Path) -> crate::db_maintenance::StoreOutcome {
+    crate::db_maintenance::maintain_with_opener(dir, "prompt-turns.sqlite3", |path, flags| {
+        Connection::open_with_flags(path, flags)
+    })
+}

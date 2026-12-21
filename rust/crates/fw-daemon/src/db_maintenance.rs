@@ -2,10 +2,21 @@
 //! Bounded maintenance for caller-owned writable SQLite databases.
 #![forbid(unsafe_code)]
 
-use rusqlite::{Connection, Result};
+use rusqlite::{Connection, OpenFlags, Result, ffi};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Retained journal size after a reset. Active WALs can grow past this limit.
 pub const JOURNAL_SIZE_LIMIT_BYTES: i64 = 128 * 1024 * 1024;
+/// Cadence for background SQLite maintenance on the primary daemon.
+pub const DEFAULT_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const MAINTENANCE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 const RECLAIM_PAGES_PER_PASS: usize = 1024;
 
 /// A truncate checkpoint can be deferred by a reader holding an older snapshot.
@@ -14,6 +25,191 @@ pub enum Checkpoint {
     Truncated,
     Busy,
     NoWal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreOutcome {
+    Maintained(Checkpoint),
+    SkippedMissing,
+    Failed { hint: &'static str },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreReport {
+    pub id: &'static str,
+    pub rel_path: &'static str,
+    pub outcome: StoreOutcome,
+}
+
+fn cannot_open_hint() -> &'static str {
+    let err = rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_CANTOPEN), None);
+    crate::user_facing_errors::database_error(&err)
+}
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut raw = OsString::from(path.as_os_str());
+    raw.push(suffix);
+    PathBuf::from(raw)
+}
+
+pub(crate) fn maintain_with_opener(
+    state_dir: &Path,
+    rel_path: &str,
+    opener: impl FnOnce(&Path, OpenFlags) -> Result<Connection>,
+) -> StoreOutcome {
+    let path = state_dir.join(rel_path);
+    if crate::storage::verify_dir_no_reparse(state_dir).is_err() {
+        return StoreOutcome::Failed {
+            hint: cannot_open_hint(),
+        };
+    }
+    if let Some(parent) = path.parent()
+        && parent != state_dir
+    {
+        if !parent.exists() {
+            return StoreOutcome::SkippedMissing;
+        }
+        if crate::storage::verify_dir_no_reparse(parent).is_err() {
+            return StoreOutcome::Failed {
+                hint: cannot_open_hint(),
+            };
+        }
+    }
+    match crate::storage::regular_exists_no_follow(&path) {
+        Ok(false) => return StoreOutcome::SkippedMissing,
+        Ok(true) => {}
+        Err(_) => {
+            return StoreOutcome::Failed {
+                hint: cannot_open_hint(),
+            };
+        }
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if crate::storage::regular_exists_no_follow(&sidecar_path(&path, suffix)).is_err() {
+            return StoreOutcome::Failed {
+                hint: cannot_open_hint(),
+            };
+        }
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = match opener(&path, flags) {
+        Ok(conn) => conn,
+        Err(err) => {
+            return StoreOutcome::Failed {
+                hint: crate::user_facing_errors::database_error(&err),
+            };
+        }
+    };
+    if let Err(err) = conn
+        .busy_timeout(MAINTENANCE_BUSY_TIMEOUT)
+        .and_then(|()| conn.pragma_update(None, "trusted_schema", "OFF"))
+    {
+        return StoreOutcome::Failed {
+            hint: crate::user_facing_errors::database_error(&err),
+        };
+    }
+    match maintain(&conn) {
+        Ok(cp) => StoreOutcome::Maintained(cp),
+        Err(err) => StoreOutcome::Failed {
+            hint: crate::user_facing_errors::database_error(&err),
+        },
+    }
+}
+
+fn dispatch_canonical_store(state_dir: &Path, id: &str) -> Option<StoreOutcome> {
+    match id {
+        "prompt_turns" => Some(crate::web_host_routes::durable_turn::maintain_store(
+            state_dir,
+        )),
+        "project_memory" => Some(crate::project_memory::maintain_store(state_dir)),
+        "backlog" => Some(crate::backlog::maintain_store(state_dir)),
+        _ => None,
+    }
+}
+
+/// Run bounded maintenance across every existing canonical SQLite store
+/// registered in [`crate::store_registry`], opening each database only through
+/// its registered owner module. Missing databases are skipped and never
+/// created; symlinked directories, databases or sidecars fail closed.
+pub fn maintain_canonical_stores(state_dir: &Path) -> Vec<StoreReport> {
+    crate::store_registry::active_stores()
+        .filter(|spec| spec.authority == crate::store_registry::Authority::CanonicalSqlite)
+        .map(|spec| StoreReport {
+            id: spec.id,
+            rel_path: spec.rel_path,
+            outcome: dispatch_canonical_store(state_dir, spec.id).unwrap_or(StoreOutcome::Failed {
+                hint: cannot_open_hint(),
+            }),
+        })
+        .collect()
+}
+
+struct InFlightGuard(Arc<AtomicBool>);
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Non-blocking periodic trigger for [`maintain_canonical_stores`] used by the
+/// primary daemon loop.
+pub struct DbMaintenanceTicker {
+    state_dir: PathBuf,
+    interval: Duration,
+    next_due: Mutex<Instant>,
+    in_flight: Arc<AtomicBool>,
+}
+
+impl DbMaintenanceTicker {
+    pub fn new(state_dir: PathBuf) -> Self {
+        Self::with_interval(state_dir, DEFAULT_MAINTENANCE_INTERVAL)
+    }
+
+    pub fn with_interval(state_dir: PathBuf, interval: Duration) -> Self {
+        Self {
+            state_dir,
+            interval,
+            next_due: Mutex::new(Instant::now() + interval),
+            in_flight: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn spawn_tick_if_due(&self) -> bool {
+        let now = Instant::now();
+        {
+            let mut due = self.next_due.lock().unwrap_or_else(|e| e.into_inner());
+            if now < *due {
+                return false;
+            }
+            if self
+                .in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return false;
+            }
+            *due = now + self.interval;
+        }
+        let dir = self.state_dir.clone();
+        let flag = Arc::clone(&self.in_flight);
+        let spawned = thread::Builder::new()
+            .name("db-maintenance".into())
+            .spawn(move || {
+                let _guard = InFlightGuard(flag);
+                for report in maintain_canonical_stores(&dir) {
+                    if let StoreOutcome::Failed { hint } = report.outcome {
+                        eprintln!("db-maintenance [{}]: {hint}", report.id);
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.in_flight.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
 }
 
 /// Run outside a transaction. The caller selects WAL and sets its busy timeout.
@@ -108,5 +304,97 @@ mod tests {
         drop(reader);
         drop(db);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn canonical_store_pass_skips_missing_and_truncates_existing_wal() {
+        let dir = std::env::temp_dir()
+            .join(format!("orbis-dbm-stores-{:x}", getrandom::u64().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let turns_path = dir.join("prompt-turns.sqlite3");
+        let db = Connection::open(&turns_path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(1);",
+        )
+        .unwrap();
+        drop(db);
+
+        let reports = maintain_canonical_stores(&dir);
+        let turns = reports.iter().find(|r| r.id == "prompt_turns").unwrap();
+        assert_eq!(turns.outcome, StoreOutcome::Maintained(Checkpoint::Truncated));
+        let backlog = reports.iter().find(|r| r.id == "backlog").unwrap();
+        assert_eq!(backlog.outcome, StoreOutcome::SkippedMissing);
+        assert!(!dir.join("backlog.sqlite3").exists());
+        let docs = reports.iter().find(|r| r.id == "project_memory").unwrap();
+        assert_eq!(docs.outcome, StoreOutcome::SkippedMissing);
+        assert!(!dir.join("index").exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn canonical_store_pass_maps_corrupt_file_to_user_facing_hint() {
+        let dir = std::env::temp_dir()
+            .join(format!("orbis-dbm-bad-{:x}", getrandom::u64().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("backlog.sqlite3"), b"not a valid sqlite database").unwrap();
+
+        let reports = maintain_canonical_stores(&dir);
+        let backlog = reports.iter().find(|r| r.id == "backlog").unwrap();
+        match backlog.outcome {
+            StoreOutcome::Failed { hint } => {
+                assert!(hint.contains("SQLITE_NOTADB"), "unexpected hint: {hint}");
+            }
+            other => panic!("expected Failed(SQLITE_NOTADB), got {other:?}"),
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ticker_respects_interval_and_runs_background_pass() {
+        let dir = std::env::temp_dir()
+            .join(format!("orbis-dbm-tick-{:x}", getrandom::u64().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("backlog.sqlite3");
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(42);")
+            .unwrap();
+        drop(db);
+
+        let future = DbMaintenanceTicker::with_interval(dir.clone(), Duration::from_secs(3600));
+        assert!(!future.spawn_tick_if_due());
+
+        let due = DbMaintenanceTicker::with_interval(dir.clone(), Duration::ZERO);
+        assert!(due.spawn_tick_if_due());
+        for _ in 0..100 {
+            if !due.in_flight.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!due.in_flight.load(Ordering::Acquire));
+        let wal = sidecar_path(&db_path, "-wal");
+        assert!(!wal.exists() || std::fs::metadata(&wal).unwrap().len() == 0);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn every_canonical_sqlite_store_has_an_owner_dispatcher() {
+        let dir = std::env::temp_dir()
+            .join(format!("orbis-dbm-cov-{:x}", getrandom::u64().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for spec in crate::store_registry::active_stores()
+            .filter(|s| s.authority == crate::store_registry::Authority::CanonicalSqlite)
+        {
+            assert_eq!(
+                dispatch_canonical_store(&dir, spec.id),
+                Some(StoreOutcome::SkippedMissing),
+                "missing maintenance dispatcher for canonical sqlite store {}",
+                spec.id
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
