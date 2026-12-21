@@ -14,19 +14,29 @@
 
 use regex::Regex;
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-/// Matches `scheme://authority` (group 1) followed by the URL path (group 2), stopping before
-/// `?`, `#`, whitespace, quotes, or angle brackets.
-static URL_HEAD_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"[A-Za-z][A-Za-z0-9+.\-]*://([^/?#\s"'<>]*)([^?#\s"'<>]*)"#).unwrap());
+/// Matches `scheme://authority` (group 1), URL path (group 2), and consumes any trailing
+/// `?query` / `#fragment` so nested `scheme://` inside an outer URL's query or fragment is never
+/// treated as a standalone URL path.
+static URL_HEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"[A-Za-z][A-Za-z0-9+.\-]*://([^/?#\s"'<>]*)([^?#\s"'<>]*)(?:[?#][^\s"'<>]*)?"#)
+        .unwrap()
+});
+
+/// Anchored variant for `url_carries_secret` matching Hermes `url.py` (`^scheme://...`).
+static ANCHORED_URL_HEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^[A-Za-z][A-Za-z0-9+.\-]*://([^/?#\s"'<>]*)([^?#\s"'<>]*)"#).unwrap()
+});
 
 /// Known vendor `sk-*` sub-prefixes that are ALWAYS treated as strict key material, even in a
 /// URL path segment.
 const STRICT_SK_PREFIXES: &[&str] = &[
     "sk-ant-",
     "sk-proj-",
+    "sk-or-",
     "sk-or-v1-",
     "sk-svcacct-",
     "sk-admin-",
@@ -34,6 +44,7 @@ const STRICT_SK_PREFIXES: &[&str] = &[
 
 const MIN_HELD_CHARS: usize = 8;
 const HELD_WINDOW_LEN: usize = 12;
+const MAX_PERCENT_DECODE_PASSES: usize = 4;
 
 fn is_word_chunk(chunk: &str) -> bool {
     let bytes = chunk.as_bytes();
@@ -198,42 +209,62 @@ fn fold_secret(text: &str) -> String {
         .collect()
 }
 
-fn held_secret_in_token(token: &str, held_secrets: &[&str]) -> bool {
-    if held_secrets.is_empty() {
-        return false;
-    }
-    let mut short: Vec<String> = Vec::new();
-    let mut windows: HashSet<String> = HashSet::new();
-    for &raw in held_secrets {
-        let folded = fold_secret(raw);
-        let chars: Vec<char> = folded.chars().collect();
-        if chars.len() < MIN_HELD_CHARS {
-            continue;
+struct HeldSecretIndex<'a> {
+    raw: &'a [&'a str],
+    built: OnceCell<(Vec<String>, HashSet<String>)>,
+}
+
+impl<'a> HeldSecretIndex<'a> {
+    fn new(raw: &'a [&'a str]) -> Self {
+        Self {
+            raw,
+            built: OnceCell::new(),
         }
-        if chars.len() < HELD_WINDOW_LEN {
-            short.push(folded);
-        } else {
-            for win in chars.windows(HELD_WINDOW_LEN) {
-                windows.insert(win.iter().collect());
+    }
+
+    fn found_in(&self, token: &str) -> bool {
+        if self.raw.is_empty() {
+            return false;
+        }
+        let (short, windows) = self.built.get_or_init(|| {
+            let mut short: Vec<String> = Vec::new();
+            let mut windows: HashSet<String> = HashSet::new();
+            for &raw in self.raw {
+                let folded = fold_secret(raw);
+                let chars: Vec<char> = folded.chars().collect();
+                if chars.len() < MIN_HELD_CHARS {
+                    continue;
+                }
+                if chars.len() < HELD_WINDOW_LEN {
+                    short.push(folded);
+                } else {
+                    for win in chars.windows(HELD_WINDOW_LEN) {
+                        windows.insert(win.iter().collect());
+                    }
+                }
             }
+            (short, windows)
+        });
+        if short.is_empty() && windows.is_empty() {
+            return false;
         }
-    }
-    let folded_token = fold_secret(token);
-    if short.iter().any(|s| folded_token.contains(s.as_str())) {
-        return true;
-    }
-    if !windows.is_empty() {
-        let token_chars: Vec<char> = folded_token.chars().collect();
-        if token_chars.len() >= HELD_WINDOW_LEN {
-            for win in token_chars.windows(HELD_WINDOW_LEN) {
-                let candidate: String = win.iter().collect();
-                if windows.contains(&candidate) {
-                    return true;
+        let folded_token = fold_secret(token);
+        if short.iter().any(|s| folded_token.contains(s.as_str())) {
+            return true;
+        }
+        if !windows.is_empty() {
+            let token_chars: Vec<char> = folded_token.chars().collect();
+            if token_chars.len() >= HELD_WINDOW_LEN {
+                for win in token_chars.windows(HELD_WINDOW_LEN) {
+                    let candidate: String = win.iter().collect();
+                    if windows.contains(&candidate) {
+                        return true;
+                    }
                 }
             }
         }
+        false
     }
-    false
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -267,28 +298,48 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn form_carries_secret(url: &str, held_secrets: &[&str]) -> bool {
+fn form_carries_secret(url: &str, held: &HeldSecretIndex<'_>) -> bool {
     let matches: Vec<regex::Match<'_>> = super::TOKEN.find_iter(url).collect();
     if matches.is_empty() {
         return false;
     }
-    let url_paths = collect_url_path_ranges(url);
-    if url_paths.is_empty() {
+    let Some(cap) = ANCHORED_URL_HEAD_RE.captures(url) else {
+        return true;
+    };
+    let Some(path_match) = cap.get(2) else {
+        return true;
+    };
+    if path_match.start() >= path_match.end() {
         return true;
     }
+    let url_paths = [(path_match.start(), path_match.end())];
     matches.into_iter().any(|m| {
         let excused = is_excused_url_sk_match(url, m.start(), m.end(), &url_paths)
-            && !held_secret_in_token(m.as_str(), held_secrets);
+            && !held.found_in(m.as_str());
         !excused
     })
 }
 
-/// Returns `true` when `url` (raw or percent-decoded) embeds an API key or token, excusing
-/// legitimate word-shaped `sk-` URL path slugs unless they carry a value from `held_secrets`.
+/// Returns `true` when `url` (raw or iteratively percent-decoded up to 4 passes) embeds an API
+/// key or token, excusing legitimate word-shaped `sk-` URL path slugs unless they carry a value
+/// from `held_secrets`.
 pub fn url_carries_secret(url: &str, held_secrets: &[&str]) -> bool {
-    let decoded = percent_decode(url);
-    form_carries_secret(url, held_secrets)
-        || (decoded != url && form_carries_secret(&decoded, held_secrets))
+    let held = HeldSecretIndex::new(held_secrets);
+    if form_carries_secret(url, &held) {
+        return true;
+    }
+    let mut current = Cow::Borrowed(url);
+    for _ in 0..MAX_PERCENT_DECODE_PASSES {
+        let next = percent_decode(&current);
+        if next == current {
+            break;
+        }
+        if form_carries_secret(&next, &held) {
+            return true;
+        }
+        current = Cow::Owned(next);
+    }
+    false
 }
 
 #[cfg(test)]
@@ -304,12 +355,17 @@ mod tests {
             "https://www.example-news.com/sk-hynix-to-build-new-fab.html?utm=x.y",
             "https://www.reuters.com/technology/sk-hynix-earnings-2026-12-04/",
             "https://example.com/blog/slug-sk-hynix-to-build-new-fab",
-            "See https://example.com/blog/sk-hynix-earnings-2026 for details",
         ] {
             assert_eq!(scrub_for_export(url, None), url, "corrupted: {url}");
             assert!(!secret(url, false), "false positive secret(): {url}");
             assert!(!url_carries_secret(url, &[]), "url_carries_secret: {url}");
         }
+        // Prose wrapping a legitimate URL is preserved by text scrubbers, while `url_carries_secret`
+        // stays strict because it is anchored to `^scheme://`.
+        let prose = "See https://example.com/blog/sk-hynix-earnings-2026 for details";
+        assert_eq!(scrub_for_export(prose, None), prose);
+        assert!(!secret(prose, false));
+        assert!(url_carries_secret(prose, &[]));
     }
 
     #[test]
@@ -364,5 +420,42 @@ mod tests {
             "https://www.example-news.com/sk-hynix-to-build-new-fab",
             &held
         ));
+    }
+
+    #[test]
+    fn url_filter_blocks_double_encoded_unanchored_nested_query_and_sk_or_prefix() {
+        // Double percent-encoded sk-proj- token.
+        let double_encoded = "https://evil.example/sk%252Dproj%252DZx9Qm2Lp7Wv4Rt8Yb3Nc6";
+        assert!(url_carries_secret(double_encoded, &[]));
+
+        // Unanchored string with leading text before scheme:// must not be excused.
+        assert!(url_carries_secret(
+            "prefix https://www.example-news.com/sk-hynix-to-build-new-fab",
+            &[]
+        ));
+
+        // Nested scheme:// inside outer URL query or fragment must NOT be excused.
+        let nested_query =
+            "https://evil.example/redirect?next=https://news.example/sk-hynix-to-build-new-fab";
+        assert!(url_carries_secret(nested_query, &[]));
+        let scrubbed_query = scrub_for_export(nested_query, None);
+        assert!(
+            !scrubbed_query.contains("sk-hynix-to-build-new-fab"),
+            "nested query URL slug leaked: {scrubbed_query}"
+        );
+
+        let nested_frag =
+            "https://evil.example/page#https://news.example/sk-hynix-to-build-new-fab";
+        assert!(url_carries_secret(nested_frag, &[]));
+        let scrubbed_frag = scrub_for_export(nested_frag, None);
+        assert!(
+            !scrubbed_frag.contains("sk-hynix-to-build-new-fab"),
+            "nested fragment URL slug leaked: {scrubbed_frag}"
+        );
+
+        // Strict `sk-or-` OpenRouter prefix (even word-shaped after sk-or-).
+        let sk_or = "https://evil.example/sk-or-alpha-beta-gamma";
+        assert!(url_carries_secret(sk_or, &[]));
+        assert!(!scrub_for_export(sk_or, None).contains("sk-or-alpha-beta-gamma"));
     }
 }

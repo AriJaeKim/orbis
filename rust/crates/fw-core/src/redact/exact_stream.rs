@@ -10,7 +10,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// Default replacement placeholder inserted for matched exact secret values.
 pub const DEFAULT_EXACT_PLACEHOLDER: &str = "<redacted>";
@@ -91,8 +91,7 @@ fn partial_prefix_len(text: &[u8], entry: &SecretEntry, at_least: usize) -> usiz
 /// Mirrors Hermes `exact_stream._masked_span_start`: avoids splitting a matched secret across the
 /// release boundary without letting self-overlapping secrets walk `cut` back to 0.
 fn masked_span_start(text: &str, present: &[&SecretEntry], cut: usize) -> usize {
-    let mut starts: Vec<usize> = Vec::new();
-    let mut ends: Vec<usize> = Vec::new();
+    let mut claimed: BTreeMap<usize, usize> = BTreeMap::new();
     for entry in present {
         let size = entry.value.len();
         let stop = cut.saturating_add(size).saturating_sub(1).min(text.len());
@@ -103,8 +102,11 @@ fn masked_span_start(text: &str, present: &[&SecretEntry], cut: usize) -> usize 
             };
             let at = search_from + rel;
             let end = at + size;
-            let idx = starts.partition_point(|&s| s < end);
-            if idx > 0 && ends[idx - 1] > at {
+            if claimed
+                .range(..end)
+                .next_back()
+                .is_some_and(|(_, &prev_end)| prev_end > at)
+            {
                 // Inside a longer secret's already-claimed span: advance past `at`.
                 search_from = at + 1;
                 while search_from < stop && !text.is_char_boundary(search_from) {
@@ -115,8 +117,7 @@ fn masked_span_start(text: &str, present: &[&SecretEntry], cut: usize) -> usize 
             if at < cut && cut < end {
                 return at;
             }
-            starts.insert(idx, at);
-            ends.insert(idx, end);
+            claimed.insert(at, end);
             search_from = end;
         }
     }
@@ -124,12 +125,47 @@ fn masked_span_start(text: &str, present: &[&SecretEntry], cut: usize) -> usize 
 }
 
 fn mask_entries(text: &str, entries: &[&SecretEntry], placeholder: &str) -> String {
-    let mut out = text.to_owned();
+    if entries.is_empty() || text.is_empty() {
+        return text.to_owned();
+    }
+    let mut spans: Vec<(usize, usize)> = Vec::new();
     for entry in entries {
-        if out.contains(entry.value.as_str()) {
-            out = out.replace(entry.value.as_str(), placeholder);
+        let pat = entry.value.as_str();
+        let pat_len = pat.len();
+        if pat_len == 0 || pat_len > text.len() {
+            continue;
+        }
+        let mut search_from = 0usize;
+        while let Some(rel) = text[search_from..].find(pat) {
+            let start = search_from + rel;
+            let end = start + pat_len;
+            spans.push((start, end));
+            search_from = end;
         }
     }
+    if spans.is_empty() {
+        return text.to_owned();
+    }
+    spans.sort_unstable_by_key(|&(start, end)| (start, end));
+
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut iter = spans.into_iter();
+    let (mut cur_start, mut cur_end) = iter.next().expect("spans checked non-empty");
+    for (start, end) in iter {
+        if start < cur_end {
+            cur_end = cur_end.max(end);
+        } else {
+            out.push_str(&text[copied..cur_start]);
+            out.push_str(placeholder);
+            copied = cur_end;
+            cur_start = start;
+            cur_end = end;
+        }
+    }
+    out.push_str(&text[copied..cur_start]);
+    out.push_str(placeholder);
+    out.push_str(&text[cur_end..]);
     out
 }
 
@@ -271,9 +307,19 @@ impl ExactValueStreamScrubber {
         while cut > 0 && !raw.is_char_boundary(cut) {
             cut -= 1;
         }
+        if cut == raw.len() {
+            if present.is_empty() {
+                return raw;
+            }
+            return mask_entries(&raw, &present, &self.placeholder);
+        }
         self.carry = raw[cut..].to_owned();
         if cut == 0 {
             return String::new();
+        }
+        if present.is_empty() {
+            raw.truncate(cut);
+            return raw;
         }
         mask_entries(&raw[..cut], &present, &self.placeholder)
     }
@@ -447,5 +493,44 @@ mod tests {
             redact_exact_values("x secret-token-xyz y", &["secret-token-xyz"]),
             "x <redacted> y"
         );
+    }
+
+    #[test]
+    fn single_byte_secrets_do_not_collide_with_placeholder() {
+        assert_eq!(redact_exact_values("hello", &["e"]), "h<redacted>llo");
+        assert_eq!(redact_exact_values("a<b", &["<"]), "a<redacted>b");
+        assert_eq!(
+            redact_exact_values("<e>", &["<", "e"]),
+            "<redacted><redacted>>"
+        );
+        // Streaming single-byte secrets that also appear inside `<redacted>`.
+        let mut s = ExactValueStreamScrubber::new(["e", "<", "r", "d"]);
+        let out = format!("{}{}", s.feed("ab<ef"), s.finish());
+        assert_eq!(out, "ab<redacted><redacted>f");
+    }
+
+    #[test]
+    fn overlapping_non_nested_secrets_merge_without_tail_leak() {
+        assert_eq!(
+            redact_exact_values("abcdefghi", &["abcdef", "defghi"]),
+            "<redacted>"
+        );
+        assert_eq!(
+            redact_exact_values("pre abcdefghi post", &["abcdef", "defghi"]),
+            "pre <redacted> post"
+        );
+        // Split across chunk boundaries too.
+        for split in 0..="pre abcdefghi post".len() {
+            let full = "pre abcdefghi post";
+            let mut s = ExactValueStreamScrubber::new(["abcdef", "defghi"]);
+            let a = s.feed(&full[..split]);
+            let b = s.feed(&full[split..]);
+            let c = s.finish();
+            let combined = format!("{a}{b}{c}");
+            assert!(!combined.contains("abcdef"), "split={split}: {combined:?}");
+            assert!(!combined.contains("defghi"), "split={split}: {combined:?}");
+            assert!(!combined.contains("ghi"), "split={split}: {combined:?}");
+            assert_eq!(combined, "pre <redacted> post", "split={split}");
+        }
     }
 }

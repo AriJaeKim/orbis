@@ -131,7 +131,15 @@ impl StreamCapture {
         }
     }
 
-    pub(super) fn pump<R: Read>(&self, mut reader: R, max_bytes: usize, mut output: StreamOutput) {
+    pub(super) fn pump<R: Read>(&self, mut reader: R, max_bytes: usize, output: StreamOutput) {
+        struct EofGuard<'a>(&'a StreamCapture);
+        impl Drop for EofGuard<'_> {
+            fn drop(&mut self) {
+                self.0.mark_eof();
+            }
+        }
+        let _eof_guard = EofGuard(self);
+        let mut output = output;
         let mut chunk = [0u8; READ_CHUNK_BYTES];
         loop {
             match reader.read(&mut chunk) {
@@ -155,7 +163,7 @@ impl StreamCapture {
                     let Ok(mut state) = self.buf.lock() else {
                         break;
                     };
-                    let captured = n.min(max_bytes - state.bytes.len());
+                    let captured = n.min(max_bytes.saturating_sub(state.bytes.len()));
                     state.bytes.extend_from_slice(&chunk[..captured]);
                     state.truncated |= captured < n;
                     drop(state);
@@ -166,7 +174,6 @@ impl StreamCapture {
             }
         }
         drop(output);
-        self.mark_eof();
     }
 
     pub(super) fn mark_eof(&self) {

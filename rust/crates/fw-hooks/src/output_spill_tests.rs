@@ -1,0 +1,390 @@
+use super::*;
+
+fn temp_spill_root(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "fw-hook-spill-{tag}-{}-{}",
+        std::process::id(),
+        SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn empty_under_cap_and_disabled_are_unchanged() {
+    let dir = temp_spill_root("noop");
+    let cfg = HookSpillConfig {
+        directory: Some(dir.clone()),
+        ..HookSpillConfig::default()
+    };
+    assert_eq!(spill_if_oversized("", Some("s1"), "hook", &cfg, None), "");
+
+    let exact_cap = "a".repeat(DEFAULT_MAX_CHARS);
+    assert_eq!(
+        spill_if_oversized(&exact_cap, Some("s1"), "hook", &cfg, None),
+        exact_cap
+    );
+
+    let over = "b".repeat(DEFAULT_MAX_CHARS + 50);
+    let disabled = HookSpillConfig {
+        enabled: false,
+        directory: Some(dir.clone()),
+        ..HookSpillConfig::default()
+    };
+    assert_eq!(
+        spill_if_oversized(&over, Some("s1"), "hook", &disabled, None),
+        over
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn oversized_output_redacts_secrets_before_spilling_and_returns_preview() {
+    let dir = temp_spill_root("redact");
+    let cfg = HookSpillConfig {
+        enabled: true,
+        max_chars: DEFAULT_MAX_CHARS,
+        preview_head: 120,
+        preview_tail: 120,
+        directory: Some(dir.clone()),
+    };
+
+    let sk = ["sk-", "ant-api03-", "A1b2C3d4E5f6G7h8I9j0"].concat();
+    let exact = "opaque-hook-secret-42xyz";
+    let middle = "payload ".repeat(1_500);
+    let full = format!("HEAD_MARKER api_key={sk} {middle} {exact} TAIL_MARKER");
+    assert!(full.chars().count() > DEFAULT_MAX_CHARS);
+
+    let preview = spill_if_oversized_with_secrets(
+        &full,
+        Some("sess/../escape"),
+        "usage_hook",
+        &cfg,
+        None,
+        &[exact],
+    );
+    assert!(preview.contains("[usage_hook output truncated"));
+    assert!(preview.contains("full content saved to "));
+    assert!(preview.contains("--- head ---"));
+    assert!(preview.contains("--- tail ---"));
+    assert!(preview.contains("HEAD_MARKER"));
+    assert!(preview.contains("TAIL_MARKER"));
+    assert!(!preview.contains(&sk), "preview leaked API key");
+    assert!(!preview.contains(exact), "preview leaked exact secret");
+
+    // Extract spill path from header and verify no traversal + file contents + permissions.
+    let header = preview.lines().next().unwrap();
+    let saved = header
+        .split("full content saved to ")
+        .nth(1)
+        .unwrap()
+        .trim_end_matches(']');
+    let spill_path = PathBuf::from(saved);
+    assert!(
+        !spill_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir)),
+        "spill path contains parent traversal: {spill_path:?}"
+    );
+    assert!(
+        spill_path.starts_with(&dir),
+        "path escaped spill root: {spill_path:?}"
+    );
+    let session_dir_name = spill_path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .unwrap();
+    assert!(!session_dir_name.contains(".."));
+    assert!(!session_dir_name.contains('/'));
+    assert!(!session_dir_name.contains('\\'));
+
+    let disk_text = fs::read_to_string(&spill_path).unwrap();
+    assert!(!disk_text.contains(&sk), "spill file leaked raw API key");
+    assert!(!disk_text.contains(exact), "spill file leaked raw exact secret");
+    assert!(disk_text.contains("HEAD_MARKER"));
+    assert!(disk_text.contains("TAIL_MARKER"));
+    assert!(disk_text.contains("<redacted>"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file_mode = fs::metadata(&spill_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        let dir_mode = fs::metadata(spill_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let base_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(base_mode, 0o700);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn exact_secret_runs_before_regex_redaction_so_tail_cannot_leak() {
+    let dir = temp_spill_root("order");
+    let cfg = HookSpillConfig {
+        enabled: true,
+        max_chars: 64,
+        preview_head: 64,
+        preview_tail: 64,
+        directory: Some(dir.clone()),
+    };
+    // Exact secret contains an email substring; if regex ran first it would rewrite the email
+    // and break the exact match, leaking `-secret-tail-999`.
+    let exact = ["alice", "@example.com-secret-tail-999"].concat();
+    let payload = format!("START {exact} {} END", "z".repeat(120));
+    let preview = spill_if_oversized_with_secrets(
+        &payload,
+        Some("s-order"),
+        "hook",
+        &cfg,
+        None,
+        &[exact.as_str()],
+    );
+    assert!(!preview.contains("secret-tail-999"), "preview leaked tail: {preview}");
+    let header = preview.lines().next().unwrap();
+    let saved = header
+        .split("full content saved to ")
+        .nth(1)
+        .unwrap()
+        .trim_end_matches(']');
+    let disk_text = fs::read_to_string(saved).unwrap();
+    assert!(!disk_text.contains("secret-tail-999"), "disk leaked tail: {disk_text}");
+    assert!(!disk_text.contains("alice@example.com"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn head_and_tail_preview_do_not_overlap_when_total_is_between_head_and_head_plus_tail() {
+    let dir = temp_spill_root("no-overlap");
+    let cfg = HookSpillConfig {
+        enabled: true,
+        max_chars: 50,
+        preview_head: 60,
+        preview_tail: 60,
+        directory: Some(dir.clone()),
+    };
+    // 90 unique chars: 60 head + 30 remaining tail (no overlap).
+    let head_part = "A".repeat(60);
+    let tail_part = "B".repeat(30);
+    let full = format!("{head_part}{tail_part}");
+    let preview = spill_if_oversized(&full, Some("s-overlap"), "hook", &cfg, None);
+    let lines: Vec<&str> = preview.lines().collect();
+    let head_idx = lines.iter().position(|&l| l == "--- head ---").unwrap();
+    let tail_idx = lines.iter().position(|&l| l == "--- tail ---").unwrap();
+    assert_eq!(lines[head_idx + 1], head_part);
+    assert_eq!(lines[tail_idx + 1], tail_part);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spill_io_failure_still_returns_redacted_preview_without_panicking() {
+    let dir = temp_spill_root("fail");
+    let blocked_base = dir.join("not-a-dir");
+    fs::write(&blocked_base, b"blocker").unwrap();
+
+    let cfg = HookSpillConfig {
+        enabled: true,
+        max_chars: 100,
+        preview_head: 24,
+        preview_tail: 24,
+        directory: Some(blocked_base),
+    };
+    let sk = ["ghp_", "Z9y8X7w6V5u4T3s2R1q0P9o8"].concat();
+    let text = format!("START {sk} {} END", "x".repeat(200));
+    let preview = spill_if_oversized(&text, Some("s1"), "rag_inject", &cfg, None);
+    assert!(preview.contains("unavailable — spill write failed"));
+    assert!(preview.contains("START"));
+    assert!(preview.contains("END"));
+    assert!(!preview.contains(&sk));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sanitize_session_segment_filters_windows_reserved_device_names() {
+    for reserved in [
+        "CON", "con", "PRN", "AUX", "NUL", "COM1", "com9", "LPT1", "lpt9", "CON.txt", "nul.log",
+    ] {
+        let seg = sanitize_session_segment(Some(reserved));
+        assert!(
+            !is_windows_reserved_device_name(&seg),
+            "reserved device name survived sanitization: {reserved} -> {seg}"
+        );
+        assert!(seg.starts_with("session-"), "expected safe prefix for {reserved}: {seg}");
+    }
+    assert_eq!(sanitize_session_segment(Some("  ")), "no-session");
+    assert_eq!(sanitize_session_segment(Some("...")), "no-session");
+    assert_eq!(sanitize_session_segment(Some("COM10")), "COM10");
+}
+
+#[test]
+fn parses_config_from_json_expands_tilde_and_loads_with_fallbacks() {
+    let doc = serde_json::json!({
+        "hooks": {
+            "output_spill": {
+                "enabled": true,
+                "max_chars": 12000,
+                "preview_head": 300,
+                "preview_tail": 250
+            }
+        }
+    });
+    let cfg = HookSpillConfig::from_value(&doc);
+    assert!(cfg.enabled);
+    assert_eq!(cfg.max_chars, 12_000);
+    assert_eq!(cfg.preview_head, 300);
+    assert_eq!(cfg.preview_tail, 250);
+
+    // Pure tilde expansion helper.
+    let fake_home = Path::new("/srv/fake-home");
+    assert_eq!(
+        expand_tilde_with_home("~/spills", Some(fake_home)),
+        fake_home.join("spills")
+    );
+    assert_eq!(expand_tilde_with_home("~", Some(fake_home)), fake_home);
+    assert_eq!(
+        expand_tilde_with_home("/abs/dir", Some(fake_home)),
+        PathBuf::from("/abs/dir")
+    );
+
+    // `HookSpillConfig::load` fallbacks.
+    assert_eq!(HookSpillConfig::load(None), HookSpillConfig::default());
+
+    let skill_dir = temp_spill_root("cfg-load");
+    assert_eq!(
+        HookSpillConfig::load(Some(&skill_dir)),
+        HookSpillConfig::default()
+    );
+
+    // Invalid config.json + valid hooks-config.json falls back to hooks-config.json.
+    fs::write(skill_dir.join("config.json"), b"{not valid json").unwrap();
+    fs::write(
+        skill_dir.join("hooks-config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "output_spill": { "max_chars": 4321, "preview_head": 111 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let loaded = HookSpillConfig::load(Some(&skill_dir));
+    assert_eq!(loaded.max_chars, 4321);
+    assert_eq!(loaded.preview_head, 111);
+    assert_eq!(loaded.preview_tail, DEFAULT_PREVIEW_TAIL);
+
+    // Valid config.json without output_spill still falls back to hooks-config.json.
+    fs::write(skill_dir.join("config.json"), b"{\"other\": true}").unwrap();
+    assert_eq!(HookSpillConfig::load(Some(&skill_dir)).max_chars, 4321);
+
+    // Valid config.json with output_spill takes precedence over hooks-config.json.
+    fs::write(
+        skill_dir.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "hooks": { "output_spill": { "max_chars": 7777, "enabled": false } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let primary = HookSpillConfig::load(Some(&skill_dir));
+    assert_eq!(primary.max_chars, 7777);
+    assert!(!primary.enabled);
+
+    let _ = fs::remove_dir_all(&skill_dir);
+}
+
+#[test]
+fn spill_hook_envelope_context_spills_oversized_and_preserves_small_or_missing() {
+    let skill_dir = temp_spill_root("envelope");
+    fs::write(
+        skill_dir.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "hooks": { "output_spill": { "max_chars": 80, "preview_head": 20, "preview_tail": 20 } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let sk = ["sk-", "proj-Zx9Qm2Lp7Wv4Rt8Yb3Nc6"].concat();
+    let mut env = serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": format!("HEAD {sk} {} TAIL", "m".repeat(120))
+        }
+    });
+    spill_hook_envelope_context(&mut env, Some("env-sess"), "rag_inject", Some(&skill_dir));
+    let ctx = env["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(ctx.contains("[rag_inject output truncated"));
+    assert!(ctx.contains("full content saved to "));
+    assert!(!ctx.contains(&sk));
+
+    // Under-cap envelope stays untouched.
+    let mut small = serde_json::json!({
+        "hookSpecificOutput": { "additionalContext": "short context" }
+    });
+    spill_hook_envelope_context(&mut small, Some("env-sess"), "rag_inject", Some(&skill_dir));
+    assert_eq!(small["hookSpecificOutput"]["additionalContext"], "short context");
+
+    // Missing additionalContext is a no-op.
+    let mut empty = serde_json::json!({ "hookSpecificOutput": {} });
+    spill_hook_envelope_context(&mut empty, Some("env-sess"), "rag_inject", Some(&skill_dir));
+    assert_eq!(empty, serde_json::json!({ "hookSpecificOutput": {} }));
+
+    let _ = fs::remove_dir_all(&skill_dir);
+}
+
+#[test]
+fn refuses_symlink_or_junction_base_and_ancestor_directories() {
+    let dir = temp_spill_root("symlink-refuse");
+    let target = dir.join("real-target");
+    fs::create_dir_all(&target).unwrap();
+    let link = dir.join("link-base");
+
+    #[cfg(unix)]
+    let link_created = std::os::unix::fs::symlink(&target, &link).is_ok();
+    #[cfg(windows)]
+    let link_created = std::os::windows::fs::symlink_dir(&target, &link).is_ok()
+        || std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success());
+
+    assert!(link_created, "could not create symlink or junction for test");
+
+    // Both direct symlink/junction base AND nested child under a symlinked ancestor must be refused.
+    for bad_base in [link.clone(), link.join("nested")] {
+        assert!(
+            ensure_private_spill_dir(&bad_base, "sess1").is_err(),
+            "accepted symlink/junction spill dir: {bad_base:?}"
+        );
+        let cfg = HookSpillConfig {
+            enabled: true,
+            max_chars: 40,
+            preview_head: 16,
+            preview_tail: 16,
+            directory: Some(bad_base),
+        };
+        let preview = spill_if_oversized(&"x".repeat(80), Some("sess1"), "hook", &cfg, None);
+        assert!(preview.contains("unavailable — spill write failed"));
+    }
+    assert!(
+        fs::read_dir(&target).unwrap().next().is_none(),
+        "spill wrote files through symlink/junction into target"
+    );
+
+    // Clean up junction/symlink safely without traversing it.
+    let _ = fs::remove_dir(&link);
+    let _ = fs::remove_file(&link);
+    let _ = fs::remove_dir_all(&dir);
+}

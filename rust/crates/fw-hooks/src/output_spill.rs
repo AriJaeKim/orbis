@@ -5,19 +5,21 @@
 //!
 //! Hook `additionalContext` output rides subsequent model turns, so oversized blobs inflate
 //! context and break prompt-cache prefixes. When output exceeds `max_chars` (default 10,000),
-//! this module redacts the full text first (fail-closed + optional exact-value scrubbing),
-//! writes ONLY the redacted output to an owner-only, symlink-refusing spill file, and returns a
-//! bounded head+tail preview pointing at the spill path. Disk errors never fail the hook.
+//! this module redacts the full text first (exact-value scrubbing then regex redaction inside a
+//! single fail-closed boundary), writes ONLY the redacted output to an owner-only,
+//! symlink-refusing spill file, and returns a bounded non-overlapping head+tail preview pointing
+//! at the spill path. Disk errors never fail the hook.
 
 #![forbid(unsafe_code)]
 
 use crate::core_compat::json::{parse_strict, JsonLimits, NonFinitePolicy};
 use fw_core::redact::{
-    ExactValueStreamScrubber, REDACTED_UNAVAILABLE, scrub_diagnostics_text_fail_closed,
+    ExactValueStreamScrubber, REDACTED_UNAVAILABLE, redact_or_unavailable, scrub_for_export,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::fs::{self, File, OpenOptions};
+use std::borrow::Cow;
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -65,6 +67,32 @@ impl Default for HookSpillConfig {
     }
 }
 
+fn resolve_home_dir() -> Option<PathBuf> {
+    std::env::var_os(fw_core::skill_dir::HOME_ENV)
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn expand_tilde_with_home(raw: &str, home: Option<&Path>) -> PathBuf {
+    if raw == "~" {
+        return home
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(raw));
+    }
+    if let (Some(rest), Some(h)) = (
+        raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")),
+        home,
+    ) {
+        return if rest.is_empty() {
+            h.to_path_buf()
+        } else {
+            h.join(rest)
+        };
+    }
+    PathBuf::from(raw)
+}
+
 impl HookSpillConfig {
     /// Parse `hooks.output_spill` (or top-level `output_spill`) from a JSON config document.
     /// Any missing, mistyped, or out-of-range field falls back to its default.
@@ -110,7 +138,8 @@ impl HookSpillConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.contains('\0'))
         {
-            cfg.directory = Some(PathBuf::from(dir));
+            let home = resolve_home_dir();
+            cfg.directory = Some(expand_tilde_with_home(dir, home.as_deref()));
         }
         cfg
     }
@@ -160,6 +189,17 @@ impl HookSpillConfig {
     }
 }
 
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            upper
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.len() == 1 && matches!(rest.as_bytes()[0], b'1'..=b'9'))
+        })
+}
+
 fn sanitize_session_segment(session_id: Option<&str>) -> String {
     let raw = session_id.map(str::trim).unwrap_or("");
     if raw.is_empty() {
@@ -177,10 +217,13 @@ fn sanitize_session_segment(session_id: Option<&str>) -> String {
         .take(MAX_SESSION_SEGMENT_LEN)
         .collect();
     if cleaned.is_empty() || cleaned.chars().all(|c| c == '_') {
-        "no-session".to_owned()
-    } else {
-        cleaned
+        return "no-session".to_owned();
     }
+    if is_windows_reserved_device_name(raw) || is_windows_reserved_device_name(&cleaned) {
+        let prefixed = format!("session-{cleaned}");
+        return prefixed.chars().take(MAX_SESSION_SEGMENT_LEN).collect();
+    }
+    cleaned
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
@@ -196,49 +239,119 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn verify_dir_safe(path: &Path) -> io::Result<()> {
+fn verify_dir_and_ancestors_safe(path: &Path) -> io::Result<()> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "spill path contains parent traversal",
         ));
     }
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "spill directory is not a real directory",
-                ));
-            }
-            Ok(())
+    let mut prefix = PathBuf::new();
+    for comp in path.components() {
+        prefix.push(comp.as_os_str());
+        if !matches!(comp, Component::Normal(_)) {
+            continue;
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+        #[cfg(target_os = "macos")]
+        if prefix == Path::new("/var") || prefix == Path::new("/tmp") {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "spill path traverses symlink or non-directory",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
+        }
     }
+    Ok(())
 }
 
-fn ensure_private_spill_dir(base: &Path, session_seg: &str) -> io::Result<PathBuf> {
-    verify_dir_safe(base)?;
-    fs::create_dir_all(base)?;
-    verify_dir_safe(base)?;
-
-    let spill_dir = base.join(session_seg);
-    verify_dir_safe(&spill_dir)?;
-    fs::create_dir_all(&spill_dir)?;
-
-    let meta = fs::symlink_metadata(&spill_dir)?;
-    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+#[cfg(unix)]
+fn enforce_unix_dir_private(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let handle = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(dir)?;
+    let meta = handle.metadata()?;
+    if !meta.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "spill directory is not a real directory",
         ));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&spill_dir, fs::Permissions::from_mode(0o700))?;
+    if fs::metadata("/proc/self").is_ok_and(|self_meta| meta.uid() != self_meta.uid()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "spill directory is not owned by current user",
+        ));
     }
+    handle.set_permissions(fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn create_dir_chain_safe(path: &Path) -> io::Result<()> {
+    verify_dir_and_ancestors_safe(path)?;
+    let mut prefix = PathBuf::new();
+    for comp in path.components() {
+        prefix.push(comp.as_os_str());
+        if !matches!(comp, Component::Normal(_)) {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if prefix == Path::new("/var") || prefix == Path::new("/tmp") {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "spill directory is not a real directory",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                let mut builder = DirBuilder::new();
+                #[cfg(not(unix))]
+                let builder = DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&prefix) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err),
+                }
+                let meta = fs::symlink_metadata(&prefix)?;
+                if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "spill directory is not a real directory",
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    #[cfg(unix)]
+    enforce_unix_dir_private(path)?;
+    Ok(())
+}
+
+fn ensure_private_spill_dir(base: &Path, session_seg: &str) -> io::Result<PathBuf> {
+    create_dir_chain_safe(base)?;
+    let spill_dir = base.join(session_seg);
+    create_dir_chain_safe(&spill_dir)?;
     Ok(spill_dir)
 }
 
@@ -275,11 +388,20 @@ fn write_spill_file_exclusive(spill_dir: &Path, content: &str) -> io::Result<Pat
         }
         match opts.open(&candidate) {
             Ok(mut file) => {
-                file.write_all(content.as_bytes())?;
-                if !content.ends_with('\n') {
-                    file.write_all(b"\n")?;
+                let write_res = (|| -> io::Result<()> {
+                    file.write_all(content.as_bytes())?;
+                    if !content.ends_with('\n') {
+                        file.write_all(b"\n")?;
+                    }
+                    file.flush()?;
+                    file.sync_all()?;
+                    Ok(())
+                })();
+                drop(file);
+                if let Err(err) = write_res {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(err);
                 }
-                file.flush()?;
                 return Ok(candidate);
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -296,6 +418,23 @@ fn write_spill_file_exclusive(spill_dir: &Path, content: &str) -> io::Result<Pat
     }))
 }
 
+#[cfg(unix)]
+fn unix_fallback_dir_name() -> String {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(meta) = fs::metadata("/proc/self") {
+        return format!("orbis-hook-outputs-{}", meta.uid());
+    }
+    if let Some(user) = std::env::var("USER")
+        .ok()
+        .or_else(|| std::env::var("LOGNAME").ok())
+        .map(|u| sanitize_session_segment(Some(&u)))
+        .filter(|u| u != "no-session")
+    {
+        return format!("orbis-hook-outputs-{user}");
+    }
+    format!("orbis-hook-outputs-pid-{}", std::process::id())
+}
+
 fn resolve_spill_base(cfg: &HookSpillConfig, skill_dir: Option<&Path>) -> PathBuf {
     if let Some(ref dir) = cfg.directory {
         return dir.clone();
@@ -303,7 +442,15 @@ fn resolve_spill_base(cfg: &HookSpillConfig, skill_dir: Option<&Path>) -> PathBu
     if let Some(root) = skill_dir {
         return root.join(SPILL_SUBDIR);
     }
-    std::env::temp_dir().join("orbis-hook-outputs")
+    let tmp = std::env::temp_dir();
+    #[cfg(unix)]
+    {
+        tmp.join(unix_fallback_dir_name())
+    }
+    #[cfg(not(unix))]
+    {
+        tmp.join("orbis-hook-outputs")
+    }
 }
 
 /// Redact and spill `text` to an owner-only spill file when its Unicode scalar length exceeds
@@ -322,7 +469,7 @@ pub fn spill_if_oversized(
 }
 
 /// Like [`spill_if_oversized`], additionally running [`ExactValueStreamScrubber`] over any
-/// caller-supplied `exact_secrets` before spilling or constructing the preview.
+/// caller-supplied `exact_secrets` BEFORE regex redaction inside the same fail-closed boundary.
 pub fn spill_if_oversized_with_secrets(
     text: &str,
     session_id: Option<&str>,
@@ -344,15 +491,21 @@ pub fn spill_if_oversized_with_secrets(
     }
 
     // Fail-closed redaction MUST run before any bytes touch disk or the preview.
-    let mut redacted = scrub_diagnostics_text_fail_closed(text, None);
+    // Exact-value scrubbing runs BEFORE regex redaction inside the same catch_unwind boundary so
+    // regex partial-rewrites cannot break an exact secret and leak its tail.
+    let redacted = redact_or_unavailable(|| {
+        let exact_scrubbed = if exact_secrets.is_empty() {
+            Cow::Borrowed(text)
+        } else {
+            let mut scrubber = ExactValueStreamScrubber::new(exact_secrets.iter().copied());
+            let mut scrubbed = scrubber.feed(text);
+            scrubbed.push_str(&scrubber.finish());
+            Cow::Owned(scrubbed)
+        };
+        Ok::<String, std::convert::Infallible>(scrub_for_export(&exact_scrubbed, None))
+    });
     if redacted == REDACTED_UNAVAILABLE {
         return REDACTED_UNAVAILABLE.to_owned();
-    }
-    if !exact_secrets.is_empty() {
-        let mut scrubber = ExactValueStreamScrubber::new(exact_secrets.iter().copied());
-        let mut scrubbed = scrubber.feed(&redacted);
-        scrubbed.push_str(&scrubber.finish());
-        redacted = scrubbed;
     }
 
     let base = resolve_spill_base(cfg, skill_dir);
@@ -386,7 +539,7 @@ pub fn spill_if_oversized_with_secrets(
         }
     }
     if cfg.preview_tail > 0 && total > cfg.preview_head {
-        let skip = total.saturating_sub(cfg.preview_tail);
+        let skip = total.saturating_sub(cfg.preview_tail).max(cfg.preview_head);
         let tail_str: String = redacted.chars().skip(skip).collect();
         if !tail_str.is_empty() {
             parts.push("--- tail ---".to_owned());
@@ -421,155 +574,5 @@ pub fn spill_hook_envelope_context(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn temp_spill_root(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "fw-hook-spill-{tag}-{}-{}",
-            std::process::id(),
-            SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn empty_under_cap_and_disabled_are_unchanged() {
-        let dir = temp_spill_root("noop");
-        let cfg = HookSpillConfig {
-            directory: Some(dir.clone()),
-            ..HookSpillConfig::default()
-        };
-        assert_eq!(spill_if_oversized("", Some("s1"), "hook", &cfg, None), "");
-
-        let exact_cap = "a".repeat(DEFAULT_MAX_CHARS);
-        assert_eq!(
-            spill_if_oversized(&exact_cap, Some("s1"), "hook", &cfg, None),
-            exact_cap
-        );
-
-        let over = "b".repeat(DEFAULT_MAX_CHARS + 50);
-        let disabled = HookSpillConfig {
-            enabled: false,
-            directory: Some(dir.clone()),
-            ..HookSpillConfig::default()
-        };
-        assert_eq!(
-            spill_if_oversized(&over, Some("s1"), "hook", &disabled, None),
-            over
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn oversized_output_redacts_secrets_before_spilling_and_returns_preview() {
-        let dir = temp_spill_root("redact");
-        let cfg = HookSpillConfig {
-            enabled: true,
-            max_chars: DEFAULT_MAX_CHARS,
-            preview_head: 120,
-            preview_tail: 120,
-            directory: Some(dir.clone()),
-        };
-
-        let sk = ["sk-", "ant-api03-", "A1b2C3d4E5f6G7h8I9j0"].concat();
-        let exact = "opaque-hook-secret-42xyz";
-        let middle = "payload ".repeat(1_500);
-        let full = format!("HEAD_MARKER api_key={sk} {middle} {exact} TAIL_MARKER");
-        assert!(full.chars().count() > DEFAULT_MAX_CHARS);
-
-        let preview = spill_if_oversized_with_secrets(
-            &full,
-            Some("sess/../escape"),
-            "usage_hook",
-            &cfg,
-            None,
-            &[exact],
-        );
-        assert!(preview.contains("[usage_hook output truncated"));
-        assert!(preview.contains("full content saved to "));
-        assert!(preview.contains("--- head ---"));
-        assert!(preview.contains("--- tail ---"));
-        assert!(preview.contains("HEAD_MARKER"));
-        assert!(preview.contains("TAIL_MARKER"));
-        assert!(!preview.contains(&sk), "preview leaked API key");
-        assert!(!preview.contains(exact), "preview leaked exact secret");
-
-        // Extract spill path from header and verify file contents + permissions.
-        let header = preview.lines().next().unwrap();
-        let saved = header
-            .split("full content saved to ")
-            .nth(1)
-            .unwrap()
-            .trim_end_matches(']');
-        let spill_path = PathBuf::from(saved);
-        assert!(spill_path.starts_with(&dir), "path escaped spill root: {spill_path:?}");
-        let disk_text = fs::read_to_string(&spill_path).unwrap();
-        assert!(!disk_text.contains(&sk), "spill file leaked raw API key");
-        assert!(!disk_text.contains(exact), "spill file leaked raw exact secret");
-        assert!(disk_text.contains("HEAD_MARKER"));
-        assert!(disk_text.contains("TAIL_MARKER"));
-        assert!(disk_text.contains("<redacted>"));
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let file_mode = fs::metadata(&spill_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(file_mode, 0o600);
-            let dir_mode = fs::metadata(spill_path.parent().unwrap())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(dir_mode, 0o700);
-        }
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn spill_io_failure_still_returns_redacted_preview_without_panicking() {
-        let dir = temp_spill_root("fail");
-        // Occupy the target spill base path with a regular file so directory creation fails.
-        let blocked_base = dir.join("not-a-dir");
-        fs::write(&blocked_base, b"blocker").unwrap();
-
-        let cfg = HookSpillConfig {
-            enabled: true,
-            max_chars: 100,
-            preview_head: 24,
-            preview_tail: 24,
-            directory: Some(blocked_base),
-        };
-        let sk = ["ghp_", "Z9y8X7w6V5u4T3s2R1q0P9o8"].concat();
-        let text = format!("START {sk} {} END", "x".repeat(200));
-        let preview = spill_if_oversized(&text, Some("s1"), "rag_inject", &cfg, None);
-        assert!(preview.contains("unavailable — spill write failed"));
-        assert!(preview.contains("START"));
-        assert!(preview.contains("END"));
-        assert!(!preview.contains(&sk));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn parses_config_from_json_with_safe_fallbacks() {
-        let doc = serde_json::json!({
-            "hooks": {
-                "output_spill": {
-                    "enabled": true,
-                    "max_chars": 12000,
-                    "preview_head": 300,
-                    "preview_tail": 250
-                }
-            }
-        });
-        let cfg = HookSpillConfig::from_value(&doc);
-        assert!(cfg.enabled);
-        assert_eq!(cfg.max_chars, 12_000);
-        assert_eq!(cfg.preview_head, 300);
-        assert_eq!(cfg.preview_tail, 250);
-    }
-}
+#[path = "output_spill_tests.rs"]
+mod tests;

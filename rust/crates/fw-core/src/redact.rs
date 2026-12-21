@@ -2,6 +2,7 @@
 
 pub mod exact_stream;
 pub mod fail_closed;
+pub mod field_dumps;
 pub mod url_filter;
 
 pub use exact_stream::{DEFAULT_EXACT_PLACEHOLDER, ExactValueStreamScrubber, redact_exact_values};
@@ -9,6 +10,7 @@ pub use fail_closed::{
     REDACTED_UNAVAILABLE, redact_or_unavailable, scrub_diagnostics_text_fail_closed,
     scrub_diagnostics_value_fail_closed, serialize_diagnostics_json_fail_closed,
 };
+pub use field_dumps::redact_labelled_fields;
 pub use url_filter::url_carries_secret;
 
 use regex::{Regex, RegexBuilder};
@@ -50,6 +52,7 @@ const HEADER_KEY_MARKERS: &[&[u8]] = &[b"authorization", b"x-api-key", b"cookie"
 const AUTH_SCHEME_MARKERS: &[&[u8]] = &[b"bearer", b"basic"];
 const CREDENTIAL_KEY_MARKERS: &[&[u8]] = &[b"key", b"pass", b"secret", b"token"];
 const SESSION_KEY_MARKER: &[u8] = b"session";
+const FIELD_DUMP_MARKER: &[u8] = b"field";
 const WIN_HOME_MARKER: &[u8] = b"users";
 
 const TOKEN_HYPHEN_MARKERS: &[&str] = &["sk-", "GOCSPX-", "xox", "pplx-", "xai-", "csk-"];
@@ -323,6 +326,11 @@ impl RuleGate {
     }
 }
 
+fn may_match_field_dump(text: &str, sig: u16) -> bool {
+    (sig & SIG_COLON) != 0
+        && ((sig & SIG_NON_ASCII) != 0 || contains_ascii_ci(text.as_bytes(), FIELD_DUMP_MARKER))
+}
+
 fn may_match_win_home(text: &str, sig: u16) -> bool {
     (sig & SIG_COLON) != 0
         && (sig & SIG_PATH_SEP) != 0
@@ -367,6 +375,7 @@ static SHORT_KEY: LazyLock<Regex> = LazyLock::new(|| {
 pub fn secret(s: &str, strict: bool) -> bool {
     let sig = scan_signals(s.as_bytes());
     (may_contain_token(s, sig) && url_filter::has_unexcused_token(s, &TOKEN))
+        || (may_match_field_dump(s, sig) && field_dumps::has_labelled_field_secret(s))
         || (may_match_secret_assign(s, sig) && SECRET_ASSIGN.is_match(s))
         || strict && ((sig & SIG_EQUALS) != 0 || SHORT_KEY.is_match(s.trim()))
 }
@@ -403,6 +412,9 @@ fn apply_regex<'a>(out: &mut Cow<'a, str>, re: &Regex, replacement: &str) {
 }
 
 fn scrub_secret_rules(out: &mut Cow<'_, str>, sig: u16) {
+    if may_match_field_dump(out, sig) {
+        field_dumps::redact_labelled_fields_cow(out);
+    }
     for (gate, rule, replacement) in RULES.iter() {
         if gate.may_match(out, sig) {
             apply_regex(out, rule, replacement);

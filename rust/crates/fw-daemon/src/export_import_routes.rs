@@ -1035,22 +1035,44 @@ fn scrub_diagnostics_jsonl_tail(
         lines.drain(0..drop_count);
     }
     let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
+    // Plain-text private-key blocks span lines, so per-line redaction alone would leak body/END lines.
+    let mut in_pem = false;
+    // Output index just past the last structured JSON line: an orphan END marker (when the tail
+    // started mid-key) retroactively wipes plain-text body lines back to here.
+    let mut plain_start = 0usize;
     for line in lines {
         if line.trim().is_empty() {
             continue;
         }
-        match serde_json::from_str::<Value>(line) {
-            Ok(parsed) => {
-                let scrubbed =
-                    scrub_diagnostics_value(parsed, skill_native, skill_posix, ctr, 0);
-                out_lines.push(fw_core::redact::serialize_diagnostics_json_fail_closed(
-                    &scrubbed, false,
-                ));
+        let mut rest = line;
+        if in_pem {
+            let Some((_, end)) = find_pem_end_marker(line, 0) else {
+                ctr.redactions += 1;
+                continue;
+            };
+            rest = &line[end..];
+        } else if let Ok(parsed) = serde_json::from_str::<Value>(line) {
+            let is_structured = parsed.is_object() || parsed.is_array();
+            let scrubbed =
+                scrub_diagnostics_value(parsed, skill_native, skill_posix, ctr, 0);
+            out_lines.push(fw_core::redact::serialize_diagnostics_json_fail_closed(
+                &scrubbed, false,
+            ));
+            if is_structured {
+                plain_start = out_lines.len();
             }
-            Err(_) => {
-                out_lines.push(scrub_diagnostics_text(line, skill_native, skill_posix, ctr));
-            }
+            continue;
+        } else if let Some(end) = orphan_pem_end_offset(line) {
+            out_lines.truncate(plain_start);
+            out_lines.push("[redacted]".to_owned());
+            ctr.redactions += 1;
+            rest = &line[end..];
         }
+        in_pem = opens_pem_block_line(rest);
+        if rest.trim().is_empty() {
+            continue;
+        }
+        out_lines.push(scrub_diagnostics_text(rest, skill_native, skill_posix, ctr));
     }
     let line_count = out_lines.len();
     let mut text = out_lines.join("\n");
@@ -1163,30 +1185,87 @@ where
     out
 }
 
+fn is_valid_pem_label(label: &str) -> bool {
+    label
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
+}
+
+fn find_pem_marker(text: &str, prefix: &str, mut from: usize) -> Option<(usize, usize)> {
+    const SUFFIX_PLAIN: &str = "PRIVATE KEY-----";
+    const SUFFIX_BLOCK: &str = "PRIVATE KEY BLOCK-----";
+    while let Some(rel) = text[from..].find(prefix) {
+        let start = from + rel;
+        let after_prefix = start + prefix.len();
+        let rest = &text[after_prefix..];
+        let mut best: Option<(usize, usize)> = None;
+        for suffix in [SUFFIX_PLAIN, SUFFIX_BLOCK] {
+            if let Some(s_rel) = rest.find(suffix) {
+                let label = &rest[..s_rel];
+                if is_valid_pem_label(label) {
+                    let end = after_prefix + s_rel + suffix.len();
+                    if best.is_none_or(|(b_rel, _)| s_rel < b_rel) {
+                        best = Some((s_rel, end));
+                    }
+                }
+            }
+        }
+        if let Some((_, end)) = best {
+            return Some((start, end));
+        }
+        from = after_prefix;
+    }
+    None
+}
+
+fn find_pem_begin_marker(text: &str, from: usize) -> Option<(usize, usize)> {
+    find_pem_marker(text, "-----BEGIN ", from)
+}
+
+fn find_pem_end_marker(text: &str, from: usize) -> Option<(usize, usize)> {
+    find_pem_marker(text, "-----END ", from)
+}
+
+/// Byte offset just past a PEM END marker that appears before any BEGIN marker on the line.
+fn orphan_pem_end_offset(line: &str) -> Option<usize> {
+    let (end_start, end_end) = find_pem_end_marker(line, 0)?;
+    match find_pem_begin_marker(line, 0) {
+        Some((begin_start, _)) if begin_start < end_start => None,
+        _ => Some(end_end),
+    }
+}
+
+/// True when the line's last PEM BEGIN marker has no matching END marker after it.
+fn opens_pem_block_line(line: &str) -> bool {
+    let mut last_begin = None;
+    let mut pos = 0usize;
+    while let Some((start, end)) = find_pem_begin_marker(line, pos) {
+        last_begin = Some(start);
+        pos = end;
+    }
+    let Some(begin_start) = last_begin else {
+        return false;
+    };
+    let mut last_end = None;
+    let mut end_pos = 0usize;
+    while let Some((start, end)) = find_pem_end_marker(line, end_pos) {
+        last_end = Some(start);
+        end_pos = end;
+    }
+    last_end.is_none_or(|e| e < begin_start)
+}
+
 fn redact_pem_private_keys(input: &str, ctr: &mut ExportCounter) -> String {
-    const BEGIN_PREFIX: &str = "-----BEGIN ";
-    const PRIVATE_SUFFIX: &str = "PRIVATE KEY-----";
-    const END_PREFIX: &str = "-----END ";
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(begin_pos) = rest.find(BEGIN_PREFIX) {
-        let after_begin = &rest[begin_pos..];
-        let Some(header_end_rel) = after_begin.find(PRIVATE_SUFFIX) else {
-            out.push_str(&rest[..begin_pos + BEGIN_PREFIX.len()]);
-            rest = &rest[begin_pos + BEGIN_PREFIX.len()..];
-            continue;
-        };
-        let header_end = begin_pos + header_end_rel + PRIVATE_SUFFIX.len();
+    while let Some((begin_pos, header_end)) = find_pem_begin_marker(rest, 0) {
         out.push_str(&rest[..begin_pos]);
         out.push_str("[redacted]");
         ctr.redactions += 1;
         let tail = &rest[header_end..];
-        if let Some(end_pos) = tail.find(END_PREFIX) {
-            let after_end = &tail[end_pos..];
-            if let Some(close_rel) = after_end.find(PRIVATE_SUFFIX) {
-                rest = &tail[end_pos + close_rel + PRIVATE_SUFFIX.len()..];
-                continue;
-            }
+        if let Some((_, close_end)) = find_pem_end_marker(tail, 0) {
+            rest = &tail[close_end..];
+            continue;
         }
         rest = "";
         break;
