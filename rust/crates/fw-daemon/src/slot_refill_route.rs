@@ -21,6 +21,7 @@ pub(super) struct Routes<'a> {
     status: &'a Value,
     providers: &'a Value,
     pub sample_heavy: fn() -> Option<usize>,
+    pub sample_cpu: fn() -> Option<f64>,
     pub rows_left: usize,
     sessions: Option<&'a SessionService>,
     pub checks: crate::worktrees::RefillChecks,
@@ -37,6 +38,7 @@ impl<'a> Routes<'a> {
     ) -> Self {
         Self {
             sample_heavy: || Some(0),
+            sample_cpu: || None,
             ..Self::with_store(AutoPolicyStore::new(dir), toggles, status, &status["providers"], sessions)
         }
     }
@@ -57,6 +59,7 @@ impl<'a> Routes<'a> {
             status,
             providers,
             sample_heavy: jobs::sample,
+            sample_cpu: crate::host::sample_cpu_pct,
             rows_left: MAX_SCAN_ROWS,
             sessions,
             checks: Default::default(),

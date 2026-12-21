@@ -127,6 +127,9 @@ fn sanitize(input: Input) -> Option<(SlotSnapshot, Vec<RefillCandidate>)> {
     snapshot.current_ram_pct = snapshot
         .current_ram_pct
         .filter(|pct| pct.is_finite() && (0.0..=100.0).contains(pct));
+    snapshot.current_cpu_pct = snapshot
+        .current_cpu_pct
+        .filter(|pct| pct.is_finite() && (0.0..=100.0).contains(pct));
     let candidates = candidates
         .into_iter()
         .filter(|c| {
@@ -142,15 +145,16 @@ fn sanitize(input: Input) -> Option<(SlotSnapshot, Vec<RefillCandidate>)> {
     Some((snapshot, candidates))
 }
 
-/// Wrong-typed RAM (string, bool, object, ...) becomes unknown instead of
+/// Wrong-typed RAM/CPU (string, bool, object, ...) becomes unknown instead of
 /// failing the whole observation.
 fn sanitize_ram_type(value: &mut Value) {
-    if let Some(ram) = value
-        .get_mut("snapshot")
-        .and_then(|snapshot| snapshot.get_mut("current_ram_pct"))
-        .filter(|ram| !ram.is_number())
-    {
-        *ram = Value::Null;
+    let Some(snapshot) = value.get_mut("snapshot") else {
+        return;
+    };
+    for key in ["current_ram_pct", "current_cpu_pct"] {
+        if let Some(metric) = snapshot.get_mut(key).filter(|v| !v.is_number()) {
+            *metric = Value::Null;
+        }
     }
 }
 

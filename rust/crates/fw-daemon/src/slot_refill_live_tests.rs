@@ -17,6 +17,8 @@ mod admission;
 mod worktree;
 #[path = "slot_refill_live_open_prs_tests.rs"]
 mod open_prs_tests;
+#[path = "slot_refill_dynamic_scaling_tests.rs"]
+mod dynamic_scaling_tests;
 fn normal() -> Value {
     json!({"provider_pacing_modes":{"codex":"normal"}, "meters":{"codex":{
         "as_of":chrono::Utc::now().to_rfc3339(), "ok":true,"stale":false,
@@ -38,7 +40,7 @@ fn slot_refill_burn_floor_is_reserved_for_burn_candidates() {
     let mut launched = Vec::new();
     for provider in ["normal", "normal", "burn"] {
         let cap = candidate_capacity(&t, &policy, &snapshot, provider);
-        if crate::engine_limits_gate::admit_refill(&policy, cap, Some(launched.len()), Some(40.)).is_ok() {
+        if crate::engine_limits_gate::admit_refill(&policy, cap, Some(launched.len()), Some(40.), None).is_ok() {
             launched.push(provider);
         }
     }

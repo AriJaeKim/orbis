@@ -40343,7 +40343,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
         if (Array.isArray(data?.nodes) && $("settingsProEnvSummaryTag")) {
           const online = data.nodes.filter(n => n.reachable).length;
-          $("settingsProEnvSummaryTag").textContent = online + "/" + data.nodes.length + " nodes · RAM " + state.proEnv.gates.ramGatePct + "%";
+          const effHeavy = Number.isFinite(data?.effective_max_heavy_jobs) ? data.effective_max_heavy_jobs : null;
+          const heavyPart = effHeavy !== null ? (" · Heavy ≤" + effHeavy + " (base " + state.proEnv.gates.maxHeavyJobs + ")") : "";
+          $("settingsProEnvSummaryTag").textContent = online + "/" + data.nodes.length + " nodes · RAM " + state.proEnv.gates.ramGatePct + "%" + heavyPart;
         }
       } catch (_) {}
     }
@@ -43166,6 +43168,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const refillSource = refillSummary.source ?? refillState.source;
       const refillActive = refillSummary.active_slots ?? refillState.active_slots ?? "unknown";
       const refillTarget = refillSummary.min_active_streams ?? refillState.min_active_streams ?? "unknown";
+      const refillEffective = refillSummary.effective_slots ?? refillSummary.effective_target_slots ?? refillState.effective_slots ?? refillState.effective_target_slots;
+      const refillTargetLabel = Number.isFinite(refillEffective)
+        ? (refillEffective + " effective (base " + refillTarget + ")")
+        : (refillTarget + " target");
       const refillOpen = refillSummary.open_slots ?? refillState.open_slots ?? "unknown";
       const refillPlanned = refillSummary.planned_refills ?? refillState.planned_refills ?? "unknown";
       const refillDispatch = refillSummary.dispatch_status ?? refillState.dispatch_status ?? "unknown";
@@ -43174,7 +43180,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         ? "Refill config_error (invalid or unreadable slot-refill config)"
         : refillEnabled === true
         ? (refillSource === "external_input" ? "External input" : "Daemon") + " | " +
-          refillActive + " active / " + refillTarget + " target | " +
+          refillActive + " active / " + refillTargetLabel + " | " +
           refillOpen + " open | " + refillPlanned + " planned | " + refillDispatch
         : refillEnabled === false
         ? "Refill disabled"
@@ -88098,10 +88104,17 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
       const pol = balRes?.policy;
       const nodes = Array.isArray(balRes?.nodes) ? balRes.nodes : [];
       if (pol) {
+        const localNode = nodes.find(n => n.node_id === "local") || nodes[0];
+        const effHeavy = Number.isFinite(balRes?.effective_max_heavy_jobs)
+          ? balRes.effective_max_heavy_jobs
+          : (Number.isFinite(localNode?.effective_max_heavy_jobs) ? localNode.effective_max_heavy_jobs : null);
+        const heavyLabel = effHeavy !== null
+          ? ("Heavy jobs ≤" + effHeavy + " (base " + pol.max_heavy_jobs + ")")
+          : ("Heavy jobs ≤" + pol.max_heavy_jobs);
         headroomEl.append(
           el("span", "tag", "RAM cap " + pol.max_ram_pct + "%"),
           el("span", "tag", "CPU cap " + pol.max_cpu_pct + "%"),
-          el("span", "tag", "Heavy jobs ≤" + pol.max_heavy_jobs),
+          el("span", "tag", heavyLabel),
           el("span", "tag ok", nodes.filter(n => n.reachable).length + "/" + nodes.length + " nodes")
         );
       }

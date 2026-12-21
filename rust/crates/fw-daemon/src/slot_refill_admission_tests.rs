@@ -495,6 +495,7 @@ fn slot_refill_configured_disable_overrides_healthy_meter() {
             json!({"codex":{"enabled":enabled}}),
         );
         runtime.sample_heavy = || Some(0);
+        runtime.sample_cpu = || None;
         super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(0),
             Some(&svc), || Some(40.)).unwrap();
         assert_eq!(runner.recorded_runs().len(), usize::from(enabled));

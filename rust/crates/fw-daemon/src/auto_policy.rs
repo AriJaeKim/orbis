@@ -826,6 +826,17 @@ impl AutoPolicyStore {
         Self::load_from_disk(&self.state_dir)
     }
 
+    /// Read `auto_adjust_capabilities` for `state_dir`, failing closed (`false`) if unreadable.
+    pub(crate) fn auto_adjust_capabilities_for_dir(state_dir: &Path) -> bool {
+        let Ok(_guard) = POLICY_FILE_MUTATIONS.lock_file(&state_dir.join(AUTO_POLICY_FILE_NAME))
+        else {
+            return false;
+        };
+        Self::load_from_disk(state_dir)
+            .map(|policy| policy.auto_adjust_capabilities)
+            .unwrap_or(false)
+    }
+
     /// Validate and atomically persist an updated Auto Mode policy.
     /// Fails closed without overwriting if the existing store is corrupt or redirected.
     pub fn replace(

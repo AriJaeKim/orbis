@@ -50,7 +50,9 @@ pub fn policy(config: &Value) -> Option<SlotRefillPolicy> {
         return None;
     }
     let policy = SlotRefillPolicy::deserialize(section).ok()?;
-    RAM_RANGE.contains(&policy.max_ram_pct).then_some(policy)
+    (RAM_RANGE.contains(&policy.max_ram_pct)
+        && fw_core::resource_scaling::valid_gate_pct(policy.effective_max_cpu_pct()))
+    .then_some(policy)
 }
 
 // The standalone hook reads the persisted file before ToggleStore's managed
@@ -234,6 +236,7 @@ mod tests {
                 active_slots_per_pool: [("writers".into(), 2)].into(),
                 active_slots_per_host: Default::default(),
                 current_ram_pct: Some(50.0),
+                current_cpu_pct: None,
                 active_heavy_local: 0,
                 provider_gates: [("codex".into(), ProviderGateDecision::Allow)].into(),
                 burn_mode_providers: ["codex".into()].into(),
