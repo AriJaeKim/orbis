@@ -33,6 +33,7 @@ pub(super) struct ThreadAdmission<'a> {
     pub log_in_thread: bool,
     pub route_overridden: bool,
     pub generated_snapshot: bool,
+    pub saved_route: Option<(String, String)>,
 }
 
 fn resolve_thread_project(
@@ -97,6 +98,10 @@ fn apply_project_target(
     }
 }
 
+pub(super) fn auto_field(value: Option<&str>) -> bool {
+    value.map(str::trim).is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case("auto"))
+}
+
 pub(super) fn admit_thread<'a>(
     req: &mut PromptRequest,
     thread_id: Option<&'a str>,
@@ -115,6 +120,13 @@ pub(super) fn admit_thread<'a>(
     let mut thread_assignment = None;
     let mut route_overridden = false;
     let mut generated_snapshot = false;
+    let mut saved_route = None;
+    let auto_request = recovery.is_none()
+        && !config.is_some_and(|cfg| cfg.scheduled_turn)
+        && req.read_only != Some(true)
+        && auto_field(req.provider.as_deref())
+        && auto_field(req.model.as_deref())
+        && auto_field(req.resolved_model.as_deref());
     let recording = if req.record_in_thread {
         let Some(id) = thread_id else {
             return Err(error(400, "missing_thread_id"));
@@ -161,7 +173,12 @@ pub(super) fn admit_thread<'a>(
                 || thread.role.as_deref() == Some(crate::threads::SCHEDULED_WORK_ROLE)
                 || schedule_runner::admission::cloud_kind(&thread.provider).is_none());
         let inherit_route = reads_thread_route && !scheduled_target && !reselect;
-        if inherit_route {
+        if inherit_route && auto_request && !is_project_controlled_lead(id, project.as_ref())
+            && !auto_field(Some(&thread.provider))
+            && thread.provider != crate::threads::MAIN_ORCHESTRATOR_PROVIDER
+        {
+            saved_route = Some((thread.provider.trim().to_ascii_lowercase(), thread.model.trim().to_owned()));
+        } else if inherit_route {
             req.provider = Some(if interactive && lead {
                 let provider = crate::threads::project_assignment::canonical(&thread.provider)
                     .map_err(|code| error(503, code))?;
@@ -275,24 +292,6 @@ pub(super) fn admit_thread<'a>(
                         req.project = thread_project_id.clone();
                         normalize_request_project(&mut req.project);
                     }
-                    let auto_request = recovery.is_none()
-                        && !config.is_some_and(|cfg| cfg.scheduled_turn)
-                        && req.read_only != Some(true)
-                        && req
-                            .provider
-                            .as_deref()
-                            .map(str::trim)
-                            .is_none_or(|p| p.is_empty() || p.eq_ignore_ascii_case("auto"))
-                        && req
-                            .model
-                            .as_deref()
-                            .map(str::trim)
-                            .is_none_or(|m| m.is_empty() || m.eq_ignore_ascii_case("auto"))
-                        && req
-                            .resolved_model
-                            .as_deref()
-                            .map(str::trim)
-                            .is_none_or(|m| m.is_empty() || m.eq_ignore_ascii_case("auto"));
                     let (history, active) = if !thread.archived {
                         thread
                             .verified_history()
@@ -305,7 +304,7 @@ pub(super) fn admit_thread<'a>(
                         && let Some(snap_msg) = history.first().filter(|m| m.is_handoff_snapshot())
                         && let Some(client_history) = req.history.as_mut()
                     {
-                        let persisted_after: Vec<_> = history[1..]
+                        let mut persisted_after: Vec<_> = history[1..]
                             .iter()
                             .filter(|m| {
                                 matches!(m.role.as_str(), "user" | "assistant")
@@ -333,14 +332,21 @@ pub(super) fn admit_thread<'a>(
                         });
                         if let Some(idx) = boundary {
                             client_history.drain(..idx);
-                            if crate::dispatch_eval::ml_isolation::handoff_has_ml(
-                                &snap_msg.content,
-                                true,
-                            ) {
-                                req.touches_ml = Some(true);
-                            } else {
-                                generated_snapshot = true;
+                        } else {
+                            // A stale or redacted transcript cannot establish the clear boundary.
+                            // Keep only verified turns, excluding an already persisted submission.
+                            if has_pending_prompt {
+                                persisted_after.pop();
                             }
+                            *client_history = std::iter::once(snap_msg)
+                                .chain(persisted_after)
+                                .map(|m| json!({"role": m.role, "content": m.content}))
+                                .collect();
+                        }
+                        if crate::dispatch_eval::ml_isolation::handoff_has_ml(&snap_msg.content, true) {
+                            req.touches_ml = Some(true);
+                        } else {
+                            generated_snapshot = true;
                         }
                     }
                     if auto_request && !thread.archived {
@@ -377,73 +383,7 @@ pub(super) fn admit_thread<'a>(
                                 && saved_provider != "auto"
                                 && saved_provider != crate::threads::MAIN_ORCHESTRATOR_PROVIDER
                             {
-                                let saved_model = thread.model.trim();
-                                let has_image = req.attachments.iter().any(is_image_attachment);
-                                let is_claude =
-                                    matches!(saved_provider.as_str(), "claude" | "anthropic");
-                                let has_ml = thread_ml
-                                    || req.touches_ml == Some(true)
-                                    || crate::runner::targets::ml_work(
-                                        &req.prompt,
-                                        &req.touched_paths,
-                                    )
-                                    || config.is_some_and(|cfg| {
-                                        cfg.prompt_wake_inbox.has_pending_ml_account_watch(
-                                            id,
-                                            MAX_QUEUED_WAKE_NOTICES_PER_PROMPT,
-                                        )
-                                    });
-                                let toggles = config
-                                    .and_then(|cfg| cfg.task_routing_toggles.as_ref())
-                                    .map(ToggleStore::load)
-                                    .transpose();
-                                let toggle_unavailable = toggles.is_err();
-                                let toggle_state = toggles.ok().flatten();
-                                let provider_available = !toggle_unavailable
-                                    && !endpoint_is_held(
-                                        snap.status,
-                                        snap.providers,
-                                        toggle_state.as_ref(),
-                                        saved_provider.as_str(),
-                                    )
-                                    && !crate::dispatch_eval::worker_capped(
-                                        snap.status,
-                                        snap.providers,
-                                        saved_provider.as_str(),
-                                        now,
-                                    )
-                                    && schedule_runner::admission::endpoint_flags_available(
-                                        snap.status,
-                                        snap.providers,
-                                        saved_provider.as_str(),
-                                    );
-                                let vision_ok = is_vision_provider(saved_provider.as_str())
-                                    && config
-                                        .and_then(|cfg| cfg.prompt_executor.as_deref())
-                                        .is_none_or(|exec| {
-                                            exec.vision_provider_available(saved_provider.as_str())
-                                                || (matches!(
-                                                    saved_provider.as_str(),
-                                                    "agy" | "antigravity" | "gemini"
-                                                ) && (exec.vision_provider_available("antigravity")
-                                                    || exec.vision_provider_available("gemini")))
-                                        });
-                                let ml_ok = !has_ml
-                                    || crate::runner::targets::ml_target(
-                                        saved_provider.as_str(),
-                                        saved_model,
-                                    );
-                                if (is_claude && has_ml)
-                                    || (provider_available && ml_ok && (!has_image || vision_ok))
-                                {
-                                    req.provider = Some(saved_provider);
-                                    if !saved_model.is_empty()
-                                        && !saved_model.eq_ignore_ascii_case("auto")
-                                    {
-                                        req.model = Some(saved_model.to_owned());
-                                    }
-                                    req.resolved_model = None;
-                                }
+                                saved_route = Some((saved_provider, thread.model.trim().to_owned()));
                             }
                         }
                     }
@@ -483,5 +423,6 @@ pub(super) fn admit_thread<'a>(
         log_in_thread,
         route_overridden,
         generated_snapshot,
+        saved_route,
     })
 }

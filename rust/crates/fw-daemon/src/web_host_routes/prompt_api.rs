@@ -3,6 +3,7 @@
 //! The steps live in the sibling `prompt_*` modules; this module sequences them.
 
 use super::*;
+use super::prompt_provider_selection::task_target;
 
 /// What one `/v1/prompt` request holds while it runs: the thread's prompt slot
 /// and, for `log_in_thread` sends, the turn being saved in that thread.
@@ -113,11 +114,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
     // Snapshot just the submitted field before thread history, attachments or retrieval.
     let submitted = config.filter(|c|c.authenticated_user && !c.scheduled_turn && !c.demo_mode && recovery.is_none())
         .map(|_|req.prompt.clone());
-    let requested_auto = req
-        .provider
-        .as_deref()
-        .map(str::trim)
-        .is_none_or(|p| p.is_empty() || p.eq_ignore_ascii_case("auto"));
+    let requested_auto = prompt_thread_admission::auto_field(req.provider.as_deref());
     let admission = match prompt_thread_admission::admit_thread(
         &mut req, thread_id.as_deref(), snap, services, recovery, managed.as_ref(),
     ) {
@@ -158,18 +155,21 @@ pub(super) fn respond_api_prompt_inner<'a>(
         }
     }
     context_task.touches_ml = req.touches_ml;
-    let is_auto = req.provider.as_deref().map(str::trim).is_none_or(|p| p.is_empty() || p.eq_ignore_ascii_case("auto"));
+    let is_auto = prompt_thread_admission::auto_field(req.provider.as_deref());
     turn.interactive_pin = config.is_some_and(|cfg| cfg.interactive_browser) && !admission.route_overridden
         && recording.is_some() && !is_auto && !turn.account_watch && recovery.is_none()
         && !config.is_some_and(|cfg| cfg.scheduled_turn || cfg.schedule_auto);
-    let target = req.provider.as_deref().and_then(|p| crate::threads::project_assignment::canonical(p).ok());
-    let select_project_provider = |ids: &[String], requested: Option<&str>, ml: bool| {
+    let select_project_provider = |ids: &[String], requested: Option<&str>, ml: bool,
+                                   policy: Option<&AutoRoutePolicy>, task: Option<&TaskRoute>| {
+        let target = requested.and_then(|p| crate::threads::project_assignment::canonical(p).ok());
         crate::threads::project_assignment::select(ids, requested, |id| {
             (!ml || target.as_deref() == Some(id) || crate::runner::targets::ml_model(id).is_some()) && !toggle_unavailable
+                && policy.is_none_or(|p| p.allows_endpoint(crate::runner::targets::built_in_text(id).unwrap_or(id)))
+                && task.is_none_or(|route| task_target(route, id).is_some())
                 && (orchestrator || !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), id))
                 && (!config.is_some_and(|cfg| cfg.schedule_auto)
                     || schedule_runner::admission::scheduled_allowed(id, managed.as_ref()))
-                && (!(requested_auto && recording.is_none())
+                && (!requested_auto
                     || orchestrator
                     || !crate::dispatch_eval::worker_capped(snap.status, snap.providers, id, now))
                 && schedule_runner::admission::project_available(snap, id, orchestrator, now)
@@ -177,7 +177,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
     };
     // Decide before applying inline context, selecting an inline provider or requiring
     // an inline executor. Thread admission has already restored persisted pins.
-    if recovery.is_none() && let Some(input) = prompt_dispatch::automatic_delegate(
+    if recovery.is_none() && admission.saved_route.is_none() && let Some(input) = prompt_dispatch::automatic_delegate(
         &req, &options, is_auto, toggle_state.as_ref(), services, turn,
     ) {
         // History assembly must authorize a concrete member of a restricted
@@ -186,7 +186,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         if let Some(ids) = assignment {
             context_task.inspect_prompt(&req.prompt);
             let ml = context_task.has_ml_context();
-            req.provider = match select_project_provider(ids, req.provider.as_deref(), ml) {
+            req.provider = match select_project_provider(ids, req.provider.as_deref(), ml, None, None) {
                 Ok(provider) => {
                     if ml { req.model = crate::runner::targets::ml_model(&provider).map(str::to_owned); }
                     Some(provider)
@@ -209,10 +209,62 @@ pub(super) fn respond_api_prompt_inner<'a>(
         admission.generated_snapshot,
     );
 
+    // A saved route is a preference on Auto. Classify the same augmented prompt as
+    // select_provider, and keep project selection from reintroducing a denied endpoint.
+    let saved_policy = admission.saved_route.as_ref().map(|_| {
+        prompt_provider_selection::effective_auto_policy(
+            &req, services, snap, toggle_state.as_ref(), managed.as_ref(), orchestrator,
+        )
+    });
+    let mut saved_task = None;
+    if let (Some((provider, model)), Some(policy)) = (&admission.saved_route, &saved_policy)
+        && prompt_thread_admission::auto_field(req.provider.as_deref())
+    {
+        if policy.task.as_ref().is_some_and(|task| task.excludes_claude_endpoint(provider)) {
+            return error(409, "claude_ml_context_excluded");
+        }
+        if !crate::managed::allows(managed.as_ref(), provider) {
+            return error(403, crate::managed::DENIED);
+        }
+        if !req.attachments.iter().any(is_image_attachment) {
+            saved_task = match configured_task_route_with_rule(
+                config, policy, &req.prompt, &req.touched_paths, snap, now,
+            ) {
+                Ok(configured) => configured.map(|(route, _)| route),
+                Err(code) => return error(503, code),
+            };
+        }
+        // Legacy native turns without a provider reuse a non-project pin, including
+        // quota recovery. Project Auto always checks the selected member below.
+        let native_pin = recording.is_some() && assignment.is_none()
+            && req.project.is_none() && req.provider.is_none();
+        let interactive_pin = native_pin && config.is_some_and(|cfg| cfg.interactive_browser)
+            && !turn.account_watch;
+        let ml_ok = !policy.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
+            || (interactive_pin && crate::runner::targets::ml_model(provider).is_some())
+            || crate::runner::targets::ml_target(provider, model);
+        if ml_ok && !toggle_unavailable
+            && !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), provider)
+            && (native_pin || !crate::dispatch_eval::worker_capped(snap.status, snap.providers, provider, now))
+            && schedule_runner::admission::endpoint_flags_available(snap.status, snap.providers, provider)
+            && prompt_provider_selection::allows_saved_route(&req, provider, model, policy, config, saved_task.as_ref())
+        {
+            turn.interactive_pin = interactive_pin;
+            req.provider = Some(provider.clone());
+            if !model.is_empty() && !model.eq_ignore_ascii_case("auto") {
+                req.model = Some(model.clone());
+            }
+            req.resolved_model = None;
+        }
+    }
+
     if let Some(ids) = assignment {
+        let target = req.provider.as_deref().and_then(|p| crate::threads::project_assignment::canonical(p).ok());
         context_task.inspect_recorded_prompt(&req.prompt, &history_messages);
         let ml = context_task.has_ml_context();
-        let provider = match select_project_provider(ids, req.provider.as_deref(), ml) {
+        let provider = match select_project_provider(
+            ids, req.provider.as_deref(), ml, saved_policy.as_ref(), saved_task.as_ref(),
+        ) {
             Ok(id) => id,
             Err(code) => return error(503, code),
         };
@@ -229,6 +281,13 @@ pub(super) fn respond_api_prompt_inner<'a>(
             req.model = crate::runner::targets::ml_model(&provider).map(str::to_owned);
         }
         req.provider = Some(provider);
+    }
+    if let Some((model, effort)) = saved_task.as_ref()
+        .zip(req.provider.as_deref())
+        .and_then(|(task, provider)| task_target(task, provider))
+    {
+        req.model.get_or_insert_with(|| model.to_owned());
+        req.effort.get_or_insert_with(|| effort.as_str().to_owned());
     }
     let preferences = match model_preferences(&req) {
         Ok(preferences) => preferences,

@@ -270,6 +270,10 @@ mod auto_mode_tests {
         }
     }
 
+    mod saved_route_policy_tests {
+        include!("saved_route_policy_tests.rs");
+    }
+
     mod saved_route_tests {
         include!("auto_mode_saved_route_tests.rs");
     }
