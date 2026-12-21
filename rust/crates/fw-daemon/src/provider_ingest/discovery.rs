@@ -325,6 +325,14 @@ pub(super) fn map_effort_levels(
     {
         return levels;
     }
+    let trimmed_id = model_id.trim();
+    if trimmed_id.eq_ignore_ascii_case("claude-opus-5-6")
+        || trimmed_id.eq_ignore_ascii_case("claude-sonnet-5-6")
+    {
+        return fw_core::direct_cli_runner::CLAUDE_56_EFFORTS
+            .map(str::to_owned)
+            .to_vec();
+    }
     if supports_thinking {
         let lower = model_id.to_ascii_lowercase();
         let is_full_scale = [

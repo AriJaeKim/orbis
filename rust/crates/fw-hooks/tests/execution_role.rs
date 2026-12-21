@@ -105,3 +105,40 @@ fn neon_worker_is_held_while_title_roles_never_grant_the_orchestrator_exemption(
     assert_eq!(tg::execution_role("Neon", &policy), ExecutionRole::Orchestrator);
     assert_eq!(tg::execution_role("Neon - worker", &policy), ExecutionRole::Orchestrator);
 }
+
+#[test]
+fn claude_56_and_55_opus_never_bypass_step_down_while_sonnet_and_haiku_qualify() {
+    let policy = tg::GateSettings::default();
+    let row = tg::PoolDecision {
+        state: tg::HOLD.to_owned(),
+        reason: "over_pace".to_owned(),
+        meter: Some("anthropic/weekly".to_owned()),
+        gap_pts: Some(12.0),
+        usage_percent: Some(65.0),
+        agents: vec![],
+        dispatchers: vec![],
+        meters: vec!["anthropic/weekly".to_owned()],
+        enabled: true,
+        latched: false,
+        since: NOW,
+        previous: None,
+        burn_providers: vec![],
+        pace_only: false,
+        step_down: Some("anthropic".to_owned()),
+        provider: Some("anthropic".to_owned()),
+        retry_at: None,
+        failover: None,
+    };
+    for blocked in ["claude-opus-5-6", "claude-opus-5-5"] {
+        assert!(
+            !tg::is_step_down_model(&row, Some("claudeAgent"), Some(blocked), &policy),
+            "{blocked} must not qualify as a step-down model"
+        );
+    }
+    for allowed in ["claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"] {
+        assert!(
+            tg::is_step_down_model(&row, Some("claudeAgent"), Some(allowed), &policy),
+            "{allowed} should qualify as a step-down model"
+        );
+    }
+}

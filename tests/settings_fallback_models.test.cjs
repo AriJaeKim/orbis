@@ -227,16 +227,28 @@ test("Helium and Astra keep provider defaults and supported effort choices", () 
 });
 
 test("Claude 5.6 models keep medium default effort, ultrathink support and 5.5 compatibility", () => {
-  const { window } = setup();
+  const { window, ctx } = setup();
   for (const id of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
     assert.ok(window.FW_MODEL_CATALOG.Claude.includes(id), id);
     const entry = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === id);
     assert.equal(entry.default_effort, "medium", id);
+    assert.equal(entry.option_key, "effort", id);
     assert.deepEqual([...entry.ultracode], [false, true], id);
     assert.deepEqual([...window.fwModelEfforts("Claude", id)], ["Auto", "Low", "Medium", "High", "XHigh", "Max", "Ultrathink"]);
   }
   for (const id of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-haiku-5-5"]) {
     assert.ok(window.FW_MODEL_CATALOG.Claude.includes(id), id);
     assert.ok(window.fwModelEfforts("Claude", id).includes("Ultrathink"), id);
+  }
+  ctx.mergeModelCatalog({providers:[{provider:"claudeAgent",available:true,models:[
+    {id:"claude-opus-5-6",option_key:"effort",ultracode:[false,true],supported_effort_levels:["low","medium","high","xhigh","max","ultrathink"]},
+    {id:"claude-sonnet-5-6",supported_effort_levels:["low","medium","high","xhigh","max","ultrathink"]}
+  ]}]});
+  for (const id of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+    const merged = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === id);
+    assert.equal(merged.default_effort, "medium", id);
+    assert.equal(merged.option_key, "effort", id);
+    assert.deepEqual([...merged.ultracode], [false, true], id);
+    assert.deepEqual([...window.fwModelEfforts("Claude", id)], ["Low", "Medium", "High", "XHigh", "Max", "Ultrathink"]);
   }
 });

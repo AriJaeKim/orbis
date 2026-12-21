@@ -21761,11 +21761,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     { id: "gpt-6.1-terra", provider: "Codex", provider_group: "Codex", label: "GPT-6.1 Terra", favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh", "max", "ultra"], default_effort: "low", badge: "Live" },
     { id: "gpt-6-luna", provider: "Codex", provider_group: "Codex", label: "GPT-6 Luna", favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh", "max"], default_effort: "medium", badge: "Live" },
     { id: "claude-opus-5-6", provider: "Claude", provider_group: "Claude", label: "Claude Opus 5.6",
-      favorite: true,
+      favorite: true, option_key: "effort",
       efforts: ["auto", "low", "medium", "high", "xhigh", "max", "ultrathink"],
       default_effort: "medium", ultracode: [false, true], badge: "Live" },
     { id: "claude-sonnet-5-6", provider: "Claude", provider_group: "Claude", label: "Claude Sonnet 5.6",
-      favorite: true,
+      favorite: true, option_key: "effort",
       efforts: ["auto", "low", "medium", "high", "xhigh", "max", "ultrathink"],
       default_effort: "medium", ultracode: [false, true], badge: "Live" },
     { id: "claude-opus-5-5", provider: "Claude", provider_group: "Claude", label: "Claude Opus 5.5", favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh", "max", "ultrathink"], default_effort: "medium", badge: "Live" },
@@ -21886,8 +21886,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const fallback = DEFAULT_T3_MODEL_CATALOG.find(m => m.id === id && m.provider === family);
       const efforts = Array.isArray(levels) && levels.length ? levels : fallback?.efforts || ["auto"];
       const preferred = model.default_effort || fallback?.default_effort;
-      models.set(id, { provider: family, provider_group: family, id,
-        label: model.label || model.name || fallback?.label || id, efforts, default_effort: efforts.includes(preferred) ? preferred : efforts[0] });
+      const optionKey = model.option_key || fallback?.option_key;
+      const ultracode = Array.isArray(model.ultracode) ? model.ultracode : fallback?.ultracode;
+      const row = { provider: family, provider_group: family, id,
+        label: model.label || model.name || fallback?.label || id, efforts, default_effort: efforts.includes(preferred) ? preferred : efforts[0] };
+      if (optionKey) row.option_key = optionKey;
+      if (Array.isArray(ultracode)) row.ultracode = ultracode;
+      models.set(id, row);
     }
     for (const m of data.catalog || []) add(m.provider, m);
     if (Array.isArray(data.providers)) {
