@@ -8,6 +8,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+#[cfg(test)]
 use crate::io::read_line;
 use crate::meter::iso_time;
 
@@ -194,20 +195,8 @@ pub fn read_ledger_file(path: &Path, format: LedgerFormat) -> Result<Ledger, Led
 
 /// Projects one ordered transcript. Read one logical rollout at a time.
 /// Relevant invalid or truncated input produces an error instead of a partial total.
-pub fn read_ledger(mut reader: impl BufRead, format: LedgerFormat) -> Result<Ledger, LedgerError> {
-    let mut first = true;
-    let mut line = Vec::new();
-    let mut state = LedgerReader::default();
-    loop {
-        let n = read_line(&mut reader, &mut line, MAX_RECORD_BYTES).map_err(line_error)?;
-        if n == 0 {
-            break;
-        }
-        let bytes = if first { strip_bom(&line) } else { &line };
-        first = false;
-        state.feed(bytes, format)?;
-    }
-    state.into_ledger()
+pub fn read_ledger(reader: impl BufRead, format: LedgerFormat) -> Result<Ledger, LedgerError> {
+    crate::transcript_reader::scan_complete(reader, format)?.into_ledger()
 }
 
 pub(crate) fn line_error(error: std::io::Error) -> LedgerError {

@@ -27,7 +27,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -167,6 +167,47 @@ pub struct ScanCache {
     status: CacheLoad,
 }
 
+/// Full reads validate the final record even without a newline. A resumable
+/// scan commits only terminated records to both the projection and its guards.
+fn scan_records(
+    mut stream: impl BufRead,
+    format: LedgerFormat,
+    reader: &mut LedgerReader,
+    start: u64,
+    mut guards: Option<&mut GuardWindows>,
+) -> Result<(u64, u64), LedgerError> {
+    let mut line = Vec::new();
+    let mut offset = start;
+    let mut pending_tail_bytes = 0;
+    loop {
+        let n = read_line(&mut stream, &mut line, MAX_RECORD_BYTES).map_err(line_error)?;
+        if n == 0 {
+            break;
+        }
+        if guards.is_some() && line.last() != Some(&b'\n') {
+            pending_tail_bytes = n as u64;
+            break;
+        }
+        let record = if offset == 0 { strip_bom(&line) } else { &line };
+        reader.feed(record, format)?;
+        if let Some(windows) = guards.as_deref_mut() {
+            windows.push(&line);
+        }
+        offset += n as u64;
+    }
+
+    Ok((offset, pending_tail_bytes))
+}
+
+pub(crate) fn scan_complete(
+    stream: impl BufRead,
+    format: LedgerFormat,
+) -> Result<LedgerReader, LedgerError> {
+    let mut reader = LedgerReader::default();
+    scan_records(stream, format, &mut reader, 0, None)?;
+    Ok(reader)
+}
+
 impl ScanCache {
     pub fn new() -> Self {
         Self::default()
@@ -286,23 +327,8 @@ impl ScanCache {
         file.seek(SeekFrom::Start(start))
             .map_err(|_| LedgerError::Unavailable)?;
         let mut stream = BufReader::with_capacity(LEDGER_READ_BUFFER_BYTES, file);
-        let mut line = Vec::new();
-        let mut offset = start;
-        let mut pending_tail_bytes = 0;
-        loop {
-            let n = read_line(&mut stream, &mut line, MAX_RECORD_BYTES).map_err(line_error)?;
-            if n == 0 {
-                break;
-            }
-            if line.last() != Some(&b'\n') {
-                pending_tail_bytes = n as u64;
-                break;
-            }
-            let record = if offset == 0 { strip_bom(&line) } else { &line };
-            reader.feed(record, format)?;
-            windows.push(&line);
-            offset += n as u64;
-        }
+        let (offset, pending_tail_bytes) =
+            scan_records(&mut stream, format, &mut reader, start, Some(&mut windows))?;
 
         let ledger = reader.ledger()?;
         let scan = IncrementalScan {

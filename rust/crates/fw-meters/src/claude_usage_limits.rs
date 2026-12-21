@@ -72,6 +72,45 @@ impl UsageLimits {
     }
 }
 
+/// Window name and measured (percent, Unix seconds), or an idle session.
+pub type ProbeWindow = (&'static str, Option<(f64, i64)>);
+
+/// The daemon persists both global windows atomically. Unlike the display
+/// parser, reject missing, implausible or clamped readings before saving.
+pub fn probe_windows(body: &Value, now: f64) -> Result<[ProbeWindow; 2], &'static str> {
+    let data = body["rate_limits"]
+        .as_object()
+        .ok_or("missing Claude rate limits")?;
+    let mut windows = [(SESSION_ID, None), (WEEKLY_ID, None)];
+    for ((key, slot), minutes) in windows.iter_mut().zip([FIVE_HOUR, WEEKLY]) {
+        let span = f64::from(minutes) * 60.0;
+        let window = data.get(*key).ok_or("missing Claude usage window")?;
+        let pct = window.get("utilization");
+        let reset = window.get("resets_at");
+        if *key == SESSION_ID
+            && (window.is_null()
+                || (reset.is_some_and(Value::is_null)
+                    && pct.is_some_and(|p| p.is_null() || p.as_f64() == Some(0.0))))
+        {
+            continue;
+        }
+        let pct = pct
+            .and_then(Value::as_f64)
+            .filter(|n| (0.0..=FULL_PERCENT).contains(n))
+            .ok_or("invalid Claude utilization")?;
+        let reset = reset
+            .and_then(Value::as_str)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+            .filter(|t| {
+                (now - 3600.0..=now + span + 3600.0)
+                    .contains(&(t.timestamp_millis() as f64 / 1000.0))
+            })
+            .ok_or("invalid Claude reset timestamp")?;
+        *slot = Some((pct, reset.timestamp()));
+    }
+    Ok(windows)
+}
+
 /// Parse the SDK get_usage reply. An unsupported reply is unavailable. A
 /// supported reply can carry idle or unknown readings, including spend-only plans.
 pub fn parse_usage_response(json: &[u8]) -> Result<UsageLimits, MeterError> {

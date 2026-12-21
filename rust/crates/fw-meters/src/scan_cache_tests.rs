@@ -664,3 +664,22 @@ fn versioned_cache_files_can_coexist() {
         CacheLoad::Loaded { dropped: 0 }
     );
 }
+
+#[test]
+fn full_and_resumable_reads_share_bom_handling_but_differ_at_eof() {
+    let dir = TempDir::new();
+    let path = dir.path("tail.jsonl");
+    let first = lines(&[claude(1)]);
+    let tail = claude(2).to_string();
+    std::fs::write(&path, format!("\u{feff}{first}{tail}")).unwrap();
+    let scan = fresh(&path, LedgerFormat::Claude);
+    assert_eq!(scan.pending_tail_bytes, tail.len() as u64);
+    assert_eq!(
+        scan.ledger,
+        crate::read_ledger(first.as_bytes(), LedgerFormat::Claude).unwrap()
+    );
+    let complete = full(&path, LedgerFormat::Claude);
+    assert_ne!(complete, scan.ledger);
+    append(&path, "\n");
+    assert_eq!(fresh(&path, LedgerFormat::Claude).ledger, complete);
+}
