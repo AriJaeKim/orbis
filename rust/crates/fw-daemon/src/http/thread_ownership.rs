@@ -270,7 +270,7 @@ fn prepare(
     patch: ThreadPatch,
     project: Option<&Value>,
 ) -> Result<(Value, Change)> {
-    if patch.provider.is_some() || patch.model.is_some() {
+    if patch.provider.is_some() || patch.model.is_some() || patch.permission_ceiling.is_some() {
         return Err(error(400, "invalid_request"));
     }
     if !t3_chat::valid(id) {

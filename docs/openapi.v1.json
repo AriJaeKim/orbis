@@ -7443,6 +7443,12 @@
           "model": {
             "type": "string"
           },
+          "permission_ceiling": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pinned": {
             "type": "boolean"
           },
@@ -7613,6 +7619,12 @@
             ]
           },
           "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "permission_ceiling": {
             "type": [
               "string",
               "null"
@@ -7983,6 +7995,12 @@
           "model": {
             "type": "string"
           },
+          "permission_ceiling": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pinned": {
             "default": false,
             "type": "boolean"
@@ -8209,6 +8227,12 @@
           },
           "model": {
             "type": "string"
+          },
+          "permission_ceiling": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "pinned": {
             "type": "boolean"

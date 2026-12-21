@@ -7615,7 +7615,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         let auth = format!("Authorization: Bearer {token_value}\r\n");
         let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
         let snap = Snapshot {
-            status: &json!({}),
+            status: &quota_status_with_meters(10., 10., 20., 20., 30., 30., json!({})),
             providers: &providers,
         };
         let payload = json!({"prompt":"ping","thread_id":feed.id,"record_in_thread":true,

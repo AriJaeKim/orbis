@@ -269,6 +269,14 @@ mod auto_mode_tests {
             );
         }
     }
+
+    mod saved_route_policy_tests {
+        include!("saved_route_policy_tests.rs");
+    }
+
+    mod saved_route_tests {
+        include!("auto_mode_saved_route_tests.rs");
+    }
 }
 
 #[test]
@@ -580,5 +588,61 @@ mod auto_replay {
             .ok()
             .unwrap();
         assert_eq!(ok.output.provider, "auto");
+    }
+
+    #[test]
+    fn agy_prompt_mode_respects_updated_thread_permission_ceiling() {
+        use crate::runner::{AgyMode, PermissionMode};
+        use crate::threads::{NewThread, ThreadPatch};
+        let root = temp_dir("agy-updated-ceiling");
+        let store = ThreadStore::open(&root).unwrap();
+        let id = "link-triage";
+        store.create_thread(NewThread {
+            id: Some(id.into()), title: "Links".into(), provider: "agy".into(),
+            model: "gemini-helium".into(), project_id: None,
+        }, fixed_now()).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let exec = Arc::new(StubPromptExecutor::new("ok"));
+        let cfg = WebHostConfig::new()
+            .with_prompt_threads(store.clone())
+            .with_prompt_executor(exec.clone());
+        let (status, providers) = cloud_snapshot_for_test()().unwrap();
+        let snap = Snapshot { status: &status, providers: &providers };
+
+        for (mode, expected_agy, expected_skip) in [
+            (PermissionMode::Supervised, AgyMode::Plan, false),
+            (PermissionMode::AutoAcceptEdits, AgyMode::AcceptEdits, false),
+            (PermissionMode::FullAccess, AgyMode::Auto, true),
+        ] {
+            store.lock().unwrap().set_permission_ceiling(id, mode).unwrap();
+            let body = json!({
+                "thread_id": id, "log_in_thread": true, "provider": "auto",
+                "mode": "auto", "prompt": "Check links"
+            });
+            let raw = http_post("/v1/prompt", body.to_string().as_bytes(), "");
+            let resp = route_with_web_host(&raw, &snap, &cfg, None, fixed_now());
+            assert_eq!(resp.status, 200, "{:?}", parse_json_body(&resp));
+            let req = exec.recorded.lock().unwrap().pop().unwrap();
+            assert_eq!(req.agy_mode.mode, expected_agy, "{mode:?}");
+            assert_eq!(req.agy_mode.skip_permissions, expected_skip, "{mode:?}");
+            let (args, _) = build_agy_command_args_for_mode(&req, Duration::from_secs(60), false).unwrap();
+            assert_eq!(args.iter().any(|a| a == "--dangerously-skip-permissions"), expected_skip, "{mode:?}");
+        }
+
+        // Also confirm ThreadPatch updates permission_ceiling end-to-end for agy_prompt_mode.
+        store.lock().unwrap().patch_thread(id, ThreadPatch {
+            permission_ceiling: Some("supervised".into()),
+            ..Default::default()
+        }).unwrap();
+        let body = json!({
+            "thread_id": id, "log_in_thread": true, "provider": "auto",
+            "mode": "auto", "prompt": "Check links again"
+        });
+        let raw = http_post("/v1/prompt", body.to_string().as_bytes(), "");
+        let resp = route_with_web_host(&raw, &snap, &cfg, None, fixed_now());
+        assert_eq!(resp.status, 200);
+        let req = exec.recorded.lock().unwrap().pop().unwrap();
+        assert_eq!(req.agy_mode.mode, AgyMode::Plan);
+        assert!(!req.agy_mode.skip_permissions);
     }
 }

@@ -160,6 +160,8 @@ pub struct ThreadRecord {
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_ceiling: Option<String>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -175,6 +177,7 @@ pub struct ThreadRecord {
 pub struct ThreadPatch {
     pub provider: Option<String>,
     pub model: Option<String>,
+    pub permission_ceiling: Option<String>,
     pub title: Option<String>,
     pub pinned: Option<bool>,
     pub settled: Option<bool>,
@@ -270,6 +273,8 @@ pub struct ThreadResponse {
 pub struct ThreadMetadata {
     pub provider: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_ceiling: Option<String>,
     pub id: String,
     pub title: String,
     pub pinned: bool,

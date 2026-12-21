@@ -547,3 +547,253 @@ fn recorded_worker_checks_retained_pin_after_bookmark_consumption() {
     assert_eq!(store.get_thread(THREAD).unwrap().messages.last().unwrap().content, FOLLOW_UP);
     assert_eq!(store.thread_profile(&key).unwrap().runtime.restored_bookmark_sha, Some(before));
 }
+
+#[test]
+fn auto_delegate_browser_neutral_clear_preserves_verified_handoff_for_claude_only() {
+    let (root, svc, stub) = session_harness();
+    std::fs::write(root.join("projects.json"), r#"[{"id":"claude-only","providers":["claude"]}]"#).unwrap();
+    let policy = AutoPolicyStore::new(&root);
+    let toggles = ToggleStore::new(&root);
+    let patch = json!({"auto_delegation":{"enabled":true,"mode":"smart","always_delegate":true}});
+    toggles.apply_patch(&serde_json::from_value(patch).unwrap(), at(NOW).timestamp_millis()).unwrap();
+    let handle = svc.thread_store();
+    let id = "browser-auto-clear-delegate";
+    let snap_content = {
+        let st = handle.lock().unwrap();
+        st.create_thread(crate::threads::NewThread {
+            id: Some(id.into()), title: "Notes".into(),
+            provider: "auto".into(), model: "auto".into(), project_id: Some("claude-only".into()),
+        }, at(NOW)).unwrap();
+        st.append_message(id, crate::threads::NewMessage {
+            id: None, role: "user".into(),
+            content: "Draft the weekly team agenda for Tuesday".into(),
+            partial: false, finish_reason: None,
+        }, at(NOW)).unwrap();
+        let before = st.get_thread(id).unwrap();
+        let plan = before.plan_clear("continuing weekly agenda", at(NOW)).unwrap();
+        st.commit_auto_clear(plan).unwrap();
+        let cleared = st.get_thread(id).unwrap();
+        let (history, active) = cleared.verified_history().unwrap();
+        assert!(active && history[0].is_handoff_snapshot() && history[0].content.contains("zero-LLM"));
+        history[0].content.clone()
+    };
+    let mut web = WebHostConfig::new()
+        .with_prompt_threads(handle.clone())
+        .with_prompt_executor(Arc::new(StaticOkReply("ok\n")));
+    web.task_routing_toggles = Some(toggles.clone());
+    let providers = json!({
+        "claude": {"enabled": true},
+        "codex": {"enabled": false}, "codex_2": {"enabled": false},
+        "antigravity": {"enabled": false}, "gemini": {"enabled": false},
+        "qwen4": {"enabled": false}, "bonsai": {"enabled": false},
+        "ollama": {"enabled": false}, "colab": {"enabled": false}
+    });
+    let status = dispatch_status(10., 95., 95.);
+    let snap = Snapshot { status: &status, providers: &providers };
+    let send = |prompt: &str, delegate_mode: Option<&str>, history: Value| {
+        let mut payload = json!({
+            "provider": "auto", "thread_id": id, "log_in_thread": true,
+            "touched_paths": ["docs/notes.md"], "prompt": prompt, "history": history
+        });
+        if let Some(mode) = delegate_mode {
+            payload["delegate_mode"] = json!(mode);
+        }
+        route_full(
+            &post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), payload.to_string().as_bytes()),
+            &snap, RouteServices {
+                sessions: Some(&svc), web_host: Some(&web), toggles: Some(&toggles),
+                auto_policy: Some(&policy), live_services: Some(&delegate_guards::healthy()),
+                ..Default::default()
+            }, Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
+        )
+    };
+    let initial_history = json!([
+        {"role": "user", "content": "Draft the weekly team agenda for Tuesday"},
+        {"role": "assistant", "content": snap_content}
+    ]);
+    // 1. Verified neutral snapshot passes ML gate into delegate_turn -> 409 confirmation.
+    let resp = send("Summarize the weekly agenda notes", None, initial_history.clone());
+    assert_eq!(resp.status, 409, "{}", body(&resp));
+    assert_eq!(code(&resp), "auto_delegate_requires_confirmation", "{}", body(&resp));
+    // 2. Confirmed inline retry (delegate_mode: "off") with unchanged browser history succeeds (200)
+    //    even though the 409 left the pending user prompt persisted in the thread, and persists "ok\n".
+    let retry = send("Summarize the weekly agenda notes", Some("off"), initial_history);
+    assert_eq!(retry.status, 200, "{}", body(&retry));
+    // 3. Subsequent turn with trimmed browser reply ("ok" vs persisted "ok\n") still preserves provenance.
+    let ws_resp = send("Add Tuesday action items", Some("off"), json!([
+        {"role": "assistant", "content": snap_content},
+        {"role": "user", "content": "Summarize the weekly agenda notes"},
+        {"role": "assistant", "content": "ok"}
+    ]));
+    assert_eq!(ws_resp.status, 200, "{}", body(&ws_resp));
+    // 4. Matching persisted history plus an extra unverified ML turn fails closed (503).
+    let ml_resp = send("Next note", Some("off"), json!([
+        {"role": "assistant", "content": snap_content},
+        {"role": "user", "content": "Summarize the weekly agenda notes"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "Add Tuesday action items"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "Fine-tune Qwen LoRA weights in Colab"}
+    ]));
+    assert_eq!(ml_resp.status, 503, "{}", body(&ml_resp));
+    assert!(stub.recorded_runs().is_empty());
+}
+
+struct StaticOkReply(&'static str);
+impl crate::web_host_routes::PromptExecutor for StaticOkReply {
+    fn execute(&self, req: &crate::web_host_routes::ResolvedPromptRequest)
+        -> Result<crate::web_host_routes::PromptExecutionOutput, crate::web_host_routes::PromptError>
+    {
+        Ok(crate::web_host_routes::PromptExecutionOutput {
+            reply: self.0.into(), provider: req.provider.clone(),
+            model: req.model.clone().unwrap_or_default(), latency_ms: Some(1),
+        })
+    }
+}
+
+#[test]
+fn explicit_claude_rejects_truncated_browser_snapshot_with_tail_ml_marker() {
+    let (_root, svc, stub) = session_harness();
+    let handle = svc.thread_store();
+    let id = "explicit-claude-truncated-tail-snap";
+    let truncated_1400 = {
+        let st = handle.lock().unwrap();
+        st.create_thread(crate::threads::NewThread {
+            id: Some(id.into()), title: "Notes".into(),
+            provider: "auto".into(), model: "auto".into(), project_id: None,
+        }, at(NOW)).unwrap();
+        let padding = "neutral release note ".repeat(65); // ~1365 chars + header > 1400 UTF-16
+        let assistant_text = format!("{padding}Fine-tune Qwen LoRA weights in Colab");
+        st.append_message(id, crate::threads::NewMessage {
+            id: None, role: "assistant".into(), content: assistant_text.clone(),
+            partial: false, finish_reason: None,
+        }, at(NOW)).unwrap();
+        let before = st.get_thread(id).unwrap();
+        let plan = before.plan_clear(&assistant_text, at(NOW)).unwrap();
+        st.commit_auto_clear(plan).unwrap();
+        let cleared = st.get_thread(id).unwrap();
+        let (history, active) = cleared.verified_history().unwrap();
+        assert!(active && history[0].is_handoff_snapshot());
+        let full = history[0].content.trim();
+        let prefix: String = full.chars().take(1400).collect();
+        assert_eq!(prefix.encode_utf16().count(), 1400);
+        assert!(!crate::dispatch_eval::ml_isolation::handoff_has_ml(&prefix, true));
+        assert!(crate::dispatch_eval::ml_isolation::handoff_has_ml(full, true));
+        prefix
+    };
+    let web = WebHostConfig::new()
+        .with_prompt_threads(handle)
+        .with_prompt_executor(Arc::new(StaticOkReply("ok")));
+    let providers = json!({"claude": {"enabled": true}});
+    let status = dispatch_status(10., 10., 10.);
+    let snap = Snapshot { status: &status, providers: &providers };
+    let resp = route_full(
+        &post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), json!({
+            "provider": "claude", "thread_id": id, "log_in_thread": true,
+            "prompt": "Continue",
+            "history": [{"role": "assistant", "content": truncated_1400}]
+        }).to_string().as_bytes()),
+        &snap, RouteServices { sessions: Some(&svc), web_host: Some(&web), ..Default::default() },
+        Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
+    );
+    assert_eq!(resp.status, 409, "{}", body(&resp));
+    assert_eq!(code(&resp), "claude_ml_context_excluded", "{}", body(&resp));
+    assert!(stub.recorded_runs().is_empty());
+}
+
+#[test]
+fn ml_tainted_cleared_snapshot_drains_pre_clear_turns_for_eligible_provider() {
+    struct CaptureExec(std::sync::Mutex<Vec<crate::web_host_routes::ResolvedPromptRequest>>);
+    impl crate::web_host_routes::PromptExecutor for CaptureExec {
+        fn execute(&self, req: &crate::web_host_routes::ResolvedPromptRequest)
+            -> Result<crate::web_host_routes::PromptExecutionOutput, crate::web_host_routes::PromptError>
+        {
+            self.0.lock().unwrap().push(req.clone());
+            Ok(crate::web_host_routes::PromptExecutionOutput {
+                reply: "ok".into(), provider: req.provider.clone(),
+                model: req.model.clone().unwrap_or_default(), latency_ms: Some(1),
+            })
+        }
+    }
+    let (_root, svc, _stub) = session_harness();
+    let handle = svc.thread_store();
+    let id = "ml-clear-drain-pre-clear";
+    let snap_content = {
+        let st = handle.lock().unwrap();
+        st.create_thread(crate::threads::NewThread {
+            id: Some(id.into()), title: "Notes".into(),
+            provider: "auto".into(), model: "auto".into(), project_id: None,
+        }, at(NOW)).unwrap();
+        st.append_message(id, crate::threads::NewMessage {
+            id: None, role: "user".into(), content: "PRE-CLEAR SECRET TURN".into(),
+            partial: false, finish_reason: None,
+        }, at(NOW)).unwrap();
+        let plan = st.get_thread(id).unwrap().plan_clear("Fine-tune Qwen LoRA weights in Colab", at(NOW)).unwrap();
+        st.commit_auto_clear(plan).unwrap();
+        st.get_thread(id).unwrap().verified_history().unwrap().0[0].content.clone()
+    };
+    let exec = Arc::new(CaptureExec(std::sync::Mutex::new(Vec::new())));
+    let web = WebHostConfig::new().with_prompt_threads(handle).with_prompt_executor(exec.clone());
+    let providers = json!({"claude": {"enabled": true}, "codex": {"enabled": true}});
+    let status = dispatch_status(10., 10., 10.);
+    let snap = Snapshot { status: &status, providers: &providers };
+    let resp = route_full(
+        &post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), json!({
+            "provider": "auto", "thread_id": id, "log_in_thread": true, "prompt": "Continue",
+            "history": [
+                {"role": "user", "content": "PRE-CLEAR SECRET TURN"},
+                {"role": "assistant", "content": snap_content}
+            ]
+        }).to_string().as_bytes()),
+        &snap, RouteServices { sessions: Some(&svc), web_host: Some(&web), ..Default::default() },
+        Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
+    );
+    assert_eq!(resp.status, 200, "{}", body(&resp));
+    let recorded = exec.0.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_ne!(recorded[0].provider, "claude");
+    assert_eq!(recorded[0].history.len(), 1);
+    assert!(!recorded[0].history[0].content.contains("PRE-CLEAR SECRET TURN"));
+}
+
+#[test]
+fn auto_project_selection_respects_worker_cap_for_members_and_leads() {
+    let (root, svc, _stub) = session_harness();
+    std::fs::write(root.join("projects.json"), concat!(
+        r#"[{"id":"codex-only","providers":["codex"],"orchestrator_thread_id":"lead-capped","target":{"provider":"codex"}},"#,
+        r#"{"id":"claude-legacy","providers":["claude"]}]"#,
+    )).unwrap();
+    let handle = svc.thread_store();
+    {
+        let st = handle.lock().unwrap();
+        for (tid, prov, proj) in [
+            ("member-capped", "agy", "codex-only"),
+            ("lead-capped", "codex", "codex-only"),
+            ("legacy-claude", "auto", "claude-legacy"),
+        ] {
+            st.create_thread(crate::threads::NewThread {
+                id: Some(tid.into()), title: "Capped".into(),
+                provider: prov.into(), model: "auto".into(), project_id: Some(proj.into()),
+            }, at(NOW)).unwrap();
+        }
+    }
+    let web = WebHostConfig::new()
+        .with_prompt_threads(handle)
+        .with_prompt_executor(Arc::new(StaticOkReply("ok")));
+    let providers = json!({"codex": {"enabled": true}, "gemini": {"enabled": true}, "claude": {"enabled": true}});
+    let send = |tid: &str, status: &Value| route_full(
+        &post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), json!({
+            "provider": "auto", "thread_id": tid, "log_in_thread": true, "prompt": "Continue"
+        }).to_string().as_bytes()),
+        &Snapshot { status, providers: &providers },
+        RouteServices { sessions: Some(&svc), web_host: Some(&web), ..Default::default() },
+        Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
+    );
+    let capped = dispatch_status(10., 90., 10.);
+    for tid in ["member-capped", "lead-capped"] {
+        assert_eq!(send(tid, &capped).status, 503, "{tid} at 90%");
+        assert_eq!(send(tid, &json!({})).status, 503, "{tid} missing meters");
+        assert_eq!(send(tid, &json!({"demo": true})).status, 503, "{tid} demo meters");
+    }
+    assert_eq!(send("legacy-claude", &json!({"session_pct": 90, "weekly_pct": 30})).status, 503);
+}

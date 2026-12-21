@@ -1,6 +1,6 @@
 use super::{
     AgentRunner, CompletionEvent, CompletionSink, DelegateLogPage, DelegateWorktrees, LogCursor,
-    OutputChunk, ServiceError, completion_message, completion_payload,
+    OutputChunk, PermissionMode, ServiceError, completion_message, completion_payload,
 };
 use crate::context_policy::ContextPolicy;
 use crate::threads::{
@@ -9,7 +9,7 @@ use crate::threads::{
 };
 use crate::wake_inbox::WakeInbox;
 use chrono::{DateTime, Utc};
-use fw_core::managed_policy::{PolicyPlatform, managed_policy_path};
+use fw_core::managed_policy::{PolicyPlatform, managed_policy_path, read_managed_policy_file};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -157,7 +157,7 @@ pub struct SessionService {
     pub(crate) delegate_logs_enabled: bool,
     pub(crate) verify_endpoint_enabled: bool,
     runner: Option<Arc<dyn AgentRunner>>,
-    pub(super) managed_policy_path: PathBuf,
+    pub(crate) managed_policy_path: PathBuf,
     retries: Arc<Mutex<delivery::Retries>>,
     wakeups: Arc<Mutex<Vec<CompletionEvent>>>,
     subscribers: Arc<Mutex<Vec<SubscriberSlot>>>,
@@ -465,6 +465,17 @@ impl SessionService {
     }
 
     pub fn patch_thread(&self, id: &str, patch: ThreadPatch) -> Result<ThreadRecord, ServiceError> {
+        if let Some(raw) = patch.permission_ceiling.as_deref() {
+            let mode = PermissionMode::parse(raw)
+                .map_err(|_| ServiceError::InvalidInput("invalid_permission_ceiling".into()))?;
+            let policy = read_managed_policy_file(&self.managed_policy_path)
+                .map_err(|_| ServiceError::Unavailable(crate::managed::UNAVAILABLE))?;
+            if let Some(max_mode) = policy.and_then(|p| p.limits.max_runtime_mode)
+                && mode.dispatch_modes().runtime_mode.is_above(Some(max_mode))
+            {
+                return Err(ServiceError::RuntimeModeCeiling);
+            }
+        }
         let store = self
             .store
             .lock()

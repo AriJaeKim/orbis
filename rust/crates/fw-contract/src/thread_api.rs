@@ -95,6 +95,8 @@ pub struct ThreadSummary {
     pub title: String,
     pub provider: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_ceiling: Option<String>,
     pub role: Nullable<String>,
     pub project_id: Nullable<String>,
     pub created_at: String,
@@ -215,7 +217,7 @@ pub enum ThreadAppendResponse {
     Full {
         schema_version: u8,
         message: ThreadMessage,
-        thread: ThreadRecord,
+        thread: Box<ThreadRecord>,
     },
     Compact {
         schema_version: u8,

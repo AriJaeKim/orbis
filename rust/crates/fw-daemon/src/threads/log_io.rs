@@ -2,9 +2,9 @@
 
 use super::{
     model::{
-        MAX_MESSAGE_CONTENT_BYTES, MAX_THREAD_FILE_BYTES, NewMessage, NewThread, STORE_SCHEMA_VERSION,
-        StoreError, StoredPermissionCeiling, StoredThread, StoredThreadBody, ThreadMessage,
-        ThreadRecord,
+        MAX_MESSAGE_CONTENT_BYTES, MAX_THREAD_FILE_BYTES, NewMessage, NewThread,
+        STORE_SCHEMA_VERSION, StoreError, StoredPermissionCeiling, StoredThread, StoredThreadBody,
+        ThreadMessage, ThreadRecord,
     },
     store::ThreadStore,
     validation::{
@@ -20,7 +20,7 @@ use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 impl ThreadStore {
@@ -34,15 +34,68 @@ impl ThreadStore {
         Ok(())
     }
 
-    pub(super) fn write_default_permission_ceiling(&self, id: &str) -> Result<(), StoreError> {
+    pub(super) fn delegate_path(&self, id: &str) -> Result<PathBuf, StoreError> {
+        validate_id(id)?;
+        Ok(self.delegates_dir.join(format!("{id}.json")))
+    }
+
+    pub(crate) fn delegate_live_path(&self, id: &str) -> Result<PathBuf, StoreError> {
+        Ok(self.delegate_path(id)?.with_extension("live.lock"))
+    }
+
+    pub(super) fn messages_path(&self, id: &str) -> PathBuf {
+        self.threads_dir.join(format!("{id}.messages.jsonl"))
+    }
+
+    pub(super) fn clear_events_path(&self, id: &str) -> Result<PathBuf, StoreError> {
+        validate_id(id)?;
+        Ok(self.clear_events_dir.join(format!("{id}.json")))
+    }
+
+    // A clear's audit stays staged here until its log swap commits.
+    pub(super) fn pending_clear_events_path(&self, id: &str) -> Result<PathBuf, StoreError> {
+        validate_id(id)?;
+        Ok(self.clear_events_dir.join(format!("{id}.json.pending")))
+    }
+
+    // The pre-clear log is retained here until the clear's outcome is reconciled.
+    pub(super) fn pre_clear_log_path(&self, id: &str) -> PathBuf {
+        self.threads_dir
+            .join(format!("{id}.messages.jsonl.pre-clear"))
+    }
+
+    pub(super) fn permission_ceiling_path(&self, id: &str) -> Result<PathBuf, StoreError> {
+        validate_id(id)?;
+        Ok(self.permission_ceilings_dir.join(format!("{id}.json")))
+    }
+
+    pub(super) fn permission_ceiling_bytes(&self, id: &str) -> Result<Option<Vec<u8>>, StoreError> {
         let path = self.permission_ceiling_path(id)?;
-        let bytes = serde_json::to_vec(&StoredPermissionCeiling {
-            schema_version: STORE_SCHEMA_VERSION,
-            permission_ceiling: "supervised".into(),
-        })
-        .map_err(io::Error::other)?;
-        atomic(&path, &bytes, None)?;
-        Ok(())
+        match read(&path, 64 * 1024) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    pub(super) fn permission_ceiling_snapshot_bytes(
+        &self,
+        id: &str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let path = self.permission_ceiling_path(id)?;
+        match read(&path, 64 * 1024) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(super) fn parse_permission_ceiling_safe(raw: Option<&[u8]>) -> String {
+        raw.and_then(|bytes| parse_strict_record::<StoredPermissionCeiling>(bytes, 64 * 1024).ok())
+            .filter(|stored| stored.schema_version == STORE_SCHEMA_VERSION)
+            .and_then(|stored| crate::runner::PermissionMode::parse(&stored.permission_ceiling).ok())
+            .unwrap_or(crate::runner::PermissionMode::ReadOnly)
+            .as_str()
+            .to_owned()
     }
 
     // Serialize metadata in the base on-disk format so rolled-back readers still parse it.
@@ -356,15 +409,20 @@ impl ThreadStore {
         id: &str,
         path: &Path,
     ) -> Result<(ThreadRecord, Option<usize>), StoreError> {
+        let ceiling = Self::parse_permission_ceiling_safe(
+            self.permission_ceiling_bytes(id)?.as_deref(),
+        );
         Ok(Self::thread_record(
             self.read_thread_file(id, path)?,
             self.read_preferences(id)?,
+            ceiling,
         ))
     }
 
     pub(super) fn thread_record(
         stored: StoredThread,
         preferences: super::model::ThreadPreferences,
+        permission_ceiling: String,
     ) -> (ThreadRecord, Option<usize>) {
         let StoredThread {
             thread: body,
@@ -383,6 +441,7 @@ impl ThreadStore {
             clear_events: Vec::new(),
             project_id: body.project_id,
             role: body.role,
+            permission_ceiling: Some(permission_ceiling),
             pinned: preferences.pinned,
             settled: preferences.settled_override,
             starred: preferences.starred,

@@ -65,6 +65,7 @@ fn read(
             messages: history,
             clear_events: vec![],
             role: None,
+            permission_ceiling: None,
             pinned: false,
             settled: false,
             starred: false,

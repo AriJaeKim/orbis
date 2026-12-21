@@ -56,7 +56,8 @@ impl ThreadStore {
         let path = self.thread_path(id)?;
         let _guard = self.thread_lock()?;
         let (mut thread, _) = self.read_thread_record(id, &path)?;
-        let mut preferences = self.read_preferences(id)?;
+        let previous_prefs = self.preference_bytes(id)?;
+        let mut preferences = Self::parse_preferences(previous_prefs.as_deref())?;
         if patch.title.is_none()
             && patch.pinned.is_none()
             && patch.starred.is_none()
@@ -64,11 +65,18 @@ impl ThreadStore {
             && patch.settled.is_none()
             && patch.provider.is_none()
             && patch.model.is_none()
+            && patch.permission_ceiling.is_none()
         {
             return Err(StoreError::InvalidInput(
                 "at least one thread field is required".into(),
             ));
         }
+        let permission_ceiling = match patch.permission_ceiling.as_deref() {
+            Some(raw) => Some(crate::runner::PermissionMode::parse(raw).map_err(|_| {
+                StoreError::InvalidInput("invalid_permission_ceiling".into())
+            })?),
+            None => None,
+        };
         let routing = patch.provider.is_some() || patch.model.is_some();
         if routing
             || (patch.title.is_some() && matches!(thread.provider.as_str(), "claude" | "anthropic"))
@@ -124,6 +132,12 @@ impl ThreadStore {
                 "claude_ml_context_excluded".into(),
             ));
         }
+        let has_pref_patch = routing
+            || patch.title.is_some()
+            || patch.pinned.is_some()
+            || patch.settled.is_some()
+            || patch.starred.is_some()
+            || patch.archived.is_some();
         if let Some(title) = patch.title {
             thread.title = validate_title(&title)?;
             thread.pending_title = false;
@@ -133,12 +147,49 @@ impl ThreadStore {
         preferences.settled_override = patch.settled.unwrap_or(preferences.settled_override);
         preferences.starred = patch.starred.unwrap_or(preferences.starred);
         preferences.archived = patch.archived.unwrap_or(preferences.archived);
-        if preferences.archived {
-            crate::project_memory::Store::new(self.state_dir())
-                .archive_task(id)
-                .map_err(|_| io::Error::other("task archive unavailable"))?;
+        // Commit preferences, then permission ceiling, then task-memory archive.
+        // Roll back every touched file independently and aggregate any rollback errors.
+        let previous_ceiling = if permission_ceiling.is_some() {
+            self.permission_ceiling_snapshot_bytes(id)?
+        } else {
+            None
+        };
+        let rollback = |restore_ceiling: bool, err: StoreError| -> StoreError {
+            let mut notes = Vec::new();
+            if restore_ceiling
+                && let Err(rollback_err) =
+                    self.rollback_permission_ceiling_locked(id, previous_ceiling.as_deref())
+            {
+                notes.push(format!("permission ceiling rollback failed: {rollback_err}"));
+            }
+            if has_pref_patch
+                && let Err(rollback_err) =
+                    self.rollback_preferences_locked(id, previous_prefs.as_deref())
+            {
+                notes.push(format!("preferences rollback failed: {rollback_err}"));
+            }
+            if notes.is_empty() {
+                err
+            } else {
+                StoreError::Io(io::Error::other(format!("{err}; {}", notes.join("; "))))
+            }
+        };
+        if has_pref_patch && let Err(err) = self.write_preferences(id, &preferences) {
+            return Err(rollback(false, err));
         }
-        self.write_preferences(id, &preferences)?;
+        if let Some(mode) = permission_ceiling {
+            if let Err(err) = self.write_permission_ceiling_locked(id, mode) {
+                return Err(rollback(true, err));
+            }
+            thread.permission_ceiling = Some(mode.as_str().to_owned());
+        }
+        if preferences.archived
+            && let Err(err) = crate::project_memory::Store::new(self.state_dir())
+                .archive_task(id)
+                .map_err(|_| StoreError::Io(io::Error::other("task archive unavailable")))
+        {
+            return Err(rollback(permission_ceiling.is_some(), err));
+        }
         thread.pinned = preferences.pinned;
         thread.settled = preferences.settled_override;
         thread.starred = preferences.starred;

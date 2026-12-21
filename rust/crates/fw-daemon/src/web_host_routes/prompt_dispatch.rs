@@ -20,6 +20,7 @@ pub(super) struct Dispatch<'a> {
     pub requested_model: Option<String>,
     pub cloud_risk: RiskLevel,
     pub configured_rule: Option<AutoRoutingRule>,
+    pub touches_ml: bool,
 }
 
 pub(super) struct Outcome {
@@ -193,7 +194,11 @@ fn read_only_console<'a>(
     let executor = cfg.prompt_executor.as_deref()
         .filter(|exec| exec.supports_local_auto_fallback()).ok_or_else(denied)?;
     let managed = crate::managed::load(config).map_err(|_| error(503, crate::managed::UNAVAILABLE))?;
-    let context = prompt_context::apply_context(&mut req, config)?;
+    let mut context = prompt_context::apply_context(&mut req, config)?;
+    prompt_thread_admission::mark_verified_snapshot(
+        &mut context.history_messages,
+        admission.generated_snapshot,
+    );
     let selection = select_provider(&req, model_preferences(&req)?, services, ProviderContext {
         snap, managed: managed.as_ref(), toggle_state: state, raw_provider: Some("auto"),
         executor: Some(executor), has_harness: false, has_image: false,
@@ -225,6 +230,7 @@ fn read_only_console<'a>(
         orchestrator: false, has_image: false, local_auto_fallback: true,
         requested_model: selection.requested_model, cloud_risk: selection.cloud_risk,
         configured_rule: None,
+        touches_ml: policy.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context),
     }, &mut resolved, Some(&policy), services, turn, &mut augmentation)?;
     Ok(PromptExecution {
         result: outcome.result, attempts: outcome.attempts, resolved,
@@ -262,10 +268,11 @@ pub(super) fn delegate_turn<'a>(
         }
     };
     let now = services.now;
-    let history = match validate_and_extract_prompt_history(req.history) {
+    let mut history = match validate_and_extract_prompt_history(req.history) {
         Ok(messages) => messages,
         Err((status, code)) => return error(status, code),
     };
+    prompt_thread_admission::mark_verified_snapshot(&mut history, admission.generated_snapshot);
     let mut resolved = ResolvedPromptRequest {
         prompt: req.prompt.clone(),
         provider: req.provider.unwrap_or_else(|| "auto".into()),
@@ -412,6 +419,7 @@ pub(super) fn dispatch(
         requested_model,
         cloud_risk,
         configured_rule,
+        touches_ml,
     } = dispatch;
     let trace_store = config.map(|cfg| cfg.prompt_trace_store.as_ref());
     // A targeted chat or project can resolve Auto to a concrete first choice.
@@ -426,6 +434,12 @@ pub(super) fn dispatch(
             now,
         );
         policy.sync_ml_isolation(toggle_state.as_ref());
+        if touches_ml {
+            policy
+                .task
+                .get_or_insert_with(|| DispatchEvalRequest::inferred("", touched_paths))
+                .touches_ml = Some(true);
+        }
         policy.managed = managed.cloned();
         policy
     });

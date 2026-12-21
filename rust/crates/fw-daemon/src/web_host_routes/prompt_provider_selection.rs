@@ -136,6 +136,80 @@ fn agy_prompt_mode(
     mode
 }
 
+pub(super) fn effective_auto_policy(
+    req: &PromptRequest,
+    services: PromptServices<'_>,
+    snap: &Snapshot<'_>,
+    toggle_state: Option<&ToggleState>,
+    managed: Option<&ManagedPolicy>,
+    orchestrator: bool,
+) -> AutoRoutePolicy {
+    let mut policy = AutoRoutePolicy::from_stores(
+        services.auto_policy,
+        services.provider_eval,
+        &req.prompt,
+        &req.touched_paths,
+        services.now,
+    );
+    policy.sync_ml_isolation(toggle_state);
+    if req.touches_ml == Some(true) {
+        policy.task.get_or_insert_with(|| DispatchEvalRequest::inferred("", &req.touched_paths))
+            .touches_ml = Some(true);
+    }
+    policy.managed = managed.cloned();
+    if !orchestrator {
+        apply_pacing_holds_to_policy(&mut policy, snap.status, snap.providers, toggle_state);
+    }
+    policy
+}
+
+pub(super) fn allows_saved_route(
+    req: &PromptRequest,
+    provider: &str,
+    model: &str,
+    policy: &AutoRoutePolicy,
+    config: Option<&WebHostConfig>,
+    task: Option<&(TaskRoute, AutoRoutingRule)>,
+) -> bool {
+    let endpoint = match schedule_runner::admission::cloud_kind(provider) {
+        Some(ProviderKind::Antigravity) => "gemini",
+        Some(kind) => kind.as_str(),
+        None => crate::runner::targets::built_in_text(provider).unwrap_or(provider),
+    };
+    if !policy.allows_endpoint(endpoint)
+        || ((is_local_provider(endpoint) || endpoint == COLAB_PROVIDER)
+            && !policy.is_candidate_capable(endpoint, model))
+    {
+        return false;
+    }
+    if req.attachments.iter().any(is_image_attachment) {
+        return is_vision_provider(provider)
+            && config.and_then(|cfg| cfg.prompt_executor.as_deref()).is_none_or(|exec| {
+                exec.vision_provider_available(provider)
+                    || (matches!(provider, "agy" | "antigravity" | "gemini")
+                        && (exec.vision_provider_available("antigravity")
+                            || exec.vision_provider_available("gemini")))
+            });
+    }
+    task.is_none_or(|(route, rule)| {
+        // Auto supplies a default model per eligible provider. Explicit pins and
+        // the Complex tier still require the model admitted for that route.
+        task_target(route, provider).is_some_and(|(id, _)| {
+            id == model || (rule.tier != TaskTier::Complex && rule.model == "auto")
+        })
+    })
+}
+
+/// Only the primary and admitted alternatives can satisfy a configured task rule.
+pub(super) fn task_target<'a>(route: &'a TaskRoute, provider: &str) -> Option<(&'a str, EffortLevel)> {
+    if provider_name_aliases(&route.provider).contains(&provider) {
+        return Some((&route.model, route.effort));
+    }
+    route.alternatives.iter()
+        .find(|alt| provider_name_aliases(alt.provider.as_str()).contains(&provider))
+        .map(|alt| (alt.model.as_str(), alt.effort))
+}
+
 pub(super) fn select_provider(
     req: &PromptRequest,
     preferences: ModelPreferences,
@@ -155,9 +229,8 @@ pub(super) fn select_provider(
     } = context;
     let PromptServices {
         config,
-        auto_policy,
-        provider_eval,
         now,
+        ..
     } = services;
     let ModelPreferences {
         requested_model,
@@ -167,23 +240,7 @@ pub(super) fn select_provider(
     } = preferences;
     let is_auto = matches!(raw_provider, None | Some("auto"));
     let mut auto_route_policy = if is_auto {
-        let mut policy = AutoRoutePolicy::from_stores(
-            auto_policy,
-            provider_eval,
-            &req.prompt,
-            &req.touched_paths,
-            now,
-        );
-        policy.sync_ml_isolation(toggle_state);
-        if req.touches_ml == Some(true) {
-            policy.task.get_or_insert_with(|| DispatchEvalRequest::inferred("", &req.touched_paths))
-                .touches_ml = Some(true);
-        }
-        policy.managed = managed.cloned();
-        if !orchestrator {
-            apply_pacing_holds_to_policy(&mut policy, snap.status, snap.providers, toggle_state);
-        }
-        Some(policy)
+        Some(effective_auto_policy(req, services, snap, toggle_state, managed, orchestrator))
     } else {
         None
     };
