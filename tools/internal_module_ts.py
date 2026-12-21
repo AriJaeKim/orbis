@@ -95,6 +95,9 @@ def _scan_jsx_tag(source, pos, is_jsx):
             elif ch in ("'", '"'):
                 if (scanned := _scan_quoted(source, cur, ch)) is None: return None
                 _, cur = scanned; continue
+            elif ch == "/" and cur + 1 < n and source[cur + 1] in ("/", "*"):
+                end = source.find("\n" if source[cur + 1] == "/" else "*/", cur + 2)
+                cur = n if end < 0 else (end if source[cur + 1] == "/" else end + 2); continue
             elif ch == "{":
                 inner, cur = _scan_ts_tokens(source, cur + 1, stop_on_rbrace=True, is_jsx=is_jsx)
                 expr_toks.extend([("PUNCT", "(", False), *inner, ("PUNCT", ")", False)]); continue
@@ -266,7 +269,9 @@ def _is_ternary_colon(toks, colon_idx):
             elif depth == 0:
                 if val == ";": return False
                 if val == ":": colons += 1
-                elif val == "?" and (k + 1 >= len(toks) or toks[k + 1][:2] != ("PUNCT", ".")):
+                elif val == "?" and (k == 0 or toks[k - 1][:2] != ("PUNCT", "?")) and (
+                    k + 1 >= len(toks) or toks[k + 1][:2] not in (("PUNCT", "."), ("PUNCT", "?"))
+                ):
                     if colons == 0: return True
                     colons -= 1
         k -= 1

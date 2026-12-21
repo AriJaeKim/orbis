@@ -332,6 +332,11 @@ class SyntheticRustCallerTests(unittest.TestCase):
                         }
 
                         #[cfg(test)]
+                        if <Foo<{ 1 + 2 }> as Check>::ok() {
+                            crate::only_cfg_if_test::f();
+                        }
+
+                        #[cfg(test)]
                         let _cmp = a < b;
                         crate::after_cfg_let::f();
 

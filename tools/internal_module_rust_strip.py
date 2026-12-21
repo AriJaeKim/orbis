@@ -177,7 +177,7 @@ def _skip_qualifiers(text, pos):
     return "", k, k, is_pub
 
 
-def _has_matching_angle(text, start):
+def _matching_angle_end(text, start):
     n, depth, angle, i = len(text), 0, 1, start + 1
     while i < n:
         ch = text[i]
@@ -185,21 +185,21 @@ def _has_matching_angle(text, start):
             depth += 1
         elif ch in ")]}":
             if depth == 0:
-                return False
+                return None
             depth -= 1
         elif depth == 0:
             if ch == ";" or (ch == "=" and i + 1 < n and text[i + 1] in (">", "=")):
-                return False
+                return None
             if ch in ("&", "|") and i + 1 < n and text[i + 1] == ch:
-                return False
+                return None
             if ch == "<" and (i + 1 >= n or text[i + 1] not in ("<", "=")):
                 angle += 1
             elif ch == ">" and text[i - 1] not in ("-", "="):
                 angle -= 1
                 if angle == 0:
-                    return True
+                    return i + 1
         i += 1
-    return False
+    return None
 
 
 def _consume_block_header_and_body(text, j, *, allow_generics=True):
@@ -212,9 +212,12 @@ def _consume_block_header_and_body(text, j, *, allow_generics=True):
         elif ch in ")]":
             pb_depth = max(0, pb_depth - 1)
         elif ch == "<" and pb_depth == 0 and (j + 1 >= n or text[j + 1] not in ("<", "=")):
-            is_turbofish = j >= 2 and text[j - 2:j] == "::"
-            if (allow_generics or is_turbofish) and _has_matching_angle(text, j):
-                angle += 1
+            end = _matching_angle_end(text, j)
+            if end is not None:
+                is_turbofish = j >= 2 and text[j - 2:j] == "::"
+                is_qpath = text[_skip_ws(text, end):].startswith("::")
+                if allow_generics or is_turbofish or is_qpath:
+                    angle += 1
         elif ch == ">" and pb_depth == 0 and angle > 0 and (j == 0 or text[j - 1] not in ("-", "=")):
             angle -= 1
         elif ch == "{":
@@ -329,7 +332,7 @@ def _consume_cfg_item(text, j):
             j += 2
             continue
         elif ch == "<" and depth == 0 and (j + 1 >= n or text[j + 1] not in ("<", "=")):
-            if _has_matching_angle(text, j):
+            if _matching_angle_end(text, j) is not None:
                 angle += 1
         elif ch == ">" and depth == 0 and angle > 0 and (j == 0 or text[j - 1] not in ("-", "=")):
             angle -= 1
