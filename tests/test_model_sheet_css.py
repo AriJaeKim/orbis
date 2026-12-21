@@ -19,7 +19,7 @@ class ModelSheetCssTests(unittest.TestCase):
         parity_a = (REPO_ROOT / "web/assets/styles/theme-surface-parity-20261211-a.css").read_text(encoding="utf-8")
         parity_b = (REPO_ROOT / "web/assets/styles/theme-surface-parity-20261211-b.css").read_text(encoding="utf-8")
 
-        self.assertIn(':root[data-fw-surface="transparent"] body details:not(#fwModelSheet details),', parity_a)
+        self.assertIn(':root[data-fw-surface="transparent"] body details:not(:where(#fwModelSheet details)),', parity_a)
         self.assertNotIn(':root[data-fw-surface="transparent"] body details,', parity_a)
 
         ultra_clear = parity_b.split("@layer ultra-clear", 1)[1]
