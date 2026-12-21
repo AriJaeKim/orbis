@@ -71,6 +71,7 @@ class FeatureCatalogTests(unittest.TestCase):
         baseline = json.loads(reality.DEBT_BASELINE.read_text(encoding="utf-8"))
         reality.check_wiring(matrix, baseline)
         reality.check_base_debt(baseline)
+        reality.check_internal_wiring()
 
     def test_cannot_self_grant_wiring_debt(self):
         previous = reality.wiring_debt({"CLI commands": {}})

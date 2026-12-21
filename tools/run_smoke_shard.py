@@ -53,6 +53,7 @@ PURE = (
     "test_generated_clients.py",
     "test_hook_loop_proof.py",
     "test_install_scripts.py",
+    "test_internal_module_callers.py",
     "test_ios_fleetwatch_app.py",
     "test_live_lane_receipt.py",
     "test_llm_work_templates.py",
