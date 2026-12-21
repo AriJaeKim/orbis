@@ -9,10 +9,70 @@ struct Guard<'a> {
     unqualified: bool,
 }
 
-pub(super) fn wrapper_args<'a>(exe: &str, mut args: &'a [String]) -> Checked<&'a [String]> {
-    let (flags, values): (&[&str], &[&str]) = match exe {
-        "env" => (&["-i", "--ignore-environment"], &["-u", "--unset"]),
-        "sudo" => (&["-n", "-E", "-H"], &["-u", "-g"]),
+pub(super) fn is_lookup_only(launcher: &str, opt: &str) -> bool {
+    match launcher {
+        "command" => {
+            opt.starts_with('-') && !opt.starts_with("--") && opt[1..].contains(['v', 'V'])
+        }
+        "sudo" => {
+            matches!(opt, "--list" | "--validate" | "--remove-timestamp")
+                || (opt.starts_with('-')
+                    && !opt.starts_with("--")
+                    && opt[1..].contains(['l', 'v', 'K'])
+                    && !matches!(opt.as_bytes().get(1), Some(b'p' | b'u' | b'g')))
+        }
+        _ => false,
+    }
+}
+
+type Options = (&'static [&'static str], &'static [&'static str]);
+
+/// Shared flag and value-taking option tables for guards and pipeline stages.
+pub(super) fn wrapper_options(exe: &str) -> Options {
+    match exe {
+        "env" => (
+            &["-i", "--ignore-environment"],
+            &["-u", "-C", "-a", "--unset", "--chdir", "--argv0"],
+        ),
+        "time" => (&["-p"], &["-f", "-o", "--format", "--output"]),
+        "sudo" => (
+            &["-n", "-E", "-H", "-S", "-k"],
+            &[
+                "-u",
+                "-g",
+                "-p",
+                "-U",
+                "-C",
+                "-D",
+                "-h",
+                "-R",
+                "-r",
+                "-t",
+                "-T",
+                "--prompt",
+                "--user",
+                "--group",
+                "--other-user",
+                "--close-from",
+                "--chdir",
+                "--host",
+                "--role",
+                "--type",
+                "--command-timeout",
+                "--chroot",
+            ],
+        ),
+        "doas" => (&["-n", "-s"], &["-u", "-C"]),
+        "ionice" => (
+            &["-t"],
+            &["-c", "-n", "-p", "-P", "-u", "--class", "--classdata"],
+        ),
+        "stdbuf" => (&[], &["-i", "-o", "-e", "--input", "--output", "--error"]),
+        "flock" => (
+            &["-n", "-s", "-x", "-o", "-F", "--nonblock", "--exclusive"],
+            &["-w", "--timeout", "-E"],
+        ),
+        "prlimit" => (&["--verbose"], &["-p", "--pid"]),
         "command" => (&["-p"], &[]),
         "exec" => (&["-c", "-l"], &["-a"]),
         "nice" => (&[], &["-n", "--adjustment"]),
@@ -37,23 +97,40 @@ pub(super) fn wrapper_args<'a>(exe: &str, mut args: &'a [String]) -> Checked<&'a
             &["-d", "--distribution", "-u", "--user", "--cd"],
         ),
         _ => (&[], &[]),
-    };
+    }
+}
+
+pub(super) fn wrapper_args<'a>(exe: &str, mut args: &'a [String]) -> Checked<&'a [String]> {
+    let (flags, values) = wrapper_options(exe);
     while let Some((arg, tail)) = args.split_first() {
         if arg == "--" {
             args = tail;
             break;
         }
-        if flags.contains(&arg.as_str()) || (exe == "env" && arg.contains('=')) {
+        if is_lookup_only(exe, arg) {
+            return Ok(&[]);
+        }
+        if flags.contains(&arg.as_str())
+            || (exe == "env" && !arg.starts_with('-') && arg.contains('='))
+        {
             args = tail;
         } else if values.contains(&arg.as_str()) {
             args = tail.get(1..).ok_or(Invalid)?;
+        } else if (exe == "prlimit" && arg.starts_with("--") && arg.contains('='))
+            || values.iter().any(|v| {
+                arg.strip_prefix(v).is_some_and(|suffix| {
+                    !suffix.is_empty() && (v.len() == 2 || suffix.starts_with('='))
+                })
+            })
+        {
+            args = tail;
         } else if arg.starts_with('-') {
             return Err(Invalid);
         } else {
             break;
         }
     }
-    if exe == "timeout" {
+    if matches!(exe, "timeout" | "flock") {
         return args.get(1..).ok_or(Invalid);
     }
     Ok(args)
@@ -62,6 +139,35 @@ pub(super) fn wrapper_args<'a>(exe: &str, mut args: &'a [String]) -> Checked<&'a
 pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
     if exe == "eval" {
         return Ok(args.join(" "));
+    }
+    if matches!(exe, "sh" | "bash" | "dash" | "zsh" | "ksh") {
+        let mut it = args.iter();
+        let mut here_string = None;
+        while let Some(option) = it.next() {
+            match option.as_str() {
+                "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file" => {
+                    it.next().ok_or(Invalid)?;
+                }
+                "--" => break,
+                "<<<" => here_string = Some(it.next().ok_or(Invalid)?.clone()),
+                arg if arg.starts_with("<<<") => here_string = Some(arg[3..].to_owned()),
+                flag if flag.starts_with('-') && !flag.starts_with("--") && flag.contains('c') => {
+                    let mut body = it.next().ok_or(Invalid)?;
+                    if body == "--" {
+                        body = it.next().ok_or(Invalid)?;
+                    }
+                    return Ok(body.clone());
+                }
+                flag if flag.starts_with(['-', '+']) => {}
+                _ => break,
+            }
+        }
+        return Ok(here_string.unwrap_or_default());
+    }
+    if matches!(exe, "cmd" | "cmd.exe") {
+        return Ok(
+            super::windows_hardline::extract_windows_carrier_payload(exe, args).unwrap_or_default(),
+        );
     }
     if matches!(exe, "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe") {
         let mut rest = args;
@@ -72,7 +178,8 @@ pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
                 "-nologo" | "-noprofile" | "-noninteractive" | "-noexit" | "-sta" | "-mta" => {
                     rest = tail
                 }
-                "-executionpolicy" | "-inputformat" | "-outputformat" | "-windowstyle"
+                s if s.starts_with("-ep:") || s.starts_with("-executionpolicy:") => rest = tail,
+                "-ep" | "-executionpolicy" | "-inputformat" | "-outputformat" | "-windowstyle"
                 | "-workingdirectory" | "-version" => rest = tail.get(1..).ok_or(Invalid)?,
                 s if s.starts_with('-') => return Err(Invalid),
                 _ => return Ok(rest.join(" ")),
@@ -80,28 +187,13 @@ pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
         }
         return Err(Invalid);
     }
-    let options = match exe {
-        "sh" | "bash" | "dash" | "zsh" => {
-            &args[..args
-                .iter()
-                .take_while(|a| a.starts_with('-') && a.as_str() != "--")
-                .count()]
-        }
-        _ => args,
-    };
-    let i = options.iter().position(|a| match exe {
-        "cmd" | "cmd.exe" => a.eq_ignore_ascii_case("/c"),
-        "su" | "su.exe" => matches!(a.as_str(), "-c" | "--command"),
-        _ => a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c'),
-    });
+    let i = args
+        .iter()
+        .position(|a| matches!(a.as_str(), "-c" | "--command"));
     let Some(i) = i else {
         return Ok(String::new());
     };
-    let tail = &args[i + 1..];
-    if matches!(exe, "cmd" | "cmd.exe") {
-        return Ok(tail.join(" "));
-    }
-    tail.first().cloned().ok_or(Invalid)
+    args.get(i + 1).cloned().ok_or(Invalid)
 }
 
 impl Guard<'_> {

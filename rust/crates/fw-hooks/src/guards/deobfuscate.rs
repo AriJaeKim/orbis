@@ -223,15 +223,26 @@ pub(super) fn mask_quoted_newlines(
     if !command.contains('\n') && !command.contains('\r') {
         return Ok(command.to_owned());
     }
-    mask_quoted(command, budget, false)
+    mask_quoted(command, budget, false, &mut Vec::new())
 }
 
 /// Blank quoted string contents while preserving quotes and `$(...)`/backtick spans inside `"..."`.
-pub(super) fn mask_quoted_prose(command: &str, budget: &mut ScanBudget) -> Result<String, Failure> {
-    mask_quoted(command, budget, true)
+pub(super) fn mask_quoted_prose(
+    command: &str,
+    budget: &mut ScanBudget,
+    substitutions: &mut Vec<Range<usize>>,
+) -> Result<String, Failure> {
+    mask_quoted(command, budget, true, substitutions)
 }
 
-fn mask_quoted(command: &str, budget: &mut ScanBudget, blank_all: bool) -> Result<String, Failure> {
+fn mask_quoted(
+    command: &str,
+    budget: &mut ScanBudget,
+    blank_all: bool,
+    substitutions: &mut Vec<Range<usize>>,
+) -> Result<String, Failure> {
+    // Reinspect only outer substitutions. Nested spans are handled by the bounded queue.
+    let mut start = None;
     let bytes = command.as_bytes();
     let mut out = String::with_capacity(command.len());
     let mut stack = vec![QuoteCtx::Unquoted];
@@ -258,10 +269,12 @@ fn mask_quoted(command: &str, budget: &mut ScanBudget, blank_all: bool) -> Resul
                     out.push('"');
                     i += 1;
                 } else if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
+                    start.get_or_insert(i + 2);
                     stack.push(QuoteCtx::SubstParen(0));
                     out.push_str("$(");
                     i += 2;
                 } else if b == b'`' {
+                    start.get_or_insert(i + 1);
                     stack.push(QuoteCtx::SubstBacktick);
                     out.push('`');
                     i += 1;
@@ -281,11 +294,12 @@ fn mask_quoted(command: &str, budget: &mut ScanBudget, blank_all: bool) -> Resul
                         .find('\'')
                         .map_or(bytes.len(), |rel| i + rel + 2);
                     out.push('\'');
-                    let body_end = if end <= bytes.len() && command[i..end].ends_with('\'') && end > i + 1 {
-                        end - 1
-                    } else {
-                        end
-                    };
+                    let body_end =
+                        if end <= bytes.len() && command[i..end].ends_with('\'') && end > i + 1 {
+                            end - 1
+                        } else {
+                            end
+                        };
                     for ch in command[i + 1..body_end].chars() {
                         out.push(if blank_all || matches!(ch, '\r' | '\n') {
                             ' '
@@ -327,6 +341,11 @@ fn mask_quoted(command: &str, budget: &mut ScanBudget, blank_all: bool) -> Resul
                         }
                     }
                 }
+                if stack.len() == 2 && stack.last() == Some(&QuoteCtx::Double) {
+                    if let Some(open) = start.take() {
+                        substitutions.push(open..i);
+                    }
+                }
                 let ch = command[i..].chars().next().unwrap();
                 out.push(ch);
                 i += ch.len_utf8();
@@ -348,6 +367,8 @@ pub(super) fn normalize_for_detection(
     let joined = collapse_line_continuations(&cleaned);
     let mut out = String::with_capacity(joined.len());
     let bytes = joined.as_bytes();
+    let mut windows_path = false;
+    let mut no_closing_brace = false;
     let mut i = 0;
     while i < bytes.len() {
         budget.spend(1)?;
@@ -358,13 +379,20 @@ pub(super) fn normalize_for_detection(
             i += 2;
             continue;
         }
-        // Preserve Windows drive roots (`C:\` -> `C:/`) even at end-of-string.
+        if bytes[i].is_ascii_whitespace() || b";|&()\"'".contains(&bytes[i]) {
+            windows_path = false;
+        }
+        // Keep separators throughout a Windows path, including relative script launches.
         if bytes[i] == b'\\' {
             let prev = out.as_bytes().last().copied();
-            if prev == Some(b':')
-                && out.len() >= 2
-                && out.as_bytes()[out.len() - 2].is_ascii_alphabetic()
+            if windows_path
+                || prev == Some(b'.')
+                || bytes.get(i + 1) == Some(&b'\\')
+                || (prev == Some(b':')
+                    && out.len() >= 2
+                    && out.as_bytes()[out.len() - 2].is_ascii_alphabetic())
             {
+                windows_path = true;
                 out.push('/');
                 i += 1;
                 continue;
@@ -377,8 +405,9 @@ pub(super) fn normalize_for_detection(
             }
         }
         if bytes[i] == b'$' {
-            if joined[i..].starts_with("${IFS") {
+            if !no_closing_brace && joined[i..].starts_with("${IFS") {
                 if let Some(rel) = joined[i..].find('}') {
+                    budget.spend(rel)?;
                     let after = joined[i + 5..i + rel].bytes().next();
                     if after.is_none()
                         || (!after.unwrap().is_ascii_alphanumeric() && after != Some(b'_'))
@@ -387,6 +416,8 @@ pub(super) fn normalize_for_detection(
                         i += rel + 1;
                         continue;
                     }
+                } else {
+                    no_closing_brace = true;
                 }
             } else if joined[i..].starts_with("$IFS") {
                 let after = bytes.get(i + 4).copied();
@@ -506,4 +537,44 @@ pub(super) fn deobfuscated_variants(command: &str) -> Result<Vec<String>, Failur
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserve_windows_path_separators() {
+        assert_eq!(
+            normalize_for_detection(
+                r"C:\Windows\System32\diskpart.exe",
+                &mut ScanBudget::default()
+            )
+            .unwrap(),
+            "C:/Windows/System32/diskpart.exe"
+        );
+    }
+
+    #[test]
+    fn malformed_spans_have_bounded_scan_cost() {
+        let ifs = "${IFS".repeat(10_000);
+        let mut budget = ScanBudget {
+            steps: 3 * ifs.len(),
+            ..Default::default()
+        };
+        assert_eq!(normalize_for_detection(&ifs, &mut budget).unwrap(), ifs);
+        let unclosed = format!("$'{}", r"$\'".repeat(10_000));
+        let mut budget = ScanBudget {
+            steps: unclosed.len(),
+            ..Default::default()
+        };
+        assert_eq!(
+            ansi_c::expand_ansi_c_quotes(&unclosed, &mut budget),
+            Err(Failure::ParserBudgetExceeded)
+        );
+        assert_eq!(
+            ansi_c::expand_ansi_c_quotes(&unclosed, &mut ScanBudget::default()).unwrap(),
+            unclosed
+        );
+    }
 }

@@ -132,8 +132,8 @@ fn decode_ansi_c_body(body: &str, budget: &mut ScanBudget) -> Result<String, Fai
                     out.push(ch);
                 }
             }
-            b'a' | b'b' | b'e' | b'E' | b'f' | b'n' | b'r' | b't' | b'v' | b'\\' | b'\''
-            | b'"' | b'?' => {
+            b'a' | b'b' | b'e' | b'E' | b'f' | b'n' | b'r' | b't' | b'v' | b'\\' | b'\'' | b'"'
+            | b'?' => {
                 out.push(match next {
                     b'a' => '\x07',
                     b'b' => '\x08',
@@ -187,7 +187,10 @@ enum QuoteCtx {
 
 /// Rewrite shell-recognized ANSI-C `$'...'` spans into plain single-quoted decoded literals
 /// (and drop the `$` of `$"..."`). Non-executing and strictly budgeted.
-pub(super) fn expand_ansi_c_quotes(command: &str, budget: &mut ScanBudget) -> Result<String, Failure> {
+pub(super) fn expand_ansi_c_quotes(
+    command: &str,
+    budget: &mut ScanBudget,
+) -> Result<String, Failure> {
     if !command.contains('$') {
         return Ok(command.to_owned());
     }
@@ -261,6 +264,10 @@ pub(super) fn expand_ansi_c_quotes(command: &str, budget: &mut ScanBudget) -> Re
                         i = end;
                         continue;
                     }
+                    // No closing delimiter exists. Never restart the scan inside this span.
+                    budget.spend(bytes.len() - i)?;
+                    out.push_str(&command[i..]);
+                    break;
                 }
                 if b == b'$' && following == Some(b'"') {
                     i = after_dollar;

