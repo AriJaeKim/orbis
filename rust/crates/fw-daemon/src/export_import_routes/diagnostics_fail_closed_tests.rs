@@ -3,6 +3,22 @@ use fw_core::redact::{REDACTED_UNAVAILABLE, serialize_diagnostics_json_fail_clos
 use serde::Serialize;
 
 #[test]
+fn diagnostics_masks_typed_password_in_text_and_json_events() {
+    let field = r#"field password: CONCEALED = "my-secret-value""#;
+    let events = format!("{field}\n{}\n", json!({"note": field}));
+    let mut ctr = ExportCounter::default();
+    let (bytes, count, cut) =
+        scrub_diagnostics_jsonl_tail(events.as_bytes(), false, 2, "", "", &mut ctr);
+    assert_eq!((count, cut), (2, false));
+    let output = String::from_utf8(bytes).unwrap();
+    for line in output.lines() {
+        assert!(line.contains("field password"));
+        assert!(line.contains("<redacted>"));
+        assert!(!line.contains("my-secret-value"));
+    }
+}
+
+#[test]
 fn diagnostics_pem_search_stops_at_invalid_labels_and_finds_later_markers() {
     let invalid = "-----BEGIN ".repeat(20_000) + "\u{1f511}\nPRIVATE KEY-----";
     assert_eq!(find_pem_begin_marker(&invalid, 0), None);

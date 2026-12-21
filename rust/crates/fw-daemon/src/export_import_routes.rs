@@ -1156,7 +1156,9 @@ fn scrub_diagnostics_text(
     ctr: &mut ExportCounter,
 ) -> String {
     scrub_diagnostics_text_with(input, ctr, |text, local_ctr| {
-        let s0 = redact_pem_private_keys(text, local_ctr);
+        let pem = redact_pem_private_keys(text, local_ctr);
+        let s0 = fw_core::redact::redact_labelled_fields(&pem);
+        local_ctr.redactions += usize::from(s0 != pem);
         let s1 = redact_bearer_tokens(&s0, local_ctr);
         let s2 = redact_personal_paths(&s1, skill_native, skill_posix, local_ctr);
         Ok::<String, std::convert::Infallible>(redact_text(&s2, local_ctr))

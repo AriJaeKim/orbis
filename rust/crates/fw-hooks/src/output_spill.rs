@@ -6,9 +6,10 @@
 //! Hook `additionalContext` output rides subsequent model turns, so oversized blobs inflate
 //! context and break prompt-cache prefixes. When output exceeds `max_chars` (default 10,000),
 //! this module redacts the full text first (exact-value scrubbing then regex redaction inside a
-//! single fail-closed boundary), writes ONLY the redacted output to an owner-only,
-//! symlink-refusing spill file, and returns a bounded non-overlapping head+tail preview pointing
-//! at the spill path. Disk errors never fail the hook.
+//! single fail-closed boundary), writes only redacted output to an exclusively created spill file,
+//! and returns a bounded non-overlapping head+tail preview pointing at the spill path.
+//! Unix requests mode 0600 and O_NOFOLLOW. Windows uses FILE_FLAG_OPEN_REPARSE_POINT
+//! and relies on inherited permissions. Disk errors never fail the hook.
 
 #![forbid(unsafe_code)]
 
@@ -453,7 +454,7 @@ fn resolve_spill_base(cfg: &HookSpillConfig, skill_dir: Option<&Path>) -> PathBu
     }
 }
 
-/// Redact and spill `text` to an owner-only spill file when its Unicode scalar length exceeds
+/// Redact and spill `text` to a new spill file when its Unicode scalar length exceeds
 /// `cfg.max_chars`, returning a head+tail preview plus the saved path notice.
 ///
 /// Under cap, empty, or disabled: returns `text` unchanged. Never spills raw unredacted secrets,

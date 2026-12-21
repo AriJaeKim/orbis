@@ -136,6 +136,7 @@ pub fn scrub_paths(text: &str, explicit_home: Option<&str>) -> String {
 pub fn scrub(text: &str, explicit_home: Option<&str>) -> String {
     let p = patterns();
     let s = p.pem.replace_all(text, "<redacted>");
+    let s = fw_core::redact::redact_labelled_fields(&s);
     let s = p.header.replace_all(&s, |caps: &Captures<'_>| {
         format!("{}{}<redacted>", &caps[1], &caps[2])
     });

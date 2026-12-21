@@ -391,6 +391,21 @@ fn line_sanitizer_exact_stream_scrubber_masks_opaque_secret_across_chunks() {
 }
 
 #[test]
+fn line_sanitizer_masks_registered_crlf_with_either_line_ending() {
+    for newline in ["\r\n", "\n"] {
+        let mut sanitizer =
+            LineSanitizer::with_exact_secrets(vec!["opaque-first\r\nopaque-second".into()]);
+        let mut out = String::new();
+        let input = format!("start opaque-first{newline}opaque-second end{newline}");
+        for byte in input.as_bytes() {
+            sanitizer.push_bytes(std::slice::from_ref(byte), &mut out);
+        }
+        sanitizer.finish_pending(&mut out);
+        assert_eq!(out, "start <redacted> end\n");
+    }
+}
+
+#[test]
 fn log_sanitizer_matches_across_lines_before_field_rewrites() {
     let mut log = LineSanitizer::with_exact_secrets(vec![
         "opaque-first\nopaque-second".into(),

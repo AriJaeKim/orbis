@@ -94,10 +94,13 @@ fn merged_spans(text: &str, entries: &[&SecretEntry], masked_prefix: usize) -> V
         spans.push((0, masked_prefix));
     }
     for entry in entries {
-        spans.extend(
-            text.match_indices(&entry.value)
-                .map(|(at, pat)| (at, at + pat.len())),
-        );
+        // Restart one character after the start so a match can overlap itself.
+        let mut offset = 0;
+        while let Some(relative) = text[offset..].find(&entry.value) {
+            let start = offset + relative;
+            spans.push((start, start + entry.value.len()));
+            offset = start + text[start..].chars().next().map_or(1, char::len_utf8);
+        }
     }
     spans.sort_unstable();
     spans.dedup_by(|next, prev| {
@@ -431,6 +434,23 @@ mod tests {
     }
 
     #[test]
+    fn fused_self_overlaps_are_one_mask_at_every_split() {
+        for (secret, fused) in [
+            ("aSECRET123456a", "aSECRET123456aSECRET123456a"),
+            ("\u{9375}abc\u{9375}", "\u{9375}abc\u{9375}abc\u{9375}"),
+        ] {
+            assert_eq!(redact_exact_values(fused, &[secret]), "<redacted>");
+            for split in 0..=fused.len() {
+                let mut s = ExactValueStreamScrubber::new([secret]);
+                let mut out = s.feed_bytes(&fused.as_bytes()[..split]);
+                out.push_str(&s.feed_bytes(&fused.as_bytes()[split..]));
+                out.push_str(&s.finish());
+                assert_eq!(out, "<redacted>", "split={split}");
+            }
+        }
+    }
+
+    #[test]
     fn self_overlapping_secret_streams_without_unbounded_hold() {
         let secret = "12341234";
         let mut s = ExactValueStreamScrubber::new([secret]);
@@ -444,7 +464,8 @@ mod tests {
             );
         }
         out.push_str(&s.finish());
-        assert_eq!(out, "<redacted>".repeat(10));
+        // Every four-byte shift overlaps, so the whole chain is one span.
+        assert_eq!(out, "<redacted>");
     }
 
     #[test]

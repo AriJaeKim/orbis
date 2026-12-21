@@ -215,7 +215,8 @@ fn scrub_jsonl_tail(raw: &[u8], truncated_head: bool, max_lines: usize) -> (Vec<
         // Unquoted paths redact through end of line because names may contain
         // spaces. The scrubber also masks high-entropy tokens of 32+ characters.
         let text = redact::scrub(line, None);
-        out_lines.push(fw_core::feedback_scrub::scrub_feedback_fail_closed(&text, &[], usize::MAX).text);
+        out_lines
+            .push(fw_core::feedback_scrub::scrub_feedback_fail_closed(&text, &[], usize::MAX).text);
     }
     let count = out_lines.len();
     let text = if out_lines.is_empty() {
@@ -685,6 +686,20 @@ pub fn run_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_masks_typed_password_in_text_and_json_events() {
+        let field = r#"field password: CONCEALED = "my-secret-value""#;
+        let events = format!("{field}\n{}\n", json!({"note": field}));
+        let (bytes, count, cut) = scrub_jsonl_tail(events.as_bytes(), false, 2);
+        assert_eq!((count, cut), (2, false));
+        let output = String::from_utf8(bytes).unwrap();
+        for line in output.lines() {
+            assert!(line.contains("field password"));
+            assert!(line.contains("<redacted>"));
+            assert!(!line.contains("my-secret-value"));
+        }
+    }
 
     #[test]
     fn malformed_event_scrubs_quoted_path_and_preserves_adjacent_json() {

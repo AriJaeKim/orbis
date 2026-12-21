@@ -515,6 +515,13 @@ pub(super) fn has_pem_end_marker(text: &str) -> bool {
     false
 }
 
+// Registered values and emitted lines must reach exact matching in the same form.
+fn clean_stream_text(text: &str) -> String {
+    let mut clean = fw_core::output_compactor::strip_ansi(text);
+    clean.retain(|ch| ch == '\n' || ch == '\t' || !ch.is_control());
+    clean
+}
+
 #[derive(Default)]
 pub(super) struct LineSanitizer {
     pub(super) line: Vec<u8>,
@@ -528,7 +535,9 @@ pub(super) struct LineSanitizer {
 impl LineSanitizer {
     pub(super) fn with_exact_secrets(secrets: Vec<String>) -> Self {
         Self {
-            exact: fw_core::redact::ExactValueStreamScrubber::new(secrets),
+            exact: fw_core::redact::ExactValueStreamScrubber::new(
+                secrets.iter().map(|secret| clean_stream_text(secret)),
+            ),
             ..Self::default()
         }
     }
@@ -583,9 +592,8 @@ impl LineSanitizer {
             return;
         }
         let decoded = String::from_utf8_lossy(&self.line);
-        let mut clean = fw_core::output_compactor::strip_ansi(&decoded);
+        let mut clean = clean_stream_text(&decoded);
         self.line.clear();
-        clean.retain(|ch| ch == '\n' || ch == '\t' || !ch.is_control());
 
         // Detect PEM framing before an exact match could hide a marker.
         if let Some(after_begin) = last_pem_begin_end(&clean) {
