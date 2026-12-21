@@ -1,5 +1,12 @@
 import { isObj } from "../../daemonValues";
-import type { MessageEnvelope, PollMessagesResponse } from "../../generated/v1-mailbox";
+import type {
+  MessageEnvelope,
+  MessageKind,
+  MessageUrgency,
+  PollMessagesResponse,
+  SendMessageRequest,
+} from "../../generated/v1-mailbox";
+import type { MailboxDirectorySources } from "./mailboxClient";
 
 export const MAX_BODY_BYTES = 4096;
 export const MAX_SUBJECT_BYTES = 256;
@@ -193,9 +200,23 @@ export function isClaudeBoundView(opts: {
   directoryVerified: boolean;
   toFilter: string;
   activeThreadId: string;
+  activeThreadProvider?: string;
+  activeThreadModel?: string;
   recipientMap: ReadonlyMap<string, RecipientEntry>;
 }): boolean {
   if (!opts.directoryVerified) return true;
+  const liveProvider = opts.activeThreadProvider ?? "";
+  const liveModel = opts.activeThreadModel ?? "";
+  if (
+    (liveProvider !== "" || liveModel !== "")
+    && (
+      isClaudeText(liveProvider)
+      || isClaudeText(liveModel)
+      || !verifiedBinding(liveProvider, liveModel)
+    )
+  ) {
+    return true;
+  }
   const activeTo = opts.toFilter.trim();
   const activeId = opts.activeThreadId.trim();
   if (!activeTo && !activeId) return true;
@@ -250,4 +271,117 @@ export function replyParentIsTainted(
   if (!trimmed) return false;
   const parent = messageById.get(trimmed);
   return !parent || parent.ml_tainted !== false || parent.refusal_reason === "claude_ml_context_excluded";
+}
+
+let dedupeCounter = 0;
+
+export function makeMailboxDedupeKey(): string {
+  dedupeCounter += 1;
+  const rand = typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function"
+    ? Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, "0")).join("")
+    : Math.floor(Math.random() * 0xffffffffffff).toString(16).padStart(12, "0");
+  return `mb-${Date.now().toString(36)}-${dedupeCounter.toString(36)}-${rand}`;
+}
+
+export function parseMailboxDirectorySources(
+  sources: MailboxDirectorySources,
+  activeAtStart: string,
+  filterAtStart: string,
+): {
+  list: RecipientEntry[];
+  verified: boolean;
+  nextSenderExcluded: boolean;
+  viewKeys: string[];
+} {
+  const { threadsRes, t3Res, delegatesRes, senderProfile } = sources;
+  const delItems = delegatesRes?.delegates ?? delegatesRes?.items;
+  let verified =
+    isCompletePage(threadsRes, threadsRes?.threads, THREAD_SUMMARY_CAP)
+    && isCompletePage(t3Res, t3Res?.threads, T3_THREADS_CAP)
+    && isCompletePage(delegatesRes, delItems, DELEGATES_CAP);
+  const nextSenderExcluded = isProfileExcluded(senderProfile, "orbis:main-console");
+
+  const list: RecipientEntry[] = [];
+  const addEntry = (item: unknown, prefix: "orbis:" | "t3:" | "delegate:") => {
+    if (!isObj(item) || typeof item.id !== "string" || !item.id.trim()) { verified = false; return; }
+    const rawId = item.id;
+    const addr = prefix === "t3:" ? prefix + rawId : rawId.startsWith(prefix) ? rawId : prefix + rawId;
+    const title = typeof item.title === "string" && item.title ? item.title : rawId;
+    list.push({
+      address: addr,
+      label: `${title} (${addr})`,
+      provider: typeof item.provider === "string" ? item.provider : "",
+      model: typeof item.model === "string" ? item.model : "",
+      claude_bound: item.claude_bound === true,
+      ml_claude_excluded: item.ml_claude_excluded === true,
+    });
+  };
+
+  for (const t of Array.isArray(threadsRes?.threads) ? threadsRes.threads : []) {
+    if (!isObj(t) || typeof t.id !== "string" || !t.id.trim()) { verified = false; continue; }
+    if (t.source !== "t3" && t.source !== "delegate") addEntry(t, "orbis:");
+  }
+  for (const t of Array.isArray(t3Res?.threads) ? t3Res.threads : []) addEntry(t, "t3:");
+  for (const d of Array.isArray(delItems) ? delItems : []) {
+    if (!isObj(d) || typeof d.id !== "string" || !d.id.trim()) { verified = false; continue; }
+    if (d.target_node || d.remote_id || (d.id.includes(":") && !d.id.startsWith("delegate:"))) continue;
+    addEntry({ ...d, title: "" }, "delegate:");
+  }
+
+  const viewKeySet = new Set<string>();
+  for (const raw of [activeAtStart, filterAtStart]) {
+    if (!raw) continue;
+    for (const entry of list) {
+      if (!entry.address.startsWith("delegate:") && (entry.address === raw || (!raw.includes(":") && entry.address === `orbis:${raw}`))) {
+        viewKeySet.add(entry.address);
+      }
+    }
+  }
+
+  return { list, verified, nextSenderExcluded, viewKeys: [...viewKeySet] };
+}
+
+export function prepareMailboxSend(opts: {
+  target: string;
+  kind: MessageKind;
+  urgency: MessageUrgency;
+  subject: string;
+  body: string;
+  refsText: string;
+  replyTo: string;
+  tainted: boolean;
+  recipientMap: ReadonlyMap<string, RecipientEntry>;
+  directoryVerified: boolean;
+}): { fingerprint: string; payload: Omit<SendMessageRequest, "dedupe_key"> } {
+  const { target, kind, urgency, body, tainted, recipientMap, directoryVerified } = opts;
+  if (!target) throw new Error("Recipient is required");
+  const trimmedSubject = opts.subject.trim();
+  if (utf8Bytes(trimmedSubject) > MAX_SUBJECT_BYTES) throw new Error("Subject exceeds 256 UTF-8 byte cap");
+  if (utf8Bytes(body) > MAX_BODY_BYTES) throw new Error("Body exceeds 4096 UTF-8 byte cap");
+  const known = resolveRecipient(target, recipientMap);
+  if (tainted && ((known && isClaudeRecipient(known)) || isClaudeText(target))) {
+    throw new Error("Claude-bound recipient is disabled for ML-tainted messages");
+  }
+  if (tainted && !directoryVerified && !target.includes(":")) {
+    throw new Error("Directory incomplete; use an explicit recipient address for ML-tainted messages");
+  }
+  const refs = splitRefs(opts.refsText);
+  const trimmedReply = opts.replyTo.trim();
+  const payload: Omit<SendMessageRequest, "dedupe_key"> = {
+    to: target,
+    kind,
+    urgency,
+    subject: trimmedSubject,
+    body,
+    refs,
+    ml_tainted: tainted,
+    ...(trimmedReply ? { reply_to: trimmedReply } : {}),
+  };
+  return { fingerprint: JSON.stringify(payload), payload };
+}
+
+export function sentTargetMatches(target: string, sentTo: string): boolean {
+  return target.includes(":")
+    ? sentTo === target
+    : [target, `delegate:${target}`, `orbis:${target}`].includes(sentTo);
 }

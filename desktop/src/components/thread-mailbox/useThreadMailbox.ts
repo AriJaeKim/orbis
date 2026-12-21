@@ -5,31 +5,42 @@ import { formatLifecycleError } from "../context-lifecycle/lifecycleClient";
 import type { MailboxClient } from "./mailboxClient";
 import {
   buildRecipientMap,
-  DELEGATES_CAP,
   isClaudeBoundView,
   isClaudeRecipient,
-  isClaudeText,
-  isCompletePage,
   isDeliverableAddress,
   isProfileExcluded,
+  makeMailboxDedupeKey,
   MAX_BODY_BYTES,
-  MAX_SUBJECT_BYTES,
   PAGE_LIMIT,
+  parseMailboxDirectorySources,
+  prepareMailboxSend,
   replyParentIsTainted,
-  resolveRecipient,
-  splitRefs,
-  T3_THREADS_CAP,
-  THREAD_SUMMARY_CAP,
+  sentTargetMatches,
   utf8Bytes,
   validMailboxPage,
   type RecipientEntry,
 } from "./mailboxIsolation";
 
-export function useThreadMailbox(opts: { client: MailboxClient; liveActiveId: string }) {
+export function useThreadMailbox(opts: {
+  client: MailboxClient;
+  liveActiveId: string;
+  activeThreadProvider?: string;
+  activeThreadModel?: string;
+}) {
   const { client, liveActiveId } = opts;
+  const activeThreadProvider = opts.activeThreadProvider ?? "";
+  const activeThreadModel = opts.activeThreadModel ?? "";
+  const bindingKey = `${activeThreadProvider}\u0000${activeThreadModel}`;
   const activeRef = useRef(liveActiveId);
   activeRef.current = liveActiveId;
   const lastActiveRef = useRef(liveActiveId);
+  const bindingRef = useRef(bindingKey);
+  bindingRef.current = bindingKey;
+  const providerRef = useRef(activeThreadProvider);
+  providerRef.current = activeThreadProvider;
+  const modelRef = useRef(activeThreadModel);
+  modelRef.current = activeThreadModel;
+  const lastBindingRef = useRef(bindingKey);
 
   const [toFilterInput, setToFilterInput] = useState("");
   const [includeRefusedInput, setIncludeRefusedInput] = useState(false);
@@ -42,6 +53,8 @@ export function useThreadMailbox(opts: { client: MailboxClient; liveActiveId: st
   const [hasMore, setHasMore] = useState(false);
   const [statusText, setStatusText] = useState("Ready.");
   const [busy, setBusy] = useState(false);
+  const inFlightRef = useRef(0);
+  const pendingDedupeRef = useRef<{ fingerprint: string; key: string } | null>(null);
 
   const [recipients, setRecipients] = useState<RecipientEntry[]>([]);
   const [directoryVerified, setDirectoryVerified] = useState(false);
@@ -70,6 +83,7 @@ export function useThreadMailbox(opts: { client: MailboxClient; liveActiveId: st
   const replyToRef = useRef("");
   replyToRef.current = replyTo;
   const mountedRef = useRef(true);
+  // eslint-disable-next-line no-restricted-syntax -- track mount lifecycle to guard async daemon responses
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
 
   const recipientMap = useMemo(() => buildRecipientMap(recipients), [recipients]);
@@ -83,19 +97,21 @@ export function useThreadMailbox(opts: { client: MailboxClient; liveActiveId: st
   messageByIdRef.current = messageById;
 
   const replyMlTainted = useMemo(() => replyParentIsTainted(replyTo, messageById), [replyTo, messageById]);
-  const effectiveMlTainted = mlToggle || replyMlTainted || senderMlExcluded;
+  const displayMlToggle = mlToggle || replyMlTainted;
+  const effectiveMlTainted = displayMlToggle || senderMlExcluded;
 
-  useEffect(() => { if (replyMlTainted) setMlToggle(true); }, [replyMlTainted]);
-  useEffect(() => {
-    if (!effectiveMlTainted || !recipientSelect) return;
-    const selected = recipientMap.get(recipientSelect);
-    if (selected && isClaudeRecipient(selected)) setRecipientSelect("");
-  }, [effectiveMlTainted, recipientSelect, recipientMap]);
+  const selectedRecipient = recipientSelect ? recipientMap.get(recipientSelect) : undefined;
+  const effectiveRecipientSelect =
+    effectiveMlTainted && selectedRecipient && isClaudeRecipient(selectedRecipient)
+      ? ""
+      : recipientSelect;
 
   const claudeView = isClaudeBoundView({
-    directoryVerified,
+    directoryVerified: directoryVerified && liveActiveId === lastActiveRef.current && bindingKey === lastBindingRef.current,
     toFilter: toFilterRef.current,
     activeThreadId: liveActiveId,
+    activeThreadProvider,
+    activeThreadModel,
     recipientMap,
   });
 
@@ -122,79 +138,34 @@ export function useThreadMailbox(opts: { client: MailboxClient; liveActiveId: st
     const dirGen = viewGenRef.current;
     const seq = ++dirSeqRef.current;
     const activeAtStart = activeRef.current;
+    const bindingAtStart = bindingRef.current;
     const filterAtStart = toFilterRef.current.trim();
     directoryVerifiedRef.current = false;
     setDirectoryVerified(false);
 
-    const { threadsRes, t3Res, delegatesRes, senderProfile } = await client.loadDirectorySources();
+    const sources = await client.loadDirectorySources();
     const stillCurrent = () => (
       mountedRef.current
       && dirGen === viewGenRef.current
       && seq === dirSeqRef.current
       && activeRef.current === activeAtStart
+      && bindingRef.current === bindingAtStart
       && toFilterRef.current.trim() === filterAtStart
     );
-    if (!stillCurrent()) {
-      directoryVerifiedRef.current = false;
-      if (mountedRef.current) setDirectoryVerified(false);
-      return false;
-    }
+    if (!stillCurrent()) return false;
 
-    const delItems = delegatesRes?.delegates ?? delegatesRes?.items;
-    let verified =
-      isCompletePage(threadsRes, threadsRes?.threads, THREAD_SUMMARY_CAP)
-      && isCompletePage(t3Res, t3Res?.threads, T3_THREADS_CAP)
-      && isCompletePage(delegatesRes, delItems, DELEGATES_CAP);
-    const nextSenderExcluded = isProfileExcluded(senderProfile, "orbis:main-console");
+    const { list, verified, nextSenderExcluded, viewKeys } = parseMailboxDirectorySources(
+      sources,
+      activeAtStart,
+      filterAtStart,
+    );
 
-    const list: RecipientEntry[] = [];
-    const addEntry = (item: unknown, prefix: "orbis:" | "t3:" | "delegate:") => {
-      if (!isObj(item) || typeof item.id !== "string" || !item.id.trim()) { verified = false; return; }
-      const rawId = item.id;
-      const addr = prefix === "t3:" ? prefix + rawId : rawId.startsWith(prefix) ? rawId : prefix + rawId;
-      const title = typeof item.title === "string" && item.title ? item.title : rawId;
-      list.push({
-        address: addr,
-        label: `${title} (${addr})`,
-        provider: typeof item.provider === "string" ? item.provider : "",
-        model: typeof item.model === "string" ? item.model : "",
-        claude_bound: item.claude_bound === true,
-        ml_claude_excluded: item.ml_claude_excluded === true,
-      });
-    };
-
-    for (const t of Array.isArray(threadsRes?.threads) ? threadsRes.threads : []) {
-      if (!isObj(t) || typeof t.id !== "string" || !t.id.trim()) { verified = false; continue; }
-      if (t.source !== "t3" && t.source !== "delegate") addEntry(t, "orbis:");
-    }
-    for (const t of Array.isArray(t3Res?.threads) ? t3Res.threads : []) addEntry(t, "t3:");
-    for (const d of Array.isArray(delItems) ? delItems : []) {
-      if (!isObj(d) || typeof d.id !== "string" || !d.id.trim()) { verified = false; continue; }
-      if (d.target_node || d.remote_id || (d.id.includes(":") && !d.id.startsWith("delegate:"))) continue;
-      addEntry({ ...d, title: "" }, "delegate:");
-    }
-
-    const viewKeys = new Set<string>();
-    for (const raw of [activeAtStart, filterAtStart]) {
-      if (!raw) continue;
-      for (const entry of list) {
-        if (!entry.address.startsWith("delegate:") && (entry.address === raw || (!raw.includes(":") && entry.address === `orbis:${raw}`))) {
-          viewKeys.add(entry.address);
-        }
-      }
-    }
-
-    if (viewKeys.size > 0) {
-      const keys = [...viewKeys];
+    if (viewKeys.length > 0) {
       const profs = await Promise.all(
-        keys.map((k) => (k === "orbis:main-console" ? Promise.resolve(senderProfile) : client.getThreadProfile(k).catch(() => null))),
+        viewKeys.map((k) => (k === "orbis:main-console" ? Promise.resolve(sources.senderProfile) : client.getThreadProfile(k).catch(() => null))),
       );
-      if (!stillCurrent()) {
-        directoryVerifiedRef.current = false;
-        if (mountedRef.current) setDirectoryVerified(false);
-        return false;
-      }
-      keys.forEach((k, i) => {
+      if (!stillCurrent()) return false;
+      viewKeys.forEach((k, i) => {
         if (isProfileExcluded(profs[i], k)) {
           for (const entry of list) if (entry.address === k) entry.ml_claude_excluded = true;
         }
@@ -213,6 +184,7 @@ export function useThreadMailbox(opts: { client: MailboxClient; liveActiveId: st
     if (activeRef.current !== lastActiveRef.current) invalidateInbox(null, true);
     const gen = viewGenRef.current;
     const active = lastActiveRef.current;
+    const bindingAtStart = bindingRef.current;
     const reconcile = reconcileTo !== null;
     const filter = toFilterRef.current;
     const incRefused = includeRefusedRef.current;
@@ -224,10 +196,14 @@ export function useThreadMailbox(opts: { client: MailboxClient; liveActiveId: st
     let pages = 0;
     const collected: MessageEnvelope[] = [];
 
+    const isSuperseded = () => !mountedRef.current || gen !== viewGenRef.current || bindingRef.current !== bindingAtStart;
     const staleView = () => {
-      if (mountedRef.current && gen === viewGenRef.current && activeRef.current === active) return false;
-      if (mountedRef.current) invalidateInbox("Active thread changed; reload mailbox messages.", true);
-      return true;
+      if (isSuperseded()) return true;
+      if (activeRef.current !== active) {
+        invalidateInbox("Active thread changed; reload mailbox messages.", true);
+        return true;
+      }
+      return false;
     };
     const hasDrift = (d: number, l: number) => (seenDisc !== null && d > seenDisc) || (seenLatest > 0 && l !== seenLatest);
 
@@ -239,7 +215,7 @@ export function useThreadMailbox(opts: { client: MailboxClient; liveActiveId: st
           ...(filter ? { to: filter } : {}),
           ...(incRefused ? { include_refused: true } : {}),
         });
-        if (staleView()) return "Mailbox view changed; discarded stale page";
+        if (staleView()) return "";
         if (!validMailboxPage(data, nextSince, filter)) throw new Error("Invalid mailbox page");
         const disc = Number(data.discarded_through) || 0;
         const latest = Number(data.latest_sequence) || 0;
@@ -272,7 +248,7 @@ export function useThreadMailbox(opts: { client: MailboxClient; liveActiveId: st
             ...(filter ? { to: filter } : {}),
             ...(incRefused ? { include_refused: true } : {}),
           });
-          if (staleView()) return "Mailbox view changed; discarded stale page";
+          if (staleView()) return "";
           if (!validMailboxPage(chk, rSince, filter)) throw new Error("Invalid mailbox page");
           const cDisc = Number(chk.discarded_through) || 0;
           const cLatest = Number(chk.latest_sequence) || 0;
@@ -287,7 +263,12 @@ export function useThreadMailbox(opts: { client: MailboxClient; liveActiveId: st
         break;
       }
     } catch (err) {
-      if (mountedRef.current) invalidateInbox("Mailbox load failed; reload mailbox messages.", false);
+      if (isSuperseded()) return "";
+      if (activeRef.current !== active) {
+        invalidateInbox("Active thread changed; reload mailbox messages.", true);
+        return "";
+      }
+      invalidateInbox("Mailbox load failed; reload mailbox messages.", false);
       throw err;
     }
 
@@ -312,16 +293,37 @@ export function useThreadMailbox(opts: { client: MailboxClient; liveActiveId: st
   }, [client, invalidateInbox]);
 
   const verifyAndLoad = useCallback(async (mode: "refresh" | "next"): Promise<string> => {
-    if (activeRef.current !== lastActiveRef.current) invalidateInbox(null, true);
-    const ok = await loadDirectory();
-    if (!ok || activeRef.current !== lastActiveRef.current) {
-      if (activeRef.current !== lastActiveRef.current) invalidateInbox("Active thread changed; reload mailbox messages.", true);
-      return "Mailbox view changed; discarded stale refresh";
+    if (activeRef.current !== lastActiveRef.current) {
+      lastBindingRef.current = bindingRef.current;
+      invalidateInbox(null, true);
+    } else if (bindingRef.current !== lastBindingRef.current) {
+      lastBindingRef.current = bindingRef.current;
+      dirSeqRef.current++;
+      directoryVerifiedRef.current = false;
+      setDirectoryVerified(false);
+    }
+    const gen = viewGenRef.current;
+    const activeAtStart = activeRef.current;
+    const bindingAtStart = bindingRef.current;
+    let ok = false;
+    try {
+      ok = await loadDirectory();
+    } catch (err) {
+      if (!mountedRef.current || gen !== viewGenRef.current || bindingRef.current !== bindingAtStart) return "";
+      throw err;
+    }
+    if (!ok || !mountedRef.current || gen !== viewGenRef.current || activeRef.current !== activeAtStart || bindingRef.current !== bindingAtStart) {
+      if (mountedRef.current && gen === viewGenRef.current && activeRef.current !== lastActiveRef.current) {
+        invalidateInbox("Active thread changed; reload mailbox messages.", true);
+      }
+      return "";
     }
     const nowClaude = isClaudeBoundView({
       directoryVerified: directoryVerifiedRef.current,
       toFilter: toFilterRef.current,
       activeThreadId: activeRef.current,
+      activeThreadProvider: providerRef.current,
+      activeThreadModel: modelRef.current,
       recipientMap: recipientMapRef.current,
     });
     const prevCursor = cursorRef.current;
@@ -333,6 +335,7 @@ export function useThreadMailbox(opts: { client: MailboxClient; liveActiveId: st
   }, [invalidateInbox, loadDirectory, loadPage]);
 
   const runAction = useCallback(async (fn: () => Promise<string>) => {
+    inFlightRef.current += 1;
     setBusy(true);
     try {
       const msg = await fn();
@@ -340,14 +343,24 @@ export function useThreadMailbox(opts: { client: MailboxClient; liveActiveId: st
     } catch (err) {
       if (mountedRef.current) setStatusText(formatLifecycleError(err));
     } finally {
-      if (mountedRef.current) setBusy(false);
+      inFlightRef.current = Math.max(0, inFlightRef.current - 1);
+      if (mountedRef.current) setBusy(inFlightRef.current > 0);
     }
   }, []);
 
+  // eslint-disable-next-line no-restricted-syntax -- synchronize mailbox directory and messages with daemon on mount and active thread/binding changes
   useEffect(() => {
-    if (liveActiveId !== lastActiveRef.current) invalidateInbox("Active thread changed; reload mailbox messages.", true);
+    if (liveActiveId !== lastActiveRef.current) {
+      lastBindingRef.current = bindingKey;
+      invalidateInbox("Active thread changed; reload mailbox messages.", true);
+    } else if (bindingKey !== lastBindingRef.current) {
+      lastBindingRef.current = bindingKey;
+      dirSeqRef.current++;
+      directoryVerifiedRef.current = false;
+      setDirectoryVerified(false);
+    }
     void runAction(() => verifyAndLoad("refresh"));
-  }, [liveActiveId, invalidateInbox, runAction, verifyAndLoad]);
+  }, [liveActiveId, bindingKey, invalidateInbox, runAction, verifyAndLoad]);
 
   const handleApplyFilter = (ev: FormEvent) => {
     ev.preventDefault();
@@ -361,7 +374,9 @@ export function useThreadMailbox(opts: { client: MailboxClient; liveActiveId: st
 
   const handleAck = (msg: MessageEnvelope) => {
     void runAction(async () => {
+      const gen = viewGenRef.current;
       const acked = await client.ackMessage(msg.id);
+      if (!mountedRef.current || gen !== viewGenRef.current) return "";
       const updated = acked?.message;
       if (!isObj(updated) || updated.id !== msg.id || updated.state !== "acked") {
         throw new Error("Invalid daemon acknowledgement response");
@@ -372,7 +387,9 @@ export function useThreadMailbox(opts: { client: MailboxClient; liveActiveId: st
   };
 
   const handleReplyClick = (msg: MessageEnvelope) => {
+    pendingDedupeRef.current = null;
     setReplyTo(msg.id);
+    if (replyParentIsTainted(msg.id, messageByIdRef.current)) setMlToggle(true);
     const sender = String(msg.from || "").trim();
     if (sender && isDeliverableAddress(sender) && recipientMap.has(sender)) {
       setRecipientSelect(sender);
@@ -390,29 +407,27 @@ export function useThreadMailbox(opts: { client: MailboxClient; liveActiveId: st
     ev.preventDefault();
     void runAction(async () => {
       setRefusalNotice("");
-      const target = customTo.trim() || recipientSelect.trim();
-      if (!target) throw new Error("Recipient is required");
-      if (utf8Bytes(subject.trim()) > MAX_SUBJECT_BYTES) throw new Error("Subject exceeds 256 UTF-8 byte cap");
-      if (utf8Bytes(body) > MAX_BODY_BYTES) throw new Error("Body exceeds 4096 UTF-8 byte cap");
-      const tainted = mlToggle || replyParentIsTainted(replyTo, messageByIdRef.current) || senderMlExcluded;
-      const known = resolveRecipient(target, recipientMapRef.current);
-      if (tainted && ((known && isClaudeRecipient(known)) || isClaudeText(target))) {
-        throw new Error("Claude-bound recipient is disabled for ML-tainted messages");
-      }
-      if (tainted && !directoryVerifiedRef.current && !target.includes(":")) {
-        throw new Error("Directory incomplete; use an explicit recipient address for ML-tainted messages");
-      }
-      const outcome = await client.sendMessage({
-        to: target,
+      const target = customTo.trim() || effectiveRecipientSelect.trim();
+      const tainted = displayMlToggle || replyParentIsTainted(replyTo, messageByIdRef.current) || senderMlExcluded;
+      const { fingerprint, payload } = prepareMailboxSend({
+        target,
         kind,
         urgency,
-        subject: subject.trim(),
+        subject,
         body,
-        refs: splitRefs(refsText),
-        ml_tainted: tainted,
-        ...(replyTo.trim() ? { reply_to: replyTo.trim() } : {}),
+        refsText,
+        replyTo,
+        tainted,
+        recipientMap: recipientMapRef.current,
+        directoryVerified: directoryVerifiedRef.current,
       });
+      const dedupeKey = pendingDedupeRef.current?.fingerprint === fingerprint
+        ? pendingDedupeRef.current.key
+        : makeMailboxDedupeKey();
+      pendingDedupeRef.current = { fingerprint, key: dedupeKey };
+      const outcome = await client.sendMessage({ ...payload, dedupe_key: dedupeKey });
       if (outcome.refused) {
+        pendingDedupeRef.current = null;
         const code = outcome.error?.code || "claude_ml_context_excluded";
         const rid = outcome.receipt?.id || "unknown";
         setRefusalNotice(`Delivery refused (${code}) · scrubbed receipt ${rid}`);
@@ -421,10 +436,8 @@ export function useThreadMailbox(opts: { client: MailboxClient; liveActiveId: st
       const sent = outcome.data?.message;
       const sentId = typeof sent?.id === "string" ? sent.id.trim() : "";
       const sentTo = typeof sent?.to === "string" ? sent.to.trim() : "";
-      const okTo = target.includes(":")
-        ? sentTo === target
-        : [target, `delegate:${target}`, `orbis:${target}`].includes(sentTo);
-      if (!sentId || !okTo) throw new Error("Invalid daemon send response");
+      if (!sentId || !sentTargetMatches(target, sentTo)) throw new Error("Invalid daemon send response");
+      pendingDedupeRef.current = null;
       setSubject("");
       setBody("");
       setReplyTo("");
@@ -438,16 +451,34 @@ export function useThreadMailbox(opts: { client: MailboxClient; liveActiveId: st
     () => [...recipientMap.values()].filter((entry) => isDeliverableAddress(entry.address)),
     [recipientMap],
   );
+  const clearDedupe = () => { pendingDedupeRef.current = null; };
 
   return {
     toFilterInput, includeRefusedInput, messages, inboxSummary, discardedNotice, hasMore,
     statusText, busy, senderMlExcluded, refusalNotice, deliverableRecipients,
-    recipientSelect, customTo, kind, urgency, subject, body, bodyBytes, bodyOverCap,
-    replyTo, refsText, mlToggle, effectiveMlTainted, claudeView,
-    setToFilterInput, setIncludeRefusedInput, setKind, setUrgency, setSubject, setBody,
-    setReplyTo, setRefsText, setMlToggle,
-    onRecipientSelectChange: (v: string) => { setRecipientSelect(v); if (v) setCustomTo(""); },
-    onCustomToChange: (v: string) => { setCustomTo(v); if (v.trim()) setRecipientSelect(""); },
+    recipientSelect: effectiveRecipientSelect, customTo, kind, urgency, subject, body, bodyBytes, bodyOverCap,
+    replyTo, refsText, mlToggle: displayMlToggle, effectiveMlTainted, claudeView,
+    setToFilterInput, setIncludeRefusedInput,
+    setKind: (v: MessageKind) => { clearDedupe(); setKind(v); },
+    setUrgency: (v: MessageUrgency) => { clearDedupe(); setUrgency(v); },
+    setSubject: (v: string) => { clearDedupe(); setSubject(v); },
+    setBody: (v: string) => { clearDedupe(); setBody(v); },
+    setReplyTo: (v: string) => {
+      clearDedupe();
+      setReplyTo(v);
+      if (replyParentIsTainted(v, messageByIdRef.current)) setMlToggle(true);
+    },
+    setRefsText: (v: string) => { clearDedupe(); setRefsText(v); },
+    setMlToggle: (checked: boolean) => {
+      clearDedupe();
+      setMlToggle(checked);
+      if (checked && recipientSelect) {
+        const sel = recipientMapRef.current.get(recipientSelect);
+        if (sel && isClaudeRecipient(sel)) setRecipientSelect("");
+      }
+    },
+    onRecipientSelectChange: (v: string) => { clearDedupe(); setRecipientSelect(v); if (v) setCustomTo(""); },
+    onCustomToChange: (v: string) => { clearDedupe(); setCustomTo(v); if (v.trim()) setRecipientSelect(""); },
     onRefresh: () => void runAction(() => verifyAndLoad("refresh")),
     onLoadNext: () => void runAction(() => verifyAndLoad("next")),
     handleApplyFilter, handleAck, handleReplyClick, handleSend,

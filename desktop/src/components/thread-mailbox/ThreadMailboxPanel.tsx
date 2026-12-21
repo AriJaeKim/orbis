@@ -19,7 +19,17 @@ export function ThreadMailboxPanel({
 }: ThreadMailboxPanelProps = {}) {
   const chatCtx = useContext(WorkbenchChatContext);
   const liveActiveId = (activeThreadProp ?? chatCtx.thread?.id ?? "").trim();
-  const state = useThreadMailbox({ client, liveActiveId });
+  const ctxId = (chatCtx.thread?.id ?? "").trim();
+  const matchesCtx = Boolean(chatCtx.thread)
+    && (activeThreadProp == null || liveActiveId === ctxId || liveActiveId === `orbis:${ctxId}`);
+  const activeThreadProvider = matchesCtx ? (chatCtx.thread?.provider ?? "") : "";
+  const activeThreadModel = matchesCtx ? (chatCtx.thread?.model ?? "") : "";
+  const state = useThreadMailbox({
+    client,
+    liveActiveId,
+    activeThreadProvider,
+    activeThreadModel,
+  });
 
   return (
     <section className="mb-panel" aria-label="Unified Thread Mailbox" data-testid="thread-mailbox-panel">

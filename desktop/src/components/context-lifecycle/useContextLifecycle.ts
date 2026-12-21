@@ -42,11 +42,14 @@ export function useContextLifecycle(opts: {
 
   const initSelRef = useRef(initialThreadSelection(liveActiveId));
   const [keyInput, setKeyInput] = useState(initSelRef.current.raw);
+  const keyInputRef = useRef(initSelRef.current.raw);
   const currentRef = useRef<ParsedThreadKey | null>(initSelRef.current.parsed);
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [threadLoaded, setThreadLoaded] = useState(false);
+  const threadLoadedRef = useRef(false);
   const [canResetConflict, setCanResetConflict] = useState(false);
   const [busy, setBusy] = useState(false);
+  const inFlightRef = useRef(0);
   const [statusText, setStatusText] = useState("Ready.");
   const [profileError, setProfileError] = useState("");
   const [mlExcluded, setMlExcluded] = useState(false);
@@ -79,7 +82,11 @@ export function useContextLifecycle(opts: {
   const dirtyProfileRef = useRef<Set<string>>(new Set());
   const dirtyGroupsRef = useRef({ bookmark: false, clear: false, restore: false });
   const mountedRef = useRef(true);
+  // eslint-disable-next-line no-restricted-syntax -- track mount lifecycle to guard async daemon responses
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
+
+  const updateKeyInput = useCallback((val: string) => { keyInputRef.current = val; setKeyInput(val); }, []);
+  const updateThreadLoaded = useCallback((loaded: boolean) => { threadLoadedRef.current = loaded; setThreadLoaded(loaded); }, []);
 
   const clearRestorePrompt = useCallback(() => { setRestorePrompt(""); }, []);
   const invalidateBookmark = useCallback((msg: string) => {
@@ -93,7 +100,7 @@ export function useContextLifecycle(opts: {
   }, [clearRestorePrompt]);
 
   const resetThreadState = useCallback(() => {
-    setThreadLoaded(false); setCanResetConflict(false); setBookmarkStale(false);
+    updateThreadLoaded(false); setCanResetConflict(false); setBookmarkStale(false);
     setLoadedKey(null); loadedKeyRef.current = null;
     latestProfileRef.current = null; latestBookmarkRef.current = null;
     loadedBookmarkShaRef.current = ""; latestHealthShaRef.current = "";
@@ -107,7 +114,7 @@ export function useContextLifecycle(opts: {
     setBookmarkInfo("No bookmark loaded."); setBookmarkPreview("");
     setBookmarkSummary(""); setBookmarkGoals(""); setBookmarkNext("");
     setClearLastMsg(""); setClearHandoff(""); setRestoreSha(""); setRestorePrompt("");
-  }, []);
+  }, [updateThreadLoaded]);
 
   const surfacePolicyError = useCallback((err: unknown) => {
     const msg = formatLifecycleError(err);
@@ -116,9 +123,9 @@ export function useContextLifecycle(opts: {
   }, []);
 
   const enterConflict = useCallback((err: unknown, targetKey: string) => {
-    setThreadLoaded(false); surfacePolicyError(err);
+    updateThreadLoaded(false); surfacePolicyError(err);
     setCanResetConflict(true); setLoadedKey(targetKey); loadedKeyRef.current = targetKey;
-  }, [surfacePolicyError]);
+  }, [surfacePolicyError, updateThreadLoaded]);
 
   const rtGone = (obj: unknown) => Boolean(
     sawRuntimeShaRef.current && obj && typeof obj === "object" && "runtime" in obj && !runtimeBookmarkSha(obj),
@@ -178,7 +185,7 @@ export function useContextLifecycle(opts: {
       lastActiveRef.current = liveAtStart;
       initSelRef.current = initialThreadSelection(liveAtStart);
       currentRef.current = initSelRef.current.parsed;
-      setKeyInput(initSelRef.current.raw);
+      updateKeyInput(initSelRef.current.raw);
       resetThreadState();
     }
     const cur = currentRef.current;
@@ -199,7 +206,7 @@ export function useContextLifecycle(opts: {
         client.getProfile(targetKey), client.getHealth(targetKey), client.getBookmark(targetKey),
         cur.kind === "orbis" && cur.nativeId ? client.getNativeThread(cur.nativeId).catch(() => null) : Promise.resolve(null),
       ]);
-      if (!mountedRef.current || seq !== loadSeqRef.current) return `Superseded load for ${targetKey}`;
+      if (!mountedRef.current || seq !== loadSeqRef.current) return "";
       if (!fromForm && activeRef.current !== liveAtStart) return loadAll({ reset: true });
       const pVal = pRes.status === "fulfilled" && validProfileResponse(pRes.value, targetKey) ? pRes.value : null;
       const hVal = hRes.status === "fulfilled" && validHealthResponse(hRes.value, targetKey) ? hRes.value : null;
@@ -226,21 +233,22 @@ export function useContextLifecycle(opts: {
       if (cur.kind === "orbis" && cur.nativeId && !(preserveDrafts && dirtyGroupsRef.current.clear)) {
         setClearLastMsg(lastNativeMessageId(nRes.status === "fulfilled" ? nRes.value : null, cur.nativeId));
       }
-      setCanResetConflict(false); setProfileError(""); setThreadLoaded(true);
+      setCanResetConflict(false); setProfileError(""); updateThreadLoaded(true);
       setLoadedKey(targetKey); loadedKeyRef.current = targetKey;
       return `Loaded lifecycle state for ${targetKey}`;
     } catch (err) {
-      if (!mountedRef.current) return "";
-      if (seq === loadSeqRef.current && !fromForm && activeRef.current !== liveAtStart) return loadAll({ reset: true });
-      if (seq === loadSeqRef.current && (!preserveDrafts || isPolicyConflictError(err))) {
+      if (!mountedRef.current || seq !== loadSeqRef.current) return "";
+      if (!fromForm && activeRef.current !== liveAtStart) return loadAll({ reset: true });
+      if (!preserveDrafts || isPolicyConflictError(err)) {
         if (!preserveDrafts) resetThreadState();
         if (isPolicyConflictError(err)) enterConflict(err, targetKey);
       }
       throw err;
     }
-  }, [client, enterConflict, invalidateBookmark, renderBookmark, renderHealth, renderProfile, resetThreadState]);
+  }, [client, enterConflict, invalidateBookmark, renderBookmark, renderHealth, renderProfile, resetThreadState, updateKeyInput, updateThreadLoaded]);
 
   const runAction = useCallback(async (fn: () => Promise<string>) => {
+    inFlightRef.current += 1;
     setBusy(true);
     try {
       const msg = await fn();
@@ -248,14 +256,16 @@ export function useContextLifecycle(opts: {
     } catch (err) {
       if (mountedRef.current) setStatusText(formatLifecycleError(err));
     } finally {
-      if (mountedRef.current) setBusy(false);
+      inFlightRef.current = Math.max(0, inFlightRef.current - 1);
+      if (mountedRef.current) setBusy(inFlightRef.current > 0);
     }
   }, []);
 
+  // eslint-disable-next-line no-restricted-syntax -- synchronize thread lifecycle state with daemon on mount and active thread switch
   useEffect(() => {
-    if (liveActiveId !== lastActiveRef.current) { clearRestorePrompt(); setThreadLoaded(false); setCanResetConflict(false); }
+    if (liveActiveId !== lastActiveRef.current) { clearRestorePrompt(); updateThreadLoaded(false); setCanResetConflict(false); }
     void runAction(() => loadAll());
-  }, [liveActiveId, loadAll, runAction, clearRestorePrompt]);
+  }, [liveActiveId, loadAll, runAction, clearRestorePrompt, updateThreadLoaded]);
 
   const refreshHealth = async (
     okMsg: string, targetKey: string, profile: ThreadProfileResponse | null, activeBefore: string, seq: number,
@@ -265,15 +275,16 @@ export function useContextLifecycle(opts: {
       if (!validHealthResponse(health, targetKey)) throw new Error("Invalid daemon health response");
       if (isSwitched(activeBefore, targetKey)) {
         clearRestorePrompt(); await loadAll({ reset: true }).catch(() => "");
-        return `${okMsg} (switched active thread)`;
+        return "";
       }
-      if (seq !== loadSeqRef.current) return okMsg;
+      if (seq !== loadSeqRef.current) return "";
       renderHealth(health, profile, targetKey);
       return okMsg;
     } catch (err) {
       const msg = `${okMsg} (health refresh failed: ${formatLifecycleError(err)})`;
-      if (isSwitched(activeBefore, targetKey)) { clearRestorePrompt(); await loadAll({ reset: true }).catch(() => ""); return msg; }
-      if (seq === loadSeqRef.current && isPolicyConflictError(err)) enterConflict(err, targetKey);
+      if (isSwitched(activeBefore, targetKey)) { clearRestorePrompt(); await loadAll({ reset: true }).catch(() => ""); return ""; }
+      if (seq !== loadSeqRef.current) return "";
+      if (isPolicyConflictError(err)) enterConflict(err, targetKey);
       return msg;
     }
   };
@@ -294,18 +305,23 @@ export function useContextLifecycle(opts: {
       if (!validProfileResponse(saved, targetKey)) throw new Error("Invalid daemon profile response");
       if (isSwitched(activeBefore, targetKey)) {
         clearRestorePrompt(); await loadAll({ reset: true }).catch(() => "");
-        return `${prefix}${targetKey} (switched active thread)`;
+        return "";
       }
-      if (seq !== loadSeqRef.current) return `${prefix}${targetKey}`;
-      dirtyProfileRef.current.clear(); renderProfile(saved, false);
+      if (seq !== loadSeqRef.current) return "";
       if (recovering) {
+        renderProfile(saved, true);
         setCanResetConflict(false);
         try { await loadAll(); return `${prefix}${targetKey}`; }
         catch (err) { return `${prefix}${targetKey} (reload failed: ${formatLifecycleError(err)})`; }
       }
+      dirtyProfileRef.current.clear(); renderProfile(saved, false);
       return refreshHealth(`${prefix}${targetKey}`, targetKey, saved, activeBefore, seq);
     } catch (err) {
-      if (seq === loadSeqRef.current && !isSwitched(activeBefore, targetKey)) surfacePolicyError(err);
+      if (!mountedRef.current || seq !== loadSeqRef.current) return "";
+      if (!isSwitched(activeBefore, targetKey)) {
+        if (isPolicyConflictError(err)) enterConflict(err, targetKey);
+        else surfacePolicyError(err);
+      }
       throw err;
     }
   };
@@ -315,7 +331,7 @@ export function useContextLifecycle(opts: {
     void runAction(async () => {
       loadSeqRef.current++; currentRef.current = null; resetThreadState();
       const parsed = parseThreadKey(keyInput);
-      currentRef.current = parsed; setKeyInput(parsed.key);
+      currentRef.current = parsed; updateKeyInput(parsed.key);
       return loadAll({ reset: true, fromForm: true });
     });
   };
@@ -339,13 +355,14 @@ export function useContextLifecycle(opts: {
       let res;
       try { res = await client.evaluateLifecycle(targetKey, buildEvaluationPayload(evalDraft)); }
       catch (err) {
-        if (seq === loadSeqRef.current && !isSwitched(activeBefore, targetKey) && isPolicyConflictError(err)) enterConflict(err, targetKey);
+        if (!mountedRef.current || seq !== loadSeqRef.current) return "";
+        if (!isSwitched(activeBefore, targetKey) && isPolicyConflictError(err)) enterConflict(err, targetKey);
         throw err;
       }
       if (typeof res.decision !== "string" || !res.decision.trim()) throw new Error("Invalid daemon evaluate response");
       const msg = `Evaluated ${targetKey}: ${res.decision}`;
-      if (isSwitched(activeBefore, targetKey)) { clearRestorePrompt(); await loadAll({ reset: true }).catch(() => ""); return `${msg} (switched active thread)`; }
-      if (seq !== loadSeqRef.current) return msg;
+      if (isSwitched(activeBefore, targetKey)) { clearRestorePrompt(); await loadAll({ reset: true }).catch(() => ""); return ""; }
+      if (seq !== loadSeqRef.current) return "";
       setEvalOutput(formatEvaluationResult(res));
       return msg;
     });
@@ -364,8 +381,8 @@ export function useContextLifecycle(opts: {
       if (!validBookmarkResponse(saved, targetKey) || !saved.bookmark || !saved.content_sha256?.trim()) {
         throw new Error("Invalid daemon bookmark response");
       }
-      if (isSwitched(activeBefore, targetKey)) { clearRestorePrompt(); await loadAll({ reset: true }).catch(() => ""); return `Saved bookmark for ${targetKey} (switched active thread)`; }
-      if (seq !== loadSeqRef.current) return `Saved bookmark for ${targetKey}`;
+      if (isSwitched(activeBefore, targetKey)) { clearRestorePrompt(); await loadAll({ reset: true }).catch(() => ""); return ""; }
+      if (seq !== loadSeqRef.current) return "";
       clearRestorePrompt(); setBookmarkSummary(""); setBookmarkGoals(""); setBookmarkNext("");
       dirtyGroupsRef.current.bookmark = false; dirtyGroupsRef.current.restore = false;
       renderBookmark(saved, targetKey, { defaultNeedsRestore: true });
@@ -388,7 +405,7 @@ export function useContextLifecycle(opts: {
       const seq = loadSeqRef.current;
       const cleared = await client.clearThread(cur.nativeId, { expected_last_message_id: expectedLast, handoff_summary: handoff });
       if (!validClearResponse(cleared, cur.nativeId)) throw new Error("Invalid daemon clear response");
-      if (isSwitched(activeBefore, cur.key) || seq !== loadSeqRef.current) return `Cleared ${cur.key}`;
+      if (isSwitched(activeBefore, cur.key) || seq !== loadSeqRef.current) return "";
       invalidateBookmark(`Cleared ${cur.key} · reload required.`);
       setClearLastMsg(""); setClearHandoff(""); dirtyGroupsRef.current.clear = false;
       try { await loadAll({ reset: false }); return `Cleared ${cur.key}`; }
@@ -408,7 +425,8 @@ export function useContextLifecycle(opts: {
       let bundle;
       try { bundle = await client.restoreBookmark(targetKey, sha ? { expected_sha256: sha } : {}); }
       catch (err) {
-        if (seq === loadSeqRef.current && !isSwitched(activeBefore, targetKey)) {
+        if (!mountedRef.current || seq !== loadSeqRef.current) return "";
+        if (!isSwitched(activeBefore, targetKey)) {
           const status = errorHttpStatus(err);
           if (isRestoreInFlightError(err)) clearRestorePrompt();
           else if (status === 409 || status === 404) invalidateBookmark(`Bookmark conflict or removed for ${targetKey} · reload required.`);
@@ -422,14 +440,18 @@ export function useContextLifecycle(opts: {
         if (seq === loadSeqRef.current && !isSwitched(activeBefore, targetKey)) clearRestorePrompt();
         throw new Error("Invalid daemon restore response");
       }
-      if (isSwitched(activeBefore, targetKey)) { clearRestorePrompt(); await loadAll({ reset: true }).catch(() => ""); return `Restored bookmark for ${targetKey} (switched active thread)`; }
-      if (seq !== loadSeqRef.current) return `Restored bookmark for ${targetKey}`;
+      if (isSwitched(activeBefore, targetKey)) { clearRestorePrompt(); await loadAll({ reset: true }).catch(() => ""); return ""; }
+      if (seq !== loadSeqRef.current) return "";
       dirtyGroupsRef.current.restore = false;
       const base = nextSha === (latestBookmarkRef.current?.content_sha256 || latestBookmarkRef.current?.bookmark?.content_sha256)
         ? latestBookmarkRef.current : null;
       latestHealthShaRef.current = ""; latestHealthClearedRef.current = false;
       const msg = await refreshHealth(`Restored bookmark for ${targetKey}`, targetKey, latestProfileRef.current, activeBefore, seq);
-      if (seq !== loadSeqRef.current || isSwitched(activeBefore, targetKey)) return msg;
+      if (!mountedRef.current || seq !== loadSeqRef.current || isSwitched(activeBefore, targetKey)) return "";
+      if (!threadLoadedRef.current || keyInputRef.current.trim() !== targetKey) {
+        clearRestorePrompt();
+        return msg;
+      }
       if ((latestHealthShaRef.current && latestHealthShaRef.current !== nextSha) || latestHealthClearedRef.current) {
         invalidateBookmark(`Bookmark changed for ${targetKey} · reload required.`);
         try { await loadAll({ reset: false }); return `Bookmark changed during restore for ${targetKey}; reloaded`; }
@@ -461,7 +483,7 @@ export function useContextLifecycle(opts: {
     bookmarkInfo, bookmarkPreview, bookmarkStale, bookmarkSummary, bookmarkGoals, bookmarkNext,
     clearLastMsg, clearHandoff, restoreSha, restorePrompt, keyMatches, resetMatches, isNative,
     setEvalDraft,
-    onKeyChange: (val: string) => { setKeyInput(val); if (val.trim() !== loadedKey) clearRestorePrompt(); },
+    onKeyChange: (val: string) => { updateKeyInput(val); if (val.trim() !== loadedKey) clearRestorePrompt(); },
     onRefresh: () => void runAction(() => loadAll()),
     onFieldChange: (field: keyof ProfileDraft, dirtyKey: string, value: string) => {
       dirtyProfileRef.current.add(dirtyKey); setProfileDraft((prev) => ({ ...prev, [field]: value }));

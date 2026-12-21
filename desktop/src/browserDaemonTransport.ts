@@ -3,6 +3,7 @@
 // Fails closed to unreachable/unauthorized/malformed errors and bounds 401 cookie-refresh retries to 1.
 
 import { V1_ROUTES } from "./generated/v1-client";
+import type { MessageEnvelope, SendMessageRequest, SendMessageResponse } from "./generated/v1-mailbox";
 import { isObj } from "./daemonValues";
 import { checkSummaryCursor, parseSummaryPage, readSummaryJson, type DaemonThreadSummaryPage } from "./daemonThreadSummaries";
 import {
@@ -221,7 +222,7 @@ async function authenticatedRequest(options: BrowserJsonRequestOptions, media = 
   }
 
   const headers: Record<string, string> = { Accept: media ? "image/png,image/jpeg,image/gif,image/webp" : "application/json" };
-  const privacy: RequestInit = media || path === V1_ROUTES.postAttachments
+  const privacy: RequestInit = media || path === V1_ROUTES.postAttachments || path === V1_ROUTES.postMessages
     ? { mode: "same-origin", redirect: "error", cache: "no-store" } : {};
   let serializedBody: string | undefined;
   if (body !== undefined) {
@@ -878,6 +879,55 @@ export function browserPreviewSchedule(payload: unknown): Promise<JsonObject> {
     body: payload,
     requireSchemaVersion: true,
   });
+}
+
+export type BrowserSendMailboxOutcome =
+  | {
+      refused: true;
+      status: 409;
+      error: { code: string };
+      receipt: MessageEnvelope;
+    }
+  | {
+      refused: false;
+      status: number;
+      data: SendMessageResponse;
+    };
+
+/** `POST /v1/messages` -> sends a mailbox message, returning a scrubbed receipt on 409 claude_ml_context_excluded. */
+export async function browserSendMailboxMessage(
+  payload: SendMessageRequest,
+): Promise<BrowserSendMailboxOutcome> {
+  const response = await authenticatedRequest({
+    method: "POST",
+    path: V1_ROUTES.postMessages,
+    body: payload,
+  });
+  const parsed = await readDaemonJson(response);
+  if (
+    response.status === 409
+    && isObj(parsed)
+    && parsed.schema_version === DAEMON_API_SCHEMA_VERSION
+    && isObj(parsed.error)
+    && parsed.error.code === "claude_ml_context_excluded"
+    && isObj(parsed.receipt)
+  ) {
+    return {
+      refused: true,
+      status: 409,
+      error: { code: "claude_ml_context_excluded" },
+      receipt: parsed.receipt as unknown as MessageEnvelope,
+    };
+  }
+  const obj = validateDaemonJson(response, parsed, true);
+  if (!isObj(obj.message)) {
+    throw makeClientError("malformed_response", "verify_outcome", "Malformed mailbox send payload.");
+  }
+  return {
+    refused: false,
+    status: response.status,
+    data: obj as unknown as SendMessageResponse,
+  };
 }
 
 /** Dispatches a `scheduleClient` operation over the same-origin browser HTTP transport. */

@@ -1,9 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isLiveTauri } from "../../api";
-import { browserDaemonFetchJson, shouldUseBrowserDaemonTransport } from "../../browserDaemonTransport";
+import {
+  browserDaemonFetchJson,
+  browserSendMailboxMessage,
+  shouldUseBrowserDaemonTransport,
+} from "../../browserDaemonTransport";
 import { listDaemonDelegates, listDaemonThreadSummaries } from "../../daemonThreads";
 import { isObj } from "../../daemonValues";
-import { V1_CLIENT, V1_ROUTES } from "../../generated/v1-client";
+import { V1_CLIENT } from "../../generated/v1-client";
 import type {
   AckMessageResponse,
   MessageEnvelope,
@@ -51,36 +55,6 @@ export interface MailboxClient {
 
 const useBrowser = () => shouldUseBrowserDaemonTransport(isLiveTauri());
 
-async function browserSendMessage(payload: SendMessageRequest): Promise<SendMailboxOutcome> {
-  const res = await fetch(V1_ROUTES.postMessages, {
-    method: "POST",
-    credentials: "same-origin",
-    cache: "no-store",
-    redirect: "error",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json().catch(() => null);
-  if (res.status === 409 && isObj(data) && isObj(data.error) && data.error.code === "claude_ml_context_excluded") {
-    return {
-      refused: true,
-      status: 409,
-      error: { code: String(data.error.code) },
-      receipt: data.receipt as MessageEnvelope,
-    };
-  }
-  if (!res.ok || !isObj(data) || data.error) {
-    const code = isObj(data) && isObj(data.error) && typeof data.error.code === "string"
-      ? data.error.code
-      : undefined;
-    const msg = isObj(data) && isObj(data.error) && typeof data.error.message === "string"
-      ? data.error.message
-      : code || `HTTP ${res.status}`;
-    throw { code: "http_error", daemon_code: code, http_status: res.status, next_action: "check_status", message: msg };
-  }
-  return { refused: false, status: res.status, data: data as unknown as SendMessageResponse };
-}
-
 export const defaultMailboxClient: MailboxClient = {
   async listMessages(params) {
     if (useBrowser()) {
@@ -99,7 +73,7 @@ export const defaultMailboxClient: MailboxClient = {
 
   async sendMessage(payload) {
     if (useBrowser()) {
-      return browserSendMessage(payload);
+      return browserSendMailboxMessage(payload);
     }
     const raw = await invoke<Record<string, unknown>>("daemon_send_message", { payload });
     if (raw.refused === true) {

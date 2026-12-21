@@ -51,23 +51,37 @@ pub(crate) fn allowlisted_code(
             CheckStatus,
             "The daemon session service is unavailable.",
         ),
-        "invalid_context_window" => (
-            "invalid_context_window",
+        "invalid_model_provider" => (
+            "invalid_model_provider",
             Configure,
-            "The context window value is invalid.",
+            "The provider and model combination is invalid.",
         ),
-        "invalid_current_tokens" => (
-            "invalid_current_tokens",
+        "invalid_observation" => (
+            "invalid_observation",
             Configure,
-            "The current token count is invalid.",
+            "One or more lifecycle observation fields are out of range.",
+        ),
+        "invalid_cache_ttl" => (
+            "invalid_cache_ttl",
+            Configure,
+            "The cache TTL value is invalid for this provider.",
+        ),
+        "invalid_task_profile" => (
+            "invalid_task_profile",
+            Configure,
+            "The task profile value is invalid.",
         ),
         "invalid_cache_state" => (
             "invalid_cache_state",
             Configure,
             "The cache state value is invalid.",
         ),
-        "invalid_provider" => ("invalid_provider", Configure, "The provider value is invalid."),
-        "invalid_model" => ("invalid_model", Configure, "The model value is invalid."),
+        "invalid_effort" => ("invalid_effort", Configure, "The reasoning effort value is invalid."),
+        "invalid_window" => (
+            "invalid_window",
+            Configure,
+            "The effective context window value is invalid.",
+        ),
         _ => return None,
     };
     Some(known)
@@ -427,6 +441,13 @@ mod tests {
             ("409 Conflict", 409, "conflict"),
             ("404 Not Found", 404, "not_found"),
             ("413 Payload Too Large", 413, "protected_context_too_large"),
+            ("400 Bad Request", 400, "invalid_model_provider"),
+            ("400 Bad Request", 400, "invalid_observation"),
+            ("400 Bad Request", 400, "invalid_cache_ttl"),
+            ("400 Bad Request", 400, "invalid_task_profile"),
+            ("400 Bad Request", 400, "invalid_cache_state"),
+            ("400 Bad Request", 400, "invalid_effort"),
+            ("400 Bad Request", 400, "invalid_window"),
         ] {
             let body = json!({"schema_version":1,"error":{"code":code,"message":"secret /private/path"}}).to_string();
             let (port, h) = serve_once(http_reply(status_line, &body));
@@ -437,6 +458,15 @@ mod tests {
             assert_eq!(err.daemon_code, Some(code));
             let serialized = serde_json::to_string(&err).unwrap();
             assert!(!serialized.contains("/private/path") && !serialized.contains(TOKEN));
+        }
+
+        for removed in [
+            "invalid_context_window",
+            "invalid_current_tokens",
+            "invalid_provider",
+            "invalid_model",
+        ] {
+            assert!(allowlisted_code(removed).is_none(), "{removed}");
         }
 
         let (port, h) = serve_once(http_reply("403 Forbidden", r#"{"error":{"code":"unknown_policy"}}"#));

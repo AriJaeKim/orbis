@@ -10,7 +10,7 @@ import type {
 } from "../../generated/v1-threads";
 import type { ThreadHealthResponse, ThreadProfileResponse } from "../../generated/v1-work";
 import { ContextLifecyclePanel } from "./ContextLifecyclePanel";
-import { parseThreadKey, type LifecycleClient } from "./lifecycleClient";
+import { isPolicyConflictError, parseThreadKey, type LifecycleClient } from "./lifecycleClient";
 
 afterEach(() => {
   cleanup();
@@ -323,5 +323,176 @@ describe("ContextLifecyclePanel", () => {
       expected_last_message_id: "m_last_1",
       handoff_summary: "Carry forward state",
     }));
+  });
+
+  it("classifies 409 policy conflict strictly by daemon_code when present", () => {
+    expect(isPolicyConflictError({ http_status: 409, daemon_code: "invalid_effective_policy" })).toBe(true);
+    expect(isPolicyConflictError({ http_status: 409, daemon_code: "conflict" })).toBe(false);
+    expect(isPolicyConflictError({ http_status: 409, daemon_code: "restore_already_in_flight" })).toBe(false);
+    expect(isPolicyConflictError({ http_status: 409, message: "conflict" })).toBe(true);
+    expect(isPolicyConflictError(new Error("HTTP 409"))).toBe(true);
+  });
+
+  it("locks mutation controls on PATCH 409 and preserves unsaved draft across Reset -> 503 -> keyInput edit -> 200 refresh", async () => {
+    let profileCalls = 0;
+    let shouldFail503 = false;
+    const client = makeClient({
+      getProfile: vi.fn(async (k) => {
+        profileCalls++;
+        if (shouldFail503) {
+          throw { code: "http_error", http_status: 503, message: "daemon busy" };
+        }
+        return makeProfile(k);
+      }),
+      patchProfile: vi.fn(async (k, patch) => {
+        if (patch.overrides === null) {
+          shouldFail503 = true;
+          return makeProfile(k);
+        }
+        if (profileCalls === 1) {
+          throw { code: "http_error", daemon_code: "invalid_effective_policy", http_status: 409, message: "bad policy" };
+        }
+        return makeProfile(k, {
+          overrides: patch.overrides ?? {},
+          overridden_fields: patch.overrides ? Object.keys(patch.overrides) : [],
+        });
+      }),
+    });
+
+    render(<ContextLifecyclePanel client={client} />);
+    await waitFor(() => expect(screen.getByTestId("lifecycle-status").textContent).toContain("Loaded lifecycle state"));
+
+    const pctInput = document.querySelector('input[name="auto_compact_threshold_pct"]') as HTMLInputElement;
+    const saveBtn = screen.getByRole("button", { name: "Save profile" }) as HTMLButtonElement;
+    const resetBtn = screen.getByRole("button", { name: "Reset overrides" }) as HTMLButtonElement;
+    const evalBtn = screen.getByRole("button", { name: "Evaluate lifecycle" }) as HTMLButtonElement;
+    const keyInput = document.querySelector('input[name="thread_key"]') as HTMLInputElement;
+
+    fireEvent.change(pctInput, { target: { value: "72" } });
+    fireEvent.click(saveBtn);
+
+    // PATCH 409 locks mutation/evaluate controls, keeps draft, enables Reset overrides.
+    await waitFor(() =>
+      expect(screen.getByTestId("lifecycle-profile-error").textContent).toContain("409 invalid_effective_policy"),
+    );
+    expect(saveBtn.disabled).toBe(true);
+    expect(evalBtn.disabled).toBe(true);
+    expect(pctInput.disabled).toBe(true);
+    expect(pctInput.value).toBe("72");
+    expect(resetBtn.disabled).toBe(false);
+
+    // Reset overrides succeeds -> reload hits 503 -> draft still preserved.
+    fireEvent.click(resetBtn);
+    await waitFor(() => expect(screen.getByTestId("lifecycle-status").textContent).toContain("reload failed"));
+    expect(pctInput.value).toBe("72");
+    expect(saveBtn.disabled).toBe(true);
+
+    // Intervening keyInput edit and revert before 200 refresh still preserves draft.
+    fireEvent.change(keyInput, { target: { value: "orbis:other" } });
+    fireEvent.change(keyInput, { target: { value: "orbis:main-console" } });
+    shouldFail503 = false;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(saveBtn.disabled).toBe(false));
+    expect(pctInput.value).toBe("72");
+
+    // Subsequent Save profile sends preserved dirty field.
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(client.patchProfile).toHaveBeenLastCalledWith("orbis:main-console", {
+      overrides: { auto_compact_threshold_pct: 72 },
+    }));
+  });
+
+  it("does not render restorePrompt or Restored/current if keyInput changes or refreshHealth hits 409 mid-flight", async () => {
+    const sha = "sha-bm-1234567890";
+    const rt = {
+      hysteresis_armed: true,
+      token_source: "reported" as const,
+      observed_context_pct: 64,
+      prior_compactions: 1,
+      generation: 2,
+      last_bookmark_sha: sha,
+    };
+    let resolveHealth!: (v: ThreadHealthResponse) => void;
+    let healthCalls = 0;
+    const client = makeClient({
+      getProfile: vi.fn(async (k) => makeProfile(k, { runtime: rt })),
+      getBookmark: vi.fn(async (k) => makeBookmark(k, sha)),
+      getHealth: vi.fn((k) => {
+        healthCalls++;
+        if (healthCalls === 2) {
+          return new Promise<ThreadHealthResponse>((res) => { resolveHealth = res; });
+        }
+        return Promise.resolve(makeHealth(k, { runtime: rt }));
+      }),
+    });
+
+    render(<ContextLifecyclePanel client={client} />);
+    await waitFor(() => expect(screen.getByTestId("lifecycle-bookmark-info").textContent).toContain("Needs restore"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore bookmark" }));
+    await waitFor(() => expect(healthCalls).toBe(2));
+
+    // Edit keyInput mid-flight before refreshHealth completes.
+    const keyInput = document.querySelector('input[name="thread_key"]') as HTMLInputElement;
+    fireEvent.change(keyInput, { target: { value: "orbis:other-thread" } });
+    resolveHealth(makeHealth("orbis:main-console", { runtime: rt }));
+
+    await waitFor(() => expect(screen.getByTestId("lifecycle-status").textContent).toContain("Restored bookmark"));
+    expect(screen.queryByTestId("lifecycle-restore-prompt")).toBeNull();
+    expect(screen.getByTestId("lifecycle-bookmark-info").textContent).not.toContain("Restored/current");
+
+    // Now test 409 conflict during refreshHealth on restore.
+    cleanup();
+    let health2Calls = 0;
+    const conflictClient = makeClient({
+      getProfile: vi.fn(async (k) => makeProfile(k, { runtime: rt })),
+      getBookmark: vi.fn(async (k) => makeBookmark(k, sha)),
+      getHealth: vi.fn(async (k) => {
+        health2Calls++;
+        if (health2Calls === 2) {
+          throw { code: "http_error", daemon_code: "invalid_effective_policy", http_status: 409, message: "conflict" };
+        }
+        return makeHealth(k, { runtime: rt });
+      }),
+    });
+    render(<ContextLifecyclePanel client={conflictClient} />);
+    await waitFor(() => expect(screen.getByTestId("lifecycle-bookmark-info").textContent).toContain("Needs restore"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore bookmark" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("lifecycle-profile-error").textContent).toContain("409 invalid_effective_policy"),
+    );
+    expect(screen.queryByTestId("lifecycle-restore-prompt")).toBeNull();
+    expect(screen.getByTestId("lifecycle-bookmark-info").textContent).not.toContain("Restored/current");
+    expect((screen.getByRole("button", { name: "Save profile" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Reset overrides" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("refcounts busy across overlapping loads and does not let superseded Thread A overwrite Thread B status", async () => {
+    let resolveSlowA!: (v: ThreadProfileResponse) => void;
+    let resolveB!: (v: ThreadProfileResponse) => void;
+    const client = makeClient({
+      getProfile: vi.fn((k) => {
+        if (k === "orbis:thread-a") {
+          return new Promise<ThreadProfileResponse>((res) => { resolveSlowA = res; });
+        }
+        return new Promise<ThreadProfileResponse>((res) => { resolveB = res; });
+      }),
+    });
+
+    const { rerender } = render(<ContextLifecyclePanel client={client} activeThreadId="thread-a" />);
+    const refreshBtn = screen.getByRole("button", { name: "Refresh" }) as HTMLButtonElement;
+    expect(refreshBtn.disabled).toBe(true);
+
+    rerender(<ContextLifecyclePanel client={client} activeThreadId="thread-b" />);
+    resolveSlowA(makeProfile("orbis:thread-a"));
+    await new Promise((r) => setTimeout(r, 20));
+    // Thread B is still in flight so busy stays true and Thread A does not overwrite status.
+    expect(refreshBtn.disabled).toBe(true);
+    expect(screen.getByTestId("lifecycle-status").textContent).not.toContain("Superseded");
+
+    resolveB(makeProfile("orbis:thread-b"));
+    await waitFor(() => expect(screen.getByTestId("lifecycle-status").textContent).toContain("Loaded lifecycle state for orbis:thread-b"));
+    expect(refreshBtn.disabled).toBe(false);
   });
 });

@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AckMessageResponse, MessageEnvelope, PollMessagesResponse } from "../../generated/v1-mailbox";
 import type { ThreadProfileResponse } from "../../generated/v1-work";
+import { WorkbenchChatContext } from "../live-chat/WorkbenchChatContext";
 import { ThreadMailboxPanel, WITHHELD_PAYLOAD_TEXT } from "./ThreadMailboxPanel";
 import type { MailboxClient, MailboxDirectorySources } from "./mailboxClient";
 import { isClaudeText, verifiedBinding } from "./mailboxIsolation";
@@ -247,5 +248,249 @@ describe("ThreadMailboxPanel", () => {
       expect(screen.getByTestId("mailbox-refusal-notice").textContent).toContain("claude_ml_context_excluded"),
     );
     expect(screen.getByTestId("mailbox-refusal-notice").textContent).toContain("rcpt_409");
+  });
+
+  it("withholds ML-tainted payloads immediately and invalidates in-flight directory on same-thread rebinding to Claude", async () => {
+    let resolveFirstDir!: (val: MailboxDirectorySources) => void;
+    const firstDir = new Promise<MailboxDirectorySources>((res) => { resolveFirstDir = res; });
+    let dirCalls = 0;
+    const client = makeClient({
+      loadDirectorySources: vi.fn(() => {
+        dirCalls++;
+        if (dirCalls === 2) return firstDir;
+        return Promise.resolve(makeDir());
+      }),
+    });
+
+    const baseThread = {
+      id: "main-console",
+      title: "Main",
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      messages: [],
+    };
+    const { rerender } = render(
+      <WorkbenchChatContext.Provider value={{ thread: baseThread, live: true }}>
+        <ThreadMailboxPanel client={client} />
+      </WorkbenchChatContext.Provider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("msg-payload-msg_1").textContent).toContain("Sensitive ML payload"));
+
+    // Start a refresh (dirCalls === 2 stays in-flight under codex), then rebind SAME thread ID to Claude.
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(dirCalls).toBe(2));
+
+    rerender(
+      <WorkbenchChatContext.Provider
+        value={{ thread: { ...baseThread, provider: "claude", model: "claude-opus-5-5" }, live: true }}
+      >
+        <ThreadMailboxPanel client={client} />
+      </WorkbenchChatContext.Provider>,
+    );
+
+    // Payload is immediately withheld even before revalidation finishes, and stale in-flight dir cannot un-withhold it.
+    expect(screen.getByTestId("msg-payload-msg_1").textContent).toBe(WITHHELD_PAYLOAD_TEXT);
+    resolveFirstDir(makeDir());
+
+    await waitFor(() => expect(dirCalls).toBeGreaterThanOrEqual(3));
+    expect(screen.getByTestId("msg-payload-msg_1").textContent).toBe(WITHHELD_PAYLOAD_TEXT);
+  });
+
+  it("silently discards stale Thread A listMessages resolve/reject and loadDirectory after Thread B loads", async () => {
+    let resolveSlowPage!: (val: PollMessagesResponse) => void;
+    let rejectSlowPage!: (err: unknown) => void;
+    let listCalls = 0;
+    const dirWithTwoSafe = makeDir({
+      threadsRes: {
+        has_more: false,
+        next_cursor: null,
+        threads: [
+          { id: "main-console", title: "Main", provider: "codex", model: "gpt-6.3-astra" },
+          { id: "astra-b", title: "Astra B", provider: "codex", model: "gpt-6.3-astra" },
+        ],
+      },
+    });
+    const client = makeClient({
+      loadDirectorySources: vi.fn(async () => dirWithTwoSafe),
+      listMessages: vi.fn(() => {
+        listCalls++;
+        if (listCalls === 1) {
+          return new Promise<PollMessagesResponse>((res) => { resolveSlowPage = res; });
+        }
+        return Promise.resolve({
+          schema_version: 1,
+          messages: [makeMsg({ id: "msg_b", seq: 10, subject: "Thread B", body: "Fresh B payload" })],
+          latest_sequence: 10,
+          discarded_through: 0,
+          next_since: 10,
+          has_more: false,
+        });
+      }),
+    });
+
+    const { rerender } = render(<ThreadMailboxPanel client={client} activeThreadId="main-console" />);
+    await waitFor(() => expect(listCalls).toBe(1));
+
+    // Switch to Thread B and wait for Thread B to finish loading.
+    rerender(<ThreadMailboxPanel client={client} activeThreadId="astra-b" />);
+    await waitFor(() => expect(screen.getByTestId("msg-payload-msg_b").textContent).toContain("Fresh B payload"));
+    const statusBefore = screen.getByTestId("mailbox-status").textContent;
+    const summaryBefore = screen.getByTestId("mailbox-summary").textContent;
+
+    // Stale Thread A page resolves late -> must not wipe Thread B or overwrite status/summary.
+    resolveSlowPage({
+      schema_version: 1,
+      messages: [makeMsg({ id: "msg_a", seq: 1, body: "Stale A" })],
+      latest_sequence: 1,
+      discarded_through: 0,
+      next_since: 1,
+      has_more: false,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByTestId("msg-payload-msg_b").textContent).toContain("Fresh B payload");
+    expect(screen.getByTestId("mailbox-status").textContent).toBe(statusBefore);
+    expect(screen.getByTestId("mailbox-summary").textContent).toBe(summaryBefore);
+
+    // Repeat with slow Thread A rejecting after Thread B loads.
+    cleanup();
+    let listCalls2 = 0;
+    const client2 = makeClient({
+      loadDirectorySources: vi.fn(async () => dirWithTwoSafe),
+      listMessages: vi.fn(() => {
+        listCalls2++;
+        if (listCalls2 === 1) {
+          return new Promise<PollMessagesResponse>((_, rej) => { rejectSlowPage = rej; });
+        }
+        return Promise.resolve({
+          schema_version: 1,
+          messages: [makeMsg({ id: "msg_b2", seq: 11, body: "Safe B2 payload" })],
+          latest_sequence: 11,
+          discarded_through: 0,
+          next_since: 11,
+          has_more: false,
+        });
+      }),
+    });
+    const view2 = render(<ThreadMailboxPanel client={client2} activeThreadId="main-console" />);
+    await waitFor(() => expect(listCalls2).toBe(1));
+    view2.rerender(<ThreadMailboxPanel client={client2} activeThreadId="astra-b" />);
+    await waitFor(() => expect(screen.getByTestId("msg-payload-msg_b2").textContent).toContain("Safe B2 payload"));
+
+    rejectSlowPage(new Error("Thread A 503 failure"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByTestId("msg-payload-msg_b2").textContent).toContain("Safe B2 payload");
+    expect(screen.getByTestId("mailbox-status").textContent).toContain("1 messages loaded");
+    expect(screen.getByTestId("mailbox-summary").textContent).toContain("Read through seq 11");
+
+    // Slow Thread A loadDirectory resolving AFTER Thread B verified must not reset directoryVerified.
+    cleanup();
+    let resolveSlowDir!: (val: MailboxDirectorySources) => void;
+    let dirCalls3 = 0;
+    const client3 = makeClient({
+      loadDirectorySources: vi.fn(() => {
+        dirCalls3++;
+        if (dirCalls3 === 1) {
+          return new Promise<MailboxDirectorySources>((res) => { resolveSlowDir = res; });
+        }
+        return Promise.resolve(dirWithTwoSafe);
+      }),
+      listMessages: vi.fn(async () => ({
+        schema_version: 1,
+        messages: [makeMsg({ id: "msg_b3", seq: 12, body: "Verified B3 payload" })],
+        latest_sequence: 12,
+        discarded_through: 0,
+        next_since: 12,
+        has_more: false,
+      })),
+    });
+    const view3 = render(<ThreadMailboxPanel client={client3} activeThreadId="main-console" />);
+    await waitFor(() => expect(dirCalls3).toBe(1));
+    view3.rerender(<ThreadMailboxPanel client={client3} activeThreadId="astra-b" />);
+    await waitFor(() => expect(screen.getByTestId("msg-payload-msg_b3").textContent).toContain("Verified B3 payload"));
+
+    resolveSlowDir(dirWithTwoSafe);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByTestId("msg-payload-msg_b3").textContent).toContain("Verified B3 payload");
+  });
+
+  it("reuses dedupe_key across failed retries and rotates after delivery, refusal, or draft edit", async () => {
+    const sentDedupeKeys: Array<string | null | undefined> = [];
+    let attempt = 0;
+    const client = makeClient({
+      sendMessage: vi.fn(async (req) => {
+        attempt++;
+        sentDedupeKeys.push(req.dedupe_key);
+        if (attempt === 1) throw new Error("transient timeout");
+        if (attempt === 2) {
+          return {
+            refused: false as const,
+            status: 201,
+            data: {
+              schema_version: 1,
+              deduplicated: false,
+              message: makeMsg({ id: "msg_ok_1", seq: 2, to: req.to, subject: req.subject, body: req.body }),
+            },
+          };
+        }
+        if (attempt === 3) throw new Error("transient timeout 2");
+        if (attempt === 4) {
+          return {
+            refused: true as const,
+            status: 409 as const,
+            error: { code: "claude_ml_context_excluded" },
+            receipt: makeMsg({ id: "rcpt_dedupe", state: "refused", refusal_reason: "claude_ml_context_excluded" }),
+          };
+        }
+        return {
+          refused: false as const,
+          status: 201,
+          data: {
+            schema_version: 1,
+            deduplicated: false,
+            message: makeMsg({ id: "msg_ok_2", seq: 3, to: req.to, subject: req.subject, body: req.body }),
+          },
+        };
+      }),
+    });
+
+    render(<ThreadMailboxPanel client={client} activeThreadId="main-console" />);
+    await waitFor(() => expect(screen.getByTestId("msg-payload-msg_1")).toBeTruthy());
+
+    const select = document.querySelector('select[name="recipient_select"]') as HTMLSelectElement;
+    const subjectInput = document.querySelector('input[name="subject"]') as HTMLInputElement;
+    const bodyInput = document.querySelector('textarea[name="body"]') as HTMLTextAreaElement;
+    const sendBtn = screen.getByRole("button", { name: "Send message" });
+
+    // Attempt 1 fails, Attempt 2 retries unchanged draft -> exact same dedupe_key.
+    fireEvent.change(select, { target: { value: "t3:t3-neon" } });
+    fireEvent.change(subjectInput, { target: { value: "Retry subject" } });
+    fireEvent.change(bodyInput, { target: { value: "Retry body" } });
+    fireEvent.click(sendBtn);
+    await waitFor(() => expect(sentDedupeKeys).toHaveLength(1));
+    fireEvent.click(sendBtn);
+    await waitFor(() => expect(sentDedupeKeys).toHaveLength(2));
+    expect(typeof sentDedupeKeys[0]).toBe("string");
+    expect(sentDedupeKeys[0]).toBeTruthy();
+    expect(sentDedupeKeys[1]).toBe(sentDedupeKeys[0]);
+
+    // After confirmed delivery, a new submission rotates dedupe_key.
+    fireEvent.change(subjectInput, { target: { value: "Retry subject" } });
+    fireEvent.change(bodyInput, { target: { value: "Retry body" } });
+    fireEvent.click(sendBtn);
+    await waitFor(() => expect(sentDedupeKeys).toHaveLength(3));
+    expect(sentDedupeKeys[2]).not.toBe(sentDedupeKeys[1]);
+
+    // Attempt 3 failed -> editing body rotates dedupe_key before Attempt 4 (409 refusal).
+    fireEvent.change(bodyInput, { target: { value: "Updated body" } });
+    fireEvent.click(sendBtn);
+    await waitFor(() => expect(sentDedupeKeys).toHaveLength(4));
+    expect(sentDedupeKeys[3]).not.toBe(sentDedupeKeys[2]);
+
+    // After confirmed 409 refusal receipt, retrying rotates dedupe_key on Attempt 5.
+    fireEvent.click(sendBtn);
+    await waitFor(() => expect(sentDedupeKeys).toHaveLength(5));
+    expect(sentDedupeKeys[4]).not.toBe(sentDedupeKeys[3]);
   });
 });

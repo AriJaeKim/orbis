@@ -49,6 +49,11 @@ pub(crate) fn allowlisted_code(
             CheckStatus,
             "That mailbox message was not found.",
         ),
+        "message_refused" => (
+            "message_refused",
+            Configure,
+            "Refused mailbox messages cannot be acknowledged.",
+        ),
         "send_forbidden" => (
             "send_forbidden",
             Configure,
@@ -408,6 +413,7 @@ mod tests {
             ("413 Payload Too Large", 413, "payload_too_large"),
             ("403 Forbidden", 403, "send_forbidden"),
             ("429 Too Many Requests", 429, "bot_loop_blocked"),
+            ("409 Conflict", 409, "message_refused"),
         ] {
             let body = json!({"schema_version":1,"error":{"code":code,"message":"private"}}).to_string();
             let (port, h) = serve_once(http_reply(status_line, &body));

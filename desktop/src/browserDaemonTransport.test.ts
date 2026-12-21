@@ -24,6 +24,7 @@ import {
   browserListSchedules,
   browserListThreads,
   browserPatchSchedule,
+  browserSendMailboxMessage,
   browserSendWebPrompt,
   browserTranscribeAudio,
   browserUploadAttachment,
@@ -433,5 +434,99 @@ describe("browserDaemonTransport", () => {
       });
     }
     expect(connectionOutcome(settled[0], Date.now())).toEqual({ ok: false, kind: "blocked" });
+  });
+
+  it("routes browserSendMailboxMessage through authenticatedRequest with 401 refresh, 409 receipt validation, and error scrubbing", async () => {
+    const req = {
+      to: "orbis:main-console",
+      kind: "note" as const,
+      urgency: "queue" as const,
+      subject: "Hi",
+      body: "Body",
+      dedupe_key: "mb-1",
+    };
+
+    // 401 -> GET / cookie refresh -> 201 Created
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ error: { code: "unauthorized" } }, 401))
+      .mockResolvedValueOnce(new Response("<html>ok</html>", { status: 200 }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          schema_version: 1,
+          deduplicated: false,
+          message: { id: "msg_1", seq: 1, from: "orbis:main-console", to: "orbis:main-console", kind: "note", state: "delivered", subject: "Hi", body: "Body", ts: timestamp },
+        }, 201),
+      );
+    const ok = await browserSendMailboxMessage(req);
+    expect(ok.refused).toBe(false);
+    expect(ok.status).toBe(201);
+    expect(fetchMock.mock.calls.map(([u, init]) => [u, init?.method, init?.credentials])).toEqual([
+      [V1_ROUTES.postMessages, "POST", "same-origin"],
+      [ROUTE_COOKIE_REFRESH, "GET", "same-origin"],
+      [V1_ROUTES.postMessages, "POST", "same-origin"],
+    ]);
+
+    // Valid 409 claude_ml_context_excluded returns scrubbed receipt (omits raw upstream error.message).
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        schema_version: 1,
+        error: { code: "claude_ml_context_excluded", message: "raw /secret/path" },
+        receipt: { id: "rcpt_1", seq: 2, state: "refused", refusal_reason: "claude_ml_context_excluded" },
+      }, 409),
+    );
+    const refused = await browserSendMailboxMessage(req);
+    expect(refused).toMatchObject({
+      refused: true,
+      status: 409,
+      error: { code: "claude_ml_context_excluded" },
+      receipt: { id: "rcpt_1", state: "refused" },
+    });
+    expect(refused.refused).toBe(true);
+    if (refused.refused) {
+      expect("message" in refused.error).toBe(false);
+    }
+
+    // 409 with invalid schema_version or missing receipt fails closed with scrubbed error.
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        schema_version: 2,
+        error: { code: "claude_ml_context_excluded", message: "raw /secret/path" },
+        receipt: { id: "rcpt_bad" },
+      }, 409),
+    );
+    await expect(browserSendMailboxMessage(req)).rejects.toMatchObject({
+      code: "http_error",
+      daemon_code: "claude_ml_context_excluded",
+      http_status: 409,
+      message: "The Fleet Watch daemon reported HTTP 409.",
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        schema_version: 1,
+        error: { code: "claude_ml_context_excluded", message: "raw /secret/path" },
+        receipt: null,
+      }, 409),
+    );
+    await expect(browserSendMailboxMessage(req)).rejects.toMatchObject({
+      code: "http_error",
+      daemon_code: "claude_ml_context_excluded",
+      http_status: 409,
+      message: "The Fleet Watch daemon reported HTTP 409.",
+    });
+
+    // Non-409 daemon error scrubs raw upstream error.message while preserving daemon_code and http_status.
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        schema_version: 1,
+        error: { code: "send_forbidden", message: "internal secret detail" },
+      }, 403),
+    );
+    await expect(browserSendMailboxMessage(req)).rejects.toMatchObject({
+      code: "http_error",
+      daemon_code: "send_forbidden",
+      http_status: 403,
+      message: "The Fleet Watch daemon reported HTTP 403.",
+    });
   });
 });

@@ -115,9 +115,10 @@ export function formatLifecycleError(err: unknown): string {
 
 export function isPolicyConflictError(err: unknown): boolean {
   const code = errorDaemonCode(err);
+  if (code !== null) return code === "invalid_effective_policy";
   const status = errorHttpStatus(err);
   const msg = formatLifecycleError(err);
-  return code === "invalid_effective_policy" || status === 409 || /\b409\b/.test(msg) || msg.includes("invalid_effective_policy");
+  return status === 409 || /\b409\b/.test(msg) || msg.includes("invalid_effective_policy");
 }
 
 export function isRestoreInFlightError(err: unknown): boolean {
