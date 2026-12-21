@@ -358,7 +358,11 @@ fn outbound_tools_are_sanitized_and_tool_call_args_round_trip() {
         "paging": "{\"page_size\": 25}",
         "include_archived": "true"
     });
-    let normalized = normalize_tool_call_arguments(&req.tools, "query_records", &model_args);
+    // The daemon only sends schemas; the MCP server is what coerces live tool calls.
+    let normalized = fw_core::arg_coercion::coerce_tool_args(
+        &req.tools[0]["function"]["parameters"],
+        &model_args,
+    );
     assert_eq!(normalized["filter.tag"], json!("urgent"));
     assert_eq!(normalized["paging"]["page.size"], json!(25));
     assert_eq!(normalized["include_archived"], json!(true));

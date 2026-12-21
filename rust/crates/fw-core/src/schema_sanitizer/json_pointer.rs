@@ -55,6 +55,14 @@ pub(crate) fn canonical_local_ref_pointer(schema: &Value) -> Option<String> {
     Some(pointer)
 }
 
+/// Borrow the object a local `$ref` on `schema` points at (one hop).
+pub(crate) fn local_ref_target<'a>(schema: &Value, root_schema: &'a Value) -> Option<&'a Value> {
+    let pointer = canonical_local_ref_pointer(schema)?;
+    lookup_json_pointer(root_schema, &pointer)
+        .ok()
+        .filter(|target| target.is_object())
+}
+
 fn resolve_ref_inner(
     schema: &Value,
     root_schema: &Value,
@@ -110,14 +118,25 @@ fn resolve_ref_inner(
     }
     let mut combined = resolved_obj.clone();
     for (k, v) in obj {
-        if k != "$ref" {
-            combined.entry(k.clone()).or_insert_with(|| v.clone());
+        if k == "$ref" {
+            continue;
         }
+        // Sibling `properties` add to the target's; the target wins on a shared name.
+        if k == "properties"
+            && let Some(siblings) = v.as_object()
+            && let Some(Value::Object(merged)) = combined.get_mut(k)
+        {
+            for (name, sub) in siblings {
+                merged.entry(name.clone()).or_insert_with(|| sub.clone());
+            }
+            continue;
+        }
+        combined.entry(k.clone()).or_insert_with(|| v.clone());
     }
     Ok(Value::Object(combined))
 }
 
-fn percent_decode(input: &str) -> Option<String> {
+pub(super) fn percent_decode(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -147,7 +166,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn unescape_pointer_token(raw: &str) -> Result<String, SchemaRefError> {
+pub(super) fn unescape_pointer_token(raw: &str) -> Result<String, SchemaRefError> {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars();
     while let Some(ch) = chars.next() {

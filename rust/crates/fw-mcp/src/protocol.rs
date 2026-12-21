@@ -393,6 +393,17 @@ impl McpServer {
                     raw_descriptor.as_ref().and_then(|tool| tool.get("inputSchema"))
                 {
                     args_map = coerce_tool_args_map(raw_schema, &args_map);
+                    // Coercion parses JSON-encoded strings, so escaped NULs only appear now.
+                    if args_map
+                        .iter()
+                        .any(|(key, value)| key.contains('\0') || contains_nul(value))
+                    {
+                        return Some(jsonrpc_error(
+                            id_val,
+                            ERR_INVALID_PARAMS,
+                            "params hold NUL or text that is not valid UTF-8",
+                        ));
+                    }
                 }
                 let opts = &self.config.compact;
                 if opts.compact_default {

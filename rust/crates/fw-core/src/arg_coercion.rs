@@ -9,20 +9,19 @@
 
 #![forbid(unsafe_code)]
 
+mod number;
+
 use crate::json::{Limits, parse_strict};
 use crate::schema_sanitizer::{
-    MAX_SCHEMA_DEPTH, MAX_SCHEMA_VISITS, canonical_local_ref_pointer, resolve_local_schema_ref,
-    unrename_tool_args_map, unrename_tool_args_with_root,
+    MAX_SCHEMA_DEPTH, ScopeCache, local_ref_target, resolve_local_schema_ref, schema_id,
 };
-use serde_json::{Map, Number, Value};
-use std::collections::HashSet;
+use number::coerce_number;
+use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// Maximum UTF-8 byte length of a single stringified JSON argument eligible for parsing.
 pub const MAX_COERCED_JSON_STRING_BYTES: usize = 256 * 1024;
-/// Maximum exponent magnitude accepted during exact decimal integer parsing.
-const MAX_EXACT_INT_EXP: u64 = 1_000;
-/// Maximum decimal digits in `u64::MAX` (`18_446_744_073_709_551_615`).
-const MAX_U64_DECIMAL_DIGITS: usize = 20;
 
 /// Policy knobs for schema-guided argument coercion.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -74,88 +73,267 @@ pub fn coerce_tool_args_map_with_options(
     if args.is_empty() {
         return args.clone();
     }
-    let resolved_root = resolve_local_schema_ref(params_schema, params_schema);
-    let Some(properties) = resolved_root.get("properties").and_then(Value::as_object) else {
-        return args.clone();
-    };
-
-    let mut out = unrename_tool_args_map(params_schema, args);
-    let keys: Vec<String> = out.keys().cloned().collect();
-    for key in keys {
-        let Some(raw_prop_schema) = properties.get(&key) else {
-            continue;
-        };
-        if !raw_prop_schema.is_object() {
+    let mut coercer = Coercer::new(params_schema);
+    let mut out = coercer.cache.unrename_object(&[params_schema], args, 0);
+    // Merged across `$ref`, combinators and conditionals, so no root `properties` is needed.
+    let scope = coercer.cache.scope(&[params_schema]);
+    for (key, slot) in &mut out {
+        let candidates = object_schemas(scope.property(key));
+        if candidates.is_empty() {
             continue;
         }
-        let prop_schema = resolve_local_schema_ref(raw_prop_schema, params_schema);
-        let expected = extract_expected_type(&prop_schema, params_schema);
-        let Some(value) = out.get(&key).cloned() else {
-            continue;
-        };
-
-        if matches!(&expected, Some(ExpectedType::Single(t)) if t == "array")
-            && !value.is_null()
-            && !value.is_array()
-        {
-            if let Some(s) = value.as_str() {
-                if let Some(coerced) =
-                    coerce_string_value(s, expected.as_ref(), &prop_schema, params_schema)
-                {
-                    let normalized = if coerced.is_array() || coerced.is_object() {
-                        let unrenamed =
-                            unrename_tool_args_with_root(&prop_schema, params_schema, &coerced);
-                        normalize_json_strings_for_schema(&unrenamed, &prop_schema, params_schema, 0)
-                    } else {
-                        coerced
-                    };
-                    out.insert(key, normalized);
-                    continue;
-                }
-                if options.wrap_bare_array_scalar {
-                    out.insert(key, Value::Array(vec![value]));
-                }
-                continue;
-            }
-            if options.wrap_bare_array_scalar {
-                out.insert(key, Value::Array(vec![value]));
-            }
-            continue;
+        if let Some(next) = coercer.coerce_property(&candidates, slot, options) {
+            *slot = next;
         }
+    }
+    out
+}
 
+fn object_schemas<'a>(schemas: &[&'a Value]) -> Vec<&'a Value> {
+    schemas.iter().copied().filter(|s| s.is_object()).collect()
+}
+
+/// What one declared schema says about a value.
+struct Expectation {
+    expected: Option<ExpectedType>,
+    allows_null: bool,
+    accepts_string: bool,
+}
+
+/// Per-call memo over one [`ScopeCache`], which holds the shared visit budget.
+struct Coercer<'a> {
+    cache: ScopeCache<'a>,
+    kinds: HashMap<(usize, &'static str), bool>,
+    expectations: HashMap<usize, Rc<Expectation>>,
+}
+
+impl<'a> Coercer<'a> {
+    fn new(root: &'a Value) -> Self {
+        Self {
+            cache: ScopeCache::new(root),
+            kinds: HashMap::new(),
+            expectations: HashMap::new(),
+        }
+    }
+
+    fn accepts(&mut self, schema: &'a Value, kind: &'static str) -> bool {
+        let key = (schema_id(schema), kind);
+        if let Some(&known) = self.kinds.get(&key) {
+            return known;
+        }
+        let found = self.accepts_inner(schema, kind, 0, &mut HashSet::new());
+        self.kinds.insert(key, found);
+        found
+    }
+
+    fn accepts_inner(
+        &mut self,
+        schema: &'a Value,
+        kind: &str,
+        depth: usize,
+        seen_refs: &mut HashSet<usize>,
+    ) -> bool {
+        let Some(obj) = schema.as_object() else {
+            return false;
+        };
+        if depth >= MAX_SCHEMA_DEPTH || !self.cache.charge() {
+            return false;
+        }
+        let typed = obj.get("type").is_some_and(|t| {
+            t.as_str() == Some(kind)
+                || t.as_array()
+                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(kind)))
+        });
+        // A literal string value (such as `const: "null"`) is a legal string.
+        let literal = kind == "string"
+            && (obj.get("const").is_some_and(Value::is_string)
+                || obj
+                    .get("enum")
+                    .and_then(Value::as_array)
+                    .is_some_and(|vals| vals.iter().any(Value::is_string)));
+        if typed || literal {
+            return true;
+        }
+        for union_key in ["anyOf", "oneOf", "allOf"] {
+            if let Some(branches) = obj.get(union_key).and_then(Value::as_array) {
+                for branch in branches {
+                    if self.accepts_inner(branch, kind, depth + 1, seen_refs) {
+                        return true;
+                    }
+                }
+            }
+        }
+        match local_ref_target(schema, self.cache.root()) {
+            Some(target) if seen_refs.insert(schema_id(target)) => {
+                self.accepts_inner(target, kind, depth + 1, seen_refs)
+            }
+            _ => false,
+        }
+    }
+
+    fn expectation(&mut self, schema: &'a Value) -> Rc<Expectation> {
+        if let Some(known) = self.expectations.get(&schema_id(schema)) {
+            return Rc::clone(known);
+        }
+        let root = self.cache.root();
+        let resolved = resolve_local_schema_ref(schema, root);
+        let nullable = resolved.get("nullable").and_then(Value::as_bool) == Some(true);
+        let expectation = Rc::new(Expectation {
+            expected: extract_expected_type(&resolved, root),
+            allows_null: nullable || self.accepts(schema, "null"),
+            accepts_string: self.accepts(schema, "string"),
+        });
+        self.expectations
+            .insert(schema_id(schema), Rc::clone(&expectation));
+        expectation
+    }
+
+    /// Combine every declaration of one property (root combinators can repeat it).
+    fn merged_expectation(&mut self, candidates: &[&'a Value]) -> Expectation {
+        let mut kinds: Vec<String> = Vec::new();
+        let mut allows_null = false;
+        let mut accepts_string = false;
+        for schema in candidates {
+            let one = self.expectation(schema);
+            allows_null |= one.allows_null;
+            accepts_string |= one.accepts_string;
+            let declared = match &one.expected {
+                Some(ExpectedType::Single(kind)) => std::slice::from_ref(kind),
+                Some(ExpectedType::Union(list)) => list.as_slice(),
+                None => &[],
+            };
+            for kind in declared {
+                if !kinds.contains(kind) {
+                    kinds.push(kind.clone());
+                }
+            }
+        }
+        // When declarations disagree and one takes a string, the string stays.
+        if candidates.len() > 1 && accepts_string {
+            kinds.clear();
+        }
+        let expected = match kinds.len() {
+            0 => None,
+            1 => kinds.pop().map(ExpectedType::Single),
+            _ => Some(ExpectedType::Union(kinds)),
+        };
+        Expectation {
+            expected,
+            allows_null,
+            accepts_string,
+        }
+    }
+
+    /// `None` leaves the value unchanged.
+    fn coerce_property(
+        &mut self,
+        candidates: &[&'a Value],
+        value: &Value,
+        options: CoerceOptions,
+    ) -> Option<Value> {
+        let want = self.merged_expectation(candidates);
+        // A truncated schema walk proves nothing, so leave the value alone.
+        if self.cache.exhausted() {
+            return None;
+        }
+        let expects_array = matches!(&want.expected, Some(ExpectedType::Single(t)) if t == "array");
+        if expects_array && !value.is_null() && !value.is_array() {
+            if let Some(coerced) = value.as_str().and_then(|s| coerce_string_value(s, &want)) {
+                return Some(self.finish(candidates, coerced));
+            }
+            return options
+                .wrap_bare_array_scalar
+                .then(|| Value::Array(vec![value.clone()]));
+        }
         if let Some(s) = value.as_str() {
-            if expected.is_none() && !schema_allows_null(&prop_schema, params_schema) {
-                continue;
-            }
-            if let Some(coerced) =
-                coerce_string_value(s, expected.as_ref(), &prop_schema, params_schema)
-            {
-                let normalized = if coerced.is_array() || coerced.is_object() {
-                    let unrenamed =
-                        unrename_tool_args_with_root(&prop_schema, params_schema, &coerced);
-                    normalize_json_strings_for_schema(&unrenamed, &prop_schema, params_schema, 0)
-                } else {
-                    coerced
-                };
-                out.insert(key, normalized);
-            }
-            continue;
+            let coerced = coerce_string_value(s, &want)?;
+            return Some(self.finish(candidates, coerced));
         }
-
-        let is_matching_container = match (&expected, &value) {
-            (Some(ExpectedType::Single(t)), Value::Array(_)) if t == "array" => true,
-            (Some(ExpectedType::Single(t)), Value::Object(_)) if t == "object" => true,
+        let is_matching_container = match (&want.expected, value) {
+            (Some(ExpectedType::Single(t)), Value::Array(_)) => t == "array",
+            (Some(ExpectedType::Single(t)), Value::Object(_)) => t == "object",
             (Some(ExpectedType::Union(ts)), Value::Array(_)) => ts.iter().any(|t| t == "array"),
             (Some(ExpectedType::Union(ts)), Value::Object(_)) => ts.iter().any(|t| t == "object"),
             _ => false,
         };
-        if is_matching_container {
-            let normalized =
-                normalize_json_strings_for_schema(&value, &prop_schema, params_schema, 0);
-            out.insert(key, normalized);
+        is_matching_container.then(|| self.normalize(candidates, value.clone(), 0))
+    }
+
+    fn finish(&mut self, candidates: &[&'a Value], coerced: Value) -> Value {
+        if !(coerced.is_array() || coerced.is_object()) {
+            return coerced;
+        }
+        let unrenamed = self.cache.unrename(candidates, &coerced, 0);
+        self.normalize(candidates, unrenamed, 0)
+    }
+
+    /// Parse nested JSON-encoded containers where the schema expects a container and
+    /// not a string. Instance size is bounded by the caller, so it costs no budget.
+    fn normalize(&mut self, candidates: &[&'a Value], value: Value, depth: usize) -> Value {
+        if depth >= MAX_SCHEMA_DEPTH || candidates.is_empty() {
+            return value;
+        }
+        let current = match value {
+            Value::String(s) => match self.parse_nested(candidates, &s, depth) {
+                Some(parsed) => parsed,
+                None => return Value::String(s),
+            },
+            other => other,
+        };
+        match current {
+            Value::Array(items) => {
+                let scope = self.cache.scope(candidates);
+                Value::Array(
+                    items
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, item)| {
+                            let element = object_schemas(scope.element(index));
+                            self.normalize(&element, item, depth + 1)
+                        })
+                        .collect(),
+                )
+            }
+            Value::Object(map) => {
+                let scope = self.cache.scope(candidates);
+                Value::Object(
+                    map.into_iter()
+                        .map(|(key, item)| {
+                            let declared = object_schemas(scope.property(&key));
+                            let next = self.normalize(&declared, item, depth + 1);
+                            (key, next)
+                        })
+                        .collect(),
+                )
+            }
+            other => other,
         }
     }
-    out
+
+    fn parse_nested(
+        &mut self,
+        candidates: &[&'a Value],
+        text: &str,
+        depth: usize,
+    ) -> Option<Value> {
+        let trimmed = text.trim();
+        let (mut array, mut object, mut string) = (false, false, false);
+        for schema in candidates {
+            array |= self.accepts(schema, "array");
+            object |= self.accepts(schema, "object");
+            string |= self.accepts(schema, "string");
+        }
+        let looks_right =
+            (array && trimmed.starts_with('[')) || (object && trimmed.starts_with('{'));
+        if string || !looks_right || self.cache.exhausted() {
+            return None;
+        }
+        let parsed = parse_strict_json_string(trimmed)?;
+        if !((parsed.is_array() && array) || (parsed.is_object() && object)) {
+            return None;
+        }
+        Some(self.cache.unrename(candidates, &parsed, depth))
+    }
 }
 
 fn extract_expected_type(schema: &Value, root_schema: &Value) -> Option<ExpectedType> {
@@ -210,175 +388,11 @@ fn union_branch_types(schema: &Value, root_schema: &Value) -> Option<ExpectedTyp
     None
 }
 
-fn schema_allows_null(schema: &Value, root_schema: &Value) -> bool {
-    if schema
-        .as_object()
-        .and_then(|obj| obj.get("nullable"))
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        return true;
-    }
-    schema_accepts_kind(schema, "null", root_schema)
-}
-
-fn schema_accepts_kind(schema: &Value, kind: &str, root_schema: &Value) -> bool {
-    let mut visits = 0usize;
-    let mut visited_refs = HashSet::new();
-    schema_accepts_kind_inner(schema, kind, root_schema, 0, &mut visits, &mut visited_refs)
-}
-
-fn schema_accepts_kind_inner(
-    schema: &Value,
-    kind: &str,
-    root_schema: &Value,
-    depth: usize,
-    visits: &mut usize,
-    visited_refs: &mut HashSet<String>,
-) -> bool {
-    if depth >= MAX_SCHEMA_DEPTH || *visits >= MAX_SCHEMA_VISITS || !schema.is_object() {
-        return false;
-    }
-    *visits += 1;
-
-    if let Some(ptr) = canonical_local_ref_pointer(schema)
-        && !visited_refs.insert(ptr)
-    {
-        return false;
-    }
-
-    let resolved = resolve_local_schema_ref(schema, root_schema);
-    if let Some(t) = resolved.get("type") {
-        if t.as_str() == Some(kind) {
-            return true;
-        }
-        if t.as_array()
-            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(kind)))
-        {
-            return true;
-        }
-    }
-    ["anyOf", "oneOf", "allOf"].iter().any(|union_key| {
-        resolved
-            .get(*union_key)
-            .and_then(Value::as_array)
-            .is_some_and(|branches| {
-                branches.iter().any(|branch| {
-                    schema_accepts_kind_inner(
-                        branch,
-                        kind,
-                        root_schema,
-                        depth + 1,
-                        visits,
-                        visited_refs,
-                    )
-                })
-            })
-    })
-}
-
-fn normalize_json_strings_for_schema(
-    value: &Value,
-    schema: &Value,
-    root_schema: &Value,
-    depth: usize,
-) -> Value {
-    let mut visits = 0usize;
-    normalize_json_strings_inner(value, schema, root_schema, depth, &mut visits)
-}
-
-fn normalize_json_strings_inner(
-    value: &Value,
-    schema: &Value,
-    root_schema: &Value,
-    depth: usize,
-    visits: &mut usize,
-) -> Value {
-    if depth >= MAX_SCHEMA_DEPTH || *visits >= MAX_SCHEMA_VISITS || !schema.is_object() {
-        return value.clone();
-    }
-    *visits += 1;
-    let resolved = resolve_local_schema_ref(schema, root_schema);
-    let current = if let Some(s) = value.as_str() {
-        let trimmed = s.trim();
-        let expects_array = schema_accepts_kind(&resolved, "array", root_schema);
-        let expects_object = schema_accepts_kind(&resolved, "object", root_schema);
-        let expects_string = schema_accepts_kind(&resolved, "string", root_schema);
-        if expects_string
-            || !((expects_array && trimmed.starts_with('['))
-                || (expects_object && trimmed.starts_with('{')))
-        {
-            return value.clone();
-        }
-        let Some(parsed) = parse_strict_json_string(trimmed) else {
-            return value.clone();
-        };
-        if !((parsed.is_array() && expects_array) || (parsed.is_object() && expects_object)) {
-            return value.clone();
-        }
-        unrename_tool_args_with_root(&resolved, root_schema, &parsed)
-    } else {
-        value.clone()
-    };
-
-    match current {
-        Value::Array(items) => {
-            let Some(items_schema) = resolved.get("items").filter(|v| v.is_object()) else {
-                return Value::Array(items);
-            };
-            Value::Array(
-                items
-                    .iter()
-                    .map(|item| {
-                        normalize_json_strings_inner(
-                            item,
-                            items_schema,
-                            root_schema,
-                            depth + 1,
-                            visits,
-                        )
-                    })
-                    .collect(),
-            )
-        }
-        Value::Object(map) => {
-            let Some(props) = resolved.get("properties").and_then(Value::as_object) else {
-                return Value::Object(map);
-            };
-            let mut out = Map::with_capacity(map.len());
-            for (k, v) in map {
-                let next_v = match props.get(&k) {
-                    Some(prop_schema) if prop_schema.is_object() => normalize_json_strings_inner(
-                        &v,
-                        prop_schema,
-                        root_schema,
-                        depth + 1,
-                        visits,
-                    ),
-                    _ => v,
-                };
-                out.insert(k, next_v);
-            }
-            Value::Object(out)
-        }
-        other => other,
-    }
-}
-
-fn coerce_string_value(
-    value: &str,
-    expected: Option<&ExpectedType>,
-    schema: &Value,
-    root_schema: &Value,
-) -> Option<Value> {
-    if schema_allows_null(schema, root_schema)
-        && !schema_accepts_kind(schema, "string", root_schema)
-        && value.trim().eq_ignore_ascii_case("null")
-    {
+fn coerce_string_value(value: &str, want: &Expectation) -> Option<Value> {
+    if want.allows_null && !want.accepts_string && value.trim().eq_ignore_ascii_case("null") {
         return Some(Value::Null);
     }
-    let expected = expected?;
-    match expected {
+    match want.expected.as_ref()? {
         ExpectedType::Single(kind) => coerce_single_kind(value, kind),
         ExpectedType::Union(kinds) => {
             if kinds.iter().any(|k| k == "string") {
@@ -418,156 +432,6 @@ fn coerce_boolean(value: &str) -> Option<Value> {
         Some(Value::Bool(true))
     } else if trimmed.eq_ignore_ascii_case("false") {
         Some(Value::Bool(false))
-    } else {
-        None
-    }
-}
-
-fn coerce_number(value: &str, integer_only: bool) -> Option<Value> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(exact) = parse_exact_integer(trimmed) {
-        return Some(Value::Number(exact));
-    }
-    if integer_only {
-        return None;
-    }
-    // Reject non-ASCII or Rust-only suffixes; only finite decimal/scientific literals qualify.
-    if !is_valid_json_like_number_syntax(trimmed) {
-        return None;
-    }
-    let parsed = trimmed.parse::<f64>().ok()?;
-    if !parsed.is_finite() {
-        return None;
-    }
-    // Prevent silent underflow of non-zero literals such as "1e-500" to 0.0.
-    if parsed == 0.0 && has_nonzero_significand_digit(trimmed) {
-        return None;
-    }
-    Number::from_f64(parsed).map(Value::Number)
-}
-
-fn is_valid_json_like_number_syntax(s: &str) -> bool {
-    let rest = s.strip_prefix(['+', '-']).unwrap_or(s);
-    if rest.is_empty() {
-        return false;
-    }
-    let (sig, exp_opt) = match rest.find(['e', 'E']) {
-        Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
-        None => (rest, None),
-    };
-    let (int_part, frac_part) = match sig.find('.') {
-        Some(idx) => (&sig[..idx], Some(&sig[idx + 1..])),
-        None => (sig, None),
-    };
-    if int_part.is_empty() && frac_part.is_none_or(str::is_empty) {
-        return false;
-    }
-    if !int_part.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    if let Some(frac) = frac_part
-        && !frac.bytes().all(|b| b.is_ascii_digit())
-    {
-        return false;
-    }
-    if let Some(exp) = exp_opt {
-        let exp_digits = exp.strip_prefix(['+', '-']).unwrap_or(exp);
-        if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-    }
-    true
-}
-
-fn has_nonzero_significand_digit(s: &str) -> bool {
-    let rest = s.strip_prefix(['+', '-']).unwrap_or(s);
-    let sig = match rest.find(['e', 'E']) {
-        Some(idx) => &rest[..idx],
-        None => rest,
-    };
-    sig.bytes().any(|b| matches!(b, b'1'..=b'9'))
-}
-
-/// Parse an exact integer string (including exact forms like `"2.0"`, `"1e3"`, `"1.5e2"`,
-/// and full-precision 64-bit IDs) into a JSON integer within `i64::MIN..=u64::MAX`.
-/// Returns `None` on syntax errors, non-zero fractional parts, or integer overflow.
-fn parse_exact_integer(trimmed: &str) -> Option<Number> {
-    if !is_valid_json_like_number_syntax(trimmed) {
-        return None;
-    }
-    let (negative, rest) = if let Some(r) = trimmed.strip_prefix('-') {
-        (true, r)
-    } else if let Some(r) = trimmed.strip_prefix('+') {
-        (false, r)
-    } else {
-        (false, trimmed)
-    };
-    let (sig, exp_opt) = match rest.find(['e', 'E']) {
-        Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
-        None => (rest, None),
-    };
-    let (int_part, frac_part) = match sig.find('.') {
-        Some(idx) => (&sig[..idx], &sig[idx + 1..]),
-        None => (sig, ""),
-    };
-    let exp: i64 = match exp_opt {
-        None => 0,
-        Some(e) => {
-            let parsed = e.parse::<i64>().ok()?;
-            if parsed.unsigned_abs() > MAX_EXACT_INT_EXP {
-                return None;
-            }
-            parsed
-        }
-    };
-    let frac_trimmed = frac_part.trim_end_matches('0');
-    let mut digits = String::with_capacity(int_part.len() + frac_trimmed.len());
-    digits.push_str(int_part);
-    digits.push_str(frac_trimmed);
-    let sig_digits = digits.trim_start_matches('0');
-    if sig_digits.is_empty() {
-        return Some(Number::from(0i64));
-    }
-
-    let frac_len = i64::try_from(frac_trimmed.len()).ok()?;
-    let mut net_exp = exp.checked_sub(frac_len)?;
-    let sig_no_trailing = sig_digits.trim_end_matches('0');
-    let trailing_zeros = i64::try_from(sig_digits.len() - sig_no_trailing.len()).ok()?;
-    net_exp = net_exp.checked_add(trailing_zeros)?;
-    if net_exp < 0 {
-        return None;
-    }
-    let total_digits = sig_no_trailing.len().checked_add(net_exp as usize)?;
-    if total_digits > MAX_U64_DECIMAL_DIGITS {
-        return None;
-    }
-
-    let mut mag: u128 = 0;
-    for b in sig_no_trailing.bytes() {
-        mag = mag.checked_mul(10)?.checked_add(u128::from(b - b'0'))?;
-    }
-    for _ in 0..net_exp {
-        mag = mag.checked_mul(10)?;
-    }
-
-    if negative {
-        let min_abs = (i64::MAX as u128) + 1;
-        if mag > min_abs {
-            return None;
-        }
-        let signed = if mag == min_abs {
-            i64::MIN
-        } else {
-            -(mag as i64)
-        };
-        Some(Number::from(signed))
-    } else if mag <= i64::MAX as u128 {
-        Some(Number::from(mag as i64))
-    } else if mag <= u64::MAX as u128 {
-        Some(Number::from(mag as u64))
     } else {
         None
     }

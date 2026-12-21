@@ -37,7 +37,6 @@ def tool_schema_sanitization(wiring_status):
         ("rust/crates/fw-core/src/schema_sanitizer/json_pointer.rs", "pub fn resolve_local_schema_ref_checked("),
         ("rust/crates/fw-core/src/arg_coercion.rs", "pub fn coerce_tool_args_map("),
         ("rust/crates/fw-daemon/src/native_harness/payload.rs", "sanitize_openai_tool_schemas(&request.tools)"),
-        ("rust/crates/fw-daemon/src/native_harness/payload.rs", "pub fn normalize_tool_call_arguments("),
         ("rust/crates/fw-mcp/src/tools/mod.rs", "sanitize_mcp_tool_descriptors("),
         ("rust/crates/fw-mcp/src/protocol.rs", "coerce_tool_args_map(raw_schema, &args_map)"),
     ))
@@ -47,11 +46,13 @@ def tool_schema_sanitization(wiring_status):
         "[native_harness/payload.rs](../rust/crates/fw-daemon/src/native_harness/payload.rs) "
         "and MCP descriptors in [fw-mcp/src/tools/mod.rs](../rust/crates/fw-mcp/src/tools/mod.rs) run through "
         "[schema_sanitizer.rs](../rust/crates/fw-core/src/schema_sanitizer.rs) to fill bare object schemas, "
-        "drop `$ref`-adjacent `default` keywords, resolve local `#/...` JSON Pointers with cycle and depth guards, "
-        "and deterministically rename property keys to `^[a-zA-Z0-9_-]{1,64}$` with reversible unrenaming. "
+        "drop `$ref`-adjacent `default` keywords, and deterministically rename property keys to "
+        "`^[a-zA-Z0-9_-]{1,64}$` with reversible unrenaming, rewriting local `#/.../properties/...` `$ref` "
+        "pointers to the new names (outbound schemas keep their `$ref`s). "
         "Incoming MCP tool calls in [protocol.rs](../rust/crates/fw-mcp/src/protocol.rs) resolve against each "
-        "tool's raw unsanitized schema via [arg_coercion.rs](../rust/crates/fw-core/src/arg_coercion.rs) to restore "
-        "original keys and safely coerce stringified JSON scalars, objects, and arrays without integer overflow; "
-        "`normalize_tool_call_arguments` in [native_harness/payload.rs](../rust/crates/fw-daemon/src/native_harness/payload.rs) "
-        "provides the exported normalization entry point for callers consuming harness tool-call payloads."
+        "tool's raw unsanitized schema via [arg_coercion.rs](../rust/crates/fw-core/src/arg_coercion.rs), which "
+        "follows local `#/...` JSON Pointers with cycle, depth and visit limits, restores original keys, coerces "
+        "stringified JSON scalars, objects and arrays without integer overflow, and rejects NULs revealed by "
+        "that parsing. Keys declared only under `contains`, `not`, `propertyNames` or `contentSchema` are not "
+        "unrenamed."
     )

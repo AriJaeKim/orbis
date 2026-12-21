@@ -322,3 +322,81 @@ fn exponential_ref_dag_in_schema_accepts_kind_completes_within_budget() {
     );
     assert!(out.is_object());
 }
+
+#[test]
+fn literal_null_strings_survive_coercion() {
+    let schema = json!({"type": "object", "properties": {
+        "c": {"anyOf": [{"const": "null"}, {"type": "null"}]},
+        "e": {"enum": ["null", null]}
+    }});
+    let args = json!({"c": "null", "e": "null"});
+    assert_eq!(coerce_tool_args(&schema, &args), args);
+}
+
+#[test]
+fn root_combinator_and_additional_properties_only_schemas_are_handled() {
+    for schema in [
+        json!({"allOf": [{"properties": {"a.b": {"type": "integer"}}}]}),
+        json!({"anyOf": [{"properties": {"a.b": {"type": "integer"}}}, {"type": "object"}]}),
+    ] {
+        assert_eq!(
+            coerce_tool_args(&schema, &json!({"a_b": "7"})),
+            json!({"a.b": 7}),
+            "{schema}"
+        );
+    }
+    let map_only = json!({
+        "type": "object",
+        "additionalProperties": {"type": "object", "properties": {"a.b": {}}}
+    });
+    assert_eq!(
+        coerce_tool_args(&map_only, &json!({"k": {"a_b": 1}})),
+        json!({"k": {"a.b": 1}})
+    );
+}
+
+#[test]
+fn a_string_declaration_in_any_branch_keeps_the_string() {
+    let schema = json!({"anyOf": [
+        {"properties": {"x": {"type": "integer"}}},
+        {"properties": {"x": {"type": "string"}}}
+    ]});
+    let args = json!({"x": "7"});
+    assert_eq!(coerce_tool_args(&schema, &args), args);
+}
+
+#[test]
+fn numbers_reject_lossy_out_of_range_integral_literals() {
+    let schema = json!({"type": "object", "properties": {
+        "a": {"type": "number"}, "b": {"type": "number"},
+        "c": {"type": "number"}, "d": {"type": "number"}
+    }});
+    let args = json!({
+        "a": "18446744073709551616",
+        "b": "-9223372036854775809.0",
+        "c": "123456789012345678901e0",
+        "d": "1e30"
+    });
+    let out = coerce_tool_args(&schema, &args);
+    assert_eq!(out["a"], args["a"]);
+    assert_eq!(out["b"], args["b"]);
+    assert_eq!(out["c"], args["c"]);
+    assert_eq!(out["d"].as_f64(), Some(1e30));
+}
+
+#[test]
+fn ref_siblings_guide_coercion() {
+    // Nested JSON-encoded containers declared on both sides of the `$ref` are parsed.
+    let schema = json!({
+        "$defs": {"base": {"type": "object", "properties": {"n": {"type": "array"}}}},
+        "type": "object",
+        "properties": {"p": {
+            "$ref": "#/$defs/base",
+            "properties": {"f": {"type": "object"}}
+        }}
+    });
+    assert_eq!(
+        coerce_tool_args(&schema, &json!({"p": "{\"n\": \"[3]\", \"f\": \"{}\"}"})),
+        json!({"p": {"n": [3], "f": {}}})
+    );
+}

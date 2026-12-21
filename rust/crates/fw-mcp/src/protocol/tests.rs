@@ -108,3 +108,40 @@ fn tools_list_sanitizes_dotted_keys_and_tools_call_unrenames_via_raw_schema() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tools_call_rejects_nul_revealed_by_argument_coercion() {
+    let dir = temp_skill_dir("coerced_nul");
+    let mut server = McpServer::new(ServerConfig::new(dir.clone()));
+    server.register_test_tool(
+        json!({
+            "name": "nul_echo",
+            "description": "Test tool taking an object argument.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "cfg": { "type": "object" }, "list": { "type": "array" } }
+            }
+        }),
+        echo_args_handler,
+    );
+
+    // The wire strings are NUL-free: the escape only becomes a NUL once parsed.
+    for arguments in [
+        json!({ "cfg": "{\"v\": \"a\\u0000b\"}" }),
+        json!({ "cfg": "{\"a\\u0000b\": 1}" }),
+        json!({ "list": "[[\"\\u0000\"]]" }),
+    ] {
+        let response = server
+            .handle_value(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "nul_echo", "arguments": arguments }
+            }))
+            .expect("call response");
+        assert_eq!(response["error"]["code"], json!(ERR_INVALID_PARAMS), "{response}");
+        assert!(response.get("result").is_none());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
