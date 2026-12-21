@@ -486,10 +486,7 @@ fn permission_ceiling_sidecar_fails_closed_and_invalidates_listing_cache() {
 
 #[test]
 fn mixed_metadata_and_failing_ceiling_patch_is_atomic() {
-    use crate::{
-        storage::tests::RedirectGuard,
-        threads::{NewThread, ThreadPatch},
-    };
+    use crate::threads::{NewThread, ThreadPatch};
     let dir = TempDir::new("mixed-patch-atomic");
     let root = dir.path();
     let mut store = ThreadStore::open(root).unwrap();
@@ -518,29 +515,27 @@ fn mixed_metadata_and_failing_ceiling_patch_is_atomic() {
     let prefs_path = store.threads_dir().join(format!("{id}.preferences"));
     let prefs_before = std::fs::read(&prefs_path).unwrap();
 
-    // 1. Failing ceiling write leaves preferences untouched.
+    // 1. Failing ceiling write leaves preferences untouched (directory at sidecar fails atomic rename on both Linux and Windows).
     let sidecar = root
         .join("sessions")
         .join("permission-ceilings")
         .join(format!("{id}.json"));
     std::fs::remove_file(&sidecar).unwrap();
-    let redir_target = TempDir::new("atomic-ceiling-redir");
-    {
-        let _guard = RedirectGuard::new(sidecar.clone(), redir_target.path());
-        request_with_policy(
-            root,
-            Some(&missing_policy),
-            "PATCH",
-            &format!("/v1/threads/{id}"),
-            &json!({"title": "Half Applied", "starred": true, "permission_ceiling": "full_access"})
-                .to_string(),
-            500,
-        );
-        assert_eq!(std::fs::read(&prefs_path).unwrap(), prefs_before);
-        let unchanged = store.get_thread(id).unwrap();
-        assert_eq!(unchanged.title, "Original");
-        assert!(!unchanged.starred);
-    }
+    std::fs::create_dir(&sidecar).unwrap();
+    request_with_policy(
+        root,
+        Some(&missing_policy),
+        "PATCH",
+        &format!("/v1/threads/{id}"),
+        &json!({"title": "Half Applied", "starred": true, "permission_ceiling": "full_access"})
+            .to_string(),
+        500,
+    );
+    assert_eq!(std::fs::read(&prefs_path).unwrap(), prefs_before);
+    let unchanged = store.get_thread(id).unwrap();
+    assert_eq!(unchanged.title, "Original");
+    assert!(!unchanged.starred);
+    std::fs::remove_dir(&sidecar).unwrap();
 
     // 2. Inject failure AFTER ceiling write (during preferences write) to verify rollback failure
     //    propagation and genuine ceiling restoration.
