@@ -733,57 +733,55 @@ fn explicit_auto_or_empty_model_receives_configured_task_model_on_saved_provider
     for raw_model in ["auto", ""] {
         let root = temp_dir(&format!("auto-model-saved-provider-{}", raw_model.len()));
         let store = ThreadStore::open(&root).unwrap();
-        store
-            .create_thread(
-                NewThread {
-                    id: Some("chat".into()),
-                    title: "Chat".into(),
-                    project_id: None,
-                    provider: "claude".into(),
-                    model: "auto".into(),
-                },
-                fixed_now(),
-            )
-            .unwrap();
+        store.create_thread(NewThread {
+            id: Some("chat".into()), title: "Chat".into(), project_id: None,
+            provider: "claude".into(), model: "auto".into(),
+        }, fixed_now()).unwrap();
         let toggles = ToggleStore::new(&root);
         let mut rules = crate::auto_task_routing::default_rules();
-        rules[0].model = "claude-haiku-5-5".into();
+        rules[0].model = "auto".into();
         rules[0].match_keywords.push("summarize links".into());
-        toggles
-            .apply_patch(
-                &crate::toggles::TogglePatch {
-                    auto_routing_rules: Some(rules),
-                    ..Default::default()
-                },
-                fixed_now().timestamp_millis(),
-            )
-            .unwrap();
+        toggles.apply_patch(&crate::toggles::TogglePatch {
+            auto_routing_rules: Some(rules), ..Default::default()
+        }, fixed_now().timestamp_millis()).unwrap();
         let exec = Arc::new(StubPromptExecutor::new("ok"));
         let mut cfg = WebHostConfig::new()
             .with_prompt_threads(Arc::new(Mutex::new(store)))
             .with_prompt_executor(exec.clone());
         cfg.task_routing_toggles = Some(toggles);
         let status = quota_status_with_meters(10., 10., 10., 10., 10., 10., json!({}));
-        let providers = json!({"claude":{"enabled":true}});
-        let body = json!({
-            "prompt": "Summarize links",
-            "provider": "auto",
-            "model": raw_model,
-            "effort": "auto",
-            "thread_id": "chat",
-            "log_in_thread": true
-        });
-        let res = route_with_web_host(
-            &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
-            &Snapshot { status: &status, providers: &providers },
-            &cfg,
-            None,
-            fixed_now(),
-        );
+        let providers = json!({"claude":{"enabled":true},"gemini":{"enabled":true}});
+        let body = json!({"prompt":"Summarize links","provider":"auto","model":raw_model,"effort":"auto","thread_id":"chat","log_in_thread":true});
+        let res = route_with_web_host(&http_post("/v1/prompt", body.to_string().as_bytes(), ""), &Snapshot { status: &status, providers: &providers }, &cfg, None, fixed_now());
         assert_eq!(res.status, 200, "unexpected body: {}", parse_json_body(&res));
         let sent = exec.recorded.lock().unwrap().pop().unwrap();
         assert_eq!(sent.provider, "claude");
         assert_eq!(sent.model.as_deref(), Some("claude-haiku-5-5"));
         assert_eq!(sent.effort.as_deref(), Some("low"));
     }
+}
+
+#[test]
+fn recorded_ml_title_blocks_custom_core_claude_override_with_omitted_provider() {
+    let root = temp_dir("recorded-ml-title-core-claude");
+    let store = ThreadStore::open(&root).unwrap();
+    store.create_thread(NewThread {
+        id: Some("chat".into()), title: "ML notes".into(), project_id: None,
+        provider: "codex".into(), model: "gpt-6.3-astra".into(),
+    }, fixed_now()).unwrap();
+    let spec: Value = serde_json::from_str(include_str!("../../../../../docs/custom-core.schema.json")).unwrap();
+    let mut core = spec["examples"][0].clone();
+    core["provider"] = json!("claude");
+    core["model"] = json!("claude-sonnet-5-5");
+    std::fs::write(root.join("custom-cores.json"), json!([core]).to_string()).unwrap();
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let mut cfg = WebHostConfig::new().with_prompt_threads(Arc::new(Mutex::new(store))).with_prompt_executor(exec.clone());
+    cfg.core_dir = Some(root);
+    let status = quota_status_with_meters(10., 10., 10., 10., 10., 10., json!({}));
+    let providers = json!({"claude":{"enabled":true},"codex":{"enabled":true}});
+    let body = json!({"core_id":"user-review","prompt":"Continue","thread_id":"chat","record_in_thread":true});
+    let res = route_with_web_host(&http_post("/v1/prompt", body.to_string().as_bytes(), ""), &Snapshot { status: &status, providers: &providers }, &cfg, None, fixed_now());
+    assert_eq!(res.status, 409, "unexpected body: {}", parse_json_body(&res));
+    assert_eq!(parse_json_body(&res)["error"]["code"], "claude_ml_context_excluded");
+    assert!(exec.recorded.lock().unwrap().is_empty());
 }

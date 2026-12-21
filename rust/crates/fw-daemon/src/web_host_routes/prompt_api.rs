@@ -170,6 +170,9 @@ pub(super) fn respond_api_prompt_inner<'a>(
             req.touches_ml = Some(true);
         }
     }
+    if admission.recorded_thread_ml && admission.saved_route.is_none() {
+        req.touches_ml = Some(true);
+    }
     context_task.touches_ml = req.touches_ml;
     let is_auto = prompt_thread_admission::auto_field(req.provider.as_deref());
     turn.interactive_pin = config.is_some_and(|cfg| cfg.interactive_browser) && !admission.route_overridden
@@ -224,6 +227,25 @@ pub(super) fn respond_api_prompt_inner<'a>(
         &mut history_messages,
         admission.generated_snapshot,
     );
+
+    // Apply persisted recorded-thread ML markers after Core overrides, exempting only
+    // an available legacy local native_pin (e.g. a local thread whose title names Bonsai).
+    let native_local_pin = admission.saved_route.as_ref().is_some_and(|(p, _)| {
+        recording.is_some()
+            && assignment.is_none()
+            && req.project.is_none()
+            && req.provider.is_none()
+            && prompt_thread_admission::auto_field(req.model.as_deref())
+            && is_local_provider(p)
+            && crate::managed::allows(managed.as_ref(), p)
+            && !toggle_unavailable
+            && !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), p)
+            && schedule_runner::admission::endpoint_flags_available(snap.status, snap.providers, p)
+    });
+    if admission.recorded_thread_ml && !native_local_pin {
+        req.touches_ml = Some(true);
+        context_task.touches_ml = Some(true);
+    }
 
     // A saved route is a preference on Auto. Classify the same augmented prompt as
     // select_provider, and keep project selection from reintroducing a denied endpoint.

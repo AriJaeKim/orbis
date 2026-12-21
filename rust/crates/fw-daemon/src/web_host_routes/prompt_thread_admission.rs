@@ -65,6 +65,7 @@ pub(super) struct ThreadAdmission<'a> {
     pub route_overridden: bool,
     pub generated_snapshot: bool,
     pub saved_route: Option<(String, String)>,
+    pub recorded_thread_ml: bool,
 }
 
 fn resolve_thread_project(
@@ -152,6 +153,7 @@ pub(super) fn admit_thread<'a>(
     let mut route_overridden = false;
     let mut generated_snapshot = false;
     let mut saved_route = None;
+    let mut recorded_thread_ml = false;
     let auto_request = recovery.is_none()
         && !config.is_some_and(|cfg| cfg.scheduled_turn)
         && req.read_only != Some(true)
@@ -297,32 +299,25 @@ pub(super) fn admit_thread<'a>(
         } else {
             (&[][..], false)
         };
-        let scan_recorded_thread_ml = req.provider.as_deref().is_some_and(|p| {
-            p.trim().eq_ignore_ascii_case("auto")
-                || schedule_runner::admission::cloud_kind(p) == Some(ProviderKind::Claude)
-        }) || schedule_runner::admission::cloud_kind(&thread.provider)
-            == Some(ProviderKind::Claude);
-        let recorded_ml = crate::harness_api::recorded_ml_context(&threads, &thread)?
-            || (scan_recorded_thread_ml
-                && (crate::dispatch_eval::ml_isolation::marker(&thread.title)
-                    || thread
-                        .project_id
-                        .as_deref()
-                        .is_some_and(crate::dispatch_eval::ml_isolation::marker)
-                    || recorded_history
-                        .iter()
-                        .skip(usize::from(recorded_active))
-                        .any(|m| crate::dispatch_eval::ml_isolation::marker(&m.content))
-                    || (recorded_active
-                        && recorded_history.first().is_some_and(|snap_msg| {
-                            crate::dispatch_eval::ml_isolation::handoff_has_ml(
-                                &snap_msg.content,
-                                snap_msg.is_handoff_snapshot(),
-                            )
-                        }))));
-        if recorded_ml {
+        if crate::harness_api::recorded_ml_context(&threads, &thread)? {
             req.touches_ml = Some(true);
         }
+        recorded_thread_ml = crate::dispatch_eval::ml_isolation::marker(&thread.title)
+            || thread
+                .project_id
+                .as_deref()
+                .is_some_and(crate::dispatch_eval::ml_isolation::marker)
+            || recorded_history
+                .iter()
+                .skip(usize::from(recorded_active))
+                .any(|m| crate::dispatch_eval::ml_isolation::marker(&m.content))
+            || (recorded_active
+                && recorded_history.first().is_some_and(|snap_msg| {
+                    crate::dispatch_eval::ml_isolation::handoff_has_ml(
+                        &snap_msg.content,
+                        snap_msg.is_handoff_snapshot(),
+                    )
+                }));
         req.resolved_model = None;
         req.project = thread.project_id;
         normalize_request_project(&mut req.project);
@@ -504,5 +499,6 @@ pub(super) fn admit_thread<'a>(
         route_overridden,
         generated_snapshot,
         saved_route,
+        recorded_thread_ml,
     })
 }
