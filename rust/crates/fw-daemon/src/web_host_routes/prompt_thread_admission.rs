@@ -12,6 +12,7 @@ pub(super) struct ThreadAdmission<'a> {
     pub orchestrator: bool,
     pub scheduled_target: bool,
     pub log_in_thread: bool,
+    pub saved_thread_route: bool,
     pub route_overridden: bool,
     pub generated_snapshot: bool,
 }
@@ -32,6 +33,7 @@ pub(super) fn admit_thread<'a>(
     let pinned = scheduled_target && config.is_some_and(|cfg| cfg.scheduled_compute.is_none());
     let log_in_thread = req.log_in_thread && !req.record_in_thread && recovery.is_none();
     let mut thread_assignment = None;
+    let mut saved_thread_route = false;
     let mut route_overridden = false;
     let mut generated_snapshot = false;
     let recording = if req.record_in_thread {
@@ -188,6 +190,68 @@ pub(super) fn admit_thread<'a>(
     } else {
         None
     };
+    if recording.is_none()
+        && recovery.is_none()
+        && !config.is_some_and(|cfg| cfg.scheduled_turn)
+        && req.read_only != Some(true)
+        && req.provider.as_deref().map(str::trim).is_none_or(|p| p.is_empty() || p.eq_ignore_ascii_case("auto"))
+        && req.model.as_deref().map(str::trim).is_none_or(|m| m.is_empty() || m.eq_ignore_ascii_case("auto"))
+        && req.resolved_model.as_deref().map(str::trim).is_none_or(|m| m.is_empty() || m.eq_ignore_ascii_case("auto"))
+        && let Some(id) = thread_id
+        && let Some(store) = config.and_then(|cfg| cfg.prompt_threads.as_deref())
+        && let Ok(threads) = store.lock()
+        && let Ok(thread) = threads.get_thread(id)
+        && !thread.archived
+        && thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE)
+        && thread.role.as_deref() != Some(crate::threads::SCHEDULED_WORK_ROLE)
+        && thread.provider != crate::threads::MAIN_ORCHESTRATOR_PROVIDER
+    {
+        let saved_provider = thread.provider.trim();
+        if !saved_provider.is_empty() && !saved_provider.eq_ignore_ascii_case("auto") {
+            let has_image = req.attachments.iter().any(is_image_attachment);
+            let thread_ml = crate::harness_api::recorded_ml_context(&threads, &thread)?;
+            if thread_ml {
+                req.touches_ml = Some(true);
+            }
+            let is_claude = saved_provider.eq_ignore_ascii_case("claude")
+                || saved_provider.eq_ignore_ascii_case("anthropic");
+            let has_ml = thread_ml
+                || req.touches_ml == Some(true)
+                || crate::runner::targets::ml_work(&req.prompt, &req.touched_paths);
+            let toggle_state = config
+                .and_then(|cfg| cfg.task_routing_toggles.as_ref())
+                .and_then(|store| store.load().ok());
+            let provider_available = !endpoint_is_held(
+                snap.status,
+                snap.providers,
+                toggle_state.as_ref(),
+                saved_provider,
+            ) && provider_name_aliases(saved_provider)
+                .iter()
+                .copied()
+                .chain([saved_provider])
+                .all(|key| {
+                    [&snap.providers[key], &snap.status["meters"][key]]
+                        .into_iter()
+                        .all(|entry| {
+                            ["enabled", "available", "installed", "authenticated", "login_valid", "auth_ok"]
+                                .iter()
+                                .all(|field| entry[*field] != false)
+                        })
+                });
+            if (is_claude && has_ml)
+                || (provider_available && (!has_image || is_vision_provider(saved_provider)))
+            {
+                req.provider = Some(saved_provider.to_owned());
+                let saved_model = thread.model.trim();
+                if !saved_model.is_empty() && !saved_model.eq_ignore_ascii_case("auto") {
+                    req.model = Some(saved_model.to_owned());
+                }
+                req.resolved_model = None;
+                saved_thread_route = true;
+            }
+        }
+    }
     let assignment = if recording.is_some() {
         thread_assignment
     } else if let Some(store) = config.and_then(|cfg| cfg.prompt_threads.as_deref()) {
@@ -207,6 +271,7 @@ pub(super) fn admit_thread<'a>(
         orchestrator,
         scheduled_target,
         log_in_thread,
+        saved_thread_route,
         route_overridden,
         generated_snapshot,
     })

@@ -339,6 +339,7 @@ pub(super) fn respond_session(
                                 "title": thread.title,
                                 "provider": thread.provider,
                                 "model": thread.model,
+                                "permission_ceiling": thread.permission_ceiling,
                                 "pinned": thread.pinned,
                                 "settled": thread.settled,
                                 "starred": thread.starred,

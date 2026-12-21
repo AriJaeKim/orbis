@@ -34,15 +34,23 @@ impl ThreadStore {
         Ok(())
     }
 
-    pub(super) fn write_default_permission_ceiling(&self, id: &str) -> Result<(), StoreError> {
+    pub(super) fn write_permission_ceiling_locked(
+        &self,
+        id: &str,
+        mode: crate::runner::PermissionMode,
+    ) -> Result<(), StoreError> {
         let path = self.permission_ceiling_path(id)?;
         let bytes = serde_json::to_vec(&StoredPermissionCeiling {
             schema_version: STORE_SCHEMA_VERSION,
-            permission_ceiling: "supervised".into(),
+            permission_ceiling: mode.as_str().to_owned(),
         })
         .map_err(io::Error::other)?;
         atomic(&path, &bytes, None)?;
         Ok(())
+    }
+
+    pub(super) fn write_default_permission_ceiling(&self, id: &str) -> Result<(), StoreError> {
+        self.write_permission_ceiling_locked(id, crate::runner::PermissionMode::Supervised)
     }
 
     // Serialize metadata in the base on-disk format so rolled-back readers still parse it.
@@ -356,15 +364,20 @@ impl ThreadStore {
         id: &str,
         path: &Path,
     ) -> Result<(ThreadRecord, Option<usize>), StoreError> {
+        let ceiling = Self::parse_permission_ceiling_safe(
+            self.permission_ceiling_bytes(id)?.as_deref(),
+        );
         Ok(Self::thread_record(
             self.read_thread_file(id, path)?,
             self.read_preferences(id)?,
+            ceiling,
         ))
     }
 
     pub(super) fn thread_record(
         stored: StoredThread,
         preferences: super::model::ThreadPreferences,
+        permission_ceiling: String,
     ) -> (ThreadRecord, Option<usize>) {
         let StoredThread {
             thread: body,
@@ -383,6 +396,7 @@ impl ThreadStore {
             clear_events: Vec::new(),
             project_id: body.project_id,
             role: body.role,
+            permission_ceiling: Some(permission_ceiling),
             pinned: preferences.pinned,
             settled: preferences.settled_override,
             starred: preferences.starred,

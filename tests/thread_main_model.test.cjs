@@ -8,15 +8,17 @@ async function editor(respond) {
   const routesMod = await import("data:text/javascript;base64," +
     fs.readFileSync("web/assets/generated/v1-routes.js").toString("base64"));
   const source = fs.readFileSync("web/assets/thread_main_model.js", "utf8")
-    .replace('import("./generated/v1-routes.js")', "Promise.resolve(routesMod)");
+    .replaceAll('import("./generated/v1-routes.js")', "Promise.resolve(routesMod)");
   const requests = [], targets = [];
-  let field, select, status;
+  let field, select, permSelect, status;
   const title = { parentElement: { after(node) { field = node; } } };
   const document = {
     getElementById(id) { return id === "orchPageTitle" ? title : null; },
     createElement() {
       return {
-        append(a, b) { select = a; status = b; },
+        options: [],
+        style: {},
+        append(a, b, c) { select = a; permSelect = b; status = c; },
         addEventListener(type, fn) { this[type] = fn; },
         setAttribute(name, value) { this[name] = value; },
         replaceChildren(...options) { this.options = options; },
@@ -27,7 +29,7 @@ async function editor(respond) {
   class Option {
     constructor(text, value) { Object.assign(this, { text, value, dataset: {} }); }
   }
-  const thread = { id: "links", provider: "agy", model: "gemini-helium" };
+  const thread = { id: "links", provider: "agy", model: "gemini-helium", permission_ceiling: "supervised" };
   const window = {
     FW_MODEL_CATALOG: { Antigravity: ["gemini-4-neon", "claude-opus-5-5"], Codex: ["Auto", "gpt-6.3-astra"], Claude: ["claude-opus-5-5"] },
     __fwActiveChatThreadId: thread.id, __fwAllThreads: [thread],
@@ -39,7 +41,7 @@ async function editor(respond) {
     requests.push([url, init.method, pair]);
     if (respond) return respond(pair);
     const ok = pair.provider !== "claude";
-    return { ok, json: async () => ok ? { thread: { id: "links", ...pair } }
+    return { ok, json: async () => ok ? { thread: { id: "links", provider: thread.provider, model: thread.model, permission_ceiling: thread.permission_ceiling, ...pair } }
       : { error: { code: "claude_ml_context_excluded" } } };
   }
   vm.runInNewContext(source, { window, document, Option, fetch, routesMod });
@@ -49,13 +51,19 @@ async function editor(respond) {
     select.value = model;
     return select.change();
   }
-  return { pick, select, status, window, requests, targets, thread, field };
+  function pickPerm(mode) {
+    permSelect.value = mode;
+    return permSelect.change();
+  }
+  return { pick, pickPerm, select, permSelect, status, window, requests, targets, thread, field };
 }
 
 test("native header saves a catalog pair and updates the composer and cached thread", async () => {
   const ui = await editor();
   assert.equal(ui.field.hidden, false);
   assert.match(ui.select["aria-label"], /Main model/);
+  assert.match(ui.permSelect["aria-label"], /Permission ceiling/);
+  assert.equal(ui.permSelect.value, "supervised");
   await ui.pick("gpt-6.3-astra");
   assert.deepEqual(ui.requests, [["/v1/threads/links", "PATCH", { provider: "codex", model: "gpt-6.3-astra" }]]);
   assert.deepEqual(ui.targets[0].slice(0, 2), ["Codex", "gpt-6.3-astra"]);
@@ -63,6 +71,22 @@ test("native header saves a catalog pair and updates the composer and cached thr
   assert.match(ui.select.options[0].text, /gpt-6.3-astra/);
   await ui.pick("gemini-4-neon");
   assert.equal(ui.thread.provider, "agy");
+});
+
+test("permission selector saves ceiling and handles policy rejection", async () => {
+  const ui = await editor(pair => Promise.resolve(
+    pair.permission_ceiling === "full_access"
+      ? { ok: true, json: async () => ({ thread: { id: "links", provider: "agy", model: "gemini-helium", permission_ceiling: "full_access" } }) }
+      : { ok: false, status: 403, json: async () => ({ error: { code: "runtime_mode_ceiling_exceeded" } }) }
+  ));
+  await ui.pickPerm("full_access");
+  assert.deepEqual(ui.requests[0], ["/v1/threads/links", "PATCH", { permission_ceiling: "full_access" }]);
+  assert.equal(ui.thread.permission_ceiling, "full_access");
+  assert.equal(ui.permSelect.value, "full_access");
+  assert.equal(ui.status.textContent, "Saved");
+  await ui.pickPerm("auto");
+  assert.match(ui.status.textContent, /runtime_mode_ceiling_exceeded/);
+  assert.equal(ui.permSelect.value, "full_access");
 });
 
 test("ML conflict leaves the original model selected and T3 cannot patch", async () => {
@@ -77,6 +101,7 @@ test("ML conflict leaves the original model selected and T3 cannot patch", async
   ui.window.fwThreadMainModel.show({ id: "t3:external" });
   assert.equal(ui.field.hidden, true);
   await ui.pick("gemini-4-neon");
+  await ui.pickPerm("full_access");
   assert.equal(ui.requests.length, 1);
 });
 
@@ -90,9 +115,11 @@ test("filter cross-family entries, feeds and enforced project leads", async () =
   const project = { orchestrator_thread_id: "links", target: { provider: "codex" } };
   ui.window.FW_PROJECTS_API = { forThread: () => project };
   show(ui.thread);
-  assert.equal(ui.field.hidden, true);
+  assert.equal(ui.select.hidden, true);
+  assert.equal(ui.field.hidden, false);
   project.orchestrator_thread_id = "another";
   show(ui.thread);
+  assert.equal(ui.select.hidden, false);
   assert.equal(ui.field.hidden, false);
 });
 
@@ -101,7 +128,7 @@ test("late PATCH success and error cannot overwrite a newer selection", async ()
   const ui = await editor(pair => new Promise(resolve => pending.push(ok =>
     resolve({ ok, status: 502, json: async () => {
       if (!ok) throw new SyntaxError("HTML");
-      return { thread: { id: "links", ...pair } };
+      return { thread: { id: "links", permission_ceiling: "supervised", ...pair } };
     } }))));
   const first = ui.pick("gpt-6.3-astra");
   await Promise.resolve();
@@ -128,7 +155,7 @@ test("late PATCH success and error cannot overwrite a newer selection", async ()
 test("same-thread history refresh preserves a pending save and applies its result", async () => {
   let finish;
   const ui = await editor(pair => new Promise(resolve => {
-    finish = () => resolve({ ok: true, json: async () => ({ thread: { id: "links", ...pair } }) });
+    finish = () => resolve({ ok: true, json: async () => ({ thread: { id: "links", permission_ceiling: "supervised", ...pair } }) });
   }));
   const save = ui.pick("gpt-6.3-astra");
   await Promise.resolve();
@@ -142,7 +169,7 @@ test("same-thread history refresh preserves a pending save and applies its resul
   assert.equal(ui.status.textContent, "Saving...");
   finish();
   await save;
-  assert.deepEqual(ui.window.__fwAllThreads, [{ id: "links", provider: "codex", model: "gpt-6.3-astra" }]);
+  assert.deepEqual(ui.window.__fwAllThreads, [{ id: "links", provider: "codex", model: "gpt-6.3-astra", permission_ceiling: "supervised" }]);
   assert.deepEqual(ui.targets.map(args => args.slice(0, 2)), [["Codex", "gpt-6.3-astra"]]);
   assert.equal(ui.select.disabled, false);
   assert.match(ui.select.options[0].text, /gpt-6.3-astra/);
@@ -152,7 +179,7 @@ test("same-thread history refresh preserves a pending save and applies its resul
 test("switching away and back invalidates an in-flight PATCH", async () => {
   let finish;
   const ui = await editor(pair => new Promise(resolve => {
-    finish = () => resolve({ ok: true, json: async () => ({ thread: { id: "links", ...pair } }) });
+    finish = () => resolve({ ok: true, json: async () => ({ thread: { id: "links", permission_ceiling: "supervised", ...pair } }) });
   }));
   const save = ui.pick("gpt-6.3-astra");
   await Promise.resolve();

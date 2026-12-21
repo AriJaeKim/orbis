@@ -120,6 +120,7 @@ impl ThreadStore {
             clear_events: Vec::new(),
             project_id: None,
             role: Some(MAIN_CONSOLE_ROLE.to_owned()),
+            permission_ceiling: Some(crate::runner::PermissionMode::Supervised.as_str().to_owned()),
             pinned: false,
             settled: false,
             starred: false,
@@ -251,6 +252,24 @@ impl ThreadStore {
     pub(super) fn permission_ceiling_path(&self, id: &str) -> Result<PathBuf, StoreError> {
         validate_id(id)?;
         Ok(self.permission_ceilings_dir.join(format!("{id}.json")))
+    }
+
+    pub(super) fn permission_ceiling_bytes(&self, id: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let path = self.permission_ceiling_path(id)?;
+        match read(&path, 64 * 1024) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(super) fn parse_permission_ceiling_safe(raw: Option<&[u8]>) -> String {
+        raw.and_then(|bytes| parse_strict_record::<StoredPermissionCeiling>(bytes, 64 * 1024).ok())
+            .filter(|stored| stored.schema_version == STORE_SCHEMA_VERSION)
+            .and_then(|stored| crate::runner::PermissionMode::parse(&stored.permission_ceiling).ok())
+            .unwrap_or(crate::runner::PermissionMode::ReadOnly)
+            .as_str()
+            .to_owned()
     }
 
     pub(super) fn delegate_path(&self, id: &str) -> Result<PathBuf, StoreError> {
@@ -481,6 +500,7 @@ impl ThreadStore {
             clear_events: Vec::new(),
             project_id: input.project_id,
             role,
+            permission_ceiling: Some(crate::runner::PermissionMode::Supervised.as_str().to_owned()),
             pinned: false,
             settled: false,
             starred: false,
@@ -541,6 +561,7 @@ impl ThreadStore {
             clear_events: Vec::new(),
             project_id: Some(project_id.to_owned()),
             role: Some(PROJECT_FEED_ROLE.to_owned()),
+            permission_ceiling: Some(crate::runner::PermissionMode::Supervised.as_str().to_owned()),
             pinned: false,
             settled: false,
             starred: false,
@@ -638,6 +659,18 @@ impl ThreadStore {
     /// Missing or malformed state is an error so delegation fails closed.
     pub fn permission_ceiling(&self, id: &str) -> Result<String, StoreError> {
         self.locked_permission_ceiling(id).map(|(_, mode)| mode)
+    }
+
+    /// Atomically persist the server-owned permission ceiling for an existing thread.
+    pub fn set_permission_ceiling(
+        &self,
+        id: &str,
+        mode: crate::runner::PermissionMode,
+    ) -> Result<(), StoreError> {
+        let path = self.thread_path(id)?;
+        let _guard = self.thread_lock()?;
+        self.load_thread(id, &path)?;
+        self.write_permission_ceiling_locked(id, mode)
     }
 
     pub(crate) fn locked_permission_ceiling(&self, id: &str) -> Result<(File, String), StoreError> {

@@ -272,3 +272,123 @@ fn main_model_guards_leave_preferences_untouched() {
         assert_eq!(std::fs::read(path).unwrap(), before, "{case}");
     }
 }
+
+fn request_with_policy(
+    root: &Path,
+    policy: Option<&Path>,
+    method: &str,
+    path: &str,
+    body: &str,
+    status: u16,
+) -> Value {
+    let mut svc = SessionService::with_optional_runner(ThreadStore::open(root).unwrap(), None);
+    if let Some(p) = policy {
+        svc.managed_policy_path = p.to_path_buf();
+    }
+    let token = "a".repeat(32);
+    let auth = BearerToken::new(&token).unwrap();
+    let raw = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let empty = json!({});
+    let snap = Snapshot { status: &empty, providers: &empty };
+    let r = route_with_sessions(raw.as_bytes(), &snap, Some(&svc), Some(&auth), Utc::now());
+    assert_eq!(r.status, status, "{method} {path} {body}: {}", String::from_utf8_lossy(&r.body));
+    serde_json::from_slice(&r.body).unwrap()
+}
+
+#[test]
+fn permission_ceiling_patch_roundtrip_validation_and_policy_ceiling() {
+    use crate::threads::NewThread;
+    let dir = TempDir::new("perm-ceiling");
+    let root = dir.path();
+    let store = ThreadStore::open(root).unwrap();
+    let id = "link-investigation-triage";
+    store.create_thread(NewThread {
+        id: Some(id.into()), title: "Links".into(), provider: "agy".into(),
+        model: "gemini-helium".into(), project_id: None,
+    }, Utc::now()).unwrap();
+
+    let missing_policy = root.join("no-policy.json");
+    let req = |policy: Option<&Path>, method: &str, path: &str, body: &str, status: u16| {
+        request_with_policy(root, policy.or(Some(missing_policy.as_path())), method, path, body, status)
+    };
+    let get_one = req(None, "GET", &format!("/v1/threads/{id}"), "", 200);
+    assert_eq!(get_one["thread"]["permission_ceiling"], "supervised");
+    let listed = req(None, "GET", "/v1/threads", "", 200);
+    assert_eq!(
+        listed["threads"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap()["permission_ceiling"],
+        "supervised"
+    );
+    let summary = req(None, "GET", "/v1/threads?view=summary", "", 200);
+    assert_eq!(
+        summary["threads"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap()["permission_ceiling"],
+        "supervised"
+    );
+
+    for mode in ["read_only", "auto_accept_edits", "auto", "full_access", "supervised"] {
+        let patched = req(
+            None,
+            "PATCH",
+            &format!("/v1/threads/{id}"),
+            &json!({"permission_ceiling": mode}).to_string(),
+            200,
+        );
+        assert_eq!(patched["thread"]["permission_ceiling"], mode);
+        assert_eq!(store.permission_ceiling(id).unwrap(), mode);
+        let fetched = req(None, "GET", &format!("/v1/threads/{id}"), "", 200);
+        assert_eq!(fetched["thread"]["permission_ceiling"], mode);
+    }
+
+    // Invalid ceiling returns 400 invalid_permission_ceiling and leaves persisted state intact.
+    for bad in ["", "bogus", "bypass"] {
+        let err = req(
+            None,
+            "PATCH",
+            &format!("/v1/threads/{id}"),
+            &json!({"permission_ceiling": bad}).to_string(),
+            400,
+        );
+        assert_eq!(err["error"]["code"], "invalid_permission_ceiling");
+        assert_eq!(store.permission_ceiling(id).unwrap(), "supervised");
+    }
+
+    // Managed policy ceiling enforces 403 runtime_mode_ceiling_exceeded fail-closed.
+    let policy_path = root.join("managed-policy.json");
+    std::fs::write(&policy_path, json!({
+        "schema_version": 1,
+        "organization": "Example",
+        "limits": { "max_runtime_mode": "auto-accept-edits" }
+    }).to_string()).unwrap();
+    for forbidden in ["auto", "full_access"] {
+        let err = req(
+            Some(&policy_path),
+            "PATCH",
+            &format!("/v1/threads/{id}"),
+            &json!({"permission_ceiling": forbidden}).to_string(),
+            403,
+        );
+        assert_eq!(err["error"]["code"], "runtime_mode_ceiling_exceeded");
+        assert_eq!(store.permission_ceiling(id).unwrap(), "supervised");
+    }
+    let allowed = req(
+        Some(&policy_path),
+        "PATCH",
+        &format!("/v1/threads/{id}"),
+        &json!({"permission_ceiling": "auto_accept_edits"}).to_string(),
+        200,
+    );
+    assert_eq!(allowed["thread"]["permission_ceiling"], "auto_accept_edits");
+    assert_eq!(store.permission_ceiling(id).unwrap(), "auto_accept_edits");
+
+    // T3 external threads cannot update permission_ceiling.
+    let t3_err = req(
+        None,
+        "PATCH",
+        "/v1/threads/t3%3Aext-chat",
+        &json!({"permission_ceiling": "full_access"}).to_string(),
+        400,
+    );
+    assert_eq!(t3_err["error"]["code"], "invalid_request");
+}

@@ -64,11 +64,18 @@ impl ThreadStore {
             && patch.settled.is_none()
             && patch.provider.is_none()
             && patch.model.is_none()
+            && patch.permission_ceiling.is_none()
         {
             return Err(StoreError::InvalidInput(
                 "at least one thread field is required".into(),
             ));
         }
+        let permission_ceiling = match patch.permission_ceiling.as_deref() {
+            Some(raw) => Some(crate::runner::PermissionMode::parse(raw).map_err(|_| {
+                StoreError::InvalidInput("invalid_permission_ceiling".into())
+            })?),
+            None => None,
+        };
         let routing = patch.provider.is_some() || patch.model.is_some();
         if routing
             || (patch.title.is_some() && matches!(thread.provider.as_str(), "claude" | "anthropic"))
@@ -124,6 +131,12 @@ impl ThreadStore {
                 "claude_ml_context_excluded".into(),
             ));
         }
+        let has_pref_patch = routing
+            || patch.title.is_some()
+            || patch.pinned.is_some()
+            || patch.settled.is_some()
+            || patch.starred.is_some()
+            || patch.archived.is_some();
         if let Some(title) = patch.title {
             thread.title = validate_title(&title)?;
             thread.pending_title = false;
@@ -138,7 +151,13 @@ impl ThreadStore {
                 .archive_task(id)
                 .map_err(|_| io::Error::other("task archive unavailable"))?;
         }
-        self.write_preferences(id, &preferences)?;
+        if has_pref_patch {
+            self.write_preferences(id, &preferences)?;
+        }
+        if let Some(mode) = permission_ceiling {
+            self.write_permission_ceiling_locked(id, mode)?;
+            thread.permission_ceiling = Some(mode.as_str().to_owned());
+        }
         thread.pinned = preferences.pinned;
         thread.settled = preferences.settled_override;
         thread.starred = preferences.starred;

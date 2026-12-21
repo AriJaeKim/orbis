@@ -317,6 +317,7 @@ export type ThreadSummary = {
   id: string;
   message_count: number | null;
   model: string;
+  permission_ceiling?: string | null;
   pinned: boolean;
   project_id: string | null;
   provider: string;

@@ -155,7 +155,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
     context_task.touches_ml = req.touches_ml;
     let is_auto = req.provider.as_deref().map(str::trim).is_none_or(|p| p.is_empty() || p.eq_ignore_ascii_case("auto"));
     turn.interactive_pin = config.is_some_and(|cfg| cfg.interactive_browser) && !admission.route_overridden
-        && recording.is_some() && !is_auto && !turn.account_watch && recovery.is_none()
+        && (recording.is_some() || admission.saved_thread_route) && !is_auto && !turn.account_watch && recovery.is_none()
         && !config.is_some_and(|cfg| cfg.scheduled_turn || cfg.schedule_auto);
     let target = req.provider.as_deref().and_then(|p| crate::threads::project_assignment::canonical(p).ok());
     let select_project_provider = |ids: &[String], requested: Option<&str>, ml: bool| {
