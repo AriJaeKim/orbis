@@ -68,7 +68,6 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::RagProbe
         | Resource::LoopsCatalog
         | Resource::ProviderCapabilities
-        | Resource::LegacyThreadDetail
         | Resource::UpdaterStatus
         | Resource::SecretsPending
         | Resource::Devices

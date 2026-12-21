@@ -190,7 +190,6 @@ pub(super) fn preflight_head<'a>(
                 | Resource::ProviderCapabilities
                 | Resource::ProviderEval
                 | Resource::ProviderOutcome
-                | Resource::LegacyThreadDetail
                 | Resource::ThreadInterrupt(_)
                 | Resource::ExportConfigsMd
                 | Resource::ExportInfo

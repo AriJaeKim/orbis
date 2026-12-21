@@ -205,27 +205,6 @@ pub(super) fn respond_session(
                 Err(e) => map_service_error(e),
             }
         }
-        (Resource::LegacyThreadDetail, "GET" | "HEAD") => {
-            let id = match legacy_thread_id_query(head.query) {
-                Ok(id) => id,
-                Err(code) => return error(400, code),
-            };
-            if validate_id(&id).is_err() {
-                return error(400, "invalid_id");
-            }
-            match svc.get_thread(&id) {
-                Ok(thread) => {
-                    let mut body = json!({
-                        "schema_version": SCHEMA_VERSION,
-                        "ok": true,
-                        "thread": thread,
-                    });
-                    attach_parent_delegates(&mut body, svc, &id, "subagents", 40);
-                    json_response(200, &body)
-                }
-                Err(e) => map_service_error(e),
-            }
-        }
         (Resource::ThreadTail(id), "GET" | "HEAD") => {
             if validate_id(id).is_err() {
                 return error(400, "invalid_id");
