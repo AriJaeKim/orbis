@@ -2,7 +2,9 @@ use super::{
     OUTPUT_CHUNK_BYTES, READ_CHUNK_BYTES,
     config::{ActiveRun, RunsState},
     lifecycle::record_and_prune_finished,
-    redaction::{LineSanitizer, sanitize_stream_text, sanitize_stream_text_with_eof},
+    redaction::{
+        LineSanitizer, sanitize_stream_text, sanitize_stream_text_with_eof_and_secrets,
+    },
 };
 use crate::{
     runner::{OutputChunk, OutputStream},
@@ -108,10 +110,16 @@ pub(super) struct StreamBuffer {
 pub(super) struct StreamCapture {
     pub(super) buf: Mutex<StreamBuffer>,
     pub(super) cvar: Condvar,
+    exact_secrets: Vec<String>,
 }
 
 impl StreamCapture {
+    #[cfg(test)]
     pub(super) fn new() -> Self {
+        Self::with_exact_secrets(Vec::new())
+    }
+
+    pub(super) fn with_exact_secrets(exact_secrets: Vec<String>) -> Self {
         Self {
             buf: Mutex::new(StreamBuffer {
                 bytes: Vec::new(),
@@ -119,6 +127,7 @@ impl StreamCapture {
                 eof: false,
             }),
             cvar: Condvar::new(),
+            exact_secrets,
         }
     }
 
@@ -132,7 +141,10 @@ impl StreamCapture {
                     output.append_log(&log);
                     // A partial line at the raw capture boundary may contain a
                     // credential whose suffix was cut off. Flush only at known EOF.
-                    if !output.truncated && !output.sanitizer.line.is_empty() {
+                    if !output.truncated
+                        && (!output.sanitizer.line.is_empty()
+                            || !output.sanitizer.is_exact_empty())
+                    {
                         let mut tail = String::new();
                         output.sanitizer.finish_pending(&mut tail);
                         output.send(&tail);
@@ -185,7 +197,11 @@ impl StreamCapture {
         // drain deadline expired before EOF so a cut-off token prefix is never
         // flushed unredacted.
         let flush_partial_tail = state.eof && !truncated;
-        let sanitized = sanitize_stream_text_with_eof(&decoded, flush_partial_tail);
+        let sanitized = sanitize_stream_text_with_eof_and_secrets(
+            &decoded,
+            flush_partial_tail,
+            &self.exact_secrets,
+        );
         if sanitized.len() <= max_bytes {
             (sanitized, truncated)
         } else {

@@ -696,7 +696,7 @@ pub(crate) fn respond_diagnostics_export(
                         let scrubbed =
                             scrub_diagnostics_value(parsed, &skill_native, &skill_posix, &mut ctr, 0);
                         let mut text =
-                            serde_json::to_string_pretty(&scrubbed).unwrap_or_else(|_| "{}".into());
+                            fw_core::redact::serialize_diagnostics_json_fail_closed(&scrubbed, true);
                         text.push('\n');
                         (text.into_bytes(), "json")
                     }
@@ -859,7 +859,7 @@ pub(crate) fn respond_diagnostics_export(
         0,
     );
     let mut metadata_text =
-        serde_json::to_string_pretty(&metadata).unwrap_or_else(|_| "{}".into());
+        fw_core::redact::serialize_diagnostics_json_fail_closed(&metadata, true);
     metadata_text.push('\n');
     members.insert("metadata.json".to_owned(), metadata_text.into_bytes());
 
@@ -876,7 +876,7 @@ pub(crate) fn respond_diagnostics_export(
         "entries": entries,
     });
     let mut manifest_text =
-        serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| "{}".into());
+        fw_core::redact::serialize_diagnostics_json_fail_closed(&manifest, true);
     manifest_text.push('\n');
     members.insert("manifest.json".to_owned(), manifest_text.into_bytes());
 
@@ -1043,9 +1043,9 @@ fn scrub_diagnostics_jsonl_tail(
             Ok(parsed) => {
                 let scrubbed =
                     scrub_diagnostics_value(parsed, skill_native, skill_posix, ctr, 0);
-                if let Ok(encoded) = serde_json::to_string(&scrubbed) {
-                    out_lines.push(encoded);
-                }
+                out_lines.push(fw_core::redact::serialize_diagnostics_json_fail_closed(
+                    &scrubbed, false,
+                ));
             }
             Err(_) => {
                 out_lines.push(scrub_diagnostics_text(line, skill_native, skill_posix, ctr));
@@ -1061,6 +1061,32 @@ fn scrub_diagnostics_jsonl_tail(
 }
 
 fn scrub_diagnostics_value(
+    value: Value,
+    skill_native: &str,
+    skill_posix: &str,
+    ctr: &mut ExportCounter,
+    depth: usize,
+) -> Value {
+    let mut local_redactions = ctr.redactions;
+    let out = fw_core::redact::scrub_diagnostics_value_fail_closed(|| {
+        let mut local_ctr = ExportCounter {
+            redactions: local_redactions,
+            skipped: Vec::new(),
+        };
+        let scrubbed =
+            scrub_diagnostics_value_inner(value, skill_native, skill_posix, &mut local_ctr, depth);
+        local_redactions = local_ctr.redactions;
+        Ok::<Value, std::convert::Infallible>(scrubbed)
+    });
+    if out.as_str() == Some(fw_core::redact::REDACTED_UNAVAILABLE) {
+        ctr.redactions += 1;
+    } else {
+        ctr.redactions = local_redactions;
+    }
+    out
+}
+
+fn scrub_diagnostics_value_inner(
     value: Value,
     skill_native: &str,
     skill_posix: &str,
@@ -1083,7 +1109,7 @@ fn scrub_diagnostics_value(
                 } else {
                     out.insert(
                         clean_key,
-                        scrub_diagnostics_value(v, skill_native, skill_posix, ctr, depth + 1),
+                        scrub_diagnostics_value_inner(v, skill_native, skill_posix, ctr, depth + 1),
                     );
                 }
             }
@@ -1091,7 +1117,7 @@ fn scrub_diagnostics_value(
         }
         Value::Array(arr) => Value::Array(
             arr.into_iter()
-                .map(|v| scrub_diagnostics_value(v, skill_native, skill_posix, ctr, depth + 1))
+                .map(|v| scrub_diagnostics_value_inner(v, skill_native, skill_posix, ctr, depth + 1))
                 .collect(),
         ),
         Value::String(s) => {
@@ -1107,10 +1133,34 @@ fn scrub_diagnostics_text(
     skill_posix: &str,
     ctr: &mut ExportCounter,
 ) -> String {
-    let s0 = redact_pem_private_keys(input, ctr);
-    let s1 = redact_bearer_tokens(&s0, ctr);
-    let s2 = redact_personal_paths(&s1, skill_native, skill_posix, ctr);
-    redact_text(&s2, ctr)
+    scrub_diagnostics_text_with(input, ctr, |text, local_ctr| {
+        let s0 = redact_pem_private_keys(text, local_ctr);
+        let s1 = redact_bearer_tokens(&s0, local_ctr);
+        let s2 = redact_personal_paths(&s1, skill_native, skill_posix, local_ctr);
+        Ok::<String, std::convert::Infallible>(redact_text(&s2, local_ctr))
+    })
+}
+
+fn scrub_diagnostics_text_with<E, F>(input: &str, ctr: &mut ExportCounter, pass: F) -> String
+where
+    F: FnOnce(&str, &mut ExportCounter) -> Result<String, E>,
+{
+    let mut local_redactions = ctr.redactions;
+    let out = fw_core::redact::redact_or_unavailable(|| {
+        let mut local_ctr = ExportCounter {
+            redactions: local_redactions,
+            skipped: Vec::new(),
+        };
+        let result = pass(input, &mut local_ctr)?;
+        local_redactions = local_ctr.redactions;
+        Ok::<String, E>(result)
+    });
+    if out == fw_core::redact::REDACTED_UNAVAILABLE {
+        ctr.redactions += 1;
+    } else {
+        ctr.redactions = local_redactions;
+    }
+    out
 }
 
 fn redact_pem_private_keys(input: &str, ctr: &mut ExportCounter) -> String {
@@ -2008,6 +2058,9 @@ fn system_time_to_rfc3339(ts: std::time::SystemTime) -> Option<String> {
     let dt = DateTime::<Utc>::from_timestamp(dur.as_secs() as i64, dur.subsec_nanos())?;
     Some(dt.to_rfc3339())
 }
+
+#[cfg(test)]
+mod diagnostics_fail_closed_tests;
 
 #[cfg(test)]
 mod tests {

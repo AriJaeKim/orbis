@@ -521,9 +521,21 @@ pub(super) struct LineSanitizer {
     ansi: AnsiFrame,
     private_key: bool,
     overflow: bool,
+    exact: fw_core::redact::ExactValueStreamScrubber,
 }
 
 impl LineSanitizer {
+    pub(super) fn with_exact_secrets(secrets: Vec<String>) -> Self {
+        Self {
+            exact: fw_core::redact::ExactValueStreamScrubber::new(secrets),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn is_exact_empty(&self) -> bool {
+        self.exact.is_empty()
+    }
+
     pub(super) fn push_bytes(&mut self, bytes: &[u8], output: &mut String) {
         for &byte in bytes {
             self.line.push(byte);
@@ -552,11 +564,23 @@ impl LineSanitizer {
             self.overflow = false;
             // An omitted line could have started a multiline credential.
             self.private_key = true;
+            let _ = self.exact.finish();
             output.push_str("<redacted>\n");
             return;
         }
         if !self.line.is_empty() {
             self.finish_line(output);
+        }
+        if !self.exact.is_empty() {
+            output.push_str(&self.exact.finish());
+        }
+    }
+
+    fn push_exact_scrubbed(&mut self, text: &str, output: &mut String) {
+        if self.exact.is_empty() {
+            output.push_str(text);
+        } else {
+            output.push_str(&self.exact.feed(text));
         }
     }
 
@@ -571,8 +595,8 @@ impl LineSanitizer {
         // and must not latch `self.private_key` across subsequent lines.
         if let Some(after_begin) = last_pem_begin_end(&clean) {
             self.private_key = !has_pem_end_marker(&clean[after_begin..]);
-            output.push_str(fw_core::secrets::REDACTED);
-            output.push('\n');
+            self.push_exact_scrubbed(fw_core::secrets::REDACTED, output);
+            self.push_exact_scrubbed("\n", output);
         } else if self.private_key {
             if has_pem_end_marker(&clean) {
                 self.private_key = false;
@@ -581,22 +605,56 @@ impl LineSanitizer {
             let has_newline = clean.ends_with('\n');
             let body = clean.strip_suffix('\n').unwrap_or(&clean);
             let redacted = redact_stream_line(body);
-            output.push_str(&redacted);
+            self.push_exact_scrubbed(&redacted, output);
             if has_newline && !redacted.ends_with('\n') {
-                output.push('\n');
+                self.push_exact_scrubbed("\n", output);
             }
         }
     }
 }
 
-pub(super) fn sanitize_stream_text_with_eof(text: &str, flush_partial_tail: bool) -> String {
-    let mut sanitizer = LineSanitizer::default();
+/// Minimum length of an inherited secret env value registered for exact-value stream scrubbing.
+const MIN_EXACT_ENV_SECRET_LEN: usize = 8;
+
+/// Collect sensitive environment values handed to a delegated child process so exact-value
+/// streaming redaction catches opaque credentials even when split across chunks.
+pub(super) fn collect_child_secret_values(
+    provider: crate::runner::AgentProvider,
+    plan_env: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut secrets = Vec::new();
+    let mut consider = |key: &str, val: String| {
+        if val.len() >= MIN_EXACT_ENV_SECRET_LEN && is_sensitive_upper_env_key(key) {
+            secrets.push(val);
+        }
+    };
+    for &key in super::env::provider_allowed_env_vars(provider) {
+        if let Ok(val) = std::env::var(key) {
+            consider(key, val);
+        }
+    }
+    for (key, val) in plan_env {
+        consider(key, val.clone());
+    }
+    secrets
+}
+
+pub(super) fn sanitize_stream_text_with_eof_and_secrets(
+    text: &str,
+    flush_partial_tail: bool,
+    exact_secrets: &[String],
+) -> String {
+    let mut sanitizer = LineSanitizer::with_exact_secrets(exact_secrets.to_vec());
     let mut out = String::new();
     sanitizer.push_bytes(text.as_bytes(), &mut out);
     if flush_partial_tail {
         sanitizer.finish_pending(&mut out);
     }
     out
+}
+
+pub(super) fn sanitize_stream_text_with_eof(text: &str, flush_partial_tail: bool) -> String {
+    sanitize_stream_text_with_eof_and_secrets(text, flush_partial_tail, &[])
 }
 
 pub(crate) fn sanitize_stream_text(text: &str) -> String {

@@ -331,3 +331,17 @@ fn wait_and_snapshot_drops_partial_tail_when_truncated_or_before_eof() {
     assert!(!truncated);
     assert_eq!(out, "ok line\nfinal partial");
 }
+
+#[test]
+fn line_sanitizer_exact_stream_scrubber_masks_opaque_secret_across_chunks() {
+    let opaque = "opaque-child-env-secret-9876543210";
+    let mut sanitizer = LineSanitizer::with_exact_secrets(vec![opaque.to_owned()]);
+    let mut out = String::new();
+    let payload = format!("part1 {opaque} part2\n");
+    for byte in payload.as_bytes() {
+        sanitizer.push_bytes(&[*byte], &mut out);
+        assert!(!out.contains(opaque));
+    }
+    sanitizer.finish_pending(&mut out);
+    assert_eq!(out, "part1 <redacted> part2\n");
+}

@@ -1,5 +1,16 @@
 #![forbid(unsafe_code)]
 
+pub mod exact_stream;
+pub mod fail_closed;
+pub mod url_filter;
+
+pub use exact_stream::{DEFAULT_EXACT_PLACEHOLDER, ExactValueStreamScrubber, redact_exact_values};
+pub use fail_closed::{
+    REDACTED_UNAVAILABLE, redact_or_unavailable, scrub_diagnostics_text_fail_closed,
+    scrub_diagnostics_value_fail_closed, serialize_diagnostics_json_fail_closed,
+};
+pub use url_filter::url_carries_secret;
+
 use regex::{Regex, RegexBuilder};
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -355,7 +366,7 @@ static SHORT_KEY: LazyLock<Regex> = LazyLock::new(|| {
 /// Detect credential patterns, optionally including short keys and assignments.
 pub fn secret(s: &str, strict: bool) -> bool {
     let sig = scan_signals(s.as_bytes());
-    (may_contain_token(s, sig) && TOKEN.is_match(s))
+    (may_contain_token(s, sig) && url_filter::has_unexcused_token(s, &TOKEN))
         || (may_match_secret_assign(s, sig) && SECRET_ASSIGN.is_match(s))
         || strict && ((sig & SIG_EQUALS) != 0 || SHORT_KEY.is_match(s.trim()))
 }
@@ -398,7 +409,7 @@ fn scrub_secret_rules(out: &mut Cow<'_, str>, sig: u16) {
         }
     }
     if may_contain_token(out, sig) {
-        apply_regex(out, &TOKEN, "<redacted>");
+        url_filter::redact_tokens_cow(out, &TOKEN, "<redacted>");
     }
 }
 

@@ -9,7 +9,10 @@
 //!
 //! The archive is stored (no compression) because the crate carries no deflate implementation;
 //! entry order, timestamps and attributes match the Python exporter.
-use crate::redact::scrub_for_export;
+use crate::redact::{
+    REDACTED_UNAVAILABLE, scrub_diagnostics_text_fail_closed, scrub_diagnostics_value_fail_closed,
+    serialize_diagnostics_json_fail_closed,
+};
 use crate::storage::{VerifiedDir, absolute_path, open_verified_dir};
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use regex::Regex;
@@ -218,7 +221,7 @@ impl ExportError {
     fn new(kind: ExportErrorKind, message: &str) -> Self {
         Self {
             kind,
-            message: scrub_for_export(message, None),
+            message: scrub_diagnostics_text_fail_closed(message, None),
         }
     }
     pub fn kind(&self) -> ExportErrorKind {
@@ -574,7 +577,7 @@ fn safe_archive_name(name: &str) -> Result<(), ExportError> {
 // ---- redaction -------------------------------------------------------------------------------
 
 fn scrub_text(text: &str, home: Option<&str>) -> String {
-    scrub_for_export(text, home)
+    scrub_diagnostics_text_fail_closed(text, home)
 }
 
 fn normalize_newlines(text: &str) -> String {
@@ -582,12 +585,13 @@ fn normalize_newlines(text: &str) -> String {
 }
 
 /// Key sensitivity comes from the shared redaction rules, as in the Python exporter.
+/// Fails closed as `<redacted>` if redaction panics.
 fn key_token(key: &str) -> Option<&'static str> {
     if key.trim().is_empty() {
         return None;
     }
-    let probe = scrub_for_export(&format!("{key}: {SENSITIVE_KEY_PROBE}"), Some(""));
-    if probe.ends_with("<redacted>") {
+    let probe = scrub_diagnostics_text_fail_closed(&format!("{key}: {SENSITIVE_KEY_PROBE}"), Some(""));
+    if probe == REDACTED_UNAVAILABLE || probe.ends_with("<redacted>") {
         Some("<redacted>")
     } else if probe.ends_with("<session>") {
         Some("<session>")
@@ -597,7 +601,21 @@ fn key_token(key: &str) -> Option<&'static str> {
 }
 
 /// Redact a JSON value, sorting object keys; `count` grows by one per changed key or value.
+/// Fails closed with `[REDACTED_UNAVAILABLE]` on any caught panic.
 fn scrub_json(value: &Value, home: Option<&str>, count: &mut u64) -> Value {
+    let mut local_count = *count;
+    let out = scrub_diagnostics_value_fail_closed(|| {
+        Ok::<Value, std::convert::Infallible>(scrub_json_inner(value, home, &mut local_count))
+    });
+    if out.as_str() == Some(REDACTED_UNAVAILABLE) {
+        *count += 1;
+    } else {
+        *count = local_count;
+    }
+    out
+}
+
+fn scrub_json_inner(value: &Value, home: Option<&str>, count: &mut u64) -> Value {
     match value {
         Value::Object(map) => {
             let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
@@ -615,15 +633,18 @@ fn scrub_json(value: &Value, home: Option<&str>, count: &mut u64) -> Value {
                         *count += 1;
                         Value::String(t.to_owned())
                     }
-                    _ => scrub_json(v, home, count),
+                    _ => scrub_json_inner(v, home, count),
                 };
                 sorted.insert(key, out);
             }
             Value::Object(sorted.into_iter().collect())
         }
-        Value::Array(items) => {
-            Value::Array(items.iter().map(|v| scrub_json(v, home, count)).collect())
-        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| scrub_json_inner(v, home, count))
+                .collect(),
+        ),
         Value::String(s) => {
             let out = scrub_text(s, home);
             if out != *s {
@@ -648,7 +669,7 @@ fn sort_keys(value: &Value) -> Value {
 }
 
 fn serialize_pretty(value: &Value) -> Vec<u8> {
-    let mut out = serde_json::to_vec_pretty(&sort_keys(value)).expect("JSON value serializes");
+    let mut out = serialize_diagnostics_json_fail_closed(&sort_keys(value), true).into_bytes();
     out.push(b'\n');
     out
 }
@@ -758,7 +779,7 @@ fn collect_tail(
             rest = &line[end.end()..];
         } else if let Ok(obj) = serde_json::from_str::<Value>(line) {
             let scrubbed = scrub_json(&obj, home, &mut count);
-            out.push(serde_json::to_string(&sort_keys(&scrubbed)).expect("JSON value serializes"));
+            out.push(serialize_diagnostics_json_fail_closed(&sort_keys(&scrubbed), false));
             if obj.is_object() || obj.is_array() {
                 plain_start = out.len();
             }

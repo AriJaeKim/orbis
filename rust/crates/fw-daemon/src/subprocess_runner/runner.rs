@@ -9,7 +9,7 @@ use super::{
     config::{ActiveRun, ControlState, RunOutput, has_persisted_session_id},
     env::{effective_stdin_prompt, normalized_plan_env, validate_plan_for_spawn},
     lifecycle::{SubprocessAgentRunner, abort_reserved_run, monitor_child},
-    redaction::LineSanitizer,
+    redaction::{LineSanitizer, collect_child_secret_values},
 };
 use crate::{
     runner::{
@@ -347,6 +347,7 @@ impl AgentRunner for SubprocessAgentRunner {
             drop(output_rx);
             let _ = drained_tx.send(());
         }
+        let exact_secrets = collect_child_secret_values(plan.provider, plan_env.as_ref());
         let stream_output = |stream| StreamOutput {
             tx: output_tx.clone(),
             run_id: request.run_id.clone(),
@@ -355,12 +356,12 @@ impl AgentRunner for SubprocessAgentRunner {
             remaining: max_capture.min(MAX_CAPTURE_BYTES),
             truncated: false,
             text_remaining: max_capture.min(MAX_CAPTURE_BYTES),
-            sanitizer: LineSanitizer::default(),
-            log_sanitizer: LineSanitizer::default(),
+            sanitizer: LineSanitizer::with_exact_secrets(exact_secrets.clone()),
+            log_sanitizer: LineSanitizer::with_exact_secrets(exact_secrets.clone()),
             entry: Arc::clone(&entry),
         };
 
-        let stdout_capture = Arc::new(StreamCapture::new());
+        let stdout_capture = Arc::new(StreamCapture::with_exact_secrets(exact_secrets.clone()));
         if let Some(pipe) = stdout_pipe {
             let cap = Arc::clone(&stdout_capture);
             let output = stream_output(OutputStream::Stdout);
@@ -380,7 +381,7 @@ impl AgentRunner for SubprocessAgentRunner {
             stdout_capture.mark_eof();
         }
 
-        let stderr_capture = Arc::new(StreamCapture::new());
+        let stderr_capture = Arc::new(StreamCapture::with_exact_secrets(exact_secrets.clone()));
         if let Some(pipe) = stderr_pipe {
             let cap = Arc::clone(&stderr_capture);
             let output = stream_output(OutputStream::Stderr);

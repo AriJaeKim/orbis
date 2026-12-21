@@ -532,7 +532,15 @@ pub fn evaluate_event(event: &Value, cfg: &RagInjectConfig) -> Option<Value> {
         return None;
     }
 
-    Some(build_hook_envelope(context))
+    let mut envelope = build_hook_envelope(context);
+    let session_id = obj.get("session_id").and_then(Value::as_str);
+    crate::output_spill::spill_hook_envelope_context(
+        &mut envelope,
+        session_id,
+        MODULE_NAME,
+        Some(skill_dir),
+    );
+    Some(envelope)
 }
 
 fn extract_prompt(event: &Map<String, Value>) -> Option<String> {

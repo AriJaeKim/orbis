@@ -213,8 +213,11 @@ fn redact_all<'a>(text: &'a str, known_values: &[&str], sig: u16) -> Cow<'a, str
         }
     }
     if check_token {
+        let url_paths = crate::redact::url_filter::collect_url_path_ranges(text);
         for m in TOKEN_PREFIX.find_iter(text) {
-            spans.push((m.start(), m.end()));
+            if !crate::redact::url_filter::is_excused_url_sk_match(text, m.start(), m.end(), &url_paths) {
+                spans.push((m.start(), m.end()));
+            }
         }
     }
     if check_jwt {
@@ -564,6 +567,12 @@ pub fn scrub_feedback_text(
 /// Convenience wrapper returning only the scrubbed text capped at [`FEEDBACK_TEXT_MAX_CHARS`].
 pub fn scrub_feedback(text: &str, sensitive: &[&str]) -> String {
     scrub_feedback_text(text, sensitive, FEEDBACK_TEXT_MAX_CHARS).text
+}
+
+/// Fail-closed wrapper around [`scrub_feedback_text`]; any panic returns `[REDACTED_UNAVAILABLE]`.
+pub fn scrub_feedback_fail_closed(text: &str, sensitive: &[&str], max_chars: usize) -> ScrubbedFeedback {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scrub_feedback_text(text, sensitive, max_chars)))
+        .unwrap_or_else(|_| ScrubbedFeedback { text: crate::redact::REDACTED_UNAVAILABLE.to_owned(), cut: false })
 }
 
 #[cfg(test)]
