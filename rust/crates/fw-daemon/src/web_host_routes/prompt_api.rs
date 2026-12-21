@@ -235,6 +235,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
     let mut saved_task = None;
     if let (Some((provider, model)), Some(policy)) = (&admission.saved_route, &saved_policy)
         && prompt_thread_admission::auto_field(req.provider.as_deref())
+        && prompt_thread_admission::auto_field(req.model.as_deref())
     {
         if policy.task.as_ref().is_some_and(|task| task.excludes_claude_endpoint(provider)) {
             return error(409, "claude_ml_context_excluded");
@@ -266,7 +267,8 @@ pub(super) fn respond_api_prompt_inner<'a>(
             && !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), provider)
             && (native_pin || !crate::dispatch_eval::worker_capped(snap.status, snap.providers, provider, now))
             && schedule_runner::admission::endpoint_flags_available(snap.status, snap.providers, provider)
-            && prompt_provider_selection::allows_saved_route(&req, provider, model, policy, config, saved_task.as_ref())
+            && (native_pin
+                || prompt_provider_selection::allows_saved_route(&req, provider, model, policy, config, saved_task.as_ref()))
         {
             turn.interactive_pin = interactive_pin;
             req.provider = Some(provider.clone());
@@ -306,13 +308,10 @@ pub(super) fn respond_api_prompt_inner<'a>(
         .zip(req.provider.as_deref())
         .and_then(|(task, provider)| task_target(task, provider))
     {
-        req.model.get_or_insert_with(|| model.to_owned());
-        if req
-            .effort
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(|e| e.is_empty() || e.eq_ignore_ascii_case("auto"))
-        {
+        if prompt_thread_admission::auto_field(req.model.as_deref()) {
+            req.model = Some(model.to_owned());
+        }
+        if prompt_thread_admission::auto_field(req.effort.as_deref()) {
             req.effort = Some(effort.as_str().to_owned());
         }
     }

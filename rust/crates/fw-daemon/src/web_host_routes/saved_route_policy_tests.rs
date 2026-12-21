@@ -677,3 +677,113 @@ fn rebuilt_browser_history_reserves_snapshot_and_bounds_items_and_serialized_byt
         }
     }
 }
+
+#[test]
+fn custom_core_model_with_auto_provider_is_not_overwritten_by_saved_thread_model() {
+    let root = temp_dir("core-model-over-saved");
+    let store = ThreadStore::open(&root).unwrap();
+    store
+        .create_thread(
+            NewThread {
+                id: Some("chat".into()),
+                title: "Chat".into(),
+                project_id: None,
+                provider: "claude".into(),
+                model: "claude-haiku-5-5".into(),
+            },
+            fixed_now(),
+        )
+        .unwrap();
+    let spec: Value =
+        serde_json::from_str(include_str!("../../../../../docs/custom-core.schema.json")).unwrap();
+    let mut core = spec["examples"][0].clone();
+    core["provider"] = json!("auto");
+    core["model"] = json!("gemini-4-neon");
+    core["instructions"] = json!("Keep Core model.");
+    std::fs::write(root.join("custom-cores.json"), json!([core]).to_string()).unwrap();
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let mut cfg = WebHostConfig::new()
+        .with_prompt_threads(Arc::new(Mutex::new(store)))
+        .with_prompt_executor(exec.clone());
+    cfg.core_dir = Some(root);
+    let status = quota_status_with_meters(10., 10., 10., 10., 10., 10., json!({}));
+    let providers = json!({"claude":{"enabled":true},"gemini":{"enabled":true}});
+    let body = json!({
+        "core_id": "user-review",
+        "prompt": "Review this",
+        "provider": "auto",
+        "thread_id": "chat",
+        "log_in_thread": true
+    });
+    let res = route_with_web_host(
+        &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
+        &Snapshot { status: &status, providers: &providers },
+        &cfg,
+        None,
+        fixed_now(),
+    );
+    assert_eq!(res.status, 200, "unexpected body: {}", parse_json_body(&res));
+    let sent = exec.recorded.lock().unwrap().pop().unwrap();
+    assert_eq!(sent.provider, "gemini");
+    assert_eq!(sent.model.as_deref(), Some("gemini-4-neon"));
+}
+
+#[test]
+fn explicit_auto_or_empty_model_receives_configured_task_model_on_saved_provider() {
+    for raw_model in ["auto", ""] {
+        let root = temp_dir(&format!("auto-model-saved-provider-{}", raw_model.len()));
+        let store = ThreadStore::open(&root).unwrap();
+        store
+            .create_thread(
+                NewThread {
+                    id: Some("chat".into()),
+                    title: "Chat".into(),
+                    project_id: None,
+                    provider: "claude".into(),
+                    model: "auto".into(),
+                },
+                fixed_now(),
+            )
+            .unwrap();
+        let toggles = ToggleStore::new(&root);
+        let mut rules = crate::auto_task_routing::default_rules();
+        rules[0].model = "claude-haiku-5-5".into();
+        rules[0].match_keywords.push("summarize links".into());
+        toggles
+            .apply_patch(
+                &crate::toggles::TogglePatch {
+                    auto_routing_rules: Some(rules),
+                    ..Default::default()
+                },
+                fixed_now().timestamp_millis(),
+            )
+            .unwrap();
+        let exec = Arc::new(StubPromptExecutor::new("ok"));
+        let mut cfg = WebHostConfig::new()
+            .with_prompt_threads(Arc::new(Mutex::new(store)))
+            .with_prompt_executor(exec.clone());
+        cfg.task_routing_toggles = Some(toggles);
+        let status = quota_status_with_meters(10., 10., 10., 10., 10., 10., json!({}));
+        let providers = json!({"claude":{"enabled":true}});
+        let body = json!({
+            "prompt": "Summarize links",
+            "provider": "auto",
+            "model": raw_model,
+            "effort": "auto",
+            "thread_id": "chat",
+            "log_in_thread": true
+        });
+        let res = route_with_web_host(
+            &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
+            &Snapshot { status: &status, providers: &providers },
+            &cfg,
+            None,
+            fixed_now(),
+        );
+        assert_eq!(res.status, 200, "unexpected body: {}", parse_json_body(&res));
+        let sent = exec.recorded.lock().unwrap().pop().unwrap();
+        assert_eq!(sent.provider, "claude");
+        assert_eq!(sent.model.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(sent.effort.as_deref(), Some("low"));
+    }
+}

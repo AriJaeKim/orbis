@@ -297,23 +297,29 @@ pub(super) fn admit_thread<'a>(
         } else {
             (&[][..], false)
         };
+        let scan_recorded_thread_ml = req.provider.as_deref().is_some_and(|p| {
+            p.trim().eq_ignore_ascii_case("auto")
+                || schedule_runner::admission::cloud_kind(p) == Some(ProviderKind::Claude)
+        }) || schedule_runner::admission::cloud_kind(&thread.provider)
+            == Some(ProviderKind::Claude);
         let recorded_ml = crate::harness_api::recorded_ml_context(&threads, &thread)?
-            || crate::dispatch_eval::ml_isolation::marker(&thread.title)
-            || thread
-                .project_id
-                .as_deref()
-                .is_some_and(crate::dispatch_eval::ml_isolation::marker)
-            || recorded_history
-                .iter()
-                .skip(usize::from(recorded_active))
-                .any(|m| crate::dispatch_eval::ml_isolation::marker(&m.content))
-            || (recorded_active
-                && recorded_history.first().is_some_and(|snap_msg| {
-                    crate::dispatch_eval::ml_isolation::handoff_has_ml(
-                        &snap_msg.content,
-                        snap_msg.is_handoff_snapshot(),
-                    )
-                }));
+            || (scan_recorded_thread_ml
+                && (crate::dispatch_eval::ml_isolation::marker(&thread.title)
+                    || thread
+                        .project_id
+                        .as_deref()
+                        .is_some_and(crate::dispatch_eval::ml_isolation::marker)
+                    || recorded_history
+                        .iter()
+                        .skip(usize::from(recorded_active))
+                        .any(|m| crate::dispatch_eval::ml_isolation::marker(&m.content))
+                    || (recorded_active
+                        && recorded_history.first().is_some_and(|snap_msg| {
+                            crate::dispatch_eval::ml_isolation::handoff_has_ml(
+                                &snap_msg.content,
+                                snap_msg.is_handoff_snapshot(),
+                            )
+                        }))));
         if recorded_ml {
             req.touches_ml = Some(true);
         }
