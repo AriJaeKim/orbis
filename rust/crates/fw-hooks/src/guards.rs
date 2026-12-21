@@ -27,6 +27,10 @@ pub enum Failure {
 }
 use Failure::Invalid;
 mod ansi_c;
+mod command_context;
+mod command_policy;
+#[cfg(test)]
+mod command_regressions;
 mod commands;
 mod deobfuscate;
 mod desktop;
@@ -555,6 +559,37 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
     if module == write_security_scan::MODULE_NAME {
         return write_security_scan::evaluate(tool, input, event, cfg);
     }
+    let canonical = match tool.to_ascii_lowercase().as_str() {
+        "bash" | "sh" | "shell" | "exec_command" | "run_command" | "shell_command" => "Bash",
+        "powershell" | "pwsh" => "PowerShell",
+        "monitor" => "Monitor",
+        _ => tool,
+    };
+    let normalized;
+    let (tool, input) = if matches!(module, COMMANDS | BRANCHES)
+        && matches!(canonical, "Bash" | "PowerShell" | "Monitor")
+    {
+        let mut fields = input.as_object().ok_or(Invalid)?.iter().filter(|(k, _)| {
+            matches!(
+                k.to_ascii_lowercase().as_str(),
+                "command" | "commandline" | "cmd" | "command_line"
+            )
+        });
+        let Some((key, cmd)) = fields.next() else {
+            return Ok(ask(module));
+        };
+        if !cmd.is_string() || fields.next().is_some() {
+            return Ok(ask(module));
+        }
+        if key == "command" {
+            (canonical, input)
+        } else {
+            normalized = serde_json::json!({"command":cmd});
+            (canonical, &normalized)
+        }
+    } else {
+        (tool, input)
+    };
     for key in ["command", "file_path", "notebook_path"] {
         let field = &input[key];
         require(
@@ -569,7 +604,7 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
             || tool == "Monitor" && (guarded(&cfg.opts, "Bash") || guarded(&cfg.opts, "PowerShell"))
         {
             let cmd = input["command"].as_str().ok_or(Invalid)?;
-            return protected_branches::evaluate(cmd, &cfg.opts);
+            return protected_branches::evaluate(cmd, &cfg.opts, tool == "PowerShell");
         }
         return Ok(ALLOW.to_owned());
     }

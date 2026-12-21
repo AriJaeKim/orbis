@@ -86,7 +86,7 @@ fn repository_edits() {
             "rm src/hooks/useFoo.ts",
             "cp config.example.json config.json",
             "cargo test 2>&1 | tee target/fw-hooks/log.txt",
-            "cp pre-commit .git/hooks/pre-commit",
+            "cp pre-commit scripts/pre-commit",
             "rm rust/crates/fw-hooks/src/guards.rs",
             "rm daemon/daemon.lock",
             "echo x>config.json",

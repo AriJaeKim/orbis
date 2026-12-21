@@ -16,10 +16,12 @@ pub(super) fn is_lookup_only(launcher: &str, opt: &str) -> bool {
         }
         "sudo" => {
             matches!(opt, "--list" | "--validate" | "--remove-timestamp")
-                || (opt.starts_with('-')
-                    && !opt.starts_with("--")
-                    && opt[1..].contains(['l', 'v', 'K'])
-                    && !matches!(opt.as_bytes().get(1), Some(b'p' | b'u' | b'g')))
+                || opt.strip_prefix('-').is_some_and(|flags| {
+                    flags
+                        .chars()
+                        .take_while(|c| "nEHSklvK".contains(*c))
+                        .any(|c| matches!(c, 'l' | 'v' | 'K'))
+                })
         }
         _ => false,
     }
@@ -74,10 +76,18 @@ pub(super) fn wrapper_options(exe: &str) -> Options {
         ),
         "prlimit" => (&["--verbose"], &["-p", "--pid"]),
         "command" => (&["-p"], &[]),
+        "nsenter" => (&["-m", "-u", "-i", "-n", "-p", "-a"], &["-t", "--target"]),
+        "runuser" => (&["-l"], &["-u", "-g", "--user"]),
+        "pkexec" => (&["--disable-internal-agent"], &["--user"]),
+        "screen" => (&["-d", "-m"], &["-S"]),
+        "strace" => (&["-f", "-q"], &["-o", "-e"]),
+        "taskset" => (&["-c"], &[]),
+        "unshare" => (&["-m", "-n", "-p", "-f", "-r"], &[]),
+        "systemd-run" => (&["--user", "--scope", "--wait"], &["--unit"]),
         "exec" => (&["-c", "-l"], &["-a"]),
         "nice" => (&[], &["-n", "--adjustment"]),
         "timeout" => (
-            &["--foreground", "--preserve-status"],
+            &["--foreground", "--preserve-status", "--verbose"],
             &["-s", "--signal", "-k", "--kill-after"],
         ),
         "xargs" => (
@@ -124,27 +134,102 @@ pub(super) fn wrapper_args<'a>(exe: &str, mut args: &'a [String]) -> Checked<&'a
             })
         {
             args = tail;
+        } else if arg.starts_with('-') && !arg.starts_with("--") && arg.is_ascii() {
+            args = tail;
+            for (j, _) in arg[1..].char_indices() {
+                let key = &arg[j + 1..j + 2];
+                if values.iter().any(|v| v.len() == 2 && v.ends_with(key)) {
+                    if j + 2 == arg.len() {
+                        args = tail.get(1..).ok_or(Invalid)?;
+                    }
+                    break;
+                }
+                if !flags.iter().any(|v| v.len() == 2 && v.ends_with(key)) {
+                    return Err(Invalid);
+                }
+            }
         } else if arg.starts_with('-') {
             return Err(Invalid);
         } else {
             break;
         }
     }
-    if matches!(exe, "timeout" | "flock") {
+    if (exe == "wsl" && args.first().is_some_and(|a| a == "~"))
+        || matches!(exe, "timeout" | "flock" | "chroot" | "taskset" | "chrt")
+    {
         return args.get(1..).ok_or(Invalid);
     }
     Ok(args)
 }
 
 pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
-    if exe == "eval" {
+    if matches!(exe, "eval" | "iex" | "invoke-expression") {
         return Ok(args.join(" "));
     }
-    if matches!(exe, "sh" | "bash" | "dash" | "zsh" | "ksh") {
+    if matches!(
+        exe,
+        "trap"
+            | "watch"
+            | "tmux"
+            | "script"
+            | "su"
+            | "runuser"
+            | "start-process"
+            | "saps"
+            | "forfiles"
+    ) {
+        return Ok(match exe {
+            "trap" => args
+                .iter()
+                .find(|a| a.as_str() != "--")
+                .cloned()
+                .unwrap_or_default(),
+            "watch" => args
+                .iter()
+                .skip_while(|a| a.starts_with('-'))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" "),
+            "tmux" => args.last().cloned().unwrap_or_default(),
+            "start-process" | "saps" => args
+                .iter()
+                .filter(|a| {
+                    !matches!(
+                        a.to_ascii_lowercase().as_str(),
+                        "-filepath" | "-argumentlist" | "-wait" | "-nonewwindow"
+                    )
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => args
+                .iter()
+                .enumerate()
+                .find_map(|(i, a)| {
+                    if let Some(v) = a.strip_prefix("--command=") {
+                        return Some(v.to_owned());
+                    }
+                    (a == "--command"
+                        || a.eq_ignore_ascii_case("/c")
+                        || (a.starts_with('-') && !a.starts_with("--") && a.contains('c')))
+                    .then(|| args.get(i + 1).cloned())
+                    .flatten()
+                })
+                .unwrap_or_default(),
+        });
+    }
+    if matches!(
+        exe,
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish" | "ash" | "csh" | "tcsh" | "source" | "."
+    ) {
         let mut it = args.iter();
         let mut here_string = None;
         while let Some(option) = it.next() {
-            match option.as_str() {
+            match option
+                .strip_prefix("0<<<")
+                .map_or(option.as_str(), |_| &option[1..])
+            {
+                "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0" => continue,
                 "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file" => {
                     it.next().ok_or(Invalid)?;
                 }
@@ -153,7 +238,7 @@ pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
                 arg if arg.starts_with("<<<") => here_string = Some(arg[3..].to_owned()),
                 flag if flag.starts_with('-') && !flag.starts_with("--") && flag.contains('c') => {
                     let mut body = it.next().ok_or(Invalid)?;
-                    if body == "--" {
+                    while body.starts_with('-') {
                         body = it.next().ok_or(Invalid)?;
                     }
                     return Ok(body.clone());
@@ -170,22 +255,10 @@ pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
         );
     }
     if matches!(exe, "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe") {
-        let mut rest = args;
-        while let Some((arg, tail)) = rest.split_first() {
-            match arg.to_ascii_lowercase().as_str() {
-                "-file" | "-f" => return Ok(String::new()),
-                "-c" | "-command" => return Ok(tail.join(" ")),
-                "-nologo" | "-noprofile" | "-noninteractive" | "-noexit" | "-sta" | "-mta" => {
-                    rest = tail
-                }
-                s if s.starts_with("-ep:") || s.starts_with("-executionpolicy:") => rest = tail,
-                "-ep" | "-executionpolicy" | "-inputformat" | "-outputformat" | "-windowstyle"
-                | "-workingdirectory" | "-version" => rest = tail.get(1..).ok_or(Invalid)?,
-                s if s.starts_with('-') => return Err(Invalid),
-                _ => return Ok(rest.join(" ")),
-            }
-        }
-        return Err(Invalid);
+        return Ok(match super::windows_hardline::ps_invocation(args)? {
+            super::windows_hardline::PsInvocation::Command(body) => body.join(" "),
+            _ => String::new(),
+        });
     }
     let i = args
         .iter()
@@ -235,7 +308,13 @@ impl Guard<'_> {
                 .rsplit(':')
                 .next()
                 .unwrap_or("");
-            let target = target.strip_prefix("refs/heads/").unwrap_or(target);
+            let target = target
+                .strip_prefix("refs/heads/")
+                .or_else(|| target.strip_prefix("heads/"))
+                .unwrap_or(target);
+            if target.contains('$') {
+                return Ok(Some("dynamic-refspec"));
+            }
             if self.protected(target) {
                 return Ok(Some("protected-push"));
             }
@@ -244,12 +323,20 @@ impl Guard<'_> {
         Ok(None)
     }
 
-    fn inspect(&mut self, text: &str, depth: usize) -> Checked<Option<&'static str>> {
+    fn inspect(&mut self, text: &str, depth: usize, ps: bool) -> Checked<Option<&'static str>> {
         if depth > 3 {
             return Err(Invalid);
         }
-        for words in super::shell::split(text)? {
+        for body in super::command_policy::stdin_commands(text).0 {
+            if let Some(rule) = self.inspect(&body, depth + 1, ps)? {
+                return Ok(Some(rule));
+            }
+        }
+        for words in super::shell::split_dialect(text, ps)? {
             let mut args = words.as_slice();
+            while args.first().is_some_and(|a| a == ">") {
+                args = args.get(2..).ok_or(Invalid)?;
+            }
             while let Some((program, tail)) = args.split_first() {
                 args = tail;
                 let exe = program
@@ -260,15 +347,24 @@ impl Guard<'_> {
                 match exe.as_str() {
                     "git" | "git.exe" => break,
                     "then" | "else" | "elif" | "do" | "!" | "time" => continue,
-                    "sudo" | "env" | "nice" | "timeout" | "wsl" | "wsl.exe" | "xargs"
-                    | "command" | "exec" | "nohup" => {
+                    e if super::hardline::is_wrapper(e) => {
+                        args = wrapper_args(e, args)?;
+                        continue;
+                    }
+                    "wsl.exe" => {
                         args = wrapper_args(&exe, args)?;
                         continue;
                     }
-                    "sh" | "bash" | "dash" | "zsh" | "su" | "su.exe" | "cmd" | "cmd.exe"
-                    | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" | "eval" => {
+                    "sh" | "bash" | "dash" | "zsh" | "su" | "fish" | "ash" | "tcsh" | "csh"
+                    | "iex" | "watch" | "trap" | "tmux" | "script" | "su.exe" | "cmd"
+                    | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe"
+                    | "eval" => {
                         let command = shell_command(&exe, args)?;
-                        if let Some(rule) = self.inspect(&command, depth + 1)? {
+                        if let Some(rule) = self.inspect(
+                            &command,
+                            depth + 1,
+                            matches!(exe.as_str(), "pwsh" | "powershell"),
+                        )? {
                             return Ok(Some(rule));
                         }
                     }
@@ -287,6 +383,13 @@ impl Guard<'_> {
             while let Some((a, tail)) = args.split_first() {
                 if !a.starts_with('-') {
                     break;
+                }
+                if a == "-c"
+                    && tail
+                        .first()
+                        .is_some_and(|v| v.to_ascii_lowercase().starts_with("alias."))
+                {
+                    return Ok(Some("dynamic-git-alias"));
                 }
                 args = if matches!(
                     a.as_str(),
@@ -339,7 +442,7 @@ fn mentions_git(text: &str) -> bool {
         })
 }
 
-pub(super) fn evaluate(text: &str, opts: &Value) -> Checked<String> {
+pub(super) fn evaluate(text: &str, opts: &Value, ps: bool) -> Checked<String> {
     let invisible = unicode::has_invisible_or_bidi(text);
     let deobf = deobfuscate::deobfuscated_variants(text)?;
     let any_mentions_git = |s: &str| {
@@ -362,7 +465,7 @@ pub(super) fn evaluate(text: &str, opts: &Value) -> Checked<String> {
                 unqualified: false,
             };
             if let (Ok(Some(rule)), "deny") = (
-                guard.inspect(&text.replace('\0', sep), 0),
+                guard.inspect(&text.replace('\0', sep), 0, ps),
                 configured_action,
             ) {
                 return Ok(envelope(BRANCHES, "deny", rule, message));
@@ -381,7 +484,10 @@ pub(super) fn evaluate(text: &str, opts: &Value) -> Checked<String> {
             current: String::new(),
             unqualified: false,
         };
-        match guard.inspect(candidate, 0) {
+        match guard.inspect(candidate, 0, ps) {
+            Ok(Some(rule @ ("dynamic-git-alias" | "dynamic-refspec"))) => {
+                return Ok(envelope(BRANCHES, "ask", rule, message))
+            }
             Ok(Some(rule)) => return Ok(envelope(BRANCHES, configured_action, rule, message)),
             Ok(None) => unqualified |= guard.unqualified,
             Err(super::Failure::ParserBudgetExceeded) => {

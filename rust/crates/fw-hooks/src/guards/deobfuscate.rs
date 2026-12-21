@@ -289,6 +289,12 @@ fn mask_quoted(
                 }
             }
             _ => {
+                if b == b'#' && ansi_c::is_shell_comment_start(command, i) {
+                    let len = command[i..].find(['\r', '\n']).unwrap_or(bytes.len() - i);
+                    out.extend(std::iter::repeat_n(' ', len));
+                    i += len;
+                    continue;
+                }
                 if b == b'\'' {
                     let end = command[i + 1..]
                         .find('\'')
@@ -386,7 +392,7 @@ pub(super) fn normalize_for_detection(
         if bytes[i] == b'\\' {
             let prev = out.as_bytes().last().copied();
             if windows_path
-                || prev == Some(b'.')
+                || (prev == Some(b'.') && bytes.get(i + 1) != Some(&b'/'))
                 || bytes.get(i + 1) == Some(&b'\\')
                 || (prev == Some(b':')
                     && out.len() >= 2
@@ -405,6 +411,10 @@ pub(super) fn normalize_for_detection(
             }
         }
         if bytes[i] == b'$' {
+            if matches!(bytes.get(i + 1), Some(b'@' | b'*' | b'1'..=b'9')) {
+                i += 2;
+                continue;
+            }
             if !no_closing_brace && joined[i..].starts_with("${IFS") {
                 if let Some(rel) = joined[i..].find('}') {
                     budget.spend(rel)?;

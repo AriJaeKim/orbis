@@ -103,6 +103,7 @@ def governance(wiring_status):
     return [
         provider_tool_permissions(wiring_status),
         redaction_and_spill(wiring_status),
+        command_guards(wiring_status),
         preview_url_policy(wiring_status),
         process_tree_teardown(wiring_status),
         handoff_lifecycle(wiring_status),
@@ -204,11 +205,13 @@ def command_guards(wiring_status):
     status = wiring_status(COMMAND_GUARD_WIRING)
     return (
         f"**Deobfuscated command guards** \u00b7 {status}. `guard_commands`, `guard_protected_branches`, "
-        "and `POST /v1/hooks/guard-preview` share the budgeted shell deobfuscation and hardline "
-        "engine ([hardline](../rust/crates/fw-hooks/src/guards/hardline.rs), "
+        "and `POST /v1/hooks/guard-preview` use bounded shell parsing. Commands and preview "
+        "also check destructive operations and sensitive paths. Credential reads and writes to "
+        "startup files, Git hooks or agent instructions require approval. "
+        "See [hardline](../rust/crates/fw-hooks/src/guards/hardline.rs), "
         "[windows_hardline](../rust/crates/fw-hooks/src/guards/windows_hardline.rs), "
         "[fetch_exec](../rust/crates/fw-hooks/src/guards/fetch_exec.rs), "
-        "[guard_preview](../rust/crates/fw-daemon/src/web_host_routes/guard_preview.rs)). "
+        "[guard_preview](../rust/crates/fw-daemon/src/web_host_routes/guard_preview.rs). "
         "Checks cover fail-closed parser budget overflow, ANSI-C and quote/escape/`$IFS` "
         "deobfuscation, conservative inert heredoc masking, invisible/variation-selector/bidi "
         "Unicode controls, per-statement PowerShell `-WhatIf` validation and Windows destructive "

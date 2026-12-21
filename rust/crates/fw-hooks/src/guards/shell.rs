@@ -18,13 +18,19 @@ pub(super) enum Finding {
     Escape,
     Windows,
     SelfRepo,
+    SensitiveTransfer,
+    SensitiveRead,
+    Startup,
     Hardline(hardline::HardlineKind),
     Syntax,
 }
 
 impl Finding {
     pub(super) fn is_deny(self) -> bool {
-        matches!(self, Self::SelfRepo | Self::Hardline(_))
+        matches!(
+            self,
+            Self::SensitiveTransfer | Self::SelfRepo | Self::Hardline(_)
+        )
     }
 
     pub(super) fn code(self) -> &'static str {
@@ -34,6 +40,9 @@ impl Finding {
             Self::Escape => "shell-escape",
             Self::Windows => "windows-evasion",
             Self::SelfRepo => "self_repo_guard",
+            Self::SensitiveTransfer => "credential-transfer",
+            Self::SensitiveRead => "credential-read",
+            Self::Startup => "startup-write",
             Self::Hardline(kind) => kind.code(),
             Self::Syntax => "shell-syntax",
         }
@@ -45,6 +54,9 @@ impl Finding {
             Self::Invisible => "Hidden Unicode control in shell input.",
             Self::Escape => "Encoded shell escape requires review.",
             Self::Windows => "Shell indirection or escaped command requires review.",
+            Self::SensitiveTransfer => "Command may transmit credentials.",
+            Self::SensitiveRead => "Credential access requires review.",
+            Self::Startup => "Startup or agent instruction changes require review.",
             Self::SelfRepo => "Command may modify protected Orbis controls.",
             Self::Hardline(kind) => kind.message(),
             Self::Syntax => "Incomplete shell quoting requires review.",
@@ -87,15 +99,15 @@ fn lex(
     }
     let (mut cmds, mut words, mut word) = (Vec::new(), Vec::new(), String::new());
     let (mut quote, mut started, mut depth) = (None, false, 0usize);
-    let mut chars = text.chars().peekable();
+    let mut chars = text.char_indices().peekable();
     let mut comment = false;
     let mut here = false;
     let mut line_start = true;
     let mut escaped = false;
     let mut substitutions = 0usize;
-    while let Some(c) = chars.next() {
+    while let Some((index, c)) = chars.next() {
         budget.steps = budget.steps.checked_sub(1).ok_or(Exhausted)?;
-        let next = chars.peek().copied();
+        let next = chars.peek().map(|&(_, ch)| ch);
         let at_start = line_start;
         line_start = matches!(c, '\n' | '\r');
         if comment && !line_start {
@@ -117,7 +129,11 @@ fn lex(
             }
             continue;
         }
-        if quote.is_none() && !started && c == '#' {
+        if quote.is_none()
+            && !started
+            && c == '#'
+            && super::ansi_c::is_shell_comment_start(text, index)
+        {
             comment = true;
             continue;
         }
@@ -130,7 +146,12 @@ fn lex(
             escaped = true;
             continue;
         }
-        if c == '\'' && quote.is_none() && word == "@" && matches!(next, Some('\r' | '\n')) {
+        if c == '\''
+            && quote.is_none()
+            && powershell
+            && word == "@"
+            && matches!(next, Some('\r' | '\n'))
+        {
             here = true;
         }
         if scan {
@@ -147,7 +168,10 @@ fn lex(
             match c {
                 '$' if quote.is_none() && next == Some('\'') => *review = Some(Finding::Escape),
                 '\\' if matches!(next, Some('x' | 'u' | 'U' | '0'..='7'))
-                    && chars.clone().nth(1).is_some_and(|v| v.is_ascii_hexdigit())
+                    && chars
+                        .clone()
+                        .nth(1)
+                        .is_some_and(|(_, v)| v.is_ascii_hexdigit())
                     && words.first().is_some_and(|v: &String| {
                         match v.rsplit(['/', '\\']).next() {
                             Some("printf") => true,
@@ -176,6 +200,22 @@ fn lex(
                 _ => {}
             }
         }
+        if quote.is_none() && c == '{' && (started || next.is_some_and(|v| !v.is_whitespace())) {
+            if let Some(close) = text[index + 1..].find(['}', '{', ' ', '\n', '\t', ';', '|', '&'])
+            {
+                let end = index + 1 + close;
+                if text.as_bytes()[end] == b'}' {
+                    let count = text[index + 1..=end].chars().count();
+                    budget.steps = budget.steps.checked_sub(count).ok_or(Exhausted)?;
+                    word.push_str(&text[index..=end]);
+                    started = true;
+                    for _ in 0..count {
+                        chars.next();
+                    }
+                    continue;
+                }
+            }
+        }
         if let Some(q) = quote {
             if c == q {
                 quote = None;
@@ -185,11 +225,11 @@ fn lex(
         } else if matches!(c, '"' | '\'') {
             started = true;
             quote = Some(c);
-        } else if c.is_ascii_whitespace()
-            || ";|&(){}".contains(c)
-            || c == '\x60'
-            || (scan && c == '>')
-        {
+        } else if c.is_ascii_whitespace() || ";|&(){}".contains(c) || c == '\x60' || c == '>' {
+            if c == '>' && word.bytes().all(|b| b.is_ascii_digit()) {
+                word.clear();
+                started = false;
+            }
             if started {
                 budget.tokens = budget.tokens.checked_sub(1).ok_or(Exhausted)?;
                 words.push(std::mem::take(&mut word));
@@ -208,7 +248,11 @@ fn lex(
                     _ => {}
                 }
             }
-            if scan && c == '>' {
+            if c == '>' {
+                if matches!(next, Some('|' | '>' | '&')) {
+                    chars.next();
+                }
+
                 words.push(">".into());
             } else if !matches!(c, ' ' | '\t') && !words.is_empty() {
                 cmds.push(std::mem::take(&mut words));
@@ -235,14 +279,17 @@ fn lex(
 }
 
 pub(super) fn split(text: &str) -> Checked<Vec<Vec<String>>> {
-    lex(text, &mut Budget::default(), &mut None, false, false).map_err(|reason| match reason {
+    split_dialect(text, false)
+}
+pub(super) fn split_dialect(text: &str, ps: bool) -> Checked<Vec<Vec<String>>> {
+    lex(text, &mut Budget::default(), &mut None, false, ps).map_err(|reason| match reason {
         Finding::ParserBudgetExceeded => Failure::ParserBudgetExceeded,
         _ => Failure::Invalid,
     })
 }
 
-pub(super) fn split_lenient(text: &str) -> Checked<Vec<Vec<String>>> {
-    lex(text, &mut Budget::default(), &mut None, true, false).map_err(|reason| match reason {
+pub(super) fn split_lenient(text: &str, powershell: bool) -> Checked<Vec<Vec<String>>> {
+    lex(text, &mut Budget::default(), &mut None, true, powershell).map_err(|reason| match reason {
         Finding::ParserBudgetExceeded => Failure::ParserBudgetExceeded,
         _ => Failure::Invalid,
     })
@@ -289,21 +336,33 @@ fn protected(path: &str, local: Location) -> bool {
     };
     matches!(
         name,
-        ".fleet-watch" | ".orbis" | "c-watchdog" | "grants_approved.sha256"
+        ".fleet-watch" | ".orbis" | "c-watchdog" | ".claude" | "grants_approved.sha256"
     ) || matches!(parent, Location::Controls)
         || (relative && matches!(local, Location::Controls))
-        || (matches!(parent, Location::Claude) && (name == "settings.json" || glob))
+        || (matches!(parent, Location::Claude)
+            && (matches!(name, "settings.json" | "settings.local.json") || glob))
         || (matches!(parent, Location::Grants) && (name == "grants.md" || glob))
         || (glob && name.starts_with("grant"))
 }
 
 fn self_repo_guard(exe: &str, args: &[String], local: Location) -> bool {
     if matches!(exe, "stop-process" | "taskkill" | "pkill" | "killall") {
-        return args.iter().any(|a| {
+        return args.iter().any(|a| super::command_policy::process_name(a));
+    }
+    if matches!(exe, "curl" | "wget" | "iwr" | "invoke-webrequest") {
+        return args.windows(2).any(|a| {
             matches!(
-                a.as_str(),
-                "fw-daemon" | "fw-daemon.exe" | "fw-hook-shim" | "fw-hook-shim.exe"
-            )
+                a[0].as_str(),
+                "-o" | "-outfile" | "--output" | "--output-document"
+            ) && protected(&a[1], local)
+        });
+    }
+    if matches!(exe, "python" | "python3" | "py" | "[io.file]::writealltext") {
+        return args.iter().any(|a| {
+            a.contains("open(")
+                && a.split(['\'', '"']).any(|p| protected(p, local))
+                && a.split(['\'', '"'])
+                    .any(|p| matches!(p, "a" | "w" | "wb" | "x"))
         });
     }
     if exe == "dd" {
@@ -346,12 +405,13 @@ fn self_repo_guard(exe: &str, args: &[String], local: Location) -> bool {
             | "icacls"
             | "ln"
             | "install"
-    ) || (exe == "sed"
-        && args.iter().any(|a| {
-            a.starts_with("--in-place")
-                || a.strip_prefix('-')
-                    .is_some_and(|flags| !flags.starts_with('-') && flags.contains('i'))
-        }));
+    ) || (exe == "find" && args.iter().any(|a| a == "-delete"))
+        || (matches!(exe, "sed" | "perl")
+            && args.iter().any(|a| {
+                a.starts_with("--in-place")
+                    || a.strip_prefix('-')
+                        .is_some_and(|flags| !flags.starts_with('-') && flags.contains('i'))
+            }));
     write && args.iter().any(|p| protected(p, local))
 }
 
@@ -380,6 +440,7 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
         Err(Failure::ParserBudgetExceeded) => return Some(budget_or_hardline(text)),
         Err(_) => text.to_owned(),
     };
+    let mut policy = super::command_policy::Policy::default();
     let mut pending = Vec::new();
     if let Ok(variants) = super::deobfuscate::deobfuscated_variants(&lex_root) {
         pending.extend(
@@ -396,15 +457,36 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
         if depth > 4 {
             return Some(budget_or_hardline(text));
         }
+        if !detection_only {
+            let (literal, reason) = super::command_policy::stdin_commands(&body);
+            if let Some(reason) = reason {
+                if reason.is_deny() {
+                    return Some(reason);
+                }
+                review = Some(reason);
+            }
+            pending.extend(
+                literal
+                    .into_iter()
+                    .map(|v| (v, depth + 1, local, powershell, false)),
+            );
+            if body.contains("& (") {
+                review.get_or_insert(Finding::Windows);
+            }
+        }
         let commands = match lex(&body, &mut budget, &mut review, true, powershell) {
             Ok(commands) => commands,
             Err(Finding::ParserBudgetExceeded) => return Some(budget_or_hardline(text)),
             Err(reason) => return Some(reason),
         };
         let creates_script = body.to_ascii_lowercase().contains("[scriptblock]::create");
+        let mut file_write = false;
         for mut words in commands {
-            if let Some(expanded) = hardline::expand_brace_command(&words) {
-                words = expanded;
+            if words.iter().any(|w| w.contains('{')) {
+                words = match super::command_context::expand(&words) {
+                    Ok(v) => v,
+                    Err(_) => return Some(budget_or_hardline(text)),
+                };
             }
             for word in &mut words {
                 word.make_ascii_lowercase();
@@ -415,12 +497,49 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
             {
                 return Some(Finding::SelfRepo);
             }
+            if file_write
+                && words
+                    .iter()
+                    .any(|a| protected(a.split(',').next().unwrap_or(a), local))
+            {
+                return Some(Finding::SelfRepo);
+            }
+            file_write = words
+                .first()
+                .is_some_and(|a| a == "[io.file]::writealltext");
             let mut parts = words.as_slice();
             while let Some((program, args)) = parts.split_first() {
                 let base = program.rsplit(['/', '\\']).next().unwrap_or("");
                 let exe = base.strip_suffix(".exe").unwrap_or(base);
                 if exe.contains('^') && exe.replace('^', "") == "cmd" {
                     review = Some(Finding::Windows);
+                }
+                if exe == ">" {
+                    parts = args.get(1..).unwrap_or_default();
+                    continue;
+                }
+                if !detection_only {
+                    if let Some(reason) = policy.inspect(exe, args, powershell) {
+                        if reason.is_deny() {
+                            return Some(reason);
+                        }
+                        review.get_or_insert(reason);
+                    }
+                    if !matches!(
+                        exe,
+                        "cat"
+                            | "get-content"
+                            | "gc"
+                            | "echo"
+                            | "printf"
+                            | "rg"
+                            | "grep"
+                            | "ls"
+                            | "git"
+                    ) && args.iter().any(|a| protected(a, local))
+                    {
+                        review.get_or_insert(Finding::Syntax);
+                    }
                 }
                 if self_repo_guard(exe, args, local) {
                     return Some(Finding::SelfRepo);
@@ -449,7 +568,8 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                     {
                         review = Some(Finding::Windows);
                     }
-                    "pwsh" | "powershell" | "sh" | "bash" | "dash" | "zsh" | "eval" | "su" => {
+                    "pwsh" | "powershell" | "sh" | "trap" | "watch" | "script" | "fish" | "ash"
+                    | "csh" | "tcsh" | "bash" | "dash" | "zsh" | "eval" | "su" => {
                         if matches!(exe, "pwsh" | "powershell")
                             && args.iter().any(|arg| {
                                 let flag = arg
@@ -476,9 +596,7 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                             }
                         }
                     }
-                    "sudo" | "env" | "command" | "exec" | "xargs" | "wsl" | "nice" | "timeout"
-                    | "nohup" | "time" | "busybox" | "start" | "doas" | "ionice" | "stdbuf"
-                    | "flock" | "prlimit" => {
+                    e if hardline::is_wrapper(e) => {
                         let args = match (exe, args.split_first()) {
                             ("time", Some((flag, rest))) if flag == "-p" => rest,
                             _ => args,
@@ -503,7 +621,7 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
             original_review = review;
         }
     }
-    match hardline::inspect_hardline(text, powershell) {
+    match hardline::inspect_hardline(text, powershell, cwd) {
         Ok(Some(kind)) => return Some(Finding::Hardline(kind)),
         Ok(None) => {}
         Err(Failure::ParserBudgetExceeded) => return Some(budget_or_hardline(text)),

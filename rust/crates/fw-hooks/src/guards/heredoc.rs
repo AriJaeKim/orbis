@@ -214,11 +214,10 @@ pub(super) fn find_heredoc_close(
         let newline = command[cursor..].find('\n').map(|o| cursor + o);
         let after = newline.map_or(command.len(), |n| n + 1);
         let raw = &command[cursor..after];
-        let trimmed = raw
-            .strip_suffix('\n')
-            .unwrap_or(raw)
-            .strip_suffix('\r')
-            .unwrap_or_else(|| raw.strip_suffix('\n').unwrap_or(raw));
+        let trimmed = raw.strip_suffix('\n').unwrap_or(raw);
+        if trimmed.trim_start_matches('\t').strip_suffix('\r') == Some(delimiter) {
+            return None;
+        }
         line.push_str(trimmed);
         cursor = after;
         if joins_continuations && newline.is_some() && trailing_backslashes(&line) % 2 == 1 {
@@ -390,8 +389,7 @@ fn is_strict_inert_consumer(segment: &str) -> bool {
     let Some(&cmd) = tokens.get(i) else {
         return false;
     };
-    let base = cmd.rsplit('/').next().unwrap_or(cmd);
-    base.eq_ignore_ascii_case("cat")
+    matches!(cmd, "cat" | "/bin/cat" | "/usr/bin/cat")
         || matches!(
             &tokens[i..],
             ["gh", "pr", "create", "--body-file", "-", ..]
@@ -453,6 +451,13 @@ fn heredoc_feeds_only_inert_owner(
 /// later heredocs cannot pair with earlier openers and hide commands in between).
 pub(super) fn mask_inert_heredoc_bodies(command: &str) -> Result<String, Failure> {
     if !command.contains("<<") {
+        return Ok(command.to_owned());
+    }
+    static SHADOW: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    if SHADOW
+        .get_or_init(|| regex::Regex::new(r"\b(?:function\s+cat\b|cat\s*\(\s*\))").unwrap())
+        .is_match(command)
+    {
         return Ok(command.to_owned());
     }
     let last_opener = command.rfind("<<").unwrap_or(0);

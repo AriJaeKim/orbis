@@ -14,20 +14,20 @@ pub(super) fn normalize_exe(word: &str) -> String {
     lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
 }
 
-pub(super) fn is_ps_recurse_flag(arg: &str) -> bool {
-    let lower = arg.to_ascii_lowercase();
-    let Some(flag) = lower.strip_prefix('-') else {
+fn switch(arg: &str, name: &str, min: usize) -> bool {
+    let Some(flag) = arg.strip_prefix(shell::PARAM_PREFIX) else {
         return false;
     };
-    !flag.is_empty() && "recurse".starts_with(flag)
+    let (key, value) = flag.split_once(':').unwrap_or((flag, ""));
+    key.len() >= min
+        && name.starts_with(&key.to_ascii_lowercase())
+        && !value.eq_ignore_ascii_case("$false")
 }
-
+pub(super) fn is_ps_recurse_flag(arg: &str) -> bool {
+    switch(arg, "recurse", 1)
+}
 pub(super) fn is_ps_force_flag(arg: &str) -> bool {
-    let lower = arg.to_ascii_lowercase();
-    let Some(flag) = lower.strip_prefix('-') else {
-        return false;
-    };
-    flag.len() >= 2 && "force".starts_with(flag)
+    switch(arg, "force", 2)
 }
 
 /// Check whether a PowerShell command carries a literal narrowing `-Include` (e.g. `-Include *.tmp`).
@@ -83,6 +83,8 @@ fn is_whatif_guarded_verb(verb: &str) -> bool {
     matches!(
         verb,
         "clear-disk"
+            | "remove-partition"
+            | "initialize-disk"
             | "format-volume"
             | "restart-computer"
             | "stop-computer"
@@ -227,7 +229,11 @@ fn protected_root(arg: &str) -> bool {
         return true;
     }
     let root = root.strip_prefix("//?/").unwrap_or(root);
-    let root = root.split_once(":/").map_or(root, |(_, tail)| tail);
+    if !root.starts_with(['~', '$', '%', '/']) && !root.contains(":/") {
+        return false;
+    }
+    let root = super::normalized_tail(root.split_once(":/").map_or(root, |(_, tail)| tail), true);
+    let root = root.as_str();
     matches!(
         root,
         "~" | "$home"
@@ -236,6 +242,8 @@ fn protected_root(arg: &str) -> bool {
             | "%systemroot%"
             | "$env:systemroot"
             | "windows"
+            | "programdata"
+            | "$userprofile"
             | "windows/system32"
             | "users"
             | "program files"
@@ -250,7 +258,12 @@ pub(super) fn check_windows_command(
     lower_args: &[String],
     whatif_ok: bool,
 ) -> Option<HardlineKind> {
-    if whatif_ok && is_whatif_guarded_verb(exe) && !lower_args.iter().any(|a| a == "/s") {
+    if whatif_ok
+        && is_whatif_guarded_verb(exe)
+        && !lower_args
+            .iter()
+            .any(|a| a.starts_with('/') && a.split('/').any(|f| f == "s"))
+    {
         return None;
     }
     if matches!(exe, "remove-item" | "ri") {
@@ -265,9 +278,15 @@ pub(super) fn check_windows_command(
         return None;
     }
     if matches!(exe, "rd" | "rmdir" | "del" | "erase") {
-        let has_slash_s = lower_args.iter().any(|a| a == "/s");
-        let has_slash_q = lower_args.iter().any(|a| a == "/q");
-        let has_slash_f = lower_args.iter().any(|a| a == "/f");
+        let has_slash_s = lower_args
+            .iter()
+            .any(|a| a.starts_with('/') && a.split('/').any(|f| f == "s"));
+        let has_slash_q = lower_args
+            .iter()
+            .any(|a| a.starts_with('/') && a.split('/').any(|f| f == "q"));
+        let has_slash_f = lower_args
+            .iter()
+            .any(|a| a.starts_with('/') && a.split('/').any(|f| f == "f"));
         let has_rec = has_slash_s || args.iter().any(|a| is_ps_recurse_flag(a));
         let has_force = args.iter().any(|a| is_ps_force_flag(a));
         if has_rec && !has_narrowing_ps_include(args) && args.iter().any(|a| protected_root(a)) {
@@ -288,7 +307,22 @@ pub(super) fn check_windows_command(
         return None;
     }
     match exe {
-        "format-volume" | "diskpart" => Some(HardlineKind::WindowsDestructive),
+        "remove-partition" | "initialize-disk" | "format-volume" | "diskpart" => {
+            Some(HardlineKind::WindowsDestructive)
+        }
+        "diskshadow" | "robocopy" | "reagentc" | "wevtutil"
+            if lower_args.iter().any(|a| {
+                matches!(
+                    (exe, a.as_str()),
+                    ("diskshadow", "/s")
+                        | ("robocopy", "/mir" | "/purge")
+                        | ("reagentc", "/disable")
+                        | ("wevtutil", "cl" | "clear-log")
+                )
+            }) =>
+        {
+            Some(HardlineKind::WindowsDestructive)
+        }
         "format" | "format.com" => lower_args
             .iter()
             .any(|a| {
@@ -312,7 +346,9 @@ pub(super) fn check_windows_command(
             Some(HardlineKind::WindowsDestructive)
         }
         "wmic"
-            if lower_args.iter().any(|a| a == "shadowcopy")
+            if lower_args
+                .iter()
+                .any(|a| matches!(a.as_str(), "shadowcopy" | "win32_shadowcopy"))
                 && lower_args.iter().any(|a| a == "delete") =>
         {
             Some(HardlineKind::WindowsDestructive)
@@ -362,11 +398,9 @@ pub(super) fn extract_windows_carrier_payload(exe: &str, args: &[String]) -> Opt
             if !arg.starts_with('/') {
                 break;
             }
-            if let Some(pos) = arg
-                .as_bytes()
-                .windows(2)
-                .position(|pair| pair[0] == b'/' && matches!(pair[1], b'c' | b'C' | b'k' | b'K'))
-            {
+            if let Some(pos) = arg.as_bytes().windows(2).position(|pair| {
+                pair[0] == b'/' && matches!(pair[1], b'c' | b'C' | b'k' | b'K' | b'r' | b'R')
+            }) {
                 let mut body = arg[pos + 2..].to_owned();
                 if !body.is_empty() {
                     body.push(' ');
@@ -377,57 +411,66 @@ pub(super) fn extract_windows_carrier_payload(exe: &str, args: &[String]) -> Opt
         }
         return None;
     }
-    if matches!(exe, "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe") {
-        let mut rest = args;
-        while let Some((arg, tail)) = rest.split_first() {
-            let low = arg.to_ascii_lowercase();
-            let flag = low.trim_start_matches(shell::PARAM_PREFIX);
-            if flag.len() == low.len() {
-                let joined = rest.join(" ");
-                return (!joined.is_empty()).then_some(joined);
-            }
-            if matches!(flag, "f" | "fi" | "fil" | "file") {
-                return None;
-            }
-            if matches!(
-                flag,
-                "c" | "co" | "com" | "comm" | "comma" | "comman" | "command"
-            ) {
-                let joined = tail.join(" ");
-                return (!joined.is_empty()).then_some(joined);
-            }
-            if flag.starts_with("ep:")
-                || flag.starts_with("executionpolicy:")
-                || matches!(
-                    flag,
-                    "nop"
-                        | "noprofile"
-                        | "nol"
-                        | "nologo"
-                        | "noni"
-                        | "noninteractive"
-                        | "noe"
-                        | "noexit"
-                        | "sta"
-                        | "mta"
-                )
-            {
-                rest = tail;
-            } else if matches!(
-                flag,
-                "ep" | "executionpolicy"
-                    | "w"
-                    | "windowstyle"
-                    | "inputformat"
-                    | "outputformat"
-                    | "workingdirectory"
-                    | "version"
-            ) {
-                rest = tail.get(1..)?;
+    None
+}
+
+pub(super) enum PsInvocation<'a> {
+    Command(&'a [String]),
+    File(&'a [String]),
+    Encoded,
+}
+pub(super) fn ps_invocation(mut rest: &[String]) -> super::Checked<PsInvocation<'_>> {
+    use super::Failure::Invalid;
+    while let Some((arg, tail)) = rest.split_first() {
+        let Some(flag) = arg.strip_prefix(shell::PARAM_PREFIX) else {
+            return Ok(PsInvocation::Command(rest));
+        };
+        let low = flag.to_ascii_lowercase();
+        let key = low.split([':', '=']).next().ok_or(Invalid)?;
+        if key.is_empty() {
+            return Err(Invalid);
+        }
+        if "file".starts_with(key) {
+            return Ok(PsInvocation::File(tail));
+        }
+        if "command".starts_with(key) || key == "cwa" || key == "commandwithargs" {
+            return Ok(PsInvocation::Command(tail));
+        }
+        if key == "ec" || "encodedcommand".starts_with(key) {
+            return Ok(PsInvocation::Encoded);
+        }
+        if [
+            "noprofile",
+            "nologo",
+            "noninteractive",
+            "noexit",
+            "sta",
+            "mta",
+        ]
+        .iter()
+        .any(|s| s.starts_with(key))
+        {
+            rest = tail;
+        } else if key == "ep"
+            || [
+                "executionpolicy",
+                "windowstyle",
+                "inputformat",
+                "outputformat",
+                "workingdirectory",
+                "version",
+            ]
+            .iter()
+            .any(|s| s.starts_with(key))
+        {
+            rest = if key.len() == low.len() {
+                tail.get(1..).ok_or(Invalid)?
             } else {
-                return None;
-            }
+                tail
+            };
+        } else {
+            return Err(Invalid);
         }
     }
-    None
+    Err(Invalid)
 }
